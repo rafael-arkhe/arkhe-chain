@@ -182,6 +182,7 @@ impl PreemptionDriver for EtherCatPreemptionDriver {
 pub struct BarrierSupervisor {
     active_grant: Option<MediatedGrant>,
     stop_latched: Arc<AtomicBool>,
+    watchdog_stage: WatchdogEscalationStage,
     last_preemption: Option<Preemption>,
     reconciliation_log: Vec<ReconciliationRecord>,
 }
@@ -198,8 +199,28 @@ impl BarrierSupervisor {
         Self {
             active_grant: None,
             stop_latched: Arc::new(AtomicBool::new(false)),
+            watchdog_stage: WatchdogEscalationStage::Nominal,
             last_preemption: None,
             reconciliation_log: Vec::new(),
+        }
+    }
+
+    /// Retorna o estágio atual do watchdog hierárquico (`Nominal`, `ActiveStop`, `GuidedFalling`, `DeEnergized`).
+    pub fn watchdog_stage(&self) -> WatchdogEscalationStage {
+        self.watchdog_stage
+    }
+
+    /// Atualiza o estágio do watchdog hierárquico (monotonicamente até reset explícito de heartbeat).
+    pub fn update_watchdog_stage(&mut self, stage: WatchdogEscalationStage) {
+        if stage > self.watchdog_stage {
+            self.watchdog_stage = stage;
+        }
+    }
+
+    /// Restaura o watchdog para `Nominal` quando um heartbeat válido é recebido antes de `DeEnergized`.
+    pub fn reset_watchdog_stage(&mut self) {
+        if self.watchdog_stage != WatchdogEscalationStage::DeEnergized {
+            self.watchdog_stage = WatchdogEscalationStage::Nominal;
         }
     }
 
@@ -257,6 +278,7 @@ impl BarrierSupervisor {
         ) {
             Release::Mediated(grant) => {
                 self.active_grant = Some(*grant);
+                self.watchdog_stage = WatchdogEscalationStage::Nominal;
                 Ok(self
                     .active_grant
                     .as_ref()
@@ -285,6 +307,9 @@ impl BarrierSupervisor {
 
         // Revoga imediatamente a concessão ativa ao entrar em preempção.
         self.active_grant = None;
+        if mode == SafeStopMode::SafeTorqueOff {
+            self.watchdog_stage = WatchdogEscalationStage::DeEnergized;
+        }
         self.last_preemption = Some(outcome.clone());
 
         let mut hasher = blake3::Hasher::new();
@@ -312,5 +337,6 @@ impl BarrierSupervisor {
     pub fn acknowledge_reconciliation(&mut self) {
         self.stop_latched.store(false, Ordering::SeqCst);
         self.active_grant = None;
+        self.watchdog_stage = WatchdogEscalationStage::Nominal;
     }
 }

@@ -592,3 +592,39 @@ fn ethercrab_wire_33dof_frame_packing_wkc_reconciliation_and_dc_offset_reporting
     let snap = master.telemetry_snapshot();
     assert_eq!(snap.transport_mode, TransportMode::InMemorySimulation);
 }
+
+#[test]
+fn ethercrab_dual_ring_repeated_connect_has_zero_leaked_storages() {
+    use arkhe_ethercat_bus::{
+        active_ethercrab_storage_allocations, EtherCrabDualRing, EtherCrabDualRingConfig,
+        EtherCrabHardwareConfig, DEFAULT_PDU_TIMEOUT_US,
+    };
+
+    assert_eq!(active_ethercrab_storage_allocations(), 0);
+
+    for attempt in 0..10 {
+        let cfg = EtherCrabDualRingConfig {
+            upper: EtherCrabHardwareConfig {
+                primary_interface: format!("arkhe-nonexistent-up0-{attempt}"),
+                secondary_interface: format!("arkhe-nonexistent-up1-{attempt}"),
+                cycle_period_us: 1_000,
+                max_jitter_us: 100,
+                pdu_timeout_us: DEFAULT_PDU_TIMEOUT_US,
+            },
+            lower: EtherCrabHardwareConfig {
+                primary_interface: format!("arkhe-nonexistent-lo0-{attempt}"),
+                secondary_interface: format!("arkhe-nonexistent-lo1-{attempt}"),
+                cycle_period_us: 1_000,
+                max_jitter_us: 100,
+                pdu_timeout_us: DEFAULT_PDU_TIMEOUT_US,
+            },
+        };
+        let res = EtherCrabDualRing::connect(cfg);
+        assert!(res.is_err());
+        assert_eq!(
+            active_ethercrab_storage_allocations(),
+            0,
+            "falha em EtherCrabDualRing::connect não pode vazar PduStorage (tentativa {attempt})"
+        );
+    }
+}

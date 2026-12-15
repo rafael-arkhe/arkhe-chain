@@ -10,8 +10,10 @@ use arkhe_barrier::container::{ContainerIsolationSpec, IpcMediation};
 use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, QUALIFICATION_VECTORS};
 use arkhe_ethercat_bus::{
     AuthorizationRequest, Cia402State, DaemonConfig, DaemonError, EtherCatDaemonHandle,
-    InMemoryRedundantRing, IpcRequest, IpcResponse, TransportMode, EXPECTED_RING_WKC,
+    InMemoryRedundantRing, IpcRequest, IpcResponse, JointCommand, JointId, SignedStepActionRequest,
+    TransportMode, WatchdogEscalationStage, DOF_COUNT, EXPECTED_RING_WKC,
 };
+use arkhe_safety_mcu::ProceedToken;
 use ed25519_dalek::SigningKey;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -258,13 +260,16 @@ fn client_disconnect_triggers_watchdog_sto_and_requires_reconciliation() {
 #[test]
 fn client_heartbeat_stall_triggers_watchdog_sto() {
     let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("stall.sock");
+    let sock = dir.path().join("stall-hierarchical.sock");
 
     let signing_key = SigningKey::from_bytes(&[82u8; 32]);
     let verifying_key = signing_key.verifying_key().to_bytes();
 
-    let mut cfg = DaemonConfig::simulation(sock.clone(), verifying_key);
-    cfg.watchdog_timeout_ms = 50;
+    // Limiares canônicos: 10 ms (ActiveStop), 500 ms (GuidedFalling), 2000 ms (DeEnergized).
+    let cfg = DaemonConfig::simulation(sock.clone(), verifying_key);
+    assert_eq!(cfg.watchdog_active_stop_ms, 10);
+    assert_eq!(cfg.watchdog_guided_falling_ms, 500);
+    assert_eq!(cfg.watchdog_de_energized_ms, 2_000);
     let daemon = EtherCatDaemonHandle::spawn(cfg).unwrap();
 
     let mut client = UnixStream::connect(&sock).unwrap();
@@ -279,17 +284,143 @@ fn client_heartbeat_stall_triggers_watchdog_sto() {
         IpcResponse::Authorized { .. }
     ));
 
-    // Cliente fica congelado (socket aberto, sem enviar passos ou heartbeats) além do watchdog
-    thread::sleep(Duration::from_millis(120));
-
+    // 1. Aos ~40 ms (> 10 ms, < 500 ms): deve estar em ActiveStop mantendo drives energizados.
+    thread::sleep(Duration::from_millis(40));
     match send_req(&mut client, &IpcRequest::GetSnapshot) {
         IpcResponse::Telemetry { telemetry } => {
+            assert_eq!(
+                telemetry.watchdog_stage,
+                WatchdogEscalationStage::ActiveStop
+            );
+            assert!(
+                telemetry.energized,
+                "ActiveStop (10 ms) não deve cortar energia abruptamente"
+            );
+            assert!(telemetry.barrier_permitted);
+        }
+        other => panic!("esperado Telemetry em ActiveStop, obtido {other:?}"),
+    }
+
+    // 2. Aos ~560 ms (> 500 ms, < 2000 ms): deve escalar para GuidedFalling ainda energizado.
+    thread::sleep(Duration::from_millis(520));
+    match send_req(&mut client, &IpcRequest::GetSnapshot) {
+        IpcResponse::Telemetry { telemetry } => {
+            assert_eq!(
+                telemetry.watchdog_stage,
+                WatchdogEscalationStage::GuidedFalling
+            );
+            assert!(
+                telemetry.energized,
+                "GuidedFalling (500 ms) deve manter amortecimento ativo antes do STO"
+            );
+            assert!(telemetry.barrier_permitted);
+        }
+        other => panic!("esperado Telemetry em GuidedFalling, obtido {other:?}"),
+    }
+
+    // 3. Aos ~2100 ms (> 2000 ms): deve atingir DeEnergized (STO + PreemptedUncertain).
+    thread::sleep(Duration::from_millis(1_550));
+    match send_req(&mut client, &IpcRequest::GetSnapshot) {
+        IpcResponse::Telemetry { telemetry } => {
+            assert_eq!(
+                telemetry.watchdog_stage,
+                WatchdogEscalationStage::DeEnergized
+            );
             assert!(!telemetry.energized);
             assert!(!telemetry.barrier_permitted);
             assert!(telemetry.pending_reconciliations >= 1);
             assert!(telemetry.joints.iter().all(|j| j.state.is_safe_state()));
         }
-        other => panic!("esperado Telemetry após stall de heartbeat, obtido {other:?}"),
+        other => panic!("esperado Telemetry após DeEnergized (2000 ms), obtido {other:?}"),
+    }
+
+    daemon.shutdown();
+}
+
+#[test]
+fn step_action_requires_signed_ed25519_token_and_applies_safety_clamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("step-action-signed.sock");
+
+    let signing_key = SigningKey::from_bytes(&[86u8; 32]);
+    let verifying_key = signing_key.verifying_key().to_bytes();
+
+    let cfg = DaemonConfig::simulation(sock.clone(), verifying_key);
+    let daemon = EtherCatDaemonHandle::spawn(cfg).unwrap();
+
+    let mut client = UnixStream::connect(&sock).unwrap();
+    let auth = build_signed_auth(&sock, &signing_key, 5_000, 20_000);
+    assert!(matches!(
+        send_req(
+            &mut client,
+            &IpcRequest::Authorize {
+                payload: Box::new(auth),
+            }
+        ),
+        IpcResponse::Authorized { .. }
+    ));
+
+    // Aguarda rampa CiA 402 atingir OperationEnabled.
+    thread::sleep(Duration::from_millis(20));
+
+    // 1. Rejeita StepAction com assinatura ausente / inválida.
+    let mut commands = [JointCommand::default(); DOF_COUNT];
+    let unsigned_payload = SignedStepActionRequest {
+        sequence: 1,
+        intent_digest: [1u8; 32],
+        policy_digest: [2u8; 32],
+        nonce: 1,
+        issued_at_ms: 0,
+        expires_at_ms: 60_000,
+        signature_hex: String::new(),
+        commands: commands.to_vec(),
+    };
+    match send_req(
+        &mut client,
+        &IpcRequest::StepAction {
+            payload: Box::new(unsigned_payload),
+        },
+    ) {
+        IpcResponse::Error { code, .. } => assert_eq!(code, "invalid_step_action"),
+        other => panic!("StepAction sem assinatura deve falhar: {other:?}"),
+    }
+
+    // 2. Rejeita StepAction assinado por chave desconhecida (forjada).
+    let rogue_key = SigningKey::from_bytes(&[0xEEu8; 32]);
+    let forged_token = ProceedToken::sign(&rogue_key, [3u8; 32], [4u8; 32], 2, 0, 60_000);
+    let forged_payload = SignedStepActionRequest::from_proceed_token(2, &forged_token, commands);
+    match send_req(
+        &mut client,
+        &IpcRequest::StepAction {
+            payload: Box::new(forged_payload),
+        },
+    ) {
+        IpcResponse::Error { code, .. } => assert_eq!(code, "step_action_rejected"),
+        other => panic!("StepAction com chave forjada deve ser rejeitado: {other:?}"),
+    }
+
+    // 3. Aceita StepAction com token Ed25519 válido e aplica clamp de segurança pré-PWM.
+    let knee_idx = JointId::LeftKneePitch.index();
+    commands[knee_idx].target_position_rad = 0.25;
+    commands[knee_idx].target_torque_nm = 9_999.0; // Acima do limite físico -> deve ser clampado pela SafetyPlane!
+    let valid_token = ProceedToken::sign(&signing_key, [5u8; 32], [6u8; 32], 3, 0, 60_000);
+    let valid_payload = SignedStepActionRequest::from_proceed_token(3, &valid_token, commands);
+    match send_req(
+        &mut client,
+        &IpcRequest::StepAction {
+            payload: Box::new(valid_payload),
+        },
+    ) {
+        IpcResponse::Telemetry { telemetry } => {
+            assert!(telemetry.energized);
+            let knee_fb = &telemetry.joints[knee_idx];
+            assert!(
+                knee_fb.torque_nm.abs() <= 200.0,
+                "SafetyPlane deve clampar torque excessivo antes do envio PDO (observado: {})",
+                knee_fb.torque_nm
+            );
+        }
+        other => panic!("StepAction assinado válido deveria ser aceito após clamp: {other:?}"),
     }
 
     daemon.shutdown();
