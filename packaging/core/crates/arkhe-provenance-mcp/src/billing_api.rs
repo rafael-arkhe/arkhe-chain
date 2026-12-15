@@ -527,8 +527,9 @@ impl HttpStripeClient {
             .await
             .map_err(|err| StripeApiError::transient(Some(status), err.to_string()))?;
         if (200..300).contains(&status) {
-            serde_json::from_str::<serde_json::Value>(&text)
-                .map_err(|err| StripeApiError::permanent(Some(status), format!("invalid json: {err}")))
+            serde_json::from_str::<serde_json::Value>(&text).map_err(|err| {
+                StripeApiError::permanent(Some(status), format!("invalid json: {err}"))
+            })
         } else if status == 429 || status >= 500 {
             Err(StripeApiError::transient(Some(status), text))
         } else {
@@ -1371,7 +1372,7 @@ pub async fn pg_daily_meter_events_in_window(
         .execute(&mut *tx)
         .await?;
     let rows = sqlx::query(
-        "SELECT date_trunc('day', recorded_at) AS day_start,
+        "SELECT date_trunc('day', recorded_at, 'UTC') AS day_start,
                 COALESCE(SUM(units), 0)::bigint AS local_units
          FROM billing_meter_events
          WHERE tenant_id = $1 AND recorded_at >= $2 AND recorded_at < $3
@@ -1394,6 +1395,33 @@ pub async fn pg_daily_meter_events_in_window(
             }
         })
         .collect())
+}
+
+/// Derive ascending UTC daily (`YYYY-MM-DD`) or monthly (`YYYY-MM`) usage buckets
+/// from a daily usage map.
+pub fn usage_buckets_from_daily(
+    daily_local: &BTreeMap<String, u64>,
+    monthly: bool,
+) -> Vec<UsageBucket> {
+    if !monthly {
+        return daily_local
+            .iter()
+            .map(|(day, &units)| UsageBucket {
+                bucket: day.clone(),
+                units,
+            })
+            .collect();
+    }
+    let mut by_month: BTreeMap<String, u64> = BTreeMap::new();
+    for (day, &units) in daily_local {
+        let month_key = day.get(..7).unwrap_or(day.as_str()).to_string();
+        let entry = by_month.entry(month_key).or_insert(0);
+        *entry = entry.saturating_add(units);
+    }
+    by_month
+        .into_iter()
+        .map(|(bucket, units)| UsageBucket { bucket, units })
+        .collect()
 }
 
 /// Rollup row to upsert into `billing_usage_rollups`.
@@ -2130,51 +2158,85 @@ pub async fn billing_usage_http(
         Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
     };
 
-    let buckets = if let Some(pool) = &state.pool {
-        match pg_query_meter_usage_buckets(pool, &tenant_id, from, to, monthly).await {
-            Ok(rows) => rows,
-            Err(err) => {
-                tracing::error!(tenant_id = %tenant_id, error = %err, "postgres usage lookup failed");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": "failed to query tenant metered usage"})),
-                )
-                    .into_response();
+    let local_usage_fut = async {
+        let mut daily_local: BTreeMap<String, u64> = BTreeMap::new();
+        if let Some(pool) = &state.pool {
+            let rows = pg_daily_meter_events_in_window(pool, &tenant_id, from, to).await?;
+            let mut total = 0u64;
+            for row in rows {
+                let day_key = row.day_start.format("%Y-%m-%d").to_string();
+                let entry = daily_local.entry(day_key).or_insert(0);
+                *entry = entry.saturating_add(row.local_units);
+                total = total.saturating_add(row.local_units);
             }
+            let buckets = usage_buckets_from_daily(&daily_local, monthly);
+            Ok::<(Vec<UsageBucket>, BTreeMap<String, u64>, u64), sqlx::Error>((
+                buckets,
+                daily_local,
+                total,
+            ))
+        } else if let Some(ledger) = &state.cloud.billing_ledger {
+            let buckets: Vec<UsageBucket> = ledger
+                .meter_usage_buckets_for_tenant(&tenant_id, from, to, monthly)
+                .into_iter()
+                .map(|(bucket, units)| UsageBucket { bucket, units })
+                .collect();
+            let evs = ledger.meter_events_in_window(&tenant_id, from, to);
+            let mut total = 0u64;
+            for ev in &evs {
+                let day_key = ev.recorded_at.format("%Y-%m-%d").to_string();
+                let entry = daily_local.entry(day_key).or_insert(0);
+                *entry = entry.saturating_add(ev.units);
+                total = total.saturating_add(ev.units);
+            }
+            Ok((buckets, daily_local, total))
+        } else {
+            Ok((Vec::new(), daily_local, 0))
         }
-    } else if let Some(ledger) = &state.cloud.billing_ledger {
-        ledger
-            .meter_usage_buckets_for_tenant(&tenant_id, from, to, monthly)
-            .into_iter()
-            .map(|(bucket, units)| UsageBucket { bucket, units })
-            .collect()
-    } else {
-        Vec::new()
     };
 
-    let mut daily_local: BTreeMap<String, u64> = BTreeMap::new();
-    let local_units: u64 = if let Some(pool) = &state.pool {
-        match pg_daily_meter_events_in_window(pool, &tenant_id, from, to).await {
-            Ok(rows) => {
-                let mut total = 0u64;
-                for row in rows {
-                    let day_key = row.day_start.format("%Y-%m-%d").to_string();
-                    *daily_local.entry(day_key).or_insert(0) += row.local_units;
-                    total = total.saturating_add(row.local_units);
-                }
-                total
-            }
-            Err(_) => buckets.iter().map(|b| b.units).sum(),
+    let stripe_summary_fut = async {
+        if let (Some(acc), Some(meter_id), Some(stripe_client)) = (
+            &account,
+            &state.cloud.stripe_meter_id,
+            &state.cloud.stripe_client,
+        ) {
+            let req = MeterEventSummaryRequest {
+                meter_id: meter_id.clone(),
+                stripe_customer_id: acc.stripe_customer_id.clone(),
+                start_time: from.timestamp(),
+                end_time: to.timestamp(),
+                value_grouping_window: Some("day".to_string()),
+            };
+            Some(
+                state
+                    .cloud
+                    .summary_cache
+                    .get_or_fetch(
+                        stripe_client.as_ref(),
+                        &tenant_id,
+                        &req,
+                        query.refresh.unwrap_or(false),
+                    )
+                    .await,
+            )
+        } else {
+            None
         }
-    } else if let Some(ledger) = &state.cloud.billing_ledger {
-        let evs = ledger.meter_events_in_window(&tenant_id, from, to);
-        for ev in &evs {
-            let day_key = ev.recorded_at.format("%Y-%m-%d").to_string();
-            *daily_local.entry(day_key).or_insert(0) += ev.units;
+    };
+
+    let (local_result, stripe_result) = tokio::join!(local_usage_fut, stripe_summary_fut);
+
+    let (buckets, daily_local, local_units) = match local_result {
+        Ok(res) => res,
+        Err(err) => {
+            tracing::error!(tenant_id = %tenant_id, error = %err, "postgres usage lookup failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "failed to query tenant metered usage"})),
+            )
+                .into_response();
         }
-        evs.iter().map(|e| e.units).sum()
-    } else {
-        0
     };
 
     let mut stripe_units: Option<u64> = None;
@@ -2184,28 +2246,7 @@ pub async fn billing_usage_http(
     let mut reconciliation_error: Option<String> = None;
     let mut reconciliation_status = "local_only";
 
-    if let (Some(acc), Some(meter_id), Some(stripe_client)) = (
-        &account,
-        &state.cloud.stripe_meter_id,
-        &state.cloud.stripe_client,
-    ) {
-        let req = MeterEventSummaryRequest {
-            meter_id: meter_id.clone(),
-            stripe_customer_id: acc.stripe_customer_id.clone(),
-            start_time: from.timestamp(),
-            end_time: to.timestamp(),
-            value_grouping_window: Some("day".to_string()),
-        };
-        let cached = state
-            .cloud
-            .summary_cache
-            .get_or_fetch(
-                stripe_client.as_ref(),
-                &tenant_id,
-                &req,
-                query.refresh.unwrap_or(false),
-            )
-            .await;
+    if let Some(cached) = stripe_result {
         stale = cached.stale;
         reconciliation_error = cached.error;
         last_reconciled_at = cached
@@ -2272,23 +2313,23 @@ pub async fn billing_usage_http(
         .as_ref()
         .and_then(|acc| plans.iter().find(|p| p.plan_tier == acc.plan_tier));
 
-    let effective_plan = plan
-        .or_else(|| plans.first())
-        .cloned()
-        .unwrap_or_else(|| CommercialPlan {
-            plan_tier: account
-                .as_ref()
-                .map(|a| a.plan_tier.clone())
-                .unwrap_or_else(|| "starter".to_string()),
-            name: "Starter".to_string(),
-            description: String::new(),
-            currency: default_currency.to_string(),
-            monthly_base_minor: 4_900,
-            unit_price_minor: default_unit_price_minor,
-            included_units: 10_000,
-            stripe_price_id: String::new(),
-            features: Vec::new(),
-        });
+    let effective_plan =
+        plan.or_else(|| plans.first())
+            .cloned()
+            .unwrap_or_else(|| CommercialPlan {
+                plan_tier: account
+                    .as_ref()
+                    .map(|a| a.plan_tier.clone())
+                    .unwrap_or_else(|| "starter".to_string()),
+                name: "Starter".to_string(),
+                description: String::new(),
+                currency: default_currency.to_string(),
+                monthly_base_minor: 4_900,
+                unit_price_minor: default_unit_price_minor,
+                included_units: 10_000,
+                stripe_price_id: String::new(),
+                features: Vec::new(),
+            });
 
     let included_units = plan.map(|p| p.included_units).unwrap_or(0);
     let overage_units = total_units.saturating_sub(included_units);
@@ -2329,7 +2370,8 @@ pub async fn billing_usage_http(
     } else {
         ((local_units as f64 / elapsed_days) * total_days).round() as u64
     };
-    let projected_overage_units = projected_cycle_units.saturating_sub(effective_plan.included_units);
+    let projected_overage_units =
+        projected_cycle_units.saturating_sub(effective_plan.included_units);
     let projected_overage_cost_minor = i64::try_from(projected_overage_units)
         .unwrap_or(i64::MAX)
         .saturating_mul(effective_plan.unit_price_minor);
@@ -2819,4 +2861,72 @@ pub async fn billing_put_alerts_http(
         })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_buckets_from_daily_handles_empty_window() {
+        let daily: BTreeMap<String, u64> = BTreeMap::new();
+        assert!(usage_buckets_from_daily(&daily, false).is_empty());
+        assert!(usage_buckets_from_daily(&daily, true).is_empty());
+    }
+
+    #[test]
+    fn usage_buckets_from_daily_preserves_ascending_daily_order() {
+        let mut daily = BTreeMap::new();
+        daily.insert("2026-12-05".to_string(), 1);
+        daily.insert("2026-11-20".to_string(), 4);
+        daily.insert("2026-12-02".to_string(), 2);
+
+        let buckets = usage_buckets_from_daily(&daily, false);
+        assert_eq!(
+            buckets,
+            vec![
+                UsageBucket {
+                    bucket: "2026-11-20".to_string(),
+                    units: 4,
+                },
+                UsageBucket {
+                    bucket: "2026-12-02".to_string(),
+                    units: 2,
+                },
+                UsageBucket {
+                    bucket: "2026-12-05".to_string(),
+                    units: 1,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn usage_buckets_from_daily_rolls_up_multi_month_with_saturation() {
+        let mut daily = BTreeMap::new();
+        daily.insert("2026-11-15".to_string(), 3);
+        daily.insert("2026-11-30".to_string(), 7);
+        daily.insert("2026-12-01".to_string(), u64::MAX - 1);
+        daily.insert("2026-12-02".to_string(), 10);
+        daily.insert("2027-01-03".to_string(), 5);
+
+        let buckets = usage_buckets_from_daily(&daily, true);
+        assert_eq!(
+            buckets,
+            vec![
+                UsageBucket {
+                    bucket: "2026-11".to_string(),
+                    units: 10,
+                },
+                UsageBucket {
+                    bucket: "2026-12".to_string(),
+                    units: u64::MAX,
+                },
+                UsageBucket {
+                    bucket: "2027-01".to_string(),
+                    units: 5,
+                },
+            ]
+        );
+    }
 }
