@@ -142,6 +142,121 @@ pub struct SafeActuatorCommand {
     pub payload: Vec<u8>,
 }
 
+/// Contrato síncrono da `SafetyPlane` consultada pelo `AuthorizedActionExecutor`
+/// obrigatoriamente antes da validação de token e consumo de nonce (`AAE-4`, `CG-2`, `CG-3`, `CG-4`, `CG-7`).
+pub trait SafetyPlaneClient: Send + Sync {
+    /// Verifica a saúde e conectividade imediata da `SafetyPlane` (fail-closed).
+    fn health_check(&self) -> Result<(), (BlockedCode, String)>;
+
+    /// Retorna os limites físicos imutáveis configurados (`CG-3`).
+    fn limits(&self) -> Result<SafetyLimits, (BlockedCode, String)>;
+
+    /// Retorna o estágio atual do watchdog hierárquico (`CG-4`).
+    fn watchdog_stage(&self) -> Result<WatchdogStage, (BlockedCode, String)>;
+
+    /// Retorna o total acumulado de violações de autoridade rejeitadas (`CG-3`).
+    fn authority_violations(&self) -> Result<u64, (BlockedCode, String)>;
+
+    /// Retorna o total acumulado de ativações de clamp (`CG-2`).
+    fn clamp_activations(&self) -> Result<u64, (BlockedCode, String)>;
+
+    /// Encaminha um heartbeat para a `SafetyPlane`, reiniciando o watchdog.
+    fn forward_heartbeat(&self, now_ns: i64) -> Result<WatchdogStage, (BlockedCode, String)>;
+
+    /// Avança o watchdog hierárquico sem enviar heartbeat.
+    fn tick_watchdog(&self, now_ns: i64) -> Result<WatchdogStage, (BlockedCode, String)>;
+
+    /// Avalia comandos administrativos/de controle (rejeitando `DisableSafetyPlane` e `ModifyLimits`).
+    fn evaluate_control_command(
+        &self,
+        cmd: SafetyCommand,
+        now_ns: i64,
+    ) -> Result<SafetyDecision, (BlockedCode, String)>;
+
+    /// Aplica clamps físicos e valida `WatchdogStage` antes da etapa de token e nonce.
+    ///
+    /// Contrato normativo: `WatchdogStage::DeEnergized` DEVE retornar
+    /// `Err((BlockedCode::BlockedSafetyViolation, _))` sem aprovar ou zerar silenciosamente.
+    fn enforce(
+        &self,
+        proposal: &ActionProposal,
+        now_ns: i64,
+    ) -> Result<SafeActuatorCommand, (BlockedCode, String)>;
+}
+
+/// Estado durável de uma reserva de nonce no journal binário (`AAE-2`, `AAE-3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum NonceRecordState {
+    /// Nonce reservado e sincronizado antes do despacho físico; resultado externo ainda incerto.
+    Uncertain = 1,
+    /// Despacho confirmado com sucesso pelo atuador/barramento.
+    Completed = 2,
+}
+
+impl NonceRecordState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Uncertain => "UNCERTAIN",
+            Self::Completed => "COMPLETED",
+        }
+    }
+
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Uncertain),
+            2 => Some(Self::Completed),
+            _ => None,
+        }
+    }
+}
+
+/// Entrada durável gravada no [`DurableNonceJournal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DurableNonceEntry {
+    pub nonce: Digest32,
+    pub proposal_hash: Digest32,
+    pub state_hash: Digest32,
+    pub context_id: Digest32,
+    pub consumed_at_ns: i64,
+    pub state: NonceRecordState,
+}
+
+/// Registro de ação em estado `UNCERTAIN` exposto para reconciliação segura (`AAE-3`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UncertainActionRecord {
+    pub nonce: Digest32,
+    pub proposal_hash: Digest32,
+    pub state_hash: Digest32,
+    pub context_id: Digest32,
+    pub consumed_at_ns: i64,
+}
+
+/// Contrato síncrono de persistência durável de nonces com semântica `UNCERTAIN -> COMPLETED` (`AAE-2`, `AAE-3`).
+pub trait DurableNonceJournal: Send + Sync {
+    /// Verifica saúde do journal (fail-closed em caso de corrupção ou handle encerrado).
+    fn health_check(&self) -> Result<(), (BlockedCode, String)>;
+
+    /// Reserva e sincroniza de forma durável (`fdatasync`) o nonce em estado `UNCERTAIN`
+    /// obrigatoriamente ANTES de chamar `dispatcher.dispatch`.
+    fn reserve_uncertain(&self, entry: &DurableNonceEntry) -> Result<(), String>;
+
+    /// Registra de forma durável a transição `UNCERTAIN -> COMPLETED` após sucesso no despacho.
+    fn mark_completed(&self, entry: &DurableNonceEntry) -> Result<(), String>;
+
+    /// Reproduz todas as entradas válidas do journal (verificando integridade fail-closed).
+    fn replay_entries(&self) -> Result<Vec<DurableNonceEntry>, String>;
+
+    /// Lista todas as ações atualmente em estado `UNCERTAIN` para reconciliação.
+    fn list_uncertain(&self) -> Result<Vec<UncertainActionRecord>, String>;
+
+    /// Garante sincronização completa do journal em armazenamento durável.
+    fn sync_all(&self) -> Result<(), String>;
+
+    /// Marca o journal como indisponível (simulação de falha de dependência `AAE-5`).
+    fn abort_handle(&self);
+}
+
 #[derive(Debug)]
 struct SafetyPlaneState {
     plane: SafetyPlane,
@@ -1623,5 +1738,192 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher> AuthorizedActionExecutor<A, D
 impl<A: AuthorizationStore, D: ActuatorDispatcher> Drop for AuthorizedActionExecutor<A, D> {
     fn drop(&mut self) {
         let _ = self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    struct DeEnergizedStubSafetyClient;
+
+    impl SafetyPlaneClient for DeEnergizedStubSafetyClient {
+        fn health_check(&self) -> Result<(), (BlockedCode, String)> {
+            Ok(())
+        }
+
+        fn limits(&self) -> Result<SafetyLimits, (BlockedCode, String)> {
+            Ok(SafetyLimits::default())
+        }
+
+        fn watchdog_stage(&self) -> Result<WatchdogStage, (BlockedCode, String)> {
+            Ok(WatchdogStage::DeEnergized)
+        }
+
+        fn authority_violations(&self) -> Result<u64, (BlockedCode, String)> {
+            Ok(0)
+        }
+
+        fn clamp_activations(&self) -> Result<u64, (BlockedCode, String)> {
+            Ok(0)
+        }
+
+        fn forward_heartbeat(&self, _now_ns: i64) -> Result<WatchdogStage, (BlockedCode, String)> {
+            Ok(WatchdogStage::Nominal)
+        }
+
+        fn tick_watchdog(&self, _now_ns: i64) -> Result<WatchdogStage, (BlockedCode, String)> {
+            Ok(WatchdogStage::DeEnergized)
+        }
+
+        fn evaluate_control_command(
+            &self,
+            _cmd: SafetyCommand,
+            _now_ns: i64,
+        ) -> Result<SafetyDecision, (BlockedCode, String)> {
+            Ok(SafetyDecision::Rejected {
+                code: REJECTED_AUTHORITY_VIOLATION,
+                reason: SafetyRejection::RejectedAuthorityViolation,
+            })
+        }
+
+        fn enforce(
+            &self,
+            _proposal: &ActionProposal,
+            _now_ns: i64,
+        ) -> Result<SafeActuatorCommand, (BlockedCode, String)> {
+            Err((
+                BlockedCode::BlockedSafetyViolation,
+                "WatchdogStage::DeEnergized bloqueia atuação".into(),
+            ))
+        }
+    }
+
+    struct InMemoryContractJournal {
+        entries: Mutex<BTreeMap<[u8; 32], DurableNonceEntry>>,
+        healthy: AtomicBool,
+    }
+
+    impl InMemoryContractJournal {
+        fn new() -> Self {
+            Self {
+                entries: Mutex::new(BTreeMap::new()),
+                healthy: AtomicBool::new(true),
+            }
+        }
+    }
+
+    impl DurableNonceJournal for InMemoryContractJournal {
+        fn health_check(&self) -> Result<(), (BlockedCode, String)> {
+            if self.healthy.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err((
+                    BlockedCode::BlockedDependencyUnavailable,
+                    "journal indisponível".into(),
+                ))
+            }
+        }
+
+        fn reserve_uncertain(&self, entry: &DurableNonceEntry) -> Result<(), String> {
+            let mut guard = self.entries.lock().map_err(|_| "lock envenenado".to_owned())?;
+            if guard.contains_key(&entry.nonce.0) {
+                return Err("nonce duplicado no journal".into());
+            }
+            let mut rec = *entry;
+            rec.state = NonceRecordState::Uncertain;
+            guard.insert(rec.nonce.0, rec);
+            Ok(())
+        }
+
+        fn mark_completed(&self, entry: &DurableNonceEntry) -> Result<(), String> {
+            let mut guard = self.entries.lock().map_err(|_| "lock envenenado".to_owned())?;
+            let slot = guard
+                .get_mut(&entry.nonce.0)
+                .ok_or_else(|| "nonce não reservado".to_owned())?;
+            slot.state = NonceRecordState::Completed;
+            Ok(())
+        }
+
+        fn replay_entries(&self) -> Result<Vec<DurableNonceEntry>, String> {
+            let guard = self.entries.lock().map_err(|_| "lock envenenado".to_owned())?;
+            Ok(guard.values().copied().collect())
+        }
+
+        fn list_uncertain(&self) -> Result<Vec<UncertainActionRecord>, String> {
+            let guard = self.entries.lock().map_err(|_| "lock envenenado".to_owned())?;
+            Ok(guard
+                .values()
+                .filter(|e| e.state == NonceRecordState::Uncertain)
+                .map(|e| UncertainActionRecord {
+                    nonce: e.nonce,
+                    proposal_hash: e.proposal_hash,
+                    state_hash: e.state_hash,
+                    context_id: e.context_id,
+                    consumed_at_ns: e.consumed_at_ns,
+                })
+                .collect())
+        }
+
+        fn sync_all(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn abort_handle(&self) {
+            self.healthy.store(false, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn contract_safety_plane_client_blocks_de_energized_with_safety_violation() {
+        let client: &dyn SafetyPlaneClient = &DeEnergizedStubSafetyClient;
+        let proposal = ActionProposal {
+            actuator_id: "left_hip_pitch".into(),
+            proposal_hash: Digest32([1u8; 32]),
+            nonce: Digest32([2u8; 32]),
+            context_id: Digest32([3u8; 32]),
+            requested_torque_nm: 10.0,
+            requested_velocity_radps: 1.0,
+            requested_position_rad: 0.1,
+            payload: Vec::new(),
+        };
+        assert_eq!(client.watchdog_stage().unwrap(), WatchdogStage::DeEnergized);
+        let err = client
+            .enforce(&proposal, 2_500_000_000)
+            .expect_err("DeEnergized deve retornar BlockedSafetyViolation");
+        assert_eq!(err.0, BlockedCode::BlockedSafetyViolation);
+    }
+
+    #[test]
+    fn contract_durable_nonce_journal_preserves_uncertain_and_transitions_to_completed() {
+        let journal: &dyn DurableNonceJournal = &InMemoryContractJournal::new();
+        let uncertain_entry = DurableNonceEntry {
+            nonce: Digest32([0xA1; 32]),
+            proposal_hash: Digest32([0xB1; 32]),
+            state_hash: Digest32([0xC1; 32]),
+            context_id: Digest32([0xD1; 32]),
+            consumed_at_ns: 1_000,
+            state: NonceRecordState::Uncertain,
+        };
+        let completed_entry = DurableNonceEntry {
+            nonce: Digest32([0xA2; 32]),
+            proposal_hash: Digest32([0xB2; 32]),
+            state_hash: Digest32([0xC2; 32]),
+            context_id: Digest32([0xD2; 32]),
+            consumed_at_ns: 2_000,
+            state: NonceRecordState::Uncertain,
+        };
+
+        journal.reserve_uncertain(&uncertain_entry).unwrap();
+        journal.reserve_uncertain(&completed_entry).unwrap();
+        journal.mark_completed(&completed_entry).unwrap();
+
+        let uncertain = journal.list_uncertain().unwrap();
+        assert_eq!(uncertain.len(), 1);
+        assert_eq!(uncertain[0].nonce, uncertain_entry.nonce);
+
+        let replayed = journal.replay_entries().unwrap();
+        assert_eq!(replayed.len(), 2);
     }
 }

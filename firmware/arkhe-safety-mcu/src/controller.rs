@@ -29,11 +29,15 @@ pub const DEFAULT_AUDIT_RING_CAPACITY: usize = 64;
 /// Default non-volatile flash fault preservation slots.
 pub const DEFAULT_FLASH_SLOTS: usize = 32;
 
+/// Código de rejeição determinístico quando o watchdog atingiu `WatchdogStage::DeEnergized`.
+pub const REJECTED_WATCHDOG_DE_ENERGIZED: &str = "REJECTED_WATCHDOG_DE_ENERGIZED";
+
 /// Error returned when a host CAN FD command is rejected by the safety MCU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McuCommandError {
     AuthorityViolation(&'static str),
     HardwareEStopActive(&'static str),
+    WatchdogDeEnergized(&'static str),
     InvalidProceedToken,
     NonFiniteCommand,
 }
@@ -310,6 +314,15 @@ impl<
                     ));
                 }
 
+                // Watchdog DeEnergized bloqueia qualquer intenção de atuação ANTES do token (CG-4, CG-7).
+                let stage = self.sync_watchdog_and_contactor(frame.intent_digest);
+                if stage == WatchdogStage::DeEnergized || !self.contactor.is_contactor_energized() {
+                    self.contactor.set_contactor_energized(false);
+                    return Err(McuCommandError::WatchdogDeEnergized(
+                        REJECTED_WATCHDOG_DE_ENERGIZED,
+                    ));
+                }
+
                 // Verify Ed25519 Proceed token signed by arkhe-kernel (CG-1).
                 let Some(token) = frame.proceed_token else {
                     return Err(McuCommandError::InvalidProceedToken);
@@ -320,8 +333,6 @@ impl<
                     return Err(McuCommandError::InvalidProceedToken);
                 }
 
-                self.last_heartbeat_uptime_ms = self.timer.uptime_ms();
-                let stage = self.sync_watchdog_and_contactor(frame.intent_digest);
                 Ok(stage)
             }
         }
@@ -355,6 +366,10 @@ impl<
                     // Populate safe zeroed output and emit signed veto receipt before returning error.
                     zero_clamped_outputs(clamped_out, WatchdogStage::DeEnergized);
                     return Err(McuCommandError::HardwareEStopActive(code));
+                }
+                Err(McuCommandError::WatchdogDeEnergized(code)) => {
+                    zero_clamped_outputs(clamped_out, WatchdogStage::DeEnergized);
+                    return Err(McuCommandError::WatchdogDeEnergized(code));
                 }
                 Err(other) => {
                     zero_clamped_outputs(clamped_out, self.stage());
@@ -614,5 +629,42 @@ mod tests {
         let preserved = mcu.read_flash_preserved(0).expect("preserved oldest record");
         assert_eq!(preserved.frame.seq, 1);
         assert!(preserved.verify(&mcu.mcu_verifying_key()));
+    }
+
+    #[test]
+    fn watchdog_de_energized_rejects_actuate_before_token_and_keeps_contactor_open() {
+        let (mcu_key, gov_key) = test_keys();
+        let mut mcu = SafetyMcuController::new_stm32h7(
+            [SafetyLimits::default(); DOF_COUNT],
+            mcu_key,
+            gov_key.verifying_key(),
+        );
+        assert_eq!(mcu.advance_hardware_timer_ms(2_000), WatchdogStage::DeEnergized);
+        assert!(!mcu.is_contactor_energized());
+
+        // Mesmo sem ProceedToken válido, DeEnergized deve rejeitar ANTES da validação de token.
+        let frame = CanFdIntentFrame {
+            kind: CanFdCommandKind::Actuate33Dof,
+            sequence: 1,
+            intent_digest: [0xCD; 32],
+            proceed_token: None,
+        };
+        let req = [JointActuationCommand {
+            joint_index: 0,
+            torque_nm: 25.0,
+            velocity_radps: 2.0,
+            position_rad: 0.3,
+        }; DOF_COUNT];
+        let mut out = [ClampedJointCommand::default(); DOF_COUNT];
+        let err = mcu
+            .execute_33dof_cycle(Some(&frame), &req, &mut out)
+            .expect_err("DeEnergized deve rejeitar comandos de atuação");
+        assert_eq!(
+            err,
+            McuCommandError::WatchdogDeEnergized(REJECTED_WATCHDOG_DE_ENERGIZED)
+        );
+        assert!(!mcu.is_contactor_energized());
+        assert_eq!(out[0].torque_nm, 0.0);
+        assert_eq!(out[0].stage, WatchdogStage::DeEnergized);
     }
 }
