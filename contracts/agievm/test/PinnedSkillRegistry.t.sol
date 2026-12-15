@@ -81,32 +81,32 @@ contract PinnedSkillRegistryTest is Test {
         return keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer)));
     }
 
-    function _signSkillAction(ActionGate targetGate, uint256 nonce, bytes32 skillId, bytes32 skillHash)
+    function _buildSignedSkillRequestV2(ActionGate targetGate, uint256 nonce, bytes32 skillId, bytes32 skillHash)
         internal
         view
-        returns (bytes memory sig)
+        returns (ActionGate.ActionRequestV2 memory req)
     {
-        bytes32 digest = targetGate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, nonce, PROMPT, skillId, skillHash);
+        req.proposalHash = PROPOSAL_HASH;
+        req.modelId = MODEL_ID;
+        req.nonce = nonce;
+        req.prompt = PROMPT;
+        req.pubkey = abi.encodePacked(signer);
+        req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+        req.capabilityFlags = targetGate.CAP_SKILL_PIN();
+        req.skillId = skillId;
+        req.skillHash = skillHash;
+
+        bytes32 digest = targetGate.computeRequestV2MessageHash(req);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
-        sig = abi.encodePacked(r, s, v);
+        req.signature = abi.encodePacked(r, s, v);
     }
 
     function _executeSkillAction(ActionGate targetGate, uint256 nonce, bytes32 skillId, bytes32 skillHash)
         internal
         returns (ActionGate.GateResult memory)
     {
-        bytes memory sig = _signSkillAction(targetGate, nonce, skillId, skillHash);
-        return targetGate.executeAction(
-            PROPOSAL_HASH,
-            MODEL_ID,
-            nonce,
-            PROMPT,
-            skillId,
-            skillHash,
-            sig,
-            abi.encodePacked(signer),
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        ActionGate.ActionRequestV2 memory req = _buildSignedSkillRequestV2(targetGate, nonce, skillId, skillHash);
+        return targetGate.executeRequestV2(req);
     }
 
     /// 1. Somente `governance` pode pinar e revogar skills em `AegisPolicyRegistry`.
@@ -206,5 +206,71 @@ contract PinnedSkillRegistryTest is Test {
         ActionGate.GateResult memory revRes = _executeSkillAction(unsetGate, 1, SKILL_ID, skillHashV1);
         assertFalse(revRes.approved);
         assertEq(revRes.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
+    }
+
+    /// 6. Matriz cruzada: skill pinado em executeRequestV2 impõe trust decay, política de esquema de prova e recibo V2 rederivável.
+    function test_skill_pin_enforces_trust_decay_proof_scheme_and_v2_receipt_rederivation() public {
+        vm.prank(governance);
+        policyRegistry.pinSkill(SKILL_ID, skillHashV1);
+
+        // Ativa trust decay sem atestação -> REJECTED_LOW_TRUST mesmo com skill válido.
+        // Ao longo de todo o teste, apenas a chamada aprovada (passo seguinte) deve invocar IChatModel.chat (count == 1).
+        gate.setTrustDecayConfig(1e17, 600_000, true);
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
+        ActionGate.GateResult memory unattestedRes = _executeSkillAction(gate, 1, SKILL_ID, skillHashV1);
+        assertFalse(unattestedRes.approved);
+        assertEq(unattestedRes.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+        assertEq(gate.lastNonce(_signerKey()), 0);
+
+        // Registra atestação fresca -> aprova e gera recibo V2 rederivável.
+        gate.setAgentTrustAttestation(_signerKey(), 1_000_000, uint64(vm.getBlockTimestamp()));
+        ActionGate.GateResult memory okRes = _executeSkillAction(gate, 1, SKILL_ID, skillHashV1);
+        assertTrue(okRes.approved);
+        assertEq(okRes.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(_signerKey()), 1);
+
+        bytes32 expectedReceiptHash = keccak256(
+            abi.encode(
+                PROPOSAL_HASH,
+                MODEL_ID,
+                uint256(1),
+                okRes.chatSeed,
+                okRes.replyHash,
+                GATE_VERSION,
+                POLICY_ID,
+                ReasonCodes.SCHEME_ECDSA_SECP256K1,
+                gate.CAP_SKILL_PIN(),
+                ActionGate.ActionType.CHAT,
+                keccak256(bytes("")),
+                SKILL_ID,
+                skillHashV1,
+                bytes32(0),
+                bytes32(0)
+            )
+        );
+        assertEq(okRes.receiptHash, expectedReceiptHash);
+
+        // Vincula modelo dedicado a esquema que exige duplo fator TEE -> executeRequestV2 apenas com CAP_SKILL_PIN falha fechado.
+        bytes32 hvModelId = keccak256("chatevm-mock-hv-v1");
+        modelRegistry.registerProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1, true);
+        modelRegistry.setModelWithScheme(hvModelId, address(mockModel), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
+
+        ActionGate.ActionRequestV2 memory hvReq = _buildSignedSkillRequestV2(gate, 2, SKILL_ID, skillHashV1);
+        hvReq.modelId = hvModelId;
+        bytes32 hvDigest = gate.computeRequestV2MessageHash(hvReq);
+        (uint8 hvV, bytes32 hvR, bytes32 hvS) = vm.sign(SIGNER_PK, hvDigest);
+        hvReq.signature = abi.encodePacked(hvR, hvS, hvV);
+
+        ActionGate.GateResult memory noTeeRes = gate.executeRequestV2(hvReq);
+        assertFalse(noTeeRes.approved);
+        assertEq(noTeeRes.reasonCode, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
+        assertEq(gate.lastNonce(_signerKey()), 1);
+
+        // Deprecia esquema -> REJECTED_DEPRECATED_PROOF_SCHEME.
+        modelRegistry.deprecateProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
+        ActionGate.GateResult memory deprecatedRes = gate.executeRequestV2(hvReq);
+        assertFalse(deprecatedRes.approved);
+        assertEq(deprecatedRes.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
+        assertEq(gate.lastNonce(_signerKey()), 1);
     }
 }
