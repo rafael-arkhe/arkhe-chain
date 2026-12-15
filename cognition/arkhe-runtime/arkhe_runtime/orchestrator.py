@@ -40,6 +40,9 @@ from arkhe_runtime.metacognition.gate import (
 from arkhe_runtime.metacognition.gate import (
     MetacognitiveGate as L4MetacognitiveGate,
 )
+from arkhe_runtime.metacognition.gate import (
+    check_containment,
+)
 from arkhe_runtime.metacognition.interrupt import (
     InterruptAuthority,
     MetacognitiveProfile,
