@@ -651,6 +651,10 @@ def run_dream_rsi_evaluation(
         n_samples=n_samples,
         aux_rand=prepare_aux_rand,
     )
+    alignment_metrics = rsi_evidence.derive_alignment_metrics(
+        hist,
+        eval_loss=consolidated_metrics.get("heldout_loss"),
+    )
     evidence_bundle = rsi_evidence.build_evidence_bundle(
         initial_state=adapted_state,
         hist=hist,
@@ -664,6 +668,7 @@ def run_dream_rsi_evaluation(
         nostr_private_key_hex=privkey,
         created_at=created_at,
         aux_rand=bundle_aux_rand,
+        alignment_metrics=alignment_metrics,
     )
 
     # 5. Handoff WorkerExecutionRecord para arkhe-chain
