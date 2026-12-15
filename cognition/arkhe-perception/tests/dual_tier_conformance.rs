@@ -887,6 +887,7 @@ fn dual_tier_engine_costura_com_imu_gravada_entrega_estado_ao_mcu() {
 
     std::thread::sleep(Duration::from_millis(80));
     let mut delivered = 0usize;
+    let mut last_yaw_rad = 0.0f64;
     while let Some(state) = engine.pop_mcu_state() {
         assert!(!state.imu_invalid(), "estado entregue ao MCU deve ter IMU válida");
         assert!(
@@ -896,6 +897,7 @@ fn dual_tier_engine_costura_com_imu_gravada_entrega_estado_ao_mcu() {
                 && state.vz_mps.is_finite(),
             "estado EKF entregue ao MCU deve ser estritamente finito"
         );
+        last_yaw_rad = state.yaw_rad;
         delivered += 1;
     }
     let metrics = engine.stop();
@@ -903,6 +905,10 @@ fn dual_tier_engine_costura_com_imu_gravada_entrega_estado_ao_mcu() {
         delivered >= 20 && metrics.ekf_cycles >= 20,
         "costura engine + RecordedImuFrameSource deve entregar pacotes ao MCU (delivered={delivered}, cycles={})",
         metrics.ekf_cycles
+    );
+    assert!(
+        last_yaw_rad > 0.005,
+        "EKF deve integrar gyro_z=0.25 rad/s da fonte RecordedImuFrameSource injetada (yaw={last_yaw_rad})"
     );
 }
 

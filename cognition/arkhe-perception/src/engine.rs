@@ -225,6 +225,23 @@ impl DualTierPerceptionEngine {
         pipeline: VisionPipeline,
         frame_source: Box<dyn StereoFrameSource>,
     ) -> Self {
+        Self::start_with_sources(
+            config,
+            initial_fault,
+            pipeline,
+            frame_source,
+            Box::new(RecordedImuFrameSource::calibrated_nominal()),
+        )
+    }
+
+    /// Inicia o motor dual-tier com fontes explícitas de IMU e visão estéreo.
+    pub fn start_with_sources(
+        config: DualTierConfig,
+        initial_fault: CameraFaultMode,
+        pipeline: VisionPipeline,
+        frame_source: Box<dyn StereoFrameSource>,
+        imu_source: Box<dyn ImuFrameSource>,
+    ) -> Self {
         let (mode_code, delay_ms) = encode_fault_mode(initial_fault);
         let shared = Arc::new(SharedBusState {
             clock: MonotonicClock::new(),
@@ -245,7 +262,7 @@ impl DualTierPerceptionEngine {
         let proprio_shared = Arc::clone(&shared);
         let proprio_handle = std::thread::Builder::new()
             .name("arkhe-perception-proprio-1khz".into())
-            .spawn(move || run_proprioceptive_loop(proprio_shared, config))
+            .spawn(move || run_proprioceptive_loop(proprio_shared, config, imu_source))
             .expect("falha ao iniciar thread proprioceptiva");
 
         // Thread assíncrona independente do tier de visão e detecção.
@@ -261,17 +278,6 @@ impl DualTierPerceptionEngine {
             proprio_handle: Some(proprio_handle),
             vision_handle: Some(vision_handle),
         }
-    }
-
-    /// Inicia o motor dual-tier com fontes explícitas de IMU e visão estéreo.
-    pub fn start_with_sources(
-        config: DualTierConfig,
-        initial_fault: CameraFaultMode,
-        pipeline: VisionPipeline,
-        frame_source: Box<dyn StereoFrameSource>,
-        _imu_source: Box<dyn ImuFrameSource>,
-    ) -> Self {
-        Self::start_with_vision_pipeline(config, initial_fault, pipeline, frame_source)
     }
 
     /// Altera o modo de injeção de falha da câmera em tempo de execução sem bloquear nenhum tier.
@@ -396,8 +402,8 @@ fn decode_fault_mode(shared: &SharedBusState) -> CameraFaultMode {
 fn run_proprioceptive_loop(
     shared: Arc<SharedBusState>,
     config: DualTierConfig,
+    mut imu_source: Box<dyn ImuFrameSource>,
 ) -> ProprioThreadReport {
-    let mut imu_adapter = ImuCaptureAdapter::new();
     let mut ekf = ProprioceptiveEkf::new();
     // Pré-alocação fora do caminho crítico para evitar alocações durante a malha de 1 kHz.
     let capacity = 16_384;
@@ -415,13 +421,8 @@ fn run_proprioceptive_loop(
     while shared.running.load(Ordering::Acquire) {
         let cycle_start_ns = shared.clock.now_ns();
 
-        // Leitura IMU sintética determinística (gravidade nominal + micro-oscilação de equilíbrio).
-        let phase = (cycles as f64) * 0.006283185307179587; // ~1 Hz em 1 kHz
-        let imu = imu_adapter.capture(
-            &shared.clock,
-            [0.02 * phase.sin(), 0.015 * phase.cos(), 9.80665],
-            [0.005 * phase.cos(), -0.004 * phase.sin(), 0.001],
-        );
+        // Consome amostra da fonte IMU injetada sem alocações na malha de 1 kHz.
+        let imu = imu_source.next_sample(&shared.clock);
 
         let dt_s = match prev_imu_ns {
             Some(prev) => (imu.timing.captured_at_ns.saturating_sub(prev) as f64) / 1_000_000_000.0,
