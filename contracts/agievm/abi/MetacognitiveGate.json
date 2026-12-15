@@ -8,8 +8,8 @@
           "type": "address"
         },
         {
-          "internalType": "contract ITransitionProofVerifier",
-          "name": "transitionProofVerifier_",
+          "internalType": "contract IL2NormVerifier",
+          "name": "l2Verifier_",
           "type": "address"
         },
         {
@@ -325,7 +325,12 @@
             },
             {
               "internalType": "bytes",
-              "name": "transitionProof",
+              "name": "weightsBeforePacked",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes",
+              "name": "weightsAfterPacked",
               "type": "bytes"
             }
           ],
@@ -472,7 +477,12 @@
             },
             {
               "internalType": "bytes",
-              "name": "transitionProof",
+              "name": "weightsBeforePacked",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes",
+              "name": "weightsAfterPacked",
               "type": "bytes"
             }
           ],
@@ -585,7 +595,12 @@
             },
             {
               "internalType": "bytes",
-              "name": "transitionProof",
+              "name": "weightsBeforePacked",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes",
+              "name": "weightsAfterPacked",
               "type": "bytes"
             }
           ],
@@ -653,6 +668,19 @@
       "type": "function"
     },
     {
+      "inputs": [],
+      "name": "governanceActionNonce",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [
         {
           "internalType": "bytes32",
@@ -698,6 +726,19 @@
         }
       ],
       "stateMutability": "pure",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "l2Verifier",
+      "outputs": [
+        {
+          "internalType": "contract IL2NormVerifier",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
       "type": "function"
     },
     {
@@ -927,26 +968,38 @@
       "type": "function"
     },
     {
-      "inputs": [],
-      "name": "pendingModelVersionRegistryByAgentsDao",
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "pendingAgentsDaoActionApprovals",
       "outputs": [
         {
-          "internalType": "address",
+          "internalType": "bool",
           "name": "",
-          "type": "address"
+          "type": "bool"
         }
       ],
       "stateMutability": "view",
       "type": "function"
     },
     {
-      "inputs": [],
-      "name": "pendingModelVersionRegistryByDaoDao",
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "pendingDaoDaoActionApprovals",
       "outputs": [
         {
-          "internalType": "address",
+          "internalType": "bool",
           "name": "",
-          "type": "address"
+          "type": "bool"
         }
       ],
       "stateMutability": "view",
@@ -1060,6 +1113,24 @@
     {
       "inputs": [
         {
+          "internalType": "address",
+          "name": "daoDao_",
+          "type": "address"
+        },
+        {
+          "internalType": "address",
+          "name": "agentsDao_",
+          "type": "address"
+        }
+      ],
+      "name": "setDaoAuthorities",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "contract IModelVersionPromoter",
           "name": "versionRegistry_",
           "type": "address"
@@ -1084,19 +1155,6 @@
           "internalType": "bool",
           "name": "",
           "type": "bool"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
-      "name": "transitionProofVerifier",
-      "outputs": [
-        {
-          "internalType": "contract ITransitionProofVerifier",
-          "name": "",
-          "type": "address"
         }
       ],
       "stateMutability": "view",
@@ -1132,6 +1190,25 @@
         }
       ],
       "name": "GateRetired",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "actionHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "daoId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "GovernanceActionApproved",
       "type": "event"
     },
     {
@@ -1332,7 +1409,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "d3d690953242d1b948de7276b9f1e21dec38a6da436517c05fee69f32c9c3da1",
+  "abi_sha256": "de3b7df1a2a892be9aba66ed97bc5d7f0364927fd0f2a31796beafaeb839b7de",
   "contract": "MetacognitiveGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

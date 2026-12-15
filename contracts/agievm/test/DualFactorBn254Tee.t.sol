@@ -6,6 +6,7 @@ import {ArkheValidityBridge} from "@root-contracts/ArkheValidityBridge.sol";
 import {Groth16Verifier} from "@root-contracts/Groth16Verifier.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
 import {ActionGate} from "../src/ActionGate.sol";
+import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
 import {Bn254Groth16Adapter} from "../src/Bn254Groth16Adapter.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {IChatModel} from "../src/IChatModel.sol";
@@ -332,18 +333,58 @@ contract DualFactorBn254TeeTest is Test {
         bridge.settleBlockWithProof(blockNum2, stateRoot2, schemeId, a2, b2, c2, inputs2, tee2);
     }
 
+    function _buildDualFactorRequestV2(
+        uint256 pk,
+        bytes32 proposalHash,
+        bytes32 modelId,
+        uint256 nonce,
+        bytes memory prompt,
+        uint256 capabilityFlags,
+        bytes32 skillId,
+        bytes32 skillHash,
+        bytes32 proofSchemeId
+    ) internal view returns (ActionGate.ActionRequestV2 memory req, bytes32 msgHash) {
+        req.proposalHash = proposalHash;
+        req.modelId = modelId;
+        req.nonce = nonce;
+        req.prompt = prompt;
+        req.pubkey = abi.encodePacked(vm.addr(pk));
+        req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+        req.capabilityFlags = capabilityFlags;
+        req.skillId = skillId;
+        req.skillHash = skillHash;
+        req.proofSchemeId = proofSchemeId;
+
+        msgHash = gate.computeRequestV2MessageHash(req);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, msgHash);
+        req.signature = abi.encodePacked(r, s, v);
+    }
+
     /// 4. ActionGate: ação de alto valor exige BN254 + TEE simultâneos e bloqueia chamada single-factor.
     function test_action_gate_high_value_dual_factor_and_negative_cases() public {
         bytes memory pubkey = abi.encodePacked(agentSigner);
         bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
-        (bytes memory sig, bytes32 msgHash) = _signAction(AGENT_PK, PROPOSAL_HASH, MODEL_ID_HV, 1, PROMPT);
+        (bytes memory singleSig,) = _signAction(AGENT_PK, PROPOSAL_HASH, MODEL_ID_HV, 1, PROMPT);
 
         // Chamada single-factor (executeAction) para modelo que exige duplo fator falha fechado sem consumir nonce.
-        ActionGate.GateResult memory singleRes =
-            gate.executeAction(PROPOSAL_HASH, MODEL_ID_HV, 1, PROMPT, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        ActionGate.GateResult memory singleRes = gate.executeAction(
+            PROPOSAL_HASH, MODEL_ID_HV, 1, PROMPT, singleSig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
         assertFalse(singleRes.approved);
         assertEq(singleRes.reasonCode, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
         assertEq(gate.lastNonce(signerKey), 0);
+
+        (ActionGate.ActionRequestV2 memory baseReq, bytes32 msgHash) = _buildDualFactorRequestV2(
+            AGENT_PK,
+            PROPOSAL_HASH,
+            MODEL_ID_HV,
+            1,
+            PROMPT,
+            gate.CAP_DUAL_FACTOR_BN254_TEE(),
+            bytes32(0),
+            bytes32(0),
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+        );
 
         uint256[2] memory pubInputs = [uint256(msgHash) % BN254_R, uint256(MODEL_ID_HV) % BN254_R];
         (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) = _makeValidProof(pubInputs[0], pubInputs[1]);
@@ -360,12 +401,10 @@ contract DualFactorBn254TeeTest is Test {
         // Prova BN254 forjada -> REJECTED_INVALID_ZK_PROOF sem consumir nonce nem chamar chat()
         // Ao longo de todas as tentativas rejeitadas + 1 tentativa válida, chat() só pode ser invocado exatamente 1 vez.
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 1);
-        ActionGate.DualFactorProof memory forgedZk = ActionGate.DualFactorProof({
+        baseReq.dualFactor = ActionGate.DualFactorProof({
             a: [a[0] ^ 1, a[1]], b: b, c: c, publicInputs: pubInputs, teeAttestation: validTee
         });
-        ActionGate.GateResult memory forgedRes = gate.executeHighValueAction(
-            PROPOSAL_HASH, MODEL_ID_HV, 1, PROMPT, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1, forgedZk
-        );
+        ActionGate.GateResult memory forgedRes = gate.executeRequestV2(baseReq);
         assertFalse(forgedRes.approved);
         assertEq(forgedRes.reasonCode, ReasonCodes.REJECTED_INVALID_ZK_PROOF);
         assertEq(gate.lastNonce(signerKey), 0);
@@ -380,16 +419,9 @@ contract DualFactorBn254TeeTest is Test {
             WAVS_PK_1,
             WAVS_PK_2
         );
-        ActionGate.GateResult memory revokedRes = gate.executeHighValueAction(
-            PROPOSAL_HASH,
-            MODEL_ID_HV,
-            1,
-            PROMPT,
-            sig,
-            pubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: pubInputs, teeAttestation: revokedTcbTee})
-        );
+        baseReq.dualFactor =
+            ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: pubInputs, teeAttestation: revokedTcbTee});
+        ActionGate.GateResult memory revokedRes = gate.executeRequestV2(baseReq);
         assertFalse(revokedRes.approved);
         assertEq(revokedRes.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         assertEq(gate.lastNonce(signerKey), 0);
@@ -404,16 +436,9 @@ contract DualFactorBn254TeeTest is Test {
             WAVS_PK_1,
             WAVS_PK_1
         );
-        ActionGate.GateResult memory dupRes = gate.executeHighValueAction(
-            PROPOSAL_HASH,
-            MODEL_ID_HV,
-            1,
-            PROMPT,
-            sig,
-            pubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: pubInputs, teeAttestation: dupSignerTee})
-        );
+        baseReq.dualFactor =
+            ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: pubInputs, teeAttestation: dupSignerTee});
+        ActionGate.GateResult memory dupRes = gate.executeRequestV2(baseReq);
         assertFalse(dupRes.approved);
         assertEq(dupRes.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         assertEq(gate.lastNonce(signerKey), 0);
@@ -428,30 +453,16 @@ contract DualFactorBn254TeeTest is Test {
             WAVS_PK_1,
             ROGUE_PK
         );
-        ActionGate.GateResult memory rogueRes = gate.executeHighValueAction(
-            PROPOSAL_HASH,
-            MODEL_ID_HV,
-            1,
-            PROMPT,
-            sig,
-            pubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: pubInputs, teeAttestation: rogueTee})
-        );
+        baseReq.dualFactor =
+            ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: pubInputs, teeAttestation: rogueTee});
+        ActionGate.GateResult memory rogueRes = gate.executeRequestV2(baseReq);
         assertFalse(rogueRes.approved);
         assertEq(rogueRes.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
 
         // Ambos fatores válidos -> aprovado, nonce consumido, chat() invocado (única chamada esperada)
-        ActionGate.GateResult memory okRes = gate.executeHighValueAction(
-            PROPOSAL_HASH,
-            MODEL_ID_HV,
-            1,
-            PROMPT,
-            sig,
-            pubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: pubInputs, teeAttestation: validTee})
-        );
+        baseReq.dualFactor =
+            ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: pubInputs, teeAttestation: validTee});
+        ActionGate.GateResult memory okRes = gate.executeRequestV2(baseReq);
         assertTrue(okRes.approved);
         assertEq(okRes.reasonCode, ReasonCodes.APPROVED);
         assertEq(gate.lastNonce(signerKey), 1);
@@ -462,7 +473,17 @@ contract DualFactorBn254TeeTest is Test {
     function test_scheme_deprecation_blocks_execution_and_preserves_replay_resolution() public {
         bytes memory pubkey = abi.encodePacked(agentSigner);
         bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
-        (bytes memory sig, bytes32 msgHash) = _signAction(AGENT_PK, PROPOSAL_HASH, MODEL_ID_HV, 1, PROMPT);
+        (ActionGate.ActionRequestV2 memory req, bytes32 msgHash) = _buildDualFactorRequestV2(
+            AGENT_PK,
+            PROPOSAL_HASH,
+            MODEL_ID_HV,
+            1,
+            PROMPT,
+            gate.CAP_DUAL_FACTOR_BN254_TEE(),
+            bytes32(0),
+            bytes32(0),
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+        );
 
         // Governança deprecia PROOF_SCHEME_BN254_GROTH16_TEE_V1 e registra esquema sucessor.
         registry.deprecateProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
@@ -493,19 +514,96 @@ contract DualFactorBn254TeeTest is Test {
         // Qualquer execução mirando o modelo depreciado retorna REJECTED_DEPRECATED_PROOF_SCHEME
         // antes de consumir nonce ou invocar chat().
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 0);
-        ActionGate.GateResult memory res = gate.executeHighValueAction(
+        req.dualFactor =
+            ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: pubInputs, teeAttestation: validTee});
+        ActionGate.GateResult memory res = gate.executeRequestV2(req);
+        assertFalse(res.approved);
+        assertEq(res.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
+        assertEq(gate.lastNonce(signerKey), 0);
+    }
+
+    /// 6. Matriz cruzada: executeRequestV2 combina trust decay + skill pin + duplo fator BN254 + TEE.
+    function test_dual_factor_combines_trust_decay_and_skill_pin_enforcement() public {
+        bytes memory pubkey = abi.encodePacked(agentSigner);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+        bytes32 skillId = keccak256("juno.highvalue.skill.v1");
+        bytes32 skillHash = sha256("high-value-skill-manifest-v1");
+
+        address skillGovernance = address(0x5112);
+        AegisPolicyRegistry policyReg = new AegisPolicyRegistry();
+        policyReg.setGovernance(skillGovernance);
+        gate.setPolicyRegistry(policyReg);
+        gate.setTrustDecayConfig(1e17, 600_000, true);
+
+        uint256 combinedFlags = gate.CAP_SKILL_PIN() | gate.CAP_DUAL_FACTOR_BN254_TEE();
+        (ActionGate.ActionRequestV2 memory req, bytes32 msgHash) = _buildDualFactorRequestV2(
+            AGENT_PK,
             PROPOSAL_HASH,
             MODEL_ID_HV,
             1,
             PROMPT,
-            sig,
-            pubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: pubInputs, teeAttestation: validTee})
+            combinedFlags,
+            skillId,
+            skillHash,
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
         );
-        assertFalse(res.approved);
-        assertEq(res.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
+
+        uint256[2] memory pubInputs = [uint256(msgHash) % BN254_R, uint256(MODEL_ID_HV) % BN254_R];
+        (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) = _makeValidProof(pubInputs[0], pubInputs[1]);
+        bytes memory validTee = _makeTeeAttestation(
+            msgHash,
+            PINNED_MR_ENCLAVE,
+            PINNED_MR_SIGNER,
+            uint64(block.timestamp - 30),
+            TCB_UP_TO_DATE,
+            WAVS_PK_1,
+            WAVS_PK_2
+        );
+        req.dualFactor =
+            ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: pubInputs, teeAttestation: validTee});
+
+        // 1. Sem atestação de confiança -> REJECTED_LOW_TRUST mesmo com BN254 + TEE válidos.
+        ActionGate.GateResult memory noTrustRes = gate.executeRequestV2(req);
+        assertFalse(noTrustRes.approved);
+        assertEq(noTrustRes.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
         assertEq(gate.lastNonce(signerKey), 0);
+
+        // 2. Com atestação fresca mas skill não pinado -> REJECTED_UNPINNED_SKILL.
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, uint64(vm.getBlockTimestamp()));
+        ActionGate.GateResult memory noSkillRes = gate.executeRequestV2(req);
+        assertFalse(noSkillRes.approved);
+        assertEq(noSkillRes.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 3. Com atestação fresca + skill pinado + BN254 + TEE -> APPROVED e receiptHash V2 rederivável.
+        vm.prank(skillGovernance);
+        policyReg.pinSkill(skillId, skillHash);
+        ActionGate.GateResult memory okRes = gate.executeRequestV2(req);
+        assertTrue(okRes.approved);
+        assertEq(okRes.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(signerKey), 1);
+
+        bytes32 expectedProofDigest = keccak256(abi.encode(req.dualFactor));
+        bytes32 expectedReceiptHash = keccak256(
+            abi.encode(
+                PROPOSAL_HASH,
+                MODEL_ID_HV,
+                uint256(1),
+                okRes.chatSeed,
+                okRes.replyHash,
+                GATE_VERSION,
+                POLICY_ID,
+                ReasonCodes.SCHEME_ECDSA_SECP256K1,
+                combinedFlags,
+                ActionGate.ActionType.CHAT,
+                keccak256(bytes("")),
+                skillId,
+                skillHash,
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1,
+                expectedProofDigest
+            )
+        );
+        assertEq(okRes.receiptHash, expectedReceiptHash);
     }
 
     /// 6. Falsificador de desvio: ambas as sobrecargas de `executeHighValueAction` impõem `_verifyAttestedTrust`
@@ -530,32 +628,45 @@ contract DualFactorBn254TeeTest is Test {
         gate.setTrustDecayConfig(1e17, 600_000, true);
         gate.setAgentTrustAttestation(signerKey, 1_000_000, t0);
 
-        // Dia 0 (sobrecarga 8-arg DualFactorProof): aprova e atualiza nonce para 1.
+        // Dia 0 (CAP_DUAL_FACTOR_BN254_TEE): aprova e atualiza nonce para 1.
         {
-            (bytes memory sig1, bytes32 msgHash1) = _signAction(AGENT_PK, PROPOSAL_HASH, MODEL_ID_HV, 1, PROMPT);
+            (ActionGate.ActionRequestV2 memory req1, bytes32 msgHash1) = _buildDualFactorRequestV2(
+                AGENT_PK,
+                PROPOSAL_HASH,
+                MODEL_ID_HV,
+                1,
+                PROMPT,
+                gate.CAP_DUAL_FACTOR_BN254_TEE(),
+                bytes32(0),
+                bytes32(0),
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+            );
             uint256[2] memory pubInputs1 = [uint256(msgHash1) % BN254_R, uint256(MODEL_ID_HV) % BN254_R];
             (uint256[2] memory a1, uint256[2][2] memory b1, uint256[2] memory c1) =
                 _makeValidProof(pubInputs1[0], pubInputs1[1]);
             bytes memory tee1 = _makeTeeAttestation(
                 msgHash1, PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, t0 - 30, TCB_UP_TO_DATE, WAVS_PK_1, WAVS_PK_2
             );
-            ActionGate.GateResult memory okDf = gate.executeHighValueAction(
-                PROPOSAL_HASH,
-                MODEL_ID_HV,
-                1,
-                PROMPT,
-                sig1,
-                pubkey,
-                ReasonCodes.SCHEME_ECDSA_SECP256K1,
-                ActionGate.DualFactorProof({a: a1, b: b1, c: c1, publicInputs: pubInputs1, teeAttestation: tee1})
-            );
+            req1.dualFactor =
+                ActionGate.DualFactorProof({a: a1, b: b1, c: c1, publicInputs: pubInputs1, teeAttestation: tee1});
+            ActionGate.GateResult memory okDf = gate.executeRequestV2(req1);
             assertTrue(okDf.approved);
             assertEq(gate.lastNonce(signerKey), 1);
         }
 
-        // Dia 0 (sobrecarga struct HighValueActionRequest): aprova e atualiza nonce para 2.
+        // Dia 0 (CAP_PROOF_ENVELOPE): aprova e atualiza nonce para 2.
         {
-            (bytes memory sig2, bytes32 msgHash2) = _signAction(AGENT_PK, PROPOSAL_HASH, MODEL_ID_V2, 2, PROMPT);
+            (ActionGate.ActionRequestV2 memory req2, bytes32 msgHash2) = _buildDualFactorRequestV2(
+                AGENT_PK,
+                PROPOSAL_HASH,
+                MODEL_ID_V2,
+                2,
+                PROMPT,
+                gate.CAP_PROOF_ENVELOPE(),
+                bytes32(0),
+                bytes32(0),
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16
+            );
             uint256[2] memory pubInputs2 = [uint256(msgHash2) % BN254_R, uint256(MODEL_ID_V2) % BN254_R];
             (uint256[2] memory a2, uint256[2][2] memory b2, uint256[2] memory c2) =
                 _makeValidProof(pubInputs2[0], pubInputs2[1]);
@@ -570,21 +681,10 @@ contract DualFactorBn254TeeTest is Test {
             (uint8 tv2, bytes32 tr2, bytes32 ts2) = vm.sign(WAVS_PK_1, attestDigest2);
             bytes memory teeStruct2 = abi.encode(PINNED_MR_ENCLAVE, reportData2, t0, abi.encodePacked(tr2, ts2, tv2));
 
-            ActionGate.GateResult memory okReq = gate.executeHighValueAction(
-                ActionGate.HighValueActionRequest({
-                    proposalHash: PROPOSAL_HASH,
-                    modelId: MODEL_ID_V2,
-                    nonce: 2,
-                    prompt: PROMPT,
-                    signature: sig2,
-                    pubkey: pubkey,
-                    signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
-                    proofSchemeId: ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
-                    proofEnvelope: proofEnvelope2,
-                    proofPublicInputs: proofInputs2,
-                    teeAttestation: teeStruct2
-                })
-            );
+            req2.proofEnvelope = proofEnvelope2;
+            req2.proofPublicInputs = proofInputs2;
+            req2.teeAttestation = teeStruct2;
+            ActionGate.GateResult memory okReq = gate.executeRequestV2(req2);
             assertTrue(okReq.approved);
             assertEq(gate.lastNonce(signerKey), 2);
         }
@@ -594,36 +694,49 @@ contract DualFactorBn254TeeTest is Test {
         vm.warp(t6);
         assertLt(gate.getEffectiveTrust(signerKey), 600_000);
 
-        // Dia 6: provas ZK e TEE válidas e frescas, mas confiança decaída bloqueia AMBAS as sobrecargas sem chamar chat().
+        // Dia 6: provas ZK e TEE válidas e frescas, mas confiança decaída bloqueia AMBOS os fluxos sem chamar chat().
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 0);
 
-        // Sobrecarga 1: 8-arg DualFactorProof -> REJECTED_LOW_TRUST sem consumir nonce nem chamar chat().
+        // Fluxo 1: CAP_DUAL_FACTOR_BN254_TEE -> REJECTED_LOW_TRUST sem consumir nonce nem chamar chat().
         {
-            (bytes memory sig3, bytes32 msgHash3) = _signAction(AGENT_PK, PROPOSAL_HASH, MODEL_ID_HV, 3, PROMPT);
+            (ActionGate.ActionRequestV2 memory req3, bytes32 msgHash3) = _buildDualFactorRequestV2(
+                AGENT_PK,
+                PROPOSAL_HASH,
+                MODEL_ID_HV,
+                3,
+                PROMPT,
+                gate.CAP_DUAL_FACTOR_BN254_TEE(),
+                bytes32(0),
+                bytes32(0),
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+            );
             uint256[2] memory pubInputs3 = [uint256(msgHash3) % BN254_R, uint256(MODEL_ID_HV) % BN254_R];
             (uint256[2] memory a3, uint256[2][2] memory b3, uint256[2] memory c3) =
                 _makeValidProof(pubInputs3[0], pubInputs3[1]);
             bytes memory tee3 = _makeTeeAttestation(
                 msgHash3, PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, t6 - 30, TCB_UP_TO_DATE, WAVS_PK_1, WAVS_PK_2
             );
-            ActionGate.GateResult memory rejectedDf = gate.executeHighValueAction(
-                PROPOSAL_HASH,
-                MODEL_ID_HV,
-                3,
-                PROMPT,
-                sig3,
-                pubkey,
-                ReasonCodes.SCHEME_ECDSA_SECP256K1,
-                ActionGate.DualFactorProof({a: a3, b: b3, c: c3, publicInputs: pubInputs3, teeAttestation: tee3})
-            );
+            req3.dualFactor =
+                ActionGate.DualFactorProof({a: a3, b: b3, c: c3, publicInputs: pubInputs3, teeAttestation: tee3});
+            ActionGate.GateResult memory rejectedDf = gate.executeRequestV2(req3);
             assertFalse(rejectedDf.approved);
             assertEq(rejectedDf.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
             assertEq(gate.lastNonce(signerKey), 2);
         }
 
-        // Sobrecarga 2: struct HighValueActionRequest -> REJECTED_LOW_TRUST sem consumir nonce nem chamar chat().
+        // Fluxo 2: CAP_PROOF_ENVELOPE -> REJECTED_LOW_TRUST sem consumir nonce nem chamar chat().
         {
-            (bytes memory sig4, bytes32 msgHash4) = _signAction(AGENT_PK, PROPOSAL_HASH, MODEL_ID_V2, 3, PROMPT);
+            (ActionGate.ActionRequestV2 memory req4, bytes32 msgHash4) = _buildDualFactorRequestV2(
+                AGENT_PK,
+                PROPOSAL_HASH,
+                MODEL_ID_V2,
+                3,
+                PROMPT,
+                gate.CAP_PROOF_ENVELOPE(),
+                bytes32(0),
+                bytes32(0),
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16
+            );
             uint256[2] memory pubInputs4 = [uint256(msgHash4) % BN254_R, uint256(MODEL_ID_V2) % BN254_R];
             (uint256[2] memory a4, uint256[2][2] memory b4, uint256[2] memory c4) =
                 _makeValidProof(pubInputs4[0], pubInputs4[1]);
@@ -638,21 +751,10 @@ contract DualFactorBn254TeeTest is Test {
             (uint8 tv4, bytes32 tr4, bytes32 ts4) = vm.sign(WAVS_PK_1, attestDigest4);
             bytes memory teeStruct4 = abi.encode(PINNED_MR_ENCLAVE, reportData4, t6, abi.encodePacked(tr4, ts4, tv4));
 
-            ActionGate.GateResult memory rejectedReq = gate.executeHighValueAction(
-                ActionGate.HighValueActionRequest({
-                    proposalHash: PROPOSAL_HASH,
-                    modelId: MODEL_ID_V2,
-                    nonce: 3,
-                    prompt: PROMPT,
-                    signature: sig4,
-                    pubkey: pubkey,
-                    signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
-                    proofSchemeId: ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
-                    proofEnvelope: proofEnvelope4,
-                    proofPublicInputs: proofInputs4,
-                    teeAttestation: teeStruct4
-                })
-            );
+            req4.proofEnvelope = proofEnvelope4;
+            req4.proofPublicInputs = proofInputs4;
+            req4.teeAttestation = teeStruct4;
+            ActionGate.GateResult memory rejectedReq = gate.executeRequestV2(req4);
             assertFalse(rejectedReq.approved);
             assertEq(rejectedReq.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
             assertEq(gate.lastNonce(signerKey), 2);

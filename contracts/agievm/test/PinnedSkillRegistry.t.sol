@@ -81,32 +81,32 @@ contract PinnedSkillRegistryTest is Test {
         return keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer)));
     }
 
-    function _signSkillAction(ActionGate targetGate, uint256 nonce, bytes32 skillId, bytes32 skillHash)
+    function _buildSignedSkillRequestV2(ActionGate targetGate, uint256 nonce, bytes32 skillId, bytes32 skillHash)
         internal
         view
-        returns (bytes memory sig)
+        returns (ActionGate.ActionRequestV2 memory req)
     {
-        bytes32 digest = targetGate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, nonce, PROMPT, skillId, skillHash);
+        req.proposalHash = PROPOSAL_HASH;
+        req.modelId = MODEL_ID;
+        req.nonce = nonce;
+        req.prompt = PROMPT;
+        req.pubkey = abi.encodePacked(signer);
+        req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+        req.capabilityFlags = targetGate.CAP_SKILL_PIN();
+        req.skillId = skillId;
+        req.skillHash = skillHash;
+
+        bytes32 digest = targetGate.computeRequestV2MessageHash(req);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
-        sig = abi.encodePacked(r, s, v);
+        req.signature = abi.encodePacked(r, s, v);
     }
 
     function _executeSkillAction(ActionGate targetGate, uint256 nonce, bytes32 skillId, bytes32 skillHash)
         internal
         returns (ActionGate.GateResult memory)
     {
-        bytes memory sig = _signSkillAction(targetGate, nonce, skillId, skillHash);
-        return targetGate.executeAction(
-            PROPOSAL_HASH,
-            MODEL_ID,
-            nonce,
-            PROMPT,
-            skillId,
-            skillHash,
-            sig,
-            abi.encodePacked(signer),
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        ActionGate.ActionRequestV2 memory req = _buildSignedSkillRequestV2(targetGate, nonce, skillId, skillHash);
+        return targetGate.executeRequestV2(req);
     }
 
     /// 1. Somente `governance` pode pinar e revogar skills em `AegisPolicyRegistry`.

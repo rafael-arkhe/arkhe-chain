@@ -72,7 +72,12 @@ contract VerifierContractTest is Test {
     function test_pq_stark_adapter_contract_invariants() public {
         uint256[2][2] memory g2 = [[G2_X1, G2_X2], [G2_Y1, G2_Y2]];
         PqStarkVerifierAdapter adapter = new PqStarkVerifierAdapter(
-            PQ_IMAGE_ID, [uint256(1), uint256(2)], g2, g2, g2, [[uint256(1), uint256(2)], [uint256(1), uint256(2)], [uint256(1), uint256(2)]]
+            PQ_IMAGE_ID,
+            [uint256(1), uint256(2)],
+            g2,
+            g2,
+            g2,
+            [[uint256(1), uint256(2)], [uint256(1), uint256(2)], [uint256(1), uint256(2)]]
         );
         bytes32[] memory inputs = new bytes32[](2);
         inputs[0] = bytes32(uint256(33));
