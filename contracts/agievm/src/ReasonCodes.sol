@@ -57,7 +57,7 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_NO_MANDATE = keccak256("REJECTED_NO_MANDATE");
     bytes32 internal constant REJECTED_INSUFFICIENT_TRUST = keccak256("REJECTED_INSUFFICIENT_TRUST");
 
-    // Códigos canônicos de verificação duplo fator BN254 + TEE e ciclo de vida de esquemas de prova.
+    // Códigos canônicos de verificação duplo fator ZK/PQ + TEE e ciclo de vida de esquemas de prova.
     bytes32 internal constant REJECTED_DEPRECATED_PROOF_SCHEME = keccak256("REJECTED_DEPRECATED_PROOF_SCHEME");
     bytes32 internal constant REJECTED_UNSUPPORTED_PROOF_SCHEME = keccak256("REJECTED_UNSUPPORTED_PROOF_SCHEME");
     bytes32 internal constant REJECTED_INVALID_PROOF = keccak256("REJECTED_INVALID_PROOF");

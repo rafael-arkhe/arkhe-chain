@@ -378,31 +378,6 @@ contract ActionGateTrustDecayTest is Test {
         assertEq(gate.lastNonce(signerKey), 1);
     }
 
-    function _buildSignedRequestV2(
-        bytes32 proposalHash,
-        bytes32 modelId,
-        uint256 nonce,
-        uint256 capabilityFlags,
-        ActionGate.ActionType actionType,
-        string memory dappName,
-        bytes32 skillHash
-    ) internal view returns (ActionGate.ActionRequestV2 memory req) {
-        req.proposalHash = proposalHash;
-        req.modelId = modelId;
-        req.nonce = nonce;
-        req.prompt = PROMPT;
-        req.pubkey = signerPubkey;
-        req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
-        req.capabilityFlags = capabilityFlags;
-        req.actionType = actionType;
-        req.dappName = dappName;
-        req.skillHash = skillHash;
-
-        bytes32 digest = gate.computeRequestV2MessageHash(req);
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
-        req.signature = abi.encodePacked(r, s, v);
-    }
-
     /// 8. executeTypedAction respeita setTrustDecayConfig e rejeita confiança decaída sem consumir nonce ou chamar chat().
     function test_execute_typed_action_enforces_trust_decay() public {
         uint256 initialTrust = 1_000_000;

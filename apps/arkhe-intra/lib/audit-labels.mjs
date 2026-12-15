@@ -15,6 +15,7 @@ export const AUDIT_ACTION_LABELS = Object.freeze({
   request_changes: 'Ajustes solicitados',
   'anchor-intent': 'Ancoragem iniciada',
   published: 'Documento publicado',
+  'audit-exported': 'Auditoria exportada',
 
   // Native drafts
   'native-draft-pending': 'Rascunho nativo pendente',
