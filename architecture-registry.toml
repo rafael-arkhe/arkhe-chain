@@ -289,6 +289,21 @@ path = "contracts/cosmwasm/xclock-heartbeat-supervisor"
 reason = "Contrato CosmWasm isolado supervisor Juno x/clock v2 com Cargo.lock próprio"
 ci_workflow = ".github/workflows/cosmwasm-contracts.yml"
 
+[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
+path = "contracts/agievm/stylus-ed25519"
+reason = "Contrato Arbitrum Stylus isolado verificador Ed25519 (AGIEVM Stage 2) excluído do workspace raiz"
+ci_workflow = ".github/workflows/agievm-contracts.yml"
+
+[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
+path = "contracts/agievm/stylus/p256-verifier"
+reason = "Contrato Arbitrum Stylus isolado verificador secp256r1/P-256 (AGIEVM Stage 3) excluído do workspace raiz"
+ci_workflow = ".github/workflows/agievm-contracts.yml"
+
+[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
+path = "contracts/agievm/stylus-metacognitive-gate"
+reason = "Coprocessador Arbitrum Stylus isolado MetacognitiveGate (Ed25519 e ponto fixo) excluído do workspace raiz"
+ci_workflow = ".github/workflows/agievm-contracts.yml"
+
 [workspaces."rafael-arkhe/arkhe"]
 root = "."
 ci_workflows = [
