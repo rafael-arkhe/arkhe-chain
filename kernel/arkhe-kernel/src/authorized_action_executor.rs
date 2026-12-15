@@ -1241,6 +1241,7 @@ impl DurableNonceJournal for MmapNonceJournal {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug)]
 struct SafetyPlaneState {
     plane: SafetyPlane,
@@ -1257,22 +1258,21 @@ fn elapsed_since_heartbeat_ms(now_ns: i64, last_heartbeat_ns: i64) -> u64 {
     }
 }
 
-/// Wrapper sincronizado em memória em torno de `arkhe_gate::SafetyPlane`, executado
-/// obrigatoriamente antes da validação de token (`AAE-4`, `CG-2`, `CG-3`, `CG-4`).
-///
-/// **Aviso (`CG-7`)**: Esta instância executa no mesmo processo do `arkhe-kernel` e não
-/// substitui o isolamento de processo/MCU independente exigido por `CG-7` em
-/// `docs/humanoid/architecture-spec-v1.md`.
+/// Wrapper sincronizado em memória em torno de `arkhe_gate::SafetyPlane`, restrito a
+/// `#[cfg(any(test, feature = "test-utils"))]` para impedir uso em binários de produção (`CG-7`).
+#[cfg(any(test, feature = "test-utils"))]
 pub struct EmbeddedSafetyPlane {
     inner: Mutex<SafetyPlaneState>,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl Default for EmbeddedSafetyPlane {
     fn default() -> Self {
         Self::new(SafetyLimits::default())
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl EmbeddedSafetyPlane {
     /// Cria uma `SafetyPlane` embutida com limites imutáveis (`CG-3`) e instante inicial de heartbeat `0`.
     pub fn new(limits: SafetyLimits) -> Self {
@@ -1466,6 +1466,7 @@ impl EmbeddedSafetyPlane {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl SafetyPlaneClient for EmbeddedSafetyPlane {
     fn health_check(&self) -> Result<(), (BlockedCode, String)> {
         self.inner.lock().map(|_| ()).map_err(|_| {
