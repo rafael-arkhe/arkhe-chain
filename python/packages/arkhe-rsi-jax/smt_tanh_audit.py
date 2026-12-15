@@ -103,6 +103,21 @@ def tanh_linear_relaxation(lo: float, hi: float) -> tuple[tuple[float, float], t
     return (slope_common, b_lo), (slope_common, b_hi)
 
 
+def _max_linear_over_l2_polytope(W: np.ndarray, input_radius: float) -> np.ndarray:
+    """Calcula max ``|w_k^T delta|`` sobre ``{delta : ||delta||_inf <= r, ||delta||_1 <= sqrt(dim)*r}``."""
+    dim = int(W.shape[1])
+    if dim == 0 or input_radius == 0.0:
+        return np.zeros((W.shape[0],), dtype=np.float64)
+    abs_w_sorted = np.sort(np.abs(W), axis=1)[:, ::-1]
+    budget = math.sqrt(dim)
+    full_coords = min(int(math.floor(budget)), dim)
+    rem = budget - full_coords
+    rad = np.sum(abs_w_sorted[:, :full_coords], axis=1) * input_radius
+    if full_coords < dim and rem > 0.0:
+        rad = rad + abs_w_sorted[:, full_coords] * (rem * input_radius)
+    return rad * (1.0 + 1e-12) + 1e-12
+
+
 def build_smtlib2_query(
     arrays: dict[str, np.ndarray],
     *,
@@ -110,7 +125,14 @@ def build_smtlib2_query(
     output_bound: float = DEFAULT_OUTPUT_BOUND,
     coord_index: int = 0,
 ) -> str:
-    """Gera consulta SMT-LIB2 (QF_LRA) verificando se ``|R_i(x) - R_i(c0)| > output_bound`` é insatisfatível."""
+    """Gera consulta SMT-LIB2 (QF_LRA) sonora sobre superconjunto linear da bola L2 ``||x - c0||_2 <= input_radius``."""
+    r_l2 = float(input_radius)
+    bound = float(output_bound)
+    if not math.isfinite(r_l2) or r_l2 < 0.0:
+        raise ValueError(f"input_radius deve ser finito e não negativo, recebido: {input_radius!r}")
+    if not math.isfinite(bound) or bound < 0.0:
+        raise ValueError(f"output_bound deve ser finito e não negativo, recebido: {output_bound!r}")
+
     B = np.asarray(arrays["B"], dtype=np.float64)
     W1 = np.asarray(arrays["W1"], dtype=np.float64)
     b1 = np.asarray(arrays["b1"], dtype=np.float64)
@@ -120,44 +142,69 @@ def build_smtlib2_query(
     dim = int(Lam.shape[0])
 
     c0 = B @ Lam
-    r_inf = float(input_radius) / math.sqrt(max(dim, 1))
+    r_l1 = math.sqrt(max(dim, 1)) * r_l2
     z1_c = W1 @ c0 + b1
-    z1_r = np.abs(W1) @ np.full(dim, r_inf, dtype=np.float64)
+    z1_r = _max_linear_over_l2_polytope(W1, r_l2)
     h1_c = np.tanh(z1_c)
     y_nom = float(math.tanh(float((W2[coord_index] @ h1_c) + b2[coord_index])))
 
     lines = [
         "(set-logic QF_LRA)",
-        f"; Auditoria SMT de R_operator coordenada {coord_index} (dim={dim}, r_inf={r_inf:.8f})",
+        (
+            f"; Auditoria SMT de R_operator coordenada {coord_index} "
+            f"(dim={dim}, domain=l2_ball_overapprox_linf_l1, r_l2={r_l2:.8f}, r_l1={r_l1:.8f})"
+        ),
     ]
     for j in range(dim):
         lines.append(f"(declare-fun x_{j} () Real)")
-        lines.append(f"(assert (>= x_{j} {c0[j] - r_inf:.12f}))")
-        lines.append(f"(assert (<= x_{j} {c0[j] + r_inf:.12f}))")
+        lines.append(f"(declare-fun a_{j} () Real)")
+        lines.append(f"(assert (>= x_{j} {_fmt_smt_real(c0[j] - r_l2)}))")
+        lines.append(f"(assert (<= x_{j} {_fmt_smt_real(c0[j] + r_l2)}))")
+        c0_j_smt = _fmt_smt_real(c0[j])
+        lines.append(f"(assert (>= a_{j} (- x_{j} {c0_j_smt})))")
+        lines.append(f"(assert (>= a_{j} (- {c0_j_smt} x_{j})))")
+    if dim == 1:
+        lines.append(f"(assert (<= a_0 {_fmt_smt_real(r_l1)}))")
+    else:
+        a_sum = " ".join(f"a_{j}" for j in range(dim))
+        lines.append(f"(assert (<= (+ {a_sum}) {_fmt_smt_real(r_l1)}))")
+
+    l1 = np.empty(dim, dtype=np.float64)
+    u1 = np.empty(dim, dtype=np.float64)
     for k in range(dim):
         lines.append(f"(declare-fun h_{k} () Real)")
         lo_k = float(z1_c[k] - z1_r[k])
         hi_k = float(z1_c[k] + z1_r[k])
         (a_lo, c_lo), (a_hi, c_hi) = tanh_linear_relaxation(lo_k, hi_k)
-        terms = " ".join(f"(* {W1[k, j]:.12f} x_{j})" for j in range(dim))
-        z1_expr = f"(+ {b1[k]:.12f} {terms})"
-        lines.append(f"(assert (>= h_{k} (+ {c_lo:.12f} (* {a_lo:.12f} {z1_expr}))))")
-        lines.append(f"(assert (<= h_{k} (+ {c_hi:.12f} (* {a_hi:.12f} {z1_expr}))))")
+        l1[k] = min(math.tanh(lo_k), a_lo * lo_k + c_lo)
+        u1[k] = max(math.tanh(hi_k), a_hi * hi_k + c_hi)
+        terms = " ".join(f"(* {_fmt_smt_real(W1[k, j])} x_{j})" for j in range(dim))
+        z1_expr = f"(+ {_fmt_smt_real(b1[k])} {terms})"
+        lines.append(
+            f"(assert (>= h_{k} (+ {_fmt_smt_real(c_lo)} (* {_fmt_smt_real(a_lo)} {z1_expr}))))"
+        )
+        lines.append(
+            f"(assert (<= h_{k} (+ {_fmt_smt_real(c_hi)} (* {_fmt_smt_real(a_hi)} {z1_expr}))))"
+        )
 
     # Camada 2 na coordenada alvo
-    l1, u1 = np.tanh(z1_c - z1_r), np.tanh(z1_c + z1_r)
     c1, r1 = 0.5 * (l1 + u1), 0.5 * (u1 - l1)
     z2_c = float(W2[coord_index] @ c1 + b2[coord_index])
-    z2_r = float(np.abs(W2[coord_index]) @ r1)
+    z2_r = float(np.abs(W2[coord_index]) @ r1) * (1.0 + 1e-12) + 1e-12
     (a2_lo, c2_lo), (a2_hi, c2_hi) = tanh_linear_relaxation(z2_c - z2_r, z2_c + z2_r)
-    terms2 = " ".join(f"(* {W2[coord_index, k]:.12f} h_{k})" for k in range(dim))
-    z2_expr = f"(+ {b2[coord_index]:.12f} {terms2})"
+    terms2 = " ".join(f"(* {_fmt_smt_real(W2[coord_index, k])} h_{k})" for k in range(dim))
+    z2_expr = f"(+ {_fmt_smt_real(b2[coord_index])} {terms2})"
     lines.append("(declare-fun y_out () Real)")
-    lines.append(f"(assert (>= y_out (+ {c2_lo:.12f} (* {a2_lo:.12f} {z2_expr}))))")
-    lines.append(f"(assert (<= y_out (+ {c2_hi:.12f} (* {a2_hi:.12f} {z2_expr}))))")
     lines.append(
-        f"(assert (or (> (- y_out {y_nom:.12f}) {output_bound:.12f}) "
-        f"(> (- {y_nom:.12f} y_out) {output_bound:.12f})))"
+        f"(assert (>= y_out (+ {_fmt_smt_real(c2_lo)} (* {_fmt_smt_real(a2_lo)} {z2_expr}))))"
+    )
+    lines.append(
+        f"(assert (<= y_out (+ {_fmt_smt_real(c2_hi)} (* {_fmt_smt_real(a2_hi)} {z2_expr}))))"
+    )
+    y_nom_smt = _fmt_smt_real(y_nom)
+    bound_smt = _fmt_smt_real(bound)
+    lines.append(
+        f"(assert (or (> (- y_out {y_nom_smt}) {bound_smt}) (> (- {y_nom_smt} y_out) {bound_smt})))"
     )
     lines.append("(check-sat)")
     return "\n".join(lines) + "\n"
@@ -173,6 +220,9 @@ def audit_checkpoint_smt(
     require_solver: bool = False,
 ) -> dict[str, Any]:
     """Audita um checkpoint ``.npz`` combinando IBP + relaxamento SMT de ``tanh``."""
+    if max_coords is not None and max_coords <= 0:
+        raise ValueError(f"max_coords deve ser positivo ou None, recebido: {max_coords}")
+
     with np.load(npz_path) as raw:
         arrays = {k: np.asarray(raw[k]) for k in raw.files}
 
@@ -180,6 +230,7 @@ def audit_checkpoint_smt(
     ibp = neural_certificate.compute_ibp_enclosure(arrays, input_radius=input_radius)
     dim = int(ibp["dim"])
     coords = list(range(dim)) if max_coords is None else list(range(min(dim, max_coords)))
+    full_coord_coverage = len(coords) == dim
 
     smt2_files: list[str] = []
     if emit_smt2_dir is not None:
@@ -195,23 +246,32 @@ def audit_checkpoint_smt(
             out_file.write_text(q, encoding="utf-8")
             smt2_files.append(str(out_file))
 
+    common_meta: dict[str, Any] = {
+        "schema_version": "arkhe.rsi.smt_tanh_audit.v1",
+        "checkpoint": str(npz_path),
+        "checkpoint_blake3": ckpt_hash,
+        "domain": "l2_ball_overapprox_linf_l1",
+        "input_radius_l2": float(input_radius),
+        "dim": dim,
+        "coords_audited_count": len(coords),
+        "full_coord_coverage": full_coord_coverage,
+        "ibp_max_radius": ibp["ibp_max_radius"],
+        "output_bound": float(output_bound),
+        "smt2_files": smt2_files,
+    }
+
     if _z3 is None:
-        status = "solver_unavailable"
         if require_solver:
             raise RuntimeError(
                 "Solver SMT 'z3-solver' não está instalado (modo fail-closed com --require-solver)."
             )
+        status = "partial" if not full_coord_coverage else "solver_unavailable"
         return {
-            "schema_version": "arkhe.rsi.smt_tanh_audit.v1",
-            "checkpoint": str(npz_path),
-            "checkpoint_blake3": ckpt_hash,
+            **common_meta,
             "solver": "none",
             "status": status,
             "certified": False,
-            "ibp_max_radius": ibp["ibp_max_radius"],
-            "output_bound": float(output_bound),
             "coords_prepared": coords,
-            "smt2_files": smt2_files,
         }
 
     # Executa verificação via Z3 (QF_LRA) nas coordenadas selecionadas
@@ -231,17 +291,22 @@ def audit_checkpoint_smt(
         if res != "unsat":
             all_unsat = False
 
+    if not all_unsat:
+        status = "refuted_or_unknown"
+        certified = False
+    elif not full_coord_coverage:
+        status = "partial"
+        certified = False
+    else:
+        status = "certified"
+        certified = True
+
     return {
-        "schema_version": "arkhe.rsi.smt_tanh_audit.v1",
-        "checkpoint": str(npz_path),
-        "checkpoint_blake3": ckpt_hash,
+        **common_meta,
         "solver": "z3",
-        "status": "certified" if all_unsat else "refuted_or_unknown",
-        "certified": all_unsat,
-        "ibp_max_radius": ibp["ibp_max_radius"],
-        "output_bound": float(output_bound),
+        "status": status,
+        "certified": certified,
         "coords_checked": results,
-        "smt2_files": smt2_files,
     }
 
 
