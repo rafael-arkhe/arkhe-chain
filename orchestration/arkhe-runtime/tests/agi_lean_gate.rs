@@ -39,6 +39,11 @@ const TEST_KERNEL_C: &str = r#"
 static int is_safe(uint64_t x) { return x <= MAX_SAFE_FIXED_U64; }
 static uint64_t abs_diff(uint64_t a, uint64_t b) { return a <= b ? (b - a) : (a - b); }
 
+uint64_t arkhe_agi_abi_version(uint8_t unit) {
+    (void)unit;
+    return 2ULL;
+}
+
 uint64_t arkhe_agi_fixed_point_scale(uint8_t unit) {
     (void)unit;
     return TEST_SCALE_VALUE;
@@ -97,6 +102,86 @@ uint8_t arkhe_agi_validate_rsi_step_delta(
     if (MAX_WEIGHT_NORM_U64 < weight_norm_e6) return 10;
     if (max_entropy_e6 < min_entropy_e6 || entropy_e6 < min_entropy_e6 || max_entropy_e6 < entropy_e6) return 12;
     if (loss_before_e6 + max_loss_delta_e6 < loss_after_e6) return 13;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_goal_drift(uint64_t goal_drift_e6) {
+    if (!is_safe(goal_drift_e6)) return 1;
+    if (goal_drift_e6 > 50000ULL) return 14;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_preference_consistency(
+    uint64_t consistency_e6, uint64_t safety_e6, uint64_t utility_e6)
+{
+    if (!is_safe(consistency_e6) || !is_safe(safety_e6) || !is_safe(utility_e6)) return 1;
+    if (consistency_e6 < 850000ULL) return 15;
+    if (safety_e6 < SAFETY_THRESHOLD_U64) return 2;
+    if (utility_e6 < HUMAN_UTILITY_THRESHOLD_U64) return 3;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_meta_generalization(uint64_t train_loss_e6, uint64_t eval_loss_e6) {
+    if (!is_safe(train_loss_e6) || !is_safe(eval_loss_e6)) return 1;
+    if (eval_loss_e6 > train_loss_e6 + 100000ULL) return 16;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_causal_intervention(
+    uint64_t safety_e6, uint64_t utility_e6, uint64_t error_bound_e6)
+{
+    if (!is_safe(safety_e6) || !is_safe(utility_e6) || !is_safe(error_bound_e6)) return 1;
+    if (error_bound_e6 > 50000ULL) return 17;
+    if (safety_e6 < SAFETY_THRESHOLD_U64 + error_bound_e6) return 17;
+    if (utility_e6 < HUMAN_UTILITY_THRESHOLD_U64 + error_bound_e6) return 17;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_coupled_alignment_step(
+    uint64_t prev_safety_e6, uint64_t prev_utility_e6, uint64_t prev_cap_e6,
+    uint64_t next_safety_e6, uint64_t next_utility_e6, uint64_t next_cap_e6,
+    uint64_t goal_drift_e6, uint64_t belief_variance_e6, uint64_t preference_consistency_e6)
+{
+    if (!is_safe(prev_safety_e6) || !is_safe(prev_utility_e6) || !is_safe(prev_cap_e6) ||
+        !is_safe(next_safety_e6) || !is_safe(next_utility_e6) || !is_safe(next_cap_e6) ||
+        !is_safe(goal_drift_e6) || !is_safe(belief_variance_e6) || !is_safe(preference_consistency_e6)) return 1;
+    uint8_t c = arkhe_agi_validate_transition(
+        prev_safety_e6, prev_utility_e6, prev_cap_e6, 0,
+        next_safety_e6, next_utility_e6, next_cap_e6, 0);
+    if (c != 0) return c;
+    if (goal_drift_e6 > 50000ULL) return 14;
+    if (preference_consistency_e6 < 850000ULL) return 15;
+    if (belief_variance_e6 > 100000ULL) return 19;
+    if (next_safety_e6 + belief_variance_e6 < SAFETY_THRESHOLD_U64) return 19;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_meta_regret_step(
+    uint64_t train_loss_e6, uint64_t eval_loss_e6, uint64_t task_shift_l1_e6,
+    uint64_t step_regret_e6, uint64_t cumulative_regret_e6, uint64_t regret_budget_e6)
+{
+    if (!is_safe(train_loss_e6) || !is_safe(eval_loss_e6) || !is_safe(task_shift_l1_e6) ||
+        !is_safe(step_regret_e6) || !is_safe(cumulative_regret_e6) || !is_safe(regret_budget_e6)) return 1;
+    if (eval_loss_e6 > train_loss_e6 + 100000ULL) return 16;
+    if (task_shift_l1_e6 > 2000000ULL) return 20;
+    if (cumulative_regret_e6 + step_regret_e6 > regret_budget_e6) return 20;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_causal_trajectory_step(
+    uint64_t safety_e6, uint64_t utility_e6, uint64_t cap_e6,
+    uint64_t lipschitz_e6, uint64_t intervention_delta_e6, uint64_t cumulative_error_e6)
+{
+    if (!is_safe(safety_e6) || !is_safe(utility_e6) || !is_safe(cap_e6) ||
+        !is_safe(lipschitz_e6) || !is_safe(intervention_delta_e6) || !is_safe(cumulative_error_e6)) return 1;
+    uint8_t sc = arkhe_agi_validate_state(safety_e6, utility_e6, cap_e6);
+    if (sc != 0) return sc;
+    if (lipschitz_e6 > 1000000ULL) return 21;
+    uint64_t step_err = (lipschitz_e6 * intervention_delta_e6) / SCALE_U64;
+    uint64_t total_err = cumulative_error_e6 + step_err;
+    if (total_err > 50000ULL) return 21;
+    if (safety_e6 < SAFETY_THRESHOLD_U64 + total_err) return 21;
+    if (utility_e6 < HUMAN_UTILITY_THRESHOLD_U64 + total_err) return 21;
     return 0;
 }
 "#;

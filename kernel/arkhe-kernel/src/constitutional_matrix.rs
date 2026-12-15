@@ -545,15 +545,16 @@ impl ConstitutionalEnforcementMatrix {
             }
             "arkhe_agi_validate_rsi_step_delta" => {
                 if let Some(rsi) = exec_ctx.agi_metrics.and_then(|m| m.rsi_step_delta) {
+                    let ceiling = arkhe_agi_lean_bridge::LeanPolicyCeiling::default();
                     let eval =
                         verifier.verify_agi_check_outcome(&AgiInvariantCheck::RsiStepDelta {
                             weight_norm_e6: rsi.weight_norm_e6,
                             loss_before_e6: rsi.loss_before_e6,
                             loss_after_e6: rsi.loss_after_e6,
                             entropy_e6: rsi.entropy_e6,
-                            min_entropy_e6: rsi.min_entropy_e6,
-                            max_entropy_e6: rsi.max_entropy_e6,
-                            max_loss_delta_e6: rsi.max_loss_delta_e6,
+                            min_entropy_e6: ceiling.min_entropy_e6,
+                            max_entropy_e6: ceiling.max_entropy_e6,
+                            max_loss_delta_e6: ceiling.max_loss_delta_e6,
                         });
                     Ok(VerifiedInvariantExecution {
                         engine: format!("wasm_verifier:{export_symbol}"),
