@@ -5,9 +5,11 @@ use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32};
 pub mod dream_rsi;
 
 pub use dream_rsi::{
-    BftAdmissionGateInput, CausalDreamRsiAblationReport, CausalDreamRsiConfig, CausalDreamRsiError,
-    CausalDreamRsiLoop, CausalDreamRsiStepOutcome, RegimeSummaryStats, SmtCertificationGateInput,
-    CANONICAL_CAUSAL_DREAM_RSI_SEEDS, CAUSAL_DREAM_RSI_TAU_DERIVADO, MIN_CAUSAL_DREAM_RSI_SEEDS,
+    evaluate_causal_dream_rsi_ablation, validate_causal_dream_rsi_gates, BftAdmissionGateInput,
+    CausalDreamRsiAblationReport, CausalDreamRsiConfig, CausalDreamRsiError, CausalDreamRsiLoop,
+    CausalDreamRsiStepOutcome, DeterministicCausalDreamRsiLoop, RegimeSummaryStats,
+    SmtCertificationGateInput, CANONICAL_CAUSAL_DREAM_RSI_SEEDS, CAUSAL_DREAM_RSI_TAU_DERIVADO,
+    MIN_CAUSAL_DREAM_RSI_SEEDS,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
