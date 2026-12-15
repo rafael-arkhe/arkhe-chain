@@ -15,7 +15,7 @@ arkhe-agi-lean-bridge = { version = "0.1.0", path = "../arkhe-agi-lean-bridge" }
 arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus", optional = true }
 arkhe-gate = { path = "../arkhe-gate" }
 arkhe-safety-core = { path = "../arkhe-safety-core" }
-arkhe-safety-protocol.workspace = true
+arkhe-safety-transport.workspace = true
 arkhe-safety-mcu = { path = "../../firmware/arkhe-safety-mcu" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", default-features = false, features = ["legacy-mmr-v1", "kernel-verifier", "tee-tdx"] }

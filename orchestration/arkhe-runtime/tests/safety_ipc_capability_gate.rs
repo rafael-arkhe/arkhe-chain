@@ -151,25 +151,42 @@ fn now_unix_secs() -> u64 {
 async fn runtime_authorizes_protected_intent_when_safety_daemon_grants_capability() {
     let uid = current_uid();
     let clock = Arc::new(SystemMonotonicClock::new());
-    let engine = Arc::new(SafetyPlaneEngine::new(
-        SafetyPlaneConfig {
-            arkhe_uids: vec![uid],
-            operator_uids: vec![],
-            limits: HashMap::new(),
-            initial_joints: vec![],
-            verifying_key: None,
-            watchdog_thresholds: WatchdogThresholds::default(),
-            active_stop_config: ActiveStopConfig::default(),
-            pinned_cpu: None,
-            capabilities: vec![CapabilitySpec {
-                principal: "svc-runtime".into(),
-                action: "Publish".into(),
-                scope: "prod-policy".into(),
-                expires_at: now_unix_secs() + 3_600,
-            }],
-        },
-        clock,
+    let daemon_key = ed25519_dalek::SigningKey::from_bytes(&[0x59u8; 32]);
+    let daemon_vk = daemon_key.verifying_key();
+    let audit_path = PathBuf::from(format!(
+        "/tmp/arkhe-runtime-ipc-allow-{}-audit.ndjson",
+        std::process::id()
     ));
+    let (journal, _writer) = arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+        audit_path.clone(),
+        daemon_key.clone(),
+        arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .expect("spawn audit journal");
+    let engine = Arc::new(
+        SafetyPlaneEngine::new(
+            SafetyPlaneConfig {
+                arkhe_uids: vec![uid],
+                operator_uids: vec![],
+                limits: HashMap::new(),
+                initial_joints: vec![],
+                verifying_key: None,
+                watchdog_thresholds: WatchdogThresholds::default(),
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: None,
+                capabilities: vec![CapabilitySpec {
+                    principal: "svc-runtime".into(),
+                    action: "Publish".into(),
+                    scope: "prod-policy".into(),
+                    expires_at: now_unix_secs() + 3_600,
+                }],
+            },
+            clock,
+            daemon_key,
+            journal,
+        )
+        .expect("SafetyPlaneEngine::new"),
+    );
 
     let sock = PathBuf::from(format!(
         "/tmp/arkhe-runtime-ipc-allow-{}.sock",
@@ -187,6 +204,7 @@ async fn runtime_authorizes_protected_intent_when_safety_daemon_grants_capabilit
     let runtime = Runtime {
         gate: ContainmentGate::new(AllowProtectedPolicy)
             .with_capability_checker(checker)
+            .with_safety_plane_socket(sock.clone(), Duration::from_millis(500), daemon_vk)
             .with_telemetry_verifying_key(sk.verifying_key()),
     };
 

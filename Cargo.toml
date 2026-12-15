@@ -7,8 +7,9 @@ members = [
   "kernel/arkhe-agi-lean-bridge",
   "kernel/arkhe-gate",
   "kernel/arkhe-safety-core",
-  "kernel/arkhe-safety-protocol",
+  "kernel/arkhe-safety-transport",
   "kernel/arkhe-kernel",
+  "firmware/arkhe-safety-mcu-stm32h7-hal",
   "firmware/arkhe-safety-mcu",
   "kernel/arkhe-p2p-guard",
   "kernel/arkhe-consensus-core",
@@ -56,7 +57,7 @@ members = [
   "orchestration/arkhe-supervisor",
   "orchestration/arkhe-broker-daemon",
   "orchestration/arkhe-safety-daemon",
-  "orchestration/arkhe-heartbeat-bridge",
+  "orchestration/arkhe-lease-distributor",
   "orchestration/arkhe-safety-gateway",
   "orchestration/arkhe-health-agent",
 
@@ -85,6 +86,7 @@ members = [
 
   # Integrations & Apps
   "p2p/crates/common/arkhe-p2p-core",
+  "p2p/crates/common/arkhe-p2p-health",
   "integration/arkhe-anchor-gateway",
   "integration/arkhe-crm-bridge",
   "integration/arkhe-depin",
@@ -132,6 +134,7 @@ version = "0.1.0"
 
 [workspace.dependencies]
 # Internal canonical & layer crates
+arkhe-safety-transport = { path = "kernel/arkhe-safety-transport" }
 arkhe-health = { path = "orchestration/arkhe-health" }
 arkhe-supervisor = { path = "orchestration/arkhe-supervisor" }
 arkhe-runtime-client = { path = "orchestration/arkhe-runtime-client" }
@@ -146,6 +149,7 @@ arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }
 arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "19278761d4f84f319fc48601d936894675e31edc" }
 arkhe-p2p = { path = "integration/arkhe-p2p" }
 arkhe-p2p-core = { path = "p2p/crates/common/arkhe-p2p-core" }
+arkhe-p2p-health = { path = "p2p/crates/common/arkhe-p2p-health" }
 arkhe-crypto = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-test-utils = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }
 arkhe-omninode-client = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70d2d2fcfdd4245321cd4810453727a6e32" }

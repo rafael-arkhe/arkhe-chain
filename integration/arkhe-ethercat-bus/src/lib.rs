@@ -18,8 +18,9 @@ pub use actuators::{
     SafetyViolation, DOF_COUNT, LOWER_DOF_COUNT, UPPER_DOF_COUNT,
 };
 pub use barrier::{
-    BarrierError, BarrierSupervisor, EtherCatPreemptionDriver, FailClosedFsoePlcBridge,
-    ReconciliationRecord, SafeStopMode,
+    BarrierError, BarrierSupervisor, EtherCatPreemptionDriver, EtherCatPreemptionTransport,
+    FailClosedDisconnectedTransport, FailClosedFsoePlcBridge, ReconciliationRecord,
+    RedundantRingPreemptionTransport, SafeStopMode,
 };
 #[cfg(any(test, feature = "sim-test-only"))]
 pub use barrier::SimulatedFsoePlcBridge;
