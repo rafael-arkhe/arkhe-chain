@@ -11,7 +11,7 @@ zkvm-local-prover = ["zkvm-prover", "arkhe-zkvm-prover/local-prover"]
 zkvm-bonsai = ["zkvm-prover", "arkhe-zkvm-prover/bonsai"]
 
 [dependencies]
-arkhe-agi-lean-bridge = { path = "../../../kernel/arkhe-agi-lean-bridge" }
+arkhe-agi-lean-bridge.workspace = true
 arkhe-ann-spec.workspace = true
 arkhe-core = { package = "arkhe-p2p-core", path = "../../crates/common/arkhe-p2p-core" }
 arkhe-crypto.workspace = true

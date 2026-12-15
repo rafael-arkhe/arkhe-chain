@@ -255,6 +255,11 @@ root = "."
 ci_workflows = [".github/workflows/monorepo-ci.yml", ".github/workflows/ci.yml", ".github/workflows/single-workspace-guard.yml"]
 
 [[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
+path = "p2p/crates/common/arkhe-zkvm-guest"
+reason = "Alvo guest zkVM (SP1 riscv32im) incompatível com o host Linux padrão"
+ci_workflow = ".github/workflows/p2p-zk-contracts.yml"
+
+[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
 path = "contracts/agievm/stylus-ed25519"
 reason = "Contrato Arbitrum Stylus isolado verificador Ed25519 (AGIEVM Stage 2) excluído do workspace raiz"
 ci_workflow = ".github/workflows/agievm-contracts.yml"
@@ -501,7 +506,7 @@ description = "Subárvore Foundry isolada Stage 0 da AGI-N1 (AgiN1ActionGate, Ag
 
 [reserved_solidity_subtrees.p2p-contracts]
 owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "contracts/p2p"
+canonical_path = "p2p/contracts"
 ci_workflow = ".github/workflows/p2p-zk-contracts.yml"
 solc_version = "0.8.28"
 evm_version = "cancun"
@@ -582,23 +587,23 @@ kind = "contract"
 
 [reserved_solidity_contracts.Governance]
 owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_subtree = "contracts/p2p"
-canonical_path = "contracts/p2p/Governance.sol"
-canonical_file = "contracts/p2p/Governance.sol"
+canonical_subtree = "p2p/contracts"
+canonical_path = "p2p/contracts/Governance.sol"
+canonical_file = "p2p/contracts/Governance.sol"
 kind = "contract"
 
 [reserved_solidity_contracts.InferenceAttestation]
 owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_subtree = "contracts/p2p"
-canonical_path = "contracts/p2p/InferenceAttestation.sol"
-canonical_file = "contracts/p2p/InferenceAttestation.sol"
+canonical_subtree = "p2p/contracts"
+canonical_path = "p2p/contracts/InferenceAttestation.sol"
+canonical_file = "p2p/contracts/InferenceAttestation.sol"
 kind = "contract"
 
 [reserved_solidity_contracts.PaymentChannel]
 owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_subtree = "contracts/p2p"
-canonical_path = "contracts/p2p/PaymentChannel.sol"
-canonical_file = "contracts/p2p/PaymentChannel.sol"
+canonical_subtree = "p2p/contracts"
+canonical_path = "p2p/contracts/PaymentChannel.sol"
+canonical_file = "p2p/contracts/PaymentChannel.sol"
 kind = "contract"
 
 # --- Subárvores e artefatos Solidity legados depreciados com marco de remoção ---
@@ -608,10 +613,10 @@ repo = "rafael-arkhe/quadratic-agi"
 path = "archive/arkhe-agi-p2p/contracts"
 deprecated = true
 sunset_milestone = "milestone-remove-quadratic-agi-p2p-contracts-archive"
-canonical_replacement = "rafael-arkhe/arkhe-chain:contracts/p2p"
+canonical_replacement = "rafael-arkhe/arkhe-chain:p2p/contracts"
 has_foundry_toml = false
 allowed_reserved_contracts = ["Governance", "InferenceAttestation", "PaymentChannel"]
-description = "Arquivo histórico depreciado de contratos P2P migrados para rafael-arkhe/arkhe-chain:contracts/p2p"
+description = "Arquivo histórico depreciado de contratos P2P migrados para rafael-arkhe/arkhe-chain:p2p/contracts"
 
 [legacy_solidity_subtrees.arkhe-allo]
 repo = "rafael-arkhe/arkhe"

@@ -792,14 +792,26 @@ mod tests {
             );
         }
 
-        // Ring capacity is 4, so overflow forced DeEnergized and preserved oldest record (seq=1) in flash.
+        // Capacidade 4: overflow escala fail-closed para DeEnergized, abre contator,
+        // preserva registros mais antigos na flash (seq=1,2) e mantém os 4 mais recentes no anel (seq=3..6).
         assert_eq!(mcu.stage(), WatchdogStage::DeEnergized);
-        assert!(mcu.flash_preserved_count() >= 1);
-        let preserved = mcu
+        assert!(!mcu.is_contactor_energized());
+        assert_eq!(mcu.flash_preserved_count(), 2);
+        let preserved_0 = mcu
             .read_flash_preserved(0)
             .expect("preserved oldest record");
-        assert_eq!(preserved.frame.seq, 1);
-        assert!(preserved.verify(&mcu.mcu_verifying_key()));
+        assert_eq!(preserved_0.frame.seq, 1);
+        assert!(preserved_0.verify(&mcu.mcu_verifying_key()));
+        let preserved_1 = mcu
+            .read_flash_preserved(1)
+            .expect("preserved second record");
+        assert_eq!(preserved_1.frame.seq, 2);
+        assert_eq!(mcu.pending_audit_frames(), 4);
+        let mut ring_seqs = [0u64; 4];
+        for slot in &mut ring_seqs {
+            *slot = mcu.drain_next_audit_frame().expect("ring frame").frame.seq;
+        }
+        assert_eq!(ring_seqs, [3, 4, 5, 6]);
     }
 
     #[test]

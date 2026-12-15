@@ -717,6 +717,102 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                     (repo_name, errors),
                 )
 
+    def _init_temp_git_repo(self, repo_dir: Path) -> tuple[str, str, str]:
+        """Cria um repositório git temporário com c1 -> c2 em HEAD e c_orphan em ramo separado."""
+        import subprocess
+
+        def run_git(*args: str) -> str:
+            proc = subprocess.run(
+                ["git", "-C", str(repo_dir), *args],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return proc.stdout.strip()
+
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        run_git("init", "-b", "main")
+        run_git("config", "user.email", "test@arkhe.local")
+        run_git("config", "user.name", "Arkhe Test")
+        (repo_dir / "a.txt").write_text("v1\n", encoding="utf-8")
+        run_git("add", "a.txt")
+        run_git("commit", "-m", "c1")
+        c1 = run_git("rev-parse", "HEAD")
+
+        run_git("checkout", "-b", "side")
+        (repo_dir / "side.txt").write_text("side\n", encoding="utf-8")
+        run_git("add", "side.txt")
+        run_git("commit", "-m", "c_side")
+        c_side = run_git("rev-parse", "HEAD")
+
+        run_git("checkout", "main")
+        (repo_dir / "b.txt").write_text("v2\n", encoding="utf-8")
+        run_git("add", "b.txt")
+        run_git("commit", "-m", "c2")
+        c2 = run_git("rev-parse", "HEAD")
+        return c1, c2, c_side
+
+    def test_git_dependency_ancestry_accepts_verified_ancestor_rev(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            upstream = tmp_path / "upstream"
+            c1, _c2, _c_side = self._init_temp_git_repo(upstream)
+
+            repo_root = tmp_path / "consumer"
+            repo_root.mkdir()
+            (repo_root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = []\n\n'
+                '[workspace.dependencies]\n'
+                f'dep-ok = {{ git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "{c1}" }}\n',
+                encoding="utf-8",
+            )
+            errors = guard.validate_git_dependency_ancestry(
+                repo_root,
+                "rafael-arkhe/arkhe-chain",
+                known_repo_roots={"rafael-arkhe/quadratic-agi": upstream},
+            )
+            self.assertEqual(errors, [], errors)
+
+    def test_git_dependency_ancestry_rejects_unmerged_non_ancestor_rev(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            upstream = tmp_path / "upstream"
+            _c1, _c2, c_side = self._init_temp_git_repo(upstream)
+
+            repo_root = tmp_path / "consumer"
+            repo_root.mkdir()
+            (repo_root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = []\n\n'
+                '[workspace.dependencies]\n'
+                f'dep-unmerged = {{ git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "{c_side}" }}\n',
+                encoding="utf-8",
+            )
+            errors = guard.validate_git_dependency_ancestry(
+                repo_root,
+                "rafael-arkhe/arkhe-chain",
+                known_repo_roots={"rafael-arkhe/quadratic-agi": upstream},
+            )
+            self.assertTrue(
+                any("dep-unmerged" in e and c_side in e for e in errors),
+                errors,
+            )
+
+    def test_git_dependency_ancestry_rejects_short_or_invalid_rev(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp) / "consumer"
+            repo_root.mkdir()
+            (repo_root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = []\n\n'
+                '[workspace.dependencies]\n'
+                'dep-short = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70" }\n',
+                encoding="utf-8",
+            )
+            errors = guard.validate_git_dependency_ancestry(repo_root, "rafael-arkhe/arkhe-chain")
+            self.assertTrue(
+                any("dep-short" in e and "40" in e for e in errors),
+                errors,
+            )
+
     def test_cargo_git_pin_ancestry_allows_ancestor_and_blocks_orphan_commit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

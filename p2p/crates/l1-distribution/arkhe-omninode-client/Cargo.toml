@@ -6,11 +6,14 @@ license.workspace = true
 
 [features]
 default = []
+mock = ["mock-fetcher"]
 mock-fetcher = []
 
 [dependencies]
 arkhe-core = { package = "arkhe-p2p-core", path = "../../common/arkhe-p2p-core" }
 arkhe-p2p.workspace = true
+futures = "0.3"
+libp2p = { version = "0.57", default-features = false, features = ["tokio", "tcp", "noise", "yamux", "request-response", "cbor", "ed25519"] }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

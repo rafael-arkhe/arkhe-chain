@@ -185,6 +185,7 @@ jobs:
           cargo fmt --check \
             -p arkhe-p2p \
             -p arkhe-p2p-core \
+            -p arkhe-p2p-health \
             -p arkhe-crypto \
             -p arkhe-tee \
             -p arkhe-test-utils \
@@ -213,6 +214,7 @@ jobs:
           cargo clippy --locked --all-targets \
             -p arkhe-p2p \
             -p arkhe-p2p-core \
+            -p arkhe-p2p-health \
             -p arkhe-crypto \
             -p arkhe-tee \
             -p arkhe-test-utils \
@@ -242,6 +244,7 @@ jobs:
           cargo test --locked \
             -p arkhe-p2p \
             -p arkhe-p2p-core \
+            -p arkhe-p2p-health \
             -p arkhe-crypto \
             -p arkhe-tee \
             -p arkhe-test-utils \
@@ -262,6 +265,8 @@ jobs:
             -p l4-governance-gateway \
             -p arkhe-p2p-test \
             -p arkhe-tests
+      - name: Validar serviço Python petals-relay
+        run: python3 -m compileall -q p2p/services/petals-relay/petals_relay
 
   rust-os:
     name: Rust — Camada OS (os/)
