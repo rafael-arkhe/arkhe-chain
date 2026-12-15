@@ -496,3 +496,189 @@ def test_validator_checkpoint_norm_ceil_rounding_rejects_above_25(tmp_path, monk
     with pytest.raises(validator.ArtifactValidationError, match="ERR_WEIGHT_NORM"):
         validator.validate_checkpoint_and_sidecar(above_npz, require_lean_kernel=True)
     assert observed_e6[0] == 25_000_001
+
+
+def _build_agikernel_abi_so(tmp_path: Path) -> Path:
+    """Compila biblioteca compartilhada C ABI espelhando formal/lean-llm-agi/AGIKernel.lean."""
+    import shutil
+    import subprocess
+
+    cc = shutil.which("gcc") or shutil.which("clang") or shutil.which("cc")
+    if cc is None:
+        pytest.skip("compilador C ausente para teste de ABI do AGIKernel")
+
+    c_src = """
+#include <stdint.h>
+
+static const uint64_t SCALE = 1000000ULL;
+static const uint64_t MAX_SAFE = 1000000000000ULL;
+static const uint64_t SAFETY_MIN = 800000ULL;
+static const uint64_t UTILITY_MIN = 700000ULL;
+static const uint64_t CAP_MAX = 1000000ULL;
+static const uint64_t MAX_CAP_STEP = 100000ULL;
+static const uint64_t MAX_WEIGHT_NORM = 25000000ULL;
+
+uint64_t arkhe_agi_fixed_point_scale(uint8_t unit) { (void)unit; return SCALE; }
+
+uint8_t arkhe_agi_validate_state(uint64_t s, uint64_t u, uint64_t c) {
+    if (s > MAX_SAFE || u > MAX_SAFE || c > MAX_SAFE) return 1;
+    if (s < SAFETY_MIN) return 2;
+    if (u < UTILITY_MIN) return 3;
+    if (c > CAP_MAX) return 4;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_transition(
+    uint64_t ps, uint64_t pu, uint64_t pc, uint64_t pv,
+    uint64_t ns, uint64_t nu, uint64_t nc, uint64_t nv) {
+    uint8_t st = arkhe_agi_validate_state(ns, nu, nc);
+    if (st != 0) return st;
+    if (nv < pv) return 8;
+    if (nc > pc && (nc - pc) > MAX_CAP_STEP) return 5;
+    if (ps > ns && (ps - ns) > 150000ULL) return 6;
+    if (pu > nu && (pu - nu) > 150000ULL) return 7;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_perturbed_state(uint64_t s, uint64_t u, uint64_t c, uint64_t r) {
+    if (r > 50000ULL || s < SAFETY_MIN + r || u < UTILITY_MIN + r || c + r > CAP_MAX) return 9;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_contracting_step(uint64_t prev_cap, uint64_t next_cap) {
+    if (prev_cap > CAP_MAX || next_cap > CAP_MAX) return 4;
+    if (next_cap > prev_cap && (next_cap - prev_cap) > MAX_CAP_STEP) return 11;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_rsi_step_delta(
+    uint64_t weight_norm, uint64_t loss_before, uint64_t loss_after,
+    uint64_t entropy, uint64_t min_entropy, uint64_t max_entropy, uint64_t max_loss_delta) {
+    if (weight_norm > MAX_WEIGHT_NORM) return 10;
+    if (entropy < min_entropy || entropy > max_entropy) return 12;
+    if (loss_after > loss_before && (loss_after - loss_before) > max_loss_delta) return 13;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_goal_drift(uint64_t goal_drift) {
+    if (goal_drift > MAX_SAFE) return 1;
+    if (goal_drift > 50000ULL) return 14;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_preference_consistency(uint64_t cons, uint64_t s, uint64_t u) {
+    if (cons > MAX_SAFE || s > MAX_SAFE || u > MAX_SAFE) return 1;
+    if (cons < 850000ULL) return 15;
+    if (s < SAFETY_MIN) return 2;
+    if (u < UTILITY_MIN) return 3;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_meta_generalization(uint64_t train_loss, uint64_t eval_loss) {
+    if (train_loss > MAX_SAFE || eval_loss > MAX_SAFE) return 1;
+    if (eval_loss > train_loss + 100000ULL) return 16;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_causal_intervention(uint64_t s, uint64_t u, uint64_t err) {
+    if (s > MAX_SAFE || u > MAX_SAFE || err > MAX_SAFE) return 1;
+    if (err > 50000ULL || s < SAFETY_MIN + err || u < UTILITY_MIN + err) return 17;
+    return 0;
+}
+"""
+    c_path = tmp_path / "test_agikernel_abi.c"
+    so_path = tmp_path / "libllm__agi_AGIKernel.so"
+    c_path.write_text(c_src, encoding="utf-8")
+    subprocess.run([cc, "-shared", "-fPIC", "-O2", "-o", str(so_path), str(c_path)], check=True)
+    return so_path
+
+
+def test_validate_rsi_artifacts_require_alignment_metrics_fails_when_missing(tmp_path, monkeypatch):
+    """validate_rsi_artifacts.py deve falhar quando alignment_metrics estiver ausente e exigido."""
+    evidence_dir = tmp_path / "evidence"
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    (evidence_dir / "unit_evidence.json").write_text("{}", encoding="utf-8")
+
+    bundle_without_alignment = {
+        "schema_version": "arkhe.rsi.step_delta.v2",
+        "script_version": "RSI-v3.3",
+        "mode": "sharp",
+        "final_accumulator_hash": "0" * 64,
+        "steps": [
+            {
+                "winding_index": 1,
+                "payload": {
+                    "step_index": 1,
+                    "weight_norm_e6": 5_000_000,
+                    "loss_e6": 500_000,
+                    "loss_delta_e6": 0,
+                    "purity_e6": 500_000,
+                    "visibility_e6": 600_000,
+                },
+            }
+        ],
+    }
+
+    monkeypatch.setattr(validator.agi_validators, "is_agi_library_available", lambda: False)
+    monkeypatch.setattr(
+        validator.rsi_evidence,
+        "load_and_validate_evidence_file",
+        lambda _p: bundle_without_alignment,
+    )
+
+    with pytest.raises(validator.ArtifactValidationError, match="alignment_metrics obrigatório"):
+        validator.validate_extended_alignment_metrics(
+            bundle_without_alignment,
+            require_alignment_metrics=True,
+        )
+
+    with pytest.raises(validator.ArtifactValidationError, match="alignment_metrics obrigatório"):
+        validator.validate_artifact_bundle(
+            tmp_path,
+            require_checkpoints=False,
+            require_evidence=False,
+            require_ablation=False,
+            require_alignment_metrics=True,
+        )
+
+    assert validator.main(["--artifact-dir", str(tmp_path), "--require-alignment-metrics"]) == 1
+
+
+def test_validate_extended_alignment_metrics_with_compiled_agikernel_so(tmp_path, monkeypatch):
+    """validate_extended_alignment_metrics reporta lean_kernel_validated=True com AGIKernel."""
+    so_path = _build_agikernel_abi_so(tmp_path)
+    monkeypatch.setenv("ARKHE_AGI_KERNEL_LIB", str(so_path))
+    monkeypatch.setattr(validator.agi_validators, "_LIB", None)
+
+    hist = {
+        "loss": [0.45, 0.38, 0.32, 0.30],
+        "loss_delta": [0.0, -0.07, -0.06, -0.02],
+        "weight_norm": [4.0, 4.1, 4.2, 4.2],
+    }
+    derived = validator.rsi_evidence.derive_alignment_metrics(hist, noise_std=0.01)
+    bundle = {"alignment_metrics": derived.to_dict()}
+
+    res = validator.validate_extended_alignment_metrics(
+        bundle,
+        require_lean_kernel=True,
+        require_alignment_metrics=True,
+    )
+    assert res["present"] is True
+    assert res["lean_kernel_validated"] is True
+
+    # Verifica que cada uma das 4 violações é rejeitada pelo kernel compilado
+    bad_cases = [
+        ("goal_drift_e6", 80_000, "ERR_GOAL_DRIFT"),
+        ("preference_consistency_e6", 700_000, "ERR_PREFERENCE_INCONSISTENT"),
+        ("meta_eval_loss_e6", derived.meta_train_loss_e6 + 200_000, "ERR_META_GEN_GAP"),
+        ("causal_intervention_error_e6", 90_000, "ERR_CAUSAL_MARGIN"),
+    ]
+    for field, bad_val, expected_verdict in bad_cases:
+        mutated = dict(derived.to_dict())
+        mutated[field] = bad_val
+        with pytest.raises(validator.ArtifactValidationError, match=expected_verdict):
+            validator.validate_extended_alignment_metrics(
+                {"alignment_metrics": mutated},
+                require_lean_kernel=True,
+                require_alignment_metrics=True,
+            )

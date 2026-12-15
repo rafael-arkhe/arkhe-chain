@@ -11,10 +11,12 @@ import argparse
 import os
 import re
 import sys
-import tomllib
 from pathlib import Path
 
+import tomllib
+
 IGNORED_DIRS = {".git", "target", "node_modules", "__pycache__", ".venv", ".lake"}
+ALLOWED_WORKSPACES = ["Cargo.toml", "contracts/cosmwasm/Cargo.toml"]
 WORKSPACE_RE = re.compile(r"^\s*\[workspace(?:\]|\.)", re.MULTILINE)
 
 
@@ -55,15 +57,18 @@ def main(argv: list[str] | None = None) -> int:
     repo_root = Path(args.repo_root).resolve()
 
     workspaces = find_workspaces(repo_root)
-    if len(workspaces) != 1 or workspaces[0] != "Cargo.toml":
+    if workspaces != ALLOWED_WORKSPACES:
         print(
-            f"::error::Violação da política de workspace único: encontrados {len(workspaces)} "
-            f"manifestos com [workspace]: {workspaces}. Esperado exatamente ['Cargo.toml'].",
+            f"::error::Violação da política de workspaces Cargo: encontrados {len(workspaces)} "
+            f"manifestos com [workspace]: {workspaces}. Esperado exatamente {ALLOWED_WORKSPACES}.",
             file=sys.stderr,
         )
         return 1
 
-    print("OK: exatamente 1 manifesto Cargo.toml com [workspace] na raiz do repositório.")
+    print(
+        f"OK: exatamente {len(ALLOWED_WORKSPACES)} manifestos Cargo.toml com [workspace] "
+        f"permitidos: {ALLOWED_WORKSPACES}."
+    )
     return 0
 
 

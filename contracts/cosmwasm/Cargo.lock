@@ -316,6 +316,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-cw-secp256k1"
+version = "0.1.0"
+
+[[package]]
 name = "arkhe-tee"
 version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc#19278761d4f84f319fc48601d936894675e31edc"
@@ -462,6 +466,7 @@ dependencies = [
  "ark-bn254",
  "ark-ec 0.5.0",
  "ark-ff 0.5.0",
+ "arkhe-cw-secp256k1",
  "blake3",
  "cosmwasm-schema",
  "cosmwasm-std",
@@ -751,7 +756,7 @@ dependencies = [
  "cosmwasm-core",
  "cosmwasm-crypto",
  "cosmwasm-derive",
- "derive_more 1.0.0",
+ "derive_more 1.0.0-beta.6",
  "hex",
  "rand_core 0.6.4",
  "rmp-serde",
@@ -1100,11 +1105,11 @@ dependencies = [
 
 [[package]]
 name = "derive_more"
-version = "1.0.0"
+version = "1.0.0-beta.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a9b99b9cbbe49445b21764dc0625032a89b145a2642e67603e1c936f5458d05"
+checksum = "f7abbfc297053be59290e3152f8cbcd52c8642e0728b69ee187d991d4c1af08d"
 dependencies = [
- "derive_more-impl 1.0.0",
+ "derive_more-impl 1.0.0-beta.6",
 ]
 
 [[package]]
@@ -1118,9 +1123,9 @@ dependencies = [
 
 [[package]]
 name = "derive_more-impl"
-version = "1.0.0"
+version = "1.0.0-beta.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb7330aeadfbe296029522e6c40f315320aba36fc43a5b3632f3795348f3bd22"
+checksum = "2bba3e9872d7c58ce7ef0fcf1844fcc3e23ef2a58377b50df35dd98e42a5726e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2370,13 +2375,17 @@ dependencies = [
  "ark-ec 0.5.0",
  "ark-ff 0.5.0",
  "ark-serialize 0.5.0",
+ "arkhe-cw-secp256k1",
  "arkhe-tee",
  "blake3",
+ "bn254-groth16-verifier",
  "cosmwasm-schema",
  "cosmwasm-std",
+ "cw-multi-test",
  "cw-storage-plus",
  "cw2",
  "ed25519-dalek",
+ "hex",
  "k256",
  "sha2 0.10.9",
  "thiserror 2.0.21",
@@ -2399,7 +2408,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.13.0",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -2525,6 +2534,7 @@ dependencies = [
 name = "receipt-anchor"
 version = "0.1.0"
 dependencies = [
+ "arkhe-cw-secp256k1",
  "cosmwasm-schema",
  "cosmwasm-std",
  "cw-multi-test",

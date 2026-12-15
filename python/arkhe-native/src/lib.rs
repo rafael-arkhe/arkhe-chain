@@ -13,7 +13,8 @@ use arkhe_metacognition::{
     compute_weights_hash as rust_compute_weights_hash, GateDecision as RustGateDecision, GateError,
     GatePolicy as RustGatePolicy, GateProposal as RustGateProposal, GateStateSnapshot,
     LedgerEntry as RustLedgerEntry, MetacognitiveGate as RustMetacognitiveGate, WeightPayload,
-    DEFAULT_ALLOWED_SCOPES, FORBIDDEN_AUTHORITY_TOKENS, REJECTED_AUTHORITY_VIOLATION,
+    WeightTensor, DEFAULT_ALLOWED_SCOPES, FORBIDDEN_AUTHORITY_TOKENS, REJECTED_AUTHORITY_VIOLATION,
+    REJECTED_UNVERIFIED_FORGETTING,
 };
 use arkhe_verify_core::attestation::{self, AttestationRecord};
 use arkhe_verify_core::mmr::{
@@ -634,19 +635,104 @@ fn extract_float_vec(obj: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
     Ok(values)
 }
 
-fn extract_tensor_vec(obj: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
+fn extract_nested_tensor(obj: &Bound<'_, PyAny>) -> PyResult<WeightTensor> {
+    if obj.is_instance_of::<PyBool>()
+        || obj.is_instance_of::<PyString>()
+        || obj.is_instance_of::<PyBytes>()
+    {
+        return Err(PyValueError::new_err(
+            "invalid weight data: scalar, str, bytes, or bool is not permitted",
+        ));
+    }
+
+    // Suporte direto a arrays NumPy ou objetos compatíveis com `.shape` + `.reshape((-1,)).tolist()`.
+    if let (Ok(shape_attr), Ok(reshape_fn)) = (obj.getattr("shape"), obj.getattr("reshape")) {
+        if let Ok(dtype_attr) = obj.getattr("dtype") {
+            if let Ok(kind_attr) = dtype_attr.getattr("kind") {
+                if let Ok(kind_str) = kind_attr.extract::<String>() {
+                    if kind_str == "b" {
+                        return Err(PyValueError::new_err(
+                            "invalid weight data: boolean elements are not permitted",
+                        ));
+                    }
+                }
+            }
+        }
+        let shape: Vec<usize> = shape_attr.extract().map_err(|_| {
+            PyValueError::new_err("invalid weight shape: expected sequence of non-negative ints")
+        })?;
+        let flat_arr = reshape_fn.call1(((-1i32,),))?;
+        let flat_list = flat_arr.call_method0("tolist")?;
+        let data = extract_float_vec(&flat_list)?;
+        return Ok(WeightTensor::with_shape(shape, data));
+    }
+
+    let items: Vec<Bound<'_, PyAny>> = obj
+        .try_iter()
+        .map_err(|_| PyValueError::new_err("invalid weight data: expected iterable of floats"))?
+        .collect::<PyResult<_>>()?;
+    if items.is_empty() {
+        return Ok(WeightTensor::with_shape(vec![0], Vec::new()));
+    }
+
+    // Se o primeiro elemento for iterável (e não str/bytes/bool), extrai recursivamente preservando shape.
+    let first = &items[0];
+    if !first.is_instance_of::<PyBool>()
+        && !first.is_instance_of::<PyString>()
+        && !first.is_instance_of::<PyBytes>()
+        && first.try_iter().is_ok()
+    {
+        let mut expected_sub_shape: Option<Vec<usize>> = None;
+        let mut flat_data = Vec::new();
+        for item in &items {
+            let sub = extract_nested_tensor(item)?;
+            match &expected_sub_shape {
+                None => expected_sub_shape = Some(sub.shape.clone()),
+                Some(prev) if prev != &sub.shape => {
+                    return Err(PyValueError::new_err(
+                        "invalid weight data: ragged nested sequences are not permitted",
+                    ));
+                }
+                _ => {}
+            }
+            flat_data.extend(sub.data);
+        }
+        let mut shape = vec![items.len()];
+        if let Some(sub_shape) = expected_sub_shape {
+            shape.extend(sub_shape);
+        }
+        return Ok(WeightTensor::with_shape(shape, flat_data));
+    }
+
+    let mut data = Vec::with_capacity(items.len());
+    for item in items {
+        if item.is_instance_of::<PyBool>() {
+            return Err(PyValueError::new_err(
+                "invalid weight data: boolean elements are not permitted",
+            ));
+        }
+        let val = item.extract::<f64>().map_err(|_| {
+            PyValueError::new_err("invalid weight data: non-numeric element encountered")
+        })?;
+        data.push(val);
+    }
+    Ok(WeightTensor::from_vec(data))
+}
+
+fn extract_tensor_vec(obj: &Bound<'_, PyAny>) -> PyResult<WeightTensor> {
     if let Ok(tup) = obj.downcast::<PyTuple>() {
         if tup.len() == 2 {
             let first = tup.get_item(0)?;
             let second = tup.get_item(1)?;
             if !first.is_instance_of::<PyString>() && !first.is_instance_of::<PyBytes>() {
-                if let Ok(_shape) = first.extract::<Vec<usize>>() {
-                    return extract_float_vec(&second);
+                if let Ok(shape) = first.extract::<Vec<usize>>() {
+                    let data = extract_float_vec(&second)?;
+                    return Ok(WeightTensor::with_shape(shape, data));
                 }
             }
         }
     }
-    extract_float_vec(obj)
+    extract_nested_tensor(obj)
 }
 
 fn extract_weight_payload(obj: &Bound<'_, PyAny>) -> PyResult<WeightPayload> {
@@ -671,7 +757,10 @@ fn extract_weight_payload(obj: &Bound<'_, PyAny>) -> PyResult<WeightPayload> {
         return Ok(WeightPayload::Map(map));
     }
     let tensor = extract_tensor_vec(obj)?;
-    Ok(WeightPayload::Vector(tensor))
+    Ok(WeightPayload::Vector {
+        shape: tensor.shape,
+        data: tensor.data,
+    })
 }
 
 fn extract_allowed_scopes(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<String>> {
@@ -1075,6 +1164,7 @@ impl PyMetacognitiveGate {
         weights_after = None,
         model_hash_before = None,
         target_scope = None,
+        verified_forgetting_estimate = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn evaluate_proposal(
@@ -1087,6 +1177,7 @@ impl PyMetacognitiveGate {
         weights_after: Option<&Bound<'_, PyAny>>,
         model_hash_before: Option<String>,
         target_scope: Option<String>,
+        verified_forgetting_estimate: Option<f64>,
     ) -> PyResult<PyGateDecision> {
         let wb = match weights_before {
             Some(w) if !w.is_none() => Some(extract_weight_payload(w)?),
@@ -1101,6 +1192,7 @@ impl PyMetacognitiveGate {
             delta_norm,
             budget_ratio,
             forgetting_estimate,
+            verified_forgetting_estimate,
             weights_before: wb,
             weights_after: wa,
             model_hash_before,
@@ -1386,6 +1478,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         PyTuple::new(py, DEFAULT_ALLOWED_SCOPES)?,
     )?;
     m.add("REJECTED_AUTHORITY_VIOLATION", REJECTED_AUTHORITY_VIOLATION)?;
+    m.add("REJECTED_UNVERIFIED_FORGETTING", REJECTED_UNVERIFIED_FORGETTING)?;
     m.add(
         "FORBIDDEN_AUTHORITY_TOKENS",
         PyTuple::new(py, FORBIDDEN_AUTHORITY_TOKENS)?,
