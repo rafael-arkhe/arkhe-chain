@@ -131,4 +131,57 @@ describe('C2paManifestDrawerComponent', () => {
     expect(document.activeElement).toBe(trigger);
     trigger.remove();
   });
+
+  it('never renders emerald trusted badge or verified icon for browser_jumbf_scan results even if manifestDetail claims trusted', () => {
+    store.c2paAVerified.set({
+      integrity: 'structural_only',
+      signature: 'not_checked_browser',
+      hard_binding: 'match',
+      trust: 'not_checked_cli_required',
+      source: 'browser_jumbf_scan',
+    });
+    store.c2paAManifestDetail.set(MANIFEST_A);
+    store.openInspector('A');
+
+    const fixture = TestBed.createComponent(C2paManifestDrawerComponent);
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const badge = el.querySelector('[data-testid="drawer-trust-badge"]') as HTMLElement | null;
+    const icon = el.querySelector('[data-testid="drawer-x509-status-icon"]') as HTMLElement | null;
+
+    expect(badge).toBeTruthy();
+    expect(badge?.textContent?.trim()).toBe('not_checked_cli_required');
+    expect(badge?.className).toContain('text-amber-300');
+    expect(badge?.className).not.toContain('text-emerald-300');
+    expect(icon?.classList.contains('text-emerald-400')).toBe(false);
+    expect(icon?.classList.contains('text-amber-400')).toBe(true);
+    expect(fixture.componentInstance.isCryptographicallyTrusted()).toBe(false);
+    expect(el.querySelector('[data-testid="drawer-claim-generator"]')?.textContent).toContain(
+      'Arkhe Audio SDK v23.0.1',
+    );
+  });
+
+  it('renders emerald trusted badge and verified icon only when cryptographically verified', () => {
+    store.c2paAVerified.set({
+      integrity: 'valid',
+      signature: 'valid',
+      hard_binding: 'match',
+      trust: 'trusted',
+    });
+    store.c2paAManifestDetail.set(MANIFEST_A);
+    store.openInspector('A');
+
+    const fixture = TestBed.createComponent(C2paManifestDrawerComponent);
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const badge = el.querySelector('[data-testid="drawer-trust-badge"]') as HTMLElement | null;
+    const icon = el.querySelector('[data-testid="drawer-x509-status-icon"]') as HTMLElement | null;
+
+    expect(badge?.textContent?.trim()).toBe('trusted');
+    expect(badge?.className).toContain('text-emerald-300');
+    expect(icon?.classList.contains('text-emerald-400')).toBe(true);
+    expect(fixture.componentInstance.isCryptographicallyTrusted()).toBe(true);
+  });
 });

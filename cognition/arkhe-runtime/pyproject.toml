@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "arkhe-runtime"
 version = "0.1.0"
-description = "Bounded cognitive cycle for the Arkhe runtime: perception, memory protection, high-level control modules, and AGI-N1 copilot client."
+description = "Bounded cognitive cycle for the Arkhe runtime: perception, memory protection, and high-level control modules."
 requires-python = ">=3.11,<3.14"
 dependencies = [
     "arkhe-native>=0.1,<0.2",
@@ -14,12 +14,6 @@ dependencies = [
     "numpy>=1.26",
 ]
 
-[project.optional-dependencies]
-agi-n1 = ["eth-account>=0.11.0"]
-
 [tool.setuptools.packages.find]
 include = ["arkhe_runtime*"]
-
-[tool.setuptools.package-data]
-arkhe_runtime = ["agi_n1_copilot/abi/*.json"]
 

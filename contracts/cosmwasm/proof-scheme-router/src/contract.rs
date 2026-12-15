@@ -934,10 +934,7 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(matches!(
-            err_high_s,
-            ContractError::InvalidTeeAttestation { ref reason } if reason.contains("low-s")
-        ));
+        assert!(matches!(err_high_s, ContractError::HighSSignature { .. }));
 
         // 4. Replay de assinatura TEE emitida para outro `chain_id` deve falhar fechado.
         let wrong_chain_tee = make_tee_envelope(
