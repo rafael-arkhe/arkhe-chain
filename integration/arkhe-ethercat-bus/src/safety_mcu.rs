@@ -134,8 +134,9 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
         let (frame, commands) = request
             .into_mcu_frame_and_commands()
             .map_err(SafetyMcuBusError::InvalidStepRequest)?;
+        let report = self.step_1khz_cycle(Some(&frame), &commands)?;
         self.last_requested = commands;
-        self.step_1khz_cycle(Some(&frame), &commands)
+        Ok(report)
     }
 
     /// Executa um ciclo autônomo de 1 kHz do daemon usando os últimos comandos conhecidos,

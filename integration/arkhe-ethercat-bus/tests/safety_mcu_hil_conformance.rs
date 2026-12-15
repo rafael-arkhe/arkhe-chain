@@ -361,3 +361,72 @@ fn hil_cg6_audit_ring_overflow_fails_closed_to_active_stop_and_preserves_oldest_
     assert_eq!(oldest_in_flash.frame.seq, 1);
     assert!(oldest_in_flash.verify(&mcu.mcu_verifying_key()));
 }
+
+#[test]
+fn hil_authorized_step_request_enforces_proceed_token_and_pre_pdo_clamps() {
+    use arkhe_ethercat_bus::AuthorizedStepRequest;
+
+    let mcu_key = SigningKey::from_bytes(&[0x51; 32]);
+    let gov_key = SigningKey::from_bytes(&[0x52; 32]);
+    let wrong_key = SigningKey::from_bytes(&[0x53; 32]);
+    let master = EtherCatMaster::new(InMemoryRedundantRing::new());
+    let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
+
+    let extreme_cmds = [JointCommand {
+        target_position_rad: 8.5,
+        target_velocity_rad_s: 75.0,
+        target_torque_nm: 500.0,
+        mode: OperationMode::CyclicSynchronousTorque,
+    }; DOF_COUNT];
+
+    // 1. Rejeita número incorreto de comandos articulares
+    let bad_len_token = ProceedToken::sign(&gov_key, [0x01; 32], [0x02; 32], 1, 0, 10_000);
+    let mut bad_len_req = AuthorizedStepRequest::from_proceed_token(1, bad_len_token, extreme_cmds);
+    bad_len_req.commands.pop();
+    assert!(matches!(
+        bridge.execute_authorized_step(&bad_len_req),
+        Err(SafetyMcuBusError::InvalidStepRequest(_))
+    ));
+
+    // 2. Rejeita assinatura vazia/inválida
+    let mut unsigned_req = AuthorizedStepRequest::from_proceed_token(
+        2,
+        ProceedToken::sign(&gov_key, [0x01; 32], [0x02; 32], 2, 0, 10_000),
+        extreme_cmds,
+    );
+    unsigned_req.signature_hex.clear();
+    assert!(matches!(
+        bridge.execute_authorized_step(&unsigned_req),
+        Err(SafetyMcuBusError::InvalidStepRequest(_))
+    ));
+
+    // 3. Rejeita token assinado por chave não autorizada (fora do AuthorizedActionExecutor)
+    let wrong_sig_req = AuthorizedStepRequest::from_proceed_token(
+        3,
+        ProceedToken::sign(&wrong_key, [0x01; 32], [0x02; 32], 3, 0, 10_000),
+        extreme_cmds,
+    );
+    assert!(matches!(
+        bridge.execute_authorized_step(&wrong_sig_req),
+        Err(SafetyMcuBusError::McuRejected(_))
+    ));
+
+    // 4. Aceita token Ed25519 válido e aplica clamps pré-PDO em todos os 33 DOFs
+    let valid_req = AuthorizedStepRequest::from_proceed_token(
+        4,
+        ProceedToken::sign(&gov_key, [0x01; 32], [0x02; 32], 4, 0, 10_000),
+        extreme_cmds,
+    );
+    let report = bridge
+        .execute_authorized_step(&valid_req)
+        .expect("AuthorizedStepRequest válido deve ser aceito e clampeado pré-PDO");
+    assert_eq!(report.mcu_outcome.clamped_joints_count, DOF_COUNT);
+    assert_eq!(report.mcu_outcome.stage, WatchdogStage::Nominal);
+    let limits = bridge.mcu().joint_limits();
+    for i in 0..DOF_COUNT {
+        assert!(report.clamped_commands[i].was_clamped);
+        assert!(report.clamped_commands[i].torque_nm <= limits[i].max_torque_nm());
+        assert!(report.clamped_commands[i].velocity_radps <= limits[i].max_velocity_radps());
+        assert!(report.clamped_commands[i].position_rad <= limits[i].max_position_rad());
+    }
+}

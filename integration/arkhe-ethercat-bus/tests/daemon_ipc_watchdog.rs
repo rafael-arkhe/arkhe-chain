@@ -9,9 +9,11 @@
 use arkhe_barrier::container::{ContainerIsolationSpec, IpcMediation};
 use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, QUALIFICATION_VECTORS};
 use arkhe_ethercat_bus::{
-    AuthorizationRequest, Cia402State, DaemonConfig, EtherCatDaemonHandle, IpcRequest, IpcResponse,
-    TransportMode, EXPECTED_RING_WKC,
+    AuthorizationRequest, AuthorizedStepRequest, Cia402State, DaemonConfig, DaemonError,
+    EtherCatDaemonHandle, IpcRequest, IpcResponse, JointCommand, OperationMode, TransportMode,
+    DOF_COUNT, EXPECTED_RING_WKC,
 };
+use arkhe_safety_mcu::ProceedToken;
 use ed25519_dalek::SigningKey;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -19,7 +21,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn build_signed_auth(
     socket_path: &Path,
@@ -175,7 +177,7 @@ fn client_disconnect_triggers_watchdog_sto_and_requires_reconciliation() {
     let verifying_key = signing_key.verifying_key().to_bytes();
 
     let mut cfg = DaemonConfig::simulation(sock.clone(), verifying_key);
-    cfg.watchdog_timeout_ms = 500;
+    cfg.cycle_period_us = 100;
     let daemon = EtherCatDaemonHandle::spawn(cfg).unwrap();
 
     // Cliente 1 conecta, autoriza e energiza os 33 drives
@@ -198,32 +200,41 @@ fn client_disconnect_triggers_watchdog_sto_and_requires_reconciliation() {
         // Simula queda/morte abrupta do cliente fechando o socket sem desenergizar
     }
 
-    // Aguarda um intervalo curto de ciclo RT para o watchdog acionar STO
-    thread::sleep(Duration::from_millis(60));
-
-    // Cliente 2 (operador/monitor) inspeciona o estado do daemon
+    // Aguarda escalação hierárquica do SafetyMcu (10 ms ActiveStop -> 500 ms GuidedFalling -> 2000 ms DeEnergized)
     let mut observer = UnixStream::connect(&sock).unwrap();
-    match send_req(&mut observer, &IpcRequest::GetSnapshot) {
-        IpcResponse::Telemetry { telemetry } => {
-            assert!(!telemetry.energized, "watchdog deve desenergizar os drives");
-            assert!(
-                !telemetry.barrier_permitted,
-                "watchdog deve revogar a concessão da barreira"
-            );
-            assert!(
-                telemetry.pending_reconciliations >= 1,
-                "watchdog deve registrar PreemptedUncertain pendente de reconciliação"
-            );
-            assert!(
-                telemetry
-                    .joints
-                    .iter()
-                    .all(|j| j.state == Cia402State::SwitchOnDisabled && j.state.is_safe_state()),
-                "todos os 33 drives devem estar em STO (SwitchOnDisabled)"
-            );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let final_telemetry = loop {
+        match send_req(&mut observer, &IpcRequest::GetSnapshot) {
+            IpcResponse::Telemetry { telemetry } => {
+                if telemetry.watchdog_stage == "DE_ENERGIZED" && !telemetry.energized {
+                    break telemetry;
+                }
+            }
+            other => panic!("esperado Telemetry pós-watchdog, obtido {other:?}"),
         }
-        other => panic!("esperado Telemetry pós-watchdog, obtido {other:?}"),
-    }
+        assert!(
+            Instant::now() < deadline,
+            "timeout aguardando escalação do watchdog até DeEnergized"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
+
+    assert!(!final_telemetry.energized, "watchdog deve desenergizar os drives");
+    assert!(
+        !final_telemetry.barrier_permitted,
+        "watchdog deve revogar a concessão da barreira"
+    );
+    assert!(
+        final_telemetry.pending_reconciliations >= 1,
+        "watchdog deve registrar PreemptedUncertain pendente de reconciliação"
+    );
+    assert!(
+        final_telemetry
+            .joints
+            .iter()
+            .all(|j| j.state == Cia402State::SwitchOnDisabled && j.state.is_safe_state()),
+        "todos os 33 drives devem estar em STO (SwitchOnDisabled)"
+    );
 
     // Reautorização antes de reconciliação explícita deve ser bloqueada
     let auth_retry = build_signed_auth(&sock, &signing_key, 5_100, 20_000);
@@ -264,7 +275,7 @@ fn client_heartbeat_stall_triggers_watchdog_sto() {
     let verifying_key = signing_key.verifying_key().to_bytes();
 
     let mut cfg = DaemonConfig::simulation(sock.clone(), verifying_key);
-    cfg.watchdog_timeout_ms = 50;
+    cfg.cycle_period_us = 150;
     let daemon = EtherCatDaemonHandle::spawn(cfg).unwrap();
 
     let mut client = UnixStream::connect(&sock).unwrap();
@@ -279,17 +290,141 @@ fn client_heartbeat_stall_triggers_watchdog_sto() {
         IpcResponse::Authorized { .. }
     ));
 
-    // Cliente fica congelado (socket aberto, sem enviar passos ou heartbeats) além do watchdog
-    thread::sleep(Duration::from_millis(120));
-
-    match send_req(&mut client, &IpcRequest::GetSnapshot) {
-        IpcResponse::Telemetry { telemetry } => {
-            assert!(!telemetry.energized);
-            assert!(!telemetry.barrier_permitted);
-            assert!(telemetry.pending_reconciliations >= 1);
-            assert!(telemetry.joints.iter().all(|j| j.state.is_safe_state()));
+    // Cliente fica congelado (sem enviar passos ou heartbeats); GetSnapshot apenas observa
+    // a escalação hierárquica 10 ms ActiveStop -> 500 ms GuidedFalling -> 2000 ms DeEnergized.
+    let mut observed_stages: Vec<String> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let final_telemetry = loop {
+        match send_req(&mut client, &IpcRequest::GetSnapshot) {
+            IpcResponse::Telemetry { telemetry } => {
+                if observed_stages.last().map(String::as_str)
+                    != Some(telemetry.watchdog_stage.as_str())
+                {
+                    observed_stages.push(telemetry.watchdog_stage.clone());
+                }
+                if telemetry.watchdog_stage == "DE_ENERGIZED" && !telemetry.energized {
+                    break telemetry;
+                }
+            }
+            other => panic!("esperado Telemetry após stall de heartbeat, obtido {other:?}"),
         }
-        other => panic!("esperado Telemetry após stall de heartbeat, obtido {other:?}"),
+        assert!(
+            Instant::now() < deadline,
+            "timeout aguardando escalação hierárquica do watchdog (estágios observados: {observed_stages:?})"
+        );
+        thread::sleep(Duration::from_millis(2));
+    };
+
+    assert!(
+        observed_stages.iter().any(|s| s == "ACTIVE_STOP"),
+        "deve passar por ACTIVE_STOP (10 ms) antes de desenergizar; observado: {observed_stages:?}"
+    );
+    assert!(
+        observed_stages.iter().any(|s| s == "GUIDED_FALLING"),
+        "deve passar por GUIDED_FALLING (500 ms) antes de desenergizar; observado: {observed_stages:?}"
+    );
+    assert_eq!(
+        observed_stages.last().map(String::as_str),
+        Some("DE_ENERGIZED")
+    );
+    assert!(!final_telemetry.energized);
+    assert!(!final_telemetry.barrier_permitted);
+    assert!(final_telemetry.pending_reconciliations >= 1);
+    assert!(final_telemetry.joints.iter().all(|j| j.state.is_safe_state()));
+
+    daemon.shutdown();
+}
+
+#[test]
+fn realtime_scheduling_fails_closed_without_privileges() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("rt_fail_closed.sock");
+    let signing_key = SigningKey::from_bytes(&[83u8; 32]);
+    let verifying_key = signing_key.verifying_key().to_bytes();
+
+    let mut cfg = DaemonConfig::simulation(sock, verifying_key);
+    cfg.realtime = true;
+
+    let err = match EtherCatDaemonHandle::spawn(cfg) {
+        Ok(handle) => {
+            handle.shutdown();
+            panic!("sched_setscheduler deve falhar explicitamente (fail-closed) sem CAP_SYS_NICE");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, DaemonError::RealtimeScheduling(_)),
+        "esperado DaemonError::RealtimeScheduling, obtido {err:?}"
+    );
+}
+
+#[test]
+fn step_action_requires_signed_authorized_request_and_applies_pre_pwm_clamps() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("step_action.sock");
+    let signing_key = SigningKey::from_bytes(&[84u8; 32]);
+    let wrong_key = SigningKey::from_bytes(&[86u8; 32]);
+    let verifying_key = signing_key.verifying_key().to_bytes();
+
+    let mut cfg = DaemonConfig::simulation(sock.clone(), verifying_key);
+    cfg.cycle_period_us = 2_000;
+    let daemon = EtherCatDaemonHandle::spawn(cfg).unwrap();
+
+    let mut client = UnixStream::connect(&sock).unwrap();
+    let auth = build_signed_auth(&sock, &signing_key, 5_000, 20_000);
+    assert!(matches!(
+        send_req(
+            &mut client,
+            &IpcRequest::Authorize {
+                payload: Box::new(auth),
+            }
+        ),
+        IpcResponse::Authorized { .. }
+    ));
+
+    let extreme_cmds = [JointCommand {
+        target_position_rad: 9.0,
+        target_velocity_rad_s: 80.0,
+        target_torque_nm: 600.0,
+        mode: OperationMode::CyclicSynchronousTorque,
+    }; DOF_COUNT];
+
+    // 1. Rejeita StepAction assinado por chave desconhecida
+    let wrong_req = AuthorizedStepRequest::from_proceed_token(
+        1,
+        ProceedToken::sign(&wrong_key, [0xAA; 32], [0xBB; 32], 1, 0, 10_000),
+        extreme_cmds,
+    );
+    match send_req(
+        &mut client,
+        &IpcRequest::StepAction {
+            request: Box::new(wrong_req),
+        },
+    ) {
+        IpcResponse::Error { code, .. } => assert_eq!(code, "unauthorized_step_action"),
+        other => panic!("StepAction com chave inválida deve ser rejeitado, obtido {other:?}"),
+    }
+
+    // 2. Aceita StepAction com ProceedToken válido assinado pela chave verificadora do daemon
+    let valid_req = AuthorizedStepRequest::from_proceed_token(
+        2,
+        ProceedToken::sign(&signing_key, [0xAA; 32], [0xBB; 32], 2, 0, 10_000),
+        extreme_cmds,
+    );
+    match send_req(
+        &mut client,
+        &IpcRequest::StepAction {
+            request: Box::new(valid_req),
+        },
+    ) {
+        IpcResponse::Telemetry { telemetry } => {
+            assert_eq!(telemetry.watchdog_stage, "NOMINAL");
+            assert!(telemetry.energized);
+        }
+        other => panic!("StepAction válido deveria ser aceito e clampeado, obtido {other:?}"),
     }
 
     daemon.shutdown();

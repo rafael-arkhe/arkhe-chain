@@ -565,14 +565,178 @@ impl Drop for EtherCrabPort {
     }
 }
 
-/// Transporte real de anel redundante EtherCAT baseado em `ethercrab 0.7.1`,
-/// operando interfaces Ethernet Linux com tabela fixa de station alias (`configured_address -> JointId`),
-/// reconciliação real de Working Counter (WKC) e leitura real de Distributed Clocks.
+/// Par redundante (porta primária e secundária) de um grupo lógico EtherCAT (18 ou 15 DOF).
+struct EtherCrabGroupPair {
+    group: ActuatorGroup,
+    primary: EtherCrabPort,
+    secondary: EtherCrabPort,
+}
+
+impl EtherCrabGroupPair {
+    fn shutdown_with_runtime(&mut self, runtime: &tokio::runtime::Runtime) {
+        self.primary.shutdown_with_runtime(runtime);
+        self.secondary.shutdown_with_runtime(runtime);
+    }
+
+    fn write_outputs(&self, wire_rx_scratch: &[u8; RX_PDO_BYTES * DOF_COUNT]) {
+        for port in [&self.primary, &self.secondary] {
+            for (slot_idx, subdevice) in port
+                .group
+                .iter(port.maindevice)
+                .enumerate()
+                .take(ETHERCRAB_MAX_GROUP_SUBDEVICES)
+            {
+                let Some(joint) = port.slot_joints[slot_idx] else {
+                    continue;
+                };
+                let mut outputs = subdevice.outputs_raw_mut();
+                let start = joint.index() * RX_PDO_BYTES;
+                let copy_len = outputs.len().min(RX_PDO_BYTES);
+                outputs[..copy_len].copy_from_slice(&wire_rx_scratch[start..start + copy_len]);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_and_reconcile(
+        &self,
+        primary_res: Result<
+            Result<
+                ethercrab::TxRxResponse<ETHERCRAB_MAX_GROUP_SUBDEVICES, Option<u64>>,
+                ethercrab::error::Error,
+            >,
+            tokio::time::error::Elapsed,
+        >,
+        secondary_res: Result<
+            Result<
+                ethercrab::TxRxResponse<ETHERCRAB_MAX_GROUP_SUBDEVICES, Option<u64>>,
+                ethercrab::error::Error,
+            >,
+            tokio::time::error::Elapsed,
+        >,
+        wire_tx_scratch: &mut [u8; TX_PDO_BYTES * DOF_COUNT],
+        rx_feedback: &mut [TxPdo; DOF_COUNT],
+        dc_offset_ns: i64,
+    ) -> (GroupRingCycleReport, Option<u64>) {
+        let mut served = [false; DOF_COUNT];
+        let mut primary_served_count = 0usize;
+        let mut primary_wkc = 0u16;
+        let mut secondary_wkc = 0u16;
+        let mut measured_dc_time: Option<u64> = None;
+        let mut timed_out_ports = 0u8;
+
+        match primary_res {
+            Ok(Ok(resp)) => {
+                primary_wkc = resp.working_counter;
+                measured_dc_time = resp.extra;
+                for (slot_idx, subdevice) in self
+                    .primary
+                    .group
+                    .iter(self.primary.maindevice)
+                    .enumerate()
+                    .take(ETHERCRAB_MAX_GROUP_SUBDEVICES)
+                {
+                    let Some(joint) = self.primary.slot_joints[slot_idx] else {
+                        continue;
+                    };
+                    let joint_idx = joint.index();
+                    let is_op = resp
+                        .subdevice_states
+                        .get(slot_idx)
+                        .is_some_and(|s| *s == SubDeviceState::Op);
+                    if !is_op {
+                        continue;
+                    }
+                    let inputs = subdevice.inputs_raw();
+                    if inputs.len() >= TX_PDO_BYTES {
+                        let tx_start = joint_idx * TX_PDO_BYTES;
+                        wire_tx_scratch[tx_start..tx_start + TX_PDO_BYTES]
+                            .copy_from_slice(&inputs[..TX_PDO_BYTES]);
+                        if let Ok(decoded) = TxPdo::unpack_from_slice(
+                            &wire_tx_scratch[tx_start..tx_start + TX_PDO_BYTES],
+                        ) {
+                            rx_feedback[joint_idx] = decoded;
+                            served[joint_idx] = true;
+                            primary_served_count += 1;
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                timed_out_ports = timed_out_ports.saturating_add(1);
+            }
+            Ok(Err(_)) => {}
+        }
+
+        match secondary_res {
+            Ok(Ok(resp)) => {
+                secondary_wkc = resp.working_counter;
+                if measured_dc_time.is_none() {
+                    measured_dc_time = resp.extra;
+                }
+                for (slot_idx, subdevice) in self
+                    .secondary
+                    .group
+                    .iter(self.secondary.maindevice)
+                    .enumerate()
+                    .take(ETHERCRAB_MAX_GROUP_SUBDEVICES)
+                {
+                    let Some(joint) = self.secondary.slot_joints[slot_idx] else {
+                        continue;
+                    };
+                    let joint_idx = joint.index();
+                    if served[joint_idx] {
+                        continue;
+                    }
+                    let is_op = resp
+                        .subdevice_states
+                        .get(slot_idx)
+                        .is_some_and(|s| *s == SubDeviceState::Op);
+                    if !is_op {
+                        continue;
+                    }
+                    let inputs = subdevice.inputs_raw();
+                    if inputs.len() >= TX_PDO_BYTES {
+                        let tx_start = joint_idx * TX_PDO_BYTES;
+                        wire_tx_scratch[tx_start..tx_start + TX_PDO_BYTES]
+                            .copy_from_slice(&inputs[..TX_PDO_BYTES]);
+                        if let Ok(decoded) = TxPdo::unpack_from_slice(
+                            &wire_tx_scratch[tx_start..tx_start + TX_PDO_BYTES],
+                        ) {
+                            rx_feedback[joint_idx] = decoded;
+                            served[joint_idx] = true;
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                timed_out_ports = timed_out_ports.saturating_add(1);
+            }
+            Ok(Err(_)) => {}
+        }
+
+        let served_count = served.iter().filter(|&&ok| ok).count();
+        let report = reconcile_group_ring_cycle(
+            self.group,
+            primary_wkc,
+            secondary_wkc,
+            served_count,
+            primary_served_count,
+            dc_offset_ns,
+            timed_out_ports,
+        );
+        (report, measured_dc_time)
+    }
+}
+
+/// Transporte real de anel redundante EtherCAT em grupos duplos baseado em `ethercrab 0.7.1`,
+/// gerenciando `upper_primary/upper_secondary` (18 DOF) e `lower_primary/lower_secondary` (15 DOF)
+/// sobre um único executor `tokio` de thread única com timeout explícito de 600 µs por porta.
 pub struct EtherCrabRedundantRing {
     config: EtherCrabHardwareConfig,
     runtime: tokio::runtime::Runtime,
-    primary: EtherCrabPort,
-    secondary: EtherCrabPort,
+    upper: EtherCrabGroupPair,
+    lower: EtherCrabGroupPair,
     wire_rx_scratch: [u8; RX_PDO_BYTES * DOF_COUNT],
     wire_tx_scratch: [u8; TX_PDO_BYTES * DOF_COUNT],
     last_health: RingHealth,
@@ -581,14 +745,15 @@ pub struct EtherCrabRedundantRing {
 
 impl Drop for EtherCrabRedundantRing {
     fn drop(&mut self) {
-        self.primary.shutdown_with_runtime(&self.runtime);
-        self.secondary.shutdown_with_runtime(&self.runtime);
+        self.upper.shutdown_with_runtime(&self.runtime);
+        self.lower.shutdown_with_runtime(&self.runtime);
     }
 }
 
 impl EtherCrabRedundantRing {
-    /// Inicializa o mestre EtherCrab nas interfaces configuradas, descobre os subdispositivos
-    /// mapeando cada escravo via `StationAliasTable` e transita para o estado AL `Operational`.
+    /// Inicializa o mestre EtherCrab nos dois pares lógicos de interfaces (`upper` 18 DOF e
+    /// `lower` 15 DOF) sobre um único executor `tokio::runtime::Builder::new_current_thread()`,
+    /// carregando a tabela fixa de station alias na inicialização dos grupos.
     pub fn connect(config: EtherCrabHardwareConfig) -> Result<Self, EtherCrabTransportError> {
         let ifaces = [
             ("upper_primary", config.upper_primary_interface.as_str()),
@@ -614,34 +779,54 @@ impl EtherCrabRedundantRing {
             }
         }
 
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("arkhe-ethercrab-io")
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(EtherCrabTransportError::RuntimeInit)?;
 
         let alias_table = StationAliasTable::from_actuator_map(&ActuatorMap::humanoid_33dof());
-        let primary = Self::init_port(
+        let upper_primary = Self::init_port(
             &runtime,
             &config.upper_primary_interface,
             &config,
             ActuatorGroup::UpperBody,
             &alias_table,
         )?;
-        let secondary = Self::init_port(
+        let upper_secondary = Self::init_port(
             &runtime,
             &config.upper_secondary_interface,
             &config,
             ActuatorGroup::UpperBody,
             &alias_table,
         )?;
+        let lower_primary = Self::init_port(
+            &runtime,
+            &config.lower_primary_interface,
+            &config,
+            ActuatorGroup::LowerBody,
+            &alias_table,
+        )?;
+        let lower_secondary = Self::init_port(
+            &runtime,
+            &config.lower_secondary_interface,
+            &config,
+            ActuatorGroup::LowerBody,
+            &alias_table,
+        )?;
 
         Ok(Self {
             config,
             runtime,
-            primary,
-            secondary,
+            upper: EtherCrabGroupPair {
+                group: ActuatorGroup::UpperBody,
+                primary: upper_primary,
+                secondary: upper_secondary,
+            },
+            lower: EtherCrabGroupPair {
+                group: ActuatorGroup::LowerBody,
+                primary: lower_primary,
+                secondary: lower_secondary,
+            },
             wire_rx_scratch: [0u8; RX_PDO_BYTES * DOF_COUNT],
             wire_tx_scratch: [0u8; TX_PDO_BYTES * DOF_COUNT],
             last_health: RingHealth::Healthy,
@@ -737,9 +922,15 @@ impl EtherCrabRedundantRing {
         &self.config
     }
 
-    /// Nomes das interfaces Linux vinculadas `(primária, secundária)`.
-    pub fn interfaces(&self) -> (&str, &str) {
-        (&self.primary.interface, &self.secondary.interface)
+    /// Nomes das quatro interfaces Linux vinculadas
+    /// `(upper_primary, upper_secondary, lower_primary, lower_secondary)`.
+    pub fn interfaces(&self) -> (&str, &str, &str, &str) {
+        (
+            &self.upper.primary.interface,
+            &self.upper.secondary.interface,
+            &self.lower.primary.interface,
+            &self.lower.secondary.interface,
+        )
     }
 
     fn compute_measured_dc_offset_ns(&mut self, dc_system_time: Option<u64>) -> i64 {
@@ -771,149 +962,51 @@ impl RedundantRingTransport for EtherCrabRedundantRing {
             cmd.pack_to_slice_unchecked(&mut self.wire_rx_scratch[start..start + RX_PDO_BYTES]);
         }
 
-        // 2. Escreve saídas PDI na porta primária usando tabela fixa de station alias.
-        for (slot_idx, subdevice) in self
-            .primary
-            .group
-            .iter(self.primary.maindevice)
-            .enumerate()
-            .take(ETHERCRAB_MAX_GROUP_SUBDEVICES)
-        {
-            let Some(joint) = self.primary.slot_joints[slot_idx] else {
-                continue;
-            };
-            let mut outputs = subdevice.outputs_raw_mut();
-            let start = joint.index() * RX_PDO_BYTES;
-            let copy_len = outputs.len().min(RX_PDO_BYTES);
-            outputs[..copy_len].copy_from_slice(&self.wire_rx_scratch[start..start + copy_len]);
-        }
+        // 2. Escreve saídas PDI nos dois grupos (18 DOF upper e 15 DOF lower) via station alias.
+        self.upper.write_outputs(&self.wire_rx_scratch);
+        self.lower.write_outputs(&self.wire_rx_scratch);
 
-        // 3. Escreve saídas PDI na porta secundária usando tabela fixa de station alias.
-        for (slot_idx, subdevice) in self
-            .secondary
-            .group
-            .iter(self.secondary.maindevice)
-            .enumerate()
-            .take(ETHERCRAB_MAX_GROUP_SUBDEVICES)
-        {
-            let Some(joint) = self.secondary.slot_joints[slot_idx] else {
-                continue;
-            };
-            let mut outputs = subdevice.outputs_raw_mut();
-            let start = joint.index() * RX_PDO_BYTES;
-            let copy_len = outputs.len().min(RX_PDO_BYTES);
-            outputs[..copy_len].copy_from_slice(&self.wire_rx_scratch[start..start + copy_len]);
-        }
+        // 3. Dispara troca paralela nos dois pares de portas com timeout explícito de 600 µs.
+        let pdu_timeout = Duration::from_micros(self.config.pdu_timeout_us);
+        let up_group = &self.upper.primary.group;
+        let up_md = self.upper.primary.maindevice;
+        let us_group = &self.upper.secondary.group;
+        let us_md = self.upper.secondary.maindevice;
+        let lp_group = &self.lower.primary.group;
+        let lp_md = self.lower.primary.maindevice;
+        let ls_group = &self.lower.secondary.group;
+        let ls_md = self.lower.secondary.maindevice;
 
-        // 4. Dispara troca simultânea nas duas portas com leitura real de DC system time.
-        let primary_group = &self.primary.group;
-        let primary_md = self.primary.maindevice;
-        let secondary_group = &self.secondary.group;
-        let secondary_md = self.secondary.maindevice;
-
-        let (primary_res, secondary_res) = self.runtime.block_on(async {
+        let (up_res, us_res, lp_res, ls_res) = self.runtime.block_on(async {
             tokio::join!(
-                primary_group.tx_rx_sync_system_time(primary_md),
-                secondary_group.tx_rx_sync_system_time(secondary_md)
+                tokio::time::timeout(pdu_timeout, up_group.tx_rx_sync_system_time(up_md)),
+                tokio::time::timeout(pdu_timeout, us_group.tx_rx_sync_system_time(us_md)),
+                tokio::time::timeout(pdu_timeout, lp_group.tx_rx_sync_system_time(lp_md)),
+                tokio::time::timeout(pdu_timeout, ls_group.tx_rx_sync_system_time(ls_md)),
             )
         });
 
-        let mut served = [false; DOF_COUNT];
-        let mut primary_served_count = 0usize;
-        let mut primary_wkc = 0u16;
-        let mut secondary_wkc = 0u16;
-        let mut measured_dc_time: Option<u64> = None;
-
-        // 5. Decodifica TxPDO reais dos escravos alcançáveis pela porta primária via station alias.
-        if let Ok(resp) = primary_res {
-            primary_wkc = resp.working_counter;
-            measured_dc_time = resp.extra;
-            for (slot_idx, subdevice) in self
-                .primary
-                .group
-                .iter(self.primary.maindevice)
-                .enumerate()
-                .take(ETHERCRAB_MAX_GROUP_SUBDEVICES)
-            {
-                let Some(joint) = self.primary.slot_joints[slot_idx] else {
-                    continue;
-                };
-                let joint_idx = joint.index();
-                let is_op = resp
-                    .subdevice_states
-                    .get(slot_idx)
-                    .is_some_and(|s| *s == SubDeviceState::Op);
-                if !is_op {
-                    continue;
-                }
-                let inputs = subdevice.inputs_raw();
-                if inputs.len() >= TX_PDO_BYTES {
-                    let tx_start = joint_idx * TX_PDO_BYTES;
-                    self.wire_tx_scratch[tx_start..tx_start + TX_PDO_BYTES]
-                        .copy_from_slice(&inputs[..TX_PDO_BYTES]);
-                    if let Ok(decoded) = TxPdo::unpack_from_slice(
-                        &self.wire_tx_scratch[tx_start..tx_start + TX_PDO_BYTES],
-                    ) {
-                        rx_feedback[joint_idx] = decoded;
-                        served[joint_idx] = true;
-                        primary_served_count += 1;
-                    }
-                }
-            }
-        }
-
-        // 6. Reconcilia no mesmo ciclo os escravos faltantes pela porta secundária via station alias.
-        if let Ok(resp) = secondary_res {
-            secondary_wkc = resp.working_counter;
-            if measured_dc_time.is_none() {
-                measured_dc_time = resp.extra;
-            }
-            for (slot_idx, subdevice) in self
-                .secondary
-                .group
-                .iter(self.secondary.maindevice)
-                .enumerate()
-                .take(ETHERCRAB_MAX_GROUP_SUBDEVICES)
-            {
-                let Some(joint) = self.secondary.slot_joints[slot_idx] else {
-                    continue;
-                };
-                let joint_idx = joint.index();
-                if served[joint_idx] {
-                    continue;
-                }
-                let is_op = resp
-                    .subdevice_states
-                    .get(slot_idx)
-                    .is_some_and(|s| *s == SubDeviceState::Op);
-                if !is_op {
-                    continue;
-                }
-                let inputs = subdevice.inputs_raw();
-                if inputs.len() >= TX_PDO_BYTES {
-                    let tx_start = joint_idx * TX_PDO_BYTES;
-                    self.wire_tx_scratch[tx_start..tx_start + TX_PDO_BYTES]
-                        .copy_from_slice(&inputs[..TX_PDO_BYTES]);
-                    if let Ok(decoded) = TxPdo::unpack_from_slice(
-                        &self.wire_tx_scratch[tx_start..tx_start + TX_PDO_BYTES],
-                    ) {
-                        rx_feedback[joint_idx] = decoded;
-                        served[joint_idx] = true;
-                    }
-                }
-            }
-        }
-
-        let served_count = served.iter().filter(|&&ok| ok).count();
-        let dc_offset_ns = self.compute_measured_dc_offset_ns(measured_dc_time);
-        let report = reconcile_ring_cycle(
-            cycle_seq,
-            primary_wkc,
-            secondary_wkc,
-            served_count,
-            primary_served_count,
-            dc_offset_ns,
+        // 4. Decodifica TxPDO reais e reconcilia WKC de forma independente para cada grupo.
+        let (mut upper_report, upper_dc) = self.upper.decode_and_reconcile(
+            up_res,
+            us_res,
+            &mut self.wire_tx_scratch,
+            rx_feedback,
+            0,
         );
+        let (mut lower_report, lower_dc) = self.lower.decode_and_reconcile(
+            lp_res,
+            ls_res,
+            &mut self.wire_tx_scratch,
+            rx_feedback,
+            0,
+        );
+
+        let dc_offset_ns = self.compute_measured_dc_offset_ns(upper_dc.or(lower_dc));
+        upper_report.dc_offset_ns = dc_offset_ns;
+        lower_report.dc_offset_ns = dc_offset_ns;
+
+        let report = reconcile_dual_group_ring_cycle(cycle_seq, upper_report, lower_report);
         self.last_health = report.health;
         report
     }
@@ -922,22 +1015,26 @@ impl RedundantRingTransport for EtherCrabRedundantRing {
         let target_joint = request.address.joint;
         let index = request.address.index;
         let subindex = request.address.subindex;
+        let pair = match target_joint.group() {
+            ActuatorGroup::UpperBody => &self.upper,
+            ActuatorGroup::LowerBody => &self.lower,
+        };
 
-        let subdevice_opt = self
+        let subdevice_opt = pair
             .primary
             .slot_joints
             .iter()
             .position(|j| *j == Some(target_joint))
-            .and_then(|slot_idx| self.primary.group.subdevice(self.primary.maindevice, slot_idx).ok())
+            .and_then(|slot_idx| pair.primary.group.subdevice(pair.primary.maindevice, slot_idx).ok())
             .or_else(|| {
-                self.secondary
+                pair.secondary
                     .slot_joints
                     .iter()
                     .position(|j| *j == Some(target_joint))
                     .and_then(|slot_idx| {
-                        self.secondary
+                        pair.secondary
                             .group
-                            .subdevice(self.secondary.maindevice, slot_idx)
+                            .subdevice(pair.secondary.maindevice, slot_idx)
                             .ok()
                     })
             });
@@ -1537,9 +1634,29 @@ mod tests {
             "arkhe_nonexistent_lp2",
             "arkhe_nonexistent_ls3",
         );
+        assert_eq!(nonexistent.pdu_timeout_us, 600);
+        assert_eq!(nonexistent.ethercrab_timeouts().pdu, Duration::from_micros(600));
         assert!(matches!(
             EtherCrabRedundantRing::connect(nonexistent),
             Err(EtherCrabTransportError::InterfaceBind { .. })
         ));
+    }
+
+    #[test]
+    fn single_thread_tokio_enforces_600us_pdu_timeout() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let timeout = Duration::from_micros(DEFAULT_PDU_TIMEOUT_US);
+        let started = std::time::Instant::now();
+        let res = rt.block_on(async {
+            tokio::time::timeout(timeout, std::future::pending::<()>()).await
+        });
+        assert!(res.is_err(), "future pendente deve expirar em 600 µs");
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "timeout de 600 µs não deve bloquear o laço de tempo real"
+        );
     }
 }
