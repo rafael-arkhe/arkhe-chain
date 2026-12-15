@@ -369,9 +369,10 @@ impl SafetyPlane {
                 }
             }
             SafetyCommand::Heartbeat => {
-                if self.estop == HardwareEStopState::Tripped || self.de_energized_latch {
-                    self.stage = WatchdogStage::DeEnergized;
-                } else if self.audit_ring_full_latch {
+                if self.estop == HardwareEStopState::Tripped
+                    || self.de_energized_latch
+                    || self.audit_ring_full_latch
+                {
                     self.stage = WatchdogStage::DeEnergized;
                 } else {
                     self.stage = WatchdogStage::Nominal;
@@ -501,8 +502,8 @@ impl SafetyPlane33Dof {
     ) -> Result<usize, SafetyRejection> {
         if self.core.estop_state() == HardwareEStopState::Tripped {
             self.core.stage = WatchdogStage::DeEnergized;
-            for i in 0..DOF_COUNT {
-                out[i] = ClampedJointCommand {
+            for (i, slot) in out.iter_mut().enumerate().take(DOF_COUNT) {
+                *slot = ClampedJointCommand {
                     joint_index: i as u8,
                     torque_nm: 0.0,
                     velocity_radps: 0.0,

@@ -483,6 +483,9 @@ mod tests {
             mcu_key,
             gov_key.verifying_key(),
         );
+        assert_eq!(mcu.stage(), WatchdogStage::DeEnergized);
+        assert!(!mcu.is_contactor_energized());
+        mcu.physical_key_reset_estop();
         let gate = test_gate();
         let mut bridge = CanFdMcuContainmentBridge::new(gate, gov_key, 500);
 
@@ -541,6 +544,7 @@ mod tests {
             mcu_key,
             gov_key.verifying_key(),
         );
+        mcu.physical_key_reset_estop();
         mcu.on_hardware_estop_trip();
 
         let gate = test_gate();
