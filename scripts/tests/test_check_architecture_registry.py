@@ -123,8 +123,9 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                     )
                     self.assertTrue(
                         any(
-                            f"Crate transversal protegido {crate_name!r} proibido em {repo_name}"
-                            in err
+                            f"{crate_name!r}" in err
+                            and repo_name in err
+                            and "proprietário canônico:" in err
                             for err in errors
                         ),
                         msg=errors,
@@ -157,7 +158,7 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             crate_dir.mkdir(parents=True)
             (crate_dir / "Cargo.toml").write_text(
                 '[package]\nname = "sample"\nversion = "0.1.0"\n\n'
-                '[dependencies]\n'
+                "[dependencies]\n"
                 'arkhe-core = { git = "https://github.com/rafael-arkhe/arkhe-chain.git", '
                 'rev = "0000000000000000000000000000000000000000" }\n',
                 encoding="utf-8",
@@ -210,7 +211,9 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self._create_minimal_arkhe_chain(root)
-            subprocess.run(["git", "init", "-b", "main", str(root)], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "init", "-b", "main", str(root)], check=True, capture_output=True
+            )
             subprocess.run(
                 ["git", "-C", str(root), "config", "user.email", "test@arkhe.local"],
                 check=True,
@@ -274,7 +277,9 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 "GIT_COMMITTER_NAME": "Test",
                 "GIT_COMMITTER_EMAIL": "test@example.com",
             }
-            subprocess.run(["git", "-C", str(root), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(root), "init", "-b", "main"], check=True, capture_output=True
+            )
             subprocess.run(["git", "-C", str(root), "add", "."], check=True, capture_output=True)
             subprocess.run(
                 ["git", "-C", str(root), "commit", "-m", "main commit"],
@@ -293,7 +298,9 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 capture_output=True,
             )
             (root / "side.txt").write_text("unmerged\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(root), "add", "side.txt"], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(root), "add", "side.txt"], check=True, capture_output=True
+            )
             subprocess.run(
                 ["git", "-C", str(root), "commit", "-m", "side commit"],
                 check=True,
@@ -303,7 +310,9 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             side_rev = subprocess.check_output(
                 ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
             ).strip()
-            subprocess.run(["git", "-C", str(root), "checkout", "main"], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(root), "checkout", "main"], check=True, capture_output=True
+            )
 
             off_main_reserved = {
                 "arkhe-openclaw": {
@@ -333,6 +342,7 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 ),
                 [],
             )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -51,7 +51,9 @@
         "salesforce_crm_bridge",
         "windows_signed_release",
         "podman_runtime_containment",
-        "onprem_production_signoffs"
+        "onprem_production_signoffs",
+        "windows_signed_release",
+        "podman_runtime_qualification"
       ],
       "onprem_signoffs": {
         "source": "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md#6-pre-onboarding-operational-sign-off-ledger",
@@ -67,7 +69,9 @@
           "salesforce_crm_bridge",
           "windows_signed_release",
           "podman_runtime_containment",
-          "onprem_production_signoffs"
+          "onprem_production_signoffs",
+          "windows_signed_release",
+          "podman_runtime_qualification"
         ]
       },
       "eligible": false,
@@ -148,46 +152,46 @@
         "completed_signoffs_count": 0,
         "required_signoffs_count": 6,
         "pending_signoffs": [
-          "CI PostgreSQL tests (`0` skips)",
-          "KMS custody (`external-signer`)",
-          "Secret rotation dry-run",
-          "Prometheus alert firing",
-          "PostgreSQL restore rehearsal",
-          "Meter/DB reconciliation"
+          "Testes PostgreSQL no CI (`0` pulos)",
+          "Custódia KMS (`external-signer`)",
+          "Simulação de rotação de segredos",
+          "Disparo de alertas Prometheus",
+          "Ensaio de restauração PostgreSQL",
+          "Reconciliação Medidor/BD"
         ],
         "signoffs": [
           {
-            "gate": "CI PostgreSQL tests (`0` skips)",
+            "gate": "Testes PostgreSQL no CI (`0` pulos)",
             "status": "OPEN",
             "executed_at_utc": null,
             "operator": null
           },
           {
-            "gate": "KMS custody (`external-signer`)",
+            "gate": "Custódia KMS (`external-signer`)",
             "status": "OPEN",
             "executed_at_utc": null,
             "operator": null
           },
           {
-            "gate": "Secret rotation dry-run",
+            "gate": "Simulação de rotação de segredos",
             "status": "OPEN",
             "executed_at_utc": null,
             "operator": null
           },
           {
-            "gate": "Prometheus alert firing",
+            "gate": "Disparo de alertas Prometheus",
             "status": "OPEN",
             "executed_at_utc": null,
             "operator": null
           },
           {
-            "gate": "PostgreSQL restore rehearsal",
+            "gate": "Ensaio de restauração PostgreSQL",
             "status": "OPEN",
             "executed_at_utc": null,
             "operator": null
           },
           {
-            "gate": "Meter/DB reconciliation",
+            "gate": "Reconciliação Medidor/BD",
             "status": "OPEN",
             "executed_at_utc": null,
             "operator": null

@@ -17,22 +17,10 @@ from pathlib import Path
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TARGETS = (
-    "scripts/release_governance_contract.py",
-    "scripts/check_release_gates.py",
-    "scripts/check_gate0_report.py",
-    "scripts/check_architecture_registry.py",
-    "scripts/verify_release_evidence.py",
-    "scripts/check_python_undefined_names.py",
-    "scripts/check_formal_lockfile.py",
-    "scripts/generate_release_policies.py",
+    "scripts",
     "tools/scripts",
     "packaging/core/scripts",
     "formal/proof/detinfer/verify_tlapm_log.py",
-    "scripts/tests/test_release_gates.py",
-    "scripts/tests/test_check_gate0_report.py",
-    "scripts/tests/test_gate0_report_verify.py",
-    "scripts/tests/test_verify_release_evidence.py",
-    "scripts/tests/test_governance_meta_gate.py",
     "ops/multicloud/tests/test_admission_policy.py",
 )
 BUILTIN_NAMES: frozenset[str] = frozenset(dir(builtins)) | {

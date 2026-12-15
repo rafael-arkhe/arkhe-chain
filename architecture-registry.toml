@@ -274,6 +274,11 @@ path = "contracts/agievm/stylus-metacognitive-gate"
 reason = "Coprocessador Arbitrum Stylus isolado MetacognitiveGate (Ed25519 e ponto fixo) excluído do workspace raiz"
 ci_workflow = ".github/workflows/agievm-contracts.yml"
 
+[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
+path = "p2p/crates/common/arkhe-zkvm-guest"
+reason = "Programa convidado zkVM isolado (RISC-V/SP1) excluído do workspace raiz"
+ci_workflow = ".github/workflows/governance-meta-gate.yml"
+
 [workspaces."rafael-arkhe/arkhe"]
 root = "."
 ci_workflows = [
@@ -319,14 +324,6 @@ legacy_paths = [
 ]
 
 # --- Onda 2 (crates transversais divergentes congelados até consolidação dedicada) ---
-
-[deprecated_duplicates.arkhe-agi-lean-bridge]
-owner_repo = "rafael-arkhe/arkhe"
-canonical_path = "safe-core-monorepo/crates/arkhe-agi-lean-bridge"
-wave = 2
-frozen = false
-target_removal_version = "0.3.0-wave2"
-legacy_paths = []
 
 [deprecated_duplicates.arkhe-boot]
 owner_repo = "rafael-arkhe/quadratic-agi"
@@ -451,6 +448,16 @@ frozen = true
 target_removal_version = "0.3.0-wave2"
 legacy_paths = [
     { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-storage", target_removal_version = "0.3.0-wave2" },
+]
+
+[deprecated_duplicates.arkhe-tee]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-tee"
+wave = 2
+frozen = true
+target_removal_version = "0.3.0-wave2"
+legacy_paths = [
+    { repo = "rafael-arkhe/arkhe-chain", path = "p2p/crates/common/arkhe-tee", target_removal_version = "0.3.0-wave2" },
 ]
 
 [deprecated_duplicates.arkhe-verify]
@@ -607,6 +614,18 @@ canonical_file = "p2p/contracts/PaymentChannel.sol"
 kind = "contract"
 
 # --- Subárvores e artefatos Solidity legados depreciados com marco de remoção ---
+
+[legacy_solidity_subtrees.arkhe-chain-p2p-contracts]
+repo = "rafael-arkhe/arkhe-chain"
+path = "p2p/contracts"
+deprecated = true
+sunset_milestone = "milestone-consolidate-p2p-contracts-subtree"
+canonical_replacement = "rafael-arkhe/arkhe-chain:contracts/p2p"
+has_foundry_toml = true
+solc_version = "0.8.28"
+evm_version = "cancun"
+allowed_reserved_contracts = ["Governance", "InferenceAttestation", "PaymentChannel"]
+description = "Subárvore Foundry transitória de contratos P2P/ZK em consolidação para rafael-arkhe/arkhe-chain:contracts/p2p"
 
 [legacy_solidity_subtrees.quadratic-agi-p2p-contracts]
 repo = "rafael-arkhe/quadratic-agi"

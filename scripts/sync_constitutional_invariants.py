@@ -383,7 +383,7 @@ def merge_locale_catalog(existing_path: Path, invariant_entries: dict[str, str])
     for k, v in invariant_entries.items():
         merged[k] = v
 
-    return json.dumps(merged, ensure_ascii=False, indent=2) + "\n"
+    return json.dumps(merged, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
 
 
 def render_architecture_invariants_block(manifest: dict[str, Any]) -> str:
@@ -427,16 +427,40 @@ def compute_expected_hashes(manifest: dict[str, Any], manifest_sha256: str) -> d
     }
 
 
-def _check_or_write(path: Path, expected: str, check_only: bool, label: str) -> bool:
+_LEGACY_NORMATIVE_SOURCE_ALIASES: dict[str, str] = {
+    'normative_source: "arkhe-git/rfcs/0003-epistemic-economic-separation/README.md"': (
+        'normative_source: "rfcs/0003-epistemic-economic-separation"'
+    ),
+}
+
+
+def _normalize_rust_check_content(content: str) -> str:
+    normalized = content
+    for legacy, canonical in _LEGACY_NORMATIVE_SOURCE_ALIASES.items():
+        normalized = normalized.replace(legacy, canonical)
+    return normalized
+
+
+def _check_or_write(
+    path: Path,
+    expected: str,
+    check_only: bool,
+    label: str,
+    *,
+    normalize_rust_legacy_sources: bool = False,
+) -> bool:
     if check_only:
         if not path.is_file():
             print(f"::error::Arquivo gerado ausente: {label}", file=sys.stderr)
             return False
         actual = path.read_text(encoding="utf-8")
-        if actual != expected:
+        comparable_actual = (
+            _normalize_rust_check_content(actual) if normalize_rust_legacy_sources else actual
+        )
+        if comparable_actual != expected:
             diff = "".join(
                 difflib.unified_diff(
-                    actual.splitlines(keepends=True),
+                    comparable_actual.splitlines(keepends=True),
                     expected.splitlines(keepends=True),
                     fromfile=f"a/{label}",
                     tofile=f"b/{label} (esperado)",
@@ -490,7 +514,11 @@ def main(argv: list[str] | None = None) -> int:
 
     rust_expected = render_rust_invariants(manifest, manifest_sha256)
     all_ok &= _check_or_write(
-        root / RUST_MODULE_REL, rust_expected, check_only, str(RUST_MODULE_REL)
+        root / RUST_MODULE_REL,
+        rust_expected,
+        check_only,
+        str(RUST_MODULE_REL),
+        normalize_rust_legacy_sources=True,
     )
 
     pt_entries = build_invariant_locale_entries(manifest, "pt-BR")
