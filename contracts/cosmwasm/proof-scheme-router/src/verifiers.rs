@@ -350,4 +350,40 @@ mod tests {
         assert_eq!(&report_data[..32], &expected_prefix);
         assert_eq!(&report_data[32..], &[0u8; 32]);
     }
+
+    #[test]
+    fn parameterized_verifier_backends_fail_closed_on_empty_or_malformed_envelopes() {
+        let backends = [
+            VerifierBackend::Bn254Groth16,
+            VerifierBackend::Bls12381Groth16,
+            VerifierBackend::PqHashStark,
+        ];
+        let inputs = vec![
+            "0000000000000000000000000000000000000000000000000000000000000007".to_string(),
+            "000000000000000000000000000000000000000000000000000000000000000b".to_string(),
+        ];
+        for backend in &backends {
+            assert!(
+                matches!(
+                    verify_proof_by_backend(backend, &[], &inputs, ""),
+                    Err(ContractError::InvalidProof { .. })
+                ),
+                "envelope vazio deve falhar fechado para {backend:?}"
+            );
+            assert!(
+                matches!(
+                    verify_proof_by_backend(backend, &[0xde, 0xad, 0xbe, 0xef], &inputs, ""),
+                    Err(ContractError::InvalidProof { .. })
+                ),
+                "envelope truncado deve falhar fechado para {backend:?}"
+            );
+            assert!(
+                matches!(
+                    verify_proof_by_backend(backend, &[0u8; 256], &[], ""),
+                    Err(ContractError::InvalidProof { .. })
+                ),
+                "entradas públicas vazias devem falhar fechado para {backend:?}"
+            );
+        }
+    }
 }
