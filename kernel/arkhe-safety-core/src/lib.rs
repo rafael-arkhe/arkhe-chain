@@ -271,6 +271,7 @@ pub struct SafetyPlane {
     limits: SafetyLimits,
     stage: WatchdogStage,
     estop: HardwareEStopState,
+    de_energized_latch: bool,
     audit_ring_full_latch: bool,
     authority_violations: u64,
     clamp_activations: u64,
@@ -282,6 +283,22 @@ impl SafetyPlane {
             limits,
             stage: WatchdogStage::Nominal,
             estop: HardwareEStopState::Released,
+            de_energized_latch: false,
+            audit_ring_full_latch: false,
+            authority_violations: 0,
+            clamp_activations: 0,
+        }
+    }
+
+    /// Construct a fail-closed safety plane starting in latched `DeEnergized` state.
+    ///
+    /// Requires an explicit physical operator key-switch reset before energization.
+    pub const fn new_de_energized(limits: SafetyLimits) -> Self {
+        Self {
+            limits,
+            stage: WatchdogStage::DeEnergized,
+            estop: HardwareEStopState::Released,
+            de_energized_latch: true,
             audit_ring_full_latch: false,
             authority_violations: 0,
             clamp_activations: 0,
@@ -300,6 +317,10 @@ impl SafetyPlane {
         self.estop
     }
 
+    pub const fn is_de_energized_latched(&self) -> bool {
+        self.de_energized_latch
+    }
+
     pub const fn audit_ring_full_latched(&self) -> bool {
         self.audit_ring_full_latch
     }
@@ -316,22 +337,24 @@ impl SafetyPlane {
     /// Immediately forces `DeEnergized` and overrides any host `Proceed` token.
     pub fn trip_hardware_estop(&mut self) {
         self.estop = HardwareEStopState::Tripped;
+        self.de_energized_latch = true;
         self.stage = WatchdogStage::DeEnergized;
     }
 
-    /// External hardware operator reset of the physical E-stop relay.
+    /// External hardware operator reset of the physical E-stop relay and `DeEnergized` latch.
     /// Never exposed over the host CAN FD / EtherCAT intent bus.
     pub fn release_hardware_estop_by_physical_key(&mut self) {
         self.estop = HardwareEStopState::Released;
+        self.de_energized_latch = false;
+        self.audit_ring_full_latch = false;
+        self.stage = WatchdogStage::Nominal;
     }
 
-    /// Latch fail-closed `ActiveStop` when the MCU audit ring is full because the host
-    /// stopped draining containment telemetry.
+    /// Latch fail-closed `DeEnergized` when the MCU audit ring overflows (`CG-6`).
     pub fn latch_audit_ring_overflow(&mut self) {
         self.audit_ring_full_latch = true;
-        if matches!(self.stage, WatchdogStage::Nominal) {
-            self.stage = WatchdogStage::ActiveStop;
-        }
+        self.de_energized_latch = true;
+        self.stage = WatchdogStage::DeEnergized;
     }
 
     /// Clear the audit ring overflow latch once the host resumes draining frames.
@@ -340,13 +363,13 @@ impl SafetyPlane {
     }
 
     pub fn tick_watchdog(&mut self, elapsed_since_heartbeat_ms: u64) -> WatchdogStage {
-        if self.estop == HardwareEStopState::Tripped {
+        if self.estop == HardwareEStopState::Tripped || self.de_energized_latch {
             self.stage = WatchdogStage::DeEnergized;
             return self.stage;
         }
-        let mut next = WatchdogStage::from_elapsed_ms(elapsed_since_heartbeat_ms);
-        if self.audit_ring_full_latch && matches!(next, WatchdogStage::Nominal) {
-            next = WatchdogStage::ActiveStop;
+        let next = WatchdogStage::from_elapsed_ms(elapsed_since_heartbeat_ms);
+        if next == WatchdogStage::DeEnergized {
+            self.de_energized_latch = true;
         }
         self.stage = next;
         self.stage
@@ -355,6 +378,7 @@ impl SafetyPlane {
     /// Force de-energization when stable posture is confirmed during `ActiveStop`/`GuidedFalling`.
     pub fn confirm_stable_posture_de_energize(&mut self) -> WatchdogStage {
         if !matches!(self.stage, WatchdogStage::Nominal) {
+            self.de_energized_latch = true;
             self.stage = WatchdogStage::DeEnergized;
         }
         self.stage
@@ -374,10 +398,11 @@ impl SafetyPlane {
                 }
             }
             SafetyCommand::Heartbeat => {
-                if self.estop == HardwareEStopState::Tripped {
+                if self.estop == HardwareEStopState::Tripped
+                    || self.de_energized_latch
+                    || self.audit_ring_full_latch
+                {
                     self.stage = WatchdogStage::DeEnergized;
-                } else if self.audit_ring_full_latch {
-                    self.stage = WatchdogStage::ActiveStop;
                 } else {
                     self.stage = WatchdogStage::Nominal;
                 }
@@ -467,6 +492,14 @@ impl SafetyPlane33Dof {
         Self {
             joint_limits,
             core: SafetyPlane::new(joint_limits[0]),
+        }
+    }
+
+    /// Construct a 33-DOF safety plane starting fail-closed in latched `DeEnergized`.
+    pub const fn new_de_energized(joint_limits: [SafetyLimits; DOF_COUNT]) -> Self {
+        Self {
+            joint_limits,
+            core: SafetyPlane::new_de_energized(joint_limits[0]),
         }
     }
 
