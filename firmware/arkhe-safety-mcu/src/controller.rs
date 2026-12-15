@@ -16,9 +16,10 @@ use crate::protocol::{
 };
 use crate::stm32h7::{Stm32h7ContactorGpio, Stm32h7FlashSector, Stm32h7Tim2Timer};
 use arkhe_safety_core::{
-    ClampedJointCommand, ContainmentEventFrame, ContainmentEventKind, HardwareEStopState,
-    JointActuationCommand, NonVolatileAuditRing, SafetyCommand, SafetyLimits, SafetyPlane33Dof,
-    SafetyRejection, WatchdogStage, DOF_COUNT, REJECTED_AUTHORITY_VIOLATION,
+    BrakeState, ClampedJointCommand, ContainmentEventFrame, ContainmentEventKind,
+    DualChannelTorqueSample, HardwareEStopState, JointActuationCommand, NonVolatileAuditRing,
+    SafetyAdmitReceipt, SafetyCommand, SafetyLayer, SafetyLayerViolation, SafetyLimits,
+    SafetyPlane33Dof, SafetyRejection, WatchdogStage, DOF_COUNT, REJECTED_AUTHORITY_VIOLATION,
     REJECTED_HARDWARE_ESTOP,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -30,12 +31,13 @@ pub const DEFAULT_AUDIT_RING_CAPACITY: usize = 64;
 pub const DEFAULT_FLASH_SLOTS: usize = 32;
 
 /// Error returned when a host CAN FD command is rejected by the safety MCU.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum McuCommandError {
     AuthorityViolation(&'static str),
     HardwareEStopActive(&'static str),
     InvalidProceedToken,
     NonFiniteCommand,
+    DualChannelTorqueRejected(SafetyLayerViolation),
 }
 
 /// Output of a single 1 kHz safety MCU control cycle prior to EtherCAT PDO transmission.
@@ -62,6 +64,7 @@ pub struct SafetyMcuController<
     >,
 > {
     plane: SafetyPlane33Dof,
+    safety_layer: SafetyLayer,
     timer: T,
     contactor: R,
     flash: F,
@@ -111,6 +114,7 @@ impl<
         contactor.set_contactor_energized(true);
         Self {
             plane: SafetyPlane33Dof::new(joint_limits),
+            safety_layer: SafetyLayer::with_default_thresholds(joint_limits),
             timer,
             contactor,
             flash,
@@ -159,6 +163,10 @@ impl<
 
     pub fn joint_limits(&self) -> &[SafetyLimits; DOF_COUNT] {
         self.plane.joint_limits()
+    }
+
+    pub fn safety_layer(&self) -> &SafetyLayer {
+        &self.safety_layer
     }
 
     pub fn pending_audit_frames(&self) -> usize {
@@ -325,6 +333,45 @@ impl<
                 Ok(stage)
             }
         }
+    }
+
+    /// Executa a verificação fail-closed de canal duplo (`SafetyLayer::verify`, ADR-001)
+    /// para todas as 33 juntas antes de emitir `ADMIT` e rodar o ciclo pré-PWM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_dual_channel_and_execute_33dof_cycle(
+        &mut self,
+        brake_state: BrakeState,
+        torque_samples: &[DualChannelTorqueSample; DOF_COUNT],
+        sample_now_us: u64,
+        intent_frame: Option<&CanFdIntentFrame>,
+        requested_joints: &[JointActuationCommand; DOF_COUNT],
+        clamped_out: &mut [ClampedJointCommand; DOF_COUNT],
+    ) -> Result<(CycleOutcome, SafetyAdmitReceipt), McuCommandError> {
+        let estop_state = self.contactor.read_estop_input();
+        let admit_receipt =
+            match self
+                .safety_layer
+                .verify(brake_state, estop_state, torque_samples, sample_now_us)
+            {
+                Ok(receipt) => receipt,
+                Err(violation) => {
+                    zero_clamped_outputs(clamped_out, WatchdogStage::DeEnergized);
+                    self.contactor.set_contactor_energized(false);
+                    let intent_digest = intent_frame.map(|f| f.intent_digest).unwrap_or([0u8; 32]);
+                    self.emit_signed_event(
+                        ContainmentEventKind::EStopTripped,
+                        0xFF,
+                        0xD001,
+                        0,
+                        0,
+                        intent_digest,
+                    );
+                    return Err(McuCommandError::DualChannelTorqueRejected(violation));
+                }
+            };
+
+        let outcome = self.execute_33dof_cycle(intent_frame, requested_joints, clamped_out)?;
+        Ok((outcome, admit_receipt))
     }
 
     /// Execute one 1 kHz pre-PWM safety cycle across all 33 DOFs (`CG-1`, `CG-2`, `CG-4`, `CG-5`).

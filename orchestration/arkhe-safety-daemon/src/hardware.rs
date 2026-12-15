@@ -219,4 +219,20 @@ mod tests {
         assert!(!adapter.is_quick_stop_latched());
         assert!(!adapter.is_sto_latched());
     }
+
+    #[test]
+    fn seam_hardware_driver_records_quick_stop_and_sto_dispatches() {
+        let adapter = EtherCatHardwareEStopAdapter::new();
+        adapter
+            .command_stop(HardwareStopCommand::QuickStop, "seam_active_stop")
+            .expect("QuickStop dispatch");
+        assert_eq!(adapter.quick_stop_invocations(), 1);
+        assert!(adapter.is_quick_stop_latched());
+
+        adapter
+            .command_stop(HardwareStopCommand::SafeTorqueOff, "seam_sto")
+            .expect("STO dispatch");
+        assert_eq!(adapter.sto_invocations(), 1);
+        assert!(adapter.is_sto_latched());
+    }
 }

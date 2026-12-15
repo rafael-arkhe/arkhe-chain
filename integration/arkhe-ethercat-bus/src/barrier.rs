@@ -243,3 +243,32 @@ impl BarrierSupervisor {
         self.active_grant = None;
     }
 }
+
+#[cfg(test)]
+mod seam_tests {
+    use super::*;
+
+    #[test]
+    fn barrier_supervisor_preemption_enforces_safe_stop_controlword_and_reconciliation() {
+        let mut supervisor = BarrierSupervisor::new();
+        assert!(!supervisor.is_energize_permitted());
+
+        assert_eq!(SafeStopMode::QuickStop.controlword(), 0x0002);
+        assert_eq!(SafeStopMode::SafeTorqueOff.controlword(), 0x0000);
+
+        let preemption = supervisor.preempt_in_flight(
+            42,
+            "seam-dual-channel-fault",
+            SafeStopMode::SafeTorqueOff,
+            "falha de verificação de torque em canal duplo",
+        );
+        assert!(preemption.requires_reconciliation());
+        assert!(!supervisor.is_energize_permitted());
+        assert_eq!(supervisor.reconciliation_log().len(), 1);
+        assert_eq!(
+            supervisor.reconciliation_log()[0].stop_mode,
+            SafeStopMode::SafeTorqueOff
+        );
+        assert_eq!(supervisor.reconciliation_log()[0].affected_drives, DOF_COUNT);
+    }
+}

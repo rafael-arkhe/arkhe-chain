@@ -159,7 +159,7 @@ impl TwoPhaseContainmentJournal {
 }
 
 /// Errors emitted by the two-phase CAN FD / EtherCAT mailbox bridge.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum TwoPhaseBridgeError {
     #[error("ContainmentGate denied Phase 1 pre-dispatch: {0}")]
     Phase1Denied(String),
