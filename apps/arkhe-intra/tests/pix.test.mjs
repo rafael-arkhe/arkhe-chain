@@ -247,4 +247,20 @@ test('Pix API gates, live gateway settlement verification and tenant isolation',
     }
     assert.equal(auditIntegrity(), true);
   });
+
+  await t.test('synthetic-poc arkhe_pix_wasm.cjs is blocked in production runtime', () => {
+    assert.throws(
+      () =>
+        execFileSync(
+          process.execPath,
+          ['-e', "require('./lib/pix-runtime/arkhe_pix_wasm.cjs')"],
+          {
+            cwd,
+            env: { ...process.env, NODE_ENV: 'production', ARKHE_ALLOW_SYNTHETIC_PIX_TEST_DOUBLE: '0' },
+            stdio: 'pipe',
+          },
+        ),
+      /restricted to test environments/,
+    );
+  });
 });
