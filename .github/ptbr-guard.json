@@ -1,9 +1,8 @@
 {
   "schemaVersion": "1.0.0",
   "glossaryFiles": [
-    "i18n/glossary/ptbr-glossary.json",
-    "os/docs/i18n/ptbr-glossary.json",
-    "os/i18n/glossary/ptbr-glossary.json"
+    "packages/i18n-kit/glossary/ptbr-glossary.json",
+    "os/docs/i18n/ptbr-glossary.json"
   ],
   "htmlLangIgnoreGlobs": [
     "i18n/templates/**/*.tpl.html",

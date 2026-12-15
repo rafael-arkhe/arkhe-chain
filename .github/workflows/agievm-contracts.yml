@@ -3,6 +3,7 @@ name: AGIEVM Governance Hub & Adapters CI
 on:
   pull_request:
     paths:
+      - 'contracts/*.sol'
       - 'contracts/agievm/**'
       - 'contracts/ArkheValidityBridge.sol'
       - 'contracts/Groth16Verifier.sol'
@@ -18,6 +19,7 @@ on:
     branches:
       - main
     paths:
+      - 'contracts/*.sol'
       - 'contracts/agievm/**'
       - 'contracts/ArkheValidityBridge.sol'
       - 'contracts/Groth16Verifier.sol'

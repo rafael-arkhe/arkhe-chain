@@ -718,14 +718,15 @@ pub struct TeeEnclaveSigner {
 impl TeeEnclaveSigner {
     pub fn provision(
         platform: TeePlatform,
-        measurement_pcr: [u8; 32],
+        measurement_pcr: impl Into<Vec<u8>>,
         model_digest: [u8; 32],
         nonce: [u8; 32],
         issued_at: u64,
         tcb_version: String,
         endorsement_key: &SigningKey,
     ) -> Self {
-        let mut entropy = Vec::with_capacity(96);
+        let measurement_pcr = measurement_pcr.into();
+        let mut entropy = Vec::with_capacity(64 + measurement_pcr.len());
         entropy.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
         entropy.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
         entropy.extend_from_slice(&measurement_pcr);
@@ -914,7 +915,7 @@ pub struct PortableWerIndexEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_peaks: Option<Vec<[u8; 32]>>,
     pub issued_at: u64,
-    pub tee_measurement_pcr: Option<[u8; 32]>,
+    pub tee_measurement_pcr: Option<Vec<u8>>,
     pub witness_count: usize,
     pub external_timestamp_secs: Option<u64>,
 }
@@ -1077,10 +1078,7 @@ impl PgPortableWerIndex {
                 .map_err(|e| e.to_string())?,
             checkpoint_peaks,
             issued_at: ext_ts.and_then(|v| u64::try_from(v).ok()).unwrap_or(0),
-            tee_measurement_pcr: match pcr_bytes {
-                Some(b) => Some(b.try_into().map_err(|_| "invalid pcr length")?),
-                None => None,
-            },
+            tee_measurement_pcr: pcr_bytes,
             witness_count: usize::try_from(row.get::<i32, _>("witness_count"))
                 .map_err(|e| e.to_string())?,
             external_timestamp_secs: ext_ts.and_then(|v| u64::try_from(v).ok()),
@@ -1393,7 +1391,10 @@ pub async fn append_worm(
         checkpoint_leaf_count: bundle.checkpoint.leaf_count,
         checkpoint_peaks: Some(bundle.checkpoint.peaks.clone()),
         issued_at: bundle.checkpoint.issued_at,
-        tee_measurement_pcr: bundle.tee_attestation.as_ref().map(|a| a.measurement_pcr),
+        tee_measurement_pcr: bundle
+            .tee_attestation
+            .as_ref()
+            .map(|a| a.measurement_pcr.clone()),
         witness_count: bundle.checkpoint.witness_signatures.len(),
         external_timestamp_secs: bundle
             .checkpoint
@@ -1520,7 +1521,10 @@ pub async fn append_worm_production(
         checkpoint_leaf_count: bundle.checkpoint.leaf_count,
         checkpoint_peaks: Some(bundle.checkpoint.peaks.clone()),
         issued_at: bundle.checkpoint.issued_at,
-        tee_measurement_pcr: bundle.tee_attestation.as_ref().map(|a| a.measurement_pcr),
+        tee_measurement_pcr: bundle
+            .tee_attestation
+            .as_ref()
+            .map(|a| a.measurement_pcr.clone()),
         witness_count: bundle.checkpoint.witness_signatures.len(),
         external_timestamp_secs: external_ts_secs,
     };
