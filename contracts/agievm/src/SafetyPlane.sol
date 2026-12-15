@@ -20,6 +20,8 @@ contract SafetyPlane is ISafetyPlane {
     error SignedVetoIrreversible(bytes32 proposalHash);
     error InvalidHeartbeat();
     error StaleHeartbeatHeight(uint64 providedHeight, uint64 lastHeight);
+    error StaleHeartbeatTimestamp(uint64 providedTimestamp, uint64 lastTimestamp);
+    error FutureHeartbeatTimestamp(uint64 providedTimestamp, uint64 maxAllowedTimestamp);
 
     event GuardianUpdated(address indexed guardian, bool enabled);
     event AuthorizedGateUpdated(address indexed gate);
@@ -75,6 +77,7 @@ contract SafetyPlane is ISafetyPlane {
     mapping(bytes32 => mapping(uint256 => uint256)) public windowActionCount;
 
     // Supervisão de liveness fail-closed (Juno x/clock v2 heartbeat TTL — ADR-020).
+    uint64 public constant MAX_HEARTBEAT_FUTURE_SKEW_SECONDS = 30;
     bool public heartbeatEnforced;
     uint64 public heartbeatTtlSeconds;
     uint64 public lastHeartbeatTimestamp;
