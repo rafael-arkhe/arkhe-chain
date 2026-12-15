@@ -8,6 +8,7 @@ description = "Mestre EtherCAT nativo em Rust baseado em EtherCrab com topologia
 [features]
 default = []
 dev-sim = []
+sim-test-only = []
 
 [[bin]]
 name = "arkhe-ethercat-daemon"

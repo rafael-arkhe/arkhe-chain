@@ -229,7 +229,8 @@ impl EtherCatPreemptionDriver {
         }
     }
 
-    /// Cria um driver acoplado a um latch atômico com transporte fail-closed (para compatibilidade).
+    /// Cria um driver acoplado a um latch atômico sem transporte físico (apenas testes/simulação).
+    #[cfg(any(test, feature = "sim-test-only"))]
     pub fn new(stop_latched: Arc<AtomicBool>, mode: SafeStopMode) -> Self {
         Self::with_transport(
             Arc::new(FailClosedDisconnectedTransport::new()),

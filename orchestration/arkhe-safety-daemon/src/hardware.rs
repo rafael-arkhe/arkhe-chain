@@ -6,9 +6,12 @@
 
 use arkhe_barrier::preempt::{PreemptionDriver, PreemptionTarget, TerminationResult};
 use arkhe_ethercat_bus::barrier::{
-    EtherCatPreemptionDriver, EtherCatPreemptionTransport, RedundantRingPreemptionTransport,
+    EtherCatPreemptionDriver, EtherCatPreemptionTransport, FailClosedDisconnectedTransport,
     SafeStopMode,
 };
+#[cfg(any(test, feature = "sim-test-only"))]
+use arkhe_ethercat_bus::barrier::RedundantRingPreemptionTransport;
+#[cfg(any(test, feature = "sim-test-only"))]
 use arkhe_ethercat_bus::ring::InMemoryRedundantRing;
 use serde::{Deserialize, Serialize};
 use std::sync::{
@@ -118,15 +121,25 @@ impl EtherCatHardwareEStopAdapter {
         }
     }
 
-    /// Cria um adaptador com transporte redundante EtherCAT (em memória para bancada/testes).
+    /// Cria um adaptador fail-closed sem transporte físico anexado; operadores devem
+    /// injetar um transporte real via [`Self::with_transport`].
     pub fn new() -> Self {
+        let transport: Arc<dyn EtherCatPreemptionTransport> =
+            Arc::new(FailClosedDisconnectedTransport::new());
+        Self::with_transport(transport)
+    }
+
+    /// Cria um adaptador com anel redundante simulado em memória (restrito a `test` / `sim-test-only`).
+    #[cfg(any(test, feature = "sim-test-only"))]
+    pub fn new_simulated_ring() -> Self {
         let transport: Arc<dyn EtherCatPreemptionTransport> = Arc::new(
             RedundantRingPreemptionTransport::new(InMemoryRedundantRing::new()),
         );
         Self::with_transport(transport)
     }
 
-    /// Cria um adaptador vinculado a latches compartilhados e transporte redundante EtherCAT.
+    /// Cria um adaptador vinculado a latches compartilhados em memória (restrito a `test` / `sim-test-only`).
+    #[cfg(any(test, feature = "sim-test-only"))]
     pub fn from_latches(
         quick_stop_latch: Arc<AtomicBool>,
         sto_latch: Arc<AtomicBool>,
@@ -256,7 +269,7 @@ mod tests {
 
     #[test]
     fn ethercat_adapter_latches_quick_stop_and_sto_and_enforces_hw_estop_precedence() {
-        let adapter = EtherCatHardwareEStopAdapter::new();
+        let adapter = EtherCatHardwareEStopAdapter::new_simulated_ring();
         assert!(!adapter.is_quick_stop_latched());
         assert!(!adapter.is_sto_latched());
         assert!(!adapter.is_hardware_estop_asserted());
@@ -292,7 +305,7 @@ mod tests {
 
     #[test]
     fn seam_hardware_driver_records_quick_stop_and_sto_dispatches() {
-        let adapter = EtherCatHardwareEStopAdapter::new();
+        let adapter = EtherCatHardwareEStopAdapter::new_simulated_ring();
         adapter
             .command_stop(HardwareStopCommand::QuickStop, "seam_active_stop")
             .expect("QuickStop dispatch");
@@ -303,6 +316,16 @@ mod tests {
             .command_stop(HardwareStopCommand::SafeTorqueOff, "seam_sto")
             .expect("STO dispatch");
         assert_eq!(adapter.sto_invocations(), 1);
+        assert!(adapter.is_sto_latched());
+    }
+
+    #[test]
+    fn default_production_adapter_fails_closed_without_physical_transport() {
+        let adapter = EtherCatHardwareEStopAdapter::new();
+        let err = adapter
+            .command_stop(HardwareStopCommand::SafeTorqueOff, "disconnected_bus")
+            .expect_err("production adapter without physical transport must fail closed");
+        assert!(err.contains("Controlword=0x0000"));
         assert!(adapter.is_sto_latched());
     }
 }

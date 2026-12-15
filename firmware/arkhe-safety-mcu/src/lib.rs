@@ -19,6 +19,7 @@
 pub mod controller;
 pub mod hal;
 pub mod protocol;
+#[cfg(any(test, feature = "sim-test-only"))]
 pub mod stm32h7;
 
 pub use arkhe_safety_core::{
@@ -46,6 +47,7 @@ pub use protocol::{
     SignedContainmentEventFrame, CAN_FD_MAX_BYTES, MCU_EVENT_SIGNING_DOMAIN,
     PROCEED_TOKEN_DOMAIN, RECEIPT_SIGNING_DOMAIN,
 };
+#[cfg(any(test, feature = "sim-test-only"))]
 pub use stm32h7::{Stm32h7ContactorGpio, Stm32h7FlashSector, Stm32h7Tim2Timer};
 
 #[cfg(test)]
