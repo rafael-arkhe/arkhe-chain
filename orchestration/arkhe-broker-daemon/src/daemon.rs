@@ -43,16 +43,16 @@ pub struct SignedBrokerReceipt {
 }
 
 impl SignedBrokerReceipt {
-    pub fn sign(
+    pub async fn sign(
         job: &LeasedBrokerJob,
         provider_receipt: &[u8],
         completed_at_unix: i64,
         signer: &dyn BrokerReceiptSigner,
     ) -> Result<Self, String> {
-        Self::sign_with_signer(job, provider_receipt, completed_at_unix, signer)
+        Self::sign_with_signer(job, provider_receipt, completed_at_unix, signer).await
     }
 
-    pub fn sign_with_signer(
+    pub async fn sign_with_signer(
         job: &LeasedBrokerJob,
         provider_receipt: &[u8],
         completed_at_unix: i64,
@@ -70,7 +70,7 @@ impl SignedBrokerReceipt {
             signature_hex: String::new(),
         };
         let bytes = receipt.signing_bytes();
-        let sig = signer.sign(&bytes)?;
+        let sig = signer.sign(&bytes).await?;
         receipt.signature_hex = hex::encode(sig);
         Ok(receipt)
     }
@@ -444,7 +444,8 @@ impl<S: BrokerDispatchStore, X: BrokerEffectExecutor> BrokerDaemon<S, X> {
                     &provider_receipt,
                     now,
                     self.receipt_signer.as_ref(),
-                )?;
+                )
+                .await?;
                 let receipt_bytes = serde_json::to_vec(&signed).map_err(|e| e.to_string())?;
                 let cp = FencedCheckpoint::new(
                     &op_hex,

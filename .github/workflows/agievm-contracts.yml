@@ -98,6 +98,17 @@ jobs:
           cargo test --manifest-path contracts/agievm/stylus-metacognitive-gate/Cargo.toml
           cargo clippy --manifest-path contracts/agievm/stylus-metacognitive-gate/Cargo.toml --all-targets -- -D warnings
 
+      - name: Test and lint Stylus Ed25519 verifier
+        run: |
+          cargo test --manifest-path contracts/agievm/stylus-ed25519/Cargo.toml
+          cargo clippy --manifest-path contracts/agievm/stylus-ed25519/Cargo.toml --all-targets -- -D warnings
+
+      - name: Test and lint Stylus P-256 verifier
+        run: |
+          cargo test --manifest-path contracts/agievm/stylus/p256-verifier/Cargo.toml
+          cargo clippy --manifest-path contracts/agievm/stylus/p256-verifier/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --manifest-path contracts/agievm/stylus/p256-verifier/Cargo.toml --features stylus --all-targets -- -D warnings
+
   cosmwasm-mirror-adapters:
     name: CosmWasm EVM Hub Mirror Adapters
     runs-on: ubuntu-latest
