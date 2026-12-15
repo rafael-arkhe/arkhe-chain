@@ -234,12 +234,10 @@ function extractJsonPayloadFromJumbf(jumbfBytes: Uint8Array): C2PAEmbeddedPayloa
 
 function extractFallbackC2paStrings(jumbfBytes: Uint8Array): {
   claimGenerator: string;
-  hasSignatureBox: boolean;
   assertions: C2PAAssertion[];
 } {
   const text = new TextDecoder('latin1').decode(jumbfBytes);
   const claimGenMatch = text.match(/claim_generator[^\w]*([A-Za-z0-9._\-\s/()]{3,80})/);
-  const hasSignatureBox = text.includes('c2cs') || text.includes('c2pa.signature');
   const assertions: C2PAAssertion[] = [];
   for (const label of ['c2pa.actions', 'c2pa.hash.data', 'stds.schema-org.CreativeWork']) {
     if (text.includes(label)) {
@@ -248,7 +246,6 @@ function extractFallbackC2paStrings(jumbfBytes: Uint8Array): {
   }
   return {
     claimGenerator: claimGenMatch ? claimGenMatch[1].trim() : 'C2PA JUMBF Binary Manifest',
-    hasSignatureBox,
     assertions,
   };
 }
@@ -329,23 +326,9 @@ export async function parseC2paManifestWithWasm(
       }
 
       const certRaw = payload.signature?.certificate ?? payload.certificate;
-      const certStatus: C2PACertificate['status'] =
-        certRaw?.status === 'trusted' ||
-        certRaw?.status === 'revoked' ||
-        certRaw?.status === 'untrusted_self_signed'
-          ? certRaw.status
-          : 'untrusted_self_signed';
 
-      const signatureValid = payload.signature?.valid !== false && Boolean(certRaw?.subject || certRaw?.issuer);
-      const signature: 'valid' | 'invalid' | 'missing' = certRaw
-        ? signatureValid
-          ? 'valid'
-          : 'invalid'
-        : 'missing';
-
-      const integrity: 'valid' | 'invalid' =
-        signature === 'valid' && hardBinding === 'match' ? 'valid' : 'invalid';
-
+      // Client-side WASM parsing is structural-only: never trust self-asserted
+      // signature.valid or certificate.status fields from untrusted uploads.
       const certificate: C2PACertificate = {
         subject: certRaw?.subject ?? 'Desconhecido',
         issuer: certRaw?.issuer ?? 'Desconhecido',
@@ -353,7 +336,7 @@ export async function parseC2paManifestWithWasm(
         validFrom: certRaw?.validFrom ?? '—',
         validTo: certRaw?.validTo ?? '—',
         fingerprintSha256: certRaw?.fingerprintSha256 ?? '—',
-        status: certStatus,
+        status: 'untrusted_self_signed',
       };
 
       const assertions: C2PAAssertion[] = Array.isArray(payload.assertions) ? payload.assertions : [];
@@ -370,10 +353,11 @@ export async function parseC2paManifestWithWasm(
       return {
         hasManifest: true,
         status: {
-          integrity,
-          signature,
+          integrity: 'structural_only',
+          signature: 'not_checked_browser',
           hard_binding: hardBinding,
-          trust: certStatus,
+          trust: 'not_checked_cli_required',
+          source: 'browser_jumbf_scan',
         },
         manifestDetail,
         parserBackend: 'wasm',
@@ -402,10 +386,11 @@ export async function parseC2paManifestWithWasm(
     return {
       hasManifest: true,
       status: {
-        integrity: fallback.hasSignatureBox ? 'valid' : 'invalid',
-        signature: fallback.hasSignatureBox ? 'valid' : 'invalid',
-        hard_binding: 'mismatch',
-        trust: 'untrusted_self_signed',
+        integrity: 'structural_only',
+        signature: 'not_checked_browser',
+        hard_binding: 'not_checked',
+        trust: 'not_checked_cli_required',
+        source: 'browser_jumbf_scan',
       },
       manifestDetail,
       parserBackend: 'wasm',
