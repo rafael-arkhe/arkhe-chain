@@ -381,31 +381,6 @@ contract ActionGate {
         return computeEffectiveTrust(att.trustScore, trustDecayLambdaWad, elapsedDays);
     }
 
-    /// @notice Calcula o digest canônico separado por domínio para assinatura com metadados de confiança explícitos.
-    function computeMessageHashWithTrust(
-        bytes32 proposalHash,
-        bytes32 modelId,
-        uint256 nonce,
-        bytes calldata prompt,
-        uint256 trustScore,
-        uint64 lastVerifiedAt
-    ) public view returns (bytes32) {
-        return keccak256(
-            abi.encode(
-                block.chainid,
-                address(this),
-                gateVersion,
-                policyId,
-                proposalHash,
-                modelId,
-                nonce,
-                keccak256(prompt),
-                trustScore,
-                lastVerifiedAt
-            )
-        );
-    }
-
     /// @notice Calcula o digest canônico separado por domínio para assinatura de ação tipada (inclui `actionType`, `dappName` e `skillHash`).
     function computeTypedMessageHash(
         bytes32 proposalHash,
@@ -989,87 +964,28 @@ contract ActionGate {
         });
     }
 
-    /// @notice Executa uma ação com metadados explícitos de confiança atestada (`trustScore`, `lastVerifiedAt`).
-    /// @dev Preserva rigorosamente a ordem M1: `SafetyPlane.evaluateAction` -> assinatura -> decaimento de confiança
-    ///      -> nonce monotônico -> `ModelRegistry.resolve` -> `IChatModel.chat`.
-    function executeActionWithTrust(
+    /// @dev Executa a sequência estrita de pré-verificações M1 compartilhada por todos os pontos de entrada:
+    ///      `SafetyPlane.evaluateAction` -> `_verifySignature` -> `_verifyAttestedTrust`
+    ///      -> nonce monotônico -> `ModelRegistry.resolve` -> `_checkModelProofScheme`.
+    function _runCorePreChecks(
         bytes32 proposalHash,
         bytes32 modelId,
         uint256 nonce,
-        bytes calldata prompt,
+        bytes32 messageHash,
         bytes calldata signature,
         bytes calldata pubkey,
         bytes32 signatureScheme,
-        uint256 trustScore,
-        uint64 lastVerifiedAt
-    ) external returns (GateResult memory result) {
-        bytes32 signerKey = keccak256(abi.encodePacked(signatureScheme, pubkey));
-
-        // 1. Verificação única do plano de segurança (M1: antes de qualquer verificador, decaimento ou chat())
-        {
-            (bool allowed, bytes32 safetyReason) = safetyPlane.evaluateAction(proposalHash, modelId, signerKey);
-            if (!allowed) {
-                return _rejected(safetyReason);
-            }
-        }
-
-        // 2. Verificação de assinatura sobre digest que vincula trustScore e lastVerifiedAt
-        {
-            bytes32 messageHash =
-                computeMessageHashWithTrust(proposalHash, modelId, nonce, prompt, trustScore, lastVerifiedAt);
-            (bool validSig, bytes32 verifyReason) = _verifySignature(messageHash, signature, pubkey, signatureScheme);
-            if (!validSig) {
-                return _rejected(verifyReason);
-            }
-        }
-
-        // 3. Verificação fail-closed do decaimento monotônico de confiança
-        {
-            (bool trustOk, bytes32 trustReason) = _evaluateTrustScore(trustScore, lastVerifiedAt);
-            if (!trustOk) {
-                return _rejected(trustReason);
-            }
-        }
-
-        // 4. Verificação monotônica de nonce por signatário + esquema
-        if (nonce <= lastNonce[signerKey]) {
-            return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
-        }
-
-        // 5. Resolução do modelo via ModelRegistry
-        address modelAddr = modelRegistry.resolve(modelId);
-        if (modelAddr == address(0)) {
-            return _rejected(ReasonCodes.REJECTED_UNKNOWN_MODEL);
-        }
-
-        // 6. Registro do nonce monotônico e invocação de IChatModel.chat(bytes)
-        lastNonce[signerKey] = nonce;
-        IChatModel.Answer memory answer = IChatModel(modelAddr).chat(prompt);
-
-        bytes32 replyHash = keccak256(answer.reply);
-        bytes32 receiptHash = keccak256(
-            abi.encode(proposalHash, modelId, nonce, answer.seed, replyHash, gateVersion, policyId, signatureScheme)
-        );
-
-        // forge-lint: disable-next-line(reentrancy-events)
-        emit ReceiptAnchored(
-            receiptHash, proposalHash, modelId, answer.seed, replyHash, gateVersion, policyId, signatureScheme
-        );
-
-        if (address(receiptAnchor) != address(0)) {
-            (uint64 anchoredSeq, bytes32 parentHash, bytes32 newMmrRoot) =
-                receiptAnchor.anchorReceipt(receiptHash, modelId, answer.seed);
-            assert(anchoredSeq > 0 && newMmrRoot != bytes32(0) && (anchoredSeq == 1 || parentHash != bytes32(0)));
-        }
-
-        return GateResult({
-            approved: true,
-            reasonCode: ReasonCodes.APPROVED,
-            receiptHash: receiptHash,
-            chatSeed: answer.seed,
-            replyHash: replyHash,
-            reply: answer.reply
-        });
+        bool hasDualFactor
+    ) internal returns (bool ok, bytes32 reasonCode, bytes32 signerKey, address modelAddr) {
+        proposalHash;
+        modelId;
+        nonce;
+        messageHash;
+        signature;
+        pubkey;
+        signatureScheme;
+        hasDualFactor;
+        return (false, ReasonCodes.REJECTED_INDETERMINATE, bytes32(0), address(0));
     }
 
     function _verifyAttestedTrust(bytes32 signerKey) internal view returns (bool ok, bytes32 reasonCode) {
