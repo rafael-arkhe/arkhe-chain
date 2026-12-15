@@ -356,4 +356,84 @@ contract ActionGateTrustDecayTest is Test {
         assertEq(lowTrustRes.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
         assertEq(gate.lastNonce(signerKey), 1);
     }
+
+    /// 8. Chamadores sem atestação on-chain falham fechado em todos os pontos de entrada de execução
+    ///    (`executeAction` 9-arg e ambas sobrecargas de `executeHighValueAction`).
+    function test_unattested_caller_fails_closed_across_all_execution_entry_points() public {
+        gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
+
+        bytes32 skillId = keccak256("skill-trust-guard-v1");
+        bytes32 skillHash = keccak256("skill-trust-guard-hash-v1");
+        address policyGov = makeAddr("policy-governance");
+        policyRegistry.setGovernance(policyGov);
+        vm.prank(policyGov);
+        policyRegistry.pinSkill(skillId, skillHash);
+
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+
+        // 8a. executeAction (9 argumentos com skill pinado) sem atestação on-chain
+        {
+            bytes32 propSkill = keccak256("prop-unattested-9arg");
+            bytes32 digestSkill = gate.computeMessageHash(propSkill, MODEL_ID, 1, PROMPT, skillId, skillHash);
+            (uint8 vs, bytes32 rs, bytes32 ss) = vm.sign(SIGNER_PK, digestSkill);
+            ActionGate.GateResult memory resSkill = gate.executeAction(
+                propSkill,
+                MODEL_ID,
+                1,
+                PROMPT,
+                skillId,
+                skillHash,
+                abi.encodePacked(rs, ss, vs),
+                signerPubkey,
+                ReasonCodes.SCHEME_ECDSA_SECP256K1
+            );
+            assertFalse(resSkill.approved);
+            assertEq(resSkill.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+            assertEq(gate.lastNonce(signerKey), 0);
+        }
+
+        // 8b. executeHighValueAction(HighValueActionRequest) sem atestação on-chain
+        {
+            bytes32 propHvReq = keccak256("prop-unattested-hv-req");
+            bytes memory sigHvReq = _signAction(propHvReq, MODEL_ID, 1);
+            bytes32[] memory emptyInputs = new bytes32[](0);
+            ActionGate.GateResult memory resHvReq = gate.executeHighValueAction(
+                ActionGate.HighValueActionRequest({
+                    proposalHash: propHvReq,
+                    modelId: MODEL_ID,
+                    nonce: 1,
+                    prompt: PROMPT,
+                    signature: sigHvReq,
+                    pubkey: signerPubkey,
+                    signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
+                    proofSchemeId: ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+                    proofEnvelope: "",
+                    proofPublicInputs: emptyInputs,
+                    teeAttestation: ""
+                })
+            );
+            assertFalse(resHvReq.approved);
+            assertEq(resHvReq.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+            assertEq(gate.lastNonce(signerKey), 0);
+        }
+
+        // 8c. executeHighValueAction(DualFactorProof) sem atestação on-chain
+        {
+            bytes32 propHvDf = keccak256("prop-unattested-hv-df");
+            bytes memory sigHvDf = _signAction(propHvDf, MODEL_ID, 1);
+            ActionGate.DualFactorProof memory emptyDf = ActionGate.DualFactorProof({
+                a: [uint256(0), uint256(0)],
+                b: [[uint256(0), uint256(0)], [uint256(0), uint256(0)]],
+                c: [uint256(0), uint256(0)],
+                publicInputs: [uint256(0), uint256(0)],
+                teeAttestation: ""
+            });
+            ActionGate.GateResult memory resHvDf = gate.executeHighValueAction(
+                propHvDf, MODEL_ID, 1, PROMPT, sigHvDf, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1, emptyDf
+            );
+            assertFalse(resHvDf.approved);
+            assertEq(resHvDf.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+            assertEq(gate.lastNonce(signerKey), 0);
+        }
+    }
 }
