@@ -20,26 +20,6 @@ import {
     ITeeAttestationVerifier
 } from "@root-contracts/ArkheValidityBridge.sol";
 
-/// @notice Simulador determinístico do pré-compilado EIP-2537 BLS12_PAIRING_CHECK (0x0f) para testes Foundry.
-/// @dev Aceita apenas payloads com tamanho múltiplo de 384 bytes cujo primeiro word seja 1 e
-///      rejeita qualquer payload adulterado (retornando 0 em 32 bytes).
-contract MockEip2537PairingPrecompile {
-    fallback(bytes calldata input) external returns (bytes memory) {
-        if (input.length == 0 || input.length % 384 != 0) {
-            return abi.encode(uint256(0));
-        }
-        // Exige que o primeiro campo G1.x != 0 e último byte == 0x01 (marcador determinístico de par válido).
-        uint256 firstWord;
-        assembly {
-            firstWord := calldataload(input.offset)
-        }
-        if (firstWord == 1 && input[input.length - 1] == 0x01) {
-            return abi.encode(uint256(1));
-        }
-        return abi.encode(uint256(0));
-    }
-}
-
 contract ProofSchemeMigrationTest is Test {
     uint256 private constant SIGNER_PK = 0xA11CE;
     uint256 private constant TEE_ATTESTOR_PK = 0x7EE1;
@@ -88,7 +68,6 @@ contract ProofSchemeMigrationTest is Test {
 
     Groth16Verifier private groth16;
     Bn254Groth16Adapter private bn254Adapter;
-    MockEip2537PairingPrecompile private mockEip2537;
     Bls12381VerifierAdapter private blsAdapter;
     PqStarkVerifierAdapter private pqAdapter;
     ProofSchemeRouter private router;
