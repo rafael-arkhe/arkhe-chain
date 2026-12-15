@@ -1,6 +1,7 @@
-import {ChangeDetectionStrategy, Component, computed, inject, input, output} from '@angular/core';
+import {ChangeDetectionStrategy, Component, computed, inject, input, output, signal} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
-import {C2paVerifiedStatus} from '../models/tab-views.types';
+import {C2PAAssertion, C2PAManifestDetail} from '../models/arkhe.types';
+import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
 import {C2paProvenanceStore} from '../services/c2pa-provenance.store';
 import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
 
@@ -15,260 +16,356 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
 
       <!-- P0-1 Contract Highlight Banner -->
       <div class="bg-gradient-to-r from-indigo-950/40 to-slate-900 border border-indigo-500/30 rounded-2xl p-5">
-        <div class="flex items-start gap-3">
-          <div class="w-9 h-9 rounded-xl bg-indigo-500/20 text-indigo-400 flex items-center justify-center shrink-0">
-            <mat-icon svgIcon="security"></mat-icon>
+        <div class="flex items-start justify-between gap-4">
+          <div class="flex items-start gap-3 min-w-0">
+            <div class="w-9 h-9 rounded-xl bg-indigo-500/20 text-indigo-400 flex items-center justify-center shrink-0">
+              <mat-icon svgIcon="security" aria-hidden="true"></mat-icon>
+            </div>
+            <div class="min-w-0">
+              <h2 class="text-sm font-bold text-white flex flex-wrap items-center gap-2">
+                <span>Contrato P0-1 Arkhe Preflight v{{ appVersion() }} · Separação Declarado vs Verificado</span>
+                <span class="text-[10px] font-mono bg-indigo-900/60 text-indigo-200 px-2 py-0.5 rounded">Core Contract</span>
+              </h2>
+              <p class="text-xs text-slate-300 mt-1 leading-relaxed">
+                O ledger declara os hashes e identidades dos ativos, mas o motor preflight só valida o selo de segurança com base no resultado verificado emitido pelo leitor C2PA independente. Isso impede que um ledger malicioso "declare" falsamente um status válido de um assinante não confiável.
+              </p>
+            </div>
           </div>
-          <div class="min-w-0">
-            <h2 class="text-sm font-bold text-white flex flex-wrap items-center gap-2">
-              <span>Contrato P0-1 Arkhe Preflight v{{ appVersion() }} · Separação Declarado vs Verificado</span>
-              <span class="text-[10px] font-mono bg-indigo-900/60 text-indigo-200 px-2 py-0.5 rounded">Core Contract</span>
-            </h2>
-            <p class="text-xs text-slate-300 mt-1 leading-relaxed">
-              Inspeção criptográfica independente de manifestos C2PA e assinaturas X.509 sem alteração de estado local. O motor valida o selo apenas com base no resultado emitido pelo verificador independente.
-            </p>
-          </div>
+          <span class="hidden sm:inline-flex shrink-0 px-2.5 py-1 rounded-lg bg-indigo-900/40 border border-indigo-500/30 font-mono text-[11px] text-indigo-200">
+            P0-1 · STRICT
+          </span>
         </div>
+      </div>
 
       <!-- C2PA Target A & B Cards -->
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
-        <!-- C2PA Target A -->
-        <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5 space-y-4">
-          <div class="flex items-center justify-between pb-3 border-b border-slate-800">
-            <span class="font-bold text-sm text-cyan-400">Manifesto C2PA · Alvo A</span>
-            <span
-              class="text-xs font-mono px-2 py-0.5 rounded"
-              [class.bg-emerald-950]="statusA().trust === 'trusted'"
-              [class.text-emerald-300]="statusA().trust === 'trusted'"
-              [class.bg-rose-950]="statusA().trust !== 'trusted'"
-              [class.text-rose-300]="statusA().trust !== 'trusted'">
-              {{ statusA().trust }}
-            </span>
-          } @else {
-            <span class="text-amber-200 font-medium">Verificador local indisponível</span>
-          }
-        </div>
-      </section>
-
-          <!-- Checks -->
-          <div class="space-y-2 text-xs">
-            <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
-              <span class="text-slate-400">Integridade JUMBF (I10v)</span>
-              <span
-                class="font-mono font-bold uppercase"
-                [class.text-emerald-400]="statusA().integrity === 'valid'"
-                [class.text-amber-400]="statusA().integrity === 'structural_only' || statusA().integrity === 'scanning'"
-                [class.text-rose-400]="statusA().integrity !== 'valid' && statusA().integrity !== 'structural_only' && statusA().integrity !== 'scanning'">
-                {{ statusA().integrity }}
-              </span>
-            </div>
-            <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
-              <span class="text-slate-400">Assinatura Digital X.509</span>
-              <span
-                class="font-mono font-bold uppercase"
-                [class.text-emerald-400]="statusA().signature === 'valid'"
-                [class.text-amber-400]="statusA().signature === 'not_checked_browser'"
-                [class.text-rose-400]="statusA().signature !== 'valid' && statusA().signature !== 'not_checked_browser'">
-                {{ statusA().signature }}
-              </span>
-            </div>
-            <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
-              <span class="text-slate-400">Hard Binding SHA-256 (I3)</span>
-              <span
-                class="font-mono font-bold uppercase"
-                [class.text-emerald-400]="statusA().hard_binding === 'match'"
-                [class.text-amber-400]="statusA().hard_binding === 'not_checked'"
-                [class.text-rose-400]="statusA().hard_binding !== 'match' && statusA().hard_binding !== 'not_checked'">
-                {{ statusA().hard_binding }}
-              </span>
-            </div>
-          </div>
-
-          <!-- Store-backed X.509 Certificate Summary -->
-          @if (manifestA(); as detailA) {
-            <div
-              data-testid="c2pa-cert-summary-A"
-              class="p-3 bg-slate-950 rounded-xl border border-slate-800 text-[11px] font-mono space-y-1">
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-slate-400 text-[10px]">Cadeia de Certificação X.509</span>
-                <span class="text-[10px] text-cyan-300">{{ detailA.assertions.length }} asserção(ões)</span>
-              </div>
-              <div class="text-slate-300 truncate">Emissor: {{ detailA.certificate.issuer }}</div>
-              <div class="text-slate-300 truncate">Sujeito: {{ detailA.certificate.subject }}</div>
-              <div class="text-slate-400 truncate">S/N: {{ detailA.certificate.serialNumber }}</div>
-              <div class="text-slate-400 truncate">Gerador: {{ detailA.claimGenerator }}</div>
-            </div>
-          } @else {
-            <div
-              data-testid="c2pa-cert-missing-A"
-              class="p-3 bg-rose-950/30 rounded-xl border border-rose-500/30 text-xs space-y-1">
-              <div class="flex items-center gap-1.5 font-semibold text-rose-300">
-                <mat-icon class="text-[15px]" aria-hidden="true" svgIcon="error_outline"></mat-icon>
-                <span>Manifesto C2PA Ausente</span>
-              </div>
-              <p class="text-[11px] text-slate-300">
-                Nenhum certificado X.509 ou manifesto C2PA analisado disponível para o Alvo A.
-              </p>
-            </div>
-          }
-
-          <!-- Action buttons -->
-          <div class="flex flex-wrap items-center gap-2 pt-2">
-            <button
-              type="button"
-              data-testid="c2pa-open-drawer-A"
-              (click)="c2paStore.openInspector('A')"
-              class="w-full py-2 px-3 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-xs font-semibold text-cyan-200 flex items-center justify-center gap-1.5 transition-colors cursor-pointer">
-              <mat-icon class="text-sm" aria-hidden="true" svgIcon="policy"></mat-icon>
-              <span>Inspecionar Manifesto Completo</span>
-            </button>
-            <button
-              type="button"
-              data-testid="c2pa-dismiss-dropzone-error-btn"
-              aria-label="Dispensar erro de inspeção C2PA"
-              (click)="dismissDropzoneError.emit()"
-              class="w-8 h-8 rounded-lg flex items-center justify-center text-rose-200 hover:text-white hover:bg-rose-900/60 transition-colors shrink-0 cursor-pointer">
-              <mat-icon class="text-base" aria-hidden="true" svgIcon="close"></mat-icon>
-            </button>
-          </section>
-        }
-      </arkhe-status-region>
-
-      <!-- Dismissible HTTP 503 C2PA Verifier Remediation Banner -->
-      <arkhe-status-region
-        politeness="polite"
-        ariaLabel="Remediação do verificador C2PA local"
-        [announcement]="backendRemediationAnnouncement() ?? ''"
-        regionClass="space-y-3">
-        @if (!c2paBackendAvailable() && !remediationDismissed() && (c2paBackendMessage() || c2paBackendRemediation())) {
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch">
+        @for (card of targetCards(); track card.target) {
           <section
-            aria-label="Remediação do verificador C2PA local"
-            data-testid="c2pa-remediation-banner"
-            class="rounded-2xl border border-amber-500/45 bg-amber-950/35 backdrop-blur-md px-5 py-3.5 flex items-start justify-between gap-4">
-            <div class="flex items-start gap-3 min-w-0 flex-1">
-              <mat-icon class="text-[20px] text-amber-400 mt-0.5 shrink-0" aria-hidden="true" svgIcon="warning"></mat-icon>
-              <div class="space-y-1 min-w-0">
-                <p class="text-xs font-semibold text-amber-200">
-                  {{ c2paBackendMessage() || 'Verificador C2PA local indisponível.' }}
-                </p>
-                @if (c2paBackendRemediation(); as remediation) {
-                  <p class="text-xs text-slate-200 leading-relaxed break-words">{{ remediation }}</p>
-                }
+            [attr.data-testid]="'c2pa-card-' + card.target"
+            class="bg-slate-900/60 border rounded-2xl flex flex-col justify-between transition-colors"
+            [class.border-cyan-500/50]="resolvedActiveTarget() === card.target"
+            [class.border-slate-800]="resolvedActiveTarget() !== card.target">
+            <div class="p-5 space-y-4">
+              <!-- Card Header -->
+              <div class="flex items-center justify-between gap-2 pb-3 border-b border-slate-800">
+                <div class="flex items-center gap-2 min-w-0">
+                  <mat-icon class="text-[20px] shrink-0" [class]="card.iconClass" aria-hidden="true" svgIcon="audio_file"></mat-icon>
+                  <span class="font-bold text-sm truncate" [class]="card.titleClass">
+                    Manifesto C2PA · Alvo {{ card.target }}
+                  </span>
+                </div>
+                <div class="flex items-center gap-2 shrink-0">
+                  @if (card.inspectState !== 'demo') {
+                    <span
+                      [attr.data-testid]="'c2pa-inspect-state-' + card.target"
+                      class="text-[10px] font-mono uppercase px-2 py-0.5 rounded border"
+                      [class.bg-emerald-950/60]="card.inspectState === 'verified'"
+                      [class.border-emerald-500/40]="card.inspectState === 'verified'"
+                      [class.text-emerald-300]="card.inspectState === 'verified'"
+                      [class.bg-amber-950/60]="card.inspectState === 'inspecting' || card.inspectState === 'unavailable'"
+                      [class.border-amber-500/40]="card.inspectState === 'inspecting' || card.inspectState === 'unavailable'"
+                      [class.text-amber-300]="card.inspectState === 'inspecting' || card.inspectState === 'unavailable'"
+                      [class.bg-rose-950/60]="card.inspectState === 'failed'"
+                      [class.border-rose-500/40]="card.inspectState === 'failed'"
+                      [class.text-rose-300]="card.inspectState === 'failed'">
+                      {{ inspectStateLabel(card.inspectState) }}
+                    </span>
+                  }
+                  <span
+                    [attr.data-testid]="'c2pa-trust-badge-' + card.target"
+                    class="text-xs font-mono px-2 py-0.5 rounded border"
+                    [class.bg-emerald-950]="card.verified.trust === 'trusted'"
+                    [class.border-emerald-700/60]="card.verified.trust === 'trusted'"
+                    [class.text-emerald-300]="card.verified.trust === 'trusted'"
+                    [class.bg-rose-950]="card.verified.trust !== 'trusted'"
+                    [class.border-rose-700/60]="card.verified.trust !== 'trusted'"
+                    [class.text-rose-300]="card.verified.trust !== 'trusted'">
+                    {{ card.verified.trust }}
+                  </span>
+                </div>
               </div>
+
+              <!-- Three Verification Status Rows -->
+              <div class="space-y-2 text-xs">
+                <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
+                  <span class="text-slate-300">Integridade JUMBF (I10v)</span>
+                  <span
+                    class="font-mono font-bold uppercase"
+                    [class.text-emerald-400]="card.verified.integrity === 'valid'"
+                    [class.text-amber-400]="card.verified.integrity === 'structural_only' || card.verified.integrity === 'scanning'"
+                    [class.text-rose-400]="card.verified.integrity !== 'valid' && card.verified.integrity !== 'structural_only' && card.verified.integrity !== 'scanning'">
+                    {{ card.verified.integrity }}
+                  </span>
+                </div>
+                <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
+                  <span class="text-slate-300">Assinatura Digital X.509</span>
+                  <span
+                    class="font-mono font-bold uppercase"
+                    [class.text-emerald-400]="card.verified.signature === 'valid'"
+                    [class.text-amber-400]="card.verified.signature === 'not_checked_browser'"
+                    [class.text-rose-400]="card.verified.signature !== 'valid' && card.verified.signature !== 'not_checked_browser'">
+                    {{ card.verified.signature }}
+                  </span>
+                </div>
+                <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
+                  <span class="text-slate-300">Hard Binding SHA-256 (I3)</span>
+                  <span
+                    class="font-mono font-bold uppercase"
+                    [class.text-emerald-400]="card.verified.hard_binding === 'match'"
+                    [class.text-amber-400]="card.verified.hard_binding === 'not_checked'"
+                    [class.text-rose-400]="card.verified.hard_binding !== 'match' && card.verified.hard_binding !== 'not_checked'">
+                    {{ card.verified.hard_binding }}
+                  </span>
+                </div>
+              </div>
+
+              <!-- Dynamic Manifest Inspector Body -->
+              @if (card.inspectState === 'inspecting' || card.verified.integrity === 'scanning') {
+                <!-- Scanning State -->
+                <div
+                  [attr.data-testid]="'c2pa-state-scanning-' + card.target"
+                  class="rounded-xl bg-slate-950/70 border border-amber-500/30 p-6 flex flex-col items-center justify-center text-center space-y-3 min-h-[240px]">
+                  <div class="w-12 h-12 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-300">
+                    <mat-icon class="text-2xl animate-pulse" aria-hidden="true" svgIcon="hourglass_top"></mat-icon>
+                  </div>
+                  <div class="space-y-1">
+                    <p class="text-sm font-semibold text-white">Analisando manifesto C2PA…</p>
+                    <p class="text-xs text-slate-300">
+                      Verificando contêiner JUMBF, hard binding SHA-256 e cadeia X.509
+                      @if (card.fileName) {
+                        em <code class="font-mono text-amber-200">{{ card.fileName }}</code>
+                      }
+                      .
+                    </p>
+                  </div>
+                </div>
+              } @else if (card.manifest; as manifest) {
+                <!-- Parsed C2PA Manifest Detail -->
+                <div [attr.data-testid]="'c2pa-manifest-detail-' + card.target" class="space-y-4">
+                  <!-- X.509 Certificate & Claim Metadata -->
+                  <div
+                    [attr.data-testid]="'c2pa-cert-summary-' + card.target"
+                    class="rounded-xl bg-slate-950 border border-slate-800 p-4 space-y-3">
+                    <div class="flex items-center justify-between gap-2">
+                      <h3 class="text-[11px] font-semibold text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
+                        <mat-icon class="text-sm text-emerald-400" aria-hidden="true" svgIcon="lock"></mat-icon>
+                        <span>Cadeia de Certificação X.509</span>
+                      </h3>
+                      <span
+                        [attr.data-testid]="'c2pa-cert-status-' + card.target"
+                        class="text-[10px] font-mono px-2 py-0.5 rounded border"
+                        [class.bg-emerald-950/70]="manifest.certificate.status === 'trusted'"
+                        [class.border-emerald-600/50]="manifest.certificate.status === 'trusted'"
+                        [class.text-emerald-300]="manifest.certificate.status === 'trusted'"
+                        [class.bg-amber-950/70]="manifest.certificate.status === 'untrusted_self_signed'"
+                        [class.border-amber-600/50]="manifest.certificate.status === 'untrusted_self_signed'"
+                        [class.text-amber-300]="manifest.certificate.status === 'untrusted_self_signed'"
+                        [class.bg-rose-950/70]="manifest.certificate.status === 'revoked'"
+                        [class.border-rose-600/50]="manifest.certificate.status === 'revoked'"
+                        [class.text-rose-300]="manifest.certificate.status === 'revoked'">
+                        {{ manifest.certificate.status }}
+                      </span>
+                    </div>
+
+                    <dl class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2.5 text-[11px]">
+                      <div class="min-w-0">
+                        <dt class="text-slate-400">Emissor</dt>
+                        <dd class="font-mono text-slate-200 mt-0.5 break-words">{{ manifest.certificate.issuer }}</dd>
+                      </div>
+                      <div class="min-w-0">
+                        <dt class="text-slate-400">Sujeito</dt>
+                        <dd class="font-mono text-slate-200 mt-0.5 break-words">{{ manifest.certificate.subject }}</dd>
+                      </div>
+                      <div class="min-w-0">
+                        <dt class="text-slate-400">Número de Série</dt>
+                        <dd class="font-mono text-slate-200 mt-0.5 break-all">{{ manifest.certificate.serialNumber }}</dd>
+                      </div>
+                      <div class="min-w-0">
+                        <dt class="text-slate-400">Validade</dt>
+                        <dd class="font-mono text-slate-200 mt-0.5 break-words">
+                          {{ manifest.certificate.validFrom }} → {{ manifest.certificate.validTo }}
+                        </dd>
+                      </div>
+                      <div class="min-w-0 sm:col-span-2">
+                        <dt class="text-slate-400">Fingerprint SHA-256</dt>
+                        <dd class="font-mono text-cyan-300 mt-0.5 break-all">{{ manifest.certificate.fingerprintSha256 }}</dd>
+                      </div>
+                      <div class="min-w-0">
+                        <dt class="text-slate-400">Gerador de Claim</dt>
+                        <dd class="font-mono text-slate-200 mt-0.5 break-words">{{ manifest.claimGenerator }}</dd>
+                      </div>
+                      <div class="min-w-0">
+                        <dt class="text-slate-400">Formato</dt>
+                        <dd class="font-mono text-slate-200 mt-0.5 break-words">{{ manifest.format }}</dd>
+                      </div>
+                      <div class="min-w-0 sm:col-span-2">
+                        <dt class="text-slate-400">Título do Manifesto</dt>
+                        <dd class="font-mono text-slate-200 mt-0.5 break-words">{{ manifest.title }}</dd>
+                      </div>
+                      <div class="min-w-0 sm:col-span-2">
+                        <dt class="text-slate-400">Hard Binding SHA-256</dt>
+                        <dd class="font-mono text-slate-200 mt-0.5 break-all">{{ manifest.hardBindingSha256 }}</dd>
+                      </div>
+                    </dl>
+                  </div>
+
+                  <!-- Collapsible Assertions Accordion -->
+                  <div class="rounded-xl bg-slate-950/80 border border-slate-800 overflow-hidden">
+                    <button
+                      type="button"
+                      [attr.data-testid]="'c2pa-assertions-toggle-' + card.target"
+                      [attr.aria-expanded]="card.assertionsExpanded"
+                      (click)="toggleAssertions(card.target)"
+                      class="w-full px-4 py-2.5 flex items-center justify-between text-left hover:bg-slate-900/80 focus:outline-none focus:ring-2 focus:ring-inset focus:ring-cyan-400 transition-colors cursor-pointer">
+                      <span class="text-xs font-semibold text-slate-200">
+                        Asserções C2PA ({{ manifest.assertions.length }})
+                      </span>
+                      <mat-icon
+                        class="text-base text-slate-300 transition-transform duration-150"
+                        [class.rotate-180]="card.assertionsExpanded"
+                        aria-hidden="true"
+                        svgIcon="expand_more">
+                      </mat-icon>
+                    </button>
+
+                    @if (card.assertionsExpanded) {
+                      <div
+                        [attr.data-testid]="'c2pa-assertions-list-' + card.target"
+                        class="border-t border-slate-800 divide-y divide-slate-800/80">
+                        @if (manifest.assertions.length === 0) {
+                          <div class="px-4 py-3 text-xs text-slate-400">
+                            Nenhuma asserção declarada neste manifesto.
+                          </div>
+                        } @else {
+                          @for (assertion of manifest.assertions; track assertion.label + '-' + $index) {
+                            <details class="group">
+                              <summary class="px-4 py-2.5 flex items-center justify-between gap-2 cursor-pointer hover:bg-slate-900/50 list-none">
+                                <code class="text-xs font-mono text-cyan-300 break-all">{{ assertion.label }}</code>
+                                <span class="text-[11px] text-slate-300 truncate max-w-[220px]">
+                                  {{ summarizeAssertion(assertion) }}
+                                </span>
+                              </summary>
+                              <pre class="px-4 pb-3 pt-1 text-[11px] font-mono text-slate-300 bg-slate-950 overflow-x-auto">{{ formatAssertionData(assertion.data) }}</pre>
+                            </details>
+                          }
+                        }
+                      </div>
+                    }
+                  </div>
+                </div>
+              } @else if (card.inspectState === 'unavailable') {
+                <!-- Backend Unavailable State -->
+                <div
+                  [attr.data-testid]="'c2pa-state-unavailable-' + card.target"
+                  class="rounded-xl bg-amber-950/20 border border-amber-500/30 p-6 flex flex-col items-center justify-center text-center space-y-3 min-h-[240px]">
+                  <div class="w-12 h-12 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-300">
+                    <mat-icon class="text-2xl" aria-hidden="true" svgIcon="warning"></mat-icon>
+                  </div>
+                  <div class="space-y-1.5 max-w-md">
+                    <p class="text-sm font-semibold text-white">Verificador C2PA local indisponível</p>
+                    <p class="text-xs text-slate-300 leading-relaxed">
+                      {{ resolvedBackendMessage() || 'O servidor não encontrou encypher-c2pa ou c2patool instalado no ambiente local.' }}
+                    </p>
+                    @if (resolvedBackendRemediation(); as rem) {
+                      <p class="text-xs text-amber-200 font-mono bg-slate-950/70 border border-amber-500/30 rounded-lg p-2.5 text-left break-words">
+                        {{ rem }}
+                      </p>
+                    }
+                  </div>
+                </div>
+              } @else if (isFailedNonMissing(card.inspectState, card.verified)) {
+                <!-- Failed Inspection State -->
+                <div
+                  [attr.data-testid]="'c2pa-state-failed-' + card.target"
+                  class="rounded-xl bg-rose-950/20 border border-rose-500/30 p-6 flex flex-col items-center justify-center text-center space-y-3 min-h-[240px]">
+                  <div class="w-12 h-12 rounded-xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-300">
+                    <mat-icon class="text-2xl" aria-hidden="true" svgIcon="error_outline"></mat-icon>
+                  </div>
+                  <div class="space-y-1.5 max-w-md">
+                    <p class="text-sm font-semibold text-white">Falha na inspeção criptográfica C2PA</p>
+                    <p class="text-xs text-slate-300 leading-relaxed">
+                      Não foi possível extrair ou validar os detalhes do manifesto C2PA
+                      @if (card.fileName) {
+                        de <code class="font-mono text-rose-200">{{ card.fileName }}</code>
+                      }
+                      . Verifique o formato do arquivo e o limite de 25 MB.
+                    </p>
+                  </div>
+                </div>
+              } @else {
+                <!-- Explicit Missing-Manifest State (Zero Hardcoded Certificates) -->
+                <div
+                  [attr.data-testid]="'c2pa-state-missing-' + card.target"
+                  class="rounded-xl bg-slate-950/70 border border-rose-500/30 p-6 flex flex-col items-center justify-center text-center space-y-4 min-h-[240px]">
+                  <div class="w-12 h-12 rounded-xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-300">
+                    <mat-icon class="text-2xl" aria-hidden="true" svgIcon="gpp_bad"></mat-icon>
+                  </div>
+                  <div class="space-y-1.5 max-w-md">
+                    <p class="text-sm font-semibold text-white">
+                      Nenhum manifesto C2PA embutido encontrado
+                      @if (card.fileName) {
+                        em <code class="font-mono text-rose-300">{{ card.fileName }}</code>
+                      }
+                    </p>
+                    <p class="text-xs text-slate-300 leading-relaxed">
+                      O arquivo de áudio selecionado não possui contêiner JUMBF/C2PA nem cadeia de certificados X.509 associada. Para estabelecer proveniência verificável, carregue um arquivo assinado com manifesto C2PA 2.4.
+                    </p>
+                  </div>
+                  <div class="w-full max-w-sm rounded-lg bg-slate-950 border border-slate-800 p-3 text-left space-y-1.5 text-[11px] font-mono">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-slate-400">Box JUMBF:</span>
+                      <span class="text-rose-300">ausente</span>
+                    </div>
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-slate-400">Cadeia X.509:</span>
+                      <span class="text-rose-300">não disponível</span>
+                    </div>
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-slate-400">Estado P0-1:</span>
+                      <span class="text-rose-300">UNVERIFIED_SOURCE</span>
+                    </div>
+                  </div>
+                </div>
+              }
             </div>
-            <button
-              type="button"
-              data-testid="c2pa-dismiss-remediation-btn"
-              aria-label="Dispensar aviso de remediação C2PA"
-              (click)="remediationDismissed.set(true)"
-              class="w-8 h-8 rounded-lg flex items-center justify-center text-amber-200 hover:text-white hover:bg-amber-900/50 transition-colors shrink-0 cursor-pointer">
-              <mat-icon class="text-base" aria-hidden="true" svgIcon="close"></mat-icon>
-            </button>
+
+            <!-- Action buttons -->
+            <div class="px-5 py-4 border-t border-slate-800 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                [attr.data-testid]="'c2pa-open-drawer-' + card.target"
+                (click)="c2paStore.openInspector(card.target)"
+                class="w-full py-2 px-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                [class.bg-cyan-500/20]="card.target === 'A'"
+                [class.hover:bg-cyan-500/30]="card.target === 'A'"
+                [class.border-cyan-500/40]="card.target === 'A'"
+                [class.text-cyan-200]="card.target === 'A'"
+                [class.bg-amber-500/20]="card.target === 'B'"
+                [class.hover:bg-amber-500/30]="card.target === 'B'"
+                [class.border-amber-500/40]="card.target === 'B'"
+                [class.text-amber-200]="card.target === 'B'">
+                <mat-icon class="text-sm" aria-hidden="true" svgIcon="policy"></mat-icon>
+                <span>Inspecionar Manifesto Completo</span>
+              </button>
+              <button
+                type="button"
+                [attr.data-testid]="'c2pa-toggle-integrity-' + card.target"
+                [disabled]="card.source === 'local'"
+                (click)="onToggleIntegrity(card.target)"
+                class="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed text-xs text-slate-200 cursor-pointer transition-colors">
+                Alternar Integridade
+              </button>
+              <button
+                type="button"
+                [attr.data-testid]="'c2pa-toggle-trust-' + card.target"
+                [disabled]="card.source === 'local'"
+                (click)="onToggleTrust(card.target)"
+                class="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed text-xs text-slate-200 cursor-pointer transition-colors">
+                Alternar Confiança (I10c)
+              </button>
+            </div>
           </section>
         }
-      </arkhe-status-region>
-
-        <!-- C2PA Target B -->
-        <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5 space-y-4">
-          <div class="flex items-center justify-between pb-3 border-b border-slate-800">
-            <span class="font-bold text-sm text-amber-400">Manifesto C2PA · Alvo B</span>
-            <span
-              class="text-xs font-mono px-2 py-0.5 rounded"
-              [class.bg-emerald-950]="statusB().trust === 'trusted'"
-              [class.text-emerald-300]="statusB().trust === 'trusted'"
-              [class.bg-rose-950]="statusB().trust !== 'trusted'"
-              [class.text-rose-300]="statusB().trust !== 'trusted'">
-              {{ statusB().trust }}
-            </span>
-          </div>
-
-          <!-- Checks -->
-          <div class="space-y-2 text-xs">
-            <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
-              <span class="text-slate-400">Integridade JUMBF (I10v)</span>
-              <span
-                class="font-mono font-bold uppercase"
-                [class.text-emerald-400]="statusB().integrity === 'valid'"
-                [class.text-amber-400]="statusB().integrity === 'structural_only' || statusB().integrity === 'scanning'"
-                [class.text-rose-400]="statusB().integrity !== 'valid' && statusB().integrity !== 'structural_only' && statusB().integrity !== 'scanning'">
-                {{ statusB().integrity }}
-              </span>
-            </div>
-            <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
-              <span class="text-slate-400">Assinatura Digital X.509</span>
-              <span
-                class="font-mono font-bold uppercase"
-                [class.text-emerald-400]="statusB().signature === 'valid'"
-                [class.text-amber-400]="statusB().signature === 'not_checked_browser'"
-                [class.text-rose-400]="statusB().signature !== 'valid' && statusB().signature !== 'not_checked_browser'">
-                {{ statusB().signature }}
-              </span>
-            </div>
-            <div class="flex items-center justify-between bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
-              <span class="text-slate-400">Hard Binding SHA-256 (I3)</span>
-              <span
-                class="font-mono font-bold uppercase"
-                [class.text-emerald-400]="statusB().hard_binding === 'match'"
-                [class.text-amber-400]="statusB().hard_binding === 'not_checked'"
-                [class.text-rose-400]="statusB().hard_binding !== 'match' && statusB().hard_binding !== 'not_checked'">
-                {{ statusB().hard_binding }}
-              </span>
-            </div>
-          </div>
-        </article>
-
-          <!-- Store-backed X.509 Certificate Summary -->
-          @if (manifestB(); as detailB) {
-            <div
-              data-testid="c2pa-cert-summary-B"
-              class="p-3 bg-slate-950 rounded-xl border border-slate-800 text-[11px] font-mono space-y-1">
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-slate-400 text-[10px]">Cadeia de Certificação X.509</span>
-                <span class="text-[10px] text-amber-300">{{ detailB.assertions.length }} asserção(ões)</span>
-              </div>
-              <div class="text-slate-300 truncate">Emissor: {{ detailB.certificate.issuer }}</div>
-              <div class="text-slate-300 truncate">Sujeito: {{ detailB.certificate.subject }}</div>
-              <div class="text-slate-400 truncate">S/N: {{ detailB.certificate.serialNumber }}</div>
-              <div class="text-slate-400 truncate">Gerador: {{ detailB.claimGenerator }}</div>
-            </div>
-          } @else {
-            <div
-              data-testid="c2pa-cert-missing-B"
-              class="p-3 bg-rose-950/30 rounded-xl border border-rose-500/30 text-xs space-y-1">
-              <div class="flex items-center gap-1.5 font-semibold text-rose-300">
-                <mat-icon class="text-[15px]" aria-hidden="true" svgIcon="error_outline"></mat-icon>
-                <span>Manifesto C2PA Ausente</span>
-              </div>
-              <p class="text-[11px] text-slate-300">
-                Nenhum certificado X.509 ou manifesto C2PA analisado disponível para o Alvo B.
-              </p>
-            </div>
-          }
-
-          <!-- Action buttons -->
-          <div class="flex flex-wrap items-center gap-2 pt-2">
-            <button
-              type="button"
-              data-testid="c2pa-open-drawer-B"
-              (click)="c2paStore.openInspector('B')"
-              class="w-full py-2 px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-xs font-semibold text-amber-200 flex items-center justify-center gap-1.5 transition-colors cursor-pointer">
-              <mat-icon class="text-sm" aria-hidden="true" svgIcon="policy"></mat-icon>
-              <span>Inspecionar Manifesto Completo</span>
-            </button>
-            <button
-              type="button"
-              (click)="toggleIntegrity.emit('B')"
-              class="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer">
-              Alternar Integridade
-            </button>
-            <button
-              type="button"
-              (click)="toggleTrust.emit('B')"
-              class="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer">
-              Alternar Confiança (I10c)
-            </button>
-          </div>
-        </article>
       </div>
     </div>
   `,
@@ -279,6 +376,24 @@ export class C2paTabComponent {
   readonly appVersion = input.required<string>();
   readonly c2paAVerified = input<C2paVerifiedStatus | null>(null);
   readonly c2paBVerified = input<C2paVerifiedStatus | null>(null);
+  readonly c2paAManifestDetail = input<C2PAManifestDetail | null | undefined>(undefined);
+  readonly c2paBManifestDetail = input<C2PAManifestDetail | null | undefined>(undefined);
+  readonly c2paAInspectState = input<C2paInspectState | null>(null);
+  readonly c2paBInspectState = input<C2paInspectState | null>(null);
+  readonly c2paBackendMessage = input<string | null | undefined>(undefined);
+  readonly c2paBackendRemediation = input<string | null | undefined>(undefined);
+  readonly audioASource = input<'demo' | 'local'>('demo');
+  readonly audioBSource = input<'demo' | 'local'>('demo');
+  readonly audioAName = input<string>('');
+  readonly audioBName = input<string>('');
+  readonly activeTarget = input<'A' | 'B' | null>(null);
+
+  readonly toggleIntegrity = output<'A' | 'B'>();
+  readonly toggleTrust = output<'A' | 'B'>();
+  readonly dismissBackendNotice = output<void>();
+
+  readonly assertionsExpandedA = signal<boolean>(true);
+  readonly assertionsExpandedB = signal<boolean>(true);
 
   readonly statusA = computed<C2paVerifiedStatus>(
     () => this.c2paAVerified() ?? this.c2paStore.c2paAVerified(),
@@ -286,47 +401,56 @@ export class C2paTabComponent {
   readonly statusB = computed<C2paVerifiedStatus>(
     () => this.c2paBVerified() ?? this.c2paStore.c2paBVerified(),
   );
-  readonly manifestA = this.c2paStore.c2paAManifestDetail;
-  readonly manifestB = this.c2paStore.c2paBManifestDetail;
-
-  readonly audioASource = input<'demo' | 'local'>('demo');
-  readonly audioBSource = input<'demo' | 'local'>('demo');
-  readonly c2paAInspectState = input<C2paInspectState>('demo');
-  readonly c2paBInspectState = input<C2paInspectState>('demo');
-  readonly c2paAManifestDetail = input<C2PAManifestDetail | null>(null);
-  readonly c2paBManifestDetail = input<C2PAManifestDetail | null>(null);
-  readonly c2paBackendAvailable = input<boolean>(true);
-  readonly c2paBackendMessage = input<string | null>(null);
-  readonly c2paBackendRemediation = input<string | null>(null);
-  readonly c2paVerifierName = input<string>('encypher-c2pa');
-  readonly c2paInstalledVersion = input<string | null>(null);
-  readonly dropzoneError = input<string | null>(null);
-
-  readonly toggleIntegrity = output<'A' | 'B'>();
-  readonly toggleTrust = output<'A' | 'B'>();
-  readonly dismissDropzoneError = output<void>();
-
-  readonly remediationDismissed = linkedSignal<string | null, boolean>({
-    source: () =>
-      this.c2paBackendAvailable()
-        ? null
-        : `${this.c2paBackendMessage() ?? ''}|${this.c2paBackendRemediation() ?? ''}`,
-    computation: () => false,
+  readonly manifestA = computed<C2PAManifestDetail | null>(() => {
+    const explicit = this.c2paAManifestDetail();
+    return explicit !== undefined ? explicit : this.c2paStore.c2paAManifestDetail();
+  });
+  readonly manifestB = computed<C2PAManifestDetail | null>(() => {
+    const explicit = this.c2paBManifestDetail();
+    return explicit !== undefined ? explicit : this.c2paStore.c2paBManifestDetail();
+  });
+  readonly inspectStateA = computed<C2paInspectState>(
+    () => this.c2paAInspectState() ?? this.c2paStore.c2paAInspectState(),
+  );
+  readonly inspectStateB = computed<C2paInspectState>(
+    () => this.c2paBInspectState() ?? this.c2paStore.c2paBInspectState(),
+  );
+  readonly resolvedActiveTarget = computed<'A' | 'B'>(
+    () => this.activeTarget() ?? this.c2paStore.activeInspectorTarget(),
+  );
+  readonly resolvedBackendMessage = computed<string | null>(() => {
+    const explicit = this.c2paBackendMessage();
+    return explicit !== undefined ? explicit : this.c2paStore.c2paBackendMessage();
+  });
+  readonly resolvedBackendRemediation = computed<string | null>(() => {
+    const explicit = this.c2paBackendRemediation();
+    return explicit !== undefined ? explicit : this.c2paStore.c2paBackendRemediation();
   });
 
-  readonly backendRemediationAnnouncement = computed(() => {
-    if (this.c2paBackendAvailable()) return null;
-    const parts = [this.c2paBackendMessage(), this.c2paBackendRemediation()].filter(Boolean);
-    return parts.length > 0 ? parts.join(' ') : null;
-  });
-
-  readonly certA = computed<C2PACertificate | null>(() =>
-    this.extractCertificate(this.c2paAManifestDetail()),
-  );
-
-  readonly certB = computed<C2PACertificate | null>(() =>
-    this.extractCertificate(this.c2paBManifestDetail()),
-  );
+  readonly targetCards = computed(() => [
+    {
+      target: 'A' as const,
+      titleClass: 'text-cyan-400',
+      iconClass: 'text-cyan-400',
+      verified: this.statusA(),
+      manifest: this.manifestA(),
+      inspectState: this.inspectStateA(),
+      source: this.audioASource(),
+      fileName: this.audioAName(),
+      assertionsExpanded: this.assertionsExpandedA(),
+    },
+    {
+      target: 'B' as const,
+      titleClass: 'text-amber-400',
+      iconClass: 'text-amber-400',
+      verified: this.statusB(),
+      manifest: this.manifestB(),
+      inspectState: this.inspectStateB(),
+      source: this.audioBSource(),
+      fileName: this.audioBName(),
+      assertionsExpanded: this.assertionsExpandedB(),
+    },
+  ]);
 
   onToggleIntegrity(target: 'A' | 'B'): void {
     const source = target === 'A' ? this.audioASource() : this.audioBSource();
@@ -340,60 +464,62 @@ export class C2paTabComponent {
     this.toggleTrust.emit(target);
   }
 
-  sourceBadgeLabel(target: 'A' | 'B'): string {
-    const source = target === 'A' ? this.audioASource() : this.audioBSource();
-    const state = target === 'A' ? this.c2paAInspectState() : this.c2paBInspectState();
-    const status = target === 'A' ? this.c2paAVerified() : this.c2paBVerified();
-    if (source === 'demo') {
-      return 'Cenário Demo';
+  toggleAssertions(target: 'A' | 'B'): void {
+    if (target === 'A') {
+      this.assertionsExpandedA.update(v => !v);
+    } else {
+      this.assertionsExpandedB.update(v => !v);
     }
-    if (state === 'inspecting') return 'Upload Local · Inspecionando…';
-    if (state === 'verified') return 'Upload Local · Verificado';
-    if (state === 'unavailable') return 'Upload Local · Indisponível';
-    if (status.integrity === 'missing_manifest' || status.integrity === 'missing') {
-      return 'Upload Local · Sem manifesto';
+  }
+
+  inspectStateLabel(state: C2paInspectState): string {
+    switch (state) {
+      case 'inspecting':
+        return 'analisando';
+      case 'verified':
+        return 'verificado';
+      case 'unavailable':
+        return 'indisponível';
+      case 'failed':
+        return 'falha';
+      default:
+        return 'demo';
     }
-    if (state === 'failed') return 'Upload Local · Falha';
-    return 'Upload Local';
   }
 
-  sourceBadgeTone(target: 'A' | 'B'): 'ok' | 'warn' | 'fail' | 'neutral' {
-    const source = target === 'A' ? this.audioASource() : this.audioBSource();
-    const state = target === 'A' ? this.c2paAInspectState() : this.c2paBInspectState();
-    if (source === 'demo') return 'neutral';
-    if (state === 'verified') return 'ok';
-    if (state === 'inspecting' || state === 'unavailable') return 'warn';
-    if (state === 'failed') return 'fail';
-    return 'warn';
-  }
-
-  formatValidity(validFrom?: string, validTo?: string): string | null {
-    const start = this.formatDateShort(validFrom);
-    const end = this.formatDateShort(validTo);
-    if (start && end) return `${start} a ${end}`;
-    if (start) return `A partir de ${start}`;
-    if (end) return `Até ${end}`;
-    return null;
-  }
-
-  private formatDateShort(raw?: string): string | null {
-    if (!raw || !raw.trim()) return null;
-    const trimmed = raw.trim();
-    const isoMatch = /^(\d{4}-\d{2}-\d{2})/.exec(trimmed);
-    return isoMatch ? isoMatch[1] : trimmed;
-  }
-
-  private extractCertificate(detail: C2PAManifestDetail | null): C2PACertificate | null {
-    const cert = detail?.certificate;
-    if (!cert) return null;
-    const hasValue = Boolean(
-      cert.issuer?.trim() ||
-        cert.subject?.trim() ||
-        cert.serialNumber?.trim() ||
-        cert.validFrom?.trim() ||
-        cert.validTo?.trim() ||
-        cert.fingerprintSha256?.trim(),
+  isFailedNonMissing(state: C2paInspectState, verified: C2paVerifiedStatus): boolean {
+    if (state !== 'failed') return false;
+    return (
+      verified.integrity !== 'missing' &&
+      verified.integrity !== 'missing_manifest' &&
+      verified.trust !== 'missing' &&
+      verified.trust !== 'missing_manifest'
     );
-    return hasValue ? cert : null;
+  }
+
+  summarizeAssertion(assertion: C2PAAssertion): string {
+    const data = assertion.data ?? {};
+    if (assertion.label === 'c2pa.actions' && Array.isArray(data['actions'])) {
+      const names = (data['actions'] as {action?: string}[])
+        .map(a => a?.action)
+        .filter((a): a is string => typeof a === 'string' && a.length > 0);
+      if (names.length > 0) return names.join(' · ');
+    }
+    if (typeof data['name'] === 'string' && data['name'].trim()) {
+      return data['name'].trim();
+    }
+    if (typeof data['alg'] === 'string') {
+      return data['alg'].toUpperCase();
+    }
+    const keys = Object.keys(data);
+    return keys.length > 0 ? `${keys.length} campo(s)` : 'Detalhes';
+  }
+
+  formatAssertionData(data: Record<string, unknown>): string {
+    try {
+      return JSON.stringify(data, null, 2);
+    } catch {
+      return '{}';
+    }
   }
 }
