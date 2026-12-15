@@ -8,7 +8,33 @@ use sha2::{Digest, Sha256};
 
 use crate::error::ContractError;
 use crate::msg::TeeAttestationEnvelope;
-use crate::state::{Config, VerifierBackend};
+use crate::state::{Config, ProofSchemePolicy, VerifierBackend};
+
+/// Ordem do subgrupo secp256k1 (`n`) em big-endian de 32 bytes.
+pub const SECP256K1_N: [u8; 32] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
+    0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x41,
+];
+
+/// Metade da ordem secp256k1 (`floor(n / 2)`) para imposição estrita de normalização low-`s`.
+pub const SECP256K1_HALF_N: [u8; 32] = [
+    0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0x5d, 0x57, 0x6e, 0x73, 0x57, 0xa4, 0x50, 0x1d, 0xdf, 0xe9, 0x2f, 0x46, 0x68, 0x1b, 0x20, 0xa0,
+];
+
+/// Verifica explicitamente se o componente `s` de uma assinatura compacta secp256k1 (`r || s`)
+/// satisfaz a invariante canônica low-`s` (`1 <= s <= SECP256K1_HALF_N`).
+///
+/// DEVE ser executada estritamente antes de `api.secp256k1_verify`, pois o runtime
+/// CosmWasm não rejeita assinaturas high-`s` maleáveis por conta própria.
+pub fn is_low_s(sig: &[u8]) -> bool {
+    if sig.len() != 64 {
+        return false;
+    }
+    let s = &sig[32..];
+    let zero = [0u8; 32];
+    s != zero && s <= SECP256K1_HALF_N.as_slice()
+}
 
 /// Prefixo de separação de domínio canônico importado diretamente de `arkhe-tee` (`ARKHE-TEE-COATTEST-V2`).
 pub use arkhe_tee::co_attestation::CO_ATTESTATION_DOMAIN;
@@ -69,19 +95,20 @@ pub fn decode_hex32(raw: &str) -> Result<[u8; 32], String> {
 
 /// Despacha a verificação criptográfica do envelope de prova conforme o backend do esquema.
 pub fn verify_proof_by_backend(
-    backend: &VerifierBackend,
+    policy: &ProofSchemePolicy,
     proof_envelope: &[u8],
     public_inputs_hex: &[String],
-    pinned_image_id_hex: &str,
 ) -> Result<(), ContractError> {
-    match backend {
+    match policy.backend {
         VerifierBackend::Bn254Groth16 => verify_bn254_groth16(proof_envelope, public_inputs_hex),
         VerifierBackend::Bls12381Groth16 => {
             verify_bls12_381_groth16(proof_envelope, public_inputs_hex)
         }
-        VerifierBackend::PqHashStark => {
-            verify_pq_hash_stark(proof_envelope, public_inputs_hex, pinned_image_id_hex)
-        }
+        VerifierBackend::PqHashStark => verify_pq_hash_stark(
+            proof_envelope,
+            public_inputs_hex,
+            &policy.pinned_image_id_hex,
+        ),
     }
 }
 
@@ -245,10 +272,14 @@ fn verify_pq_hash_stark(
     Ok(())
 }
 
-/// Verifica a co-atestação TEE WAVS/SGX obrigatória (medição fixada, frescor, `report_data` e assinatura secp256k1).
+/// Verifica a co-atestação TEE WAVS/SGX obrigatória (medição fixada, frescor, `report_data`,
+/// separação de domínio `chain_id`/`contract_addr`, normalização low-`s` e assinatura secp256k1).
+#[allow(clippy::too_many_arguments)]
 pub fn verify_tee_co_attestation(
     api: &dyn Api,
     config: &Config,
+    chain_id: &str,
+    contract_addr: &str,
     now_secs: u64,
     proof_scheme_id: &str,
     action_digest: &[u8; 32],
@@ -308,9 +339,19 @@ pub fn verify_tee_co_attestation(
             reason: "assinatura TEE deve ter 64 bytes compactos".into(),
         });
     }
+    if !is_low_s(tee.signature.as_slice()) {
+        return Err(ContractError::InvalidTeeAttestation {
+            reason: "assinatura TEE rejeitada: componente s fora da faixa canônica low-s".into(),
+        });
+    }
 
     let mut msg_hasher = Sha256::new();
     msg_hasher.update(CO_ATTESTATION_DOMAIN);
+    msg_hasher.update(b"|");
+    msg_hasher.update(chain_id.as_bytes());
+    msg_hasher.update(b"|");
+    msg_hasher.update(contract_addr.as_bytes());
+    msg_hasher.update(b"|");
     msg_hasher.update(measurement_norm.as_bytes());
     msg_hasher.update(expected_report_data);
     msg_hasher.update(tee.issued_at.to_be_bytes());
@@ -363,23 +404,33 @@ mod tests {
             "000000000000000000000000000000000000000000000000000000000000000b".to_string(),
         ];
         for backend in &backends {
+            let policy = ProofSchemePolicy {
+                scheme_id: format!("{backend:?}"),
+                backend: backend.clone(),
+                status: crate::state::ProofSchemeStatus::Active,
+                sunset_timestamp: 0,
+                requires_tee_co_attestation: true,
+                pinned_image_id_hex: String::new(),
+                groth16_vk: None,
+                stark_params: None,
+            };
             assert!(
                 matches!(
-                    verify_proof_by_backend(backend, &[], &inputs, ""),
+                    verify_proof_by_backend(&policy, &[], &inputs),
                     Err(ContractError::InvalidProof { .. })
                 ),
                 "envelope vazio deve falhar fechado para {backend:?}"
             );
             assert!(
                 matches!(
-                    verify_proof_by_backend(backend, &[0xde, 0xad, 0xbe, 0xef], &inputs, ""),
+                    verify_proof_by_backend(&policy, &[0xde, 0xad, 0xbe, 0xef], &inputs),
                     Err(ContractError::InvalidProof { .. })
                 ),
                 "envelope truncado deve falhar fechado para {backend:?}"
             );
             assert!(
                 matches!(
-                    verify_proof_by_backend(backend, &[0u8; 256], &[], ""),
+                    verify_proof_by_backend(&policy, &[0u8; 256], &[]),
                     Err(ContractError::InvalidProof { .. })
                 ),
                 "entradas públicas vazias devem falhar fechado para {backend:?}"

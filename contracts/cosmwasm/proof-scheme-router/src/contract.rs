@@ -76,6 +76,21 @@ pub fn compute_policy_snapshot_digest(snapshot: &EvmProofPolicySnapshot) -> [u8;
         hasher.update(p.sunset_timestamp.to_be_bytes());
         hasher.update([u8::from(p.requires_tee_co_attestation)]);
         hasher.update(p.pinned_image_id_hex.as_bytes());
+        if let Some(vk) = &p.groth16_vk {
+            hasher.update(b"|vk:");
+            hasher.update(vk.alpha_g1.as_slice());
+            hasher.update(vk.beta_g2.as_slice());
+            hasher.update(vk.gamma_g2.as_slice());
+            hasher.update(vk.delta_g2.as_slice());
+            hasher.update((vk.ic.len() as u64).to_be_bytes());
+            for ic_pt in &vk.ic {
+                hasher.update(ic_pt.as_slice());
+            }
+        }
+        if let Some(sp) = &p.stark_params {
+            hasher.update(b"|stark:");
+            hasher.update([sp.min_fri_layers, sp.min_fri_queries, sp.min_log_blowup]);
+        }
     }
     hasher.update(b"|bindings:");
     hasher.update((snapshot.model_bindings.len() as u64).to_be_bytes());
@@ -269,12 +284,15 @@ pub fn execute(
             tee_attestation,
         } => {
             let config = CONFIG.load(deps.storage)?;
-            if let Some(bound) = MODEL_SCHEMES.may_load(deps.storage, &model_id)? {
-                if bound != proof_scheme_id {
-                    return Err(ContractError::UnsupportedProofScheme {
-                        scheme_id: proof_scheme_id,
-                    });
-                }
+            let bound = MODEL_SCHEMES
+                .may_load(deps.storage, &model_id)?
+                .ok_or_else(|| ContractError::UnsupportedProofScheme {
+                    scheme_id: format!("unregistered_model:{model_id}"),
+                })?;
+            if bound != proof_scheme_id {
+                return Err(ContractError::UnsupportedProofScheme {
+                    scheme_id: proof_scheme_id,
+                });
             }
             let policy = SCHEME_POLICIES
                 .may_load(deps.storage, &proof_scheme_id)?
@@ -291,12 +309,7 @@ pub fn execute(
 
             let tee = tee_attestation.ok_or(ContractError::MissingTeeAttestation {})?;
 
-            verify_proof_by_backend(
-                &policy.backend,
-                proof_envelope.as_slice(),
-                &public_inputs_hex,
-                &policy.pinned_image_id_hex,
-            )?;
+            verify_proof_by_backend(&policy, proof_envelope.as_slice(), &public_inputs_hex)?;
 
             let action_digest = decode_hex32(&action_digest_hex)
                 .map_err(|reason| ContractError::InvalidProof { reason })?;
@@ -307,6 +320,8 @@ pub fn execute(
             verify_tee_co_attestation(
                 deps.api,
                 &config,
+                &env.block.chain_id,
+                env.contract.address.as_str(),
                 env.block.time.seconds(),
                 &proof_scheme_id,
                 &action_digest,
@@ -414,6 +429,8 @@ mod tests {
 
     fn make_tee_envelope(
         sk: &SigningKey,
+        chain_id: &str,
+        contract_addr: &str,
         scheme_id: &str,
         action_digest: &[u8; 32],
         proof_bytes: &[u8],
@@ -424,6 +441,11 @@ mod tests {
             derive_co_attestation_report_data(scheme_id, action_digest, &proof_digest);
         let mut h = Sha256::new();
         h.update(CO_ATTESTATION_DOMAIN);
+        h.update(b"|");
+        h.update(chain_id.as_bytes());
+        h.update(b"|");
+        h.update(contract_addr.as_bytes());
+        h.update(b"|");
         h.update(MEASUREMENT_HEX.as_bytes());
         h.update(report_data);
         h.update(issued_at.to_be_bytes());
@@ -480,6 +502,8 @@ mod tests {
                     sunset_timestamp: env.block.time.seconds(),
                     requires_tee_co_attestation: true,
                     pinned_image_id_hex: String::new(),
+                    groth16_vk: None,
+                    stark_params: None,
                 },
                 ProofSchemePolicy {
                     scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
@@ -488,6 +512,8 @@ mod tests {
                     sunset_timestamp: 0,
                     requires_tee_co_attestation: true,
                     pinned_image_id_hex: PQ_IMAGE_HEX.to_string(),
+                    groth16_vk: None,
+                    stark_params: None,
                 },
             ],
             model_bindings: vec![ModelSchemeBinding {
@@ -529,6 +555,8 @@ mod tests {
         let action_digest = [0x99u8; 32];
         let tee = make_tee_envelope(
             &tkey,
+            &env.block.chain_id,
+            env.contract.address.as_str(),
             SCHEME_PQ_STARK_HASH,
             &action_digest,
             pq_proof.as_slice(),
@@ -617,6 +645,8 @@ mod tests {
                 sunset_timestamp: 0,
                 requires_tee_co_attestation: true,
                 pinned_image_id_hex: String::new(),
+                groth16_vk: None,
+                stark_params: None,
             }],
             model_bindings: vec![],
         };
@@ -673,6 +703,8 @@ mod tests {
             sunset_timestamp: 0,
             requires_tee_co_attestation: false,
             pinned_image_id_hex: String::new(),
+            groth16_vk: None,
+            stark_params: None,
         }];
         let err = execute(
             deps.as_mut(),
