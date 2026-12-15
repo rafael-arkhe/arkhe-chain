@@ -62,11 +62,6 @@ impl Gate {
 
 pub const REJECTED_ESTOP_ACTIVE: &str = "REJECTED_ESTOP_ACTIVE";
 
-#[cfg(feature = "daemon")]
-pub mod audit;
-#[cfg(feature = "daemon")]
-pub mod ipc;
-
 pub use arkhe_safety_core::{
     clamp_values, AuditRingFull, ClampedJointCommand, ContainmentEventFrame, ContainmentEventKind,
     HardwareEStopState, JointActuationCommand, NonVolatileAuditRing, SafetyCommand, SafetyDecision,

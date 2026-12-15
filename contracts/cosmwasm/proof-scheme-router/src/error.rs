@@ -34,6 +34,10 @@ pub enum ContractError {
 
     #[error("REJECTED_EXPIRED_SNAPSHOT: snapshot expirado em {expires_at} (agora: {now})")]
     ExpiredSnapshot { expires_at: u64, now: u64 },
+
+    #[error("REJECTED_UNKNOWN_MODEL: modelo desconhecido ou não vinculado ({model_id})")]
+    UnknownModel { model_id: String },
+
     #[error(
         "REJECTED_UNSUPPORTED_PROOF_SCHEME: esquema desconhecido ou não registrado ({scheme_id})"
     )]
@@ -43,9 +47,6 @@ pub enum ContractError {
         "REJECTED_DEPRECATED_PROOF_SCHEME: esquema depreciado, revogado ou expirado ({scheme_id})"
     )]
     DeprecatedProofScheme { scheme_id: String },
-
-    #[error("REJECTED_UNKNOWN_MODEL: modelo desconhecido ou sem esquema vinculado ({model_id})")]
-    UnknownModel { model_id: String },
 
     #[error("REJECTED_MISSING_TEE_ATTESTATION: co-atestação TEE WAVS/SGX obrigatória ausente")]
     MissingTeeAttestation {},
@@ -57,7 +58,6 @@ pub enum ContractError {
     /// estritamente antes da chamada `api.secp256k1_verify`.
     #[error("REJECTED_HIGH_S_SIGNATURE: assinatura secp256k1 do atestador WAVS/SGX '{signer}' possui s > SECP256K1_HALF_N")]
     HighSSignature { signer: String },
-
     #[error("REJECTED_INVALID_PROOF: {reason}")]
     InvalidProof { reason: String },
 

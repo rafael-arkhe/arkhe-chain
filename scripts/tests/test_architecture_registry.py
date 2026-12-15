@@ -27,7 +27,10 @@ def _write_minimal_arkhe_chain(root: Path) -> None:
         ("verification/crates/arkhe-verify-core", "arkhe-verify-core"),
         ("evidence/arkhe-wormgraph", "arkhe-wormgraph"),
         ("orchestration/arkhe-runtime", "arkhe-runtime"),
-        ("governance/arkhe-openclaw", "arkhe-openclaw"),
+        ("p2p/crates/l4-governance/arkhe-openclaw", "arkhe-openclaw"),
+        ("p2p/crates/l4-governance/arkhe-ann-spec", "arkhe-ann-spec"),
+        ("p2p/crates/l4-governance/arkhe-ann-py", "arkhe-ann-py"),
+        ("p2p/crates/common/arkhe-p2p-core", "arkhe-p2p-core"),
         ("contracts/cosmwasm/xclock-heartbeat-supervisor", "xclock-heartbeat-supervisor"),
     ]
     for rel, name in reserved:
@@ -769,6 +772,25 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
             self.assertIn("arkhe-p2p-core", bad_errors[0])
             self.assertIn(orphan_sha, bad_errors[0])
             self.assertIn("ancestral", bad_errors[0])
+
+    def test_agi_n1_copilot_shim_registered_as_frozen_deprecated_duplicate(self) -> None:
+        """Valida que o shim agi_n1_copilot consta como duplicata depreciada congelada."""
+        registry = guard.load_registry(ROOT / "architecture-registry.toml")
+        entry = registry["deprecated_duplicates"].get("agi-n1-copilot")
+        self.assertIsNotNone(entry)
+        assert entry is not None
+        self.assertEqual(entry["owner_repo"], "rafael-arkhe/quadratic-agi")
+        self.assertEqual(entry["canonical_path"], "packages/agi-core/src/agi_core/copilot")
+        self.assertTrue(entry["frozen"])
+        self.assertEqual(entry["target_removal_version"], "0.3.0-wave2")
+
+        blocked = guard.validate_frozen_legacy_changes(
+            "rafael-arkhe/arkhe-chain",
+            registry,
+            ["cognition/arkhe-runtime/arkhe_runtime/agi_n1_copilot/__init__.py"],
+        )
+        self.assertEqual(len(blocked), 1, blocked)
+        self.assertIn("agi-n1-copilot", blocked[0])
 
     def test_blocks_agi_n1_copilot_python_module_outside_quadratic_agi(self) -> None:
         # 1. Reintrodução do subpacote agi_n1_copilot em arkhe-chain deve falhar fechado.

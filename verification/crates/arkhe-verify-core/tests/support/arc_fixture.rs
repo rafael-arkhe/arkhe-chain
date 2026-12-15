@@ -4,7 +4,7 @@ use arkhe_core::{
     Digest32,
 };
 use arkhe_verify_core::{
-    mmr::{build_root_and_proof, profile::PROFILE_DIGEST_HEX},
+    mmr::{profile::AKG_MMR_V2_PROFILE_DIGEST_HEX, Mmr},
     reconciliation::*,
 };
 
@@ -80,9 +80,11 @@ pub fn fixture() -> (Bundle, Trust) {
         record.leaf_bytes(),
         b"synthetic-next-record".to_vec(),
     ];
-    let (root, steps) = build_root_and_proof(&leaves, 1).unwrap();
+    let mmr = Mmr::from_raw_leaves(&leaves);
+    let root = mmr.root();
+    let proof = mmr.generate_proof(1).unwrap();
     let trust = Trust {
-        mmr_profile_digest: PROFILE_DIGEST_HEX.into(),
+        mmr_profile_digest: AKG_MMR_V2_PROFILE_DIGEST_HEX.into(),
         root,
         leaf_count: 3,
         expected_intent: record.intent.digest(),
@@ -92,7 +94,7 @@ pub fn fixture() -> (Bundle, Trust) {
         Bundle {
             record,
             leaf_index: 1,
-            steps,
+            proof,
         },
         trust,
     )

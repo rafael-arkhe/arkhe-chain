@@ -1,14 +1,14 @@
 {
   "id": "MMR-001",
   "component": "WormGraph MMR",
-  "normative_source": "Arkhe MMR Profile v1 (spec/mmr-profile-v1.md)",
-  "description": "Arkhe MMR Profile v1 with 4 leaf/leaves; complete inclusion proofs for every leaf",
+  "normative_source": "Arkhe MMR Profile v2 (spec/mmr-profile-v2.md)",
+  "description": "AKG-MMR-v2 with 4 leaf/leaves; complete inclusion proofs for every leaf",
   "status": "READY",
   "profile_ref": {
-    "profile_id": "arkhe-mmr",
-    "version": 1,
+    "profile_id": "AKG-MMR-v2",
+    "version": 2,
     "digest_algorithm": "BLAKE3-256",
-    "digest_hex": "bcd07a275061ef385fccdd184030c2358fdd0937477cb0ef30cf8148342f2450"
+    "digest_hex": "bc41aa7e27ef8ae51274f5c7ace829c5635e58ddcfcc02d9f7939ad88991143d"
   },
   "input": {
     "leaves": [
@@ -18,14 +18,10 @@
       "0000000000000000000000000000000000000000000000000000000000000004"
     ],
     "leaf_count": 4,
-    "mmr_size": 7,
-    "target_index": 2,
-    "index_base": 0
+    "index_base": 0,
+    "target_index": 2
   },
   "expected_output": {
-    "peak_hashes": [
-      "ff55b1c86c203cbc5c84a79803d4f921e317a8e72c0645535db4c1cc2e7d5d94"
-    ],
     "root_hash_hex": "ff55b1c86c203cbc5c84a79803d4f921e317a8e72c0645535db4c1cc2e7d5d94",
     "inclusion_proof_hashes": [
       "ae0a16419db8f57ecc730b1fcd8c2957637e5a5dbd83078960759a9b9bf8b637",
@@ -34,10 +30,6 @@
     "inclusion_proof_directions": [
       "right",
       "left"
-    ],
-    "inclusion_proof_kinds": [
-      "node",
-      "node"
     ],
     "proofs": [
       {
@@ -49,10 +41,6 @@
         "inclusion_proof_directions": [
           "right",
           "right"
-        ],
-        "inclusion_proof_kinds": [
-          "node",
-          "node"
         ]
       },
       {
@@ -64,10 +52,6 @@
         "inclusion_proof_directions": [
           "left",
           "right"
-        ],
-        "inclusion_proof_kinds": [
-          "node",
-          "node"
         ]
       },
       {
@@ -79,10 +63,6 @@
         "inclusion_proof_directions": [
           "right",
           "left"
-        ],
-        "inclusion_proof_kinds": [
-          "node",
-          "node"
         ]
       },
       {
@@ -94,10 +74,6 @@
         "inclusion_proof_directions": [
           "left",
           "left"
-        ],
-        "inclusion_proof_kinds": [
-          "node",
-          "node"
         ]
       }
     ]

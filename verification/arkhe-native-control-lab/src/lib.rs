@@ -162,10 +162,11 @@ pub fn prepare_for_caller(
         expires_at: 1000,
     };
     let payload = action_proof::mandate_bytes(&mandate).map_err(str::to_owned)?;
-    let (root, steps) = mmr::build_root_and_proof(std::slice::from_ref(&payload), 0)
-        .map_err(|e| format!("{e:?}"))?;
+    let mmr = mmr::Mmr::from_raw_leaves(std::slice::from_ref(&payload));
+    let root = mmr.root();
+    let inclusion_proof = mmr.generate_proof(0).map_err(|e| format!("{e:?}"))?;
     let checkpoint = Checkpoint {
-        profile_digest: mmr::profile::PROFILE_DIGEST_HEX.into(),
+        profile_digest: mmr::profile::AKG_MMR_V2_PROFILE_DIGEST_HEX.into(),
         root,
         leaf_count: 1,
         issued_at: 101,
@@ -179,7 +180,7 @@ pub fn prepare_for_caller(
             .to_vec(),
         checkpoint,
         leaf_index: 0,
-        steps,
+        proof: inclusion_proof,
     };
     Ok(Fixture {
         args,

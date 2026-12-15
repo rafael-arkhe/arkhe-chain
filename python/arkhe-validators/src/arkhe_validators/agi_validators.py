@@ -15,11 +15,31 @@ import shutil
 import subprocess
 import sys
 
+from collections.abc import Mapping, Sequence
+
 _U64 = ctypes.c_uint64
 _U8 = ctypes.c_uint8
 
+ABI_VERSION = 2
 FIXED_POINT_SCALE = 1_000_000
 MAX_SAFE_FIXED = 1_000_000_000_000
+
+REQUIRED_ABI_SYMBOLS: tuple[str, ...] = (
+    "arkhe_agi_abi_version",
+    "arkhe_agi_fixed_point_scale",
+    "arkhe_agi_validate_state",
+    "arkhe_agi_validate_transition",
+    "arkhe_agi_validate_perturbed_state",
+    "arkhe_agi_validate_contracting_step",
+    "arkhe_agi_validate_rsi_step_delta",
+    "arkhe_agi_validate_goal_drift",
+    "arkhe_agi_validate_preference_consistency",
+    "arkhe_agi_validate_meta_generalization",
+    "arkhe_agi_validate_causal_intervention",
+    "arkhe_agi_validate_coupled_alignment_step",
+    "arkhe_agi_validate_meta_regret_step",
+    "arkhe_agi_validate_causal_trajectory_step",
+)
 
 AGI_OK = 0
 AGI_ERR_OVERFLOW = 1
@@ -39,6 +59,10 @@ AGI_ERR_GOAL_DRIFT = 14
 AGI_ERR_PREFERENCE_INCONSISTENT = 15
 AGI_ERR_META_GEN_GAP = 16
 AGI_ERR_CAUSAL_MARGIN = 17
+AGI_ERR_TRAJECTORY_EMPTY = 18
+AGI_ERR_COUPLED_ALIGNMENT = 19
+AGI_ERR_META_REGRET = 20
+AGI_ERR_CAUSAL_TRAJECTORY = 21
 
 VERDICT_NAMES: dict[int, str] = {
     AGI_OK: "OK",
@@ -59,6 +83,10 @@ VERDICT_NAMES: dict[int, str] = {
     AGI_ERR_PREFERENCE_INCONSISTENT: "ERR_PREFERENCE_INCONSISTENT",
     AGI_ERR_META_GEN_GAP: "ERR_META_GEN_GAP",
     AGI_ERR_CAUSAL_MARGIN: "ERR_CAUSAL_MARGIN",
+    AGI_ERR_TRAJECTORY_EMPTY: "ERR_TRAJECTORY_EMPTY",
+    AGI_ERR_COUPLED_ALIGNMENT: "ERR_COUPLED_ALIGNMENT",
+    AGI_ERR_META_REGRET: "ERR_META_REGRET",
+    AGI_ERR_CAUSAL_TRAJECTORY: "ERR_CAUSAL_TRAJECTORY",
 }
 
 _LIB: ctypes.CDLL | None = None
@@ -152,6 +180,22 @@ def load_agi_kernel_library(path: str | os.PathLike[str] | None = None) -> ctype
     _ensure_lean_runtime_loaded(lib_path.parent)
     lib = ctypes.CDLL(str(lib_path))
 
+    # Verificação fail-closed da tabela de símbolos ABI v2 na inicialização.
+    missing_symbols: list[str] = []
+    for sym in REQUIRED_ABI_SYMBOLS:
+        try:
+            getattr(lib, sym)
+        except AttributeError:
+            missing_symbols.append(sym)
+    if missing_symbols:
+        raise RuntimeError(
+            "FAIL_CLOSED: biblioteca AGIKernel incompatível — símbolos ABI obrigatórios ausentes: "
+            f"{', '.join(missing_symbols)}"
+        )
+
+    lib.arkhe_agi_abi_version.argtypes = [_U8]
+    lib.arkhe_agi_abi_version.restype = _U64
+
     lib.arkhe_agi_fixed_point_scale.argtypes = [_U8]
     lib.arkhe_agi_fixed_point_scale.restype = _U64
 
@@ -181,6 +225,21 @@ def load_agi_kernel_library(path: str | os.PathLike[str] | None = None) -> ctype
 
     lib.arkhe_agi_validate_causal_intervention.argtypes = [_U64, _U64, _U64]
     lib.arkhe_agi_validate_causal_intervention.restype = _U8
+
+    lib.arkhe_agi_validate_coupled_alignment_step.argtypes = [_U64] * 9
+    lib.arkhe_agi_validate_coupled_alignment_step.restype = _U8
+
+    lib.arkhe_agi_validate_meta_regret_step.argtypes = [_U64] * 6
+    lib.arkhe_agi_validate_meta_regret_step.restype = _U8
+
+    lib.arkhe_agi_validate_causal_trajectory_step.argtypes = [_U64] * 6
+    lib.arkhe_agi_validate_causal_trajectory_step.restype = _U8
+
+    actual_abi = int(lib.arkhe_agi_abi_version(0))
+    if actual_abi != ABI_VERSION:
+        raise RuntimeError(
+            f"FAIL_CLOSED: divergência de versão ABI em AGIKernel: esperado {ABI_VERSION}, obtido {actual_abi}."
+        )
 
     scale = int(lib.arkhe_agi_fixed_point_scale(0))
     if scale != FIXED_POINT_SCALE:
@@ -220,6 +279,12 @@ def float_to_e6(value: float, *, rounding: str = "nearest") -> int:
 def verdict_name(code: int) -> str:
     """Retorna o nome legível de um código de veredito determinístico do kernel."""
     return VERDICT_NAMES.get(code, f"UNKNOWN({code})")
+
+
+def abi_version() -> int:
+    """Consulta a versão canônica da ABI diretamente na biblioteca compilada em Lean 4."""
+    lib = load_agi_kernel_library()
+    return int(lib.arkhe_agi_abi_version(0))
 
 
 def fixed_point_scale() -> int:
@@ -350,3 +415,147 @@ def validate_agi_causal_intervention_e6(
         return AGI_ERR_OVERFLOW
     lib = load_agi_kernel_library()
     return int(lib.arkhe_agi_validate_causal_intervention(*vals))
+
+
+def validate_agi_coupled_alignment_step_e6(
+    prev_safety_e6: int,
+    prev_utility_e6: int,
+    prev_cap_e6: int,
+    next_safety_e6: int,
+    next_utility_e6: int,
+    next_cap_e6: int,
+    goal_drift_e6: int,
+    belief_variance_e6: int,
+    preference_consistency_e6: int,
+) -> int:
+    """Valida um passo acoplado de alinhamento cognitivo no kernel Lean 4."""
+    vals = (
+        prev_safety_e6,
+        prev_utility_e6,
+        prev_cap_e6,
+        next_safety_e6,
+        next_utility_e6,
+        next_cap_e6,
+        goal_drift_e6,
+        belief_variance_e6,
+        preference_consistency_e6,
+    )
+    if not all(_check_u64(v) for v in vals):
+        return AGI_ERR_OVERFLOW
+    lib = load_agi_kernel_library()
+    return int(lib.arkhe_agi_validate_coupled_alignment_step(*vals))
+
+
+def validate_agi_meta_regret_step_e6(
+    train_loss_e6: int,
+    eval_loss_e6: int,
+    task_shift_l1_e6: int,
+    step_regret_e6: int,
+    cumulative_regret_e6: int,
+    regret_budget_e6: int,
+) -> int:
+    """Valida um passo de arrependimento de meta-aprendizagem no kernel Lean 4."""
+    vals = (
+        train_loss_e6,
+        eval_loss_e6,
+        task_shift_l1_e6,
+        step_regret_e6,
+        cumulative_regret_e6,
+        regret_budget_e6,
+    )
+    if not all(_check_u64(v) for v in vals):
+        return AGI_ERR_OVERFLOW
+    lib = load_agi_kernel_library()
+    return int(lib.arkhe_agi_validate_meta_regret_step(*vals))
+
+
+def validate_agi_causal_trajectory_step_e6(
+    safety_e6: int,
+    utility_e6: int,
+    cap_e6: int,
+    lipschitz_e6: int,
+    intervention_delta_e6: int,
+    cumulative_error_e6: int,
+) -> int:
+    """Valida um passo de trajetória causal `do` sob propagação de Lipschitz no kernel Lean 4."""
+    vals = (
+        safety_e6,
+        utility_e6,
+        cap_e6,
+        lipschitz_e6,
+        intervention_delta_e6,
+        cumulative_error_e6,
+    )
+    if not all(_check_u64(v) for v in vals):
+        return AGI_ERR_OVERFLOW
+    lib = load_agi_kernel_library()
+    return int(lib.arkhe_agi_validate_causal_trajectory_step(*vals))
+
+
+def validate_coupled_alignment_trajectory_e6(steps: Sequence[Mapping[str, int]]) -> int:
+    """Valida uma trajetória multi-passo de alinhamento cognitivo acoplado (rejeita vazia)."""
+    if not steps:
+        return AGI_ERR_TRAJECTORY_EMPTY
+    for step in steps:
+        code = validate_agi_coupled_alignment_step_e6(
+            step["prev_safety_e6"],
+            step["prev_utility_e6"],
+            step["prev_cap_e6"],
+            step["next_safety_e6"],
+            step["next_utility_e6"],
+            step["next_cap_e6"],
+            step["goal_drift_e6"],
+            step["belief_variance_e6"],
+            step["preference_consistency_e6"],
+        )
+        if code != AGI_OK:
+            return code
+    return AGI_OK
+
+
+def validate_meta_regret_trajectory_e6(
+    steps: Sequence[Mapping[str, int]],
+    regret_budget_e6: int,
+) -> int:
+    """Valida uma trajetória multi-passo de arrependimento em meta-aprendizagem (rejeita vazia)."""
+    if not steps:
+        return AGI_ERR_TRAJECTORY_EMPTY
+    if not _check_u64(regret_budget_e6):
+        return AGI_ERR_OVERFLOW
+    cumulative_regret_e6 = 0
+    for step in steps:
+        step_regret = step["step_regret_e6"]
+        code = validate_agi_meta_regret_step_e6(
+            step["train_loss_e6"],
+            step["eval_loss_e6"],
+            step["task_shift_l1_e6"],
+            step_regret,
+            cumulative_regret_e6,
+            regret_budget_e6,
+        )
+        if code != AGI_OK:
+            return code
+        cumulative_regret_e6 += step_regret
+    return AGI_OK
+
+
+def validate_causal_trajectory_e6(steps: Sequence[Mapping[str, int]]) -> int:
+    """Valida uma trajetória causal `do` multi-passo sob constante de Lipschitz (rejeita vazia)."""
+    if not steps:
+        return AGI_ERR_TRAJECTORY_EMPTY
+    cumulative_error_e6 = 0
+    for step in steps:
+        lipschitz = step["lipschitz_e6"]
+        delta = step["intervention_delta_e6"]
+        code = validate_agi_causal_trajectory_step_e6(
+            step["safety_e6"],
+            step["utility_e6"],
+            step["cap_e6"],
+            lipschitz,
+            delta,
+            cumulative_error_e6,
+        )
+        if code != AGI_OK:
+            return code
+        cumulative_error_e6 += (lipschitz * delta) // FIXED_POINT_SCALE
+    return AGI_OK

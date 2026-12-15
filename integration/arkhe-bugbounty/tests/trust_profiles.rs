@@ -6,14 +6,14 @@ use arkhe_bugbounty::bounty_evidence::{
     v2, *,
 };
 use arkhe_core::Digest32;
-use arkhe_verify_core::mmr::{build_root_and_proof, ProofStep};
+use arkhe_verify_core::mmr::{InclusionProof, Mmr};
 use ed25519_dalek::{Signer, SigningKey};
 fn log_fixture(
     subject: Digest32,
 ) -> (
     AnchorLeaf,
     SignedCheckpoint,
-    Vec<ProofStep>,
+    InclusionProof,
     CheckpointTrust,
 ) {
     let sk = SigningKey::from_bytes(&[7; 32]);
@@ -31,7 +31,9 @@ fn log_fixture(
         subject_digest: subject,
     };
     let leaves = vec![leaf.canonical_bytes(), b"another leaf".to_vec()];
-    let (root, proof) = build_root_and_proof(&leaves, 0).unwrap();
+    let mmr = Mmr::from_raw_leaves(&leaves);
+    let root = mmr.root();
+    let proof = mmr.generate_proof(0).unwrap();
     let mut cp = SignedCheckpoint {
         log_id: [1; 32],
         root,

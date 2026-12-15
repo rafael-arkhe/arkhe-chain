@@ -4,7 +4,9 @@
 use crate::pipeline::{ChunkStore, RetrievalBatch, StoredChunk};
 use arkhe_core::{canonical::encode_value, Digest32};
 use arkhe_rag::retrieval::{Bm25Index, Document, HybridRetriever, OverlapReranker, Reranker};
-use arkhe_verify_core::mmr::{build_root_and_proof, verify_proof_at, ProofStep};
+use arkhe_verify_core::mmr::{
+    verify_inclusion_proof_bytes_checked, InclusionProof as MmrInclusionProof, Mmr,
+};
 pub use arkhe_verify_core::snapshot_checkpoint::{
     SignedSnapshotCheckpoint, SnapshotCheckpointTrust,
 };
@@ -17,7 +19,7 @@ pub struct InclusionProof {
     pub root: [u8; 32],
     pub leaf_index: usize,
     pub leaf_count: usize,
-    pub steps: Vec<ProofStep>,
+    pub proof: MmrInclusionProof,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -50,14 +52,14 @@ impl ChunkEvidence {
         self.tenant_id == tenant
             && &self.inclusion_proof.root == expected_root
             && self.content_digest == Digest32::blake3(b"AKG:INVARIANT:CHUNK-DIGEST:v1\0", &bytes)
-            && verify_proof_at(
+            && self.inclusion_proof.proof.total_leaves == self.inclusion_proof.leaf_count as u64
+            && self.inclusion_proof.proof.leaf_index == self.inclusion_proof.leaf_index as u64
+            && verify_inclusion_proof_bytes_checked(
                 &bytes,
-                self.inclusion_proof.leaf_count,
-                self.inclusion_proof.leaf_index,
-                &self.inclusion_proof.steps,
+                &self.inclusion_proof.proof,
                 expected_root,
             )
-            .unwrap_or(false)
+            .is_ok()
     }
 
     /// Enforce signed corpus snapshot checkpoint verification before trusting any
@@ -152,8 +154,7 @@ impl<S: ChunkStore> InvariantRetriever<S> {
                 .documents()
                 .map(|d| leaf(&tenant, &d.id, &d.text))
                 .collect();
-            let (root, _) =
-                build_root_and_proof(&leaves, 0).map_err(|e| format!("snapshot MMR: {e:?}"))?;
+            let root = Mmr::from_raw_leaves(&leaves).root();
             snapshots.insert(
                 tenant,
                 TenantSnapshot {
@@ -278,7 +279,10 @@ impl<S: ChunkStore> InvariantRetriever<S> {
                 .document(&hit.id)
                 .ok_or("unknown fused document")?;
             let position = snapshot.positions[&hit.id];
-            let (root, steps) = build_root_and_proof(&snapshot.leaves, position)
+            let mmr = Mmr::from_raw_leaves(&snapshot.leaves);
+            let root = mmr.root();
+            let proof = mmr
+                .generate_proof(position)
                 .map_err(|e| format!("inclusion: {e:?}"))?;
             batch.chunks.push(StoredChunk {
                 tenant_id: tenant.into(),
@@ -297,7 +301,7 @@ impl<S: ChunkStore> InvariantRetriever<S> {
                     root,
                     leaf_index: position,
                     leaf_count: snapshot.leaves.len(),
-                    steps,
+                    proof,
                 },
                 snapshot_checkpoint: snapshot.checkpoint.clone(),
                 rag_snapshot_checkpoint: snapshot.rag_checkpoint.clone(),

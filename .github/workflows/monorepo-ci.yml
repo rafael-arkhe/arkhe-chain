@@ -95,7 +95,7 @@ jobs:
           }
 
           echo "rust_core=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|kernel/|governance/|verification/|evidence/|cognition/|orchestration/|storage/|work/|barrier/|state/|probes/|config/architecture\.json)')" >> "$GITHUB_OUTPUT"
-          echo "rust_p2p=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|integration/arkhe-p2p/)')" >> "$GITHUB_OUTPUT"
+          echo "rust_p2p=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|p2p/|integration/arkhe-p2p/)')" >> "$GITHUB_OUTPUT"
           echo "rust_os=$(check_match '^(\.gitmodules|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|os$|os/|evidence/arkhe-wormgraph/)')" >> "$GITHUB_OUTPUT"
           echo "rust_isolated=$(check_match '^(apps/arkhe-shmup/backend/|integration/arkhe-kya/|integration/arkhe-ritual/|integrations/superapp-pilot/|verification/c2pa-sidecar/|verification/crates/arkhe-verify-core/|kernel/|governance/|evidence/|.github/workflows/monorepo-ci\.yml)')" >> "$GITHUB_OUTPUT"
           echo "lean_formal=$(check_match '^formal/lean-llm-agi/')" >> "$GITHUB_OUTPUT"
@@ -164,7 +164,7 @@ jobs:
           cargo test --locked -p arkhe-cognition-bridge
 
   rust-p2p:
-    name: Rust — Integração P2P (integration/arkhe-p2p)
+    name: Rust — Camada P2P (p2p/ e integration/arkhe-p2p)
     needs: [detect-changes, workspace-metadata-gate]
     if: needs.detect-changes.outputs.rust_p2p == 'true'
     runs-on: ubuntu-latest
@@ -179,8 +179,89 @@ jobs:
           toolchain: "1.100.1"
           components: rustfmt, clippy
           enable-sccache: "true"
-      - name: Testar integracao arkhe-p2p
-        run: cargo test --locked -p arkhe-p2p
+      - name: Verificar formatação dos crates e serviços P2P
+        run: |
+          # p2p/mobile/native permanece excluído do workspace (bridge UniFFI Android/iOS).
+          cargo fmt --check \
+            -p arkhe-p2p \
+            -p arkhe-p2p-core \
+            -p arkhe-crypto \
+            -p arkhe-tee \
+            -p arkhe-test-utils \
+            -p arkhe-hyperspace-sdk \
+            -p arkhe-omninode-client \
+            -p arkhe-petals-adapter \
+            -p arkhe-afir \
+            -p arkhe-spice \
+            -p arkhe-inference-router \
+            -p arkhe-mobile-mmr \
+            -p arkhe-mobile-verify \
+            -p arkhe-mobile-wer \
+            -p arkhe-ann-spec \
+            -p arkhe-ann-py \
+            -p arkhe-openclaw \
+            -p arkhe-governance-journal \
+            -p hyperspace-node-service \
+            -p omninode-service \
+            -p governance-sidecar \
+            -p l4-governance-gateway \
+            -p arkhe-p2p-test \
+            -p arkhe-tests
+      - name: Executar Clippy nos crates e serviços P2P
+        run: |
+          # arkhe-ann-py é um módulo cdylib PyO3 (extension-module) e é validado via cargo check abaixo.
+          cargo clippy --locked --all-targets \
+            -p arkhe-p2p \
+            -p arkhe-p2p-core \
+            -p arkhe-crypto \
+            -p arkhe-tee \
+            -p arkhe-test-utils \
+            -p arkhe-hyperspace-sdk \
+            -p arkhe-omninode-client \
+            -p arkhe-petals-adapter \
+            -p arkhe-afir \
+            -p arkhe-spice \
+            -p arkhe-inference-router \
+            -p arkhe-mobile-mmr \
+            -p arkhe-mobile-verify \
+            -p arkhe-mobile-wer \
+            -p arkhe-ann-spec \
+            -p arkhe-openclaw \
+            -p arkhe-governance-journal \
+            -p hyperspace-node-service \
+            -p omninode-service \
+            -p governance-sidecar \
+            -p l4-governance-gateway \
+            -p arkhe-p2p-test \
+            -p arkhe-tests \
+            -- -D warnings
+          cargo check --locked -p arkhe-ann-py
+      - name: Testar arkhe-openclaw e pilha P2P (L1-L4)
+        run: |
+          cargo test --locked -p arkhe-openclaw
+          cargo test --locked \
+            -p arkhe-p2p \
+            -p arkhe-p2p-core \
+            -p arkhe-crypto \
+            -p arkhe-tee \
+            -p arkhe-test-utils \
+            -p arkhe-hyperspace-sdk \
+            -p arkhe-omninode-client \
+            -p arkhe-petals-adapter \
+            -p arkhe-afir \
+            -p arkhe-spice \
+            -p arkhe-inference-router \
+            -p arkhe-mobile-mmr \
+            -p arkhe-mobile-verify \
+            -p arkhe-mobile-wer \
+            -p arkhe-ann-spec \
+            -p arkhe-governance-journal \
+            -p hyperspace-node-service \
+            -p omninode-service \
+            -p governance-sidecar \
+            -p l4-governance-gateway \
+            -p arkhe-p2p-test \
+            -p arkhe-tests
 
   rust-os:
     name: Rust — Camada OS (os/)
@@ -354,4 +435,5 @@ jobs:
       - name: Executar testes Python
         run: |
           python3 -m unittest discover -s scripts/tests -v
-          python3 -m pytest cognition/arkhe-runtime/tests -v
+          # test_agi_n1_copilot.py exige o extra [agi-n1] (agi-core) e roda no job dedicado agi-n1-copilot-python em agi-n1-stage0.yml
+          python3 -m pytest cognition/arkhe-runtime/tests --ignore=cognition/arkhe-runtime/tests/test_agi_n1_copilot.py -v

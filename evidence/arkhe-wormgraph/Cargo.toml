@@ -28,7 +28,7 @@ sha2.workspace = true
 k256 = { version = "0.14", default-features = false, features = ["schnorr", "std"] }
 sqlx.workspace = true
 arkhe-sql = { path = "../../storage/sql/crates/arkhe-sql" }
-arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", features = ["legacy-mmr-v1"] }
+arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 reqwest = { workspace = true, optional = true }
 sha3 = { version = "0.10", optional = true }
 

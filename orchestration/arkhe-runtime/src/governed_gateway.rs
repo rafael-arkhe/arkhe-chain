@@ -462,380 +462,339 @@ impl GovernedWriterHandle {
             queue_capacity,
             store,
             move |store, cmd| match cmd {
-                            GovernedWriterCmd::ActivateBundle {
-                                bundle,
-                                candidate_bytes,
-                                policy_trust,
-                                now,
-                                reply,
-                            } => {
-                                // Commit SQLite transaction first without holding the MMR read snapshot lock.
-                                let res = match store.activate_bundle(
-                                    &bundle,
-                                    &candidate_bytes,
-                                    &policy_trust,
-                                    SignaturePolicy::Required,
+                GovernedWriterCmd::ActivateBundle {
+                    bundle,
+                    candidate_bytes,
+                    policy_trust,
+                    now,
+                    reply,
+                } => {
+                    // Commit SQLite transaction first without holding the MMR read snapshot lock.
+                    let res = match store.activate_bundle(
+                        &bundle,
+                        &candidate_bytes,
+                        &policy_trust,
+                        SignaturePolicy::Required,
+                        now,
+                    ) {
+                        Ok(activated) => {
+                            // Update MMR snapshot strictly AFTER SQLite commit.
+                            let mut mmr = mmr_snapshot.write().unwrap_or_else(|e| e.into_inner());
+                            match store
+                                .reconcile_outbox(|rec| mmr.project_outbox_record(rec).map(|_| ()))
+                            {
+                                Ok(_) => Ok(activated),
+                                Err(e) => Err(GovernedStageError::Storage(format!(
+                                    "outbox reconcile failed: {e:?}"
+                                ))),
+                            }
+                        }
+                        Err(e) => Err(GovernedStageError::Activation(e)),
+                    };
+                    let _ = reply.send(res);
+                }
+                #[cfg(feature = "sqlite-dispatch")]
+                GovernedWriterCmd::RecordKillSwitchRejection {
+                    receipt,
+                    target,
+                    now,
+                    checkpoint_key_id,
+                    checkpoint_signer,
+                    reply,
+                } => {
+                    let res = (|| {
+                        let mut mmr = mmr_snapshot.write().unwrap_or_else(|e| e.into_inner());
+                        let leaf_idx = mmr
+                            .append_receipt_with_target(
+                                &receipt,
+                                MmrLeafKind::ExecutionReceiptRejected,
+                                Some(target),
+                            )
+                            .map_err(|e| GovernedStageError::Storage(format!("{e:?}")))?;
+                        let receipt_proof = mmr
+                            .prove(leaf_idx)
+                            .map_err(|_| GovernedStageError::MmrProve)?;
+                        let checkpoint = mmr
+                            .sign_checkpoint(now, &checkpoint_key_id, &checkpoint_signer)
+                            .map_err(|_| GovernedStageError::MmrCheckpoint)?;
+                        let _ = enqueue_receipt_and_checkpoint_for_mirror(
+                            store,
+                            &receipt,
+                            &checkpoint,
+                            now,
+                        );
+                        Ok((receipt, receipt_proof, checkpoint))
+                    })();
+                    let _ = reply.send(res);
+                }
+                GovernedWriterCmd::PrepareExecution {
+                    policy_id,
+                    intent,
+                    action_input,
+                    approval,
+                    policy_trust,
+                    reviewer_trust,
+                    receipt_key_id,
+                    receipt_signer,
+                    checkpoint_key_id,
+                    checkpoint_signer,
+                    now,
+                    reply,
+                } => {
+                    let res = (|| {
+                        let mut mmr = mmr_snapshot.write().unwrap_or_else(|e| e.into_inner());
+                        let prepared = prepare_governed_execution_with_review(
+                            store,
+                            &mut mmr,
+                            &policy_id,
+                            &intent,
+                            &action_input,
+                            approval.as_ref(),
+                            &policy_trust,
+                            &reviewer_trust,
+                            &receipt_key_id,
+                            &receipt_signer,
+                            now,
+                        )
+                        .map_err(GovernedStageError::Storage)?;
+                        match prepared {
+                            GovernedPreparationOutcome::EarlyOutcome(outcome) => {
+                                let payload = build_finalized_payload(
+                                    store,
+                                    &mmr,
+                                    outcome,
                                     now,
-                                ) {
-                                    Ok(activated) => {
-                                        // Update MMR snapshot strictly AFTER SQLite commit.
-                                        let mut mmr =
-                                            mmr_snapshot.write().unwrap_or_else(|e| e.into_inner());
-                                        match store.reconcile_outbox(|rec| {
-                                            mmr.project_outbox_record(rec).map(|_| ())
-                                        }) {
-                                            Ok(_) => Ok(activated),
-                                            Err(e) => Err(GovernedStageError::Storage(format!(
-                                                "outbox reconcile failed: {e:?}"
-                                            ))),
-                                        }
-                                    }
-                                    Err(e) => Err(GovernedStageError::Activation(e)),
-                                };
-                                let _ = reply.send(res);
+                                    &checkpoint_key_id,
+                                    &checkpoint_signer,
+                                )?;
+                                Ok(PrepareExecutionResult::Immediate(payload))
                             }
-                            #[cfg(feature = "sqlite-dispatch")]
-                            GovernedWriterCmd::RecordKillSwitchRejection {
-                                receipt,
-                                target,
-                                now,
-                                checkpoint_key_id,
-                                checkpoint_signer,
-                                reply,
-                            } => {
-                                let res = (|| {
-                                    let mut mmr =
-                                        mmr_snapshot.write().unwrap_or_else(|e| e.into_inner());
-                                    let leaf_idx = mmr
-                                        .append_receipt_with_target(
-                                            &receipt,
-                                            MmrLeafKind::ExecutionReceiptRejected,
-                                            Some(target),
-                                        )
-                                        .map_err(|e| {
-                                            GovernedStageError::Storage(format!("{e:?}"))
-                                        })?;
-                                    let receipt_proof = mmr
-                                        .prove(leaf_idx)
-                                        .map_err(|_| GovernedStageError::MmrProve)?;
-                                    let checkpoint = mmr
-                                        .sign_checkpoint(
-                                            now,
-                                            &checkpoint_key_id,
-                                            &checkpoint_signer,
-                                        )
-                                        .map_err(|_| GovernedStageError::MmrCheckpoint)?;
-                                    let _ = enqueue_receipt_and_checkpoint_for_mirror(
-                                        store,
-                                        &receipt,
-                                        &checkpoint,
-                                        now,
-                                    );
-                                    Ok((receipt, receipt_proof, checkpoint))
-                                })();
-                                let _ = reply.send(res);
+                            GovernedPreparationOutcome::ReadyToExecute(ctx) => {
+                                Ok(PrepareExecutionResult::Ready(ctx))
                             }
-                            GovernedWriterCmd::PrepareExecution {
-                                policy_id,
-                                intent,
-                                action_input,
-                                approval,
-                                policy_trust,
-                                reviewer_trust,
-                                receipt_key_id,
-                                receipt_signer,
-                                checkpoint_key_id,
-                                checkpoint_signer,
-                                now,
-                                reply,
-                            } => {
-                                let res = (|| {
-                                    let mut mmr =
-                                        mmr_snapshot.write().unwrap_or_else(|e| e.into_inner());
-                                    let prepared = prepare_governed_execution_with_review(
-                                        store,
-                                        &mut mmr,
-                                        &policy_id,
-                                        &intent,
-                                        &action_input,
-                                        approval.as_ref(),
-                                        &policy_trust,
-                                        &reviewer_trust,
-                                        &receipt_key_id,
-                                        &receipt_signer,
-                                        now,
-                                    )
-                                    .map_err(GovernedStageError::Storage)?;
-                                    match prepared {
-                                        GovernedPreparationOutcome::EarlyOutcome(outcome) => {
-                                            let payload = build_finalized_payload(
-                                                store,
-                                                &mmr,
-                                                outcome,
-                                                now,
-                                                &checkpoint_key_id,
-                                                &checkpoint_signer,
-                                            )?;
-                                            Ok(PrepareExecutionResult::Immediate(payload))
-                                        }
-                                        GovernedPreparationOutcome::ReadyToExecute(ctx) => {
-                                            Ok(PrepareExecutionResult::Ready(ctx))
-                                        }
-                                    }
-                                })();
-                                let _ = reply.send(res);
-                            }
-                            GovernedWriterCmd::FinalizeExecution {
-                                prepared,
-                                effect_output,
-                                receipt_key_id,
-                                receipt_signer,
-                                checkpoint_key_id,
-                                checkpoint_signer,
-                                now,
-                                reply,
-                            } => {
-                                let res = (|| {
-                                    let mut mmr =
-                                        mmr_snapshot.write().unwrap_or_else(|e| e.into_inner());
-                                    let outcome = finalize_governed_execution(
-                                        &mut mmr,
-                                        prepared,
-                                        effect_output,
-                                        &receipt_key_id,
-                                        &receipt_signer,
-                                    )
-                                    .map_err(GovernedStageError::Storage)?;
-                                    build_finalized_payload(
-                                        store,
-                                        &mmr,
-                                        outcome,
-                                        now,
-                                        &checkpoint_key_id,
-                                        &checkpoint_signer,
-                                    )
-                                })();
-                                let _ = reply.send(res);
-                            }
-                            GovernedWriterCmd::AdmitContestation {
-                                contestation,
-                                contester_trust,
-                                now,
-                                checkpoint_key_id,
-                                checkpoint_signer,
-                                reply,
-                            } => {
-                                let res = (|| {
-                                    let mut mmr =
-                                        mmr_snapshot.write().unwrap_or_else(|e| e.into_inner());
-                                    let contestation_leaf_index = mmr
-                                        .admit_contestation(&contestation, &contester_trust)
-                                        .map_err(GovernedStageError::Contestation)?;
-                                    let orig_leaf_bytes =
-                                        parse_blake3_digest(&contestation.receipt_digest)
-                                            .ok_or(GovernedStageError::MalformedAdmittedDigest)?;
-                                    let (original_receipt_leaf_index, original_receipt_bytes) = mmr
-                                        .receipt_evidence(&orig_leaf_bytes)
-                                        .map(|(idx, bytes)| (idx, bytes.to_vec()))
+                        }
+                    })();
+                    let _ = reply.send(res);
+                }
+                GovernedWriterCmd::FinalizeExecution {
+                    prepared,
+                    effect_output,
+                    receipt_key_id,
+                    receipt_signer,
+                    checkpoint_key_id,
+                    checkpoint_signer,
+                    now,
+                    reply,
+                } => {
+                    let res = (|| {
+                        let mut mmr = mmr_snapshot.write().unwrap_or_else(|e| e.into_inner());
+                        let outcome = finalize_governed_execution(
+                            &mut mmr,
+                            prepared,
+                            effect_output,
+                            &receipt_key_id,
+                            &receipt_signer,
+                        )
+                        .map_err(GovernedStageError::Storage)?;
+                        build_finalized_payload(
+                            store,
+                            &mmr,
+                            outcome,
+                            now,
+                            &checkpoint_key_id,
+                            &checkpoint_signer,
+                        )
+                    })();
+                    let _ = reply.send(res);
+                }
+                GovernedWriterCmd::AdmitContestation {
+                    contestation,
+                    contester_trust,
+                    now,
+                    checkpoint_key_id,
+                    checkpoint_signer,
+                    reply,
+                } => {
+                    let res = (|| {
+                        let mut mmr = mmr_snapshot.write().unwrap_or_else(|e| e.into_inner());
+                        let contestation_leaf_index = mmr
+                            .admit_contestation(&contestation, &contester_trust)
+                            .map_err(GovernedStageError::Contestation)?;
+                        let orig_leaf_bytes = parse_blake3_digest(&contestation.receipt_digest)
+                            .ok_or(GovernedStageError::MalformedAdmittedDigest)?;
+                        let (original_receipt_leaf_index, original_receipt_bytes) = mmr
+                            .receipt_evidence(&orig_leaf_bytes)
+                            .map(|(idx, bytes)| (idx, bytes.to_vec()))
+                            .ok_or(GovernedStageError::AdmittedRecordMissing)?;
+                        let original_receipt_proof = mmr
+                            .prove(original_receipt_leaf_index)
+                            .map_err(|_| GovernedStageError::MmrProve)?;
+                        let contestation_proof = mmr
+                            .prove(contestation_leaf_index)
+                            .map_err(|_| GovernedStageError::MmrProve)?;
+                        let checkpoint = mmr
+                            .sign_checkpoint(now, &checkpoint_key_id, &checkpoint_signer)
+                            .map_err(|_| GovernedStageError::MmrCheckpoint)?;
+                        Ok(ContestationAdmittedPayload {
+                            contestation_leaf_index,
+                            original_receipt_leaf_index,
+                            original_receipt_bytes,
+                            original_receipt_proof,
+                            contestation_proof,
+                            checkpoint,
+                        })
+                    })();
+                    let _ = reply.send(res);
+                }
+                GovernedWriterCmd::AdmitCorrection {
+                    correction,
+                    corrector_trust,
+                    now,
+                    checkpoint_key_id,
+                    checkpoint_signer,
+                    reply,
+                } => {
+                    let res = (|| {
+                        let mut mmr = mmr_snapshot.write().unwrap_or_else(|e| e.into_inner());
+                        let correction_leaf_index = mmr
+                            .admit_correction(&correction, &corrector_trust)
+                            .map_err(GovernedStageError::Correction)?;
+                        let orig_leaf_bytes =
+                            parse_blake3_digest(&correction.superseded_receipt_digest)
+                                .ok_or(GovernedStageError::MalformedAdmittedDigest)?;
+                        let (original_receipt_leaf_index, original_receipt_bytes) = mmr
+                            .receipt_evidence(&orig_leaf_bytes)
+                            .map(|(idx, bytes)| (idx, bytes.to_vec()))
+                            .ok_or(GovernedStageError::AdmittedRecordMissing)?;
+                        let cont_leaf_bytes = parse_blake3_digest(&correction.contestation_digest)
+                            .ok_or(GovernedStageError::MalformedAdmittedDigest)?;
+                        let (contestation_leaf_index, contestation_bytes) = mmr
+                            .contestation_evidence(&cont_leaf_bytes)
+                            .map(|(idx, bytes)| (idx, bytes.to_vec()))
+                            .ok_or(GovernedStageError::AdmittedRecordMissing)?;
+                        let original_receipt_proof = mmr
+                            .prove(original_receipt_leaf_index)
+                            .map_err(|_| GovernedStageError::MmrProve)?;
+                        let contestation_proof = mmr
+                            .prove(contestation_leaf_index)
+                            .map_err(|_| GovernedStageError::MmrProve)?;
+                        let correction_proof = mmr
+                            .prove(correction_leaf_index)
+                            .map_err(|_| GovernedStageError::MmrProve)?;
+                        let checkpoint = mmr
+                            .sign_checkpoint(now, &checkpoint_key_id, &checkpoint_signer)
+                            .map_err(|_| GovernedStageError::MmrCheckpoint)?;
+                        Ok(CorrectionAdmittedPayload {
+                            correction_leaf_index,
+                            contestation_leaf_index,
+                            original_receipt_leaf_index,
+                            original_receipt_bytes,
+                            contestation_bytes,
+                            original_receipt_proof,
+                            contestation_proof,
+                            correction_proof,
+                            checkpoint,
+                        })
+                    })();
+                    let _ = reply.send(res);
+                }
+                GovernedWriterCmd::AdmitResolution {
+                    resolution,
+                    resolver_trust,
+                    contester_trust,
+                    corrector_trust,
+                    now,
+                    checkpoint_key_id,
+                    checkpoint_signer,
+                    reply,
+                } => {
+                    let res = (|| {
+                        let mut mmr = mmr_snapshot.write().unwrap_or_else(|e| e.into_inner());
+                        let resolution_leaf_index = mmr
+                            .admit_resolution(
+                                &resolution,
+                                &resolver_trust,
+                                &contester_trust,
+                                &corrector_trust,
+                            )
+                            .map_err(GovernedStageError::Resolution)?;
+                        let orig_leaf_bytes = parse_blake3_digest(&resolution.receipt_digest)
+                            .ok_or(GovernedStageError::MalformedAdmittedDigest)?;
+                        let (original_receipt_leaf_index, original_receipt_bytes) = mmr
+                            .receipt_evidence(&orig_leaf_bytes)
+                            .map(|(idx, bytes)| (idx, bytes.to_vec()))
+                            .ok_or(GovernedStageError::AdmittedRecordMissing)?;
+                        let cont_leaf_bytes = parse_blake3_digest(&resolution.contestation_digest)
+                            .ok_or(GovernedStageError::MalformedAdmittedDigest)?;
+                        let (contestation_leaf_index, contestation_bytes) = mmr
+                            .contestation_evidence(&cont_leaf_bytes)
+                            .map(|(idx, bytes)| (idx, bytes.to_vec()))
+                            .ok_or(GovernedStageError::AdmittedRecordMissing)?;
+                        let (correction_leaf_index, correction_bytes_hex, correction_proof) =
+                            match &resolution.correction_digest {
+                                Some(corr_digest) => {
+                                    let corr_leaf_bytes = parse_blake3_digest(corr_digest)
+                                        .ok_or(GovernedStageError::MalformedAdmittedDigest)?;
+                                    let (idx, bytes) = mmr
+                                        .correction_evidence(&corr_leaf_bytes)
+                                        .map(|(i, b)| (i, b.to_vec()))
                                         .ok_or(GovernedStageError::AdmittedRecordMissing)?;
-                                    let original_receipt_proof = mmr
-                                        .prove(original_receipt_leaf_index)
-                                        .map_err(|_| GovernedStageError::MmrProve)?;
-                                    let contestation_proof = mmr
-                                        .prove(contestation_leaf_index)
-                                        .map_err(|_| GovernedStageError::MmrProve)?;
-                                    let checkpoint = mmr
-                                        .sign_checkpoint(
-                                            now,
-                                            &checkpoint_key_id,
-                                            &checkpoint_signer,
-                                        )
-                                        .map_err(|_| GovernedStageError::MmrCheckpoint)?;
-                                    Ok(ContestationAdmittedPayload {
-                                        contestation_leaf_index,
-                                        original_receipt_leaf_index,
-                                        original_receipt_bytes,
-                                        original_receipt_proof,
-                                        contestation_proof,
-                                        checkpoint,
-                                    })
-                                })();
-                                let _ = reply.send(res);
-                            }
-                            GovernedWriterCmd::AdmitCorrection {
-                                correction,
-                                corrector_trust,
-                                now,
-                                checkpoint_key_id,
-                                checkpoint_signer,
-                                reply,
-                            } => {
-                                let res = (|| {
-                                    let mut mmr =
-                                        mmr_snapshot.write().unwrap_or_else(|e| e.into_inner());
-                                    let correction_leaf_index = mmr
-                                        .admit_correction(&correction, &corrector_trust)
-                                        .map_err(GovernedStageError::Correction)?;
-                                    let orig_leaf_bytes =
-                                        parse_blake3_digest(&correction.superseded_receipt_digest)
-                                            .ok_or(GovernedStageError::MalformedAdmittedDigest)?;
-                                    let (original_receipt_leaf_index, original_receipt_bytes) = mmr
-                                        .receipt_evidence(&orig_leaf_bytes)
-                                        .map(|(idx, bytes)| (idx, bytes.to_vec()))
-                                        .ok_or(GovernedStageError::AdmittedRecordMissing)?;
-                                    let cont_leaf_bytes =
-                                        parse_blake3_digest(&correction.contestation_digest)
-                                            .ok_or(GovernedStageError::MalformedAdmittedDigest)?;
-                                    let (contestation_leaf_index, contestation_bytes) = mmr
-                                        .contestation_evidence(&cont_leaf_bytes)
-                                        .map(|(idx, bytes)| (idx, bytes.to_vec()))
-                                        .ok_or(GovernedStageError::AdmittedRecordMissing)?;
-                                    let original_receipt_proof = mmr
-                                        .prove(original_receipt_leaf_index)
-                                        .map_err(|_| GovernedStageError::MmrProve)?;
-                                    let contestation_proof = mmr
-                                        .prove(contestation_leaf_index)
-                                        .map_err(|_| GovernedStageError::MmrProve)?;
-                                    let correction_proof = mmr
-                                        .prove(correction_leaf_index)
-                                        .map_err(|_| GovernedStageError::MmrProve)?;
-                                    let checkpoint = mmr
-                                        .sign_checkpoint(
-                                            now,
-                                            &checkpoint_key_id,
-                                            &checkpoint_signer,
-                                        )
-                                        .map_err(|_| GovernedStageError::MmrCheckpoint)?;
-                                    Ok(CorrectionAdmittedPayload {
-                                        correction_leaf_index,
-                                        contestation_leaf_index,
-                                        original_receipt_leaf_index,
-                                        original_receipt_bytes,
-                                        contestation_bytes,
-                                        original_receipt_proof,
-                                        contestation_proof,
-                                        correction_proof,
-                                        checkpoint,
-                                    })
-                                })();
-                                let _ = reply.send(res);
-                            }
-                            GovernedWriterCmd::AdmitResolution {
-                                resolution,
-                                resolver_trust,
-                                contester_trust,
-                                corrector_trust,
-                                now,
-                                checkpoint_key_id,
-                                checkpoint_signer,
-                                reply,
-                            } => {
-                                let res = (|| {
-                                    let mut mmr =
-                                        mmr_snapshot.write().unwrap_or_else(|e| e.into_inner());
-                                    let resolution_leaf_index = mmr
-                                        .admit_resolution(
-                                            &resolution,
-                                            &resolver_trust,
-                                            &contester_trust,
-                                            &corrector_trust,
-                                        )
-                                        .map_err(GovernedStageError::Resolution)?;
-                                    let orig_leaf_bytes =
-                                        parse_blake3_digest(&resolution.receipt_digest)
-                                            .ok_or(GovernedStageError::MalformedAdmittedDigest)?;
-                                    let (original_receipt_leaf_index, original_receipt_bytes) = mmr
-                                        .receipt_evidence(&orig_leaf_bytes)
-                                        .map(|(idx, bytes)| (idx, bytes.to_vec()))
-                                        .ok_or(GovernedStageError::AdmittedRecordMissing)?;
-                                    let cont_leaf_bytes =
-                                        parse_blake3_digest(&resolution.contestation_digest)
-                                            .ok_or(GovernedStageError::MalformedAdmittedDigest)?;
-                                    let (contestation_leaf_index, contestation_bytes) = mmr
-                                        .contestation_evidence(&cont_leaf_bytes)
-                                        .map(|(idx, bytes)| (idx, bytes.to_vec()))
-                                        .ok_or(GovernedStageError::AdmittedRecordMissing)?;
-                                    let (
-                                        correction_leaf_index,
-                                        correction_bytes_hex,
-                                        correction_proof,
-                                    ) = match &resolution.correction_digest {
-                                        Some(corr_digest) => {
-                                            let corr_leaf_bytes = parse_blake3_digest(corr_digest)
-                                                .ok_or(
-                                                    GovernedStageError::MalformedAdmittedDigest,
-                                                )?;
-                                            let (idx, bytes) = mmr
-                                                .correction_evidence(&corr_leaf_bytes)
-                                                .map(|(i, b)| (i, b.to_vec()))
-                                                .ok_or(GovernedStageError::AdmittedRecordMissing)?;
-                                            let proof = mmr
-                                                .prove(idx)
-                                                .map_err(|_| GovernedStageError::MmrProve)?;
-                                            (Some(idx), Some(hex::encode(bytes)), Some(proof))
-                                        }
-                                        None => (None, None, None),
-                                    };
-                                    let original_receipt_proof = mmr
-                                        .prove(original_receipt_leaf_index)
-                                        .map_err(|_| GovernedStageError::MmrProve)?;
-                                    let contestation_proof = mmr
-                                        .prove(contestation_leaf_index)
-                                        .map_err(|_| GovernedStageError::MmrProve)?;
-                                    let resolution_proof = mmr
-                                        .prove(resolution_leaf_index)
-                                        .map_err(|_| GovernedStageError::MmrProve)?;
-                                    let checkpoint = mmr
-                                        .sign_checkpoint(
-                                            now,
-                                            &checkpoint_key_id,
-                                            &checkpoint_signer,
-                                        )
-                                        .map_err(|_| GovernedStageError::MmrCheckpoint)?;
-                                    Ok(ResolutionAdmittedPayload {
-                                        resolution_leaf_index,
-                                        contestation_leaf_index,
-                                        original_receipt_leaf_index,
-                                        correction_leaf_index,
-                                        original_receipt_bytes,
-                                        contestation_bytes,
-                                        correction_bytes_hex,
-                                        original_receipt_proof,
-                                        contestation_proof,
-                                        correction_proof,
-                                        resolution_proof,
-                                        checkpoint,
-                                    })
-                                })();
-                                let _ = reply.send(res);
-                            }
-                            #[cfg(feature = "sqlite-dispatch")]
-                            GovernedWriterCmd::EnqueueMirrorEnvelope {
-                                record_hash,
-                                kind,
-                                env_json,
-                                payload_json,
-                                now,
-                                reply,
-                            } => {
-                                let res = store
-                                    .enqueue_mirror_envelope(
-                                        &record_hash,
-                                        &kind,
-                                        &env_json,
-                                        &payload_json,
-                                        now,
-                                    )
-                                    .map(|_| ());
-                                let _ = reply.send(res);
-                            }
-                            GovernedWriterCmd::MarkMirrorMirrored { seq, now, reply } => {
-                                let _ = reply.send(store.mark_mirror_envelope_mirrored(seq, now));
-                            }
-                            GovernedWriterCmd::RecordMirrorError { seq, err, reply } => {
-                                let _ = reply.send(store.record_mirror_envelope_error(seq, &err));
-                            }
-                        },
+                                    let proof =
+                                        mmr.prove(idx).map_err(|_| GovernedStageError::MmrProve)?;
+                                    (Some(idx), Some(hex::encode(bytes)), Some(proof))
+                                }
+                                None => (None, None, None),
+                            };
+                        let original_receipt_proof = mmr
+                            .prove(original_receipt_leaf_index)
+                            .map_err(|_| GovernedStageError::MmrProve)?;
+                        let contestation_proof = mmr
+                            .prove(contestation_leaf_index)
+                            .map_err(|_| GovernedStageError::MmrProve)?;
+                        let resolution_proof = mmr
+                            .prove(resolution_leaf_index)
+                            .map_err(|_| GovernedStageError::MmrProve)?;
+                        let checkpoint = mmr
+                            .sign_checkpoint(now, &checkpoint_key_id, &checkpoint_signer)
+                            .map_err(|_| GovernedStageError::MmrCheckpoint)?;
+                        Ok(ResolutionAdmittedPayload {
+                            resolution_leaf_index,
+                            contestation_leaf_index,
+                            original_receipt_leaf_index,
+                            correction_leaf_index,
+                            original_receipt_bytes,
+                            contestation_bytes,
+                            correction_bytes_hex,
+                            original_receipt_proof,
+                            contestation_proof,
+                            correction_proof,
+                            resolution_proof,
+                            checkpoint,
+                        })
+                    })();
+                    let _ = reply.send(res);
+                }
+                #[cfg(feature = "sqlite-dispatch")]
+                GovernedWriterCmd::EnqueueMirrorEnvelope {
+                    record_hash,
+                    kind,
+                    env_json,
+                    payload_json,
+                    now,
+                    reply,
+                } => {
+                    let res = store
+                        .enqueue_mirror_envelope(&record_hash, &kind, &env_json, &payload_json, now)
+                        .map(|_| ());
+                    let _ = reply.send(res);
+                }
+                GovernedWriterCmd::MarkMirrorMirrored { seq, now, reply } => {
+                    let _ = reply.send(store.mark_mirror_envelope_mirrored(seq, now));
+                }
+                GovernedWriterCmd::RecordMirrorError { seq, err, reply } => {
+                    let _ = reply.send(store.record_mirror_envelope_error(seq, &err));
+                }
+            },
             |store| {
                 let _ = store.checkpoint_wal_truncate();
             },
@@ -955,86 +914,83 @@ impl DispatchBrokerHandle {
             queue_capacity,
             broker,
             |broker, cmd| match cmd {
-                        DispatchBrokerCmd::CheckGlobalKillSwitch { reply } => {
-                            let _ = reply.send(broker.check_global_kill_switch());
-                        }
-                        DispatchBrokerCmd::GlobalKillSwitchState { reply } => {
-                            let _ = reply.send(broker.global_kill_switch_state());
-                        }
-                        DispatchBrokerCmd::GlobalKillSwitchStateAndAuditCount { reply } => {
-                            let res = (|| {
-                                let ks = broker.global_kill_switch_state()?;
-                                let audit = broker.kill_switch_audit_log()?;
-                                Ok((ks, audit.len()))
-                            })();
-                            let _ = reply.send(res);
-                        }
-                        DispatchBrokerCmd::DisengageKillSwitch {
-                            operator,
-                            reason,
-                            now_ns,
-                            reply,
-                        } => {
-                            let _ = reply.send(
-                                broker.disengage_global_kill_switch_as(&operator, &reason, now_ns),
-                            );
-                        }
-                        DispatchBrokerCmd::EngageKillSwitch {
-                            operator,
-                            reason,
-                            now_ns,
-                            reply,
-                        } => {
-                            let _ = reply.send(
-                                broker.engage_global_kill_switch_as(&operator, &reason, now_ns),
-                            );
-                        }
-                        DispatchBrokerCmd::ListUncertain { reply } => {
-                            let _ = reply.send(broker.list_uncertain());
-                        }
-                        DispatchBrokerCmd::ReserveDispatch {
-                            caller,
-                            op_id,
-                            binding,
-                            reply,
-                        } => {
-                            let _ = reply.send(broker.reserve_dispatch(&caller, op_id, binding));
-                        }
-                        DispatchBrokerCmd::CompleteDispatch {
-                            caller,
-                            op_id,
-                            binding,
-                            output,
-                            reply,
-                        } => {
-                            let _ = reply
-                                .send(broker.complete_dispatch(&caller, op_id, binding, &output));
-                        }
-                        DispatchBrokerCmd::ReconcileUncertainVerdict {
-                            caller,
-                            operation,
-                            binding,
-                            verdict_kind,
-                            operator,
-                            resolution_digest,
-                            resolution_json,
-                            receipt_bytes,
-                            reconciled_at,
-                            reply,
-                        } => {
-                            let _ = reply.send(broker.reconcile_uncertain_verdict(
-                                &caller,
-                                operation,
-                                binding,
-                                verdict_kind,
-                                &operator,
-                                resolution_digest,
-                                &resolution_json,
-                                &receipt_bytes,
-                                reconciled_at,
-                            ));
-                        }
-                    },
+                DispatchBrokerCmd::CheckGlobalKillSwitch { reply } => {
+                    let _ = reply.send(broker.check_global_kill_switch());
+                }
+                DispatchBrokerCmd::GlobalKillSwitchState { reply } => {
+                    let _ = reply.send(broker.global_kill_switch_state());
+                }
+                DispatchBrokerCmd::GlobalKillSwitchStateAndAuditCount { reply } => {
+                    let res = (|| {
+                        let ks = broker.global_kill_switch_state()?;
+                        let audit = broker.kill_switch_audit_log()?;
+                        Ok((ks, audit.len()))
+                    })();
+                    let _ = reply.send(res);
+                }
+                DispatchBrokerCmd::DisengageKillSwitch {
+                    operator,
+                    reason,
+                    now_ns,
+                    reply,
+                } => {
+                    let _ = reply
+                        .send(broker.disengage_global_kill_switch_as(&operator, &reason, now_ns));
+                }
+                DispatchBrokerCmd::EngageKillSwitch {
+                    operator,
+                    reason,
+                    now_ns,
+                    reply,
+                } => {
+                    let _ =
+                        reply.send(broker.engage_global_kill_switch_as(&operator, &reason, now_ns));
+                }
+                DispatchBrokerCmd::ListUncertain { reply } => {
+                    let _ = reply.send(broker.list_uncertain());
+                }
+                DispatchBrokerCmd::ReserveDispatch {
+                    caller,
+                    op_id,
+                    binding,
+                    reply,
+                } => {
+                    let _ = reply.send(broker.reserve_dispatch(&caller, op_id, binding));
+                }
+                DispatchBrokerCmd::CompleteDispatch {
+                    caller,
+                    op_id,
+                    binding,
+                    output,
+                    reply,
+                } => {
+                    let _ = reply.send(broker.complete_dispatch(&caller, op_id, binding, &output));
+                }
+                DispatchBrokerCmd::ReconcileUncertainVerdict {
+                    caller,
+                    operation,
+                    binding,
+                    verdict_kind,
+                    operator,
+                    resolution_digest,
+                    resolution_json,
+                    receipt_bytes,
+                    reconciled_at,
+                    reply,
+                } => {
+                    let _ = reply.send(broker.reconcile_uncertain_verdict(
+                        &caller,
+                        operation,
+                        binding,
+                        verdict_kind,
+                        &operator,
+                        resolution_digest,
+                        &resolution_json,
+                        &receipt_bytes,
+                        reconciled_at,
+                    ));
+                }
+            },
             |broker| {
                 let _ = broker.journal_mut().checkpoint_wal_truncate();
             },

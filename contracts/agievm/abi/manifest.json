@@ -1,9 +1,9 @@
 {
   "contracts": {
     "ActionGate": {
-      "abi_sha256": "3e9fa3a873cc7cb21d7c8869f0120b06cc0fd37c210869d9e1f572c0c4e528b8",
+      "abi_sha256": "94beb9d42fe6ea64942db6ae2d47c9c580cfc472d0d5f0909b816b862faf775a",
       "file": "ActionGate.json",
-      "file_sha256": "c3a29066011de9a156904a45d274cb246aa113fb064a83ea190f89da12a3ec60"
+      "file_sha256": "248c3337a37c5c0553b02a6695596ec8c53207a79f07cd87eb7cc31940bcfa1c"
     },
     "AegisPolicyRegistry": {
       "abi_sha256": "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
@@ -61,9 +61,9 @@
       "file_sha256": "7ad077b1602b66cce581c2d4c611af22993cd967259b69aa7466207f21503a7f"
     },
     "WavsSgxTeeVerifier": {
-      "abi_sha256": "4574e20694e5cea9779687e0db4fa9cbbe72c3a48888e2d23a7998a8541927a4",
+      "abi_sha256": "f70106a69768726541028eef68a3264c03951a3ef2a9b3cd411723a3bfa47084",
       "file": "WavsSgxTeeVerifier.json",
-      "file_sha256": "0e8d07e08e8af02db4f0af0efb0c210c76c6a42276b349baeb262ba7a3d19d27"
+      "file_sha256": "4331501632b4f75ee08ba4372a08de9e78941b03e454d4b5c571d743e334345f"
     }
   },
   "evm_version": "cancun",

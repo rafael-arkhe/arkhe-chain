@@ -16,7 +16,7 @@ extension-module = ["pyo3/extension-module"]
 [dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-metacognition = { path = "../../cognition/arkhe-metacognition" }
-arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", features = ["legacy-mmr-v1"] }
+arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 blake3.workspace = true
 hex.workspace = true
 pyo3 = { version = "0.23", features = ["abi3-py311"] }

@@ -52,6 +52,19 @@ contract ActionGateTest is Test {
         bytes32 signatureScheme
     );
 
+    event SkillReceiptAnchored(
+        bytes32 indexed receiptHash,
+        bytes32 indexed proposalHash,
+        bytes32 indexed modelId,
+        bytes32 skillId,
+        bytes32 skillHash,
+        bytes32 chatSeed,
+        bytes32 replyHash,
+        bytes32 gateVersion,
+        bytes32 policyId,
+        bytes32 signatureScheme
+    );
+
     function setUp() public {
         signer = vm.addr(SIGNER_PK);
         safetyPlane = new SafetyPlaneStub();
@@ -640,5 +653,71 @@ contract ActionGateTest is Test {
         ActionGate.GateResult memory resReverting = gate.executeRequestV2(req);
         assertFalse(resReverting.approved);
         assertEq(resReverting.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
+    }
+
+    /// 8. Sobrecarga de 9 argumentos emite SkillReceiptAnchored junto a ReceiptAnchored com receiptHash de 10 campos.
+    function test_nine_arg_execute_action_emits_skill_receipt_anchored_with_10_field_hash() public {
+        bytes32 skillId = keccak256("juno-1:5145:skill.audit.v1");
+        bytes32 skillHash = sha256("juno-skill-audit-v1");
+        bytes memory pubkey = abi.encodePacked(signer);
+
+        AegisPolicyRegistry policyReg = new AegisPolicyRegistry();
+        address skillGov = address(0x607E);
+        policyReg.setGovernance(skillGov);
+        vm.prank(skillGov);
+        policyReg.pinSkill(skillId, skillHash);
+        gate.setPolicyRegistry(policyReg);
+
+        bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, skillId, skillHash);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
+        bytes memory sig = abi.encodePacked(r, s, v);
+
+        bytes32 expectedReplyHash = keccak256(DEFAULT_REPLY);
+        bytes32 expectedReceiptHash = keccak256(
+            abi.encode(
+                PROPOSAL_HASH,
+                MODEL_ID,
+                uint256(1),
+                FIXED_SEED,
+                expectedReplyHash,
+                GATE_VERSION,
+                POLICY_ID,
+                ReasonCodes.SCHEME_ECDSA_SECP256K1,
+                skillId,
+                skillHash
+            )
+        );
+
+        vm.expectEmit(true, true, true, true, address(gate));
+        emit ReceiptAnchored(
+            expectedReceiptHash,
+            PROPOSAL_HASH,
+            MODEL_ID,
+            FIXED_SEED,
+            expectedReplyHash,
+            GATE_VERSION,
+            POLICY_ID,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        vm.expectEmit(true, true, true, true, address(gate));
+        emit SkillReceiptAnchored(
+            expectedReceiptHash,
+            PROPOSAL_HASH,
+            MODEL_ID,
+            skillId,
+            skillHash,
+            FIXED_SEED,
+            expectedReplyHash,
+            GATE_VERSION,
+            POLICY_ID,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+
+        ActionGate.GateResult memory res = gate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, skillId, skillHash, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertTrue(res.approved);
+        assertEq(res.reasonCode, ReasonCodes.APPROVED);
+        assertEq(res.receiptHash, expectedReceiptHash);
     }
 }

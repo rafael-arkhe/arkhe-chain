@@ -1,7 +1,11 @@
 #![forbid(unsafe_code)]
 
 use arkhe_cognition_sdk::{work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
-use arkhe_metacognition::{AccessMarker, BroadcastEvent, BroadcastToMetacognition};
+use arkhe_metacognition::{
+    AccessMarker, AttentionProcessObservation, AttentionSchemaSelfModel, AttentionSchemaSnapshot,
+    BroadcastEvent, BroadcastToMetacognition, CompetingSignal, ControlTransition,
+    ProcessSelfReport,
+};
 
 pub mod budget_pco;
 pub mod eval_learning;
@@ -21,6 +25,112 @@ pub struct PlanStep {
 pub struct Plan {
     pub steps: Vec<PlanStep>,
     pub plan_digest: Digest32,
+}
+
+/// Resultado observável da execução de primeira ordem ("fazer") em um passo
+/// competitivo de seleção de sinais de plano no consumidor `arkhe-agent`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FirstOrderTaskOutcome {
+    /// Índice sequencial do passo executado.
+    pub step_index: u64,
+    /// Identificador do sinal vencedor selecionado pelo fluxo de primeira ordem.
+    pub selected_signal_id: Digest32,
+    /// Rótulo simbólico do sinal vencedor.
+    pub selected_label: String,
+    /// Fração de atenção alocada ao vencedor (`0..=10_000` bps).
+    pub focus_share_bps: u16,
+    /// Pressão competitiva entre o segundo colocado e o vencedor (`0..=10_000` bps).
+    pub competition_bps: u16,
+    /// Transição de controle efetiva no processo de primeira ordem.
+    pub transition: ControlTransition,
+    /// Indica se o sinal selecionado correspondeu ao alvo de maior utilidade.
+    pub task_succeeded: bool,
+}
+
+/// Executa um passo de seleção atencional de primeira ordem ("fazer") sobre
+/// sinais concorrentes e acopla a observação ao contrato ablatável
+/// [`AttentionSchemaSelfModel`] ("saber") no protocolo ACAL (PR 3).
+///
+/// O fluxo de primeira ordem depende exclusivamente dos sinais de entrada e
+/// nunca é bloqueado ou alterado por lesões no esquema atencional ou no
+/// self-model de processos, permitindo verificar a dissociação funcional
+/// prevista por AST + HOT sem conceder autoridade de execução fora do
+/// `ContainmentGate`.
+pub fn execute_attention_process_step<M: AttentionSchemaSelfModel>(
+    step_index: u64,
+    signals: &[CompetingSignal],
+    ground_truth_target_id: Digest32,
+    previous_focus_id: Option<Digest32>,
+    model: &mut M,
+) -> Option<(
+    FirstOrderTaskOutcome,
+    AttentionSchemaSnapshot,
+    ProcessSelfReport,
+)> {
+    if signals.is_empty() {
+        return None;
+    }
+
+    let mut scored: Vec<(&CompetingSignal, f64)> = signals
+        .iter()
+        .map(|sig| {
+            let noise_penalty = if sig.noise_level.is_finite() && sig.noise_level >= 0.0 {
+                sig.noise_level.clamp(0.0, 0.5)
+            } else {
+                0.5
+            };
+            let score = f64::from(sig.salience_bps.min(10_000)) * (1.0 - noise_penalty);
+            (sig, score.max(1.0))
+        })
+        .collect();
+
+    scored.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| a.0.signal_id.0.cmp(&b.0.signal_id.0))
+    });
+
+    let (winner, winner_score) = scored[0];
+    let runner_up_score = scored.get(1).map_or(0.0, |entry| entry.1);
+    let total_score: f64 = scored.iter().map(|entry| entry.1).sum();
+
+    let focus_share_bps = ((winner_score / total_score.max(1.0)) * 10_000.0)
+        .round()
+        .clamp(0.0, 10_000.0) as u16;
+    let competition_bps = ((runner_up_score / winner_score.max(1.0)) * 10_000.0)
+        .round()
+        .clamp(0.0, 10_000.0) as u16;
+
+    let transition = match previous_focus_id {
+        None => ControlTransition::Acquire,
+        Some(prev) if prev != winner.signal_id => ControlTransition::Shift,
+        Some(_) if competition_bps >= 7_500 => ControlTransition::Contested,
+        Some(_) => ControlTransition::Maintain,
+    };
+
+    let task_succeeded = winner.signal_id == ground_truth_target_id;
+    let outcome = FirstOrderTaskOutcome {
+        step_index,
+        selected_signal_id: winner.signal_id,
+        selected_label: winner.label.clone(),
+        focus_share_bps,
+        competition_bps,
+        transition,
+        task_succeeded,
+    };
+
+    let observation = AttentionProcessObservation {
+        step_index,
+        competing_signals: signals.to_vec(),
+        attended_focus_id: winner.signal_id,
+        actual_focus_share_bps: focus_share_bps,
+        actual_competition_bps: competition_bps,
+        actual_transition: transition,
+        first_order_task_succeeded: task_succeeded,
+    };
+
+    let snapshot = model.update_attention_schema(&observation);
+    let report = model.metacognitive_self_report();
+    Some((outcome, snapshot, report))
 }
 
 /// Propaga uma proposta de plano (`Plan`) pelo ponto de acoplamento ablatável
