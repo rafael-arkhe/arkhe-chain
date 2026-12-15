@@ -323,10 +323,10 @@ impl Ap2PaymentExecutor {
         commit_bytes.extend_from_slice(&execution_digest.0);
         commit_bytes.extend_from_slice(&executed_at_ns.to_be_bytes());
         let commit_digest = Digest32::blake3(b"AKG:BROKER:PAYMENT-RECEIPT:v1\0", &commit_bytes);
-        let signer = Arc::clone(&self.receipt_signer);
-        let signature = tokio::task::spawn_blocking(move || signer.sign(&commit_digest.0))
+        let signature = self
+            .receipt_signer
+            .sign(&commit_digest.0)
             .await
-            .map_err(|e| format!("FAIL_CLOSED: KMS payment receipt signing task failed: {e}"))?
             .map_err(|e| format!("FAIL_CLOSED: KMS payment receipt signing failed: {e}"))?;
 
         let receipt = Ap2PaymentReceipt {

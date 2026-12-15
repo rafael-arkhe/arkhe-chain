@@ -114,6 +114,7 @@ members = [
   "formal/arkhe-tla-trace",
 
   # CosmWasm Contracts
+  "contracts/cosmwasm/arkhe-cw-secp256k1",
   "contracts/cosmwasm/bn254-groth16-verifier",
   "contracts/cosmwasm/metacognitive-gate",
   "contracts/cosmwasm/proof-scheme-router",

@@ -488,11 +488,7 @@ pub async fn mint_caller_token_http(
         .unwrap_or(caller.seat.as_str())
         .to_string();
 
-    let is_operator = caller
-        .roles
-        .iter()
-        .any(|r| matches!(r.as_str(), "operator" | "admin" | "owner"));
-    if seat != caller.seat && !is_operator {
+    if seat != caller.seat && !caller.is_operator() {
         state
             .cloud
             .metrics
@@ -551,6 +547,22 @@ pub async fn mint_caller_token_http(
                 .into_response();
         }
     };
+    if !caller.allows_scopes(&scopes) {
+        let msg = match locale {
+            arkhe_l10n::Locale::EnUs => "Caller credential does not hold all requested scopes.",
+            arkhe_l10n::Locale::PtBr | arkhe_l10n::Locale::PtPt => {
+                "A credencial do chamador não possui todos os escopos solicitados."
+            }
+        };
+        return crate::http_error::HttpApiError::with_message(
+            StatusCode::FORBIDDEN,
+            locale,
+            "INSUFFICIENT_SCOPE",
+            msg,
+        )
+        .with_header("traceparent", &traceparent)
+        .into_response();
+    }
 
     let subject = req.subject.trim();
     if subject.is_empty() || subject.len() > 128 {
@@ -663,6 +675,8 @@ pub async fn revoke_token_http(
     headers: HeaderMap,
     Json(req): Json<RevokeRequest>,
 ) -> axum::response::Response {
+    let locale = crate::http_error::resolve_locale(&headers);
+    let traceparent = resolve_traceparent(&headers);
     let Some(revocations) = &state.cloud.revocations else {
         return (
             StatusCode::NOT_IMPLEMENTED,
@@ -676,8 +690,28 @@ pub async fn revoke_token_http(
         || state.cloud.api_keys.has_any_keys();
     let authenticated = if auth_configured {
         match crate::authenticate_request(&state, &headers).await {
-            Ok(caller) => caller,
-            Err(_) => {
+            Ok(Some(caller)) => {
+                if !caller.has_scope("keys:manage") {
+                    let msg = match locale {
+                        arkhe_l10n::Locale::EnUs => {
+                            "Caller credential is missing required scope 'keys:manage' or operator role."
+                        }
+                        arkhe_l10n::Locale::PtBr | arkhe_l10n::Locale::PtPt => {
+                            "A credencial do chamador não possui o escopo obrigatório 'keys:manage' ou papel de operador."
+                        }
+                    };
+                    return crate::http_error::HttpApiError::with_message(
+                        StatusCode::FORBIDDEN,
+                        locale,
+                        "INSUFFICIENT_SCOPE",
+                        msg,
+                    )
+                    .with_header("traceparent", &traceparent)
+                    .into_response();
+                }
+                Some(caller)
+            }
+            Ok(None) | Err(_) => {
                 return (
                     StatusCode::UNAUTHORIZED,
                     Json(json!({"error": "credencial de operador autenticada é obrigatória para revogar tokens"})),
@@ -838,7 +872,7 @@ async fn require_authenticated_tenant(
             return Err((err.status, err.code));
         }
     };
-    if !caller.scopes.is_empty() && !caller.scopes.iter().any(|s| s == "billing:read") {
+    if !caller.has_scope("billing:read") {
         return Err((StatusCode::FORBIDDEN, "INSUFFICIENT_SCOPE"));
     }
     let tenant_id = caller.tenant.unwrap_or(caller.seat);
