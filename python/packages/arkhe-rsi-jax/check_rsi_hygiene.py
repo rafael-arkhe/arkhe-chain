@@ -57,9 +57,12 @@ def classify_violation(
     """Retorna motivo da violacao se ``rel_path`` sob o prefixo multi-segmento ``prefix`` for um artefato proibido, ou None."""
     posix = PurePosixPath(rel_path)
     parts = posix.parts
-    if not parts:
+    prefix_parts = PurePosixPath(prefix).parts
+    if not parts or not prefix_parts or len(parts) <= len(prefix_parts):
         return None
-    sub_parts = parts[1:]
+    if parts[: len(prefix_parts)] != prefix_parts:
+        return None
+    sub_parts = parts[len(prefix_parts) :]
     if not sub_parts:
         return None
 
@@ -106,7 +109,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--repo-root",
         type=Path,
-        default=Path(__file__).resolve().parents[1],
+        default=Path(__file__).resolve().parents[3],
         help="Diretorio raiz do repositorio Git (default: raiz do repo).",
     )
     parser.add_argument(
@@ -129,6 +132,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     exemptions = load_exemptions(exemptions_path)
     tracked = list_tracked_files(repo_root, prefix=DEFAULT_TARGET_PREFIX)
+    if not tracked:
+        print(
+            "::error::arkhe-rsi-jax hygiene FALHOU (fail-closed): "
+            f"0 arquivos rastreados sob '{DEFAULT_TARGET_PREFIX}' em '{repo_root}'.",
+            file=sys.stderr,
+        )
+        return 1
+
     violations = find_violations(tracked, exemptions=exemptions, prefix=DEFAULT_TARGET_PREFIX)
 
     if violations:
@@ -140,7 +151,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"  - {path}: {reason}", file=sys.stderr)
         print(
             "Remova os arquivos com 'git rm' e publique artefatos verificados via CI "
-            "(.github/workflows/arkhe-rsi-jax-ci.yml).",
+            "(.github/workflows/python-monorepo-ci.yml).",
             file=sys.stderr,
         )
         return 1
