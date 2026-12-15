@@ -1798,8 +1798,7 @@ fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
-/// Contrato `#![no_std]` sem alocação dinâmica para proteção anti-replay de `nonce`
-/// em tokens `ProceedToken` (`CG-1`, `CG-6`).
+/// Contrato `#![no_std]` anti-replay para nonces de tokens `Proceed`.
 pub trait NonceReplayGuard {
     /// Valida que `nonce` ainda não foi consumido nem está abaixo da janela deslizante
     /// e o registra atomicamente. Retorna `true` se inédito e aceito; `false` em replay.

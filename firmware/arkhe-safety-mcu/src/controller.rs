@@ -12,8 +12,7 @@
 
 use crate::hal::{EStopContactorRelay, HardwareTimer, NonVolatileFlash};
 use crate::protocol::{
-    CanFdCommandKind, CanFdIntentFrame, EtherCatMailboxReceipt, ProceedToken,
-    SignedContainmentEventFrame,
+    CanFdCommandKind, CanFdIntentFrame, EtherCatMailboxReceipt, SignedContainmentEventFrame,
 };
 use arkhe_safety_core::{
     BrakeState, ClampedJointCommand, ContainmentEventFrame, ContainmentEventKind,
@@ -82,7 +81,6 @@ pub struct SafetyMcuController<
     last_heartbeat_uptime_ms: u64,
     cycle_seq: u64,
     event_seq: u64,
-    verified_tokens: [Option<ProceedToken>; 64],
 }
 
 impl SafetyMcuController<DEFAULT_AUDIT_RING_CAPACITY, DEFAULT_FLASH_SLOTS> {
@@ -138,7 +136,6 @@ impl<
             last_heartbeat_uptime_ms: now,
             cycle_seq: 0,
             event_seq: 0,
-            verified_tokens: [None; 64],
         }
     }
 
@@ -370,14 +367,15 @@ impl<
                     return Err(McuCommandError::InvalidProceedToken);
                 };
                 let now_ms = self.timer.uptime_ms();
-                if token.intent_digest != frame.intent_digest || now_ms >= token.expires_at_ms {
+                if token.intent_digest != frame.intent_digest
+                    || !token.verify(
+                        &self.governance_verifying_key,
+                        now_ms,
+                        &mut self.nonce_guard,
+                    )
+                {
                     return Err(McuCommandError::InvalidProceedToken);
                 }
-                if !token.verify(&self.governance_verifying_key, now_ms, &mut self.nonce_guard) {
-                    return Err(McuCommandError::InvalidProceedToken);
-                }
-                let slot = (token.intent_digest[0] as usize) & 63;
-                self.verified_tokens[slot] = Some(token);
 
                 Ok(stage)
             }
