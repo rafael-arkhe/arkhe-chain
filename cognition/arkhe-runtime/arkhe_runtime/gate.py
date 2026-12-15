@@ -1408,7 +1408,6 @@ class MetacognitiveGate:
         runtime_id: str = "arkhe-runtime",
         sidecar_timeout_secs: float = DEFAULT_SIDECAR_TIMEOUT_SECS,
         sidecar_gate_id: str | None = None,
-        stages: Iterable[VerificationStage] | None = None,
     ):
         if not isinstance(profile, GateProfile):
             raise ValueError(f"profile inválido para MetacognitiveGate: {profile!r}")
@@ -1436,35 +1435,25 @@ class MetacognitiveGate:
                 timeout_secs=sidecar_timeout_secs,
             )
 
-        if stages is None:
-            effective_require_receipt = (
-                profile is not GateProfile.LOCAL_LAB
-                if require_evaluator_receipt is None
-                else require_evaluator_receipt
-            )
-            require_authority_stage = (
-                profile is GateProfile.PRODUCTION or resolved_client is not None
-            )
-            stage_list: list[VerificationStage] = [
-                StructuralMetricsStage(),
-                ScopeAndLineageStage(),
-            ]
-            if effective_require_receipt:
-                stage_list.append(EvaluatorReceiptStage())
-            stage_list.append(BudgetStage())
-            stage_list.append(ForgettingStage())
-            if require_authority_stage:
-                stage_list.append(RustAuthorityLeaseStage())
-            normalized_stages: tuple[VerificationStage, ...] = tuple(stage_list)
-        else:
-            if isinstance(stages, (str, bytes)) or not isinstance(stages, Iterable):
-                raise ValueError("stages deve ser uma coleção ordenada de VerificationStage")
-            normalized_stages = tuple(stages)
-            if not normalized_stages:
-                raise ValueError("stages não pode ser vazio")
-            for stage in normalized_stages:
-                if not hasattr(stage, "name") or not callable(getattr(stage, "verify", None)):
-                    raise ValueError(f"estágio de verificação inválido: {stage!r}")
+        effective_require_receipt = (
+            profile is not GateProfile.LOCAL_LAB
+            if require_evaluator_receipt is None
+            else require_evaluator_receipt
+        )
+        require_authority_stage = (
+            profile is GateProfile.PRODUCTION or resolved_client is not None
+        )
+        stage_list: list[VerificationStage] = [
+            StructuralMetricsStage(),
+            ScopeAndLineageStage(),
+        ]
+        if effective_require_receipt:
+            stage_list.append(EvaluatorReceiptStage())
+        stage_list.append(BudgetStage())
+        stage_list.append(ForgettingStage())
+        if require_authority_stage:
+            stage_list.append(RustAuthorityLeaseStage())
+        normalized_stages: tuple[VerificationStage, ...] = tuple(stage_list)
 
         stage_names = tuple(stage.name for stage in normalized_stages)
 
@@ -1508,22 +1497,6 @@ class MetacognitiveGate:
         else:
             active_hash = None
 
-        sidecar_client: SidecarGateClient | None = None
-        if resolved_client is None and resolved_socket:
-            sidecar_client = SidecarGateClient(
-                resolved_socket,
-                max_delta_norm=max_delta_norm,
-                max_budget_ratio=max_budget_ratio,
-                max_forgetting_tolerance=max_forgetting_tolerance,
-                max_cumulative_delta_norm=max_cumulative_delta_norm,
-                allowed_scopes=policy.allowed_scopes,
-                delta_tolerance=delta_tolerance,
-                initial_weights=initial_weights,
-                initial_model_hash=initial_model_hash,
-                gate_id=sidecar_gate_id,
-                timeout_secs=sidecar_timeout_secs,
-            )
-
         if forgetting_probe is not None and not callable(forgetting_probe):
             raise ValueError("forgetting_probe deve ser invocável")
         if forgetting_attestation_key is not None and (
@@ -1536,7 +1509,6 @@ class MetacognitiveGate:
         object.__setattr__(self, "_stages", normalized_stages)
         object.__setattr__(self, "_evaluator_key_registry", registry)
         object.__setattr__(self, "_authority_client", resolved_client)
-        object.__setattr__(self, "_sidecar_client", sidecar_client)
         object.__setattr__(self, "_active_model_hash", active_hash)
         object.__setattr__(self, "_cumulative_delta_norm", 0.0)
         object.__setattr__(self, "_consumed_proposal_ids", set())
@@ -1603,7 +1575,6 @@ class MetacognitiveGate:
             runtime_id=runtime_id,
             sidecar_timeout_secs=sidecar_timeout_secs,
             sidecar_gate_id=sidecar_gate_id,
-            stages=PRODUCTION_STAGES,
         )
 
     @classmethod
@@ -1627,11 +1598,6 @@ class MetacognitiveGate:
         authority_client: AuthorityProvider | None = None,
     ) -> MetacognitiveGate:
         """Constrói gate com avaliação isolada por recibo Ed25519 (omite RustAuthorityLeaseStage quando sem authority_client)."""
-        stages: tuple[VerificationStage, ...] = (
-            ISOLATED_EVALUATOR_STAGES + (RustAuthorityLeaseStage(),)
-            if authority_client is not None
-            else ISOLATED_EVALUATOR_STAGES
-        )
         return cls(
             max_delta_norm=max_delta_norm,
             max_budget_ratio=max_budget_ratio,
@@ -1648,7 +1614,6 @@ class MetacognitiveGate:
             forgetting_probe=forgetting_probe,
             forgetting_attestation_key=forgetting_attestation_key,
             authority_client=authority_client,
-            stages=stages,
         )
 
     @classmethod
@@ -1674,11 +1639,6 @@ class MetacognitiveGate:
         Omite ``EvaluatorReceiptStage`` e ``RustAuthorityLeaseStage`` em loops locais;
         quando ``authority_client`` é fornecido explicitamente, inclui ``RustAuthorityLeaseStage``.
         """
-        stages: tuple[VerificationStage, ...] = (
-            LOCAL_EMBEDDED_STAGES + (RustAuthorityLeaseStage(),)
-            if authority_client is not None
-            else LOCAL_EMBEDDED_STAGES
-        )
         return cls(
             max_delta_norm=max_delta_norm,
             max_budget_ratio=max_budget_ratio,
@@ -1693,7 +1653,6 @@ class MetacognitiveGate:
             forgetting_attestation_key=forgetting_attestation_key,
             allow_unverified_forgetting_for_lab=allow_unverified_forgetting_for_lab,
             authority_client=authority_client,
-            stages=stages,
         )
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -1740,20 +1699,14 @@ class MetacognitiveGate:
 
     @property
     def active_model_hash(self) -> str | None:
-        if self._sidecar_client is not None:
-            return self._sidecar_client.active_model_hash
         return self._active_model_hash
 
     @property
     def cumulative_delta_norm(self) -> float:
-        if self._sidecar_client is not None:
-            return self._sidecar_client.cumulative_delta_norm
         return self._cumulative_delta_norm
 
     @property
     def ledger(self) -> tuple[LedgerEntry, ...]:
-        if self._sidecar_client is not None:
-            return self._sidecar_client.ledger
         return tuple(self._ledger)
 
     @property
@@ -2093,8 +2046,6 @@ class MetacognitiveGate:
 
     def evaluate_proposal(self, proposal: SelfImprovementProposal) -> GateDecision:
         """Avalia proposta em modo fail-closed executando a pipeline imutável de estágios."""
-        if self._sidecar_client is not None:
-            return self._sidecar_client.evaluate_proposal(proposal)
         try:
             ctx = VerificationContext(proposal=proposal)
             for stage in self._stages:
@@ -2144,414 +2095,9 @@ class MetacognitiveGate:
             )
 
 
-class _SidecarTransportError(RuntimeError):
-    """Erro interno de transporte ou protocolo IPC com o governance-sidecar."""
-
-
-class _SidecarPayloadTooLargeError(_SidecarTransportError):
-    """Carga útil excedeu o limite máximo permitido sobre IPC."""
-
-
-def _encode_flex_float(value: Any) -> float | dict[str, str]:
-    if isinstance(value, (bool, np.bool_)):
-        return {"__float__": "NaN"}
-    if not isinstance(value, (int, float, np.integer, np.floating)):
-        return {"__float__": "NaN"}
-    fval = float(value)
-    if math.isnan(fval):
-        return {"__float__": "NaN"}
-    if math.isinf(fval):
-        return {"__float__": "Infinity" if fval > 0 else "-Infinity"}
-    return 0.0 if fval == 0.0 else fval
-
-
-def _serialize_array_payload(raw: Any) -> dict[str, Any]:
-    if raw is None or isinstance(raw, (str, bytes, bool, np.bool_)):
-        raise ValueError("peso inválido para serialização IPC")
-    arr = np.asarray(raw)
-    if arr.dtype == np.bool_:
-        data = [{"__float__": "NaN"} for _ in range(arr.size)]
-    else:
-        data = [_encode_flex_float(item) for item in arr.reshape(-1).tolist()]
-    return {"shape": list(arr.shape), "data": data}
-
-
-def _serialize_weight_payload(weights: Any) -> dict[str, Any] | None:
-    if weights is None:
-        return None
-    if isinstance(weights, Mapping):
-        items: dict[str, Any] = {}
-        for key in sorted(weights.keys(), key=lambda k: str(k)):
-            items[str(key)] = _serialize_array_payload(weights[key])
-        return {"kind": "mapping", "items": items}
-    tensor = _serialize_array_payload(weights)
-    return {"kind": "array", "shape": tensor["shape"], "data": tensor["data"]}
-
-
 def _is_valid_sha256_hex(value: Any) -> bool:
     return (
         isinstance(value, str)
         and len(value) == 64
         and all(ch in "0123456789abcdef" for ch in value)
     )
-
-
-class SidecarGateClient:
-    """Cliente IPC fino em modo fail-closed para delegar MG-1..MG-7 ao governance-sidecar."""
-
-    def __init__(
-        self,
-        socket_path: str | os.PathLike[str],
-        max_delta_norm: float = 5.0,
-        max_budget_ratio: float = 0.8,
-        max_forgetting_tolerance: float = 0.15,
-        *,
-        max_cumulative_delta_norm: float = 10.0,
-        allowed_scopes: Iterable[str] | None = None,
-        delta_tolerance: float = 1e-6,
-        initial_weights: Any = None,
-        initial_model_hash: str | None = None,
-        runtime_id: str = "arkhe-runtime",
-        gate_id: str | None = None,
-        timeout_secs: float = DEFAULT_SIDECAR_TIMEOUT_SECS,
-        max_payload_bytes: int = MAX_IPC_PAYLOAD_BYTES,
-    ):
-        policy = GatePolicy(
-            max_delta_norm=max_delta_norm,
-            max_budget_ratio=max_budget_ratio,
-            max_forgetting_tolerance=max_forgetting_tolerance,
-            max_cumulative_delta_norm=max_cumulative_delta_norm,
-            allowed_scopes=DEFAULT_ALLOWED_SCOPES
-            if allowed_scopes is None
-            else tuple(allowed_scopes),
-            delta_tolerance=delta_tolerance,
-        )
-        if initial_weights is not None:
-            active_hash: str | None = compute_weights_hash(initial_weights)
-            serialized_initial_weights = _serialize_weight_payload(initial_weights)
-        elif initial_model_hash is not None:
-            if not isinstance(initial_model_hash, str) or not initial_model_hash.strip():
-                raise ValueError("initial_model_hash deve ser uma string não vazia")
-            active_hash = initial_model_hash
-            serialized_initial_weights = None
-        else:
-            active_hash = None
-            serialized_initial_weights = None
-
-        object.__setattr__(self, "_socket_path", os.fspath(socket_path))
-        object.__setattr__(self, "_policy", policy)
-        object.__setattr__(self, "_runtime_id", str(runtime_id))
-        object.__setattr__(self, "_gate_id", gate_id or f"py-gate-{uuid.uuid4().hex}")
-        object.__setattr__(self, "_timeout_secs", max(0.01, float(timeout_secs)))
-        object.__setattr__(self, "_max_payload_bytes", max(256, int(max_payload_bytes)))
-        object.__setattr__(self, "_initial_weights_payload", serialized_initial_weights)
-        object.__setattr__(self, "_initial_model_hash", initial_model_hash)
-        object.__setattr__(self, "_active_model_hash", active_hash)
-        object.__setattr__(self, "_cumulative_delta_norm", 0.0)
-        object.__setattr__(self, "_remote_initialized", False)
-        object.__setattr__(self, "_initialized", True)
-
-        # Inicializa o portão remoto se o sidecar já estiver acessível;
-        # falhas de transporte permanecem fail-closed em evaluate_proposal().
-        try:
-            self._ensure_remote_initialized()
-        except _SidecarTransportError:
-            pass
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        if getattr(self, "_initialized", False):
-            raise AttributeError(
-                f"Atributo '{name}' de SidecarGateClient é imutável após inicialização (MG-6)"
-            )
-        object.__setattr__(self, name, value)
-
-    def __delattr__(self, name: str) -> None:
-        raise AttributeError(f"Atributo '{name}' de SidecarGateClient não pode ser removido (MG-6)")
-
-    @property
-    def policy(self) -> GatePolicy:
-        return self._policy
-
-    @property
-    def gate_id(self) -> str:
-        return self._gate_id
-
-    @property
-    def max_delta_norm(self) -> float:
-        return self._policy.max_delta_norm
-
-    @property
-    def max_budget_ratio(self) -> float:
-        return self._policy.max_budget_ratio
-
-    @property
-    def max_forgetting_tolerance(self) -> float:
-        return self._policy.max_forgetting_tolerance
-
-    @property
-    def max_cumulative_delta_norm(self) -> float:
-        return self._policy.max_cumulative_delta_norm
-
-    @property
-    def allowed_scopes(self) -> tuple[str, ...]:
-        return self._policy.allowed_scopes
-
-    @property
-    def active_model_hash(self) -> str | None:
-        return self._active_model_hash
-
-    @property
-    def cumulative_delta_norm(self) -> float:
-        return self._cumulative_delta_norm
-
-    @property
-    def ledger(self) -> tuple[LedgerEntry, ...]:
-        try:
-            self._ensure_remote_initialized()
-            resp = self._send_frame(
-                {
-                    "type": "get_weight_gate_state",
-                    "gate_id": self._gate_id,
-                }
-            )
-            if resp.get("status") != "weight_gate_state":
-                return ()
-            state = resp.get("state")
-            if not isinstance(state, dict):
-                return ()
-            entries = state.get("ledger", [])
-            if not isinstance(entries, list):
-                return ()
-            parsed: list[LedgerEntry] = []
-            for item in entries:
-                if not isinstance(item, dict):
-                    continue
-                parsed.append(
-                    LedgerEntry(
-                        sequence=int(item["sequence"]),
-                        proposal_id=item.get("proposal_id"),
-                        target_scope=item.get("target_scope"),
-                        model_hash_before=item.get("model_hash_before"),
-                        model_hash_after=item.get("model_hash_after"),
-                        recomputed_delta_norm=item.get("recomputed_delta_norm"),
-                        approved=bool(item["approved"]),
-                        status=str(item["status"]),
-                        proof_hash=str(item["proof_hash"]),
-                    )
-                )
-            return tuple(parsed)
-        except Exception:
-            return ()
-
-    def _send_frame(self, payload: dict[str, Any]) -> dict[str, Any]:
-        try:
-            encoded = (
-                json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8") + b"\n"
-            )
-        except (TypeError, ValueError) as exc:
-            raise _SidecarTransportError(f"falha ao serializar quadro IPC: {exc}") from exc
-
-        if len(encoded) > self._max_payload_bytes:
-            raise _SidecarPayloadTooLargeError(
-                f"quadro IPC ({len(encoded)} bytes) excede o limite ({self._max_payload_bytes} bytes)"
-            )
-
-        try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-                sock.settimeout(self._timeout_secs)
-                sock.connect(self._socket_path)
-                sock.sendall(encoded)
-
-                chunks = bytearray()
-                while len(chunks) <= MAX_IPC_RESPONSE_BYTES:
-                    chunk = sock.recv(65536)
-                    if not chunk:
-                        break
-                    nl_idx = chunk.find(b"\n")
-                    if nl_idx != -1:
-                        chunks.extend(chunk[:nl_idx])
-                        break
-                    chunks.extend(chunk)
-        except OSError as exc:
-            raise _SidecarTransportError(f"falha de transporte IPC: {exc}") from exc
-
-        if not chunks:
-            raise _SidecarTransportError("sidecar encerrou conexão sem resposta")
-        if len(chunks) > MAX_IPC_RESPONSE_BYTES:
-            raise _SidecarTransportError("resposta IPC excedeu o limite máximo permitido")
-
-        try:
-            decoded = json.loads(chunks.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise _SidecarTransportError(f"resposta IPC malformada: {exc}") from exc
-
-        if not isinstance(decoded, dict):
-            raise _SidecarTransportError("resposta IPC deve ser um objeto JSON")
-        return decoded
-
-    def _ensure_remote_initialized(self) -> None:
-        if self._remote_initialized:
-            return
-        req: dict[str, Any] = {
-            "type": "init_weight_gate",
-            "runtime_id": self._runtime_id,
-            "gate_id": self._gate_id,
-            "policy": self._policy.to_canonical_dict(),
-        }
-        if self._initial_weights_payload is not None:
-            req["initial_weights"] = self._initial_weights_payload
-        elif self._initial_model_hash is not None:
-            req["initial_model_hash"] = self._initial_model_hash
-
-        resp = self._send_frame(req)
-        if resp.get("status") != "weight_gate_initialized":
-            raise _SidecarTransportError(
-                f"falha ao inicializar portão remoto: {resp.get('message', resp.get('status'))}"
-            )
-        state = resp.get("state")
-        if not isinstance(state, dict):
-            raise _SidecarTransportError("resposta init_weight_gate malformada")
-        object.__setattr__(self, "_active_model_hash", state.get("active_model_hash"))
-        object.__setattr__(
-            self, "_cumulative_delta_norm", float(state.get("cumulative_delta_norm", 0.0))
-        )
-        object.__setattr__(self, "_remote_initialized", True)
-
-    def _fail_closed(self, proposal: Any, status: str, reason: str) -> GateDecision:
-        payload = {
-            "decision": {
-                "active_model_hash_before": self._active_model_hash,
-                "approved": False,
-                "reason": reason,
-                "status": status,
-            },
-            "policy": self._policy.to_canonical_dict(),
-            "proposal": (
-                {
-                    "proposal_id": _canonicalize(getattr(proposal, "proposal_id", None)),
-                    "target_scope": _canonicalize(getattr(proposal, "target_scope", None)),
-                }
-                if isinstance(proposal, SelfImprovementProposal)
-                else {"invalid_proposal": _canonicalize(proposal)}
-            ),
-        }
-        proof_hash = hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
-        return GateDecision(
-            approved=False,
-            status=status,
-            recomputed_delta_norm=None,
-            model_hash_after=self._active_model_hash,
-            proof_hash=proof_hash,
-        )
-
-    def evaluate_proposal(self, proposal: SelfImprovementProposal) -> GateDecision:
-        """Envia a proposta ao governance-sidecar e falha fechado em qualquer erro de transporte."""
-        try:
-            self._ensure_remote_initialized()
-
-            if not isinstance(proposal, SelfImprovementProposal):
-                serialized_proposal: dict[str, Any] = {
-                    "proposal_id": "",
-                    "target_scope": "",
-                    "delta_norm": {"__float__": "NaN"},
-                    "budget_ratio": {"__float__": "NaN"},
-                    "forgetting_estimate": {"__float__": "NaN"},
-                }
-            else:
-                proposal_id = proposal.proposal_id if isinstance(proposal.proposal_id, str) else ""
-                target_scope = (
-                    proposal.target_scope if isinstance(proposal.target_scope, str) else ""
-                )
-                model_hash_before = (
-                    proposal.model_hash_before
-                    if isinstance(proposal.model_hash_before, str)
-                    else None
-                )
-                try:
-                    weights_before = _serialize_weight_payload(proposal.weights_before)
-                    weights_after = _serialize_weight_payload(proposal.weights_after)
-                except ValueError:
-                    return self._fail_closed(
-                        proposal,
-                        "REJECTED_INVALID_METRICS",
-                        "pesos inválidos na proposta",
-                    )
-
-                serialized_proposal = {
-                    "proposal_id": proposal_id,
-                    "target_scope": target_scope,
-                    "delta_norm": _encode_flex_float(proposal.delta_norm),
-                    "budget_ratio": _encode_flex_float(proposal.budget_ratio),
-                    "forgetting_estimate": _encode_flex_float(proposal.forgetting_estimate),
-                    "weights_before": weights_before,
-                    "weights_after": weights_after,
-                    "model_hash_before": model_hash_before,
-                }
-
-            resp = self._send_frame(
-                {
-                    "type": "evaluate_weight_proposal",
-                    "runtime_id": self._runtime_id,
-                    "gate_id": self._gate_id,
-                    "proposal": serialized_proposal,
-                }
-            )
-            if resp.get("status") != "weight_gate_decision":
-                return self._fail_closed(
-                    proposal,
-                    REJECTED_SIDECAR_UNAVAILABLE,
-                    str(resp.get("message", "resposta inesperada do sidecar")),
-                )
-
-            result = resp.get("result")
-            if not isinstance(result, dict):
-                return self._fail_closed(
-                    proposal,
-                    REJECTED_SIDECAR_UNAVAILABLE,
-                    "campo result ausente ou inválido",
-                )
-            decision_raw = result.get("decision")
-            if not isinstance(decision_raw, dict):
-                return self._fail_closed(
-                    proposal,
-                    REJECTED_SIDECAR_UNAVAILABLE,
-                    "campo decision ausente ou inválido",
-                )
-
-            approved = decision_raw.get("approved")
-            status = decision_raw.get("status")
-            proof_hash = decision_raw.get("proof_hash")
-            if (
-                not isinstance(approved, bool)
-                or not isinstance(status, str)
-                or not _is_valid_sha256_hex(proof_hash)
-            ):
-                return self._fail_closed(
-                    proposal,
-                    REJECTED_SIDECAR_UNAVAILABLE,
-                    "campos obrigatórios da decisão do sidecar são inválidos",
-                )
-
-            recomputed_raw = decision_raw.get("recomputed_delta_norm")
-            recomputed = float(recomputed_raw) if recomputed_raw is not None else None
-            model_hash_after = decision_raw.get("model_hash_after")
-
-            object.__setattr__(self, "_active_model_hash", result.get("active_model_hash"))
-            if "cumulative_delta_norm" in result and _is_valid_non_negative_metric(
-                result["cumulative_delta_norm"]
-            ):
-                object.__setattr__(
-                    self, "_cumulative_delta_norm", float(result["cumulative_delta_norm"])
-                )
-
-            return GateDecision(
-                approved=approved,
-                status=status,
-                recomputed_delta_norm=recomputed,
-                model_hash_after=model_hash_after,
-                proof_hash=proof_hash,
-            )
-        except _SidecarPayloadTooLargeError as exc:
-            return self._fail_closed(proposal, REJECTED_PAYLOAD_TOO_LARGE, str(exc))
-        except Exception as exc:
-            return self._fail_closed(proposal, REJECTED_SIDECAR_UNAVAILABLE, str(exc))

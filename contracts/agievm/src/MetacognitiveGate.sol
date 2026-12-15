@@ -132,13 +132,14 @@ contract MetacognitiveGate {
     event GovernanceMandateRevoked(bytes32 indexed proposalId, address indexed revokedBy);
     event GateRetired(address indexed replacementBridge);
 
-    address public immutable deployer;
     ISignatureVerifier public immutable ed25519Verifier;
     ModelRegistry public immutable modelRegistry;
+    address public immutable daoDaoAuthority;
+    address public immutable agentsDaoAuthority;
 
-    address public daoDaoAuthority;
-    address public agentsDaoAuthority;
     IModelVersionPromoter public modelVersionRegistry;
+    address public pendingModelVersionRegistryByDaoDao;
+    address public pendingModelVersionRegistryByAgentsDao;
     bool public retired;
     address public replacementBridge;
 
@@ -167,10 +168,18 @@ contract MetacognitiveGate {
         GatePolicy memory policy_,
         string[] memory allowedScopes_,
         bytes[] memory authorizedSignerPubkeys_,
-        bytes32 initialModelHash_
+        bytes32 initialModelHash_,
+        address daoDaoAuthority_,
+        address agentsDaoAuthority_
     ) {
         if (address(ed25519Verifier_) == address(0) || address(modelRegistry_) == address(0)) {
             revert ZeroAddress();
+        }
+        if (
+            daoDaoAuthority_ == address(0) || agentsDaoAuthority_ == address(0)
+                || daoDaoAuthority_ == agentsDaoAuthority_
+        ) {
+            revert InvalidDaoAuthority();
         }
         if (allowedScopes_.length == 0) {
             revert EmptyAllowedScopes();
@@ -179,9 +188,11 @@ contract MetacognitiveGate {
             revert EmptyAuthorizedSigners();
         }
 
-        deployer = msg.sender;
         ed25519Verifier = ed25519Verifier_;
         modelRegistry = modelRegistry_;
+        daoDaoAuthority = daoDaoAuthority_;
+        agentsDaoAuthority = agentsDaoAuthority_;
+        emit DaoAuthoritiesUpdated(daoDaoAuthority_, agentsDaoAuthority_);
 
         maxDeltaNorm = policy_.maxDeltaNorm;
         maxBudgetRatio = policy_.maxBudgetRatio;
@@ -223,27 +234,30 @@ contract MetacognitiveGate {
         activeModelHash = initialModelHash_;
     }
 
-    modifier onlyDeployer() {
-        if (msg.sender != deployer) revert Unauthorized();
-        _;
-    }
-
-    /// @notice Configura as autoridades distintas da DAODAO e da Agents DAO responsáveis pelo mandato conjunto.
-    function setDaoAuthorities(address daoDao_, address agentsDao_) external onlyDeployer {
-        if (daoDao_ == address(0) || agentsDao_ == address(0) || daoDao_ == agentsDao_) {
-            revert InvalidDaoAuthority();
+    /// @notice Vincula o `ModelVersionRegistry` exclusivamente mediante aprovação conjunta de
+    ///         DAODAO e Agents DAO (sem autoridade unilateral `onlyDeployer`).
+    function setModelVersionRegistry(IModelVersionPromoter versionRegistry_) external {
+        if (msg.sender != daoDaoAuthority && msg.sender != agentsDaoAuthority) {
+            revert Unauthorized();
         }
-        daoDaoAuthority = daoDao_;
-        agentsDaoAuthority = agentsDao_;
-        emit DaoAuthoritiesUpdated(daoDao_, agentsDao_);
-    }
-
-    /// @notice Vincula o `ModelVersionRegistry` para registro e promoção atômica em uma única transação.
-    function setModelVersionRegistry(IModelVersionPromoter versionRegistry_) external onlyDeployer {
         if (address(versionRegistry_) == address(0)) revert ZeroAddress();
-        address previous = address(modelVersionRegistry);
-        modelVersionRegistry = versionRegistry_;
-        emit ModelVersionRegistryUpdated(previous, address(versionRegistry_));
+
+        if (msg.sender == daoDaoAuthority) {
+            pendingModelVersionRegistryByDaoDao = address(versionRegistry_);
+        } else {
+            pendingModelVersionRegistryByAgentsDao = address(versionRegistry_);
+        }
+
+        if (
+            pendingModelVersionRegistryByDaoDao == address(versionRegistry_)
+                && pendingModelVersionRegistryByAgentsDao == address(versionRegistry_)
+        ) {
+            address previous = address(modelVersionRegistry);
+            modelVersionRegistry = versionRegistry_;
+            pendingModelVersionRegistryByDaoDao = address(0);
+            pendingModelVersionRegistryByAgentsDao = address(0);
+            emit ModelVersionRegistryUpdated(previous, address(versionRegistry_));
+        }
     }
 
     /// @notice Registra a aprovação da DAODAO para o mandato de promoção de modelo.
@@ -415,7 +429,7 @@ contract MetacognitiveGate {
 
     /// @notice Aposenta este portão quando `ModelRegistry` migra para `Uni7BridgeReceiver`.
     function retire(address replacementBridge_) external {
-        if (msg.sender != address(modelRegistry) && msg.sender != deployer) {
+        if (msg.sender != address(modelRegistry)) {
             revert Unauthorized();
         }
         if (replacementBridge_ == address(0)) revert ZeroAddress();
