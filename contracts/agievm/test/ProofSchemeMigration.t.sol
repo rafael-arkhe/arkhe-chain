@@ -19,6 +19,8 @@ import {
     IProofSchemeVerifier,
     ITeeAttestationVerifier
 } from "@root-contracts/ArkheValidityBridge.sol";
+import {Bls12381GoldenVectors} from "./mocks/Bls12381GoldenVectors.sol";
+import {Eip2537TestBootstrap} from "./mocks/MockEip2537Precompiles.sol";
 
 /// @notice Simulador determinístico do pré-compilado EIP-2537 BLS12_PAIRING_CHECK (0x0f) para testes Foundry.
 /// @dev Aceita apenas payloads com tamanho múltiplo de 384 bytes cujo primeiro word seja 1 e
@@ -84,6 +86,7 @@ contract ProofSchemeMigrationTest is Test {
     uint64 private initialSunset;
 
     function setUp() public {
+        Eip2537TestBootstrap.ensureEip2537Available(vm);
         vm.warp(1_800_000_000);
         initialSunset = uint64(block.timestamp + 30 days);
 
@@ -113,8 +116,12 @@ contract ProofSchemeMigrationTest is Test {
         groth16.setVerifyingKey([aX, aY], g2, g2, g2, [[ic0X, ic0Y], [ic1X, ic1Y], [ic2X, ic2Y]]);
         bn254Adapter = new Bn254Groth16Adapter(address(groth16));
         mockEip2537 = new MockEip2537PairingPrecompile();
-        blsAdapter = new Bls12381VerifierAdapter(address(mockEip2537), BLS_IMAGE_ID);
-        pqAdapter = new PqStarkVerifierAdapter(PQ_IMAGE_ID, 2);
+        Bls12381GoldenVectors.GoldenVk memory blsVk = Bls12381GoldenVectors.vk();
+        blsAdapter = new Bls12381VerifierAdapter(
+            BLS_IMAGE_ID, blsVk.alpha1, blsVk.beta2, blsVk.gamma2, blsVk.delta2, Bls12381GoldenVectors.icArray()
+        );
+        pqAdapter =
+            new PqStarkVerifierAdapter(PQ_IMAGE_ID, [aX, aY], g2, g2, g2, [[ic0X, ic0Y], [ic1X, ic1Y], [ic2X, ic2Y]]);
 
         router = new ProofSchemeRouter(address(this));
         router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(bn254Adapter));
@@ -176,38 +183,31 @@ contract ProofSchemeMigrationTest is Test {
         publicInputs[1] = bytes32(x1);
     }
 
-    function _makeValidBls12381Proof(bytes32[] memory publicInputs) internal pure returns (bytes memory) {
-        bytes memory pairingPayload = new bytes(384);
-        pairingPayload[31] = 0x01; // firstWord == 1
-        pairingPayload[383] = 0x01; // marcador de par válido no mock EIP-2537
-        bytes32 inputsHash = keccak256(abi.encode(publicInputs));
-        return abi.encode(BLS_IMAGE_ID, inputsHash, pairingPayload);
+    function _makeValidBls12381Proof()
+        internal
+        pure
+        returns (bytes memory proofEnvelope, bytes32[] memory publicInputs)
+    {
+        Bls12381GoldenVectors.GoldenProof memory p = Bls12381GoldenVectors.proofV1();
+        proofEnvelope = Bls12381GoldenVectors.encodeEnvelope(BLS_IMAGE_ID, p);
+        publicInputs = Bls12381GoldenVectors.publicInputs(p);
     }
 
-    function _makeValidPqStarkProof(bytes32[] memory publicInputs) internal pure returns (bytes memory) {
-        bytes32 traceRoot = keccak256("pq-trace-root-v1");
-        bytes32 leaf = keccak256("pq-fri-leaf-0");
-        bytes32[] memory branch = new bytes32[](2);
-        branch[0] = keccak256("pq-fri-sibling-0");
-        branch[1] = keccak256("pq-fri-sibling-1");
+    function _makeValidPqStarkProof(bytes32[] memory publicInputs) internal view returns (bytes memory) {
+        bytes32 starkCommitment = keccak256("pq-fri-air-commitment-cutover-v1");
+        uint256 pub0 =
+            uint256(keccak256(abi.encode(keccak256("ARKHE-PQ-STARK-HASH-V1"), PQ_IMAGE_ID, starkCommitment))) % BN254_R;
+        uint256 pub1 = uint256(keccak256(abi.encode(publicInputs))) % BN254_R;
+        uint256 cScalar = 13;
+        uint256 aScalar = (5 + mulmod(5, pub0, BN254_R) + mulmod(7, pub1, BN254_R) + cScalar) % BN254_R;
+        (uint256 ax, uint256 ay) = _ecMulG1(aScalar);
+        (uint256 cx, uint256 cy) = _ecMulG1(cScalar);
 
-        bytes32 node = leaf;
-        for (uint256 i = 0; i < branch.length; i++) {
-            node = node <= branch[i]
-                ? keccak256(abi.encodePacked(node, branch[i]))
-                : keccak256(abi.encodePacked(branch[i], node));
-        }
-        bytes32 friRoot = node;
-        bytes32 querySeal = keccak256(
-            abi.encode(
-                keccak256("ARKHE-PQ-STARK-HASH-V1"),
-                PQ_IMAGE_ID,
-                traceRoot,
-                friRoot,
-                keccak256(abi.encode(publicInputs))
-            )
-        );
-        return abi.encode(PQ_IMAGE_ID, traceRoot, friRoot, leaf, branch, querySeal);
+        uint256[2] memory a = [ax, ay];
+        uint256[2][2] memory b = [[G2_X1, G2_X2], [G2_Y1, G2_Y2]];
+        uint256[2] memory c = [cx, cy];
+
+        return abi.encode(PQ_IMAGE_ID, starkCommitment, a, b, c);
     }
 
     function _makeTeeAttestation(bytes32 proofSchemeId, bytes32 actionDigest, bytes32 proofDigest, uint64 issuedAt)
@@ -447,10 +447,7 @@ contract ProofSchemeMigrationTest is Test {
 
         // 3. Modelo migrado para BLS12-381 executa com sucesso + co-atestacao TEE.
         (bytes memory sigBls, bytes32 msgBls) = _signAction(MODEL_BLS12, 1);
-        bytes32[] memory blsInputs = new bytes32[](2);
-        blsInputs[0] = keccak256("state-bls-1");
-        blsInputs[1] = bytes32(uint256(10));
-        bytes memory blsEnvelope = _makeValidBls12381Proof(blsInputs);
+        (bytes memory blsEnvelope, bytes32[] memory blsInputs) = _makeValidBls12381Proof();
         bytes memory blsTee = _makeTeeAttestation(
             ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, msgBls, keccak256(blsEnvelope), uint64(block.timestamp)
         );

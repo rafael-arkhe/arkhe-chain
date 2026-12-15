@@ -27,8 +27,20 @@ contract VerifierAdaptersSeamTest is Test {
 
     function setUp() public {
         Eip2537TestBootstrap.ensureEip2537Available(vm);
-        blsVerifier = new Bls12381VerifierAdapter(address(0x0f), Bls12381GoldenVectors.BLS_IMAGE_ID);
-        pqVerifier = new PqStarkVerifierAdapter(Bls12381GoldenVectors.PQ_IMAGE_ID, 2);
+
+        Bls12381GoldenVectors.GoldenVk memory v = Bls12381GoldenVectors.vk();
+        blsVerifier = new Bls12381VerifierAdapter(
+            Bls12381GoldenVectors.BLS_IMAGE_ID, v.alpha1, v.beta2, v.gamma2, v.delta2, Bls12381GoldenVectors.icArray()
+        );
+
+        (uint256 aX, uint256 aY) = _bn254EcMulG1(2);
+        (uint256 ic0X, uint256 ic0Y) = _bn254EcMulG1(3);
+        (uint256 ic1X, uint256 ic1Y) = _bn254EcMulG1(5);
+        (uint256 ic2X, uint256 ic2Y) = _bn254EcMulG1(7);
+        uint256[2][2] memory g2 = [[G2_X1, G2_X2], [G2_Y1, G2_Y2]];
+        pqVerifier = new PqStarkVerifierAdapter(
+            Bls12381GoldenVectors.PQ_IMAGE_ID, [aX, aY], g2, g2, g2, [[ic0X, ic0Y], [ic1X, ic1Y], [ic2X, ic2Y]]
+        );
     }
 
     function _bn254EcMulG1(uint256 scalar) internal view returns (uint256 x, uint256 y) {
