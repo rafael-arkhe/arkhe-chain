@@ -150,6 +150,8 @@ pub struct OfflineCustodyTrust {
     pub require_rekor: bool,
     pub require_bitcoin: bool,
     pub min_bitcoin_confirmations: u32,
+    /// Política SPV Bitcoin com checkpoint fixado para verificação offline fail-closed.
+    pub bitcoin_chain_policy: Option<arkhe_chain::BitcoinChainPolicy>,
 }
 
 /// Result summary of a successful offline multi-rail custody verification.
@@ -286,20 +288,20 @@ pub fn verify_custody_bundle_offline(
                         "bitcoin_anchor.broadcast is false (unbroadcasted stub rejected)".into(),
                     ));
                 }
-                let checkpoint: [u8; 32] = anchor
-                    .proof
-                    .headers
-                    .first()
-                    .map(|h| h[4..36].try_into().unwrap_or([0u8; 32]))
-                    .unwrap_or([0u8; 32]);
-                let chain_policy = arkhe_chain::BitcoinChainPolicy::mainnet(
-                    checkpoint,
-                    trust.min_bitcoin_confirmations,
-                )
-                .map_err(|e| CustodyError::Bitcoin(format!("invalid Bitcoin chain policy: {e}")))?;
+                let chain_policy = trust.bitcoin_chain_policy.as_ref().ok_or_else(|| {
+                    CustodyError::Bitcoin(
+                        "missing pinned BitcoinChainPolicy for offline SPV verification".into(),
+                    )
+                })?;
+                if chain_policy.min_confirmations < trust.min_bitcoin_confirmations {
+                    return Err(CustodyError::Bitcoin(
+                        "BitcoinChainPolicy.min_confirmations below trust.min_bitcoin_confirmations"
+                            .into(),
+                    ));
+                }
                 anchor
                     .proof
-                    .verify(&expected_digest, &chain_policy)
+                    .verify(&expected_digest, chain_policy)
                     .map_err(|e| {
                         CustodyError::Bitcoin(format!("offline Bitcoin SPV failed: {e}"))
                     })?;

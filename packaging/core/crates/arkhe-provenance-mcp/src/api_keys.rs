@@ -7,7 +7,7 @@
 //! - Only the non-secret prefix and SHA-256 hex digest are stored.
 //! - Verification uses constant-time digest comparison and uniform HTTP 401 errors.
 
-use crate::AppState;
+use crate::{AppState, KeysManage, ScopedCaller};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -76,6 +76,50 @@ fn valid_identifier(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn resolve_requested_scopes(req_scopes: &Option<Vec<String>>) -> Result<Vec<String>, ApiKeyError> {
+    match req_scopes {
+        Some(list) if !list.is_empty() => {
+            let mut deduped = Vec::new();
+            for scope in list {
+                let s = scope.trim();
+                if !ALLOWED_SCOPES.contains(&s) {
+                    return Err(ApiKeyError::BadRequest(format!(
+                        "escopo '{s}' não é permitido"
+                    )));
+                }
+                if !deduped.iter().any(|existing| existing == s) {
+                    deduped.push(s.to_string());
+                }
+            }
+            Ok(deduped)
+        }
+        Some(_) => Err(ApiKeyError::BadRequest(
+            "informe pelo menos um escopo válido".into(),
+        )),
+        None => Ok(vec!["verify:read".to_string()]),
+    }
+}
+
+fn insufficient_scope_response(
+    locale: arkhe_l10n::Locale,
+    pt_br: &'static str,
+    en_us: &'static str,
+    traceparent: &str,
+) -> Response {
+    let msg = match locale {
+        arkhe_l10n::Locale::EnUs => en_us,
+        arkhe_l10n::Locale::PtBr | arkhe_l10n::Locale::PtPt => pt_br,
+    };
+    crate::http_error::HttpApiError::with_message(
+        StatusCode::FORBIDDEN,
+        locale,
+        "INSUFFICIENT_SCOPE",
+        msg,
+    )
+    .with_header("traceparent", traceparent)
+    .into_response()
 }
 
 fn generate_opaque_secret(environment: &str) -> (String, String, String) {
@@ -277,29 +321,7 @@ impl ApiKeyStore {
                 ));
             }
         };
-        let scopes = match &req.scopes {
-            Some(list) if !list.is_empty() => {
-                let mut deduped = Vec::new();
-                for scope in list {
-                    let s = scope.trim();
-                    if !ALLOWED_SCOPES.contains(&s) {
-                        return Err(ApiKeyError::BadRequest(format!(
-                            "escopo '{s}' não é permitido"
-                        )));
-                    }
-                    if !deduped.iter().any(|existing| existing == s) {
-                        deduped.push(s.to_string());
-                    }
-                }
-                deduped
-            }
-            Some(_) => {
-                return Err(ApiKeyError::BadRequest(
-                    "informe pelo menos um escopo válido".into(),
-                ));
-            }
-            None => vec!["verify:read".to_string()],
-        };
+        let scopes = resolve_requested_scopes(&req.scopes)?;
         let now = Utc::now();
         let expires_at = if let Some(exp) = req.expires_at {
             if exp <= now {
@@ -820,36 +842,6 @@ impl ApiKeyStore {
     }
 }
 
-async fn require_authenticated_caller(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<(String, String), Box<Response>> {
-    let locale = crate::http_error::resolve_locale(headers);
-    match crate::authenticate_request(state, headers).await {
-        Ok(Some(caller)) => {
-            let tenant_id = caller.tenant.unwrap_or_else(|| caller.seat.clone());
-            Ok((tenant_id, caller.seat))
-        }
-        Ok(None) => {
-            state
-                .cloud
-                .metrics
-                .auth_rejected_missing
-                .fetch_add(1, Ordering::Relaxed);
-            Err(Box::new(
-                crate::http_error::HttpApiError::new(
-                    StatusCode::UNAUTHORIZED,
-                    locale,
-                    "AUTH_REQUIRED",
-                    "verify.error.AUTH_REQUIRED",
-                )
-                .into_response(),
-            ))
-        }
-        Err(err) => Err(Box::new(err.into_response())),
-    }
-}
-
 fn map_api_key_error(err: ApiKeyError) -> Response {
     match err {
         ApiKeyError::BadRequest(msg) => {
@@ -875,17 +867,52 @@ fn map_api_key_error(err: ApiKeyError) -> Response {
 /// O segredo `ark_live_*` ou `ark_test_*` é retornado apenas nesta resposta.
 pub async fn create_api_key_http(
     State(state): State<AppState>,
+    caller: ScopedCaller<KeysManage>,
     headers: HeaderMap,
     Json(req): Json<CreateApiKeyRequest>,
 ) -> Response {
-    let (tenant_id, caller_seat) = match require_authenticated_caller(&state, &headers).await {
-        Ok(v) => v,
-        Err(resp) => return *resp,
+    let locale = crate::http_error::resolve_locale(&headers);
+    let traceparent = arkhe_telemetry::current_traceparent()
+        .unwrap_or_else(|| crate::cloud::resolve_traceparent(&headers));
+    let tenant_id = caller.tenant_id();
+    let caller = caller.caller;
+    let requested_seat = req
+        .seat
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(caller.seat.as_str());
+    if requested_seat != caller.seat && !caller.is_operator() {
+        state
+            .cloud
+            .metrics
+            .auth_rejected_cross_seat
+            .fetch_add(1, Ordering::Relaxed);
+        return crate::http_error::HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "SEAT_MISMATCH",
+            "verify.error.SEAT_MISMATCH",
+        )
+        .with_header("traceparent", &traceparent)
+        .into_response();
+    }
+    let requested_scopes = match resolve_requested_scopes(&req.scopes) {
+        Ok(scopes) => scopes,
+        Err(err) => return map_api_key_error(err),
     };
+    if !caller.allows_scopes(&requested_scopes) {
+        return insufficient_scope_response(
+            locale,
+            "A credencial do chamador não possui todos os escopos solicitados.",
+            "Caller credential does not hold all requested scopes.",
+            &traceparent,
+        );
+    }
     match state
         .cloud
         .api_keys
-        .create(state.pool.as_ref(), &tenant_id, &caller_seat, &req)
+        .create(state.pool.as_ref(), &tenant_id, &caller.seat, &req)
         .await
     {
         Ok(created) => (StatusCode::CREATED, Json(created)).into_response(),
@@ -894,11 +921,11 @@ pub async fn create_api_key_http(
 }
 
 /// `GET /v1/auth/keys`: lista metadados e prefixos não secretos das chaves do tenant autenticado.
-pub async fn list_api_keys_http(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let (tenant_id, _) = match require_authenticated_caller(&state, &headers).await {
-        Ok(v) => v,
-        Err(resp) => return *resp,
-    };
+pub async fn list_api_keys_http(
+    State(state): State<AppState>,
+    caller: ScopedCaller<KeysManage>,
+) -> Response {
+    let tenant_id = caller.tenant_id();
     match state
         .cloud
         .api_keys
@@ -920,14 +947,11 @@ pub async fn list_api_keys_http(State(state): State<AppState>, headers: HeaderMa
 /// `POST /v1/auth/keys/{id}/rotate`: rotaciona uma chave mantendo a antiga válida durante a janela de carência.
 pub async fn rotate_api_key_http(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: ScopedCaller<KeysManage>,
     Path(id): Path<String>,
     body: Option<Json<RotateApiKeyRequest>>,
 ) -> Response {
-    let (tenant_id, _) = match require_authenticated_caller(&state, &headers).await {
-        Ok(v) => v,
-        Err(resp) => return *resp,
-    };
+    let tenant_id = caller.tenant_id();
     let grace_seconds = body.and_then(|Json(req)| req.grace_seconds);
     match state
         .cloud
@@ -943,13 +967,10 @@ pub async fn rotate_api_key_http(
 /// `DELETE /v1/auth/keys/{id}`: revoga imediatamente uma chave de API do tenant autenticado.
 pub async fn revoke_api_key_http(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: ScopedCaller<KeysManage>,
     Path(id): Path<String>,
 ) -> Response {
-    let (tenant_id, _) = match require_authenticated_caller(&state, &headers).await {
-        Ok(v) => v,
-        Err(resp) => return *resp,
-    };
+    let tenant_id = caller.tenant_id();
     match state
         .cloud
         .api_keys

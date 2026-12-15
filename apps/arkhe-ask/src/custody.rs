@@ -538,27 +538,19 @@ impl BatchSealer {
             covered_up_to,
         };
 
-        // Run blocking KMS + RFC 3161 HTTP calls off the async executor thread.
-        let custody = Arc::clone(&self.custody);
-        let checkpoint =
-            tokio::task::spawn_blocking(move || -> Result<SignedCheckpoint, String> {
-                let mut cp = SignedCheckpoint::from_binding(
-                    &binding,
-                    custody.trust.log_id,
-                    now_unix,
-                    String::new(),
-                );
-                cp.key_id = custody.signer.key_id().map(ToOwned::to_owned);
-                cp.signature_hex = hex::encode(custody.signer.sign(&cp.signing_bytes())?);
-                let ts_proof = custody.tsa_provider.timestamp_checkpoint(&cp)?;
-                cp.timestamp_proof = Some(ts_proof);
-                cp.verify(&cp.binding(), &custody.trust).map_err(|e| {
-                    format!("batch checkpoint failed offline verification: {}", e.0)
-                })?;
-                Ok(cp)
-            })
-            .await
-            .map_err(|e| format!("batch checkpoint signing task failed: {e}"))??;
+        let mut cp = SignedCheckpoint::from_binding(
+            &binding,
+            self.custody.trust.log_id,
+            now_unix,
+            String::new(),
+        );
+        cp.key_id = self.custody.signer.key_id().map(ToOwned::to_owned);
+        cp.signature_hex = hex::encode(self.custody.signer.sign(&cp.signing_bytes()).await?);
+        let ts_proof = self.custody.tsa_provider.timestamp_checkpoint(&cp).await?;
+        cp.timestamp_proof = Some(ts_proof);
+        cp.verify(&cp.binding(), &self.custody.trust)
+            .map_err(|e| format!("batch checkpoint failed offline verification: {}", e.0))?;
+        let checkpoint = cp;
 
         if akg_mmr.root() != checkpoint.root {
             return Err("batch MMR root mismatch between rebuild and inclusion builder".into());

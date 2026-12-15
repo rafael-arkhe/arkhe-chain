@@ -1,4 +1,4 @@
-# ADR-020 — Supervisor Juno `x/clock` v2, TTL de Heartbeat no `ActionGate` e Exclusão de `cw-hooks`
+# ADR-020 — Supervisor Juno `x/clock` v2, TTL de Heartbeat no `SafetyPlane` e Exclusão de `cw-hooks`
 
 Data: 13/12/2026. Estado: aceito e implementado.
 
@@ -6,7 +6,7 @@ Data: 13/12/2026. Estado: aceito e implementado.
 
 Nos Pilares 3 e 4 da integração Arkhe–Juno, o ecossistema precisa detectar de forma determinística e *fail-closed* a perda de vivacidade (*liveness*) na rede Juno ou o aprisionamento silencioso (*jail*) de contratos automatizados. Até então:
 
-1. `contracts/agievm/src/ActionGate.sol` não impunha nenhum TTL (*Time-To-Live*) de heartbeat e nunca retornava `ReasonCodes.REJECTED_INDETERMINATE` diante de vivacidade expirada ou ausente.
+1. `contracts/agievm/src/SafetyPlane.sol` (avaliado pelo `ActionGate.sol`) não impunha nenhum TTL (*Time-To-Live*) de heartbeat e nunca retornava `ReasonCodes.REJECTED_INDETERMINATE` diante de vivacidade expirada ou ausente.
 2. Não havia contrato CosmWasm `x/clock` v2 com suporte verificado a `Sudo(unjail)` antes do registro on-chain. Na Juno `x/clock` v2, contratos que excedem o limite de **100.000 gás por contrato** no `EndBlocker` ou retornam erro são aprisionados permanentemente até recuperação explícita via `junod tx clock unjail`, que exige `SudoMsg::Unjail {}`.
 3. A Proposta 380 da Juno (**Juno Prop 380**) neutralizou os parâmetros do módulo `cw-hooks` para **`gas=1, failure=1, max=1`**, tornando qualquer integração ou adaptador baseado em `cw-hooks` inviável em curto prazo.
 
@@ -19,11 +19,11 @@ Nos Pilares 3 e 4 da integração Arkhe–Juno, o ecossistema precisa detectar d
 - Implementar `SudoMsg::Unjail {}` e consultas somente leitura `QueryMsg::HeartbeatState {}` e `QueryMsg::JailRecoveryCapability {}`.
 - **Portão obrigatório pré-registro**: o comando `junod tx clock register-contract` só pode ser executado após aprovação automatizada de `contracts/cosmwasm/xclock-heartbeat-supervisor/scripts/verify_preregistration.sh`, que falha fechado caso `Sudo(unjail)` falhe ou `ClockEndBlock` ultrapasse o orçamento de gás.
 
-### 2. Guarda Fail-Closed de TTL de Heartbeat no `ActionGate.sol`
+### 2. Guarda Fail-Closed de TTL de Heartbeat no `SafetyPlane.sol`
 
-- Adicionar ao `contracts/agievm/src/ActionGate.sol` o estado `heartbeatEnforced`, `heartbeatTtlSeconds`, `lastHeartbeatTimestamp`, `lastHeartbeatBlockHeight`, `lastHeartbeatProofHash` e `heartbeatRelayer`, configuráveis exclusivamente por `onlyDeployer` (`setHeartbeatConfig`, `setHeartbeatRelayer`).
-- Restringir `recordHeartbeat(uint64 junoHeight, uint64 junoTimestamp, bytes32 proofHash)` ao `heartbeatRelayer`, exigindo monotonicidade estrita de altura (`junoHeight > lastHeartbeatBlockHeight`), timestamp não-decrescente e não-nulo (`junoTimestamp >= lastHeartbeatTimestamp`), `proofHash != bytes32(0)` e desvio futuro limitado (`MAX_HEARTBEAT_FUTURE_SKEW_SECONDS = 30`).
-- Impor a guarda *fail-closed* no início de `executeAction` e `executeTypedAction`, **antes** de `safetyPlane.evaluateAction`, verificação de assinatura, incremento de `lastNonce` ou chamada a `IChatModel.chat()`: quando `heartbeatEnforced == true` e `lastHeartbeatTimestamp == 0`, `heartbeatTtlSeconds == 0` ou `block.timestamp > lastHeartbeatTimestamp + heartbeatTtlSeconds`, retornar `ReasonCodes.REJECTED_INDETERMINATE`.
+- Manter em `contracts/agievm/src/SafetyPlane.sol` o estado `heartbeatEnforced`, `heartbeatTtlSeconds`, `lastHeartbeatTimestamp`, `lastHeartbeatBlockHeight`, `lastHeartbeatProofHash`, `heartbeatRelayer` e a constante `MAX_HEARTBEAT_FUTURE_SKEW_SECONDS = 30`, configuráveis exclusivamente por `onlyAdmin` (`setHeartbeatConfig`, `setHeartbeatRelayer`).
+- Restringir `recordHeartbeat(uint64 junoHeight, uint64 junoTimestamp, bytes32 proofHash)` ao `heartbeatRelayer`, exigindo monotonicidade estrita de altura (`junoHeight > lastHeartbeatBlockHeight`), timestamp não decrescente e não nulo (`junoTimestamp >= lastHeartbeatTimestamp`), `proofHash != bytes32(0)` e desvio futuro limitado (`MAX_HEARTBEAT_FUTURE_SKEW_SECONDS = 30`), com clamping de `effectiveTs` para `nowTs` dentro dessa janela.
+- Impor a guarda *fail-closed* em `SafetyPlane.isActionAllowed` (invocada por `SafetyPlane.evaluateAction` e pelo `ActionGate.sol` em `executeAction` e `executeTypedAction`), **após** `SAFETY_VETO` (`permanentSafetyVeto`) e `REJECTED_CIRCUIT_BREAKER` (`circuitBreakerTripped`), e **antes** de vetos legados, allowlist, rate limit, incremento de `lastNonce` ou chamada a `IChatModel.chat()`: quando `heartbeatEnforced == true` e `heartbeatTtlSeconds == 0`, `lastHeartbeatTimestamp == 0`, `lastHeartbeatBlockHeight == 0`, `block.timestamp < lastHeartbeatTimestamp` ou `block.timestamp - lastHeartbeatTimestamp > heartbeatTtlSeconds`, retornar `ReasonCodes.REJECTED_INDETERMINATE`.
 
 ### 3. Exclusão Explícita de `cw-hooks` (Juno Prop 380)
 
@@ -32,6 +32,6 @@ Nos Pilares 3 e 4 da integração Arkhe–Juno, o ecossistema precisa detectar d
 
 ## Consequências
 
-- Qualquer atraso de relayer, falta de heartbeat inicial, TTL zerado ou prisão silenciosa do contrato `x/clock` v2 na Juno interrompe a execução autônoma no `ActionGate.sol` de forma determinística (`REJECTED_INDETERMINATE`) sem consumir nonces nem invocar modelos.
-- Após um incidente de prisão na Juno, o operador executa `junod tx clock unjail`, o contrato retoma os ticks `EndBlocker`, o relayer registra um novo heartbeat monotônico e o `ActionGate.sol` volta a aprovar ações sem necessidade de redeploy.
+- Qualquer atraso de relayer, falta de heartbeat inicial, TTL zerado ou prisão silenciosa do contrato `x/clock` v2 na Juno interrompe a execução autônoma via `SafetyPlane.sol` (avaliado pelo `ActionGate.sol`) de forma determinística (`REJECTED_INDETERMINATE`), preservando a precedência de `SAFETY_VETO` e `REJECTED_CIRCUIT_BREAKER`, sem consumir nonces nem invocar modelos.
+- Após um incidente de prisão na Juno, o operador executa `junod tx clock unjail`, o contrato retoma os ticks `EndBlocker`, o relayer registra um novo heartbeat monotônico no `SafetyPlane.sol` e o `ActionGate.sol` volta a aprovar ações sem necessidade de redeploy.
 - A exclusão automatizada em CI evita trabalho desperdiçado em `cw-hooks` enquanto os parâmetros da Juno Prop 380 permanecerem em `gas=1, failure=1, max=1`.

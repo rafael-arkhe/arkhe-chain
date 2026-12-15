@@ -875,7 +875,7 @@ describe('App (Arkhe Preflight Studio)', () => {
         fingerprintSha256: 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789',
         status: 'trusted' as const,
       },
-      assertions: [],
+      assertions: [{label: 'c2pa.actions', data: {actions: [{action: 'c2pa.created'}]}}],
     };
 
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
@@ -936,12 +936,13 @@ describe('App (Arkhe Preflight Studio)', () => {
     app.setTab('c2pa');
     fixture.detectChanges();
     const el = fixture.nativeElement as HTMLElement;
-    const certBoxA = el.querySelector('[data-testid="c2pa-cert-box-A"]')?.textContent ?? '';
+    const certBoxA = el.querySelector('[data-testid="c2pa-card-A"]')?.textContent ?? '';
     expect(certBoxA).toContain('CN=Real Local Audio CA, O=Arkhe Studio');
     expect(certBoxA).toContain('CN=Local Master Signer, C=BR');
     expect(certBoxA).toContain('AA:BB:CC:DD:11:22');
-    expect(certBoxA).toContain('2026-03-01 a 2028-03-01');
+    expect(certBoxA).toContain('2026-03-01T00:00:00Z');
     expect(certBoxA).toContain('abcdef0123456789');
+    expect(certBoxA).toContain('c2pa.actions');
 
     const integrityBtnA = el.querySelector('[data-testid="c2pa-toggle-integrity-A"]') as HTMLButtonElement;
     const trustBtnA = el.querySelector('[data-testid="c2pa-toggle-trust-A"]') as HTMLButtonElement;
@@ -1114,16 +1115,16 @@ describe('App (Arkhe Preflight Studio)', () => {
     fixture.detectChanges();
 
     const el = fixture.nativeElement as HTMLElement;
-    expect(el.querySelector('[data-testid="cockpit-c2pa-remediation-banner"]')?.textContent).toContain(
+    expect(el.querySelector('[data-testid="c2pa-backend-remediation-banner"]')?.textContent).toContain(
       'pip install encypher-c2pa'
     );
 
     app.setTab('c2pa');
     fixture.detectChanges();
-    expect(el.querySelector('[data-testid="c2pa-remediation-banner"]')?.textContent).toContain(
+    expect(el.querySelector('[data-testid="c2pa-backend-remediation-banner"]')?.textContent).toContain(
       'pip install encypher-c2pa'
     );
-    expect(el.querySelector('[data-testid="c2pa-cert-unavailable-A"]')).toBeTruthy();
+    expect(el.querySelector('[data-testid="c2pa-state-unavailable-A"]')).toBeTruthy();
 
     // 2) HTTP 413 error + working dismiss action
     inspectResponseStatus = 413;
@@ -1135,12 +1136,12 @@ describe('App (Arkhe Preflight Studio)', () => {
     });
     fixture.detectChanges();
 
-    expect(el.querySelector('[data-testid="cockpit-dropzone-error-banner"]')?.textContent).toContain('25 MB');
-    const dismissBtn = el.querySelector('[data-testid="cockpit-dismiss-dropzone-error-btn"]') as HTMLButtonElement;
+    expect(el.querySelector('[data-testid="c2pa-dropzone-error-banner"]')?.textContent).toContain('25 MB');
+    const dismissBtn = el.querySelector('[data-testid="dismiss-dropzone-error-btn"]') as HTMLButtonElement;
     dismissBtn.click();
     fixture.detectChanges();
     expect(app.dropzoneError()).toBeNull();
-    expect(el.querySelector('[data-testid="cockpit-dropzone-error-banner"]')).toBeNull();
+    expect(el.querySelector('[data-testid="c2pa-dropzone-error-banner"]')).toBeNull();
 
     // 3) Restoring single target via setAudioToMatchTarget resets inspect state and manifestDetail
     app.setAudioToMatchTarget('A');
@@ -1149,5 +1150,121 @@ describe('App (Arkhe Preflight Studio)', () => {
     expect(app.c2paAManifestDetail()?.certificate.serialNumber).toBe(
       app.scenarios()[0].c2paAVerified.manifestDetail?.certificate.serialNumber
     );
+  });
+
+  it('discards stale /api/c2pa/inspect responses using sequence counters and resets manifest details on scenario switch and restore', async () => {
+    let resolveFirstInspect!: (res: Response) => void;
+    let resolveSecondInspect!: (res: Response) => void;
+    let inspectCalls = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/c2pa/inspect') {
+        inspectCalls++;
+        return new Promise<Response>((resolve) => {
+          if (inspectCalls === 1) resolveFirstInspect = resolve;
+          else resolveSecondInspect = resolve;
+        });
+      }
+      return Promise.resolve(new Response('{}', {status: 200}));
+    });
+
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => expect(app.isVerifying()).toBe(false));
+
+    const wavBytes = wrapInWav(null);
+    const file1 = {
+      name: 'first_signed.wav',
+      type: 'audio/wav',
+      arrayBuffer: async () => wavBytes.buffer.slice(wavBytes.byteOffset, wavBytes.byteOffset + wavBytes.byteLength),
+    } as unknown as File;
+    const file2 = {
+      name: 'second_signed.wav',
+      type: 'audio/wav',
+      arrayBuffer: async () => wavBytes.buffer.slice(wavBytes.byteOffset, wavBytes.byteOffset + wavBytes.byteLength),
+    } as unknown as File;
+
+    await app.loadLocalAudioFile('A', file1);
+    await app.loadLocalAudioFile('A', file2);
+
+    resolveSecondInspect(
+      new Response(
+        JSON.stringify({
+          available: true,
+          verifier: 'encypher-c2pa',
+          installedVersion: '1.0.0',
+          status: {integrity: 'valid', signature: 'valid', hard_binding: 'match', trust: 'trusted'},
+          manifestDetail: {
+            claimGenerator: 'Second Upload Signer',
+            title: 'second_signed.wav',
+            format: 'audio/wav',
+            hardBindingSha256: '2222',
+            certificate: {
+              subject: 'CN=Second Key',
+              issuer: 'CN=Second CA',
+              serialNumber: '02',
+              validFrom: '2026-01-01',
+              validTo: '2027-01-01',
+              fingerprintSha256: 'ff22',
+              status: 'trusted',
+            },
+            assertions: [],
+          },
+        }),
+        {status: 200, headers: {'Content-Type': 'application/json'}}
+      )
+    );
+
+    await vi.waitFor(() => {
+      expect(app.c2paAManifestDetail()?.claimGenerator).toBe('Second Upload Signer');
+    });
+
+    resolveFirstInspect(
+      new Response(
+        JSON.stringify({
+          available: true,
+          verifier: 'encypher-c2pa',
+          installedVersion: '1.0.0',
+          status: {integrity: 'valid', signature: 'valid', hard_binding: 'match', trust: 'trusted'},
+          manifestDetail: {
+            claimGenerator: 'Stale First Upload Signer',
+            title: 'first_signed.wav',
+            format: 'audio/wav',
+            hardBindingSha256: '1111',
+            certificate: {
+              subject: 'CN=First Key',
+              issuer: 'CN=First CA',
+              serialNumber: '01',
+              validFrom: '2026-01-01',
+              validTo: '2027-01-01',
+              fingerprintSha256: 'ff11',
+              status: 'trusted',
+            },
+            assertions: [],
+          },
+        }),
+        {status: 200, headers: {'Content-Type': 'application/json'}}
+      )
+    );
+    await flushMicrotasks();
+    expect(app.c2paAManifestDetail()?.claimGenerator).toBe('Second Upload Signer');
+
+    app.dropzoneError.set('Erro temporário');
+    app.setAudioToMatchTarget('A');
+    expect(app.c2paAInspectState()).toBe('demo');
+    expect(app.dropzoneError()).toBeNull();
+    expect(app.c2paAManifestDetail()?.claimGenerator).toBe(
+      app.scenarios()[0].c2paAVerified.manifestDetail?.claimGenerator
+    );
+
+    app.dropzoneError.set('Erro antes da troca');
+    app.selectScenario('c2pa-untrusted');
+    expect(app.c2paAInspectState()).toBe('demo');
+    expect(app.c2paBInspectState()).toBe('demo');
+    expect(app.dropzoneError()).toBeNull();
+    expect(app.c2paBManifestDetail()?.certificate.status).toBe('untrusted_self_signed');
+    expect(app.c2paBManifestDetail()?.certificate.issuer).toContain('Unknown Self-Signed Authority');
   });
 });

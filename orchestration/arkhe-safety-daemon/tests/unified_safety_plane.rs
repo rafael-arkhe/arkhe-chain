@@ -140,9 +140,15 @@ async fn sigkill_monotonic_escalation_sto_latch_signed_audit_and_tamper_detectio
     assert_eq!(ready["audit_verifying_key_hex"], audit_vk_hex);
 
     // Send initial heartbeat so watchdog starts fresh.
-    let hb = send_ipc_command(&sock, &SafetyIpcCommand::Heartbeat { seq: 1 })
-        .await
-        .expect("heartbeat");
+    let hb = send_ipc_command(
+        &sock,
+        &SafetyIpcCommand::Heartbeat {
+            seq: 1,
+            onchain_update: None,
+        },
+    )
+    .await
+    .expect("heartbeat");
     assert!(hb.ok);
     assert_eq!(hb.watchdog_stage.as_deref(), Some("NOMINAL"));
 
@@ -229,9 +235,15 @@ async fn sigkill_monotonic_escalation_sto_latch_signed_audit_and_tamper_detectio
         .arg("60")
         .spawn()
         .expect("spawn simulated arkhe-kernel");
-    let _ = send_ipc_command(&sock, &SafetyIpcCommand::Heartbeat { seq: 2 })
-        .await
-        .expect("heartbeat before sigkill");
+    let _ = send_ipc_command(
+        &sock,
+        &SafetyIpcCommand::Heartbeat {
+            seq: 2,
+            onchain_update: None,
+        },
+    )
+    .await
+    .expect("heartbeat before sigkill");
 
     #[cfg(unix)]
     unsafe {
@@ -329,6 +341,13 @@ async fn containment_gate_safety_plane_client_two_phase_and_fail_closed_vetoes()
     let hw_driver = Arc::new(EtherCatHardwareEStopAdapter::new());
     let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
 
+    let (journal, _writer) = AuditJournalHandle::spawn(
+        dir.join("audit.ndjson"),
+        receipt_key.clone(),
+        DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .expect("spawn audit journal");
+
     let engine = Arc::new(
         SafetyPlaneEngine::new(
             SafetyPlaneConfig {
@@ -343,9 +362,11 @@ async fn containment_gate_safety_plane_client_two_phase_and_fail_closed_vetoes()
                 capabilities: vec![],
             },
             clock.clone(),
+            receipt_key.clone(),
+            journal,
         )
-        .with_hardware_driver(hw_driver.clone())
-        .with_receipt_signing_key(receipt_key.clone()),
+        .expect("SafetyPlaneEngine::new")
+        .with_hardware_driver(hw_driver.clone()),
     );
 
     let server = serve_unix_socket(&sock, engine.clone())
@@ -481,8 +502,10 @@ fn audit_queue_overflow_and_writer_failure_escalate_fail_closed_to_active_stop()
             capabilities: vec![],
         },
         clock,
+        key,
+        paused_handle.clone(),
     )
-    .with_audit_journal(paused_handle.clone())
+    .expect("SafetyPlaneEngine::new")
     .with_hardware_driver(hw_driver.clone());
 
     assert_eq!(engine.safety_state(), EStopState::Nominal);
@@ -524,9 +547,12 @@ fn control_loop_clamping_and_watchdog_ticks_stay_within_1ms_budget() {
     let audit_key = SigningKey::from_bytes(&[0x77u8; 32]);
     let audit_vk = audit_key.verifying_key();
 
-    let (journal, writer_join) =
-        AuditJournalHandle::spawn(audit_path.clone(), audit_key, DEFAULT_AUDIT_QUEUE_CAPACITY)
-            .expect("spawn audit writer");
+    let (journal, writer_join) = AuditJournalHandle::spawn(
+        audit_path.clone(),
+        audit_key.clone(),
+        DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .expect("spawn audit writer");
     let clock = Arc::new(SystemMonotonicClock::new());
     let engine = SafetyPlaneEngine::new(
         SafetyPlaneConfig {
@@ -541,8 +567,10 @@ fn control_loop_clamping_and_watchdog_ticks_stay_within_1ms_budget() {
             capabilities: vec![],
         },
         clock,
+        audit_key,
+        journal.clone(),
     )
-    .with_audit_journal(journal.clone());
+    .expect("SafetyPlaneEngine::new");
 
     let mut cmd = ActuatorCommand {
         joint_id: "hip_left".into(),
@@ -557,7 +585,14 @@ fn control_loop_clamping_and_watchdog_ticks_stay_within_1ms_budget() {
     let mut max_tick_us: u128 = 0;
     for i in 0..100 {
         let start = Instant::now();
-        let _ = engine.handle_command(uid, None, SafetyIpcCommand::Heartbeat { seq: i + 1 });
+        let _ = engine.handle_command(
+            uid,
+            None,
+            SafetyIpcCommand::Heartbeat {
+                seq: i + 1,
+                onchain_update: None,
+            },
+        );
         let resp = engine.handle_command(
             uid,
             None,

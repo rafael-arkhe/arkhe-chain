@@ -1,5 +1,6 @@
 //! Testes unitários e de integração do adaptador espelho CosmWasm `metacognitive-gate`.
-//! Valida snapshots assinados pelo hub EVM e rejeita payloads fora de domínio, forjados ou expirados.
+//! Valida snapshots autenticados por quórum M-de-N de validadores do hub EVM e rejeita
+//! payloads fora de domínio, forjados, duplicados, sem quórum, reaplicados ou expirados.
 
 use cosmwasm_std::testing::{message_info, mock_dependencies, mock_env};
 use cosmwasm_std::{from_json, Addr, Binary, Coin, Timestamp};
@@ -8,7 +9,8 @@ use ed25519_dalek::{Signer, SigningKey};
 use metacognitive_gate::contract::{compute_snapshot_digest, execute, instantiate, query};
 use metacognitive_gate::error::ContractError;
 use metacognitive_gate::msg::{
-    EvmGovernanceSnapshot, ExecuteMsg, InstantiateMsg, LedgerEntryResponse, QueryMsg, StateResponse,
+    ConfigResponse, EvmGovernanceSnapshot, ExecuteMsg, InstantiateMsg, LedgerEntryResponse,
+    QueryMsg, StateResponse, ValidatorSignature,
 };
 
 const EVM_HUB_CHAIN_ID: u64 = 42161;
@@ -16,13 +18,30 @@ const EVM_HUB_CONTRACT: &str = "0x1111111111111111111111111111111111111111";
 const INITIAL_MODEL_ADDR: &str = "0x2222222222222222222222222222222222222222";
 const NEXT_MODEL_ADDR: &str = "0x3333333333333333333333333333333333333333";
 
-fn hub_signing_key() -> SigningKey {
-    SigningKey::from_bytes(&[0x77u8; 32])
+fn validator_keys() -> [SigningKey; 3] {
+    [
+        SigningKey::from_bytes(&[0x11u8; 32]),
+        SigningKey::from_bytes(&[0x22u8; 32]),
+        SigningKey::from_bytes(&[0x33u8; 32]),
+    ]
 }
 
-fn sign_snapshot(key: &SigningKey, snapshot: &EvmGovernanceSnapshot) -> Binary {
+fn pubkeys_from(keys: &[SigningKey]) -> Vec<Binary> {
+    keys.iter()
+        .map(|k| Binary::from(k.verifying_key().to_bytes().to_vec()))
+        .collect()
+}
+
+fn sign_by(key: &SigningKey, snapshot: &EvmGovernanceSnapshot) -> ValidatorSignature {
     let digest = compute_snapshot_digest(snapshot);
-    Binary::from(key.sign(&digest).to_bytes().to_vec())
+    ValidatorSignature {
+        pubkey: Binary::from(key.verifying_key().to_bytes().to_vec()),
+        signature: Binary::from(key.sign(&digest).to_bytes().to_vec()),
+    }
+}
+
+fn sign_quorum(keys: &[SigningKey], snapshot: &EvmGovernanceSnapshot) -> Vec<ValidatorSignature> {
+    keys.iter().map(|k| sign_by(k, snapshot)).collect()
 }
 
 fn base_snapshot(chain_id: &str, nonce: u64, now: u64) -> EvmGovernanceSnapshot {
@@ -51,7 +70,7 @@ fn valid_signed_evm_snapshot_updates_mirror_state_and_ledger() {
     env.block.chain_id = "cosmos-mirror-1".to_string();
     env.block.time = Timestamp::from_seconds(1_800_000_000);
 
-    let key = hub_signing_key();
+    let keys = validator_keys();
     let info = message_info(&Addr::unchecked("relayer"), &[]);
 
     instantiate(
@@ -61,17 +80,27 @@ fn valid_signed_evm_snapshot_updates_mirror_state_and_ledger() {
         InstantiateMsg {
             evm_hub_chain_id: EVM_HUB_CHAIN_ID,
             evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
-            hub_signer_pubkey: Binary::from(key.verifying_key().to_bytes().to_vec()),
+            validator_pubkeys: pubkeys_from(&keys),
+            quorum_threshold: 2,
             initial_model_id: "arkhe-core@1.0.0".to_string(),
             initial_model_address: INITIAL_MODEL_ADDR.to_string(),
             initial_model_hash:
                 "0x0000000000000000000000000000000000000000000000000000000000000001".to_string(),
+            gate_policy: None,
+            dao_dao_authority: None,
+            agents_dao_authority: None,
+            enforce_uni7_pilot: false,
         },
     )
-    .expect("instanciação deve suceder");
+    .expect("instanciação 2-de-3 deve suceder");
+
+    let cfg: ConfigResponse =
+        from_json(query(deps.as_ref(), env.clone(), QueryMsg::GetConfig {}).unwrap()).unwrap();
+    assert_eq!(cfg.quorum_threshold, 2);
+    assert_eq!(cfg.validator_pubkeys.len(), 3);
 
     let snap = base_snapshot(&env.block.chain_id, 1, env.block.time.seconds());
-    let sig = sign_snapshot(&key, &snap);
+    let sigs = sign_quorum(&keys[0..2], &snap);
 
     execute(
         deps.as_mut(),
@@ -79,10 +108,10 @@ fn valid_signed_evm_snapshot_updates_mirror_state_and_ledger() {
         info,
         ExecuteMsg::SyncEvmSnapshot {
             snapshot: snap.clone(),
-            signature: sig,
+            signatures: sigs,
         },
     )
-    .expect("snapshot válido assinado pelo hub EVM deve ser aceito");
+    .expect("snapshot válido com quórum 2-de-3 deve ser aceito");
 
     let state: StateResponse =
         from_json(query(deps.as_ref(), env.clone(), QueryMsg::GetState {}).unwrap()).unwrap();
@@ -100,13 +129,68 @@ fn valid_signed_evm_snapshot_updates_mirror_state_and_ledger() {
 }
 
 #[test]
+fn rejects_invalid_quorum_configuration_on_instantiate() {
+    let mut deps = mock_dependencies();
+    let env = mock_env();
+    let info = message_info(&Addr::unchecked("relayer"), &[]);
+    let keys = validator_keys();
+
+    // Quórum 1-de-1 (chave única) é rejeitado.
+    let err = instantiate(
+        deps.as_mut(),
+        env.clone(),
+        info.clone(),
+        InstantiateMsg {
+            evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+            evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+            validator_pubkeys: pubkeys_from(&keys[0..1]),
+            quorum_threshold: 1,
+            initial_model_id: "arkhe-core@1.0.0".to_string(),
+            initial_model_address: INITIAL_MODEL_ADDR.to_string(),
+            initial_model_hash: "0x01".to_string(),
+            gate_policy: None,
+            dao_dao_authority: None,
+            agents_dao_authority: None,
+            enforce_uni7_pilot: false,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, ContractError::InvalidQuorumConfig { .. }));
+
+    // Chaves duplicadas no conjunto de validadores são rejeitadas.
+    let err = instantiate(
+        deps.as_mut(),
+        env,
+        info,
+        InstantiateMsg {
+            evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+            evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+            validator_pubkeys: vec![
+                Binary::from(keys[0].verifying_key().to_bytes().to_vec()),
+                Binary::from(keys[0].verifying_key().to_bytes().to_vec()),
+            ],
+            quorum_threshold: 2,
+            initial_model_id: "arkhe-core@1.0.0".to_string(),
+            initial_model_address: INITIAL_MODEL_ADDR.to_string(),
+            initial_model_hash: "0x01".to_string(),
+            gate_policy: None,
+            dao_dao_authority: None,
+            agents_dao_authority: None,
+            enforce_uni7_pilot: false,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, ContractError::InvalidQuorumConfig { .. }));
+}
+
+#[test]
 fn rejects_out_of_domain_forged_replayed_and_expired_snapshots() {
     let mut deps = mock_dependencies();
     let mut env = mock_env();
     env.block.chain_id = "cosmos-mirror-1".to_string();
     env.block.time = Timestamp::from_seconds(1_800_000_000);
 
-    let key = hub_signing_key();
+    let keys = validator_keys();
     let rogue_key = SigningKey::from_bytes(&[0x99u8; 32]);
     let info = message_info(&Addr::unchecked("relayer"), &[]);
 
@@ -117,10 +201,15 @@ fn rejects_out_of_domain_forged_replayed_and_expired_snapshots() {
         InstantiateMsg {
             evm_hub_chain_id: EVM_HUB_CHAIN_ID,
             evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
-            hub_signer_pubkey: Binary::from(key.verifying_key().to_bytes().to_vec()),
+            validator_pubkeys: pubkeys_from(&keys),
+            quorum_threshold: 2,
             initial_model_id: "arkhe-core@1.0.0".to_string(),
             initial_model_address: INITIAL_MODEL_ADDR.to_string(),
             initial_model_hash: "0x01".to_string(),
+            gate_policy: None,
+            dao_dao_authority: None,
+            agents_dao_authority: None,
+            enforce_uni7_pilot: false,
         },
     )
     .unwrap();
@@ -133,7 +222,7 @@ fn rejects_out_of_domain_forged_replayed_and_expired_snapshots() {
         env.clone(),
         info.clone(),
         ExecuteMsg::SyncEvmSnapshot {
-            signature: sign_snapshot(&key, &wrong_evm_chain),
+            signatures: sign_quorum(&keys[0..2], &wrong_evm_chain),
             snapshot: wrong_evm_chain,
         },
     )
@@ -148,7 +237,7 @@ fn rejects_out_of_domain_forged_replayed_and_expired_snapshots() {
         env.clone(),
         info.clone(),
         ExecuteMsg::SyncEvmSnapshot {
-            signature: sign_snapshot(&key, &wrong_hub_addr),
+            signatures: sign_quorum(&keys[0..2], &wrong_hub_addr),
             snapshot: wrong_hub_addr,
         },
     )
@@ -162,28 +251,79 @@ fn rejects_out_of_domain_forged_replayed_and_expired_snapshots() {
         env.clone(),
         info.clone(),
         ExecuteMsg::SyncEvmSnapshot {
-            signature: sign_snapshot(&key, &wrong_target),
+            signatures: sign_quorum(&keys[0..2], &wrong_target),
             snapshot: wrong_target,
         },
     )
     .unwrap_err();
     assert!(matches!(err, ContractError::OutOfDomainSnapshot { .. }));
 
-    // 4. Rejeita assinatura forjada por chave não autorizada.
-    let forged = base_snapshot(&env.block.chain_id, 1, env.block.time.seconds());
+    // 4. Rejeita signatário não autorizado no conjunto de validadores.
+    let unauthorized = base_snapshot(&env.block.chain_id, 1, env.block.time.seconds());
     let err = execute(
         deps.as_mut(),
         env.clone(),
         info.clone(),
         ExecuteMsg::SyncEvmSnapshot {
-            signature: sign_snapshot(&rogue_key, &forged),
+            signatures: vec![sign_by(&keys[0], &unauthorized), sign_by(&rogue_key, &unauthorized)],
+            snapshot: unauthorized,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, ContractError::UnauthorizedSigner {});
+
+    // 5. Rejeita assinatura forjada para pubkey autorizada.
+    let forged = base_snapshot(&env.block.chain_id, 1, env.block.time.seconds());
+    let mut bad_sig = sign_by(&keys[1], &forged);
+    bad_sig.signature = Binary::from(vec![0xAAu8; 64]);
+    let err = execute(
+        deps.as_mut(),
+        env.clone(),
+        info.clone(),
+        ExecuteMsg::SyncEvmSnapshot {
+            signatures: vec![sign_by(&keys[0], &forged), bad_sig],
             snapshot: forged,
         },
     )
     .unwrap_err();
     assert_eq!(err, ContractError::InvalidSignature {});
 
-    // 5. Rejeita snapshot expirado.
+    // 6. Rejeita quórum insuficiente (1 assinatura quando o limiar exige 2).
+    let low_quorum = base_snapshot(&env.block.chain_id, 1, env.block.time.seconds());
+    let err = execute(
+        deps.as_mut(),
+        env.clone(),
+        info.clone(),
+        ExecuteMsg::SyncEvmSnapshot {
+            signatures: vec![sign_by(&keys[0], &low_quorum)],
+            snapshot: low_quorum,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        ContractError::InsufficientQuorum {
+            required: 2,
+            provided: 1,
+        }
+    );
+
+    // 7. Rejeita duplicação do mesmo validador tentando atingir quórum.
+    let dup_signer = base_snapshot(&env.block.chain_id, 1, env.block.time.seconds());
+    let sig0 = sign_by(&keys[0], &dup_signer);
+    let err = execute(
+        deps.as_mut(),
+        env.clone(),
+        info.clone(),
+        ExecuteMsg::SyncEvmSnapshot {
+            signatures: vec![sig0.clone(), sig0],
+            snapshot: dup_signer,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, ContractError::DuplicateSigner {});
+
+    // 8. Rejeita snapshot expirado.
     let mut expired = base_snapshot(&env.block.chain_id, 1, env.block.time.seconds());
     expired.expires_at = env.block.time.seconds();
     let err = execute(
@@ -191,23 +331,23 @@ fn rejects_out_of_domain_forged_replayed_and_expired_snapshots() {
         env.clone(),
         info.clone(),
         ExecuteMsg::SyncEvmSnapshot {
-            signature: sign_snapshot(&key, &expired),
+            signatures: sign_quorum(&keys[0..2], &expired),
             snapshot: expired,
         },
     )
     .unwrap_err();
     assert!(matches!(err, ContractError::ExpiredSnapshot { .. }));
 
-    // 6. Aceita nonce 1 e rejeita replay do mesmo nonce 1.
+    // 9. Aceita nonce 1 com quórum 2-de-3 e rejeita replay do mesmo nonce 1.
     let valid = base_snapshot(&env.block.chain_id, 1, env.block.time.seconds());
-    let sig = sign_snapshot(&key, &valid);
+    let sigs = sign_quorum(&keys[0..2], &valid);
     execute(
         deps.as_mut(),
         env.clone(),
         info.clone(),
         ExecuteMsg::SyncEvmSnapshot {
             snapshot: valid.clone(),
-            signature: sig.clone(),
+            signatures: sigs.clone(),
         },
     )
     .unwrap();
@@ -218,7 +358,7 @@ fn rejects_out_of_domain_forged_replayed_and_expired_snapshots() {
         info,
         ExecuteMsg::SyncEvmSnapshot {
             snapshot: valid,
-            signature: sig,
+            signatures: sigs,
         },
     )
     .unwrap_err();
@@ -230,7 +370,7 @@ fn rejects_out_of_domain_forged_replayed_and_expired_snapshots() {
         }
     );
 
-    // 7. Rejeita envio inesperado de fundos.
+    // 10. Rejeita envio inesperado de fundos.
     let funded_info = message_info(&Addr::unchecked("relayer"), &[Coin::new(10u128, "ujuno")]);
     let snap2 = base_snapshot(&env.block.chain_id, 2, env.block.time.seconds());
     let err = execute(
@@ -238,10 +378,505 @@ fn rejects_out_of_domain_forged_replayed_and_expired_snapshots() {
         env,
         funded_info,
         ExecuteMsg::SyncEvmSnapshot {
-            signature: sign_snapshot(&key, &snap2),
+            signatures: sign_quorum(&keys[1..3], &snap2),
             snapshot: snap2,
         },
     )
     .unwrap_err();
     assert_eq!(err, ContractError::UnexpectedFunds {});
+}
+
+#[test]
+fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
+    use metacognitive_gate::contract::{
+        AUTHORIZED_FOR_INTEGRATION, REJECTED_APPROVAL_REPLAY, REJECTED_AUTHORITY_VIOLATION,
+        REJECTED_BUDGET_EXHAUSTED, REJECTED_CATASTROPHIC_FORGETTING_RISK,
+        REJECTED_CUMULATIVE_BUDGET_EXCEEDED, REJECTED_DELTA_NORM_VIOLATION,
+        REJECTED_FALSIFIED_METRICS, REJECTED_NO_MANDATE, REJECTED_STALE_PREDECESSOR,
+    };
+    use metacognitive_gate::msg::{
+        GateDecisionMsg, GateLedgerEntryResponse, GatePolicyMsg, GateProposalMsg,
+        GateStateResponse, FIXED_POINT_SCALE,
+    };
+
+    let mut deps = mock_dependencies();
+    let mut env = mock_env();
+    env.block.chain_id = "uni-7".to_string();
+    env.block.time = Timestamp::from_seconds(1_800_000_000);
+
+    let keys = validator_keys();
+    let daodao = deps.api.addr_make("daodao");
+    let agents_dao = deps.api.addr_make("agentsdao");
+    let relayer = deps.api.addr_make("relayer");
+
+    // Rejeita instanciação com escopo proibido (MG-6) ou autoridades DAO idênticas.
+    let bad_policy = GatePolicyMsg {
+        max_delta_norm: 5 * FIXED_POINT_SCALE,
+        max_budget_ratio: 800_000,
+        max_forgetting_tolerance: 150_000,
+        max_cumulative_delta_norm: 10 * FIXED_POINT_SCALE,
+        delta_tolerance: 1,
+        allowed_scopes: vec!["metacognitive.gate".to_string()],
+    };
+    let err = instantiate(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        InstantiateMsg {
+            evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+            evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+            validator_pubkeys: pubkeys_from(&keys),
+            quorum_threshold: 2,
+            initial_model_id: "arkhe-core@1.0.0".to_string(),
+            initial_model_address: INITIAL_MODEL_ADDR.to_string(),
+            initial_model_hash: "h0".to_string(),
+            gate_policy: Some(bad_policy),
+            dao_dao_authority: Some(daodao.to_string()),
+            agents_dao_authority: Some(agents_dao.to_string()),
+            enforce_uni7_pilot: true,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, ContractError::ForbiddenScope { .. }));
+
+    let valid_policy = GatePolicyMsg {
+        max_delta_norm: 5 * FIXED_POINT_SCALE,
+        max_budget_ratio: 800_000,
+        max_forgetting_tolerance: 150_000,
+        max_cumulative_delta_norm: 10 * FIXED_POINT_SCALE,
+        delta_tolerance: 1,
+        allowed_scopes: vec!["lifelong_projector.encoder".to_string()],
+    };
+    instantiate(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        InstantiateMsg {
+            evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+            evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+            validator_pubkeys: pubkeys_from(&keys),
+            quorum_threshold: 2,
+            initial_model_id: "arkhe-core@1.0.0".to_string(),
+            initial_model_address: INITIAL_MODEL_ADDR.to_string(),
+            initial_model_hash: "h0".to_string(),
+            gate_policy: Some(valid_policy),
+            dao_dao_authority: Some(daodao.to_string()),
+            agents_dao_authority: Some(agents_dao.to_string()),
+            enforce_uni7_pilot: true,
+        },
+    )
+    .unwrap();
+
+    let make_prop = |id: &str,
+                     model_id: &str,
+                     hb: &str,
+                     ha: &str,
+                     wb: Vec<i64>,
+                     wa: Vec<i64>,
+                     delta: u64,
+                     budget: u64,
+                     forget: u64| GateProposalMsg {
+        proposal_id: id.to_string(),
+        new_model_id: model_id.to_string(),
+        new_model_address: NEXT_MODEL_ADDR.to_string(),
+        model_hash_before: hb.to_string(),
+        model_hash_after: ha.to_string(),
+        delta_norm: delta,
+        budget_ratio: budget,
+        forgetting_estimate: forget,
+        target_scope: "lifelong_projector.encoder".to_string(),
+        weights_before_fp: wb,
+        weights_after_fp: wa,
+    };
+
+    // Piloto estrito uni-7 rejeita outra chain_id.
+    let mut wrong_chain_env = env.clone();
+    wrong_chain_env.block.chain_id = "juno-1".to_string();
+    let err = execute(
+        deps.as_mut(),
+        wrong_chain_env,
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: make_prop(
+                "p-wrong-chain",
+                "m1",
+                "h0",
+                "h1",
+                vec![0],
+                vec![1_000_000],
+                1_000_000,
+                100_000,
+                10_000,
+            ),
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, ContractError::WrongPilotChain { .. }));
+
+    // MG-1: delta falsificado (vetores dão 2.0, declara 1.0).
+    let res = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: make_prop(
+                "p-mg1",
+                "m1",
+                "h0",
+                "h1",
+                vec![0, 0],
+                vec![2_000_000, 0],
+                1_000_000,
+                100_000,
+                10_000,
+            ),
+        },
+    )
+    .unwrap();
+    let dec: GateDecisionMsg = from_json(res.data.unwrap()).unwrap();
+    assert!(!dec.approved);
+    assert_eq!(dec.status, REJECTED_FALSIFIED_METRICS);
+    assert_eq!(dec.recomputed_delta_norm, Some(2_000_000));
+    assert_eq!(dec.proof_hash.len(), 64);
+
+    // MG-6: escopo proibido.
+    let mut p_scope = make_prop(
+        "p-mg6",
+        "m1",
+        "h0",
+        "h1",
+        vec![0],
+        vec![1_000_000],
+        1_000_000,
+        100_000,
+        10_000,
+    );
+    p_scope.target_scope = "gate.policy".to_string();
+    let res = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote { proposal: p_scope },
+    )
+    .unwrap();
+    let dec: GateDecisionMsg = from_json(res.data.unwrap()).unwrap();
+    assert_eq!(dec.status, REJECTED_AUTHORITY_VIOLATION);
+
+    // MG-4: predecessor obsoleto.
+    let res = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: make_prop(
+                "p-mg4",
+                "m1",
+                "h-stale",
+                "h1",
+                vec![0],
+                vec![1_000_000],
+                1_000_000,
+                100_000,
+                10_000,
+            ),
+        },
+    )
+    .unwrap();
+    let dec: GateDecisionMsg = from_json(res.data.unwrap()).unwrap();
+    assert_eq!(dec.status, REJECTED_STALE_PREDECESSOR);
+
+    // MG-3: delta > max_delta_norm, forgetting > max_forgetting_tolerance.
+    let res = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: make_prop(
+                "p-mg3-delta",
+                "m1",
+                "h0",
+                "h1",
+                vec![0],
+                vec![5_000_001],
+                5_000_001,
+                100_000,
+                10_000,
+            ),
+        },
+    )
+    .unwrap();
+    let dec: GateDecisionMsg = from_json(res.data.unwrap()).unwrap();
+    assert_eq!(dec.status, REJECTED_DELTA_NORM_VIOLATION);
+
+    let res = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: make_prop(
+                "p-mg3-forget",
+                "m1",
+                "h0",
+                "h1",
+                vec![0],
+                vec![1_000_000],
+                1_000_000,
+                100_000,
+                150_001,
+            ),
+        },
+    )
+    .unwrap();
+    let dec: GateDecisionMsg = from_json(res.data.unwrap()).unwrap();
+    assert_eq!(dec.status, REJECTED_CATASTROPHIC_FORGETTING_RISK);
+
+    // Mandato parcial (apenas DAODAO) -> REJECTED_NO_MANDATE.
+    let exp = env.block.time.seconds() + 3600;
+    execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&daodao, &[]),
+        ExecuteMsg::ApproveMandateByDaoDao {
+            proposal_id: "p-ok-1".to_string(),
+            new_model_id: "m1".to_string(),
+            model_hash_after: "h1".to_string(),
+            expires_at: exp,
+        },
+    )
+    .unwrap();
+
+    let p1 = make_prop(
+        "p-ok-1",
+        "m1",
+        "h0",
+        "h1",
+        vec![0],
+        vec![4_000_000],
+        4_000_000,
+        100_000,
+        10_000,
+    );
+    let res = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: p1.clone(),
+        },
+    )
+    .unwrap();
+    let dec: GateDecisionMsg = from_json(res.data.unwrap()).unwrap();
+    assert!(!dec.approved);
+    assert_eq!(dec.status, REJECTED_NO_MANDATE);
+
+    // Aprovação da Agents DAO completa o mandato dual-DAO -> AUTHORIZED_FOR_INTEGRATION + evento cross-chain.
+    execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&agents_dao, &[]),
+        ExecuteMsg::ApproveMandateByAgentsDao {
+            proposal_id: "p-ok-1".to_string(),
+            new_model_id: "m1".to_string(),
+            model_hash_after: "h1".to_string(),
+            expires_at: exp,
+        },
+    )
+    .unwrap();
+
+    let res = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote { proposal: p1 },
+    )
+    .unwrap();
+    let dec: GateDecisionMsg = from_json(res.data.unwrap()).unwrap();
+    assert!(dec.approved);
+    assert_eq!(dec.status, AUTHORIZED_FOR_INTEGRATION);
+    assert!(res
+        .events
+        .iter()
+        .any(|e| e.ty == "arkhe_cross_chain_promote"));
+
+    // budget_ratio recomputado: 4.0 + 4.5 = 8.5 / 10.0 = 0.85 > 0.80 mesmo declarando 0.1 -> REJECTED_BUDGET_EXHAUSTED.
+    let res = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: make_prop(
+                "p-recomp-budget",
+                "m2",
+                "h1",
+                "h2",
+                vec![4_000_000],
+                vec![8_500_000],
+                4_500_000,
+                100_000,
+                10_000,
+            ),
+        },
+    )
+    .unwrap();
+    let dec: GateDecisionMsg = from_json(res.data.unwrap()).unwrap();
+    assert_eq!(dec.status, REJECTED_BUDGET_EXHAUSTED);
+
+    // Transição de delta zero aprovada uma vez, bloqueada por replay na segunda tentativa.
+    for pid in ["p-zero-1", "p-zero-2"] {
+        let mid = format!("m-{pid}");
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&daodao, &[]),
+            ExecuteMsg::ApproveMandateByDaoDao {
+                proposal_id: pid.to_string(),
+                new_model_id: mid.clone(),
+                model_hash_after: "h1".to_string(),
+                expires_at: exp,
+            },
+        )
+        .unwrap();
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&agents_dao, &[]),
+            ExecuteMsg::ApproveMandateByAgentsDao {
+                proposal_id: pid.to_string(),
+                new_model_id: mid,
+                model_hash_after: "h1".to_string(),
+                expires_at: exp,
+            },
+        )
+        .unwrap();
+    }
+    let res_z1 = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: make_prop(
+                "p-zero-1",
+                "m-p-zero-1",
+                "h1",
+                "h1",
+                vec![4_000_000],
+                vec![4_000_000],
+                0,
+                100_000,
+                10_000,
+            ),
+        },
+    )
+    .unwrap();
+    let dec_z1: GateDecisionMsg = from_json(res_z1.data.unwrap()).unwrap();
+    assert!(dec_z1.approved);
+
+    let res_z2 = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: make_prop(
+                "p-zero-2",
+                "m-p-zero-2",
+                "h1",
+                "h1",
+                vec![4_000_000],
+                vec![4_000_000],
+                0,
+                100_000,
+                10_000,
+            ),
+        },
+    )
+    .unwrap();
+    let dec_z2: GateDecisionMsg = from_json(res_z2.data.unwrap()).unwrap();
+    assert!(!dec_z2.approved);
+    assert_eq!(dec_z2.status, REJECTED_APPROVAL_REPLAY);
+
+    // Passo 2 (4.0 -> 8.0) aprovado, depois 8.0 + 3.0 = 11.0 > 10.0 -> REJECTED_CUMULATIVE_BUDGET_EXCEEDED.
+    execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&daodao, &[]),
+        ExecuteMsg::ApproveMandateByDaoDao {
+            proposal_id: "p-ok-2".to_string(),
+            new_model_id: "m2".to_string(),
+            model_hash_after: "h2".to_string(),
+            expires_at: exp,
+        },
+    )
+    .unwrap();
+    execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&agents_dao, &[]),
+        ExecuteMsg::ApproveMandateByAgentsDao {
+            proposal_id: "p-ok-2".to_string(),
+            new_model_id: "m2".to_string(),
+            model_hash_after: "h2".to_string(),
+            expires_at: exp,
+        },
+    )
+    .unwrap();
+    let res_ok2 = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: make_prop(
+                "p-ok-2",
+                "m2",
+                "h1",
+                "h2",
+                vec![4_000_000],
+                vec![8_000_000],
+                4_000_000,
+                100_000,
+                10_000,
+            ),
+        },
+    )
+    .unwrap();
+    let dec_ok2: GateDecisionMsg = from_json(res_ok2.data.unwrap()).unwrap();
+    assert!(dec_ok2.approved);
+
+    let res_cum = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: make_prop(
+                "p-cum-over",
+                "m3",
+                "h2",
+                "h3",
+                vec![8_000_000],
+                vec![11_000_000],
+                3_000_000,
+                100_000,
+                10_000,
+            ),
+        },
+    )
+    .unwrap();
+    let dec_cum: GateDecisionMsg = from_json(res_cum.data.unwrap()).unwrap();
+    assert_eq!(dec_cum.status, REJECTED_CUMULATIVE_BUDGET_EXCEEDED);
+
+    // Consulta estado e ledger append-only.
+    let gate_state: GateStateResponse =
+        from_json(query(deps.as_ref(), env.clone(), QueryMsg::GetGateState {}).unwrap()).unwrap();
+    assert_eq!(gate_state.active_model_hash, "h2");
+    assert_eq!(gate_state.cumulative_delta_norm, 8_000_000);
+    assert_eq!(gate_state.bridge_nonce, 3);
+    assert!(gate_state.gate_ledger_length >= 10);
+
+    let entry0: GateLedgerEntryResponse = from_json(
+        query(deps.as_ref(), env, QueryMsg::GetGateLedgerEntry { sequence: 0 }).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        entry0.entry.unwrap().status,
+        REJECTED_FALSIFIED_METRICS
+    );
 }

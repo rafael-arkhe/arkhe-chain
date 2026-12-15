@@ -596,6 +596,31 @@ fn to_bridge_telemetry(input: arkhe_runtime_client::TelemetryInput) -> Telemetry
     }
 }
 
+/// Payload submetido a `POST /v1/work` no servidor HTTP do `arkhe-runtime`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposedWork {
+    pub intent: WorkIntent,
+    #[serde(default)]
+    pub worker_record: Option<WorkerExecutionRecord>,
+    #[serde(default)]
+    pub telemetry: Option<TelemetryInput>,
+    #[serde(default)]
+    pub telemetry_attestation: Option<SignedHostTelemetryBundle>,
+    #[serde(default)]
+    pub review_decision: Option<ReviewDecision>,
+    #[serde(default)]
+    pub human_review: Option<HumanReviewEvidence>,
+    #[serde(default)]
+    pub required_channels: Vec<String>,
+    #[serde(default)]
+    pub payload: Option<Value>,
+    #[serde(default)]
+    pub closed_mandate_hex: Option<String>,
+    #[serde(default)]
+    pub authenticated_nonce_hex: Option<String>,
+}
+
 fn to_lean_telemetry_bundle(
     bundle: arkhe_runtime_client::SignedHostTelemetryBundle,
 ) -> SignedHostTelemetryBundle {
@@ -1675,8 +1700,8 @@ async fn cognition_handoff(
         if let Some(h) = formal_verdict_hash {
             obj.insert("formal_verdict_hash".into(), Value::String(h.to_hex()));
         }
-        if let Some(auth) = authorization_hash {
-            obj.insert("authorization_hash".into(), Value::String(auth));
+        if let Some(a) = authorization_hash {
+            obj.insert("authorization_hash".into(), Value::String(a));
         }
     }
     Ok(Json(response))

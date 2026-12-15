@@ -211,6 +211,67 @@ impl<R: PolicyResolver> Runtime<R> {
         }
     }
 
+    /// Autoriza uma intenção protegida validando o pacote de telemetria assinado pelo host
+    /// (`SignedHostTelemetryBundle`) em modo estritamente fail-closed.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn authorize_protected_work_with_attestation<E: EvidenceReader>(
+        &self,
+        evidence: &E,
+        intent: &WorkIntent,
+        record: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        review_decision: Option<&ReviewDecision>,
+        human_review: Option<&HumanReviewEvidence>,
+        now: i64,
+        attestation: &arkhe_kernel::SignedHostTelemetryBundle,
+    ) -> AuthorizationDecision {
+        if self.gate.capability_gate_enforced() {
+            let now_u64 = match u64::try_from(now) {
+                Ok(ts) => ts,
+                Err(_) => {
+                    return AuthorizationDecision::Reject {
+                        reason: "capability gate denied: negative timestamp".into(),
+                    };
+                }
+            };
+            if let GateDecision::Deny { reason } = self
+                .gate
+                .check_work_capability_for_policy(intent, policy, now_u64)
+            {
+                return AuthorizationDecision::Reject {
+                    reason: format!("capability gate denied: {reason:?}"),
+                };
+            }
+        }
+        match review_decision {
+            Some(decision) => {
+                self.gate
+                    .authorize_routed_admitted_with_host_telemetry(
+                        intent,
+                        record,
+                        policy,
+                        evidence,
+                        decision,
+                        human_review,
+                        now,
+                        attestation,
+                    )
+                    .await
+            }
+            None => {
+                self.gate
+                    .authorize_admitted_with_host_telemetry(
+                        intent,
+                        record,
+                        policy,
+                        evidence,
+                        attestation,
+                    )
+                    .await
+            }
+        }
+    }
+
     /// Autoriza uma intenção protegida requisitando uma atestação Ed25519 fresca ao
     /// serviço verificador isolado (`arkhe-attestation-daemon`) e validando-a no
     /// [`ContainmentGate`]. Em caso de indisponibilidade do serviço verificador,
@@ -480,7 +541,7 @@ impl<R: PolicyResolver> Runtime<R> {
 
         // Layer 3: Containment (`Gate::decide` + `ContainmentGate` with Ed25519 attestation).
         let authorization_ref = match self
-            .authorize_protected_work(
+            .authorize_protected_work_with_attestation(
                 store,
                 intent,
                 &effective_record,
@@ -488,7 +549,7 @@ impl<R: PolicyResolver> Runtime<R> {
                 review_decision,
                 human_review,
                 now,
-                &verified_metrics,
+                attestation,
             )
             .await
         {

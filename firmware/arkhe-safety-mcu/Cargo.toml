@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 description = "Allocation-free #![no_std] STM32H7 safety MCU firmware for physical containment, hardware timer watchdog, E-stop contactor, and signed telemetry."
 
+[features]
+default = []
+stm32h7-mmio = []
+sim-test-only = []
+
 [dependencies]
 arkhe-safety-core = { path = "../../kernel/arkhe-safety-core" }
+arkhe-safety-mcu-stm32h7-hal = { path = "../arkhe-safety-mcu-stm32h7-hal" }
 ed25519-dalek = { version = "2.2.0", default-features = false, features = ["fast"] }
