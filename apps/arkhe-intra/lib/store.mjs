@@ -380,7 +380,7 @@ export function queryEvents(filters = {}, pagination = {}) {
 
 export function countFilteredEvents(filters = {}, options = {}) {
   const connection = db();
-  const { where, params } = buildEventWhere(filters, { maxSeq: options?.maxSeq });
+  const { where, params } = buildEventWhere(filters, { maxSeq: options.maxSeq });
   return connection.prepare(`SELECT COUNT(*) AS count FROM events ${where}`).get(...params).count;
 }
 
