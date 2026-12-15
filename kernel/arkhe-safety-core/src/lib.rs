@@ -13,6 +13,8 @@
 //! - Fail-closed fixed-capacity non-volatile audit ring that forces `ActiveStop` on
 //!   overflow while preserving the oldest unacknowledged fault records (`CG-6`)
 
+use sha2::{Digest, Sha256};
+
 /// Machine-readable rejection code for unauthorized attempts to disable or relax safety (`CG-3`).
 pub const REJECTED_AUTHORITY_VIOLATION: &str = "REJECTED_AUTHORITY_VIOLATION";
 
@@ -21,6 +23,33 @@ pub const REJECTED_NON_FINITE_COMMAND: &str = "REJECTED_NON_FINITE_COMMAND";
 
 /// Machine-readable rejection code when hardware E-stop overrides actuation (`CG-5`).
 pub const REJECTED_HARDWARE_ESTOP: &str = "REJECTED_HARDWARE_ESTOP";
+
+/// Código de rejeição quando o freio físico está engajado/em falha ou E-stop acionado.
+pub const REJECTED_BRAKE_OR_ESTOP_BLOCKED: &str = "REJECTED_BRAKE_OR_ESTOP_BLOCKED";
+
+/// Código de rejeição para falha no canal primário de torque (ADR-001).
+pub const REJECTED_PRIMARY_TORQUE_CHANNEL: &str = "REJECTED_PRIMARY_TORQUE_CHANNEL";
+
+/// Código de rejeição para falha no canal secundário independente de torque (ADR-001).
+pub const REJECTED_SECONDARY_TORQUE_CHANNEL: &str = "REJECTED_SECONDARY_TORQUE_CHANNEL";
+
+/// Código de rejeição para divergência entre canal primário e secundário acima da tolerância.
+pub const REJECTED_TORQUE_CROSS_CHECK: &str = "REJECTED_TORQUE_CROSS_CHECK";
+
+/// Código de rejeição para magnitude de torque acima dos limites imutáveis (`SafetyLimits`).
+pub const REJECTED_TORQUE_LIMIT_EXCEEDED: &str = "REJECTED_TORQUE_LIMIT_EXCEEDED";
+
+/// Código de rejeição para violação de janela TOCTOU (`age_us > MAX_SAMPLE_AGE_US`).
+pub const REJECTED_TOCTOU_STALE_SAMPLE: &str = "REJECTED_TOCTOU_STALE_SAMPLE";
+
+/// Idade máxima permitida para amostras físicas de torque antes de `ADMIT` (1 kHz = 1000 µs).
+pub const MAX_SAMPLE_AGE_US: u64 = 1_000;
+
+/// Tolerância padrão de divergência cruzada entre canal primário e secundário (N·m).
+pub const DEFAULT_TORQUE_CROSS_CHECK_TOLERANCE_NM: f64 = 2.0;
+
+/// Domínio criptográfico do `receipt_hash` emitido por `SafetyLayer::verify` antes de `ADMIT`.
+pub const SAFETY_RECEIPT_DOMAIN: &[u8] = b"ARKHE:SAFETY_LAYER:RECEIPT:v1\0";
 
 /// Total humanoid degrees of freedom (18 upper body + 15 lower body).
 pub const DOF_COUNT: usize = 33;
@@ -718,9 +747,690 @@ impl<T: Copy, const N: usize> Default for NonVolatileAuditRing<T, N> {
     }
 }
 
+/// Temporizador monotônico de hardware a 1 kHz (ex.: STM32H7 `TIM2` / `SysTick`).
+pub trait HardwareTimer {
+    /// Tempo de operação atual do hardware em milissegundos, avançado pela ISR do timer.
+    fn uptime_ms(&self) -> u64;
+
+    /// Avança o temporizador de hardware em 1 ms (invocado na ISR de 1 kHz).
+    fn on_1khz_tick_isr(&mut self) -> u64;
+}
+
+/// Sensor físico de E-stop e acionamento da bobina do contator de segurança (`CG-5`).
+pub trait EStopContactorRelay {
+    /// Lê a linha física de entrada de E-stop (circuito fail-safe ativo-baixo).
+    fn read_estop_input(&self) -> HardwareEStopState;
+
+    /// Energiza ou desenergiza a bobina do contator físico de segurança.
+    ///
+    /// Intertravamento de hardware: energizar DEVE ser recusado enquanto E-stop estiver acionado.
+    fn set_contactor_energized(&mut self, energized: bool);
+
+    /// Observa se a bobina do contator físico está energizada.
+    fn is_contactor_energized(&self) -> bool;
+
+    /// Aciona o latch físico de E-stop (interrupção `EXTI` ou botoeira física).
+    fn latch_hardware_estop(&mut self);
+
+    /// Rearme por chave física externa (nunca exposto no barramento CAN FD / EtherCAT).
+    fn physical_key_reset(&mut self);
+}
+
+/// Setor de flash não volátil para preservar os registros de falha mais antigos (`CG-6`).
+pub trait NonVolatileFlash<T: Copy> {
+    /// Persiste um registro de falha em flash sem sobrescrever registros antigos não drenados.
+    fn persist_oldest_fault(&mut self, record: T) -> Result<(), ()>;
+
+    /// Quantidade de registros preservados em flash não volátil.
+    fn preserved_count(&self) -> usize;
+
+    /// Lê um registro preservado pelo índice.
+    fn read_preserved(&self, index: usize) -> Option<T>;
+}
+
+/// Estado físico do freio mecânico SBC (Safe Brake Control).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BrakeState {
+    /// Freio liberado: atuação permitida se demais verificações aprovarem.
+    Released = 0,
+    /// Freio engajado mecanicamente: bloqueia emissão de `ADMIT`.
+    Engaged = 1,
+    /// Falha de feedback/bobina do freio SBC: fail-closed obrigatório.
+    Faulted = 2,
+}
+
+/// Erro retornado pelo driver de freio físico SBC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BrakeDriverError {
+    /// Falha de acionamento ou leitura de feedback da bobina do freio SBC.
+    HardwareFault = 1,
+    /// Operação bloqueada porque o intertravamento físico de E-stop está ativo.
+    EStopInterlockActive = 2,
+}
+
+/// Driver de controle físico dos freios mecânicos SBC (`Safe Brake Control`).
+pub trait SbcBrakeDriver {
+    /// Engaja imediatamente os freios mecânicos SBC.
+    fn engage_brakes(&mut self) -> Result<(), BrakeDriverError>;
+
+    /// Libera os freios mecânicos SBC (proibido se o E-stop físico estiver ativo).
+    fn release_brakes(&mut self) -> Result<(), BrakeDriverError>;
+
+    /// Lê o estado físico atual do freio SBC.
+    fn brake_state(&self) -> BrakeState;
+}
+
+/// Topologia do atuador articular conforme ADR-001.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ActuatorTopology {
+    /// Quasi-Direct Drive: canal primário = corrente do motor; canal secundário = extensômetro de torque articular.
+    Qdd = 0,
+    /// Series Elastic Actuator: canal primário = deflexão de mola; canal secundário = corrente do motor.
+    Sea = 1,
+}
+
+/// Origem física de um canal de leitura de torque (ADR-001).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TorqueChannelKind {
+    /// Torque estimado por corrente de fase do motor.
+    MotorCurrent = 0,
+    /// Torque medido por extensômetro articular independente.
+    JointStrainGauge = 1,
+    /// Torque medido por deflexão de elemento elástico (SEA).
+    SpringDeflection = 2,
+    /// Leitura derivada apenas de encoder de posição — rejeitada por ADR-001.
+    PositionEncoderOnly = 3,
+}
+
+/// Leitura física individual de um canal de torque.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TorqueChannelReading {
+    pub kind: TorqueChannelKind,
+    pub torque_nm: f64,
+    pub raw_adc_counts: i32,
+    pub valid: bool,
+}
+
+/// Amostra de torque em canal duplo independente por junta (ADR-001).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DualChannelTorqueSample {
+    pub joint_index: u8,
+    pub topology: ActuatorTopology,
+    pub primary: TorqueChannelReading,
+    pub secondary: TorqueChannelReading,
+    pub sampled_at_us: u64,
+}
+
+impl DualChannelTorqueSample {
+    /// Constrói uma amostra QDD nominal (corrente do motor + extensômetro articular).
+    pub const fn new_qdd(
+        joint_index: u8,
+        primary_nm: f64,
+        primary_raw_adc: i32,
+        secondary_nm: f64,
+        secondary_raw_adc: i32,
+        sampled_at_us: u64,
+    ) -> Self {
+        Self {
+            joint_index,
+            topology: ActuatorTopology::Qdd,
+            primary: TorqueChannelReading {
+                kind: TorqueChannelKind::MotorCurrent,
+                torque_nm: primary_nm,
+                raw_adc_counts: primary_raw_adc,
+                valid: true,
+            },
+            secondary: TorqueChannelReading {
+                kind: TorqueChannelKind::JointStrainGauge,
+                torque_nm: secondary_nm,
+                raw_adc_counts: secondary_raw_adc,
+                valid: true,
+            },
+            sampled_at_us,
+        }
+    }
+
+    /// Constrói uma amostra SEA nominal (deflexão de mola + corrente do motor).
+    pub const fn new_sea(
+        joint_index: u8,
+        primary_nm: f64,
+        primary_raw_adc: i32,
+        secondary_nm: f64,
+        secondary_raw_adc: i32,
+        sampled_at_us: u64,
+    ) -> Self {
+        Self {
+            joint_index,
+            topology: ActuatorTopology::Sea,
+            primary: TorqueChannelReading {
+                kind: TorqueChannelKind::SpringDeflection,
+                torque_nm: primary_nm,
+                raw_adc_counts: primary_raw_adc,
+                valid: true,
+            },
+            secondary: TorqueChannelReading {
+                kind: TorqueChannelKind::MotorCurrent,
+                torque_nm: secondary_nm,
+                raw_adc_counts: secondary_raw_adc,
+                valid: true,
+            },
+            sampled_at_us,
+        }
+    }
+}
+
+/// Decisão emitida por [`SafetyLayer::verify`] após aprovação integral dos 7 estágios.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SafetyLayerDecision {
+    Admit = 1,
+}
+
+/// Recibo criptográfico emitido por [`SafetyLayer::verify`] antes de `ADMIT`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SafetyAdmitReceipt {
+    pub decision: SafetyLayerDecision,
+    pub receipt_hash: [u8; 32],
+    pub verified_joints: usize,
+    pub max_divergence_nm: f64,
+    pub max_sample_age_us: u64,
+    pub verified_at_us: u64,
+}
+
+/// Violação fail-closed detectada por [`SafetyLayer::verify`] na ordem estrita de 7 estágios.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SafetyLayerViolation {
+    /// Estágio 1: freio engajado/em falha ou `HardwareEStopState::Tripped`.
+    BrakeOrEStopBlocked {
+        estop: HardwareEStopState,
+        brake: BrakeState,
+    },
+    /// Estágio 2: canal primário inválido, não finito ou incompatível com ADR-001.
+    PrimaryChannelInvalid {
+        joint_index: u8,
+        kind: TorqueChannelKind,
+    },
+    /// Estágio 3: canal secundário inválido, não finito, apenas encoder ou incompatível com ADR-001.
+    SecondaryChannelInvalid {
+        joint_index: u8,
+        kind: TorqueChannelKind,
+    },
+    /// Estágio 4: divergência cruzada entre canal primário e secundário acima da tolerância.
+    CrossCheckDivergence {
+        joint_index: u8,
+        divergence_nm: f64,
+        tolerance_nm: f64,
+    },
+    /// Estágio 5: magnitude de torque acima dos `SafetyLimits` imutáveis da junta.
+    TorqueLimitExceeded {
+        joint_index: u8,
+        measured_nm: f64,
+        max_torque_nm: f64,
+    },
+    /// Estágio 6: amostra expirada além de `MAX_SAMPLE_AGE_US` (ou timestamp futuro).
+    ToctouStaleSample {
+        joint_index: u8,
+        age_us: u64,
+        max_age_us: u64,
+    },
+}
+
+impl SafetyLayerViolation {
+    /// Código legível por máquina correspondente à violação fail-closed.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::BrakeOrEStopBlocked { .. } => REJECTED_BRAKE_OR_ESTOP_BLOCKED,
+            Self::PrimaryChannelInvalid { .. } => REJECTED_PRIMARY_TORQUE_CHANNEL,
+            Self::SecondaryChannelInvalid { .. } => REJECTED_SECONDARY_TORQUE_CHANNEL,
+            Self::CrossCheckDivergence { .. } => REJECTED_TORQUE_CROSS_CHECK,
+            Self::TorqueLimitExceeded { .. } => REJECTED_TORQUE_LIMIT_EXCEEDED,
+            Self::ToctouStaleSample { .. } => REJECTED_TOCTOU_STALE_SAMPLE,
+        }
+    }
+}
+
+#[inline]
+fn abs_f64(value: f64) -> f64 {
+    if value < 0.0 {
+        -value
+    } else {
+        value
+    }
+}
+
+/// Camada unificada de verificação fail-closed de torque em canal duplo (ADR-001) para 33 juntas.
+#[derive(Debug, Clone)]
+pub struct SafetyLayer {
+    joint_limits: [SafetyLimits; DOF_COUNT],
+    cross_check_tolerance_nm: f64,
+    max_sample_age_us: u64,
+}
+
+impl SafetyLayer {
+    /// Constrói `SafetyLayer` com limites imutáveis por junta, tolerância cruzada e janela TOCTOU.
+    pub const fn new(
+        joint_limits: [SafetyLimits; DOF_COUNT],
+        cross_check_tolerance_nm: f64,
+        max_sample_age_us: u64,
+    ) -> Self {
+        Self {
+            joint_limits,
+            cross_check_tolerance_nm,
+            max_sample_age_us,
+        }
+    }
+
+    /// Constrói `SafetyLayer` com tolerância cruzada padrão e `MAX_SAMPLE_AGE_US`.
+    pub const fn with_default_thresholds(joint_limits: [SafetyLimits; DOF_COUNT]) -> Self {
+        Self::new(
+            joint_limits,
+            DEFAULT_TORQUE_CROSS_CHECK_TOLERANCE_NM,
+            MAX_SAMPLE_AGE_US,
+        )
+    }
+
+    pub const fn joint_limits(&self) -> &[SafetyLimits; DOF_COUNT] {
+        &self.joint_limits
+    }
+
+    pub const fn cross_check_tolerance_nm(&self) -> f64 {
+        self.cross_check_tolerance_nm
+    }
+
+    pub const fn max_sample_age_us(&self) -> u64 {
+        self.max_sample_age_us
+    }
+
+    /// Executa a verificação fail-closed obrigatória em 7 estágios antes de emitir `ADMIT`:
+    /// 1. Estado do freio físico e intertravamento `HardwareEStopState`.
+    /// 2. Finitude, validade e aderência ADR-001 do canal primário em todas as 33 juntas.
+    /// 3. Finitude, validade e aderência ADR-001 do canal secundário independente em todas as 33 juntas.
+    /// 4. Verificação cruzada entre canal primário e secundário em todas as 33 juntas.
+    /// 5. Validação de magnitude contra `SafetyLimits` imutáveis em todas as 33 juntas.
+    /// 6. Verificação da janela TOCTOU contra `max_sample_age_us` (`MAX_SAMPLE_AGE_US`).
+    /// 7. Cálculo determinístico do `receipt_hash` sobre as leituras físicas brutas antes de `ADMIT`.
+    pub fn verify(
+        &self,
+        brake_state: BrakeState,
+        estop_state: HardwareEStopState,
+        samples: &[DualChannelTorqueSample; DOF_COUNT],
+        now_us: u64,
+    ) -> Result<SafetyAdmitReceipt, SafetyLayerViolation> {
+        // Estágio 1: freio físico liberado e E-stop físico liberado.
+        if brake_state != BrakeState::Released || estop_state != HardwareEStopState::Released {
+            return Err(SafetyLayerViolation::BrakeOrEStopBlocked {
+                estop: estop_state,
+                brake: brake_state,
+            });
+        }
+
+        // Estágio 2: canal primário por junta (QDD => MotorCurrent, SEA => SpringDeflection).
+        for (idx, sample) in samples.iter().enumerate() {
+            let expected_primary = match sample.topology {
+                ActuatorTopology::Qdd => TorqueChannelKind::MotorCurrent,
+                ActuatorTopology::Sea => TorqueChannelKind::SpringDeflection,
+            };
+            if sample.joint_index as usize != idx
+                || !sample.primary.valid
+                || !sample.primary.torque_nm.is_finite()
+                || sample.primary.kind != expected_primary
+            {
+                return Err(SafetyLayerViolation::PrimaryChannelInvalid {
+                    joint_index: idx as u8,
+                    kind: sample.primary.kind,
+                });
+            }
+        }
+
+        // Estágio 3: canal secundário independente por junta (QDD => JointStrainGauge, SEA => MotorCurrent).
+        // Leituras apenas de encoder (`PositionEncoderOnly`) são rejeitadas explicitamente (ADR-001).
+        for (idx, sample) in samples.iter().enumerate() {
+            let expected_secondary = match sample.topology {
+                ActuatorTopology::Qdd => TorqueChannelKind::JointStrainGauge,
+                ActuatorTopology::Sea => TorqueChannelKind::MotorCurrent,
+            };
+            if !sample.secondary.valid
+                || !sample.secondary.torque_nm.is_finite()
+                || sample.secondary.kind == TorqueChannelKind::PositionEncoderOnly
+                || sample.secondary.kind != expected_secondary
+                || sample.secondary.kind == sample.primary.kind
+            {
+                return Err(SafetyLayerViolation::SecondaryChannelInvalid {
+                    joint_index: idx as u8,
+                    kind: sample.secondary.kind,
+                });
+            }
+        }
+
+        // Estágio 4: verificação cruzada entre canal primário e secundário.
+        if !self.cross_check_tolerance_nm.is_finite() || self.cross_check_tolerance_nm < 0.0 {
+            return Err(SafetyLayerViolation::CrossCheckDivergence {
+                joint_index: 0,
+                divergence_nm: f64::INFINITY,
+                tolerance_nm: self.cross_check_tolerance_nm,
+            });
+        }
+        let mut max_divergence_nm = 0.0_f64;
+        for (idx, sample) in samples.iter().enumerate() {
+            let divergence_nm = abs_f64(sample.primary.torque_nm - sample.secondary.torque_nm);
+            if !divergence_nm.is_finite() || divergence_nm > self.cross_check_tolerance_nm {
+                return Err(SafetyLayerViolation::CrossCheckDivergence {
+                    joint_index: idx as u8,
+                    divergence_nm,
+                    tolerance_nm: self.cross_check_tolerance_nm,
+                });
+            }
+            if divergence_nm > max_divergence_nm {
+                max_divergence_nm = divergence_nm;
+            }
+        }
+
+        // Estágio 5: magnitude contra SafetyLimits imutáveis por junta.
+        for (idx, sample) in samples.iter().enumerate() {
+            let max_torque_nm = self.joint_limits[idx].max_torque_nm();
+            let primary_mag = abs_f64(sample.primary.torque_nm);
+            let secondary_mag = abs_f64(sample.secondary.torque_nm);
+            let measured_nm = if primary_mag >= secondary_mag {
+                primary_mag
+            } else {
+                secondary_mag
+            };
+            if !max_torque_nm.is_finite() || max_torque_nm <= 0.0 || measured_nm > max_torque_nm {
+                return Err(SafetyLayerViolation::TorqueLimitExceeded {
+                    joint_index: idx as u8,
+                    measured_nm,
+                    max_torque_nm,
+                });
+            }
+        }
+
+        // Estágio 6: janela TOCTOU comparando idade da amostra com max_sample_age_us.
+        let mut max_observed_age_us = 0u64;
+        for (idx, sample) in samples.iter().enumerate() {
+            if sample.sampled_at_us > now_us {
+                return Err(SafetyLayerViolation::ToctouStaleSample {
+                    joint_index: idx as u8,
+                    age_us: u64::MAX,
+                    max_age_us: self.max_sample_age_us,
+                });
+            }
+            let age_us = now_us - sample.sampled_at_us;
+            if age_us > self.max_sample_age_us {
+                return Err(SafetyLayerViolation::ToctouStaleSample {
+                    joint_index: idx as u8,
+                    age_us,
+                    max_age_us: self.max_sample_age_us,
+                });
+            }
+            if age_us > max_observed_age_us {
+                max_observed_age_us = age_us;
+            }
+        }
+
+        // Estágio 7: calcular receipt_hash SHA-256 sobre todas as leituras físicas brutas antes de ADMIT.
+        let receipt_hash =
+            Self::compute_receipt_hash(brake_state, estop_state, samples, now_us);
+
+        Ok(SafetyAdmitReceipt {
+            decision: SafetyLayerDecision::Admit,
+            receipt_hash,
+            verified_joints: DOF_COUNT,
+            max_divergence_nm,
+            max_sample_age_us: max_observed_age_us,
+            verified_at_us: now_us,
+        })
+    }
+
+    fn compute_receipt_hash(
+        brake_state: BrakeState,
+        estop_state: HardwareEStopState,
+        samples: &[DualChannelTorqueSample; DOF_COUNT],
+        now_us: u64,
+    ) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(SAFETY_RECEIPT_DOMAIN);
+        hasher.update([brake_state as u8, estop_state as u8]);
+        hasher.update(now_us.to_le_bytes());
+        for sample in samples.iter() {
+            hasher.update([
+                sample.joint_index,
+                sample.topology as u8,
+                sample.primary.kind as u8,
+                sample.secondary.kind as u8,
+            ]);
+            hasher.update(sample.primary.torque_nm.to_bits().to_le_bytes());
+            hasher.update(sample.primary.raw_adc_counts.to_le_bytes());
+            hasher.update(sample.secondary.torque_nm.to_bits().to_le_bytes());
+            hasher.update(sample.secondary.raw_adc_counts.to_le_bytes());
+            hasher.update(sample.sampled_at_us.to_le_bytes());
+        }
+        let digest = hasher.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn nominal_dual_channel_samples(now_us: u64) -> [DualChannelTorqueSample; DOF_COUNT] {
+        core::array::from_fn(|i| {
+            if i < UPPER_DOF_COUNT {
+                DualChannelTorqueSample::new_qdd(i as u8, 12.0, 1200, 12.4, 1240, now_us - 200)
+            } else {
+                DualChannelTorqueSample::new_sea(i as u8, 20.0, 2000, 19.5, 1950, now_us - 150)
+            }
+        })
+    }
+
+    #[test]
+    fn safety_layer_verify_admits_valid_33dof_dual_channel_and_binds_receipt_hash() {
+        let layer = SafetyLayer::with_default_thresholds([SafetyLimits::default(); DOF_COUNT]);
+        let now_us = 10_000;
+        let samples = nominal_dual_channel_samples(now_us);
+
+        let receipt = layer
+            .verify(
+                BrakeState::Released,
+                HardwareEStopState::Released,
+                &samples,
+                now_us,
+            )
+            .expect("leituras físicas íntegras devem emitir ADMIT");
+        assert_eq!(receipt.decision, SafetyLayerDecision::Admit);
+        assert_eq!(receipt.verified_joints, DOF_COUNT);
+        assert!(receipt.max_sample_age_us <= MAX_SAMPLE_AGE_US);
+        assert_ne!(receipt.receipt_hash, [0u8; 32]);
+
+        // Alterar 1 LSB de ADC físico bruto deve alterar receipt_hash.
+        let mut altered = samples;
+        altered[7].secondary.raw_adc_counts += 1;
+        let altered_receipt = layer
+            .verify(
+                BrakeState::Released,
+                HardwareEStopState::Released,
+                &altered,
+                now_us,
+            )
+            .expect("amostra alterada ainda válida");
+        assert_ne!(receipt.receipt_hash, altered_receipt.receipt_hash);
+    }
+
+    #[test]
+    fn safety_layer_verify_enforces_strict_fail_closed_precedence_order() {
+        let layer = SafetyLayer::with_default_thresholds([SafetyLimits::default(); DOF_COUNT]);
+        let now_us = 20_000;
+
+        // Monta amostra com TODOS os erros simultâneos para provar ordem estrita 1 -> 2 -> 3 -> 4 -> 5 -> 6.
+        let mut samples = nominal_dual_channel_samples(now_us);
+        samples[0].primary.torque_nm = f64::NAN;
+        samples[1].secondary.kind = TorqueChannelKind::PositionEncoderOnly;
+        samples[2].secondary.torque_nm = 50.0; // divergência
+        samples[3].primary.torque_nm = 999.0; // limite excedido
+        samples[3].secondary.torque_nm = 999.0;
+        samples[4].sampled_at_us = now_us - MAX_SAMPLE_AGE_US - 1; // TOCTOU
+
+        // Estágio 1: freio engajado / E-stop tem precedência absoluta.
+        let err1 = layer
+            .verify(
+                BrakeState::Engaged,
+                HardwareEStopState::Released,
+                &samples,
+                now_us,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err1,
+            SafetyLayerViolation::BrakeOrEStopBlocked { .. }
+        ));
+        assert_eq!(err1.code(), REJECTED_BRAKE_OR_ESTOP_BLOCKED);
+
+        let err1_estop = layer
+            .verify(
+                BrakeState::Released,
+                HardwareEStopState::Tripped,
+                &samples,
+                now_us,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err1_estop,
+            SafetyLayerViolation::BrakeOrEStopBlocked { .. }
+        ));
+
+        // Estágio 2: com freio e E-stop liberados, falha de canal primário tem precedência sobre estágios 3..6.
+        let err2 = layer
+            .verify(
+                BrakeState::Released,
+                HardwareEStopState::Released,
+                &samples,
+                now_us,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err2,
+            SafetyLayerViolation::PrimaryChannelInvalid { joint_index: 0, .. }
+        ));
+        assert_eq!(err2.code(), REJECTED_PRIMARY_TORQUE_CHANNEL);
+
+        // Estágio 3: corrigindo primário, falha de canal secundário (encoder-only ADR-001) tem precedência sobre 4..6.
+        samples[0].primary.torque_nm = 12.0;
+        let err3 = layer
+            .verify(
+                BrakeState::Released,
+                HardwareEStopState::Released,
+                &samples,
+                now_us,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err3,
+            SafetyLayerViolation::SecondaryChannelInvalid {
+                joint_index: 1,
+                kind: TorqueChannelKind::PositionEncoderOnly
+            }
+        ));
+        assert_eq!(err3.code(), REJECTED_SECONDARY_TORQUE_CHANNEL);
+
+        // Estágio 4: corrigindo secundário, divergência cruzada tem precedência sobre 5..6.
+        samples[1].secondary.kind = TorqueChannelKind::JointStrainGauge;
+        let err4 = layer
+            .verify(
+                BrakeState::Released,
+                HardwareEStopState::Released,
+                &samples,
+                now_us,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err4,
+            SafetyLayerViolation::CrossCheckDivergence { joint_index: 2, .. }
+        ));
+        assert_eq!(err4.code(), REJECTED_TORQUE_CROSS_CHECK);
+
+        // Estágio 5: corrigindo divergência, limite imutável excedido tem precedência sobre 6.
+        samples[2].secondary.torque_nm = 12.4;
+        let err5 = layer
+            .verify(
+                BrakeState::Released,
+                HardwareEStopState::Released,
+                &samples,
+                now_us,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err5,
+            SafetyLayerViolation::TorqueLimitExceeded { joint_index: 3, .. }
+        ));
+        assert_eq!(err5.code(), REJECTED_TORQUE_LIMIT_EXCEEDED);
+
+        // Estágio 6: corrigindo limite, TOCTOU stale sample é rejeitado.
+        samples[3].primary.torque_nm = 12.0;
+        samples[3].secondary.torque_nm = 12.2;
+        let err6 = layer
+            .verify(
+                BrakeState::Released,
+                HardwareEStopState::Released,
+                &samples,
+                now_us,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err6,
+            SafetyLayerViolation::ToctouStaleSample { joint_index: 4, .. }
+        ));
+        assert_eq!(err6.code(), REJECTED_TOCTOU_STALE_SAMPLE);
+
+        // Estágio 7: corrigindo TOCTOU -> ADMIT com receipt_hash válido.
+        samples[4].sampled_at_us = now_us - 100;
+        let ok = layer
+            .verify(
+                BrakeState::Released,
+                HardwareEStopState::Released,
+                &samples,
+                now_us,
+            )
+            .expect("todos os 7 estágios aprovados");
+        assert_eq!(ok.decision, SafetyLayerDecision::Admit);
+    }
+
+    #[test]
+    fn safety_layer_rejects_adr001_mismatched_channels_for_qdd_and_sea() {
+        let layer = SafetyLayer::with_default_thresholds([SafetyLimits::default(); DOF_COUNT]);
+        let now_us = 5_000;
+
+        // SEA não pode usar extensômetro sem deflexão de mola no canal primário.
+        let mut sea_bad_primary = nominal_dual_channel_samples(now_us);
+        sea_bad_primary[20].primary.kind = TorqueChannelKind::MotorCurrent;
+        assert!(matches!(
+            layer.verify(
+                BrakeState::Released,
+                HardwareEStopState::Released,
+                &sea_bad_primary,
+                now_us
+            ),
+            Err(SafetyLayerViolation::PrimaryChannelInvalid { joint_index: 20, .. })
+        ));
+
+        // QDD não pode usar apenas corrente duplicada no canal secundário.
+        let mut qdd_dup_channel = nominal_dual_channel_samples(now_us);
+        qdd_dup_channel[5].secondary.kind = TorqueChannelKind::MotorCurrent;
+        assert!(matches!(
+            layer.verify(
+                BrakeState::Released,
+                HardwareEStopState::Released,
+                &qdd_dup_channel,
+                now_us
+            ),
+            Err(SafetyLayerViolation::SecondaryChannelInvalid { joint_index: 5, .. })
+        ));
+    }
 
     #[test]
     fn watchdog_stages_match_spec_thresholds() {

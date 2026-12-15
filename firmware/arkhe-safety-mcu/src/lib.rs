@@ -22,10 +22,16 @@ pub mod protocol;
 pub mod stm32h7;
 
 pub use arkhe_safety_core::{
-    ClampedJointCommand, ContainmentEventFrame, ContainmentEventKind, HardwareEStopState,
-    JointActuationCommand, SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlane,
-    SafetyPlane33Dof, SafetyRejection, WatchdogStage, CONTAINMENT_EVENT_FRAME_BYTES, DOF_COUNT,
-    LOWER_DOF_COUNT, REJECTED_AUTHORITY_VIOLATION, REJECTED_HARDWARE_ESTOP, UPPER_DOF_COUNT,
+    ActuatorTopology, BrakeDriverError, BrakeState, ClampedJointCommand, ContainmentEventFrame,
+    ContainmentEventKind, DualChannelTorqueSample, HardwareEStopState, JointActuationCommand,
+    SafetyAdmitReceipt, SafetyCommand, SafetyDecision, SafetyLayer, SafetyLayerDecision,
+    SafetyLayerViolation, SafetyLimits, SafetyPlane, SafetyPlane33Dof, SafetyRejection,
+    SbcBrakeDriver, TorqueChannelKind, TorqueChannelReading, WatchdogStage,
+    CONTAINMENT_EVENT_FRAME_BYTES, DEFAULT_TORQUE_CROSS_CHECK_TOLERANCE_NM, DOF_COUNT,
+    LOWER_DOF_COUNT, MAX_SAMPLE_AGE_US, REJECTED_AUTHORITY_VIOLATION,
+    REJECTED_BRAKE_OR_ESTOP_BLOCKED, REJECTED_HARDWARE_ESTOP, REJECTED_PRIMARY_TORQUE_CHANNEL,
+    REJECTED_SECONDARY_TORQUE_CHANNEL, REJECTED_TOCTOU_STALE_SAMPLE, REJECTED_TORQUE_CROSS_CHECK,
+    REJECTED_TORQUE_LIMIT_EXCEEDED, SAFETY_RECEIPT_DOMAIN, UPPER_DOF_COUNT,
     WATCHDOG_ACTIVE_STOP_MS, WATCHDOG_DE_ENERGIZED_MS, WATCHDOG_GUIDED_FALLING_MS,
 };
 pub use controller::{
@@ -38,3 +44,66 @@ pub use protocol::{
     PROCEED_TOKEN_DOMAIN, RECEIPT_SIGNING_DOMAIN,
 };
 pub use stm32h7::{Stm32h7ContactorGpio, Stm32h7FlashSector, Stm32h7Tim2Timer};
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    struct MockSbcBrake {
+        state: BrakeState,
+        estop: HardwareEStopState,
+    }
+
+    impl SbcBrakeDriver for MockSbcBrake {
+        fn engage_brakes(&mut self) -> Result<(), BrakeDriverError> {
+            self.state = BrakeState::Engaged;
+            Ok(())
+        }
+
+        fn release_brakes(&mut self) -> Result<(), BrakeDriverError> {
+            if self.estop == HardwareEStopState::Tripped {
+                self.state = BrakeState::Engaged;
+                return Err(BrakeDriverError::EStopInterlockActive);
+            }
+            self.state = BrakeState::Released;
+            Ok(())
+        }
+
+        fn brake_state(&self) -> BrakeState {
+            self.state
+        }
+    }
+
+    #[test]
+    fn mcu_contract_enforces_adr001_toctou_and_sbc_brake_interlock() {
+        let mut brake = MockSbcBrake {
+            state: BrakeState::Engaged,
+            estop: HardwareEStopState::Released,
+        };
+        let layer = SafetyLayer::with_default_thresholds([SafetyLimits::default(); DOF_COUNT]);
+        let now_us = 15_000;
+        let mut samples = core::array::from_fn(|i| {
+            DualChannelTorqueSample::new_qdd(i as u8, 10.0, 1000, 10.2, 1020, now_us - 100)
+        });
+
+        // Freio engajado bloqueia ADMIT.
+        assert!(matches!(
+            layer.verify(brake.brake_state(), brake.estop, &samples, now_us),
+            Err(SafetyLayerViolation::BrakeOrEStopBlocked { .. })
+        ));
+
+        // Liberação do freio permite ADMIT com receipt_hash determinístico.
+        brake.release_brakes().expect("release");
+        let admit = layer
+            .verify(brake.brake_state(), brake.estop, &samples, now_us)
+            .expect("ADMIT");
+        assert_eq!(admit.decision, SafetyLayerDecision::Admit);
+
+        // Violação TOCTOU bloqueia ADMIT.
+        samples[12].sampled_at_us = now_us - MAX_SAMPLE_AGE_US - 50;
+        assert!(matches!(
+            layer.verify(brake.brake_state(), brake.estop, &samples, now_us),
+            Err(SafetyLayerViolation::ToctouStaleSample { joint_index: 12, .. })
+        ));
+    }
+}
