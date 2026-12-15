@@ -540,21 +540,14 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ChainError> 
     use std::io::Write;
 
     let tmp = path.with_extension("arkhe-tmp");
-    let abs_tmp = if tmp.is_absolute() {
-        tmp
-    } else {
-        std::env::current_dir()
-            .map_err(|_| ChainError::Snapshot)?
-            .join(&tmp)
-    };
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&abs_tmp)
+        .open(&tmp)
         .map_err(|_| ChainError::Snapshot)?;
     // Own and clean up only the temporary path created by this call. An
     // existing path is refused, including a stale file or a symbolic link.
-    let temporary = tempfile::TempPath::from_path(abs_tmp);
+    let temporary = tempfile::TempPath::try_from_path(tmp).map_err(|_| ChainError::Snapshot)?;
     file.write_all(bytes).map_err(|_| ChainError::Snapshot)?;
     file.sync_all().map_err(|_| ChainError::Snapshot)?;
     drop(file);
