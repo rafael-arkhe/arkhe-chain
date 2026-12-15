@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use arkhe_cognition_sdk::{work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
+use arkhe_metacognition::{AccessMarker, BroadcastEvent, BroadcastToMetacognition};
 
 pub mod budget_pco;
 pub mod eval_learning;
@@ -20,6 +21,28 @@ pub struct PlanStep {
 pub struct Plan {
     pub steps: Vec<PlanStep>,
     pub plan_digest: Digest32,
+}
+
+/// Propaga uma proposta de plano (`Plan`) pelo ponto de acoplamento ablatável
+/// [`BroadcastToMetacognition`] (protocolo ACAL — PR 1).
+///
+/// Mantém aderência estrita ao ADR-001: esta função não concede autoridade de
+/// execução ou assinatura; apenas encaminha o evento de broadcast para
+/// monitoramento metacognitivo.
+pub fn broadcast_plan_to_metacognition<M: BroadcastToMetacognition>(
+    plan: &Plan,
+    monitor: &mut M,
+    salience_bps: u16,
+    noise_level: f64,
+) -> Option<AccessMarker> {
+    let event = BroadcastEvent {
+        broadcast_id: plan.plan_digest,
+        source_module: "arkhe-agent".into(),
+        salience_bps,
+        noise_level,
+        evidence_refs: vec![plan.plan_digest],
+    };
+    monitor.on_broadcast(&event)
 }
 
 pub fn plan(intent: &WorkIntent, steps: Vec<PlanStep>) -> (Plan, WorkerExecutionRecord) {

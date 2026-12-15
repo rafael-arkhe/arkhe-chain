@@ -368,8 +368,11 @@ impl<
                 };
                 let now_ms = self.timer.uptime_ms();
                 if token.intent_digest != frame.intent_digest
-                    || now_ms >= token.expires_at_ms
-                    || !token.verify(&self.governance_verifying_key, now_ms, &mut self.nonce_guard)
+                    || !token.verify(
+                        &self.governance_verifying_key,
+                        now_ms,
+                        &mut self.nonce_guard,
+                    )
                 {
                     return Err(McuCommandError::InvalidProceedToken);
                 }
