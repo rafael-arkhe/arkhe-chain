@@ -62,9 +62,11 @@ ovb_pqc_workspace = "crates"
 [repositories.quadratic-agi]
 repo = "rafael-arkhe/quadratic-agi"
 license = "MIT"
-role = "Fonte canônica para pesquisa, especificações de protocolo, o workspace P2P arkhe-agi-p2p (crates e serviços P2P) e relayers/clientes off-chain Juno (anchor_relayer.py, cliente MCP de skill-registry e leitor de agent-registry)"
+role = "Fonte canônica para pesquisa, especificações de protocolo, o workspace P2P arkhe-agi-p2p (crates e serviços P2P), o copiloto Python AGI-N1 (agi_core.copilot) e relayers/clientes off-chain Juno (anchor_relayer.py, cliente MCP de skill-registry e leitor de agent-registry)"
 min_rev = "89672b72812b61ccf448be803fd37f4984484ef6"
 p2p_workspace = "arkhe-agi-p2p"
+agi_n1_copilot_python_path = "packages/agi-core/src/agi_core/copilot"
+agi_n1_copilot_forbidden_modules = ["agi_n1_copilot"]
 juno_offchain_components = [
     "anchor_relayer.py",
     "mcp-skill-registry-client",
@@ -286,6 +288,21 @@ ci_workflow = ".github/workflows/cosmwasm-contracts.yml"
 path = "contracts/cosmwasm/xclock-heartbeat-supervisor"
 reason = "Contrato CosmWasm isolado supervisor Juno x/clock v2 com Cargo.lock próprio"
 ci_workflow = ".github/workflows/cosmwasm-contracts.yml"
+
+[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
+path = "contracts/agievm/stylus-ed25519"
+reason = "Contrato Arbitrum Stylus isolado verificador Ed25519 (AGIEVM Stage 2) excluído do workspace raiz"
+ci_workflow = ".github/workflows/agievm-contracts.yml"
+
+[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
+path = "contracts/agievm/stylus/p256-verifier"
+reason = "Contrato Arbitrum Stylus isolado verificador secp256r1/P-256 (AGIEVM Stage 3) excluído do workspace raiz"
+ci_workflow = ".github/workflows/agievm-contracts.yml"
+
+[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
+path = "contracts/agievm/stylus-metacognitive-gate"
+reason = "Coprocessador Arbitrum Stylus isolado MetacognitiveGate (Ed25519 e ponto fixo) excluído do workspace raiz"
+ci_workflow = ".github/workflows/agievm-contracts.yml"
 
 [workspaces."rafael-arkhe/arkhe"]
 root = "."
