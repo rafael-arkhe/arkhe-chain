@@ -1,4 +1,4 @@
-name: AGI-N1 Stage 0 Contracts & Copilot (Foundry + Python)
+name: AGI-N1 Stage 0 Contracts (Foundry)
 
 on:
   pull_request:
@@ -14,10 +14,6 @@ on:
       - 'contracts/agievm/src/ReasonCodes.sol'
       - 'contracts/agievm/src/SafetyPlane.sol'
       - 'contracts/agievm/src/WormGraphReceiptAnchor.sol'
-      - 'cognition/arkhe-runtime/pyproject.toml'
-      - 'cognition/arkhe-runtime/arkhe_runtime/action_gate_client.py'
-      - 'cognition/arkhe-runtime/arkhe_runtime/agi_n1_copilot/**'
-      - 'cognition/arkhe-runtime/tests/test_agi_n1_copilot.py'
       - '.gitmodules'
       - '.github/actions/setup-foundry/**'
       - '.github/workflows/agi-n1-stage0.yml'
@@ -36,10 +32,6 @@ on:
       - 'contracts/agievm/src/ReasonCodes.sol'
       - 'contracts/agievm/src/SafetyPlane.sol'
       - 'contracts/agievm/src/WormGraphReceiptAnchor.sol'
-      - 'cognition/arkhe-runtime/pyproject.toml'
-      - 'cognition/arkhe-runtime/arkhe_runtime/action_gate_client.py'
-      - 'cognition/arkhe-runtime/arkhe_runtime/agi_n1_copilot/**'
-      - 'cognition/arkhe-runtime/tests/test_agi_n1_copilot.py'
       - '.gitmodules'
       - '.github/actions/setup-foundry/**'
       - '.github/workflows/agi-n1-stage0.yml'
