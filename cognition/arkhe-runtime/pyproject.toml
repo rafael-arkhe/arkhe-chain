@@ -20,6 +20,3 @@ agi-n1 = ["eth-account>=0.11.0"]
 [tool.setuptools.packages.find]
 include = ["arkhe_runtime*"]
 
-[tool.setuptools.package-data]
-arkhe_runtime = ["agi_n1_copilot/abi/*.json"]
-
