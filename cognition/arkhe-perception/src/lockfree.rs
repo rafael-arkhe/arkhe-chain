@@ -38,12 +38,14 @@ impl<const WORDS: usize> AtomicSlot<WORDS> {
     #[inline]
     fn write(&self, words: &[u64; WORDS]) {
         let prev = self.seq.load(Ordering::Relaxed);
-        // Marca o slot como em escrita (sequência ímpar).
-        self.seq.store(prev.wrapping_add(1), Ordering::Release);
+        // Marca o slot como em escrita (sequência ímpar) antes das escritas de payload.
+        self.seq.store(prev.wrapping_add(1), Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
         for (dst, &src) in self.data.iter().zip(words.iter()) {
             dst.store(src, Ordering::Relaxed);
         }
-        // Publica o slot consistente (sequência par).
+        // Garante visibilidade do payload em ARM64 antes de publicar a sequência par.
+        std::sync::atomic::fence(Ordering::Release);
         self.seq.store(prev.wrapping_add(2), Ordering::Release);
     }
 
@@ -59,7 +61,7 @@ impl<const WORDS: usize> AtomicSlot<WORDS> {
         }
         // Barreira Acquire garantindo que as leituras ocorreram antes da verificação final.
         std::sync::atomic::fence(Ordering::Acquire);
-        let s2 = self.seq.load(Ordering::Acquire);
+        let s2 = self.seq.load(Ordering::Relaxed);
         if s1 == s2 {
             Some(out)
         } else {
@@ -214,8 +216,18 @@ impl<const CAP: usize, const WORDS: usize> McuStateRing<CAP, WORDS> {
                     return Some(T::from_words(&words));
                 }
             } else {
-                // Não descarta pacote válido em trânsito durante escrita concorrente.
-                std::hint::spin_loop();
+                // Só avança read_idx quando write_idx - r >= CAP confirmar sobrescrita real.
+                let current_w = self.write_idx.load(Ordering::Acquire);
+                if current_w.wrapping_sub(r) >= CAP as u64 {
+                    let _ = self.read_idx.compare_exchange(
+                        r,
+                        r.wrapping_add(1),
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    );
+                } else {
+                    std::hint::spin_loop();
+                }
             }
         }
     }

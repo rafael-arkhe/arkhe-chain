@@ -461,8 +461,8 @@ fn run_proprioceptive_loop(
         let after_ns = shared.clock.now_ns();
         if next_deadline_ns > after_ns {
             let remaining_ns = next_deadline_ns - after_ns;
-            if remaining_ns > 250_000 {
-                std::thread::sleep(std::time::Duration::from_nanos(remaining_ns - 150_000));
+            if remaining_ns > 550_000 {
+                std::thread::sleep(std::time::Duration::from_nanos(remaining_ns - 500_000));
             }
             while shared.running.load(Ordering::Acquire) && shared.clock.now_ns() < next_deadline_ns
             {

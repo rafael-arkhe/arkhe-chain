@@ -11,8 +11,9 @@ use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::Mutex;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{mpsc, Mutex};
+use std::time::Duration;
 
 /// Capacidade fixa do mapa de obstáculos publicado no barramento lock-free.
 pub const MAX_OBSTACLES: usize = 16;
@@ -542,9 +543,16 @@ impl Default for TensorRtYoloV8Config {
 }
 
 struct WorkerProcessHandle {
-    _child: Child,
+    child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    rx: mpsc::Receiver<Result<Option<String>, String>>,
+}
+
+impl Drop for WorkerProcessHandle {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 /// Backend TensorRT YOLOv8 + disparidade estéreo GPU executado em worker isolado no Jetson Orin.
@@ -635,13 +643,42 @@ impl TensorRtYoloV8GpuStereoBackend {
             VisionBackendError::HardwareUnavailable("stdin indisponível no worker GPU".into())
         })?;
         let stdout = child.stdout.take().ok_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
             VisionBackendError::HardwareUnavailable("stdout indisponível no worker GPU".into())
         })?;
-        *slot = Some(WorkerProcessHandle {
-            _child: child,
-            stdin,
-            stdout: BufReader::new(stdout),
-        });
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("arkhe-trt-ipc-reader".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => {
+                            let _ = tx.send(Ok(None));
+                            break;
+                        }
+                        Ok(_) => {
+                            if tx.send(Ok(Some(line))).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(err.to_string()));
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|err| {
+                let _ = child.kill();
+                let _ = child.wait();
+                VisionBackendError::HardwareUnavailable(format!(
+                    "falha ao iniciar thread leitora IPC do worker GPU: {err}"
+                ))
+            })?;
+        *slot = Some(WorkerProcessHandle { child, stdin, rx });
         Ok(())
     }
 }
@@ -694,26 +731,34 @@ impl VisionBackend for TensorRtYoloV8GpuStereoBackend {
             )));
         }
 
-        let mut line = String::new();
-        let read_res = {
+        let timeout = Duration::from_millis(self.config.ipc_timeout_ms.max(1));
+        let recv_res = {
             let handle = guard.as_mut().expect("worker inicializado");
-            handle.stdout.read_line(&mut line)
+            handle.rx.recv_timeout(timeout)
         };
-        let read_bytes = match read_res {
-            Ok(n) => n,
-            Err(err) => {
+        let line = match recv_res {
+            Ok(Ok(Some(line))) => line,
+            Ok(Ok(None)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                *guard = None;
+                return Err(VisionBackendError::HardwareUnavailable(
+                    "worker TensorRT/GPU encerrou inesperadamente (TensorRT/CUDA ausente ou erro de inicialização)".into(),
+                ));
+            }
+            Ok(Err(err)) => {
                 *guard = None;
                 return Err(VisionBackendError::InferenceFailed(format!(
                     "falha ao ler resposta do worker GPU: {err}"
                 )));
             }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Encerra (kill + wait via Drop) o worker travado para reinício limpo no próximo quadro.
+                *guard = None;
+                return Err(VisionBackendError::InferenceFailed(format!(
+                    "timeout IPC ({} ms) aguardando resposta do worker TensorRT/GPU; worker encerrado para reinício",
+                    self.config.ipc_timeout_ms
+                )));
+            }
         };
-        if read_bytes == 0 {
-            *guard = None;
-            return Err(VisionBackendError::HardwareUnavailable(
-                "worker TensorRT/GPU encerrou inesperadamente (TensorRT/CUDA ausente ou erro de inicialização)".into(),
-            ));
-        }
 
         let resp: WorkerResponse = serde_json::from_str(&line).map_err(|err| {
             VisionBackendError::InferenceFailed(format!(
@@ -953,6 +998,12 @@ impl VisionPipeline {
     ) -> Result<VisionSnapshot, VisionBackendError> {
         let start_ns = clock.now_ns();
         let output = self.backend.infer(frame)?;
+        if self.backend.is_hardware_accelerated() && !output.hardware_accelerated {
+            return Err(VisionBackendError::HardwareUnavailable(
+                "worker retornou hardware_accelerated=false em pipeline acelerado por hardware"
+                    .into(),
+            ));
+        }
 
         let mut obstacles = [Obstacle::default(); MAX_OBSTACLES];
         let mut count = 0usize;
@@ -978,7 +1029,7 @@ impl VisionPipeline {
             pipeline_latency_ns: processed_at_ns.saturating_sub(start_ns),
             obstacle_count: count as u32,
             camera_online: true,
-            hardware_accelerated: false,
+            hardware_accelerated: output.hardware_accelerated,
             nearest_obstacle_distance_m: nearest,
             obstacles,
         })
