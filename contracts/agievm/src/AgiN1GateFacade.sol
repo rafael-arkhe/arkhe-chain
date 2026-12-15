@@ -187,10 +187,18 @@ contract AgiN1GateFacade {
         returns (FacadeDecision memory decision)
     {
         // ---------------------------------------------------------------------
-        // G1: Assinatura via ISignatureVerifier + resolução exata no ModelRegistry
+        // G1: Signatário autorizado, nonce monotônico, assinatura e ModelRegistry
         // ---------------------------------------------------------------------
         if (address(signatureVerifier).code.length == 0) {
             return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, "");
+        }
+
+        bytes32 signerKey = computeSignerKey(proposal.signatureScheme, proposal.pubkey);
+        if (!authorizedSigners[signerKey]) {
+            return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_UNAUTHORIZED_SIGNER, "");
+        }
+        if (proposal.nonce <= lastNonce[signerKey]) {
+            return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_REPLAY_NONCE, "");
         }
 
         bytes32 digest = computeSigningDigest(proposal);
@@ -207,7 +215,9 @@ contract AgiN1GateFacade {
             return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, "");
         }
 
-        if (!_isValidExactVersion(proposal.modelVersion)) {
+        lastNonce[signerKey] = proposal.nonce;
+
+        if (bytes(proposal.modelName).length == 0 || !_isValidExactVersion(proposal.modelVersion)) {
             return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INVALID_SIGNATURE, "");
         }
 
@@ -215,9 +225,45 @@ contract AgiN1GateFacade {
             return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, "");
         }
 
+        address resolvedModelAddr;
         try modelRegistry.resolve(proposal.modelId) returns (address modelAddr) {
             if (modelAddr == address(0)) {
                 return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_UNKNOWN_MODEL, "");
+            }
+            resolvedModelAddr = modelAddr;
+        } catch {
+            return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, "");
+        }
+
+        try modelRegistry.getVersionRecord(proposal.modelName, proposal.modelVersion) returns (
+            ModelRegistry.VersionRecord memory versionRecord
+        ) {
+            if (versionRecord.registered) {
+                try modelRegistry.computeModelId(proposal.modelName, proposal.modelVersion) returns (
+                    bytes32 expectedModelId
+                ) {
+                    if (expectedModelId != proposal.modelId) {
+                        return
+                            _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_UNKNOWN_MODEL, "");
+                    }
+                } catch {
+                    return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, "");
+                }
+
+                try modelRegistry.resolveVersion(proposal.modelName, proposal.modelVersion) returns (
+                    address versionAddr, string memory resolvedVersion, bool
+                ) {
+                    if (
+                        versionAddr == address(0) || versionAddr != resolvedModelAddr
+                            || keccak256(bytes(resolvedVersion)) != keccak256(bytes(proposal.modelVersion))
+                    ) {
+                        return _finalize(
+                            proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_UNKNOWN_MODEL, ""
+                        );
+                    }
+                } catch {
+                    return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, "");
+                }
             }
         } catch {
             return _finalize(proposal, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, "");
