@@ -183,22 +183,26 @@ pub fn verify_ml_dsa_65(
     }
 }
 
-/// Verify an `AKG-MMR-v2` BLAKE3 MMR inclusion proof offline; anchoring transport is not an authority.
-#[wasm_bindgen]
-pub fn verify_mmr(leaf: &[u8], proof_json: &str, root: &[u8]) -> Result<bool, JsValue> {
+fn verify_mmr_inner(leaf: &[u8], proof_json: &str, root: &[u8]) -> Result<bool, String> {
     if proof_json.len() > 65_536 {
-        return Err(JsValue::from_str("MMR proof JSON too large"));
+        return Err("MMR proof JSON too large".to_string());
     }
     let proof: arkhe_verify_core::mmr::InclusionProof =
-        serde_json::from_str(proof_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        serde_json::from_str(proof_json).map_err(|e| e.to_string())?;
     let root: [u8; 32] = root
         .try_into()
-        .map_err(|_| JsValue::from_str("root must be 32 bytes"))?;
+        .map_err(|_| "root must be 32 bytes".to_string())?;
     match arkhe_verify_core::mmr::verify_inclusion_proof_bytes_checked(leaf, &proof, &root) {
         Ok(()) => Ok(true),
         Err(arkhe_verify_core::mmr::MmrError::RootMismatch) => Ok(false),
-        Err(e) => Err(JsValue::from_str(&e.to_string())),
+        Err(e) => Err(e.to_string()),
     }
+}
+
+/// Verify an `AKG-MMR-v2` BLAKE3 MMR inclusion proof offline; anchoring transport is not an authority.
+#[wasm_bindgen]
+pub fn verify_mmr(leaf: &[u8], proof_json: &str, root: &[u8]) -> Result<bool, JsValue> {
+    verify_mmr_inner(leaf, proof_json, root).map_err(|e| JsValue::from_str(&e))
 }
 
 /// Verify an `AKG-MMR-v2` M-to-N consistency proof offline.
@@ -265,7 +269,39 @@ pub fn verify_gov_lifecycle(
 
 #[cfg(test)]
 mod tests {
-    use super::decode_non_empty_fips204_context;
+    use super::{decode_non_empty_fips204_context, verify_mmr_inner};
+
+    #[test]
+    fn verify_mmr_accepts_akg_mmr_v2_and_rejects_v1_fail_closed() {
+        let mut mmr = arkhe_verify_core::mmr::Mmr::new();
+        let leaves: Vec<[u8; 32]> = (1u8..=5)
+            .map(|i| {
+                let mut l = [0u8; 32];
+                l[31] = i;
+                mmr.append(l);
+                l
+            })
+            .collect();
+        let root = mmr.root();
+        let proof = mmr.generate_proof(2).expect("proof");
+        let proof_json = serde_json::to_string(&proof).expect("serialize");
+
+        assert_eq!(verify_mmr_inner(&leaves[2], &proof_json, &root), Ok(true));
+
+        let mut bad_root = root;
+        bad_root[0] ^= 0xff;
+        assert_eq!(
+            verify_mmr_inner(&leaves[2], &proof_json, &bad_root),
+            Ok(false)
+        );
+
+        let zero = [0u8; 32];
+        let v1_json = serde_json::json!([
+            {"kind": "node", "direction": "left", "hash": zero}
+        ])
+        .to_string();
+        assert!(verify_mmr_inner(&leaves[2], &v1_json, &root).is_err());
+    }
 
     #[test]
     fn rejects_empty_fips204_context_hex() {

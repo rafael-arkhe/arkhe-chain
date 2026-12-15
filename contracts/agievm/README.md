@@ -112,15 +112,15 @@ Os hashes abaixo correspondem aos 7 contratos exportados em `contracts/agievm/ab
 | --- | --- | --- | --- |
 | `ActionGate` | `ActionGate.json` | `47e5e80608c5286274aeca4c387f64f0128587c774cfc1378665f84ea56a4843` | `36109499178d83e7a438ffc3282bacd23e1a819d5561284f4a560b73ebea6a17` |
 | `AegisPolicyRegistry` | `AegisPolicyRegistry.json` | `183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece` | `45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1` |
-| `AgiN1GateFacade` | `AgiN1GateFacade.json` | `89c4e675576d1c4bf65ad64ccc152f9314ce2f353c14ff27f597937f5850f18d` | `0b38107f3cddba2c1793b25f6632b9f903e9aa1d68f6e63d744b31065ff8226c` |
+| `AgiN1GateFacade` | `AgiN1GateFacade.json` | `895e4b3e10bb1c1733ab5c62b32e455506484d49488c06edb289b7ebc7ade29b` | `5f123ba80f16c53594d0f92f5f097b517393cd0f38f39ac496f3ce354cd3f5c4` |
 | `Bls12381VerifierAdapter` | `Bls12381VerifierAdapter.json` | `1a1967617144db1a82f9db53fd21d9c0dfca6dad514ecedc45d0b44d7da34bce` | `a3b7b4ea234513c250a968766ca167e72598461003493c4f241c6e9ebefacada` |
 | `Bn254Groth16Adapter` | `Bn254Groth16Adapter.json` | `e937322e9c66dfd8a9dd1d86b80c933ca4d8a507aee1cbdf29ad8aa05a841c55` | `1640ac86350a334a8ddd3a4c3054c4343e857a2d3b09376e2bc8ca3e30915b35` |
 | `IChatModel` | `IChatModel.json` | `e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b` | `8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b` |
 | `MetacognitiveGate` | `MetacognitiveGate.json` | `de3b7df1a2a892be9aba66ed97bc5d7f0364927fd0f2a31796beafaeb839b7de` | `2b29d8a5ed08443588f0c593404f3419fe094a329e1ca6167b91f164a4a62ec9` |
-| `ModelRegistry` | `ModelRegistry.json` | `0c2e4916d24842a787ecc7f6899c1c8168ad5c59dea67af509073505387febef` | `f801ed93e8adfe1d3cdd2172e0f74f420d3a4b5a807488c70b73c854b1769770` |
+| `ModelRegistry` | `ModelRegistry.json` | `86fd4db5d2597f22318d093ccf664143857064cf33f0b1377339b17e3c2de84b` | `5c8dd9b5b1479b4f78cccef368079aa7098f306e24ae0a015020b0285d7bc0c4` |
 | `PqStarkVerifierAdapter` | `PqStarkVerifierAdapter.json` | `b301402789395f22d3700fc92d4db6855f58aab524289a4adc5748bf127460bf` | `3c1befa11736bd34e820eb1c01fcce3bafb5bfaf510e4dec1681f1c0a1247ad6` |
 | `ProofSchemeRouter` | `ProofSchemeRouter.json` | `d3133ee5a48dc1d126e62daf13161d71c0978119fd836834cb1ac7fef3030cb5` | `dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96` |
-| `SafetyPlane` | `SafetyPlane.json` | `ba354180994d42744a1bd55f08b6ed98ca39e925e5427153634d24fe1d2eea44` | `4b20d0c632f553b7363dc0bbd09696f73f410aa9cd5e9e07d29585879f6f4255` |
+| `SafetyPlane` | `SafetyPlane.json` | `183b94c9e702f74c4b618747071f88aee439cb5115ce6062d8184d6562badde9` | `f68182972bf38c8f21af199cf6b8a288bbf29a81139b561b07e1dd571eb6f2a0` |
 | `Uni7BridgeReceiver` | `Uni7BridgeReceiver.json` | `a3fb75bba8fc4c1ae2a7d045e07a202065b6c62b18e1ff017c075456a560f5ce` | `7ad077b1602b66cce581c2d4c611af22993cd967259b69aa7466207f21503a7f` |
 | `WavsSgxTeeVerifier` | `WavsSgxTeeVerifier.json` | `596939eb873205934238f804af9c6c90bdbf65892cf0f2c181a98fad94390ac4` | `ddb03f6235a889869c10f719c1154b08bf94ae6d4b0406e696029e2c8b8fe32e` |
 <!-- END:AGIEVM_ABI_HASHES -->

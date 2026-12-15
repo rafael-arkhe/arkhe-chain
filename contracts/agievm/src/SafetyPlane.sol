@@ -44,6 +44,32 @@ contract SafetyPlane is ISafetyPlane {
     );
     event RequireRegisteredClaimUpdated(bool required);
 
+    event ConsentScopeRegistered(
+        bytes32 indexed scope, bool active, bool allowsPii, uint64 expiresAt, bytes32 purposeHash
+    );
+    event ConsentScopeRevoked(bytes32 indexed scope, address indexed guardian);
+    event ProhibitedPiiScopeUpdated(bytes32 indexed scope, bool prohibited);
+    event StrictConsentRegistryUpdated(bool enabled);
+
+    struct ConsentScopePolicy {
+        bool registered;
+        bool active;
+        bool allowsPii;
+        uint64 expiresAt;
+        bytes32 purposeHash;
+    }
+
+    bytes32 public constant VETO_REASON_RAW_PII_IN_PAYLOAD = keccak256("RAW_PII_IN_PAYLOAD");
+    bytes32 public constant VETO_REASON_CONSENT_SCOPE_MISSING = keccak256("CONSENT_SCOPE_MISSING");
+    bytes32 public constant VETO_REASON_CONSENT_SCOPE_INVALID = keccak256("CONSENT_SCOPE_INVALID");
+    bytes32 public constant VETO_REASON_CONSENT_SCOPE_EXPIRED = keccak256("CONSENT_SCOPE_EXPIRED");
+    bytes32 public constant VETO_REASON_CONSENT_SCOPE_INCOMPATIBLE = keccak256("CONSENT_SCOPE_INCOMPATIBLE");
+    bytes32 public constant VETO_REASON_PII_WITHOUT_CONSENT = keccak256("PII_WITHOUT_CONSENT");
+    bytes32 public constant VETO_REASON_PROHIBITED_PII_SCOPE = keccak256("PROHIBITED_PII_SCOPE");
+    bytes32 public constant VETO_REASON_UNSANITIZED_PII = keccak256("UNSANITIZED_PII");
+    bytes32 public constant VETO_REASON_MISSING_HUMAN_OVERSIGHT = keccak256("MISSING_HUMAN_OVERSIGHT");
+    bytes32 public constant VETO_REASON_MISSING_REGULATORY_TRAIL = keccak256("MISSING_REGULATORY_TRAIL");
+
     event SafetyVetoRecorded(
         bytes32 indexed proposalHash,
         bytes32 indexed modelId,
@@ -86,6 +112,11 @@ contract SafetyPlane is ISafetyPlane {
     uint64 public lastHeartbeatBlockHeight;
     bytes32 public lastHeartbeatProofHash;
     address public heartbeatRelayer;
+
+    // Governança de conformidade M6 (LGPD, consent_scope, guarda de PII e Decreto 13.135/2026).
+    bool public strictConsentRegistry;
+    mapping(bytes32 => ConsentScopePolicy) private _consentScopes;
+    mapping(bytes32 => bool) public prohibitedPiiScopes;
 
     constructor(AegisPolicyRegistry policyRegistry_) {
         if (address(policyRegistry_) == address(0)) revert ZeroAddress();
@@ -410,6 +441,219 @@ contract SafetyPlane is ISafetyPlane {
         }
 
         return (true, ReasonCodes.APPROVED);
+    }
+
+    /// @notice Habilita ou desabilita o registro estrito de `consentScope` (M6).
+    function setStrictConsentRegistry(bool enabled) external onlyAdmin {
+        strictConsentRegistry = enabled;
+        emit StrictConsentRegistryUpdated(enabled);
+    }
+
+    /// @notice Marca ou desmarca um `consentScope` como proibido para tratamento de PII.
+    function setProhibitedPiiScope(bytes32 scope, bool prohibited) external onlyAdmin {
+        if (scope == bytes32(0)) revert InvalidHeartbeat();
+        prohibitedPiiScopes[scope] = prohibited;
+        emit ProhibitedPiiScopeUpdated(scope, prohibited);
+    }
+
+    /// @notice Registra ou atualiza uma política de `consentScope` sob controle administrativo.
+    function registerConsentScope(bytes32 scope, bool allowsPii, uint64 expiresAt, bytes32 purposeHash)
+        external
+        onlyAdmin
+    {
+        if (scope == bytes32(0)) revert InvalidHeartbeat();
+        _consentScopes[scope] = ConsentScopePolicy({
+            registered: true, active: true, allowsPii: allowsPii, expiresAt: expiresAt, purposeHash: purposeHash
+        });
+        emit ConsentScopeRegistered(scope, true, allowsPii, expiresAt, purposeHash);
+    }
+
+    /// @notice Concede ou reativa uma política de `consentScope` sob autoridade de guardião.
+    function grantConsentScope(bytes32 scope, bool allowsPii, uint64 expiresAt, bytes32 purposeHash)
+        external
+        onlyGuardian
+    {
+        if (scope == bytes32(0)) revert InvalidHeartbeat();
+        _consentScopes[scope] = ConsentScopePolicy({
+            registered: true, active: true, allowsPii: allowsPii, expiresAt: expiresAt, purposeHash: purposeHash
+        });
+        emit ConsentScopeRegistered(scope, true, allowsPii, expiresAt, purposeHash);
+    }
+
+    /// @notice Revoga imediatamente um `consentScope` sob autoridade de guardião (fail-closed).
+    function revokeConsentScope(bytes32 scope) external onlyGuardian {
+        ConsentScopePolicy storage policy = _consentScopes[scope];
+        policy.registered = true;
+        policy.active = false;
+        emit ConsentScopeRevoked(scope, msg.sender);
+    }
+
+    /// @notice Retorna a política completa registrada para um `consentScope`.
+    function getConsentScopePolicy(bytes32 scope) external view returns (ConsentScopePolicy memory) {
+        return _consentScopes[scope];
+    }
+
+    /// @inheritdoc ISafetyPlane
+    function isConsentScopeActive(bytes32 scope) public view virtual override returns (bool) {
+        if (scope == bytes32(0)) {
+            return false;
+        }
+        ConsentScopePolicy memory policy = _consentScopes[scope];
+        if (!policy.registered || !policy.active) {
+            return false;
+        }
+        if (policy.expiresAt != 0 && block.timestamp > uint256(policy.expiresAt)) {
+            return false;
+        }
+        return true;
+    }
+
+    /// @notice Calcula o hash determinístico de veto de conformidade M6.
+    function computeComplianceVetoHash(bytes32 proposalHash, bytes32 reasonCode, bytes32 vetoReason)
+        public
+        view
+        returns (bytes32)
+    {
+        return keccak256(
+            abi.encode("SAFETY_COMPLIANCE_VETO", block.chainid, address(this), proposalHash, reasonCode, vetoReason)
+        );
+    }
+
+    /// @notice Detecta padrões explícitos de PII bruto no payload (CPF formatado `DDD.DDD.DDD-DD` ou e-mail bruto).
+    function containsRawPiiPattern(bytes calldata payload) public pure returns (bool) {
+        uint256 len = payload.length;
+        if (len == 0) {
+            return false;
+        }
+
+        // 1. CPF formatado: DDD.DDD.DDD-DD (14 bytes)
+        if (len >= 14) {
+            for (uint256 i = 0; i + 14 <= len; i++) {
+                if (
+                    _isDigit(payload[i]) && _isDigit(payload[i + 1]) && _isDigit(payload[i + 2])
+                        && payload[i + 3] == 0x2E && _isDigit(payload[i + 4]) && _isDigit(payload[i + 5])
+                        && _isDigit(payload[i + 6]) && payload[i + 7] == 0x2E && _isDigit(payload[i + 8])
+                        && _isDigit(payload[i + 9]) && _isDigit(payload[i + 10]) && payload[i + 11] == 0x2D
+                        && _isDigit(payload[i + 12]) && _isDigit(payload[i + 13])
+                ) {
+                    return true;
+                }
+            }
+        }
+
+        // 2. E-mail bruto: <local>@<domain>.<tld>
+        for (uint256 i = 1; i + 4 < len; i++) {
+            if (payload[i] == 0x40 && _isEmailLocalChar(payload[i - 1])) {
+                uint256 j = i + 1;
+                uint256 domainChars = 0;
+                bool sawDot = false;
+                uint256 tldChars = 0;
+                while (j < len) {
+                    bytes1 c = payload[j];
+                    if (c == 0x2E) {
+                        if (domainChars == 0) break;
+                        sawDot = true;
+                        tldChars = 0;
+                    } else if (_isDomainChar(c)) {
+                        if (sawDot) {
+                            tldChars++;
+                        } else {
+                            domainChars++;
+                        }
+                    } else {
+                        break;
+                    }
+                    j++;
+                }
+                if (sawDot && domainChars > 0 && tldChars >= 2) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /// @inheritdoc ISafetyPlane
+    /// @dev Avalia o núcleo de segurança (`isActionAllowed`) seguido da guarda M6:
+    ///      PII bruto no payload, supervisão humana e trilha regulatória (Decreto 13.135/2026),
+    ///      `consentScope` ativo/não expirado/compatível e sanitização de PII.
+    ///      A flag `lgpdAnonymizationOpinion` nunca constitui aprovação legal automática.
+    function evaluateCompliance(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 actionType,
+        bytes calldata payload,
+        ComplianceContext calldata compliance
+    ) external view virtual override returns (bool allowed, bytes32 reasonCode, bytes32 vetoReason) {
+        (bool baseAllowed, bytes32 baseReason) = isActionAllowed(proposalHash, modelId);
+        if (!baseAllowed) {
+            return (false, baseReason, baseReason);
+        }
+
+        // 1. Guarda de PII bruto no payload (fail-closed)
+        if (containsRawPiiPattern(payload)) {
+            return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_RAW_PII_IN_PAYLOAD);
+        }
+
+        // 2. Decreto 13.135/2026: supervisão humana obrigatória e trilha regulatória auditável
+        if (!compliance.decree13135HumanOversight) {
+            return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_MISSING_HUMAN_OVERSIGHT);
+        }
+        if (compliance.regulatoryTrailHash == bytes32(0)) {
+            return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_MISSING_REGULATORY_TRAIL);
+        }
+
+        // 3. Escopos explicitamente proibidos para PII
+        if (compliance.consentScope != bytes32(0) && prohibitedPiiScopes[compliance.consentScope]) {
+            return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_PROHIBITED_PII_SCOPE);
+        }
+
+        // 4. Guarda de PII exposto / não sanitizado (lgpdAnonymizationOpinion nunca dispensa consentimento/sanitização)
+        if (compliance.piiExposed) {
+            if (compliance.consentScope == bytes32(0)) {
+                return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_PII_WITHOUT_CONSENT);
+            }
+            if (!compliance.piiSanitized || compliance.piiCommitment == bytes32(0)) {
+                return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_UNSANITIZED_PII);
+            }
+        }
+
+        // 5. Validação do registro de consent_scope
+        if (compliance.consentScope == bytes32(0)) {
+            if (strictConsentRegistry) {
+                return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_CONSENT_SCOPE_MISSING);
+            }
+        } else {
+            ConsentScopePolicy memory policy = _consentScopes[compliance.consentScope];
+            if (!policy.registered || !policy.active) {
+                return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_CONSENT_SCOPE_INVALID);
+            }
+            if (policy.expiresAt != 0 && block.timestamp > uint256(policy.expiresAt)) {
+                return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_CONSENT_SCOPE_EXPIRED);
+            }
+            if (compliance.piiExposed && !policy.allowsPii) {
+                return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_CONSENT_SCOPE_INCOMPATIBLE);
+            }
+            if (policy.purposeHash != bytes32(0) && actionType != bytes32(0) && policy.purposeHash != actionType) {
+                return (false, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION, VETO_REASON_CONSENT_SCOPE_INCOMPATIBLE);
+            }
+        }
+
+        return (true, ReasonCodes.APPROVED, bytes32(0));
+    }
+
+    function _isDigit(bytes1 c) private pure returns (bool) {
+        return c >= 0x30 && c <= 0x39;
+    }
+
+    function _isEmailLocalChar(bytes1 c) private pure returns (bool) {
+        return (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x2E
+            || c == 0x5F || c == 0x2D || c == 0x2B;
+    }
+
+    function _isDomainChar(bytes1 c) private pure returns (bool) {
+        return (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x2D;
     }
 
     function _effectiveBudget(bytes32 modelId) private view returns (uint256) {

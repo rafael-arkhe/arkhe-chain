@@ -137,11 +137,28 @@ mod tests {
             super::verify_json(&serde_json::to_vec(&request).unwrap()),
             1
         );
-        request["leaf"] = serde_json::json!([0]);
+
+        let mut tampered_leaf = leaves[1].to_vec();
+        tampered_leaf[0] ^= 0xff;
+        request["leaf"] = serde_json::json!(tampered_leaf);
         assert_eq!(
             super::verify_json(&serde_json::to_vec(&request).unwrap()),
             0
         );
+        // Wrong profile must fail closed (-1).
+        let mut bad_profile = proof;
+        bad_profile.profile = "arkhe-mmr@1".to_string();
+        let bad_profile_req = serde_json::json!({
+            "profile": arkhe_verify_core::mmr::AKG_MMR_V2_PROFILE_ID,
+            "leaf": leaves[1],
+            "proof": bad_profile,
+            "root": root,
+        });
+        assert_eq!(
+            super::verify_json(&serde_json::to_vec(&bad_profile_req).unwrap()),
+            -1
+        );
+
         // Reject unversioned v1 payload fail-closed.
         let v1_request = serde_json::json!({
             "leaf": leaves[1],

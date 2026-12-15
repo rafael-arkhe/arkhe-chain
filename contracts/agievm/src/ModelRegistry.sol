@@ -355,20 +355,39 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         return _pinnedVersionByNameHash[keccak256(bytes(modelName))];
     }
 
-    /// @notice Retorna verdadeiro se `(modelName, modelVersion)` estiver pinado.
+    /// @notice Retorna verdadeiro se `(modelName, modelVersion)` estiver registrado e pinado.
     function isPinned(string calldata modelName, string calldata modelVersion) external view returns (bool) {
         if (bytes(modelName).length == 0 || isAlias(modelVersion)) {
             return false;
         }
-        return _versionRecords[computeModelId(modelName, modelVersion)].pinned;
+        bytes32 modelId = computeModelId(modelName, modelVersion);
+        return _versionRecords[modelId].registered && _versionRecords[modelId].pinned;
     }
 
-    /// @notice Retorna o total de versões históricas registradas para `modelName`.
+    /// @notice Resolve a versão pinada vigente de `modelName` (ou endereço zero se não houver pin).
+    function resolvePinned(string calldata modelName)
+        external
+        view
+        returns (address modelAddr, string memory version, bytes32 modelId)
+    {
+        if (bytes(modelName).length == 0) {
+            return (address(0), "", bytes32(0));
+        }
+        bytes32 nameHash = keccak256(bytes(modelName));
+        version = _pinnedVersionByNameHash[nameHash];
+        if (bytes(version).length == 0) {
+            return (address(0), "", bytes32(0));
+        }
+        modelId = keccak256(abi.encode(modelName, version));
+        modelAddr = _models[modelId];
+    }
+
+    /// @notice Retorna a quantidade de versões registradas no histórico para `modelName`.
     function versionHistoryCount(string calldata modelName) external view returns (uint256) {
         return _versionHistoryByNameHash[keccak256(bytes(modelName))].length;
     }
 
-    /// @notice Retorna a versão histórica na posição `index` para `modelName`.
+    /// @notice Retorna a versão registrada na posição `index` do histórico de `modelName`.
     function versionHistoryAt(string calldata modelName, uint256 index) external view returns (string memory) {
         return _versionHistoryByNameHash[keccak256(bytes(modelName))][index];
     }
@@ -535,10 +554,12 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         }
 
         bytes32 nameHash = keccak256(bytes(modelName));
-        string memory previousPinned = _pinnedVersionByNameHash[nameHash];
-        if (bytes(previousPinned).length > 0) {
-            bytes32 prevId = keccak256(abi.encode(modelName, previousPinned));
-            _versionRecords[prevId].pinned = false;
+        string memory prev = _pinnedVersionByNameHash[nameHash];
+        if (bytes(prev).length > 0) {
+            bytes32 prevId = keccak256(abi.encode(modelName, prev));
+            if (prevId != modelId) {
+                _versionRecords[prevId].pinned = false;
+            }
         }
 
         record.pinned = true;

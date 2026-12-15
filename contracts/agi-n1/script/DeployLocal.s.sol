@@ -2,14 +2,15 @@
 pragma solidity 0.8.28;
 
 import {Script} from "forge-std/Script.sol";
+import {AegisPolicyRegistry} from "@agievm/AegisPolicyRegistry.sol";
+import {AgiN1GateFacade} from "@agievm/AgiN1GateFacade.sol";
 import {ECDSAVerifier} from "@agievm/ECDSAVerifier.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
-import {AgiN1ActionGate} from "../AgiN1ActionGate.sol";
-import {ModelVersionRegistry} from "../ModelVersionRegistry.sol";
-import {AgiN1SafetyPlane} from "../AgiN1SafetyPlane.sol";
+import {ReasonCodes} from "@agievm/ReasonCodes.sol";
+import {SafetyPlane} from "@agievm/SafetyPlane.sol";
 
 /// @title DeployLocal
-/// @notice Script Foundry determinístico para deploy dos contratos AGI-N1 Stage 0 no Anvil local.
+/// @notice Script Foundry determinístico para deploy da pilha canônica AGIEVM/AGI-N1 no Anvil local.
 contract DeployLocal is Script {
     // Chave padrão da conta #0 do Anvil (uso exclusivo em desenvolvimento local).
     uint256 internal constant ANVIL_DEFAULT_PK = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
@@ -23,7 +24,6 @@ contract DeployLocal is Script {
     bytes32 public constant DEFAULT_POLICY_ID = keccak256("agi-n1-policy-stage0");
     string public constant DEFAULT_POLICY_VERSION = "0.1.0";
 
-    uint16 public constant SAFETY_MAX_RISK = 8000;
     uint16 public constant POLICY_MAX_RISK = 5000;
     uint16 public constant MIN_EVIDENCE_COVERAGE = 8000;
     uint256 public constant MIN_EVIDENCE_REFS = 1;
@@ -31,35 +31,47 @@ contract DeployLocal is Script {
     bytes32 public constant ACTION_READ = keccak256("READ_QUERY");
     bytes32 public constant ACTION_WRITE_ALLOWED = keccak256("WRITE_LEDGER");
     bytes32 public constant ACTION_WRITE_DENIED = keccak256("WRITE_ADMIN_OVERRIDE");
+    bytes32 public constant DEFAULT_CONSENT_SCOPE = keccak256("consent-lgpd-v1");
 
     function run()
         external
         returns (
             ECDSAVerifier verifier,
-            ModelRegistry agievmRegistry,
-            ModelVersionRegistry versionRegistry,
-            AgiN1SafetyPlane safetyPlane,
-            AgiN1ActionGate gate
+            AegisPolicyRegistry policyRegistry,
+            ModelRegistry modelRegistry,
+            SafetyPlane safetyPlane,
+            AgiN1GateFacade gate
         )
     {
         vm.startBroadcast(ANVIL_DEFAULT_PK);
 
         verifier = new ECDSAVerifier();
-        agievmRegistry = new ModelRegistry();
-        versionRegistry = new ModelVersionRegistry(agievmRegistry);
-        agievmRegistry.setGateAdapter(address(versionRegistry));
-        versionRegistry.setMetacognitiveGate(vm.addr(ANVIL_DEFAULT_PK));
-        versionRegistry.registerModel(DEFAULT_MODEL_NAME, DEFAULT_MODEL_VERSION, DEFAULT_MODEL_IMPL);
-        versionRegistry.promote(DEFAULT_MODEL_NAME, DEFAULT_MODEL_VERSION);
+        policyRegistry = new AegisPolicyRegistry();
+        modelRegistry = new ModelRegistry();
 
-        safetyPlane = new AgiN1SafetyPlane(verifier, ANVIL_SAFETY_SIGNER, SAFETY_MAX_RISK);
-        safetyPlane.setActionTypeAllowed(ACTION_READ, true);
-        safetyPlane.setActionTypeAllowed(ACTION_WRITE_ALLOWED, true);
-        safetyPlane.setActionTypeAllowed(ACTION_WRITE_DENIED, true);
+        bytes32 modelId =
+            modelRegistry.registerModelVersion(DEFAULT_MODEL_NAME, DEFAULT_MODEL_VERSION, DEFAULT_MODEL_IMPL);
+        modelRegistry.pinModelVersion(DEFAULT_MODEL_NAME, DEFAULT_MODEL_VERSION);
 
-        gate = new AgiN1ActionGate(
+        uint256 policyVersionNum = policyRegistry.registerPolicy(
+            DEFAULT_POLICY_ID,
+            bytes32(0),
+            AegisPolicyRegistry.RiskLevel.LOW,
+            ACTION_READ,
+            uint64(block.timestamp + 365 days),
+            keccak256("agi-n1-stage0-local-policy")
+        );
+
+        safetyPlane = new SafetyPlane(policyRegistry);
+        safetyPlane.setSignatureVerifier(verifier);
+        safetyPlane.setGuardian(ANVIL_SAFETY_SIGNER, true);
+        safetyPlane.setActivePolicy(DEFAULT_POLICY_ID, policyVersionNum);
+        safetyPlane.setModelAllowed(modelId, true);
+        safetyPlane.registerConsentScope(DEFAULT_CONSENT_SCOPE, true, uint64(block.timestamp + 365 days), bytes32(0));
+
+        gate = new AgiN1GateFacade(
             verifier,
-            versionRegistry,
+            modelRegistry,
             safetyPlane,
             DEFAULT_POLICY_ID,
             DEFAULT_POLICY_VERSION,
@@ -67,7 +79,9 @@ contract DeployLocal is Script {
             MIN_EVIDENCE_COVERAGE,
             MIN_EVIDENCE_REFS
         );
+        safetyPlane.setAuthorizedGate(address(gate));
         gate.setWriteActionAllowed(ACTION_WRITE_ALLOWED, true);
+        gate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(vm.addr(ANVIL_DEFAULT_PK)), true);
 
         vm.stopBroadcast();
     }

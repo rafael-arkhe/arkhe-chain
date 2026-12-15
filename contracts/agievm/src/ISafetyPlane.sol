@@ -16,6 +16,18 @@ interface ISafetyPlane {
         uint64 recordedAt;
     }
 
+    /// @notice Contexto de conformidade M6 (LGPD + Decreto 13.135/2026) avaliado pelo plano de segurança.
+    /// @dev `lgpdAnonymizationOpinion` nunca constitui aprovação legal automática.
+    struct ComplianceContext {
+        bytes32 consentScope;
+        bytes32 piiCommitment;
+        bytes32 regulatoryTrailHash;
+        bool piiExposed;
+        bool piiSanitized;
+        bool decree13135HumanOversight;
+        bool lgpdAnonymizationOpinion;
+    }
+
     /// @notice Emitido quando um `SAFETY_VETO` assinado irreversível é gravado on-chain.
     event SignedSafetyVetoRecorded(
         bytes32 indexed proposalHash,
@@ -65,4 +77,25 @@ interface ISafetyPlane {
     /// @param proposalHash Hash canônico da proposta consultada.
     /// @return Registro `SignedSafetyVeto` contendo `vetoHash`, guardião e metadados do veto.
     function getSignedSafetyVeto(bytes32 proposalHash) external view returns (SignedSafetyVeto memory);
+
+    /// @notice Retorna verdadeiro se um `consentScope` estiver registrado, ativo e não expirado.
+    /// @param scope Identificador `bytes32` do escopo de consentimento LGPD.
+    function isConsentScopeActive(bytes32 scope) external view returns (bool);
+
+    /// @notice Avalia conformidade M6 (LGPD, guarda de PII bruto, `consentScope` e Decreto 13.135/2026).
+    /// @param proposalHash Hash canônico da proposta de ação.
+    /// @param modelId Identificador imutável do modelo no ModelRegistry.
+    /// @param actionType Tipo de ação canônico submetido pela proposta.
+    /// @param payload Carga útil pseudonimizada submetida para guarda anti-PII bruto.
+    /// @param compliance Contexto de conformidade M6 anexado à proposta.
+    /// @return allowed Verdadeiro se a proposta satisfaz todas as regras de segurança e conformidade.
+    /// @return reasonCode Código canônico `APPROVED`, `SAFETY_VETO` ou `REJECTED_*`.
+    /// @return vetoReason Razão detalhada do veto quando rejeitada (`bytes32(0)` se aprovada).
+    function evaluateCompliance(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 actionType,
+        bytes calldata payload,
+        ComplianceContext calldata compliance
+    ) external view returns (bool allowed, bytes32 reasonCode, bytes32 vetoReason);
 }

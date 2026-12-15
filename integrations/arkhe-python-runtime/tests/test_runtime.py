@@ -39,7 +39,7 @@ def test_native_mmr_verification(proof):
     with pytest.raises(VerificationError):
         verifier.verify(args[0], {**args[1], "total_leaves": 0}, args[2])
     with pytest.raises(VerificationError):
-        verifier.verify(b"x" * 65537, *args[1:])
+        verifier.verify(b"x" * 65537, args[1], args[2])
 
 
 def test_signed_gate_and_guard():

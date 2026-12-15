@@ -272,7 +272,7 @@ async fn authorize(c: &Candidate, store: &TestAdmission, allow: bool) -> Authori
     )
     .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding())
     .with_telemetry_verifying_key(sk.verifying_key())
-    .authorize_admitted_with_attestation(&c.intent, &c.worker, &pol, store, &att)
+    .authorize_admitted_with_host_telemetry(&c.intent, &c.worker, &pol, store, &att)
     .await
 }
 

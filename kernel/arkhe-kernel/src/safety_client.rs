@@ -234,66 +234,6 @@ pub trait SafetyPlaneClient: CapabilityChecker + Send + Sync {
         authorization_ref: &str,
         outcome: &str,
     ) -> Result<CanonicalSafetyReceipt, SafetyClientError>;
-
-    fn fetch_status_blocking(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
-        #[cfg(not(unix))]
-        {
-            return Err(SafetyClientError::UnsupportedPlatform);
-        }
-
-        #[cfg(unix)]
-        {
-            use std::io::{BufRead, BufReader, ErrorKind, Write};
-            use std::os::unix::net::UnixStream;
-
-            let socket_path = self.socket_path().ok_or(SafetyClientError::Unconfigured)?;
-
-            let mut payload = serde_json::to_vec(&IpcStatusRequest { command: "status" })
-                .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
-            payload.push(b'\n');
-
-            let mut stream = UnixStream::connect(socket_path)
-                .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
-            stream
-                .set_read_timeout(Some(self.timeout()))
-                .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
-            stream
-                .set_write_timeout(Some(self.timeout()))
-                .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
-            stream
-                .write_all(&payload)
-                .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
-            stream
-                .flush()
-                .map_err(|e| SafetyClientError::Transport(e.to_string()))?;
-
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            let read = reader.read_line(&mut line).map_err(|e| {
-                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
-                    SafetyClientError::Timeout
-                } else {
-                    SafetyClientError::Transport(e.to_string())
-                }
-            })?;
-            if read == 0 {
-                return Err(SafetyClientError::InvalidResponse("empty_response".into()));
-            }
-            serde_json::from_str::<SafetyPlaneStatus>(line.trim())
-                .map_err(|e| SafetyClientError::InvalidResponse(e.to_string()))
-        }
-    }
-
-    async fn check_pre_dispatch_clamp(
-        &self,
-        cmd: &PreDispatchActuatorCommand,
-    ) -> Result<PreDispatchClampResult, SafetyClientError>;
-
-    /// Verifies a signed pre-dispatch or post-execution safety receipt fail-closed.
-    fn verify_signed_receipt(
-        &self,
-        receipt: &CanonicalSafetyReceipt,
-    ) -> Result<(), SafetyClientError>;
 }
 
 /// Canonical alias highlighting the unified `SafetyPlaneClient` role.
@@ -322,9 +262,9 @@ fn validate_pre_dispatch_response(
     let receipt = resp
         .receipt
         .ok_or_else(|| SafetyClientError::InvalidResponse("missing_pre_dispatch_receipt".into()))?;
-    if let Some(vk) = verifier {
-        receipt.verify(vk)?;
-    }
+    let vk = arkhe_safety_transport::require_verifying_key(verifier)
+        .map_err(|_| SafetyClientError::VerifierUnavailable)?;
+    receipt.verify(vk)?;
     Ok(receipt)
 }
 
@@ -344,9 +284,9 @@ fn validate_post_execution_response(
     let receipt = resp.receipt.ok_or_else(|| {
         SafetyClientError::InvalidResponse("missing_post_execution_receipt".into())
     })?;
-    if let Some(vk) = verifier {
-        receipt.verify(vk)?;
-    }
+    let vk = arkhe_safety_transport::require_verifying_key(verifier)
+        .map_err(|_| SafetyClientError::VerifierUnavailable)?;
+    receipt.verify(vk)?;
     Ok(receipt)
 }
 
@@ -495,6 +435,11 @@ impl SafetyPlaneClient for UnixSocketCapabilityChecker {
         validate_post_execution_response(resp, self.verifying_key())
     }
 
+    fn fetch_status_blocking(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
+        let resp = self.send_canonical_blocking(&CanonicalSafetyCommand::Status)?;
+        Ok(SafetyPlaneStatus::from(resp))
+    }
+
     fn pre_dispatch_blocking(
         &self,
         intent_digest: &str,
@@ -508,10 +453,7 @@ impl SafetyPlaneClient for UnixSocketCapabilityChecker {
             policy_digest: None,
             semantic_payload: None,
         })?;
-        let vk = arkhe_safety_transport::require_verifying_key(self.verifying_key())
-            .map_err(|_| SafetyClientError::VerifierUnavailable)?;
-        receipt.verify(vk)?;
-        Ok(receipt)
+        validate_pre_dispatch_response(resp, self.verifying_key())
     }
 
     fn record_post_execution_blocking(
@@ -525,10 +467,52 @@ impl SafetyPlaneClient for UnixSocketCapabilityChecker {
             authorization_ref: authorization_ref.to_string(),
             outcome: outcome.to_string(),
         })?;
-        let vk = arkhe_safety_transport::require_verifying_key(self.verifying_key())
-            .map_err(|_| SafetyClientError::VerifierUnavailable)?;
-        receipt.verify(vk)?;
-        Ok(receipt)
+        validate_post_execution_response(resp, self.verifying_key())
+    }
+
+    async fn check_pre_dispatch_clamp(
+        &self,
+        cmd: &PreDispatchActuatorCommand,
+    ) -> Result<PreDispatchClampResult, SafetyClientError> {
+        let wire = self
+            .send_canonical_async(&CanonicalSafetyCommand::ActuatorCommand {
+                payload: cmd.clone(),
+            })
+            .await?;
+
+        let (pre_token_clamp_applied, released_to_wbc, applied_torque_nm) =
+            match wire.command_evaluation {
+                Some(ref eval) => (
+                    eval.pre_token_clamp_applied,
+                    eval.released_to_wbc,
+                    eval.applied_torque_nm,
+                ),
+                None => (false, false, 0.0),
+            };
+        let status = SafetyPlaneStatus::from(wire.clone());
+
+        Ok(PreDispatchClampResult {
+            ok: wire.ok,
+            code: wire.code,
+            safety_state: status.safety_state,
+            watchdog_level: status.watchdog_level,
+            watchdog_stage: wire.watchdog_stage,
+            hardware_estop_active: wire.hardware_estop_active,
+            released_to_wbc,
+            applied_torque_nm,
+            pre_token_clamp_applied,
+            receipt: wire.receipt,
+        })
+    }
+
+    fn verify_signed_receipt(
+        &self,
+        receipt: &CanonicalSafetyReceipt,
+    ) -> Result<(), SafetyClientError> {
+        let vk = self
+            .verifying_key()
+            .ok_or(SafetyClientError::VerifierUnavailable)?;
+        receipt.verify(vk).map_err(SafetyClientError::from)
     }
 }
 
@@ -548,13 +532,16 @@ impl NominalTestSafetyPlaneClient {
     fn sign_receipt(&self, phase: &str, joint_id: &str) -> SignedSafetyReceipt {
         use ed25519_dalek::Signer;
         let mut receipt = SignedSafetyReceipt {
+            seq: 1,
+            prev_hash_hex: arkhe_safety_protocol::GENESIS_RECEIPT_HASH_HEX.to_string(),
             phase: phase.to_string(),
             monotonic_ns: 1_000_000,
-            joint_id: joint_id.to_string(),
+            subject: joint_id.to_string(),
             payload_nonce: 1,
             applied_torque_nm: 0.0,
             released_to_wbc: true,
-            safety_state: EStopState::Nominal,
+            allowed: true,
+            safety_state: SafetyEStopState::Nominal,
             watchdog_stage: "NOMINAL".into(),
             hardware_estop_active: false,
             receipt_digest_hex: String::new(),
@@ -598,6 +585,26 @@ impl SafetyPlaneClient for NominalTestSafetyPlaneClient {
             hardware_estop_active: false,
             sto_latched: false,
             quick_stop_latched: false,
+            audit_healthy: true,
+            onchain_heartbeat_fresh: true,
+            audit_events: 1,
+            external_heartbeat_fresh: true,
+            external_heartbeat_ttl_remaining_secs: Some(30),
+        })
+    }
+
+    fn fetch_status_blocking(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
+        Ok(SafetyPlaneStatus {
+            ok: true,
+            code: "OK".into(),
+            safety_state: EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            sto_latched: false,
+            quick_stop_latched: false,
+            audit_healthy: true,
+            onchain_heartbeat_fresh: true,
             audit_events: 1,
             external_heartbeat_fresh: true,
             external_heartbeat_ttl_remaining_secs: Some(30),
@@ -628,7 +635,9 @@ impl SafetyPlaneClient for NominalTestSafetyPlaneClient {
         &self,
         receipt: &SignedSafetyReceipt,
     ) -> Result<(), SafetyClientError> {
-        receipt.verify(&self.signing_key.verifying_key())
+        receipt
+            .verify(&self.signing_key.verifying_key())
+            .map_err(SafetyClientError::from)
     }
 
     async fn pre_dispatch(
