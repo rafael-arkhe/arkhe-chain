@@ -537,13 +537,34 @@ mod tests {
 
         execute(
             deps.as_mut(),
+            env.clone(),
+            info.clone(),
+            ExecuteMsg::VerifyCoAttestedAction {
+                model_id: "model-pq-1".to_string(),
+                proof_scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
+                action_digest_hex: action_digest.iter().map(|b| format!("{b:02x}")).collect(),
+                proof_envelope: pq_proof.clone(),
+                public_inputs_hex: vec![
+                    inp0.iter().map(|b| format!("{b:02x}")).collect(),
+                    inp1.iter().map(|b| format!("{b:02x}")).collect(),
+                ],
+                tee_attestation: Some(tee.clone()),
+            },
+        )
+        .expect("ação co-atestada PQ STARK deve ser aprovada sob política espelhada");
+
+        // Teste de costura: adulteração de 1 bit no envelope deve falhar fechado.
+        let mut tampered_pq = pq_proof.to_vec();
+        tampered_pq[0] ^= 0x01;
+        let err_tampered = execute(
+            deps.as_mut(),
             env,
             info,
             ExecuteMsg::VerifyCoAttestedAction {
                 model_id: "model-pq-1".to_string(),
                 proof_scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
                 action_digest_hex: action_digest.iter().map(|b| format!("{b:02x}")).collect(),
-                proof_envelope: pq_proof,
+                proof_envelope: Binary::from(tampered_pq),
                 public_inputs_hex: vec![
                     inp0.iter().map(|b| format!("{b:02x}")).collect(),
                     inp1.iter().map(|b| format!("{b:02x}")).collect(),
@@ -551,7 +572,8 @@ mod tests {
                 tee_attestation: Some(tee),
             },
         )
-        .expect("ação co-atestada PQ STARK deve ser aprovada sob política espelhada");
+        .unwrap_err();
+        assert!(matches!(err_tampered, ContractError::InvalidProof { .. }));
     }
 
     #[test]

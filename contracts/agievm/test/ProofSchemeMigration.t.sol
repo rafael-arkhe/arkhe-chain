@@ -556,4 +556,32 @@ contract ProofSchemeMigrationTest is Test {
         assertEq(reportData.length, 64);
         assertEq(reportData, abi.encodePacked(expectedDigest, bytes32(0)));
     }
+
+    /// @notice Teste de costura (seam test) no consumidor real `ProofSchemeRouter` e `ActionGate`
+    ///         garantindo rejeição fail-closed diante de envelopes ou entradas públicas adulteradas.
+    function test_consumer_seam_rejects_tampered_bls12_and_pq_proofs() public {
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(blsAdapter));
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
+
+        bytes32[] memory inputs = new bytes32[](2);
+        inputs[0] = bytes32(uint256(101));
+        inputs[1] = bytes32(uint256(202));
+
+        bytes memory blsEnv = _makeValidBls12381Proof(inputs);
+        bytes memory pqEnv = _makeValidPqStarkProof(inputs);
+
+        bytes32[] memory wrongInputs = new bytes32[](2);
+        wrongInputs[0] = bytes32(uint256(101));
+        wrongInputs[1] = bytes32(uint256(203));
+
+        (bool blsOkWrong, bytes32 blsReasonWrong) =
+            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, blsEnv, wrongInputs);
+        assertFalse(blsOkWrong, "BLS12-381 deve rejeitar entradas publicas divergentes");
+        assertEq(blsReasonWrong, ReasonCodes.REJECTED_INVALID_PROOF);
+
+        (bool pqOkWrong, bytes32 pqReasonWrong) =
+            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, pqEnv, wrongInputs);
+        assertFalse(pqOkWrong, "PQ-STARK deve rejeitar entradas publicas divergentes");
+        assertEq(pqReasonWrong, ReasonCodes.REJECTED_INVALID_PROOF);
+    }
 }

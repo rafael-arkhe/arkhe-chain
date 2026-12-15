@@ -371,6 +371,12 @@ fn verify_tee_attestation(
                 reason: "assinante WAVS/SGX duplicado no quórum".to_string(),
             });
         }
+        if !is_low_s(sig_entry.signature.as_slice()) {
+            return Err(ContractError::InvalidTeeAttestation {
+                reason: "assinatura WAVS/SGX rejeitada: componente s fora da faixa canônica low-s"
+                    .to_string(),
+            });
+        }
         let pubkey_bytes = decode_hex_bytes(&norm_pk)
             .map_err(|reason| ContractError::InvalidTeeAttestation { reason })?;
         let valid = deps
@@ -393,6 +399,32 @@ fn verify_tee_attestation(
     }
 
     Ok(())
+}
+
+/// Ordem do subgrupo secp256k1 (`n`) em big-endian de 32 bytes.
+pub const SECP256K1_N: [u8; 32] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
+    0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x41,
+];
+
+/// Metade da ordem secp256k1 (`floor(n / 2)`) para imposição estrita de normalização low-`s`.
+pub const SECP256K1_HALF_N: [u8; 32] = [
+    0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0x5d, 0x57, 0x6e, 0x73, 0x57, 0xa4, 0x50, 0x1d, 0xdf, 0xe9, 0x2f, 0x46, 0x68, 0x1b, 0x20, 0xa0,
+];
+
+/// Verifica explicitamente se o componente `s` de uma assinatura compacta secp256k1 (`r || s`)
+/// satisfaz a invariante canônica low-`s` (`1 <= s <= SECP256K1_HALF_N`).
+///
+/// DEVE ser executada estritamente antes de `deps.api.secp256k1_verify`, pois o runtime
+/// CosmWasm não rejeita assinaturas high-`s` maleáveis por conta própria.
+pub fn is_low_s(sig: &[u8]) -> bool {
+    if sig.len() != 64 {
+        return false;
+    }
+    let s = &sig[32..];
+    let zero = [0u8; 32];
+    s != zero && s <= SECP256K1_HALF_N.as_slice()
 }
 
 fn execute_verify_dual_factor(
@@ -857,6 +889,45 @@ mod tests {
             .root_cause()
             .to_string()
             .contains("REJECTED_INVALID_ZK_PROOF"));
+
+        // Caso negativo 5: assinatura secp256k1 high-s maleável deve ser rejeitada antes de secp256k1_verify.
+        let mut high_s_att = make_att(&pinned_measurement, fetched_at, "UpToDate", report_data);
+        let orig_sig = high_s_att.signatures[0].signature.as_slice();
+        assert!(is_low_s(orig_sig));
+        let mut malleable_sig = orig_sig.to_vec();
+        // Calcula s_high = SECP256K1_N - s (em big-endian 32 bytes).
+        let mut borrow: u16 = 0;
+        for i in (0..32).rev() {
+            let n_byte = SECP256K1_N[i] as i16;
+            let s_byte = malleable_sig[32 + i] as i16 + borrow as i16;
+            if n_byte >= s_byte {
+                malleable_sig[32 + i] = (n_byte - s_byte) as u8;
+                borrow = 0;
+            } else {
+                malleable_sig[32 + i] = (256 + n_byte - s_byte) as u8;
+                borrow = 1;
+            }
+        }
+        assert!(!is_low_s(&malleable_sig));
+        high_s_att.signatures[0].signature = Binary::from(malleable_sig);
+        let err_high_s = app
+            .execute_contract(
+                relayer.clone(),
+                contract_addr.clone(),
+                &ExecuteMsg::VerifyDualFactor {
+                    scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                    digest: digest_hex.clone(),
+                    proof: proof.clone(),
+                    public_inputs: public_inputs.clone(),
+                    tee_attestation: Some(high_s_att),
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert!(err_high_s
+            .root_cause()
+            .to_string()
+            .contains("low-s"));
 
         // Caso positivo: BN254 + TEE válidos simultaneamente são aprovados.
         app.execute_contract(
