@@ -15,21 +15,15 @@ use crate::protocol::{
     CanFdCommandKind, CanFdIntentFrame, EtherCatMailboxReceipt, ProceedToken,
     SignedContainmentEventFrame,
 };
-#[cfg(feature = "stm32h7-mmio")]
-use crate::stm32h7_mmio::{
-    Stm32h7MmioContactorGpio as DefaultContactor, Stm32h7MmioFlashSector as DefaultFlash,
-    Stm32h7MmioTim2Timer as DefaultTimer,
-};
-#[cfg(all(not(feature = "stm32h7-mmio"), any(test, feature = "sim-test-only")))]
-use crate::stm32h7::{
-    Stm32h7ContactorGpio as DefaultContactor, Stm32h7FlashSector as DefaultFlash,
-    Stm32h7Tim2Timer as DefaultTimer,
-};
 use arkhe_safety_core::{
-    ClampedJointCommand, ContainmentEventFrame, ContainmentEventKind, HardwareEStopState,
-    JointActuationCommand, NonVolatileAuditRing, SafetyCommand, SafetyLimits, SafetyPlane33Dof,
-    SafetyRejection, SlidingNonceWindow, WatchdogStage, DOF_COUNT, REJECTED_AUTHORITY_VIOLATION,
+    BrakeState, ClampedJointCommand, ContainmentEventFrame, ContainmentEventKind,
+    DualChannelAdmitReceipt, DualChannelTorqueSample, HardwareEStopState, JointActuationCommand,
+    NonVolatileAuditRing, SafetyCommand, SafetyLayer, SafetyLayerViolation, SafetyLimits,
+    SafetyPlane33Dof, SafetyRejection, WatchdogStage, DOF_COUNT, REJECTED_AUTHORITY_VIOLATION,
     REJECTED_HARDWARE_ESTOP,
+};
+use arkhe_safety_mcu_stm32h7_hal::{
+    Stm32h7MmioContactorGpio, Stm32h7MmioFlashSector, Stm32h7MmioTim2,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 
@@ -43,13 +37,14 @@ pub const DEFAULT_FLASH_SLOTS: usize = 32;
 pub const REJECTED_WATCHDOG_DE_ENERGIZED: &str = "REJECTED_WATCHDOG_DE_ENERGIZED";
 
 /// Error returned when a host CAN FD command is rejected by the safety MCU.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum McuCommandError {
     AuthorityViolation(&'static str),
     HardwareEStopActive(&'static str),
     WatchdogDeEnergized(&'static str),
     InvalidProceedToken,
     NonFiniteCommand,
+    DualChannelTorqueRejected(SafetyLayerViolation),
 }
 
 /// Output of a single 1 kHz safety MCU control cycle prior to EtherCAT PDO transmission.
@@ -68,14 +63,15 @@ pub struct CycleOutcome {
 pub struct SafetyMcuController<
     const AUDIT_CAP: usize = DEFAULT_AUDIT_RING_CAPACITY,
     const FLASH_CAP: usize = DEFAULT_FLASH_SLOTS,
-    T: HardwareTimer = DefaultTimer,
-    R: EStopContactorRelay = DefaultContactor,
-    F: NonVolatileFlash<SignedContainmentEventFrame> = DefaultFlash<
+    T: HardwareTimer = Stm32h7MmioTim2,
+    R: EStopContactorRelay = Stm32h7MmioContactorGpio,
+    F: NonVolatileFlash<SignedContainmentEventFrame> = Stm32h7MmioFlashSector<
         SignedContainmentEventFrame,
         FLASH_CAP,
     >,
 > {
     plane: SafetyPlane33Dof,
+    safety_layer: SafetyLayer,
     timer: T,
     contactor: R,
     flash: F,
@@ -101,9 +97,9 @@ impl SafetyMcuController<DEFAULT_AUDIT_RING_CAPACITY, DEFAULT_FLASH_SLOTS> {
     ) -> Self {
         Self::with_peripherals(
             joint_limits,
-            DefaultTimer::new_1khz(),
-            DefaultContactor::new(),
-            DefaultFlash::new(),
+            Stm32h7MmioTim2::new_1khz(),
+            Stm32h7MmioContactorGpio::new(),
+            Stm32h7MmioFlashSector::new(),
             mcu_signing_key,
             governance_verifying_key,
         )
@@ -130,7 +126,8 @@ impl<
         // Fail-closed: MCU inicia desenergizada até reset físico por chave do operador.
         contactor.set_contactor_energized(false);
         Self {
-            plane: SafetyPlane33Dof::new_de_energized(joint_limits),
+            plane: SafetyPlane33Dof::new(joint_limits),
+            safety_layer: SafetyLayer::with_default_thresholds(joint_limits),
             timer,
             contactor,
             flash,
@@ -181,6 +178,10 @@ impl<
 
     pub fn joint_limits(&self) -> &[SafetyLimits; DOF_COUNT] {
         self.plane.joint_limits()
+    }
+
+    pub fn safety_layer(&self) -> &SafetyLayer {
+        &self.safety_layer
     }
 
     pub fn pending_audit_frames(&self) -> usize {
@@ -383,6 +384,46 @@ impl<
                 Ok(stage)
             }
         }
+    }
+
+    /// Executa a verificação fail-closed de canal duplo (`SafetyLayer::verify`, ADR-001)
+    /// para todas as 33 juntas antes de emitir `ADMIT` e rodar o ciclo pré-PWM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_dual_channel_and_execute_33dof_cycle(
+        &mut self,
+        brake_state: BrakeState,
+        torque_samples: &[DualChannelTorqueSample; DOF_COUNT],
+        sample_now_us: u64,
+        intent_frame: Option<&CanFdIntentFrame>,
+        requested_joints: &[JointActuationCommand; DOF_COUNT],
+        clamped_out: &mut [ClampedJointCommand; DOF_COUNT],
+    ) -> Result<(CycleOutcome, DualChannelAdmitReceipt), McuCommandError> {
+        let estop_state = self.contactor.read_estop_input();
+        let admit_receipt = match self.safety_layer.verify_dual_channel(
+            brake_state,
+            estop_state,
+            torque_samples,
+            sample_now_us,
+        ) {
+                Ok(receipt) => receipt,
+                Err(violation) => {
+                    zero_clamped_outputs(clamped_out, WatchdogStage::DeEnergized);
+                    self.contactor.set_contactor_energized(false);
+                    let intent_digest = intent_frame.map(|f| f.intent_digest).unwrap_or([0u8; 32]);
+                    self.emit_signed_event(
+                        ContainmentEventKind::EStopTripped,
+                        0xFF,
+                        0xD001,
+                        0,
+                        0,
+                        intent_digest,
+                    );
+                    return Err(McuCommandError::DualChannelTorqueRejected(violation));
+                }
+            };
+
+        let outcome = self.execute_33dof_cycle(intent_frame, requested_joints, clamped_out)?;
+        Ok((outcome, admit_receipt))
     }
 
     /// Execute one 1 kHz pre-PWM safety cycle across all 33 DOFs (`CG-1`, `CG-2`, `CG-4`, `CG-5`).
@@ -603,7 +644,6 @@ fn zero_clamped_outputs(out: &mut [ClampedJointCommand; DOF_COUNT], stage: Watch
 mod tests {
     use super::*;
     use crate::protocol::ProceedToken;
-    use crate::stm32h7::{Stm32h7ContactorGpio, Stm32h7FlashSector, Stm32h7Tim2Timer};
 
     fn test_keys() -> (SigningKey, SigningKey) {
         let mcu_key = SigningKey::from_bytes(&[0x11u8; 32]);
@@ -734,9 +774,9 @@ mod tests {
         let (mcu_key, gov_key) = test_keys();
         let mut mcu = SafetyMcuController::<4, 8>::with_peripherals(
             [SafetyLimits::default(); DOF_COUNT],
-            Stm32h7Tim2Timer::new_1khz(),
-            Stm32h7ContactorGpio::new(),
-            Stm32h7FlashSector::new(),
+            Stm32h7MmioTim2::new_1khz(),
+            Stm32h7MmioContactorGpio::new(),
+            Stm32h7MmioFlashSector::new(),
             mcu_key,
             gov_key.verifying_key(),
         );
