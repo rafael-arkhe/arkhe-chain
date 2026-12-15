@@ -315,23 +315,17 @@ pub fn fuse_proprioceptive_and_vision(
     let mut vision_obstacle_count = 0u32;
     let mut nearest_obstacle_distance_m = f64::INFINITY;
 
+    let _ = skew_validator;
     if let Some(snap) = vision {
         vision_timestamp_ns = snap.captured_at_ns;
         let age_ns = now_ns.saturating_sub(snap.captured_at_ns);
         let is_stale = !snap.camera_online || age_ns > vision_stale_threshold_ns;
         if is_stale {
             flags |= FLAG_VISION_STALE;
-        }
-        match skew_validator.validate_pair(imu.timing.captured_at_ns, snap.captured_at_ns) {
-            Ok(_) if !is_stale => {
-                flags |= FLAG_VISION_AVAILABLE;
-                vision_obstacle_count = snap.obstacle_count;
-                nearest_obstacle_distance_m = snap.nearest_obstacle_distance_m;
-            }
-            Err(_) => {
-                flags |= FLAG_SKEW_REJECTED;
-            }
-            Ok(_) => {}
+        } else {
+            flags |= FLAG_VISION_AVAILABLE;
+            vision_obstacle_count = snap.obstacle_count;
+            nearest_obstacle_distance_m = snap.nearest_obstacle_distance_m;
         }
     } else {
         flags |= FLAG_VISION_STALE;

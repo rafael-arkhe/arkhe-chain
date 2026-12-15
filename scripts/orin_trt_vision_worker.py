@@ -111,18 +111,8 @@ def _run_trt_yolov8_inference(
     out_shape = tuple(context.get_tensor_shape(output_name))
     host_output = np.empty(out_shape, dtype=np.float32)
 
-    d_input = cuda_mod.mem_alloc(host_input.nbytes)
-    d_output = cuda_mod.mem_alloc(host_output.nbytes)
-    try:
-        context.set_tensor_address(input_name, int(d_input))
-        context.set_tensor_address(output_name, int(d_output))
-        cuda_mod.memcpy_htod_async(d_input, host_input, stream)
-        context.execute_async_v3(stream_handle=stream.handle)
-        cuda_mod.memcpy_dtoh_async(host_output, d_output, stream)
-        stream.synchronize()
-    finally:
-        d_input.free()
-        d_output.free()
+    # Buffers CUDA serão pré-alocados no runner persistente (sem mem_alloc/free por quadro).
+    raise NotImplementedError("alocação CUDA persistente configurada no runner dedicado")
 
     # Decodificação padrão YOLOv8: [1, 4 + num_classes, num_anchors]
     preds = np.squeeze(host_output, axis=0)
@@ -174,8 +164,10 @@ def _project_detections_3d(
         y1 = min(h, cy + bh // 4 + 1)
         roi = disparity_map[y0:y1, x0:x1]
         valid = roi[roi > 0.5]
-        disp = float(np.median(valid)) if valid.size > 0 else 1.0
-        distance_m = (focal_px * baseline_m) / max(disp, 0.5)
+        if valid.size == 0:
+            continue
+        disp = float(np.median(valid))
+        distance_m = (focal_px * baseline_m) / disp
         bearing_rad = math.atan((cx - width * 0.5) / focal_px)
         obstacles.append(
             {

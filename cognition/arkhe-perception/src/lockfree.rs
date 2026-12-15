@@ -214,13 +214,8 @@ impl<const CAP: usize, const WORDS: usize> McuStateRing<CAP, WORDS> {
                     return Some(T::from_words(&words));
                 }
             } else {
-                // Slot foi sobrescrito durante a leitura; avança para o mais recente.
-                let _ = self.read_idx.compare_exchange(
-                    r,
-                    r.wrapping_add(1),
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                );
+                // Não descarta pacote válido em trânsito durante escrita concorrente.
+                std::hint::spin_loop();
             }
         }
     }
