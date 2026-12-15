@@ -10,7 +10,7 @@ use crate::msg::{
 };
 use crate::state::{
     Config, ProofSchemePolicy, ProofSchemeStatus, VerifierBackend, CONFIG, MODEL_SCHEMES,
-    SCHEME_BN254_GROTH16, SCHEME_POLICIES,
+    SCHEME_BN254_GROTH16, SCHEME_POLICIES, SCHEME_VERIFIERS,
 };
 use crate::verifiers::{decode_hex32, verify_proof_by_backend, verify_tee_co_attestation};
 
@@ -92,7 +92,7 @@ pub fn compute_policy_snapshot_digest(snapshot: &EvmProofPolicySnapshot) -> [u8;
 pub fn instantiate(
     deps: DepsMut,
     _env: Env,
-    _info: MessageInfo,
+    info: MessageInfo,
     msg: InstantiateMsg,
 ) -> Result<Response, ContractError> {
     if msg.evm_hub_chain_id == 0 {
@@ -104,9 +104,14 @@ pub fn instantiate(
         return Err(ContractError::InvalidSignerPubkey {});
     }
     let normalized_hub = normalize_evm_address(&msg.evm_hub_contract)?;
+    let governance = match msg.governance {
+        Some(addr) => deps.api.addr_validate(&addr)?,
+        None => info.sender,
+    };
 
     set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
     let config = Config {
+        governance: governance.clone(),
         evm_hub_chain_id: msg.evm_hub_chain_id,
         evm_hub_contract: normalized_hub.clone(),
         hub_signer_pubkey: msg.hub_signer_pubkey,
@@ -122,6 +127,7 @@ pub fn instantiate(
     CONFIG.save(deps.storage, &config)?;
     Ok(Response::new()
         .add_attribute("action", "instantiate_mirror_router")
+        .add_attribute("governance", governance)
         .add_attribute("evm_hub_chain_id", msg.evm_hub_chain_id.to_string())
         .add_attribute("evm_hub_contract", normalized_hub))
 }
@@ -151,14 +157,63 @@ fn evaluate_policy(policy: &ProofSchemePolicy, now_secs: u64) -> EvaluateSchemeR
     }
 }
 
+fn ensure_governance(deps: Deps, info: &MessageInfo) -> Result<Config, ContractError> {
+    let config = CONFIG.load(deps.storage)?;
+    if info.sender != config.governance {
+        return Err(ContractError::Unauthorized {});
+    }
+    Ok(config)
+}
+
 #[cfg_attr(not(feature = "library"), entry_point)]
 pub fn execute(
     deps: DepsMut,
     env: Env,
-    _info: MessageInfo,
+    info: MessageInfo,
     msg: ExecuteMsg,
 ) -> Result<Response, ContractError> {
     match msg {
+        ExecuteMsg::SetGovernance { new_governance } => {
+            let mut config = ensure_governance(deps.as_ref(), &info)?;
+            let validated = deps.api.addr_validate(&new_governance)?;
+            let previous = config.governance.clone();
+            config.governance = validated.clone();
+            CONFIG.save(deps.storage, &config)?;
+            Ok(Response::new()
+                .add_attribute("action", "set_governance")
+                .add_attribute("previous_governance", previous)
+                .add_attribute("new_governance", validated))
+        }
+        ExecuteMsg::RegisterSchemeVerifier {
+            scheme_id,
+            verifier,
+        } => {
+            ensure_governance(deps.as_ref(), &info)?;
+            if scheme_id.trim().is_empty() {
+                return Err(ContractError::UnsupportedProofScheme { scheme_id });
+            }
+            let validated_verifier = deps.api.addr_validate(&verifier)?;
+            SCHEME_VERIFIERS.save(deps.storage, &scheme_id, &validated_verifier)?;
+            Ok(Response::new()
+                .add_attribute("action", "register_scheme_verifier")
+                .add_attribute("scheme_id", scheme_id)
+                .add_attribute("verifier", validated_verifier))
+        }
+        ExecuteMsg::RemoveSchemeVerifier { scheme_id } => {
+            ensure_governance(deps.as_ref(), &info)?;
+            if scheme_id.trim().is_empty() {
+                return Err(ContractError::UnsupportedProofScheme { scheme_id });
+            }
+            let previous = SCHEME_VERIFIERS
+                .may_load(deps.storage, &scheme_id)?
+                .map(|a| a.into_string())
+                .unwrap_or_default();
+            SCHEME_VERIFIERS.remove(deps.storage, &scheme_id);
+            Ok(Response::new()
+                .add_attribute("action", "remove_scheme_verifier")
+                .add_attribute("scheme_id", scheme_id)
+                .add_attribute("previous_verifier", previous))
+        }
         ExecuteMsg::SyncProofPolicySnapshot {
             snapshot,
             signature,
@@ -344,6 +399,12 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
         QueryMsg::GetModelScheme { model_id } => {
             to_json_binary(&MODEL_SCHEMES.may_load(deps.storage, &model_id)?)
         }
+        QueryMsg::ResolveSchemeVerifier { scheme_id } => {
+            let addr = SCHEME_VERIFIERS
+                .may_load(deps.storage, &scheme_id)?
+                .map(|a| a.into_string());
+            to_json_binary(&addr)
+        }
     }
 }
 
@@ -455,6 +516,7 @@ mod tests {
             env.clone(),
             info.clone(),
             InstantiateMsg {
+                governance: None,
                 evm_hub_chain_id: EVM_HUB_CHAIN_ID,
                 evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
                 hub_signer_pubkey: Binary::from(hkey.verifying_key().to_bytes().to_vec()),
@@ -571,6 +633,7 @@ mod tests {
             env.clone(),
             info.clone(),
             InstantiateMsg {
+                governance: None,
                 evm_hub_chain_id: EVM_HUB_CHAIN_ID,
                 evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
                 hub_signer_pubkey: Binary::from(hkey.verifying_key().to_bytes().to_vec()),
@@ -663,5 +726,126 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, ContractError::Bn254RequiresTeeCoAttestation {});
+    }
+
+    #[test]
+    fn verifier_registry_enforces_governance_and_rejects_forged_proofs() {
+        let mut deps = mock_dependencies();
+        let mut env = mock_env();
+        env.block.chain_id = "cosmos-mirror-1".to_string();
+        env.block.time = Timestamp::from_seconds(1_800_000_000);
+
+        let hkey = hub_key();
+        let tkey = tee_key();
+        let gov_addr = deps.api.addr_make("governance");
+        let attacker_addr = deps.api.addr_make("attacker");
+        let verifier_addr = deps.api.addr_make("bn254-verifier");
+        let gov_info = message_info(&gov_addr, &[]);
+        let attacker_info = message_info(&attacker_addr, &[]);
+
+        instantiate(
+            deps.as_mut(),
+            env.clone(),
+            gov_info.clone(),
+            InstantiateMsg {
+                governance: Some(gov_addr.to_string()),
+                evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+                evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+                hub_signer_pubkey: Binary::from(hkey.verifying_key().to_bytes().to_vec()),
+                max_tee_age_secs: 3600,
+                pinned_tee_measurements_hex: vec![MEASUREMENT_HEX.to_string()],
+                authorized_tee_pubkeys_hex: vec![tee_pubkey_hex(&tkey)],
+            },
+        )
+        .unwrap();
+
+        // Não-governança não pode registrar nem remover verificadores.
+        let err = execute(
+            deps.as_mut(),
+            env.clone(),
+            attacker_info.clone(),
+            ExecuteMsg::RegisterSchemeVerifier {
+                scheme_id: SCHEME_BN254_GROTH16.to_string(),
+                verifier: verifier_addr.to_string(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, ContractError::Unauthorized {});
+
+        // Governança registra verificador validado e consulta confirma o registro.
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            gov_info.clone(),
+            ExecuteMsg::RegisterSchemeVerifier {
+                scheme_id: SCHEME_BN254_GROTH16.to_string(),
+                verifier: verifier_addr.to_string(),
+            },
+        )
+        .unwrap();
+        let resolved: Option<String> = from_json(
+            query(
+                deps.as_ref(),
+                env.clone(),
+                QueryMsg::ResolveSchemeVerifier {
+                    scheme_id: SCHEME_BN254_GROTH16.to_string(),
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resolved, Some(verifier_addr.to_string()));
+
+        // Remoção por governança limpa o registro para falhar fechado.
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            gov_info.clone(),
+            ExecuteMsg::RemoveSchemeVerifier {
+                scheme_id: SCHEME_BN254_GROTH16.to_string(),
+            },
+        )
+        .unwrap();
+        let resolved_after: Option<String> = from_json(
+            query(
+                deps.as_ref(),
+                env.clone(),
+                QueryMsg::ResolveSchemeVerifier {
+                    scheme_id: SCHEME_BN254_GROTH16.to_string(),
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resolved_after, None);
+
+        // Esquema sem política ou verificador registrado falha fechado.
+        let action_digest = [0x99u8; 32];
+        let forged_proof = Binary::from(vec![0xabu8; 128]);
+        let tee = make_tee_envelope(
+            &tkey,
+            SCHEME_BN254_GROTH16,
+            &action_digest,
+            forged_proof.as_slice(),
+            env.block.time.seconds(),
+        );
+        let err_unregistered = execute(
+            deps.as_mut(),
+            env.clone(),
+            attacker_info,
+            ExecuteMsg::VerifyCoAttestedAction {
+                model_id: "model-bn254-1".to_string(),
+                proof_scheme_id: SCHEME_BN254_GROTH16.to_string(),
+                action_digest_hex: action_digest.iter().map(|b| format!("{b:02x}")).collect(),
+                proof_envelope: forged_proof,
+                public_inputs_hex: vec!["01".repeat(32), "02".repeat(32)],
+                tee_attestation: Some(tee),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_unregistered,
+            ContractError::UnsupportedProofScheme { .. }
+        ));
     }
 }

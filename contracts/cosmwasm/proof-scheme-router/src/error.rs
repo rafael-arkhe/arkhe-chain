@@ -7,6 +7,9 @@ pub enum ContractError {
     #[error("{0}")]
     Std(#[from] StdError),
 
+    #[error("REJECTED_UNAUTHORIZED: apenas a governança autorizada pode executar esta ação")]
+    Unauthorized {},
+
     #[error("REJECTED_INVALID_EVM_HUB: configuração inválida do hub EVM ({reason})")]
     InvalidEvmHub { reason: String },
 
