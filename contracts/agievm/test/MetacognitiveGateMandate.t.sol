@@ -3,10 +3,29 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {IEd25519Verifier} from "../src/IEd25519Verifier.sol";
-import {IModelVersionPromoter, MetacognitiveGate} from "../src/MetacognitiveGate.sol";
+import {IModelVersionPromoter, ITransitionProofVerifier, MetacognitiveGate} from "../src/MetacognitiveGate.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+
+contract MockTransitionProofForMandateTest is ITransitionProofVerifier {
+    function verifyTransitionProof(
+        bytes32 modelHashBefore,
+        bytes32 modelHashAfter,
+        uint256 recomputedDeltaNorm,
+        uint256 budgetRatio,
+        uint256 forgettingEstimate,
+        bytes calldata proof
+    ) external pure override returns (bool valid, bytes32 reasonCode) {
+        bytes32 expected = keccak256(
+            abi.encode(modelHashBefore, modelHashAfter, recomputedDeltaNorm, budgetRatio, forgettingEstimate)
+        );
+        if (proof.length != 32 || keccak256(proof) != keccak256(abi.encodePacked(expected))) {
+            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
+        }
+        return (true, ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
+    }
+}
 
 contract MockEd25519ForMandateTest is IEd25519Verifier {
     mapping(bytes32 => bytes32) private _validSignatures;
@@ -90,6 +109,7 @@ contract MetacognitiveGateMandateTest is Test {
     string private constant MODEL_V1 = "1.0.0";
 
     MockEd25519ForMandateTest private verifier;
+    MockTransitionProofForMandateTest private proofVerifier;
     ModelRegistry private registry;
     MetacognitiveGate private gate;
     MockChatModel private modelV1;
@@ -97,6 +117,7 @@ contract MetacognitiveGateMandateTest is Test {
     function setUp() public {
         vm.warp(1_765_600_000);
         verifier = new MockEd25519ForMandateTest();
+        proofVerifier = new MockTransitionProofForMandateTest();
         registry = new ModelRegistry();
         modelV1 = new MockChatModel("pilot-v1", bytes("reply-v1"), keccak256("salt-v1"));
 
@@ -114,8 +135,9 @@ contract MetacognitiveGateMandateTest is Test {
         bytes[] memory signers = new bytes[](1);
         signers[0] = TRAINER_PUBKEY;
 
-        gate = new MetacognitiveGate(verifier, registry, policy, scopes, signers, INITIAL_HASH);
-        gate.setDaoAuthorities(DAODAO_ADDR, AGENTS_DAO_ADDR);
+        gate = new MetacognitiveGate(
+            verifier, proofVerifier, registry, policy, scopes, signers, INITIAL_HASH, DAODAO_ADDR, AGENTS_DAO_ADDR
+        );
         registry.setGateAdapter(address(gate));
     }
 
@@ -134,7 +156,10 @@ contract MetacognitiveGateMandateTest is Test {
             recomputedDeltaNorm: 1_000_000,
             budgetRatio: 200_000,
             forgettingEstimate: 10_000,
-            targetScope: "lifelong_projector.encoder"
+            targetScope: "lifelong_projector.encoder",
+            transitionProof: abi.encodePacked(
+                keccak256(abi.encode(INITIAL_HASH, hashAfter, uint256(1_000_000), uint256(200_000), uint256(10_000)))
+            )
         });
     }
 
@@ -260,6 +285,9 @@ contract MetacognitiveGateMandateTest is Test {
     /// 5. Reversão no ModelVersionRegistry reverte atomicamente tanto ModelRegistry quanto MetacognitiveGate.
     function test_atomic_promote_revert_rolls_back_both_registries() public {
         RevertingVersionPromoter revertingPromoter = new RevertingVersionPromoter();
+        vm.prank(DAODAO_ADDR);
+        gate.setModelVersionRegistry(revertingPromoter);
+        vm.prank(AGENTS_DAO_ADDR);
         gate.setModelVersionRegistry(revertingPromoter);
 
         bytes32 modelId = revertingPromoter.computeModelId(MODEL_NAME, MODEL_V1);

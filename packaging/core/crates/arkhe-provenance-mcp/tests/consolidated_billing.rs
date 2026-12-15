@@ -15,8 +15,9 @@ use arkhe_platform::{
     StripeWebhookEvent, StripeWebhookInvoiceData, TenantBillingAccount, OIDC_CONFIG_SCHEMA,
 };
 use arkhe_provenance_mcp::billing_api::{
-    CreateCheckoutParams, StripeApiClient, StripeApiError, StripeCheckoutSession, StripeCustomer,
-    StripePortalSession,
+    CreateCheckoutParams, MeterEventSummaryBucket, MeterEventSummaryRequest,
+    MeterEventSummaryResponse, StripeApiClient, StripeApiError, StripeCheckoutSession,
+    StripeCustomer, StripePortalSession,
 };
 use arkhe_provenance_mcp::meter_worker::{MeterSyncWorker, RetryPolicy};
 use arkhe_provenance_mcp::{router_with, AppState, CloudState};
@@ -1003,9 +1004,15 @@ async fn meter_sync_worker_flushes_multi_tenant_events_with_bounded_concurrency_
     assert!(ledger.unsent_meter_events(10).is_empty());
 }
 
+fn pg_test_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 #[tokio::test]
 #[ignore = "requires DATABASE_URL with cloud billing RLS migrations applied"]
 async fn meter_sync_worker_postgres_batches_updates_per_tenant_under_rls() {
+    let _pg_guard = pg_test_lock().lock().await;
     let url = std::env::var("DATABASE_URL")
         .expect("DATABASE_URL must be set to run PostgreSQL meter sync test");
     let pool = sqlx::postgres::PgPoolOptions::new()
@@ -1148,4 +1155,622 @@ async fn meter_sync_worker_postgres_batches_updates_per_tenant_under_rls() {
     let report2 = worker.flush_once().await;
     assert_eq!(report2.flushed, 0);
     assert_eq!(report2.failed, 0);
+}
+
+struct DelayedSummaryStripeClient {
+    delay: Duration,
+    calls: AtomicU32,
+    buckets_by_customer: BTreeMap<String, Vec<MeterEventSummaryBucket>>,
+}
+
+impl DelayedSummaryStripeClient {
+    fn new(
+        delay: Duration,
+        buckets_by_customer: BTreeMap<String, Vec<MeterEventSummaryBucket>>,
+    ) -> Self {
+        Self {
+            delay,
+            calls: AtomicU32::new(0),
+            buckets_by_customer,
+        }
+    }
+}
+
+impl StripeApiClient for DelayedSummaryStripeClient {
+    fn create_customer<'a>(
+        &'a self,
+        tenant_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<StripeCustomer>> + Send + 'a>> {
+        let id = format!("cus_mock_{tenant_id}");
+        Box::pin(async move { Ok(StripeCustomer { id }) })
+    }
+
+    fn create_checkout_session<'a>(
+        &'a self,
+        params: CreateCheckoutParams,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<StripeCheckoutSession>> + Send + 'a>> {
+        let id = format!("cs_mock_{}", params.tenant_id);
+        let url = format!("https://checkout.stripe.com/c/pay/{id}");
+        Box::pin(async move { Ok(StripeCheckoutSession { id, url }) })
+    }
+
+    fn create_portal_session<'a>(
+        &'a self,
+        customer_id: &'a str,
+        _return_url: &'a str,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<StripePortalSession>> + Send + 'a>> {
+        let id = format!("bps_mock_{customer_id}");
+        let url = format!("https://billing.stripe.com/p/session/{id}");
+        Box::pin(async move { Ok(StripePortalSession { id, url }) })
+    }
+
+    fn send_meter_event<'a>(
+        &'a self,
+        payload: &'a StripeUsagePayload,
+    ) -> Pin<Box<dyn Future<Output = Result<String, StripeApiError>> + Send + 'a>> {
+        let rec_id = format!("mtr_ev_{}", payload.identifier);
+        Box::pin(async move { Ok(rec_id) })
+    }
+
+    fn get_meter_event_summaries<'a>(
+        &'a self,
+        req: &'a MeterEventSummaryRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<MeterEventSummaryResponse, StripeApiError>> + Send + 'a>>
+    {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let delay = self.delay;
+        let buckets: Vec<MeterEventSummaryBucket> = self
+            .buckets_by_customer
+            .get(&req.stripe_customer_id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|b| b.start_time >= req.start_time && b.start_time < req.end_time)
+            .collect();
+        let total_units = buckets.iter().map(|b| b.aggregated_value).sum();
+        let fetched_at = Utc::now().timestamp();
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            Ok(MeterEventSummaryResponse {
+                total_units,
+                buckets,
+                fetched_at,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn billing_usage_overlaps_stripe_fetch_and_preserves_day_month_and_tenant_isolation() {
+    let oidc_seed = [0x61u8; 32];
+    let oidc_pk = SigningKey::from_bytes(&oidc_seed)
+        .verifying_key()
+        .to_bytes();
+    let oidc_cfg = OidcConfig {
+        schema: OIDC_CONFIG_SCHEMA.to_string(),
+        issuer: "https://idp.arkhe.cloud".to_string(),
+        audience: "arkhe-verify-api".to_string(),
+        clock_skew_seconds: 60,
+        jwks: vec![JwkEd25519 {
+            kid: "k-usage-overlap-1".to_string(),
+            public_key_hex: hex::encode(oidc_pk),
+            active: true,
+        }],
+    };
+    let (billing_cfg, _) = make_commercial_configs("whsec_usage_overlap_test");
+    let ledger = Arc::new(BillingLedger::new());
+    for (tenant, customer) in [("acme", "cus_acme_overlap"), ("beta", "cus_beta_overlap")] {
+        ledger
+            .upsert_account(TenantBillingAccount {
+                tenant_id: tenant.into(),
+                stripe_customer_id: customer.into(),
+                stripe_subscription_id: Some(format!("sub_{tenant}_overlap")),
+                plan_tier: "pro".into(),
+                status: "active".into(),
+                updated_at: Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
+            })
+            .unwrap();
+    }
+
+    let nov_18 = Utc.with_ymd_and_hms(2026, 11, 18, 9, 0, 0).unwrap();
+    let dec_02 = Utc.with_ymd_and_hms(2026, 12, 2, 10, 0, 0).unwrap();
+    let dec_05 = Utc.with_ymd_and_hms(2026, 12, 5, 14, 30, 0).unwrap();
+    for (idx, ts) in [nov_18, dec_02, dec_02, dec_05].into_iter().enumerate() {
+        ledger
+            .record_event(LedgerMeterEvent {
+                tenant_id: "acme".into(),
+                seat: "acme-prod".into(),
+                idempotency_key: format!("idem-overlap-acme-{idx}"),
+                receipt_id: format!("{:064x}", 20_000 + idx),
+                overall: "PASS".into(),
+                units: 1,
+                recorded_at: ts,
+                stripe_usage_record_id: None,
+            })
+            .unwrap();
+    }
+    ledger
+        .record_event(LedgerMeterEvent {
+            tenant_id: "beta".into(),
+            seat: "beta-prod".into(),
+            idempotency_key: "idem-overlap-beta-0".into(),
+            receipt_id: format!("{:064x}", 29_999),
+            overall: "PASS".into(),
+            units: 1,
+            recorded_at: dec_02,
+            stripe_usage_record_id: None,
+        })
+        .unwrap();
+
+    let day_bucket = |y: i32, m: u32, d: u32, val: u64| {
+        let start = Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).unwrap().timestamp();
+        MeterEventSummaryBucket {
+            start_time: start,
+            end_time: start + 86_400,
+            aggregated_value: val,
+        }
+    };
+    let mut stripe_buckets = BTreeMap::new();
+    stripe_buckets.insert(
+        "cus_acme_overlap".to_string(),
+        vec![
+            day_bucket(2026, 11, 18, 1),
+            day_bucket(2026, 12, 2, 2),
+            day_bucket(2026, 12, 5, 1),
+        ],
+    );
+    stripe_buckets.insert(
+        "cus_beta_overlap".to_string(),
+        vec![day_bucket(2026, 12, 2, 1)],
+    );
+    let stripe_client = Arc::new(DelayedSummaryStripeClient::new(
+        Duration::from_millis(40),
+        stripe_buckets,
+    ));
+
+    let state = AppState {
+        cloud: CloudState {
+            oidc: Some(oidc_cfg),
+            stripe_billing: Some(billing_cfg),
+            billing_ledger: Some(ledger),
+            stripe_meter_id: Some("mtr_test_overlap".to_string()),
+            stripe_client: Some(stripe_client.clone()),
+            ..CloudState::default()
+        },
+        ..AppState::default()
+    };
+    let addr = spawn_server(state).await;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let make_jwt = |tenant: &str| {
+        format!(
+            "Bearer {}",
+            sign_oidc_jwt(
+                "k-usage-overlap-1",
+                &OidcClaims {
+                    iss: "https://idp.arkhe.cloud".into(),
+                    aud: "arkhe-verify-api".into(),
+                    sub: format!("user-{tenant}"),
+                    jti: format!("jti-{tenant}-overlap"),
+                    iat: now - 10,
+                    nbf: Some(now - 10),
+                    exp: now + 600,
+                    tenant: tenant.into(),
+                    seat: format!("{tenant}-prod"),
+                    roles: vec!["billing_admin".into()],
+                },
+                oidc_seed,
+            )
+            .unwrap()
+        )
+    };
+    let jwt_acme = make_jwt("acme");
+    let jwt_beta = make_jwt("beta");
+
+    // 1. Daily granularity reconciles local and Stripe usage accurately.
+    let (st_day, raw_day) = http_request(
+        &addr,
+        "GET",
+        "/v1/billing/usage?from=2026-12-01&to=2026-12-31&granularity=day",
+        &[("Authorization", &jwt_acme)],
+        "",
+    )
+    .await;
+    assert_eq!(st_day, 200, "{raw_day}");
+    let day_body: Value = serde_json::from_str(&raw_day).unwrap();
+    assert_eq!(day_body["schema"], "arkhe-billing-usage/v1");
+    assert_eq!(day_body["tenant_id"], "acme");
+    assert_eq!(day_body["local_units"], 3);
+    assert_eq!(day_body["total_units"], 3);
+    assert_eq!(day_body["stripe_units"], 3);
+    assert_eq!(day_body["divergence_units"], 0);
+    assert_eq!(day_body["reconciliation_status"], "reconciled");
+    assert_eq!(day_body["buckets"].as_array().unwrap().len(), 2);
+    assert_eq!(day_body["buckets"][0]["bucket"], "2026-12-02");
+    assert_eq!(day_body["buckets"][0]["units"], 2);
+    assert_eq!(day_body["buckets"][1]["bucket"], "2026-12-05");
+    assert_eq!(day_body["buckets"][1]["units"], 1);
+    assert_eq!(day_body["series"].as_array().unwrap().len(), 2);
+    assert_eq!(day_body["series"][0]["date"], "2026-12-02");
+    assert_eq!(day_body["series"][0]["local_units"], 2);
+    assert_eq!(day_body["series"][0]["stripe_units"], 2);
+    assert_eq!(day_body["series"][1]["date"], "2026-12-05");
+    assert_eq!(day_body["series"][1]["local_units"], 3);
+    assert_eq!(day_body["series"][1]["stripe_units"], 3);
+
+    // 2. Monthly granularity rolls up Nov + Dec while keeping Stripe reconciliation intact.
+    let (st_month, raw_month) = http_request(
+        &addr,
+        "GET",
+        "/v1/billing/usage?from=2026-11-01&to=2026-12-31&granularity=month",
+        &[("Authorization", &jwt_acme)],
+        "",
+    )
+    .await;
+    assert_eq!(st_month, 200, "{raw_month}");
+    let month_body: Value = serde_json::from_str(&raw_month).unwrap();
+    assert_eq!(month_body["local_units"], 4);
+    assert_eq!(month_body["total_units"], 4);
+    assert_eq!(month_body["stripe_units"], 4);
+    assert_eq!(month_body["reconciliation_status"], "reconciled");
+    assert_eq!(month_body["buckets"].as_array().unwrap().len(), 2);
+    assert_eq!(month_body["buckets"][0]["bucket"], "2026-11");
+    assert_eq!(month_body["buckets"][0]["units"], 1);
+    assert_eq!(month_body["buckets"][1]["bucket"], "2026-12");
+    assert_eq!(month_body["buckets"][1]["units"], 3);
+
+    // 3. Cross-tenant header spoofing is rejected with 403 and beta sees only its own usage.
+    let (st_spoof, _) = http_request(
+        &addr,
+        "GET",
+        "/v1/billing/usage?from=2026-12-01&to=2026-12-31&granularity=day",
+        &[("Authorization", &jwt_beta), ("X-Arkhe-Tenant", "acme")],
+        "",
+    )
+    .await;
+    assert_eq!(st_spoof, 403);
+
+    let (st_beta, raw_beta) = http_request(
+        &addr,
+        "GET",
+        "/v1/billing/usage?from=2026-12-01&to=2026-12-31&granularity=day",
+        &[("Authorization", &jwt_beta)],
+        "",
+    )
+    .await;
+    assert_eq!(st_beta, 200, "{raw_beta}");
+    let beta_body: Value = serde_json::from_str(&raw_beta).unwrap();
+    assert_eq!(beta_body["tenant_id"], "beta");
+    assert_eq!(beta_body["local_units"], 1);
+    assert_eq!(beta_body["total_units"], 1);
+    assert_eq!(beta_body["stripe_units"], 1);
+    assert_eq!(stripe_client.calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL with cloud billing RLS migrations applied"]
+async fn billing_usage_postgres_single_scan_utc_truncation_and_concurrent_stripe_fetch() {
+    let _pg_guard = pg_test_lock().lock().await;
+    let url = std::env::var("DATABASE_URL")
+        .expect("DATABASE_URL must be set to run PostgreSQL billing usage test");
+    // Use a non-UTC session timezone to verify explicit UTC truncation in pg_daily_meter_events_in_window.
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                sqlx::query("SET TIME ZONE 'America/Sao_Paulo'")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await
+        .expect("connect to postgres");
+
+    let oidc_seed = [0x71u8; 32];
+    let oidc_pk = SigningKey::from_bytes(&oidc_seed)
+        .verifying_key()
+        .to_bytes();
+    let oidc_cfg = OidcConfig {
+        schema: OIDC_CONFIG_SCHEMA.to_string(),
+        issuer: "https://idp.arkhe.cloud".to_string(),
+        audience: "arkhe-verify-api".to_string(),
+        clock_skew_seconds: 60,
+        jwks: vec![JwkEd25519 {
+            kid: "k-pg-usage-1".to_string(),
+            public_key_hex: hex::encode(oidc_pk),
+            active: true,
+        }],
+    };
+    let (billing_cfg, _) = make_commercial_configs("whsec_pg_usage_test_secret");
+
+    let tenant_acme = "pg-usage-acme";
+    let tenant_beta = "pg-usage-beta";
+    for (tenant, customer) in [
+        (tenant_acme, "cus_pg_usage_acme"),
+        (tenant_beta, "cus_pg_usage_beta"),
+    ] {
+        arkhe_provenance_mcp::billing_api::pg_upsert_billing_account(
+            &pool,
+            &TenantBillingAccount {
+                tenant_id: tenant.into(),
+                stripe_customer_id: customer.into(),
+                stripe_subscription_id: Some(format!("sub_{tenant}")),
+                plan_tier: "pro".into(),
+                status: "active".into(),
+                updated_at: Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
+            },
+        )
+        .await
+        .expect("upsert tenant account");
+    }
+
+    // Include 2026-12-03T01:30:00Z, which is 2026-12-02 22:30:00 in America/Sao_Paulo (UTC-3),
+    // to prove UTC day truncation is enforced independently of PostgreSQL session timezone.
+    let nov_18 = Utc.with_ymd_and_hms(2026, 11, 18, 9, 0, 0).unwrap();
+    let dec_02 = Utc.with_ymd_and_hms(2026, 12, 2, 10, 0, 0).unwrap();
+    let dec_03_utc = Utc.with_ymd_and_hms(2026, 12, 3, 1, 30, 0).unwrap();
+    for (idx, ts) in [nov_18, dec_02, dec_02, dec_03_utc].into_iter().enumerate() {
+        arkhe_provenance_mcp::billing_api::pg_record_meter_event(
+            &pool,
+            &LedgerMeterEvent {
+                tenant_id: tenant_acme.into(),
+                seat: "acme-prod".into(),
+                idempotency_key: format!("pg-usage-idem-acme-{idx}"),
+                receipt_id: format!("{:064x}", 30_000 + idx),
+                overall: "PASS".into(),
+                units: 1,
+                recorded_at: ts,
+                stripe_usage_record_id: None,
+            },
+        )
+        .await
+        .expect("record acme meter event");
+    }
+    arkhe_provenance_mcp::billing_api::pg_record_meter_event(
+        &pool,
+        &LedgerMeterEvent {
+            tenant_id: tenant_beta.into(),
+            seat: "beta-prod".into(),
+            idempotency_key: "pg-usage-idem-beta-0".into(),
+            receipt_id: format!("{:064x}", 39_999),
+            overall: "PASS".into(),
+            units: 1,
+            recorded_at: dec_02,
+            stripe_usage_record_id: None,
+        },
+    )
+    .await
+    .expect("record beta meter event");
+
+    // Mark inserted rows synced so sibling meter-sync-worker tests sharing DATABASE_URL do not pick them up.
+    let acme_synced: Vec<(String, String)> = (0..4)
+        .map(|idx| {
+            (
+                format!("pg-usage-idem-acme-{idx}"),
+                format!("mtr_ev_pg_usage_acme_{idx}"),
+            )
+        })
+        .collect();
+    arkhe_provenance_mcp::billing_api::pg_mark_meter_events_synced_batch(
+        &pool,
+        tenant_acme,
+        &acme_synced,
+    )
+    .await
+    .expect("mark acme events synced");
+    arkhe_provenance_mcp::billing_api::pg_mark_meter_events_synced_batch(
+        &pool,
+        tenant_beta,
+        &[(
+            "pg-usage-idem-beta-0".to_string(),
+            "mtr_ev_pg_usage_beta_0".to_string(),
+        )],
+    )
+    .await
+    .expect("mark beta event synced");
+
+    // Verify pg_daily_meter_events_in_window + usage_buckets_from_daily matches pg_query_meter_usage_buckets
+    // for both day and month granularities even under a non-UTC session timezone.
+    let from_nov = Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap();
+    let to_dec = Utc.with_ymd_and_hms(2026, 12, 31, 0, 0, 0).unwrap();
+    let daily_rows = arkhe_provenance_mcp::billing_api::pg_daily_meter_events_in_window(
+        &pool,
+        tenant_acme,
+        from_nov,
+        to_dec,
+    )
+    .await
+    .expect("pg_daily_meter_events_in_window");
+    let mut daily_map = BTreeMap::new();
+    for row in daily_rows {
+        *daily_map
+            .entry(row.day_start.format("%Y-%m-%d").to_string())
+            .or_insert(0) += row.local_units;
+    }
+    let expected_day = arkhe_provenance_mcp::billing_api::pg_query_meter_usage_buckets(
+        &pool,
+        tenant_acme,
+        from_nov,
+        to_dec,
+        false,
+    )
+    .await
+    .expect("pg_query_meter_usage_buckets day");
+    let expected_month = arkhe_provenance_mcp::billing_api::pg_query_meter_usage_buckets(
+        &pool,
+        tenant_acme,
+        from_nov,
+        to_dec,
+        true,
+    )
+    .await
+    .expect("pg_query_meter_usage_buckets month");
+    assert_eq!(
+        arkhe_provenance_mcp::billing_api::usage_buckets_from_daily(&daily_map, false),
+        expected_day
+    );
+    assert_eq!(
+        arkhe_provenance_mcp::billing_api::usage_buckets_from_daily(&daily_map, true),
+        expected_month
+    );
+
+    let day_bucket = |y: i32, m: u32, d: u32, val: u64| {
+        let start = Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).unwrap().timestamp();
+        MeterEventSummaryBucket {
+            start_time: start,
+            end_time: start + 86_400,
+            aggregated_value: val,
+        }
+    };
+    let mut stripe_buckets = BTreeMap::new();
+    stripe_buckets.insert(
+        "cus_pg_usage_acme".to_string(),
+        vec![
+            day_bucket(2026, 11, 18, 1),
+            day_bucket(2026, 12, 2, 2),
+            day_bucket(2026, 12, 3, 1),
+        ],
+    );
+    stripe_buckets.insert(
+        "cus_pg_usage_beta".to_string(),
+        vec![day_bucket(2026, 12, 2, 1)],
+    );
+    let stripe_client = Arc::new(DelayedSummaryStripeClient::new(
+        Duration::from_millis(80),
+        stripe_buckets,
+    ));
+
+    let state = AppState {
+        pool: Some(pool.clone()),
+        cloud: CloudState {
+            oidc: Some(oidc_cfg),
+            stripe_billing: Some(billing_cfg),
+            stripe_meter_id: Some("mtr_pg_test".to_string()),
+            stripe_client: Some(stripe_client.clone()),
+            ..CloudState::default()
+        },
+        ..AppState::default()
+    };
+    let addr = spawn_server(state).await;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let make_jwt = |tenant: &str| {
+        format!(
+            "Bearer {}",
+            sign_oidc_jwt(
+                "k-pg-usage-1",
+                &OidcClaims {
+                    iss: "https://idp.arkhe.cloud".into(),
+                    aud: "arkhe-verify-api".into(),
+                    sub: format!("user-{tenant}"),
+                    jti: format!("jti-{tenant}-pg-usage"),
+                    iat: now - 10,
+                    nbf: Some(now - 10),
+                    exp: now + 600,
+                    tenant: tenant.into(),
+                    seat: format!("{tenant}-prod"),
+                    roles: vec!["billing_admin".into()],
+                },
+                oidc_seed,
+            )
+            .unwrap()
+        )
+    };
+    let jwt_acme = make_jwt(tenant_acme);
+    let jwt_beta = make_jwt(tenant_beta);
+
+    let xact_before: i64 = sqlx::query_scalar(
+        "SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read xact_commit before");
+
+    let (st_day, raw_day) = http_request(
+        &addr,
+        "GET",
+        "/v1/billing/usage?from=2026-12-01&to=2026-12-31&granularity=day&refresh=true",
+        &[("Authorization", &jwt_acme)],
+        "",
+    )
+    .await;
+    assert_eq!(st_day, 200, "{raw_day}");
+
+    let xact_after: i64 = sqlx::query_scalar(
+        "SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read xact_commit after");
+    // Expected commits per request: 1 (load_tenant_account) + 1 (pg_daily_meter_events_in_window)
+    // + 1 (pg_upsert_usage_rollup) + 1 (xact_before stat query) = 4 (down from 5 with duplicate scan).
+    let xact_delta = xact_after - xact_before;
+    assert!(
+        xact_delta <= 4,
+        "expected single billing_meter_events scan (xact_delta <= 4), got {xact_delta}"
+    );
+    let day_body: Value = serde_json::from_str(&raw_day).unwrap();
+    assert_eq!(day_body["local_units"], 3);
+    assert_eq!(day_body["total_units"], 3);
+    assert_eq!(day_body["stripe_units"], 3);
+    assert_eq!(day_body["reconciliation_status"], "reconciled");
+    assert_eq!(day_body["buckets"].as_array().unwrap().len(), 2);
+    assert_eq!(day_body["buckets"][0]["bucket"], "2026-12-02");
+    assert_eq!(day_body["buckets"][0]["units"], 2);
+    assert_eq!(day_body["buckets"][1]["bucket"], "2026-12-03");
+    assert_eq!(day_body["buckets"][1]["units"], 1);
+
+    let (st_month, raw_month) = http_request(
+        &addr,
+        "GET",
+        "/v1/billing/usage?from=2026-11-01&to=2026-12-31&granularity=month&refresh=true",
+        &[("Authorization", &jwt_acme)],
+        "",
+    )
+    .await;
+    assert_eq!(st_month, 200, "{raw_month}");
+    let month_body: Value = serde_json::from_str(&raw_month).unwrap();
+    assert_eq!(month_body["local_units"], 4);
+    assert_eq!(month_body["total_units"], 4);
+    assert_eq!(month_body["stripe_units"], 4);
+    assert_eq!(month_body["buckets"][0]["bucket"], "2026-11");
+    assert_eq!(month_body["buckets"][0]["units"], 1);
+    assert_eq!(month_body["buckets"][1]["bucket"], "2026-12");
+    assert_eq!(month_body["buckets"][1]["units"], 3);
+
+    // Cross-tenant isolation under PostgreSQL FORCE RLS.
+    let (st_spoof, _) = http_request(
+        &addr,
+        "GET",
+        "/v1/billing/usage?from=2026-12-01&to=2026-12-31&granularity=day",
+        &[
+            ("Authorization", &jwt_beta),
+            ("X-Arkhe-Tenant", tenant_acme),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_spoof, 403);
+
+    let (st_beta, raw_beta) = http_request(
+        &addr,
+        "GET",
+        "/v1/billing/usage?from=2026-12-01&to=2026-12-31&granularity=day",
+        &[("Authorization", &jwt_beta)],
+        "",
+    )
+    .await;
+    assert_eq!(st_beta, 200, "{raw_beta}");
+    let beta_body: Value = serde_json::from_str(&raw_beta).unwrap();
+    assert_eq!(beta_body["local_units"], 1);
+    assert_eq!(beta_body["total_units"], 1);
+    assert_eq!(beta_body["stripe_units"], 1);
 }

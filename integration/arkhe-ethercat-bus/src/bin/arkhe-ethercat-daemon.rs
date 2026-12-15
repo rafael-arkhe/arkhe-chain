@@ -1,10 +1,10 @@
-//! Binário dedicado `arkhe-ethercat-daemon` que executa o mestre EtherCAT
-//! (`EtherCatMaster<EtherCrabRedundantRing>`) em thread dedicada de 1 kHz
-//! e expõe IPC fail-closed sobre socket Unix restrito.
+//! Binário dedicado `arkhe-ethercat-daemon` que executa o mestre EtherCAT em grupos duplos
+//! (`EtherCatMaster<EtherCrabRedundantRing>`, 18 DOF superior + 15 DOF inferior) em thread RT
+//! de 1 kHz com `clock_nanosleep`, `SCHED_FIFO` fail-closed e supervisão `SafetyMcuEtherCatBridge`.
 
 use arkhe_ethercat_bus::daemon::{DaemonConfig, EtherCatDaemonHandle};
 use arkhe_ethercat_bus::ipc::DEFAULT_SOCKET_PATH;
-use arkhe_ethercat_bus::NOMINAL_CYCLE_PERIOD_US;
+use arkhe_ethercat_bus::{DEFAULT_PDU_TIMEOUT_US, NOMINAL_CYCLE_PERIOD_US};
 use clap::Parser;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,30 +15,30 @@ use std::time::Duration;
 #[derive(Debug, Parser)]
 #[command(
     name = "arkhe-ethercat-daemon",
-    about = "Daemon RT EtherCAT (EtherCrab) com IPC fail-closed e watchdog STO"
+    about = "Daemon RT EtherCAT em grupos duplos (18 + 15 DOF) com IPC fail-closed e watchdog hierárquico"
 )]
 struct Cli {
     /// Caminho do socket Unix restrito (`IpcMediation::RestrictedUnixSocket`).
     #[arg(long)]
     socket_path: Option<PathBuf>,
 
-    /// Interface Ethernet Linux primária do anel superior (`UpperBody`, ex.: eth0).
-    #[arg(long)]
-    primary_if: Option<String>,
+    /// Interface Ethernet Linux primária do grupo superior (18 DOF, ex.: eth0).
+    #[arg(long, alias = "primary-if")]
+    upper_primary_if: Option<String>,
 
-    /// Interface Ethernet Linux secundária do anel superior (`UpperBody`, ex.: eth1).
-    #[arg(long)]
-    secondary_if: Option<String>,
+    /// Interface Ethernet Linux secundária do grupo superior (18 DOF, ex.: eth1).
+    #[arg(long, alias = "secondary-if")]
+    upper_secondary_if: Option<String>,
 
-    /// Interface Ethernet Linux primária do anel inferior (`LowerBody`, ex.: eth2).
+    /// Interface Ethernet Linux primária do grupo inferior (15 DOF, ex.: eth2).
     #[arg(long)]
     lower_primary_if: Option<String>,
 
-    /// Interface Ethernet Linux secundária do anel inferior (`LowerBody`, ex.: eth3).
+    /// Interface Ethernet Linux secundária do grupo inferior (15 DOF, ex.: eth3).
     #[arg(long)]
     lower_secondary_if: Option<String>,
 
-    /// Chave pública Ed25519 (64 hex chars / 32 bytes) usada para verificar `BarrierQualification`.
+    /// Chave pública Ed25519 (64 hex chars / 32 bytes) usada para verificar `BarrierQualification` e `ProceedToken`.
     #[arg(long)]
     verifying_key_hex: Option<String>,
 
@@ -46,7 +46,7 @@ struct Cli {
     #[arg(long)]
     expected_peer_uid: Option<u32>,
 
-    /// Timeout do watchdog de heartbeat do cliente em milissegundos antes de acionar STO.
+    /// Timeout do watchdog de heartbeat do cliente em milissegundos (padrão: 2000 ms).
     #[arg(long)]
     watchdog_ms: Option<u64>,
 
@@ -54,12 +54,16 @@ struct Cli {
     #[arg(long, default_value_t = NOMINAL_CYCLE_PERIOD_US)]
     cycle_period_us: u64,
 
-    /// Opt-in explícito para executar com `InMemoryRedundantRing` (inicia desenergizado; requer feature `dev-sim`).
+    /// Timeout explícito de troca PDU por porta em microssegundos (padrão: 600 µs).
+    #[arg(long, default_value_t = DEFAULT_PDU_TIMEOUT_US)]
+    pdu_timeout_us: u64,
+
+    /// Opt-in explícito para executar com `InMemoryRedundantRing` (somente com feature `dev-sim`).
     #[cfg(feature = "dev-sim")]
     #[arg(long, default_value_t = false)]
     simulate: bool,
 
-    /// Desativa tentativa de escalonamento SCHED_FIFO na thread RT.
+    /// Desativa escalonamento SCHED_FIFO na thread RT.
     #[arg(long, default_value_t = false)]
     no_realtime: bool,
 }
@@ -109,12 +113,14 @@ fn main() {
                 .map(PathBuf::from)
         })
         .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET_PATH));
-    let primary_interface = cli
-        .primary_if
+    let upper_primary_interface = cli
+        .upper_primary_if
+        .or_else(|| std::env::var("ARKHE_ETHERCAT_UPPER_PRIMARY_IF").ok())
         .or_else(|| std::env::var("ARKHE_ETHERCAT_PRIMARY_IF").ok())
         .unwrap_or_else(|| "eth0".to_string());
-    let secondary_interface = cli
-        .secondary_if
+    let upper_secondary_interface = cli
+        .upper_secondary_if
+        .or_else(|| std::env::var("ARKHE_ETHERCAT_UPPER_SECONDARY_IF").ok())
         .or_else(|| std::env::var("ARKHE_ETHERCAT_SECONDARY_IF").ok())
         .unwrap_or_else(|| "eth1".to_string());
     let lower_primary_interface = cli
@@ -137,7 +143,12 @@ fn main() {
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
         })
-        .unwrap_or(250);
+        .unwrap_or(2_000);
+
+    #[cfg(feature = "dev-sim")]
+    let simulate = cli.simulate;
+    #[cfg(not(feature = "dev-sim"))]
+    let simulate = false;
 
     #[cfg(feature = "dev-sim")]
     let simulate = cli.simulate;
@@ -154,9 +165,10 @@ fn main() {
         watchdog_de_energized_ms: watchdog_timeout_ms
             .max(arkhe_safety_core::WATCHDOG_GUIDED_FALLING_MS),
         cycle_period_us: cli.cycle_period_us,
+        pdu_timeout_us: cli.pdu_timeout_us,
         simulate,
-        primary_interface,
-        secondary_interface,
+        upper_primary_interface,
+        upper_secondary_interface,
         lower_primary_interface,
         lower_secondary_interface,
         realtime: !cli.no_realtime && !simulate,

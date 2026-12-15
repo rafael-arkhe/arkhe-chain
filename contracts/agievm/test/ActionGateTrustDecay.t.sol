@@ -17,10 +17,13 @@ import {SafetyPlane} from "../src/SafetyPlane.sol";
 contract ActionGateTrustDecayTest is Test {
     uint256 private constant SIGNER_PK = 0xA11CE;
     uint256 private constant GUARDIAN_PK = 0x5AFE01;
+    uint256 private constant TRUST_ATTESTOR_PK = 0xA77E57;
+    uint256 private constant SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
 
     bytes32 private constant GATE_VERSION = keccak256("agievm-trust-decay-v1");
     bytes32 private constant POLICY_ID = keccak256("policy-trust-decay-v1");
     bytes32 private constant MODEL_ID = keccak256("chatevm-trust-v1");
+    bytes32 private constant MODEL_ID_BN254 = keccak256("chatevm-trust-bn254-v1");
     bytes32 private constant UNLISTED_MODEL_ID = keccak256("chatevm-unlisted");
     bytes32 private constant PROPOSAL_HASH = keccak256("proposal-trust-001");
     bytes private constant PROMPT = bytes("verificar decaimento de confianca");
@@ -38,6 +41,7 @@ contract ActionGateTrustDecayTest is Test {
 
     address private signer;
     address private guardian;
+    address private trustAttestor;
     bytes private signerPubkey;
     bytes32 private signerKey;
 
@@ -45,6 +49,7 @@ contract ActionGateTrustDecayTest is Test {
         vm.warp(1_765_600_000);
         signer = vm.addr(SIGNER_PK);
         guardian = vm.addr(GUARDIAN_PK);
+        trustAttestor = vm.addr(TRUST_ATTESTOR_PK);
         signerPubkey = abi.encodePacked(signer);
         signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, signerPubkey));
 
@@ -81,20 +86,6 @@ contract ActionGateTrustDecayTest is Test {
         returns (bytes memory sig)
     {
         bytes32 digest = gate.computeMessageHash(proposalHash, modelId, nonce, PROMPT);
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
-        sig = abi.encodePacked(r, s, v);
-    }
-
-    function _signActionWithTrust(
-        bytes32 proposalHash,
-        bytes32 modelId,
-        uint256 nonce,
-        uint256 trustScore,
-        uint64 lastVerifiedAt
-    ) internal view returns (bytes memory sig) {
-        bytes32 digest = gate.computeMessageHashWithTrust(
-            proposalHash, modelId, nonce, PROMPT, trustScore, lastVerifiedAt
-        );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
         sig = abi.encodePacked(r, s, v);
     }
@@ -282,105 +273,59 @@ contract ActionGateTrustDecayTest is Test {
         assertEq(gate.lastNonce(signerKey), 1);
     }
 
-    /// 6. executeActionWithTrust falha fechado em metadados ausentes, futuros ou decaídos.
-    function test_execute_action_with_trust_metadata_fails_closed() public {
+    /// 6. Agente sem atestação on-chain falha fechado quando o endurecimento de confiança está ativo,
+    ///    e `setAgentTrustAttestation` rejeita timestamps futuros ou nulos.
+    function test_unattested_agent_and_invalid_attestation_fail_closed() public {
         gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
+        gate.setTrustAttestor(trustAttestor);
 
-        // Timestamp futuro (malformado) rejeita fail-closed sem invocar chat().
+        // Timestamp futuro ou nulo em setAgentTrustAttestation reverte com InvalidTrustAttestation.
         uint64 futureTs = uint64(block.timestamp + 1 hours);
-        bytes32 propFuture = keccak256("prop-future-ts");
-        bytes memory sigFuture = _signActionWithTrust(propFuture, MODEL_ID, 1, 1_000_000, futureTs);
+        vm.expectRevert(ActionGate.InvalidTrustAttestation.selector);
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, futureTs);
+
+        vm.expectRevert(ActionGate.InvalidTrustAttestation.selector);
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, 0);
+
+        // Signatário sem atestação on-chain rejeita fail-closed sem consumir nonce nem invocar chat().
+        bytes32 propUnattested = keccak256("prop-unattested");
+        bytes memory sigUnattested = _signAction(propUnattested, MODEL_ID, 1);
 
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
-        ActionGate.GateResult memory resFuture = gate.executeActionWithTrust(
-            propFuture,
-            MODEL_ID,
-            1,
-            PROMPT,
-            sigFuture,
-            signerPubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            1_000_000,
-            futureTs
+        ActionGate.GateResult memory resUnattested = gate.executeAction(
+            propUnattested, MODEL_ID, 1, PROMPT, sigUnattested, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
-        assertFalse(resFuture.approved);
-        assertEq(resFuture.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+        assertFalse(resUnattested.approved);
+        assertEq(resUnattested.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
         assertEq(gate.lastNonce(signerKey), 0);
     }
 
-    /// 7. executeActionWithTrust aprova metadados frescos acima do limiar.
-    function test_execute_action_with_trust_metadata_approves_fresh() public {
-        gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
-
-        uint64 validTs = uint64(block.timestamp);
-        bytes32 propValid = keccak256("prop-valid-ts");
-        bytes memory sigValid = _signActionWithTrust(propValid, MODEL_ID, 1, 1_000_000, validTs);
-        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
-        ActionGate.GateResult memory resValid = gate.executeActionWithTrust(
-            propValid,
-            MODEL_ID,
-            1,
-            PROMPT,
-            sigValid,
-            signerPubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            1_000_000,
-            validTs
-        );
-        assertTrue(resValid.approved);
-        assertEq(gate.lastNonce(signerKey), 1);
-    }
-
-    /// 8. executeTypedAction respeita setTrustDecayConfig e rejeita confiança decaída sem consumir nonce ou chamar chat().
+    /// 7. executeTypedAction respeita setTrustDecayConfig e rejeita confiança decaída sem consumir nonce ou chamar chat().
     function test_execute_typed_action_enforces_trust_decay() public {
         uint256 initialTrust = 1_000_000;
         gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
         gate.setAgentTrustAttestation(signerKey, initialTrust, uint64(block.timestamp));
 
         bytes32 propDay0 = keccak256("prop-typed-day-0");
-        bytes32 digest0 =
-            gate.computeTypedMessageHash(propDay0, MODEL_ID, 1, PROMPT, ActionGate.ActionType.CHAT, "", bytes32(0));
-        (uint8 v0, bytes32 r0, bytes32 s0) = vm.sign(SIGNER_PK, digest0);
-        ActionGate.TypedActionRequest memory reqDay0 = ActionGate.TypedActionRequest({
-            proposalHash: propDay0,
-            modelId: MODEL_ID,
-            nonce: 1,
-            prompt: PROMPT,
-            signature: abi.encodePacked(r0, s0, v0),
-            pubkey: signerPubkey,
-            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            actionType: ActionGate.ActionType.CHAT,
-            dappName: "",
-            skillHash: bytes32(0)
-        });
+        ActionGate.ActionRequestV2 memory reqDay0 = _buildSignedRequestV2(
+            propDay0, MODEL_ID, 1, gate.CAP_TYPED_ACTION(), ActionGate.ActionType.CHAT, "", bytes32(0)
+        );
 
-        ActionGate.TypedGateResult memory okRes = gate.executeTypedAction(reqDay0);
+        ActionGate.GateResult memory okRes = gate.executeRequestV2(reqDay0);
         assertTrue(okRes.approved);
         assertEq(gate.lastNonce(signerKey), 1);
 
         // Avança 6 dias -> effective_trust cai abaixo de 600_000.
-        vm.warp(block.timestamp + 6 days);
+        vm.warp(vm.getBlockTimestamp() + 6 days);
         assertLt(gate.getEffectiveTrust(signerKey), 600_000);
 
         bytes32 propDay6 = keccak256("prop-typed-day-6");
-        bytes32 digest6 =
-            gate.computeTypedMessageHash(propDay6, MODEL_ID, 2, PROMPT, ActionGate.ActionType.CHAT, "", bytes32(0));
-        (uint8 v6, bytes32 r6, bytes32 s6) = vm.sign(SIGNER_PK, digest6);
-        ActionGate.TypedActionRequest memory reqDay6 = ActionGate.TypedActionRequest({
-            proposalHash: propDay6,
-            modelId: MODEL_ID,
-            nonce: 2,
-            prompt: PROMPT,
-            signature: abi.encodePacked(r6, s6, v6),
-            pubkey: signerPubkey,
-            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            actionType: ActionGate.ActionType.CHAT,
-            dappName: "",
-            skillHash: bytes32(0)
-        });
+        ActionGate.ActionRequestV2 memory reqDay6 = _buildSignedRequestV2(
+            propDay6, MODEL_ID, 2, gate.CAP_TYPED_ACTION(), ActionGate.ActionType.CHAT, "", bytes32(0)
+        );
 
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
-        ActionGate.TypedGateResult memory lowTrustRes = gate.executeTypedAction(reqDay6);
+        ActionGate.GateResult memory lowTrustRes = gate.executeRequestV2(reqDay6);
 
         assertFalse(lowTrustRes.approved);
         assertEq(lowTrustRes.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);

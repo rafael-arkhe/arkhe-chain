@@ -1,50 +1,49 @@
 //! Daemon RT desacoplado (`arkhe-ethercat-daemon`) com laço PDO de 1 kHz em thread
-//! dedicada, servidor IPC sobre socket Unix restrito (`IpcMediation::RestrictedUnixSocket`),
-//! verificação externa de `BarrierQualification` e watchdog de heartbeat/desconexão
-//! que comanda `SafeStopMode::SafeTorqueOff` em caso de travamento ou queda do cliente.
+//! dedicada (`clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME)` e `SCHED_FIFO` fail-closed),
+//! servidor IPC sobre socket Unix restrito (`IpcMediation::RestrictedUnixSocket`),
+//! verificação externa de `BarrierQualification`, e supervisão hierárquica de watchdog
+//! (`10 ms ActiveStop -> 500 ms GuidedFalling -> 2000 ms DeEnergized`) delegada ao
+//! [`SafetyMcuEtherCatBridge`].
 
 use crate::actuators::{JointCommand, DOF_COUNT};
 use crate::barrier::SafeStopMode;
 use crate::ipc::{
-    AuthorizationRequest, IpcRequest, IpcResponse, PreemptionSummary, SignedStepActionRequest,
+    AuthorizationRequest, AuthorizedStepRequest, IpcRequest, IpcResponse, PreemptionSummary,
     MAX_IPC_FRAME_BYTES,
 };
 use crate::master::{EtherCatMaster, NOMINAL_CYCLE_PERIOD_US};
 #[cfg(any(test, feature = "dev-sim"))]
 use crate::ring::InMemoryRedundantRing;
-#[cfg(feature = "dev-sim")]
-use crate::ring::RingDomain;
 use crate::ring::{
-    EtherCrabDualRing, EtherCrabDualRingConfig, EtherCrabHardwareConfig, EtherCrabRedundantRing,
-    EtherCrabTransportError, RedundantRingTransport, DEFAULT_PDU_TIMEOUT_US,
+    EtherCrabHardwareConfig, EtherCrabRedundantRing, EtherCrabTransportError,
+    RedundantRingTransport, DEFAULT_PDU_TIMEOUT_US,
 };
 use crate::safety_mcu::SafetyMcuEtherCatBridge;
 use arkhe_barrier::preempt::Preemption;
 use arkhe_barrier::Channel;
-use arkhe_safety_core::{
-    ClampedJointCommand, JointActuationCommand, WATCHDOG_ACTIVE_STOP_MS, WATCHDOG_DE_ENERGIZED_MS,
-    WATCHDOG_GUIDED_FALLING_MS,
-};
-use arkhe_safety_mcu::{CanFdCommandKind, CanFdIntentFrame};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use thiserror::Error;
 
 /// Erros de inicialização ou operação do `arkhe-ethercat-daemon`.
 #[derive(Debug, Error)]
 pub enum DaemonError {
-    #[error("chave verificadora Ed25519 inválida (esperados 32 bytes não nulos)")]
+    #[error("chave verificadora Ed25519 inválida (esperados 32 bytes válidos não nulos)")]
     InvalidVerifyingKey,
+    #[error("modo de simulação indisponível em build de produção (habilite feature `dev-sim`)")]
+    SimulationDisabled,
     #[error("falha no transporte EtherCrab: {0}")]
     Transport(#[from] EtherCrabTransportError),
+    #[error("falha ao habilitar escalonamento RT SCHED_FIFO (sched_setscheduler): {0}")]
+    RealtimeScheduling(std::io::Error),
     #[error("falha ao vincular socket Unix '{path}': {source}")]
     SocketBind {
         path: PathBuf,
@@ -79,16 +78,17 @@ pub struct DaemonConfig {
     pub watchdog_guided_falling_ms: u64,
     pub watchdog_de_energized_ms: u64,
     pub cycle_period_us: u64,
+    pub pdu_timeout_us: u64,
     pub simulate: bool,
-    pub primary_interface: String,
-    pub secondary_interface: String,
+    pub upper_primary_interface: String,
+    pub upper_secondary_interface: String,
     pub lower_primary_interface: String,
     pub lower_secondary_interface: String,
     pub realtime: bool,
 }
 
 impl DaemonConfig {
-    /// Cria configuração padrão de produção (hardware real EtherCrab em anel duplo com 4 NICs, fail-closed).
+    /// Cria configuração padrão de produção (hardware real EtherCrab em grupos duplos 18 + 15 DOF, fail-closed).
     pub fn hardware(
         socket_path: PathBuf,
         upper_primary_interface: String,
@@ -101,14 +101,12 @@ impl DaemonConfig {
             socket_path,
             expected_peer_uid: None,
             verifying_key,
-            watchdog_timeout_ms: WATCHDOG_DE_ENERGIZED_MS,
-            watchdog_active_stop_ms: WATCHDOG_ACTIVE_STOP_MS,
-            watchdog_guided_falling_ms: WATCHDOG_GUIDED_FALLING_MS,
-            watchdog_de_energized_ms: WATCHDOG_DE_ENERGIZED_MS,
+            watchdog_timeout_ms: 2_000,
             cycle_period_us: NOMINAL_CYCLE_PERIOD_US,
+            pdu_timeout_us: DEFAULT_PDU_TIMEOUT_US,
             simulate: false,
-            primary_interface: upper_primary_interface,
-            secondary_interface: upper_secondary_interface,
+            upper_primary_interface,
+            upper_secondary_interface,
             lower_primary_interface,
             lower_secondary_interface,
             realtime: true,
@@ -122,14 +120,12 @@ impl DaemonConfig {
             socket_path,
             expected_peer_uid: None,
             verifying_key,
-            watchdog_timeout_ms: WATCHDOG_DE_ENERGIZED_MS,
-            watchdog_active_stop_ms: WATCHDOG_ACTIVE_STOP_MS,
-            watchdog_guided_falling_ms: WATCHDOG_GUIDED_FALLING_MS,
-            watchdog_de_energized_ms: WATCHDOG_DE_ENERGIZED_MS,
+            watchdog_timeout_ms: 2_000,
             cycle_period_us: NOMINAL_CYCLE_PERIOD_US,
+            pdu_timeout_us: DEFAULT_PDU_TIMEOUT_US,
             simulate: true,
-            primary_interface: String::new(),
-            secondary_interface: String::new(),
+            upper_primary_interface: String::new(),
+            upper_secondary_interface: String::new(),
             lower_primary_interface: String::new(),
             lower_secondary_interface: String::new(),
             realtime: false,
@@ -143,7 +139,7 @@ enum ControlCommand {
         reply: SyncSender<IpcResponse>,
     },
     StepAction {
-        payload: Box<SignedStepActionRequest>,
+        request: Box<AuthorizedStepRequest>,
         reply: SyncSender<IpcResponse>,
     },
     Heartbeat {
@@ -174,30 +170,20 @@ enum ControlCommand {
     },
 }
 
-struct WatchdogState {
-    epoch: Instant,
-    last_heartbeat_ns: AtomicU64,
+struct ClientLinkState {
     client_active: AtomicBool,
     client_disconnected: AtomicBool,
 }
 
-impl WatchdogState {
+impl ClientLinkState {
     fn new() -> Self {
         Self {
-            epoch: Instant::now(),
-            last_heartbeat_ns: AtomicU64::new(0),
             client_active: AtomicBool::new(false),
             client_disconnected: AtomicBool::new(false),
         }
     }
 
-    fn now_ns(&self) -> u64 {
-        self.epoch.elapsed().as_nanos() as u64
-    }
-
-    fn record_heartbeat(&self) {
-        self.last_heartbeat_ns
-            .store(self.now_ns(), Ordering::Release);
+    fn mark_active(&self) {
         self.client_active.store(true, Ordering::Release);
         self.client_disconnected.store(false, Ordering::Release);
     }
@@ -272,43 +258,42 @@ pub struct EtherCatDaemonHandle {
 }
 
 impl EtherCatDaemonHandle {
-    /// Inicia o daemon com a configuração especificada (hardware real ou simulação explícita).
+    /// Inicia o daemon com a configuração especificada (hardware real ou simulação explícita em `dev-sim`).
     pub fn spawn(config: DaemonConfig) -> Result<Self, DaemonError> {
         if config.verifying_key == [0u8; 32] {
             return Err(DaemonError::InvalidVerifyingKey);
         }
+        let governance_vk = VerifyingKey::from_bytes(&config.verifying_key)
+            .map_err(|_| DaemonError::InvalidVerifyingKey)?;
 
         if config.simulate {
             #[cfg(any(test, feature = "dev-sim"))]
             {
                 let master = EtherCatMaster::new(InMemoryRedundantRing::new());
-                Self::spawn_with_master(config, master)
+                Self::spawn_with_master(config, master, governance_vk)
             }
             #[cfg(not(any(test, feature = "dev-sim")))]
             {
+                let _ = governance_vk;
                 Err(DaemonError::SimulationDisabled)
             }
         } else {
-            let dual_cfg = EtherCrabDualRingConfig {
-                upper: EtherCrabHardwareConfig {
-                    primary_interface: config.primary_interface.clone(),
-                    secondary_interface: config.secondary_interface.clone(),
-                    cycle_period_us: config.cycle_period_us,
-                    max_jitter_us: 100,
-                    pdu_timeout_us: DEFAULT_PDU_TIMEOUT_US,
-                },
-                lower: EtherCrabHardwareConfig {
-                    primary_interface: config.lower_primary_interface.clone(),
-                    secondary_interface: config.lower_secondary_interface.clone(),
-                    cycle_period_us: config.cycle_period_us,
-                    max_jitter_us: 100,
-                    pdu_timeout_us: DEFAULT_PDU_TIMEOUT_US,
-                },
+            let hw_cfg = EtherCrabHardwareConfig {
+                upper_primary_interface: config.upper_primary_interface.clone(),
+                upper_secondary_interface: config.upper_secondary_interface.clone(),
+                lower_primary_interface: config.lower_primary_interface.clone(),
+                lower_secondary_interface: config.lower_secondary_interface.clone(),
+                cycle_period_us: config.cycle_period_us,
+                max_jitter_us: 100,
+                pdu_timeout_us: config.pdu_timeout_us,
             };
-            let ring = EtherCrabDualRing::connect(dual_cfg)?;
-            let master =
-                EtherCatMaster::with_transport_metadata(ring, HARDWARE_TRANSPORT_KIND, true);
-            Self::spawn_with_master(config, master)
+            let ring = EtherCrabRedundantRing::connect(hw_cfg)?;
+            let master = EtherCatMaster::with_transport_metadata(
+                ring,
+                EtherCatMaster::<EtherCrabRedundantRing>::HARDWARE_TRANSPORT_KIND,
+                true,
+            );
+            Self::spawn_with_master(config, master, governance_vk)
         }
     }
 
@@ -328,6 +313,7 @@ impl EtherCatDaemonHandle {
     fn spawn_with_master<T: DaemonTransportOps>(
         config: DaemonConfig,
         master: EtherCatMaster<T>,
+        governance_vk: VerifyingKey,
     ) -> Result<Self, DaemonError> {
         let governance_verifying_key = VerifyingKey::from_bytes(&config.verifying_key)
             .map_err(|_| DaemonError::InvalidVerifyingKey)?;
@@ -363,18 +349,19 @@ impl EtherCatDaemonHandle {
                 source,
             })?;
 
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let watchdog = Arc::new(WatchdogState::new());
-        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<ControlCommand>(64);
+        let mcu_seed = *blake3::hash(b"AKG:ETHERCAT:DAEMON:SAFETY_MCU_KEY:v1").as_bytes();
+        let mcu_signing_key = SigningKey::from_bytes(&mcu_seed);
+        let bridge = SafetyMcuEtherCatBridge::new(master, mcu_signing_key, governance_vk);
 
-        let rt_upper_shutdown = Arc::clone(&shutdown);
-        let rt_lower_shutdown = Arc::clone(&shutdown);
-        let rt_watchdog = Arc::clone(&watchdog);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let client_link = Arc::new(ClientLinkState::new());
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<ControlCommand>(64);
+        let (rt_ready_tx, rt_ready_rx) = mpsc::sync_channel::<Result<(), DaemonError>>(1);
+
+        let rt_shutdown = Arc::clone(&shutdown);
+        let rt_client_link = Arc::clone(&client_link);
         let verifying_key = config.verifying_key;
-        let cycle_period = Duration::from_micros(config.cycle_period_us.max(100));
-        let wd_active_stop_ms = config.watchdog_active_stop_ms.max(1);
-        let wd_guided_falling_ms = config.watchdog_guided_falling_ms.max(wd_active_stop_ms);
-        let wd_de_energized_ms = config.watchdog_de_energized_ms.max(wd_guided_falling_ms);
+        let cycle_period_ns = config.cycle_period_us.max(50).saturating_mul(1_000);
         let realtime = config.realtime;
 
         let (upper_ready_tx, upper_ready_rx) = mpsc::sync_channel::<Result<(), DaemonError>>(1);
@@ -382,74 +369,41 @@ impl EtherCatDaemonHandle {
             .name("arkhe-ethercat-rt-upper".into())
             .spawn(move || {
                 if realtime {
-                    if let Err(err) = enable_realtime_scheduling("arkhe-ethercat-rt-upper") {
-                        let _ = upper_ready_tx.send(Err(err));
+                    if let Err(err) = enable_realtime_scheduling() {
+                        let _ = rt_ready_tx.send(Err(err));
                         return;
                     }
                 }
-                let _ = upper_ready_tx.send(Ok(()));
+                let _ = rt_ready_tx.send(Ok(()));
                 run_rt_loop(
-                    master,
-                    governance_verifying_key,
+                    bridge,
                     cmd_rx,
-                    rt_watchdog,
-                    rt_upper_shutdown,
+                    rt_client_link,
+                    rt_shutdown,
                     verifying_key,
-                    cycle_period,
-                    (wd_active_stop_ms, wd_guided_falling_ms, wd_de_energized_ms),
+                    cycle_period_ns,
                 );
             })
             .map_err(DaemonError::ThreadSpawn)?;
 
-        let (lower_ready_tx, lower_ready_rx) = mpsc::sync_channel::<Result<(), DaemonError>>(1);
-        let rt_lower_thread = match thread::Builder::new()
-            .name("arkhe-ethercat-rt-lower".into())
-            .spawn(move || {
-                if realtime {
-                    if let Err(err) = enable_realtime_scheduling("arkhe-ethercat-rt-lower") {
-                        let _ = lower_ready_tx.send(Err(err));
-                        return;
-                    }
-                }
-                let _ = lower_ready_tx.send(Ok(()));
-                run_rt_lower_companion_loop(rt_lower_shutdown, cycle_period);
-            }) {
-            Ok(handle) => handle,
-            Err(err) => {
-                shutdown.store(true, Ordering::SeqCst);
-                let _ = rt_upper_thread.join();
+        match rt_ready_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                let _ = rt_thread.join();
                 let _ = std::fs::remove_file(&socket_path);
-                return Err(DaemonError::ThreadSpawn(err));
+                return Err(err);
             }
-        };
-
-        for (label, rx) in [
-            ("arkhe-ethercat-rt-upper", upper_ready_rx),
-            ("arkhe-ethercat-rt-lower", lower_ready_rx),
-        ] {
-            match rx.recv() {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    shutdown.store(true, Ordering::SeqCst);
-                    let _ = rt_upper_thread.join();
-                    let _ = rt_lower_thread.join();
-                    let _ = std::fs::remove_file(&socket_path);
-                    return Err(err);
-                }
-                Err(_) => {
-                    shutdown.store(true, Ordering::SeqCst);
-                    let _ = rt_upper_thread.join();
-                    let _ = rt_lower_thread.join();
-                    let _ = std::fs::remove_file(&socket_path);
-                    return Err(DaemonError::ThreadSpawn(std::io::Error::other(format!(
-                        "thread RT '{label}' encerrou antes de confirmar inicialização"
-                    ))));
-                }
+            Err(_) => {
+                let _ = rt_thread.join();
+                let _ = std::fs::remove_file(&socket_path);
+                return Err(DaemonError::ThreadSpawn(std::io::Error::other(
+                    "thread RT encerrou antes do handshake de inicialização",
+                )));
             }
         }
 
         let ipc_shutdown = Arc::clone(&shutdown);
-        let ipc_watchdog = Arc::clone(&watchdog);
+        let ipc_client_link = Arc::clone(&client_link);
         let expected_peer_uid = config.expected_peer_uid;
         let ipc_thread = thread::Builder::new()
             .name("arkhe-ethercat-ipc".into())
@@ -457,7 +411,7 @@ impl EtherCatDaemonHandle {
                 run_ipc_accept_loop(
                     listener,
                     cmd_tx,
-                    ipc_watchdog,
+                    ipc_client_link,
                     ipc_shutdown,
                     expected_peer_uid,
                 );
@@ -505,25 +459,71 @@ impl Drop for EtherCatDaemonHandle {
 }
 
 #[cfg(target_os = "linux")]
-fn enable_realtime_scheduling(thread_name: &str) -> Result<(), DaemonError> {
+fn enable_realtime_scheduling() -> Result<(), DaemonError> {
+    // Exige SCHED_FIFO prioridade 80 de forma fail-closed quando `realtime = true`.
     let param = libc::sched_param { sched_priority: 80 };
     let rc = unsafe { libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(DaemonError::RealtimeSchedulingFailed {
-            thread: thread_name.to_string(),
-            source: std::io::Error::last_os_error(),
-        })
+    if rc != 0 {
+        return Err(DaemonError::RealtimeScheduling(
+            std::io::Error::last_os_error(),
+        ));
     }
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn enable_realtime_scheduling(thread_name: &str) -> Result<(), DaemonError> {
-    Err(DaemonError::RealtimeSchedulingFailed {
-        thread: thread_name.to_string(),
-        source: std::io::Error::new(std::io::ErrorKind::Unsupported, "SCHED_FIFO requer Linux"),
-    })
+fn enable_realtime_scheduling() -> Result<(), DaemonError> {
+    Err(DaemonError::RealtimeScheduling(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "SCHED_FIFO disponível apenas no Linux",
+    )))
+}
+
+#[cfg(target_os = "linux")]
+fn monotonic_now() -> libc::timespec {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe {
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+    }
+    ts
+}
+
+#[cfg(target_os = "linux")]
+fn add_ns(mut ts: libc::timespec, delta_ns: u64) -> libc::timespec {
+    let add_sec = (delta_ns / 1_000_000_000) as libc::time_t;
+    let add_nsec = (delta_ns % 1_000_000_000) as libc::c_long;
+    ts.tv_sec += add_sec;
+    ts.tv_nsec += add_nsec;
+    if ts.tv_nsec >= 1_000_000_000 {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1_000_000_000;
+    }
+    ts
+}
+
+#[cfg(target_os = "linux")]
+fn timespec_gt(a: libc::timespec, b: libc::timespec) -> bool {
+    a.tv_sec > b.tv_sec || (a.tv_sec == b.tv_sec && a.tv_nsec > b.tv_nsec)
+}
+
+#[cfg(target_os = "linux")]
+fn sleep_until_monotonic_abstime(target: libc::timespec) {
+    loop {
+        let rc = unsafe {
+            libc::clock_nanosleep(
+                libc::CLOCK_MONOTONIC,
+                libc::TIMER_ABSTIME,
+                &target,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc == 0 || rc != libc::EINTR {
+            break;
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -666,38 +666,28 @@ fn run_rt_lower_companion_loop(shutdown: Arc<AtomicBool>, cycle_period: Duration
 
 #[allow(clippy::too_many_arguments)]
 fn run_rt_loop<T: DaemonTransportOps>(
-    master: EtherCatMaster<T>,
-    governance_verifying_key: VerifyingKey,
+    mut bridge: SafetyMcuEtherCatBridge<T>,
     cmd_rx: Receiver<ControlCommand>,
-    watchdog: Arc<WatchdogState>,
+    client_link: Arc<ClientLinkState>,
     shutdown: Arc<AtomicBool>,
     verifying_key: [u8; 32],
-    cycle_period: Duration,
-    watchdog_thresholds_ms: (u64, u64, u64),
+    cycle_period_ns: u64,
 ) {
-    let (wd_active_stop_ms, wd_guided_falling_ms, wd_de_energized_ms) = watchdog_thresholds_ms;
-    let mcu_signing_key = SigningKey::from_bytes(&[0x5Au8; 32]);
-    let mut bridge =
-        SafetyMcuEtherCatBridge::new(master, mcu_signing_key, governance_verifying_key);
-    let mut clamped_scratch = [ClampedJointCommand::default(); DOF_COUNT];
-    let mut pacer = MonotonicClockPacer::new(cycle_period);
-    let mut pending_step_replies: Vec<SyncSender<IpcResponse>> = Vec::with_capacity(8);
-    let mut heartbeat_seq: u64 = 0;
+    #[cfg(target_os = "linux")]
+    let mut next_deadline = add_ns(monotonic_now(), cycle_period_ns);
+    #[cfg(not(target_os = "linux"))]
+    let cycle_period = Duration::from_nanos(cycle_period_ns);
+    #[cfg(not(target_os = "linux"))]
+    let mut next_deadline = std::time::Instant::now() + cycle_period;
 
     while !shutdown.load(Ordering::Acquire) {
+        let mut cycle_executed_this_tick = false;
+
         // 1. Drena comandos de controle sem bloquear o laço RT.
         loop {
             match cmd_rx.try_recv() {
                 Ok(ControlCommand::Authorize { payload, reply }) => {
-                    watchdog.record_heartbeat();
-                    heartbeat_seq = heartbeat_seq.saturating_add(1);
-                    let hb_frame = CanFdIntentFrame {
-                        kind: CanFdCommandKind::Heartbeat,
-                        sequence: heartbeat_seq,
-                        intent_digest: [0u8; 32],
-                        proceed_token: None,
-                    };
-                    let _ = bridge.mcu_mut().handle_can_fd_frame(&hb_frame);
+                    client_link.mark_active();
                     let resp = match bridge.master_mut().authorize_with_barrier(
                         &payload.effect_id,
                         Channel::LocalIpc,
@@ -709,9 +699,12 @@ fn run_rt_loop<T: DaemonTransportOps>(
                         payload.now,
                     ) {
                         Ok(_) => match bridge.master_mut().request_energize() {
-                            Ok(()) => IpcResponse::Authorized {
-                                telemetry: Box::new(bridge.master().telemetry_snapshot()),
-                            },
+                            Ok(()) => {
+                                let _ = bridge.record_client_heartbeat();
+                                IpcResponse::Authorized {
+                                    telemetry: Box::new(bridge.master().telemetry_snapshot()),
+                                }
+                            }
                             Err(err) => IpcResponse::Error {
                                 code: "energize_denied".into(),
                                 message: err.to_string(),
@@ -724,74 +717,25 @@ fn run_rt_loop<T: DaemonTransportOps>(
                     };
                     let _ = reply.try_send(resp);
                 }
-                Ok(ControlCommand::StepAction { payload, reply }) => {
-                    match payload.into_mcu_frame_and_commands() {
-                        Ok((frame, requested)) => {
-                            let mut mcu_req = [JointActuationCommand::default(); DOF_COUNT];
-                            for i in 0..DOF_COUNT {
-                                mcu_req[i] = JointActuationCommand {
-                                    joint_index: i as u8,
-                                    torque_nm: f64::from(requested[i].target_torque_nm),
-                                    velocity_radps: f64::from(requested[i].target_velocity_rad_s),
-                                    position_rad: f64::from(requested[i].target_position_rad),
-                                };
-                            }
-
-                            // Ordem canônica obrigatória: safety -> token -> execution.
-                            match bridge.mcu_mut().execute_33dof_cycle(
-                                Some(&frame),
-                                &mcu_req,
-                                &mut clamped_scratch,
-                            ) {
-                                Ok(_) => {
-                                    let mut clamped_ethercat = [JointCommand::default(); DOF_COUNT];
-                                    for i in 0..DOF_COUNT {
-                                        clamped_ethercat[i] = JointCommand {
-                                            target_position_rad: clamped_scratch[i].position_rad
-                                                as f32,
-                                            target_velocity_rad_s: clamped_scratch[i].velocity_radps
-                                                as f32,
-                                            target_torque_nm: clamped_scratch[i].torque_nm as f32,
-                                            mode: requested[i].mode,
-                                        };
-                                    }
-                                    watchdog.record_heartbeat();
-                                    bridge.master_mut().reset_watchdog();
-                                    let _ = bridge
-                                        .master()
-                                        .mailbox()
-                                        .try_publish_commands(&clamped_ethercat);
-                                    pending_step_replies.push(reply);
-                                }
-                                Err(err) => {
-                                    let _ = reply.try_send(IpcResponse::Error {
-                                        code: "step_action_rejected".into(),
-                                        message: format!(
-                                            "SafetyMcuEtherCatBridge rejeitou StepAction: {err:?}"
-                                        ),
-                                    });
-                                }
+                Ok(ControlCommand::StepAction { request, reply }) => {
+                    client_link.mark_active();
+                    let resp = match bridge.execute_authorized_step(&request) {
+                        Ok(_) => {
+                            cycle_executed_this_tick = true;
+                            IpcResponse::Telemetry {
+                                telemetry: Box::new(bridge.master().telemetry_snapshot()),
                             }
                         }
-                        Err(msg) => {
-                            let _ = reply.try_send(IpcResponse::Error {
-                                code: "invalid_step_action".into(),
-                                message: msg.into(),
-                            });
-                        }
-                    }
+                        Err(err) => IpcResponse::Error {
+                            code: "unauthorized_step_action".into(),
+                            message: err.to_string(),
+                        },
+                    };
+                    let _ = reply.try_send(resp);
                 }
                 Ok(ControlCommand::Heartbeat { reply }) => {
-                    watchdog.record_heartbeat();
-                    heartbeat_seq = heartbeat_seq.saturating_add(1);
-                    let hb_frame = CanFdIntentFrame {
-                        kind: CanFdCommandKind::Heartbeat,
-                        sequence: heartbeat_seq,
-                        intent_digest: [0u8; 32],
-                        proceed_token: None,
-                    };
-                    let _ = bridge.mcu_mut().handle_can_fd_frame(&hb_frame);
-                    bridge.master_mut().reset_watchdog();
+                    client_link.mark_active();
+                    let _ = bridge.record_client_heartbeat();
                     let _ = reply.try_send(IpcResponse::Telemetry {
                         telemetry: Box::new(bridge.master().telemetry_snapshot()),
                     });
@@ -816,19 +760,15 @@ fn run_rt_loop<T: DaemonTransportOps>(
                 }
                 Ok(ControlCommand::AcknowledgeReconciliation { reply }) => {
                     bridge.master_mut().acknowledge_reconciliation();
-                    bridge.mcu_mut().physical_key_reset_estop();
+                    bridge.reset_after_operator_reconciliation();
                     let _ = reply.try_send(IpcResponse::Reconciled);
                 }
                 #[cfg(feature = "dev-sim")]
-                Ok(ControlCommand::InjectCableBreak {
-                    domain,
-                    segment,
-                    reply,
-                }) => {
+                Ok(ControlCommand::InjectCableBreak { segment, reply }) => {
                     let resp = match bridge
                         .master_mut()
                         .transport_mut()
-                        .try_inject_cable_break(domain, segment)
+                        .try_inject_cable_break(segment)
                     {
                         Ok(()) => IpcResponse::Ok,
                         Err(msg) => IpcResponse::Error {
@@ -839,15 +779,11 @@ fn run_rt_loop<T: DaemonTransportOps>(
                     let _ = reply.try_send(resp);
                 }
                 #[cfg(feature = "dev-sim")]
-                Ok(ControlCommand::RepairCable {
-                    domain,
-                    segment,
-                    reply,
-                }) => {
+                Ok(ControlCommand::RepairCable { segment, reply }) => {
                     let resp = match bridge
                         .master_mut()
                         .transport_mut()
-                        .try_repair_cable(domain, segment)
+                        .try_repair_cable(segment)
                     {
                         Ok(()) => IpcResponse::Ok,
                         Err(msg) => IpcResponse::Error {
@@ -861,53 +797,40 @@ fn run_rt_loop<T: DaemonTransportOps>(
             }
         }
 
-        // 2. Watchdog hierárquico de heartbeat (`10 ms` ActiveStop -> `500 ms` GuidedFalling -> `2000 ms` DeEnergized)
-        //    e STO imediato em caso de queda abrupta do cliente.
-        if bridge.master().barrier().is_energize_permitted() {
-            let disconnected = watchdog.client_disconnected.swap(false, Ordering::AcqRel);
-            if disconnected {
-                bridge.master_mut().trigger_barrier_preemption(
-                    "client-watchdog-timeout",
-                    SafeStopMode::SafeTorqueOff,
-                    "cliente desconectou durante energização; acionando STO",
-                );
+        // 2. Ciclo PDO + supervisão hierárquica de watchdog (10 ms ActiveStop / 500 ms GuidedFalling / 2000 ms DeEnergized)
+        //    delegada ao SafetyMcuEtherCatBridge sem saltos diretos para SafeTorqueOff.
+        if !cycle_executed_this_tick {
+            if bridge.master().barrier().is_energize_permitted() {
+                let _ = client_link
+                    .client_disconnected
+                    .swap(false, Ordering::AcqRel);
+                let _ = bridge.step_autonomous_1khz_cycle();
             } else {
-                let now_ns = watchdog.now_ns();
-                let last_hb = watchdog.last_heartbeat_ns.load(Ordering::Acquire);
-                if last_hb > 0 {
-                    let elapsed_ms = now_ns.saturating_sub(last_hb) / 1_000_000;
-                    bridge.master_mut().evaluate_watchdog_with_thresholds(
-                        elapsed_ms,
-                        false,
-                        wd_active_stop_ms,
-                        wd_guided_falling_ms,
-                        wd_de_energized_ms,
-                    );
-                }
+                let _ = bridge.master_mut().run_pdo_cycle();
             }
         }
 
-        // 3. Executa um ciclo PDO determinístico de 1 kHz (zero alocação no caminho crítico).
-        let cycle_res = bridge.master_mut().run_pdo_cycle();
-
-        // 4. Responde aos chamadores de `StepAction` com o snapshot atualizado pós-ciclo.
-        if !pending_step_replies.is_empty() {
-            let response = match cycle_res {
-                Ok(_) => IpcResponse::Telemetry {
-                    telemetry: Box::new(bridge.master().telemetry_snapshot()),
-                },
-                Err(err) => IpcResponse::Error {
-                    code: "pdo_cycle_error".into(),
-                    message: err.to_string(),
-                },
-            };
-            for reply in pending_step_replies.drain(..) {
-                let _ = reply.try_send(response.clone());
+        // 3. Espera determinística absoluta via clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME).
+        #[cfg(target_os = "linux")]
+        {
+            let now = monotonic_now();
+            if timespec_gt(next_deadline, now) {
+                sleep_until_monotonic_abstime(next_deadline);
+                next_deadline = add_ns(next_deadline, cycle_period_ns);
+            } else {
+                next_deadline = add_ns(now, cycle_period_ns);
             }
         }
-
-        // 5. Espera determinística via `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME)`.
-        pacer.wait_next_tick();
+        #[cfg(not(target_os = "linux"))]
+        {
+            let now = std::time::Instant::now();
+            if next_deadline > now {
+                thread::sleep(next_deadline - now);
+                next_deadline += cycle_period;
+            } else {
+                next_deadline = now + cycle_period;
+            }
+        }
     }
 
     // Parada segura obrigatória ao encerrar o daemon.
@@ -923,7 +846,7 @@ fn run_rt_loop<T: DaemonTransportOps>(
 fn run_ipc_accept_loop(
     listener: UnixListener,
     cmd_tx: SyncSender<ControlCommand>,
-    watchdog: Arc<WatchdogState>,
+    client_link: Arc<ClientLinkState>,
     shutdown: Arc<AtomicBool>,
     expected_peer_uid: Option<u32>,
 ) {
@@ -936,11 +859,11 @@ fn run_ipc_accept_loop(
                     }
                 }
                 let tx = cmd_tx.clone();
-                let wd = Arc::clone(&watchdog);
+                let link = Arc::clone(&client_link);
                 let sd = Arc::clone(&shutdown);
                 let _ = thread::Builder::new()
                     .name("arkhe-ethercat-client".into())
-                    .spawn(move || handle_ipc_client(stream, tx, wd, sd));
+                    .spawn(move || handle_ipc_client(stream, tx, link, sd));
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(5));
@@ -955,7 +878,7 @@ fn run_ipc_accept_loop(
 fn handle_ipc_client(
     stream: UnixStream,
     cmd_tx: SyncSender<ControlCommand>,
-    watchdog: Arc<WatchdogState>,
+    client_link: Arc<ClientLinkState>,
     shutdown: Arc<AtomicBool>,
 ) {
     let _ = stream.set_nonblocking(false);
@@ -1025,7 +948,7 @@ fn handle_ipc_client(
     }
 
     if client_authorized_or_stepped {
-        watchdog.mark_disconnected();
+        client_link.mark_disconnected();
     }
 }
 
@@ -1036,8 +959,8 @@ fn dispatch_request(cmd_tx: &SyncSender<ControlCommand>, req: IpcRequest) -> Ipc
             payload,
             reply: reply_tx,
         },
-        IpcRequest::StepAction { payload } => ControlCommand::StepAction {
-            payload,
+        IpcRequest::StepAction { request } => ControlCommand::StepAction {
+            request,
             reply: reply_tx,
         },
         IpcRequest::Heartbeat => ControlCommand::Heartbeat { reply: reply_tx },

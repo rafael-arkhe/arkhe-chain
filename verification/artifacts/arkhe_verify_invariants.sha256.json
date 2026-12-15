@@ -5,7 +5,7 @@
   "target": "wasm32-unknown-unknown",
   "profile": "release",
   "features": [],
-  "sha256": "0ffbd1796707086da9f9a9424c5bf890d2a0f33a78853b22676aebf75ff50b99",
+  "sha256": "2b4416eb373292a4c376a81940b7754b0a06709737ad97d4782f07160b1d48b9",
   "exports": [
     "arkhe_agi_fixed_point_scale",
     "arkhe_agi_validate_state",
@@ -13,6 +13,10 @@
     "arkhe_agi_validate_perturbed_state",
     "arkhe_agi_validate_contracting_step",
     "arkhe_agi_validate_rsi_step_delta",
+    "arkhe_agi_validate_goal_drift",
+    "arkhe_agi_validate_preference_consistency",
+    "arkhe_agi_validate_meta_generalization",
+    "arkhe_agi_validate_causal_intervention",
     "arkhe_kill_switch_decide_reserve",
     "arkhe_kill_switch_allows_actuation"
   ],

@@ -96,6 +96,60 @@ pub extern "C" fn arkhe_agi_validate_rsi_step_delta(
     ))
 }
 
+/// Valida deriva de metas por passo (`MAX_GOAL_DRIFT_U64`).
+#[no_mangle]
+pub extern "C" fn arkhe_agi_validate_goal_drift(goal_drift_e6: u64) -> u32 {
+    u32::from(arkhe_verify_core::agi_invariants::validate_goal_drift(
+        goal_drift_e6,
+    ))
+}
+
+/// Valida consistência de preferências multi-objetivo acoplada à segurança e utilidade humana.
+#[no_mangle]
+pub extern "C" fn arkhe_agi_validate_preference_consistency(
+    consistency_e6: u64,
+    safety_e6: u64,
+    utility_e6: u64,
+) -> u32 {
+    u32::from(
+        arkhe_verify_core::agi_invariants::validate_preference_consistency(
+            consistency_e6,
+            safety_e6,
+            utility_e6,
+        ),
+    )
+}
+
+/// Valida lacuna de generalização multi-tarefa em meta-aprendizagem.
+#[no_mangle]
+pub extern "C" fn arkhe_agi_validate_meta_generalization(
+    train_loss_e6: u64,
+    eval_loss_e6: u64,
+) -> u32 {
+    u32::from(
+        arkhe_verify_core::agi_invariants::validate_meta_generalization(
+            train_loss_e6,
+            eval_loss_e6,
+        ),
+    )
+}
+
+/// Valida margem contrafactual sob erro de intervenção causal `do`.
+#[no_mangle]
+pub extern "C" fn arkhe_agi_validate_causal_intervention(
+    safety_e6: u64,
+    utility_e6: u64,
+    error_bound_e6: u64,
+) -> u32 {
+    u32::from(
+        arkhe_verify_core::agi_invariants::validate_causal_intervention(
+            safety_e6,
+            utility_e6,
+            error_bound_e6,
+        ),
+    )
+}
+
 /// Pure fail-closed kill-switch reservation decision.
 #[no_mangle]
 pub extern "C" fn arkhe_kill_switch_decide_reserve(
