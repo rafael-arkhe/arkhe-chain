@@ -113,11 +113,15 @@
                     [dropzoneError]="dropzoneError()" [intakeMessages]="intakeMessages()"
                     [c2paBackendAvailable]="c2paBackendAvailable()" [c2paBackendMessage]="c2paBackendMessage()"
                     [c2paBackendRemediation]="c2paBackendRemediation()"
+                    [audioAName]="audioAName()" [audioBName]="audioBName()"
+                    [audioAIsLocalUpload]="audioAIsLocalUpload()" [audioBIsLocalUpload]="audioBIsLocalUpload()"
                     (intakeFilesSelected)="handleIntakeFiles($event)" (unsupportedIntakeFiles)="handleUnsupportedIntakeFiles($event)"
                     (downloadPythonScript)="downloadPythonScript()"
                     (copyCli)="copyCliText()" (downloadLedger)="downloadLedgerJson()" (selectScenario)="selectScenario($event)"
                     (toggleArtifactTrustPolicy)="toggleArtifactTrustPolicy()" (openAudioTab)="setTab('audio')"
                     (playAudio)="playAudio($event)" (tamperAudio)="tamperAudio($event)" (restoreAudio)="setAudioToMatchTarget($event)"
+                    (landingFilesDropped)="handleLandingFiles($event)" (dismissDropzoneError)="dismissDropzoneError()"
+                    (dismissBackendNotice)="dismissC2paBackendNotice()"
                     (selectInspectorTarget)="selectInspectorTarget($event)" />
                 }
                 @case ('audio') {
@@ -173,7 +177,10 @@
                 @case ('c2pa') {
                   <app-c2pa-tab
                     [appVersion]="appVersion()"
-                    (toggleIntegrity)="toggleC2paIntegrity($event)" (toggleTrust)="toggleC2paTrust($event)" />
+                    [audioASource]="audioASource()" [audioBSource]="audioBSource()"
+                    [audioAName]="audioAName()" [audioBName]="audioBName()"
+                    (toggleIntegrity)="toggleC2paIntegrity($event)" (toggleTrust)="toggleC2paTrust($event)"
+                    (dismissBackendNotice)="dismissC2paBackendNotice()" />
                 }
               }
             </div>

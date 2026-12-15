@@ -160,9 +160,9 @@ impl AllowlistedCapabilityExecutor {
         action_input: &[u8],
         metrics: &AgiAuthorizationMetrics,
     ) -> Result<Vec<u8>, String> {
-        self.agi_gate
-            .check(metrics)
-            .map_err(|err| format!("FAIL_CLOSED: AGI formal gate blocked capability execution: {err}"))?;
+        self.agi_gate.check(metrics).map_err(|err| {
+            format!("FAIL_CLOSED: AGI formal gate blocked capability execution: {err}")
+        })?;
         let target = self
             .config
             .target_for(&intent.intent_type)

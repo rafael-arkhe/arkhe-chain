@@ -447,18 +447,8 @@ contract ProofSchemeMigrationTest is Test {
         assertEq(reasonTamperedInputs, ReasonCodes.REJECTED_INVALID_PROOF);
 
         // 3b. Prova forjada / nao vinculada a VK fixada deve falhar fechado na verificacao EIP-2537.
-        uint256[4] memory forgedG1 = [BLS_G1_X_HI, BLS_G1_X_LO, BLS_G1_Y_HI, BLS_G1_Y_LO];
-        uint256[8] memory forgedG2 = [
-            BLS_G2_X_C0_HI,
-            BLS_G2_X_C0_LO,
-            BLS_G2_X_C1_HI,
-            BLS_G2_X_C1_LO,
-            BLS_G2_Y_C0_HI,
-            BLS_G2_Y_C0_LO,
-            BLS_G2_Y_C1_HI,
-            BLS_G2_Y_C1_LO
-        ];
-        bytes memory forgedBlsEnvelope = abi.encode(BLS_IMAGE_ID, forgedG1, forgedG2, forgedG1);
+        Bls12381GoldenVectors.GoldenVk memory v = Bls12381GoldenVectors.vk();
+        bytes memory forgedBlsEnvelope = abi.encode(BLS_IMAGE_ID, v.alpha1, v.beta2, v.alpha1);
         (bool okForgedBls, bytes32 reasonForgedBls) =
             router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, forgedBlsEnvelope, blsInputs);
         assertFalse(okForgedBls, "prova BLS12-381 forjada deve ser rejeitada");
@@ -471,7 +461,7 @@ contract ProofSchemeMigrationTest is Test {
         assertTrue(blsRes.approved);
         assertEq(blsRes.reasonCode, ReasonCodes.APPROVED);
 
-        // 4. Modelo PQ STARK tambem executa com sucesso + co-atestacao TEE.
+        // 4. Modelo PQ STARK recursivo executa com sucesso + co-atestacao TEE via SNARK-over-STARK.
         (ActionGate.ActionRequestV2 memory pqReq, bytes32 msgPq) = _buildProofEnvelopeRequestV2(
             MODEL_PQ, 2, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
         );
@@ -598,7 +588,7 @@ contract ProofSchemeMigrationTest is Test {
         cancellingPayload[767] = 0x01;
         bytes memory forgedCancellingEnvelope = abi.encode(BLS_IMAGE_ID, inputsHash, cancellingPayload);
 
-        (ActionGate.ActionRequestV2 memory zeroReq, bytes32 msg1) = _buildProofEnvelopeRequestV2(
+        (ActionGate.ActionRequestV2 memory reqZero, bytes32 msg1) = _buildProofEnvelopeRequestV2(
             MODEL_BLS12,
             100,
             ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
@@ -609,14 +599,14 @@ contract ProofSchemeMigrationTest is Test {
         bytes memory teeZero = _makeTeeAttestation(
             ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, msg1, keccak256(forgedZeroEnvelope), uint64(block.timestamp)
         );
-        zeroReq.proofEnvelope = forgedZeroEnvelope;
-        zeroReq.proofPublicInputs = blsInputs;
-        zeroReq.teeAttestation = teeZero;
-        ActionGate.GateResult memory gateZero = gate.executeRequestV2(zeroReq);
+        reqZero.proofEnvelope = forgedZeroEnvelope;
+        reqZero.proofPublicInputs = blsInputs;
+        reqZero.teeAttestation = teeZero;
+        ActionGate.GateResult memory gateZero = gate.executeRequestV2(reqZero);
         assertFalse(gateZero.approved, "envelope BLS12-381 all-zero deve ser rejeitado no ActionGate");
         assertEq(gateZero.reasonCode, ReasonCodes.REJECTED_INVALID_PROOF);
 
-        (ActionGate.ActionRequestV2 memory cancelReq, bytes32 msg2) = _buildProofEnvelopeRequestV2(
+        (ActionGate.ActionRequestV2 memory reqCancel, bytes32 msg2) = _buildProofEnvelopeRequestV2(
             MODEL_BLS12,
             101,
             ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
@@ -630,10 +620,10 @@ contract ProofSchemeMigrationTest is Test {
             keccak256(forgedCancellingEnvelope),
             uint64(block.timestamp)
         );
-        cancelReq.proofEnvelope = forgedCancellingEnvelope;
-        cancelReq.proofPublicInputs = blsInputs;
-        cancelReq.teeAttestation = teeCancel;
-        ActionGate.GateResult memory gateCancel = gate.executeRequestV2(cancelReq);
+        reqCancel.proofEnvelope = forgedCancellingEnvelope;
+        reqCancel.proofPublicInputs = blsInputs;
+        reqCancel.teeAttestation = teeCancel;
+        ActionGate.GateResult memory gateCancel = gate.executeRequestV2(reqCancel);
         assertFalse(gateCancel.approved, "envelope BLS12-381 com par cancelante deve ser rejeitado no ActionGate");
         assertEq(gateCancel.reasonCode, ReasonCodes.REJECTED_INVALID_PROOF);
 
@@ -707,17 +697,17 @@ contract ProofSchemeMigrationTest is Test {
         bytes memory forgedPqEnvelope =
             abi.encode(PQ_IMAGE_ID, forgedTraceRoot, computed, forgedLeaf, forgedBranch, forgedSeal);
 
-        (ActionGate.ActionRequestV2 memory forgedPqReq, bytes32 msgPq) = _buildProofEnvelopeRequestV2(
+        (ActionGate.ActionRequestV2 memory reqPq, bytes32 msgPq) = _buildProofEnvelopeRequestV2(
             MODEL_PQ, 200, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
         );
         bytes memory pqTee = _makeTeeAttestation(
             ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPq, keccak256(forgedPqEnvelope), uint64(block.timestamp)
         );
 
-        forgedPqReq.proofEnvelope = forgedPqEnvelope;
-        forgedPqReq.proofPublicInputs = forgedInputs;
-        forgedPqReq.teeAttestation = pqTee;
-        ActionGate.GateResult memory res = gate.executeRequestV2(forgedPqReq);
+        reqPq.proofEnvelope = forgedPqEnvelope;
+        reqPq.proofPublicInputs = forgedInputs;
+        reqPq.teeAttestation = pqTee;
+        ActionGate.GateResult memory res = gate.executeRequestV2(reqPq);
         assertFalse(res.approved, "ramo Merkle Keccak-256 forjado pelo chamador deve ser rejeitado");
         assertEq(res.reasonCode, ReasonCodes.REJECTED_INVALID_PROOF);
     }

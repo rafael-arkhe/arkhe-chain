@@ -110,7 +110,7 @@ Os hashes abaixo correspondem aos 7 contratos exportados em `contracts/agievm/ab
 <!-- BEGIN:AGIEVM_ABI_HASHES -->
 | Contrato / Interface | Arquivo ABI | `abi_sha256` | `file_sha256` |
 | --- | --- | --- | --- |
-| `ActionGate` | `ActionGate.json` | `3e9fa3a873cc7cb21d7c8869f0120b06cc0fd37c210869d9e1f572c0c4e528b8` | `c3a29066011de9a156904a45d274cb246aa113fb064a83ea190f89da12a3ec60` |
+| `ActionGate` | `ActionGate.json` | `47e5e80608c5286274aeca4c387f64f0128587c774cfc1378665f84ea56a4843` | `36109499178d83e7a438ffc3282bacd23e1a819d5561284f4a560b73ebea6a17` |
 | `AegisPolicyRegistry` | `AegisPolicyRegistry.json` | `183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece` | `45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1` |
 | `AgiN1GateFacade` | `AgiN1GateFacade.json` | `895e4b3e10bb1c1733ab5c62b32e455506484d49488c06edb289b7ebc7ade29b` | `5f123ba80f16c53594d0f92f5f097b517393cd0f38f39ac496f3ce354cd3f5c4` |
 | `Bls12381VerifierAdapter` | `Bls12381VerifierAdapter.json` | `1a1967617144db1a82f9db53fd21d9c0dfca6dad514ecedc45d0b44d7da34bce` | `a3b7b4ea234513c250a968766ca167e72598461003493c4f241c6e9ebefacada` |
