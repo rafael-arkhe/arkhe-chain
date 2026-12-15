@@ -12,7 +12,9 @@ use crate::state::{
     Config, ProofSchemePolicy, ProofSchemeStatus, VerifierBackend, CONFIG, MODEL_SCHEMES,
     SCHEME_BN254_GROTH16, SCHEME_POLICIES,
 };
-use crate::verifiers::{decode_hex32, verify_proof_by_backend, verify_tee_co_attestation};
+use crate::verifiers::{
+    decode_hex32, validate_verifying_key, verify_proof_by_backend, verify_tee_co_attestation,
+};
 
 const CONTRACT_NAME: &str = "crates.io:proof-scheme-router";
 const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -254,6 +256,44 @@ pub fn execute(
                 if policy.scheme_id == SCHEME_BN254_GROTH16 && !policy.requires_tee_co_attestation {
                     return Err(ContractError::Bn254RequiresTeeCoAttestation {});
                 }
+                match policy.backend {
+                    VerifierBackend::Bn254Groth16 | VerifierBackend::Bls12381Groth16 => {
+                        if let Some(vk) = &policy.verifying_key {
+                            validate_verifying_key(&policy.backend, vk)?;
+                        } else if policy.status == ProofSchemeStatus::Active {
+                            return Err(ContractError::InvalidVerifyingKey {
+                                reason: format!(
+                                    "esquema Groth16 ativo ({}) exige chave de verificação configurada por governança",
+                                    policy.scheme_id
+                                ),
+                            });
+                        }
+                    }
+                    VerifierBackend::PqHashStark => {
+                        if policy.verifying_key.is_some() {
+                            return Err(ContractError::InvalidVerifyingKey {
+                                reason: "esquema PQ STARK não aceita chave de verificação Groth16"
+                                    .to_string(),
+                            });
+                        }
+                        if policy.status == ProofSchemeStatus::Active {
+                            if policy.pinned_image_id_hex.trim().is_empty() {
+                                return Err(ContractError::InvalidSchemePolicy {
+                                    reason:
+                                        "esquema PQ STARK ativo exige pinned_image_id_hex não vazio"
+                                            .to_string(),
+                                });
+                            }
+                            decode_hex32(&policy.pinned_image_id_hex).map_err(|reason| {
+                                ContractError::InvalidSchemePolicy {
+                                    reason: format!(
+                                        "pinned_image_id_hex PQ STARK inválido: {reason}"
+                                    ),
+                                }
+                            })?;
+                        }
+                    }
+                }
                 SCHEME_POLICIES.save(deps.storage, &policy.scheme_id, policy)?;
             }
 
@@ -317,6 +357,7 @@ pub fn execute(
                 proof_envelope.as_slice(),
                 &public_inputs_hex,
                 &policy.pinned_image_id_hex,
+                policy.verifying_key.as_ref(),
             )?;
 
             let action_digest = decode_hex32(&action_digest_hex)
@@ -460,8 +501,172 @@ mod tests {
         }
     }
 
+    fn make_bn254_test_vk_and_proof(
+        x0_bytes: &[u8; 32],
+        x1_bytes: &[u8; 32],
+    ) -> (crate::state::Groth16VerifyingKey, Binary) {
+        use ark_bn254::{Fr as BnFr, G1Affine as BnG1, G2Affine as BnG2};
+        use ark_ec::{AffineRepr, CurveGroup};
+        use ark_ff::{Field, PrimeField};
+        use ark_serialize::CanonicalSerialize;
+
+        let g1 = BnG1::generator().into_group();
+        let g2 = BnG2::generator().into_group();
+
+        let alpha = BnFr::from(11u64);
+        let beta = BnFr::from(13u64);
+        let gamma = BnFr::from(17u64);
+        let delta = BnFr::from(19u64);
+        let ic0 = BnFr::from(23u64);
+        let ic1 = BnFr::from(29u64);
+        let ic2 = BnFr::from(31u64);
+
+        let mut alpha_bytes = Vec::new();
+        (g1 * alpha)
+            .into_affine()
+            .serialize_compressed(&mut alpha_bytes)
+            .unwrap();
+        let mut beta_bytes = Vec::new();
+        (g2 * beta)
+            .into_affine()
+            .serialize_compressed(&mut beta_bytes)
+            .unwrap();
+        let mut gamma_bytes = Vec::new();
+        (g2 * gamma)
+            .into_affine()
+            .serialize_compressed(&mut gamma_bytes)
+            .unwrap();
+        let mut delta_bytes = Vec::new();
+        (g2 * delta)
+            .into_affine()
+            .serialize_compressed(&mut delta_bytes)
+            .unwrap();
+
+        let mut ic = Vec::with_capacity(3);
+        for s in [ic0, ic1, ic2] {
+            let mut buf = Vec::new();
+            (g1 * s)
+                .into_affine()
+                .serialize_compressed(&mut buf)
+                .unwrap();
+            ic.push(Binary::from(buf));
+        }
+
+        let vk = crate::state::Groth16VerifyingKey {
+            alpha_g1: Binary::from(alpha_bytes),
+            beta_g2: Binary::from(beta_bytes),
+            gamma_g2: Binary::from(gamma_bytes),
+            delta_g2: Binary::from(delta_bytes),
+            ic,
+        };
+
+        let x0 = BnFr::from_be_bytes_mod_order(x0_bytes);
+        let x1 = BnFr::from_be_bytes_mod_order(x1_bytes);
+        let vk_x_s = ic0 + ic1 * x0 + ic2 * x1;
+        let a_s = alpha + BnFr::from(37u64);
+        let b_s = beta + BnFr::from(41u64);
+        let c_s = (a_s * b_s - alpha * beta - vk_x_s * gamma) * delta.inverse().unwrap();
+
+        let mut proof = Vec::with_capacity(128);
+        (g1 * a_s)
+            .into_affine()
+            .serialize_compressed(&mut proof)
+            .unwrap();
+        (g2 * b_s)
+            .into_affine()
+            .serialize_compressed(&mut proof)
+            .unwrap();
+        (g1 * c_s)
+            .into_affine()
+            .serialize_compressed(&mut proof)
+            .unwrap();
+        (vk, Binary::from(proof))
+    }
+
+    fn make_bls12_381_test_vk_and_proof(
+        x0_bytes: &[u8; 32],
+        x1_bytes: &[u8; 32],
+    ) -> (crate::state::Groth16VerifyingKey, Binary) {
+        use ark_bls12_381::{Fr as BlsFr, G1Affine as BlsG1, G2Affine as BlsG2};
+        use ark_ec::{AffineRepr, CurveGroup};
+        use ark_ff::{Field, PrimeField};
+        use ark_serialize::CanonicalSerialize;
+
+        let g1 = BlsG1::generator().into_group();
+        let g2 = BlsG2::generator().into_group();
+
+        let alpha = BlsFr::from(11u64);
+        let beta = BlsFr::from(13u64);
+        let gamma = BlsFr::from(17u64);
+        let delta = BlsFr::from(19u64);
+        let ic0 = BlsFr::from(23u64);
+        let ic1 = BlsFr::from(29u64);
+        let ic2 = BlsFr::from(31u64);
+
+        let mut alpha_bytes = Vec::new();
+        (g1 * alpha)
+            .into_affine()
+            .serialize_compressed(&mut alpha_bytes)
+            .unwrap();
+        let mut beta_bytes = Vec::new();
+        (g2 * beta)
+            .into_affine()
+            .serialize_compressed(&mut beta_bytes)
+            .unwrap();
+        let mut gamma_bytes = Vec::new();
+        (g2 * gamma)
+            .into_affine()
+            .serialize_compressed(&mut gamma_bytes)
+            .unwrap();
+        let mut delta_bytes = Vec::new();
+        (g2 * delta)
+            .into_affine()
+            .serialize_compressed(&mut delta_bytes)
+            .unwrap();
+
+        let mut ic = Vec::with_capacity(3);
+        for s in [ic0, ic1, ic2] {
+            let mut buf = Vec::new();
+            (g1 * s)
+                .into_affine()
+                .serialize_compressed(&mut buf)
+                .unwrap();
+            ic.push(Binary::from(buf));
+        }
+
+        let vk = crate::state::Groth16VerifyingKey {
+            alpha_g1: Binary::from(alpha_bytes),
+            beta_g2: Binary::from(beta_bytes),
+            gamma_g2: Binary::from(gamma_bytes),
+            delta_g2: Binary::from(delta_bytes),
+            ic,
+        };
+
+        let x0 = BlsFr::from_be_bytes_mod_order(x0_bytes);
+        let x1 = BlsFr::from_be_bytes_mod_order(x1_bytes);
+        let vk_x_s = ic0 + ic1 * x0 + ic2 * x1;
+        let a_s = alpha + BlsFr::from(43u64);
+        let b_s = beta + BlsFr::from(47u64);
+        let c_s = (a_s * b_s - alpha * beta - vk_x_s * gamma) * delta.inverse().unwrap();
+
+        let mut proof = Vec::with_capacity(192);
+        (g1 * a_s)
+            .into_affine()
+            .serialize_compressed(&mut proof)
+            .unwrap();
+        (g2 * b_s)
+            .into_affine()
+            .serialize_compressed(&mut proof)
+            .unwrap();
+        (g1 * c_s)
+            .into_affine()
+            .serialize_compressed(&mut proof)
+            .unwrap();
+        (vk, Binary::from(proof))
+    }
+
     #[test]
-    fn signed_evm_policy_snapshot_syncs_and_verifies_co_attested_pq_action() {
+    fn signed_evm_policy_snapshot_syncs_and_verifies_co_attested_groth16_actions() {
         let mut deps = mock_dependencies();
         let mut env = mock_env();
         env.block.chain_id = "cosmos-mirror-1".to_string();
@@ -486,6 +691,11 @@ mod tests {
         )
         .unwrap();
 
+        let inp0 = [0x12u8; 32];
+        let inp1 = [0x24u8; 32];
+        let (bn_vk, bn_proof) = make_bn254_test_vk_and_proof(&inp0, &inp1);
+        let (bls_vk, bls_proof) = make_bls12_381_test_vk_and_proof(&inp0, &inp1);
+
         let snap = EvmProofPolicySnapshot {
             evm_hub_chain_id: EVM_HUB_CHAIN_ID,
             evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
@@ -497,26 +707,41 @@ mod tests {
                 ProofSchemePolicy {
                     scheme_id: SCHEME_BN254_GROTH16.to_string(),
                     backend: VerifierBackend::Bn254Groth16,
-                    status: ProofSchemeStatus::Deprecated,
-                    sunset_timestamp: env.block.time.seconds(),
+                    status: ProofSchemeStatus::Active,
+                    sunset_timestamp: 0,
                     requires_tee_co_attestation: true,
                     pinned_image_id_hex: String::new(),
-                    verifying_key: None,
+                    verifying_key: Some(bn_vk),
+                },
+                ProofSchemePolicy {
+                    scheme_id: SCHEME_BLS12_381_GROTH16.to_string(),
+                    backend: VerifierBackend::Bls12381Groth16,
+                    status: ProofSchemeStatus::Active,
+                    sunset_timestamp: 0,
+                    requires_tee_co_attestation: true,
+                    pinned_image_id_hex: String::new(),
+                    verifying_key: Some(bls_vk),
                 },
                 ProofSchemePolicy {
                     scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
                     backend: VerifierBackend::PqHashStark,
-                    status: ProofSchemeStatus::Active,
-                    sunset_timestamp: 0,
+                    status: ProofSchemeStatus::Deprecated,
+                    sunset_timestamp: env.block.time.seconds(),
                     requires_tee_co_attestation: true,
                     pinned_image_id_hex: PQ_IMAGE_HEX.to_string(),
                     verifying_key: None,
                 },
             ],
-            model_bindings: vec![ModelSchemeBinding {
-                model_id: "model-pq-1".to_string(),
-                scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
-            }],
+            model_bindings: vec![
+                ModelSchemeBinding {
+                    model_id: "model-bn-1".to_string(),
+                    scheme_id: SCHEME_BN254_GROTH16.to_string(),
+                },
+                ModelSchemeBinding {
+                    model_id: "model-bls-1".to_string(),
+                    scheme_id: SCHEME_BLS12_381_GROTH16.to_string(),
+                },
+            ],
         };
 
         execute(
@@ -530,51 +755,73 @@ mod tests {
         )
         .expect("snapshot assinado do hub EVM deve ser sincronizado");
 
-        // Consulta confirma depreciação de BN254 e ativação de PQ STARK.
-        let bn_eval: EvaluateSchemeResponse = from_json(
+        // Consulta confirma depreciação de PQ STARK e ativação de BN254 / BLS12-381.
+        let pq_eval: EvaluateSchemeResponse = from_json(
             query(
                 deps.as_ref(),
                 env.clone(),
                 QueryMsg::EvaluateScheme {
-                    scheme_id: SCHEME_BN254_GROTH16.to_string(),
+                    scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
                 },
             )
             .unwrap(),
         )
         .unwrap();
-        assert!(!bn_eval.active);
-        assert_eq!(bn_eval.reason_code, "REJECTED_DEPRECATED_PROOF_SCHEME");
+        assert!(!pq_eval.active);
+        assert_eq!(pq_eval.reason_code, "REJECTED_DEPRECATED_PROOF_SCHEME");
 
-        // Verifica ação co-atestada PQ STARK + TEE com política espelhada.
-        let inp0 = [0x12u8; 32];
-        let inp1 = [0x34u8; 32];
-        let pq_proof = make_pq_proof(&[inp0, inp1]);
+        let public_inputs_hex = vec![
+            inp0.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            inp1.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        ];
         let action_digest = [0x99u8; 32];
-        let tee = make_tee_envelope(
+        let action_digest_hex: String = action_digest.iter().map(|b| format!("{b:02x}")).collect();
+
+        // Verifica ação co-atestada BN254 Groth16 + TEE com VK armazenada por governança.
+        let bn_tee = make_tee_envelope(
             &tkey,
-            SCHEME_PQ_STARK_HASH,
+            SCHEME_BN254_GROTH16,
             &action_digest,
-            pq_proof.as_slice(),
+            bn_proof.as_slice(),
             env.block.time.seconds(),
         );
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            info.clone(),
+            ExecuteMsg::VerifyCoAttestedAction {
+                model_id: "model-bn-1".to_string(),
+                proof_scheme_id: SCHEME_BN254_GROTH16.to_string(),
+                action_digest_hex: action_digest_hex.clone(),
+                proof_envelope: bn_proof,
+                public_inputs_hex: public_inputs_hex.clone(),
+                tee_attestation: Some(bn_tee),
+            },
+        )
+        .expect("ação co-atestada BN254 Groth16 real deve ser aprovada");
 
+        // Verifica ação co-atestada BLS12-381 Groth16 + TEE com VK armazenada por governança.
+        let bls_tee = make_tee_envelope(
+            &tkey,
+            SCHEME_BLS12_381_GROTH16,
+            &action_digest,
+            bls_proof.as_slice(),
+            env.block.time.seconds(),
+        );
         execute(
             deps.as_mut(),
             env,
             info,
             ExecuteMsg::VerifyCoAttestedAction {
-                model_id: "model-pq-1".to_string(),
-                proof_scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
-                action_digest_hex: action_digest.iter().map(|b| format!("{b:02x}")).collect(),
-                proof_envelope: pq_proof,
-                public_inputs_hex: vec![
-                    inp0.iter().map(|b| format!("{b:02x}")).collect(),
-                    inp1.iter().map(|b| format!("{b:02x}")).collect(),
-                ],
-                tee_attestation: Some(tee),
+                model_id: "model-bls-1".to_string(),
+                proof_scheme_id: SCHEME_BLS12_381_GROTH16.to_string(),
+                action_digest_hex,
+                proof_envelope: bls_proof,
+                public_inputs_hex,
+                tee_attestation: Some(bls_tee),
             },
         )
-        .expect("ação co-atestada PQ STARK deve ser aprovada sob política espelhada");
+        .expect("ação co-atestada BLS12-381 Groth16 real deve ser aprovada");
     }
 
     #[test]
@@ -722,6 +969,11 @@ mod tests {
         )
         .unwrap();
 
+        let inp0 = [0x01u8; 32];
+        let inp1 = [0x02u8; 32];
+        let (bn_vk, bn_valid_proof) = make_bn254_test_vk_and_proof(&inp0, &inp1);
+        let (bls_vk, bls_valid_proof) = make_bls12_381_test_vk_and_proof(&inp0, &inp1);
+
         let snap = EvmProofPolicySnapshot {
             evm_hub_chain_id: EVM_HUB_CHAIN_ID,
             evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
@@ -737,7 +989,7 @@ mod tests {
                     sunset_timestamp: 0,
                     requires_tee_co_attestation: true,
                     pinned_image_id_hex: String::new(),
-                    verifying_key: None,
+                    verifying_key: Some(bn_vk.clone()),
                 },
                 ProofSchemePolicy {
                     scheme_id: SCHEME_BLS12_381_GROTH16.to_string(),
@@ -746,7 +998,7 @@ mod tests {
                     sunset_timestamp: 0,
                     requires_tee_co_attestation: true,
                     pinned_image_id_hex: String::new(),
-                    verifying_key: None,
+                    verifying_key: Some(bls_vk.clone()),
                 },
                 ProofSchemePolicy {
                     scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
@@ -772,8 +1024,6 @@ mod tests {
         )
         .unwrap();
 
-        let inp0 = [0x01u8; 32];
-        let inp1 = [0x02u8; 32];
         let public_inputs_hex = vec![
             inp0.iter().map(|b| format!("{b:02x}")).collect::<String>(),
             inp1.iter().map(|b| format!("{b:02x}")).collect::<String>(),
@@ -868,19 +1118,168 @@ mod tests {
         );
         let err = execute(
             deps.as_mut(),
-            env,
-            info,
+            env.clone(),
+            info.clone(),
             ExecuteMsg::VerifyCoAttestedAction {
                 model_id: "model-pq-forged".to_string(),
                 proof_scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
-                action_digest_hex,
-                proof_envelope: pq_forged,
-                public_inputs_hex,
+                action_digest_hex: action_digest_hex.clone(),
+                proof_envelope: pq_forged.clone(),
+                public_inputs_hex: public_inputs_hex.clone(),
                 tee_attestation: Some(pq_tee),
             },
         )
         .unwrap_err();
         assert!(matches!(err, ContractError::InvalidProof { .. }));
+
+        // 4. Escalar público não canônico (>= r) rejeitado em BN254 e BLS12-381.
+        let non_canonical_inputs = vec!["ff".repeat(32), public_inputs_hex[1].clone()];
+        let err = verify_proof_by_backend(
+            &VerifierBackend::Bn254Groth16,
+            bn_valid_proof.as_slice(),
+            &non_canonical_inputs,
+            "",
+            Some(&bn_vk),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContractError::InvalidProof { .. }));
+
+        let err = verify_proof_by_backend(
+            &VerifierBackend::Bls12381Groth16,
+            bls_valid_proof.as_slice(),
+            &non_canonical_inputs,
+            "",
+            Some(&bls_vk),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContractError::InvalidProof { .. }));
+
+        // 5. Rejeita prova Groth16 quando nenhuma VK está configurada.
+        let err = verify_proof_by_backend(
+            &VerifierBackend::Bn254Groth16,
+            bn_valid_proof.as_slice(),
+            &public_inputs_hex,
+            "",
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContractError::InvalidProof { .. }));
+
+        let err = verify_proof_by_backend(
+            &VerifierBackend::Bls12381Groth16,
+            bls_valid_proof.as_slice(),
+            &public_inputs_hex,
+            "",
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContractError::InvalidProof { .. }));
+
+        // 6. Rejeita PQ STARK com pinned_image_id_hex vazio tanto na verificação quanto no sync.
+        let err = verify_proof_by_backend(
+            &VerifierBackend::PqHashStark,
+            pq_forged.as_slice(),
+            &public_inputs_hex,
+            "",
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContractError::InvalidProof { .. }));
+
+        let bad_pq_snap = EvmProofPolicySnapshot {
+            evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+            evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+            target_chain_id: env.block.chain_id.clone(),
+            snapshot_nonce: 2,
+            issued_at: env.block.time.seconds(),
+            expires_at: env.block.time.seconds() + 3600,
+            scheme_policies: vec![ProofSchemePolicy {
+                scheme_id: SCHEME_PQ_STARK_HASH.to_string(),
+                backend: VerifierBackend::PqHashStark,
+                status: ProofSchemeStatus::Active,
+                sunset_timestamp: 0,
+                requires_tee_co_attestation: true,
+                pinned_image_id_hex: String::new(),
+                verifying_key: None,
+            }],
+            model_bindings: vec![],
+        };
+        let err = execute(
+            deps.as_mut(),
+            env.clone(),
+            info.clone(),
+            ExecuteMsg::SyncProofPolicySnapshot {
+                signature: sign_policy_snapshot(&hkey, &bad_pq_snap),
+                snapshot: bad_pq_snap,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContractError::InvalidSchemePolicy { .. }));
+
+        // 7. Rejeita VK degenerada (ponto zero) ou ausente em esquema Groth16 ativo durante sync.
+        let mut zero_g1 = Vec::new();
+        BnG1::zero().serialize_compressed(&mut zero_g1).unwrap();
+        let mut bad_vk = bn_vk;
+        bad_vk.alpha_g1 = Binary::from(zero_g1);
+        let bad_vk_snap = EvmProofPolicySnapshot {
+            evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+            evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+            target_chain_id: env.block.chain_id.clone(),
+            snapshot_nonce: 2,
+            issued_at: env.block.time.seconds(),
+            expires_at: env.block.time.seconds() + 3600,
+            scheme_policies: vec![ProofSchemePolicy {
+                scheme_id: SCHEME_BN254_GROTH16.to_string(),
+                backend: VerifierBackend::Bn254Groth16,
+                status: ProofSchemeStatus::Active,
+                sunset_timestamp: 0,
+                requires_tee_co_attestation: true,
+                pinned_image_id_hex: String::new(),
+                verifying_key: Some(bad_vk),
+            }],
+            model_bindings: vec![],
+        };
+        let err = execute(
+            deps.as_mut(),
+            env.clone(),
+            info.clone(),
+            ExecuteMsg::SyncProofPolicySnapshot {
+                signature: sign_policy_snapshot(&hkey, &bad_vk_snap),
+                snapshot: bad_vk_snap,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContractError::InvalidVerifyingKey { .. }));
+
+        let missing_vk_snap = EvmProofPolicySnapshot {
+            evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+            evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+            target_chain_id: env.block.chain_id.clone(),
+            snapshot_nonce: 2,
+            issued_at: env.block.time.seconds(),
+            expires_at: env.block.time.seconds() + 3600,
+            scheme_policies: vec![ProofSchemePolicy {
+                scheme_id: SCHEME_BLS12_381_GROTH16.to_string(),
+                backend: VerifierBackend::Bls12381Groth16,
+                status: ProofSchemeStatus::Active,
+                sunset_timestamp: 0,
+                requires_tee_co_attestation: true,
+                pinned_image_id_hex: String::new(),
+                verifying_key: None,
+            }],
+            model_bindings: vec![],
+        };
+        let err = execute(
+            deps.as_mut(),
+            env,
+            info,
+            ExecuteMsg::SyncProofPolicySnapshot {
+                signature: sign_policy_snapshot(&hkey, &missing_vk_snap),
+                snapshot: missing_vk_snap,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContractError::InvalidVerifyingKey { .. }));
     }
 
     #[test]
