@@ -5,8 +5,8 @@
 
 use crate::barrier::SafeStopMode;
 use crate::ipc::{
-    commands_for_cognitive_action, AuthorizationRequest, IpcRequest, IpcResponse,
-    PreemptionSummary, MAX_IPC_FRAME_BYTES,
+    AuthorizationRequest, AuthorizedStepRequest, IpcRequest, IpcResponse, PreemptionSummary,
+    MAX_IPC_FRAME_BYTES,
 };
 use crate::master::{EtherCatMaster, NOMINAL_CYCLE_PERIOD_US};
 use crate::ring::{
@@ -100,7 +100,7 @@ enum ControlCommand {
         reply: SyncSender<IpcResponse>,
     },
     StepAction {
-        action: String,
+        request: Box<AuthorizedStepRequest>,
         reply: SyncSender<IpcResponse>,
     },
     Heartbeat {
@@ -212,13 +212,12 @@ impl EtherCatDaemonHandle {
             let master = EtherCatMaster::new(InMemoryRedundantRing::new());
             Self::spawn_with_master(config, master)
         } else {
-            let hw_cfg = EtherCrabHardwareConfig {
-                primary_interface: config.primary_interface.clone(),
-                secondary_interface: config.secondary_interface.clone(),
-                cycle_period_us: config.cycle_period_us,
-                max_jitter_us: 100,
-                pdu_timeout_ms: 5,
-            };
+            let hw_cfg = EtherCrabHardwareConfig::default_1khz_dual_group(
+                config.primary_interface.clone(),
+                config.secondary_interface.clone(),
+                format!("{}_lower", config.primary_interface),
+                format!("{}_lower", config.secondary_interface),
+            );
             let ring = EtherCrabRedundantRing::connect(hw_cfg)?;
             let master = EtherCatMaster::new(ring);
             Self::spawn_with_master(config, master)
@@ -469,11 +468,20 @@ fn run_rt_loop<T: DaemonTransportOps>(
                     };
                     let _ = reply.try_send(resp);
                 }
-                Ok(ControlCommand::StepAction { action, reply }) => {
+                Ok(ControlCommand::StepAction { request, reply }) => {
                     watchdog.record_heartbeat();
-                    let commands = commands_for_cognitive_action(&action);
-                    let _ = master.mailbox().try_publish_commands(&commands);
-                    pending_step_replies.push(reply);
+                    match request.into_mcu_frame_and_commands() {
+                        Ok((_frame, commands)) => {
+                            let _ = master.mailbox().try_publish_commands(&commands);
+                            pending_step_replies.push(reply);
+                        }
+                        Err(msg) => {
+                            let _ = reply.try_send(IpcResponse::Error {
+                                code: "unauthorized_step_action".into(),
+                                message: msg,
+                            });
+                        }
+                    }
                 }
                 Ok(ControlCommand::Heartbeat { reply }) => {
                     watchdog.record_heartbeat();
@@ -702,8 +710,8 @@ fn dispatch_request(cmd_tx: &SyncSender<ControlCommand>, req: IpcRequest) -> Ipc
             payload,
             reply: reply_tx,
         },
-        IpcRequest::StepAction { action } => ControlCommand::StepAction {
-            action,
+        IpcRequest::StepAction { request } => ControlCommand::StepAction {
+            request,
             reply: reply_tx,
         },
         IpcRequest::Heartbeat => ControlCommand::Heartbeat { reply: reply_tx },
