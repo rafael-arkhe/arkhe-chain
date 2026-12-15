@@ -704,11 +704,9 @@ export default function EquipePage() {
                                   ariaLabel={`Copiar fingerprint de ${member.name}`}
                                   copiedAnnouncement={`Fingerprint de ${member.name} copiado.`}
                                   failedAnnouncement="Não foi possível copiar o fingerprint."
-                                  onCopySuccess={() => {
-                                    const message = `Fingerprint de ${member.name} copiado.`;
-                                    setSuccess(message);
-                                    announce(message);
-                                  }}
+                                  onCopySuccess={() =>
+                                    setSuccess(`Fingerprint de ${member.name} copiado.`)
+                                  }
                                   onCopyError={() =>
                                     setError('Não foi possível copiar o fingerprint.')
                                   }
@@ -1036,11 +1034,9 @@ export default function EquipePage() {
                           copiedAnnouncement="Código de recuperação copiado."
                           failedAnnouncement="Não foi possível copiar o código de recuperação."
                           className="button secondary"
-                          onCopySuccess={() => {
-                            const message = 'Código de recuperação copiado.';
-                            setSuccess(message);
-                            announce(message);
-                          }}
+                          onCopySuccess={() =>
+                            setSuccess('Código de recuperação copiado.')
+                          }
                           onCopyError={() =>
                             setError('Não foi possível copiar o código de recuperação.')
                           }
