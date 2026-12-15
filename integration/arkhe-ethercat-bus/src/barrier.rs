@@ -12,10 +12,81 @@ use arkhe_barrier::{
     admit_mediated, BarrierQualification, Channel, ChannelPolicyBinding, HoldReason, MediatedGrant,
     Release,
 };
+use arkhe_safety_core::{
+    WATCHDOG_ACTIVE_STOP_MS, WATCHDOG_DE_ENERGIZED_MS, WATCHDOG_GUIDED_FALLING_MS,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
+
+/// Estágios hierárquicos do watchdog de bípede conforme especificação canônica (`CG-4`):
+/// - `< 10 ms`: `Nominal`
+/// - `>= 10 ms`: `ActiveStop` (parada ativa mantendo equilíbrio, sem corte abrupto de torque)
+/// - `>= 500 ms`: `GuidedFalling` (queda controlada amortecida)
+/// - `>= 2000 ms` ou postura estável confirmada: `DeEnergized` (STO / desenergização certificada)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchdogEscalationStage {
+    Nominal,
+    ActiveStop,
+    GuidedFalling,
+    DeEnergized,
+}
+
+impl WatchdogEscalationStage {
+    /// Calcula o estágio hierárquico a partir do tempo sem heartbeat (em ms) e confirmação de postura estável.
+    pub const fn from_elapsed_ms(elapsed_ms: u64, stable_posture_confirmed: bool) -> Self {
+        Self::from_elapsed_with_thresholds(
+            elapsed_ms,
+            stable_posture_confirmed,
+            WATCHDOG_ACTIVE_STOP_MS,
+            WATCHDOG_GUIDED_FALLING_MS,
+            WATCHDOG_DE_ENERGIZED_MS,
+        )
+    }
+
+    /// Calcula o estágio hierárquico usando limiares explícitos (em ms).
+    pub const fn from_elapsed_with_thresholds(
+        elapsed_ms: u64,
+        stable_posture_confirmed: bool,
+        active_stop_ms: u64,
+        guided_falling_ms: u64,
+        de_energized_ms: u64,
+    ) -> Self {
+        if elapsed_ms >= de_energized_ms
+            || (stable_posture_confirmed && elapsed_ms >= active_stop_ms)
+        {
+            Self::DeEnergized
+        } else if elapsed_ms >= guided_falling_ms {
+            Self::GuidedFalling
+        } else if elapsed_ms >= active_stop_ms {
+            Self::ActiveStop
+        } else {
+            Self::Nominal
+        }
+    }
+
+    /// Fator multiplicativo determinístico de torque permitido neste estágio.
+    pub const fn torque_scale(self) -> f32 {
+        match self {
+            Self::Nominal => 1.0,
+            Self::ActiveStop => 0.5,
+            Self::GuidedFalling => 0.25,
+            Self::DeEnergized => 0.0,
+        }
+    }
+
+    /// Fator multiplicativo determinístico de velocidade permitido neste estágio.
+    pub const fn velocity_scale(self) -> f32 {
+        match self {
+            Self::Nominal => 1.0,
+            Self::ActiveStop => 0.0,
+            Self::GuidedFalling => 0.25,
+            Self::DeEnergized => 0.0,
+        }
+    }
+}
 
 /// Modo de parada segura comandado aos 33 drives em caso de preempção ou violação.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

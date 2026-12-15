@@ -5,13 +5,13 @@
 
 use crate::barrier::SafeStopMode;
 use crate::ipc::{
-    commands_for_cognitive_action, AuthorizationRequest, IpcRequest, IpcResponse,
-    PreemptionSummary, MAX_IPC_FRAME_BYTES,
+    AuthorizationRequest, IpcRequest, IpcResponse, PreemptionSummary, SignedStepActionRequest,
+    MAX_IPC_FRAME_BYTES,
 };
 use crate::master::{EtherCatMaster, NOMINAL_CYCLE_PERIOD_US};
 use crate::ring::{
     EtherCrabHardwareConfig, EtherCrabRedundantRing, EtherCrabTransportError,
-    InMemoryRedundantRing, RedundantRingTransport,
+    InMemoryRedundantRing, RedundantRingTransport, RingDomain, DEFAULT_PDU_TIMEOUT_US,
 };
 use arkhe_barrier::preempt::Preemption;
 use arkhe_barrier::Channel;
@@ -100,7 +100,7 @@ enum ControlCommand {
         reply: SyncSender<IpcResponse>,
     },
     StepAction {
-        action: String,
+        payload: Box<SignedStepActionRequest>,
         reply: SyncSender<IpcResponse>,
     },
     Heartbeat {
@@ -119,11 +119,13 @@ enum ControlCommand {
     },
     #[cfg(feature = "dev-sim")]
     InjectCableBreak {
+        domain: Option<RingDomain>,
         segment: usize,
         reply: SyncSender<IpcResponse>,
     },
     #[cfg(feature = "dev-sim")]
     RepairCable {
+        domain: Option<RingDomain>,
         segment: usize,
         reply: SyncSender<IpcResponse>,
     },
@@ -167,12 +169,20 @@ impl WatchdogState {
 /// Trait interno de suporte a injeção de falha no anel simulado (`dev-sim` apenas).
 trait DaemonTransportOps: RedundantRingTransport + Send + 'static {
     #[cfg(feature = "dev-sim")]
-    fn try_inject_cable_break(&mut self, _segment: usize) -> Result<(), &'static str> {
+    fn try_inject_cable_break(
+        &mut self,
+        _domain: Option<RingDomain>,
+        _segment: usize,
+    ) -> Result<(), &'static str> {
         Err("injeção de falha de cabo indisponível em transporte de hardware real")
     }
 
     #[cfg(feature = "dev-sim")]
-    fn try_repair_cable(&mut self, _segment: usize) -> Result<(), &'static str> {
+    fn try_repair_cable(
+        &mut self,
+        _domain: Option<RingDomain>,
+        _segment: usize,
+    ) -> Result<(), &'static str> {
         Err("reparo simulado de cabo indisponível em transporte de hardware real")
     }
 }
@@ -181,14 +191,28 @@ impl DaemonTransportOps for EtherCrabRedundantRing {}
 
 impl DaemonTransportOps for InMemoryRedundantRing {
     #[cfg(feature = "dev-sim")]
-    fn try_inject_cable_break(&mut self, segment: usize) -> Result<(), &'static str> {
-        self.inject_cable_break(segment);
+    fn try_inject_cable_break(
+        &mut self,
+        domain: Option<RingDomain>,
+        segment: usize,
+    ) -> Result<(), &'static str> {
+        match domain {
+            Some(d) => self.inject_domain_cable_break(d, segment),
+            None => self.inject_cable_break(segment),
+        }
         Ok(())
     }
 
     #[cfg(feature = "dev-sim")]
-    fn try_repair_cable(&mut self, segment: usize) -> Result<(), &'static str> {
-        self.repair_cable(segment);
+    fn try_repair_cable(
+        &mut self,
+        domain: Option<RingDomain>,
+        segment: usize,
+    ) -> Result<(), &'static str> {
+        match domain {
+            Some(d) => self.repair_domain_cable(d, segment),
+            None => self.repair_cable(segment),
+        }
         Ok(())
     }
 }
@@ -217,7 +241,7 @@ impl EtherCatDaemonHandle {
                 secondary_interface: config.secondary_interface.clone(),
                 cycle_period_us: config.cycle_period_us,
                 max_jitter_us: 100,
-                pdu_timeout_ms: 5,
+                pdu_timeout_us: DEFAULT_PDU_TIMEOUT_US,
             };
             let ring = EtherCrabRedundantRing::connect(hw_cfg)?;
             let master = EtherCatMaster::new(ring);
@@ -469,11 +493,20 @@ fn run_rt_loop<T: DaemonTransportOps>(
                     };
                     let _ = reply.try_send(resp);
                 }
-                Ok(ControlCommand::StepAction { action, reply }) => {
+                Ok(ControlCommand::StepAction { payload, reply }) => {
                     watchdog.record_heartbeat();
-                    let commands = commands_for_cognitive_action(&action);
-                    let _ = master.mailbox().try_publish_commands(&commands);
-                    pending_step_replies.push(reply);
+                    match payload.into_mcu_frame_and_commands() {
+                        Ok((_frame, commands)) => {
+                            let _ = master.mailbox().try_publish_commands(&commands);
+                            pending_step_replies.push(reply);
+                        }
+                        Err(msg) => {
+                            let _ = reply.try_send(IpcResponse::Error {
+                                code: "invalid_step_action".into(),
+                                message: msg.into(),
+                            });
+                        }
+                    }
                 }
                 Ok(ControlCommand::Heartbeat { reply }) => {
                     watchdog.record_heartbeat();
@@ -501,8 +534,15 @@ fn run_rt_loop<T: DaemonTransportOps>(
                     let _ = reply.try_send(IpcResponse::Reconciled);
                 }
                 #[cfg(feature = "dev-sim")]
-                Ok(ControlCommand::InjectCableBreak { segment, reply }) => {
-                    let resp = match master.transport_mut().try_inject_cable_break(segment) {
+                Ok(ControlCommand::InjectCableBreak {
+                    domain,
+                    segment,
+                    reply,
+                }) => {
+                    let resp = match master
+                        .transport_mut()
+                        .try_inject_cable_break(domain, segment)
+                    {
                         Ok(()) => IpcResponse::Ok,
                         Err(msg) => IpcResponse::Error {
                             code: "fault_injection_unsupported".into(),
@@ -512,8 +552,12 @@ fn run_rt_loop<T: DaemonTransportOps>(
                     let _ = reply.try_send(resp);
                 }
                 #[cfg(feature = "dev-sim")]
-                Ok(ControlCommand::RepairCable { segment, reply }) => {
-                    let resp = match master.transport_mut().try_repair_cable(segment) {
+                Ok(ControlCommand::RepairCable {
+                    domain,
+                    segment,
+                    reply,
+                }) => {
+                    let resp = match master.transport_mut().try_repair_cable(domain, segment) {
                         Ok(()) => IpcResponse::Ok,
                         Err(msg) => IpcResponse::Error {
                             code: "fault_injection_unsupported".into(),
@@ -702,8 +746,8 @@ fn dispatch_request(cmd_tx: &SyncSender<ControlCommand>, req: IpcRequest) -> Ipc
             payload,
             reply: reply_tx,
         },
-        IpcRequest::StepAction { action } => ControlCommand::StepAction {
-            action,
+        IpcRequest::StepAction { payload } => ControlCommand::StepAction {
+            payload,
             reply: reply_tx,
         },
         IpcRequest::Heartbeat => ControlCommand::Heartbeat { reply: reply_tx },
@@ -717,12 +761,14 @@ fn dispatch_request(cmd_tx: &SyncSender<ControlCommand>, req: IpcRequest) -> Ipc
             ControlCommand::AcknowledgeReconciliation { reply: reply_tx }
         }
         #[cfg(feature = "dev-sim")]
-        IpcRequest::InjectCableBreak { segment } => ControlCommand::InjectCableBreak {
+        IpcRequest::InjectCableBreak { domain, segment } => ControlCommand::InjectCableBreak {
+            domain,
             segment,
             reply: reply_tx,
         },
         #[cfg(feature = "dev-sim")]
-        IpcRequest::RepairCable { segment } => ControlCommand::RepairCable {
+        IpcRequest::RepairCable { domain, segment } => ControlCommand::RepairCable {
+            domain,
             segment,
             reply: reply_tx,
         },
