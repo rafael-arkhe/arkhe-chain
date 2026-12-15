@@ -116,11 +116,11 @@ Os hashes abaixo correspondem aos 7 contratos exportados em `contracts/agievm/ab
 | `Bls12381VerifierAdapter` | `Bls12381VerifierAdapter.json` | `1a1967617144db1a82f9db53fd21d9c0dfca6dad514ecedc45d0b44d7da34bce` | `a3b7b4ea234513c250a968766ca167e72598461003493c4f241c6e9ebefacada` |
 | `Bn254Groth16Adapter` | `Bn254Groth16Adapter.json` | `e937322e9c66dfd8a9dd1d86b80c933ca4d8a507aee1cbdf29ad8aa05a841c55` | `1640ac86350a334a8ddd3a4c3054c4343e857a2d3b09376e2bc8ca3e30915b35` |
 | `IChatModel` | `IChatModel.json` | `e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b` | `8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b` |
-| `MetacognitiveGate` | `MetacognitiveGate.json` | `d3d690953242d1b948de7276b9f1e21dec38a6da436517c05fee69f32c9c3da1` | `2963df8b12a8b01fbcf6dd86d2ce95d93511954f06bf48b6525c501db9c48fc4` |
+| `MetacognitiveGate` | `MetacognitiveGate.json` | `de3b7df1a2a892be9aba66ed97bc5d7f0364927fd0f2a31796beafaeb839b7de` | `2b29d8a5ed08443588f0c593404f3419fe094a329e1ca6167b91f164a4a62ec9` |
 | `ModelRegistry` | `ModelRegistry.json` | `21d07530a587217cb182cd198fd9abeadb15f41e1fbcc9c867771b67182eaafc` | `ff8023d84743ef63d578e2014afc6cbf19088c300384999b37bb73698654594a` |
 | `PqStarkVerifierAdapter` | `PqStarkVerifierAdapter.json` | `00fdb82d2c04edff754d680d248b333d5df71eeb8dd7b9f6bb68715f488ae88b` | `507b4559ae99ce93f398a187b3678eeb0c0bd6139cc409556bb7058111aaa408` |
 | `ProofSchemeRouter` | `ProofSchemeRouter.json` | `1411c675b37b7e00c1bf35d003cec4896973a376e363e69c8eb87acbde3e2b2f` | `a0b0eadc4b43c15aeaf60d06fddb5d4ea1902260ac5065a32241fb942d37bc8d` |
 | `SafetyPlane` | `SafetyPlane.json` | `208965523dce2de3507b034daaaf49dfff2425c815e1029cc2acede4003ce8b2` | `51267fbbc72746094066c19b5fa1d04f547e580db96db632b5731a0c9b068b66` |
 | `Uni7BridgeReceiver` | `Uni7BridgeReceiver.json` | `a3fb75bba8fc4c1ae2a7d045e07a202065b6c62b18e1ff017c075456a560f5ce` | `7ad077b1602b66cce581c2d4c611af22993cd967259b69aa7466207f21503a7f` |
-| `WavsSgxTeeVerifier` | `WavsSgxTeeVerifier.json` | `4574e20694e5cea9779687e0db4fa9cbbe72c3a48888e2d23a7998a8541927a4` | `0e8d07e08e8af02db4f0af0efb0c210c76c6a42276b349baeb262ba7a3d19d27` |
+| `WavsSgxTeeVerifier` | `WavsSgxTeeVerifier.json` | `f70106a69768726541028eef68a3264c03951a3ef2a9b3cd411723a3bfa47084` | `4331501632b4f75ee08ba4372a08de9e78941b03e454d4b5c571d743e334345f` |
 <!-- END:AGIEVM_ABI_HASHES -->
