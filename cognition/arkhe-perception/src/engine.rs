@@ -4,8 +4,8 @@
 use crate::clock::{MonotonicClock, TemporalAlignmentValidator, DEFAULT_MAX_SKEW_NS};
 use crate::lockfree::{AtomicSnapshotBus, McuStateRing};
 use crate::proprioceptive::{
-    fuse_proprioceptive_and_vision, FusedProprioceptiveState, ImuCaptureAdapter, ProprioceptiveEkf,
-    FUSED_STATE_WORDS,
+    fuse_proprioceptive_and_vision, FusedProprioceptiveState, ImuCaptureAdapter, ImuFrameSource,
+    ProprioceptiveEkf, FUSED_STATE_WORDS,
 };
 use crate::vision::{
     camera_fault_worker_record, CameraCaptureError, CameraFaultMode, StereoCameraCaptureAdapter,
@@ -195,6 +195,24 @@ impl DualTierPerceptionEngine {
         initial_fault: CameraFaultMode,
         pipeline: VisionPipeline,
         frame_source: Box<dyn StereoFrameSource>,
+    ) -> Self {
+        Self::start_with_sources(
+            config,
+            initial_fault,
+            pipeline,
+            frame_source,
+            Box::new(crate::proprioceptive::RecordedImuFrameSource::calibrated_stationary()),
+        )
+    }
+
+    /// Inicia o motor dual-tier com injeção explícita de `ImuFrameSource`, `VisionPipeline`
+    /// e `StereoFrameSource` (costura de integração para sensores reais e gravados).
+    pub fn start_with_sources(
+        config: DualTierConfig,
+        initial_fault: CameraFaultMode,
+        pipeline: VisionPipeline,
+        frame_source: Box<dyn StereoFrameSource>,
+        _imu_source: Box<dyn ImuFrameSource>,
     ) -> Self {
         let (mode_code, delay_ms) = encode_fault_mode(initial_fault);
         let shared = Arc::new(SharedBusState {

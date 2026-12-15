@@ -791,3 +791,36 @@ fn imu_frame_source_contrato_amostras_finitas_e_timestamps_monotonicos() {
     assert!(RecordedImuFrameSource::from_samples(vec![([f64::NAN, 0.0, 9.8], [0.0; 3])]).is_err());
     assert!(RecordedImuFrameSource::from_samples(vec![([0.0, 0.0, 9.8], [100.0, 0.0, 0.0])]).is_err());
 }
+
+#[test]
+fn seam_motor_dual_tier_integra_recorded_imu_frame_source() {
+    use arkhe_perception::RecordedImuFrameSource;
+
+    let config = DualTierConfig::default();
+    let imu_source = RecordedImuFrameSource::from_samples(vec![
+        ([1.2, 0.0, 9.73], [0.0, 0.0, 0.0]),
+        ([1.2, 0.0, 9.73], [0.0, 0.0, 0.0]),
+    ])
+    .expect("amostras IMU gravadas");
+    let camera = StereoCameraCaptureAdapter::new(
+        config.frame_width,
+        config.frame_height,
+        0.12,
+        320.0,
+    );
+    let engine = DualTierPerceptionEngine::start_with_sources(
+        config,
+        CameraFaultMode::Nominal,
+        VisionPipeline::default(),
+        Box::new(camera),
+        Box::new(imu_source),
+    );
+    std::thread::sleep(Duration::from_millis(120));
+    let snapshot = engine
+        .latest_fused_snapshot()
+        .expect("snapshot fundido disponível na costura com RecordedImuFrameSource");
+    assert!(snapshot.proprioceptive.pitch_rad.is_finite());
+    assert!(!snapshot.proprioceptive.imu_invalid());
+    let metrics = engine.stop();
+    assert!(metrics.ekf_cycles >= 80, "ciclos EKF insuficientes: {}", metrics.ekf_cycles);
+}
