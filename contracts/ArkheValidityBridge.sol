@@ -24,6 +24,10 @@ contract ArkheValidityBridge {
     uint256 public constant SNARK_SCALAR_FIELD =
         21888242871839275222246405745257275088548364400416034343698204186575808495617;
 
+    /// @notice Ordem do subgrupo escalar F_r da curva BLS12-381.
+    uint256 public constant BLS12_381_SCALAR_FIELD =
+        0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001;
+
     bytes32 public constant PROOF_SCHEME_BN254_GROTH16_TEE_V1 =
         keccak256("PROOF_SCHEME_BN254_GROTH16_TEE_V1");
     bytes32 public constant REJECTED_DEPRECATED_PROOF_SCHEME =
@@ -231,32 +235,78 @@ contract ArkheValidityBridge {
             revert SettlementRejected(ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
         }
 
+        bytes32 settlementDigest = computeSettlementDigest(blockNumber, stateRoot);
+        if (
+            !_publicInputsBindSettlement(
+                proofSchemeId, blockNumber, stateRoot, settlementDigest, publicInputs
+            )
+        ) {
+            revert SettlementRejected(ReasonCodes.REJECTED_INVALID_PROOF);
+        }
+
         (bool proofOk, bytes32 proofReason) =
             proofSchemeRouter.verifyProofEnvelope(proofSchemeId, proofEnvelope, publicInputs);
         if (!proofOk) {
             revert SettlementRejected(proofReason);
         }
 
-        bytes32 settlementDigest = computeSettlementDigest(blockNumber, stateRoot);
-        bool mustVerifyTee = policy.requiresTeeCoAttestation
-            || proofSchemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16
-            || proofSchemeId == PROOF_SCHEME_BN254_GROTH16_TEE_V1;
-
-        if (mustVerifyTee) {
-            if (teeVerifier == address(0)) {
-                revert SettlementRejected(ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
-            }
-            (bool teeOk, bytes32 teeReason) = ITeeAttestationVerifier(teeVerifier)
-                .verifyTeeAttestation(
-                    proofSchemeId, settlementDigest, keccak256(proofEnvelope), teeAttestation
-                );
-            if (!teeOk) {
-                revert SettlementRejected(teeReason);
-            }
+        // Co-atestação TEE WAVS/SGX é obrigatória em modo fail-closed para todos os esquemas ativos.
+        if (teeVerifier == address(0) || teeAttestation.length == 0) {
+            revert SettlementRejected(ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
+        }
+        (bool teeOk, bytes32 teeReason) = ITeeAttestationVerifier(teeVerifier)
+            .verifyTeeAttestation(
+                proofSchemeId, settlementDigest, keccak256(proofEnvelope), teeAttestation
+            );
+        if (!teeOk) {
+            revert SettlementRejected(teeReason);
         }
 
         settledBlocks[blockNumber] = stateRoot;
         emit BlockSettled(blockNumber, stateRoot, proofSchemeId, settlementDigest);
+    }
+
+    function _publicInputsBindSettlement(
+        bytes32 proofSchemeId,
+        uint256 blockNumber,
+        bytes32 stateRoot,
+        bytes32 settlementDigest,
+        bytes32[] calldata publicInputs
+    ) internal pure returns (bool) {
+        if (publicInputs.length < 2) {
+            return false;
+        }
+        if (
+            proofSchemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16
+                || proofSchemeId == PROOF_SCHEME_BN254_GROTH16_TEE_V1
+        ) {
+            return publicInputs.length == 2
+                && uint256(publicInputs[0]) == uint256(stateRoot) % SNARK_SCALAR_FIELD
+                && uint256(publicInputs[1]) == blockNumber;
+        }
+        if (proofSchemeId == ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16) {
+            if (publicInputs.length != 2 && publicInputs.length != 3) {
+                return false;
+            }
+            if (
+                uint256(publicInputs[0]) != uint256(stateRoot) % BLS12_381_SCALAR_FIELD
+                    || uint256(publicInputs[1]) != blockNumber
+            ) {
+                return false;
+            }
+            if (publicInputs.length == 3) {
+                return uint256(publicInputs[2])
+                    == uint256(settlementDigest) % BLS12_381_SCALAR_FIELD;
+            }
+            return true;
+        }
+        if (publicInputs[0] != stateRoot || uint256(publicInputs[1]) != blockNumber) {
+            return false;
+        }
+        if (publicInputs.length >= 3) {
+            return publicInputs[2] == settlementDigest;
+        }
+        return true;
     }
 
     /// @notice Liquida um bloco exigindo prova Groth16 BN254 válida E atestação TEE WAVS/SGX

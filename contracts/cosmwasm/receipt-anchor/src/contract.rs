@@ -1,3 +1,5 @@
+pub use arkhe_cw_secp256k1::{is_low_s, SECP256K1_HALF_N, SECP256K1_N};
+use arkhe_cw_secp256k1::{validate_compact_low_s_signature, CompactSignatureError};
 #[cfg(not(feature = "library"))]
 use cosmwasm_std::entry_point;
 use cosmwasm_std::{
@@ -27,18 +29,6 @@ const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const ZERO_BYTES32_HEX: &str =
     "0x0000000000000000000000000000000000000000000000000000000000000000";
 
-/// Ordem do subgrupo secp256k1 (`n`) em big-endian de 32 bytes.
-pub const SECP256K1_N: [u8; 32] = [
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
-    0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x41,
-];
-
-/// Metade da ordem secp256k1 (`floor(n / 2)`) para imposição estrita de normalização low-`s`.
-pub const SECP256K1_HALF_N: [u8; 32] = [
-    0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0x5d, 0x57, 0x6e, 0x73, 0x57, 0xa4, 0x50, 0x1d, 0xdf, 0xe9, 0x2f, 0x46, 0x68, 0x1b, 0x20, 0xa0,
-];
-
 struct AnchorReceiptInput {
     source_chain: String,
     receipt_hash: String,
@@ -48,20 +38,6 @@ struct AnchorReceiptInput {
     model_id: Option<String>,
     chat_seed: Option<String>,
     axelar_source_address: Option<String>,
-}
-
-/// Verifica explicitamente se o componente `s` de uma assinatura compacta secp256k1 (`r || s`)
-/// satisfaz a invariante canônica low-`s` (`1 <= s <= SECP256K1_HALF_N`).
-///
-/// DEVE ser executada estritamente antes de `deps.api.secp256k1_verify`, pois o runtime
-/// CosmWasm não rejeita assinaturas high-`s` maleáveis por conta própria.
-pub fn is_low_s(sig: &[u8]) -> bool {
-    if sig.len() != 64 {
-        return false;
-    }
-    let s = &sig[32..];
-    let zero = [0u8; 32];
-    s != zero && s <= SECP256K1_HALF_N.as_slice()
 }
 
 /// Normaliza uma representação textual hexadecimal removendo espaços, prefixo `0x`/`0X` opcional
@@ -138,7 +114,8 @@ fn decode_emitter_pubkey(raw: &str) -> Result<(String, Vec<u8>), String> {
     Ok((normalized, pubkey_bytes))
 }
 
-/// Valida os limites da assinatura compacta `r || s` antes de `secp256k1_verify`.
+/// Valida os limites da assinatura compacta `r || s` antes de `secp256k1_verify`,
+/// delegando para a crate compartilhada `arkhe-cw-secp256k1`.
 ///
 /// Retorna `ContractError::HighSSignature` (`REJECTED_HIGH_S_SIGNATURE`) quando `s > SECP256K1_HALF_N`
 /// e `ContractError::InvalidSignature` para assinatura malformada ou `r`/`s` nulos.
@@ -146,41 +123,15 @@ fn validate_compact_signature_low_s(
     sig: &[u8],
     emitter_address: &str,
 ) -> Result<(), ContractError> {
-    if sig.len() != 64 {
-        return Err(ContractError::InvalidSignature {
+    validate_compact_low_s_signature(sig).map_err(|err| match err {
+        CompactSignatureError::HighS => ContractError::HighSSignature {
             emitter_address: emitter_address.to_string(),
-            reason: format!(
-                "assinatura compacta deve ter exatamente 64 bytes; obtidos {} bytes",
-                sig.len()
-            ),
-        });
-    }
-
-    let r = &sig[..32];
-    let s = &sig[32..];
-    let zero = [0u8; 32];
-
-    if r == zero || r >= SECP256K1_N.as_slice() {
-        return Err(ContractError::InvalidSignature {
+        },
+        other => ContractError::InvalidSignature {
             emitter_address: emitter_address.to_string(),
-            reason: "componente r fora do intervalo [1, n - 1]".to_string(),
-        });
-    }
-
-    if s == zero {
-        return Err(ContractError::InvalidSignature {
-            emitter_address: emitter_address.to_string(),
-            reason: "componente s igual a zero".to_string(),
-        });
-    }
-
-    if !is_low_s(sig) {
-        return Err(ContractError::HighSSignature {
-            emitter_address: emitter_address.to_string(),
-        });
-    }
-
-    Ok(())
+            reason: other.to_string(),
+        },
+    })
 }
 
 fn validate_rate_limit(cfg: &RateLimitConfig) -> Result<(), ContractError> {
@@ -1016,7 +967,6 @@ mod tests {
             quorum_numerator: 2,
             quorum_denominator: 3,
             axelar_chain_id: "axelar-dojo-1".to_string(),
-            cw_hooks_enabled: false,
         }
     }
 
@@ -1638,9 +1588,9 @@ mod tests {
         let (emitter_hex, valid_sig) =
             sign_canonical_payload(21, &source_chain, &receipt_hash, timestamp);
 
-        // Declaração de confiança inválida (ex.: cw_hooks_enabled = true ou 49 validadores) falha na instanciação.
+        // Declaração de confiança inválida (ex.: 49 validadores) falha na instanciação.
         let mut bad_trust = valid_trust_declaration();
-        bad_trust.cw_hooks_enabled = true;
+        bad_trust.validator_set_size = 49;
         let bad_trust_err = instantiate(
             deps.as_mut(),
             env.clone(),
@@ -1797,7 +1747,6 @@ mod tests {
         assert_eq!(decl.voting_model, "quadratic_voting");
         assert_eq!(decl.quorum_numerator, 2);
         assert_eq!(decl.quorum_denominator, 3);
-        assert!(!decl.cw_hooks_enabled);
     }
 
     #[test]

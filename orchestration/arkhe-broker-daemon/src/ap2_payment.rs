@@ -304,7 +304,7 @@ impl Ap2PaymentExecutor {
             .map_err(|e| format!("FAIL_CLOSED: invalid AP2 PaymentExecution payload: {e}"))
     }
 
-    fn sign_payment_receipt(
+    async fn sign_payment_receipt(
         &self,
         channel: &BoundPaymentChannel,
         operation_id: Digest32,
@@ -326,6 +326,7 @@ impl Ap2PaymentExecutor {
         let signature = self
             .receipt_signer
             .sign(&commit_digest.0)
+            .await
             .map_err(|e| format!("FAIL_CLOSED: KMS payment receipt signing failed: {e}"))?;
 
         let receipt = Ap2PaymentReceipt {
@@ -406,12 +407,9 @@ impl Ap2PaymentExecutor {
                         });
                     }
                     if let Some(exec) = execution {
-                        let receipt = self.sign_payment_receipt(
-                            channel,
-                            operation_id,
-                            exec,
-                            rail_receipt_id,
-                        )?;
+                        let receipt = self
+                            .sign_payment_receipt(channel, operation_id, exec, rail_receipt_id)
+                            .await?;
                         return Ok(ProviderQueryOutcome::ConfirmedCompleted { receipt });
                     }
                     let receipt = serde_json::to_vec(&json!({
@@ -518,6 +516,7 @@ impl BrokerEffectExecutor for Ap2PaymentExecutor {
             &execution,
             parsed.rail_receipt_id,
         )
+        .await
     }
 }
 
