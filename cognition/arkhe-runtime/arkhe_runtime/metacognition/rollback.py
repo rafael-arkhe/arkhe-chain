@@ -266,6 +266,13 @@ class Checkpoint:
         return hmac.compare_digest(self.digest, expected_digest)
 
 
+def _generate_owner_id() -> str:
+    """Generates a process-scoped unique owner identifier for rollback lease fencing."""
+    import uuid as _uuid
+
+    return f"pid:{os.getpid()}:{_uuid.uuid4().hex}"
+
+
 class _SqliteWalCheckpointBackend:
     """SQLite WAL checkpoint store matching `arkhe-kernel::governed_execution` schema."""
 
@@ -1744,16 +1751,19 @@ class RollbackManager:
                         f"observed {observed_digest}"
                     )
 
-            try:
-                self._backend.commit_rollback(rollback_id, handle, observed_digest)
-            except KillSwitchEngagedError as exc:
-                self._backend.record_rollback_failure(
-                    rollback_id,
-                    "HALTED_SPLIT_BRAIN",
-                    f"commit_rollback rejected by kill switch: {exc}",
-                    observed_live_digest=observed_digest,
-                )
-                raise
-            except Exception as exc:
-                _compensate(f"commit_rollback failed: {exc}")
-            return handle
+                try:
+                    self._backend.commit_rollback(rollback_id, handle, observed_digest)
+                except KillSwitchEngagedError as exc:
+                    self._backend.record_rollback_failure(
+                        rollback_id,
+                        "HALTED_SPLIT_BRAIN",
+                        f"commit_rollback rejected by kill switch: {exc}",
+                        observed_live_digest=observed_digest,
+                    )
+                    raise
+                except Exception as exc:
+                    _compensate(f"commit_rollback failed: {exc}")
+                return handle
+            finally:
+                self._active_rollback_state_id = None
+                self._backend.set_in_flight_rollback(None)
