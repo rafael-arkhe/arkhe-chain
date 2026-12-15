@@ -28,6 +28,9 @@ const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Prefixo de domínio idêntico ao `arkhe_tee::REPORT_DATA_DOMAIN`.
 pub const REPORT_DATA_DOMAIN: &[u8] = b"ARKHE-TEE";
 
+/// Re-exporta constantes e predicado canônico low-`s` da crate compartilhada `arkhe-cw-secp256k1`.
+pub use arkhe_cw_secp256k1::{is_low_s, SECP256K1_HALF_N, SECP256K1_N};
+
 /// Deriva `report_data` de 64 bytes exatamente compatível com `arkhe-tee/src/report_data.rs`:
 /// `BLAKE3("ARKHE-TEE" || payload)` nos primeiros 32 bytes e zeros nos 32 bytes finais.
 pub fn derive_tee_report_data(payload: &[u8]) -> [u8; 64] {
@@ -374,6 +377,7 @@ fn verify_tee_attestation(
         }
         let pubkey_bytes = decode_hex_bytes(&norm_pk)
             .map_err(|reason| ContractError::InvalidTeeAttestation { reason })?;
+        // Impõe validação canônica low-`s` via `arkhe-cw-secp256k1` ESTRITAMENTE ANTES de `deps.api.secp256k1_verify`.
         validate_compact_low_s_signature(sig_entry.signature.as_slice()).map_err(
             |err| match err {
                 CompactSignatureError::HighS => ContractError::HighSSignature {
@@ -964,12 +968,14 @@ mod tests {
         let _ = mock_env();
     }
 
+    /// Converte uma assinatura low-`s` (`r || s`) na sua assinatura maleável high-`s` (`r || (n - s)`).
     fn to_high_s_signature(low_s_sig: &Binary) -> Binary {
         let mut out = low_s_sig.to_vec();
         assert_eq!(out.len(), 64);
-        let mut borrow = 0u16;
+
+        let mut borrow: u16 = 0;
         for i in (0..32).rev() {
-            let n_byte = u16::from(arkhe_cw_secp256k1::SECP256K1_N[i]);
+            let n_byte = u16::from(SECP256K1_N[i]);
             let s_byte = u16::from(out[32 + i]) + borrow;
             if n_byte >= s_byte {
                 out[32 + i] = (n_byte - s_byte) as u8;
@@ -980,7 +986,8 @@ mod tests {
             }
         }
         assert_eq!(borrow, 0);
-        assert!(!arkhe_cw_secp256k1::is_low_s(&out));
+        assert!(!is_low_s(&out));
+        assert!(&out[32..] > SECP256K1_HALF_N.as_slice());
         Binary::from(out)
     }
 
@@ -1131,6 +1138,14 @@ mod tests {
         let pk1_hex = hex::encode(sk1.verifying_key().to_encoded_point(true).as_bytes());
         let pinned_measurement = "aa".repeat(64);
 
+        let policy = TeePolicy {
+            quorum_threshold: 1,
+            max_collateral_age_secs: 3600,
+            pinned_measurements: vec![pinned_measurement.clone()],
+            wavs_signers: vec![pk1_hex.clone()],
+            allowed_tcb_statuses: vec!["UpToDate".to_string()],
+        };
+
         instantiate(
             deps.as_mut(),
             env.clone(),
@@ -1138,19 +1153,14 @@ mod tests {
             InstantiateMsg {
                 governance: Some(gov.to_string()),
                 max_bn254_gas_budget: Some(DEFAULT_JUNO_BN254_GAS_BUDGET),
-                tee_policy: TeePolicy {
-                    quorum_threshold: 1,
-                    max_collateral_age_secs: 3600,
-                    pinned_measurements: vec![pinned_measurement.clone()],
-                    wavs_signers: vec![pk1_hex.clone()],
-                    allowed_tcb_statuses: vec!["UpToDate".to_string()],
-                },
+                tee_policy: policy.clone(),
             },
         )
         .unwrap();
 
-        let (vk, proof, public_inputs) =
-            deterministic_groth16_fixture(Fr::from(0x1234u64), Fr::from(42u64));
+        let in0 = Fr::from(0x1234_5678_9abc_def0u64);
+        let in1 = Fr::from(42u64);
+        let (vk, proof, public_inputs) = deterministic_groth16_fixture(in0, in1);
         execute(
             deps.as_mut(),
             env.clone(),
@@ -1164,7 +1174,7 @@ mod tests {
         let report_data = derive_tee_report_data(&digest);
         let fetched_at = 1_797_156_900u64;
 
-        let valid_sig_msg = sign_wavs(
+        let valid_sig_entry = sign_wavs(
             &sk1,
             "juno-1",
             env.contract.address.as_str(),
@@ -1174,8 +1184,11 @@ mod tests {
             fetched_at,
             "UpToDate",
         );
+        let high_s_sig = to_high_s_signature(&valid_sig_entry.signature);
+        assert!(is_low_s(valid_sig_entry.signature.as_slice()));
+        assert!(!is_low_s(high_s_sig.as_slice()));
 
-        let make_att = |sig: Binary| TeeAttestationMsg {
+        let make_att_with_sig = |sig: Binary| TeeAttestationMsg {
             digest: digest_hex.clone(),
             report_data: Binary::from(report_data.to_vec()),
             enclave_measurement: pinned_measurement.clone(),
@@ -1187,9 +1200,7 @@ mod tests {
             }],
         };
 
-        // 1. Assinatura high-s (r, N - s) deve ser rejeitada com REJECTED_HIGH_S_SIGNATURE
-        //    e zero invocações a secp256k1_verify.
-        let high_s_sig = to_high_s_signature(&valid_sig_msg.signature);
+        // 1. Assinatura high-s é rejeitada com REJECTED_HIGH_S_SIGNATURE antes de secp256k1_verify.
         let err_high_s = execute(
             deps.as_mut(),
             env.clone(),
@@ -1199,7 +1210,7 @@ mod tests {
                 digest: digest_hex.clone(),
                 proof: proof.clone(),
                 public_inputs: public_inputs.clone(),
-                tee_attestation: Some(make_att(high_s_sig)),
+                tee_attestation: Some(make_att_with_sig(high_s_sig)),
             },
         )
         .unwrap_err();
@@ -1207,22 +1218,21 @@ mod tests {
             err_high_s.to_string().contains("REJECTED_HIGH_S_SIGNATURE"),
             "erro esperado REJECTED_HIGH_S_SIGNATURE, obtido: {err_high_s}"
         );
-        assert_eq!(verify_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            verify_calls.load(Ordering::SeqCst),
+            0,
+            "deps.api.secp256k1_verify NÃO pode ser chamado para assinatura high-s"
+        );
 
-        // 2. Assinatura com r = 0 deve ser rejeitada antes de secp256k1_verify.
-        let mut zero_r = valid_sig_msg.signature.to_vec();
+        // 2. Assinatura com r == 0 é rejeitada antes de secp256k1_verify.
+        let mut zero_r = valid_sig_entry.signature.to_vec();
         zero_r[..32].fill(0);
-        let err_zero_r = execute(
-            deps.as_mut(),
-            env.clone(),
-            message_info(&relayer, &[]),
-            ExecuteMsg::VerifyDualFactor {
-                scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
-                digest: digest_hex.clone(),
-                proof: proof.clone(),
-                public_inputs: public_inputs.clone(),
-                tee_attestation: Some(make_att(Binary::from(zero_r))),
-            },
+        let err_zero_r = verify_tee_attestation(
+            deps.as_ref(),
+            &env,
+            &policy,
+            &digest,
+            &make_att_with_sig(Binary::from(zero_r)),
         )
         .unwrap_err();
         assert!(matches!(
@@ -1231,20 +1241,32 @@ mod tests {
         ));
         assert_eq!(verify_calls.load(Ordering::SeqCst), 0);
 
-        // 3. Assinatura com s = 0 deve ser rejeitada antes de secp256k1_verify.
-        let mut zero_s = valid_sig_msg.signature.to_vec();
+        // 3. Assinatura com r >= N é rejeitada antes de secp256k1_verify.
+        let mut r_ge_n = valid_sig_entry.signature.to_vec();
+        r_ge_n[..32].copy_from_slice(&SECP256K1_N);
+        let err_r_ge_n = verify_tee_attestation(
+            deps.as_ref(),
+            &env,
+            &policy,
+            &digest,
+            &make_att_with_sig(Binary::from(r_ge_n)),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_r_ge_n,
+            ContractError::InvalidTeeAttestation { .. }
+        ));
+        assert_eq!(verify_calls.load(Ordering::SeqCst), 0);
+
+        // 4. Assinatura com s == 0 é rejeitada antes de secp256k1_verify.
+        let mut zero_s = valid_sig_entry.signature.to_vec();
         zero_s[32..].fill(0);
-        let err_zero_s = execute(
-            deps.as_mut(),
-            env.clone(),
-            message_info(&relayer, &[]),
-            ExecuteMsg::VerifyDualFactor {
-                scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
-                digest: digest_hex.clone(),
-                proof: proof.clone(),
-                public_inputs: public_inputs.clone(),
-                tee_attestation: Some(make_att(Binary::from(zero_s))),
-            },
+        let err_zero_s = verify_tee_attestation(
+            deps.as_ref(),
+            &env,
+            &policy,
+            &digest,
+            &make_att_with_sig(Binary::from(zero_s)),
         )
         .unwrap_err();
         assert!(matches!(
@@ -1253,28 +1275,23 @@ mod tests {
         ));
         assert_eq!(verify_calls.load(Ordering::SeqCst), 0);
 
-        // 4. Assinatura fora do comprimento compacto de 64 bytes deve ser rejeitada antes de secp256k1_verify.
-        let err_short = execute(
-            deps.as_mut(),
-            env.clone(),
-            message_info(&relayer, &[]),
-            ExecuteMsg::VerifyDualFactor {
-                scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
-                digest: digest_hex.clone(),
-                proof: proof.clone(),
-                public_inputs: public_inputs.clone(),
-                tee_attestation: Some(make_att(Binary::from(vec![1u8; 63]))),
-            },
+        // 5. Assinatura com tamanho diferente de 64 bytes é rejeitada antes de secp256k1_verify.
+        let err_len = verify_tee_attestation(
+            deps.as_ref(),
+            &env,
+            &policy,
+            &digest,
+            &make_att_with_sig(Binary::from(vec![0x11u8; 63])),
         )
         .unwrap_err();
         assert!(matches!(
-            err_short,
+            err_len,
             ContractError::InvalidTeeAttestation { .. }
         ));
         assert_eq!(verify_calls.load(Ordering::SeqCst), 0);
 
-        // 5. Assinatura low-s válida chama secp256k1_verify exatamente 1 vez e aprova.
-        let valid_att = make_att(valid_sig_msg.signature);
+        // 6. Assinatura canônica low-s válida chama secp256k1_verify exatamente 1 vez e é aprovada.
+        let valid_att = make_att_with_sig(valid_sig_entry.signature);
         execute(
             deps.as_mut(),
             env,
