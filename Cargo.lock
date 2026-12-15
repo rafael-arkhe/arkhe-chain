@@ -1301,10 +1301,18 @@ name = "arkhe-perception"
 version = "0.1.0"
 dependencies = [
  "arkhe-cognition-sdk",
+ "arkhe-perception-posix",
  "llguidance",
  "serde",
  "serde_json",
  "tract-onnx",
+]
+
+[[package]]
+name = "arkhe-perception-posix"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
