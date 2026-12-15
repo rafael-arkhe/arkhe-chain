@@ -228,6 +228,40 @@
       "inputs": [
         {
           "internalType": "bytes32",
+          "name": "signerKey",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint256",
+          "name": "trustScore",
+          "type": "uint256"
+        },
+        {
+          "internalType": "uint64",
+          "name": "lastVerifiedAt",
+          "type": "uint64"
+        },
+        {
+          "internalType": "uint64",
+          "name": "expiresAt",
+          "type": "uint64"
+        }
+      ],
+      "name": "computeTrustAttestationDigest",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
           "name": "proposalHash",
           "type": "bytes32"
         },
@@ -504,6 +538,16 @@
           "internalType": "uint64",
           "name": "lastVerifiedAt",
           "type": "uint64"
+        },
+        {
+          "internalType": "uint64",
+          "name": "attestationExpiresAt",
+          "type": "uint64"
+        },
+        {
+          "internalType": "bytes",
+          "name": "attestorSignature",
+          "type": "bytes"
         }
       ],
       "name": "executeActionWithTrust",
@@ -1226,6 +1270,19 @@
     {
       "inputs": [
         {
+          "internalType": "address",
+          "name": "attestor_",
+          "type": "address"
+        }
+      ],
+      "name": "setTrustAttestor",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "uint256",
           "name": "lambdaWad_",
           "type": "uint256"
@@ -1293,6 +1350,19 @@
     {
       "inputs": [],
       "name": "teeVerifier",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "trustAttestor",
       "outputs": [
         {
           "internalType": "address",
@@ -1689,6 +1759,25 @@
       "anonymous": false,
       "inputs": [
         {
+          "indexed": true,
+          "internalType": "address",
+          "name": "previousAttestor",
+          "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "newAttestor",
+          "type": "address"
+        }
+      ],
+      "name": "TrustAttestorUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
           "indexed": false,
           "internalType": "uint256",
           "name": "lambdaWad",
@@ -1760,7 +1849,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "e479b494d1c68f6f0eb6cbdf8ac69a33c02a3abd62db4d64cdebc16f31e30444",
+  "abi_sha256": "c413c4cf8c1f5e65258c32ae408dc4ae4860304a727c9155cdc7c1f583d8659e",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

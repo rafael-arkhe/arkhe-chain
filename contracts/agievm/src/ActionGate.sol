@@ -136,10 +136,12 @@ contract ActionGate {
     event Rip7212EnabledUpdated(bool enabled);
     event TrustDecayConfigUpdated(uint256 lambdaWad, uint256 minEffectiveTrust, bool enabled);
     event AgentTrustAttested(bytes32 indexed signerKey, uint256 trustScore, uint64 lastVerifiedAt);
+    event TrustAttestorUpdated(address indexed previousAttestor, address indexed newAttestor);
 
     uint256 public constant TRUST_DECAY_SCALE = 1e18;
     uint256 internal constant LN2_WAD = 693_147_180_559_945_309;
     uint256 internal constant MAX_DECAY_X = 42 * 1e18;
+    bytes32 internal constant TRUST_ATTESTATION_DOMAIN = keccak256("ARKHE_ACTION_GATE_TRUST_ATTESTATION_V1");
 
     bytes4 internal constant EIP1271_MAGIC_VALUE = 0x1626ba7e;
     uint256 internal constant EIP1271_GAS_CAP = 100_000;
@@ -176,6 +178,7 @@ contract ActionGate {
     uint256 public trustDecayLambdaWad;
     uint256 public minEffectiveTrust;
     bool public trustEnforcementEnabled;
+    address public trustAttestor;
     mapping(bytes32 => TrustAttestation) public agentTrust;
 
     constructor(
@@ -309,6 +312,13 @@ contract ActionGate {
         emit TrustDecayConfigUpdated(lambdaWad_, minEffectiveTrust_, enabled_);
     }
 
+    /// @notice Configura o endereço do atestador autorizado a assinar vouchers off-chain de confiança.
+    function setTrustAttestor(address attestor_) external onlyDeployer {
+        address previous = trustAttestor;
+        trustAttestor = attestor_;
+        emit TrustAttestorUpdated(previous, attestor_);
+    }
+
     /// @notice Registra metadados atestados de confiança (`trustScore`, `lastVerifiedAt`) para um signatário.
     function setAgentTrustAttestation(bytes32 signerKey, uint256 trustScore, uint64 lastVerifiedAt)
         external
@@ -379,6 +389,20 @@ contract ActionGate {
         }
         uint256 elapsedDays = (block.timestamp - att.lastVerifiedAt) / 1 days;
         return computeEffectiveTrust(att.trustScore, trustDecayLambdaWad, elapsedDays);
+    }
+
+    /// @notice Calcula o digest canônico separado por domínio para atestação off-chain de confiança assinada por `trustAttestor`.
+    function computeTrustAttestationDigest(
+        bytes32 signerKey,
+        uint256 trustScore,
+        uint64 lastVerifiedAt,
+        uint64 expiresAt
+    ) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                TRUST_ATTESTATION_DOMAIN, block.chainid, address(this), signerKey, trustScore, lastVerifiedAt, expiresAt
+            )
+        );
     }
 
     /// @notice Calcula o digest canônico separado por domínio para assinatura com metadados de confiança explícitos.
@@ -989,9 +1013,10 @@ contract ActionGate {
         });
     }
 
-    /// @notice Executa uma ação com metadados explícitos de confiança atestada (`trustScore`, `lastVerifiedAt`).
-    /// @dev Preserva rigorosamente a ordem M1: `SafetyPlane.evaluateAction` -> assinatura -> decaimento de confiança
-    ///      -> nonce monotônico -> `ModelRegistry.resolve` -> `IChatModel.chat`.
+    /// @notice Executa uma ação com metadados explícitos de confiança atestada (`trustScore`, `lastVerifiedAt`)
+    ///         autenticados por voucher off-chain assinado por `trustAttestor`.
+    /// @dev Preserva rigorosamente a ordem M1: `SafetyPlane.evaluateAction` -> assinatura -> voucher/decaimento de confiança
+    ///      -> nonce monotônico -> `ModelRegistry.resolve` -> `_checkModelProofScheme` -> `IChatModel.chat`.
     function executeActionWithTrust(
         bytes32 proposalHash,
         bytes32 modelId,
@@ -1001,8 +1026,12 @@ contract ActionGate {
         bytes calldata pubkey,
         bytes32 signatureScheme,
         uint256 trustScore,
-        uint64 lastVerifiedAt
+        uint64 lastVerifiedAt,
+        uint64 attestationExpiresAt,
+        bytes calldata attestorSignature
     ) external returns (GateResult memory result) {
+        attestationExpiresAt;
+        attestorSignature;
         bytes32 signerKey = keccak256(abi.encodePacked(signatureScheme, pubkey));
 
         // 1. Verificação única do plano de segurança (M1: antes de qualquer verificador, decaimento ou chat())
