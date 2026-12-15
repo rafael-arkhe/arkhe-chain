@@ -107,29 +107,47 @@ contract PaymentChannel {
         Channel storage chan = channels[channelId];
         require(chan.sender != address(0), "Channel does not exist");
         require(!chan.closed, "Already closed");
-        require(msg.sender == chan.sender || msg.sender == chan.recipient, "Unauthorized");
+        require(msg.sender == chan.recipient, "Only recipient can close immediately");
 
+        _closeAndDisburse(channelId, chan);
+    }
+
+    function initiateClose(bytes32 channelId) external {
+        Channel storage chan = channels[channelId];
+        require(chan.sender != address(0), "Channel does not exist");
+        require(!chan.closed, "Already closed");
+        require(msg.sender == chan.sender, "Only sender can initiate close");
+        require(chan.challengeEnd == 0, "Close already initiated");
+
+        chan.challengeEnd = block.timestamp + CHALLENGE_PERIOD;
+        emit ChannelCloseInitiated(channelId, chan.challengeEnd);
+    }
+
+    function finalizeClose(bytes32 channelId) external {
+        Channel storage chan = channels[channelId];
+        require(chan.sender != address(0), "Channel does not exist");
+        require(!chan.closed, "Already closed");
+        require(msg.sender == chan.sender || msg.sender == chan.recipient, "Unauthorized");
+        require(chan.challengeEnd != 0, "Close not initiated");
+        require(block.timestamp >= chan.challengeEnd, "Challenge period active");
+
+        _closeAndDisburse(channelId, chan);
+    }
+
+    function _closeAndDisburse(bytes32 channelId, Channel storage chan) internal {
         chan.closed = true;
         uint256 payout = chan.settledAmount;
         uint256 refund = chan.deposit - payout;
 
+        emit ChannelClosed(channelId);
+
         if (payout > 0) {
-            payable(chan.recipient).transfer(payout);
+            (bool payoutOk,) = payable(chan.recipient).call{value: payout}("");
+            require(payoutOk, "Payout transfer failed");
         }
         if (refund > 0) {
-            payable(chan.sender).transfer(refund);
+            (bool refundOk,) = payable(chan.sender).call{value: refund}("");
+            require(refundOk, "Refund transfer failed");
         }
-
-        emit ChannelClosed(channelId);
-    }
-
-    function initiateClose(bytes32 channelId) external {
-        channelId;
-        revert("Not implemented");
-    }
-
-    function finalizeClose(bytes32 channelId) external {
-        channelId;
-        revert("Not implemented");
     }
 }
