@@ -392,15 +392,16 @@ async fn build_payment_bundles(
             .request_attestation(
                 "tenant-test",
                 &Ap2AttestRequest {
-                flow: Ap2Flow::Direct,
-                principal: intent.requested_by.clone(),
-                operation_id: intent.operation_id(),
-                policy_digest: test_policy_binding().policy_digest,
-                closed_sd_jwt: closed_sd_jwt.clone(),
-                open_sd_jwt: None,
-                checkout_jwt: checkout_jwt.clone(),
-                now,
-            })
+                    flow: Ap2Flow::Direct,
+                    principal: intent.requested_by.clone(),
+                    operation_id: intent.operation_id(),
+                    policy_digest: test_policy_binding().policy_digest,
+                    closed_sd_jwt: closed_sd_jwt.clone(),
+                    open_sd_jwt: None,
+                    checkout_jwt: checkout_jwt.clone(),
+                    now,
+                },
+            )
             .await
             .unwrap();
         leaves.push(closed_sd_jwt.as_bytes().to_vec());
@@ -573,7 +574,9 @@ async fn concurrent_eight_way_payment_dispatch_runs_in_parallel_under_600ms() {
 
     let evidence = Arc::new(InMemoryEvidence::default());
     let policy_binding = test_policy_binding();
-    let jtis: Vec<String> = (0..8).map(|idx| format!("mandate-parallel-{idx}")).collect();
+    let jtis: Vec<String> = (0..8)
+        .map(|idx| format!("mandate-parallel-{idx}"))
+        .collect();
     let req_ids: Vec<String> = (0..8).map(|idx| format!("req-parallel-{idx}")).collect();
     let specs: Vec<(&str, &[u8])> = jtis
         .iter()

@@ -329,31 +329,123 @@ fn local_signing_key_file_rejects_missing_and_permissive_modes() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Real PostgreSQL persistence & restart-survival test for `PgAp2NonceStore`.
-/// Automatically runs whenever `ARKHE_TEST_DATABASE_URL` or `DATABASE_URL` is set.
+/// Real PostgreSQL persistence, FORCE RLS isolation, least-privilege role & restart-survival
+/// test for `PgAp2NonceStore`.
+/// Automatically runs whenever `ARKHE_AP2_ROLE_TEST_DATABASE_URL`, `ARKHE_TEST_DATABASE_URL`,
+/// or `DATABASE_URL` is set.
 #[tokio::test]
 async fn ap2_pg_nonce_store_survives_restart_rejects_replay_and_cleans_ttl() {
-    let db_url = match std::env::var("ARKHE_TEST_DATABASE_URL")
+    let preprovisioned_role_url = std::env::var("ARKHE_AP2_ROLE_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let admin_db_url = std::env::var("ARKHE_TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
-    {
-        Ok(url) if !url.trim().is_empty() => url,
-        _ => {
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+
+    let restricted_db_url = match (preprovisioned_role_url, admin_db_url) {
+        (Some(role_url), _) => role_url,
+        (None, Some(admin_url)) => {
+            let admin_pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(4)
+                .connect(&admin_url)
+                .await
+                .expect("connect postgres as admin");
+
+            // Ensure arkhe_assert_tenant(), ap2_challenge_nonces, and FORCE RLS + arkhe_ap2_role exist.
+            sqlx::raw_sql(
+                r#"
+                CREATE OR REPLACE FUNCTION arkhe_assert_tenant()
+                RETURNS text
+                LANGUAGE plpgsql
+                STABLE
+                AS $$
+                DECLARE
+                  tid text := current_setting('app.tenant_id', true);
+                BEGIN
+                  IF tid IS NULL OR tid = '' THEN
+                    RAISE EXCEPTION 'app.tenant_id is not set'
+                      USING ERRCODE = 'insufficient_privilege';
+                  END IF;
+                  RETURN tid;
+                END
+                $$;
+                "#,
+            )
+            .execute(&admin_pool)
+            .await
+            .expect("ensure arkhe_assert_tenant()");
+            sqlx::raw_sql(include_str!(
+                "../../../storage/sql/migrations/20261213000025_ap2_challenge_nonces.sql"
+            ))
+            .execute(&admin_pool)
+            .await
+            .expect("apply 20261213000025_ap2_challenge_nonces.sql");
+            sqlx::raw_sql(include_str!(
+                "../../../storage/sql/migrations/20261215000034_ap2_challenge_nonces_rls.sql"
+            ))
+            .execute(&admin_pool)
+            .await
+            .expect("apply 20261215000034_ap2_challenge_nonces_rls.sql");
+
+            // Provision a NOSUPERUSER NOBYPASSRLS login role inheriting `arkhe_ap2_role`.
+            sqlx::raw_sql(
+                r#"
+                DO $$
+                BEGIN
+                  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'arkhe_ap2_role_test_login') THEN
+                    CREATE ROLE arkhe_ap2_role_test_login
+                      LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE INHERIT
+                      PASSWORD 'arkhe_ap2_test_pw';
+                  END IF;
+                END $$;
+                GRANT arkhe_ap2_role TO arkhe_ap2_role_test_login;
+                "#,
+            )
+            .execute(&admin_pool)
+            .await
+            .expect("provision restricted login role inheriting arkhe_ap2_role");
+
+            let mut parsed = url::Url::parse(&admin_url).expect("parse admin DATABASE_URL");
+            parsed
+                .set_username("arkhe_ap2_role_test_login")
+                .expect("set restricted username");
+            parsed
+                .set_password(Some("arkhe_ap2_test_pw"))
+                .expect("set restricted password");
+            parsed.to_string()
+        }
+        (None, None) => {
             eprintln!("skipping ap2_pg_nonce_store_survives_restart_rejects_replay_and_cleans_ttl (DATABASE_URL not set)");
             return;
         }
     };
 
-    let migration_sql =
-        include_str!("../../../storage/sql/migrations/20261213000025_ap2_challenge_nonces.sql");
-    let pool = sqlx::postgres::PgPoolOptions::new()
+    // Verify the test connection is strictly NOSUPERUSER and NOBYPASSRLS.
+    let verify_pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(4)
-        .connect(&db_url)
+        .connect(&restricted_db_url)
         .await
-        .expect("connect postgres");
-    sqlx::raw_sql(migration_sql)
-        .execute(&pool)
-        .await
-        .expect("apply 20261213000025_ap2_challenge_nonces.sql");
+        .expect("connect postgres as restricted AP2 role");
+    let (rolsuper, rolbypassrls): (bool, bool) =
+        sqlx::query_as("SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user")
+            .fetch_one(&verify_pool)
+            .await
+            .expect("inspect current_user role flags");
+    assert!(
+        !rolsuper && !rolbypassrls,
+        "test role MUST be NOSUPERUSER NOBYPASSRLS (got rolsuper={rolsuper}, rolbypassrls={rolbypassrls})"
+    );
+
+    // Direct query without SET LOCAL app.tenant_id MUST fail under FORCE ROW LEVEL SECURITY.
+    let no_tenant_res: Result<(i64,), _> =
+        sqlx::query_as("SELECT count(*) FROM ap2_challenge_nonces")
+            .fetch_one(&verify_pool)
+            .await;
+    assert!(
+        no_tenant_res.is_err(),
+        "querying ap2_challenge_nonces without app.tenant_id must fail closed under FORCE RLS"
+    );
 
     let role_key = SigningKey::from_bytes(&[0x11; 32]);
     let issuer_key = SigningKey::from_bytes(&[0x22; 32]);
@@ -372,6 +464,8 @@ async fn ap2_pg_nonce_store_survives_restart_rejects_replay_and_cleans_ttl() {
     );
 
     let role_id = format!("ap2-pg-test-{}", uuid::Uuid::new_v4());
+    let tenant_alpha = format!("tenant-alpha-{}", uuid::Uuid::new_v4());
+    let tenant_beta = format!("tenant-beta-{}", uuid::Uuid::new_v4());
     let mk_config = || Ap2RoleVerifierConfig {
         role_id: role_id.clone(),
         role_signing_key: role_key.clone(),
@@ -381,20 +475,24 @@ async fn ap2_pg_nonce_store_survives_restart_rejects_replay_and_cleans_ttl() {
 
     let now = 1_750_000_000i64;
 
-    // Instance 1 issues a challenge nonce and persists it in PostgreSQL.
-    let store_a = PgAp2NonceStore::connect(&db_url)
+    // Instance 1 connects as the restricted role, verifies readiness (zero DDL), and issues nonces.
+    let store_a = PgAp2NonceStore::connect(&restricted_db_url)
         .await
-        .expect("connect pg nonce store A");
+        .expect("connect pg nonce store A as restricted role");
+    store_a
+        .verify_ready()
+        .await
+        .expect("read-only readiness probe must pass under restricted role");
     let verifier_a = Ap2RoleVerifier::with_pg_nonce_store(mk_config(), store_a)
         .expect("verifier A")
         .with_challenge_ttl(60)
         .expect("ttl");
     let challenge = verifier_a
-        .issue_challenge("tenant-test", now)
+        .issue_challenge(&tenant_alpha, now)
         .await
         .expect("issue challenge on instance A");
     let expired_challenge = verifier_a
-        .issue_challenge("tenant-test", now - 120)
+        .issue_challenge(&tenant_alpha, now - 120)
         .await
         .expect("issue already-expired challenge");
     drop(verifier_a);
@@ -451,21 +549,33 @@ async fn ap2_pg_nonce_store_survives_restart_rejects_replay_and_cleans_ttl() {
         now,
     };
 
-    // Instance 2 (simulating a full process restart) consumes the persisted nonce atomically.
-    let store_b = PgAp2NonceStore::connect(&db_url)
+    // Instance 2 (simulating a full process restart) under the restricted role.
+    let store_b = PgAp2NonceStore::connect(&restricted_db_url)
         .await
-        .expect("connect pg nonce store B");
+        .expect("connect pg nonce store B as restricted role");
     let verifier_b =
         Ap2RoleVerifier::with_pg_nonce_store(mk_config(), store_b).expect("verifier B");
+
+    // Cross-tenant isolation: tenant_beta MUST NOT see or consume tenant_alpha's challenge nonce.
+    let cross_tenant_err = verifier_b
+        .attest(&tenant_beta, &req)
+        .await
+        .expect_err("cross-tenant nonce consumption must be rejected by RLS");
+    assert!(
+        cross_tenant_err.contains("unknown or already consumed"),
+        "unexpected cross-tenant error: {cross_tenant_err}"
+    );
+
+    // Legitimate tenant consumes the persisted nonce atomically after restart.
     let attested = verifier_b
-        .attest("tenant-test", &req)
+        .attest(&tenant_alpha, &req)
         .await
         .expect("first attest after restart must succeed");
     assert_eq!(attested.role.role_id, role_id);
 
     // Replay of the exact same attestation request must be rejected.
     let replay_err = verifier_b
-        .attest("tenant-test", &req)
+        .attest(&tenant_alpha, &req)
         .await
         .expect_err("replayed nonce must be rejected");
     assert!(
@@ -492,7 +602,10 @@ async fn ap2_pg_nonce_store_survives_restart_rejects_replay_and_cleans_ttl() {
         ..req
     };
     assert!(
-        verifier_b.attest("tenant-test", &expired_req).await.is_err(),
+        verifier_b
+            .attest(&tenant_alpha, &expired_req)
+            .await
+            .is_err(),
         "expired nonce must be rejected"
     );
 }

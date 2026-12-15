@@ -425,15 +425,16 @@ async fn build_real_ap2_payment_bundle(
         .request_attestation(
             "tenant-test",
             &Ap2AttestRequest {
-            flow: flow.clone(),
-            principal: intent.requested_by.clone(),
-            operation_id: intent.operation_id(),
-            policy_digest,
-            closed_sd_jwt: closed_sd_jwt.clone(),
-            open_sd_jwt: open_sd_jwt.clone(),
-            checkout_jwt: checkout_jwt.clone(),
-            now,
-        })
+                flow: flow.clone(),
+                principal: intent.requested_by.clone(),
+                operation_id: intent.operation_id(),
+                policy_digest,
+                closed_sd_jwt: closed_sd_jwt.clone(),
+                open_sd_jwt: open_sd_jwt.clone(),
+                checkout_jwt: checkout_jwt.clone(),
+                now,
+            },
+        )
         .await
         .expect("external AP2 role service should attest valid SD-JWT");
 
@@ -1162,10 +1163,7 @@ async fn fail_closed_startup_l1_uid_separation_so_peercred_and_uncertain_transpo
     )
     .await;
 
-    let tmp = std::env::temp_dir().join(format!(
-        "arkhe-broker-uncertain-{}",
-        uuid::Uuid::new_v4()
-    ));
+    let tmp = std::env::temp_dir().join(format!("arkhe-broker-uncertain-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&tmp).unwrap();
     let db_path = tmp.join("journal.sqlite");
     let admin_sock = tmp.join("admin.sock");

@@ -1166,10 +1166,7 @@ impl HttpAp2RoleConnector {
         &self.base_url
     }
 
-    pub async fn request_challenge(
-        &self,
-        tenant_id: &str,
-    ) -> Result<Ap2ChallengeResponse, String> {
+    pub async fn request_challenge(&self, tenant_id: &str) -> Result<Ap2ChallengeResponse, String> {
         let url = format!("{}/v1/ap2/challenge", self.base_url);
         let resp = self
             .client

@@ -114,11 +114,10 @@ impl CustodyStore for PgCustodyStore {
             .as_ref()
             .map(|a| a.proof.confirmations as i32);
 
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| CustodyError::Storage(format!("begin custody insert tx failed: {e}")))?;
+        let mut tx =
+            self.pool.begin().await.map_err(|e| {
+                CustodyError::Storage(format!("begin custody insert tx failed: {e}"))
+            })?;
         sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
             .bind(tenant_id)
             .execute(&mut *tx)
@@ -182,11 +181,10 @@ impl CustodyStore for PgCustodyStore {
             ));
         }
 
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| CustodyError::Storage(format!("begin custody select tx failed: {e}")))?;
+        let mut tx =
+            self.pool.begin().await.map_err(|e| {
+                CustodyError::Storage(format!("begin custody select tx failed: {e}"))
+            })?;
         sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
             .bind(tenant_id)
             .execute(&mut *tx)
@@ -238,11 +236,10 @@ impl CustodyStore for PgCustodyStore {
             .map(|a| a.proof.confirmations as i32);
         let now = chrono::Utc::now().timestamp();
 
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| CustodyError::Storage(format!("begin custody update tx failed: {e}")))?;
+        let mut tx =
+            self.pool.begin().await.map_err(|e| {
+                CustodyError::Storage(format!("begin custody update tx failed: {e}"))
+            })?;
         sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
             .bind(tenant_id)
             .execute(&mut *tx)

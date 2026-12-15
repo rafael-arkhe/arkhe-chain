@@ -664,11 +664,11 @@ async fn commit_handler(
             .into_response();
     }
     if let Some(header_val) = headers.get("x-tenant-id") {
-        let Ok(header_tenant) = header_val
+        let Some(header_tenant) = header_val
             .to_str()
+            .ok()
             .map(str::trim)
             .filter(|v| !v.is_empty())
-            .ok_or(())
         else {
             return error_response(CustodyError::InvalidRequest(
                 "invalid x-tenant-id header".into(),
