@@ -566,79 +566,165 @@ impl PgAp2NonceStore {
     pub fn from_pool(pool: PgPool) -> Self {
         Self { pool }
     }
+
+    /// Read-only startup readiness probe verifying that `public.ap2_challenge_nonces`
+    /// exists, enforces `ENABLE` + `FORCE ROW LEVEL SECURITY`, and grants the
+    /// required DML privileges to the current database role (zero runtime DDL).
+    pub async fn verify_ready(&self) -> Result<(), String> {
+        let row: Option<(bool, bool)> = sqlx::query_as(
+            r#"
+            SELECT
+                c.relrowsecurity AND c.relforcerowsecurity,
+                has_table_privilege(c.oid, 'SELECT')
+                    AND has_table_privilege(c.oid, 'INSERT')
+                    AND has_table_privilege(c.oid, 'UPDATE')
+                    AND has_table_privilege(c.oid, 'DELETE')
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public'
+              AND c.relname = 'ap2_challenge_nonces'
+              AND c.relkind IN ('r', 'p')
+            "#,
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("falha na sonda de prontidão ap2_challenge_nonces: {e}"))?;
+
+        let Some((force_rls, has_privs)) = row else {
+            return Err(
+                "FAIL_CLOSED: tabela public.ap2_challenge_nonces ausente; execute arkhe-sql-migrate"
+                    .into(),
+            );
+        };
+        if !force_rls {
+            return Err(
+                "FAIL_CLOSED: tabela public.ap2_challenge_nonces sem ENABLE/FORCE ROW LEVEL SECURITY"
+                    .into(),
+            );
+        }
+        if !has_privs {
+            return Err(
+                "FAIL_CLOSED: role PostgreSQL atual sem privilégios SELECT/INSERT/UPDATE/DELETE em ap2_challenge_nonces"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl Ap2NonceStore for PgAp2NonceStore {
     async fn insert_nonce(
         &self,
-        _tenant_id: &str,
+        tenant_id: &str,
         role_id: &str,
         nonce: &str,
         issued_at: i64,
         expires_at: i64,
     ) -> Result<(), String> {
-        // Opportunistic cleanup of expired, unconsumed nonces for this role.
+        if tenant_id.trim().is_empty() {
+            return Err("tenant_id must be non-empty".into());
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("falha ao iniciar transação de nonce AP2: {e}"))?;
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("falha ao definir app.tenant_id para nonce AP2: {e}"))?;
+
+        // Opportunistic cleanup of expired, unconsumed nonces for this tenant & role.
         let _ = sqlx::query(
             "DELETE FROM ap2_challenge_nonces
-             WHERE role_id = $1 AND consumed_at IS NULL AND expires_at <= $2",
+             WHERE tenant_id = $1 AND role_id = $2 AND consumed_at IS NULL AND expires_at <= $3",
         )
+        .bind(tenant_id)
         .bind(role_id)
         .bind(issued_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await;
 
         sqlx::query(
-            "INSERT INTO ap2_challenge_nonces (role_id, nonce, issued_at, expires_at)
-             VALUES ($1, $2, $3, $4)",
+            "INSERT INTO ap2_challenge_nonces (tenant_id, role_id, nonce, issued_at, expires_at)
+             VALUES ($1, $2, $3, $4, $5)",
         )
+        .bind(tenant_id)
         .bind(role_id)
         .bind(nonce)
         .bind(issued_at)
         .bind(expires_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| format!("falha ao persistir nonce de desafio AP2: {e}"))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| format!("falha ao confirmar transação de nonce AP2: {e}"))?;
         Ok(())
     }
 
     async fn consume_nonce(
         &self,
-        _tenant_id: &str,
+        tenant_id: &str,
         role_id: &str,
         nonce: &str,
         now: i64,
     ) -> Result<(), String> {
+        if tenant_id.trim().is_empty() {
+            return Err("tenant_id must be non-empty".into());
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("falha ao iniciar transação de consumo AP2: {e}"))?;
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("falha ao definir app.tenant_id para consumo AP2: {e}"))?;
+
         let consumed: Option<i64> = sqlx::query_scalar(
             "UPDATE ap2_challenge_nonces
-             SET consumed_at = $3
-             WHERE role_id = $1
-               AND nonce = $2
+             SET consumed_at = $4
+             WHERE tenant_id = $1
+               AND role_id = $2
+               AND nonce = $3
                AND consumed_at IS NULL
-               AND expires_at > $3
+               AND expires_at > $4
              RETURNING expires_at",
         )
+        .bind(tenant_id)
         .bind(role_id)
         .bind(nonce)
         .bind(now)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| format!("falha ao consumir nonce de desafio AP2: {e}"))?;
 
         if consumed.is_some() {
+            tx.commit()
+                .await
+                .map_err(|e| format!("falha ao confirmar consumo de nonce AP2: {e}"))?;
             return Ok(());
         }
 
         // Distinguish expired vs unknown/already-consumed for clear diagnostics.
         let existing: Option<(i64, Option<i64>)> = sqlx::query_as(
             "SELECT expires_at, consumed_at FROM ap2_challenge_nonces
-             WHERE role_id = $1 AND nonce = $2",
+             WHERE tenant_id = $1 AND role_id = $2 AND nonce = $3",
         )
+        .bind(tenant_id)
         .bind(role_id)
         .bind(nonce)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| format!("falha ao consultar nonce de desafio AP2: {e}"))?;
+
+        let _ = tx.rollback().await;
 
         match existing {
             Some((expires_at, None)) if expires_at <= now => Err("kb+jwt nonce expired".into()),

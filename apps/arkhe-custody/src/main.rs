@@ -211,6 +211,10 @@ async fn main() {
     };
     let pool_for_shutdown = pool.clone();
     let store = Arc::new(PgCustodyStore::new(pool));
+    if let Err(e) = store.verify_ready().await {
+        error!("arkhe-custody schema readiness check failed (run arkhe-sql-migrate first): {e}");
+        std::process::exit(1);
+    }
 
     let kms_signer = Arc::new(
         HttpKmsCheckpointSigner::new(
