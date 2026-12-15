@@ -7,6 +7,7 @@ use ark_bn254::{
 use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup};
 use ark_ff::{BigInteger, Field, PrimeField};
 use ark_serialize::CanonicalDeserialize;
+use arkhe_cw_secp256k1::{validate_compact_low_s_signature, CompactSignatureError};
 use cosmwasm_std::Api;
 use sha2::{Digest, Sha256};
 

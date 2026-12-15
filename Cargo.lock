@@ -953,6 +953,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-cw-secp256k1"
+version = "0.1.0"
+
+[[package]]
 name = "arkhe-depin"
 version = "0.1.0"
 dependencies = [
@@ -3032,6 +3036,7 @@ dependencies = [
  "ark-bn254",
  "ark-ec 0.5.0",
  "ark-ff 0.5.0",
+ "arkhe-cw-secp256k1",
  "blake3",
  "cosmwasm-schema",
  "cosmwasm-std",
@@ -8945,6 +8950,7 @@ dependencies = [
  "ark-ec 0.5.0",
  "ark-ff 0.5.0",
  "ark-serialize 0.5.0",
+ "arkhe-cw-secp256k1",
  "arkhe-tee",
  "blake3",
  "cosmwasm-schema",
@@ -9481,6 +9487,7 @@ dependencies = [
 name = "receipt-anchor"
 version = "0.1.0"
 dependencies = [
+ "arkhe-cw-secp256k1",
  "cosmwasm-schema",
  "cosmwasm-std",
  "cw-multi-test",
