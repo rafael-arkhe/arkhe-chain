@@ -107,6 +107,8 @@ python3 -m unittest discover -s scripts/tests -v
 python3 tools/scripts/guardrail_preflight.py
 python3 scripts/check_cargo_manifests.py
 python3 scripts/check_cargo_workspace_ci_coverage.py
+python3 scripts/check_rust_workspaces.py
+python3 scripts/check_single_workspace.py --repo-root .
 python3 scripts/check_architecture.py
 python3 scripts/check_telemetry_deps.py
 python3 scripts/check_ci_ignored_tests.py
@@ -122,9 +124,13 @@ python3 scripts/check_architecture_registry.py --repo rafael-arkhe/arkhe-chain
 python3 scripts/check_release_gates.py --check
 ```
 
-### TypeScript e Node (`surfaces-and-wasm`, `ptbr-localization` e `preflight-a11y`)
+### TypeScript e Node (`surfaces-and-wasm`, `ptbr-localization`, `preflight-a11y` e `js-lint`)
 
-Workflows de CI: jobs `surfaces-and-wasm` e `ptbr-localization` em `.github/workflows/ci.yml` e job `build-and-test` em `.github/workflows/preflight-a11y.yml`. Os hooks locais `melodic-lab-lint`, `preflight-ui-lint`, `arkhe-enterprise-typecheck`, `arkhe-govtech-typecheck`, `arkhe-intra-typecheck`, `site-oxlint` e `paybox-typecheck` em `.pre-commit-config.yaml` validam todos os 7 manifestos JS/TS por caminho.
+Workflows de CI: jobs `surfaces-and-wasm` e `ptbr-localization` em `.github/workflows/ci.yml`, job `build-and-test` em `.github/workflows/preflight-a11y.yml` e jobs `site-biome`, `melodic-lab-ng-lint`, `preflight-ng-lint`, `enterprise-typecheck`, `govtech-typecheck`, `intra-typecheck` e `paybox-typecheck` em `.github/workflows/js-lint.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml`).
+
+- `site/` utiliza **Biome** (`biome check --error-on-warnings .` e `biome format .`).
+- `apps/melodic-lab` e `apps/preflight` mantêm **Angular ESLint (`ng lint`)**, preservando as regras de acessibilidade de template (`@angular-eslint/template/*` e `arkhe-a11y/no-unpaired-outline-none`).
+- `apps/arkhe-enterprise`, `apps/arkhe-govtech`, `apps/arkhe-intra` e `plugins/paybox` executam verificação estrita de tipos (`tsc --noEmit`).
 
 ```bash
 pnpm install --frozen-lockfile
@@ -140,21 +146,27 @@ pnpm --filter @arkhe/govtech run typecheck
 pnpm --filter @arkhe/intra run typecheck
 node packages/i18n-kit/bin/arkhe-i18n.mjs --check
 
-# Pacotes fora de pnpm-workspace.yaml (site e plugins/paybox)
-(cd site && npm ci && npm run lint)
-(cd plugins/paybox && pnpm install --frozen-lockfile && pnpm run typecheck)
+# Lint e formatação padronizados (paridade com .github/workflows/js-lint.yml)
+npm --prefix site run lint
+npm --prefix site run format:check
+pnpm --filter @arkhe/melodic-lab lint
+pnpm --filter @arkhe/preflight-ui lint
+pnpm --filter @arkhe/enterprise typecheck
+pnpm --filter @arkhe/govtech typecheck
+pnpm --filter @arkhe/intra typecheck
+pnpm --dir plugins/paybox run typecheck
 ```
 
-### Contratos Solidity (Foundry)
+### Solidity e Foundry (`forge fmt --check` e `solhint`)
 
-Workflows de CI: `.github/workflows/reusable-foundry-ci.yml` (job `foundry-ci`), `.github/workflows/evm-anchors.yml` (job `foundry-build-and-test`), `.github/workflows/agievm-contracts.yml` (job `agievm-foundry`), `.github/workflows/agi-n1-stage0.yml` (job `agi-n1-foundry`) e `.github/workflows/arkhe-rbb-contracts.yml` (job `rbb-foundry-format`). Todos executam `forge fmt --check` em modo estrito antes de `forge build` e `forge test`. Os hooks locais `forge-fmt-agievm`, `forge-fmt-agi-n1`, `forge-fmt-arkhe-rbb`, `forge-fmt-afir-anchor-evm` e `forge-fmt-quasar-anchor` em `.pre-commit-config.yaml` validam a formatação Solidity por caminho.
+Workflows de CI: `.github/workflows/agievm-contracts.yml` (job `agievm-foundry`), `.github/workflows/agi-n1-stage0.yml` (job `agi-n1-foundry`), `.github/workflows/evm-anchors.yml` (jobs `afir-anchor-evm` e `quasar-anchor`), `.github/workflows/arkhe-rbb-contracts.yml` (job `arkhe-rbb-foundry`), `.github/workflows/p2p-contracts.yml` (job `p2p-foundry`) e `.github/workflows/reusable-foundry-ci.yml` (job `foundry-ci`), todos delegando para `rafael-arkhe/arkhe/.github/workflows/reusable-foundry-lint-and-test.yml` fixado por SHA de commit.
+
+Todos os 6 projetos Foundry (`contracts/agievm`, `contracts/agi-n1`, `contracts/p2p`, `integration/arkhe-rbb/contracts`, `integrations/quasar-anchor` e `integrations/afir-anchor-evm`) possuem `.solhint.json` canônico e executam `forge fmt --check`, `solhint --max-warnings 0`, `forge build` e `forge test`:
 
 ```bash
-(cd contracts/agievm && forge fmt --check && forge build --force && forge test -vv --no-match-path "test/fork/*")
-(cd contracts/agi-n1 && forge fmt --check && forge build --force && forge test -vv --no-match-path "**/fork/*")
-(cd integration/arkhe-rbb/contracts && forge fmt --check)
-(cd integrations/afir-anchor-evm && forge fmt --check && forge build --force && forge test -vv)
-(cd integrations/quasar-anchor && forge fmt --check && forge build --force && forge test -vv)
+for dir in contracts/agievm contracts/agi-n1 contracts/p2p integration/arkhe-rbb/contracts integrations/quasar-anchor integrations/afir-anchor-evm; do
+  (cd "$dir" && forge fmt --check && npx --yes solhint@6.2.5 --max-warnings 0 "src/**/*.sol" "contracts/**/*.sol" "*.sol" "test/**/*.sol" "script/**/*.sol")
+done
 ```
 
 Para formatar automaticamente arquivos Solidity com drift antes de abrir um pull request, execute `forge fmt` no diretório do projeto Foundry correspondente.

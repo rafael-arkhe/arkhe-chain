@@ -8,6 +8,11 @@
           "type": "address"
         },
         {
+          "internalType": "contract ITransitionProofVerifier",
+          "name": "transitionProofVerifier_",
+          "type": "address"
+        },
+        {
           "internalType": "contract ModelRegistry",
           "name": "modelRegistry_",
           "type": "address"
@@ -58,6 +63,16 @@
           "internalType": "bytes32",
           "name": "initialModelHash_",
           "type": "bytes32"
+        },
+        {
+          "internalType": "address",
+          "name": "daoDaoAuthority_",
+          "type": "address"
+        },
+        {
+          "internalType": "address",
+          "name": "agentsDaoAuthority_",
+          "type": "address"
         }
       ],
       "stateMutability": "nonpayable",
@@ -307,6 +322,11 @@
               "internalType": "string",
               "name": "targetScope",
               "type": "string"
+            },
+            {
+              "internalType": "bytes",
+              "name": "transitionProof",
+              "type": "bytes"
             }
           ],
           "internalType": "struct MetacognitiveGate.Proposal",
@@ -385,19 +405,6 @@
     },
     {
       "inputs": [],
-      "name": "deployer",
-      "outputs": [
-        {
-          "internalType": "address",
-          "name": "",
-          "type": "address"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [],
       "name": "ed25519Verifier",
       "outputs": [
         {
@@ -462,6 +469,11 @@
               "internalType": "string",
               "name": "targetScope",
               "type": "string"
+            },
+            {
+              "internalType": "bytes",
+              "name": "transitionProof",
+              "type": "bytes"
             }
           ],
           "internalType": "struct MetacognitiveGate.Proposal",
@@ -570,6 +582,11 @@
               "internalType": "string",
               "name": "targetScope",
               "type": "string"
+            },
+            {
+              "internalType": "bytes",
+              "name": "transitionProof",
+              "type": "bytes"
             }
           ],
           "internalType": "struct MetacognitiveGate.Proposal",
@@ -911,6 +928,32 @@
     },
     {
       "inputs": [],
+      "name": "pendingModelVersionRegistryByAgentsDao",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "pendingModelVersionRegistryByDaoDao",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "policy",
       "outputs": [
         {
@@ -1017,24 +1060,6 @@
     {
       "inputs": [
         {
-          "internalType": "address",
-          "name": "daoDao_",
-          "type": "address"
-        },
-        {
-          "internalType": "address",
-          "name": "agentsDao_",
-          "type": "address"
-        }
-      ],
-      "name": "setDaoAuthorities",
-      "outputs": [],
-      "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
           "internalType": "contract IModelVersionPromoter",
           "name": "versionRegistry_",
           "type": "address"
@@ -1059,6 +1084,19 @@
           "internalType": "bool",
           "name": "",
           "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "transitionProofVerifier",
+      "outputs": [
+        {
+          "internalType": "contract ITransitionProofVerifier",
+          "name": "",
+          "type": "address"
         }
       ],
       "stateMutability": "view",
@@ -1294,7 +1332,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "41e7b805db944f20594110bc6b4f250361239ce0f82f89887d06450daa752d3b",
+  "abi_sha256": "d3d690953242d1b948de7276b9f1e21dec38a6da436517c05fee69f32c9c3da1",
   "contract": "MetacognitiveGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

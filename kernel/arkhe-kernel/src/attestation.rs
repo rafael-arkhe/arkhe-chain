@@ -105,14 +105,15 @@ pub struct AttestedRsiStepDelta {
 
 impl From<AgiRsiStepDeltaMetrics> for AttestedRsiStepDelta {
     fn from(r: AgiRsiStepDeltaMetrics) -> Self {
+        let ceiling = arkhe_agi_lean_bridge::LeanPolicyCeiling::default();
         Self {
             weight_norm_e6: r.weight_norm_e6,
             loss_before_e6: r.loss_before_e6,
             loss_after_e6: r.loss_after_e6,
             entropy_e6: r.entropy_e6,
-            min_entropy_e6: r.min_entropy_e6,
-            max_entropy_e6: r.max_entropy_e6,
-            max_loss_delta_e6: r.max_loss_delta_e6,
+            min_entropy_e6: ceiling.min_entropy_e6,
+            max_entropy_e6: ceiling.max_entropy_e6,
+            max_loss_delta_e6: ceiling.max_loss_delta_e6,
         }
     }
 }
@@ -124,9 +125,6 @@ impl From<AttestedRsiStepDelta> for AgiRsiStepDeltaMetrics {
             loss_before_e6: r.loss_before_e6,
             loss_after_e6: r.loss_after_e6,
             entropy_e6: r.entropy_e6,
-            min_entropy_e6: r.min_entropy_e6,
-            max_entropy_e6: r.max_entropy_e6,
-            max_loss_delta_e6: r.max_loss_delta_e6,
         }
     }
 }

@@ -7,8 +7,7 @@ use ark_bn254::{
 use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup};
 use ark_ff::{BigInteger, Field, PrimeField};
 use ark_serialize::CanonicalDeserialize;
-use cosmwasm_schema::cw_serde;
-use cosmwasm_std::{Addr, Api, Binary, QuerierWrapper};
+use cosmwasm_std::Api;
 use sha2::{Digest, Sha256};
 
 use crate::error::ContractError;
@@ -81,6 +80,11 @@ pub use arkhe_tee::co_attestation::CO_ATTESTATION_DOMAIN;
 
 #[cfg(test)]
 pub const PQ_STARK_DOMAIN: &[u8] = b"ARKHE-PQ-STARK-HASH-V1";
+
+const BN254_G1_COMPRESSED_LEN: usize = 32;
+const BN254_G2_COMPRESSED_LEN: usize = 64;
+const BLS12_381_G1_COMPRESSED_LEN: usize = 48;
+const BLS12_381_G2_COMPRESSED_LEN: usize = 96;
 
 /// Ordem do subgrupo secp256k1 (`n`) em big-endian de 32 bytes.
 pub const SECP256K1_N: [u8; 32] = [

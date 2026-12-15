@@ -14,7 +14,7 @@ path = "src/bin/arkhe-kya.rs"
 [dependencies]
 arkhe-kya-primitives = { path = "crates/arkhe-kya-primitives" }
 arkhe-kya-status = { path = "crates/arkhe-kya-status" }
-arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", features = ["legacy-mmr-v1"] }
+arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 blake3 = "1"
 bs58 = "0.5"
 ed25519-dalek = "=2.2.0"

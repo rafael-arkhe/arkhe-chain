@@ -17,7 +17,7 @@ server.tool(
 
 server.tool(
   "verify_mmr",
-  "Verify Arkhe MMR v1 inclusion against an expected root supplied by the caller. Does not authenticate the checkpoint, establish provenance or authorize execution.",
+  "Verify AKG-MMR-v2 inclusion against an expected root supplied by the caller. Does not authenticate the checkpoint, establish provenance or authorize execution.",
   VerifyMmrInput.shape,
   async (args) => ({ content: [{ type: "text", text: JSON.stringify(await verifyMmr(args)) }] })
 );

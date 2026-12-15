@@ -624,14 +624,23 @@ impl AskCustodyConfig {
 
         let signing_bytes = checkpoint.signing_bytes();
         let signer = Arc::clone(&self.signer);
-        let sig_bytes =
-            run_with_sync_timeout("KMS signing", timeout, move || signer.sign(&signing_bytes))?;
+        let sig_bytes = run_with_sync_timeout("KMS signing", timeout, move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("failed to create runtime for KMS signing: {e}"))?;
+            rt.block_on(signer.sign(&signing_bytes))
+        })?;
         checkpoint.signature_hex = hex::encode(sig_bytes);
 
         let tsa_provider = Arc::clone(&self.tsa_provider);
         let checkpoint_for_tsa = checkpoint.clone();
         let ts_proof = run_with_sync_timeout("RFC 3161 TSA timestamping", timeout, move || {
-            tsa_provider.timestamp_checkpoint(&checkpoint_for_tsa)
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("failed to create runtime for TSA timestamping: {e}"))?;
+            rt.block_on(tsa_provider.timestamp_checkpoint(&checkpoint_for_tsa))
         })?;
         checkpoint.timestamp_proof = Some(ts_proof);
 

@@ -1,24 +1,25 @@
-import { useEffect } from 'react'
-import { createReactI18n } from '@arkhe/i18n-pt-br/react'
-import siteCatalog from '@arkhe/i18n-pt-br/catalogs/site'
-import { Badge, buttonVariants, Card, CardContent } from '@arkhe/ui/primitives'
-import { ThemeProvider, ThemeToggle } from '@arkhe/ui/shell'
-import { HeroVisual } from '@/components/HeroVisual'
+import siteCatalog from '@arkhe/i18n-pt-br/catalogs/site';
+import { createReactI18n } from '@arkhe/i18n-pt-br/react';
+import { Badge, buttonVariants, Card, CardContent } from '@arkhe/ui/primitives';
+import { ThemeProvider, ThemeToggle } from '@arkhe/ui/shell';
+import { useEffect } from 'react';
+import { HeroVisual } from '@/components/HeroVisual';
 
-const i18n = createReactI18n(siteCatalog)
+const i18n = createReactI18n(siteCatalog);
 
-const GITHUB = 'https://github.com/rafael-arkhe/arkhe-chain'
+const GITHUB = 'https://github.com/rafael-arkhe/arkhe-chain';
 const HASHTREE =
-  'https://git.iris.to/#/npub16azl5mr3qp2tf6duv0z6uh2ky4cvp60gj30yhnm0882k420c5a6shjzett/arkhe-chain'
-const RADICLE = 'https://app.radicle.xyz/nodes/seed.radicle.garden/rad:zC1r1HgkAcmHm8fLCqaNugjny8i1'
+  'https://git.iris.to/#/npub16azl5mr3qp2tf6duv0z6uh2ky4cvp60gj30yhnm0882k420c5a6shjzett/arkhe-chain';
+const RADICLE =
+  'https://app.radicle.xyz/nodes/seed.radicle.garden/rad:zC1r1HgkAcmHm8fLCqaNugjny8i1';
 
-type GateStatus = 'verified' | 'logged' | 'partial' | 'pending' | 'open' | 'scaffold'
+type GateStatus = 'verified' | 'logged' | 'partial' | 'pending' | 'open' | 'scaffold';
 
 interface GateRow {
-  id: string
-  status: GateStatus
-  label: string
-  detail: string
+  id: string;
+  status: GateStatus;
+  label: string;
+  detail: string;
 }
 
 const GATE_ROWS: GateRow[] = [
@@ -28,21 +29,46 @@ const GATE_ROWS: GateRow[] = [
     label: i18n.t('gates.a1.label'),
     detail: i18n.t('gates.a1.detail'),
   },
-  { id: 'A3', status: 'pending', label: i18n.t('gates.a3.label'), detail: i18n.t('gates.a3.detail') },
-  { id: 'A4', status: 'pending', label: i18n.t('gates.a4.label'), detail: i18n.t('gates.a4.detail') },
+  {
+    id: 'A3',
+    status: 'pending',
+    label: i18n.t('gates.a3.label'),
+    detail: i18n.t('gates.a3.detail'),
+  },
+  {
+    id: 'A4',
+    status: 'pending',
+    label: i18n.t('gates.a4.label'),
+    detail: i18n.t('gates.a4.detail'),
+  },
   {
     id: 'C2',
     status: 'partial',
     label: i18n.t('gates.c2.label'),
     detail: i18n.t('gates.c2.detail'),
   },
-  { id: 'C1', status: 'verified', label: i18n.t('gates.c1.label'), detail: i18n.t('gates.c1.detail') },
+  {
+    id: 'C1',
+    status: 'verified',
+    label: i18n.t('gates.c1.label'),
+    detail: i18n.t('gates.c1.detail'),
+  },
   { id: 'F1', status: 'open', label: i18n.t('gates.f1.label'), detail: i18n.t('gates.f1.detail') },
   { id: 'F2', status: 'open', label: i18n.t('gates.f2.label'), detail: i18n.t('gates.f2.detail') },
   { id: 'F3', status: 'open', label: i18n.t('gates.f3.label'), detail: i18n.t('gates.f3.detail') },
-  { id: 'KMS', status: 'open', label: i18n.t('gates.kms.label'), detail: i18n.t('gates.kms.detail') },
-  { id: 'Testnet', status: 'scaffold', label: i18n.t('gates.testnet.label'), detail: i18n.t('gates.testnet.detail') },
-]
+  {
+    id: 'KMS',
+    status: 'open',
+    label: i18n.t('gates.kms.label'),
+    detail: i18n.t('gates.kms.detail'),
+  },
+  {
+    id: 'Testnet',
+    status: 'scaffold',
+    label: i18n.t('gates.testnet.label'),
+    detail: i18n.t('gates.testnet.detail'),
+  },
+];
 
 const DOCS = [
   { href: `${GITHUB}/blob/main/docs/homologacao.md`, title: i18n.t('docs.gates') },
@@ -50,20 +76,20 @@ const DOCS = [
   { href: `${GITHUB}/blob/main/docs/consenso.md`, title: i18n.t('docs.consensus') },
   { href: `${GITHUB}/blob/main/docs/seguranca_chaves.md`, title: i18n.t('docs.keys') },
   { href: `${GITHUB}/blob/main/docs/testnet.md`, title: i18n.t('docs.testnet') },
-]
+];
 
 function mapBadgeStatus(status: GateStatus): 'verified' | 'partial' | 'pending' {
-  if (status === 'verified' || status === 'logged') return 'verified'
-  if (status === 'partial') return 'partial'
-  return 'pending'
+  if (status === 'verified' || status === 'logged') return 'verified';
+  if (status === 'partial') return 'partial';
+  return 'pending';
 }
 
 function SiteContent() {
-  const { t } = i18n.useTranslations()
+  const { t } = i18n.useTranslations();
 
   useEffect(() => {
-    i18n.syncDocumentLang()
-  }, [])
+    i18n.syncDocumentLang();
+  }, []);
 
   return (
     <div className="min-h-dvh bg-surface text-fg">
@@ -170,7 +196,10 @@ function SiteContent() {
           </div>
         </section>
 
-        <section className="mt-20 border-t border-border-strong pt-16" aria-labelledby="mirrors-heading">
+        <section
+          className="mt-20 border-t border-border-strong pt-16"
+          aria-labelledby="mirrors-heading"
+        >
           <h2 id="mirrors-heading" className="text-2xl font-semibold text-fg">
             {t('mirrors.heading')}
           </h2>
@@ -178,7 +207,12 @@ function SiteContent() {
             <div>
               <dt className="text-fg-muted">{t('mirrors.github')}</dt>
               <dd>
-                <a href={GITHUB} className="text-brand hover:underline" target="_blank" rel="noreferrer">
+                <a
+                  href={GITHUB}
+                  className="text-brand hover:underline"
+                  target="_blank"
+                  rel="noreferrer"
+                >
                   {GITHUB}
                 </a>
               </dd>
@@ -186,7 +220,12 @@ function SiteContent() {
             <div>
               <dt className="text-fg-muted">{t('mirrors.hashtree')}</dt>
               <dd>
-                <a href={HASHTREE} className="text-brand hover:underline" target="_blank" rel="noreferrer">
+                <a
+                  href={HASHTREE}
+                  className="text-brand hover:underline"
+                  target="_blank"
+                  rel="noreferrer"
+                >
                   {t('mirrors.hashtree.link')}
                 </a>
               </dd>
@@ -194,7 +233,12 @@ function SiteContent() {
             <div>
               <dt className="text-fg-muted">{t('mirrors.radicle')}</dt>
               <dd className="break-all text-fg">
-                <a href={RADICLE} className="text-brand hover:underline" target="_blank" rel="noreferrer">
+                <a
+                  href={RADICLE}
+                  className="text-brand hover:underline"
+                  target="_blank"
+                  rel="noreferrer"
+                >
                   rad:zC1r1HgkAcmHm8fLCqaNugjny8i1
                 </a>
                 <span className="mt-1 block text-xs text-fg-muted">
@@ -205,7 +249,10 @@ function SiteContent() {
           </dl>
         </section>
 
-        <section className="mt-20 border-t border-border-strong pt-16" aria-labelledby="limits-heading">
+        <section
+          className="mt-20 border-t border-border-strong pt-16"
+          aria-labelledby="limits-heading"
+        >
           <h2 id="limits-heading" className="text-2xl font-semibold text-fg">
             {t('limits.heading')}
           </h2>
@@ -232,7 +279,10 @@ function SiteContent() {
           </ul>
         </section>
 
-        <section className="mt-20 border-t border-border-strong pt-16 pb-24" aria-labelledby="docs-heading">
+        <section
+          className="mt-20 border-t border-border-strong pt-16 pb-24"
+          aria-labelledby="docs-heading"
+        >
           <h2 id="docs-heading" className="text-2xl font-semibold text-fg">
             {t('docs.heading')}
           </h2>
@@ -257,7 +307,7 @@ function SiteContent() {
         {t('footer.note')}
       </footer>
     </div>
-  )
+  );
 }
 
 function App() {
@@ -265,7 +315,7 @@ function App() {
     <ThemeProvider defaultTheme="dark">
       <SiteContent />
     </ThemeProvider>
-  )
+  );
 }
 
-export default App
+export default App;

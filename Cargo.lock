@@ -572,11 +572,11 @@ dependencies = [
 [[package]]
 name = "arkhe-agi-lean-bridge"
 version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=d332245398f4e3ae7a594cfa8be7ec988ffe76a8#d332245398f4e3ae7a594cfa8be7ec988ffe76a8"
 dependencies = [
- "arkhe-core",
  "hex",
  "sha2 0.10.9",
- "thiserror 2.0.21",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -694,6 +694,7 @@ dependencies = [
  "arkhe-governance",
  "arkhe-health",
  "arkhe-kernel",
+ "arkhe-supervisor",
  "arkhe-telemetry",
  "async-trait",
  "clap",
@@ -888,6 +889,7 @@ dependencies = [
 name = "arkhe-core"
 version = "0.1.0"
 dependencies = [
+ "arkhe-mmr",
  "async-trait",
  "blake3",
  "ciborium",
@@ -1055,10 +1057,6 @@ version = "0.1.0"
 dependencies = [
  "arkhe-gate",
  "arkhe-safety-core",
- "blake3",
- "ed25519-dalek",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1106,6 +1104,30 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "toml",
+ "tracing",
+ "tracing-subscriber 0.3.23",
+]
+
+[[package]]
+name = "arkhe-heartbeat-bridge"
+version = "0.1.0"
+dependencies = [
+ "arkhe-kernel",
+ "arkhe-safety-daemon",
+ "arkhe-safety-protocol",
+ "async-trait",
+ "base64 0.22.1",
+ "blake3",
+ "clap",
+ "ed25519-dalek",
+ "hex",
+ "libc",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha3",
+ "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "tracing-subscriber 0.3.23",
 ]
@@ -1203,6 +1225,27 @@ dependencies = [
  "ed25519-dalek",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "arkhe-lease-distributor"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arkhe-kernel",
+ "async-trait",
+ "base64 0.22.1",
+ "clap",
+ "ed25519-dalek",
+ "hex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha3",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -1411,14 +1454,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-p2p-health"
+version = "0.1.0"
+dependencies = [
+ "arkhe-health",
+ "async-trait",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "arkhe-perception"
 version = "0.1.0"
 dependencies = [
  "arkhe-cognition-sdk",
+ "arkhe-perception-posix",
  "llguidance",
  "serde",
  "serde_json",
  "tract-onnx",
+]
+
+[[package]]
+name = "arkhe-perception-posix"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -1706,6 +1768,7 @@ dependencies = [
  "arkhe-observability",
  "arkhe-perception",
  "arkhe-rag",
+ "arkhe-runtime-client",
  "arkhe-safety-daemon",
  "arkhe-sql",
  "arkhe-telemetry",
@@ -1738,6 +1801,20 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "uuid",
+]
+
+[[package]]
+name = "arkhe-runtime-client"
+version = "0.1.0"
+dependencies = [
+ "arkhe-core",
+ "axum 0.8.9",
+ "hex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

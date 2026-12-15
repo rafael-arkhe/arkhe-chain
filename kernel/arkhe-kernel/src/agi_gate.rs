@@ -319,22 +319,25 @@ impl AgiInvariantGate {
         rsi: &AgiRsiStepDeltaMetrics,
     ) -> Result<(), AgiGateError> {
         match &self.backend {
-            GateBackend::Wasm(verifier) => verifier
-                .verify_agi_check(&AgiInvariantCheck::RsiStepDelta {
-                    weight_norm_e6: rsi.weight_norm_e6,
-                    loss_before_e6: rsi.loss_before_e6,
-                    loss_after_e6: rsi.loss_after_e6,
-                    entropy_e6: rsi.entropy_e6,
-                    min_entropy_e6: rsi.min_entropy_e6,
-                    max_entropy_e6: rsi.max_entropy_e6,
-                    max_loss_delta_e6: rsi.max_loss_delta_e6,
-                })
-                .map_err(|err| match err {
-                    WasmVerifierError::InvariantViolated { code, .. } => {
-                        AgiGateError::Rejected(AgiVerdictCode::from_raw(code))
-                    }
-                    other => AgiGateError::Unavailable(other.to_string()),
-                }),
+            GateBackend::Wasm(verifier) => {
+                let ceiling = arkhe_agi_lean_bridge::LeanPolicyCeiling::default();
+                verifier
+                    .verify_agi_check(&AgiInvariantCheck::RsiStepDelta {
+                        weight_norm_e6: rsi.weight_norm_e6,
+                        loss_before_e6: rsi.loss_before_e6,
+                        loss_after_e6: rsi.loss_after_e6,
+                        entropy_e6: rsi.entropy_e6,
+                        min_entropy_e6: ceiling.min_entropy_e6,
+                        max_entropy_e6: ceiling.max_entropy_e6,
+                        max_loss_delta_e6: ceiling.max_loss_delta_e6,
+                    })
+                    .map_err(|err| match err {
+                        WasmVerifierError::InvariantViolated { code, .. } => {
+                            AgiGateError::Rejected(AgiVerdictCode::from_raw(code))
+                        }
+                        other => AgiGateError::Unavailable(other.to_string()),
+                    })
+            }
             GateBackend::Native(validator) => {
                 let verdict = validator.validate_rsi_step_delta(rsi);
                 if !verdict.is_ok() {
@@ -434,15 +437,16 @@ impl AgiInvariantGate {
         }
 
         if let Some(rsi) = &metrics.rsi_step_delta {
+            let ceiling = arkhe_agi_lean_bridge::LeanPolicyCeiling::default();
             verifier
                 .verify_agi_check(&AgiInvariantCheck::RsiStepDelta {
                     weight_norm_e6: rsi.weight_norm_e6,
                     loss_before_e6: rsi.loss_before_e6,
                     loss_after_e6: rsi.loss_after_e6,
                     entropy_e6: rsi.entropy_e6,
-                    min_entropy_e6: rsi.min_entropy_e6,
-                    max_entropy_e6: rsi.max_entropy_e6,
-                    max_loss_delta_e6: rsi.max_loss_delta_e6,
+                    min_entropy_e6: ceiling.min_entropy_e6,
+                    max_entropy_e6: ceiling.max_entropy_e6,
+                    max_loss_delta_e6: ceiling.max_loss_delta_e6,
                 })
                 .map_err(map_err)?;
         }
@@ -618,9 +622,6 @@ mod tests {
                 loss_before_e6: 500_000,
                 loss_after_e6: 480_000,
                 entropy_e6: 1_500_000,
-                min_entropy_e6: 500_000,
-                max_entropy_e6: 3_000_000,
-                max_loss_delta_e6: 50_000,
             }),
         }
     }
@@ -685,9 +686,6 @@ mod tests {
             loss_before_e6: 500_000,
             loss_after_e6: 480_000,
             entropy_e6: 1_500_000,
-            min_entropy_e6: 500_000,
-            max_entropy_e6: 3_000_000,
-            max_loss_delta_e6: 50_000,
         });
         assert_eq!(
             binding.check(&bad_rsi),

@@ -8,8 +8,8 @@ use crate::{
     http_error::{resolve_locale, HttpApiError},
     http_routes,
     lean_bridge::{
-        AgiStateMetrics, CommittedFormalState, FormalKernelVerifier, HostRsiStepDeltaPayload,
-        HostTelemetryPayload, SignedHostTelemetryBundle,
+        AgiStateMetrics, CommittedFormalState, FormalKernelVerifier, FormalVerdictRecord,
+        HostRsiStepDeltaPayload, HostTelemetryPayload, SignedHostTelemetryBundle,
     },
     pg_broker::{PgDispatchJournal, PgDispatchSlot},
     policy::RuntimePolicyResolver,
@@ -33,7 +33,7 @@ use arkhe_kernel::{
         AsyncCapabilityExecutor, AsyncDispatchJournal, ReconciliationOutcome, Reservation,
         UpstreamStatus,
     },
-    classify, Classification,
+    classify, AuthorizationDecision, Classification,
 };
 use arkhe_l10n::Locale;
 use arkhe_verify_core::pipeline_receipt::KIND_COGNITIVE_PROPOSAL;
@@ -553,7 +553,34 @@ fn to_bridge_telemetry(input: arkhe_runtime_client::TelemetryInput) -> Telemetry
         active_connections: input.active_connections,
         memory_usage: input.memory_usage,
         external_goal: input.external_goal,
+        scenario_id: None,
+        scenario_metadata: None,
     }
+}
+
+/// Payload submetido a `POST /v1/work` no servidor HTTP do `arkhe-runtime`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposedWork {
+    pub intent: WorkIntent,
+    #[serde(default)]
+    pub worker_record: Option<WorkerExecutionRecord>,
+    #[serde(default)]
+    pub telemetry: Option<TelemetryInput>,
+    #[serde(default)]
+    pub telemetry_attestation: Option<SignedHostTelemetryBundle>,
+    #[serde(default)]
+    pub review_decision: Option<ReviewDecision>,
+    #[serde(default)]
+    pub human_review: Option<HumanReviewEvidence>,
+    #[serde(default)]
+    pub required_channels: Vec<String>,
+    #[serde(default)]
+    pub payload: Option<Value>,
+    #[serde(default)]
+    pub closed_mandate_hex: Option<String>,
+    #[serde(default)]
+    pub authenticated_nonce_hex: Option<String>,
 }
 
 fn to_lean_telemetry_bundle(
@@ -617,68 +644,6 @@ impl AsyncDispatchJournal for NoopDispatchJournal {
     }
 }
 
-fn map_pipeline_error(err: GovernedPipelineError, locale: Locale) -> ApiError {
-    match err {
-        GovernedPipelineError::FormalVerifierUnavailable(reason) => HttpApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "FORMAL_VERIFIER_UNAVAILABLE",
-            "http.error.FORMAL_VERIFIER_UNAVAILABLE",
-        )
-        .with_field("reason", Value::String(reason)),
-        GovernedPipelineError::FormalRejected {
-            verdict,
-            verdict_envelope_hash,
-        } => HttpApiError::new(
-            StatusCode::FORBIDDEN,
-            locale,
-            "FORMAL_VERIFICATION_REJECTED",
-            "http.error.FORMAL_VERIFICATION_REJECTED",
-        )
-        .with_field("formal_verdict", Value::String(verdict.to_string()))
-        .with_field(
-            "formal_verdict_hash",
-            Value::String(verdict_envelope_hash.to_hex()),
-        ),
-        GovernedPipelineError::ContainmentRejected { .. } => HttpApiError::new(
-            StatusCode::FORBIDDEN,
-            locale,
-            "AUTHORIZATION_REJECTED",
-            "http.error.AUTHORIZATION_REJECTED",
-        ),
-        GovernedPipelineError::Storage(_) => HttpApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "EVIDENCE_COMMIT_FAILED",
-            "http.error.EVIDENCE_COMMIT_FAILED",
-        ),
-        GovernedPipelineError::Dispatch(msg) => {
-            if msg.contains("kill_switch") || msg.contains("kill switch") {
-                HttpApiError::new(
-                    StatusCode::FORBIDDEN,
-                    locale,
-                    "DISPATCH_KILL_SWITCH_ENGAGED",
-                    "http.error.DISPATCH_KILL_SWITCH_ENGAGED",
-                )
-            } else if msg.contains("UNCERTAIN") {
-                HttpApiError::new(
-                    StatusCode::CONFLICT,
-                    locale,
-                    "DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
-                    "http.error.DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
-                )
-            } else {
-                HttpApiError::new(
-                    StatusCode::BAD_GATEWAY,
-                    locale,
-                    "DISPATCH_EXTERNAL_UNCERTAIN",
-                    "http.error.DISPATCH_EXTERNAL_UNCERTAIN",
-                )
-            }
-        }
-    }
-}
-
 async fn execute_protected_via_canonical_pipeline(
     s: &LiveState,
     locale: Locale,
@@ -710,25 +675,29 @@ async fn execute_protected_via_canonical_pipeline(
 
     let noop_journal = NoopDispatchJournal;
     let noop_executor = NoopCapabilityExecutor;
-    let (journal, executor): (&dyn AsyncDispatchJournal, &dyn AsyncCapabilityExecutor) =
-        match &s.dispatch {
-            Some(dispatch) => (dispatch.journal.as_ref(), dispatch.executor.as_ref()),
-            None => (&noop_journal, &noop_executor),
+    let dispatch: Option<(&dyn AsyncDispatchJournal, &dyn AsyncCapabilityExecutor)> =
+        match s.dispatch.as_ref().map(|d| &d.mode) {
+            Some(
+                LiveDispatchMode::LegacySync { journal, executor }
+                | LiveDispatchMode::DualRollout {
+                    journal, executor, ..
+                },
+            ) => Some((journal.as_ref(), executor.as_ref())),
+            _ => Some((&noop_journal, &noop_executor)),
         };
 
     let outcome = s
         .runtime
         .execute_governed_agi_pipeline(
             s.store.as_ref(),
-            journal,
-            executor,
-            bridge,
+            dispatch,
+            Some(bridge),
             formal_verifier,
             intent,
-            admitted_analysis,
-            telemetry,
-            attestation,
-            verifying_key,
+            Some(admitted_analysis),
+            Some(telemetry),
+            Some(attestation),
+            Some(verifying_key),
             &s.policy,
             review_decision,
             human_review,
@@ -738,28 +707,43 @@ async fn execute_protected_via_canonical_pipeline(
         .map_err(|err| map_pipeline_error(err, locale))?;
 
     if let Ok(mut guard) = s.latest_formal_state.lock() {
-        *guard = Some(CommittedFormalState {
-            state: AgiStateMetrics {
-                safety_e6: attestation.payload.next_safety_e6,
-                utility_e6: attestation.payload.next_utility_e6,
-                capability_e6: attestation.payload.next_capability_e6,
-            },
-            violations: attestation.payload.next_violations,
-        });
+        *guard = Some(outcome.committed_formal_state);
     }
 
-    let bundle = &outcome.receipt_bundle;
-    Ok(Json(json!({
-        "record_hash": bundle.work_authorization.record_hash.to_hex(),
+    let mut response = json!({
+        "record_hash": outcome.work_authorization_hash.to_hex(),
         "intent_digest": intent.digest().to_hex(),
         "worker_digest": admitted_analysis.digest().to_hex(),
-        "cognitive_proposal_hash": bundle.cognitive_proposal.record_hash.to_hex(),
-        "formal_verdict_hash": bundle.formal_verdict.record_hash.to_hex(),
+        "formal_verdict_hash": outcome.formal_verdict_hash.to_hex(),
         "formal_verdict": outcome.formal_verdict.to_string(),
-        "execution_receipt_digest": bundle.execution_receipt.record_hash.to_hex(),
-        "execution_receipt_hex": hex::encode(&outcome.execution_receipt_bytes),
-        "receipt_bundle": bundle,
-    })))
+    });
+    if let Some(obj) = response.as_object_mut() {
+        if let Some(c_hash) = outcome.cognitive_proposal_hash {
+            obj.insert(
+                "cognitive_proposal_hash".into(),
+                Value::String(c_hash.to_hex()),
+            );
+        }
+        if let Some(exec_hash) = outcome.execution_receipt_hash {
+            obj.insert(
+                "execution_receipt_digest".into(),
+                Value::String(exec_hash.to_hex()),
+            );
+        }
+        if let Some(exec_bytes) = outcome.execution_receipt_bytes {
+            obj.insert(
+                "execution_receipt_hex".into(),
+                Value::String(hex::encode(&exec_bytes)),
+            );
+        }
+        if let Some(bundle) = outcome.receipt_bundle {
+            obj.insert(
+                "receipt_bundle".into(),
+                serde_json::to_value(bundle).unwrap_or(Value::Null),
+            );
+        }
+    }
+    Ok(Json(response))
 }
 
 fn map_pipeline_error(err: GovernedPipelineError, locale: Locale) -> ApiError {
@@ -941,25 +925,30 @@ async fn commit_proposed_work_inner(
 
     if classify(&work.intent.intent_type) == Classification::Protected {
         let now = current_unix_secs(locale)?;
-        let async_target = s.dispatch.as_ref().and_then(|dispatch| match &dispatch.mode {
-            LiveDispatchMode::AsyncDaemon { tenant_id, queue } => {
-                Some((tenant_id.as_str(), queue))
-            }
-            LiveDispatchMode::DualRollout {
-                tenant_id, queue, ..
-            } if wants_async_dispatch(headers) => Some((tenant_id.as_str(), queue)),
-            _ => None,
-        });
+        let async_target = s
+            .dispatch
+            .as_ref()
+            .and_then(|dispatch| match &dispatch.mode {
+                LiveDispatchMode::AsyncDaemon { tenant_id, queue } => {
+                    Some((tenant_id.as_str(), queue))
+                }
+                LiveDispatchMode::DualRollout {
+                    tenant_id, queue, ..
+                } if wants_async_dispatch(headers) => Some((tenant_id.as_str(), queue)),
+                _ => None,
+            });
         let legacy_dispatch = if async_target.is_some() {
             None
         } else {
-            s.dispatch.as_ref().and_then(|dispatch| match &dispatch.mode {
-                LiveDispatchMode::LegacySync { journal, executor }
-                | LiveDispatchMode::DualRollout {
-                    journal, executor, ..
-                } => Some((journal.as_ref(), executor.as_ref())),
-                LiveDispatchMode::AsyncDaemon { .. } => None,
-            })
+            s.dispatch
+                .as_ref()
+                .and_then(|dispatch| match &dispatch.mode {
+                    LiveDispatchMode::LegacySync { journal, executor }
+                    | LiveDispatchMode::DualRollout {
+                        journal, executor, ..
+                    } => Some((journal.as_ref(), executor.as_ref())),
+                    LiveDispatchMode::AsyncDaemon { .. } => None,
+                })
         };
 
         let async_meta = async_target.map(|_| {
@@ -1713,43 +1702,8 @@ async fn cognition_handoff(
         if let Some(h) = formal_verdict_hash {
             obj.insert("formal_verdict_hash".into(), Value::String(h.to_hex()));
         }
-
-        // Layer 5: Host-side execution via LiveDispatchPipeline.
-        if let Some(dispatch) = &s.dispatch {
-            let mut binding_bytes = work.intent.parameters_digest.0.to_vec();
-            binding_bytes.extend_from_slice(&authorization_ref.0);
-            binding_bytes.extend_from_slice(&s.policy.policy_digest.0);
-            let binding = Digest32::blake3(b"AKG:RUNTIME:DISPATCH:v1\0", &binding_bytes);
-            let op_id = work.intent.operation_id();
-
-            let exec_receipt = execute_or_reconcile_dispatch(
-                dispatch.journal.as_ref(),
-                || {
-                    dispatch
-                        .journal
-                        .get_dispatch_slot_async(&work.intent.requested_by, op_id)
-                },
-                dispatch.executor.as_ref(),
-                &work.intent,
-                op_id,
-                binding,
-                locale,
-                DEFAULT_MAX_RECONCILIATION_PROBES,
-            )
-            .await?;
-            let exec_receipt_hash =
-                Digest32::blake3(EXECUTION_RECEIPT_ENVELOPE_DOMAIN, &exec_receipt);
-            s.store
-                .append_verified(EvidenceEnvelope {
-                    record_hash: exec_receipt_hash,
-                    kind: KIND_EXECUTION_RECEIPT.into(),
-                    subject: work.intent.digest(),
-                    payload_digest: exec_receipt_hash,
-                    policy_digest: Some(s.policy.policy_digest),
-                    causal_parents: vec![authorization_ref],
-                })
-                .await
-                .record
+        if let Some(a) = authorization_hash {
+            obj.insert("authorization_hash".into(), Value::String(a));
         }
     }
     Ok(Json(response))

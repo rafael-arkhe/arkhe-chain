@@ -84,7 +84,7 @@
         "transform": "Accepted"
       },
       "proof": {
-        "profile_digest": "bcd07a275061ef385fccdd184030c2358fdd0937477cb0ef30cf8148342f2450",
+        "profile_digest": "bc41aa7e27ef8ae51274f5c7ace829c5635e58ddcfcc02d9f7939ad88991143d",
         "leaf_count": 2,
         "leaf_index": 0,
         "steps": [
@@ -122,7 +122,7 @@
         "transform": "Accepted"
       },
       "proof": {
-        "profile_digest": "bcd07a275061ef385fccdd184030c2358fdd0937477cb0ef30cf8148342f2450",
+        "profile_digest": "bc41aa7e27ef8ae51274f5c7ace829c5635e58ddcfcc02d9f7939ad88991143d",
         "leaf_count": 2,
         "leaf_index": 1,
         "steps": [
@@ -139,7 +139,7 @@
     "checkpoint_id": "fixture-checkpoint-2",
     "root": "523a7ec245b9dbc2a3ab9a9732de360f932fe2e3901fee01946e2d74b3208690",
     "leaf_count": 2,
-    "mmr_profile_digest": "bcd07a275061ef385fccdd184030c2358fdd0937477cb0ef30cf8148342f2450",
+    "mmr_profile_digest": "bc41aa7e27ef8ae51274f5c7ace829c5635e58ddcfcc02d9f7939ad88991143d",
     "public_key_hex": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
     "key_id": "fixture-authority-1",
     "state_record_hash": "0ad3b18a50d9469728287da9a13f71ffef1b66fb19bd6f5e0ead3117adee1813",
@@ -253,7 +253,7 @@
         "anchor_set": "anchors-1"
       },
       "policy_digest": "2a515c5bc834535cf3a533a82563f464544718bfb1c7885d4b0d511fbd137bbb",
-      "anchor_set_digest": "87c630cfd4e44c79c69093c69462d3b0219a9c2eecf2c92462d5724190f7df54",
+      "anchor_set_digest": "df9371e78381f31b62dd146f48c77d723a9fa418703f6554b0727e3b6794c507",
       "consistency": {
         "mode": "BestEffort",
         "profile_id": "frozen-observations-v1",

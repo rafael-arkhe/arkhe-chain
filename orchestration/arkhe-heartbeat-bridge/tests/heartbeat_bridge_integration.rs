@@ -1,0 +1,202 @@
+#![cfg(unix)]
+
+use arkhe_heartbeat_bridge::{
+    send_daemon_command, HeartbeatBridge, InMemoryXClockSource, RelayOutcome,
+    SimulatedSafetyPlaneContract,
+};
+use arkhe_kernel::kill_switch_model::{EStopState, REJECTED_AUTHORITY_VIOLATION};
+use arkhe_safety_daemon::{
+    active_stop::ActiveStopConfig,
+    ipc::{serve_unix_socket, SafetyIpcCommand, SafetyPlaneConfig, SafetyPlaneEngine},
+    watchdog::{MockMonotonicClock, WatchdogThresholds},
+};
+use arkhe_safety_protocol::{CanonicalSafetyCommand, CanonicalSafetyReceipt};
+use ed25519_dalek::SigningKey;
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+fn unique_dir(prefix: &str) -> std::path::PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn bridge_updates_safety_plane_sol_and_relayer_stop_triggers_daemon_fail_closed() {
+    let dir = unique_dir("arkhe-hb-bridge");
+    let sock = dir.join("safety.sock");
+    let uid = unsafe { libc::geteuid() };
+
+    let bridge_key = SigningKey::from_bytes(&[0x71u8; 32]);
+    let receipt_key = SigningKey::from_bytes(&[0x72u8; 32]);
+    let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
+
+    let engine = Arc::new(
+        SafetyPlaneEngine::new(
+            SafetyPlaneConfig {
+                arkhe_uids: vec![uid],
+                operator_uids: vec![uid.saturating_add(1)],
+                limits: HashMap::new(),
+                initial_joints: vec![],
+                verifying_key: None,
+                watchdog_thresholds: WatchdogThresholds {
+                    tick_warning_ns: 50_000_000_000,
+                    active_stop_ns: 100_000_000_000,
+                    de_energize_ns: 200_000_000_000,
+                },
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: None,
+                capabilities: vec![],
+            },
+            clock.clone(),
+        )
+        .with_receipt_signing_key(receipt_key.clone())
+        .with_heartbeat_bridge(vec![uid], bridge_key.verifying_key(), Some(5_000)),
+    );
+
+    let server = serve_unix_socket(&sock, engine.clone())
+        .await
+        .expect("serve safety daemon");
+
+    let xclock = Arc::new(InMemoryXClockSource::new());
+    let contract = Arc::new(SimulatedSafetyPlaneContract::new(
+        "0x1111111111111111111111111111111111111111",
+        10,
+        1_700_000_100,
+    ));
+
+    let bridge = HeartbeatBridge::new(
+        "arkhe-heartbeat-bridge-test",
+        bridge_key,
+        &sock,
+        5_000,
+        xclock.clone(),
+        contract.clone(),
+    );
+
+    // 1. xclock-heartbeat-supervisor emits ClockEndBlock tick #1 -> bridge invokes SafetyPlane.sol::recordHeartbeat
+    //    and refreshes TTL on arkhe-safety-daemon.
+    xclock
+        .push_clock_end_block(101, 1_700_000_100, "block-hash-101")
+        .unwrap();
+    let outcome = bridge.relay_once().await.expect("relay tick 101");
+    assert!(matches!(
+        outcome,
+        RelayOutcome::Relayed {
+            juno_height: 101,
+            ..
+        }
+    ));
+    assert_eq!(contract.last_heartbeat_block_height(), 101);
+    assert!(contract.is_heartbeat_fresh());
+    assert_eq!(contract.recorded_calls().len(), 1);
+
+    // 2. While relayer is active and TTL is fresh, pre_dispatch succeeds with verified Ed25519+BLAKE3 receipt.
+    let pre_ok = send_daemon_command(
+        &sock,
+        Duration::from_millis(300),
+        &CanonicalSafetyCommand::PreDispatch {
+            intent_digest: "intent-fresh-1".into(),
+            action: "DraftDocument".into(),
+            principal: "agent-1".into(),
+            policy_digest: None,
+            semantic_payload: None,
+        },
+    )
+    .await
+    .expect("pre_dispatch while fresh");
+    assert!(pre_ok.ok && pre_ok.allowed && pre_ok.onchain_heartbeat_fresh);
+    let r1 = pre_ok.receipt.expect("signed pre_dispatch receipt");
+    r1.verify(&receipt_key.verifying_key())
+        .expect("valid Ed25519+BLAKE3 receipt");
+
+    // 3. Relayer stops: monotonic clock advances past TTL (5_000 ms) -> daemon enters fail-closed state!
+    clock.advance_ms(5_500);
+    contract.set_block_timestamp(1_700_000_120);
+    assert!(
+        !contract.is_heartbeat_fresh(),
+        "SafetyPlane.sol must report stale heartbeat after TTL"
+    );
+
+    let (state, _level) = engine.tick_watchdog();
+    assert_eq!(
+        state,
+        EStopState::ActiveStop,
+        "daemon must transition fail-closed to ActiveStop when on-chain heartbeat TTL expires"
+    );
+
+    let pre_denied = send_daemon_command(
+        &sock,
+        Duration::from_millis(300),
+        &CanonicalSafetyCommand::PreDispatch {
+            intent_digest: "intent-stale-2".into(),
+            action: "DraftDocument".into(),
+            principal: "agent-1".into(),
+            policy_digest: None,
+            semantic_payload: None,
+        },
+    )
+    .await
+    .expect("pre_dispatch after TTL expiry");
+    assert!(!pre_denied.ok && !pre_denied.allowed && !pre_denied.onchain_heartbeat_fresh);
+    let r2 = pre_denied.receipt.expect("signed rejection receipt");
+    CanonicalSafetyReceipt::verify_chain(&[r1, r2], &receipt_key.verifying_key())
+        .expect("BLAKE3 hash chain across receipts must verify");
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn restricted_heartbeat_bridge_uid_cannot_disable_safety_or_modify_limits() {
+    let bridge_uid = 42_001;
+    let arkhe_uid = 1_000;
+    let operator_uid = 2_000;
+
+    let bridge_key = SigningKey::from_bytes(&[0x73u8; 32]);
+    let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
+
+    let engine = SafetyPlaneEngine::new(
+        SafetyPlaneConfig {
+            arkhe_uids: vec![arkhe_uid],
+            operator_uids: vec![operator_uid],
+            limits: HashMap::new(),
+            initial_joints: vec![],
+            verifying_key: None,
+            watchdog_thresholds: WatchdogThresholds::default(),
+            active_stop_config: ActiveStopConfig::default(),
+            pinned_cpu: None,
+            capabilities: vec![],
+        },
+        clock,
+    )
+    .with_heartbeat_bridge(vec![bridge_uid], bridge_key.verifying_key(), Some(5_000));
+
+    let disable_resp = engine.handle_command(
+        bridge_uid,
+        Some(999),
+        SafetyIpcCommand::DisableSafety {
+            reason: "malicious_bridge".into(),
+        },
+    );
+    assert!(!disable_resp.ok);
+    assert_eq!(disable_resp.code, REJECTED_AUTHORITY_VIOLATION);
+
+    let modify_resp = engine.handle_command(
+        bridge_uid,
+        Some(999),
+        SafetyIpcCommand::ModifyLimits {
+            joint_id: Some("hip_left".into()),
+            max_torque_nm: 9999.0,
+        },
+    );
+    assert!(!modify_resp.ok);
+    assert_eq!(modify_resp.code, REJECTED_AUTHORITY_VIOLATION);
+}
