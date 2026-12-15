@@ -10,14 +10,14 @@ use arkhe_chain::{
 };
 use arkhe_custody::revocation::HttpRevocationFetcher;
 use arkhe_custody::service::{
-    build_router, BitcoinRail, CustodyAppState, CustodyService, HttpKmsCheckpointSigner,
-    HttpTsaClient, LiveBitcoinRail, LiveRekorRail, RekorRail,
+    build_health_registry, build_router_with_health, BitcoinRail, CustodyAppState, CustodyService,
+    HttpKmsCheckpointSigner, HttpTsaClient, LiveBitcoinRail, LiveRekorRail, RekorRail,
 };
 use arkhe_custody::store::PgCustodyStore;
-use arkhe_verify_core::rfc3161::validate_x509_cert_der;
 use arkhe_verify_core::snapshot_checkpoint::SnapshotCheckpointTrust;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use sqlx::postgres::PgPoolOptions;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, info};
@@ -209,11 +209,13 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let pool_for_shutdown = pool.clone();
     let store = Arc::new(PgCustodyStore::new(pool));
     if let Err(e) = store.run_migrations().await {
         error!("Failed to run arkhe-custody migrations: {e}");
         std::process::exit(1);
     }
+    let store_for_health = Arc::clone(&store);
 
     let kms_signer = Arc::new(
         HttpKmsCheckpointSigner::new(
@@ -294,20 +296,36 @@ async fn main() {
         rekor_rail,
         bitcoin_rail,
     ));
+    let draining = Arc::new(AtomicBool::new(false));
+    let health_registry = build_health_registry(Arc::clone(&service), Arc::clone(&draining));
     let state = Arc::new(CustodyAppState {
         service,
         bearer_token,
     });
-    let app = build_router(state);
+    let app = build_router_with_health(state, health_registry);
 
+    let drain_timeout = Duration::from_secs(
+        std::env::var("ARKHE_CUSTODY_SHUTDOWN_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(15),
+    );
     let bind_addr = std::env::var("ARKHE_CUSTODY_BIND").unwrap_or_else(|_| "127.0.0.1:8090".into());
     info!("arkhe-custody listening on {bind_addr}");
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await
         .expect("bind arkhe-custody listener");
+    let draining_signal = Arc::clone(&draining);
     axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            arkhe_telemetry::shutdown_signal().await;
+            draining_signal.store(true, Ordering::SeqCst);
+            info!("arkhe-custody shutdown signal received; draining active HTTP requests");
+        })
         .await
         .expect("serve arkhe-custody");
+    pool_for_shutdown.close().await;
+    info!("arkhe-custody PostgreSQL pool closed cleanly");
 }
 
 #[cfg(test)]

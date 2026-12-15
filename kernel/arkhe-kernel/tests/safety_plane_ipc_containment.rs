@@ -16,8 +16,9 @@ use arkhe_kernel::{
     attestation::CONSTITUTIONAL_ATTESTATION_VERSION,
     AgiAuthorizationMetrics, AgiGateBinding, AttestedAgiMetrics, AuthorizationDecision, Capability,
     CapabilityGate, ConstitutionalAttestationPayload, ContainmentGate,
-    SignedConstitutionalAttestation, UnixSocketSafetyPlaneClient,
+    SignedConstitutionalAttestation, SignedSafetyReceipt, UnixSocketSafetyPlaneClient,
 };
+use arkhe_safety_protocol::{SafetyEStopState, GENESIS_RECEIPT_HASH_HEX};
 use ed25519_dalek::SigningKey;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -202,22 +203,34 @@ async fn spawn_mock_safety_daemon(
                 };
 
                 let safety_state = if cfg.estop_active {
-                    "DE_ENERGIZED"
-                } else if cfg.stage == "NOMINAL" {
-                    "NOMINAL"
+                    SafetyEStopState::DeEnergized
+                } else if cfg.stage != "NOMINAL" {
+                    SafetyEStopState::ActiveStop
                 } else {
-                    "ACTIVE_STOP"
+                    SafetyEStopState::Nominal
                 };
                 let watchdog_level = if cfg.stage == "NOMINAL" {
                     "HEALTHY"
                 } else {
-                    "ACTIVE_STOP_ESCAPED"
-                };
-                let watchdog_level = if watchdog_level == "ACTIVE_STOP_ESCAPED" {
                     "ACTIVE_STOP_ESCALATED"
-                } else {
-                    watchdog_level
                 };
+
+                let receipt_key = SigningKey::from_bytes(&[0x5Au8; 32]);
+                let receipt = SignedSafetyReceipt::seal(
+                    &receipt_key,
+                    current_seq,
+                    GENESIS_RECEIPT_HASH_HEX,
+                    cmd.clone(),
+                    current_seq * 1_000_000,
+                    "intent",
+                    current_seq,
+                    0.0,
+                    ok,
+                    cfg.allowed,
+                    safety_state,
+                    cfg.stage.clone(),
+                    cfg.estop_active,
+                );
 
                 let resp = serde_json::json!({
                     "ok": ok,
@@ -232,25 +245,10 @@ async fn spawn_mock_safety_daemon(
                     "audit_healthy": cfg.audit_healthy,
                     "clamps_active": true,
                     "onchain_heartbeat_fresh": true,
+                    "external_heartbeat_fresh": true,
                     "audit_events": current_seq,
+                    "receipt": receipt,
                     "error": if ok { serde_json::Value::Null } else { serde_json::json!("safety plane veto") },
-                    "receipt": {
-                        "seq": current_seq,
-                        "prev_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
-                        "phase": cmd,
-                        "monotonic_ns": current_seq * 1000,
-                        "subject": "intent",
-                        "payload_nonce": current_seq,
-                        "applied_torque_nm": 0.0,
-                        "released_to_wbc": false,
-                        "allowed": cfg.allowed,
-                        "safety_state": safety_state,
-                        "watchdog_stage": cfg.stage,
-                        "hardware_estop_active": cfg.estop_active,
-                        "receipt_digest_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                        "signature_hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                        "verifying_key_hex": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
-                    }
                 });
                 let mut bytes = serde_json::to_vec(&resp).unwrap();
                 bytes.push(b'\n');
@@ -449,10 +447,11 @@ async fn containment_gate_allows_when_nominal_and_records_pre_and_post_receipts(
         vec![
             "pre_dispatch",
             "post_execution",
+            "status",
             "pre_dispatch",
             "post_execution"
         ],
-        "expected pre_dispatch and post_execution receipts on both paths"
+        "expected status, pre_dispatch, and post_execution receipts on consolidated arkhe-safety-daemon path"
     );
 
     handle.abort();

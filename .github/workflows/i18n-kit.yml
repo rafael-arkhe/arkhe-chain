@@ -1,0 +1,80 @@
+name: i18n-kit Validation & Publish
+
+on:
+  pull_request:
+    paths:
+      - "packages/i18n-kit/**"
+      - "i18n/**"
+      - ".github/workflows/i18n-kit.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "packages/i18n-kit/**"
+  release:
+    types: [published]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  validate-i18n-kit:
+    name: Validate @arkhe/i18n-kit Package & Catalogs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: packages/i18n-kit/package-lock.json
+
+      - name: Install @arkhe/i18n-kit dependencies
+        run: npm ci --prefix packages/i18n-kit
+
+      - name: Run @arkhe/i18n-kit unit and integration tests
+        run: node --test packages/i18n-kit/tests/*.test.mjs
+
+      - name: Validate arkhe-chain i18n catalogs, templates, and Stitch discovery
+        run: node packages/i18n-kit/bin/arkhe-i18n.mjs --check
+
+      - name: Upload @arkhe/i18n-kit package artifact
+        if: github.event_name == 'release'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: i18n-kit-pkg-${{ github.sha }}
+          path: |
+            packages/i18n-kit/package.json
+            packages/i18n-kit/README.md
+            packages/i18n-kit/bin
+            packages/i18n-kit/src
+            packages/i18n-kit/glossary
+            packages/i18n-kit/schema
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-package:
+    name: Publish @arkhe/i18n-kit to GitHub Packages
+    needs: validate-i18n-kit
+    if: github.event_name == 'release'
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-npm-publish.yml@bbd41831c9f3aa183146f5fcfcfd2dbbb0067d7c
+    with:
+      artifact_name: i18n-kit-pkg-${{ github.sha }}
+      package_dir: "."
+      output_artifact_name: i18n-kit-npm-tarball-${{ github.sha }}
+      scope: "@arkhe"
+      registry_url: https://npm.pkg.github.com
+      node_version: "22"

@@ -31,7 +31,7 @@ pub fn precommit_to_canonical_vote(precommit: &Precommit) -> Result<CanonicalVot
 fn verify_v4_precommit(
     vote: &CanonicalVote,
     signature: &[u8],
-    validator_keys: &HashMap<String, libp2p::identity::ed25519::PublicKey>,
+    validator_keys: &HashMap<String, crate::libp2p::identity::ed25519::PublicKey>,
 ) -> bool {
     let Some(public) = validator_keys.get(&vote.part) else {
         return false;
@@ -54,7 +54,7 @@ pub fn commit_verdict_from_precommits(
     canonical_hash: [u8; 32],
     precommits: &[Precommit],
     validator_power: &HashMap<String, u64>,
-    validator_keys: &HashMap<String, libp2p::identity::ed25519::PublicKey>,
+    validator_keys: &HashMap<String, crate::libp2p::identity::ed25519::PublicKey>,
 ) -> CommitVerdict {
     let mut votes = Vec::with_capacity(precommits.len());
     let mut signatures = Vec::with_capacity(precommits.len());

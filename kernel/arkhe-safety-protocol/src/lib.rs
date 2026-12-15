@@ -449,6 +449,10 @@ pub struct CanonicalSafetyResponse {
     pub peer_uid: Option<u32>,
     #[serde(default)]
     pub audit_events: usize,
+    #[serde(default = "default_true")]
+    pub external_heartbeat_fresh: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_heartbeat_ttl_remaining_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_evaluation: Option<CanonicalCommandEvaluation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -461,7 +465,7 @@ pub struct CanonicalSafetyResponse {
 
 impl CanonicalSafetyResponse {
     /// Retorna `true` somente quando o plano de segurança está nominal, com watchdog
-    /// saudável, sem E-stop/STO ativo, auditoria íntegra e heartbeat on-chain válido.
+    /// saudável, sem E-stop/STO ativo, auditoria íntegra e heartbeat on-chain/externo válido.
     pub fn is_nominal_for_actuation(&self) -> bool {
         let stage_nominal = match self.watchdog_stage.as_deref() {
             Some(stage) => stage == "NOMINAL",
@@ -475,6 +479,7 @@ impl CanonicalSafetyResponse {
             && !self.sto_latched
             && self.audit_healthy
             && self.onchain_heartbeat_fresh
+            && self.external_heartbeat_fresh
     }
 }
 

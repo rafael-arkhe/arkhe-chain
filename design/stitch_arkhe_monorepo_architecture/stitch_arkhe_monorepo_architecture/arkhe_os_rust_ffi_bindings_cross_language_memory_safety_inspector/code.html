@@ -414,11 +414,11 @@
 <div class="mt-2 px-space-sm border-t border-outline-variant pt-2 flex flex-col gap-1.5">
 <div class="text-label-caps font-label-caps text-outline mb-0.5">SEGURANÇA DE MEMÓRIA E LEMAS ABI</div>
 <div class="flex items-center justify-between p-1 rounded bg-surface-container-low border border-outline-variant/60">
-<span class="text-[10px] text-on-surface font-mono-sm">L1: Zero-Copiar Lifetime</span>
+<span class="text-[10px] text-on-surface font-mono-sm">L1: Tempo de Vida Zero-Copy</span>
 <span class="px-1 text-[9px] bg-tertiary-container/15 text-tertiary font-bold rounded">Q.E.D.</span>
 </div>
 <div class="flex items-center justify-between p-1 rounded bg-surface-container-low border border-outline-variant/60">
-<span class="text-[10px] text-on-surface font-mono-sm">L2: Panic Boundary Guard</span>
+<span class="text-[10px] text-on-surface font-mono-sm">L2: Guarda de Fronteira de Pânico</span>
 <span class="px-1 text-[9px] bg-tertiary-container/15 text-tertiary font-bold rounded">Q.E.D.</span>
 </div>
 <div class="flex items-center justify-between p-1 rounded bg-surface-container-low border border-outline-variant/60">
@@ -430,7 +430,7 @@
 <span class="px-1 text-[9px] bg-secondary-container/20 text-secondary font-bold rounded">PROVED</span>
 </div>
 <div class="flex items-center justify-between p-1 rounded bg-surface-container-low border border-outline-variant/60">
-<span class="text-[10px] text-on-surface font-mono-sm">L5: UTF-8 Invariant Defense</span>
+<span class="text-[10px] text-on-surface font-mono-sm">L5: Defesa de Invariante UTF-8</span>
 <span class="px-1 text-[9px] bg-tertiary-container/15 text-tertiary font-bold rounded">Q.E.D.</span>
 </div>
 </div>
@@ -624,15 +624,15 @@
 </div>
 <!-- Invariant Defense Cards (Tonal Stratification) -->
 <div class="p-space-sm flex flex-col gap-space-sm border-b border-outline-variant">
-<span class="text-label-caps font-label-caps text-outline">CRITICAL DEFENSE GUARDS</span>
+<span class="text-label-caps font-label-caps text-outline">GUARDAS CRÍTICOS DE DEFESA</span>
 <!-- Guard 1 -->
 <div class="p-2 rounded bg-surface-container border border-outline-variant flex flex-col gap-1">
 <div class="flex items-center justify-between">
-<span class="font-bold text-primary font-mono-sm text-mono-sm">Unwind Isolation</span>
+<span class="font-bold text-primary font-mono-sm text-mono-sm">Isolamento de Desenrolamento</span>
 <span class="text-[9px] px-1 bg-tertiary/10 text-tertiary rounded font-label-caps">100% DEFENDED</span>
 </div>
 <p class="text-[11px] text-on-surface-variant font-mono-sm">
-            `catch_unwind` catch-all guarantees zero undefined behavior across foreign stacks.
+            `catch_unwind` garante zero comportamento indefinido entre pilhas externas.
           </p>
 </div>
 <!-- Guard 2 -->
@@ -642,27 +642,27 @@
 <span class="text-[9px] px-1 bg-tertiary/10 text-tertiary rounded font-label-caps">0 LEAKS CLEAN</span>
 </div>
 <p class="text-[11px] text-on-surface-variant font-mono-sm">
-            Paired `arkhe_free_*` destructors prevent double-free &amp; foreign allocator corruption.
+            Destrutores pareados `arkhe_free_*` evitam liberação dupla e corrupção de alocadores externos.
           </p>
 </div>
 <!-- Guard 3 -->
 <div class="p-2 rounded bg-surface-container border border-outline-variant flex flex-col gap-1">
 <div class="flex items-center justify-between">
-<span class="font-bold text-primary font-mono-sm text-mono-sm">Null-Pointer Guard</span>
+<span class="font-bold text-primary font-mono-sm text-mono-sm">Guarda de Ponteiro Nulo</span>
 <span class="text-[9px] px-1 bg-tertiary/10 text-tertiary rounded font-label-caps">PRE-DEREF BARRIER</span>
 </div>
 <p class="text-[11px] text-on-surface-variant font-mono-sm">
-            Explicit pointer validation halts execution prior to slice instantiation.
+            A validação explícita de ponteiros interrompe a execução antes da instanciação da fatia.
           </p>
 </div>
 <!-- Guard 4 -->
 <div class="p-2 rounded bg-surface-container border border-outline-variant flex flex-col gap-1">
 <div class="flex items-center justify-between">
-<span class="font-bold text-primary font-mono-sm text-mono-sm">Alignment Checking</span>
+<span class="font-bold text-primary font-mono-sm text-mono-sm">Verificação de Alinhamento</span>
 <span class="text-[9px] px-1 bg-secondary/10 text-secondary rounded font-label-caps">STRICT u64/SIMD</span>
 </div>
 <p class="text-[11px] text-on-surface-variant font-mono-sm">
-            Ensures unaligned C buffers fault gracefully without triggering bus traps.
+            Garante que buffers C desalinhados falhem de forma segura sem disparar falhas de barramento.
           </p>
 </div>
 </div>
@@ -680,7 +680,7 @@
 </div>
 <div class="flex items-center justify-between text-[10px] text-outline">
 <span>Drift: <span class="text-primary">0.000 ppm</span></span>
-<span>Latency: <span class="text-primary">0.12 ms</span></span>
+<span>Latência: <span class="text-primary">0.12 ms</span></span>
 </div>
 </div>
 <!-- C99 Standalone -->
@@ -688,12 +688,12 @@
 <div class="flex items-center justify-between">
 <span class="text-on-surface font-semibold font-mono-sm">C99 Standalone</span>
 <span class="text-[10px] text-tertiary flex items-center gap-1">
-<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span> Zero-Copiar
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span> Zero-Copy
               </span>
 </div>
 <div class="flex items-center justify-between text-[10px] text-outline">
 <span>Overhead: <span class="text-primary">18.4 ns</span></span>
-<span>Latency: <span class="text-primary">0.04 ms</span></span>
+<span>Latência: <span class="text-primary">0.04 ms</span></span>
 </div>
 </div>
 <!-- Go cgo -->
@@ -706,7 +706,7 @@
 </div>
 <div class="flex items-center justify-between text-[10px] text-outline">
 <span>Assinaturas: <span class="text-primary">Verificado</span></span>
-<span>Stack: <span class="text-primary">Isolated</span></span>
+<span>Stack: <span class="text-primary">Isolado</span></span>
 </div>
 </div>
 </div>

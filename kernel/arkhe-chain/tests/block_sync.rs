@@ -5,6 +5,10 @@ mod common;
 
 use std::sync::Arc;
 
+use arkhe_chain::libp2p::{
+    self, identity, noise, request_response, tcp, yamux, Multiaddr, PeerId, StreamProtocol,
+    SwarmBuilder,
+};
 use arkhe_chain::{
     attest_configured, encode_tx_list, read_peer_file, read_status, run_operator, spawn_server,
     spawn_server_on, submit_precommit, submit_tx, sync_canonical, sync_configured, ChainError,
@@ -12,9 +16,6 @@ use arkhe_chain::{
 };
 use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use futures::StreamExt;
-use libp2p::{
-    identity, noise, request_response, tcp, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder,
-};
 use serde::{Deserialize, Serialize};
 
 const TS: u64 = 1_700_000_000;
@@ -8141,6 +8142,7 @@ struct VoteReply {
 }
 
 #[derive(libp2p::swarm::NetworkBehaviour)]
+#[behaviour(prelude = "arkhe_chain::libp2p::swarm::derive_prelude")]
 struct DropBehaviour {
     sync: request_response::cbor::Behaviour<SyncRequest, SyncResponse>,
     vote: request_response::cbor::Behaviour<VoteRequest, VoteReply>,
@@ -8216,6 +8218,7 @@ async fn listen_and_drop() -> (PeerId, Multiaddr, tokio::task::JoinHandle<()>) {
 }
 
 #[derive(libp2p::swarm::NetworkBehaviour)]
+#[behaviour(prelude = "arkhe_chain::libp2p::swarm::derive_prelude")]
 struct GenesisVoteBehaviour {
     sync: request_response::cbor::Behaviour<SyncRequest, SyncResponse>,
     vote: request_response::cbor::Behaviour<VoteRequest, VoteReply>,
@@ -8384,6 +8387,7 @@ async fn listen_and_hold() -> (PeerId, Multiaddr, tokio::task::JoinHandle<()>) {
 #[derive(Clone, Default)]
 struct GarbageCodec;
 
+#[async_trait::async_trait]
 impl libp2p::request_response::Codec for GarbageCodec {
     type Protocol = StreamProtocol;
     type Request = Vec<u8>;
@@ -8441,6 +8445,7 @@ impl libp2p::request_response::Codec for GarbageCodec {
 }
 
 #[derive(libp2p::swarm::NetworkBehaviour)]
+#[behaviour(prelude = "arkhe_chain::libp2p::swarm::derive_prelude")]
 struct GarbageBehaviour {
     sync: request_response::Behaviour<GarbageCodec>,
     vote: request_response::Behaviour<GarbageCodec>,

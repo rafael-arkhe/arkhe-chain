@@ -15,11 +15,18 @@ arkhe-p2p-guard = { path = "../arkhe-p2p-guard", features = ["libp2p"] }
 arkhe-consensus-core = { path = "../arkhe-consensus-core" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
-arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "04dacb30b9c805eff2fb01d84e96df1aac0ff392", features = ["ml-dsa-65"] }
+arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "934f8e423171fa5f884268a0bfdeed3be430bcae", features = ["ml-dsa-65"] }
 blake3.workspace = true
 blst = "0.3"
 futures = "0.3"
-libp2p = { version = "0.57", default-features = false, features = ["tokio", "tcp", "noise", "yamux", "macros", "request-response", "cbor"] }
+libp2p-connection-limits = "0.6"
+libp2p-core = "0.43"
+libp2p-identity = { version = "0.2", features = ["ed25519", "rand"] }
+libp2p-noise = "0.46"
+libp2p-request-response = { version = "0.29", features = ["cbor"] }
+libp2p-swarm = { version = "0.47", features = ["macros", "tokio"] }
+libp2p-tcp = { version = "0.44", features = ["tokio"] }
+libp2p-yamux = "0.47"
 native-tls = "0.2"
 reqwest.workspace = true
 serde.workspace = true
@@ -42,6 +49,5 @@ hex.workspace = true
 arkhe-kernel = { path = "../arkhe-kernel" }
 async-trait.workspace = true
 futures = "0.3"
-libp2p = { version = "0.57", default-features = false, features = ["tokio", "tcp", "noise", "yamux", "macros", "request-response", "cbor"] }
 serde.workspace = true
 tokio.workspace = true

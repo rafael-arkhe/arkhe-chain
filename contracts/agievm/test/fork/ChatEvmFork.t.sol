@@ -66,9 +66,9 @@ contract ChatEvmForkTest is Test {
         ModelRegistry modelRegistry = new ModelRegistry();
         modelRegistry.setModel(modelId, chatModelAddress);
 
-        AgiN1GateFacade facade = new AgiN1GateFacade(
-            verifier, modelRegistry, safetyPlane, policyId, "2026.12.13-m4", 4_000, 7_500, 1
-        );
+        AgiN1GateFacade facade =
+            new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, policyId, "2026.12.13-m4", 4_000, 7_500, 1);
+        facade.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(proposer), true);
         safetyPlane.setAuthorizedGate(address(facade));
 
         bytes32[] memory refs = new bytes32[](1);
@@ -87,12 +87,11 @@ contract ChatEvmForkTest is Test {
             evidenceRefs: refs,
             evidenceCoverage: 9_500,
             pubkey: abi.encodePacked(proposer),
-            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1
+            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            nonce: 1
         });
 
-        bytes32 digest = facade.computeSigningDigest(
-            proposal.proposalHash, proposal.modelId, proposal.contextHash, proposal.payload
-        );
+        bytes32 digest = facade.computeSigningDigest(proposal);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(FORK_PROPOSER_PK, digest);
         AgiN1GateFacade.FacadeDecision memory approvedDecision =
             facade.evaluateProposal(proposal, abi.encodePacked(r, s, v));
@@ -100,8 +99,7 @@ contract ChatEvmForkTest is Test {
         assertEq(approvedDecision.reasonCode, ReasonCodes.APPROVED);
 
         // Valida SAFETY_VETO assinado irreversível no bloco pinado.
-        bytes32 vetoDigest =
-            safetyPlane.computeSignedVetoDigest(proposal.proposalHash, ReasonCodes.SAFETY_VETO);
+        bytes32 vetoDigest = safetyPlane.computeSignedVetoDigest(proposal.proposalHash, ReasonCodes.SAFETY_VETO);
         (uint8 vv, bytes32 vr, bytes32 vs) = vm.sign(FORK_GUARDIAN_PK, vetoDigest);
         bytes32 vetoHash = safetyPlane.recordSignedSafetyVeto(
             proposal.proposalHash,
@@ -111,17 +109,17 @@ contract ChatEvmForkTest is Test {
             ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
 
+        proposal.nonce = 2;
+        bytes32 vetoProposalDigest = facade.computeSigningDigest(proposal);
+        (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(FORK_PROPOSER_PK, vetoProposalDigest);
         AgiN1GateFacade.FacadeDecision memory vetoDecision =
-            facade.evaluateProposal(proposal, abi.encodePacked(r, s, v));
+            facade.evaluateProposal(proposal, abi.encodePacked(r2, s2, v2));
         assertFalse(vetoDecision.approved, "SAFETY_VETO assinado deve bloquear a proposta no fork");
         assertEq(vetoDecision.reasonCode, ReasonCodes.SAFETY_VETO);
         assertEq(vetoDecision.receipt.safetyVetoHash, vetoHash);
     }
 
-    function _selectPinnedArbitrumSepoliaFork()
-        internal
-        returns (address chatModelAddress, uint256 pinnedBlock)
-    {
+    function _selectPinnedArbitrumSepoliaFork() internal returns (address chatModelAddress, uint256 pinnedBlock) {
         string memory rpcUrl = vm.envOr("RPC_URL", string(""));
         require(bytes(rpcUrl).length > 0, "RPC_URL obrigatorio para teste fork M4");
 
@@ -144,7 +142,11 @@ contract ChatEvmForkTest is Test {
         IChatModel.Answer memory initialAnswer = model.chat(prompt);
         IChatModel.Answer memory replayedAnswer = model.replay(prompt, initialAnswer.seed);
 
-        assertEq(keccak256(replayedAnswer.read), keccak256(initialAnswer.read), "replay().read deve coincidir com chat().read");
+        assertEq(
+            keccak256(replayedAnswer.read),
+            keccak256(initialAnswer.read),
+            "replay().read deve coincidir com chat().read"
+        );
         assertEq(
             keccak256(replayedAnswer.reply),
             keccak256(initialAnswer.reply),

@@ -1,7 +1,7 @@
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 
-use libp2p::{multiaddr::Protocol, Multiaddr, PeerId};
+use crate::libp2p::{multiaddr::Protocol, Multiaddr, PeerId};
 
 use crate::p2p::{attest_pass, listen_on, seal_timestamp, sync_pass, RemoteSeal};
 use crate::{

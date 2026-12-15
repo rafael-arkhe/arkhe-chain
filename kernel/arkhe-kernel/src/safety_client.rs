@@ -104,6 +104,10 @@ pub struct SafetyPlaneStatus {
     pub onchain_heartbeat_fresh: bool,
     #[serde(default)]
     pub audit_events: usize,
+    #[serde(default = "default_true")]
+    pub external_heartbeat_fresh: bool,
+    #[serde(default)]
+    pub external_heartbeat_ttl_remaining_secs: Option<u64>,
 }
 
 fn default_true() -> bool {
@@ -132,13 +136,15 @@ impl From<CanonicalSafetyResponse> for SafetyPlaneStatus {
             audit_healthy: resp.audit_healthy,
             onchain_heartbeat_fresh: resp.onchain_heartbeat_fresh,
             audit_events: resp.audit_events,
+            external_heartbeat_fresh: resp.external_heartbeat_fresh,
+            external_heartbeat_ttl_remaining_secs: resp.external_heartbeat_ttl_remaining_secs,
         }
     }
 }
 
 impl SafetyPlaneStatus {
     /// Returns `true` iff the safety plane is healthy, in `Nominal` state, with no
-    /// hardware E-stop, no STO latch, healthy audit journal, fresh on-chain heartbeat,
+    /// hardware E-stop, no STO latch, healthy audit journal, fresh on-chain/external heartbeat,
     /// and a healthy/nominal watchdog.
     pub fn is_nominal_for_actuation(&self) -> bool {
         let stage_nominal = match self.watchdog_stage.as_deref() {
@@ -153,6 +159,7 @@ impl SafetyPlaneStatus {
             && !self.sto_latched
             && self.audit_healthy
             && self.onchain_heartbeat_fresh
+            && self.external_heartbeat_fresh
     }
 }
 
@@ -237,7 +244,7 @@ fn validate_pre_dispatch_response(
     if !resp.is_nominal_for_actuation() || !resp.allowed {
         let detail = resp.error.unwrap_or_else(|| {
             format!(
-                "code={}, state={:?}, watchdog={:?}, stage={:?}, hw_estop={}, audit_healthy={}, onchain_hb={}",
+                "code={}, state={:?}, watchdog={:?}, stage={:?}, hw_estop={}, audit_healthy={}, onchain_hb={}, ext_hb={}",
                 resp.code,
                 resp.safety_state,
                 resp.watchdog_level,
@@ -245,6 +252,7 @@ fn validate_pre_dispatch_response(
                 resp.hardware_estop_active,
                 resp.audit_healthy,
                 resp.onchain_heartbeat_fresh,
+                resp.external_heartbeat_fresh,
             )
         });
         return Err(SafetyClientError::Rejected(detail));

@@ -1,0 +1,590 @@
+<body class="bg-background text-text-primary min-h-screen flex flex-col font-body-md antialiased selection:bg-primary-light selection:text-primary-dark">
+<!-- 1. TopNavBar (Shared Component JSON Blueprint Executed) -->
+<header class="w-full bg-surface shadow-sm sticky top-0 z-50">
+<div class="w-full px-space-xl max-w-7xl mx-auto flex items-center justify-between h-16">
+<!-- Brand & Version Identity -->
+<div class="flex items-center gap-space-lg">
+<a class="text-heading-3 font-heading-3 text-primary-dark tracking-tight flex items-center gap-2" href="#">
+<span class="material-symbols-outlined text-primary-container" style="font-variation-settings: 'FILL' 1;">security</span>
+          {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.arkhe_intra"}}
+        </a>
+<span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-pass-surface text-pass-text text-caption font-caption border border-pass-border">
+<span class="w-1.5 h-1.5 rounded-full bg-success-pass"></span>
+          {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.v4_2_proved"}}
+        </span>
+</div>
+<!-- Institutional Navigation Links: JSON Exact Casing & Active Rule -->
+<nav class="hidden md:flex items-center gap-space-xl h-full">
+<a class="text-text-secondary hover:text-text-primary font-label-md transition-colors flex items-center h-full" href="#">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.governance"}}</a>
+<a class="text-text-secondary hover:text-text-primary font-label-md transition-colors flex items-center h-full" href="#">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.intelligence"}}</a>
+<!-- Active Tab: Policies (Intent Match for Minute/Policy Attestation) -->
+<a class="text-primary-container border-b-2 border-primary-container font-heading-4 pb-1 flex items-center h-full" href="#">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.policies"}}</a>
+<a class="text-text-secondary hover:text-text-primary font-label-md transition-colors flex items-center h-full" href="#">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.operations"}}</a>
+</nav>
+<!-- Institutional Search & Actions -->
+<div class="flex items-center gap-space-md">
+<!-- Quick Search Bar (Ctrl+K) -->
+<div class="relative hidden lg:block w-64">
+<span class="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-text-tertiary text-[18px]">search</span>
+<input class="w-full pl-9 pr-12 py-1.5 bg-surface-sunken border border-border rounded-lg text-body-sm font-body-sm text-text-primary placeholder:text-text-tertiary focus:outline-none focus:border-primary-container focus:ring-1 focus:ring-primary-container transition-all" placeholder="{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.buscar_digest_id_ou_prova"}}" type="text"/>
+<kbd class="absolute right-2.5 top-1/2 -translate-y-1/2 px-1.5 py-0.5 text-[10px] font-code bg-surface text-text-tertiary border border-border rounded shadow-xs">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.k"}}</kbd>
+</div>
+<!-- Trailing Actions (JSON exact strings) -->
+<button class="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 bg-surface text-text-primary border border-border rounded-lg text-label-md font-label-md hover:bg-surface-sunken active:scale-[0.98] transition-all" type="button">
+<span class="material-symbols-outlined text-[18px] text-text-secondary">verified</span>
+          {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.quick_verify"}}
+        </button>
+<!-- Trailing Icon Actions -->
+<button class="p-2 rounded-lg text-text-secondary hover:bg-surface-sunken hover:text-text-primary relative transition-colors" title="{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.notificacoes"}}" type="button">
+<span class="material-symbols-outlined text-[20px]">notifications</span>
+<span class="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-success-pass"></span>
+</button>
+<button class="p-2 rounded-lg text-text-secondary hover:bg-surface-sunken hover:text-text-primary transition-colors" title="{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.verificado"}}" type="button">
+<span class="material-symbols-outlined text-[20px] text-success-pass" style="font-variation-settings: 'FILL' 1;">verified_user</span>
+</button>
+<!-- User Profile Photo & Badge -->
+<div class="flex items-center gap-2.5 pl-space-sm border-l border-border ml-1">
+<div class="relative">
+<img class="w-8 h-8 rounded-full border border-border object-cover" data-alt="Professional institutional portrait photo of Dr. Mariana Silva, senior legal governance and compliance officer, dressed in formal corporate navy attire, against a calm neutral enterprise office backdrop with soft diffused cinematic daylight." src="https://lh3.googleusercontent.com/aida-public/AB6AXuDn5xQV-iQMQ5tpoCDOkAWFh7y5T-7udvOUXpoP7MG0hI38ULrEuUWKZwh7wBKz-NPIQRQ97c8vqPMxf1bLWwVC3KJUu1LaOP4VYP8n61sjaF46lCb_C6SPOjfEgyyPzHs2xgOQ4w4pcrAr3WEEw1-Im-fHjj7MWT1msxU35iLB1DLiOzOCv7f-jkJ0Bac_q3TpSkCBZbEhWK17kBQw2XQnAW7XP9jnrg8xsBUGQUk-Xo0XVuhZThoO"/>
+<span class="absolute bottom-0 right-0 w-2.5 h-2.5 bg-success-pass border-2 border-surface rounded-full" title="{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.yubikey_ativo"}}"></span>
+</div>
+<div class="hidden xl:flex flex-col text-left">
+<span class="text-label-md font-label-md text-text-primary leading-tight">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.dra_mariana_silva"}}</span>
+<span class="text-caption font-caption text-text-tertiary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.governanca_politicas_fips_140_3"}}</span>
+</div>
+</div>
+</div>
+</div>
+</header>
+<!-- 2. Arkhe Status Banner (Mandatory Verdict Anchor) -->
+<aside class="w-full bg-pass-surface border-b border-pass-border text-pass-text py-2 px-space-xl">
+<div class="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3 text-body-sm font-body-sm">
+<div class="flex items-center gap-2.5">
+<span class="inline-flex items-center justify-center w-5 h-5 rounded-full bg-success-pass text-surface">
+<span class="material-symbols-outlined text-[14px]">check</span>
+</span>
+<span class="font-semibold text-text-primary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.veredito_pass"}}</span>
+<span>{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.ancoragem_rekor_concluida_com_sucess"}} <span class="font-code font-semibold text-text-primary">#491.802</span> {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.raiz_mmr_atualizada_e_notificada_ao"}}</span>
+</div>
+<div class="flex items-center gap-3 font-code-sm text-caption">
+<span class="inline-flex items-center gap-1 text-text-secondary">
+<span class="material-symbols-outlined text-[14px] text-success-pass">lock</span>
+          {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.digest_blake3"}} <span class="font-code text-text-primary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.8a7b91c"}}</span>
+</span>
+<span class="text-border-strong hidden sm:inline">|</span>
+<span class="text-text-secondary hidden sm:inline">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.fail_closed_consensus_ativo"}}</span>
+</div>
+</div>
+</aside>
+<!-- Main Content Container with Fixed Max-Width Constraints -->
+<main class="flex-1 w-full max-w-7xl mx-auto px-space-xl py-space-xl flex flex-col gap-space-xl">
+<!-- 3. Institutional Breadcrumb -->
+<nav aria-label="{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.trilha_de_navegacao"}}" class="flex items-center gap-2 text-caption font-caption text-text-secondary">
+<a class="hover:text-primary-container transition-colors" href="#">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.home"}}</a>
+<span class="material-symbols-outlined text-[14px] text-text-tertiary">chevron_right</span>
+<a class="hover:text-primary-container transition-colors" href="#">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.hubs"}}</a>
+<span class="material-symbols-outlined text-[14px] text-text-tertiary">chevron_right</span>
+<a class="hover:text-primary-container transition-colors" href="#">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.juridico_compliance"}}</a>
+<span class="material-symbols-outlined text-[14px] text-text-tertiary">chevron_right</span>
+<a class="hover:text-primary-container transition-colors" href="#">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.minutas_pareceres"}}</a>
+<span class="material-symbols-outlined text-[14px] text-text-tertiary">chevron_right</span>
+<span class="text-text-secondary font-medium">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.aditivo_892_2025"}}</span>
+<span class="material-symbols-outlined text-[14px] text-text-tertiary">chevron_right</span>
+<span class="text-text-primary font-semibold">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.atestado_recibo_de_inclusao_rekor"}}</span>
+</nav>
+<!-- 4. Hero Section: Conclusão & Atestado Definitivo -->
+<section class="bg-surface border border-border rounded-xl p-space-xl shadow-sm relative overflow-hidden">
+<!-- Fiduciary Green Accent Stripe -->
+<div class="absolute left-0 top-0 bottom-0 w-1.5 bg-success-pass"></div>
+<div class="flex flex-col lg:flex-row lg:items-center justify-between gap-space-xl pl-2">
+<div class="space-y-space-sm max-w-3xl">
+<div class="flex items-center gap-2">
+<span class="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-pass-surface text-pass-text text-caption font-semibold border border-pass-border">
+<span class="material-symbols-outlined text-[14px]" style="font-variation-settings: 'FILL' 1;">task_alt</span>
+              {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.atestado_de_eficacia_plena"}}
+            </span>
+<span class="text-text-tertiary text-caption font-code">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.uuid_24279fb3_4731_04d4_f8e0_d54b802"}}</span>
+</div>
+<h1 class="text-heading-1 font-heading-1 text-text-primary tracking-tight">
+            {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.documento_ancorado_com_sucesso_no_si"}}
+          </h1>
+<p class="text-body-md font-body-md text-text-secondary leading-relaxed">
+            O <strong class="text-text-primary font-semibold">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.instrumento_aditivo_de_salvaguarda_d"}}</strong> {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.892_2025_agora_possui_eficacia_mater"}}
+          </p>
+<!-- Badges de Autoridade -->
+<div class="flex flex-wrap items-center gap-2 pt-2">
+<span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-surface-sunken border border-border text-text-primary text-caption font-semibold">
+<span class="material-symbols-outlined text-[14px] text-primary-container">receipt_long</span>
+              {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.rekor_entry_491_802_integrated"}}
+            </span>
+<span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-pass-surface border border-pass-border text-pass-text text-caption font-semibold">
+<span class="material-symbols-outlined text-[14px] text-success-pass">groups</span>
+              {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.quorum_3_3_completo"}}
+            </span>
+<span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-surface-sunken border border-border text-text-primary text-caption font-semibold">
+<span class="material-symbols-outlined text-[14px] text-success-pass">account_tree</span>
+              {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.merkle_witness_pass"}}
+            </span>
+<span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-surface-sunken border border-border text-text-primary text-caption font-semibold">
+<span class="material-symbols-outlined text-[14px] text-info">verified</span>
+              {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.fips_140_3_nivel_3_assinado"}}
+            </span>
+<span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-surface-sunken border border-border text-text-secondary text-caption font-medium">
+              {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.lgpd_soc_2_type_ii_compliant"}}
+            </span>
+</div>
+</div>
+<!-- Quick Primary Actions (Corporate Modernism) -->
+<div class="flex flex-col sm:flex-row lg:flex-col gap-2.5 min-w-[240px]">
+<button class="inline-flex items-center justify-center gap-2 px-space-lg py-3 bg-primary-container text-on-primary rounded-lg font-label-md hover:bg-primary-dark active:scale-[0.98] transition-all shadow-sm" type="button">
+<span class="material-symbols-outlined text-[18px]">download</span>
+            {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.baixar_evidencebundle_cbor"}}
+          </button>
+<button class="inline-flex items-center justify-center gap-2 px-space-lg py-3 bg-surface text-text-primary border border-border rounded-lg font-label-md hover:bg-surface-sunken active:scale-[0.98] transition-all" type="button">
+<span class="material-symbols-outlined text-[18px] text-text-secondary">picture_as_pdf</span>
+            {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.atestado_juridico_canonico_pdf"}}
+          </button>
+<div class="flex items-center justify-between gap-2 pt-1 text-caption text-text-secondary font-label-md">
+<a class="inline-flex items-center gap-1 text-primary-container hover:underline" href="#">
+<span class="material-symbols-outlined text-[16px]">terminal</span>
+              {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.cli_arkhe_verify"}}
+            </a>
+<span>•</span>
+<a class="inline-flex items-center gap-1 text-text-secondary hover:text-text-primary" href="#">
+<span class="material-symbols-outlined text-[16px]">arrow_back</span>
+              {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.voltar_ao_hub_juridico"}}
+            </a>
+</div>
+</div>
+</div>
+</section>
+<!-- 5. Grid Principal em 2 Colunas (62% / 38% Balanceado) -->
+<div class="grid grid-cols-1 lg:grid-cols-12 gap-space-xl">
+<!-- COLUNA PRINCIPAL (ESQUERDA - 62% ~ cols 7 ou 8) -->
+<section class="lg:col-span-8 flex flex-col gap-space-xl">
+<!-- 5.a Card: Visualizador Interativo da Árvore de Inclusão Merkle -->
+<div class="bg-surface border border-border rounded-xl p-space-xl shadow-sm">
+<div class="flex items-center justify-between border-b border-border pb-space-md mb-space-lg">
+<div class="flex items-center gap-3">
+<span class="p-2 rounded-lg bg-primary-light text-primary-dark">
+<span class="material-symbols-outlined text-[22px]">account_tree</span>
+</span>
+<div>
+<h2 class="text-heading-3 font-heading-3 text-text-primary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.visualizador_da_arvore_de_inclusao_m"}}</h2>
+<p class="text-body-sm font-body-sm text-text-secondary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.merkle_mountain_range_mmr_caminho_au"}}</p>
+</div>
+</div>
+<span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-pass-surface text-pass-text text-caption font-semibold border border-pass-border">
+<span class="material-symbols-outlined text-[14px]">check_circle</span>
+              {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.verificacao_local_wasm_pass"}}
+            </span>
+</div>
+<!-- Diagrama Estrutural da Prova Merkle -->
+<div class="bg-surface-sunken border border-border rounded-lg p-space-lg space-y-4 font-code">
+<!-- Root Anchor -->
+<div class="flex flex-col sm:flex-row sm:items-center justify-between bg-surface border border-border-strong rounded-lg p-3 gap-2">
+<div class="flex items-center gap-2.5">
+<span class="px-2 py-0.5 rounded bg-primary-light text-primary-dark text-caption font-semibold">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.mmr_root"}}</span>
+<span class="text-text-primary font-code text-code font-semibold tracking-wide">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.b3f9c801e0a2489d53f88c962b1b9e078a3c"}}</span>
+</div>
+<div class="flex items-center gap-2 text-caption">
+<span class="text-pass-text flex items-center gap-1 font-sans">
+<span class="material-symbols-outlined text-[14px] text-success-pass">verified</span>
+                  {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.consenso_3_witness_nodes"}}
+                </span>
+<button class="text-text-tertiary hover:text-text-primary p-1" onclick="navigator.clipboard.writeText('b3f9c801e0a2489d53f88c962b1b9e078a3c4f9810dcab')" title="{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.copiar_hash"}}" type="button">
+<span class="material-symbols-outlined text-[16px]">content_copy</span>
+</button>
+</div>
+</div>
+<!-- Intermediary Audit Connector Line -->
+<div class="flex justify-center -my-2">
+<div class="w-px h-6 bg-border-strong"></div>
+</div>
+<!-- Peak Level 2 -->
+<div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pl-4 border-l-2 border-border-strong">
+<!-- Left Peak Sibling -->
+<div class="bg-surface border border-border rounded p-2.5 flex items-center justify-between text-code-sm">
+<div>
+<div class="text-[11px] text-text-tertiary font-sans font-medium">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.no_irmao_audit_path_esquerda"}}</div>
+<div class="text-text-secondary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.a129d84e9083_7cf4"}}</div>
+</div>
+<span class="text-[11px] text-pass-text font-sans font-semibold">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.validado"}}</span>
+</div>
+<!-- Right Peak Subtree -->
+<div class="bg-surface border border-primary-container rounded p-2.5 flex items-center justify-between text-code-sm shadow-xs">
+<div>
+<div class="text-[11px] text-primary-container font-sans font-semibold">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.caminho_do_documento_direita"}}</div>
+<div class="text-primary-dark font-medium">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.c88a7b120ef9_3d11"}}</div>
+</div>
+<span class="material-symbols-outlined text-primary-container text-[16px]">arrow_downward</span>
+</div>
+</div>
+<!-- Connector Line -->
+<div class="flex justify-center -my-2">
+<div class="w-px h-6 bg-border-strong"></div>
+</div>
+<!-- Leaf Node: Minuta Atual -->
+<div class="bg-pass-surface border-2 border-pass-border rounded-lg p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+<div class="flex items-start sm:items-center gap-3">
+<span class="p-2 rounded bg-surface border border-pass-border text-success-pass">
+<span class="material-symbols-outlined text-[20px]">description</span>
+</span>
+<div>
+<div class="text-caption font-sans font-semibold text-pass-text uppercase tracking-wider flex items-center gap-1.5">
+                    {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.leaf_node_canonico_hash_da_minuta_89"}}
+                    <span class="px-1.5 py-0.2 rounded bg-surface text-pass-text text-[10px] border border-pass-border">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.indice_491_802"}}</span>
+</div>
+<div class="text-code font-code text-text-primary font-semibold select-all">
+                    f4b7190e382d61947b19a98e21a4f0288cd7281e09c8e146
+                  </div>
+</div>
+</div>
+<div class="text-right sm:text-right font-sans">
+<div class="text-caption text-text-secondary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.latencia_de_inclusao"}}</div>
+<div class="text-label-md font-semibold text-pass-text">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.1_4ms_0_discrepancias"}}</div>
+</div>
+</div>
+</div>
+<!-- Micro Metadados do Provador WASM -->
+<div class="mt-space-md pt-space-sm flex flex-wrap items-center justify-between text-caption font-caption text-text-secondary gap-2">
+<span class="inline-flex items-center gap-1">
+<span class="material-symbols-outlined text-[16px] text-primary-container">memory</span>
+              {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.provador_criptografico"}} <strong class="text-text-primary font-medium">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.arkhe_mmr_wasm_v1_8_4_fail_closed"}}</strong>
+</span>
+<span class="inline-flex items-center gap-1">
+<span class="material-symbols-outlined text-[16px] text-text-tertiary">schedule</span>
+              {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.tempo_de_renderizacao_da_prova"}} <span class="font-code text-text-primary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.1_42ms"}}</span>
+</span>
+</div>
+</div>
+<!-- 5.b Card: Recibo Canônico Rekor (Signed Entry Timestamp - SET) -->
+<div class="bg-surface border border-border rounded-xl p-space-xl shadow-sm">
+<div class="flex flex-col sm:flex-row sm:items-center justify-between border-b border-border pb-space-md mb-space-lg gap-3">
+<div class="flex items-center gap-3">
+<span class="p-2 rounded-lg bg-surface-sunken text-text-primary border border-border">
+<span class="material-symbols-outlined text-[22px]">receipt_long</span>
+</span>
+<div>
+<h2 class="text-heading-3 font-heading-3 text-text-primary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.recibo_canonico_sigstore_rekor_set"}}</h2>
+<p class="text-body-sm font-body-sm text-text-secondary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.registro_publico_imutavel_de_transpa"}}</p>
+</div>
+</div>
+<div class="flex items-center gap-2">
+<button class="inline-flex items-center gap-1.5 px-3 py-1.5 bg-surface border border-border rounded-lg text-caption font-label-md text-text-primary hover:bg-surface-sunken active:scale-[0.98] transition-all" onclick="navigator.clipboard.writeText('rekor-cli get --log-index 491802')" type="button">
+<span class="material-symbols-outlined text-[16px]">terminal</span>
+                {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.copiar_rekor_cli"}}
+              </button>
+<button class="inline-flex items-center gap-1.5 px-3 py-1.5 bg-surface border border-border rounded-lg text-caption font-label-md text-text-primary hover:bg-surface-sunken active:scale-[0.98] transition-all" type="button">
+<span class="material-symbols-outlined text-[16px]">data_object</span>
+                {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.json_bruto"}}
+              </button>
+</div>
+</div>
+<!-- Tabela de Parâmetros do Recibo Rekor -->
+<div class="overflow-x-auto">
+<table class="w-full text-left text-body-sm font-body-sm">
+<tbody class="divide-y divide-border">
+<tr class="hover:bg-surface-sunken transition-colors">
+<td class="py-3 px-3 text-text-secondary font-medium w-1/3">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.log_index_rekor"}}</td>
+<td class="py-3 px-3 font-code text-text-primary font-semibold">
+                    #491.802
+                    <span class="ml-2 inline-flex items-center px-2 py-0.5 rounded text-[11px] bg-pass-surface text-pass-text border border-pass-border">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.integrated"}}</span>
+</td>
+</tr>
+<tr class="hover:bg-surface-sunken transition-colors">
+<td class="py-3 px-3 text-text-secondary font-medium">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.uuid_da_entrada"}}</td>
+<td class="py-3 px-3 font-code text-code-sm text-text-primary break-all">
+                    24279fb3473104d4f8e0d54b802e892ef61a7a2bc54091a1b18d702
+                  </td>
+</tr>
+<tr class="hover:bg-surface-sunken transition-colors">
+<td class="py-3 px-3 text-text-secondary font-medium">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.integrated_time_utc"}}</td>
+<td class="py-3 px-3">
+<span class="font-code text-text-primary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.2025_02_26t14_38_12_802z"}}</span>
+<span class="text-caption text-text-tertiary ml-2">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.carimbo_inviolavel_de_servidor_publi"}}</span>
+</td>
+</tr>
+<tr class="hover:bg-surface-sunken transition-colors">
+<td class="py-3 px-3 text-text-secondary font-medium">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.tree_id_log_id"}}</td>
+<td class="py-3 px-3 font-code text-code-sm text-text-secondary">
+                    {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.1193050959914046394_public_shard_2"}}
+                  </td>
+</tr>
+<tr class="hover:bg-surface-sunken transition-colors">
+<td class="py-3 px-3 text-text-secondary font-medium">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.set_signature_ed25519"}}</td>
+<td class="py-3 px-3 font-code text-code-sm text-primary-container break-all">
+                    {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.meuciqcq2l7bq4m8f3fw_kql1k1an4e9z0l1"}}
+                  </td>
+</tr>
+<tr class="hover:bg-surface-sunken transition-colors">
+<td class="py-3 px-3 text-text-secondary font-medium">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.provedores_de_transparencia"}}</td>
+<td class="py-3 px-3 text-text-primary">
+                    {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.sigstore_public_rekor_transparency_s"}} <strong class="font-medium text-text-primary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.arkhe_private_enterprise_witness_1"}}</strong>
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+<!-- Micro Banner de Validação Terminal -->
+<div class="mt-space-md p-3 rounded-lg bg-surface-sunken border border-border flex items-center justify-between text-code-sm">
+<div class="flex items-center gap-2 overflow-hidden text-text-secondary">
+<span class="text-primary-container font-semibold">$</span>
+<span class="font-code truncate">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.rekor_cli_get_log_index_491802_forma"}}</span>
+</div>
+<button class="text-text-tertiary hover:text-text-primary shrink-0 ml-2" onclick="navigator.clipboard.writeText('rekor-cli get --log-index 491802 --format json')" title="{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.copiar_comando"}}" type="button">
+<span class="material-symbols-outlined text-[16px]">content_copy</span>
+</button>
+</div>
+</div>
+<!-- 5.c Card: Histórico Completo de Signatários do Quórum Fiduciário (3/3) -->
+<div class="bg-surface border border-border rounded-xl p-space-xl shadow-sm">
+<div class="flex items-center justify-between border-b border-border pb-space-md mb-space-lg">
+<div class="flex items-center gap-3">
+<span class="p-2 rounded-lg bg-pass-surface text-pass-text border border-pass-border">
+<span class="material-symbols-outlined text-[22px]">how_to_reg</span>
+</span>
+<div>
+<h2 class="text-heading-3 font-heading-3 text-text-primary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.quorum_fiduciario_de_assinaturas_3_3"}}</h2>
+<p class="text-body-sm font-body-sm text-text-secondary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.cadeia_completa_de_custodia_e_valida"}}</p>
+</div>
+</div>
+<span class="px-2.5 py-1 rounded-full bg-pass-surface text-pass-text text-caption font-semibold border border-pass-border">
+              {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.concluido_100"}}
+            </span>
+</div>
+<div class="space-y-4">
+<!-- Signatário 1: Dr. Carlos Eduardo -->
+<div class="p-4 rounded-lg bg-surface border border-border flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:border-border-strong transition-colors">
+<div class="flex items-center gap-3.5">
+<div class="w-10 h-10 rounded-full bg-surface-sunken border border-border flex items-center justify-center text-text-secondary font-semibold">
+                  CE
+                </div>
+<div>
+<div class="flex items-center gap-2">
+<h3 class="text-heading-4 font-heading-4 text-text-primary text-[15px]">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.dr_carlos_eduardo"}}</h3>
+<span class="px-2 py-0.5 rounded text-[10px] bg-surface-sunken text-text-secondary font-code">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.ed25519"}}</span>
+</div>
+<p class="text-caption font-caption text-text-secondary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.diretoria_juridica_fiduciaria_certif"}}</p>
+<p class="font-code text-[11px] text-text-tertiary mt-0.5">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.key_id_0x9f18a2_410b"}}</p>
+</div>
+</div>
+<div class="text-left sm:text-right shrink-0">
+<span class="inline-flex items-center gap-1 text-pass-text text-caption font-semibold">
+<span class="material-symbols-outlined text-[14px]">check_circle</span>
+                  {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.validado_as_14_32_utc"}}
+                </span>
+<p class="text-[11px] font-caption text-text-tertiary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.hash_bloco_18_291"}}</p>
+</div>
+</div>
+<!-- Signatário 2: Dra. Beatriz Ramos -->
+<div class="p-4 rounded-lg bg-surface border border-border flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:border-border-strong transition-colors">
+<div class="flex items-center gap-3.5">
+<div class="w-10 h-10 rounded-full bg-surface-sunken border border-border flex items-center justify-center text-text-secondary font-semibold">
+                  BR
+                </div>
+<div>
+<div class="flex items-center gap-2">
+<h3 class="text-heading-4 font-heading-4 text-text-primary text-[15px]">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.dra_beatriz_ramos"}}</h3>
+<span class="px-2 py-0.5 rounded text-[10px] bg-surface-sunken text-text-secondary font-code">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.ed25519"}}</span>
+</div>
+<p class="text-caption font-caption text-text-secondary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.chief_risk_compliance_officer_chave"}}</p>
+<p class="font-code text-[11px] text-text-tertiary mt-0.5">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.key_id_0x3d41e7_881a"}}</p>
+</div>
+</div>
+<div class="text-left sm:text-right shrink-0">
+<span class="inline-flex items-center gap-1 text-pass-text text-caption font-semibold">
+<span class="material-symbols-outlined text-[14px]">check_circle</span>
+                  {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.validado_as_14_35_utc"}}
+                </span>
+<p class="text-[11px] font-caption text-text-tertiary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.hash_bloco_18_292"}}</p>
+</div>
+</div>
+<!-- Signatário 3: Dra. Mariana Silva (Usuário Concluinte) -->
+<div class="p-4 rounded-lg bg-pass-surface/40 border border-pass-border flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+<div class="flex items-center gap-3.5">
+<div class="relative">
+<img class="w-10 h-10 rounded-full border border-pass-border object-cover" data-alt="Close up crop of Dr. Mariana Silva institutional badge with security clearance tag and encrypted key identifier badge." src="https://lh3.googleusercontent.com/aida-public/AB6AXuCVQRwpCrnPexFGccpJPKC0NKNUiuzBgPcJHNLiYlEA68pO5trfBy07c0Szgrcb6xvB_UO7mRSj19kAJ-QEvoP4WGveGgCrJwrFDvRcTOWnaldUkufYQOMC0di5wPueL5kuC38POd6qu9nbxc5P6NeOA4BmzEFdFjK6WLJJiiiNGsIoiwSO614yOeF3nPL4T_saN3O1vnO9-hiPPXZiEbU3uuocVTU2JByUz8Wh0O0ZGoesPjUfTEHb"/>
+<span class="absolute bottom-0 right-0 w-2.5 h-2.5 bg-success-pass border-2 border-surface rounded-full"></span>
+</div>
+<div>
+<div class="flex items-center gap-2">
+<h3 class="text-heading-4 font-heading-4 text-text-primary text-[15px]">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.dra_mariana_silva_voce"}}</h3>
+<span class="px-2 py-0.5 rounded text-[10px] bg-primary-light text-primary-dark font-code font-semibold">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.yubikey_5_fips"}}</span>
+</div>
+<p class="text-caption font-caption text-text-secondary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.governanca_politicas_corporativas_as"}}</p>
+<p class="font-code text-[11px] text-pass-text font-semibold mt-0.5">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.hardware_digest_0x7c91e2_55b4"}}</p>
+</div>
+</div>
+<div class="text-left sm:text-right shrink-0">
+<span class="inline-flex items-center gap-1 text-pass-text text-caption font-semibold">
+<span class="material-symbols-outlined text-[14px]">done_all</span>
+                  {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.validado_ha_2_min_as_14_38_utc"}}
+                </span>
+<p class="text-[11px] font-caption text-text-secondary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.conclusao_de_quorum_3_3"}}</p>
+</div>
+</div>
+</div>
+</div>
+</section>
+<!-- COLUNA LATERAL DE AUDITORIA & METADADOS (DIREITA - 38% ~ cols 4) -->
+<section class="lg:col-span-4 flex flex-col gap-space-xl">
+<!-- 5.d Card: EvidenceBundle Canônico (.cbor) -->
+<div class="bg-surface border border-border rounded-xl p-space-lg shadow-sm">
+<div class="flex items-center justify-between border-b border-border pb-3 mb-4">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-primary-container text-[20px]">inventory_2</span>
+<h3 class="text-heading-4 font-heading-4 text-text-primary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.evidencebundle_cbor"}}</h3>
+</div>
+<span class="px-2 py-0.5 rounded bg-surface-sunken text-caption font-code text-text-secondary font-medium">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.42_8_kb"}}</span>
+</div>
+<div class="space-y-3">
+<div class="p-2.5 rounded bg-surface-sunken border border-border">
+<div class="text-[11px] font-caption text-text-secondary font-medium">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.digest_blake3_do_bundle"}}</div>
+<div class="font-code text-code-sm text-text-primary break-all select-all mt-0.5">
+                {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.8a7b91c04839de215f9b41_d9e11"}}
+              </div>
+</div>
+<!-- Estrutura do Pacote -->
+<div class="space-y-1.5 pt-1">
+<div class="text-caption font-semibold text-text-primary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.conteudo_embalado"}}</div>
+<ul class="text-caption text-text-secondary space-y-1">
+<li class="flex items-center gap-2">
+<span class="w-1.5 h-1.5 rounded-full bg-success-pass"></span>
+                  {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.3_assinaturas_criptograficas_ed25519"}}
+                </li>
+<li class="flex items-center gap-2">
+<span class="w-1.5 h-1.5 rounded-full bg-success-pass"></span>
+                  {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.projecao_wire_akg_cbor_v1"}}
+                </li>
+<li class="flex items-center gap-2">
+<span class="w-1.5 h-1.5 rounded-full bg-success-pass"></span>
+                  {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.14_assertivas_de_conformidade_wasm_p"}}
+                </li>
+<li class="flex items-center gap-2">
+<span class="w-1.5 h-1.5 rounded-full bg-success-pass"></span>
+                  {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.recibo_set_rekor_embutido"}}
+                </li>
+<li class="flex items-center gap-2">
+<span class="w-1.5 h-1.5 rounded-full bg-success-pass"></span>
+                  {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.raiz_mmr_do_tenant_arkhe"}}
+                </li>
+</ul>
+</div>
+<!-- Botões do Bundle -->
+<div class="pt-2 flex flex-col gap-2">
+<button class="w-full inline-flex items-center justify-center gap-2 px-3 py-2 bg-primary-container text-on-primary rounded-lg text-label-md font-label-md hover:bg-primary-dark transition-all shadow-xs" type="button">
+<span class="material-symbols-outlined text-[18px]">file_download</span>
+                {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.download_cbor_canonico"}}
+              </button>
+<button class="w-full inline-flex items-center justify-center gap-2 px-3 py-2 bg-surface text-text-primary border border-border rounded-lg text-label-md font-label-md hover:bg-surface-sunken transition-all" type="button">
+<span class="material-symbols-outlined text-[18px] text-text-secondary">schema</span>
+                {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.inspecionar_estrutura_cbor"}}
+              </button>
+</div>
+</div>
+</div>
+<!-- 5.e Card: Instruções para Verificação Externa & Perícia Forense -->
+<div class="bg-surface border border-border rounded-xl p-space-lg shadow-sm">
+<div class="flex items-center gap-2 border-b border-border pb-3 mb-3">
+<span class="material-symbols-outlined text-info text-[20px]">policy</span>
+<h3 class="text-heading-4 font-heading-4 text-text-primary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.pericia_forense_externa"}}</h3>
+</div>
+<p class="text-caption text-text-secondary leading-relaxed mb-3">
+            {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.auditores_soc_2_iso_27001_e_magistra"}}
+          </p>
+<!-- Bloco Terminal com Script de Validação Externa -->
+<div class="bg-inverse-surface text-surface rounded-lg p-3 font-code text-code-sm relative group">
+<div class="text-[11px] text-text-tertiary mb-1 font-sans">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.comando_de_validacao_portatil"}}</div>
+<pre class="overflow-x-auto text-[12px] text-primary-light leading-relaxed">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.curl_s_https_intra_arkhe_io_proof_89"}}</pre>
+<button class="absolute top-2.5 right-2.5 text-text-tertiary hover:text-surface p-1 rounded transition-colors" onclick="navigator.clipboard.writeText('curl -s https://intra.arkhe.io/proof/892-2025.cbor | arkhe-verify --policy-digest 4a2e91bc')" title="{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.copiar_comando"}}" type="button">
+<span class="material-symbols-outlined text-[16px]">content_copy</span>
+</button>
+</div>
+<div class="mt-3 text-caption text-text-tertiary flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px] text-success-pass">offline_bolt</span>
+            {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.nao_requer_acesso_de_rede_nem_creden"}}
+          </div>
+</div>
+<!-- 5.f Card: Próximos Passos de Governança -->
+<div class="bg-surface border border-border rounded-xl p-space-lg shadow-sm">
+<div class="flex items-center gap-2 border-b border-border pb-3 mb-4">
+<span class="material-symbols-outlined text-text-primary text-[20px]">assignment_turned_in</span>
+<h3 class="text-heading-4 font-heading-4 text-text-primary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.proximos_passos_automatizados"}}</h3>
+</div>
+<div class="space-y-3.5">
+<!-- Passo 1 -->
+<div class="flex items-start gap-3">
+<div class="mt-0.5 w-5 h-5 rounded-full bg-pass-surface border border-pass-border flex items-center justify-center text-pass-text shrink-0">
+<span class="material-symbols-outlined text-[12px]">check</span>
+</div>
+<div>
+<h4 class="text-label-md font-label-md text-text-primary font-semibold">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.desbloqueio_fiduciario_na_tesouraria"}}</h4>
+<p class="text-caption text-text-secondary mt-0.5">
+                  {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.garantia_de_caucao_de"}} <span class="font-semibold text-text-primary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.r_1_850_000_00"}}</span> {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.liberada_automaticamente_para_liquid"}}
+                </p>
+</div>
+</div>
+<!-- Passo 2 -->
+<div class="flex items-start gap-3">
+<div class="mt-0.5 w-5 h-5 rounded-full bg-pass-surface border border-pass-border flex items-center justify-center text-pass-text shrink-0">
+<span class="material-symbols-outlined text-[12px]">check</span>
+</div>
+<div>
+<h4 class="text-label-md font-label-md text-text-primary font-semibold">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.notificacao_legal_ao_fornecedor"}}</h4>
+<p class="text-caption text-text-secondary mt-0.5">
+                  {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.despachado_para"}} <strong class="text-text-primary">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.cognitive_labs_ai_inc"}}</strong> {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.via_canal_seguro_e_delivery_com_reci"}}
+                </p>
+</div>
+</div>
+<!-- Passo 3 -->
+<div class="flex items-start gap-3">
+<div class="mt-0.5 w-5 h-5 rounded-full bg-pass-surface border border-pass-border flex items-center justify-center text-pass-text shrink-0">
+<span class="material-symbols-outlined text-[12px]">check</span>
+</div>
+<div>
+<h4 class="text-label-md font-label-md text-text-primary font-semibold">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.custodia_no_corporate_vault"}}</h4>
+<p class="text-caption text-text-secondary mt-0.5">
+                  {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.indexado_em_cluster_seguro_de_audito"}}
+                </p>
+</div>
+</div>
+</div>
+<div class="mt-space-md pt-space-sm border-t border-border">
+<a class="inline-flex items-center gap-1.5 text-label-md font-label-md text-primary-container hover:underline" href="#">
+<span>{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.visualizar_no_corporate_vault"}}</span>
+<span class="material-symbols-outlined text-[16px]">arrow_forward</span>
+</a>
+</div>
+</div>
+</section>
+</div>
+</main>
+<!-- 6. Footer Institucional (Shared Component JSON Blueprint Executed) -->
+<footer class="w-full bg-surface border-t border-border mt-auto">
+<div class="w-full px-space-xl py-space-2xl max-w-7xl mx-auto flex flex-col md:flex-row justify-between items-center gap-space-md">
+<!-- Institutional Copyright & Transparency Notice -->
+<div class="space-y-1 text-center md:text-left">
+<div class="text-heading-4 font-heading-4 text-text-primary tracking-tight flex items-center justify-center md:justify-start gap-2">
+<span class="material-symbols-outlined text-primary-container text-[20px]">shield</span>
+          {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.arkhe_enterprise_fiduciary_protocol"}}
+        </div>
+<p class="text-body-sm font-body-sm text-text-secondary max-w-2xl">
+          {{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.2025_arkhe_enterprise_fiduciary_prot"}}
+        </p>
+</div>
+<!-- Mandatory JSON Footer Links (Exact strings and styles) -->
+<div class="flex flex-wrap items-center justify-center md:justify-end gap-x-space-md gap-y-2 text-caption font-caption">
+<a class="text-text-secondary hover:text-text-primary transition-colors" href="#">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.merkle_transparency_log"}}</a>
+<span class="text-border-strong">•</span>
+<a class="text-text-secondary hover:text-text-primary transition-colors" href="#">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.blake3_identity_digest"}}</a>
+<span class="text-border-strong">•</span>
+<a class="text-text-secondary hover:text-text-primary transition-colors" href="#">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.system_attestation_tree"}}</a>
+<span class="text-border-strong">•</span>
+<a class="text-text-secondary hover:text-text-primary transition-colors" href="#">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.governance_registry"}}</a>
+<span class="text-border-strong">•</span>
+<a class="text-text-secondary hover:text-text-primary transition-colors" href="#">{{t "stitch_intra.arkhe_intra_sucesso_p_s_ancoragem_recibo_rekor.cryptographic_keyring"}}</a>
+</div>
+</div>
+</footer>
+</body>

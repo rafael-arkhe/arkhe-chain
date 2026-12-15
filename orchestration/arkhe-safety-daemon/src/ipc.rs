@@ -109,8 +109,18 @@ pub enum SafetyIpcCommand {
         scope: String,
         now: u64,
     },
+    SyncExternalHeartbeat {
+        juno_height: u64,
+        juno_timestamp: u64,
+        ttl_secs: u64,
+        proof_hash: String,
+    },
     Status,
     Health,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +149,10 @@ pub struct SafetyIpcResponse {
     pub pinned_cpu: Option<usize>,
     pub peer_uid: Option<u32>,
     pub audit_events: usize,
+    #[serde(default = "default_true")]
+    pub external_heartbeat_fresh: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_heartbeat_ttl_remaining_secs: Option<u64>,
     pub command_evaluation: Option<CommandEvaluation>,
     pub active_stop_telemetry: Option<ActiveStopTelemetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -146,10 +160,6 @@ pub struct SafetyIpcResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<SignedSafetyReceipt>,
     pub error: Option<String>,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,6 +203,9 @@ struct SafetyPlaneInner {
     onchain_ttl_deadline_ns: Option<u64>,
     onchain_heartbeat_fresh: bool,
     onchain_expiry_escalated: bool,
+    external_heartbeat_enforced: bool,
+    external_heartbeat_last_height: u64,
+    external_heartbeat_deadline_ns: Option<u64>,
 }
 
 /// Lock-minimal, zero-blocking-disk-I/O unified safety plane engine.
@@ -256,6 +269,9 @@ impl SafetyPlaneEngine {
                 onchain_ttl_deadline_ns: None,
                 onchain_heartbeat_fresh: true,
                 onchain_expiry_escalated: false,
+                external_heartbeat_enforced: false,
+                external_heartbeat_last_height: 0,
+                external_heartbeat_deadline_ns: None,
             }),
         }
     }
@@ -430,6 +446,23 @@ impl SafetyPlaneEngine {
             .map(|deadline| deadline.saturating_sub(now_ns) / 1_000_000)
     }
 
+    fn external_heartbeat_snapshot(
+        &self,
+        inner: &SafetyPlaneInner,
+        now_ns: u64,
+    ) -> (bool, Option<u64>) {
+        if !inner.external_heartbeat_enforced {
+            return (true, None);
+        }
+        match inner.external_heartbeat_deadline_ns {
+            Some(deadline_ns) if now_ns <= deadline_ns => {
+                let remaining_secs = deadline_ns.saturating_sub(now_ns) / 1_000_000_000;
+                (true, Some(remaining_secs))
+            }
+            _ => (false, Some(0)),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_response(
         &self,
@@ -449,6 +482,8 @@ impl SafetyPlaneEngine {
         let hw_estop = self.hardware_driver.is_hardware_estop_asserted();
         let sto_latched = self.hardware_driver.is_sto_latched();
         let onchain_fresh = !self.onchain_heartbeat_enforced || inner.onchain_heartbeat_fresh;
+        let (external_heartbeat_fresh, external_heartbeat_ttl_remaining_secs) =
+            self.external_heartbeat_snapshot(inner, now_ns);
         let allowed = ok
             && inner.safety_state == EStopState::Nominal
             && inner.watchdog_level == WatchdogLevel::Healthy
@@ -456,7 +491,8 @@ impl SafetyPlaneEngine {
             && !hw_estop
             && !sto_latched
             && audit_healthy
-            && onchain_fresh;
+            && onchain_fresh
+            && external_heartbeat_fresh;
         SafetyIpcResponse {
             ok,
             allowed,
@@ -474,6 +510,8 @@ impl SafetyPlaneEngine {
             pinned_cpu: self.pinned_cpu,
             peer_uid,
             audit_events: inner.audit_log.len(),
+            external_heartbeat_fresh,
+            external_heartbeat_ttl_remaining_secs,
             command_evaluation,
             active_stop_telemetry,
             capability_decision,
@@ -608,6 +646,18 @@ impl SafetyPlaneEngine {
         }
 
         let eval = inner.watchdog.evaluate(now_ns);
+        let (ext_hb_fresh, _) = self.external_heartbeat_snapshot(&inner, now_ns);
+        if !ext_hb_fresh {
+            if let EStopTransitionOutcome::Transitioned { next, .. } =
+                decide_estop_transition(inner.safety_state, EStopEvent::TriggerEStop)
+            {
+                inner.safety_state = next;
+            }
+            let _ = self.hardware_driver.command_stop(
+                HardwareStopCommand::QuickStop,
+                "external_heartbeat_ttl_expired",
+            );
+        }
         let prev_stage = inner.watchdog_stage;
         let next_stage = if eval.level == WatchdogLevel::ClockFault {
             WatchdogStage::ActiveStop
@@ -615,6 +665,39 @@ impl SafetyPlaneEngine {
             WatchdogStage::from_elapsed_ms(eval.elapsed_ns / 1_000_000)
         };
         inner.watchdog_stage = next_stage;
+        if next_stage != prev_stage {
+            match next_stage {
+                WatchdogStage::ActiveStop | WatchdogStage::GuidedFalling => {
+                    let _ = self
+                        .hardware_driver
+                        .command_stop(HardwareStopCommand::QuickStop, next_stage.as_str());
+                }
+                WatchdogStage::DeEnergized => {
+                    let _ = self
+                        .hardware_driver
+                        .command_stop(HardwareStopCommand::SafeTorqueOff, next_stage.as_str());
+                }
+                WatchdogStage::Nominal => {}
+            }
+            let state = inner.safety_state;
+            self.emit_audit(
+                &mut inner,
+                SafetyAuditEvent {
+                    monotonic_ns: now_ns,
+                    peer_uid: 0,
+                    peer_pid: None,
+                    role: SafetyCallerRole::ExternalSafetyOperator,
+                    action: format!(
+                        "watchdog_stage_transition:{}->{}",
+                        prev_stage.as_str(),
+                        next_stage.as_str()
+                    ),
+                    code: next_stage.as_str().to_string(),
+                    safety_state: state,
+                    clamps_active: true,
+                },
+            );
+        }
 
         inner.watchdog_level = eval.level;
         if let Some(event) = eval.recommended_event {
@@ -734,6 +817,7 @@ impl SafetyPlaneEngine {
             SafetyIpcCommand::ModifyLimits { .. } => "modify_limits",
             SafetyIpcCommand::OperatorReset { .. } => "operator_reset",
             SafetyIpcCommand::CheckCapability { .. } => "check_capability",
+            SafetyIpcCommand::SyncExternalHeartbeat { .. } => "sync_external_heartbeat",
             SafetyIpcCommand::Status => "status",
             SafetyIpcCommand::Health => "health",
         };
@@ -991,6 +1075,18 @@ impl SafetyPlaneEngine {
                     && !self.audit_journal.as_ref().is_some_and(|j| j.has_failed());
                 let onchain_fresh =
                     !self.onchain_heartbeat_enforced || inner.onchain_heartbeat_fresh;
+                let (ext_hb_fresh, _) = self.external_heartbeat_snapshot(&inner, now_ns);
+                if !ext_hb_fresh {
+                    if let EStopTransitionOutcome::Transitioned { next, .. } =
+                        decide_estop_transition(inner.safety_state, EStopEvent::TriggerEStop)
+                    {
+                        inner.safety_state = next;
+                    }
+                    let _ = self.hardware_driver.command_stop(
+                        HardwareStopCommand::QuickStop,
+                        "external_heartbeat_ttl_expired",
+                    );
+                }
                 let override_attempt = action.eq_ignore_ascii_case("disable_safety");
 
                 let allowed = !override_attempt
@@ -998,6 +1094,7 @@ impl SafetyPlaneEngine {
                     && !sto_latched
                     && audit_healthy
                     && onchain_fresh
+                    && ext_hb_fresh
                     && inner.safety_state == EStopState::Nominal
                     && inner.watchdog_level == WatchdogLevel::Healthy
                     && inner.watchdog_stage == WatchdogStage::Nominal;
@@ -1006,6 +1103,8 @@ impl SafetyPlaneEngine {
                     "OK".to_string()
                 } else if override_attempt {
                     REJECTED_AUTHORITY_VIOLATION.to_string()
+                } else if !ext_hb_fresh {
+                    "REJECTED_HEARTBEAT_TTL_EXPIRED".to_string()
                 } else if hw_estop || sto_latched || inner.safety_state != EStopState::Nominal {
                     "REJECTED_ESTOP_ACTIVE".to_string()
                 } else if !onchain_fresh {
@@ -1574,19 +1673,115 @@ impl SafetyPlaneEngine {
                     }
                 }
             }
-            SafetyIpcCommand::Status => {
+            SafetyIpcCommand::SyncExternalHeartbeat {
+                juno_height,
+                juno_timestamp,
+                ttl_secs,
+                proof_hash,
+            } => {
+                if juno_height == 0 || juno_timestamp == 0 || ttl_secs == 0 || proof_hash.is_empty()
+                {
+                    inner.external_heartbeat_enforced = true;
+                    inner.external_heartbeat_deadline_ns = Some(0);
+                    if let EStopTransitionOutcome::Transitioned { next, .. } =
+                        decide_estop_transition(inner.safety_state, EStopEvent::TriggerEStop)
+                    {
+                        inner.safety_state = next;
+                    }
+                    let _ = self
+                        .hardware_driver
+                        .command_stop(HardwareStopCommand::QuickStop, "invalid_external_heartbeat");
+                    let telemetry = inner.last_active_stop.clone();
+                    return self.build_response(
+                        &inner,
+                        false,
+                        "REJECTED_INVALID_EXTERNAL_HEARTBEAT".into(),
+                        Some(peer_uid),
+                        None,
+                        telemetry,
+                        None,
+                        None,
+                        Some("invalid_external_heartbeat_parameters".into()),
+                    );
+                }
+                if juno_height < inner.external_heartbeat_last_height {
+                    let telemetry = inner.last_active_stop.clone();
+                    return self.build_response(
+                        &inner,
+                        false,
+                        "REJECTED_STALE_HEARTBEAT_HEIGHT".into(),
+                        Some(peer_uid),
+                        None,
+                        telemetry,
+                        None,
+                        None,
+                        Some(format!(
+                            "stale_juno_height:{juno_height}<{}",
+                            inner.external_heartbeat_last_height
+                        )),
+                    );
+                }
+                inner.external_heartbeat_enforced = true;
+                inner.external_heartbeat_last_height = juno_height;
+                inner.external_heartbeat_deadline_ns =
+                    Some(now_ns.saturating_add(ttl_secs.saturating_mul(1_000_000_000)));
+                let state = inner.safety_state;
+                self.emit_audit(
+                    &mut inner,
+                    SafetyAuditEvent {
+                        monotonic_ns: now_ns,
+                        peer_uid,
+                        peer_pid,
+                        role,
+                        action: format!(
+                            "sync_external_heartbeat:height={juno_height}:ttl_secs={ttl_secs}"
+                        ),
+                        code: "OK".into(),
+                        safety_state: state,
+                        clamps_active: true,
+                    },
+                );
                 let telemetry = inner.last_active_stop.clone();
+                self.build_response(
+                    &inner,
+                    true,
+                    "OK".into(),
+                    Some(peer_uid),
+                    None,
+                    telemetry,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            SafetyIpcCommand::Status => {
                 let onchain_fresh =
                     !self.onchain_heartbeat_enforced || inner.onchain_heartbeat_fresh;
+                let (ext_hb_fresh, _) = self.external_heartbeat_snapshot(&inner, now_ns);
+                if !ext_hb_fresh {
+                    if let EStopTransitionOutcome::Transitioned { next, .. } =
+                        decide_estop_transition(inner.safety_state, EStopEvent::TriggerEStop)
+                    {
+                        inner.safety_state = next;
+                    }
+                    let _ = self.hardware_driver.command_stop(
+                        HardwareStopCommand::QuickStop,
+                        "external_heartbeat_ttl_expired",
+                    );
+                }
+                let telemetry = inner.last_active_stop.clone();
                 self.build_response(
                     &inner,
                     inner.watchdog_level == WatchdogLevel::Healthy
                         && inner.safety_state == EStopState::Nominal
-                        && onchain_fresh,
-                    if onchain_fresh {
-                        "OK".into()
-                    } else {
+                        && onchain_fresh
+                        && ext_hb_fresh,
+                    if !onchain_fresh {
                         "FAIL_CLOSED_ONCHAIN_HEARTBEAT_EXPIRED".into()
+                    } else if !ext_hb_fresh {
+                        "REJECTED_HEARTBEAT_TTL_EXPIRED".into()
+                    } else {
+                        "OK".into()
                     },
                     Some(peer_uid),
                     None,
@@ -1599,9 +1794,11 @@ impl SafetyPlaneEngine {
             SafetyIpcCommand::Health => {
                 let onchain_fresh =
                     !self.onchain_heartbeat_enforced || inner.onchain_heartbeat_fresh;
+                let (ext_hb_fresh, _) = self.external_heartbeat_snapshot(&inner, now_ns);
                 let healthy = inner.safety_state == EStopState::Nominal
                     && inner.watchdog_level == WatchdogLevel::Healthy
-                    && onchain_fresh;
+                    && onchain_fresh
+                    && ext_hb_fresh;
                 let telemetry = inner.last_active_stop.clone();
                 self.build_response(
                     &inner,
@@ -1729,6 +1926,8 @@ async fn handle_peer(mut stream: UnixStream, engine: &SafetyPlaneEngine) -> Resu
                 pinned_cpu: None,
                 peer_uid: Some(uid),
                 audit_events: engine.audit_log().len(),
+                external_heartbeat_fresh: false,
+                external_heartbeat_ttl_remaining_secs: None,
                 command_evaluation: None,
                 active_stop_telemetry: engine.last_active_stop_telemetry(),
                 capability_decision: None,

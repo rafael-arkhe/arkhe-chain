@@ -38,11 +38,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust toolchain with wasm32 target
-        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
-        with:
-          targets: wasm32-unknown-unknown
-      - name: Ensure wasm32-unknown-unknown target on active rust-toolchain.toml channel
         run: |
+          set -euo pipefail
+          rustup show active-toolchain
           rustup target add wasm32-unknown-unknown
           rustc --version
           rustup target list --installed

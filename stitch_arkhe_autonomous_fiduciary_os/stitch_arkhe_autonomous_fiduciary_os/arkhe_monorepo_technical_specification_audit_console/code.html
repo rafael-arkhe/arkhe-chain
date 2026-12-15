@@ -1,127 +1,262 @@
 <!DOCTYPE html>
-
-<html class="dark" lang="pt-BR"><head>
+<html class="dark" lang="pt-BR">
+<head>
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-<title>ARKHE // COMPUTATIONAL FIDUCIARY RUNTIME</title>
-<!-- Google Fonts & Material Symbols -->
+<title>ARKHE // RUNTIME FIDUCIÁRIO COMPUTACIONAL</title>
+<!-- Material Symbols Outlined -->
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<!-- Fonts -->
 <link href="https://fonts.googleapis.com" rel="preconnect"/>
 <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
-<!-- Tailwind CSS with Forms and Container Queries -->
+<!-- Tailwind CSS -->
 <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
 <script id="tailwind-config">
     tailwind.config = {
-      darkMode: "class",
-      theme: {
-        extend: {
-          "colors": {
-            "primary-container": "#10b981",
-            "secondary-fixed-dim": "#7bd0ff",
-            "background": "#111319",
-            "on-error": "#690005",
-            "tertiary-fixed-dim": "#ffb95f",
-            "on-tertiary-fixed": "#2a1700",
-            "primary": "#4edea3",
-            "on-secondary": "#00354a",
-            "surface-dim": "#111319",
-            "on-error-container": "#ffdad6",
-            "primary-fixed-dim": "#4edea3",
-            "on-tertiary": "#472a00",
-            "error-container": "#93000a",
-            "on-tertiary-fixed-variant": "#653e00",
-            "surface-container-high": "#272a30",
-            "surface-variant": "#32353b",
-            "tertiary": "#ffb95f",
-            "secondary-container": "#00a6e0",
-            "on-secondary-fixed": "#001e2c",
-            "outline-variant": "#3c4a42",
-            "on-primary-fixed-variant": "#005236",
-            "surface-tint": "#4edea3",
-            "on-primary-container": "#00422b",
-            "on-secondary-fixed-variant": "#004c69",
-            "on-primary-fixed": "#002113",
-            "surface": "#111319",
-            "on-background": "#e1e2ea",
-            "error": "#ffb4ab",
-            "on-secondary-container": "#00374d",
-            "on-tertiary-container": "#523200",
-            "surface-container-highest": "#32353b",
-            "on-surface-variant": "#bbcabf",
-            "outline": "#86948a",
-            "on-surface": "#e1e2ea",
-            "surface-container": "#1d2025",
-            "on-primary": "#003824",
-            "secondary": "#7bd0ff",
-            "tertiary-fixed": "#ffddb8",
-            "primary-fixed": "#6ffbbe",
-            "surface-bright": "#36393f",
-            "inverse-surface": "#e1e2ea",
-            "inverse-on-surface": "#2e3036",
-            "inverse-primary": "#006c49",
-            "surface-container-lowest": "#0b0e13",
-            "tertiary-container": "#e29100",
-            "surface-container-low": "#191c21",
-            "secondary-fixed": "#c4e7ff"
-          },
-          "borderRadius": {
-            "DEFAULT": "0.125rem",
-            "lg": "0.25rem",
-            "xl": "0.5rem",
-            "full": "0.75rem"
-          },
-          "spacing": {
-            "space-lg": "1.5rem",
-            "gutter-desktop": "1.5rem",
-            "gutter": "1rem",
-            "margin": "1rem",
-            "space-xs": "0.25rem",
-            "space-xl": "2rem",
-            "space-sm": "0.5rem",
-            "margin-desktop": "2rem",
-            "space-md": "1rem",
-            "space-2xl": "3rem"
-          },
-          "fontFamily": {
-            "body-lg": ["Inter"],
-            "code-lg": ["JetBrains Mono"],
-            "label-caps": ["JetBrains Mono"],
-            "display-lg": ["Inter"],
-            "display-lg-mobile": ["Inter"],
-            "body-md": ["Inter"],
-            "body-sm": ["Inter"],
-            "headline-sm": ["Inter"],
-            "headline-md": ["Inter"],
-            "headline-lg": ["Inter"],
-            "code-sm": ["JetBrains Mono"],
-            "title-md": ["Inter"],
-            "headline-xl": ["Inter"],
-            "code-md": ["JetBrains Mono"],
-            "headline-xl-mobile": ["Inter"]
-          },
-          "fontSize": {
-            "body-lg": ["16px", { "lineHeight": "26px", "letterSpacing": "-0.005em", "fontWeight": "400" }],
-            "code-lg": ["15px", { "lineHeight": "24px", "letterSpacing": "-0.01em", "fontWeight": "500" }],
-            "label-caps": ["10px", { "lineHeight": "14px", "letterSpacing": "0.08em", "fontWeight": "600" }],
-            "display-lg": ["48px", { "lineHeight": "56px", "letterSpacing": "-0.03em", "fontWeight": "700" }],
-            "display-lg-mobile": ["32px", { "lineHeight": "40px", "letterSpacing": "-0.02em", "fontWeight": "700" }],
-            "body-md": ["14px", { "lineHeight": "22px", "letterSpacing": "0em", "fontWeight": "400" }],
-            "body-sm": ["12px", { "lineHeight": "18px", "letterSpacing": "0.01em", "fontWeight": "400" }],
-            "headline-sm": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
-            "headline-md": ["22px", { "lineHeight": "30px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
-            "headline-lg": ["28px", { "lineHeight": "36px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
-            "code-sm": ["11px", { "lineHeight": "16px", "letterSpacing": "0.02em", "fontWeight": "400" }],
-            "title-md": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "500" }],
-            "headline-xl": ["36px", { "lineHeight": "44px", "letterSpacing": "-0.025em", "fontWeight": "600" }],
-            "code-md": ["13px", { "lineHeight": "20px", "letterSpacing": "0em", "fontWeight": "400" }],
-            "headline-xl-mobile": ["26px", { "lineHeight": "34px", "letterSpacing": "-0.02em", "fontWeight": "600" }]
+  "darkMode": "class",
+  "theme": {
+    "extend": {
+      "borderRadius": {
+        "DEFAULT": "0.125rem",
+        "full": "0.75rem",
+        "lg": "0.25rem",
+        "xl": "0.5rem"
+      },
+      "colors": {
+        "background": "#111319",
+        "error": "#ffb4ab",
+        "error-container": "#93000a",
+        "inverse-on-surface": "#2e3036",
+        "inverse-primary": "#006c49",
+        "inverse-surface": "#e1e2ea",
+        "on-background": "#e1e2ea",
+        "on-error": "#690005",
+        "on-error-container": "#ffdad6",
+        "on-primary": "#003824",
+        "on-primary-container": "#00422b",
+        "on-primary-fixed": "#002113",
+        "on-primary-fixed-variant": "#005236",
+        "on-secondary": "#00354a",
+        "on-secondary-container": "#00374d",
+        "on-secondary-fixed": "#001e2c",
+        "on-secondary-fixed-variant": "#004c69",
+        "on-surface": "#e1e2ea",
+        "on-surface-variant": "#bbcabf",
+        "on-tertiary": "#472a00",
+        "on-tertiary-container": "#523200",
+        "on-tertiary-fixed": "#2a1700",
+        "on-tertiary-fixed-variant": "#653e00",
+        "outline": "#86948a",
+        "outline-variant": "#3c4a42",
+        "primary": "#4edea3",
+        "primary-container": "#10b981",
+        "primary-fixed": "#6ffbbe",
+        "primary-fixed-dim": "#4edea3",
+        "secondary": "#7bd0ff",
+        "secondary-container": "#00a6e0",
+        "secondary-fixed": "#c4e7ff",
+        "secondary-fixed-dim": "#7bd0ff",
+        "surface": "#111319",
+        "surface-bright": "#36393f",
+        "surface-container": "#1d2025",
+        "surface-container-high": "#272a30",
+        "surface-container-highest": "#32353b",
+        "surface-container-low": "#191c21",
+        "surface-container-lowest": "#0b0e13",
+        "surface-dim": "#111319",
+        "surface-tint": "#4edea3",
+        "surface-variant": "#32353b",
+        "tertiary": "#ffb95f",
+        "tertiary-container": "#e29100",
+        "tertiary-fixed": "#ffddb8",
+        "tertiary-fixed-dim": "#ffb95f"
+      },
+      "fontFamily": {
+        "body-lg": [
+          "Inter"
+        ],
+        "body-md": [
+          "Inter"
+        ],
+        "body-sm": [
+          "Inter"
+        ],
+        "code-lg": [
+          "JetBrains Mono"
+        ],
+        "code-md": [
+          "JetBrains Mono"
+        ],
+        "code-sm": [
+          "JetBrains Mono"
+        ],
+        "display-lg": [
+          "Inter"
+        ],
+        "display-lg-mobile": [
+          "Inter"
+        ],
+        "headline-lg": [
+          "Inter"
+        ],
+        "headline-md": [
+          "Inter"
+        ],
+        "headline-sm": [
+          "Inter"
+        ],
+        "headline-xl": [
+          "Inter"
+        ],
+        "headline-xl-mobile": [
+          "Inter"
+        ],
+        "label-caps": [
+          "JetBrains Mono"
+        ],
+        "title-md": [
+          "Inter"
+        ]
+      },
+      "fontSize": {
+        "body-lg": [
+          "16px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "-0.005em",
+            "lineHeight": "26px"
           }
-        }
+        ],
+        "body-md": [
+          "14px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "0em",
+            "lineHeight": "22px"
+          }
+        ],
+        "body-sm": [
+          "12px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "0.01em",
+            "lineHeight": "18px"
+          }
+        ],
+        "code-lg": [
+          "15px",
+          {
+            "fontWeight": "500",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "24px"
+          }
+        ],
+        "code-md": [
+          "13px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "0em",
+            "lineHeight": "20px"
+          }
+        ],
+        "code-sm": [
+          "11px",
+          {
+            "fontWeight": "400",
+            "letterSpacing": "0.02em",
+            "lineHeight": "16px"
+          }
+        ],
+        "display-lg": [
+          "48px",
+          {
+            "fontWeight": "700",
+            "letterSpacing": "-0.03em",
+            "lineHeight": "56px"
+          }
+        ],
+        "display-lg-mobile": [
+          "32px",
+          {
+            "fontWeight": "700",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "40px"
+          }
+        ],
+        "headline-lg": [
+          "28px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "36px"
+          }
+        ],
+        "headline-md": [
+          "22px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.015em",
+            "lineHeight": "30px"
+          }
+        ],
+        "headline-sm": [
+          "18px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "26px"
+          }
+        ],
+        "headline-xl": [
+          "36px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.025em",
+            "lineHeight": "44px"
+          }
+        ],
+        "headline-xl-mobile": [
+          "26px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "-0.02em",
+            "lineHeight": "34px"
+          }
+        ],
+        "label-caps": [
+          "10px",
+          {
+            "fontWeight": "600",
+            "letterSpacing": "0.08em",
+            "lineHeight": "14px"
+          }
+        ],
+        "title-md": [
+          "15px",
+          {
+            "fontWeight": "500",
+            "letterSpacing": "-0.01em",
+            "lineHeight": "22px"
+          }
+        ]
+      },
+      "spacing": {
+        "gutter": "1rem",
+        "gutter-desktop": "1.5rem",
+        "margin": "1rem",
+        "margin-desktop": "2rem",
+        "space-2xl": "3rem",
+        "space-lg": "1.5rem",
+        "space-md": "1rem",
+        "space-sm": "0.5rem",
+        "space-xl": "2rem",
+        "space-xs": "0.25rem"
       }
     }
-  </script>
+  }
+};
+</script>
 <style>
     /* Custom deterministic scrollbars */
     ::-webkit-scrollbar {
@@ -146,7 +281,7 @@
 <div class="flex items-center gap-space-md">
 <div class="flex items-center gap-space-sm">
 <span class="material-symbols-outlined text-primary text-[20px]" data-icon="terminal">terminal</span>
-<span class="text-title-md font-title-md font-code-md tracking-wider text-primary">ARKHE // COMPUTATIONAL FIDUCIARY RUNTIME</span>
+<span class="text-title-md font-title-md font-code-md tracking-wider text-primary">ARKHE // RUNTIME FIDUCIÁRIO COMPUTACIONAL</span>
 </div>
 <div class="hidden lg:flex items-center gap-space-xs ml-space-sm pl-space-sm border-l border-outline-variant">
 <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-error-container/30 border border-error/40 text-error font-label-caps text-label-caps">
@@ -176,10 +311,10 @@
       </button>
 <div class="hidden sm:flex items-center gap-1 border-l border-outline-variant pl-space-sm ml-space-xs text-on-surface-variant">
 <button class="p-1 hover:text-primary transition-colors" title="Kernel Console"><span class="material-symbols-outlined text-[18px]" data-icon="terminal">terminal</span></button>
-<button class="p-1 hover:text-primary transition-colors" title="TCB Lock State"><span class="material-symbols-outlined text-[18px]" data-icon="lock">lock</span></button>
-<button class="p-1 hover:text-primary transition-colors" title="Synchronize State"><span class="material-symbols-outlined text-[18px]" data-icon="sync">sync</span></button>
+<button class="p-1 hover:text-primary transition-colors" title="Estado de Bloqueio TCB"><span class="material-symbols-outlined text-[18px]" data-icon="lock">lock</span></button>
+<button class="p-1 hover:text-primary transition-colors" title="Sincronizar Estado"><span class="material-symbols-outlined text-[18px]" data-icon="sync">sync</span></button>
 </div>
-<div class="w-6 h-6 rounded bg-surface-container-high border border-outline flex items-center justify-center text-primary font-code-sm text-code-sm font-semibold ml-1" title="Security Architect Key Identity">
+<div class="w-6 h-6 rounded bg-surface-container-high border border-outline flex items-center justify-center text-primary font-code-sm text-code-sm font-semibold ml-1" title="Identidade da Chave do Arquiteto de Segurança">
         K0
       </div>
 </div>
@@ -358,7 +493,7 @@
 <span class="material-symbols-outlined text-primary text-[18px]" data-icon="policy">policy</span>
               Matriz de Separação de Autoridade e Custódia de Segredos
             </div>
-<span class="text-code-sm font-code-sm text-outline">BLAKE3 Invariant Check: 0x9f1a...c4b2 (OK)</span>
+<span class="text-code-sm font-code-sm text-outline">Verificação de Invariante BLAKE3: 0x9f1a...c4b2 (OK)</span>
 </div>
 <div class="overflow-x-auto">
 <table class="w-full text-left border-collapse">
@@ -367,7 +502,7 @@
 <th class="p-space-sm">COMPONENTE / CAMADA</th>
 <th class="p-space-sm">AUTORIDADE DE EXECUÇÃO / DECISÃO</th>
 <th class="p-space-sm">CUSTÓDIA DE CHAVES / SEGREDOS</th>
-<th class="p-space-sm">POSTURA DE FALHA (DEFAULT)</th>
+<th class="p-space-sm">POSTURA DE FALHA (PADRÃO)</th>
 <th class="p-space-sm">ISOLAMENTO MECÂNICO</th>
 </tr>
 </thead>
@@ -396,7 +531,7 @@
 <tr class="hover:bg-surface-container transition-colors">
 <td class="p-space-sm font-semibold text-outline">work::sandbox_wasm</td>
 <td class="p-space-sm text-on-surface">Computação Útil (Wasmtime JIT)</td>
-<td class="p-space-sm text-outline">Nenhum segredo persistente (Memory Cleared)</td>
+<td class="p-space-sm text-outline">Nenhum segredo persistente (Memória Limpa)</td>
 <td class="p-space-sm"><span class="px-1.5 py-0.5 rounded bg-error-container/30 text-error border border-error/40">FAIL-TERMINATE</span></td>
 <td class="p-space-sm text-on-surface-variant">gVisor / runwasi / seccomp-bpf</td>
 </tr>
@@ -418,7 +553,7 @@
 <span class="material-symbols-outlined text-[16px]" data-icon="account_tree">account_tree</span>
               DIAGRAMA DE FLUXO DE SEGURANÇA: POR QUE O GENOMA JAMAIS RECEBE CHAVES DO TCB
             </span>
-<span class="text-code-sm font-code-sm text-outline">Protocol: AKG-SIG-ENFORCE-v1</span>
+<span class="text-code-sm font-code-sm text-outline">Protocolo: AKG-SIG-ENFORCE-v1</span>
 </div>
 <div class="grid grid-cols-1 md:grid-cols-4 gap-4 relative">
 <!-- Box 1 -->
@@ -485,7 +620,7 @@
 <div>
 <div class="flex items-center gap-2">
 <span class="text-label-caps font-label-caps px-1.5 py-0.5 rounded bg-secondary-container/20 text-secondary border border-secondary/30">SEÇÃO 2 // MONOREPO E CRATES</span>
-<span class="text-label-caps font-label-caps text-outline">WORKSPACE MANIFEST v0.9.4</span>
+<span class="text-label-caps font-label-caps text-outline">MANIFESTO DO WORKSPACE v0.9.4</span>
 </div>
 <h1 class="text-headline-lg font-headline-lg text-on-surface mt-1">Estrutura do Monorepo &amp; Matriz de Distinção de Verificabilidade</h1>
 <p class="text-body-md font-body-md text-on-surface-variant max-w-3xl">
@@ -584,11 +719,11 @@
 <td class="py-2.5 px-1 font-semibold text-on-surface">crates/work-sandbox</td>
 <td class="py-2.5 px-1"><span class="px-1.5 py-0.5 rounded bg-primary-container/20 text-primary border border-primary/40 font-bold">FROZEN</span></td>
 <td class="py-2.5 px-1"><span class="px-1.5 py-0.5 rounded bg-tertiary-container/20 text-tertiary border border-tertiary/40">LEMMA</span></td>
-<td class="py-2.5 px-1 text-on-surface-variant">Isolamento dependente do runtime Wasmtime (auditoria formal de bounds checking).</td>
+<td class="py-2.5 px-1 text-on-surface-variant">Isolamento dependente do runtime Wasmtime (auditoria formal de verificação de limites).</td>
 </tr>
 <tr class="hover:bg-surface-container">
 <td class="py-2.5 px-1 font-semibold text-on-surface">packages/cognition-genome</td>
-<td class="py-2.5 px-1"><span class="px-1.5 py-0.5 rounded bg-tertiary-container/20 text-tertiary border border-tertiary/40">PENDING</span></td>
+<td class="py-2.5 px-1"><span class="px-1.5 py-0.5 rounded bg-tertiary-container/20 text-tertiary border border-tertiary/40">PENDENTE</span></td>
 <td class="py-2.5 px-1"><span class="px-1.5 py-0.5 rounded bg-error-container/20 text-error border border-error/40">CONJECTURE</span></td>
 <td class="py-2.5 px-1 text-on-surface-variant">Modelos heurísticos estocásticos; saídas obrigatoriamente filtradas pelo gate.</td>
 </tr>
@@ -612,7 +747,7 @@
 <div>
 <div class="flex items-center gap-2">
 <span class="text-label-caps font-label-caps px-1.5 py-0.5 rounded bg-primary-container/20 text-primary border border-primary/30">SEÇÃO 3 // PROTOCOLOS E TIPOS</span>
-<span class="text-label-caps font-label-caps text-outline">SPECIFICATION AKG-CBOR-v1</span>
+<span class="text-label-caps font-label-caps text-outline">ESPECIFICAÇÃO AKG-CBOR-v1</span>
 </div>
 <h1 class="text-headline-lg font-headline-lg text-on-surface mt-1">Contratos Canônicos, Tipos Fundamentais &amp; Domain Separation</h1>
 <p class="text-body-md font-body-md text-on-surface-variant max-w-3xl">
@@ -679,7 +814,7 @@
 <span class="text-secondary">pub struct</span> <span class="text-primary font-bold">ContentHash</span>(<span class="text-tertiary">pub</span> [<span class="text-secondary">u8</span>; <span class="text-primary">32</span>]); <span class="text-outline">// 256-bit BLAKE3 digest</span>
 
 <span class="text-outline">#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]</span>
-<span class="text-secondary">pub struct</span> <span class="text-primary font-bold">DID</span>(<span class="text-tertiary">pub</span> <span class="text-secondary">String</span>); <span class="text-outline">// "did:arkhe:tenant-fiduciary-v1:..."</span>
+<span class="text-secondary">pub struct</span> <span class="text-primary font-bold">DID</span>(<span class="text-tertiary">pub</span> <span class="text-secondary">String</span>); <span class="text-outline">// &quot;did:arkhe:tenant-fiduciary-v1:...&quot;</span>
 
 <span class="text-outline">#[derive(Clone, Serialize, Deserialize)]</span>
 <span class="text-secondary">pub struct</span> <span class="text-primary font-bold">WorkIntent</span> {
@@ -736,7 +871,7 @@
 <span class="material-symbols-outlined text-secondary text-[18px]" data-icon="storage">storage</span>
               Tabelas Canônicas do Banco de Dados Fiduciário
             </span>
-<span class="text-code-sm font-code-sm text-primary">RLS: ENFORCED GLOBALLY</span>
+<span class="text-code-sm font-code-sm text-primary">RLS: APLICADO GLOBALMENTE</span>
 </div>
 <div class="overflow-x-auto">
 <table class="w-full text-left border-collapse text-code-sm font-code-sm">
@@ -760,7 +895,7 @@
 <tr class="hover:bg-surface-container">
 <td class="p-space-sm font-semibold text-secondary">mmr_checkpoints</td>
 <td class="p-space-sm text-on-surface">Permanente (Raízes Históricas)</td>
-<td class="p-space-sm text-tertiary">Restrição Exclusiva de Append + Signature TCB</td>
+<td class="p-space-sm text-tertiary">Restrição Exclusiva de Acréscimo + Assinatura TCB</td>
 <td class="p-space-sm text-on-surface-variant">Picos de Árvore e Raiz de Compromisso</td>
 <td class="p-space-sm"><span class="px-1.5 py-0.5 rounded bg-surface-container text-primary border border-outline-variant">arkhe_assert_tenant()</span></td>
 </tr>
@@ -799,11 +934,11 @@
 <span class="text-outline">-- =========================================================================</span>
 
 <span class="text-secondary">CREATE OR REPLACE FUNCTION</span> <span class="text-primary font-bold">arkhe_prevent_mutation</span>()
-<span class="text-secondary">RETURNS TRIGGER AS</span> $$
+<span class="text-secondary">RETURNS TRIGGER AS</span> $
 <span class="text-secondary">BEGIN</span>
     <span class="text-error font-bold">RAISE EXCEPTION</span> <span class="text-tertiary">'FAIL-CLOSED VIOLATION: Tabela WORM append-only. UPDATE ou DELETE é estritamente proibido no TCB.'</span>;
 <span class="text-secondary">END</span>;
-$$ <span class="text-secondary">LANGUAGE</span> plpgsql;
+$ <span class="text-secondary">LANGUAGE</span> plpgsql;
 
 <span class="text-outline">-- Ativação compulsória em verification_records</span>
 <span class="text-secondary">ALTER TABLE</span> verification_records <span class="text-primary font-bold">ENABLE ROW LEVEL SECURITY</span>;
@@ -872,7 +1007,7 @@ $$ <span class="text-secondary">LANGUAGE</span> plpgsql;
 <tr class="hover:bg-surface-container">
 <td class="p-space-sm font-semibold text-primary">wasm-parity.yml</td>
 <td class="p-space-sm text-on-surface">Execução idêntica entre Wasmtime e nó nativo</td>
-<td class="p-space-sm text-outline">Indeterminismo de floating-point / gas metering</td>
+<td class="p-space-sm text-outline">Indeterminismo de ponto flutuante e medição de gás</td>
 <td class="p-space-sm"><span class="px-1.5 py-0.5 rounded bg-error-container/30 text-error border border-error/40 font-bold">HARD-BLOCK MERGE</span></td>
 </tr>
 <tr class="hover:bg-surface-container">
@@ -884,7 +1019,7 @@ $$ <span class="text-secondary">LANGUAGE</span> plpgsql;
 <tr class="hover:bg-surface-container">
 <td class="p-space-sm font-semibold text-error">runwasi-version-gate.yml</td>
 <td class="p-space-sm text-on-surface">Patch containerd-wasm v0.5.2 aplicado</td>
-<td class="p-space-sm text-error font-semibold">CVE-2026-47218 (Wasm File Descriptor Leak)</td>
+<td class="p-space-sm text-error font-semibold">CVE-2026-47218 (Vazamento de Descritor de Arquivo WASM)</td>
 <td class="p-space-sm"><span class="px-1.5 py-0.5 rounded bg-error-container/30 text-error border border-error/40 font-bold">FAIL-CLOSED ABORT</span></td>
 </tr>
 <tr class="hover:bg-surface-container">
@@ -915,7 +1050,7 @@ $$ <span class="text-secondary">LANGUAGE</span> plpgsql;
               Utilizado para intenções canônicas de alta frequência, verificação matemática e contratos internos pré-compilados.
             </div>
 <div class="mt-4 pt-2 border-t border-outline-variant/50 text-code-sm font-code-sm text-outline">
-              Memory Overhead: ~1.4MB por sandbox instance.
+              Sobrecarga de Memória: ~1,4MB por instância sandbox.
             </div>
 </div>
 <div class="p-space-md bg-surface-container-lowest border border-outline-variant rounded">
@@ -925,7 +1060,7 @@ $$ <span class="text-secondary">LANGUAGE</span> plpgsql;
 </div>
 <div class="text-headline-sm font-headline-sm text-on-surface">Wasmer (LLVM/Singlepass)</div>
 <div class="text-body-sm font-body-sm text-on-surface-variant mt-2">
-              Destinado à execução de workloads heterogêneos de parceiros e transição cross-platform entre nós de auditoria.
+              Destinado à execução de cargas de trabalho heterogêneas de parceiros e transição multiplataforma entre nós de auditoria.
             </div>
 <div class="mt-4 pt-2 border-t border-outline-variant/50 text-code-sm font-code-sm text-outline">
               Compilação linear Singlepass imune a JIT bombs.
@@ -958,7 +1093,7 @@ $$ <span class="text-secondary">LANGUAGE</span> plpgsql;
 </div>
 <h1 class="text-headline-lg font-headline-lg text-on-surface mt-1">Síntese Técnica &amp; Simulador Interativo do ContainmentGate</h1>
 <p class="text-body-md font-body-md text-on-surface-variant max-w-3xl">
-              Teste interativo do pipeline fiduciário: simule uma proposta de intenção de trabalho, calcule seu digest BLAKE3 em tempo real e inspecione o veredito binário (Allow vs Reject) com política Fail-Closed.
+              Teste interativo do pipeline fiduciário: simule uma proposta de intenção de trabalho, calcule seu resumo BLAKE3 em tempo real e inspecione o veredito binário (Permitir vs. Rejeitar) com política Fail-Closed.
             </p>
 </div>
 </div>
@@ -968,7 +1103,7 @@ $$ <span class="text-secondary">LANGUAGE</span> plpgsql;
 <div class="flex items-center justify-between pb-2 border-b border-outline-variant mb-4">
 <span class="text-label-caps font-label-caps text-primary flex items-center gap-1">
 <span class="material-symbols-outlined text-[16px]" data-icon="tune">tune</span>
-                SIMULADOR DE DECISÃO: CONTAINMENT GATE
+                SIMULADOR DE DECISÃO: GATE DE CONTENÇÃO
               </span>
 <span class="text-code-sm font-code-sm text-outline">TCB-ACTUATOR-v1</span>
 </div>
@@ -979,7 +1114,7 @@ $$ <span class="text-secondary">LANGUAGE</span> plpgsql;
 </div>
 <div>
 <label class="block text-label-caps font-label-caps text-outline mb-1">PAYLOAD INTENT (JSON / CBOR)</label>
-<textarea class="w-full bg-surface-container-lowest border border-outline-variant rounded p-2 text-code-sm font-code-sm text-on-surface focus:border-primary outline-none" id="simPayload" rows="3">{"action": "VERIFY_STATE_LEAF", "params": {"nonce": 49102, "isolate": true}}</textarea>
+<textarea class="w-full bg-surface-container-lowest border border-outline-variant rounded p-2 text-code-sm font-code-sm text-on-surface focus:border-primary outline-none" id="simPayload" rows="3">{&quot;action&quot;: &quot;VERIFY_STATE_LEAF&quot;, &quot;params&quot;: {&quot;nonce&quot;: 49102, &quot;isolate&quot;: true}}</textarea>
 </div>
 <div class="grid grid-cols-2 gap-2">
 <div>
@@ -1013,7 +1148,7 @@ $$ <span class="text-secondary">LANGUAGE</span> plpgsql;
                   PAINEL DE ATTESTAÇÃO EM TEMPO REAL
                 </span>
 <span class="text-label-caps font-label-caps px-1.5 py-0.5 rounded bg-primary-container/20 text-primary border border-primary/30" id="evalStatusBadge">
-                  IDLE / WAITING
+                  OCIOSO / AGUARDANDO
                 </span>
 </div>
 <div class="space-y-3 font-code-sm text-code-sm">
@@ -1091,7 +1226,7 @@ $$ <span class="text-secondary">LANGUAGE</span> plpgsql;
 </div>
 <div class="text-primary flex items-center justify-between">
 <span>[3/4] CVE Mitigation Gates (gVisor/runwasi):</span>
-<span class="text-outline font-mono">0 VULNERABILITIES</span>
+<span class="text-outline font-mono">0 VULNERABILIDADES</span>
 </div>
 <div class="text-primary flex items-center justify-between">
 <span>[4/4] Cognition Genome Custody Isolation:</span>
@@ -1226,4 +1361,5 @@ $$ <span class="text-secondary">LANGUAGE</span> plpgsql;
       runGateEvaluation();
     }
   </script>
-</body></html>
+</body>
+</html>

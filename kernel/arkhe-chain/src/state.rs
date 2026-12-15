@@ -105,7 +105,7 @@ impl ChainState {
             if !crate::tx::account_id(account) {
                 return Err(ChainError::BadAccount);
             }
-            libp2p::identity::ed25519::PublicKey::try_from_bytes(public_key)
+            crate::libp2p::identity::ed25519::PublicKey::try_from_bytes(public_key)
                 .map_err(|_| ChainError::UnverifiedSignature)?;
         }
         for (account, public_key) in &mldsa {

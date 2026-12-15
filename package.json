@@ -13,7 +13,8 @@
     "check:architecture": "python scripts/check_architecture.py",
     "check:rust": "cargo check --workspace --locked",
     "test:rust": "cargo nextest run --workspace --locked",
-    "build:apps": "pnpm --filter @arkhe/preflight-ui... --filter @arkhe/melodic-lab... --filter @arkhe/intra... --filter @arkhe/enterprise... --filter @arkhe/govtech... build",
+    "typecheck:apps": "node scripts/ensure_workspace_deps.mjs --exec pnpm --filter @arkhe/melodic-lab^... --filter @arkhe/preflight-ui^... build && node scripts/ensure_workspace_deps.mjs --exec pnpm --filter @arkhe/melodic-lab --filter @arkhe/preflight-ui typecheck",
+    "build:apps": "node scripts/ensure_workspace_deps.mjs --exec pnpm --filter @arkhe/preflight-ui... --filter @arkhe/melodic-lab... --filter @arkhe/intra... --filter @arkhe/enterprise... --filter @arkhe/govtech... build",
     "build:adapters": "pnpm --filter @arkhe/mcp-server build",
     "verify:wasm": "python scripts/build_verifier.py",
     "ensure:wasm": "node scripts/ensure_verifier_wasm.mjs",
@@ -22,7 +23,7 @@
     "test:e02": "node --test scripts/e02_memo_commitment.test.mjs scripts/e02_mmr.test.mjs scripts/e02_verify.test.mjs scripts/e02_anchor.test.mjs",
     "dev:preflight": "pnpm --filter @arkhe/preflight-ui dev",
     "dev:melodic": "pnpm --filter @arkhe/melodic-lab dev",
-    "build:melodic": "pnpm --filter @arkhe/melodic-lab... build",
+    "build:melodic": "node scripts/ensure_workspace_deps.mjs --exec pnpm --filter @arkhe/melodic-lab... build",
     "mcp:verify": "pnpm --filter @arkhe/mcp-server start",
     "runtime:up": "python scripts/live_runtime.py up",
     "runtime:verify": "python scripts/live_runtime.py verify",
@@ -54,6 +55,10 @@
     "start:govtech": "pnpm --filter @arkhe/govtech start",
     "build:govtech": "pnpm --filter @arkhe/govtech... build",
     "test:govtech": "pnpm --filter @arkhe/govtech test && pnpm --filter @arkhe/intra exec node --test tests/govtech.test.mjs",
-    "test:e2e:govtech": "pnpm --filter @arkhe/govtech test:e2e"
+    "test:e2e:govtech": "pnpm --filter @arkhe/govtech test:e2e",
+    "i18n:build": "node packages/i18n-kit/bin/arkhe-i18n.mjs build",
+    "i18n:check": "node packages/i18n-kit/bin/arkhe-i18n.mjs check",
+    "i18n:migrate": "node packages/i18n-kit/bin/arkhe-i18n.mjs migrate --write",
+    "i18n:test": "node --test packages/i18n-kit/tests/*.test.mjs"
   }
 }
