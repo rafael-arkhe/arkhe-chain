@@ -274,22 +274,16 @@ contract ArkheValidityBridge {
 
         bytes32 settlementDigest = computeSettlementDigest(blockNumber, stateRoot);
         bytes32 proofDigest = keccak256(proofEnvelope);
-        ProofSchemePolicy memory policy = proofSchemePolicies[proofSchemeId];
-        bool mustVerifyTee = policy.requiresTeeCoAttestation
-            || proofSchemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16
-            || proofSchemeId == PROOF_SCHEME_BN254_GROTH16_TEE_V1;
-
-        if (mustVerifyTee) {
-            if (teeAttestation.length == 0 || teeVerifier == address(0)) {
-                revert SettlementRejected(ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
-            }
-            (bool teeOk, bytes32 teeReason) = ITeeAttestationVerifier(teeVerifier)
-                .verifyTeeAttestation(proofSchemeId, settlementDigest, proofDigest, teeAttestation);
-            if (!teeOk) {
-                revert SettlementRejected(
-                    teeReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION : teeReason
-                );
-            }
+        // Co-atestação TEE é obrigatória por padrão para todos os esquemas de prova.
+        if (teeVerifier == address(0) || teeAttestation.length == 0) {
+            revert SettlementRejected(ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
+        }
+        (bool teeOk, bytes32 teeReason) = ITeeAttestationVerifier(teeVerifier)
+            .verifyTeeAttestation(proofSchemeId, settlementDigest, proofDigest, teeAttestation);
+        if (!teeOk) {
+            revert SettlementRejected(
+                teeReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION : teeReason
+            );
         }
 
         settledBlocks[blockNumber] = stateRoot;
