@@ -1,9 +1,11 @@
 use crate::{adapters::validate_native_receipt, types::AttestedReceipt, Error};
 use arkhe_core::Digest32;
-use arkhe_verify_core::mmr::{build_root_and_proof, verify_proof, ProofStep};
+use arkhe_verify_core::mmr::{
+    verify_inclusion_proof_bytes_checked, InclusionProof, Mmr as CoreMmr,
+};
 use serde::{Deserialize, Serialize};
 
-/// Root and size must be obtained through an independently trusted channel.
+/// Raiz e contagem de folhas devem ser obtidas por canal confiável independente.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Checkpoint {
     pub root: [u8; 32],
@@ -13,10 +15,10 @@ pub struct Checkpoint {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortableInclusionProof {
     pub checkpoint: Checkpoint,
-    pub steps: Vec<ProofStep>,
+    pub proof: InclusionProof,
 }
 
-/// Small in-memory builder using the repository's existing MMR profile.
+/// Construtor em memória usando o perfil normativo `AKG-MMR-v2`.
 #[derive(Default)]
 pub struct Mmr {
     leaves: Vec<Vec<u8>>,
@@ -26,8 +28,10 @@ impl Mmr {
         Self::default()
     }
     pub fn checkpoint(&self) -> Result<Checkpoint, Error> {
-        let (root, _) =
-            build_root_and_proof(&self.leaves, 0).map_err(|e| Error::Mmr(e.to_string()))?;
+        if self.leaves.is_empty() {
+            return Err(Error::Mmr("empty MMR".into()));
+        }
+        let root = CoreMmr::from_raw_leaves(&self.leaves).root();
         Ok(Checkpoint {
             root,
             leaf_count: self.leaves.len(),
@@ -56,9 +60,10 @@ impl CompositeProof {
         let leaf = commitment(attested)?;
         let index = mmr.leaves.len();
         mmr.leaves.push(leaf.0.to_vec());
-        let result = build_root_and_proof(&mmr.leaves, index);
-        let (root, steps) = match result {
-            Ok(result) => result,
+        let core_mmr = CoreMmr::from_raw_leaves(&mmr.leaves);
+        let root = core_mmr.root();
+        let proof = match core_mmr.generate_proof(index) {
+            Ok(proof) => proof,
             Err(error) => {
                 mmr.leaves.pop();
                 return Err(Error::Mmr(error.to_string()));
@@ -72,28 +77,25 @@ impl CompositeProof {
                     root,
                     leaf_count: mmr.leaves.len(),
                 },
-                steps,
+                proof,
             },
         })
     }
 
-    /// Verifies integrity/inclusion only; provider signatures and TEE claims remain unverified.
+    /// Verifica apenas integridade e inclusão `AKG-MMR-v2`; assinaturas de provedor e alegações TEE permanecem não verificadas.
     pub fn verify(&self, trusted: &Checkpoint) -> Result<(), Error> {
         if &self.inclusion_proof.checkpoint != trusted
             || commitment(&self.attested)? != self.mmr_leaf
+            || self.inclusion_proof.proof.total_leaves != trusted.leaf_count as u64
         {
             return Err(Error::InvalidProof);
         }
-        let valid = verify_proof(
+        verify_inclusion_proof_bytes_checked(
             &self.mmr_leaf.0,
-            trusted.leaf_count,
-            &self.inclusion_proof.steps,
+            &self.inclusion_proof.proof,
             &trusted.root,
         )
-        .map_err(|e| Error::Mmr(e.to_string()))?;
-        if !valid {
-            return Err(Error::InvalidProof);
-        }
+        .map_err(|_| Error::InvalidProof)?;
         Ok(())
     }
 }

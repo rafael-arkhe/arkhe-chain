@@ -162,6 +162,7 @@
   "http.error.DISPATCH_QUEUE_UNAVAILABLE": "Fila de despacho indisponível no momento.",
   "http.error.DISPATCH_RECEIPT_COMMIT_FAILED": "Falha ao gravar o recibo de despacho.",
   "http.error.DISPATCH_RESERVATION_REJECTED": "Reserva de despacho recusada.",
+  "http.error.DISPATCH_UNAVAILABLE": "Executor de despacho síncrono indisponível; execução bloqueada em modo fail-closed.",
   "http.error.DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED": "Reconciliação manual obrigatória; o despacho não foi repetido.",
   "http.error.EVIDENCE_COMMIT_FAILED": "Falha ao gravar evidência no armazenamento durável.",
   "http.error.EVIDENCE_NOT_FOUND": "Evidência não encontrada.",

@@ -49,19 +49,31 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends binaryen
 
-      - name: Cache Cargo artifacts for CosmWasm workspace
+      - name: Cache Cargo artifacts for root workspace
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: contracts/cosmwasm
           key: contracts-cosmwasm
 
-      - name: Run CosmWasm workspace unit and multi-test suite
-        working-directory: contracts/cosmwasm
-        run: cargo test --workspace --locked
+      - name: Run CosmWasm unit and multi-test suite
+        run: >
+          cargo test --locked
+          -p arkhe-cw-secp256k1
+          -p bn254-groth16-verifier
+          -p metacognitive-gate
+          -p proof-scheme-router
+          -p receipt-anchor
+          -p xclock-heartbeat-supervisor
 
       - name: Build all 5 CosmWasm contracts for wasm32-unknown-unknown
-        working-directory: contracts/cosmwasm
-        run: cargo build --workspace --locked --target wasm32-unknown-unknown --lib
+        env:
+          RUSTFLAGS: "-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp"
+        run: >
+          cargo build --locked --profile wasm-release --target wasm32-unknown-unknown --lib
+          -p bn254-groth16-verifier
+          -p metacognitive-gate
+          -p proof-scheme-router
+          -p receipt-anchor
+          -p xclock-heartbeat-supervisor
 
       - name: Verify Juno x/clock v2 pre-registration gate (Sudo(unjail) & 100k gas cap)
         run: bash contracts/cosmwasm/xclock-heartbeat-supervisor/scripts/verify_preregistration.sh

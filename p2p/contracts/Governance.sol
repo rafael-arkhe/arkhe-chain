@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: Apache-2.0
+pragma solidity ^0.8.20;
+
+import {IZkVerifier} from "./IZkVerifier.sol";
+
+/**
+ * @title Governance
+ * @notice Cryptographic BFT governance ratification (OpenCLAW-P2P) verified on-chain via SNARK.
+ * @dev Eliminates Sybil 1-address-1-vote and caller-supplied quorumThreshold bypasses:
+ *      - Proposals are ratified exclusively via `ratifyWithProof`, which checks a SNARK proof
+ *        attesting to an OpenCLAW Ed25519 QuorumCertificate over the committed `validatorSetHash`
+ *        and `epoch` with strictly > 2/3 validator weight.
+ *      - `validatorSetHash`, `epoch`, and `totalValidatorWeight` are updated only via ratified
+ *        epoch-transition proposals.
+ *      - Action proposals (such as verifier `vkey` upgrades) are executed only after a mandatory
+ *        timelock delay following ratification.
+ */
+contract Governance {
+    enum Status {
+        Pending,
+        Passed,
+        Rejected,
+        Executed
+    }
+
+    enum ProposalKind {
+        Standard,
+        Action,
+        EpochTransition
+    }
+
+    struct Proposal {
+        bytes32 proposalHash;
+        string description;
+        // Tightly packed metadata slot (25 bytes -> 1 storage slot)
+        ProposalKind kind;
+        Status status;
+        uint64 deadline;
+        uint64 eta;
+        uint64 ratifiedEpoch;
+        // Audit commitment slot
+        bytes32 certificateHash;
+        // Action / EpochTransition fields
+        address target;
+        uint64 nextEpoch;
+        bytes callData;
+        bytes32 nextValidatorSetHash;
+        uint256 nextTotalWeight;
+    }
+
+    struct BftQuorumPublicValues {
+        uint256 chainId;
+        address governanceContract;
+        bytes32 validatorSetHash;
+        uint64 epoch;
+        bytes32 proposalId;
+        uint64 round;
+        bool approve;
+        uint256 signedWeight;
+        uint256 totalWeight;
+        bytes32 certificateHash;
+    }
+
+    uint256 public constant QUORUM_NUMERATOR = 2;
+    uint256 public constant QUORUM_DENOMINATOR = 3;
+    uint256 public constant MIN_TIMELOCK_DELAY = 1 hours;
+
+    IZkVerifier public immutable verifier;
+    bytes32 public bftProgramVKey;
+
+    bytes32 public validatorSetHash;
+    uint64 public epoch;
+    uint256 public totalValidatorWeight;
+    uint256 public timelockDelay;
+    uint256 public proposalNonce;
+
+    mapping(bytes32 => Proposal) public proposals;
+
+    error ZeroAddress();
+    error InvalidVKey();
+    error InvalidValidatorSet();
+    error InvalidTimelockDelay();
+    error InvalidVotingPeriod();
+    error ProposalNotFound();
+    error ProposalNotPending();
+    error ProposalExpired();
+    error ProposalNotExpired();
+    error ProposalNotPassed();
+    error ProposalHasNoAction();
+    error TimelockNotElapsed();
+    error InvalidChainId();
+    error InvalidGovernanceContract();
+    error ValidatorSetHashMismatch();
+    error StaleOrInvalidEpoch();
+    error ProposalIdMismatch();
+    error TotalWeightMismatch();
+    error InsufficientBftQuorum();
+    error InvalidProof();
+    error ExecutionFailed();
+    error OnlySelf();
+
+    event ProposalCreated(
+        bytes32 indexed proposalId,
+        ProposalKind kind,
+        bytes32 indexed proposalHash,
+        string description,
+        uint256 deadline
+    );
+    event ProposalRatified(
+        bytes32 indexed proposalId,
+        Status status,
+        uint64 epoch,
+        uint64 round,
+        uint256 signedWeight,
+        bytes32 certificateHash,
+        uint256 eta
+    );
+    event ProposalExecuted(bytes32 indexed proposalId, address indexed target);
+    event EpochTransitioned(
+        uint64 indexed previousEpoch,
+        uint64 indexed newEpoch,
+        bytes32 previousValidatorSetHash,
+        bytes32 newValidatorSetHash,
+        uint256 newTotalWeight
+    );
+    event BftProgramVKeyUpdated(bytes32 previousVKey, bytes32 newVKey);
+    event TimelockDelayUpdated(uint256 previousDelay, uint256 newDelay);
+
+    modifier onlySelf() {
+        if (msg.sender != address(this)) revert OnlySelf();
+        _;
+    }
+
+    constructor(
+        IZkVerifier _verifier,
+        bytes32 _bftProgramVKey,
+        bytes32 _initialValidatorSetHash,
+        uint64 _initialEpoch,
+        uint256 _initialTotalWeight,
+        uint256 _timelockDelay
+    ) {
+        if (address(_verifier) == address(0)) revert ZeroAddress();
+        if (_bftProgramVKey == bytes32(0)) revert InvalidVKey();
+        if (_initialValidatorSetHash == bytes32(0) || _initialTotalWeight == 0) {
+            revert InvalidValidatorSet();
+        }
+        if (_timelockDelay < MIN_TIMELOCK_DELAY) revert InvalidTimelockDelay();
+
+        verifier = _verifier;
+        bftProgramVKey = _bftProgramVKey;
+        validatorSetHash = _initialValidatorSetHash;
+        epoch = _initialEpoch;
+        totalValidatorWeight = _initialTotalWeight;
+        timelockDelay = _timelockDelay;
+    }
+
+    /**
+     * @notice Returns the minimum validator weight strictly exceeding 2/3 of `totalWeight`.
+     */
+    function minQuorumWeight(uint256 totalWeight) public pure returns (uint256) {
+        return (totalWeight * QUORUM_NUMERATOR) / QUORUM_DENOMINATOR + 1;
+    }
+
+    function createProposal(
+        bytes32 proposalHash,
+        string calldata description,
+        uint256 votingPeriod
+    ) external returns (bytes32) {
+        if (votingPeriod == 0) revert InvalidVotingPeriod();
+        return _createProposal(
+            proposalHash,
+            description,
+            ProposalKind.Standard,
+            votingPeriod,
+            address(0),
+            "",
+            bytes32(0),
+            0,
+            0
+        );
+    }
+
+    function createActionProposal(
+        bytes32 proposalHash,
+        string calldata description,
+        uint256 votingPeriod,
+        address target,
+        bytes calldata callData
+    ) external returns (bytes32) {
+        if (votingPeriod == 0) revert InvalidVotingPeriod();
+        if (target == address(0) || callData.length == 0) revert ProposalHasNoAction();
+        return _createProposal(
+            proposalHash,
+            description,
+            ProposalKind.Action,
+            votingPeriod,
+            target,
+            callData,
+            bytes32(0),
+            0,
+            0
+        );
+    }
+
+    function createEpochTransitionProposal(
+        bytes32 nextValidatorSetHash,
+        uint64 nextEpoch,
+        uint256 nextTotalWeight,
+        string calldata description,
+        uint256 votingPeriod
+    ) external returns (bytes32) {
+        if (votingPeriod == 0) revert InvalidVotingPeriod();
+        if (nextValidatorSetHash == bytes32(0) || nextTotalWeight == 0) {
+            revert InvalidValidatorSet();
+        }
+        if (nextEpoch != epoch + 1) revert StaleOrInvalidEpoch();
+
+        bytes32 transitionHash = keccak256(
+            abi.encode("ARKHE:EPOCH_TRANSITION:v1", epoch, nextEpoch, nextValidatorSetHash, nextTotalWeight)
+        );
+        return _createProposal(
+            transitionHash,
+            description,
+            ProposalKind.EpochTransition,
+            votingPeriod,
+            address(0),
+            "",
+            nextValidatorSetHash,
+            nextEpoch,
+            nextTotalWeight
+        );
+    }
+
+    /**
+     * @notice Ratifies a pending proposal using a SNARK proving an OpenCLAW BFT quorum certificate
+     *         over the active `validatorSetHash` and `epoch` with > 2/3 validator weight.
+     */
+    function ratifyWithProof(
+        bytes32 proposalId,
+        bytes calldata publicValues,
+        bytes calldata proofBytes
+    ) external {
+        Proposal storage p = proposals[proposalId];
+        if (p.deadline == 0) revert ProposalNotFound();
+        if (p.status != Status.Pending) revert ProposalNotPending();
+        if (block.timestamp > p.deadline) revert ProposalExpired();
+
+        BftQuorumPublicValues memory pv = abi.decode(publicValues, (BftQuorumPublicValues));
+
+        if (pv.chainId != block.chainid) revert InvalidChainId();
+        if (pv.governanceContract != address(this)) revert InvalidGovernanceContract();
+        if (pv.validatorSetHash != validatorSetHash) revert ValidatorSetHashMismatch();
+        if (pv.epoch != epoch) revert StaleOrInvalidEpoch();
+        if (pv.proposalId != proposalId) revert ProposalIdMismatch();
+        if (pv.totalWeight != totalValidatorWeight) revert TotalWeightMismatch();
+
+        // Enforce strict > 2/3 BFT quorum weight and upper bound <= totalValidatorWeight.
+        if (
+            pv.signedWeight > totalValidatorWeight ||
+            pv.signedWeight * QUORUM_DENOMINATOR <= totalValidatorWeight * QUORUM_NUMERATOR
+        ) {
+            revert InsufficientBftQuorum();
+        }
+
+        if (!verifier.verifyProof(bftProgramVKey, publicValues, proofBytes)) {
+            revert InvalidProof();
+        }
+
+        p.ratifiedEpoch = pv.epoch;
+        p.certificateHash = pv.certificateHash;
+
+        if (pv.approve) {
+            p.status = Status.Passed;
+            if (p.kind == ProposalKind.Action) {
+                p.eta = uint64(block.timestamp + timelockDelay);
+            } else if (p.kind == ProposalKind.EpochTransition) {
+                if (p.nextEpoch != epoch + 1) revert StaleOrInvalidEpoch();
+                uint64 previousEpoch = epoch;
+                bytes32 previousHash = validatorSetHash;
+                epoch = p.nextEpoch;
+                validatorSetHash = p.nextValidatorSetHash;
+                totalValidatorWeight = p.nextTotalWeight;
+                p.status = Status.Executed;
+                emit EpochTransitioned(
+                    previousEpoch,
+                    epoch,
+                    previousHash,
+                    validatorSetHash,
+                    totalValidatorWeight
+                );
+            }
+        } else {
+            p.status = Status.Rejected;
+        }
+
+        emit ProposalRatified(
+            proposalId,
+            p.status,
+            pv.epoch,
+            pv.round,
+            pv.signedWeight,
+            pv.certificateHash,
+            p.eta
+        );
+    }
+
+    /**
+     * @notice Executes a ratified Action proposal after its mandatory timelock delay has elapsed.
+     */
+    function executeProposal(bytes32 proposalId) external {
+        Proposal storage p = proposals[proposalId];
+        if (p.deadline == 0) revert ProposalNotFound();
+        if (p.status != Status.Passed) revert ProposalNotPassed();
+        if (p.kind != ProposalKind.Action || p.target == address(0)) {
+            revert ProposalHasNoAction();
+        }
+        if (block.timestamp < p.eta) revert TimelockNotElapsed();
+
+        p.status = Status.Executed;
+        (bool ok,) = p.target.call(p.callData);
+        if (!ok) revert ExecutionFailed();
+
+        emit ProposalExecuted(proposalId, p.target);
+    }
+
+    /**
+     * @notice Marks an expired pending proposal as Rejected.
+     */
+    function expireProposal(bytes32 proposalId) external {
+        Proposal storage p = proposals[proposalId];
+        if (p.deadline == 0) revert ProposalNotFound();
+        if (p.status != Status.Pending) revert ProposalNotPending();
+        if (block.timestamp <= p.deadline) revert ProposalNotExpired();
+
+        p.status = Status.Rejected;
+        emit ProposalRatified(proposalId, Status.Rejected, epoch, 0, 0, bytes32(0), 0);
+    }
+
+    /**
+     * @notice Updates the BFT guest program verification key via timelocked self-governance.
+     */
+    function updateBftProgramVKey(bytes32 newVKey) external onlySelf {
+        if (newVKey == bytes32(0)) revert InvalidVKey();
+        bytes32 previous = bftProgramVKey;
+        bftProgramVKey = newVKey;
+        emit BftProgramVKeyUpdated(previous, newVKey);
+    }
+
+    /**
+     * @notice Updates the governance timelock delay (>= MIN_TIMELOCK_DELAY) via self-governance.
+     */
+    function updateTimelockDelay(uint256 newDelay) external onlySelf {
+        if (newDelay < MIN_TIMELOCK_DELAY) revert InvalidTimelockDelay();
+        uint256 previous = timelockDelay;
+        timelockDelay = newDelay;
+        emit TimelockDelayUpdated(previous, newDelay);
+    }
+
+    function _createProposal(
+        bytes32 proposalHash,
+        string calldata description,
+        ProposalKind kind,
+        uint256 votingPeriod,
+        address target,
+        bytes memory callData,
+        bytes32 nextValidatorSetHash,
+        uint64 nextEpoch,
+        uint256 nextTotalWeight
+    ) internal returns (bytes32) {
+        uint256 nonce = ++proposalNonce;
+        bytes32 proposalId = keccak256(
+            abi.encode(block.chainid, address(this), proposalHash, msg.sender, nonce)
+        );
+        uint256 deadline = block.timestamp + votingPeriod;
+
+        proposals[proposalId] = Proposal({
+            proposalHash: proposalHash,
+            description: description,
+            kind: kind,
+            status: Status.Pending,
+            deadline: uint64(deadline),
+            eta: 0,
+            ratifiedEpoch: 0,
+            certificateHash: bytes32(0),
+            target: target,
+            nextEpoch: nextEpoch,
+            callData: callData,
+            nextValidatorSetHash: nextValidatorSetHash,
+            nextTotalWeight: nextTotalWeight
+        });
+
+        emit ProposalCreated(proposalId, kind, proposalHash, description, deadline);
+        return proposalId;
+    }
+}

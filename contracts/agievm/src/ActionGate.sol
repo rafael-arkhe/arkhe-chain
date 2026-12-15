@@ -386,6 +386,20 @@ contract ActionGate {
         return computeEffectiveTrust(att.trustScore, trustDecayLambdaWad, elapsedDays);
     }
 
+    /// @notice Calcula o digest canônico separado por domínio para atestação off-chain de confiança assinada por `trustAttestor`.
+    function computeTrustAttestationDigest(
+        bytes32 signerKey,
+        uint256 trustScore,
+        uint64 lastVerifiedAt,
+        uint64 expiresAt
+    ) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                TRUST_ATTESTATION_DOMAIN, block.chainid, address(this), signerKey, trustScore, lastVerifiedAt, expiresAt
+            )
+        );
+    }
+
     /// @notice Calcula o digest canônico separado por domínio para assinatura da ação Stage 0.
     function computeMessageHash(bytes32 proposalHash, bytes32 modelId, uint256 nonce, bytes memory prompt)
         public
@@ -689,20 +703,6 @@ contract ActionGate {
                 (false, teeReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION : teeReason, bytes32(0));
         }
         return (true, ReasonCodes.APPROVED, proofDigest);
-    }
-
-    /// @notice Calcula o digest canônico separado por domínio para atestação de confiança.
-    function computeTrustAttestationDigest(
-        bytes32 signerKey,
-        uint256 trustScore,
-        uint64 lastVerifiedAt,
-        uint64 expiresAt
-    ) public view returns (bytes32) {
-        return keccak256(
-            abi.encode(
-                TRUST_ATTESTATION_DOMAIN, block.chainid, address(this), signerKey, trustScore, lastVerifiedAt, expiresAt
-            )
-        );
     }
 
     function _verifyAttestedTrust(bytes32 signerKey) internal view returns (bool ok, bytes32 reasonCode) {

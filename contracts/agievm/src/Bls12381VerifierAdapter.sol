@@ -83,11 +83,6 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
         _vkPointer = pointer;
     }
 
-    /// @notice Retorna o número de pontos `IC` fixados na chave de verificação ativa.
-    function icLength() external view returns (uint256) {
-        return publicInputsLength + 1;
-    }
-
     /// @inheritdoc IProofSchemeVerifier
     /// @dev `proofEnvelope` é codificado estaticamente como:
     ///      `abi.encode(bytes32 imageId, uint256[4] a, uint256[8] b, uint256[4] c)` (544 bytes).

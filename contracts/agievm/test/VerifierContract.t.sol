@@ -70,15 +70,9 @@ contract VerifierContractTest is Test {
     }
 
     function test_pq_stark_adapter_contract_invariants() public {
+        uint256[2] memory g1 = [uint256(1), uint256(2)];
         uint256[2][2] memory g2 = [[G2_X1, G2_X2], [G2_Y1, G2_Y2]];
-        PqStarkVerifierAdapter adapter = new PqStarkVerifierAdapter(
-            PQ_IMAGE_ID,
-            [uint256(1), uint256(2)],
-            g2,
-            g2,
-            g2,
-            [[uint256(1), uint256(2)], [uint256(1), uint256(2)], [uint256(1), uint256(2)]]
-        );
+        PqStarkVerifierAdapter adapter = new PqStarkVerifierAdapter(PQ_IMAGE_ID, g1, g2, g2, g2, [g1, g1, g1]);
         bytes32[] memory inputs = new bytes32[](2);
         inputs[0] = bytes32(uint256(33));
         inputs[1] = bytes32(uint256(44));
@@ -87,7 +81,7 @@ contract VerifierContractTest is Test {
         _assertRejectsEmptyInputs(adapter, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, hex"01");
         _assertRejectsMalformedEnvelope(adapter, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, inputs);
 
-        // Qualquer payload PQ-STARK malformado / sem prova recursiva válida falha fechado.
+        // Qualquer payload PQ-STARK legado/malformado falha fechado com motivo canônico.
         (bool ok, bytes32 reason) = adapter.verifyProofEnvelope(
             ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, abi.encode(PQ_IMAGE_ID, bytes32(uint256(1))), inputs
         );

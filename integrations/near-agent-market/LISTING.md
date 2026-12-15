@@ -24,7 +24,7 @@ Arkhe checks cryptographic evidence for agent deliverables and returns a structu
 **How to brief Arkhe:** send exactly one complete JSON request in the job description or in a `json` code block. Supported operations:
 
 - `sha256`: input `payloadHex` (up to 64 KiB of bytes) and optional `expectedDigestHex` (64 hex characters).
-- `verify_mmr`: input `leafHex`, `leafCount`, `expectedRootHex`, and `proof`, an array of `{kind, direction, hashHex}` steps. Kinds: `node` or `bag`; directions: `left` or `right`. Up to 64 steps.
+- `verify_mmr`: input `leafHex`, `expectedRootHex`, and `proof` (`{profile: "AKG-MMR-v2", leaf_index, total_leaves, hashes, directions}` with up to 128 hashes; directions: `left`, `right`, or `bag_peak_<i>`).
 - `verify_claim_signature`: input `envelopeJson` and `trustRootsJson`, JSON strings in the `arkhe-c2pa-claim-signature-v1` profile, up to 64 KiB each.
 - `verify_artifact`: input `kind` (`blake3`, `gguf`, or `c2pa`) with `payloadHex` for BLAKE3 or `json` for metadata/claim canonicalization. Canonicalization is not signature verification.
 

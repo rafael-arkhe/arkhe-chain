@@ -90,6 +90,19 @@
     },
     {
       "inputs": [],
+      "name": "EIP2537_PAIRING_PRECOMPILE",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "icLength",
       "outputs": [
         {
@@ -180,7 +193,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "a43fddf659937d9d265fe5e7a2ea3dc2cceefecdfcacaa67ab1ed1493e9035e1",
+  "abi_sha256": "1a1967617144db1a82f9db53fd21d9c0dfca6dad514ecedc45d0b44d7da34bce",
   "contract": "Bls12381VerifierAdapter",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

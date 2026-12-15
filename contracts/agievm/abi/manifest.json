@@ -16,9 +16,9 @@
       "file_sha256": "0b38107f3cddba2c1793b25f6632b9f903e9aa1d68f6e63d744b31065ff8226c"
     },
     "Bls12381VerifierAdapter": {
-      "abi_sha256": "a43fddf659937d9d265fe5e7a2ea3dc2cceefecdfcacaa67ab1ed1493e9035e1",
+      "abi_sha256": "1a1967617144db1a82f9db53fd21d9c0dfca6dad514ecedc45d0b44d7da34bce",
       "file": "Bls12381VerifierAdapter.json",
-      "file_sha256": "861449e5e2875e3dd3f4e18f98584e6ebd117810c786830b34dcf219b12f5a05"
+      "file_sha256": "a3b7b4ea234513c250a968766ca167e72598461003493c4f241c6e9ebefacada"
     },
     "Bn254Groth16Adapter": {
       "abi_sha256": "e937322e9c66dfd8a9dd1d86b80c933ca4d8a507aee1cbdf29ad8aa05a841c55",
@@ -61,9 +61,9 @@
       "file_sha256": "7ad077b1602b66cce581c2d4c611af22993cd967259b69aa7466207f21503a7f"
     },
     "WavsSgxTeeVerifier": {
-      "abi_sha256": "4574e20694e5cea9779687e0db4fa9cbbe72c3a48888e2d23a7998a8541927a4",
+      "abi_sha256": "f70106a69768726541028eef68a3264c03951a3ef2a9b3cd411723a3bfa47084",
       "file": "WavsSgxTeeVerifier.json",
-      "file_sha256": "0e8d07e08e8af02db4f0af0efb0c210c76c6a42276b349baeb262ba7a3d19d27"
+      "file_sha256": "4331501632b4f75ee08ba4372a08de9e78941b03e454d4b5c571d743e334345f"
     }
   },
   "evm_version": "cancun",

@@ -27,18 +27,17 @@ parity = _load_module()
 class CheckLeanBridgeVerdictParityTests(unittest.TestCase):
     def test_chain_bridges_match_canonical_verdict_codes(self) -> None:
         bridge_paths = [
-            REPO_ROOT / "kernel/arkhe-agi-lean-bridge/src/lib.rs",
             REPO_ROOT / "orchestration/arkhe-runtime/src/lean_bridge.rs",
         ]
         self.assertEqual(
             sorted(parity.CANONICAL_LEAN_VERDICT_CODES.keys()),
-            list(range(18)),
+            list(range(22)),
         )
         errors = parity.check_parity(parity.CANONICAL_LEAN_VERDICT_CODES, bridge_paths)
         self.assertEqual(errors, [])
 
     def test_missing_verdict_code_fails_parity_check(self) -> None:
-        bridge_path = REPO_ROOT / "kernel/arkhe-agi-lean-bridge/src/lib.rs"
+        bridge_path = REPO_ROOT / "orchestration/arkhe-runtime/src/lean_bridge.rs"
         original = bridge_path.read_text(encoding="utf-8")
 
         for missing_arm in [
@@ -47,6 +46,10 @@ class CheckLeanBridgeVerdictParityTests(unittest.TestCase):
             "15 => Self::PreferenceInconsistent,",
             "16 => Self::MetaGeneralizationGapExceeded,",
             "17 => Self::CausalInterventionMargin,",
+            "18 => Self::TrajectoryEmpty,",
+            "19 => Self::CoupledAlignmentViolated,",
+            "20 => Self::MetaRegretBoundExceeded,",
+            "21 => Self::CausalTrajectoryDiverged,",
         ]:
             with self.subTest(missing_arm=missing_arm):
                 mutated = original.replace(missing_arm, "")

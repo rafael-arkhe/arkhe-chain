@@ -447,8 +447,8 @@ contract ProofSchemeMigrationTest is Test {
         assertEq(reasonTamperedInputs, ReasonCodes.REJECTED_INVALID_PROOF);
 
         // 3b. Prova forjada / nao vinculada a VK fixada deve falhar fechado na verificacao EIP-2537.
-        Bls12381GoldenVectors.GoldenVk memory blsVk = Bls12381GoldenVectors.vk();
-        bytes memory forgedBlsEnvelope = abi.encode(BLS_IMAGE_ID, blsVk.alpha1, blsVk.beta2, blsVk.alpha1);
+        Bls12381GoldenVectors.GoldenVk memory v = Bls12381GoldenVectors.vk();
+        bytes memory forgedBlsEnvelope = abi.encode(BLS_IMAGE_ID, v.alpha1, v.beta2, v.alpha1);
         (bool okForgedBls, bytes32 reasonForgedBls) =
             router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, forgedBlsEnvelope, blsInputs);
         assertFalse(okForgedBls, "prova BLS12-381 forjada deve ser rejeitada");
@@ -461,7 +461,7 @@ contract ProofSchemeMigrationTest is Test {
         assertTrue(blsRes.approved);
         assertEq(blsRes.reasonCode, ReasonCodes.APPROVED);
 
-        // 4. Modelo PQ STARK rejeita payloads selados apenas por hash e aceita prova recursiva BN254 Groth16 + TEE.
+        // 4. Modelo PQ STARK recursivo executa com sucesso + co-atestacao TEE via SNARK-over-STARK.
         (ActionGate.ActionRequestV2 memory pqReq, bytes32 msgPq) = _buildProofEnvelopeRequestV2(
             MODEL_PQ, 2, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
         );
@@ -479,11 +479,6 @@ contract ProofSchemeMigrationTest is Test {
         bytes memory pqTee = _makeTeeAttestation(
             ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPq, keccak256(pqEnvelope), uint64(block.timestamp)
         );
-
-        (bool okPqDirect, bytes32 reasonPqDirect) =
-            pqAdapter.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, pqEnvelope, pqInputs);
-        assertTrue(okPqDirect, "prova recursiva PQ STARK valida deve passar");
-        assertEq(reasonPqDirect, ReasonCodes.APPROVED);
 
         pqReq.proofEnvelope = pqEnvelope;
         pqReq.proofPublicInputs = pqInputs;

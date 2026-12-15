@@ -16,7 +16,7 @@ use arkhe_kernel::{
 };
 use arkhe_verify_core::{
     action_proof::{self, ActionProof, Checkpoint, Mandate, Trust},
-    mmr::{build_root_and_proof, profile::PROFILE_DIGEST_HEX},
+    mmr::{profile::AKG_MMR_V2_PROFILE_DIGEST_HEX, Mmr},
 };
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey};
@@ -134,9 +134,11 @@ fn fixture(
         expires_at: 1000,
     };
     let payload = action_proof::mandate_bytes(&mandate).unwrap();
-    let (root, steps) = build_root_and_proof(std::slice::from_ref(&payload), 0).unwrap();
+    let mmr = Mmr::from_raw_leaves(std::slice::from_ref(&payload));
+    let root = mmr.root();
+    let inclusion_proof = mmr.generate_proof(0).unwrap();
     let checkpoint = Checkpoint {
-        profile_digest: PROFILE_DIGEST_HEX.into(),
+        profile_digest: AKG_MMR_V2_PROFILE_DIGEST_HEX.into(),
         root,
         leaf_count: 1,
         issued_at: 101,
@@ -150,7 +152,7 @@ fn fixture(
             .to_vec(),
         checkpoint: checkpoint.clone(),
         leaf_index: 0,
-        steps,
+        proof: inclusion_proof,
     };
     let trust = Trust {
         mandate_key: mandate_key.verifying_key(),
