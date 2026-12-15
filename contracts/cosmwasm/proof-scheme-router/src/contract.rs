@@ -13,7 +13,7 @@ use crate::state::{
     SCHEME_BN254_GROTH16, SCHEME_POLICIES, SCHEME_VERIFIERS,
 };
 use crate::verifiers::{
-    decode_hex32, validate_verifying_key, verify_proof_by_backend, verify_tee_co_attestation,
+    decode_hex32, validate_verifying_key, verify_proof_via_contract, verify_tee_co_attestation,
 };
 
 const CONTRACT_NAME: &str = "crates.io:proof-scheme-router";
@@ -422,8 +422,6 @@ pub fn execute(
                 &proof_scheme_id,
                 &proof_envelope,
                 &public_inputs_hex,
-                &policy.pinned_image_id_hex,
-                policy.verifying_key.as_ref(),
             )?;
 
             let action_digest = decode_hex32(&action_digest_hex)
