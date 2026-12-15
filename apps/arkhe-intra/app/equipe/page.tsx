@@ -23,7 +23,6 @@ import { api, signLocally } from '@/lib/client';
 import type { User } from '@/lib/types';
 import { CopyButton, Digest, Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
-import { useAnnounce } from '@/components/providers';
 
 type RoleHistoryEntry = {
   role: 'owner' | 'author' | 'reviewer';
@@ -168,7 +167,6 @@ function formatDateShort(iso: string | null): string {
 
 export default function EquipePage() {
   const queryClient = useQueryClient();
-  const announce = useAnnounce();
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const isOwner = user.data?.role === 'owner';
 
@@ -707,9 +705,7 @@ export default function EquipePage() {
                                   copiedAnnouncement={`Fingerprint de ${member.name} copiado.`}
                                   failedAnnouncement="Não foi possível copiar o fingerprint."
                                   onCopySuccess={() => {
-                                    const message = `Fingerprint de ${member.name} copiado.`;
-                                    setSuccess(message);
-                                    announce(message);
+                                    setSuccess(`Fingerprint de ${member.name} copiado.`);
                                   }}
                                   onCopyError={() =>
                                     setError('Não foi possível copiar o fingerprint.')
@@ -1039,9 +1035,7 @@ export default function EquipePage() {
                           failedAnnouncement="Não foi possível copiar o código de recuperação."
                           className="button secondary"
                           onCopySuccess={() => {
-                            const message = 'Código de recuperação copiado.';
-                            setSuccess(message);
-                            announce(message);
+                            setSuccess('Código de recuperação copiado.');
                           }}
                           onCopyError={() =>
                             setError('Não foi possível copiar o código de recuperação.')

@@ -255,6 +255,10 @@ export function eventCount() {
 }
 export function events() { return db().prepare('SELECT * FROM events ORDER BY seq').all().map(row => ({ ...row, event: JSON.parse(row.value) })); }
 
+function escapeLike(value) {
+  return value.replace(/[\\%_]/g, '\\$&');
+}
+
 function normalizeDateBound(raw, endOfDay = false) {
   if (typeof raw !== 'string') return '';
   const trimmed = raw.trim();
@@ -278,10 +282,6 @@ export function normalizeAuditFilters(input = {}) {
   const rawOrder = cleanStr(get('order')).toLowerCase();
   const order = rawOrder === 'asc' ? 'asc' : 'desc';
   return { q, actor, action, from, to, order };
-}
-
-function escapeLike(value) {
-  return value.replace(/[\\%_]/g, '\\$&');
 }
 
 function buildEventWhere(filters = {}, extra = {}) {
@@ -380,7 +380,7 @@ export function queryEvents(filters = {}, pagination = {}) {
 
 export function countFilteredEvents(filters = {}, options = {}) {
   const connection = db();
-  const { where, params } = buildEventWhere(filters, { maxSeq: options?.maxSeq });
+  const { where, params } = buildEventWhere(filters, { maxSeq: options.maxSeq });
   return connection.prepare(`SELECT COUNT(*) AS count FROM events ${where}`).get(...params).count;
 }
 

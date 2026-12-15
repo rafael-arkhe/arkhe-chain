@@ -792,7 +792,7 @@ mod tests {
             );
         }
 
-        // Ring capacity is 4, so overflow escalated fail-closed to DeEnergized and preserved oldest record (seq=1) in flash.
+        // Ring capacity is 4, so overflow forced DeEnergized and preserved oldest record (seq=1) in flash.
         assert_eq!(mcu.stage(), WatchdogStage::DeEnergized);
         assert!(mcu.flash_preserved_count() >= 1);
         let preserved = mcu
