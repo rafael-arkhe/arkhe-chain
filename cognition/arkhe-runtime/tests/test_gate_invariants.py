@@ -581,8 +581,9 @@ class GateInvariantsTests(unittest.TestCase):
         self.assertEqual(projector.gate.active_model_hash, result["model_hash_after"])
 
         controller = MetaController(
+            receipt_issuer=_TEST_RECEIPT_ISSUER,
             authority_client=LocalAuthorityAdapter(),
-            gate_profile=GateProfile.LOCAL_LAB,
+            gate_profile=GateProfile.PRODUCTION,
         )
         approved_increases = 0
         for _ in range(15):
@@ -796,11 +797,12 @@ class GateInvariantsTests(unittest.TestCase):
         self.assertEqual(projector.gate.profile, GateProfile.PRODUCTION)
         self.assertIsNotNone(projector.gate._forgetting_probe)
 
-        # Mesmo em LOCAL_LAB, authority_client configurado exige lease Ed25519 válido.
+        # authority_client configurado exige lease Ed25519 válido mesmo com recibo assinado válido.
         forged_client = LocalAuthorityAdapter(forge_signature=True)
         forged_ctrl = MetaController(
+            receipt_issuer=_TEST_RECEIPT_ISSUER,
             authority_client=forged_client,
-            gate_profile=GateProfile.LOCAL_LAB,
+            gate_profile=GateProfile.PRODUCTION,
         )
         initial_alpha = forged_ctrl.alpha
         initial_lr = forged_ctrl.lr

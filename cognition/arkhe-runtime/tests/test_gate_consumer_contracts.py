@@ -92,7 +92,7 @@ class ConsumerEvaluatorSeamTests(unittest.TestCase):
             reward=0.5,
         )
         self.assertFalse(res_bad["applied"])
-        self.assertEqual(res_bad["status"], "REJECTED_INVALID_EVALUATOR_RECEIPT")
+        self.assertEqual(res_bad["status"], "REJECTED_UNTRUSTED_EVALUATOR")
 
     def test_meta_controller_authenticates_signed_receipt_and_lease(self) -> None:
         issuer = LocalReceiptIssuer(key_id="seam-meta-key", default_issued_at=1_765_000_000)

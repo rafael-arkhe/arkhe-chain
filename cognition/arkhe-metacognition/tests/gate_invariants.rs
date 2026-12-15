@@ -157,7 +157,7 @@ fn mg3_enforces_individual_and_cumulative_budget() {
     let mut current = vec![0.0, 0.0, 0.0, 0.0];
     let policy = GatePolicy::new(
         5.0,
-        0.8,
+        1.0,
         0.15,
         10.0,
         1e-6,
@@ -178,7 +178,7 @@ fn mg3_enforces_individual_and_cumulative_budget() {
     );
 
     let mut big_budget = make_proposal("mg3-big-budget", &current, &[0.5, 0.0, 0.0, 0.0]);
-    big_budget.budget_ratio = 0.9;
+    big_budget.budget_ratio = 1.1;
     assert_eq!(
         gate.evaluate_proposal(&big_budget).status,
         REJECTED_BUDGET_EXHAUSTED

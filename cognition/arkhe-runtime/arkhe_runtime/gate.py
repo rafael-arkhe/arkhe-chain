@@ -975,10 +975,7 @@ class ScopeAndLineageStage:
                 model_hash_after=computed_hash_after,
             )
 
-        if (
-            computed_hash_before != computed_hash_after
-            and (computed_hash_before, computed_hash_after) in gate._approved_transitions
-        ):
+        if (computed_hash_before, computed_hash_after) in gate._approved_transitions:
             return StageRejection(
                 status="REJECTED_APPROVAL_REPLAY",
                 recomputed_delta_norm=recomputed_delta,
@@ -1458,14 +1455,16 @@ class MetacognitiveGate:
 
         stage_names = tuple(stage.name for stage in normalized_stages)
 
-        # Valida limiares e escopos via núcleo canônico Rust (PyO3).
-        _rust_gate.GatePolicy(
+        # Instancia o motor canônico MG-1..MG-7 em Rust (PyO3).
+        rust_core = _rust_gate.MetacognitiveGate(
             max_delta_norm=max_delta_norm,
             max_budget_ratio=max_budget_ratio,
             max_forgetting_tolerance=max_forgetting_tolerance,
             max_cumulative_delta_norm=max_cumulative_delta_norm,
             allowed_scopes=None if allowed_scopes is None else tuple(allowed_scopes),
             delta_tolerance=delta_tolerance,
+            initial_weights=initial_weights,
+            initial_model_hash=initial_model_hash,
         )
 
         policy = GatePolicy(
@@ -1507,6 +1506,7 @@ class MetacognitiveGate:
             raise ValueError("forgetting_attestation_key deve ser bytes não vazio")
 
         object.__setattr__(self, "_policy", policy)
+        object.__setattr__(self, "_rust_core", rust_core)
         object.__setattr__(self, "_stages", normalized_stages)
         object.__setattr__(self, "_evaluator_key_registry", registry)
         object.__setattr__(self, "_authority_client", resolved_client)
@@ -1818,26 +1818,26 @@ class MetacognitiveGate:
         if isinstance(raw_ledger, (str, bytes)) or not isinstance(raw_ledger, Iterable):
             raise ValueError("ledger inválido no estado restaurado")
         restored_ledger: list[LedgerEntry] = []
-        for item in raw_ledger:
+        approved_delta_sum = 0.0
+        for idx, item in enumerate(raw_ledger):
             if isinstance(item, LedgerEntry):
-                restored_ledger.append(item)
-                continue
-            if not isinstance(item, Mapping):
-                raise ValueError("entrada inválida no ledger restaurado")
-            seq = item["sequence"]
-            if isinstance(seq, bool) or not isinstance(seq, int):
-                raise ValueError("sequence inválido no ledger restaurado")
-            recomputed = item["recomputed_delta_norm"]
-            if recomputed is not None:
-                if not _is_valid_non_negative_metric(recomputed):
-                    raise ValueError("recomputed_delta_norm inválido no ledger restaurado")
-                recomputed = float(recomputed)
-            if not isinstance(item["approved"], bool):
-                raise ValueError("approved inválido no ledger restaurado")
-            if not isinstance(item["status"], str) or not isinstance(item["proof_hash"], str):
-                raise ValueError("status/proof_hash inválido no ledger restaurado")
-            restored_ledger.append(
-                LedgerEntry(
+                entry = item
+            else:
+                if not isinstance(item, Mapping):
+                    raise ValueError("entrada inválida no ledger restaurado")
+                seq = item["sequence"]
+                if isinstance(seq, bool) or not isinstance(seq, int):
+                    raise ValueError("sequence inválido no ledger restaurado")
+                recomputed = item["recomputed_delta_norm"]
+                if recomputed is not None:
+                    if not _is_valid_non_negative_metric(recomputed):
+                        raise ValueError("recomputed_delta_norm inválido no ledger restaurado")
+                    recomputed = float(recomputed)
+                if not isinstance(item["approved"], bool):
+                    raise ValueError("approved inválido no ledger restaurado")
+                if not isinstance(item["status"], str) or not isinstance(item["proof_hash"], str):
+                    raise ValueError("status/proof_hash inválido no ledger restaurado")
+                entry = LedgerEntry(
                     sequence=seq,
                     proposal_id=item["proposal_id"],
                     target_scope=item["target_scope"],
@@ -1851,7 +1851,54 @@ class MetacognitiveGate:
                     benchmark_suite_digest=item.get("benchmark_suite_digest"),
                     profile=str(item.get("profile", self._policy.profile.value)),
                 )
-            )
+            if entry.sequence != idx:
+                raise ValueError("sequência de ledger inconsistente no estado restaurado")
+            if not entry.status.strip():
+                raise ValueError("status vazio no ledger restaurado")
+            if not _is_valid_sha256_hex(entry.proof_hash):
+                raise ValueError("proof_hash inválido no ledger restaurado")
+            if entry.approved and entry.status != "ROLLBACK":
+                if entry.recomputed_delta_norm is None or not _is_valid_non_negative_metric(
+                    entry.recomputed_delta_norm
+                ):
+                    raise ValueError("entrada aprovada sem recomputed_delta_norm no ledger")
+                approved_delta_sum += float(entry.recomputed_delta_norm)
+                if entry.proposal_id is not None and entry.proposal_id not in consumed_proposal_ids:
+                    raise ValueError("proposal_id aprovado ausente em consumed_proposal_ids")
+                if (
+                    entry.model_hash_before is not None
+                    and entry.model_hash_after is not None
+                    and (entry.model_hash_before, entry.model_hash_after)
+                    not in approved_transitions
+                ):
+                    raise ValueError("transição aprovada ausente em approved_transitions")
+            restored_ledger.append(entry)
+
+        if restored_ledger and cumulative_delta_norm + 1e-9 < approved_delta_sum:
+            raise ValueError("cumulative_delta_norm menor que a soma de deltas aprovados no ledger")
+
+        rust_snapshot = {
+            "active_model_hash": active_hash,
+            "cumulative_delta_norm": cumulative_delta_norm,
+            "consumed_proposal_ids": sorted(consumed_proposal_ids),
+            "superseded_hashes": sorted(superseded_hashes),
+            "approved_transitions": [[b, a] for b, a in sorted(approved_transitions)],
+            "ledger": [
+                {
+                    "sequence": e.sequence,
+                    "proposal_id": e.proposal_id,
+                    "target_scope": e.target_scope,
+                    "model_hash_before": e.model_hash_before,
+                    "model_hash_after": e.model_hash_after,
+                    "recomputed_delta_norm": e.recomputed_delta_norm,
+                    "approved": e.approved,
+                    "status": e.status,
+                    "proof_hash": e.proof_hash,
+                }
+                for e in restored_ledger
+            ],
+        }
+        self._rust_core.restore_state(rust_snapshot)
 
         object.__setattr__(self, "_active_model_hash", active_hash)
         object.__setattr__(self, "_cumulative_delta_norm", cumulative_delta_norm)
@@ -1938,14 +1985,11 @@ class MetacognitiveGate:
 
         if approved:
             object.__setattr__(self, "_cumulative_delta_norm", cumulative_after)
-            if (
-                model_hash_before is not None
-                and model_hash_after is not None
-                and model_hash_before != model_hash_after
-            ):
-                if model_hash_before not in self._superseded_hashes:
-                    self._superseded_hash_history.append(model_hash_before)
-                self._superseded_hashes.add(model_hash_before)
+            if model_hash_before is not None and model_hash_after is not None:
+                if model_hash_before != model_hash_after:
+                    if model_hash_before not in self._superseded_hashes:
+                        self._superseded_hash_history.append(model_hash_before)
+                    self._superseded_hashes.add(model_hash_before)
                 self._approved_transitions.add((model_hash_before, model_hash_after))
             if model_hash_after is not None:
                 object.__setattr__(self, "_active_model_hash", model_hash_after)
@@ -2054,10 +2098,33 @@ class MetacognitiveGate:
             profile=self._policy.profile.value,
         )
         self._ledger.append(entry)
+        self._rust_core.restore_state(
+            {
+                "active_model_hash": self._active_model_hash,
+                "cumulative_delta_norm": self._cumulative_delta_norm,
+                "consumed_proposal_ids": sorted(self._consumed_proposal_ids),
+                "superseded_hashes": sorted(self._superseded_hashes),
+                "approved_transitions": [[b, a] for b, a in sorted(self._approved_transitions)],
+                "ledger": [
+                    {
+                        "sequence": e.sequence,
+                        "proposal_id": e.proposal_id,
+                        "target_scope": e.target_scope,
+                        "model_hash_before": e.model_hash_before,
+                        "model_hash_after": e.model_hash_after,
+                        "recomputed_delta_norm": e.recomputed_delta_norm,
+                        "approved": e.approved,
+                        "status": e.status,
+                        "proof_hash": e.proof_hash,
+                    }
+                    for e in self._ledger
+                ],
+            }
+        )
         return entry
 
     def evaluate_proposal(self, proposal: SelfImprovementProposal) -> GateDecision:
-        """Avalia proposta em modo fail-closed executando a pipeline imutável de estágios."""
+        """Avalia proposta em modo fail-closed delegando MG-1..MG-7 ao núcleo canônico Rust."""
         try:
             ctx = VerificationContext(proposal=proposal)
             for stage in self._stages:
@@ -2074,15 +2141,39 @@ class MetacognitiveGate:
                         benchmark_suite_digest=rejection.benchmark_suite_digest,
                     )
 
+            # Delega validação canônica MG-1..MG-7 e commit de linhagem ao núcleo Rust (PyO3).
+            rust_decision = self._rust_core.evaluate_proposal(
+                proposal_id=proposal.proposal_id,
+                delta_norm=float(proposal.delta_norm),
+                budget_ratio=float(proposal.budget_ratio),
+                forgetting_estimate=float(proposal.forgetting_estimate),
+                weights_before=proposal.weights_before,
+                weights_after=proposal.weights_after,
+                model_hash_before=proposal.model_hash_before,
+                target_scope=proposal.target_scope,
+                verified_forgetting_estimate=ctx.verified_forgetting_estimate,
+            )
+            if not rust_decision.approved:
+                return self._finalize(
+                    proposal,
+                    approved=False,
+                    status=rust_decision.status,
+                    recomputed_delta_norm=rust_decision.recomputed_delta_norm,
+                    model_hash_before=ctx.model_hash_before,
+                    model_hash_after=rust_decision.model_hash_after,
+                    receipt_hash=ctx.receipt_hash,
+                    benchmark_suite_digest=ctx.benchmark_suite_digest,
+                )
+
             effective_delta = (
                 ctx.effective_delta_norm
                 if ctx.effective_delta_norm is not None
-                else ctx.recomputed_delta_norm
+                else rust_decision.recomputed_delta_norm
             )
             effective_hash_after = (
                 ctx.effective_model_hash_after
                 if ctx.effective_model_hash_after is not None
-                else ctx.model_hash_after
+                else rust_decision.model_hash_after
             )
             return self._finalize(
                 proposal,
