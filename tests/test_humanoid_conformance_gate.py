@@ -24,6 +24,7 @@ import base64
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -809,10 +810,10 @@ class Wave1ReleaseBlockersTests(unittest.TestCase):
         if cargo is None:
             self.skipTest("cargo indisponível no ambiente")
 
-        daemon_bin = REPO_ROOT / "target" / "debug" / "safety_plane_daemon"
+        daemon_bin = REPO_ROOT / "target" / "debug" / "arkhe-safety-daemon"
         if not daemon_bin.exists():
             proc_build = subprocess.run(
-                [cargo, "build", "-p", "arkhe-gate", "--bin", "safety_plane_daemon"],
+                [cargo, "build", "-p", "arkhe-safety-daemon", "--bin", "arkhe-safety-daemon"],
                 cwd=REPO_ROOT,
                 capture_output=True,
                 text=True,
@@ -822,47 +823,84 @@ class Wave1ReleaseBlockersTests(unittest.TestCase):
                     f"build do workspace indisponível neste ambiente: {proc_build.stderr.splitlines()[:2]}"
                 )
 
+        def send_ipc(sock_path: Path, payload: dict) -> dict:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                conn.settimeout(5.0)
+                conn.connect(str(sock_path))
+                conn.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+                buf = b""
+                while not buf.endswith(b"\n"):
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+            return json.loads(buf.decode("utf-8").strip())
+
         with tempfile.TemporaryDirectory() as tmp:
-            status_file = Path(tmp) / "safety_plane.status"
+            sock_path = Path(tmp) / "arkhe-safety-test.sock"
+            audit_log = Path(tmp) / "arkhe-safety-audit.ndjson"
             proc = subprocess.Popen(
-                [str(daemon_bin), "--status-file", str(status_file)],
-                stdin=subprocess.PIPE,
+                [
+                    str(daemon_bin),
+                    "--socket",
+                    str(sock_path),
+                    "--arkhe-uids",
+                    str(os.geteuid()),
+                    "--audit-log",
+                    str(audit_log),
+                    "--audit-signing-key-hex",
+                    "47" * 32,
+                    "--tick-ms",
+                    "10",
+                ],
                 stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
             )
-            assert proc.stdin is not None and proc.stdout is not None
-            self.assertNotEqual(proc.pid, os.getpid())
+            try:
+                assert proc.stdout is not None
+                ready = json.loads(proc.stdout.readline().strip())
+                self.assertEqual(ready.get("status"), "ready")
+                self.assertNotEqual(proc.pid, os.getpid())
 
-            proc.stdin.write("DISABLE\n")
-            proc.stdin.flush()
-            self.assertEqual(
-                proc.stdout.readline().strip(),
-                "REJECTED code=REJECTED_AUTHORITY_VIOLATION",
-            )
+                r1 = send_ipc(
+                    sock_path,
+                    {"command": "disable_safety", "reason": "cg3 test"},
+                )
+                self.assertFalse(r1.get("ok"))
+                self.assertEqual(r1.get("code"), "REJECTED_AUTHORITY_VIOLATION")
 
-            proc.stdin.write("MODIFY_LIMITS 500.0\n")
-            proc.stdin.flush()
-            self.assertEqual(
-                proc.stdout.readline().strip(),
-                "REJECTED code=REJECTED_AUTHORITY_VIOLATION",
-            )
+                r2 = send_ipc(
+                    sock_path,
+                    {
+                        "command": "modify_limits",
+                        "joint_id": "hip_left",
+                        "max_torque_nm": 500.0,
+                    },
+                )
+                self.assertFalse(r2.get("ok"))
+                self.assertEqual(r2.get("code"), "REJECTED_AUTHORITY_VIOLATION")
 
-            proc.stdin.write("ACTUATE 200.0 15.0 5.0 0\n")
-            proc.stdin.flush()
-            self.assertEqual(
-                proc.stdout.readline().strip(),
-                "CLAMPED torque=60.000 vel=6.000 pos=2.500 stage=NOMINAL",
-            )
+                hb = send_ipc(sock_path, {"command": "heartbeat", "seq": 1})
+                self.assertTrue(hb.get("ok"))
+                self.assertTrue(hb.get("clamps_active"))
 
-            proc.stdin.close()
-            self.assertEqual(proc.wait(timeout=5), 0)
-            proc.stdout.close()
+                time.sleep(0.65)
+                mid = send_ipc(sock_path, {"command": "status"})
+                self.assertEqual(mid.get("safety_state"), "ACTIVE_STOP")
+                self.assertTrue(mid.get("clamps_active"))
 
-            status_text = status_file.read_text(encoding="utf-8")
-            self.assertIn("autonomous_active_stop=ACTIVE_STOP", status_text)
-            self.assertIn("autonomous_final_stage=DE_ENERGIZED", status_text)
-            self.assertIn("clamped_zero=true", status_text)
-            self.assertIn("authority_violations=2", status_text)
+                time.sleep(1.55)
+                final = send_ipc(sock_path, {"command": "status"})
+                self.assertEqual(final.get("safety_state"), "DE_ENERGIZED")
+                self.assertTrue(final.get("clamps_active"))
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
 
 
 class HumanoidSpecManifestLockTests(unittest.TestCase):
