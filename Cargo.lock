@@ -888,10 +888,6 @@ version = "0.1.0"
 dependencies = [
  "arkhe-gate",
  "arkhe-safety-core",
- "blake3",
- "ed25519-dalek",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -944,6 +940,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-heartbeat-bridge"
+version = "0.1.0"
+dependencies = [
+ "arkhe-kernel",
+ "arkhe-safety-daemon",
+ "arkhe-safety-protocol",
+ "async-trait",
+ "base64 0.22.1",
+ "blake3",
+ "clap",
+ "ed25519-dalek",
+ "hex",
+ "libc",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha3",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber 0.3.23",
+]
+
+[[package]]
 name = "arkhe-host-dispatch"
 version = "0.1.0"
 dependencies = [
@@ -963,6 +983,7 @@ dependencies = [
  "arkhe-governance",
  "arkhe-safety-core",
  "arkhe-safety-mcu",
+ "arkhe-safety-transport",
  "arkhe-verify-core",
  "async-trait",
  "base64 0.22.1",
@@ -1035,6 +1056,27 @@ dependencies = [
  "ed25519-dalek",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "arkhe-lease-distributor"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arkhe-kernel",
+ "async-trait",
+ "base64 0.22.1",
+ "clap",
+ "ed25519-dalek",
+ "hex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha3",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -1240,6 +1282,17 @@ dependencies = [
  "serde",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "arkhe-p2p-health"
+version = "0.1.0"
+dependencies = [
+ "arkhe-health",
+ "async-trait",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1590,6 +1643,9 @@ dependencies = [
 [[package]]
 name = "arkhe-safety-core"
 version = "0.1.0"
+dependencies = [
+ "sha2 0.10.9",
+]
 
 [[package]]
 name = "arkhe-safety-daemon"
@@ -1649,7 +1705,25 @@ name = "arkhe-safety-mcu"
 version = "0.1.0"
 dependencies = [
  "arkhe-safety-core",
+ "arkhe-safety-mcu-stm32h7-hal",
  "ed25519-dalek",
+]
+
+[[package]]
+name = "arkhe-safety-mcu-stm32h7-hal"
+version = "0.1.0"
+dependencies = [
+ "arkhe-safety-core",
+]
+
+[[package]]
+name = "arkhe-safety-transport"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

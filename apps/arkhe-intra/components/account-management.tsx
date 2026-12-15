@@ -456,9 +456,7 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                 failedAnnouncement="Não foi possível copiar o código."
                 className="button secondary"
                 onCopySuccess={() => {
-                  const message = 'Código copiado. Oriente a pessoa a abrir /recuperar.';
-                  setSuccess(message);
-                  announce(message);
+                  setSuccess('Código copiado. Oriente a pessoa a abrir /recuperar.');
                 }}
                 onCopyError={() => setError('Não foi possível copiar o código.')}
               />

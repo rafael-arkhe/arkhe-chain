@@ -1,0 +1,15 @@
+[package]
+name = "arkhe-p2p-health"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Helper compartilhado de sondas de saúde P2P com sondas TCP ativas em loopback e watchdog de heartbeat sobre arkhe-health."
+
+[dependencies]
+arkhe-health = { workspace = true, features = ["axum", "heartbeat"] }
+async-trait.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
