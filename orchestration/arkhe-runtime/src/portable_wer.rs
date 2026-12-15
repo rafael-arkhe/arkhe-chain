@@ -83,6 +83,7 @@ impl InMemoryEd25519Signer {
     }
 }
 
+#[async_trait]
 impl WerSigner for InMemoryEd25519Signer {
     fn key_id(&self) -> Option<&str> {
         self.key_id.as_deref()
@@ -92,7 +93,7 @@ impl WerSigner for InMemoryEd25519Signer {
         self.signing_key.verifying_key().to_bytes()
     }
 
-    fn sign(&self, payload: &[u8]) -> Result<[u8; 64]> {
+    async fn sign(&self, payload: &[u8]) -> Result<[u8; 64]> {
         Ok(self.signing_key.sign(payload).to_bytes())
     }
 }
@@ -134,6 +135,7 @@ impl KmsHsmSigner {
     }
 }
 
+#[async_trait]
 impl WerSigner for KmsHsmSigner {
     fn key_id(&self) -> Option<&str> {
         Some(&self.key_id)
@@ -143,8 +145,8 @@ impl WerSigner for KmsHsmSigner {
         self.public_key
     }
 
-    fn sign(&self, payload: &[u8]) -> Result<[u8; 64]> {
-        let raw = self.backend.sign_payload(&self.key_id, payload)?;
+    async fn sign(&self, payload: &[u8]) -> Result<[u8; 64]> {
+        let raw = self.backend.sign_payload(&self.key_id, payload).await?;
         let key = VerifyingKey::from_bytes(&self.public_key).map_err(|e| e.to_string())?;
         let sig = Signature::from_bytes(&raw);
         key.verify_strict(payload, &sig)
@@ -164,42 +166,34 @@ fn validate_service_url(endpoint: &str) -> Result<()> {
     Err("external KMS/TSA endpoint must use https:// or loopback http://".into())
 }
 
-fn run_http_future<F, T>(future: F) -> Result<T>
-where
-    F: std::future::Future<Output = Result<T>>,
-{
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        tokio::task::block_in_place(|| handle.block_on(future))
-    } else {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())?;
-        rt.block_on(future)
-    }
-}
-
 /// HTTP KMS/HSM signing backend. Never stores raw key material locally; authenticates
 /// using an optional bearer token read from an environment variable.
 pub struct HttpKmsBackend {
     endpoint_url: String,
     bearer_token_env: Option<String>,
-    timeout: Duration,
+    client: reqwest::Client,
 }
 
 impl HttpKmsBackend {
     pub fn new(endpoint_url: impl Into<String>, bearer_token_env: Option<String>) -> Result<Self> {
         let endpoint_url = endpoint_url.into();
         validate_service_url(&endpoint_url)?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| format!("failed building KMS HTTP client: {e}"))?;
         Ok(Self {
             endpoint_url,
             bearer_token_env,
-            timeout: Duration::from_secs(15),
+            client,
         })
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+        self.client = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .expect("failed building KMS HTTP client with timeout");
         self
     }
 }
@@ -209,46 +203,39 @@ struct HttpKmsSignResponse {
     signature_hex: String,
 }
 
+#[async_trait]
 impl KmsSigningBackend for HttpKmsBackend {
-    fn sign_payload(&self, key_id: &str, payload: &[u8]) -> Result<[u8; 64]> {
-        let url = self.endpoint_url.clone();
+    async fn sign_payload(&self, key_id: &str, payload: &[u8]) -> Result<[u8; 64]> {
         let token = match &self.bearer_token_env {
             Some(var) => Some(
                 std::env::var(var).map_err(|_| format!("missing KMS auth token env var {var}"))?,
             ),
             None => None,
         };
-        let timeout = self.timeout;
         let body = json!({
             "key_id": key_id,
             "payload_hex": hex::encode(payload),
         });
-        run_http_future(async move {
-            let client = reqwest::Client::builder()
-                .timeout(timeout)
-                .build()
-                .map_err(|e| e.to_string())?;
-            let mut req = client.post(&url).json(&body);
-            if let Some(tok) = token {
-                req = req.bearer_auth(tok);
-            }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| format!("KMS request failed: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("KMS endpoint returned HTTP {}", resp.status()));
-            }
-            let parsed: HttpKmsSignResponse = resp
-                .json()
-                .await
-                .map_err(|e| format!("invalid KMS response: {e}"))?;
-            let bytes = hex::decode(&parsed.signature_hex)
-                .map_err(|e| format!("invalid KMS signature hex: {e}"))?;
-            bytes
-                .try_into()
-                .map_err(|_| "KMS signature must be 64 bytes".to_string())
-        })
+        let mut req = self.client.post(&self.endpoint_url).json(&body);
+        if let Some(tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("KMS request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("KMS endpoint returned HTTP {}", resp.status()));
+        }
+        let parsed: HttpKmsSignResponse = resp
+            .json()
+            .await
+            .map_err(|e| format!("invalid KMS response: {e}"))?;
+        let bytes = hex::decode(&parsed.signature_hex)
+            .map_err(|e| format!("invalid KMS signature hex: {e}"))?;
+        bytes
+            .try_into()
+            .map_err(|_| "KMS signature must be 64 bytes".to_string())
     }
 }
 
@@ -267,7 +254,7 @@ pub struct Rfc3161TsaProvider {
     tsa_id: String,
     endpoint_url: String,
     bearer_token_env: Option<String>,
-    timeout: Duration,
+    client: reqwest::Client,
     nonce_counter: AtomicU64,
 }
 
@@ -283,64 +270,66 @@ impl Rfc3161TsaProvider {
         }
         let endpoint_url = endpoint_url.into();
         validate_service_url(&endpoint_url)?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| format!("failed building RFC 3161 TSA HTTP client: {e}"))?;
         Ok(Self {
             tsa_id,
             endpoint_url,
             bearer_token_env,
-            timeout: Duration::from_secs(15),
+            client,
             nonce_counter: AtomicU64::new(1),
         })
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+        self.client = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .expect("failed building RFC 3161 TSA HTTP client with timeout");
         self
     }
 }
 
+#[async_trait]
 impl TimestampProvider for Rfc3161TsaProvider {
-    fn timestamp_checkpoint(&self, checkpoint: &SignedCheckpoint) -> Result<TimestampProof> {
+    async fn timestamp_checkpoint(&self, checkpoint: &SignedCheckpoint) -> Result<TimestampProof> {
         let imprint = checkpoint.timestamp_imprint();
         let nonce = self.nonce_counter.fetch_add(1, Ordering::Relaxed);
         let req_der = build_timestamp_req_der(&imprint, Some(nonce))?;
-        let url = self.endpoint_url.clone();
         let token = match &self.bearer_token_env {
             Some(var) => Some(
                 std::env::var(var).map_err(|_| format!("missing TSA auth token env var {var}"))?,
             ),
             None => None,
         };
-        let timeout = self.timeout;
         let tsa_id = self.tsa_id.clone();
 
-        let resp_bytes = run_http_future(async move {
-            let client = reqwest::Client::builder()
-                .timeout(timeout)
-                .build()
-                .map_err(|e| e.to_string())?;
-            let mut req = client
-                .post(&url)
-                .header(reqwest::header::CONTENT_TYPE, "application/timestamp-query")
-                .header(reqwest::header::ACCEPT, "application/timestamp-reply")
-                .body(req_der);
-            if let Some(tok) = token {
-                req = req.bearer_auth(tok);
-            }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| format!("RFC 3161 TSA request failed: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!(
-                    "RFC 3161 TSA endpoint returned HTTP {}",
-                    resp.status()
-                ));
-            }
-            resp.bytes()
-                .await
-                .map(|b| b.to_vec())
-                .map_err(|e| format!("failed to read RFC 3161 TSA response body: {e}"))
-        })?;
+        let mut req = self
+            .client
+            .post(&self.endpoint_url)
+            .header(reqwest::header::CONTENT_TYPE, "application/timestamp-query")
+            .header(reqwest::header::ACCEPT, "application/timestamp-reply")
+            .body(req_der);
+        if let Some(tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("RFC 3161 TSA request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "RFC 3161 TSA endpoint returned HTTP {}",
+                resp.status()
+            ));
+        }
+        let resp_bytes = resp
+            .bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| format!("failed to read RFC 3161 TSA response body: {e}"))?;
 
         let cms_token_der = parse_timestamp_resp_der(&resp_bytes)?;
         let (parsed_imprint, gen_time, _serial) = extract_rfc3161_cms_tst_info(&cms_token_der)?;
@@ -409,10 +398,11 @@ impl WitnessTimestampProvider {
     }
 }
 
+#[async_trait]
 impl TimestampProvider for WitnessTimestampProvider {
-    fn timestamp_checkpoint(&self, checkpoint: &SignedCheckpoint) -> Result<TimestampProof> {
+    async fn timestamp_checkpoint(&self, checkpoint: &SignedCheckpoint) -> Result<TimestampProof> {
         let ts = checkpoint.issued_at;
-        let sig = self.signer.sign(&checkpoint.witness_signing_bytes(ts))?;
+        let sig = self.signer.sign(&checkpoint.witness_signing_bytes(ts)).await?;
         Ok(TimestampProof::WitnessCosignature {
             witness_id: self.witness_id.clone(),
             timestamp: ts,
@@ -425,31 +415,34 @@ impl TimestampProvider for WitnessTimestampProvider {
 pub struct HttpTimestampProvider {
     endpoint_url: String,
     bearer_token_env: Option<String>,
-    timeout: Duration,
+    client: reqwest::Client,
 }
 
 impl HttpTimestampProvider {
     pub fn new(endpoint_url: impl Into<String>, bearer_token_env: Option<String>) -> Result<Self> {
         let endpoint_url = endpoint_url.into();
         validate_service_url(&endpoint_url)?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| format!("failed building HTTP timestamp client: {e}"))?;
         Ok(Self {
             endpoint_url,
             bearer_token_env,
-            timeout: Duration::from_secs(15),
+            client,
         })
     }
 }
 
+#[async_trait]
 impl TimestampProvider for HttpTimestampProvider {
-    fn timestamp_checkpoint(&self, checkpoint: &SignedCheckpoint) -> Result<TimestampProof> {
-        let url = self.endpoint_url.clone();
+    async fn timestamp_checkpoint(&self, checkpoint: &SignedCheckpoint) -> Result<TimestampProof> {
         let token = match &self.bearer_token_env {
             Some(var) => Some(
                 std::env::var(var).map_err(|_| format!("missing TSA auth token env var {var}"))?,
             ),
             None => None,
         };
-        let timeout = self.timeout;
         let body = json!({
             "root_hex": hex::encode(checkpoint.root),
             "log_id_hex": hex::encode(checkpoint.log_id),
@@ -457,26 +450,20 @@ impl TimestampProvider for HttpTimestampProvider {
             "issued_at": checkpoint.issued_at,
             "timestamp_imprint_hex": hex::encode(checkpoint.timestamp_imprint()),
         });
-        run_http_future(async move {
-            let client = reqwest::Client::builder()
-                .timeout(timeout)
-                .build()
-                .map_err(|e| e.to_string())?;
-            let mut req = client.post(&url).json(&body);
-            if let Some(tok) = token {
-                req = req.bearer_auth(tok);
-            }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| format!("timestamp authority request failed: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("TSA endpoint returned HTTP {}", resp.status()));
-            }
-            resp.json::<TimestampProof>()
-                .await
-                .map_err(|e| format!("invalid TSA response: {e}"))
-        })
+        let mut req = self.client.post(&self.endpoint_url).json(&body);
+        if let Some(tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("timestamp authority request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("TSA endpoint returned HTTP {}", resp.status()));
+        }
+        resp.json::<TimestampProof>()
+            .await
+            .map_err(|e| format!("invalid TSA response: {e}"))
     }
 }
 
