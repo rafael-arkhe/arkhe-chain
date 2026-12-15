@@ -878,6 +878,173 @@ pub fn evaluate_shadow_traces(
     ))
 }
 
+// =============================================================================
+// Fase 3 — Contrato ablatável de Loop Fechado Dream-RSI & Modelo Causal (ACAL)
+// =============================================================================
+
+/// Rótulo epistêmico (`τ`) para resultados derivados de simulação determinística
+/// em memória do loop Dream-RSI + SCM (nunca alega `CONFIRMADO` em runtime
+/// neural/hardware real nem utiliza `Φ` de IIT).
+pub const CAUSAL_DREAM_RSI_TAU_DERIVADO: &str = "DERIVADO";
+
+/// Número mínimo obrigatório de seeds determinísticas para validação de ablação ACAL.
+pub const MIN_CAUSAL_DREAM_RSI_SEEDS: usize = 20;
+
+/// Número canônico de seeds determinísticas utilizado nos testes de ablação ACAL.
+pub const CANONICAL_CAUSAL_DREAM_RSI_SEEDS: usize = 32;
+
+/// Entrada fail-closed do gate de certificação SMT.
+///
+/// Rejeita qualquer promoção quando `!certified || !full_coord_coverage`,
+/// quando `domain` está vazio ou quando `checkpoint_blake3` é nulo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmtCertificationGateInput {
+    pub certified: bool,
+    pub full_coord_coverage: bool,
+    pub domain: String,
+    pub checkpoint_blake3: Digest32,
+}
+
+/// Entrada fail-closed do gate de admissão BFT (`arkhe-ann-spec` / `arkhe-openclaw`).
+///
+/// Rejeita qualquer promoção quando `!admitted` ou quando `rsi_evidence_digest`
+/// ou `proposal_id` são nulos.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BftAdmissionGateInput {
+    pub admitted: bool,
+    pub rsi_evidence_digest: Digest32,
+    pub proposal_id: Digest32,
+}
+
+/// Configuração da bateria de ablação ACAL multi-seed do loop causal Dream-RSI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CausalDreamRsiConfig {
+    /// Número de seeds determinísticas (`>= 20` exigido em modo fail-closed).
+    pub n_seeds: usize,
+    /// Valor mínimo da estatística `t` de Welch para separação significativa (`p < 0.05`).
+    pub min_welch_t: f64,
+    /// Margem mínima de degradação entre o regime acoplado e cada regime lesionado.
+    pub min_effect_margin: f64,
+}
+
+impl Default for CausalDreamRsiConfig {
+    fn default() -> Self {
+        Self {
+            n_seeds: CANONICAL_CAUSAL_DREAM_RSI_SEEDS,
+            min_welch_t: 2.0930,
+            min_effect_margin: 0.05,
+        }
+    }
+}
+
+/// Resultado observável de um passo do loop causal Dream-RSI sob os gates fail-closed.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CausalDreamRsiStepOutcome {
+    pub admitted: bool,
+    pub rejection_reason: Option<String>,
+    pub causal_forecast_digest: Digest32,
+    pub retention_score: f64,
+    pub transfer_score: f64,
+    pub tau_label: &'static str,
+}
+
+/// Estatísticas agregadas de um regime experimental (acoplado ou lesionado) em `n` seeds.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RegimeSummaryStats {
+    pub n_seeds: usize,
+    pub mean_retention: f64,
+    pub mean_transfer: f64,
+    pub mean_combined: f64,
+    pub std_dev_combined: f64,
+    pub min_combined: f64,
+    pub max_combined: f64,
+}
+
+/// Relatório estatístico da bateria de ablação ACAL comparando:
+/// regime acoplado vs. `lesion_causal_model(true)` vs. `lesion_dream_consolidation(true)`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CausalDreamRsiAblationReport {
+    pub n_seeds: usize,
+    pub coupled_stats: RegimeSummaryStats,
+    pub causal_lesioned_stats: RegimeSummaryStats,
+    pub consolidation_lesioned_stats: RegimeSummaryStats,
+    pub welch_t_causal: f64,
+    pub p_upper_causal: f64,
+    pub effect_margin_causal: f64,
+    pub welch_t_consolidation: f64,
+    pub p_upper_consolidation: f64,
+    pub effect_margin_consolidation: f64,
+    pub falsification_passed: bool,
+    pub tau_label: &'static str,
+}
+
+/// Erros fail-closed do contrato [`CausalDreamRsiLoop`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum CausalDreamRsiError {
+    InsufficientSeeds { observed: usize, required: usize },
+    InvalidConfig(&'static str),
+    GateRejected(String),
+    CausalSimulationFailed(String),
+}
+
+impl fmt::Display for CausalDreamRsiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InsufficientSeeds { observed, required } => write!(
+                f,
+                "número insuficiente de seeds ({observed} < mínimo obrigatório {required})"
+            ),
+            Self::InvalidConfig(msg) => write!(f, "configuração inválida do loop Dream-RSI: {msg}"),
+            Self::GateRejected(reason) => write!(f, "gate fail-closed rejeitou execução: {reason}"),
+            Self::CausalSimulationFailed(detail) => {
+                write!(f, "falha na simulação causal SCM: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CausalDreamRsiError {}
+
+/// Contrato ablatável do loop fechado Dream-RSI + Modelo Causal SCM (protocolo ACAL).
+///
+/// Expõe hooks explícitos de lesão (`lesion_causal_model` e `lesion_dream_consolidation`)
+/// para permitir falsificação estatística multi-seed sem conceder autoridade de
+/// assinatura ou execução fora do `ContainmentGate`.
+pub trait CausalDreamRsiLoop {
+    /// Ativa ou desativa a lesão no modelo causal SCM.
+    fn lesion_causal_model(&mut self, lesioned: bool);
+
+    /// Ativa ou desativa a lesão na consolidação Dream-RSI.
+    fn lesion_dream_consolidation(&mut self, lesioned: bool);
+
+    /// Indica se o modelo causal SCM está atualmente lesionado.
+    fn is_causal_model_lesioned(&self) -> bool;
+
+    /// Indica se a consolidação Dream-RSI está atualmente lesionada.
+    fn is_dream_consolidation_lesioned(&self) -> bool;
+
+    /// Retorna o total de promoções efetivamente admitidas no estado interno.
+    fn admitted_promotions(&self) -> u64;
+
+    /// Executa um passo determinístico do loop Dream-RSI + SCM sob os gates
+    /// fail-closed de certificação SMT e admissão BFT.
+    fn run_step(
+        &mut self,
+        seed: u64,
+        smt_gate: &SmtCertificationGateInput,
+        bft_gate: &BftAdmissionGateInput,
+    ) -> Result<CausalDreamRsiStepOutcome, CausalDreamRsiError>;
+
+    /// Executa a bateria de ablação ACAL multi-seed (`n >= 20`) comparando o regime
+    /// acoplado contra `lesion_causal_model(true)` e `lesion_dream_consolidation(true)`.
+    fn run_acal_ablation(
+        &mut self,
+        config: &CausalDreamRsiConfig,
+        smt_gate: &SmtCertificationGateInput,
+        bft_gate: &BftAdmissionGateInput,
+    ) -> Result<CausalDreamRsiAblationReport, CausalDreamRsiError>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
