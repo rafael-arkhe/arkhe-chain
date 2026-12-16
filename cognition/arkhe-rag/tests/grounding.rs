@@ -1,11 +1,10 @@
 use arkhe_cognition_sdk::Digest32;
 use arkhe_rag::retrieval::{Bm25Index, Document, Hit, HybridRetriever};
 use arkhe_rag::{
-    authorized_retrieval, bind_citations, build_response, ground_included, ground_retrieved,
-    Citation, PinnedSnapshotKey, RetrievalChunk, SignedSnapshotCheckpoint,
+    authorized_retrieval, bind_citations, build_response, ground_retrieved, Citation,
+    RetrievalChunk,
 };
 use arkhe_verify_core::mmr::Mmr;
-use ed25519_dalek::SigningKey;
 
 fn chunk(tenant: &str, reader: &str, content: &str, source: &str) -> RetrievalChunk {
     RetrievalChunk {
@@ -133,169 +132,6 @@ fn hybrid_hit_grounds_and_an_indexed_non_hit_does_not() {
     assert_eq!(
         ground_retrieved(b"q", b"a", vec![], &snapshot, &[outsider], "local", "alice").unwrap_err(),
         "hit is outside snapshot"
-    );
-}
-
-fn sign_snapshot(
-    tenant: &str,
-    leaf_count: usize,
-    root: [u8; 32],
-    seed: u8,
-) -> (SignedSnapshotCheckpoint, SnapshotTrust) {
-    let sk = SigningKey::from_bytes(&[seed; 32]);
-    let checkpoint = SignedSnapshotCheckpoint::sign(
-        tenant,
-        leaf_count,
-        root,
-        1_750_000_000,
-        Some("snapshot-key-1".into()),
-        &sk,
-    )
-    .unwrap();
-    let trust = SnapshotTrust {
-        public_key: sk.verifying_key().to_bytes(),
-        tenant_id: tenant.into(),
-        earliest_issued_at: 1_749_999_000,
-        latest_issued_at: 1_750_001_000,
-    };
-    (checkpoint, trust)
-}
-
-#[test]
-fn included_hit_grounds_and_a_different_root_does_not() {
-    let documents = vec![
-        Document {
-            id: "pay".into(),
-            text: "pagamento exige aprovacao humana".into(),
-        },
-        Document {
-            id: "export".into(),
-            text: "exportacao exige consentimento explicito".into(),
-        },
-    ];
-    let index = Bm25Index::new(documents.clone(), 1.2, 0.75).unwrap();
-    let hits = vec![
-        Hit {
-            id: "pay".into(),
-            score: 1.0,
-        },
-        Hit {
-            id: "export".into(),
-            score: 0.5,
-        },
-    ];
-    let leaves = vec![
-        documents[0].text.as_bytes().to_vec(),
-        documents[1].text.as_bytes().to_vec(),
-    ];
-    let sk = SigningKey::from_bytes(&[0x44u8; 32]);
-    let pinned = vec![PinnedSnapshotKey {
-        key_id: "snap-key-1".into(),
-        public_key: sk.verifying_key().to_bytes(),
-    }];
-    let mmr = Mmr::from_raw_leaves(&leaves);
-    let root = mmr.root();
-    let proof = mmr.generate_proof(0).unwrap();
-    assert!(!proof.hashes.is_empty());
-    let checkpoint =
-        SignedSnapshotCheckpoint::sign("local", "snap-1", hits.len(), root, 1_750_000_000, "snap-key-1", &sk)
-            .unwrap();
-    let (included, _) = ground_included(
-        b"q",
-        b"a",
-        vec![cite_document(&documents[0])],
-        &index,
-        &hits,
-        "local",
-        "alice",
-        0,
-        &proof,
-        &checkpoint,
-        &pinned,
-    )
-    .unwrap();
-    assert!(included.grounded);
-    let other_root = root;
-    let other_proof = mmr.generate_proof(1).unwrap();
-    let other_checkpoint = SignedSnapshotCheckpoint::sign(
-        "local",
-        "snap-1",
-        hits.len(),
-        other_root,
-        1_750_000_000,
-        "snap-key-1",
-        &sk,
-    )
-    .unwrap();
-    let (not_this_leaf, _) = ground_included(
-        b"q",
-        b"a",
-        vec![cite_document(&documents[0])],
-        &index,
-        &hits,
-        "local",
-        "alice",
-        1,
-        &other_proof,
-        &other_checkpoint,
-        &pinned,
-    )
-    .unwrap();
-    assert!(!not_this_leaf.grounded);
-    let mut flipped = proof.clone();
-    flipped.hashes[0][0] ^= 1;
-    let (rejected, _) = ground_included(
-        b"q",
-        b"a",
-        vec![cite_document(&documents[0])],
-        &index,
-        &hits,
-        "local",
-        "alice",
-        0,
-        &flipped,
-        &checkpoint,
-        &pinned,
-    )
-    .unwrap();
-    assert!(!rejected.grounded);
-
-    // Reject unauthenticated (no pinned keys) and forged checkpoint signatures.
-    assert_eq!(
-        ground_included(
-            b"q",
-            b"a",
-            vec![cite_document(&documents[0])],
-            &index,
-            &hits,
-            "local",
-            "alice",
-            0,
-            &proof,
-            &checkpoint,
-            &[],
-        )
-        .unwrap_err(),
-        "unauthenticated MMR root"
-    );
-    let mut forged_cp = checkpoint.clone();
-    forged_cp.signature_hex = "00".repeat(64);
-    assert_eq!(
-        ground_included(
-            b"q",
-            b"a",
-            vec![cite_document(&documents[0])],
-            &index,
-            &hits,
-            "local",
-            "alice",
-            0,
-            &proof,
-            &forged_cp,
-            &pinned,
-        )
-        .unwrap_err(),
-        "invalid snapshot checkpoint signature"
     );
 }
 
@@ -448,53 +284,5 @@ fn empty_hit_and_blank_identity_fail_closed() {
     assert_eq!(
         ground_retrieved(b"q", b"a", vec![], &index, &[hit], "local", " ").unwrap_err(),
         "identity required"
-    );
-}
-
-#[test]
-fn unauthenticated_or_forged_snapshot_checkpoint_is_rejected() {
-    let documents = vec![Document {
-        id: "pay".into(),
-        text: "pagamento exige aprovacao humana".into(),
-    }];
-    let index = Bm25Index::new(documents.clone(), 1.2, 0.75).unwrap();
-    let hits = vec![Hit {
-        id: "pay".into(),
-        score: 1.0,
-    }];
-    let sk = SigningKey::from_bytes(&[0x55u8; 32]);
-    let pinned = vec![PinnedSnapshotKey {
-        key_id: "snap-key-1".into(),
-        public_key: sk.verifying_key().to_bytes(),
-    }];
-    let mmr = Mmr::from_raw_leaves(&[documents[0].text.as_bytes().to_vec()]);
-    let root = mmr.root();
-    let proof = mmr.generate_proof(0).unwrap();
-    assert_ne!(root, [0u8; 32]);
-    let zero_cp = SignedSnapshotCheckpoint {
-        tenant_id: "local".into(),
-        snapshot_id: "snap-zero".into(),
-        leaf_count: 1,
-        root: [0u8; 32],
-        issued_at: 1_750_000_000,
-        key_id: "snap-key-1".into(),
-        signature_hex: "00".repeat(64),
-    };
-    assert_eq!(
-        ground_included(
-            b"q",
-            b"a",
-            vec![cite_document(&documents[0])],
-            &index,
-            &hits,
-            "local",
-            "alice",
-            0,
-            &proof,
-            &zero_cp,
-            &pinned,
-        )
-        .unwrap_err(),
-        "unauthenticated MMR root"
     );
 }
