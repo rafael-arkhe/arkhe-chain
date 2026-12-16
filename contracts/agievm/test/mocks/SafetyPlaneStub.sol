@@ -136,6 +136,16 @@ contract SafetyPlaneStub is ISafetyPlane {
     }
 
     /// @inheritdoc ISafetyPlane
+    function strictConsentRegistry() external pure override returns (bool) {
+        return false;
+    }
+
+    /// @inheritdoc ISafetyPlane
+    function prohibitedPiiScopes(bytes32) external pure override returns (bool) {
+        return false;
+    }
+
+    /// @inheritdoc ISafetyPlane
     function evaluateCompliance(
         bytes32 proposalHash,
         bytes32 modelId,

@@ -91,48 +91,4 @@ describe('Solana: real signatures and no synthetic success', () => {
       'Assinatura Ed25519 inválida.'
     );
   });
-
-  it('fails Rule I4 synchronously on invalid base58 or non-64-byte signatures without calling callRpc', async () => {
-    const service = new SolanaWeb3Service();
-    const rpcSpy = vi.spyOn(service, 'callRpc');
-
-    const invalidCharReport = await service.inspectTransaction('not-base58-0OIl');
-    expect(invalidCharReport.signatureValid).toBe(false);
-    expect(invalidCharReport.signatureByteLength).toBeNull();
-    expect(invalidCharReport.signatureError).toBeTruthy();
-    expect(invalidCharReport.found).toBe(false);
-    expect(invalidCharReport.fetching).toBe(false);
-    expect(rpcSpy).not.toHaveBeenCalled();
-
-    const wrongLengthSig = base58Encode(new Uint8Array(32).fill(7));
-    const wrongLengthReport = await service.inspectTransaction(wrongLengthSig);
-    expect(wrongLengthReport.signatureValid).toBe(false);
-    expect(wrongLengthReport.signatureByteLength).toBe(32);
-    expect(wrongLengthReport.signatureError).toContain('64 bytes');
-    expect(wrongLengthReport.found).toBe(false);
-    expect(wrongLengthReport.fetching).toBe(false);
-    expect(rpcSpy).not.toHaveBeenCalled();
-  });
-
-  it('clears wallet error via clearWalletError and on successful refreshBalance', async () => {
-    const service = new SolanaWeb3Service();
-    service.walletState.update(state => ({
-      ...state,
-      connected: true,
-      publicKey: base58Encode(new Uint8Array(32).fill(5)),
-      error: 'Saldo indisponível no RPC Devnet.',
-    }));
-
-    service.clearWalletError();
-    expect(service.walletState().error).toBeNull();
-
-    service.walletState.update(state => ({
-      ...state,
-      error: 'Timeout no RPC',
-    }));
-    vi.spyOn(service, 'callRpc').mockResolvedValue({ value: 500_000_000 } as never);
-    await service.refreshBalance();
-    expect(service.walletState().error).toBeNull();
-    expect(service.walletState().balanceSol).toBe(0.5);
-  });
 });

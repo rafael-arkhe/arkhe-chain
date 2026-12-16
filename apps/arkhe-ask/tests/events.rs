@@ -274,14 +274,16 @@ async fn kafka_replays_lost_ack_once_and_rehydrates_wormgraph() {
         .fetch_one(journal.pool())
         .await
         .unwrap();
+    let mut qtx = journal.rls_pool().begin_quarantine_worker().await.unwrap();
     let quarantined: Vec<(i64, String)> = sqlx::query_as(
         "SELECT kafka_offset, error_reason FROM ask_kafka_quarantine \
          WHERE topic=$1 ORDER BY kafka_offset ASC",
     )
     .bind(&topic)
-    .fetch_all(journal.pool())
+    .fetch_all(qtx.conn())
     .await
     .unwrap();
+    qtx.commit().await.unwrap();
     let valid_after_env = valid_after_forged.envelope().unwrap();
     let valid_after_in_graph = restored
         .graph
@@ -726,7 +728,7 @@ async fn isolated_http_pool_serves_readyz_and_ask_while_worker_pool_is_wedged() 
         sqlx::raw_sql(ddl).execute(&setup_pool).await.unwrap();
     }
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "GRANT USAGE ON SCHEMA {schema} TO arkhe_ask_app, arkhe_ask_relay, arkhe_ask_custody_worker"
+        "GRANT USAGE ON SCHEMA {schema} TO arkhe_ask_app, arkhe_ask_relay, arkhe_ask_custody_worker, arkhe_ask_quarantine_worker"
     )))
     .execute(&setup_pool)
     .await

@@ -80,12 +80,23 @@ export interface SolanaParsedInstruction {
   rawParsed?: unknown;
 }
 
+export type SolanaRuleStatus = 'PASS' | 'FAIL' | 'PENDING';
+
+export interface SolanaRuleCheck {
+  id: 'I4' | 'I5' | 'I6' | 'I7';
+  title: string;
+  status: SolanaRuleStatus;
+  detail: string;
+}
+
+export type SolanaInspectionPhase = 'idle' | 'validating' | 'fetching' | 'resolved' | 'error';
+
 export interface SolanaTxInspection {
   signature: string;
+  cluster: SolanaCluster;
   signatureValid: boolean;
   signatureByteLength: number | null;
   signatureError: string | null;
-  cluster: SolanaCluster;
   found: boolean;
   fetching: boolean;
   error: string | null;

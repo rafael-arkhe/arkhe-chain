@@ -16,8 +16,9 @@
 //!   token verification and the training, runtime, capability and governance
 //!   evidence paths are not implemented, and a profile that cannot be verified
 //!   must not be reported as passing.
-//! * ML-DSA-65 signatures return `INCONCLUSIVE`. The algorithm is in the
-//!   schema; no verifier for it is linked here.
+//! * ML-DSA-65 signatures are verified in `full` builds using deterministic
+//!   empty-context FIPS 204 (`fips204::ml_dsa_65`). Builds compiled without
+//!   the `full` feature return `INCONCLUSIVE`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -686,10 +687,53 @@ fn authenticate(
 
 fn verify_signature(signature: &SignatureEntry, aid: &str) -> Result<(), Stop> {
     match signature.algorithm {
-        Algorithm::MlDsa65 => Err(Stop::Inconclusive(
-            FailureStage::SignatureVerification,
-            "no ML-DSA-65 verifier is linked in this build".into(),
-        )),
+        Algorithm::MlDsa65 => {
+            #[cfg(feature = "full")]
+            {
+                use fips204::ml_dsa_65;
+                use fips204::traits::{SerDes as _, Verifier as _};
+
+                let key: [u8; ml_dsa_65::PK_LEN] = hex::decode(&signature.public_key)
+                    .ok()
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .ok_or_else(|| {
+                        Stop::Fail(
+                            FailureStage::SignatureVerification,
+                            "public_key is not 1952 bytes of hex".into(),
+                        )
+                    })?;
+                let sig_bytes: [u8; ml_dsa_65::SIG_LEN] = hex::decode(&signature.signature_bytes)
+                    .ok()
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .ok_or_else(|| {
+                        Stop::Fail(
+                            FailureStage::SignatureVerification,
+                            "signature_bytes is not 3309 bytes of hex".into(),
+                        )
+                    })?;
+                let verifying_key = ml_dsa_65::PublicKey::try_from_bytes(key).map_err(|_| {
+                    Stop::Fail(
+                        FailureStage::SignatureVerification,
+                        "public_key is not a valid ML-DSA-65 key".into(),
+                    )
+                })?;
+                if verifying_key.verify(&signed_bytes(aid), &sig_bytes, b"") {
+                    Ok(())
+                } else {
+                    Err(Stop::Fail(
+                        FailureStage::SignatureVerification,
+                        "signature does not verify over the aid".into(),
+                    ))
+                }
+            }
+            #[cfg(not(feature = "full"))]
+            {
+                Err(Stop::Inconclusive(
+                    FailureStage::SignatureVerification,
+                    "no ML-DSA-65 verifier is linked in this build".into(),
+                ))
+            }
+        }
         Algorithm::Ed25519 => {
             let key: [u8; 32] = hex::decode(&signature.public_key)
                 .ok()

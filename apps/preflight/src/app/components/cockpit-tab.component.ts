@@ -10,6 +10,7 @@ import {ArkheLedger, PreflightVerificationReport} from '../models/arkhe.types';
 import {C2paVerifiedStatus, IntakeMessage, LocalJumbfNotice} from '../models/tab-views.types';
 import {C2paInspectionStore} from '../services/c2pa-inspection.store';
 import {SampleScenario} from '../services/sample-ledgers';
+import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
 
 @Component({
   selector: 'app-cockpit-tab',
@@ -20,9 +21,11 @@ import {SampleScenario} from '../services/sample-ledgers';
     ArkheIconButtonComponent,
     ArkheStatusRegionComponent,
     ArkheToggleButtonDirective,
+    C2paAlertBannerComponent,
   ],
   template: `
     <div class="space-y-6">
+      <app-c2pa-alert-banner />
       <!-- Compact Horizontal Intake Strip (Drag & Drop Audio + JSON Ledger) -->
       <arkhe-file-upload
         inputId="landing-intake-file-input"
@@ -614,6 +617,7 @@ export class CockpitTabComponent {
   readonly audioBName = input<string>('');
   readonly audioAIsLocalUpload = input<boolean>(false);
   readonly audioBIsLocalUpload = input<boolean>(false);
+  readonly c2paAVerified = input<C2paVerifiedStatus | null>(null);
 
   readonly statusA = computed<C2paVerifiedStatus>(() => this.c2paStore.c2paAVerified());
   readonly statusB = computed<C2paVerifiedStatus>(() => this.c2paStore.c2paBVerified());

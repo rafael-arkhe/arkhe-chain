@@ -3,32 +3,8 @@
     {{ i18n.t('a11y.skipToMain') }}
   </a>
 
-  <!-- Toast notification -->
-  @if (toastNotification(); as toast) {
-    <div
-      data-testid="global-toast"
-      [attr.role]="toast.severity === 'error' ? 'alert' : 'status'"
-      [attr.aria-live]="toast.severity === 'error' ? 'assertive' : 'polite'"
-      class="fixed bottom-6 right-6 z-50 flex items-center gap-2.5 bg-[#151b2b]/95 border text-xs px-4 py-2.5 rounded-xl shadow-2xl backdrop-blur-md"
-      [class.border-emerald-500/50]="toast.severity === 'success'"
-      [class.text-emerald-200]="toast.severity === 'success'"
-      [class.border-cyan-400/50]="toast.severity === 'info'"
-      [class.text-cyan-200]="toast.severity === 'info'"
-      [class.border-amber-500/50]="toast.severity === 'warning'"
-      [class.text-amber-200]="toast.severity === 'warning'"
-      [class.border-rose-500/50]="toast.severity === 'error'"
-      [class.text-rose-200]="toast.severity === 'error'">
-      <mat-icon
-        class="text-[18px] leading-none !w-[18px] !h-[18px] shrink-0"
-        aria-hidden="true"
-        [class.text-emerald-400]="toast.severity === 'success'"
-        [class.text-cyan-400]="toast.severity === 'info'"
-        [class.text-amber-400]="toast.severity === 'warning'"
-        [class.text-rose-400]="toast.severity === 'error'"
-        [svgIcon]="toast.severity === 'error' ? 'error' : toast.severity === 'warning' ? 'warning' : toast.severity === 'info' ? 'info' : 'check_circle'"></mat-icon>
-      <span>{{ toast.message }}</span>
-    </div>
-  }
+  <!-- Shared typed notification toast rail -->
+  <app-toast-host />
 
   <!-- Header -->
   <header class="border-b border-slate-800/80 bg-slate-950/80 backdrop-blur-md sticky top-0 z-40 shrink-0">
@@ -102,7 +78,7 @@
             <span class="preflight-tab-label" data-testid="nav-tab-verification">
               <mat-icon class="text-base" aria-hidden="true" svgIcon="verified_user"></mat-icon>
               <span>Verificação</span>
-              <span class="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-800 text-slate-300">{{ passCount() }}/{{ totalChecksCount() }}</span>
+              <span class="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-800 text-slate-300" data-testid="verification-tab-badge">{{ verificationSummary().pass }}/{{ verificationSummary().total }}</span>
             </span>
           </ng-template>
           <ng-template matTabContent>
@@ -113,7 +89,7 @@
                 </button>
                 <button type="button" data-testid="subtab-matrix" [arkheCurrentPage]="activeTab() === 'matrix'" (click)="setTab('matrix')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'matrix' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="checklist"></mat-icon><span>Matriz I1–I15b</span>
-                  <span data-testid="subtab-matrix-ratio" class="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-800 text-slate-300">{{ passCount() }}/{{ totalChecksCount() }}</span>
+                  <span class="text-[10px] font-mono px-1.5 py-0.2 rounded bg-slate-800 text-slate-300" data-testid="matrix-subtab-badge">{{ verificationSummary().pass }}/{{ verificationSummary().total }}</span>
                 </button>
                 <button type="button" [arkheCurrentPage]="activeTab() === 'audio'" (click)="setTab('audio')" class="px-3 py-1.5 rounded-lg border font-medium flex items-center gap-1.5 transition-colors cursor-pointer" [class]="activeTab() === 'audio' ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-300' : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200'">
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="graphic_eq"></mat-icon><span>Laboratório de Áudio</span>
@@ -124,8 +100,8 @@
                 @case ('cockpit') {
                   <app-cockpit-tab
                     [verificationReport]="verificationReport()" [scenarios]="scenarios()" [selectedScenarioId]="selectedScenarioId()"
-                    [appVersion]="appVersion()" [totalChecksCount]="totalChecksCount()" [passCount]="passCount()"
-                    [failCount]="failCount()" [warnCount]="warnCount()" [currentLedger]="currentLedger()"
+                    [appVersion]="appVersion()" [totalChecksCount]="verificationSummary().total" [passCount]="verificationSummary().pass"
+                    [failCount]="verificationSummary().fail" [warnCount]="verificationSummary().warn" [currentLedger]="currentLedger()"
                     [audioASizeKb]="audioASizeKb()" [audioBSizeKb]="audioBSizeKb()"
                     [audioAComputedSha]="audioAComputedSha()" [audioBComputedSha]="audioBComputedSha()" [currentlyPlaying]="currentlyPlaying()"
                     [localJumbfNotices]="localJumbfNotices()"
@@ -222,13 +198,11 @@
               <app-solana-tab
                 [rpcLatencyMs]="rpcLatencyMs()" [availableClusters]="availableClusters" [solanaCluster]="solanaCluster()"
                 [solanaWallet]="solanaWallet()" [anchorProgress]="anchorProgress()" [currentLedger]="currentLedger()"
-                [inspectSearchSignature]="inspectSearchSignature()" [isInspectingTx]="isInspectingTx()" [inspectedTx]="inspectedTx()"
                 (switchCluster)="switchSolanaCluster($event)" (copyPublicKey)="copyText($event, 'Chave Pública')"
                 (requestAirdrop)="requestSolAirdrop()" (disconnectWallet)="disconnectSolanaWallet()"
                 (connectWallet)="connectPhantomOrSolflare()" (generateEphemeralWallet)="generateEphemeralWallet()"
-                (retryWalletBalance)="refreshSolanaWalletBalance()" (dismissWalletError)="dismissSolanaWalletError()"
                 (anchorToSolana)="executeAnchorToSolana()" (prefillInspector)="prefillInspector($event)"
-                (inspectSearchSignatureChange)="inspectSearchSignature.set($event)" (inspectTransaction)="runInspectTransaction($event)" />
+                (inspectTransaction)="runInspectTransaction($event)" />
             </div>
           </ng-template>
         </mat-tab>

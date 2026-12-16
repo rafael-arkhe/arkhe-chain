@@ -583,6 +583,7 @@ pub struct CapabilityBroker<R: PolicyResolver, J: DispatchJournal, X: Capability
     journal: J,
     executor: X,
     agi_metrics: Option<crate::agi_gate::AgiAuthorizationMetrics>,
+    constitutional_attestation: Option<crate::SignedConstitutionalAttestation>,
     authorized_bindings: std::collections::BTreeSet<(String, Digest32, Digest32)>,
 }
 impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBroker<R, J, X> {
@@ -592,12 +593,21 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
             journal,
             executor,
             agi_metrics: None,
+            constitutional_attestation: None,
             authorized_bindings: std::collections::BTreeSet::new(),
         }
     }
 
     pub fn with_agi_metrics(mut self, metrics: crate::agi_gate::AgiAuthorizationMetrics) -> Self {
         self.agi_metrics = Some(metrics);
+        self
+    }
+
+    pub fn with_constitutional_attestation(
+        mut self,
+        attestation: crate::SignedConstitutionalAttestation,
+    ) -> Self {
+        self.constitutional_attestation = Some(attestation);
         self
     }
 
@@ -608,6 +618,23 @@ impl<R: PolicyResolver, J: DispatchJournal, X: CapabilityExecutor> CapabilityBro
         policy: &PolicyBinding,
         evidence: &E,
     ) -> AuthorizationDecision {
+        if let Some(attestation) = &self.constitutional_attestation {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            return self
+                .gate
+                .authorize_admitted_with_attestation(
+                    intent,
+                    worker,
+                    policy,
+                    evidence,
+                    attestation,
+                    now,
+                )
+                .await;
+        }
         match &self.agi_metrics {
             Some(metrics) => {
                 self.gate

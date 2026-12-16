@@ -22,7 +22,7 @@ class TestJaxSidecar(unittest.TestCase):
             "ARKHE_SIGNING_KEY": "deadbeef",
             "AWS_SECRET_ACCESS_KEY": "topsecret",
             "HOME": "/root",
-            "PYTHONPATH": "/app/arkhe/arkhe-rsi-jax",
+            "PYTHONPATH": str(SIDECAR_DIR),
             "ARKHE_SIDECAR_MAX_MEMORY_MB": "512",
         }
         clean = sidecar.sanitize_environment(dirty)
@@ -30,7 +30,7 @@ class TestJaxSidecar(unittest.TestCase):
         self.assertNotIn("ARKHE_SIGNING_KEY", clean)
         self.assertNotIn("AWS_SECRET_ACCESS_KEY", clean)
         self.assertNotIn("HOME", clean)
-        self.assertEqual(clean["PYTHONPATH"], "/app/arkhe/arkhe-rsi-jax")
+        self.assertEqual(clean["PYTHONPATH"], str(SIDECAR_DIR))
         self.assertEqual(clean["ARKHE_SIDECAR_MAX_MEMORY_MB"], "512")
 
     def test_sidecar_serves_multiple_consecutive_proposals_without_reloading_python(self) -> None:
