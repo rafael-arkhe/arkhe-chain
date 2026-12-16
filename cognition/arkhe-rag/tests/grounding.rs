@@ -1,10 +1,11 @@
 use arkhe_cognition_sdk::Digest32;
 use arkhe_rag::retrieval::{Bm25Index, Document, Hit, HybridRetriever};
 use arkhe_rag::{
-    authorized_retrieval, bind_citations, build_response, ground_included, ground_retrieved,
-    Citation, PinnedSnapshotKey, RetrievalChunk, SignedSnapshotCheckpoint,
+    authorized_retrieval, bind_citations, build_response, ground_included,
+    ground_included_with_checkpoint, ground_retrieved, Citation, RetrievalChunk,
 };
 use arkhe_verify_core::mmr::Mmr;
+use arkhe_verify_core::snapshot_checkpoint::{SignedSnapshotCheckpoint, SnapshotCheckpointTrust};
 use ed25519_dalek::SigningKey;
 
 fn chunk(tenant: &str, reader: &str, content: &str, source: &str) -> RetrievalChunk {
@@ -136,31 +137,6 @@ fn hybrid_hit_grounds_and_an_indexed_non_hit_does_not() {
     );
 }
 
-fn sign_snapshot(
-    tenant: &str,
-    leaf_count: usize,
-    root: [u8; 32],
-    seed: u8,
-) -> (SignedSnapshotCheckpoint, SnapshotTrust) {
-    let sk = SigningKey::from_bytes(&[seed; 32]);
-    let checkpoint = SignedSnapshotCheckpoint::sign(
-        tenant,
-        leaf_count,
-        root,
-        1_750_000_000,
-        Some("snapshot-key-1".into()),
-        &sk,
-    )
-    .unwrap();
-    let trust = SnapshotTrust {
-        public_key: sk.verifying_key().to_bytes(),
-        tenant_id: tenant.into(),
-        earliest_issued_at: 1_749_999_000,
-        latest_issued_at: 1_750_001_000,
-    };
-    (checkpoint, trust)
-}
-
 #[test]
 fn included_hit_grounds_and_a_different_root_does_not() {
     let documents = vec![
@@ -188,18 +164,11 @@ fn included_hit_grounds_and_a_different_root_does_not() {
         documents[0].text.as_bytes().to_vec(),
         documents[1].text.as_bytes().to_vec(),
     ];
-    let sk = SigningKey::from_bytes(&[0x44u8; 32]);
-    let pinned = vec![PinnedSnapshotKey {
-        key_id: "snap-key-1".into(),
-        public_key: sk.verifying_key().to_bytes(),
-    }];
     let mmr = Mmr::from_raw_leaves(&leaves);
     let root = mmr.root();
     let proof = mmr.generate_proof(0).unwrap();
     assert!(!proof.hashes.is_empty());
-    let checkpoint =
-        SignedSnapshotCheckpoint::sign("local", "snap-1", hits.len(), root, 1_750_000_000, "snap-key-1", &sk)
-            .unwrap();
+
     let (included, _) = ground_included(
         b"q",
         b"a",
@@ -210,23 +179,13 @@ fn included_hit_grounds_and_a_different_root_does_not() {
         "alice",
         0,
         &proof,
-        &checkpoint,
-        &pinned,
+        &root,
     )
     .unwrap();
     assert!(included.grounded);
-    let other_root = root;
+
+    // Proof for a different leaf position does not ground a citation to leaf 0.
     let other_proof = mmr.generate_proof(1).unwrap();
-    let other_checkpoint = SignedSnapshotCheckpoint::sign(
-        "local",
-        "snap-1",
-        hits.len(),
-        other_root,
-        1_750_000_000,
-        "snap-key-1",
-        &sk,
-    )
-    .unwrap();
     let (not_this_leaf, _) = ground_included(
         b"q",
         b"a",
@@ -237,11 +196,30 @@ fn included_hit_grounds_and_a_different_root_does_not() {
         "alice",
         1,
         &other_proof,
-        &other_checkpoint,
-        &pinned,
+        &root,
     )
     .unwrap();
     assert!(!not_this_leaf.grounded);
+
+    // A different MMR root does not ground the hit.
+    let mut different_root = root;
+    different_root[0] ^= 0xFF;
+    let (wrong_root, _) = ground_included(
+        b"q",
+        b"a",
+        vec![cite_document(&documents[0])],
+        &index,
+        &hits,
+        "local",
+        "alice",
+        0,
+        &proof,
+        &different_root,
+    )
+    .unwrap();
+    assert!(!wrong_root.grounded);
+
+    // Tampering with the inclusion proof breaks grounding.
     let mut flipped = proof.clone();
     flipped.hashes[0][0] ^= 1;
     let (rejected, _) = ground_included(
@@ -254,13 +232,12 @@ fn included_hit_grounds_and_a_different_root_does_not() {
         "alice",
         0,
         &flipped,
-        &checkpoint,
-        &pinned,
+        &root,
     )
     .unwrap();
     assert!(!rejected.grounded);
 
-    // Reject unauthenticated (no pinned keys) and forged checkpoint signatures.
+    // Zero MMR root fails closed.
     assert_eq!(
         ground_included(
             b"q",
@@ -272,30 +249,10 @@ fn included_hit_grounds_and_a_different_root_does_not() {
             "alice",
             0,
             &proof,
-            &checkpoint,
-            &[],
+            &[0u8; 32],
         )
         .unwrap_err(),
         "unauthenticated MMR root"
-    );
-    let mut forged_cp = checkpoint.clone();
-    forged_cp.signature_hex = "00".repeat(64);
-    assert_eq!(
-        ground_included(
-            b"q",
-            b"a",
-            vec![cite_document(&documents[0])],
-            &index,
-            &hits,
-            "local",
-            "alice",
-            0,
-            &proof,
-            &forged_cp,
-            &pinned,
-        )
-        .unwrap_err(),
-        "invalid snapshot checkpoint signature"
     );
 }
 
@@ -463,25 +420,15 @@ fn unauthenticated_or_forged_snapshot_checkpoint_is_rejected() {
         score: 1.0,
     }];
     let sk = SigningKey::from_bytes(&[0x55u8; 32]);
-    let pinned = vec![PinnedSnapshotKey {
-        key_id: "snap-key-1".into(),
-        public_key: sk.verifying_key().to_bytes(),
-    }];
+    let trust = SnapshotCheckpointTrust::single_key("snap-key-1", sk.verifying_key().to_bytes());
     let mmr = Mmr::from_raw_leaves(&[documents[0].text.as_bytes().to_vec()]);
     let root = mmr.root();
     let proof = mmr.generate_proof(0).unwrap();
     assert_ne!(root, [0u8; 32]);
-    let zero_cp = SignedSnapshotCheckpoint {
-        tenant_id: "local".into(),
-        snapshot_id: "snap-zero".into(),
-        leaf_count: 1,
-        root: [0u8; 32],
-        issued_at: 1_750_000_000,
-        key_id: "snap-key-1".into(),
-        signature_hex: "00".repeat(64),
-    };
+
+    // Missing checkpoint fails closed.
     assert_eq!(
-        ground_included(
+        ground_included_with_checkpoint(
             b"q",
             b"a",
             vec![cite_document(&documents[0])],
@@ -491,10 +438,99 @@ fn unauthenticated_or_forged_snapshot_checkpoint_is_rejected() {
             "alice",
             0,
             &proof,
-            &zero_cp,
-            &pinned,
+            &root,
+            None,
+            &trust,
         )
         .unwrap_err(),
-        "unauthenticated MMR root"
+        "unauthenticated MMR root: missing signed snapshot checkpoint"
     );
+
+    // Zero-root checkpoint with forged signature fails closed.
+    let zero_cp = SignedSnapshotCheckpoint {
+        version: 1,
+        tenant_id: "local".into(),
+        snapshot_id: "snap-zero".into(),
+        mmr_root: [0u8; 32],
+        leaf_count: 1,
+        issued_at: 1_750_000_000,
+        key_id: "snap-key-1".into(),
+        signature_hex: "00".repeat(64),
+    };
+    assert_eq!(
+        ground_included_with_checkpoint(
+            b"q",
+            b"a",
+            vec![cite_document(&documents[0])],
+            &index,
+            &hits,
+            "local",
+            "alice",
+            0,
+            &proof,
+            &root,
+            Some(&zero_cp),
+            &trust,
+        )
+        .unwrap_err(),
+        "unauthenticated MMR root: invalid signed snapshot checkpoint"
+    );
+
+    // Checkpoint signed for another tenant fails closed.
+    let wrong_tenant_cp = SignedSnapshotCheckpoint::sign(
+        "other-tenant",
+        "snap-1",
+        root,
+        hits.len(),
+        1_750_000_000,
+        "snap-key-1",
+        &sk,
+    )
+    .unwrap();
+    assert_eq!(
+        ground_included_with_checkpoint(
+            b"q",
+            b"a",
+            vec![cite_document(&documents[0])],
+            &index,
+            &hits,
+            "local",
+            "alice",
+            0,
+            &proof,
+            &root,
+            Some(&wrong_tenant_cp),
+            &trust,
+        )
+        .unwrap_err(),
+        "unauthenticated MMR root: invalid signed snapshot checkpoint"
+    );
+
+    // Valid signed checkpoint for the matching tenant and MMR root succeeds.
+    let valid_cp = SignedSnapshotCheckpoint::sign(
+        "local",
+        "snap-1",
+        root,
+        hits.len(),
+        1_750_000_000,
+        "snap-key-1",
+        &sk,
+    )
+    .unwrap();
+    let (grounded, _) = ground_included_with_checkpoint(
+        b"q",
+        b"a",
+        vec![cite_document(&documents[0])],
+        &index,
+        &hits,
+        "local",
+        "alice",
+        0,
+        &proof,
+        &root,
+        Some(&valid_cp),
+        &trust,
+    )
+    .unwrap();
+    assert!(grounded.grounded);
 }
