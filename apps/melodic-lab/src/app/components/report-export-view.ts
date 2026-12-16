@@ -425,11 +425,7 @@ export class ReportExportView {
   }
 
   async loadHistory(): Promise<void> {
-    this.loadingHistory.set(true);
-    this.statusState.set({
-      tone: 'loading',
-      message: 'Carregando histórico de análises salvas…',
-    });
+    this.status.set('Carregando histórico de análises salvas…');
     try {
       const response = await fetch('/api/reports');
       if (!response.ok) throw new Error();
@@ -445,10 +441,7 @@ export class ReportExportView {
   async saveReport(): Promise<void> {
     if (this.busy()) return;
     this.busy.set(true);
-    this.statusState.set({
-      tone: 'loading',
-      message: 'Salvando análise no servidor…',
-    });
+    this.status.set('Salvando análise no servidor…');
     try {
       const response = await fetch('/api/reports', {
         method: 'POST',

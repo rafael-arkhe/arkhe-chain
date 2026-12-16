@@ -142,8 +142,7 @@ interface KeyFunctionChip {
             >{{ line }}</div>
           }
         }
-      }
-    </div>
+      </div>
   `,
 })
 export class ScriptViewerModal {
@@ -193,19 +192,25 @@ export class ScriptViewerModal {
   }
 
   async loadScript(): Promise<void> {
-    this.scriptLoaded.set(false);
+    this.loadState.set('loading');
     this.loadError.set(null);
+    this.errorMessage.set(null);
     this.highlightedLine.set(null);
     this.activeFunction.set(null);
     try {
       const response = await fetch('/api/script');
       if (!response.ok) throw new Error();
-      this.pythonCode.set(await response.text());
-      this.scriptLoaded.set(true);
+      const text = await response.text();
+      this.pythonCode.set(text);
+      this.scriptContent.set(text);
+      this.loadState.set('ready');
     } catch {
+      const msg = 'Não foi possível carregar o script. Verifique o servidor e tente novamente.';
       this.pythonCode.set('');
-      this.scriptLoaded.set(false);
-      this.loadError.set('Não foi possível carregar o script. Verifique o servidor e tente novamente.');
+      this.scriptContent.set('');
+      this.loadState.set('error');
+      this.loadError.set(msg);
+      this.errorMessage.set(msg);
     }
   }
 

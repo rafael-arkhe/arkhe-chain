@@ -18,7 +18,7 @@ import { PipelineService } from '../services/pipeline.service';
           @if (pipeline.isCustomSession()) {
             <div class="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-emerald-400/10 border border-emerald-400/20 text-emerald-300 text-xs font-mono">
               <mat-icon class="text-sm" svgIcon="music_note"></mat-icon>
-              <span>COMPARAÇÃO PERSONALIZADA · ANÁLISE LOCAL</span>
+              <span>SESSÃO PERSONALIZADA ISOLADA · ANÁLISE LOCAL</span>
             </div>
 
             <h1 class="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
@@ -122,7 +122,7 @@ import { PipelineService } from '../services/pipeline.service';
                 <span class="px-2 py-0.5 rounded text-[10px] font-bold font-mono bg-amber-500/20 text-amber-300 border border-amber-500/30">ALVO A</span>
                 @if (pipeline.isCustomSession()) {
                   <span class="text-xs font-mono text-slate-400">
-                    {{ targetA().source === 'uploaded_midi' ? 'MIDI IMPORTADO' : 'NOTAS MANUAIS' }}
+                    {{ targetModeLabel(targetA().inputMode || (targetA().source === 'browser_audio_yin' ? 'audio' : targetA().source === 'uploaded_midi' ? 'midi' : 'manual')) }}
                   </span>
                 } @else {
                   <span class="text-xs font-mono text-slate-400">{{ targetA().year }} · OBRA ORIGINAL</span>
@@ -142,12 +142,17 @@ import { PipelineService } from '../services/pipeline.service';
             @if (pipeline.isCustomSession()) {
               <div>
                 <span class="text-[color:var(--arkhe-dark-text-muted)] block">ORIGEM:</span>
-                <span class="text-slate-300 truncate block">{{ targetA().source === 'uploaded_midi' ? 'uploaded_midi' : 'provided_notes' }}</span>
+                <span class="text-slate-300 truncate block">{{ targetA().source }}</span>
               </div>
               <div>
-                <span class="text-[color:var(--arkhe-dark-text-muted)] block">MIDI SHA-256:</span>
-                <span class="text-emerald-300 truncate block" [title]="targetA().midiSha256 || 'Não aplicável'">
-                  {{ targetA().midiSha256 ? targetA().midiSha256.slice(0, 12) + '...' : 'Não aplicável' }}
+                <span class="text-[color:var(--arkhe-dark-text-muted)] block">
+                  {{ targetA().source === 'browser_audio_yin' ? 'ÁUDIO SHA-256:' : 'MIDI SHA-256:' }}
+                </span>
+                <span
+                  class="text-emerald-300 truncate block"
+                  [title]="(targetA().source === 'browser_audio_yin' ? targetA().sha256 : targetA().midiSha256) || 'Não aplicável'"
+                >
+                  {{ formatMeasuredHash(targetA().source === 'browser_audio_yin' ? targetA().sha256 : targetA().midiSha256) }}
                 </span>
               </div>
             } @else {
@@ -171,7 +176,7 @@ import { PipelineService } from '../services/pipeline.service';
                 <span class="px-2 py-0.5 rounded text-[10px] font-bold font-mono bg-rose-500/20 text-rose-300 border border-rose-500/30">ALVO B</span>
                 @if (pipeline.isCustomSession()) {
                   <span class="text-xs font-mono text-slate-400">
-                    {{ targetB().source === 'uploaded_midi' ? 'MIDI IMPORTADO' : 'NOTAS MANUAIS' }}
+                    {{ targetModeLabel(targetB().inputMode || (targetB().source === 'browser_audio_yin' ? 'audio' : targetB().source === 'uploaded_midi' ? 'midi' : 'manual')) }}
                   </span>
                 } @else {
                   <span class="text-xs font-mono text-slate-400">{{ targetB().year }} · SUPOSTA INFRAÇÃO</span>
@@ -191,12 +196,17 @@ import { PipelineService } from '../services/pipeline.service';
             @if (pipeline.isCustomSession()) {
               <div>
                 <span class="text-[color:var(--arkhe-dark-text-muted)] block">ORIGEM:</span>
-                <span class="text-slate-300 truncate block">{{ targetB().source === 'uploaded_midi' ? 'uploaded_midi' : 'provided_notes' }}</span>
+                <span class="text-slate-300 truncate block">{{ targetB().source }}</span>
               </div>
               <div>
-                <span class="text-[color:var(--arkhe-dark-text-muted)] block">MIDI SHA-256:</span>
-                <span class="text-emerald-300 truncate block" [title]="targetB().midiSha256 || 'Não aplicável'">
-                  {{ targetB().midiSha256 ? targetB().midiSha256.slice(0, 12) + '...' : 'Não aplicável' }}
+                <span class="text-[color:var(--arkhe-dark-text-muted)] block">
+                  {{ targetB().source === 'browser_audio_yin' ? 'ÁUDIO SHA-256:' : 'MIDI SHA-256:' }}
+                </span>
+                <span
+                  class="text-emerald-300 truncate block"
+                  [title]="(targetB().source === 'browser_audio_yin' ? targetB().sha256 : targetB().midiSha256) || 'Não aplicável'"
+                >
+                  {{ formatMeasuredHash(targetB().source === 'browser_audio_yin' ? targetB().sha256 : targetB().midiSha256) }}
                 </span>
               </div>
             } @else {
