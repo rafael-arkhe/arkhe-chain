@@ -52,20 +52,7 @@ pub enum DaemonError {
     },
     #[error("falha ao iniciar thread RT do daemon: {0}")]
     ThreadSpawn(std::io::Error),
-    #[error("falha ao configurar escalonamento SCHED_FIFO na thread '{thread}': {source}")]
-    RealtimeSchedulingFailed {
-        thread: String,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error(
-        "modo de simulação desabilitado em build de produção (recompile com feature `dev-sim`)"
-    )]
-    SimulationDisabled,
 }
-
-/// Identificador canônico de transporte de hardware em anel duplo.
-pub const HARDWARE_TRANSPORT_KIND: &str = "ethercrab-dual-ring";
 
 /// Configuração operacional do `arkhe-ethercat-daemon`.
 #[derive(Debug, Clone)]
@@ -74,9 +61,6 @@ pub struct DaemonConfig {
     pub expected_peer_uid: Option<u32>,
     pub verifying_key: [u8; 32],
     pub watchdog_timeout_ms: u64,
-    pub watchdog_active_stop_ms: u64,
-    pub watchdog_guided_falling_ms: u64,
-    pub watchdog_de_energized_ms: u64,
     pub cycle_period_us: u64,
     pub pdu_timeout_us: u64,
     pub simulate: bool,
@@ -158,13 +142,11 @@ enum ControlCommand {
     },
     #[cfg(feature = "dev-sim")]
     InjectCableBreak {
-        domain: Option<RingDomain>,
         segment: usize,
         reply: SyncSender<IpcResponse>,
     },
     #[cfg(feature = "dev-sim")]
     RepairCable {
-        domain: Option<RingDomain>,
         segment: usize,
         reply: SyncSender<IpcResponse>,
     },
@@ -198,20 +180,12 @@ impl ClientLinkState {
 /// Trait interno de suporte a injeção de falha no anel simulado (`dev-sim` apenas).
 trait DaemonTransportOps: RedundantRingTransport + Send + 'static {
     #[cfg(feature = "dev-sim")]
-    fn try_inject_cable_break(
-        &mut self,
-        _domain: Option<RingDomain>,
-        _segment: usize,
-    ) -> Result<(), &'static str> {
+    fn try_inject_cable_break(&mut self, _segment: usize) -> Result<(), &'static str> {
         Err("injeção de falha de cabo indisponível em transporte de hardware real")
     }
 
     #[cfg(feature = "dev-sim")]
-    fn try_repair_cable(
-        &mut self,
-        _domain: Option<RingDomain>,
-        _segment: usize,
-    ) -> Result<(), &'static str> {
+    fn try_repair_cable(&mut self, _segment: usize) -> Result<(), &'static str> {
         Err("reparo simulado de cabo indisponível em transporte de hardware real")
     }
 }
@@ -222,28 +196,14 @@ impl DaemonTransportOps for EtherCrabDualRing {}
 #[cfg(any(test, feature = "dev-sim"))]
 impl DaemonTransportOps for InMemoryRedundantRing {
     #[cfg(feature = "dev-sim")]
-    fn try_inject_cable_break(
-        &mut self,
-        domain: Option<RingDomain>,
-        segment: usize,
-    ) -> Result<(), &'static str> {
-        match domain {
-            Some(d) => self.inject_domain_cable_break(d, segment),
-            None => self.inject_cable_break(segment),
-        }
+    fn try_inject_cable_break(&mut self, segment: usize) -> Result<(), &'static str> {
+        self.inject_cable_break(segment);
         Ok(())
     }
 
     #[cfg(feature = "dev-sim")]
-    fn try_repair_cable(
-        &mut self,
-        domain: Option<RingDomain>,
-        segment: usize,
-    ) -> Result<(), &'static str> {
-        match domain {
-            Some(d) => self.repair_domain_cable(d, segment),
-            None => self.repair_cable(segment),
-        }
+    fn try_repair_cable(&mut self, segment: usize) -> Result<(), &'static str> {
+        self.repair_cable(segment);
         Ok(())
     }
 }
@@ -252,8 +212,7 @@ impl DaemonTransportOps for InMemoryRedundantRing {
 pub struct EtherCatDaemonHandle {
     socket_path: PathBuf,
     shutdown: Arc<AtomicBool>,
-    rt_upper_thread: Option<JoinHandle<()>>,
-    rt_lower_thread: Option<JoinHandle<()>>,
+    rt_thread: Option<JoinHandle<()>>,
     ipc_thread: Option<JoinHandle<()>>,
 }
 
@@ -974,14 +933,12 @@ fn dispatch_request(cmd_tx: &SyncSender<ControlCommand>, req: IpcRequest) -> Ipc
             ControlCommand::AcknowledgeReconciliation { reply: reply_tx }
         }
         #[cfg(feature = "dev-sim")]
-        IpcRequest::InjectCableBreak { domain, segment } => ControlCommand::InjectCableBreak {
-            domain,
+        IpcRequest::InjectCableBreak { segment } => ControlCommand::InjectCableBreak {
             segment,
             reply: reply_tx,
         },
         #[cfg(feature = "dev-sim")]
-        IpcRequest::RepairCable { domain, segment } => ControlCommand::RepairCable {
-            domain,
+        IpcRequest::RepairCable { segment } => ControlCommand::RepairCable {
             segment,
             reply: reply_tx,
         },

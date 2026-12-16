@@ -18,6 +18,7 @@ use arkhe_safety_core::{DualChannelJointSample, UPPER_DOF_COUNT};
 use arkhe_safety_core::{
     FsoeAck, FsoeBridgeError, FsoeCommand, FsoePlcBridge, FsoeSafetyFrame, HardwareEStopState,
     SafetyAdmitReceipt, SafetyLayer, SafetyLimits, SafetyVerifyError, SbcBrakeState,
+    WATCHDOG_ACTIVE_STOP_MS, WATCHDOG_DE_ENERGIZED_MS, WATCHDOG_GUIDED_FALLING_MS,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
