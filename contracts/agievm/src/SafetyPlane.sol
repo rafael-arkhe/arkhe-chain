@@ -42,6 +42,7 @@ contract SafetyPlane is ISafetyPlane {
         bytes32 indexed proofHash,
         address indexed relayer
     );
+    event RequireRegisteredClaimUpdated(bool required);
 
     event ConsentScopeRegistered(
         bytes32 indexed scope, bool active, bool allowsPii, uint64 expiresAt, bytes32 purposeHash
@@ -89,6 +90,7 @@ contract SafetyPlane is ISafetyPlane {
 
     bytes32 public activePolicyId;
     uint256 public activePolicyVersion;
+    bool public requireRegisteredClaim;
 
     bool public circuitBreakerTripped;
     mapping(bytes32 => bool) public pausedModel;
@@ -163,6 +165,12 @@ contract SafetyPlane is ISafetyPlane {
         activePolicyId = policyId;
         activePolicyVersion = version;
         emit ActivePolicyUpdated(policyId, version);
+    }
+
+    /// @notice Ativa ou desativa o gancho opcional de verificação de alegação tipada AEGIS em `policyRegistry`.
+    function setRequireRegisteredClaim(bool required) external onlyAdmin {
+        requireRegisteredClaim = required;
+        emit RequireRegisteredClaimUpdated(required);
     }
 
     /// @notice Aciona ou desarma o disjuntor global (circuit breaker) de emergência.
@@ -385,7 +393,18 @@ contract SafetyPlane is ISafetyPlane {
             return (false, ReasonCodes.REJECTED_POLICY_MODEL_MISMATCH);
         }
 
-        // 4. Lista de permissão (allowlist) de modelos
+        // 4. Gancho opcional de alegações tipadas AEGIS (fail-closed quando habilitado)
+        if (requireRegisteredClaim) {
+            try policyRegistry.getClaim(proposalHash) returns (AegisPolicyRegistry.TypedClaim memory claim) {
+                if (claim.recordedAt == 0 || claim.policyId != policyId) {
+                    return (false, ReasonCodes.REJECTED_UNREGISTERED_CLAIM);
+                }
+            } catch {
+                return (false, ReasonCodes.REJECTED_UNREGISTERED_CLAIM);
+            }
+        }
+
+        // 5. Lista de permissão (allowlist) de modelos
         if (!allowedModels[modelId]) {
             return (false, ReasonCodes.REJECTED_MODEL_NOT_ALLOWED);
         }

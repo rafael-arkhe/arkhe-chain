@@ -93,10 +93,17 @@ markers = [
 target-version = "py311"
 line-length = 100
 extend-exclude = [
+    "docs",
+    "examples",
+    "**/upstream/**",
+    "**/*.snapshot.py",
     "packaging/skills/claims-ledger-workspace",
     "cognition/arkhe-main/DeepInfer-main",
 ]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W", "UP"]
-ignore = ["E501"]
+ignore = ["E501", "UP042"]
+
+[tool.ruff.lint.per-file-ignores]
+"python/packages/catedral-os/**" = ["UP017"]
