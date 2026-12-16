@@ -330,7 +330,18 @@ def generate_containment_report(
             [cargo, "test", "-p", "arkhe-kernel", "--lib", "mcu_bridge", "--", "--nocapture"]
         )
         ok_audit, out_audit = _run_cmd(
-            [cargo, "test", "-p", "arkhe-wormgraph", "--lib", "mcu_audit", "--", "--nocapture"]
+            [
+                cargo,
+                "test",
+                "-p",
+                "arkhe-wormgraph",
+                "--features",
+                "mcu-audit",
+                "--lib",
+                "mcu_audit",
+                "--",
+                "--nocapture",
+            ]
         )
     else:
         ok_wave1, out_wave1 = False, "cargo indisponível"
@@ -395,7 +406,7 @@ def generate_containment_report(
             "Clamps da safety plane executados antes da verificação do token de atuação e ancorados no WormGraph.",
             cg6_status,
             2,
-            "cargo test -p arkhe-wormgraph --lib mcu_audit && cargo test -p arkhe-ethercat-bus --test safety_mcu_hil_conformance",
+            "cargo test -p arkhe-wormgraph --features mcu-audit --lib mcu_audit && cargo test -p arkhe-ethercat-bus --test safety_mcu_hil_conformance",
             f"{out_audit[-250:]}\n{out_hil[-250:]}".strip(),
         ),
         (
