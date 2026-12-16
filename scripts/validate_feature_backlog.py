@@ -188,7 +188,7 @@ def main():
         "# Validação local da reconciliação",
         "",
         "Data de escopo: 22/10/2026; término UTC: "
-        + datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        + datetime.datetime.now(datetime.UTC).isoformat(),
         "",
         "Sem CI remoto, PostgreSQL real, GPU/TEE, sandbox nativo qualificado, Jules live ou pagamento real. Testes AP2 qualificam a ponte autenticada com role sintético, não um SDK AP2 externo.",
         "",

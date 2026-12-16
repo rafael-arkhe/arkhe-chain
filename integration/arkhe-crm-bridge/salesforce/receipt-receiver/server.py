@@ -19,7 +19,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -64,7 +64,7 @@ class ReceiptStore:
         Returns (inserted_count, deduplicated_count).
         Raises ValueError on conflicting request_hash/checkpoint_hash for an existing event_id.
         """
-        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        now = datetime.now(UTC).isoformat(timespec="seconds")
         inserted = 0
         deduplicated = 0
         with self._lock:
