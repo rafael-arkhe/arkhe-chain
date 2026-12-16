@@ -59,3 +59,21 @@ export interface ClopperPearsonResult {
   percentage: string;
   passesGate: boolean;
 }
+
+export type AudioComparativeMetricsSource = 'ledger' | 'browser_dsp' | 'unmeasured';
+
+export interface AudioComparativeMetricCard {
+  id: string;
+  label: string;
+  value: string;
+  detail: string;
+  tone: 'neutral' | 'cyan' | 'amber' | 'purple' | 'emerald' | 'rose';
+}
+
+export interface AudioComparativeMetricsView {
+  source: AudioComparativeMetricsSource;
+  badgeLabel: string;
+  methodNote: string;
+  cards: readonly AudioComparativeMetricCard[];
+  errorDetail?: string | null;
+}
