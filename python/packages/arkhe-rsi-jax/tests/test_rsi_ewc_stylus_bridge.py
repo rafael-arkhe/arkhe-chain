@@ -7,13 +7,6 @@ from pathlib import Path
 
 import jax.numpy as jnp
 import pytest
-from arkhe_rsi_jax.arkhe_chain_bridge import (
-    STYLUS_FIXED_SCALE,
-    build_stylus_gate_proposal,
-    export_stylus_proposal_json,
-    recompute_stylus_l2_delta_fp,
-    verify_stylus_proposal_with_rust,
-)
 from arkhe_rsi_jax.rsi_core import (
     EWCConfig,
     ReplayBufferConfig,
@@ -100,6 +93,14 @@ def test_run_training_loop_with_optional_ewc_and_experience_replay():
 
 
 def test_jax_ewc_transition_exports_valid_stylus_proposal_json_and_passes_rust_gate(tmp_path):
+    from arkhe_rsi_jax.arkhe_chain_bridge import (
+        STYLUS_FIXED_SCALE,
+        build_stylus_gate_proposal,
+        export_stylus_proposal_json,
+        recompute_stylus_l2_delta_fp,
+        verify_stylus_proposal_with_rust,
+    )
+
     key = random.PRNGKey(7)
     key, init_key, train_key = random.split(key, 3)
     state_before = RSIState(dim=4, key=init_key)

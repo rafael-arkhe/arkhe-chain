@@ -1,0 +1,527 @@
+//! Verificador neutro de envelopes e pacotes de evidência RSI para o workspace Arkhe.
+//!
+//! Centraliza o roteamento fail-closed de versões de esquema, a verificação de assinatura
+//! Ed25519 do envelope (`SignedRsiEvidenceEnvelope`) e a política de admissão
+//! (`RsiVerificationPolicy`), delegando 100% da validação criptográfica e física de passos
+//! `arkhe.rsi.step_delta.v2` para `arkhe_ann_spec::verify_rsi_evidence_bundle_with_policy`.
+
+use std::collections::HashSet;
+
+pub use arkhe_ann_spec::{
+    compute_bundle_header_digest, compute_nostr_state_digest, compute_policy_digest,
+    ConvergenceBounds, RsiEvidenceBundle, RsiEvidenceError, RsiNostrContent, RsiNostrEvent,
+    RsiStepDeltaPayload, RsiStepDeltaRecord, StepMetrics, WindingAccumulatorState,
+    DEFAULT_MAX_GRAD_NORM_FP, FIXED_POINT_SCALE, NOSTR_KIND_RSI_EVIDENCE,
+    RSI_STEP_DELTA_SCHEMA_VERSION,
+};
+use arkhe_p2p_core::{hash_domain, Digest32};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Identificador canônico da versão de esquema de envelope RSI assinado com Ed25519.
+pub const RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION: &str = "arkhe.rsi.evidence_envelope.v2";
+
+/// Domínio de separação BLAKE3 compartilhado com `python/packages/arkhe-rsi-jax/rsi_evidence.py`.
+pub const RSI_EVIDENCE_ENVELOPE_DOMAIN: &str = "ARKHE:RSI:EVIDENCE_BUNDLE:v2";
+
+/// Esquema criptográfico aceito para atestação de envelope RSI.
+pub const RSI_ENVELOPE_ATTESTATION_SCHEME_ED25519: &str = "ed25519";
+
+/// Erro unificado de verificação de envelope e evidência RSI.
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+pub enum RsiVerifierError {
+    #[error(
+        "versão de esquema de envelope não suportada: esperado '{expected}', obtido '{actual}'"
+    )]
+    UnsupportedEnvelopeSchemaVersion { expected: String, actual: String },
+    #[error(
+        "versão de esquema de pacote RSI não suportada: esperado '{expected}', obtido '{actual}'"
+    )]
+    UnsupportedBundleSchemaVersion { expected: String, actual: String },
+    #[error("política RSI sem trust roots Ed25519 configurados (falha fechada)")]
+    EmptyTrustRoots,
+    #[error(
+        "política RSI sem chaves públicas Nostr BIP-340 confiáveis configuradas (falha fechada)"
+    )]
+    EmptyTrustedNostrPubkeys,
+    #[error(
+        "esquema de atestação de envelope não suportado: esperado '{expected}', obtido '{actual}'"
+    )]
+    UnsupportedAttestationScheme { expected: String, actual: String },
+    #[error("chave pública de atestação Ed25519 inválida: {reason}")]
+    InvalidAttestationKey { reason: String },
+    #[error("chave pública de atestação Ed25519 não autorizada nos trust roots: {public_key_hex}")]
+    UntrustedAttestationKey { public_key_hex: String },
+    #[error("assinatura Ed25519 de atestação inválida: {reason}")]
+    InvalidAttestationSignature { reason: String },
+    #[error("envelope_digest inválido: {reason}")]
+    InvalidEnvelopeDigest { reason: String },
+    #[error("envelope_digest divergente do conteúdo canônico do pacote: esperado {expected}, obtido {actual}")]
+    EnvelopeDigestMismatch { expected: String, actual: String },
+    #[error("eval_verdict_hash divergente do acumulador RSI verificado: esperado {expected}, obtido {actual}")]
+    EvalVerdictHashMismatch {
+        expected: Digest32,
+        actual: Digest32,
+    },
+    #[error("erro de serialização canônica do envelope: {0}")]
+    Serialization(String),
+    #[error("falha na verificação canônica de evidência RSI (arkhe-ann-spec): {0}")]
+    CanonicalEvidence(#[from] RsiEvidenceError),
+}
+
+impl RsiVerifierError {
+    /// Código estruturado estável para telemetria e diagnóstico operacional.
+    pub fn reason_code(&self) -> &'static str {
+        match self {
+            Self::UnsupportedEnvelopeSchemaVersion { .. } => "unsupported_envelope_schema_version",
+            Self::UnsupportedBundleSchemaVersion { .. } => "unsupported_bundle_schema_version",
+            Self::EmptyTrustRoots => "empty_trust_roots",
+            Self::EmptyTrustedNostrPubkeys => "empty_trusted_nostr_pubkeys",
+            Self::UnsupportedAttestationScheme { .. } => "unsupported_attestation_scheme",
+            Self::InvalidAttestationKey { .. } => "invalid_attestation_key",
+            Self::UntrustedAttestationKey { .. } => "untrusted_attestation_key",
+            Self::InvalidAttestationSignature { .. } => "invalid_attestation_signature",
+            Self::InvalidEnvelopeDigest { .. } => "invalid_envelope_digest",
+            Self::EnvelopeDigestMismatch { .. } => "envelope_digest_mismatch",
+            Self::EvalVerdictHashMismatch { .. } => "eval_verdict_hash_mismatch",
+            Self::Serialization(_) => "envelope_serialization_error",
+            Self::CanonicalEvidence(_) => "canonical_evidence_rejected",
+        }
+    }
+}
+
+/// Política centralizada de admissão de envelopes e pacotes RSI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RsiVerificationPolicy {
+    /// Raízes de confiança Ed25519 (32 bytes por chave pública) autorizadas a assinar envelopes.
+    pub trust_roots: Vec<[u8; 32]>,
+    /// Lista de chaves públicas Nostr BIP-340 (hexadecimal minúsculo de 64 caracteres).
+    pub nostr_pubkeys: Vec<String>,
+    /// Teto de política para os limites de convergência em ponto fixo.
+    pub convergence_bounds: ConvergenceBounds,
+    /// Norma máxima permitida para gradientes em ponto fixo (`1e6`).
+    pub max_grad_norm_fp: u64,
+}
+
+impl RsiVerificationPolicy {
+    /// Cria uma política completa com `max_grad_norm_fp` padrão (`DEFAULT_MAX_GRAD_NORM_FP`).
+    pub fn new(
+        trust_roots: Vec<[u8; 32]>,
+        nostr_pubkeys: Vec<String>,
+        convergence_bounds: ConvergenceBounds,
+    ) -> Self {
+        Self {
+            trust_roots,
+            nostr_pubkeys,
+            convergence_bounds,
+            max_grad_norm_fp: DEFAULT_MAX_GRAD_NORM_FP,
+        }
+    }
+
+    /// Ajusta `max_grad_norm_fp` mantendo os demais parâmetros da política.
+    pub fn with_max_grad_norm(mut self, max_grad_norm_fp: u64) -> Self {
+        self.max_grad_norm_fp = max_grad_norm_fp;
+        self
+    }
+
+    /// Constrói a política unificada a partir de uma política de pacote `arkhe-ann-spec`
+    /// combinada com `trust_roots` Ed25519.
+    pub fn from_ann_spec_policy(
+        policy: &arkhe_ann_spec::RsiVerificationPolicy,
+        trust_roots: Vec<[u8; 32]>,
+    ) -> Self {
+        Self {
+            trust_roots,
+            nostr_pubkeys: policy.trusted_pubkeys.clone(),
+            convergence_bounds: policy.policy_ceiling,
+            max_grad_norm_fp: policy.max_grad_norm_fp,
+        }
+    }
+
+    /// Constrói uma política voltada apenas para verificação de pacotes `RsiEvidenceBundle`
+    /// (com `trust_roots` vazio; qualquer chamada a `verify_envelope` falha fechado com
+    /// `RsiVerifierError::EmptyTrustRoots`).
+    pub fn for_bundles_only(
+        nostr_pubkeys: Vec<String>,
+        convergence_bounds: ConvergenceBounds,
+    ) -> Self {
+        Self::new(Vec::new(), nostr_pubkeys, convergence_bounds)
+    }
+
+    /// Converte os limites e chaves Nostr desta política para o formato de `arkhe-ann-spec`.
+    pub fn to_ann_spec_policy(&self) -> arkhe_ann_spec::RsiVerificationPolicy {
+        arkhe_ann_spec::RsiVerificationPolicy {
+            trusted_pubkeys: self.nostr_pubkeys.clone(),
+            policy_ceiling: self.convergence_bounds,
+            max_grad_norm_fp: self.max_grad_norm_fp,
+        }
+    }
+}
+
+/// Atestação Ed25519 do envelope RSI.
+///
+/// Ordem lexicográfica dos campos preservada para serialização JSON canônica.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvelopeAttestation {
+    pub public_key_hex: String,
+    pub scheme: String,
+    pub signature_hex: String,
+}
+
+/// Envelope RSI assinado com Ed25519, compatível com o contrato `arkhe.rsi.evidence_envelope.v2`.
+///
+/// Ordem lexicográfica dos campos preservada para serialização JSON canônica.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedRsiEvidenceEnvelope {
+    pub attestation: EnvelopeAttestation,
+    pub bundle: RsiEvidenceBundle,
+    pub envelope_digest: String,
+    pub schema_version: String,
+}
+
+impl SignedRsiEvidenceEnvelope {
+    /// Calcula o resumo BLAKE3 com separação de domínio `ARKHE:RSI:EVIDENCE_BUNDLE:v2`
+    /// sobre a serialização JSON canônica de `bundle`, reutilizando `arkhe_p2p_core::hash_domain`.
+    pub fn compute_digest(bundle: &RsiEvidenceBundle) -> Result<Digest32, RsiVerifierError> {
+        let canonical_bytes = serde_json::to_vec(bundle)
+            .map_err(|err| RsiVerifierError::Serialization(err.to_string()))?;
+        Ok(hash_domain(RSI_EVIDENCE_ENVELOPE_DOMAIN, &canonical_bytes))
+    }
+
+    /// Sela um `RsiEvidenceBundle` em um `SignedRsiEvidenceEnvelope` v2 assinado com Ed25519.
+    pub fn sign(
+        bundle: RsiEvidenceBundle,
+        signing_key: &SigningKey,
+    ) -> Result<Self, RsiVerifierError> {
+        let digest = Self::compute_digest(&bundle)?;
+        let signature = signing_key.sign(digest.as_bytes());
+        let public_key_hex = hex::encode(signing_key.verifying_key().to_bytes());
+        Ok(Self {
+            attestation: EnvelopeAttestation {
+                public_key_hex,
+                scheme: RSI_ENVELOPE_ATTESTATION_SCHEME_ED25519.to_string(),
+                signature_hex: hex::encode(signature.to_bytes()),
+            },
+            bundle,
+            envelope_digest: digest.to_hex(),
+            schema_version: RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION.to_string(),
+        })
+    }
+}
+
+/// Contrato neutro para verificação de envelopes e pacotes de evidência RSI.
+pub trait RsiEvidenceVerifier: Send + Sync {
+    /// Verifica um envelope assinado com Ed25519, roteando a versão do esquema e delegando
+    /// a validação do pacote interno para o verificador canônico.
+    fn verify_envelope(
+        &self,
+        envelope: &SignedRsiEvidenceEnvelope,
+    ) -> Result<WindingAccumulatorState, RsiVerifierError>;
+
+    /// Verifica um pacote `RsiEvidenceBundle` segundo a versão canônica suportada e a política.
+    fn verify_bundle(
+        &self,
+        bundle: &RsiEvidenceBundle,
+    ) -> Result<WindingAccumulatorState, RsiVerifierError>;
+}
+
+/// Implementação canônica do verificador RSI que impõe roteamento fail-closed de versões,
+/// validação Ed25519 de envelopes e delegação integral para `arkhe-ann-spec`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CanonicalRsiVerifier {
+    policy: RsiVerificationPolicy,
+}
+
+impl CanonicalRsiVerifier {
+    /// Constrói um `CanonicalRsiVerifier` com a política informada.
+    pub fn new(policy: RsiVerificationPolicy) -> Self {
+        Self { policy }
+    }
+
+    /// Retorna a política configurada neste verificador.
+    pub fn policy(&self) -> &RsiVerificationPolicy {
+        &self.policy
+    }
+}
+
+fn is_lowercase_hex(value: &str, expected_len: usize) -> bool {
+    value.len() == expected_len
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn decode_hex_array<const N: usize>(value: &str) -> Option<[u8; N]> {
+    if !is_lowercase_hex(value, N * 2) {
+        return None;
+    }
+    let bytes = hex::decode(value).ok()?;
+    let array: [u8; N] = bytes.try_into().ok()?;
+    Some(array)
+}
+
+impl RsiEvidenceVerifier for CanonicalRsiVerifier {
+    fn verify_envelope(
+        &self,
+        envelope: &SignedRsiEvidenceEnvelope,
+    ) -> Result<WindingAccumulatorState, RsiVerifierError> {
+        if envelope.schema_version != RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION {
+            let err = RsiVerifierError::UnsupportedEnvelopeSchemaVersion {
+                expected: RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION.to_string(),
+                actual: envelope.schema_version.clone(),
+            };
+            tracing::warn!(
+                reason = err.reason_code(),
+                expected_schema = RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION,
+                actual_schema = %envelope.schema_version,
+                "Rejeição fail-closed de envelope RSI com versão de esquema incompatível"
+            );
+            return Err(err);
+        }
+
+        if self.policy.trust_roots.is_empty() {
+            return Err(RsiVerifierError::EmptyTrustRoots);
+        }
+
+        if envelope.attestation.scheme != RSI_ENVELOPE_ATTESTATION_SCHEME_ED25519 {
+            return Err(RsiVerifierError::UnsupportedAttestationScheme {
+                expected: RSI_ENVELOPE_ATTESTATION_SCHEME_ED25519.to_string(),
+                actual: envelope.attestation.scheme.clone(),
+            });
+        }
+
+        let pk_bytes =
+            decode_hex_array::<32>(&envelope.attestation.public_key_hex).ok_or_else(|| {
+                RsiVerifierError::InvalidAttestationKey {
+                    reason: "chave pública deve ter 64 caracteres hexadecimais minúsculos"
+                        .to_string(),
+                }
+            })?;
+
+        let trusted_roots: HashSet<[u8; 32]> = self.policy.trust_roots.iter().copied().collect();
+        if !trusted_roots.contains(&pk_bytes) {
+            return Err(RsiVerifierError::UntrustedAttestationKey {
+                public_key_hex: envelope.attestation.public_key_hex.clone(),
+            });
+        }
+
+        let verifying_key = VerifyingKey::from_bytes(&pk_bytes).map_err(|_| {
+            RsiVerifierError::InvalidAttestationKey {
+                reason: "bytes de chave pública Ed25519 inválidos".to_string(),
+            }
+        })?;
+
+        if !is_lowercase_hex(&envelope.envelope_digest, 64) {
+            return Err(RsiVerifierError::InvalidEnvelopeDigest {
+                reason: "envelope_digest deve ter 64 caracteres hexadecimais minúsculos"
+                    .to_string(),
+            });
+        }
+
+        let expected_digest = SignedRsiEvidenceEnvelope::compute_digest(&envelope.bundle)?;
+        let expected_digest_hex = expected_digest.to_hex();
+        if envelope.envelope_digest != expected_digest_hex {
+            return Err(RsiVerifierError::EnvelopeDigestMismatch {
+                expected: expected_digest_hex,
+                actual: envelope.envelope_digest.clone(),
+            });
+        }
+
+        let sig_bytes =
+            decode_hex_array::<64>(&envelope.attestation.signature_hex).ok_or_else(|| {
+                RsiVerifierError::InvalidAttestationSignature {
+                    reason: "assinatura deve ter 128 caracteres hexadecimais minúsculos"
+                        .to_string(),
+                }
+            })?;
+        let signature = Signature::from_bytes(&sig_bytes);
+        verifying_key
+            .verify_strict(expected_digest.as_bytes(), &signature)
+            .map_err(|_| RsiVerifierError::InvalidAttestationSignature {
+                reason: "assinatura Ed25519 inválida para envelope_digest".to_string(),
+            })?;
+
+        self.verify_bundle(&envelope.bundle)
+    }
+
+    fn verify_bundle(
+        &self,
+        bundle: &RsiEvidenceBundle,
+    ) -> Result<WindingAccumulatorState, RsiVerifierError> {
+        if bundle.schema_version != RSI_STEP_DELTA_SCHEMA_VERSION {
+            let err = RsiVerifierError::UnsupportedBundleSchemaVersion {
+                expected: RSI_STEP_DELTA_SCHEMA_VERSION.to_string(),
+                actual: bundle.schema_version.clone(),
+            };
+            tracing::warn!(
+                reason = err.reason_code(),
+                expected_schema = RSI_STEP_DELTA_SCHEMA_VERSION,
+                actual_schema = %bundle.schema_version,
+                "Rejeição fail-closed de pacote RSI com versão de esquema incompatível"
+            );
+            return Err(err);
+        }
+
+        if self.policy.nostr_pubkeys.is_empty() {
+            return Err(RsiVerifierError::EmptyTrustedNostrPubkeys);
+        }
+
+        let acc = arkhe_ann_spec::verify_rsi_evidence_bundle_with_policy(
+            bundle,
+            self.policy.convergence_bounds,
+            self.policy.max_grad_norm_fp,
+            &self.policy.nostr_pubkeys,
+        )?;
+        Ok(acc)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_p2p_core::hash_blake3;
+    use k256::schnorr::{signature::hazmat::PrehashSigner, SigningKey as SchnorrSigningKey};
+    use sha2::{Digest, Sha256};
+
+    fn build_canonical_bundle(
+        nostr_privkey: [u8; 32],
+        bounds: ConvergenceBounds,
+    ) -> (RsiEvidenceBundle, String, Digest32) {
+        let mut acc = WindingAccumulatorState::try_new(1000, 4, bounds).unwrap();
+        let mut payload = RsiStepDeltaPayload {
+            effective_rank_e6: 1_000_250,
+            entropy_e6: 4_000,
+            grad_norm_e6: 12_000,
+            loss_delta_e6: 0,
+            loss_e6: 500_000,
+            metric_delta_hash: String::new(),
+            mode: "sharp".into(),
+            optimizer: "adam".into(),
+            param_delta_hash: hash_blake3(b"arkhe-rsi-verifier-contract-step-1").to_hex(),
+            purity_e6: 999_750,
+            schema_version: RSI_STEP_DELTA_SCHEMA_VERSION.into(),
+            script_version: "RSI-v3.3".into(),
+            step_index: 1,
+            visibility_e6: 760_000,
+            weight_norm_e6: 1_000_250,
+        };
+        payload.metric_delta_hash = payload.compute_metric_delta_hash().unwrap().to_hex();
+        let delta = payload.to_canonical_json_bytes().unwrap();
+        let delta_digest = hash_blake3(&delta);
+        let prev = acc.accumulator_hash();
+        let next = acc
+            .wind_step(&delta, &StepMetrics::new(1_000_250, 0, 4_000))
+            .unwrap();
+        let final_hash = next.to_hex();
+        let delta_bundle_digest = hash_blake3(delta_digest.as_bytes());
+        let policy_digest = compute_policy_digest(&bounds).unwrap().to_hex();
+
+        let nostr_sk = SchnorrSigningKey::from_bytes((&nostr_privkey).into()).unwrap();
+        let pubkey_hex = hex::encode(nostr_sk.verifying_key().to_bytes());
+        let created_at = 1_765_423_038u64;
+        let tags: Vec<Vec<String>> = Vec::new();
+
+        let mut bundle = RsiEvidenceBundle {
+            convergence_bounds: bounds,
+            dim: 16,
+            final_accumulator_hash: final_hash.clone(),
+            mode: "sharp".into(),
+            n_samples: 8,
+            nostr_event: RsiNostrEvent {
+                content: String::new(),
+                created_at,
+                id: String::new(),
+                kind: NOSTR_KIND_RSI_EVIDENCE,
+                pubkey: pubkey_hex.clone(),
+                sig: String::new(),
+                tags: tags.clone(),
+            },
+            optimizer: "adam".into(),
+            quasi_periodic_modulus: 1000,
+            schema_version: RSI_STEP_DELTA_SCHEMA_VERSION.into(),
+            script_version: "RSI-v3.3".into(),
+            seed: 42,
+            steps: vec![RsiStepDeltaRecord {
+                accumulator_hash: next.to_hex(),
+                delta_digest: delta_digest.to_hex(),
+                payload,
+                previous_accumulator_hash: prev.to_hex(),
+                winding_index: 1,
+            }],
+        };
+
+        let bundle_header_digest = compute_bundle_header_digest(&bundle).unwrap().to_hex();
+        let mut content = RsiNostrContent {
+            accumulator_hash: Some(final_hash),
+            bundle_header_digest,
+            delta_bundle_digest: Some(delta_bundle_digest.to_hex()),
+            dim: 16,
+            effective_rank: 1.00025,
+            lambda_ratio: Some(0.92),
+            mode: "sharp".into(),
+            policy_digest: Some(policy_digest),
+            purity: 0.99975,
+            s_measure: 0.004,
+            schema_version: Some(RSI_STEP_DELTA_SCHEMA_VERSION.into()),
+            state_digest: None,
+            timestamp: "2026-12-12T08:00:00Z".into(),
+            version: "RSI-v3.3".into(),
+            visibility: 0.76,
+        };
+        content.state_digest = Some(compute_nostr_state_digest(&content).unwrap().to_hex());
+        let content_json = serde_json::to_string(&content).unwrap();
+
+        let serialized_event = serde_json::to_string(&(
+            0u8,
+            &pubkey_hex,
+            created_at,
+            NOSTR_KIND_RSI_EVIDENCE,
+            &tags,
+            &content_json,
+        ))
+        .unwrap();
+        let id_bytes: [u8; 32] = Sha256::digest(serialized_event.as_bytes()).into();
+        let sig = nostr_sk.sign_prehash(&id_bytes).unwrap();
+
+        bundle.nostr_event.content = content_json;
+        bundle.nostr_event.id = hex::encode(id_bytes);
+        bundle.nostr_event.sig = hex::encode(sig.to_bytes());
+        (bundle, pubkey_hex, next)
+    }
+
+    #[test]
+    fn canonical_verifier_accepts_signed_v2_envelope_and_matches_ann_spec_accumulator() {
+        let bounds = ConvergenceBounds::default();
+        let (bundle, nostr_pubkey, expected_acc_hash) = build_canonical_bundle([9u8; 32], bounds);
+        let ed_sk = SigningKey::from_bytes(&[7u8; 32]);
+        let envelope = SignedRsiEvidenceEnvelope::sign(bundle.clone(), &ed_sk).unwrap();
+
+        let policy = RsiVerificationPolicy::new(
+            vec![ed_sk.verifying_key().to_bytes()],
+            vec![nostr_pubkey],
+            bounds,
+        );
+        let verifier = CanonicalRsiVerifier::new(policy);
+
+        let via_trait: &dyn RsiEvidenceVerifier = &verifier;
+        let acc = via_trait.verify_envelope(&envelope).unwrap();
+        assert_eq!(acc.accumulator_hash(), expected_acc_hash);
+
+        let acc_bundle = via_trait.verify_bundle(&bundle).unwrap();
+        assert_eq!(acc_bundle.accumulator_hash(), expected_acc_hash);
+    }
+
+    #[test]
+    fn verifier_error_is_clone_and_exposes_structured_reason_codes() {
+        let err = RsiVerifierError::UnsupportedEnvelopeSchemaVersion {
+            expected: RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION.to_string(),
+            actual: "arkhe.rsi.legacy.v1".to_string(),
+        };
+        let cloned = err.clone();
+        assert_eq!(err, cloned);
+        assert_eq!(err.reason_code(), "unsupported_envelope_schema_version");
+    }
+}

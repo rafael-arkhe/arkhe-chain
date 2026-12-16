@@ -7,7 +7,10 @@ order_trend.txt) ou diretorios de saida (results/, results3/) nao sejam
 rastreados no Git sem isencao explicita.
 
 Uso:
-  python check_rsi_hygiene.py [--repo-root PATH] [--exemptions FILE]
+  python check_rsi_hygiene.py [--repo-root PATH] [--prefix PREFIX] [--exemptions FILE]
+
+Contrato fail-closed: se nenhum arquivo rastreado corresponder ao prefixo alvo,
+o verificador deve falhar com codigo de saida 1.
 """
 
 from __future__ import annotations
@@ -103,7 +106,8 @@ def classify_violation(
         return f"artefato binario/imagem gerado nao permitido no Git ({posix.suffix})"
 
     if sub_parts[0] in FORBIDDEN_DIRS:
-        return f"arquivo dentro do diretorio de saida gerado '{prefix}/{sub_parts[0]}/'"
+        norm_prefix = PurePosixPath(prefix).as_posix()
+        return f"arquivo dentro do diretorio de saida gerado '{norm_prefix}/{sub_parts[0]}/'"
 
     if name in FORBIDDEN_BASENAMES:
         return f"relatorio de benchmark gerado nao permitido no Git ({name})"

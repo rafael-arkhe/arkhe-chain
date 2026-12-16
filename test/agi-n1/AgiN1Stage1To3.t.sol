@@ -63,9 +63,9 @@ contract AgiN1Stage1To3Test is Test {
         verifier = new ECDSAVerifier();
         policyRegistry = new AegisPolicyRegistry();
         modelRegistry = new ModelRegistry();
-        modelRegistry.setGateAdapter(address(this));
 
         modelV1Id = modelRegistry.registerModelVersion(MODEL_NAME, V1, MODEL_V1_ADDR);
+        modelRegistry.setGateAdapter(address(this));
         modelRegistry.pinModelVersion(MODEL_NAME, V1);
         modelRegistry.promote(MODEL_NAME, V1);
 
@@ -417,9 +417,8 @@ contract AgiN1Stage1To3Test is Test {
         assertEq(modelRegistry.activeVersion(MODEL_NAME), V1);
         assertTrue(modelRegistry.isPinned(MODEL_NAME, V1));
 
-        // Registra e promove V1.1 mantendo V1 pinned.
-        bytes32 v11Id = modelRegistry.registerModelVersion(MODEL_NAME, V1_1, MODEL_V1_1_ADDR);
-        modelRegistry.promote(MODEL_NAME, V1_1);
+        // Registra e promove V1.1 mantendo V1 pinned via gateAdapter vinculado.
+        bytes32 v11Id = modelRegistry.registerAndPromote(MODEL_NAME, V1_1, MODEL_V1_1_ADDR);
 
         assertEq(modelRegistry.pinnedVersion(MODEL_NAME), V1);
         assertEq(modelRegistry.activeVersion(MODEL_NAME), V1_1);
@@ -429,10 +428,9 @@ contract AgiN1Stage1To3Test is Test {
         assertEq(pinnedVer, V1);
         assertEq(pinnedId, modelV1Id);
 
-        // Registra V2, fixa V1.1 e promove V2.
-        bytes32 v2Id = modelRegistry.registerModelVersion(MODEL_NAME, V2, MODEL_V2_ADDR);
+        // Fixa V1.1 e registra/promove V2 via gateAdapter vinculado.
         modelRegistry.pinModelVersion(MODEL_NAME, V1_1);
-        modelRegistry.promote(MODEL_NAME, V2);
+        bytes32 v2Id = modelRegistry.registerAndPromote(MODEL_NAME, V2, MODEL_V2_ADDR);
 
         assertEq(modelRegistry.pinnedVersion(MODEL_NAME), V1_1);
         assertEq(modelRegistry.activeVersion(MODEL_NAME), V2);

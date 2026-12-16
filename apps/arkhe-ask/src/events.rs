@@ -919,7 +919,7 @@ impl PgProofJournal {
 
     /// Count quarantined poison-pill rows currently stored in `ask_kafka_quarantine`.
     pub async fn quarantine_row_count(&self) -> Result<u64, String> {
-        let mut tx = self.pool.begin_system().await?;
+        let mut tx = self.pool.begin_quarantine_worker().await?;
         let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM ask_kafka_quarantine")
             .fetch_one(tx.conn())
             .await
@@ -1370,7 +1370,7 @@ impl PgProofJournal {
         entry: QuarantineRecord<'_>,
     ) -> Result<bool, String> {
         let headers_json = serialize_kafka_headers(&entry.record.record.headers);
-        let mut tx = self.pool.begin_system().await?;
+        let mut tx = self.pool.begin_quarantine_worker().await?;
         sqlx::query(
             "INSERT INTO ask_kafka_quarantine( \
                  topic, partition, kafka_offset, raw_key, raw_value, headers, \

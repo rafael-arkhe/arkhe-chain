@@ -1,6 +1,31 @@
 #![cfg(feature = "sqlite-broker")]
 
+#[cfg(not(feature = "test-utils"))]
+mod production_excludes_energized_test_constructor {
+    use arkhe_kernel::authorized_action_executor::{McuSafetyPlaneClient, SafetyLimits};
+
+    trait ProbeNoEnergizedCtor {
+        fn new_loopback_energized_for_test(_limits: SafetyLimits) -> &'static str {
+            "absent_in_production"
+        }
+    }
+
+    impl ProbeNoEnergizedCtor for McuSafetyPlaneClient {}
+
+    #[test]
+    fn new_loopback_energized_for_test_is_not_exposed_without_test_utils() {
+        // Em builds sem `test-utils`, `McuSafetyPlaneClient::new_loopback_energized_for_test`
+        // não pode existir como método inerente; caso contrário, sombrearia o trait acima
+        // retornando `McuSafetyPlaneClient` em vez de `&'static str` e falharia a compilação.
+        let marker: &'static str =
+            McuSafetyPlaneClient::new_loopback_energized_for_test(SafetyLimits::default());
+        assert_eq!(marker, "absent_in_production");
+    }
+}
+
+#[cfg(feature = "test-utils")]
 use arkhe_core::Digest32;
+#[cfg(feature = "test-utils")]
 use arkhe_kernel::authorized_action_executor::{
     journal_path_for_db, sign_authorization_token, ActionProposal, ActuatorDispatcher,
     AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode, Ed25519AuthorizationStore,
@@ -8,17 +33,24 @@ use arkhe_kernel::authorized_action_executor::{
     SafeActuatorCommand, SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlaneClient,
     SafetyRejection, WatchdogStage, REJECTED_AUTHORITY_VIOLATION,
 };
+#[cfg(feature = "test-utils")]
 use ed25519_dalek::SigningKey;
+#[cfg(feature = "test-utils")]
 use std::path::PathBuf;
+#[cfg(feature = "test-utils")]
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(feature = "test-utils")]
 use std::sync::{Arc, Barrier, Mutex};
+#[cfg(feature = "test-utils")]
 use std::time::Instant;
 
+#[cfg(feature = "test-utils")]
 struct RecordingDispatcher {
     count: AtomicUsize,
     last_command: Mutex<Option<SafeActuatorCommand>>,
 }
 
+#[cfg(feature = "test-utils")]
 impl RecordingDispatcher {
     fn new() -> Self {
         Self {
@@ -36,6 +68,7 @@ impl RecordingDispatcher {
     }
 }
 
+#[cfg(feature = "test-utils")]
 impl ActuatorDispatcher for RecordingDispatcher {
     fn dispatch(&self, command: &SafeActuatorCommand) -> Result<Vec<u8>, String> {
         self.count.fetch_add(1, Ordering::AcqRel);
@@ -46,10 +79,12 @@ impl ActuatorDispatcher for RecordingDispatcher {
     }
 }
 
+#[cfg(feature = "test-utils")]
 struct FailingDispatcher {
     count: AtomicUsize,
 }
 
+#[cfg(feature = "test-utils")]
 impl FailingDispatcher {
     fn new() -> Self {
         Self {
@@ -62,6 +97,7 @@ impl FailingDispatcher {
     }
 }
 
+#[cfg(feature = "test-utils")]
 impl ActuatorDispatcher for FailingDispatcher {
     fn dispatch(&self, _command: &SafeActuatorCommand) -> Result<Vec<u8>, String> {
         self.count.fetch_add(1, Ordering::AcqRel);
@@ -69,10 +105,12 @@ impl ActuatorDispatcher for FailingDispatcher {
     }
 }
 
+#[cfg(feature = "test-utils")]
 struct NoopDispatcher {
     count: AtomicUsize,
 }
 
+#[cfg(feature = "test-utils")]
 impl NoopDispatcher {
     fn new() -> Self {
         Self {
@@ -85,6 +123,7 @@ impl NoopDispatcher {
     }
 }
 
+#[cfg(feature = "test-utils")]
 impl ActuatorDispatcher for NoopDispatcher {
     fn dispatch(&self, _command: &SafeActuatorCommand) -> Result<Vec<u8>, String> {
         self.count.fetch_add(1, Ordering::Relaxed);
@@ -92,6 +131,7 @@ impl ActuatorDispatcher for NoopDispatcher {
     }
 }
 
+#[cfg(feature = "test-utils")]
 fn temp_db_path(tag: &str) -> PathBuf {
     let id = uuid::Uuid::new_v4();
     let shm = PathBuf::from("/dev/shm");
@@ -103,6 +143,7 @@ fn temp_db_path(tag: &str) -> PathBuf {
     base.join(format!("arkhe-chain-aae-{tag}-{id}.sqlite"))
 }
 
+#[cfg(feature = "test-utils")]
 fn cleanup_db(path: &PathBuf) {
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
@@ -110,26 +151,32 @@ fn cleanup_db(path: &PathBuf) {
     let _ = std::fs::remove_file(journal_path_for_db(path));
 }
 
+#[cfg(feature = "test-utils")]
 fn default_mcu_client() -> McuSafetyPlaneClient {
-    McuSafetyPlaneClient::new_loopback(SafetyLimits::default())
+    McuSafetyPlaneClient::new_loopback_energized_for_test(SafetyLimits::default())
 }
 
+#[cfg(feature = "test-utils")]
 fn digest(seed: u8) -> Digest32 {
     Digest32::blake3(b"AAE-TEST-SEED\0", &[seed])
 }
 
+#[cfg(feature = "test-utils")]
 fn digest_u64(v: u64) -> Digest32 {
     Digest32::blake3(b"AAE-TEST-NONCE\0", &v.to_le_bytes())
 }
 
+#[cfg(feature = "test-utils")]
 fn signing_key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
 }
 
+#[cfg(feature = "test-utils")]
 fn operator() -> AuthenticatedOperator {
     AuthenticatedOperator::from_verified_boundary("operator:safety-bench").unwrap()
 }
 
+#[cfg(feature = "test-utils")]
 fn make_proposal(nonce: Digest32, torque_nm: f64) -> ActionProposal {
     ActionProposal {
         actuator_id: "left_hip_pitch".into(),
@@ -143,6 +190,7 @@ fn make_proposal(nonce: Digest32, torque_nm: f64) -> ActionProposal {
     }
 }
 
+#[cfg(feature = "test-utils")]
 #[test]
 fn aae_1_ed25519_verification_and_state_hash_mutation_block_without_consuming_nonce() {
     let db_path = temp_db_path("aae1");
@@ -208,6 +256,7 @@ fn aae_1_ed25519_verification_and_state_hash_mutation_block_without_consuming_no
     cleanup_db(&db_path);
 }
 
+#[cfg(feature = "test-utils")]
 #[test]
 fn aae_2_concurrent_16_threads_same_nonce_exactly_one_effect() {
     let db_path = temp_db_path("aae2");
@@ -276,6 +325,7 @@ fn aae_2_concurrent_16_threads_same_nonce_exactly_one_effect() {
     cleanup_db(&db_path);
 }
 
+#[cfg(feature = "test-utils")]
 #[test]
 fn aae_3_restart_rehydrates_nonce_db_and_blocks_replay() {
     let db_path = temp_db_path("aae3");
@@ -332,6 +382,7 @@ fn aae_3_restart_rehydrates_nonce_db_and_blocks_replay() {
     cleanup_db(&db_path);
 }
 
+#[cfg(feature = "test-utils")]
 #[test]
 fn aae_3_mmap_journal_preserves_uncertain_on_dispatch_failure() {
     let db_path = temp_db_path("aae3-uncertain");
@@ -406,6 +457,7 @@ fn aae_3_mmap_journal_preserves_uncertain_on_dispatch_failure() {
     cleanup_db(&db_path);
 }
 
+#[cfg(feature = "test-utils")]
 #[test]
 fn aae_4_safety_plane_clamps_torque_velocity_position_before_token_and_enforces_cg3() {
     let db_path = temp_db_path("aae4");
@@ -435,7 +487,7 @@ fn aae_4_safety_plane_clamps_torque_velocity_position_before_token_and_enforces_
 
     let executor = AuthorizedActionExecutor::open_halted(
         &db_path,
-        McuSafetyPlaneClient::new_loopback(limits),
+        McuSafetyPlaneClient::new_loopback_energized_for_test(limits),
         store,
         RecordingDispatcher::new(),
     )
@@ -509,6 +561,7 @@ fn aae_4_safety_plane_clamps_torque_velocity_position_before_token_and_enforces_
     cleanup_db(&db_path);
 }
 
+#[cfg(feature = "test-utils")]
 #[test]
 fn aae_5_fail_closed_kill_switch_dependency_outage_and_watchdog_timeout() {
     let db_path = temp_db_path("aae5");
@@ -586,11 +639,19 @@ fn aae_5_fail_closed_kill_switch_dependency_outage_and_watchdog_timeout() {
         WatchdogStage::DeEnergized
     );
 
-    // Encaminhamento de heartbeat restaura WatchdogStage::Nominal.
+    // Heartbeat nunca pode re-energizar a MCU em DeEnergized; apenas reset físico recupera Nominal.
     assert_eq!(
-        executor.forward_heartbeat(2_500_000_000).unwrap(),
-        WatchdogStage::Nominal
+        executor.forward_heartbeat(2_500_000_000),
+        Err((
+            BlockedCode::BlockedSafetyViolation,
+            REJECTED_AUTHORITY_VIOLATION.to_owned(),
+        ))
     );
+    executor
+        .safety_plane()
+        .transport()
+        .physical_key_reset_estop();
+    assert_eq!(executor.watchdog_stage().unwrap(), WatchdogStage::Nominal);
 
     // Desconexão do MCU de segurança falha fechado com BLOCKED_DEPENDENCY_UNAVAILABLE.
     executor.safety_plane().transport().set_connected(false);
@@ -673,6 +734,7 @@ fn aae_5_fail_closed_kill_switch_dependency_outage_and_watchdog_timeout() {
     cleanup_db(&db_path);
 }
 
+#[cfg(feature = "test-utils")]
 fn percentile_us(sorted_nanos: &[u128], p: f64) -> f64 {
     if sorted_nanos.is_empty() {
         return 0.0;
@@ -683,6 +745,7 @@ fn percentile_us(sorted_nanos: &[u128], p: f64) -> f64 {
     sorted_nanos[idx] as f64 / 1_000.0
 }
 
+#[cfg(feature = "test-utils")]
 #[test]
 fn aae_6_release_latency_p99_under_100_us_with_16_threads() {
     let db_path = temp_db_path("aae6-bench");

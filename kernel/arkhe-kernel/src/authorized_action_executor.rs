@@ -41,7 +41,7 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Separação de domínio BLAKE3 para o vínculo canônico `(proposal_hash, state_hash, nonce, context_id)`.
@@ -520,8 +520,8 @@ pub struct McuSafetyPlaneClient<T: McuTransport = LoopbackMcuTransport> {
     mcu_verifying_key: VerifyingKey,
     policy_digest: [u8; 32],
     sequence: AtomicU64,
+    dispatch_lock: Mutex<()>,
     token_ttl_ms: u64,
-    token_cache: RwLock<HashMap<[u8; 32], ProceedToken>>,
 }
 
 impl McuSafetyPlaneClient<LoopbackMcuTransport> {
@@ -536,6 +536,22 @@ impl McuSafetyPlaneClient<LoopbackMcuTransport> {
             gov_key.verifying_key(),
         ));
         Self::with_transport(transport, gov_key, mcu_vk, [0x42u8; 32], 5_000)
+    }
+
+    /// Cria um cliente loopback energizado exclusivamente para testes e bancadas (`test-utils`).
+    ///
+    /// Verifica explicitamente que o boot fail-closed da MCU inicia em [`WatchdogStage::DeEnergized`]
+    /// antes de aplicar o reset físico auditável (`physical_key_reset_estop`).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn new_loopback_energized_for_test(limits: SafetyLimits) -> Self {
+        let client = Self::new_loopback(limits);
+        assert_eq!(
+            client.watchdog_stage(),
+            Ok(WatchdogStage::DeEnergized),
+            "boot fail-closed da MCU deve iniciar em DeEnergized antes do reset físico de bancada"
+        );
+        client.transport().physical_key_reset_estop();
+        client
     }
 }
 
@@ -553,8 +569,8 @@ impl<T: McuTransport> McuSafetyPlaneClient<T> {
             mcu_verifying_key,
             policy_digest,
             sequence: AtomicU64::new(0),
+            dispatch_lock: Mutex::new(()),
             token_ttl_ms: token_ttl_ms.max(100),
-            token_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -564,28 +580,16 @@ impl<T: McuTransport> McuSafetyPlaneClient<T> {
         seq: u64,
         uptime_ms: u64,
     ) -> ProceedToken {
-        if let Ok(cache) = self.token_cache.read() {
-            if let Some(&cached) = cache.get(&intent_digest) {
-                if uptime_ms < cached.expires_at_ms {
-                    return cached;
-                }
-            }
-        }
-        let token = ProceedToken::sign(
+        // O controlador da MCU aplica SlidingNonceWindow sobre `ProceedToken.nonce` (`seq`):
+        // cada chamada precisa de um `seq` único e nunca reutilizado.
+        ProceedToken::sign(
             &self.governance_signing_key,
             intent_digest,
             self.policy_digest,
             seq,
             uptime_ms,
             uptime_ms.saturating_add(self.token_ttl_ms),
-        );
-        if let Ok(mut cache) = self.token_cache.write() {
-            if cache.len() > 256 {
-                cache.clear();
-            }
-            cache.insert(intent_digest, token);
-        }
-        token
+        )
     }
 
     pub fn transport(&self) -> &Arc<T> {
@@ -769,20 +773,7 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
             ));
         }
 
-        let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
-        let uptime_ms = self
-            .transport
-            .uptime_ms()
-            .map_err(Self::map_transport_err)?;
         let intent_digest = proposal.proposal_hash.0;
-        let token = self.get_or_sign_proceed_token(intent_digest, seq, uptime_ms);
-        let frame = CanFdIntentFrame {
-            kind: CanFdCommandKind::Actuate33Dof,
-            sequence: seq,
-            intent_digest,
-            proceed_token: Some(token),
-        };
-
         let mut requested = [JointActuationCommand::default(); MCU_DOF_COUNT];
         requested[0] = JointActuationCommand {
             joint_index: 0,
@@ -791,10 +782,29 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
             position_rad: proposal.requested_position_rad,
         };
 
-        let (outcome, clamped_joints) = self
-            .transport
-            .execute_actuation_cycle(&frame, &requested, now_ns)
-            .map_err(Self::map_transport_err)?;
+        let (outcome, clamped_joints) = {
+            let _dispatch_guard = self.dispatch_lock.lock().map_err(|_| {
+                (
+                    BlockedCode::BlockedDependencyUnavailable,
+                    "lock de despacho CAN FD do cliente MCU envenenado".into(),
+                )
+            })?;
+            let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+            let uptime_ms = self
+                .transport
+                .uptime_ms()
+                .map_err(Self::map_transport_err)?;
+            let token = self.get_or_sign_proceed_token(intent_digest, seq, uptime_ms);
+            let frame = CanFdIntentFrame {
+                kind: CanFdCommandKind::Actuate33Dof,
+                sequence: seq,
+                intent_digest,
+                proceed_token: Some(token),
+            };
+            self.transport
+                .execute_actuation_cycle(&frame, &requested, now_ns)
+                .map_err(Self::map_transport_err)?
+        };
 
         verify_mcu_receipt(&outcome.receipt, &self.mcu_verifying_key, &intent_digest)?;
 
@@ -2977,7 +2987,7 @@ mod contract_tests {
     #[test]
     fn seam_mcu_client_enforces_clamps_de_energized_estop_disconnect_and_cg3() {
         let limits = SafetyLimits::new(40.0, 4.0, -1.0, 1.0);
-        let client = McuSafetyPlaneClient::new_loopback(limits);
+        let client = McuSafetyPlaneClient::new_loopback_energized_for_test(limits);
         let proposal = ActionProposal {
             actuator_id: "left_hip_pitch".into(),
             proposal_hash: Digest32([0x10; 32]),
@@ -3016,11 +3026,17 @@ mod contract_tests {
         assert_eq!(client.watchdog_stage().unwrap(), WatchdogStage::DeEnergized);
         assert!(!client.transport().is_contactor_energized());
 
-        // Heartbeat recupera para Nominal.
+        // Heartbeat em DeEnergized é recusado com REJECTED_AUTHORITY_VIOLATION;
+        // apenas o reset físico por chave recupera para Nominal.
         assert_eq!(
-            client.forward_heartbeat(2_200_000_000).unwrap(),
-            WatchdogStage::Nominal
+            client.forward_heartbeat(2_200_000_000),
+            Err((
+                BlockedCode::BlockedSafetyViolation,
+                REJECTED_AUTHORITY_VIOLATION.to_owned(),
+            ))
         );
+        client.transport().physical_key_reset_estop();
+        assert_eq!(client.watchdog_stage().unwrap(), WatchdogStage::Nominal);
 
         // Hardware E-stop físico sobrepõe qualquer ProceedToken.
         client.transport().trip_hardware_estop();

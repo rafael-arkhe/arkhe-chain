@@ -410,14 +410,12 @@ def _prepare_dream_nostr_event(
 ) -> dict[str, Any]:
     s_val, p_val, v_val, er_val = _state_diagnostics(state, key, n_samples=n_samples)
     ts_unix = (
-        int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+        int(datetime.datetime.now(datetime.UTC).timestamp())
         if created_at is None
         else int(created_at)
     )
     ts_iso = (
-        datetime.datetime.fromtimestamp(ts_unix, tz=datetime.timezone.utc)
-        .isoformat()
-        .replace("+00:00", "Z")
+        datetime.datetime.fromtimestamp(ts_unix, tz=datetime.UTC).isoformat().replace("+00:00", "Z")
     )
     header_digest = rsi_evidence.ZERO_DIGEST_HEX
     state_digest = rsi_evidence.compute_nostr_state_digest(

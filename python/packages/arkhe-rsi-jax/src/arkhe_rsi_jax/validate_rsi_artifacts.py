@@ -1213,7 +1213,7 @@ def validate_artifact_bundle(
         "git_commit": expected_commit or os.environ.get("GITHUB_SHA", "local"),
         "git_ref": os.environ.get("GITHUB_REF", "local"),
         "workflow_run_id": os.environ.get("GITHUB_RUN_ID", "local"),
-        "timestamp_utc": datetime.datetime.now(datetime.timezone.utc)
+        "timestamp_utc": datetime.datetime.now(datetime.UTC)
         .isoformat()
         .replace("+00:00", "Z"),
         "validation_thresholds": {

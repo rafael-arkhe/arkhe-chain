@@ -1,0 +1,7 @@
+{
+  "chain_id": 421614,
+  "chatevm_address": "0x3165Ad535cFde975687fcB1999a7b6F8E9b1C6D0",
+  "network": "arbitrum-sepolia",
+  "pinned_block": 338031689,
+  "schema_version": "agievm-m4-fork-config-v1"
+}
