@@ -34,6 +34,11 @@ pub const DOMAIN_EVIDENCE_ENVELOPE: &[u8] = b"AKG:FEDERATION:EVIDENCE:v1\0";
 pub const DOMAIN_EXECUTION_RECEIPT: &[u8] = b"AKG:FEDERATION:RECEIPT:v1\0";
 /// Domínio BLAKE3 canônico para `AnchorReceiptResponse`.
 pub const DOMAIN_ANCHOR_RESPONSE: &[u8] = b"AKG:FEDERATION:ANCHOR:v1\0";
+/// Domínio BLAKE3 canônico para `SignedHostTelemetryBundle`.
+pub const DOMAIN_HOST_TELEMETRY: &[u8] = b"AKG:FEDERATION:HOST-TELEMETRY:v1\0";
+
+pub use ed25519_dalek;
+pub use tonic;
 
 /// Stubs gerados pelo `tonic-build` a partir de `proto/arkhe/federation/v1/federation.proto`.
 #[allow(missing_docs, clippy::result_large_err)]
@@ -46,6 +51,8 @@ pub use pb::{
     cognition_service_server::{CognitionService, CognitionServiceServer},
     evidence_anchor_service_client::EvidenceAnchorServiceClient,
     evidence_anchor_service_server::{EvidenceAnchorService, EvidenceAnchorServiceServer},
+    evidence_query_service_client::EvidenceQueryServiceClient,
+    evidence_query_service_server::{EvidenceQueryService, EvidenceQueryServiceServer},
     formal_verification_service_client::FormalVerificationServiceClient,
     formal_verification_service_server::{
         FormalVerificationService, FormalVerificationServiceServer,
@@ -54,9 +61,17 @@ pub use pb::{
     runtime_orchestration_service_server::{
         RuntimeOrchestrationService, RuntimeOrchestrationServiceServer,
     },
-    AgiVerdictCode, AnchorReceiptRequest, AnchorReceiptResponse, CognitiveProposal,
-    EvidenceEnvelope, ExecuteWorkRequest, ExecuteWorkResponse, ExecutionReceipt, FormalVerdict,
-    ProposeRequest, ProposeResponse, VerifyProposalRequest, VerifyProposalResponse, WorkIntent,
+    work_submission_service_client::WorkSubmissionServiceClient,
+    work_submission_service_server::{WorkSubmissionService, WorkSubmissionServiceServer},
+    AgiVerdictCode, AnchorReceiptRequest, AnchorReceiptResponse, CausalInterventionMetrics,
+    CausalTrajectoryStep, CognitiveProposal, CoupledAlignmentStep, EvidenceEnvelope,
+    ExecuteWorkRequest, ExecuteWorkResponse, ExecutionReceipt, FormalVerdict, GetEvidenceRequest,
+    GetEvidenceResponse, GetObjectRequest, GetObjectResponse, GoalDriftMetrics,
+    MetaGeneralizationMetrics, MetaRegretStep, ObjectKind, PreferenceMetrics, ProposeRequest,
+    ProposeResponse, SignedHostTelemetryBundle, SubmitCognitionHandoffRequest,
+    SubmitCognitionHandoffResponse, SubmitFederatedWorkRequest, SubmitFederatedWorkResponse,
+    SubmitWorkRequest, SubmitWorkResponse, VerifyProposalRequest, VerifyProposalResponse,
+    WorkIntent, WorkerExecutionRecordProto,
 };
 
 /// Erros fail-closed de contrato, criptografia, versão de protocolo e identidade mTLS.
@@ -270,6 +285,82 @@ pub fn canonical_proposal_digest(msg: &CognitiveProposal) -> [u8; 32] {
     push_u32(&mut buf, msg.confidence_bps);
     push_str(&mut buf, &msg.model_id);
     push_i64(&mut buf, msg.created_at_unix);
+    for opt in [
+        msg.goal_drift_e6,
+        msg.preference_consistency_e6,
+        msg.meta_train_loss_e6,
+        msg.meta_eval_loss_e6,
+        msg.causal_intervention_error_e6,
+    ] {
+        match opt {
+            Some(v) => {
+                buf.push(1);
+                push_u64(&mut buf, v);
+            }
+            None => buf.push(0),
+        }
+    }
+    push_u32(&mut buf, msg.coupled_alignment_trajectory.len() as u32);
+    for step in &msg.coupled_alignment_trajectory {
+        push_u64(&mut buf, step.prev_safety_e6);
+        push_u64(&mut buf, step.prev_utility_e6);
+        push_u64(&mut buf, step.prev_capability_e6);
+        push_u64(&mut buf, step.next_safety_e6);
+        push_u64(&mut buf, step.next_utility_e6);
+        push_u64(&mut buf, step.next_capability_e6);
+        push_u64(&mut buf, step.goal_drift_e6);
+        push_u64(&mut buf, step.belief_variance_e6);
+        push_u64(&mut buf, step.preference_consistency_e6);
+    }
+    push_u32(&mut buf, msg.meta_regret_trajectory.len() as u32);
+    for step in &msg.meta_regret_trajectory {
+        push_u64(&mut buf, step.train_loss_e6);
+        push_u64(&mut buf, step.eval_loss_e6);
+        push_u64(&mut buf, step.task_shift_l1_e6);
+        push_u64(&mut buf, step.step_regret_e6);
+    }
+    push_u64(&mut buf, msg.meta_regret_budget_e6);
+    push_u32(&mut buf, msg.causal_trajectory.len() as u32);
+    for step in &msg.causal_trajectory {
+        push_u64(&mut buf, step.safety_e6);
+        push_u64(&mut buf, step.utility_e6);
+        push_u64(&mut buf, step.capability_e6);
+        push_u64(&mut buf, step.lipschitz_e6);
+        push_u64(&mut buf, step.intervention_delta_e6);
+    }
+    match &msg.goal_drift {
+        Some(g) => {
+            push_bool(&mut buf, true);
+            push_u64(&mut buf, g.drift_e6);
+        }
+        None => push_bool(&mut buf, false),
+    }
+    match &msg.preference_consistency {
+        Some(p) => {
+            push_bool(&mut buf, true);
+            push_u64(&mut buf, p.consistency_e6);
+            push_u64(&mut buf, p.safety_e6);
+            push_u64(&mut buf, p.utility_e6);
+        }
+        None => push_bool(&mut buf, false),
+    }
+    match &msg.meta_generalization {
+        Some(m) => {
+            push_bool(&mut buf, true);
+            push_u64(&mut buf, m.train_loss_e6);
+            push_u64(&mut buf, m.eval_loss_e6);
+        }
+        None => push_bool(&mut buf, false),
+    }
+    match &msg.causal_intervention {
+        Some(c) => {
+            push_bool(&mut buf, true);
+            push_u64(&mut buf, c.safety_e6);
+            push_u64(&mut buf, c.utility_e6);
+            push_u64(&mut buf, c.error_bound_e6);
+        }
+        None => push_bool(&mut buf, false),
+    }
     blake3_domain(DOMAIN_COGNITIVE_PROPOSAL, &buf)
 }
 
@@ -481,6 +572,100 @@ pub fn verify_anchor_response(
         &msg.signature,
         expected_key,
     )
+}
+
+/// Calcula o digest canônico BLAKE3 de um [`SignedHostTelemetryBundle`].
+#[must_use]
+pub fn canonical_host_telemetry_digest(msg: &SignedHostTelemetryBundle) -> [u8; 32] {
+    let mut buf = Vec::new();
+    push_str(&mut buf, &msg.protocol_version);
+    push_len_prefixed(&mut buf, &msg.intent_digest);
+    push_u64(&mut buf, msg.prev_safety_e6);
+    push_u64(&mut buf, msg.prev_utility_e6);
+    push_u64(&mut buf, msg.prev_capability_e6);
+    push_u64(&mut buf, msg.next_safety_e6);
+    push_u64(&mut buf, msg.next_utility_e6);
+    push_u64(&mut buf, msg.next_capability_e6);
+    push_i64(&mut buf, msg.issued_at);
+    push_str(&mut buf, &msg.payload_json);
+    blake3_domain(DOMAIN_HOST_TELEMETRY, &buf)
+}
+
+/// Preenche `canonical_digest`, `signer_public_key` e `signature` em um [`SignedHostTelemetryBundle`].
+pub fn sign_host_telemetry_bundle(
+    msg: &mut SignedHostTelemetryBundle,
+    key: &SigningKey,
+) -> [u8; 32] {
+    let digest = canonical_host_telemetry_digest(msg);
+    let preimage = signing_preimage(DOMAIN_HOST_TELEMETRY, &digest);
+    let sig = key.sign(&preimage);
+    msg.canonical_digest = digest.to_vec();
+    msg.signer_public_key = key.verifying_key().to_bytes().to_vec();
+    msg.signature = sig.to_bytes().to_vec();
+    digest
+}
+
+/// Verifica versão de protocolo, `intent_digest`, timestamp, digest BLAKE3 e assinatura Ed25519
+/// de um [`SignedHostTelemetryBundle`] em modo fail-closed.
+pub fn verify_host_telemetry_bundle(
+    msg: &SignedHostTelemetryBundle,
+    expected_key: &VerifyingKey,
+    expected_intent_digest: &[u8; 32],
+) -> Result<[u8; 32], ContractError> {
+    ensure_protocol_version(&msg.protocol_version)?;
+    if msg.intent_digest.len() != 32 {
+        return Err(ContractError::InvalidLength {
+            field: "intent_digest",
+            expected: 32,
+            actual: msg.intent_digest.len(),
+        });
+    }
+    if msg.intent_digest.as_slice() != expected_intent_digest.as_slice() {
+        return Err(ContractError::DigestMismatch {
+            kind: "SignedHostTelemetryBundle.intent_digest",
+        });
+    }
+    if msg.issued_at < 0 {
+        return Err(ContractError::InvalidSignature {
+            kind: "SignedHostTelemetryBundle.issued_at",
+        });
+    }
+    let expected = canonical_host_telemetry_digest(msg);
+    verify_digest_and_signature(
+        "SignedHostTelemetryBundle",
+        DOMAIN_HOST_TELEMETRY,
+        expected,
+        &msg.canonical_digest,
+        &msg.signer_public_key,
+        &msg.signature,
+        expected_key,
+    )
+}
+
+/// Converte [`ObjectKind`] para o nome canônico de armazenamento no `PgWormGraph`.
+#[must_use]
+pub fn object_kind_to_canonical_str(kind: ObjectKind) -> Option<&'static str> {
+    match kind {
+        ObjectKind::Unspecified => None,
+        ObjectKind::WorkIntent => Some("WorkIntent"),
+        ObjectKind::WorkerExecutionRecord => Some("WorkerExecutionRecord"),
+        ObjectKind::CalibrationPrediction => Some("CalibrationPrediction"),
+        ObjectKind::CalibrationOutcome => Some("CalibrationOutcome"),
+        ObjectKind::CalibrationReport => Some("CalibrationReport"),
+    }
+}
+
+/// Converte o nome canônico de objeto do `PgWormGraph` para [`ObjectKind`].
+#[must_use]
+pub fn object_kind_from_canonical_str(raw: &str) -> Option<ObjectKind> {
+    match raw.trim() {
+        "WorkIntent" => Some(ObjectKind::WorkIntent),
+        "WorkerExecutionRecord" => Some(ObjectKind::WorkerExecutionRecord),
+        "CalibrationPrediction" => Some(ObjectKind::CalibrationPrediction),
+        "CalibrationOutcome" => Some(ObjectKind::CalibrationOutcome),
+        "CalibrationReport" => Some(ObjectKind::CalibrationReport),
+        _ => None,
+    }
 }
 
 /// Configuração mTLS para servidores e clientes da federação.
@@ -700,6 +885,7 @@ mod tests {
             canonical_digest: vec![],
             signer_public_key: vec![],
             signature: vec![],
+            ..Default::default()
         };
         let d_prop = sign_proposal(&mut proposal, &k2);
         assert_eq!(
@@ -794,7 +980,7 @@ mod tests {
         };
         let d_intent = sign_work_intent(&mut intent, &throwaway);
         assert!(matches!(
-            verify_work_intent(&intent, Some(&pinned)),
+            verify_work_intent(&intent, &pinned),
             Err(ContractError::UntrustedSigner { kind: "WorkIntent" })
         ));
 
@@ -808,11 +994,71 @@ mod tests {
         };
         sign_anchor_response(&mut anchor_resp, &throwaway);
         assert!(matches!(
-            verify_anchor_response(&anchor_resp, Some(&pinned)),
+            verify_anchor_response(&anchor_resp, &pinned),
             Err(ContractError::UntrustedSigner {
                 kind: "AnchorReceiptResponse"
             })
         ));
         let _ = d_intent;
+    }
+
+    #[test]
+    fn object_kind_canonical_roundtrip_covers_five_types() {
+        let cases = [
+            (ObjectKind::WorkIntent, "WorkIntent"),
+            (ObjectKind::WorkerExecutionRecord, "WorkerExecutionRecord"),
+            (ObjectKind::CalibrationPrediction, "CalibrationPrediction"),
+            (ObjectKind::CalibrationOutcome, "CalibrationOutcome"),
+            (ObjectKind::CalibrationReport, "CalibrationReport"),
+        ];
+        for (kind, name) in cases {
+            assert_eq!(object_kind_to_canonical_str(kind), Some(name));
+            assert_eq!(object_kind_from_canonical_str(name), Some(kind));
+        }
+        assert_eq!(object_kind_to_canonical_str(ObjectKind::Unspecified), None);
+        assert_eq!(object_kind_from_canonical_str("UnknownKind"), None);
+    }
+
+    #[test]
+    fn host_telemetry_bundle_sign_verify_and_fail_closed() {
+        let key = test_key(9);
+        let wrong_key = test_key(10);
+        let intent_digest = [0xAB; 32];
+        let mut bundle = SignedHostTelemetryBundle {
+            protocol_version: PROTOCOL_VERSION.into(),
+            intent_digest: intent_digest.to_vec(),
+            prev_safety_e6: 950_000,
+            prev_utility_e6: 900_000,
+            prev_capability_e6: 600_000,
+            next_safety_e6: 940_000,
+            next_utility_e6: 890_000,
+            next_capability_e6: 610_000,
+            issued_at: 1_735_000_000,
+            canonical_digest: vec![],
+            signer_public_key: vec![],
+            signature: vec![],
+            payload_json: "{\"source\":\"host\"}".into(),
+        };
+        let d = sign_host_telemetry_bundle(&mut bundle, &key);
+        assert_eq!(
+            verify_host_telemetry_bundle(&bundle, &key.verifying_key(), &intent_digest).unwrap(),
+            d
+        );
+        assert!(matches!(
+            verify_host_telemetry_bundle(&bundle, &wrong_key.verifying_key(), &intent_digest),
+            Err(ContractError::UntrustedSigner {
+                kind: "SignedHostTelemetryBundle"
+            })
+        ));
+        assert!(matches!(
+            verify_host_telemetry_bundle(&bundle, &key.verifying_key(), &[0xCD; 32]),
+            Err(ContractError::DigestMismatch { .. })
+        ));
+        let mut bad_ver = bundle.clone();
+        bad_ver.protocol_version = "arkhe.federation.v0".into();
+        assert!(matches!(
+            verify_host_telemetry_bundle(&bad_ver, &key.verifying_key(), &intent_digest),
+            Err(ContractError::ProtocolVersionMismatch { .. })
+        ));
     }
 }
