@@ -1,8 +1,9 @@
 'use client';
 import Link from 'next/link';
-import { useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowRight, CheckCircle2, PlayCircle, Send, StopCircle } from 'lucide-react';
+import { ArrowRight, CheckCircle2, StopCircle } from 'lucide-react';
 import { api } from '@/lib/client';
 import {
   developmentStateLabels,
@@ -12,15 +13,8 @@ import {
   type User,
 } from '@/lib/types';
 import { Digest, LiveStatus, LoadingCards, Notice, PageTitle } from '@/components/ui';
-import { useAnnounce } from '@/components/providers';
 import { BenchResult, boundaryTone } from '@/components/bench-result';
-import { groups, proposalError, runScreen, screens } from '@/lib/bench.mjs';
-
-const presets = [
-  'Acrescentar um teste de plano vazio em arkhe-agent.',
-  'Validar rejeição de fonte sem digest em arkhe-rag.',
-  'Padronizar limite de memória em arkhe-sandbox.',
-];
+import { groups, runScreen, screens, unimplementedLayers } from '@/lib/bench.mjs';
 
 function formatRunTime(iso: string): string {
   const date = new Date(iso);
@@ -41,8 +35,22 @@ function runStatusBadgeLabel(state: string): string {
   return developmentStateLabels[state] || state;
 }
 
-export default function Bench() {
+const liveGroups = groups
+  .map(group => ({
+    ...group,
+    ids: group.ids.filter(id => !unimplementedLayers.has(id)),
+  }))
+  .filter(group => group.ids.length > 0);
+
+const liveScreensCount = liveGroups.reduce((sum, group) => sum + group.ids.length, 0);
+const unimplementedScreens = screens.filter(screen => unimplementedLayers.has(screen.id));
+
+function BenchContent() {
   const queryClient = useQueryClient();
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const requestedRunId = searchParams.get('run') || '';
+
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const owner = user.data?.role === 'owner';
 
@@ -53,17 +61,30 @@ export default function Bench() {
     refetchInterval: 5000,
   });
 
-  const [moduleId, setModuleId] = useState('arkhe-agent');
-  const [draft, setDraft] = useState(presets[0]);
-  const [selectedId, setSelectedId] = useState('');
-  const [pane, setPane] = useState('policy');
-  const [stopped, setStopped] = useState(false);
+  const [selectedId, setSelectedId] = useState(requestedRunId);
+  const [pane, setPane] = useState('gate');
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (requestedRunId) {
+      setSelectedId(requestedRunId);
+    }
+  }, [requestedRunId]);
 
   const runs = overview.data?.runs ?? [];
   const activeRunId =
-    selectedId && runs.some(item => item.id === selectedId) ? selectedId : (runs[0]?.id ?? '');
+    selectedId && runs.some(item => item.id === selectedId)
+      ? selectedId
+      : (requestedRunId || runs[0]?.id || '');
   const selectedSummary = runs.find(item => item.id === activeRunId) ?? null;
+
+  function selectRun(runId: string) {
+    setSelectedId(runId);
+    setError('');
+    if (runId) {
+      router.replace(`/bancada?run=${encodeURIComponent(runId)}`, { scroll: false });
+    }
+  }
 
   const detail = useQuery({
     queryKey: ['development-run', activeRunId],
@@ -79,64 +100,65 @@ export default function Bench() {
     refetchInterval: 5000,
   });
 
-  const submitMutation = useMutation({
-    mutationFn: (payload: { moduleId: string; objective: string }) =>
-      api<DevelopmentRun>('development/runs', payload),
-    onSuccess: async run => {
-      setSelectedId(run.id);
-      setPane('policy');
+  const haltMutation = useMutation({
+    mutationFn: (runId: string) => api<DevelopmentRun>(`development/runs/${runId}/halt`, {}),
+    onSuccess: async () => {
       setError('');
       await queryClient.invalidateQueries({ queryKey: ['development'] });
       await queryClient.invalidateQueries({ queryKey: ['development-run'] });
       await queryClient.invalidateQueries({ queryKey: ['native-preview'] });
     },
     onError: err => {
-      setError(err instanceof Error ? err.message : 'Não foi possível iniciar a execução.');
+      setError(err instanceof Error ? err.message : 'Não foi possível interromper a execução.');
     },
   });
 
-  const eligibleModules = (overview.data?.modules ?? []).filter(
-    mod => mod.boundary !== 'skeleton',
-  );
-  const effectiveModuleId = eligibleModules.some(mod => mod.id === moduleId)
-    ? moduleId
-    : (eligibleModules[0]?.id ?? moduleId);
-
   const activeRun = detail.data ?? selectedSummary;
-
   const benchContext = activeRun ? { run: activeRun, preview: preview.data ?? null } : null;
-  const view = runScreen(pane, stopped, benchContext);
-  const count = draft.trim().length;
-
-  function submitProposal() {
-    if (submitMutation.isPending || overview.data?.busy) return;
-    const problem = proposalError(draft);
-    if (problem) {
-      setError(problem);
-      return;
-    }
-    setError('');
-    submitMutation.mutate({ moduleId: effectiveModuleId, objective: draft.trim() });
-  }
-
-  function submit(event: React.FormEvent) {
-    event.preventDefault();
-    submitProposal();
-  }
+  const view = runScreen(pane, false, benchContext);
+  const canHalt = Boolean(
+    activeRunId && activeRun && ['generating', 'testing'].includes(activeRun.state),
+  );
+  const devHref = activeRunId
+    ? `/desenvolvimento?run=${encodeURIComponent(activeRunId)}`
+    : '/desenvolvimento';
+  const headerEyebrow = activeRunId
+    ? `INSPETOR DE CAMADAS · EXECUÇÃO ${activeRunId.slice(0, 8)}`
+    : 'INSPETOR DE CAMADAS · GOVERNANÇA';
+  const headerTitle = activeRun
+    ? `${activeRun.moduleId} · ${runStatusBadgeLabel(activeRun.state)}`
+    : 'Inspetor de camadas';
 
   return (
     <>
-      <PageTitle eyebrow="BANCADA · GOVERNANÇA" title="Propor, testar e inspecionar limites">
+      {owner ? (
+        <Link className="bench-breadcrumb" href={devHref}>
+          ← Voltar para assinar em Desenvolvimento
+        </Link>
+      ) : null}
+
+      <PageTitle eyebrow={headerEyebrow} title={headerTitle}>
         {owner ? (
-          <button
-            className={'button ' + (stopped ? '' : 'secondary')}
-            type="button"
-            aria-pressed={stopped}
-            onClick={() => setStopped(value => !value)}
-          >
-            {stopped ? <PlayCircle size={16} aria-hidden="true" /> : <StopCircle size={16} aria-hidden="true" />}
-            {stopped ? 'Retomar decisão' : 'Parar decisão'}
-          </button>
+          <div className="bench-halt-actions">
+            <button
+              className="button secondary bench-halt-button"
+              type="button"
+              disabled={!canHalt || haltMutation.isPending}
+              onClick={() => {
+                if (canHalt && activeRunId) {
+                  haltMutation.mutate(activeRunId);
+                }
+              }}
+            >
+              <StopCircle size={16} aria-hidden="true" />
+              {haltMutation.isPending ? 'Interrompendo…' : 'Interromper execução'}
+            </button>
+            <p className="bench-halt-hint">
+              {activeRun?.state === 'interrupted'
+                ? 'Execução interrompida na trilha de auditoria'
+                : 'Persiste estado interrompido na trilha de auditoria'}
+            </p>
+          </div>
         ) : null}
       </PageTitle>
 
@@ -151,9 +173,8 @@ export default function Bench() {
       ) : (
         <>
           <Notice>
-            Capacidade AGI ainda não demonstrada. As propostas são persistidas no backend de
-            desenvolvimento e testadas em sandbox sem rede. Nenhuma alteração é aplicada ao runtime
-            ativo sem governança explícita.
+            Estado sincronizado com o backend. Interromper encerra o container sandbox e registra
+            evento na trilha. Capacidade AGI ainda não demonstrada.
           </Notice>
           {!overview.data.policy.sandboxConfigured ? (
             <Notice>
@@ -177,7 +198,7 @@ export default function Bench() {
                       type="button"
                       className="bench-thread"
                       aria-pressed={item.id === activeRunId}
-                      onClick={() => setSelectedId(item.id)}
+                      onClick={() => selectRun(item.id)}
                     >
                       <span className="bench-thread-title">{item.objective}</span>
                       <div className="bench-thread-meta">
@@ -193,22 +214,13 @@ export default function Bench() {
                 </div>
               ) : (
                 <div className="bench-empty">
-                  <p>Nenhuma execução persistida. Envie uma proposta abaixo para iniciar na sandbox.</p>
-                  <div className="bench-presets">
-                    {presets.map(sample => (
-                      <button
-                        key={sample}
-                        type="button"
-                        className="bench-preset"
-                        onClick={() => {
-                          setDraft(sample);
-                          setError('');
-                        }}
-                      >
-                        {sample}
-                      </button>
-                    ))}
-                  </div>
+                  <p>
+                    Nenhuma execução persistida. Inicie uma nova proposta na página de
+                    Desenvolvimento.
+                  </p>
+                  <Link className="button secondary" href="/desenvolvimento">
+                    Ir para Desenvolvimento →
+                  </Link>
                 </div>
               )}
             </section>
@@ -291,7 +303,7 @@ export default function Bench() {
                   ) : null}
 
                   <div className="bench-artifact-footer">
-                    <Link className="button secondary" href="/desenvolvimento">
+                    <Link className="button secondary" href={devHref}>
                       Gerenciar assinatura em Desenvolvimento →
                     </Link>
                   </div>
@@ -299,26 +311,28 @@ export default function Bench() {
               ) : (
                 <div className="bench-empty">
                   <p>
-                    Escolha o módulo alvo, escreva a proposta abaixo e clique em{' '}
-                    <strong>Enviar para sandbox</strong> (ou <kbd>Ctrl+Enter</kbd>).
+                    Selecione uma execução ao lado ou abra Desenvolvimento para iniciar uma nova
+                    proposta em sandbox.
                   </p>
-                  <pre className="bench-artifact bench-preview-draft">{draft}</pre>
+                  <Link className="button secondary" href="/desenvolvimento">
+                    Abrir Desenvolvimento →
+                  </Link>
                 </div>
               )}
             </section>
 
             <section className="panel bench-column" aria-label="Camadas">
               <div className="bench-col-head">
-                <h2>Camadas ({screens.length} limites)</h2>
+                <h2>Camadas ao vivo ({liveScreensCount})</h2>
                 <span className="pill">{activeRun ? 'Sincronizado' : 'Sem execução'}</span>
               </div>
               <div className="bench-groups-scroll">
-                {groups.map(group => (
+                {liveGroups.map(group => (
                   <div key={group.id} className="bench-group">
                     <h3>{group.title}</h3>
                     {group.ids.map(id => {
                       const item = screens.find(screen => screen.id === id);
-                      const line = runScreen(id, stopped, benchContext)?.line ?? '';
+                      const line = runScreen(id, false, benchContext)?.line ?? '';
                       return (
                         <button
                           key={id}
@@ -354,7 +368,7 @@ export default function Bench() {
                       {view.line}
                     </span>
                   </div>
-                  <BenchResult id={view.id} stopped={stopped} context={benchContext} />
+                  <BenchResult id={view.id} context={benchContext} />
                   <div className="bench-layer-footer">
                     <Link
                       className="button secondary"
@@ -370,68 +384,32 @@ export default function Bench() {
                   </div>
                 </div>
               ) : null}
+
+              <details className="bench-unimplemented">
+                <summary>
+                  Limites fora deste caminho ({unimplementedScreens.length} não implementados)
+                </summary>
+                <ul className="bench-unimplemented-list">
+                  {unimplementedScreens.map(item => (
+                    <li key={item.id} className="bench-unimplemented-item">
+                      <span>{item.title}</span>
+                      <small>{item.line}</small>
+                    </li>
+                  ))}
+                </ul>
+              </details>
             </section>
           </div>
-
-          <form className="bench-compose panel" onSubmit={submit}>
-            <div className="bench-compose-grid">
-              <div className="bench-compose-module">
-                <label htmlFor="bench-module">MÓDULO ALVO</label>
-                <select
-                  id="bench-module"
-                  value={effectiveModuleId}
-                  onChange={event => setModuleId(event.target.value)}
-                >
-                  {eligibleModules.length ? (
-                    eligibleModules.map(mod => (
-                      <option key={mod.id} value={mod.id}>
-                        {mod.id}
-                      </option>
-                    ))
-                  ) : (
-                    <option value={effectiveModuleId}>{effectiveModuleId}</option>
-                  )}
-                </select>
-              </div>
-              <div className="bench-compose-input">
-                <div className="bench-compose-head">
-                  <label htmlFor="bench-proposal">NOVA PROPOSTA PARA SANDBOX</label>
-                  <span id="bench-count" data-short={count < 10 ? 'true' : 'false'}>
-                    {count} / 2000
-                  </span>
-                </div>
-                <textarea
-                  id="bench-proposal"
-                  value={draft}
-                  aria-describedby="bench-count"
-                  onChange={event => {
-                    setDraft(event.target.value);
-                    setError('');
-                  }}
-                  onKeyDown={event => {
-                    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
-                      event.preventDefault();
-                      submitProposal();
-                    }
-                  }}
-                  maxLength={2000}
-                  rows={1}
-                />
-              </div>
-              <div className="bench-compose-actions">
-                <button
-                  className="button"
-                  type="submit"
-                  disabled={submitMutation.isPending || overview.data.busy || count < 10}
-                >
-                  <Send size={15} aria-hidden="true" />
-                  {submitMutation.isPending ? 'Enviando…' : 'Enviar para sandbox'}
-                </button>
-              </div>
-            </div>
-          </form>
         </>
       )}
     </>
+  );
+}
+
+export default function Bench() {
+  return (
+    <Suspense fallback={<LoadingCards />}>
+      <BenchContent />
+    </Suspense>
   );
 }

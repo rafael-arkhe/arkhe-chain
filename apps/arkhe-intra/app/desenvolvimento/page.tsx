@@ -1,7 +1,9 @@
 'use client';
-import { useState } from 'react';
+import Link from 'next/link';
+import { Suspense, useEffect, useState } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Download, Search, X } from 'lucide-react';
+import { Download, Layers, Search, X } from 'lucide-react';
 import { api, signLocally, signHexLocally } from '@/lib/client';
 import {
   developmentStateLabels as labels,
@@ -11,7 +13,6 @@ import {
   type User,
 } from '@/lib/types';
 import { PageTitle, Notice, LoadingCards, Digest, LiveStatus } from '@/components/ui';
-import { useAnnounce } from '@/components/providers';
 
 type NativeChallenge = {
   signing_payload_hex: string;
@@ -26,8 +27,11 @@ const boundaryLabel: Record<string, string> = {
   'implemented-baseline': 'Baseline existente · evolução pendente',
 };
 
-export default function Development() {
+function DevelopmentContent() {
   const client = useQueryClient();
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const requestedRunId = searchParams.get('run') || '';
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const owner = user.data?.role === 'owner';
   const overview = useQuery({
@@ -39,8 +43,21 @@ export default function Development() {
 
   const [moduleId, setModule] = useState('arkhe-agent');
   const [objective, setObjective] = useState('');
-  const [selected, setSelected] = useState('');
+  const [selected, setSelected] = useState(requestedRunId);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (requestedRunId) {
+      setSelected(requestedRunId);
+    }
+  }, [requestedRunId]);
+
+  function selectRun(runId: string) {
+    setSelected(runId);
+    if (runId) {
+      router.replace(`/desenvolvimento?run=${encodeURIComponent(runId)}`, { scroll: false });
+    }
+  }
   const [busy, setBusy] = useState(false);
   const [governancePem, setGovernancePem] = useState('');
   const [reviewerPem, setReviewerPem] = useState('');
@@ -99,7 +116,7 @@ export default function Development() {
     }
     void operation(async () => {
       const run = await api<Run>('development/runs', { moduleId, objective });
-      setSelected(run.id);
+      selectRun(run.id);
     });
   }
 
@@ -218,7 +235,7 @@ export default function Development() {
                     className="development-run"
                     aria-pressed={selected === run.id}
                     onClick={() => {
-                      setSelected(run.id);
+                      selectRun(run.id);
                       setGovernancePem('');
                       setReviewerPem('');
                       setNativeChallenge(null);
@@ -310,6 +327,13 @@ export default function Development() {
                 <Download size={15} />
                 Exportar evidências
               </a>
+              <Link
+                className="button secondary"
+                href={`/bancada?run=${encodeURIComponent(selected)}`}
+              >
+                <Layers size={15} aria-hidden="true" />
+                Inspecionar camadas
+              </Link>
               {detail.data.state === 'passed' && (
                 <div>
                   <label htmlFor="development-key">
@@ -528,5 +552,13 @@ export default function Development() {
         </>
       )}
     </>
+  );
+}
+
+export default function Development() {
+  return (
+    <Suspense fallback={<LoadingCards />}>
+      <DevelopmentContent />
+    </Suspense>
   );
 }

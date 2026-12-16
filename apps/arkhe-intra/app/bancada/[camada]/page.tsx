@@ -2,7 +2,8 @@
 import Link from 'next/link';
 import { Suspense, useState } from 'react';
 import { useParams, useSearchParams } from 'next/navigation';
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { StopCircle } from 'lucide-react';
 import { api } from '@/lib/client';
 import type { DevelopmentOverview, DevelopmentPreview, DevelopmentRun, User } from '@/lib/types';
 import { LoadingCards, Notice, PageTitle } from '@/components/ui';
@@ -10,12 +11,13 @@ import { BenchResult, boundaryTone } from '@/components/bench-result';
 import { groupOf, runScreen, screenByPath, screens } from '@/lib/bench.mjs';
 
 function BenchLayerContent() {
+  const queryClient = useQueryClient();
   const params = useParams();
   const searchParams = useSearchParams();
   const path = typeof params.camada === 'string' ? params.camada : '';
   const requestedRunId = searchParams.get('run') || '';
   const screen = screenByPath(path);
-  const [stopped, setStopped] = useState(false);
+  const [haltError, setHaltError] = useState('');
 
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const owner = user.data?.role === 'owner';
@@ -40,6 +42,19 @@ function BenchLayerContent() {
     enabled: owner && Boolean(activeRunId),
   });
 
+  const haltMutation = useMutation({
+    mutationFn: (runId: string) => api<DevelopmentRun>(`development/runs/${runId}/halt`, {}),
+    onSuccess: async () => {
+      setHaltError('');
+      await queryClient.invalidateQueries({ queryKey: ['development'] });
+      await queryClient.invalidateQueries({ queryKey: ['development-run'] });
+      await queryClient.invalidateQueries({ queryKey: ['native-preview'] });
+    },
+    onError: err => {
+      setHaltError(err instanceof Error ? err.message : 'Não foi possível interromper a execução.');
+    },
+  });
+
   if (user.isPending) return <LoadingCards />;
   if (!owner) {
     return (
@@ -52,24 +67,28 @@ function BenchLayerContent() {
   if (!screen) return <Notice error>Esta camada não está na bancada.</Notice>;
 
   const benchContext = detail.data ? { run: detail.data, preview: preview.data ?? null } : null;
-  const view = runScreen(screen.id, stopped, benchContext);
+  const view = runScreen(screen.id, false, benchContext);
   const group = groupOf(screen.id);
   const index = screens.findIndex(item => item.id === screen.id);
   const previous = index > 0 ? screens[index - 1] : null;
   const next = index >= 0 && index < screens.length - 1 ? screens[index + 1] : null;
   const runSuffix = activeRunId ? `?run=${encodeURIComponent(activeRunId)}` : '';
+  const canHalt = Boolean(
+    activeRunId && detail.data && ['generating', 'testing'].includes(detail.data.state),
+  );
 
   return (
     <>
       <PageTitle eyebrow="BANCADA · GOVERNANÇA" title={screen.title}>
-        <Link className="button secondary" href="/bancada">
-          Voltar à proposta
+        <Link className="button secondary" href={`/bancada${runSuffix}`}>
+          Voltar ao inspetor
         </Link>
       </PageTitle>
       <Notice>
         Capacidade AGI ainda não demonstrada. Esta tela reflete o estado reportado pelo backend para
         esta camada. Não autoriza nem libera efeito no runtime ativo.
       </Notice>
+      {haltError ? <Notice error>{haltError}</Notice> : null}
       <section className="panel bench-layer" aria-label={screen.title}>
         <div className="bench-col-head">
           <p className="bench-pin" style={{ margin: 0 }}>
@@ -82,17 +101,27 @@ function BenchLayerContent() {
             </span>
           ) : null}
         </div>
-        <BenchResult id={screen.id} stopped={stopped} context={benchContext} />
+        <BenchResult id={screen.id} context={benchContext} />
         {screen.id === 'gate' ? (
           <div className="bench-compose-bar">
             <button
-              className={'button ' + (stopped ? '' : 'secondary')}
+              className="button secondary bench-halt-button"
               type="button"
-              aria-pressed={stopped}
-              onClick={() => setStopped(value => !value)}
+              disabled={!canHalt || haltMutation.isPending}
+              onClick={() => {
+                if (canHalt && activeRunId) {
+                  haltMutation.mutate(activeRunId);
+                }
+              }}
             >
-              {stopped ? 'Retomar decisão' : 'Parar decisão'}
+              <StopCircle size={16} aria-hidden="true" />
+              {haltMutation.isPending ? 'Interrompendo…' : 'Interromper execução'}
             </button>
+            <span>
+              {detail.data?.state === 'interrupted'
+                ? 'Execução interrompida e registrada na trilha de auditoria.'
+                : 'Persiste estado interrompido na trilha de auditoria.'}
+            </span>
           </div>
         ) : null}
       </section>

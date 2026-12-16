@@ -27,11 +27,11 @@ export function boundaryTone(line: string): 'reject' | 'held' | 'unavailable' | 
 
 export function BenchResult({
   id,
-  stopped,
+  stopped = false,
   context = null,
 }: {
   id: string;
-  stopped: boolean;
+  stopped?: boolean;
   context?: BenchContext | null;
 }) {
   const view = runScreen(id, stopped, context);

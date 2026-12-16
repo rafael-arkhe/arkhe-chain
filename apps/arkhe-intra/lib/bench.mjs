@@ -120,7 +120,7 @@ export function screenByPath(path) {
   return screens.find(screen => screen.path === path) ?? null;
 }
 
-const unimplementedLayers = new Set(['preempt', 'resume', 'formal', 'eval', 'consensus']);
+export const unimplementedLayers = new Set(['preempt', 'resume', 'formal', 'eval', 'consensus']);
 
 const runStateLabel = {
   generating: 'Gerando proposta',
@@ -230,17 +230,6 @@ function liveScreenOverride(id, stopped, context) {
   }
 
   if (id === 'gate') {
-    if (stopped) {
-      return {
-        line: gateLine(true),
-        summary: gateBody(true),
-        fields: [
-          ['Decisão', 'Reject'],
-          ['Razão', 'paragem de emergência'],
-          ['Sinal', 'não'],
-        ],
-      };
-    }
     if (state === 'approved') {
       return {
         line: 'Aprovado · exportação assinada',
