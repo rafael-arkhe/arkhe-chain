@@ -17,6 +17,32 @@ jobs:
       workspaces: "Cargo.toml"
       locked: true
       check_lockfile: true
+  cognition-compile-gate:
+    name: Cognition Test Compile Gate
+    needs: [workspace-metadata-gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup Rust CI (1.100.1 + rust-cache + sccache)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
+        with:
+          toolchain: "1.100.1"
+          enable-sccache: "true"
+      - name: Compile all cognition integration test targets (--locked --no-run)
+        run: |
+          cargo test --locked --no-run \
+            -p arkhe-cognition-sdk \
+            -p arkhe-cognition-bridge \
+            -p arkhe-perception \
+            -p arkhe-perception-posix \
+            -p arkhe-rag \
+            -p arkhe-metacognition \
+            -p arkhe-world-model \
+            -p arkhe-learning \
+            -p arkhe-agent
   kernel-and-contracts:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -898,7 +924,7 @@ jobs:
           set -euo pipefail
           psql -X -v ON_ERROR_STOP=1 "$ARKHE_ADMIN_DATABASE_URL" <<'SQL'
           CREATE ROLE arkhe_ap2_role_ci LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE INHERIT PASSWORD 'arkhe_ap2_role_ci_pw';
-          GRANT arkhe_ap2_role TO arkhe_ap2_role_ci;
+          GRANT arkhe_ap2_nonce_app TO arkhe_ap2_role_ci;
           SQL
           DATABASE_URL="$ARKHE_ADMIN_DATABASE_URL" python scripts/record_gate.py rls-audit-deny-by-default -- cargo test --locked -p arkhe-sql-migrate --test rls_audit_deny_by_default -- --nocapture
           ARKHE_AP2_ROLE_TEST_DATABASE_URL="$AP2_ROLE_DATABASE_URL" python scripts/record_gate.py ap2-role-force-rls -- cargo test --locked -p arkhe-runtime --test hardening_gating_and_custody ap2_pg_nonce_store_survives_restart_rejects_replay_and_cleans_ttl -- --nocapture

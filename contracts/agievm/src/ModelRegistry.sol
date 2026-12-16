@@ -579,6 +579,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
             record.proofSchemeId = proofSchemeId;
         }
     }
+
     /// @notice Pina uma versão exata já registrada para um `modelName` sob governança.
     function pinModelVersion(string calldata modelName, string calldata modelVersion) public onlyGovernance {
         if (bytes(modelName).length == 0) revert EmptyModelName();
