@@ -22,9 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_REL = Path("formal/agi_params.json")
 RUST_MODULE_REL = Path("verification/crates/arkhe-verify-core/src/agi_params.rs")
-QUADRATIC_AGI_MANIFEST_REL = Path(
-    "python/packages/quadratic-agi/src/quadratic_agi/agi_params.json"
-)
+QUADRATIC_AGI_MANIFEST_REL = Path("python/packages/quadratic-agi/src/quadratic_agi/agi_params.json")
 
 FIXED_POINT_SCALE = 1_000_000
 MAX_SAFE_FIXED_U64 = 1_000_000_000_000

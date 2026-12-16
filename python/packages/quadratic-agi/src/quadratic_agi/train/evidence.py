@@ -48,7 +48,9 @@ def _load_canonical_max_weight_norm_fp(manifest_path: Path = _AGI_PARAMS_MANIFES
         )
     raw = json.loads(manifest_path.read_text(encoding="utf-8"), parse_float=Decimal)
     if not isinstance(raw, dict) or "max_weight_norm" not in raw:
-        raise ValueError("FAIL_CLOSED: chave obrigatória 'max_weight_norm' ausente em agi_params.json.")
+        raise ValueError(
+            "FAIL_CLOSED: chave obrigatória 'max_weight_norm' ausente em agi_params.json."
+        )
     val = raw["max_weight_norm"]
     if isinstance(val, bool) or not isinstance(val, (Decimal, int)):
         raise ValueError(f"FAIL_CLOSED: valor inválido para 'max_weight_norm': {val!r}.")
