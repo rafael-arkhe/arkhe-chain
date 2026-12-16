@@ -16,6 +16,8 @@ on:
       - "cognition/arkhe-runtime/arkhe_runtime/perception.py"
       - "cognition/arkhe-cognition-sdk/**"
       - "cognition/arkhe-metacognition/**"
+      - "python/arkhe-native/**"
+      - "python/arkhe-attestation/**"
       - "cognition/arkhe-perception/**"
       - "barrier/arkhe-barrier/**"
       - "evidence/arkhe-wormgraph/**"
@@ -31,7 +33,6 @@ on:
       - "verification/crates/arkhe-verify-core/**"
       - "pyproject.toml"
       - "uv.lock"
-      - "python/arkhe-native/**"
       - ".github/actions/setup-arkhe-native/**"
       - ".github/workflows/humanoid-conformance-gate.yml"
   push:

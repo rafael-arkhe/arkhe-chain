@@ -828,7 +828,7 @@ def evaluate_22_vector_suite(
         "schema": 1,
         "status": overall_status,
         "runtime_verified": runtime_verified,
-        "verified_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "verified_at_utc": datetime.datetime.now(datetime.UTC).isoformat(),
         "mandatory_vector_count": len(catalog_vectors),
         "summary": counts,
         "seccomp_profile_relpath": PINNED_SECCOMP_PROFILE_RELPATH,

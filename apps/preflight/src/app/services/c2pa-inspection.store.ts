@@ -448,6 +448,11 @@ export class C2paInspectionStore {
     this.dropzoneError.set(null);
   }
 
+  dismissBackendRemediation(): void {
+    this.c2paBackendMessage.set(null);
+    this.c2paBackendRemediation.set(null);
+  }
+
   addIntakeMessage(level: 'info' | 'warning' | 'error', title: string, detail: string): IntakeMessage {
     const msg: IntakeMessage = {
       id: `intake-${++this.intakeMessageSeq}`,

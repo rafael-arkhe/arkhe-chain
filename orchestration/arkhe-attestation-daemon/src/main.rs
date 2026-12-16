@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arkhe_attestation_daemon::{
-    serve_unix_socket, AttestationLedger, IsolatedAttestationService, PersistedFormalState,
+    serve_evidential_unix_socket_with_shutdown, serve_unix_socket, serve_unix_socket_with_shutdown,
+    AttestationLedger, EvidentialService, EvidentialSigningKey, FileAnchorStore,
+    IsolatedAttestationService, PeerAuthPolicy, PersistedFormalState, DEFAULT_SHUTDOWN_TIMEOUT,
     DEFAULT_WINDOW_SECS,
 };
 use arkhe_kernel::AttestedAgiState;
@@ -47,6 +49,24 @@ struct Args {
     /// Capacidade gênese (em milionésimos).
     #[arg(long)]
     genesis_capability_e6: Option<u64>,
+    /// Caminho opcional do Unix domain socket IPC evidencial dedicado (0o600, fisicamente separado).
+    #[arg(long)]
+    evidential_socket: Option<PathBuf>,
+    /// Caminho do banco SQLite WAL dedicado à superfície evidencial (fisicamente separado de --db-path).
+    #[arg(long)]
+    evidential_db_path: Option<PathBuf>,
+    /// Caminho do arquivo de chave ML-DSA-65 da superfície evidencial (permissão 0600).
+    #[arg(long)]
+    evidential_key_path: Option<PathBuf>,
+    /// Caminho do arquivo de ancoragem obrigatório antes do commit WAL evidencial.
+    #[arg(long)]
+    evidential_anchor_path: Option<PathBuf>,
+    /// UIDs OS autorizados via SO_PEERCRED no socket evidencial (repetível).
+    #[arg(long = "evidential-allowed-uid")]
+    evidential_allowed_uids: Vec<u32>,
+    /// PIDs OS autorizados via SO_PEERCRED no socket evidencial (repetível, opcional).
+    #[arg(long = "evidential-allowed-pid")]
+    evidential_allowed_pids: Vec<i32>,
 }
 
 fn load_or_create_signing_key(path: &Path) -> Result<SigningKey, String> {
@@ -122,6 +142,92 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "arkhe-attestation-daemon iniciado"
     );
 
-    serve_unix_socket(&args.socket, service).await?;
+    if let Some(evidential_socket) = args.evidential_socket.as_ref() {
+        let evidential_db = args.evidential_db_path.as_ref().ok_or(
+            "FAIL_CLOSED: --evidential-db-path é obrigatório quando --evidential-socket é informado",
+        )?;
+        let evidential_key = args.evidential_key_path.as_ref().ok_or(
+            "FAIL_CLOSED: --evidential-key-path é obrigatório quando --evidential-socket é informado",
+        )?;
+        let evidential_anchor = args.evidential_anchor_path.as_ref().ok_or(
+            "FAIL_CLOSED: --evidential-anchor-path é obrigatório quando --evidential-socket é informado",
+        )?;
+
+        if evidential_socket == &args.socket {
+            return Err(
+                "FAIL_CLOSED: --evidential-socket deve ser fisicamente separado de --socket".into(),
+            );
+        }
+        if evidential_db == &args.db_path {
+            return Err(
+                "FAIL_CLOSED: --evidential-db-path deve ser fisicamente separado de --db-path"
+                    .into(),
+            );
+        }
+        if evidential_key == &args.key_path {
+            return Err(
+                "FAIL_CLOSED: --evidential-key-path deve ser fisicamente separado de --key-path"
+                    .into(),
+            );
+        }
+
+        let mldsa_key = EvidentialSigningKey::load_or_create(evidential_key)?;
+        let anchor_store = Arc::new(FileAnchorStore::new(evidential_anchor.clone()));
+        let evidential_service =
+            Arc::new(EvidentialService::open(evidential_db, mldsa_key, anchor_store).await?);
+        let allowed_pids = if args.evidential_allowed_pids.is_empty() {
+            None
+        } else {
+            Some(args.evidential_allowed_pids.clone())
+        };
+        let peer_policy = PeerAuthPolicy::new(args.evidential_allowed_uids.clone(), allowed_pids);
+
+        tracing::info!(
+            evidential_socket = %evidential_socket.display(),
+            evidential_db = %evidential_db.display(),
+            "superfície IPC evidencial isolada iniciada"
+        );
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let signal_task = tokio::spawn(async move {
+            arkhe_telemetry::shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
+        });
+
+        let mut att_rx = shutdown_rx.clone();
+        let mut ev_rx = shutdown_rx;
+        let att_fut = serve_unix_socket_with_shutdown(
+            &args.socket,
+            service,
+            async move {
+                while !*att_rx.borrow() {
+                    if att_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            },
+            DEFAULT_SHUTDOWN_TIMEOUT,
+        );
+        let ev_fut = serve_evidential_unix_socket_with_shutdown(
+            evidential_socket,
+            evidential_service,
+            peer_policy,
+            async move {
+                while !*ev_rx.borrow() {
+                    if ev_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            },
+            DEFAULT_SHUTDOWN_TIMEOUT,
+        );
+
+        let (att_res, ev_res) = tokio::join!(att_fut, ev_fut);
+        signal_task.abort();
+        att_res?;
+        ev_res?;
+    } else {
+        serve_unix_socket(&args.socket, service).await?;
+    }
     Ok(())
 }

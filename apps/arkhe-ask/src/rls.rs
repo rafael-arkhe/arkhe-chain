@@ -2,10 +2,11 @@
 //!
 //! Encapsulates the raw [`PgPool`] so callers cannot accidentally execute queries
 //! against RLS-protected tables (`chunks`, `ask_verified_outbox`,
-//! `ask_custody_receipts`) without first establishing either:
+//! `ask_custody_receipts`, `ask_kafka_quarantine`) without first establishing either:
 //! - a tenant context (`SELECT set_config('app.tenant_id', $1, true)`) via [`RlsPool::begin_tenant`],
-//! - the least-privilege outbox relay role (`SET LOCAL ROLE arkhe_ask_relay`) via [`RlsPool::begin_relay`], or
-//! - the least-privilege custody worker role (`SET LOCAL ROLE arkhe_ask_custody_worker`) via [`RlsPool::begin_custody_worker`].
+//! - the least-privilege outbox relay role (`SET LOCAL ROLE arkhe_ask_relay`) via [`RlsPool::begin_relay`],
+//! - the least-privilege custody worker role (`SET LOCAL ROLE arkhe_ask_custody_worker`) via [`RlsPool::begin_custody_worker`], or
+//! - the least-privilege quarantine worker role (`SET LOCAL ROLE arkhe_ask_quarantine_worker`) via [`RlsPool::begin_quarantine_worker`].
 
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 
@@ -75,6 +76,20 @@ impl RlsPool {
             .await
             .map_err(|e| format!("custody worker role: {e}"))?;
         Ok(CustodyWorkerTx { tx })
+    }
+
+    /// Begin a Kafka poison-pill quarantine transaction under `SET LOCAL ROLE arkhe_ask_quarantine_worker`.
+    pub async fn begin_quarantine_worker(&self) -> Result<QuarantineWorkerTx<'_>, String> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("quarantine worker tx begin: {e}"))?;
+        sqlx::query("SET LOCAL ROLE arkhe_ask_quarantine_worker")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("quarantine worker role: {e}"))?;
+        Ok(QuarantineWorkerTx { tx })
     }
 
     /// Begin a transaction for non-RLS system metadata tables
@@ -157,6 +172,25 @@ pub struct CustodyWorkerTx<'a> {
 }
 
 impl<'a> CustodyWorkerTx<'a> {
+    pub fn conn(&mut self) -> &mut PgConnection {
+        &mut self.tx
+    }
+
+    pub async fn commit(self) -> Result<(), String> {
+        self.tx.commit().await.map_err(|e| e.to_string())
+    }
+
+    pub async fn rollback(self) -> Result<(), String> {
+        self.tx.rollback().await.map_err(|e| e.to_string())
+    }
+}
+
+/// Active PostgreSQL transaction running under `SET LOCAL ROLE arkhe_ask_quarantine_worker`.
+pub struct QuarantineWorkerTx<'a> {
+    tx: Transaction<'a, Postgres>,
+}
+
+impl<'a> QuarantineWorkerTx<'a> {
     pub fn conn(&mut self) -> &mut PgConnection {
         &mut self.tx
     }

@@ -142,3 +142,81 @@ fn v01_and_v04_show_that_authorization_is_not_in_the_bundle() {
     assert_eq!(run(&v01).verdict, Verdict::Pass);
     assert_eq!(run(&v04).verdict, Verdict::Fail);
 }
+
+fn mldsa65_genesis_fixture(seed: [u8; 32]) -> Value {
+    use fips204::ml_dsa_65;
+    use fips204::traits::{KeyGen as _, SerDes as _, Signer as _};
+
+    let mut fixture = vector(V01);
+    let aid_text = fixture["envelope"]["aid"].as_str().unwrap().to_owned();
+    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&seed);
+    let sig = sk
+        .try_sign_with_seed(&[0u8; 32], &aid::signed_bytes(&aid_text), b"")
+        .expect("deterministic ML-DSA-65 signing");
+
+    let pk_hex = hex::encode(pk.into_bytes());
+    let sig_hex = hex::encode(sig);
+
+    fixture["envelope"]["signatures"][0]["algorithm"] = Value::String("ML-DSA-65".into());
+    fixture["envelope"]["signatures"][0]["public_key"] = Value::String(pk_hex.clone());
+    fixture["envelope"]["signatures"][0]["signature_bytes"] = Value::String(sig_hex);
+
+    fixture["trust_root"]["keys"][0]["algorithm"] = Value::String("ML-DSA-65".into());
+    fixture["trust_root"]["keys"][0]["public_key"] = Value::String(pk_hex);
+
+    fixture
+}
+
+#[test]
+fn mldsa65_valid_genesis_signature_passes() {
+    let fixture = mldsa65_genesis_fixture([0x42; 32]);
+    let result = run(&fixture);
+
+    assert_eq!(result.verdict, Verdict::Pass, "{:?}", result.reason);
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(result.failure_stage, None);
+    assert_eq!(result.dimensions["model"], DimensionStatus::Pass);
+    assert_eq!(result.dimensions["history"], DimensionStatus::Pass);
+    assert_eq!(result.dimensions["continuity"], DimensionStatus::Pass);
+}
+
+#[test]
+fn mldsa65_tampered_signature_fails_at_signature_verification() {
+    let mut fixture = mldsa65_genesis_fixture([0x42; 32]);
+    let mut sig_bytes = hex::decode(
+        fixture["envelope"]["signatures"][0]["signature_bytes"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    sig_bytes[0] ^= 0x01;
+    fixture["envelope"]["signatures"][0]["signature_bytes"] = Value::String(hex::encode(sig_bytes));
+
+    let result = run(&fixture);
+    assert_eq!(result.verdict, Verdict::Fail, "{:?}", result.reason);
+    assert_eq!(result.exit_code, 1);
+    assert_eq!(
+        result.failure_stage,
+        Some(FailureStage::SignatureVerification),
+        "{:?}",
+        result.reason
+    );
+}
+
+#[test]
+fn mldsa65_mismatched_key_fails_at_signature_verification() {
+    let mut fixture = mldsa65_genesis_fixture([0x42; 32]);
+    let bad_pk_hex = hex::encode([0xffu8; fips204::ml_dsa_65::PK_LEN]);
+    fixture["envelope"]["signatures"][0]["public_key"] = Value::String(bad_pk_hex.clone());
+    fixture["trust_root"]["keys"][0]["public_key"] = Value::String(bad_pk_hex);
+
+    let result = run(&fixture);
+    assert_eq!(result.verdict, Verdict::Fail, "{:?}", result.reason);
+    assert_eq!(result.exit_code, 1);
+    assert_eq!(
+        result.failure_stage,
+        Some(FailureStage::SignatureVerification),
+        "{:?}",
+        result.reason
+    );
+}
