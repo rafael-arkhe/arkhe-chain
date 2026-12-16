@@ -15,6 +15,7 @@ import {
   C2paInspectState,
   C2paVerifiedStatus,
   ClopperPearsonResult,
+  IntakeMessage,
   LocalJumbfNotice,
   MmrEdgeVisual,
   MmrMountainResult,
@@ -23,6 +24,8 @@ import {
 } from './models/tab-views.types';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
 import {C2paInspectionStore} from './services/c2pa-inspection.store';
+import {PreflightNotificationService} from './services/preflight-notification.service';
+import {SolanaInspectionStore} from './services/solana-inspection.store';
 import {SolanaWeb3Service} from './services/solana-web3.service';
 import {I18nService} from './services/i18n.service';
 import {SOLANA_CLUSTERS, SolanaCluster} from './models/solana.types';
@@ -38,6 +41,7 @@ import {SolanaTabComponent} from './components/solana-tab.component';
 import {CalibrationTabComponent} from './components/calibration-tab.component';
 import {SelftestTabComponent} from './components/selftest-tab.component';
 import {EditorTabComponent} from './components/editor-tab.component';
+import {ToastHostComponent} from './components/toast-host.component';
 
 export type {C2paInspectState, C2paVerifiedStatus, MmrEdgeVisual, MmrNodeVisual};
 
@@ -72,7 +76,8 @@ export const MAX_LOCAL_AUDIO_BYTES = MAX_AUDIO_UPLOAD_BYTES;
     SolanaTabComponent,
     CalibrationTabComponent,
     SelftestTabComponent,
-    EditorTabComponent
+    EditorTabComponent,
+    ToastHostComponent
   ],
   templateUrl: './app.html',
   styleUrl: './app.css',
@@ -84,6 +89,8 @@ export class App {
   private verifier = inject(ArkheVerifierService);
   private destroyRef = inject(DestroyRef);
   readonly c2paStore = inject(C2paInspectionStore);
+  readonly notifications = inject(PreflightNotificationService);
+  readonly solanaInspectionStore = inject(SolanaInspectionStore);
   readonly solanaService = inject(SolanaWeb3Service);
   readonly i18n = inject(I18nService);
   readonly preflightVersion = PREFLIGHT_VERSION;
@@ -92,10 +99,10 @@ export class App {
   readonly solanaCluster = this.solanaService.selectedCluster;
   readonly solanaWallet = this.solanaService.walletState;
   readonly anchorProgress = this.solanaService.anchorProgress;
-  readonly inspectedTx = this.solanaService.inspectedTx;
-  readonly isInspectingTx = this.solanaService.isInspecting;
+  readonly inspectedTx = this.solanaInspectionStore.inspectedTx;
+  readonly isInspectingTx = this.solanaInspectionStore.isInspecting;
   readonly rpcLatencyMs = this.solanaService.rpcLatencyMs;
-  readonly inspectSearchSignature = signal<string>('');
+  readonly inspectSearchSignature = this.solanaInspectionStore.searchSignature;
   readonly availableClusters = Object.values(SOLANA_CLUSTERS);
 
   // Scenarios repository
@@ -210,7 +217,6 @@ export class App {
   readonly verificationError = signal<string | null>(null);
   readonly isVerifying = signal<boolean>(false);
   readonly goldenVectors = signal<GoldenVectorResult[]>(this.verifier.runGoldenVectors());
-  readonly copyNotification = signal<string | null>(null);
 
   // Detail Modal / Inspector for Check
   readonly selectedCheck = signal<PreflightCheck | null>(null);
@@ -258,25 +264,34 @@ export class App {
     return list;
   });
 
-  readonly passCount = computed(() => {
-    const r = this.verificationReport();
-    return r ? r.checks.filter(c => c.result === 'PASS').length : 0;
+  readonly verificationSummary = computed(() => {
+    const checks = this.verificationReport()?.checks ?? [];
+    let pass = 0;
+    let fail = 0;
+    let warn = 0;
+    let notChecked = 0;
+    for (const check of checks) {
+      if (check.result === 'PASS') pass += 1;
+      else if (check.result === 'FAIL') fail += 1;
+      else if (check.result === 'WARN') warn += 1;
+      else if (check.result === 'NOT_CHECKED') notChecked += 1;
+    }
+    return {
+      total: checks.length,
+      pass,
+      fail,
+      warn,
+      notChecked
+    };
   });
 
-  readonly failCount = computed(() => {
-    const r = this.verificationReport();
-    return r ? r.checks.filter(c => c.result === 'FAIL').length : 0;
-  });
+  readonly passCount = computed(() => this.verificationSummary().pass);
 
-  readonly warnCount = computed(() => {
-    const r = this.verificationReport();
-    return r ? r.checks.filter(c => c.result === 'WARN').length : 0;
-  });
+  readonly failCount = computed(() => this.verificationSummary().fail);
 
-  readonly notCheckedCount = computed(() => {
-    const r = this.verificationReport();
-    return r ? r.checks.filter(c => c.result === 'NOT_CHECKED').length : 0;
-  });
+  readonly warnCount = computed(() => this.verificationSummary().warn);
+
+  readonly notCheckedCount = computed(() => this.verificationSummary().notChecked);
 
   // Clopper-Pearson live calculation
   readonly cpUpperComputed = computed<ClopperPearsonResult>(() => {
@@ -634,7 +649,7 @@ export class App {
     this.currentLedger.set(cloned);
     this.rawJsonString.set(JSON.stringify(cloned, null, 2));
     this.executeVerification();
-    this.showToast(`Política do artefato alterada para: ${nextPolicy}`);
+    this.notifications.info(`Política do artefato alterada para: ${nextPolicy}`);
   }
 
   toggleOnline() {
@@ -662,7 +677,6 @@ export class App {
     this.audioBIsLocalUpload.set(false);
     this.audioAJumbfScan.set(null);
     this.audioBJumbfScan.set(null);
-    this.c2paStore.resetFromScenario(found.c2paAVerified, found.c2paBVerified);
     this.audioASeq++;
     this.audioBSeq++;
     this.audioARegistration = this.registerAudioBuffer('A', found.audioABytes, false);
@@ -733,7 +747,7 @@ export class App {
 
     const bytes = target === 'A' ? this.audioABytes() : this.audioBBytes();
     if (!bytes) {
-      this.showToast('Nenhum dado de áudio carregado.');
+      this.notifications.warning('Nenhum dado de áudio carregado.');
       return;
     }
 
@@ -741,7 +755,7 @@ export class App {
       if (typeof window === 'undefined') return;
       const AudioCtx = window.AudioContext || (window as unknown as {webkitAudioContext: typeof AudioContext}).webkitAudioContext;
       if (!AudioCtx) {
-        this.showToast('Web Audio API não suportada neste navegador.');
+        this.notifications.error('Web Audio API não suportada neste navegador.');
         return;
       }
 
@@ -786,7 +800,7 @@ export class App {
       source.start(0);
     } catch (e: unknown) {
       console.error('Playback error:', e);
-      this.showToast('Falha na reprodução do áudio WAV.');
+      this.notifications.error('Falha na reprodução do áudio WAV.');
       this.stopAudio();
     }
   }
@@ -824,7 +838,7 @@ export class App {
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
-    this.showToast(`Download iniciado: ${name}`);
+    this.notifications.info(`Download iniciado: ${name}`);
   }
 
   async handleAudioFileUpload(target: 'A' | 'B', event: Event) {
@@ -869,7 +883,7 @@ export class App {
 
   handleUnsupportedIntakeFiles(fileNames: string[]) {
     if (!fileNames.length) return;
-    this.showToast(`Formato não suportado ignorado: ${fileNames.join(', ')}. Use áudio ou JSON.`);
+    this.notifications.warning(`Formato não suportado ignorado: ${fileNames.join(', ')}. Use áudio ou JSON.`);
   }
 
   async importLedgerJsonFile(file: File): Promise<boolean> {
@@ -879,7 +893,7 @@ export class App {
       const {parsed, error} = this.verifier.parseJsonRejectingDuplicates(rawText);
       if (error) {
         this.jsonError.set(`Erro ao importar ${file.name}: ${error}`);
-        this.showToast(`Ledger JSON rejeitado (${file.name}): ${error}`);
+        this.notifications.error(`Ledger JSON rejeitado (${file.name}): ${error}`);
         return false;
       }
 
@@ -892,7 +906,7 @@ export class App {
       ) {
         const msg = 'Estrutura de Ledger Arkhe inválida (campos target_a e target_b obrigatórios).';
         this.jsonError.set(msg);
-        this.showToast(msg);
+        this.notifications.error(msg);
         return false;
       }
 
@@ -901,12 +915,12 @@ export class App {
       this.rawJsonString.set(JSON.stringify(ledger, null, 2));
       this.jsonError.set(null);
       void this.executeVerification();
-      this.showToast(`Ledger JSON importado: ${file.name}`);
+      this.notifications.success(`Ledger JSON importado: ${file.name}`);
       return true;
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : 'Falha ao ler arquivo JSON.';
       this.jsonError.set(msg);
-      this.showToast(`Falha ao importar JSON: ${msg}`);
+      this.notifications.error(`Falha ao importar JSON: ${msg}`);
       return false;
     }
   }
@@ -916,8 +930,6 @@ export class App {
     const bytes = new Uint8Array(arrayBuffer);
 
     this.dropzoneError.set(null);
-    // Clear static demo C2PA state immediately so uploaded audio never shows fake trusted status
-    const c2paSeq = this.c2paStore.beginLocalUpload(target);
 
     if (target === 'A') {
       this.userUploadedA = true;
@@ -958,7 +970,7 @@ export class App {
         this.audioAIsLocalUpload.set(false);
         this.audioAJumbfScan.set(null);
         this.audioAName.set(scn.audioAName);
-        this.c2paStore.resetTargetFromScenario('A', scn.c2paAVerified);
+        this.c2paStore.resetTargetToDemo('A', scn.audioAName, scn.c2paAVerified);
         this.audioARegistration = this.registerAudioBuffer('A', bytes, false);
       } else {
         this.audioBSeq++;
@@ -967,11 +979,11 @@ export class App {
         this.audioBIsLocalUpload.set(false);
         this.audioBJumbfScan.set(null);
         this.audioBName.set(scn.audioBName);
-        this.c2paStore.resetTargetFromScenario('B', scn.c2paBVerified);
+        this.c2paStore.resetTargetToDemo('B', scn.audioBName, scn.c2paBVerified);
         this.audioBRegistration = this.registerAudioBuffer('B', bytes, false);
       }
       void this.executeVerification();
-      this.showToast(`Áudio ${target} restaurado para o padrão do cenário.`);
+      this.notifications.info(`Áudio ${target} restaurado para o padrão do cenário.`);
     }
   }
 
@@ -991,27 +1003,27 @@ export class App {
     }
 
     void this.executeVerification();
-    this.showToast(`Áudio ${target} corrompido com bytes de injeção (dispara falha em I1${target.toLowerCase()}).`);
+    this.notifications.warning(`Áudio ${target} corrompido com bytes de injeção (dispara falha em I1${target.toLowerCase()}).`);
   }
 
   // --- C2PA State Manipulations (Demo Scenarios Only) ---
 
   toggleC2paIntegrity(target: 'A' | 'B') {
     if (!this.c2paStore.toggleDemoIntegrity(target)) {
-      this.showToast('Alternância manual de C2PA disponível apenas em cenários de demonstração.');
+      this.notifications.warning('Alternância manual de C2PA disponível apenas em cenários de demonstração.');
       return;
     }
     this.executeVerification();
-    this.showToast(`Integridade de C2PA ${target} alternada.`);
+    this.notifications.info(`Integridade de C2PA ${target} alternada.`);
   }
 
   toggleC2paTrust(target: 'A' | 'B') {
     if (!this.c2paStore.toggleDemoTrust(target)) {
-      this.showToast('Alternância manual de C2PA disponível apenas em cenários de demonstração.');
+      this.notifications.warning('Alternância manual de C2PA disponível apenas em cenários de demonstração.');
       return;
     }
     this.executeVerification();
-    this.showToast(`Status de confiança de C2PA ${target} alternado.`);
+    this.notifications.info(`Status de confiança de C2PA ${target} alternado.`);
   }
 
   // --- JSON Ledger Studio & Recalculation ---
@@ -1067,7 +1079,7 @@ export class App {
       this.rawJsonString.set(JSON.stringify(cloned, null, 2));
       this.jsonError.set(null);
       this.executeVerification();
-      this.showToast(`Hashes canônicos RFC 8785 recalculados com sucesso!`);
+      this.notifications.success(`Hashes canônicos RFC 8785 recalculados com sucesso!`);
     } catch (e: unknown) {
       this.jsonError.set((e as Error)?.message || 'Falha ao recalcular hashes');
     }
@@ -1131,12 +1143,12 @@ export class App {
   copyCliText() {
     const text = this.generateCliOutput();
     navigator.clipboard.writeText(text);
-    this.showToast('Saída do terminal CLI copiada!');
+    this.notifications.success('Saída do terminal CLI copiada!');
   }
 
   copyText(text: string, label: string) {
     navigator.clipboard.writeText(text);
-    this.showToast(`${label} copiado!`);
+    this.notifications.success(`${label} copiado!`);
   }
 
   downloadPythonScript() {
@@ -1182,44 +1194,48 @@ export class App {
   switchSolanaCluster(c: SolanaCluster) {
     this.solanaService.setCluster(c);
     this.solanaRpcUrl.set(this.solanaService.getRpcUrl());
-    this.showToast(`Cluster alterado para ${SOLANA_CLUSTERS[c]?.name || c}`);
+    this.notifications.info(`Cluster alterado para ${SOLANA_CLUSTERS[c]?.name || c}`);
   }
 
   async connectPhantomOrSolflare() {
     try {
       await this.solanaService.connectInjectedWallet();
-      this.showToast('Carteira Web3 conectada com sucesso!');
+      this.notifications.success('Carteira Web3 conectada com sucesso!');
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : 'Erro ao conectar carteira';
-      this.showToast(msg);
+      this.notifications.error(msg);
     }
   }
 
   async generateEphemeralWallet() {
-    try { await this.solanaService.generateNewEphemeralWallet(); this.showToast('Carteira Ed25519 criada. Saldo consultado na rede.'); }
-    catch (error) { this.showToast(error instanceof Error ? error.message : 'Não foi possível criar a carteira.'); }
+    try {
+      await this.solanaService.generateNewEphemeralWallet();
+      this.notifications.success('Carteira Ed25519 criada. Saldo consultado na rede.');
+    } catch (error) {
+      this.notifications.error(error instanceof Error ? error.message : 'Não foi possível criar a carteira.');
+    }
   }
 
   disconnectSolanaWallet() {
     this.solanaService.disconnectWallet();
-    this.showToast('Carteira desconectada.');
+    this.notifications.info('Carteira desconectada.');
   }
 
   async requestSolAirdrop() {
     try {
-      this.showToast('Solicitando 1 SOL de airdrop na Devnet...');
+      this.notifications.info('Solicitando 1 SOL de airdrop na Devnet...');
       await this.solanaService.requestAirdrop();
-      this.showToast('Airdrop de 1 SOL creditado com sucesso!');
+      this.notifications.success('Airdrop de 1 SOL creditado com sucesso!');
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : 'Falha no airdrop';
-      this.showToast(msg);
+      this.notifications.error(msg);
     }
   }
 
   async executeAnchorToSolana() {
     const ledger = this.currentLedger();
     if (!ledger.anchor?.mmr_root) {
-      this.showToast('Erro: mmr_root ausente no ledger.');
+      this.notifications.error('Erro: mmr_root ausente no ledger.');
       return;
     }
 
@@ -1246,34 +1262,32 @@ export class App {
 
       this.currentLedger.set(updated);
       this.rawJsonString.set(JSON.stringify(updated, null, 2));
-      this.inspectSearchSignature.set(res.signature);
 
-      // Automatically inspect transaction
-      await this.solanaService.inspectTransaction(res.signature, res.commitment, updated.generated_at);
+      // Automatically inspect transaction via store
+      await this.solanaInspectionStore.inspect(res.signature, res.commitment, updated.generated_at);
 
       this.executeVerification();
-      this.showToast(`Ancoragem concluída! Assinatura: ${res.signature.slice(0, 12)}…`);
+      this.notifications.success(`Ancoragem concluída! Assinatura: ${res.signature.slice(0, 12)}…`);
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : 'Falha ao ancorar na Solana';
-      this.showToast(msg);
+      this.notifications.error(msg);
     }
   }
 
   async runInspectTransaction(sig?: string) {
     const targetSig = (sig || this.inspectSearchSignature() || this.currentLedger().anchor?.tx_signature || '').trim();
     if (!targetSig) {
-      this.showToast('Informe uma assinatura de transação válida.');
+      this.notifications.warning('Informe uma assinatura de transação válida.');
       return;
     }
-    this.inspectSearchSignature.set(targetSig);
     const expCommitment = this.currentLedger().anchor?.anchor_commitment;
     const genAt = this.currentLedger().generated_at;
-    await this.solanaService.inspectTransaction(targetSig, expCommitment, genAt);
+    await this.solanaInspectionStore.inspect(targetSig, expCommitment, genAt);
   }
 
   prefillInspector(sig: string) {
-    this.inspectSearchSignature.set(sig);
-    this.runInspectTransaction(sig);
+    this.solanaInspectionStore.setSearchSignature(sig);
+    void this.runInspectTransaction(sig);
   }
 
   // --- Private Helpers ---
@@ -1330,7 +1344,8 @@ export class App {
   }
 
   dismissC2paBackendNotice() {
-    this.c2paStore.dismissBackendRemediation();
+    this.c2paStore.c2paBackendMessage.set(null);
+    this.c2paStore.c2paBackendRemediation.set(null);
   }
 
   selectInspectorTarget(target: 'A' | 'B') {
@@ -1461,12 +1476,5 @@ export class App {
     const day = Number(match[3]);
     if (monthIdx < 0 || monthIdx > 11 || Number.isNaN(day)) return isoDate;
     return `${day} ${months[monthIdx]} ${year}`;
-  }
-
-  private showToast(msg: string) {
-    this.copyNotification.set(msg);
-    setTimeout(() => {
-      this.copyNotification.set(null);
-    }, 3000);
   }
 }
