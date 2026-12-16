@@ -1494,6 +1494,7 @@ dependencies = [
 name = "arkhe-cognition-bridge"
 version = "0.1.0"
 dependencies = [
+ "arkhe-agi-lean-bridge",
  "arkhe-cognition-sdk",
  "serde",
  "serde_json",
