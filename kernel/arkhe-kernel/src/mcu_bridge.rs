@@ -497,6 +497,11 @@ mod tests {
             position_rad: 0.5,
         };
 
+        let next = crate::agi_gate::AgiStateMetrics {
+            safety_e6: 960_000,
+            utility_e6: 910_000,
+            capability_e6: 750_000,
+        };
         let metrics = crate::AgiAuthorizationMetrics {
             transition: crate::agi_gate::AgiTransitionMetrics {
                 prev: crate::agi_gate::AgiStateMetrics {
@@ -505,15 +510,19 @@ mod tests {
                     capability_e6: 700_000,
                 },
                 prev_violations: 0,
-                next: crate::agi_gate::AgiStateMetrics {
-                    safety_e6: 960_000,
-                    utility_e6: 910_000,
-                    capability_e6: 750_000,
-                },
+                next,
                 next_violations: 0,
             },
-            perturbed: None,
-            rsi_step_delta: None,
+            perturbed: Some(arkhe_agi_lean_bridge::AgiPerturbedStateMetrics {
+                state: next,
+                radius_e6: 50_000,
+            }),
+            rsi_step_delta: Some(arkhe_agi_lean_bridge::AgiRsiStepDeltaMetrics {
+                weight_norm_e6: 100_000,
+                loss_before_e6: 500_000,
+                loss_after_e6: 480_000,
+                entropy_e6: 500_000,
+            }),
         };
         let res = bridge
             .dispatch_two_phase_with_metrics(
@@ -551,6 +560,11 @@ mod tests {
         let mut bridge = CanFdMcuContainmentBridge::new(gate, gov_key, 500);
         let req = [JointActuationCommand::default(); DOF_COUNT];
 
+        let next = crate::agi_gate::AgiStateMetrics {
+            safety_e6: 960_000,
+            utility_e6: 910_000,
+            capability_e6: 750_000,
+        };
         let metrics = crate::AgiAuthorizationMetrics {
             transition: crate::agi_gate::AgiTransitionMetrics {
                 prev: crate::agi_gate::AgiStateMetrics {
@@ -559,15 +573,19 @@ mod tests {
                     capability_e6: 700_000,
                 },
                 prev_violations: 0,
-                next: crate::agi_gate::AgiStateMetrics {
-                    safety_e6: 960_000,
-                    utility_e6: 910_000,
-                    capability_e6: 750_000,
-                },
+                next,
                 next_violations: 0,
             },
-            perturbed: None,
-            rsi_step_delta: None,
+            perturbed: Some(arkhe_agi_lean_bridge::AgiPerturbedStateMetrics {
+                state: next,
+                radius_e6: 50_000,
+            }),
+            rsi_step_delta: Some(arkhe_agi_lean_bridge::AgiRsiStepDeltaMetrics {
+                weight_norm_e6: 100_000,
+                loss_before_e6: 500_000,
+                loss_after_e6: 480_000,
+                entropy_e6: 500_000,
+            }),
         };
         let err = bridge
             .dispatch_two_phase_with_metrics(

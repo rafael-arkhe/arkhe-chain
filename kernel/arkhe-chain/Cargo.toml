@@ -5,8 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = []
-test-support = []
+test-utils = []
 
 [[example]]
 name = "delegated_audit_ledger"

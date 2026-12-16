@@ -10,6 +10,16 @@ Pacote compartilhado versionado (`2.0.0`) que centraliza o pipeline de internaci
 - **Descoberta automática de telas Stitch**: verifica diretórios configurados em `stitchDiscoveryDirs` no `i18n/manifest.json` e falha o CI com o caminho exato de qualquer `code.html` não registrado.
 - **Migração automática (`migrate`)**: converte catálogos `1.0.0` para `2.0.0` inferindo `keyMeta` via AST dos templates.
 
+## Instalação
+
+`@arkhe/i18n-kit` é um pacote npm isolado com seu próprio `packages/i18n-kit/package-lock.json` e é excluído do workspace pnpm raiz (`!packages/i18n-kit` em `pnpm-workspace.yaml`).
+
+Antes de executar os scripts raiz `i18n:*` (`pnpm run i18n:build`, `pnpm run i18n:check`, `pnpm run i18n:migrate` ou `pnpm run i18n:test`) ou invocar a CLI diretamente, instale as dependências do pacote com:
+
+```bash
+npm ci --prefix packages/i18n-kit
+```
+
 ## Uso da CLI
 
 ```bash

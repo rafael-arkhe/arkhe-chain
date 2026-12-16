@@ -13,15 +13,13 @@ from __future__ import annotations
 
 import json
 import math
-import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+import agi_params
 import blake3
 import numpy as np
-
-import agi_params
 from arkhe_validators import agi_validators
 
 CERT_SCHEMA_VERSION = "arkhe.rsi.neural_abstraction_cert.v1"
