@@ -26,6 +26,7 @@ from arkhe_runtime.affect import AffectiveController
 from arkhe_runtime.decision import CausalDecisionEngine
 from arkhe_runtime.driver import IntrinsicDriver
 from arkhe_runtime.embodiment import (
+    ActuationGrant,
     EtherCatHumanoidBody,
     SimulatedBody,
     decode_obstacle_map,
@@ -88,7 +89,13 @@ def _dispatch_action_gate(
     telemetry: dict[str, Any],
     step_index: int,
     causal_parents: tuple[str, ...] = (),
-) -> tuple[bool, dict[str, Any], dict[str, Any], ActionGateReceipt | ActionGateExecutionResult]:
+) -> tuple[
+    bool,
+    dict[str, Any],
+    dict[str, Any],
+    ActionGateReceipt | ActionGateExecutionResult,
+    ActuationGrant | None,
+]:
     """Despacha exatamente uma chamada `execute_action` adaptando clientes EVM e WormGraph."""
     sig = inspect.signature(client.execute_action)
     params = sig.parameters
@@ -112,6 +119,21 @@ def _dispatch_action_gate(
         )
 
     approved = bool(result.approved)
+    raw_receipt_hash = result.receipt_hash
+    actuation_grant: ActuationGrant | None = None
+    if approved:
+        receipt_str = str(raw_receipt_hash).strip() if isinstance(raw_receipt_hash, str) else ""
+        hex_body = receipt_str[2:] if receipt_str.startswith(("0x", "0X")) else receipt_str
+        if receipt_str and not (hex_body and set(hex_body) == {"0"}):
+            actuation_grant = ActuationGrant(
+                action=action,
+                step_index=step_index,
+                receipt_hash=receipt_str,
+                approved=True,
+            )
+        else:
+            approved = False
+
     raw_reply = result.reply
     if isinstance(raw_reply, (bytes, bytearray)):
         reply_text = raw_reply.decode("utf-8", errors="replace")
@@ -131,7 +153,7 @@ def _dispatch_action_gate(
     else:
         action_gate_receipt_dict = dict(action_gate_payload)
 
-    return approved, action_gate_payload, action_gate_receipt_dict, result
+    return approved, action_gate_payload, action_gate_receipt_dict, result, actuation_grant
 
 
 _MUTABLE_LAYER_NAMES: tuple[str, ...] = (
@@ -234,8 +256,15 @@ class AgenticCognitiveCycle:
         self.social = TheoryOfMind()
         self.meta = MetaController()
         self.body = (
-            body if body is not None else EtherCatHumanoidBody(allow_simulation_fallback=True)
+            body
+            if body is not None
+            else EtherCatHumanoidBody(
+                allow_simulation_fallback=True,
+                require_actuation_grant=action_gate_client is not None,
+            )
         )
+        if isinstance(self.body, EtherCatHumanoidBody) and action_gate_client is not None:
+            self.body.require_actuation_grant = True
         self.self_model = SelfModel(identity)
         self.causal = CausalDecisionEngine()
         self._previous_latent: np.ndarray | None = None
@@ -978,17 +1007,10 @@ class AgenticCognitiveCycle:
                         checkpoint_handle=pre_step_handle.handle_token,
                     )
 
-            predicted_next = self.body.apply(telemetry, action) if action else dict(telemetry)
-            saturation_next = self.causal.estimate_probabilities(
-                float(predicted_next["cpu_usage"]),
-                float(predicted_next["network_latency"]),
-            )["Saturação"]
-            cycle_reward = (
-                float(hierarchy["saturation_now"] - saturation_next) - ethics["penalty"] / 100.0
-            )
-
             action_gate_payload: dict[str, Any] | None = None
             action_gate_receipt_dict: dict[str, Any] | None = None
+            ag_result: ActionGateReceipt | ActionGateExecutionResult | None = None
+            actuation_grant: ActuationGrant | None = None
             actuation_allowed = True
             if (
                 self.action_gate_client is not None
@@ -1004,6 +1026,7 @@ class AgenticCognitiveCycle:
                     action_gate_payload,
                     action_gate_receipt_dict,
                     ag_result,
+                    actuation_grant,
                 ) = _dispatch_action_gate(
                     self.action_gate_client,
                     action=action,
@@ -1013,18 +1036,124 @@ class AgenticCognitiveCycle:
                     step_index=self.step_index,
                     causal_parents=causal_parents,
                 )
-                if (
-                    actuation_allowed
-                    and self.episodic_memory is not None
-                    and ag_result.receipt_hash
-                ):
-                    self.episodic_memory.record_local_metadata(
-                        ag_result.receipt_hash,
-                        action=action,
-                        goal=drive["goal"],
-                        outcome="APPROVED",
-                        reward=cycle_reward,
+                if not actuation_allowed:
+                    self.rollback_manager.rollback(checkpoint_id)
+                    meu, purge, probs = self.causal.evaluate_decisions(
+                        float(telemetry.get("cpu_usage", 0.0)),
+                        float(telemetry.get("network_latency", 0.0)),
                     )
+                    serialized_gate = _serialize_l4_decision(gate_decision)
+                    return {
+                        "halted": False,
+                        "actuation_allowed": False,
+                        "l4_gate": serialized_gate,
+                        "metacognitive_gate": serialized_gate,
+                        "checkpoint_handle": pre_step_handle.handle_token,
+                        "cognitive_anchor": anchor,
+                        "latent_state_vector": latent.tolist(),
+                        "goal": drive,
+                        "plan": {
+                            "subgoals": [
+                                {
+                                    "name": node["subgoal"],
+                                    "chosen": (
+                                        None if node["chosen"] is None else node["chosen"]["action"]
+                                    ),
+                                    "value": (
+                                        None if node["chosen"] is None else node["chosen"]["value"]
+                                    ),
+                                }
+                                for node in hierarchy["subgoals"]
+                            ],
+                            "selected_action": action,
+                            "selected_value": hierarchy["selected_value"],
+                            "classic_utility": hierarchy["classic_utility"],
+                            "htn": hierarchy.get("htn"),
+                            "htn_method": hierarchy.get("htn_method"),
+                            "htn_fallback": hierarchy.get("htn_fallback", True),
+                            "anchored_episodes_considered": hierarchy.get(
+                                "anchored_episodes_considered", 0
+                            ),
+                        },
+                        "recalled_receipt_count": len(decision.get("recalled_receipts", ())),
+                        "action_gate": action_gate_payload,
+                        "action_gate_receipt": action_gate_receipt_dict,
+                        "episodic_recall": {
+                            "episodes_count": len(decision.get("anchored_episodes") or []),
+                            "strict_onchain_finality": self.strict_onchain_finality,
+                            "query_error": decision.get("wormgraph_query_error"),
+                        },
+                        "ethics": ethics,
+                        "affect": {
+                            "valence": self.affect.valence,
+                            "arousal": self.affect.arousal,
+                            "curiosity": self.affect.curiosity,
+                            "attention": [0.25, 0.25, 0.25, 0.25],
+                        },
+                        "prediction_error": prediction_error,
+                        "curiosity_bonus_by_action": decision["curiosity_bonus"],
+                        "social": {"beliefs": peer_beliefs, "act": social_act},
+                        "cycle_reward": 0.0,
+                        "lifelong": {
+                            "applied": False,
+                            "status": "REJECTED_BY_ACTION_GATE",
+                            "consolidated": False,
+                        },
+                        "meta": {
+                            "alpha": self.meta.alpha,
+                            "lr": self.meta.lr,
+                            "horizon": self.meta.horizon,
+                            "replay_capacity": self.meta.replay_capacity,
+                        },
+                        "self_model": {
+                            "identity": self.self_model.identity,
+                            "capabilities": list(self.self_model.capabilities),
+                            "limits": [],
+                            "workspace": copy.deepcopy(self.self_model.workspace),
+                        },
+                        "predicted_next_telemetry": dict(telemetry),
+                        "embodiment_33dof": None,
+                        "purge_policy": {
+                            "utilities": meu,
+                            "selected": purge,
+                            "probabilities": probs,
+                        },
+                        "sensory_energy": energy,
+                        "obstacle_count": (
+                            len(decision["obstacle_map"].obstacles)
+                            if decision["obstacle_map"] is not None
+                            else 0
+                        ),
+                        "ethics_intact": self.ethics.intact(),
+                    }
+
+            if action:
+                if isinstance(self.body, EtherCatHumanoidBody):
+                    predicted_next = self.body.apply(telemetry, action, grant=actuation_grant)
+                else:
+                    predicted_next = self.body.apply(telemetry, action)
+            else:
+                predicted_next = dict(telemetry)
+            saturation_next = self.causal.estimate_probabilities(
+                float(predicted_next["cpu_usage"]),
+                float(predicted_next["network_latency"]),
+            )["Saturação"]
+            cycle_reward = (
+                float(hierarchy["saturation_now"] - saturation_next) - ethics["penalty"] / 100.0
+            )
+            if (
+                actuation_allowed
+                and ag_result is not None
+                and self.episodic_memory is not None
+                and ag_result.receipt_hash
+            ):
+                self.episodic_memory.record_local_metadata(
+                    ag_result.receipt_hash,
+                    action=action,
+                    goal=drive["goal"],
+                    outcome="APPROVED",
+                    reward=cycle_reward,
+                )
             lifelong = self.projector.propose_and_apply(
                 raw,
                 f"enc-{self.step_index}-{self._checkpoint_seq}",
