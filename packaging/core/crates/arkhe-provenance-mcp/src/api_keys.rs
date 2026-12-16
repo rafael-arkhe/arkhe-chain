@@ -13,6 +13,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Duration, Utc};
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -294,6 +295,92 @@ impl Default for ApiKeyStore {
             dropped_last_used_updates: AtomicU64::new(0),
         }
     }
+}
+
+async fn probe_tenant_pg(
+    pg: &PgPool,
+    tenant_id: String,
+    prefix: &str,
+    candidate_digest: [u8; 32],
+    now: DateTime<Utc>,
+) -> Option<Result<VerifiedApiKey, VerifyKeyError>> {
+    let mut tx = pg.begin().await.ok()?;
+    sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+        .bind(&tenant_id)
+        .execute(&mut *tx)
+        .await
+        .ok()?;
+    let rows = sqlx::query(
+        "SELECT id, tenant_id, seat, secret_hash, scopes, status, expires_at, grace_expires_at \
+         FROM api_keys WHERE key_prefix = $1",
+    )
+    .bind(prefix)
+    .fetch_all(&mut *tx)
+    .await
+    .ok()?;
+    // Explicitly release the read-only transaction without committing any write.
+    drop(tx);
+
+    for row in rows {
+        let stored_hex: String = row.get("secret_hash");
+        let Ok(stored_bytes) = hex::decode(&stored_hex) else {
+            continue;
+        };
+        if !constant_time_eq(&candidate_digest, &stored_bytes) {
+            continue;
+        }
+        let status: String = row.get("status");
+        let expires_at: Option<DateTime<Utc>> = row.get("expires_at");
+        let grace_expires_at: Option<DateTime<Utc>> = row.get("grace_expires_at");
+        if status == "revoked" {
+            return Some(Err(VerifyKeyError::Revoked));
+        }
+        if let Some(exp) = expires_at {
+            if now >= exp {
+                return Some(Err(VerifyKeyError::Expired));
+            }
+        }
+        if status == "rotating" {
+            match grace_expires_at {
+                Some(grace_exp) if now < grace_exp => {}
+                _ => return Some(Err(VerifyKeyError::Expired)),
+            }
+        } else if status != "active" {
+            return Some(Err(VerifyKeyError::Invalid));
+        }
+        let id: String = row.get("id");
+        let seat: String = row.get("seat");
+        let scopes: Vec<String> = row.get("scopes");
+        return Some(Ok(VerifiedApiKey {
+            id,
+            tenant_id,
+            seat,
+            scopes,
+        }));
+    }
+    None
+}
+
+async fn probe_tenants_concurrently<F, Fut>(
+    tenants: Vec<String>,
+    max_concurrency: usize,
+    probe: F,
+) -> Result<VerifiedApiKey, VerifyKeyError>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Option<Result<VerifiedApiKey, VerifyKeyError>>>,
+{
+    let limit = max_concurrency.max(1);
+    let mut probes = stream::iter(tenants.into_iter().map(probe)).buffer_unordered(limit);
+
+    while let Some(outcome) = probes.next().await {
+        if let Some(result) = outcome {
+            // Dropping the stream cancels remaining in-flight and queued probes immediately.
+            drop(probes);
+            return result;
+        }
+    }
+    Err(VerifyKeyError::Invalid)
 }
 
 impl ApiKeyStore {
@@ -956,134 +1043,75 @@ impl ApiKeyStore {
         let candidate_digest = sha256_bytes(raw_secret);
 
         if let Some(pg) = pool {
-            let mut tenants = Vec::new();
-            if let Some(hint) = tenant_hint.map(str::trim).filter(|s| !s.is_empty()) {
-                tenants.push(hint.to_string());
+            let tenants = if let Some(hint) = tenant_hint.map(str::trim).filter(|s| !s.is_empty()) {
+                vec![hint.to_string()]
             } else {
-                tenants = self.candidate_tenants_for_prefix(&prefix);
+                self.candidate_tenants_for_prefix(&prefix)
+            };
+            let result = probe_tenants_concurrently(
+                tenants,
+                self.max_concurrent_tenant_probes,
+                |tenant_id| {
+                    let prefix_ref = prefix.as_str();
+                    probe_tenant_pg(pg, tenant_id, prefix_ref, candidate_digest, now)
+                },
+            )
+            .await;
+            if let Ok(ref verified) = result {
+                self.record_last_used(&verified.tenant_id, &verified.id, now);
             }
-            for tenant_id in tenants {
-                let mut tx = match pg.begin().await {
-                    Ok(tx) => tx,
-                    Err(_) => return Err(VerifyKeyError::Invalid),
-                };
-                if sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
-                    .bind(&tenant_id)
-                    .execute(&mut *tx)
-                    .await
-                    .is_err()
-                {
-                    continue;
-                }
-                let rows = match sqlx::query(
-                    "SELECT id, tenant_id, seat, secret_hash, scopes, status, expires_at, grace_expires_at \
-                     FROM api_keys WHERE key_prefix = $1",
-                )
-                .bind(&prefix)
-                .fetch_all(&mut *tx)
-                .await
-                {
-                    Ok(rows) => rows,
-                    Err(_) => continue,
-                };
-                for row in rows {
-                    let stored_hex: String = row.get("secret_hash");
-                    let Ok(stored_bytes) = hex::decode(&stored_hex) else {
-                        continue;
-                    };
-                    if !constant_time_eq(&candidate_digest, &stored_bytes) {
-                        continue;
-                    }
-                    let status: String = row.get("status");
-                    let expires_at: Option<DateTime<Utc>> = row.get("expires_at");
-                    let grace_expires_at: Option<DateTime<Utc>> = row.get("grace_expires_at");
-                    if status == "revoked" {
-                        return Err(VerifyKeyError::Revoked);
-                    }
-                    if let Some(exp) = expires_at {
-                        if now >= exp {
-                            return Err(VerifyKeyError::Expired);
-                        }
-                    }
-                    if status == "rotating" {
-                        match grace_expires_at {
-                            Some(grace_exp) if now < grace_exp => {}
-                            _ => return Err(VerifyKeyError::Expired),
-                        }
-                    } else if status != "active" {
-                        return Err(VerifyKeyError::Invalid);
-                    }
-                    let id: String = row.get("id");
-                    let seat: String = row.get("seat");
-                    let scopes: Vec<String> = row.get("scopes");
-                    let _ = sqlx::query(
-                        "UPDATE api_keys SET last_used_at = clock_timestamp() WHERE id = $1",
-                    )
-                    .bind(&id)
-                    .execute(&mut *tx)
-                    .await;
-                    let _ = tx.commit().await;
-                    let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(rec) = guard.get_mut(&id) {
-                        rec.last_used_at = Some(now);
-                    }
-                    return Ok(VerifiedApiKey {
-                        id,
-                        tenant_id,
-                        seat,
-                        scopes,
-                    });
-                }
-            }
-            return Err(VerifyKeyError::Invalid);
+            return result;
         }
 
-        let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
-        let mut matched_id: Option<String> = None;
-        for (id, rec) in guard.iter() {
-            if rec.key_prefix != prefix {
-                continue;
-            }
-            if let Some(hint) = tenant_hint.map(str::trim).filter(|s| !s.is_empty()) {
-                if rec.tenant_id != hint {
+        let verified = {
+            let guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
+            let mut matched_id: Option<String> = None;
+            for (id, rec) in guard.iter() {
+                if rec.key_prefix != prefix {
                     continue;
                 }
+                if let Some(hint) = tenant_hint.map(str::trim).filter(|s| !s.is_empty()) {
+                    if rec.tenant_id != hint {
+                        continue;
+                    }
+                }
+                let Ok(stored_bytes) = hex::decode(&rec.secret_hash) else {
+                    continue;
+                };
+                if constant_time_eq(&candidate_digest, &stored_bytes) {
+                    matched_id = Some(id.clone());
+                    break;
+                }
             }
-            let Ok(stored_bytes) = hex::decode(&rec.secret_hash) else {
-                continue;
+            let Some(id) = matched_id else {
+                return Err(VerifyKeyError::Invalid);
             };
-            if constant_time_eq(&candidate_digest, &stored_bytes) {
-                matched_id = Some(id.clone());
-                break;
+            let rec = guard.get(&id).expect("matched key exists");
+            if rec.status == "revoked" {
+                return Err(VerifyKeyError::Revoked);
             }
-        }
-        let Some(id) = matched_id else {
-            return Err(VerifyKeyError::Invalid);
+            if let Some(exp) = rec.expires_at {
+                if now >= exp {
+                    return Err(VerifyKeyError::Expired);
+                }
+            }
+            if rec.status == "rotating" {
+                match rec.grace_expires_at {
+                    Some(grace_exp) if now < grace_exp => {}
+                    _ => return Err(VerifyKeyError::Expired),
+                }
+            } else if rec.status != "active" {
+                return Err(VerifyKeyError::Invalid);
+            }
+            VerifiedApiKey {
+                id: rec.id.clone(),
+                tenant_id: rec.tenant_id.clone(),
+                seat: rec.seat.clone(),
+                scopes: rec.scopes.clone(),
+            }
         };
-        let rec = guard.get_mut(&id).expect("matched key exists");
-        if rec.status == "revoked" {
-            return Err(VerifyKeyError::Revoked);
-        }
-        if let Some(exp) = rec.expires_at {
-            if now >= exp {
-                return Err(VerifyKeyError::Expired);
-            }
-        }
-        if rec.status == "rotating" {
-            match rec.grace_expires_at {
-                Some(grace_exp) if now < grace_exp => {}
-                _ => return Err(VerifyKeyError::Expired),
-            }
-        } else if rec.status != "active" {
-            return Err(VerifyKeyError::Invalid);
-        }
-        rec.last_used_at = Some(now);
-        Ok(VerifiedApiKey {
-            id: rec.id.clone(),
-            tenant_id: rec.tenant_id.clone(),
-            seat: rec.seat.clone(),
-            scopes: rec.scopes.clone(),
-        })
+        self.record_last_used(&verified.tenant_id, &verified.id, now);
+        Ok(verified)
     }
 }
 
