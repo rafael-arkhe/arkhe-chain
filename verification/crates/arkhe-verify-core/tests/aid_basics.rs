@@ -142,3 +142,102 @@ fn v01_and_v04_show_that_authorization_is_not_in_the_bundle() {
     assert_eq!(run(&v01).verdict, Verdict::Pass);
     assert_eq!(run(&v04).verdict, Verdict::Fail);
 }
+
+#[test]
+fn ml_dsa_65_aid_genesis_verifies_through_pqc_facade_and_rejects_tampering_or_wrong_context() {
+    use arkhe_verify_core::pqc::Fips204Context;
+    use fips204::{
+        ml_dsa_65,
+        traits::{KeyGen, SerDes, Signer as _},
+    };
+
+    let mut v01 = vector(V01);
+    let aid_text = v01["envelope"]["aid"].as_str().unwrap().to_owned();
+    let msg = aid::signed_bytes(&aid_text);
+
+    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[0x7Au8; 32]);
+    let pk_hex = hex::encode(pk.into_bytes());
+    let valid_sig = sk
+        .try_sign_with_seed(&[0x7Bu8; 32], &msg, Fips204Context::AidV1.as_bytes())
+        .expect("sign aid with AidV1");
+    let valid_sig_hex = hex::encode(valid_sig);
+
+    v01["envelope"]["signatures"][0]["algorithm"] = Value::String("ML-DSA-65".into());
+    v01["envelope"]["signatures"][0]["public_key"] = Value::String(pk_hex.clone());
+    v01["envelope"]["signatures"][0]["signature_bytes"] = Value::String(valid_sig_hex);
+    v01["trust_root"]["keys"][0]["algorithm"] = Value::String("ML-DSA-65".into());
+    v01["trust_root"]["keys"][0]["public_key"] = Value::String(pk_hex);
+
+    let pass = run(&v01);
+    assert_eq!(pass.verdict, Verdict::Pass, "{:?}", pass.reason);
+    assert_eq!(pass.exit_code, 0);
+
+    // Tampered ML-DSA-65 signature must fail closed at SignatureVerification.
+    let mut bad_sig = valid_sig;
+    bad_sig[0] ^= 0x01;
+    let mut tampered = v01.clone();
+    tampered["envelope"]["signatures"][0]["signature_bytes"] = Value::String(hex::encode(bad_sig));
+    let fail = run(&tampered);
+    assert_eq!(fail.verdict, Verdict::Fail);
+    assert_eq!(
+        fail.failure_stage,
+        Some(FailureStage::SignatureVerification)
+    );
+
+    // Cross-context signature (AfirV2 instead of AidV1) must fail closed.
+    let wrong_ctx_sig = sk
+        .try_sign_with_seed(&[0x7Cu8; 32], &msg, Fips204Context::AfirV2.as_bytes())
+        .expect("sign aid with wrong context");
+    let mut wrong_ctx = v01;
+    wrong_ctx["envelope"]["signatures"][0]["signature_bytes"] =
+        Value::String(hex::encode(wrong_ctx_sig));
+    let fail_ctx = run(&wrong_ctx);
+    assert_eq!(fail_ctx.verdict, Verdict::Fail);
+    assert_eq!(
+        fail_ctx.failure_stage,
+        Some(FailureStage::SignatureVerification)
+    );
+}
+
+#[test]
+fn afir_v2_receipt_verifies_through_shared_pqc_facade() {
+    use arkhe_verify_core::afir::{self, AfirError, AfirReceiptV2, AFIR_RECEIPT_VERSION};
+    use arkhe_verify_core::pqc::{Fips204Context, PqcError};
+    use fips204::{
+        ml_dsa_65,
+        traits::{KeyGen, SerDes, Signer as _},
+    };
+
+    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[0x88u8; 32]);
+    let pk_bytes = pk.into_bytes().to_vec();
+    let mut receipt = AfirReceiptV2 {
+        version: AFIR_RECEIPT_VERSION,
+        session_id: "sess-aid-basics-01".into(),
+        sequence_number: 7,
+        timestamp: 1_700_000_042,
+        nonce: [0xCD; 16],
+        model_weights_cid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi".into(),
+        input_digest: [0x10; 32],
+        output_digest: [0x20; 32],
+        inference_root: [0x30; 32],
+        signer_public_key: pk_bytes.clone(),
+        signature: Vec::new(),
+    };
+    let payload = receipt.compute_signing_payload().unwrap();
+    receipt.signature = sk
+        .try_sign_with_seed(&[0x89u8; 32], &payload, Fips204Context::AfirV2.as_bytes())
+        .unwrap()
+        .to_vec();
+
+    assert_eq!(afir::verify(&receipt, &[pk_bytes.as_slice()]), Ok(()));
+
+    let mut wrong_ctx = receipt;
+    wrong_ctx.signature = sk
+        .try_sign_with_seed(&[0x8Au8; 32], &payload, Fips204Context::AidV1.as_bytes())
+        .unwrap()
+        .to_vec();
+    assert_eq!(
+        afir::verify(&wrong_ctx, &[pk_bytes.as_slice()]),
+        Err(AfirError::Signature(PqcError::InvalidSignature))
+    );
+}

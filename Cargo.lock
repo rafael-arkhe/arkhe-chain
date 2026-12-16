@@ -1459,7 +1459,7 @@ dependencies = [
  "arkhe-l10n",
  "arkhe-p2p-guard",
  "arkhe-verify-core",
- "arkhe-verify-primitives",
+ "arkhe-verify-primitives 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=934f8e423171fa5f884268a0bfdeed3be430bcae)",
  "async-trait",
  "base64 0.22.1",
  "blake3",
@@ -1801,6 +1801,7 @@ dependencies = [
  "arkhe-crypto",
  "arkhe-p2p-core",
  "arkhe-spice",
+ "arkhe-spice-halo2",
  "arkhe-tee 0.1.0",
  "async-trait",
  "dcap-qvl",
@@ -1999,6 +2000,7 @@ dependencies = [
  "arkhe-mobile-wer",
  "arkhe-p2p-core",
  "arkhe-spice",
+ "arkhe-spice-halo2",
  "getrandom 0.2.17",
  "getrandom 0.4.4",
  "rand 0.8.8",
@@ -2413,12 +2415,20 @@ dependencies = [
  "arkhe-auth-md",
  "arkhe-mmr",
  "arkhe-verify-core",
- "arkhe-verify-primitives",
+ "arkhe-verify-primitives 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=934f8e423171fa5f884268a0bfdeed3be430bcae)",
  "ed25519-dalek 2.2.0",
  "getrandom 0.2.17",
  "hex",
  "serde_json",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "arkhe-pqc-core"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=10f7fbcfe00e87e05a0a19eed80c7b74874b3118#10f7fbcfe00e87e05a0a19eed80c7b74874b3118"
+dependencies = [
+ "fips204",
 ]
 
 [[package]]
@@ -2450,7 +2460,7 @@ dependencies = [
  "arkhe-platform",
  "arkhe-telemetry",
  "arkhe-verify-core",
- "arkhe-verify-primitives",
+ "arkhe-verify-primitives 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=934f8e423171fa5f884268a0bfdeed3be430bcae)",
  "arkhe-wormgraph",
  "axum 0.8.9",
  "blake3",
@@ -2782,8 +2792,6 @@ dependencies = [
  "async-trait",
  "blake3",
  "dcap-qvl",
- "getrandom 0.2.17",
- "halo2-axiom",
  "hex",
  "parity-scale-codec",
  "rand 0.8.8",
@@ -2792,6 +2800,18 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "arkhe-spice-halo2"
+version = "0.1.0"
+dependencies = [
+ "arkhe-p2p-core",
+ "arkhe-spice",
+ "halo2-axiom",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3027,7 +3047,7 @@ dependencies = [
  "arkhe-mmr",
  "arkhe-spdx-eval",
  "arkhe-tee 0.1.0",
- "arkhe-verify-primitives",
+ "arkhe-verify-primitives 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=10f7fbcfe00e87e05a0a19eed80c7b74874b3118)",
  "blake3",
  "const-oid 0.9.6",
  "dcap-qvl",
@@ -3060,9 +3080,21 @@ dependencies = [
 [[package]]
 name = "arkhe-verify-primitives"
 version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=10f7fbcfe00e87e05a0a19eed80c7b74874b3118#10f7fbcfe00e87e05a0a19eed80c7b74874b3118"
+dependencies = [
+ "arkhe-pqc-core 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=10f7fbcfe00e87e05a0a19eed80c7b74874b3118)",
+ "blake3",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "arkhe-verify-primitives"
+version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe?rev=934f8e423171fa5f884268a0bfdeed3be430bcae#934f8e423171fa5f884268a0bfdeed3be430bcae"
 dependencies = [
- "arkhe-pqc-core",
+ "arkhe-pqc-core 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=934f8e423171fa5f884268a0bfdeed3be430bcae)",
  "blake3",
  "ed25519-dalek 2.2.0",
  "hex",
@@ -12133,7 +12165,7 @@ dependencies = [
  "rand_chacha 0.3.1",
  "serde_json",
  "sha2 0.10.9",
- "sha3",
+ "sha3 0.10.8",
  "thiserror 2.0.21",
  "winter-air",
  "winter-crypto",
@@ -18279,7 +18311,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1cdb247bc142438798edb04067ab72a22cf815f57abbd7b78a6fa986fc101db8"
 dependencies = [
  "blake3",
- "sha3",
+ "sha3 0.10.8",
  "winter-math",
  "winter-utils",
 ]
