@@ -394,7 +394,7 @@ class CognitionBridgeConfig:
         "COLLECT_METRICS",
     )
     grpc_config: GovernanceGrpcConfig | None = None
-    allow_legacy_subprocess: bool = True
+    allow_legacy_subprocess: bool = False
 
     def __post_init__(self) -> None:
         effective_policy = self.policy
@@ -452,6 +452,12 @@ class CognitionBridgeConfig:
         else:
             max_prediction_error = base_policy.max_prediction_error
 
+        raw_allow_legacy = os.environ.get("ARKHE_BRIDGE_ALLOW_LEGACY_SUBPROCESS")
+        allow_legacy = (
+            raw_allow_legacy is not None
+            and raw_allow_legacy.strip().lower() in {"1", "true", "yes", "on"}
+        )
+
         return cls(
             runtime_id=runtime_id,
             python_bin=os.environ.get("ARKHE_PYTHON_BIN", sys.executable),
@@ -462,6 +468,7 @@ class CognitionBridgeConfig:
             allow_deterministic_fallback=allow_fallback,
             max_prediction_error=max_prediction_error,
             grpc_config=GovernanceGrpcConfig.from_env(),
+            allow_legacy_subprocess=allow_legacy,
         )
 
 
