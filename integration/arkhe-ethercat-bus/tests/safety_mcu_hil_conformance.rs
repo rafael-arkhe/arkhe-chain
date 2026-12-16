@@ -41,6 +41,7 @@ use arkhe_kernel::{
     safety_client::{SignedSafetyReceipt, UnixSocketSafetyPlaneClient},
     ContainmentGate,
 };
+use arkhe_mcu_audit_adapter::{verify_anchored_audit, McuContainmentAuditSink};
 use arkhe_safety_core::{
     ContainmentEventKind, JointActuationCommand, SafetyLimits, SlidingNonceWindow, WatchdogStage,
     REJECTED_AUTHORITY_VIOLATION, REJECTED_HARDWARE_ESTOP,
@@ -50,7 +51,6 @@ use arkhe_safety_mcu::{
     Stm32h7MmioContactorGpio, Stm32h7MmioFlashSector, Stm32h7MmioTim2,
 };
 use arkhe_wormgraph::akg_mmr::verify_inclusion_proof;
-use arkhe_wormgraph::mcu_audit::{verify_anchored_audit, McuContainmentAuditSink};
 use ed25519_dalek::{Signer, SigningKey};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;

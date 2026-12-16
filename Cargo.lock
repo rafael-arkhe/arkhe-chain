@@ -1626,6 +1626,7 @@ dependencies = [
  "arkhe-core",
  "arkhe-governance",
  "arkhe-kernel",
+ "arkhe-mcu-audit-adapter",
  "arkhe-safety-core",
  "arkhe-safety-mcu",
  "arkhe-wormgraph",
@@ -3128,8 +3129,6 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-mmr",
- "arkhe-safety-core",
- "arkhe-safety-mcu",
  "arkhe-sql",
  "arkhe-verify-core",
  "async-trait",
