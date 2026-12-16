@@ -1,0 +1,105 @@
+import {TestBed} from '@angular/core/testing';
+import {vi} from 'vitest';
+import {PreflightVerificationReport} from '../models/arkhe.types';
+import {ReportExportService} from './report-export.service';
+
+describe('ReportExportService', () => {
+  let service: ReportExportService;
+
+  const sampleReport: PreflightVerificationReport = {
+    timestamp: '2026-10-11T12:00:00Z',
+    mode: 'release',
+    trustPolicy: 'signer_trusted',
+    isReleaseGrade: true,
+    overallStatus: 'PASS',
+    contentHash: 'abc123',
+    txSignature: 'txSig999',
+    checks: [
+      {
+        id: 'I1a',
+        name: 'Integridade SHA-256 Alvo A',
+        result: 'PASS',
+        detail: 'Hash SHA-256 verificado, 32 bytes "exatos"\nlinha 2',
+        severity: 'hard',
+        category: 'audio',
+      },
+      {
+        id: 'I2',
+        name: '=HYPERLINK("http://evil")',
+        result: 'WARN',
+        detail: '+cmd|\' /C calc\'!A0',
+        severity: 'heuristic',
+        category: 'hash',
+      },
+    ],
+    hardFailures: [],
+    releaseIssues: [],
+    selftestPassed: true,
+    executionTimeMs: 4.5,
+  };
+
+  beforeEach(() => {
+    TestBed.configureTestingModule({});
+    service = TestBed.inject(ReportExportService);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('serializes PreflightVerificationReport into valid formatted JSON with every check', () => {
+    const json = service.serializeJson(sampleReport);
+    const parsed = JSON.parse(json) as PreflightVerificationReport;
+
+    expect(parsed.overallStatus).toBe('PASS');
+    expect(parsed.checks).toHaveLength(2);
+    expect(parsed.checks[0].id).toBe('I1a');
+    expect(parsed.checks[1].id).toBe('I2');
+    expect(parsed.contentHash).toBe('abc123');
+  });
+
+  it('escapes commas, quotes, newlines per RFC 4180 and neutralizes spreadsheet formula prefixes', () => {
+    expect(service.escapeCsvCell('plain')).toBe('plain');
+    expect(service.escapeCsvCell('a,b')).toBe('"a,b"');
+    expect(service.escapeCsvCell('say "hi"')).toBe('"say ""hi"""');
+    expect(service.escapeCsvCell('line1\nline2')).toBe('"line1\nline2"');
+
+    expect(service.escapeCsvCell('=1+1')).toBe("'=1+1");
+    expect(service.escapeCsvCell('+SUM(A1:A2)')).toBe("'+SUM(A1:A2)");
+    expect(service.escapeCsvCell('-10')).toBe("'-10");
+    expect(service.escapeCsvCell('@SUM(1,2)')).toBe('"\'@SUM(1,2)"');
+  });
+
+  it('serializes PreflightVerificationReport into RFC 4180 CSV with CRLF endings and neutralized formulas', () => {
+    const csv = service.serializeCsv(sampleReport);
+    expect(csv).toContain('\r\n');
+    expect(csv.startsWith('timestamp,mode,trust_policy,overall_status,')).toBe(true);
+    expect(csv).toContain('"Hash SHA-256 verificado, 32 bytes ""exatos""\nlinha 2"');
+    expect(csv).toContain('"\'=HYPERLINK(""http://evil"")"');
+    expect(csv).toContain("'+cmd|' /C calc'!A0");
+  });
+
+  it('creates JSON and CSV blobs with expected MIME types and builds sanitized file names', () => {
+    const jsonBlob = service.createJsonBlob(sampleReport);
+    const csvBlob = service.createCsvBlob(sampleReport);
+
+    expect(jsonBlob.type).toContain('application/json');
+    expect(csvBlob.type).toContain('text/csv');
+    expect(service.buildFileName('json', 'Concerto No. 4 "L\'inverno"', '23')).toBe(
+      'arkhe_preflight_report_concerto_no_4_l_in_v23.json',
+    );
+    expect(service.buildFileName('csv', '!!!', '23')).toBe('arkhe_preflight_report_ledger_v23.csv');
+  });
+
+  it('triggers anchor download and revokes object URL on downloadReport', () => {
+    const createUrlSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-report');
+    const revokeUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+
+    service.downloadReport(sampleReport, 'csv', 'report.csv');
+
+    expect(createUrlSpy).toHaveBeenCalledTimes(1);
+    expect(clickSpy).toHaveBeenCalledTimes(1);
+    expect(revokeUrlSpy).toHaveBeenCalledWith('blob:mock-report');
+  });
+});

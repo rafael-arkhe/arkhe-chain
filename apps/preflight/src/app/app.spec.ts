@@ -1268,4 +1268,140 @@ describe('App (Arkhe Preflight Studio)', () => {
     expect(app.c2paBManifestDetail()?.certificate.status).toBe('untrusted_self_signed');
     expect(app.c2paBManifestDetail()?.certificate.issuer).toContain('Unknown Self-Signed Authority');
   });
+
+  it('derives live audioMetrics from currentLedger().similarity and switches to unmeasured immediately on tamper or local upload', async () => {
+    await TestBed.configureTestingModule({
+      imports: [App],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+      expect(app.audioMetrics().source).toBe('ledger');
+    });
+
+    expect(app.audioMetrics().clapCosine).toBe('0.8872');
+    expect(app.audioMetrics().pitchContourDtw).toBe('0.942');
+    expect(app.audioMetrics().harmonicChromaCorrelation).toBe('0.891');
+    expect(app.audioMetrics().rhythmOnsetIou).toBe('0.835');
+
+    app.setTab('audio');
+    fixture.detectChanges();
+    const el = fixture.nativeElement as HTMLElement;
+    expect(el.querySelector('[data-testid="metric-clap-cosine"]')?.textContent?.trim()).toBe('0.8872');
+    expect(el.querySelector('[data-testid="metric-pitch-contour"]')?.textContent?.trim()).toBe('0.942');
+    expect(el.textContent).not.toContain('0.042');
+    expect(el.textContent).not.toContain('0.912');
+
+    // Tampering immediately switches audioMetrics to unmeasured
+    app.tamperAudio('A');
+    expect(app.audioMetrics().source).toBe('unmeasured');
+    fixture.detectChanges();
+    expect(el.querySelector('[data-testid="audio-metrics-unmeasured-banner"]')).toBeTruthy();
+    expect(el.textContent).not.toContain('0.8872');
+
+    // Restoring default audio returns to ledger metrics
+    app.setAudioToMatchTarget('A');
+    await vi.waitFor(() => {
+      expect(app.audioMetrics().source).toBe('ledger');
+    });
+    expect(app.audioMetrics().clapCosine).toBe('0.8872');
+
+    // Local audio upload transitions to unmeasured
+    const localBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x10, 0x20, 0x30, 0x40]);
+    const localFile = {
+      name: 'local_take.wav',
+      type: 'audio/wav',
+      arrayBuffer: async () => localBytes.buffer.slice(0),
+    } as unknown as File;
+    await app.loadLocalAudioFile('B', localFile);
+    expect(app.audioMetrics().source).toBe('unmeasured');
+    expect(app.audioMetrics().reason).toContain('Deck B');
+  });
+
+  it('loads the first two audio files and emits an intake warning and toast listing every ignored file when >2 audio files drop', async () => {
+    await TestBed.configureTestingModule({
+      imports: [App],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    const makeAudioFile = (name: string, seed: number): File => {
+      const bytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, seed, seed + 1, seed + 2, seed + 3]);
+      return {
+        name,
+        type: 'audio/wav',
+        arrayBuffer: async () => bytes.buffer.slice(0),
+      } as unknown as File;
+    };
+
+    await app.handleIntakeFiles([
+      makeAudioFile('track_one.wav', 1),
+      makeAudioFile('track_two.wav', 2),
+      makeAudioFile('extra_third.wav', 3),
+      makeAudioFile('extra_fourth.flac', 4),
+    ]);
+
+    expect(app.audioAName()).toBe('track_one.wav');
+    expect(app.audioBName()).toBe('track_two.wav');
+    expect(app.copyNotification()).toContain('extra_third.wav');
+    expect(app.copyNotification()).toContain('extra_fourth.flac');
+
+    const warningMsg = app.intakeMessages().find(m => m.level === 'warning' && m.detail.includes('extra_third.wav'));
+    expect(warningMsg).toBeTruthy();
+    expect(warningMsg?.detail).toContain('extra_fourth.flac');
+  });
+
+  it('exports PreflightVerificationReport as JSON and CSV containing every check while preserving downloadLedgerJson', async () => {
+    await TestBed.configureTestingModule({
+      imports: [App],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+      expect(app.verificationReport()).not.toBeNull();
+    });
+
+    const blobs: Blob[] = [];
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(obj => {
+      blobs.push(obj as Blob);
+      return `blob:test-${blobs.length}`;
+    });
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+
+    app.exportVerificationReport('json');
+    app.exportVerificationReport('csv');
+    app.downloadLedgerJson();
+
+    expect(blobs).toHaveLength(2);
+    expect(clickSpy).toHaveBeenCalledTimes(3);
+
+    const readBlobText = (blob: Blob): Promise<string> =>
+      new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result ?? ''));
+        reader.onerror = () => reject(reader.error);
+        reader.readAsText(blob);
+      });
+
+    const report = app.verificationReport()!;
+    const exportedJson = JSON.parse(await readBlobText(blobs[0])) as PreflightVerificationReport;
+    expect(exportedJson.checks.map(c => c.id)).toEqual(report.checks.map(c => c.id));
+
+    const exportedCsv = await readBlobText(blobs[1]);
+    for (const check of report.checks) {
+      expect(exportedCsv).toContain(check.id);
+    }
+  });
 });
