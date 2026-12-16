@@ -6,6 +6,7 @@ import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {EIP1271Verifier} from "../src/EIP1271Verifier.sol";
 import {IChatModel} from "../src/IChatModel.sol";
+import {IEd25519Verifier} from "../src/IEd25519Verifier.sol";
 import {IERC1271} from "../src/IERC1271.sol";
 import {ISafetyPlane} from "../src/ISafetyPlane.sol";
 import {ISignatureVerifier} from "../src/ISignatureVerifier.sol";
@@ -63,6 +64,58 @@ contract MockSmartWallet is IERC1271 {
     }
 }
 
+/// @notice Doble determinístico de `IEd25519Verifier` para testes de roteamento Stage 3 no Foundry.
+contract MockEd25519ForStage3 is IEd25519Verifier {
+    mapping(bytes32 => bytes32) private _validSignatures;
+
+    function registerValidSignature(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey) external {
+        require(signature.length == 64, "sig must be 64 bytes");
+        require(pubkey.length == 32, "pubkey must be 32 bytes");
+        _validSignatures[keccak256(abi.encodePacked(messageHash, pubkey))] = keccak256(signature);
+    }
+
+    function verifyEd25519(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey)
+        public
+        view
+        override
+        returns (bool)
+    {
+        if (pubkey.length != 32 || signature.length != 64) {
+            return false;
+        }
+        bytes32 expected = _validSignatures[keccak256(abi.encodePacked(messageHash, pubkey))];
+        return expected != bytes32(0) && expected == keccak256(signature);
+    }
+
+    function verify(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey, bytes32 signatureScheme)
+        external
+        view
+        override
+        returns (bool valid, bytes32 reasonCode)
+    {
+        if (signatureScheme != ReasonCodes.SCHEME_ED25519) {
+            return (false, ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
+        }
+        if (verifyEd25519(messageHash, signature, pubkey)) {
+            return (true, ReasonCodes.APPROVED);
+        }
+        return (false, ReasonCodes.REJECTED_INVALID_SIGNATURE);
+    }
+
+    function verifyMessage(bytes calldata message, bytes calldata signature, bytes calldata pubkey)
+        external
+        view
+        override
+        returns (bool)
+    {
+        return verifyEd25519(keccak256(message), signature, pubkey);
+    }
+
+    function supportedScheme() external pure override returns (bytes32) {
+        return ReasonCodes.SCHEME_ED25519;
+    }
+}
+
 contract Stage3IntegrationTest {
     Vm private constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
 
@@ -87,6 +140,7 @@ contract Stage3IntegrationTest {
     ECDSAVerifier private ecdsaVerifier;
     EIP1271Verifier private eip1271Verifier;
     P256Verifier private p256Verifier;
+    MockEd25519ForStage3 private ed25519Verifier;
     SignatureVerifierRouter private router;
     ModelRegistry private modelRegistry;
     MockChatModel private mockModel;
@@ -123,7 +177,8 @@ contract Stage3IntegrationTest {
         ecdsaVerifier = new ECDSAVerifier();
         eip1271Verifier = new EIP1271Verifier(0);
         p256Verifier = new P256Verifier();
-        router = new SignatureVerifierRouter(ecdsaVerifier, eip1271Verifier, p256Verifier);
+        ed25519Verifier = new MockEd25519ForStage3();
+        router = new SignatureVerifierRouter(ecdsaVerifier, eip1271Verifier, p256Verifier, ed25519Verifier);
 
         modelRegistry = new ModelRegistry();
         mockModel = new MockChatModel("mock-chatevm-stage3", DEFAULT_REPLY, keccak256("salt-s3"));
@@ -593,5 +648,34 @@ contract Stage3IntegrationTest {
         (bool allowedVeto, bytes32 reasonVeto) = safetyPlane.isActionAllowed(PROPOSAL_HASH, MODEL_ID);
         assert(!allowedVeto);
         assert(reasonVeto == ReasonCodes.SAFETY_VETO);
+    }
+
+    /// 7. Roteamento Stage 3 para SCHEME_ED25519 via SignatureVerifierRouter e ActionGate.
+    function test_s3_router_dispatches_scheme_ed25519_and_executes_action() public {
+        assert(router.resolveVerifier(ReasonCodes.SCHEME_ED25519) == address(ed25519Verifier));
+
+        bytes memory ed25519Pubkey = hex"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+        bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 42, PROMPT);
+        bytes memory sig = abi.encodePacked(
+            keccak256(abi.encodePacked("R", digest, ed25519Pubkey)),
+            keccak256(abi.encodePacked("S", digest, ed25519Pubkey))
+        );
+
+        // Assinatura não registrada falha fechado com REJECTED_INVALID_SIGNATURE.
+        (bool badValid, bytes32 badReason) = router.verify(digest, sig, ed25519Pubkey, ReasonCodes.SCHEME_ED25519);
+        assert(!badValid);
+        assert(badReason == ReasonCodes.REJECTED_INVALID_SIGNATURE);
+
+        // Assinatura registrada aprova no roteador e gera recibo S3 ponta a ponta no ActionGate.
+        ed25519Verifier.registerValidSignature(digest, sig, ed25519Pubkey);
+        (bool okValid, bytes32 okReason) = router.verify(digest, sig, ed25519Pubkey, ReasonCodes.SCHEME_ED25519);
+        assert(okValid);
+        assert(okReason == ReasonCodes.APPROVED);
+
+        gate.setVerifier(ReasonCodes.SCHEME_ED25519, address(router));
+        vm.recordLogs();
+        ActionGate.GateResult memory res =
+            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 42, PROMPT, sig, ed25519Pubkey, ReasonCodes.SCHEME_ED25519);
+        _assertValidS3Receipt(res, PROPOSAL_HASH, MODEL_ID, 42, ReasonCodes.SCHEME_ED25519, vm.getRecordedLogs());
     }
 }

@@ -12,15 +12,21 @@ import {ModelRegistry} from "../../src/ModelRegistry.sol";
 import {ReasonCodes} from "../../src/ReasonCodes.sol";
 import {SafetyPlane} from "../../src/SafetyPlane.sol";
 
+/// @notice Interface mínima do precompile ArbSys (0x64) da Arbitrum para ler o bloco L2.
+interface IArbSys {
+    function arbBlockNumber() external view returns (uint256);
+}
+
 /// @title ChatEvmForkTest
 /// @notice Harness M4 de verificação fork contra o front door ChatEVM e fachada AGI-N1 na Arbitrum Sepolia.
 /// @dev Executa vm.createSelectFork(RPC_URL, PINNED_BLOCK) em modo fail-closed: exige RPC_URL, PINNED_BLOCK > 0
 ///      e CHATEVM_ADDRESS configurados, sem pulo silencioso (`vm.skip`).
 contract ChatEvmForkTest is Test {
     uint256 private constant ARBITRUM_SEPOLIA_CHAIN_ID = 421614;
+    address private constant ARBSYS_ADDRESS = address(0x64);
     uint256 private constant FORK_PROPOSER_PK = 0xA11CE;
     uint256 private constant FORK_GUARDIAN_PK = 0xC0DE;
-    bytes private constant DEFAULT_FORK_PROMPT = bytes("agievm-m4-replay-check");
+    bytes private constant DEFAULT_FORK_PROMPT = bytes("arkhe m4");
 
     /// @notice Verifica o invariante de compatibilidade de replay() localmente com MockChatModel.
     function test_replay_compatibility_invariant_local() public {
@@ -29,11 +35,12 @@ contract ChatEvmForkTest is Test {
         _assertChatModelReplayCompatible(IChatModel(address(localModel)), DEFAULT_FORK_PROMPT);
     }
 
-    /// @notice Teste fork M4 em bloco fixado na Arbitrum Sepolia contra o contrato ChatEVM (0x3165ad...).
+    /// @notice Teste fork M4 em bloco fixado na Arbitrum Sepolia contra o contrato ChatEVM
+    ///         (`0x3165Ad535cFde975687fcB1999a7b6F8E9b1C6D0`).
     function testFork_chatModelReplayOnArbitrumSepolia() public {
         (address chatModelAddress,) = _selectPinnedArbitrumSepoliaFork();
 
-        bytes memory prompt = bytes(vm.envOr("FORK_PROMPT", string("agievm-m4-replay-check")));
+        bytes memory prompt = bytes(vm.envOr("FORK_PROMPT", string("arkhe m4")));
         _assertChatModelReplayCompatible(IChatModel(chatModelAddress), prompt);
     }
 
@@ -47,7 +54,7 @@ contract ChatEvmForkTest is Test {
         bytes32 gateVersion = keccak256("agievm-m4-fork-v0.1.0");
         bytes32 proposalHash = keccak256("agievm-m4-actiongate-proposal-001");
         uint256 nonce = 1;
-        bytes memory prompt = bytes(vm.envOr("FORK_PROMPT", string("agievm-m4-replay-check")));
+        bytes memory prompt = bytes(vm.envOr("FORK_PROMPT", string("arkhe m4")));
 
         AegisPolicyRegistry policyRegistry = new AegisPolicyRegistry();
         // Conversão segura para uint64 (timestamp Unix cabe até o ano 584942417355).
@@ -197,6 +204,10 @@ contract ChatEvmForkTest is Test {
         assertTrue(approvedDecision.approved, "proposta valida deve aprovar na fachada AGI-N1 em fork pinado");
         assertEq(approvedDecision.reasonCode, ReasonCodes.APPROVED);
 
+        address resolvedModel = modelRegistry.resolve(approvedDecision.receipt.modelId);
+        assertEq(resolvedModel, chatModelAddress, "ModelRegistry deve resolver para o ChatEVM forkado");
+        _assertChatModelReplayCompatible(IChatModel(resolvedModel), proposal.payload);
+
         // Valida SAFETY_VETO assinado irreversível no bloco pinado.
         bytes32 vetoDigest = safetyPlane.computeSignedVetoDigest(proposal.proposalHash, ReasonCodes.SAFETY_VETO);
         (uint8 vv, bytes32 vr, bytes32 vs) = vm.sign(FORK_GUARDIAN_PK, vetoDigest);
@@ -229,8 +240,13 @@ contract ChatEvmForkTest is Test {
         require(chatModelAddress != address(0), "CHATEVM_ADDRESS obrigatorio para teste fork M4");
 
         vm.createSelectFork(rpcUrl, pinnedBlock);
-        assertEq(block.number, pinnedBlock, "numero do bloco fork deve corresponder a PINNED_BLOCK");
         assertEq(block.chainid, ARBITRUM_SEPOLIA_CHAIN_ID, "fork deve apontar para Arbitrum Sepolia (chainId 421614)");
+        assertEq(
+            IArbSys(ARBSYS_ADDRESS).arbBlockNumber(),
+            pinnedBlock,
+            "numero do bloco L2 Arbitrum deve corresponder a PINNED_BLOCK"
+        );
+        assertGt(block.number, 0, "numero do bloco L1 no fork deve ser positivo");
         assertGt(chatModelAddress.code.length, 0, "CHATEVM_ADDRESS deve possuir bytecode implantado");
     }
 
