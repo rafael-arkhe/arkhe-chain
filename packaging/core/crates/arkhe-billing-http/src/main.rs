@@ -1,12 +1,12 @@
 use arkhe_flow::{read_json, sha256_hex, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust};
-use arkhe_provenance_mcp::{
-    connect_if_configured, judge, router_with, serve_stdio, AppState, TenantRosters, VerifyRequest,
+use arkhe_billing_http::{
+    connect_if_configured, judge, router_with, AppState, TenantRosters, VerifyRequest,
 };
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "arkhe-provenance-mcp")]
+#[command(name = "arkhe-billing-http")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -76,8 +76,6 @@ enum Command {
         #[arg(long, default_value = "127.0.0.1:8080")]
         bind: String,
     },
-    /// Speak MCP on stdin/stdout. One tool, verify_receipt. No database.
-    Mcp,
 }
 
 #[tokio::main]
@@ -159,8 +157,8 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Serve { bind } => {
             let telemetry = arkhe_platform::telemetry::init(
-                "arkhe-provenance-mcp",
-                "info,arkhe_provenance_mcp=info",
+                "arkhe-billing-http",
+                "info,arkhe_billing_http=info",
             )
             .await
             .map_err(anyhow::Error::msg)?;
@@ -204,13 +202,13 @@ async fn main() -> anyhow::Result<()> {
             let caller_token_signing_seed =
                 match std::env::var("ARKHE_CALLER_TOKEN_SIGNING_SEED_FILE") {
                     Ok(path) if !path.is_empty() => {
-                        Some(arkhe_provenance_mcp::OperatorSigningSeed::load_file(
+                        Some(arkhe_billing_http::OperatorSigningSeed::load_file(
                             std::path::Path::new(&path),
                         )?)
                     }
                     _ => match std::env::var("ARKHE_CALLER_TOKEN_SIGNING_SEED_HEX") {
                         Ok(raw) if !raw.is_empty() => {
-                            Some(arkhe_provenance_mcp::OperatorSigningSeed::from_hex(&raw)?)
+                            Some(arkhe_billing_http::OperatorSigningSeed::from_hex(&raw)?)
                         }
                         _ => None,
                     },
@@ -228,7 +226,7 @@ async fn main() -> anyhow::Result<()> {
                 }
                 _ => None,
             };
-            let mut supervisor = arkhe_provenance_mcp::WorkerSupervisor::from_env();
+            let mut supervisor = arkhe_billing_http::WorkerSupervisor::from_env();
             let shutdown_rx = supervisor.shutdown_receiver();
             let (broker, entitlement_cache, meter_publisher) = match std::env::var("ARKHE_BROKER_URL") {
                 Ok(url) if !url.trim().is_empty() => {
@@ -242,7 +240,7 @@ async fn main() -> anyhow::Result<()> {
                         .map(|r| r.tenants.keys().cloned().collect())
                         .unwrap_or_default();
                     if let (Some(pg), false) = (&pool, roster_tenants.is_empty()) {
-                        let hydrated = arkhe_provenance_mcp::cloud::hydrate_entitlement_cache_from_db(
+                        let hydrated = arkhe_billing_http::cloud::hydrate_entitlement_cache_from_db(
                             pg,
                             &cache,
                             &roster_tenants,
@@ -268,7 +266,7 @@ async fn main() -> anyhow::Result<()> {
                     );
                     supervisor.register(
                         "entitlement_subscriber",
-                        arkhe_provenance_mcp::cloud::spawn_entitlement_subscriber(
+                        arkhe_billing_http::cloud::spawn_entitlement_subscriber(
                             std::sync::Arc::clone(&broker),
                             std::sync::Arc::clone(&cache),
                             consumer_name,
@@ -284,7 +282,7 @@ async fn main() -> anyhow::Result<()> {
                             .max(5);
                         supervisor.register(
                             "entitlement_reconciler",
-                            arkhe_provenance_mcp::cloud::spawn_entitlement_reconciler(
+                            arkhe_billing_http::cloud::spawn_entitlement_reconciler(
                                 pg.clone(),
                                 std::sync::Arc::clone(&cache),
                                 roster_tenants,
@@ -326,7 +324,7 @@ async fn main() -> anyhow::Result<()> {
                         supervisor.set_meter_publisher(std::sync::Arc::clone(&publisher));
                         supervisor.register(
                             "spill_drainer",
-                            arkhe_provenance_mcp::cloud::spawn_spill_drainer(
+                            arkhe_billing_http::cloud::spawn_spill_drainer(
                                 std::sync::Arc::clone(&publisher),
                                 std::time::Duration::from_secs(10),
                                 shutdown_rx.clone(),
@@ -436,10 +434,10 @@ async fn main() -> anyhow::Result<()> {
                 }
                 _ => None,
             };
-            let stripe_client: Option<std::sync::Arc<dyn arkhe_provenance_mcp::StripeApiClient>> =
+            let stripe_client: Option<std::sync::Arc<dyn arkhe_billing_http::StripeApiClient>> =
                 match &stripe_checkout {
                     Some(cfg) => Some(std::sync::Arc::new(
-                        arkhe_provenance_mcp::HttpStripeClient::from_config(cfg)?,
+                        arkhe_billing_http::HttpStripeClient::from_config(cfg)?,
                     )),
                     None => None,
                 };
@@ -484,11 +482,11 @@ async fn main() -> anyhow::Result<()> {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty());
             let summary_cache = std::sync::Arc::new(
-                arkhe_provenance_mcp::billing_api::StripeSummaryCache::default(),
+                arkhe_billing_http::billing_api::StripeSummaryCache::default(),
             );
             let quota_alerts =
-                std::sync::Arc::new(arkhe_provenance_mcp::meter_worker::QuotaAlertStore::new());
-            let metrics = std::sync::Arc::new(arkhe_provenance_mcp::MetricsRegistry::default());
+                std::sync::Arc::new(arkhe_billing_http::meter_worker::QuotaAlertStore::new());
+            let metrics = std::sync::Arc::new(arkhe_billing_http::MetricsRegistry::default());
             let meter_worker = match (&stripe_billing, &stripe_client, &billing_ledger) {
                 (Some(cfg), Some(client), Some(ledger)) => {
                     let sync_secs: u64 = std::env::var("ARKHE_BILLING_SYNC_INTERVAL_SECS")
@@ -501,7 +499,7 @@ async fn main() -> anyhow::Result<()> {
                         .and_then(|v| v.parse().ok())
                         .filter(|&s| s > 0)
                         .unwrap_or(60);
-                    let worker = arkhe_provenance_mcp::MeterSyncWorker::new(
+                    let worker = arkhe_billing_http::MeterSyncWorker::new(
                         pool.clone(),
                         std::sync::Arc::clone(ledger),
                         cfg.clone(),
@@ -554,12 +552,12 @@ async fn main() -> anyhow::Result<()> {
                             String::new(),
                         ),
                     };
-                    let evaluator = arkhe_provenance_mcp::QuotaAlertEvaluator::new(
+                    let evaluator = arkhe_billing_http::QuotaAlertEvaluator::new(
                         pool.clone(),
                         std::sync::Arc::clone(ledger),
                         plans,
                         std::sync::Arc::clone(&quota_alerts),
-                        std::sync::Arc::new(arkhe_provenance_mcp::LoggingAlertNotifier),
+                        std::sync::Arc::new(arkhe_billing_http::LoggingAlertNotifier),
                         std::sync::Arc::clone(&metrics),
                     );
                     tracing::info!(
@@ -576,7 +574,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             if let (Some(broker_arc), Some(ledger)) = (&broker, &billing_ledger) {
-                let consumer = arkhe_provenance_mcp::consumer::MeterEventConsumer::new(
+                let consumer = arkhe_billing_http::consumer::MeterEventConsumer::new(
                     std::sync::Arc::clone(broker_arc),
                     pool.clone(),
                     std::sync::Arc::clone(ledger),
@@ -602,7 +600,7 @@ async fn main() -> anyhow::Result<()> {
                     caller_auth,
                     tenant_rosters,
                     wormgraph: std::sync::Arc::new(arkhe_wormgraph::WormGraph::new()),
-                    cloud: arkhe_provenance_mcp::CloudState {
+                    cloud: arkhe_billing_http::CloudState {
                         oidc,
                         kms_keyring,
                         caller_token_signing_seed,
@@ -619,7 +617,7 @@ async fn main() -> anyhow::Result<()> {
                         quota_alerts,
                         billing_ledger,
                         enforce_billing_status,
-                        api_keys: std::sync::Arc::new(arkhe_provenance_mcp::ApiKeyStore::new()),
+                        api_keys: std::sync::Arc::new(arkhe_billing_http::ApiKeyStore::new()),
                         metrics: std::sync::Arc::clone(&metrics),
                     },
                 }),
@@ -636,7 +634,6 @@ async fn main() -> anyhow::Result<()> {
             );
             arkhe_platform::telemetry::shutdown(telemetry).await;
         }
-        Command::Mcp => serve_stdio()?,
     }
     Ok(())
 }

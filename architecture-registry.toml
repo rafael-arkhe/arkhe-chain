@@ -431,15 +431,6 @@ legacy_paths = [
     { repo = "rafael-arkhe/arkhe-os", path = "crates/arkhe-pea", target_removal_version = "0.3.0-wave2" },
 ]
 
-[deprecated_duplicates.arkhe-provenance-mcp]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "packaging/core/crates/arkhe-provenance-mcp"
-wave = 2
-target_removal_version = "0.3.0-wave2"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe-solana", path = "crates/arkhe-provenance-mcp", target_removal_version = "0.3.0-wave2" },
-]
-
 [deprecated_duplicates.arkhe-storage]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "packaging/core/crates/arkhe-storage"
@@ -466,18 +457,7 @@ canonical_path = "safe-core-monorepo/crates/arkhe-verify"
 wave = 2
 target_removal_version = "0.3.0-wave2"
 legacy_paths = [
-    { repo = "rafael-arkhe/quadratic-agi", path = "arkhe/crates/arkhe-verify", target_removal_version = "0.3.0-wave2" },
     { repo = "rafael-arkhe/arkhe-solana", path = "programs/arkhe-verify", target_removal_version = "0.3.0-wave2" },
-]
-
-[deprecated_duplicates.arkhe-verify-wasm]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "verification/crates/arkhe-verify-wasm"
-wave = 2
-frozen = true
-target_removal_version = "0.3.0-wave2"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-verify-wasm", target_removal_version = "0.3.0-wave2" },
 ]
 
 [deprecated_duplicates.agi-n1-copilot]

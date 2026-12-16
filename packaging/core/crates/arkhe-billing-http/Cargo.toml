@@ -1,5 +1,5 @@
 [package]
-name = "arkhe-provenance-mcp"
+name = "arkhe-billing-http"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,7 +14,7 @@ arkhe-platform = { path = "../arkhe-platform", features = ["http"] }
 arkhe-flow = { path = "../arkhe-flow" }
 arkhe-telemetry = { workspace = true, features = ["http"] }
 arkhe-verify-core = { path = "../../../../verification/crates/arkhe-verify-core", features = ["full"] }
-arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "934f8e423171fa5f884268a0bfdeed3be430bcae", features = ["ml-dsa-65", "ed25519-legacy"] }
+arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "e8235da3b679fd71d3dc5776a749fb67498d9fd7", features = ["ml-dsa-65", "ed25519-legacy"] }
 arkhe-wormgraph = { path = "../../../../evidence/arkhe-wormgraph" }
 axum.workspace = true
 blake3.workspace = true
@@ -38,5 +38,5 @@ ed25519-dalek.workspace = true
 fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-65"] }
 
 [[bin]]
-name = "arkhe-provenance-mcp"
+name = "arkhe-billing-http"
 path = "src/main.rs"

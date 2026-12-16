@@ -1,8 +1,8 @@
 //! Multi-suite envelope verification, tenant Ed25519 legacy policy, and
-//! WormGraph evidence recording tests for `arkhe-provenance-mcp`.
+//! WormGraph evidence recording tests for `arkhe-billing-http`.
 
 use arkhe_core::evidence::EvidenceReader;
-use arkhe_provenance_mcp::{
+use arkhe_billing_http::{
     verify_and_record_envelope, Fips204Context, MmrProofRef, ReceiptEnvelope, SuiteId,
     TenantRosters, RECEIPT_ENVELOPE_VERSION_V1, TENANT_ROSTERS_SCHEMA,
 };

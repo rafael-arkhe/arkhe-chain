@@ -1,9 +1,9 @@
 //! Testes de contrato de mensagens de erro HTTP e notas multi-tenant em pt-BR
-//! para `arkhe-provenance-mcp`.
+//! para `arkhe-billing-http`.
 
 use arkhe_flow::{Receipt, Trust};
 use arkhe_platform::{CallerAuthKey, StripeBillingConfig};
-use arkhe_provenance_mcp::{
+use arkhe_billing_http::{
     judge_with_rosters, router_with, AppState, CloudState, TenantRosters, VerifyRequest,
 };
 use serde_json::{json, Value};
@@ -73,7 +73,7 @@ fn judge_with_rosters_emits_pt_br_multi_tenant_notes() {
     let mut tenants = BTreeMap::new();
     tenants.insert("gate0".to_string(), vec![fixture_trust.clone()]);
     let rosters = TenantRosters {
-        schema: arkhe_provenance_mcp::TENANT_ROSTERS_SCHEMA.to_string(),
+        schema: arkhe_billing_http::TENANT_ROSTERS_SCHEMA.to_string(),
         tenants,
         ed25519_legacy_tenants: std::collections::BTreeSet::new(),
     };

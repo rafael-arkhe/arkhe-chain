@@ -1,4 +1,4 @@
-//! End-to-end integration tests for consolidated cloud billing in `arkhe-provenance-mcp`:
+//! End-to-end integration tests for consolidated cloud billing in `arkhe-billing-http`:
 //! 1. Self-serve billing endpoints mounted alongside `/v1/billing/webhooks/stripe`
 //!    (`GET /v1/billing/plans`, `GET /v1/billing/account`,
 //!    `POST /v1/billing/checkout-sessions`, `POST /v1/billing/portal-sessions`).
@@ -14,13 +14,13 @@ use arkhe_platform::{
     OidcClaims, OidcConfig, StripeBillingConfig, StripeCheckoutConfig, StripeUsagePayload,
     StripeWebhookEvent, StripeWebhookInvoiceData, TenantBillingAccount, OIDC_CONFIG_SCHEMA,
 };
-use arkhe_provenance_mcp::billing_api::{
+use arkhe_billing_http::billing_api::{
     CreateCheckoutParams, MeterEventSummaryBucket, MeterEventSummaryRequest,
     MeterEventSummaryResponse, StripeApiClient, StripeApiError, StripeCheckoutSession,
     StripeCustomer, StripePortalSession,
 };
-use arkhe_provenance_mcp::meter_worker::{MeterSyncWorker, RetryPolicy};
-use arkhe_provenance_mcp::{router_with, AppState, CloudState};
+use arkhe_billing_http::meter_worker::{MeterSyncWorker, RetryPolicy};
+use arkhe_billing_http::{router_with, AppState, CloudState};
 use chrono::{TimeZone, Utc};
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
@@ -886,7 +886,7 @@ impl StripeApiClient for DelayedMultiTenantStripeClient {
 async fn meter_sync_worker_flushes_multi_tenant_events_with_bounded_concurrency_and_retries() {
     let (stripe_billing, _) = make_commercial_configs("whsec_concurrency_test_secret");
     let ledger = Arc::new(BillingLedger::new());
-    let metrics = Arc::new(arkhe_provenance_mcp::MetricsRegistry::default());
+    let metrics = Arc::new(arkhe_billing_http::MetricsRegistry::default());
 
     let tenant_count = 4usize;
     let events_per_tenant = 8usize;
@@ -1023,7 +1023,7 @@ async fn meter_sync_worker_postgres_batches_updates_per_tenant_under_rls() {
 
     let (stripe_billing, _) = make_commercial_configs("whsec_pg_batch_test_secret");
     let ledger = Arc::new(BillingLedger::new());
-    let metrics = Arc::new(arkhe_provenance_mcp::MetricsRegistry::default());
+    let metrics = Arc::new(arkhe_billing_http::MetricsRegistry::default());
     let recorded_at = Utc.with_ymd_and_hms(2026, 12, 13, 12, 0, 0).unwrap();
 
     let tenant_count = 4usize;
@@ -1040,7 +1040,7 @@ async fn meter_sync_worker_postgres_batches_updates_per_tenant_under_rls() {
             status: "active".into(),
             updated_at: recorded_at,
         };
-        arkhe_provenance_mcp::billing_api::pg_upsert_billing_account(&pool, &account)
+        arkhe_billing_http::billing_api::pg_upsert_billing_account(&pool, &account)
             .await
             .expect("upsert tenant account");
         ledger.upsert_account(account).unwrap();
@@ -1056,7 +1056,7 @@ async fn meter_sync_worker_postgres_batches_updates_per_tenant_under_rls() {
                 recorded_at,
                 stripe_usage_record_id: None,
             };
-            arkhe_provenance_mcp::billing_api::pg_record_meter_event(&pool, &ev)
+            arkhe_billing_http::billing_api::pg_record_meter_event(&pool, &ev)
                 .await
                 .expect("record meter event");
             ledger.record_event(ev).unwrap();
@@ -1142,7 +1142,7 @@ async fn meter_sync_worker_postgres_batches_updates_per_tenant_under_rls() {
             "mtr_ev_replay".to_string(),
         ),
     ];
-    let updated = arkhe_provenance_mcp::billing_api::pg_mark_meter_events_synced_batch(
+    let updated = arkhe_billing_http::billing_api::pg_mark_meter_events_synced_batch(
         &pool,
         "pg-tenant-0",
         &replay_updates,
@@ -1494,7 +1494,7 @@ async fn billing_usage_postgres_single_scan_utc_truncation_and_concurrent_stripe
         (tenant_acme, "cus_pg_usage_acme"),
         (tenant_beta, "cus_pg_usage_beta"),
     ] {
-        arkhe_provenance_mcp::billing_api::pg_upsert_billing_account(
+        arkhe_billing_http::billing_api::pg_upsert_billing_account(
             &pool,
             &TenantBillingAccount {
                 tenant_id: tenant.into(),
@@ -1515,7 +1515,7 @@ async fn billing_usage_postgres_single_scan_utc_truncation_and_concurrent_stripe
     let dec_02 = Utc.with_ymd_and_hms(2026, 12, 2, 10, 0, 0).unwrap();
     let dec_03_utc = Utc.with_ymd_and_hms(2026, 12, 3, 1, 30, 0).unwrap();
     for (idx, ts) in [nov_18, dec_02, dec_02, dec_03_utc].into_iter().enumerate() {
-        arkhe_provenance_mcp::billing_api::pg_record_meter_event(
+        arkhe_billing_http::billing_api::pg_record_meter_event(
             &pool,
             &LedgerMeterEvent {
                 tenant_id: tenant_acme.into(),
@@ -1531,7 +1531,7 @@ async fn billing_usage_postgres_single_scan_utc_truncation_and_concurrent_stripe
         .await
         .expect("record acme meter event");
     }
-    arkhe_provenance_mcp::billing_api::pg_record_meter_event(
+    arkhe_billing_http::billing_api::pg_record_meter_event(
         &pool,
         &LedgerMeterEvent {
             tenant_id: tenant_beta.into(),
@@ -1556,14 +1556,14 @@ async fn billing_usage_postgres_single_scan_utc_truncation_and_concurrent_stripe
             )
         })
         .collect();
-    arkhe_provenance_mcp::billing_api::pg_mark_meter_events_synced_batch(
+    arkhe_billing_http::billing_api::pg_mark_meter_events_synced_batch(
         &pool,
         tenant_acme,
         &acme_synced,
     )
     .await
     .expect("mark acme events synced");
-    arkhe_provenance_mcp::billing_api::pg_mark_meter_events_synced_batch(
+    arkhe_billing_http::billing_api::pg_mark_meter_events_synced_batch(
         &pool,
         tenant_beta,
         &[(
@@ -1578,7 +1578,7 @@ async fn billing_usage_postgres_single_scan_utc_truncation_and_concurrent_stripe
     // for both day and month granularities even under a non-UTC session timezone.
     let from_nov = Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap();
     let to_dec = Utc.with_ymd_and_hms(2026, 12, 31, 0, 0, 0).unwrap();
-    let daily_rows = arkhe_provenance_mcp::billing_api::pg_daily_meter_events_in_window(
+    let daily_rows = arkhe_billing_http::billing_api::pg_daily_meter_events_in_window(
         &pool,
         tenant_acme,
         from_nov,
@@ -1592,7 +1592,7 @@ async fn billing_usage_postgres_single_scan_utc_truncation_and_concurrent_stripe
             .entry(row.day_start.format("%Y-%m-%d").to_string())
             .or_insert(0) += row.local_units;
     }
-    let expected_day = arkhe_provenance_mcp::billing_api::pg_query_meter_usage_buckets(
+    let expected_day = arkhe_billing_http::billing_api::pg_query_meter_usage_buckets(
         &pool,
         tenant_acme,
         from_nov,
@@ -1601,7 +1601,7 @@ async fn billing_usage_postgres_single_scan_utc_truncation_and_concurrent_stripe
     )
     .await
     .expect("pg_query_meter_usage_buckets day");
-    let expected_month = arkhe_provenance_mcp::billing_api::pg_query_meter_usage_buckets(
+    let expected_month = arkhe_billing_http::billing_api::pg_query_meter_usage_buckets(
         &pool,
         tenant_acme,
         from_nov,
@@ -1611,11 +1611,11 @@ async fn billing_usage_postgres_single_scan_utc_truncation_and_concurrent_stripe
     .await
     .expect("pg_query_meter_usage_buckets month");
     assert_eq!(
-        arkhe_provenance_mcp::billing_api::usage_buckets_from_daily(&daily_map, false),
+        arkhe_billing_http::billing_api::usage_buckets_from_daily(&daily_map, false),
         expected_day
     );
     assert_eq!(
-        arkhe_provenance_mcp::billing_api::usage_buckets_from_daily(&daily_map, true),
+        arkhe_billing_http::billing_api::usage_buckets_from_daily(&daily_map, true),
         expected_month
     );
 

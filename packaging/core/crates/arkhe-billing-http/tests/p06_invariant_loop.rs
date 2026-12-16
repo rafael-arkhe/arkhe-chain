@@ -15,7 +15,7 @@ use arkhe_flow::{
     FileSigner, GATE0_AGENT, GATE0_ANCHOR_SEED, GATE0_FLOW_SEED, GATE0_INVARIANT_SEED,
     GATE0_MODEL, GATE0_PLAN, GATE0_PURPOSE, GATE0_STORAGE_SEED,
 };
-use arkhe_provenance_mcp::{judge, VerifyRequest};
+use arkhe_billing_http::{judge, VerifyRequest};
 
 fn build_four_role_trust() -> (FileSigner, FileSigner, arkhe_flow::Trust) {
     let flow = secret_from_seed("flow", GATE0_FLOW_SEED).unwrap();

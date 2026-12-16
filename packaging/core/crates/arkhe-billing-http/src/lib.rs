@@ -456,146 +456,6 @@ pub async fn connect_if_configured() -> anyhow::Result<Option<PgPool>> {
     Ok(Some(pool))
 }
 
-pub fn handle_mcp_message(message: &Value) -> Option<Value> {
-    let method = message.get("method").and_then(Value::as_str).unwrap_or("");
-    let id = message.get("id").cloned()?;
-    match method {
-        "initialize" => Some(mcp_result(
-            id,
-            json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": { "tools": {} },
-                "serverInfo": { "name": "arkhe-provenance-mcp", "version": "0.1.0" }
-            }),
-        )),
-        "tools/list" => Some(mcp_result(
-            id,
-            json!({
-                "tools": [{
-                    "name": "verify_receipt",
-                    "description": "Recompute one arkhe-receipt/v1 against a caller-supplied trust file. A PASS does not authorize an effect and is not a payment.",
-                    "inputSchema": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["receipt", "trust", "expect_purpose"],
-                        "properties": {
-                            "receipt": { "type": "object" },
-                            "trust": { "type": "object" },
-                            "expect_purpose": { "type": "string" },
-                            "subject_sha256": { "type": "string" },
-                            "policy_sha256": { "type": "string" },
-                            "admission_id": { "type": "string" },
-                            "commit_id": { "type": "string" },
-                            "artifact_sha256": { "type": "string" },
-                            "model_sha256": { "type": "string" },
-                            "data_sha256": { "type": "string" },
-                            "pipeline_sha256": { "type": "string" },
-                            "plan_sha256": { "type": "string" },
-                            "output_sha256": { "type": "string" },
-                            "action_id": { "type": "string" },
-                            "tenant": { "type": "string" },
-                            "invariant": { "type": "object" },
-                            "expect_invariant": { "type": "string" },
-                            "expect_invariant_version": { "type": "string" },
-                            "anchor_checkpoint": { "type": "object" },
-                            "anchor_inclusion": { "type": "object" }
-                        }
-                    }
-                }]
-            }),
-        )),
-        "tools/call" => Some(mcp_result(id, mcp_tool_call(message))),
-        "ping" => Some(mcp_result(id, json!({}))),
-        _ => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32601, "message": "method not found" }
-        })),
-    }
-}
-
-fn mcp_result(id: Value, result: Value) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "result": result })
-}
-
-fn mcp_tool_call(message: &Value) -> Value {
-    let name = message
-        .pointer("/params/name")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if name != "verify_receipt" {
-        return json!({
-            "content": [{ "type": "text", "text": "unknown tool" }],
-            "isError": true
-        });
-    }
-    let arguments = message
-        .pointer("/params/arguments")
-        .cloned()
-        .unwrap_or(Value::Null);
-    match serde_json::from_value::<VerifyRequest>(arguments) {
-        Ok(request) => {
-            let verdict = judge(&request);
-            json!({
-                "content": [{ "type": "text", "text": serde_json::to_string(&verdict).unwrap_or_else(|_| "{}".into()) }],
-                "isError": false
-            })
-        }
-        Err(error) => json!({
-            "content": [{ "type": "text", "text": error.to_string() }],
-            "isError": true
-        }),
-    }
-}
-
-pub fn serve_stdio() -> anyhow::Result<()> {
-    use std::io::BufReader;
-    let mut reader = BufReader::new(std::io::stdin().lock());
-    let mut stdout = std::io::stdout().lock();
-    loop {
-        let Some(message) = read_frame(&mut reader)? else {
-            break;
-        };
-        if let Some(response) = handle_mcp_message(&message) {
-            write_frame(&mut stdout, &response)?;
-        }
-    }
-    Ok(())
-}
-
-fn read_frame(reader: &mut impl std::io::BufRead) -> anyhow::Result<Option<Value>> {
-    let mut content_length = None;
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            return Ok(None);
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
-            content_length = Some(rest.trim().parse::<usize>()?);
-        }
-    }
-    let length =
-        content_length.ok_or_else(|| anyhow::anyhow!("mcp frame is missing Content-Length"))?;
-    if length > 1_048_576 {
-        anyhow::bail!("mcp frame is larger than 1 MiB");
-    }
-    let mut buffer = vec![0u8; length];
-    reader.read_exact(&mut buffer)?;
-    Ok(Some(serde_json::from_slice(&buffer)?))
-}
-
-fn write_frame(writer: &mut impl std::io::Write, message: &Value) -> anyhow::Result<()> {
-    let bytes = serde_json::to_vec(message)?;
-    write!(writer, "Content-Length: {}\r\n\r\n", bytes.len())?;
-    writer.write_all(&bytes)?;
-    writer.flush()?;
-    Ok(())
-}
-
 pub fn judge(request: &VerifyRequest) -> Verdict {
     judge_with_rosters(request, None)
 }
@@ -704,7 +564,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "absent"
     };
     Json(json!({
-        "service": "arkhe-provenance-mcp",
+        "service": "arkhe-billing-http",
         "verify": "ready",
         "auth": auth_mode,
         "postgres": if state.pool.is_some() { "ready" } else { "absent" },
@@ -1786,43 +1646,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn mcp_tool_recomputes_the_lab_admission() {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("arkhe-mcp-stdio-{stamp}"));
-        emit_gate0(&dir).unwrap();
-        let receipt: serde_json::Value =
-            arkhe_flow::read_json(&dir.join("admission.json")).unwrap();
-        let trust: serde_json::Value = arkhe_flow::read_json(&dir.join("trust.json")).unwrap();
-        let response = handle_mcp_message(&json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "verify_receipt",
-                "arguments": {
-                    "receipt": receipt,
-                    "trust": trust,
-                    "expect_purpose": GATE0_PURPOSE,
-                    "subject_sha256": sha256_hex(GATE0_SUBJECT),
-                    "policy_sha256": sha256_hex(&policy_bytes())
-                }
-            }
-        }))
-        .unwrap();
-        let text = response
-            .pointer("/result/content/0/text")
-            .and_then(|value| value.as_str())
-            .unwrap();
-        let verdict: serde_json::Value = serde_json::from_str(text).unwrap();
-        assert_eq!(verdict["overall"], "PASS");
-        assert_eq!(response["result"]["isError"], false);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
     async fn raw_http_request(
         addr: std::net::SocketAddr,
         method: &str,
@@ -2208,44 +2031,6 @@ mod tests {
             "expected both versions in notes: {:?}",
             bad.notes
         );
-
-        let mcp_call = |expect_version: &str| {
-            let response = handle_mcp_message(&json!({
-                "jsonrpc": "2.0",
-                "id": 99,
-                "method": "tools/call",
-                "params": {
-                    "name": "verify_receipt",
-                    "arguments": {
-                        "receipt": action,
-                        "trust": trust,
-                        "expect_purpose": GATE0_PURPOSE,
-                        "artifact_sha256": artifact,
-                        "model_sha256": model,
-                        "plan_sha256": plan,
-                        "output_sha256": artifact,
-                        "invariant": signed_verdict,
-                        "expect_invariant": arkhe_flow::GATE0_INVARIANT_ID,
-                        "expect_invariant_version": expect_version
-                    }
-                }
-            }))
-            .unwrap();
-            assert_eq!(response["result"]["isError"], false);
-            let text = response
-                .pointer("/result/content/0/text")
-                .and_then(Value::as_str)
-                .unwrap();
-            serde_json::from_str::<Value>(text).unwrap()
-        };
-
-        let mcp_ok = mcp_call("1.0.0");
-        assert_eq!(mcp_ok["overall"], "PASS");
-        assert_eq!(mcp_ok["components"]["llm_output"], "PASS");
-
-        let mcp_bad = mcp_call("2.0.0");
-        assert_eq!(mcp_bad["overall"], "FAIL");
-        assert_eq!(mcp_bad["components"]["llm_output"], "FAIL");
     }
 
     #[tokio::test]

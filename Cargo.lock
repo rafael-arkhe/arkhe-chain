@@ -1368,6 +1368,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-billing-http"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arkhe-anonymize",
+ "arkhe-core",
+ "arkhe-flow",
+ "arkhe-l10n",
+ "arkhe-observability",
+ "arkhe-platform",
+ "arkhe-telemetry",
+ "arkhe-verify-core",
+ "arkhe-verify-primitives",
+ "arkhe-wormgraph",
+ "axum 0.8.9",
+ "blake3",
+ "chrono",
+ "clap",
+ "ed25519-dalek 2.2.0",
+ "fips204",
+ "futures-util",
+ "hex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "arkhe-broker-daemon"
 version = "0.1.0"
 dependencies = [
@@ -1967,7 +1999,7 @@ dependencies = [
 [[package]]
 name = "arkhe-mmr"
 version = "0.3.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc#19278761d4f84f319fc48601d936894675e31edc"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=e8235da3b679fd71d3dc5776a749fb67498d9fd7#e8235da3b679fd71d3dc5776a749fb67498d9fd7"
 dependencies = [
  "blake3",
  "hex",
@@ -2424,7 +2456,7 @@ dependencies = [
 [[package]]
 name = "arkhe-pqc-core"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=934f8e423171fa5f884268a0bfdeed3be430bcae#934f8e423171fa5f884268a0bfdeed3be430bcae"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=e8235da3b679fd71d3dc5776a749fb67498d9fd7#e8235da3b679fd71d3dc5776a749fb67498d9fd7"
 dependencies = [
  "fips204",
 ]
@@ -2435,38 +2467,6 @@ version = "0.1.0"
 dependencies = [
  "arkhe-barrier",
  "arkhe-state",
-]
-
-[[package]]
-name = "arkhe-provenance-mcp"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arkhe-anonymize",
- "arkhe-core",
- "arkhe-flow",
- "arkhe-l10n",
- "arkhe-observability",
- "arkhe-platform",
- "arkhe-telemetry",
- "arkhe-verify-core",
- "arkhe-verify-primitives",
- "arkhe-wormgraph",
- "axum 0.8.9",
- "blake3",
- "chrono",
- "clap",
- "ed25519-dalek 2.2.0",
- "fips204",
- "futures-util",
- "hex",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "sqlx",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -3004,22 +3004,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arkhe-verify-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arkhe-core",
- "arkhe-governance",
- "arkhe-verify-core",
- "clap",
- "ed25519-dalek 2.2.0",
- "hex",
- "serde",
- "serde_json",
- "ureq 2.12.1",
-]
-
-[[package]]
 name = "arkhe-verify-core"
 version = "0.1.0"
 dependencies = [
@@ -3060,30 +3044,13 @@ dependencies = [
 [[package]]
 name = "arkhe-verify-primitives"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=934f8e423171fa5f884268a0bfdeed3be430bcae#934f8e423171fa5f884268a0bfdeed3be430bcae"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=e8235da3b679fd71d3dc5776a749fb67498d9fd7#e8235da3b679fd71d3dc5776a749fb67498d9fd7"
 dependencies = [
  "arkhe-pqc-core",
  "blake3",
  "ed25519-dalek 2.2.0",
  "hex",
  "sha2 0.10.9",
-]
-
-[[package]]
-name = "arkhe-verify-wasm"
-version = "0.1.0"
-dependencies = [
- "arkhe-auth-md",
- "arkhe-core",
- "arkhe-mmr",
- "arkhe-verify-core",
- "blake3",
- "ed25519-dalek 2.2.0",
- "fips204",
- "getrandom 0.2.17",
- "hex",
- "serde_json",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -12133,7 +12100,7 @@ dependencies = [
  "rand_chacha 0.3.1",
  "serde_json",
  "sha2 0.10.9",
- "sha3",
+ "sha3 0.10.8",
  "thiserror 2.0.21",
  "winter-air",
  "winter-crypto",
@@ -18279,7 +18246,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1cdb247bc142438798edb04067ab72a22cf815f57abbd7b78a6fa986fc101db8"
 dependencies = [
  "blake3",
- "sha3",
+ "sha3 0.10.8",
  "winter-math",
  "winter-utils",
 ]

@@ -12,7 +12,7 @@ arkhe-auth-md = { path = "../../../integration/auth-md", default-features = fals
 ed25519-dalek = "2.2.0"
 arkhe-mmr = { workspace = true }
 arkhe-verify-core = { path = "../arkhe-verify-core", default-features = false, features = ["wasm-verifier"] }
-arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "934f8e423171fa5f884268a0bfdeed3be430bcae", features = ["ml-dsa-65"] }
+arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "e8235da3b679fd71d3dc5776a749fb67498d9fd7", features = ["ml-dsa-65"] }
 hex.workspace = true
 serde_json.workspace = true
 wasm-bindgen.workspace = true

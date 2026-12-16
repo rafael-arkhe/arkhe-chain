@@ -2,11 +2,11 @@ use arkhe_platform::{
     BillingLedger, OidcClaims, OidcConfig, StripeCheckoutConfig, StripeUsagePayload,
     TenantBillingAccount,
 };
-use arkhe_provenance_mcp::billing_api::{
+use arkhe_billing_http::billing_api::{
     is_anchoring_allowed_status, CreateCheckoutParams, StripeApiClient, StripeApiError,
     StripeCheckoutSession, StripeCustomer, StripePortalSession,
 };
-use arkhe_provenance_mcp::{router_with, AppState, CloudState, MetricsRegistry};
+use arkhe_billing_http::{router_with, AppState, CloudState, MetricsRegistry};
 use chrono::Utc;
 use serde_json::{json, Value};
 use std::future::Future;
@@ -71,7 +71,7 @@ fn build_oidc_and_jwt(tenant: &str) -> (OidcConfig, String) {
     let oidc = OidcConfig {
         schema: arkhe_platform::OIDC_CONFIG_SCHEMA.to_string(),
         issuer: "https://idp.arkhe.test".to_string(),
-        audience: "arkhe-provenance-mcp".to_string(),
+        audience: "arkhe-billing-http".to_string(),
         clock_skew_seconds: 60,
         jwks: vec![arkhe_platform::JwkEd25519 {
             kid: "idp-1".to_string(),

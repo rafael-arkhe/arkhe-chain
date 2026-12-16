@@ -1,5 +1,5 @@
 use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader};
-use arkhe_provenance_mcp::{verify_pqc_envelope, AppState, PqcProofEnvelope};
+use arkhe_billing_http::{verify_pqc_envelope, AppState, PqcProofEnvelope};
 use arkhe_verify_core::mmr::InclusionProof;
 use serde_json::Value;
 

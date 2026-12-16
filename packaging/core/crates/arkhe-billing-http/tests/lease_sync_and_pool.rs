@@ -9,12 +9,12 @@
 use arkhe_platform::{
     BillingLedger, LedgerMeterEvent, StripeBillingConfig, StripeUsagePayload, TenantBillingAccount,
 };
-use arkhe_provenance_mcp::billing_api::{
+use arkhe_billing_http::billing_api::{
     self, CreateCheckoutParams, StripeApiClient, StripeApiError, StripeCheckoutSession,
     StripeCustomer, StripePortalSession,
 };
-use arkhe_provenance_mcp::meter_worker::{MeterSyncWorker, RetryPolicy};
-use arkhe_provenance_mcp::{MetricsRegistry, PgPoolConfig};
+use arkhe_billing_http::meter_worker::{MeterSyncWorker, RetryPolicy};
+use arkhe_billing_http::{MetricsRegistry, PgPoolConfig};
 use chrono::Utc;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
