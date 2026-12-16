@@ -342,9 +342,11 @@ async fn hil_cg1_cg3_cg6_two_phase_bridge_and_async_wormgraph_mmr_audit() {
                     .and_then(|v| v.as_str())
                     .unwrap_or("pre_dispatch");
                 let mut receipt = SignedSafetyReceipt {
+                    seq: 0,
+                    prev_hash_hex: "0".repeat(64),
                     phase: cmd.to_string(),
                     monotonic_ns: 1_000_000,
-                    joint_id: req
+                    subject: req
                         .get("action")
                         .or_else(|| req.get("outcome"))
                         .and_then(|v| v.as_str())
@@ -353,7 +355,10 @@ async fn hil_cg1_cg3_cg6_two_phase_bridge_and_async_wormgraph_mmr_audit() {
                     payload_nonce: 1,
                     applied_torque_nm: 0.0,
                     released_to_wbc: true,
-                    safety_state: arkhe_kernel::kill_switch_model::EStopState::Nominal,
+                    allowed: true,
+                    safety_state: arkhe_kernel::safety_client::to_protocol_estop_state(
+                        arkhe_kernel::kill_switch_model::EStopState::Nominal,
+                    ),
                     watchdog_stage: "NOMINAL".into(),
                     hardware_estop_active: false,
                     receipt_digest_hex: String::new(),
@@ -366,6 +371,7 @@ async fn hil_cg1_cg3_cg6_two_phase_bridge_and_async_wormgraph_mmr_audit() {
                 receipt.signature_hex = hex::encode(sig.to_bytes());
                 let resp = serde_json::json!({
                     "ok": true,
+                    "allowed": true,
                     "code": "OK",
                     "safety_state": "NOMINAL",
                     "watchdog_level": "HEALTHY",
@@ -547,7 +553,7 @@ fn hil_cg6_audit_ring_overflow_fails_closed_to_de_energized_and_preserves_all_fa
         let _ = mcu.handle_can_fd_frame(&frame);
     }
 
-    assert_eq!(mcu.stage(), WatchdogStage::ActiveStop);
+    assert_eq!(mcu.stage(), WatchdogStage::DeEnergized);
     assert!(mcu.flash_preserved_count() >= 1);
     let oldest_in_flash = mcu
         .read_flash_preserved(0)
@@ -571,6 +577,7 @@ fn hil_authorized_step_request_enforces_proceed_token_and_pre_pdo_clamps() {
     let wrong_key = SigningKey::from_bytes(&[0x53; 32]);
     let master = EtherCatMaster::new(HilTestRing::new());
     let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
+    bridge.mcu_mut().physical_key_reset_estop();
 
     let extreme_cmds = [JointCommand {
         target_position_rad: 8.5,

@@ -1,6 +1,7 @@
 name: Humanoid Conformance Gate
 
 on:
+  merge_group:
   pull_request:
     paths:
       - "docs/humanoid/**"

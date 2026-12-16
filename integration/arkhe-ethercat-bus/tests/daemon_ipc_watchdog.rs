@@ -289,7 +289,7 @@ fn client_disconnect_triggers_watchdog_sto_and_requires_reconciliation() {
 #[test]
 fn client_heartbeat_stall_triggers_watchdog_sto() {
     let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("stall-hierarchical.sock");
+    let sock = dir.path().join("stall.sock");
 
     let signing_key = SigningKey::from_bytes(&[82u8; 32]);
     let verifying_key = signing_key.verifying_key().to_bytes();
