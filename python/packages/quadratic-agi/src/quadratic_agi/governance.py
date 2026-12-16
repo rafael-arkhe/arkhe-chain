@@ -22,6 +22,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -376,6 +378,8 @@ class CognitionBridgeConfig:
     runtime_id: str = "quadratic-agi"
     python_bin: str = sys.executable
     runtime_dir: str | None = None
+    runtime_url: str | None = None
+    runtime_token: str | None = None
     worker_module: str = "arkhe_runtime.bridge_worker"
     wall_timeout_secs: float = 5.0
     cpu_limit_secs: int = 2
@@ -438,6 +442,18 @@ class CognitionBridgeConfig:
     ) -> CognitionBridgeConfig:
         base_policy = policy if policy is not None else VerificationPolicy.strict()
         runtime_dir = os.environ.get("ARKHE_RUNTIME_DIR") or None
+        raw_runtime_url = os.environ.get("ARKHE_RUNTIME_URL")
+        runtime_url = (
+            raw_runtime_url.strip().rstrip("/")
+            if raw_runtime_url and raw_runtime_url.strip()
+            else None
+        )
+        raw_runtime_token = os.environ.get("ARKHE_API_TOKEN") or os.environ.get(
+            "ARKHE_RUNTIME_TOKEN"
+        )
+        runtime_token = (
+            raw_runtime_token.strip() if raw_runtime_token and raw_runtime_token.strip() else None
+        )
         raw_allow_fallback = os.environ.get("ARKHE_BRIDGE_ALLOW_FALLBACK")
         if raw_allow_fallback is not None and raw_allow_fallback.strip():
             allow_fallback = raw_allow_fallback.strip().lower() in {"1", "true", "yes", "on"}
@@ -454,12 +470,100 @@ class CognitionBridgeConfig:
             runtime_id=runtime_id,
             python_bin=os.environ.get("ARKHE_PYTHON_BIN", sys.executable),
             runtime_dir=runtime_dir,
+            runtime_url=runtime_url,
+            runtime_token=runtime_token,
             wall_timeout_secs=float(os.environ.get("ARKHE_BRIDGE_TIMEOUT_SECS", "5.0")),
             cpu_limit_secs=max(1, int(os.environ.get("ARKHE_BRIDGE_CPU_LIMIT_SECS", "2"))),
             policy=base_policy,
             allow_deterministic_fallback=allow_fallback,
             max_prediction_error=max_prediction_error,
         )
+
+
+class CognitionHandoffHttpClient:
+    """Cliente HTTP mínimo para entregar decisões cognitivas em `POST /v1/cognition/handoff`.
+
+    Nota de segurança: o uso de token Bearer estático compartilhado (`ARKHE_API_TOKEN`)
+    exige isolamento em rede privada até a adoção futura de tokens delegados ou mTLS
+    ponta a ponta.
+    """
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        bearer_token: str | None = None,
+        timeout_secs: float = 5.0,
+    ) -> None:
+        normalized = base_url.strip().rstrip("/")
+        if not normalized:
+            raise GovernanceError("ARKHE_RUNTIME_URL inválido ou vazio.")
+        self.base_url = normalized
+        self.bearer_token = bearer_token.strip() if bearer_token and bearer_token.strip() else None
+        self.timeout_secs = max(0.1, float(timeout_secs))
+
+    def submit_handoff(
+        self,
+        *,
+        module_id: str,
+        module_version: str,
+        input_digest: str,
+        output_digest: str,
+        evidence_refs: Sequence[str],
+        execution_id: str,
+        confidence_bps: int | None = None,
+        uncertainty_note: str | None = None,
+        telemetry_attestation: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Envia um envelope de handoff cognitivo ao `arkhe-runtime` em modo fail-closed."""
+        worker_record: dict[str, Any] = {
+            "module_id": module_id,
+            "module_version": module_version,
+            "input_digest": input_digest,
+            "output_digest": output_digest,
+            "evidence_refs": list(evidence_refs),
+            "execution_id": execution_id,
+        }
+        if confidence_bps is not None:
+            worker_record["confidence_bps"] = int(confidence_bps)
+        if uncertainty_note is not None:
+            worker_record["uncertainty_note"] = uncertainty_note
+
+        envelope: dict[str, Any] = {"worker_record": worker_record}
+        if telemetry_attestation is not None:
+            envelope["telemetry_attestation"] = dict(telemetry_attestation)
+
+        url = f"{self.base_url}/v1/cognition/handoff"
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if self.bearer_token:
+            headers["Authorization"] = f"Bearer {self.bearer_token}"
+
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(envelope, sort_keys=True).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_secs) as resp:
+                raw_body = resp.read().decode("utf-8")
+                status = getattr(resp, "status", 200)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace").strip()
+            raise GovernanceError(f"Endpoint {url} retornou HTTP {exc.code}: {detail}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise GovernanceError(f"Endpoint {url} inacessível (fail-closed): {exc}") from exc
+
+        if status < 200 or status >= 300:
+            raise GovernanceError(f"Endpoint {url} retornou HTTP {status}: {raw_body}")
+
+        try:
+            parsed = json.loads(raw_body)
+        except Exception as exc:
+            raise GovernanceError(f"Resposta JSON inválida de {url}: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise GovernanceError(f"Resposta JSON de {url} não é um objeto.")
+        return parsed
 
 
 @dataclass(frozen=True)
@@ -554,7 +658,9 @@ def _verify_rsi_evidence_via_ipc(
     elif isinstance(bundle, Mapping):
         bundle_payload = dict(bundle)
     else:
-        raise GovernanceLeaseError("Pacote de evidências RSI deve ser um mapeamento JSON ou string.")
+        raise GovernanceLeaseError(
+            "Pacote de evidências RSI deve ser um mapeamento JSON ou string."
+        )
 
     payload: Dict[str, Any] = {
         "op": "verify_rsi_evidence",
@@ -721,13 +827,78 @@ class CognitionBridgeClient:
         *,
         external_goal: str | None = None,
     ) -> CognitiveDecision:
-        """Executa o worker cognitivo isolado em subprocesso sem credenciais nem sockets."""
+        """Consulta cognição via HTTP (`POST /v1/cognition/handoff`) quando `ARKHE_RUNTIME_URL`
+        estiver definido, ou via subprocesso legado `bridge_worker` em modo local."""
         normalized_telemetry = {
             "cpu_usage": float(telemetry.get("cpu_usage", 0.0)),
             "network_latency": float(telemetry.get("network_latency", 0.0)),
             "active_connections": float(telemetry.get("active_connections", 0.0)),
             "memory_usage": float(telemetry.get("memory_usage", 0.0)),
         }
+        if self.config.runtime_url:
+            return self._query_cognition_via_http(normalized_telemetry, external_goal)
+        return self._query_cognition_via_subprocess(normalized_telemetry, external_goal)
+
+    def _query_cognition_via_http(
+        self,
+        normalized_telemetry: dict[str, float],
+        external_goal: str | None,
+    ) -> CognitiveDecision:
+        """Entrega a proposta cognitiva ao `arkhe-runtime` via `POST /v1/cognition/handoff`
+        em modo fail-closed (sem fallback silencioso em caso de indisponibilidade)."""
+        assert self.config.runtime_url is not None
+        self._seq += 1
+        goal = external_goal or "MAINTAIN_STABILITY"
+        canonical_in = json.dumps(
+            {"telemetry": normalized_telemetry, "external_goal": goal},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        input_digest = blake3.blake3(b"AKG:QAGI:INPUT:v1\0" + canonical_in).hexdigest()
+        output_digest = blake3.blake3(
+            b"AKG:QAGI:PROPOSAL:v1\0" + input_digest.encode("utf-8")
+        ).hexdigest()
+        eval_ref = blake3.blake3(b"AKG:QAGI:EVAL:v1\0" + canonical_in).hexdigest()
+        rollback_ref = blake3.blake3(b"AKG:QAGI:ROLLBACK:v1\0" + canonical_in).hexdigest()
+        execution_id = f"{self.config.runtime_id}:handoff:{self._seq}"
+
+        http_client = CognitionHandoffHttpClient(
+            base_url=self.config.runtime_url,
+            bearer_token=self.config.runtime_token,
+            timeout_secs=self.config.wall_timeout_secs,
+        )
+        response = http_client.submit_handoff(
+            module_id=self.config.runtime_id,
+            module_version="0.1.0",
+            input_digest=input_digest,
+            output_digest=output_digest,
+            evidence_refs=[eval_ref, rollback_ref],
+            execution_id=execution_id,
+            confidence_bps=9000,
+            uncertainty_note=goal,
+        )
+        status = str(response.get("status", "")).strip().lower()
+        cpu = normalized_telemetry["cpu_usage"]
+        l4_gate_allowed = status == "admitted"
+        anchor = "NOMINAL_ACTIVE" if l4_gate_allowed else "CRITICAL_STRESS"
+        return CognitiveDecision(
+            anchor=anchor,
+            action="MAINTAIN_STEADY_STATE",
+            saturation=min(1.0, max(0.0, cpu / 100.0)),
+            goal=goal,
+            prediction_error=0.0,
+            horizon=1,
+            env_keys_seen=(),
+            fallback_used=False,
+            l4_gate_allowed=l4_gate_allowed,
+        )
+
+    def _query_cognition_via_subprocess(
+        self,
+        normalized_telemetry: dict[str, float],
+        external_goal: str | None,
+    ) -> CognitiveDecision:
+        """Executa o worker cognitivo isolado em subprocesso sem credenciais nem sockets."""
         payload = {
             "telemetry": normalized_telemetry,
             "external_goal": external_goal,
@@ -775,9 +946,7 @@ class CognitionBridgeClient:
                 raise ValueError("resposta IPC não é objeto JSON")
             l4_gate = data.get("l4_gate")
             l4_gate_allowed = (
-                bool(l4_gate.get("allowed", False))
-                if isinstance(l4_gate, Mapping)
-                else False
+                bool(l4_gate.get("allowed", False)) if isinstance(l4_gate, Mapping) else False
             )
             return CognitiveDecision(
                 anchor=str(data["anchor"]),
