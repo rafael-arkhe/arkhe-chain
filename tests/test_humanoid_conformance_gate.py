@@ -712,7 +712,7 @@ class KeylessOidcHumanoidConformanceTests(unittest.TestCase):
 
 class Wave1ReleaseBlockersTests(unittest.TestCase):
     @unittest.skipUnless(
-        _HAS_ARKHE_RUNTIME_GATE, "arkhe_metacognition_py PyO3 wheel não instalado neste ambiente"
+        _HAS_ARKHE_RUNTIME_GATE, "arkhe_native PyO3 wheel não instalado neste ambiente"
     )
     def test_mg6_metacognitive_gate_rejects_self_modification_and_freezes_thresholds(self) -> None:
         gate = MetacognitiveGate(
