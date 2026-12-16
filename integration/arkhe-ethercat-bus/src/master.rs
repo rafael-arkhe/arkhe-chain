@@ -6,9 +6,7 @@ use crate::actuators::{
     ActuatorMap, JointCommand, JointFeedback, JointId, SafetyViolation, DOF_COUNT, LOWER_DOF_COUNT,
     UPPER_DOF_COUNT,
 };
-use crate::barrier::{
-    BarrierError, BarrierSupervisor, ReconciliationRecord, SafeStopMode, WatchdogEscalationStage,
-};
+use crate::barrier::{BarrierError, BarrierSupervisor, ReconciliationRecord, SafeStopMode};
 use crate::cia402::{control_bits, Cia402State, RxPdo, TxPdo};
 use crate::ring::{
     GroupRingCycleReport, RedundantRingTransport, RingCycleReport, RingFaultEvent, RingHealth,
@@ -60,10 +58,6 @@ pub struct BusTelemetrySnapshot {
     /// Estágio atual do watchdog hierárquico (`NOMINAL`, `ACTIVE_STOP`, `GUIDED_FALLING`, `DE_ENERGIZED`).
     pub watchdog_stage: String,
     pub ring: RingCycleReport,
-    /// Relatório isolado do anel superior (`UpperBody`, 18 DOF, WKC 54).
-    pub upper_ring: RingCycleReport,
-    /// Relatório isolado do anel inferior (`LowerBody`, 15 DOF, WKC 45).
-    pub lower_ring: RingCycleReport,
     pub last_cycle_duration_ns: u64,
     pub max_jitter_ns: u64,
     pub joints: Vec<JointFeedback>,
@@ -190,8 +184,6 @@ pub struct EtherCatMaster<T: RedundantRingTransport> {
     watchdog_stage: WatchdogStage,
     external_watchdog_managed: bool,
     last_ring_report: RingCycleReport,
-    last_upper_report: RingCycleReport,
-    last_lower_report: RingCycleReport,
     last_cycle_duration_ns: u64,
     max_jitter_ns: u64,
     previous_ring_health: RingHealth,
@@ -255,26 +247,6 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
                 upper: GroupRingCycleReport::initial(crate::actuators::ActuatorGroup::UpperBody),
                 lower: GroupRingCycleReport::initial(crate::actuators::ActuatorGroup::LowerBody),
             },
-            last_upper_report: RingCycleReport {
-                cycle_seq: 0,
-                primary_wkc: 0,
-                secondary_wkc: 0,
-                reconciled_wkc: 0,
-                expected_wkc: UPPER_RING_WKC,
-                health: RingHealth::Healthy,
-                bidirectional_active: false,
-                dc_offset_ns: 0,
-            },
-            last_lower_report: RingCycleReport {
-                cycle_seq: 0,
-                primary_wkc: 0,
-                secondary_wkc: 0,
-                reconciled_wkc: 0,
-                expected_wkc: LOWER_RING_WKC,
-                health: RingHealth::Healthy,
-                bidirectional_active: false,
-                dc_offset_ns: 0,
-            },
             last_cycle_duration_ns: 0,
             max_jitter_ns: 0,
             previous_ring_health: RingHealth::Healthy,
@@ -335,70 +307,6 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
     /// Retorna o último relatório de ciclo do anel redundante.
     pub fn last_ring_report(&self) -> RingCycleReport {
         self.last_ring_report
-    }
-
-    /// Retorna o último relatório isolado do anel superior (`UpperBody`, 18 DOF).
-    pub fn last_upper_ring_report(&self) -> RingCycleReport {
-        self.last_upper_report
-    }
-
-    /// Retorna o último relatório isolado do anel inferior (`LowerBody`, 15 DOF).
-    pub fn last_lower_ring_report(&self) -> RingCycleReport {
-        self.last_lower_report
-    }
-
-    /// Retorna o estágio atual do watchdog hierárquico.
-    pub fn watchdog_stage(&self) -> WatchdogEscalationStage {
-        self.barrier.watchdog_stage()
-    }
-
-    /// Restaura o watchdog para `Nominal` ao receber heartbeat válido antes de `DeEnergized`.
-    pub fn reset_watchdog(&mut self) {
-        self.barrier.reset_watchdog_stage();
-    }
-
-    /// Avalia a escalada hierárquica do watchdog (`10 ms` -> `ActiveStop`,
-    /// `500 ms` -> `GuidedFalling`, `2000 ms` ou postura estável -> `DeEnergized`).
-    pub fn evaluate_watchdog_escalation(
-        &mut self,
-        elapsed_ms: u64,
-        stable_posture_confirmed: bool,
-    ) -> WatchdogEscalationStage {
-        let stage = WatchdogEscalationStage::from_elapsed_ms(elapsed_ms, stable_posture_confirmed);
-        self.apply_watchdog_stage(stage)
-    }
-
-    /// Avalia a escalada hierárquica do watchdog com limiares explícitos (em ms).
-    pub fn evaluate_watchdog_with_thresholds(
-        &mut self,
-        elapsed_ms: u64,
-        stable_posture_confirmed: bool,
-        active_stop_ms: u64,
-        guided_falling_ms: u64,
-        de_energized_ms: u64,
-    ) -> WatchdogEscalationStage {
-        let stage = WatchdogEscalationStage::from_elapsed_with_thresholds(
-            elapsed_ms,
-            stable_posture_confirmed,
-            active_stop_ms,
-            guided_falling_ms,
-            de_energized_ms,
-        );
-        self.apply_watchdog_stage(stage)
-    }
-
-    fn apply_watchdog_stage(&mut self, stage: WatchdogEscalationStage) -> WatchdogEscalationStage {
-        self.barrier.update_watchdog_stage(stage);
-        let effective = self.barrier.watchdog_stage();
-        if effective == WatchdogEscalationStage::DeEnergized && self.barrier.is_energize_permitted()
-        {
-            self.trigger_barrier_preemption(
-                "client-watchdog-timeout",
-                SafeStopMode::SafeTorqueOff,
-                "watchdog hierárquico atingiu DeEnergized (2000 ms ou postura estável); acionando STO",
-            );
-        }
-        effective
     }
 
     /// Retorna o maior jitter medido no laço PDO em nanossegundos.
@@ -529,16 +437,12 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
         }
 
         let permitted = self.energized && self.barrier.is_energize_permitted();
-        let watchdog_stage = self.barrier.watchdog_stage();
-        let torque_scale = watchdog_stage.torque_scale();
-        let velocity_scale = watchdog_stage.velocity_scale();
 
-        // Monta os 33 quadros RxPDO no buffer pré-alocado aplicando o perfil do watchdog hierárquico.
+        // Monta os 33 quadros RxPDO no buffer pré-alocado.
         for i in 0..DOF_COUNT {
             let cmd = self.target_commands[i];
             let current_state = self.feedback[i].state;
-            let controlword = if permitted && watchdog_stage != WatchdogEscalationStage::DeEnergized
-            {
+            let controlword = if permitted {
                 current_state.next_controlword_toward_operational()
             } else if current_state == Cia402State::OperationEnabled {
                 self.safe_stop_mode.controlword()
@@ -547,35 +451,12 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
             };
 
             self.rx_pdo_frame[i] = if permitted && current_state == Cia402State::OperationEnabled {
-                match watchdog_stage {
-                    WatchdogEscalationStage::Nominal => RxPdo {
-                        controlword,
-                        target_position_rad: cmd.target_position_rad,
-                        target_velocity_rad_s: cmd.target_velocity_rad_s,
-                        target_torque_nm: cmd.target_torque_nm,
-                        mode_of_operation: cmd.mode as i8,
-                    },
-                    WatchdogEscalationStage::ActiveStop => RxPdo {
-                        controlword,
-                        target_position_rad: self.feedback[i].position_rad,
-                        target_velocity_rad_s: cmd.target_velocity_rad_s * velocity_scale,
-                        target_torque_nm: cmd.target_torque_nm * torque_scale,
-                        mode_of_operation: cmd.mode as i8,
-                    },
-                    WatchdogEscalationStage::GuidedFalling => RxPdo {
-                        controlword,
-                        target_position_rad: self.feedback[i].position_rad,
-                        target_velocity_rad_s: cmd.target_velocity_rad_s * velocity_scale,
-                        target_torque_nm: cmd.target_torque_nm * torque_scale,
-                        mode_of_operation: cmd.mode as i8,
-                    },
-                    WatchdogEscalationStage::DeEnergized => RxPdo {
-                        controlword: control_bits::CMD_DISABLE_VOLTAGE_STO,
-                        target_position_rad: self.feedback[i].position_rad,
-                        target_velocity_rad_s: 0.0,
-                        target_torque_nm: 0.0,
-                        mode_of_operation: cmd.mode as i8,
-                    },
+                RxPdo {
+                    controlword,
+                    target_position_rad: cmd.target_position_rad,
+                    target_velocity_rad_s: cmd.target_velocity_rad_s,
+                    target_torque_nm: cmd.target_torque_nm,
+                    mode_of_operation: cmd.mode as i8,
                 }
             } else {
                 RxPdo {
@@ -588,15 +469,12 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
             };
         }
 
-        // Troca simultânea nos dois anéis redundantes independentes (`UpperBody` 18 DOF + `LowerBody` 15 DOF).
-        let dual_report = self.transport.exchange_dual_ring_report(
+        // Troca simultânea nas portas primária e secundária com reconciliação WKC.
+        let report = self.transport.exchange_pdo_ring(
             self.cycle_seq,
             &self.rx_pdo_frame,
             &mut self.tx_pdo_frame,
         );
-        self.last_upper_report = dual_report.upper;
-        self.last_lower_report = dual_report.lower;
-        let report = dual_report.aggregate();
 
         // Decodifica telemetria nos buffers pré-alocados e valida limites térmicos/torque.
         let mut thermal_or_torque_violation: Option<SafetyViolation> = None;
@@ -722,8 +600,6 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
             hardware_connected: self.hardware_connected,
             watchdog_stage: self.watchdog_stage.as_str().to_string(),
             ring: self.last_ring_report,
-            upper_ring: self.last_upper_report,
-            lower_ring: self.last_lower_report,
             last_cycle_duration_ns: self.last_cycle_duration_ns,
             max_jitter_ns: self.max_jitter_ns,
             joints: self.feedback.to_vec(),

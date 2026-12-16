@@ -10,12 +10,13 @@ use arkhe_barrier::preempt::Preemption;
 use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, QUALIFICATION_VECTORS};
 #[cfg(feature = "dev-sim")]
 use arkhe_ethercat_bus::{
-    coe_index, reconcile_dual_group_ring_cycle, reconcile_group_ring_cycle, ActuatorGroup,
-    ActuatorMap, Cia402State, EtherCatMaster, InMemoryRedundantRing, JointCommand, JointId,
-    MasterError, OperationMode, RingHealth, SafeStopMode, SafetyViolation, SdoAddress, SdoError,
-    SdoOperation, SdoRequest, SdoValue, StationAliasTable, TransportMode, DOF_COUNT,
-    EXPECTED_LOWER_WKC, EXPECTED_RING_WKC, EXPECTED_UPPER_WKC, LOWER_DOF_COUNT,
-    MAX_JITTER_BUDGET_NS, UPPER_DOF_COUNT, WKC_PER_SLAVE,
+    coe_index, reconcile_dual_group_ring_cycle, reconcile_group_ring_cycle,
+    validate_domain_station_aliases, ActuatorGroup, ActuatorMap, Cia402State, EtherCatMaster,
+    InMemoryRedundantRing, JointCommand, JointId, MasterError, OperationMode, RingDomain,
+    RingHealth, RxPdo, SafeStopMode, SafetyViolation, SdoAddress, SdoError, SdoOperation,
+    SdoRequest, SdoValue, StationAliasTable, TransportMode, TxPdo, DOF_COUNT, EXPECTED_LOWER_WKC,
+    EXPECTED_RING_WKC, EXPECTED_UPPER_WKC, LOWER_DOF_COUNT, LOWER_RING_WKC, MAX_JITTER_BUDGET_NS,
+    UPPER_DOF_COUNT, UPPER_RING_WKC, WKC_PER_SLAVE,
 };
 use arkhe_ethercat_bus::{
     EtherCrabHardwareConfig, EtherCrabRedundantRing, EtherCrabTransportError,
