@@ -138,6 +138,41 @@ def verify_against_baseline(run_a: str, run_b: str, baseline: dict) -> list[str]
             f"calibration: ECE regression {max_ece} > max {cal_req['max_expected_calibration_error_bps']}"
         )
 
+    acal_bounds = baseline.get("acal_bounds")
+    if isinstance(acal_bounds, dict):
+        min_seeds = int(acal_bounds.get("min_seed_count", 20))
+        max_p = float(acal_bounds.get("max_p_value_upper_bound", 0.05))
+        allowed_tau = set(
+            acal_bounds.get(
+                "allowed_tau_labels",
+                ["CONFIRMADO", "REPORTADO", "DERIVADO", "HIPÓTESE", "NÃO ENCONTRADO"],
+            )
+        )
+        acal_cases = [c for c in cases if c.get("domain") == "acal_ablation"]
+        if not acal_cases:
+            errors.append("acal_ablation: no cases found in benchmark output")
+        for case in acal_cases:
+            cid = case.get("case_id", "<unknown>")
+            details = case.get("details") or {}
+            seed_count = int(details.get("seed_count", 0))
+            if seed_count < min_seeds:
+                errors.append(f"acal_ablation {cid}: seed_count {seed_count} < min {min_seeds}")
+            p_val = details.get("p_value_upper_bound")
+            if p_val is None or float(p_val) >= max_p:
+                errors.append(f"acal_ablation {cid}: p_value_upper_bound {p_val} >= max {max_p}")
+            tau_status = details.get("tau_status")
+            if tau_status not in allowed_tau:
+                errors.append(f"acal_ablation {cid}: invalid tau_status {tau_status!r}")
+            criteria_tau = details.get("criteria_tau_status")
+            if criteria_tau is not None and criteria_tau not in allowed_tau:
+                errors.append(
+                    f"acal_ablation {cid}: invalid criteria_tau_status {criteria_tau!r}"
+                )
+            serialized = json.dumps(details, ensure_ascii=False).lower()
+            for forbidden in ("iit", "phi_iit", "phenomenal consciousness", "subjective experience"):
+                if forbidden in serialized:
+                    errors.append(f"acal_ablation {cid}: forbidden claim token {forbidden!r}")
+
     return errors
 
 

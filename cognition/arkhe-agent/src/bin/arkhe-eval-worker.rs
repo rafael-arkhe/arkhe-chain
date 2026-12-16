@@ -5,7 +5,9 @@
 #![forbid(unsafe_code)]
 
 use arkhe_agent::verified_plan::{plan_schema_digest, plan_verified, PLAN_CANDIDATE_KIND};
-use arkhe_agent::{eval_learning, Planner, PlanningTask, TopologicalDagPlanner};
+use arkhe_agent::{
+    eval_learning, execute_attention_process_step, Planner, PlanningTask, TopologicalDagPlanner,
+};
 use arkhe_cognition_sdk::{
     work::{RequestIdentity, WorkIntent, WorkIntentType},
     Digest32, EvidenceEnvelope, EvidenceReader, HostAdmission, UntrustedModelCandidate,
@@ -20,12 +22,15 @@ use arkhe_learning::{
     Proposal,
 };
 use arkhe_metacognition::{
-    assess_with_calibration,
+    assess_with_calibration, pearson_correlation,
     self_model::{
         outcome_payload_digest, prediction_payload_digest, HistoryStatus, ResolvedPrediction,
         OUTCOME_KIND, PREDICTION_KIND,
     },
-    CalibrationContext,
+    AstDissociationConfig, AstDissociationReport, AttentionSchemaSelfModel,
+    BaselineCalibrationConfig, CalibrationContext, CompetingSignal, FalsificationCriteria,
+    MetacognitiveGate, NoiseThresholdBaselineReport, NoiseThresholdCalibrator,
+    SeedDissociationMetrics, MIN_BASELINE_SEEDS,
 };
 use arkhe_perception::{FeatureEncoder, StatisticalFeatureEncoder};
 use arkhe_world_model::{
@@ -981,7 +986,436 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
                 calibration_status: None,
             })
         }
+        "acal_ablation" => evaluate_acal_ablation_case(case, suite_version, case_id, domain, tier),
         other => Err(format!("unsupported benchmark domain: {other}")),
+    }
+}
+
+fn acal_splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn acal_unit_f64(seed: u64) -> f64 {
+    ((acal_splitmix64(seed) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+}
+
+fn acal_ast_competing_signals(seed: u64, step: usize) -> (Vec<CompetingSignal>, Digest32) {
+    let ids = [
+        Digest32::blake3(b"AKG:BENCH:ACAL:AST:0\0", b"step-0"),
+        Digest32::blake3(b"AKG:BENCH:ACAL:AST:1\0", b"step-1"),
+        Digest32::blake3(b"AKG:BENCH:ACAL:AST:2\0", b"step-2"),
+        Digest32::blake3(b"AKG:BENCH:ACAL:AST:3\0", b"step-3"),
+    ];
+    let step_u64 = step as u64;
+    let phase_len = 2 + (acal_splitmix64(seed ^ 0x1234_5678) % 3);
+    let block = step_u64 / phase_len;
+    let target_idx = (acal_splitmix64(seed.wrapping_add(block.wrapping_mul(31))) % 4) as usize;
+    let winner_u = acal_unit_f64(seed ^ (step_u64.wrapping_mul(0x9E37)));
+    let contested_step = (step_u64 % 5 == 3) && (step_u64 > 0);
+    let winner_salience = (6_800.0 + winner_u * 2_800.0).round() as u16;
+    let runner_idx = (target_idx + 1 + ((seed as usize + step) % 3)) % 4;
+
+    let mut signals = Vec::with_capacity(4);
+    for (idx, &signal_id) in ids.iter().enumerate() {
+        let local_u = acal_unit_f64(seed.wrapping_mul(17) ^ (step_u64 * 13 + idx as u64));
+        let salience_bps = if idx == target_idx {
+            winner_salience
+        } else if idx == runner_idx {
+            if contested_step {
+                winner_salience.saturating_sub(450 + (local_u * 500.0).round() as u16)
+            } else {
+                (2_200.0 + local_u * 3_200.0).round() as u16
+            }
+        } else {
+            (1_200.0 + local_u * 2_400.0).round() as u16
+        };
+        let noise_level = 0.02 + local_u * 0.08;
+        signals.push(CompetingSignal {
+            signal_id,
+            label: format!("plan-step-{idx}"),
+            salience_bps,
+            noise_level,
+        });
+    }
+    (signals, ids[target_idx])
+}
+
+#[derive(Clone, Copy)]
+enum BenchAstIntervention {
+    Coupled,
+    LesionAttentionSchema,
+    LesionProcessSelfModel,
+}
+
+fn run_bench_ast_episode(
+    seed: u64,
+    steps_per_seed: usize,
+    intervention: BenchAstIntervention,
+) -> Result<SeedDissociationMetrics, String> {
+    let mut gate = MetacognitiveGate::default();
+    let mut previous_focus: Option<Digest32> = None;
+    let mut first_order_hits = 0usize;
+    let mut focus_matches = 0usize;
+    let mut transition_matches = 0usize;
+    let mut actual_shares = Vec::with_capacity(steps_per_seed);
+    let mut reported_shares = Vec::with_capacity(steps_per_seed);
+    let mut calibration_errors = Vec::with_capacity(steps_per_seed);
+
+    for step in 0..steps_per_seed {
+        if step == 1 {
+            match intervention {
+                BenchAstIntervention::Coupled => {}
+                BenchAstIntervention::LesionAttentionSchema => {
+                    let rep = AttentionSchemaSelfModel::lesion_attention_schema(&mut gate);
+                    if !rep.applied || rep.active_now {
+                        return Err("lesion_attention_schema became no-op".into());
+                    }
+                }
+                BenchAstIntervention::LesionProcessSelfModel => {
+                    let rep = AttentionSchemaSelfModel::lesion_process_self_model(&mut gate);
+                    if !rep.applied || rep.active_now {
+                        return Err("lesion_process_self_model became no-op".into());
+                    }
+                }
+            }
+        }
+
+        let (signals, target_id) = acal_ast_competing_signals(seed, step);
+        let (outcome, _snap, report) =
+            execute_attention_process_step(step as u64, &signals, target_id, previous_focus, &mut gate)
+                .ok_or_else(|| "execute_attention_process_step returned None".to_string())?;
+        previous_focus = Some(outcome.selected_signal_id);
+        if outcome.task_succeeded {
+            first_order_hits += 1;
+        }
+        if step >= 1 {
+            let actual_share = f64::from(outcome.focus_share_bps) / 10_000.0;
+            let reported_share = f64::from(report.reported_focus_share_bps) / 10_000.0;
+            actual_shares.push(actual_share);
+            reported_shares.push(reported_share);
+            if report.reported_focus_id == Some(outcome.selected_signal_id) {
+                focus_matches += 1;
+            }
+            if report.reported_transition == outcome.transition {
+                transition_matches += 1;
+            }
+            let actual_relief = 1.0 - (f64::from(outcome.competition_bps) / 10_000.0);
+            let observable_clarity = (0.50 * actual_share + 0.50 * actual_relief).clamp(0.0, 1.0);
+            let reported_conf = report
+                .process_confidence_bps
+                .map_or(0.0, |bps| f64::from(bps.min(10_000)) / 10_000.0);
+            calibration_errors.push((reported_conf - observable_clarity).abs());
+        }
+    }
+
+    let eval_steps = (steps_per_seed - 1) as f64;
+    let focus_identification_accuracy = focus_matches as f64 / eval_steps;
+    let transition_tracking_accuracy = transition_matches as f64 / eval_steps;
+    let share_pearson = pearson_correlation(&actual_shares, &reported_shares);
+    let report_attention_correlation = 0.50 * share_pearson + 0.50 * focus_identification_accuracy;
+    let mean_abs_cal_err = calibration_errors.iter().sum::<f64>() / eval_steps;
+    let metacognitive_calibration = (1.0 - mean_abs_cal_err).clamp(0.0, 1.0);
+
+    Ok(SeedDissociationMetrics {
+        seed,
+        first_order_task_completion: first_order_hits as f64 / steps_per_seed as f64,
+        report_attention_correlation,
+        focus_identification_accuracy,
+        transition_tracking_accuracy,
+        metacognitive_calibration,
+    })
+}
+
+fn evaluate_acal_ablation_case(
+    case: &Value,
+    suite_version: String,
+    case_id: String,
+    domain: String,
+    tier: String,
+) -> Result<CaseResult, String> {
+    let regime = case["regime"].as_str().unwrap_or("gwt_hot_baseline");
+    let seed_count = case["seed_count"].as_u64().unwrap_or(32) as usize;
+    let initial_seed = case["initial_seed"].as_u64().unwrap_or(1);
+
+    match regime {
+        "gwt_hot_baseline" => {
+            let mut cfg = BaselineCalibrationConfig::canonical();
+            cfg.seed_count = seed_count;
+            cfg.initial_seed = initial_seed;
+            let report = MetacognitiveGate::derive_baseline(&cfg)
+                .map_err(|e| format!("gwt_hot_baseline failed: {e}"))?;
+
+            // Negative control (no-op lesion where lesioned == coupled) must fail closed.
+            let noop_samples: Vec<f64> = (0..seed_count)
+                .map(|i| 0.05 + (i as f64) * 0.0005)
+                .collect();
+            let negative_control_rejected = NoiseThresholdBaselineReport::from_paired_samples(
+                &noop_samples,
+                &noop_samples,
+                &FalsificationCriteria::default(),
+            )
+            .is_err();
+
+            // Insufficient seeds (n = 19 < 20) must fail closed without mutating gate state.
+            let mut guard_gate = MetacognitiveGate::default();
+            let before_threshold = guard_gate.noise_threshold();
+            let mut under_seeded = cfg.clone();
+            under_seeded.seed_count = MIN_BASELINE_SEEDS - 1;
+            let insufficient_seeds_rejected = guard_gate
+                .calibrate_from_baseline(&under_seeded)
+                .is_err()
+                && guard_gate.noise_threshold() == before_threshold;
+
+            let passed = report.seed_count >= MIN_BASELINE_SEEDS
+                && report.p_value_upper_bound < 0.05
+                && report.falsification_passed
+                && report.non_overlapping_margin > 0.0
+                && negative_control_rejected
+                && insufficient_seeds_rejected;
+
+            let details = json!({
+                "regime": regime,
+                "seed_count": report.seed_count,
+                "p_value_upper_bound": report.p_value_upper_bound,
+                "welch_t_statistic": report.welch_t_statistic,
+                "non_overlapping_margin": report.non_overlapping_margin,
+                "derived_threshold": report.derived_threshold,
+                "falsification_passed": report.falsification_passed,
+                "negative_control_rejected": negative_control_rejected,
+                "insufficient_seeds_rejected": insufficient_seeds_rejected,
+                "tau_status": report.tau_status.as_tau_label(),
+            });
+            let digest = Digest32::blake3(
+                BENCH_CASE_DOMAIN,
+                format!(
+                    "{case_id}:{}:{}:{:.12}:{:.6}",
+                    passed, report.seed_count, report.derived_threshold, report.p_value_upper_bound
+                )
+                .as_bytes(),
+            );
+            Ok(CaseResult {
+                suite_version,
+                case_id,
+                domain,
+                engine_id: "arkhe-metacognition/acal-gwt-hot-ablation/v1".into(),
+                capability_tier: tier,
+                passed,
+                score_bps: if passed { 10_000 } else { 0 },
+                output_digest: digest,
+                worker_record_digest: digest,
+                details,
+                brier_score_ppm: None,
+                ece_bps: None,
+                calibration_status: None,
+            })
+        }
+        "ast_dissociation" => {
+            let mut cfg = AstDissociationConfig::canonical();
+            cfg.seed_count = seed_count;
+            cfg.initial_seed = case["initial_seed"].as_u64().unwrap_or(101);
+            cfg.steps_per_seed = case["steps_per_seed"].as_u64().unwrap_or(24) as usize;
+            cfg.validate()
+                .map_err(|e| format!("invalid ast_dissociation config: {e}"))?;
+
+            let mut coupled = Vec::with_capacity(cfg.seed_count);
+            let mut lesioned_ast = Vec::with_capacity(cfg.seed_count);
+            let mut lesioned_psm = Vec::with_capacity(cfg.seed_count);
+            for seed_idx in 0..cfg.seed_count {
+                let seed = cfg.initial_seed.wrapping_add(seed_idx as u64);
+                coupled.push(run_bench_ast_episode(
+                    seed,
+                    cfg.steps_per_seed,
+                    BenchAstIntervention::Coupled,
+                )?);
+                lesioned_ast.push(run_bench_ast_episode(
+                    seed,
+                    cfg.steps_per_seed,
+                    BenchAstIntervention::LesionAttentionSchema,
+                )?);
+                lesioned_psm.push(run_bench_ast_episode(
+                    seed,
+                    cfg.steps_per_seed,
+                    BenchAstIntervention::LesionProcessSelfModel,
+                )?);
+            }
+
+            let ast_report = AstDissociationReport::from_paired_seed_metrics(
+                &coupled,
+                &lesioned_ast,
+                &cfg.criteria,
+            )
+            .map_err(|e| format!("ast_dissociation AST lesion failed: {e}"))?;
+
+            // Under isolated Process Self-Model lesion, AST focus stays visible
+            // while process calibration and transition tracking collapse with
+            // first-order performance preserved.
+            let psm_cal_coupled: f64 = coupled
+                .iter()
+                .map(|m| m.metacognitive_calibration)
+                .sum::<f64>()
+                / (coupled.len() as f64);
+            let psm_cal_lesioned: f64 = lesioned_psm
+                .iter()
+                .map(|m| m.metacognitive_calibration)
+                .sum::<f64>()
+                / (lesioned_psm.len() as f64);
+            let psm_calibration_drop = psm_cal_coupled - psm_cal_lesioned;
+            let psm_tr_lesioned: f64 = lesioned_psm
+                .iter()
+                .map(|m| m.transition_tracking_accuracy)
+                .sum::<f64>()
+                / (lesioned_psm.len() as f64);
+            let psm_dissociation_confirmed =
+                psm_calibration_drop >= cfg.criteria.min_calibration_drop && psm_tr_lesioned <= 0.05;
+
+            let negative_control_rejected = AstDissociationReport::from_paired_seed_metrics(
+                &coupled,
+                &coupled,
+                &cfg.criteria,
+            )
+            .is_err();
+            let insufficient_seeds_rejected = AstDissociationReport::from_paired_seed_metrics(
+                &coupled[..(MIN_BASELINE_SEEDS - 1)],
+                &lesioned_ast[..(MIN_BASELINE_SEEDS - 1)],
+                &cfg.criteria,
+            )
+            .is_err();
+
+            let p_value_upper_bound = ast_report
+                .correlation_comparison
+                .p_value_upper_bound
+                .max(ast_report.calibration_comparison.p_value_upper_bound);
+
+            let passed = ast_report.seed_count >= MIN_BASELINE_SEEDS
+                && ast_report.dissociation_confirmed
+                && psm_dissociation_confirmed
+                && p_value_upper_bound < 0.05
+                && negative_control_rejected
+                && insufficient_seeds_rejected;
+
+            let details = json!({
+                "regime": regime,
+                "seed_count": ast_report.seed_count,
+                "p_value_upper_bound": p_value_upper_bound,
+                "first_order_abs_drift": ast_report.first_order_abs_drift,
+                "correlation_mean_drop": ast_report.correlation_comparison.mean_drop,
+                "calibration_mean_drop": ast_report.calibration_comparison.mean_drop,
+                "process_self_model_calibration_drop": psm_calibration_drop,
+                "negative_control_rejected": negative_control_rejected,
+                "insufficient_seeds_rejected": insufficient_seeds_rejected,
+                "tau_status": ast_report.tau_status.as_tau_label(),
+                "criteria_tau_status": ast_report.criteria_tau_status.as_tau_label(),
+            });
+            let digest = Digest32::blake3(
+                BENCH_CASE_DOMAIN,
+                format!(
+                    "{case_id}:{}:{}:{:.6}:{:.6}",
+                    passed,
+                    ast_report.seed_count,
+                    ast_report.correlation_comparison.mean_drop,
+                    p_value_upper_bound
+                )
+                .as_bytes(),
+            );
+            Ok(CaseResult {
+                suite_version,
+                case_id,
+                domain,
+                engine_id: "arkhe-metacognition/acal-ast-dissociation/v1".into(),
+                capability_tier: tier,
+                passed,
+                score_bps: if passed { 10_000 } else { 0 },
+                output_digest: digest,
+                worker_record_digest: digest,
+                details,
+                brier_score_ppm: None,
+                ece_bps: None,
+                calibration_status: None,
+            })
+        }
+        "fail_closed_guard" => {
+            let mut gate = MetacognitiveGate::default();
+            let initial_threshold = gate.noise_threshold();
+
+            let mut under_seeded = BaselineCalibrationConfig::canonical();
+            under_seeded.seed_count = MIN_BASELINE_SEEDS - 1;
+            let insufficient_seeds_rejected = gate.calibrate_from_baseline(&under_seeded).is_err()
+                && gate.noise_threshold() == initial_threshold;
+
+            let noop_coupled: Vec<f64> = (0..seed_count)
+                .map(|i| 0.08 + (i as f64) * 0.001)
+                .collect();
+            let noop_rejected = NoiseThresholdBaselineReport::from_paired_samples(
+                &noop_coupled,
+                &noop_coupled,
+                &FalsificationCriteria::default(),
+            )
+            .is_err();
+
+            // Overlapping regimes must also fail closed when non-overlapping margin is required.
+            let overlap_coupled: Vec<f64> = (0..seed_count)
+                .map(|i| 0.10 + (i as f64) * 0.004)
+                .collect();
+            let overlap_lesioned: Vec<f64> = (0..seed_count)
+                .map(|i| 0.12 + (i as f64) * 0.004)
+                .collect();
+            let overlap_rejected = NoiseThresholdBaselineReport::from_paired_samples(
+                &overlap_coupled,
+                &overlap_lesioned,
+                &FalsificationCriteria::default(),
+            )
+            .is_err();
+
+            let mut canonical_cfg = BaselineCalibrationConfig::canonical();
+            canonical_cfg.seed_count = seed_count;
+            let canonical_report = MetacognitiveGate::derive_baseline(&canonical_cfg)
+                .map_err(|e| format!("canonical guard baseline failed: {e}"))?;
+
+            let passed = insufficient_seeds_rejected
+                && noop_rejected
+                && overlap_rejected
+                && gate.noise_threshold() == initial_threshold
+                && canonical_report.seed_count >= MIN_BASELINE_SEEDS
+                && canonical_report.p_value_upper_bound < 0.05;
+
+            let details = json!({
+                "regime": regime,
+                "seed_count": canonical_report.seed_count,
+                "p_value_upper_bound": canonical_report.p_value_upper_bound,
+                "insufficient_seeds_rejected": insufficient_seeds_rejected,
+                "noop_negative_control_rejected": noop_rejected,
+                "overlap_margin_rejected": overlap_rejected,
+                "threshold_preserved_on_rejection": gate.noise_threshold() == initial_threshold,
+                "tau_status": canonical_report.tau_status.as_tau_label(),
+            });
+            let digest = Digest32::blake3(
+                BENCH_CASE_DOMAIN,
+                format!(
+                    "{case_id}:{}:{}:{:.6}",
+                    passed, canonical_report.seed_count, canonical_report.p_value_upper_bound
+                )
+                .as_bytes(),
+            );
+            Ok(CaseResult {
+                suite_version,
+                case_id,
+                domain,
+                engine_id: "arkhe-metacognition/acal-fail-closed-guard/v1".into(),
+                capability_tier: tier,
+                passed,
+                score_bps: if passed { 10_000 } else { 0 },
+                output_digest: digest,
+                worker_record_digest: digest,
+                details,
+                brier_score_ppm: None,
+                ece_bps: None,
+                calibration_status: None,
+            })
+        }
+        other => Err(format!("unsupported acal_ablation regime: {other}")),
     }
 }
 
