@@ -2,7 +2,6 @@ import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
 import { ReportExportView } from './report-export-view';
 import { PipelineService } from '../services/pipeline.service';
-import { provideMelodicLabIcons } from '../icons/melodic-lab-icons';
 
 describe('ReportExportView', () => {
   afterEach(() => {
@@ -133,11 +132,26 @@ describe('ReportExportView', () => {
     expect(fixture.componentInstance.historyError()).toBe(true);
 
     const el = fixture.nativeElement as HTMLElement;
-    const alertEl = el.querySelector<HTMLElement>('[role="alert"]');
+    const alertEl = el.querySelector<HTMLElement>('app-async-status-banner [role="alert"]');
     expect(alertEl).toBeTruthy();
     expect(alertEl?.textContent).toContain('Histórico indisponível. Verifique o servidor.');
-    expect(alertEl?.classList.contains('text-rose-400')).toBe(true);
     expect(el.querySelector('[data-testid="report-history-empty"]')).toBeNull();
+
+    const retryBtn = Array.from(alertEl?.querySelectorAll('button') ?? []).find((b) =>
+      b.textContent?.includes('Tentar novamente'),
+    );
+    expect(retryBtn).toBeTruthy();
+    retryBtn!.click();
+    await vi.waitFor(() => {
+      expect(fixture.componentInstance.history()).toEqual(recoveredEntries);
+    });
+    fixture.detectChanges();
+
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(fixture.componentInstance.historyError()).toBe(false);
+    expect(fixture.componentInstance.status()).toBe('Histórico atualizado.');
+    expect(el.textContent).toContain('Recuperado do Servidor');
+    expect(el.querySelector('app-async-status-banner [role="alert"]')).toBeNull();
   });
 
   it('renders empty-state guidance when /api/reports returns an empty list without error', async () => {
@@ -252,6 +266,11 @@ describe('ReportExportView', () => {
     fixture.detectChanges();
 
     const el = fixture.nativeElement as HTMLElement;
+    const hashTable = el.querySelector<HTMLElement>('[data-testid="provenance-hash-table"]');
+    expect(hashTable).toBeTruthy();
+    const tableText = hashTable?.textContent ?? '';
+    expect(tableText.split(shaA).length - 1).toBe(1);
+    expect(tableText.split(shaB).length - 1).toBe(1);
     expect(el.textContent).toContain(shaA);
     expect(el.textContent).toContain(shaB);
 
@@ -267,6 +286,8 @@ describe('ReportExportView', () => {
     expect(pipelineCli).not.toContain('--year-b');
 
     expect(preflightCli).toContain('--audio-a "data/tema_a.wav"');
+    expect(preflightCli).toContain('--audio-b "data/tema_b.wav"');
+    expect(preflightCli).not.toContain('_null.wav');
     expect(preflightCli).not.toContain('1972');
   });
 });

@@ -141,7 +141,9 @@ describe('ReportExportStore', () => {
     const second = store.saveReport();
     expect(store.busy()).toBe(true);
     await second;
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
 
     resolvePost(new Response(null, { status: 503 }));
     await first;

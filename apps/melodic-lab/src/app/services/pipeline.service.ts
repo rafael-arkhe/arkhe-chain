@@ -54,7 +54,7 @@ export class PipelineService {
   readonly isCustomSession = signal<boolean>(false);
   readonly activeTargetA = signal<TargetMetadata>(this.presets()[0].targetA);
   readonly activeTargetB = signal<TargetMetadata>(this.presets()[0].targetB);
-  readonly activeClapCosine = signal<number | null>(this.presets()[0].clapCosine);
+  readonly activeClapCosine = signal<number>(this.presets()[0].clapCosine);
 
   // Pipeline stage execution controls
   readonly activeStage = signal<number>(5); // 1 to 5
@@ -253,7 +253,7 @@ export class PipelineService {
     this.activeScriptSha256.set('');
     this.activeIdentityStatus.set('not_run_custom_manual');
     this.activeClapAvailable.set(false);
-    this.activeClapCosine.set(null);
+    this.activeClapCosine.set(0);
     this.activeManifestVersions.set({});
     this.activeClapPipelineVersion.set('not_run');
 
@@ -327,7 +327,7 @@ export class PipelineService {
     this.activeIdentityStatus.set(report.identity_stage?.status || 'skipped');
     this.activeClapAvailable.set(Boolean(report.similarity?.clap_available));
     this.activeClapCosine.set(
-      typeof report.similarity?.clap_cosine === 'number' ? report.similarity.clap_cosine : null,
+      typeof report.similarity?.clap_cosine === 'number' ? report.similarity.clap_cosine : 0,
     );
     this.activeManifestVersions.set(report.manifest?.versions || {});
     this.activeClapPipelineVersion.set(report.manifest?.clap_pipeline_version || 'unavailable');
@@ -672,6 +672,13 @@ export class PipelineService {
     const midiShaB = sourceB === 'uploaded_midi' || isServerUpload ? b.midiSha256 : '';
     const hasUploadedMidi = sourceA === 'uploaded_midi' || sourceB === 'uploaded_midi';
 
+    const hasUpload =
+      a.inputMode === 'audio' ||
+      a.inputMode === 'midi' ||
+      b.inputMode === 'audio' ||
+      b.inputMode === 'midi' ||
+      hasUploadedMidi;
+
     const timestamp = new Date().toISOString();
 
     const report: PipelineReport = {
@@ -680,7 +687,9 @@ export class PipelineService {
         status: isServerUpload
           ? this.activeIdentityStatus()
           : isCustom
-            ? 'not_run_custom_session'
+            ? hasUpload
+              ? 'not_run_custom_upload'
+              : 'not_run_custom_notes'
             : 'not_run_preset_metadata',
       },
       target_a: {
@@ -688,9 +697,9 @@ export class PipelineService {
         artist: a.artist,
         year: isCustom ? null : a.year,
         mbid: isCustom ? null : a.recording.mbid,
-        isrcs: isCustom ? [] : a.recording.isrcs,
-        iswcs: isCustom ? [] : a.recording.iswcs,
-        composers: isCustom ? [] : a.recording.composers,
+        isrcs: isCustom ? null : a.recording.isrcs,
+        iswcs: isCustom ? null : a.recording.iswcs,
+        composers: isCustom ? null : a.recording.composers,
         deezer: isCustom ? null : a.deezer,
         acoustid_gate: isServerUpload ? a.acoustid.gate_passed : false,
         acrcloud: isServerUpload ? a.acrcloud : null,
@@ -701,9 +710,9 @@ export class PipelineService {
         artist: b.artist,
         year: isCustom ? null : b.year,
         mbid: isCustom ? null : b.recording.mbid,
-        isrcs: isCustom ? [] : b.recording.isrcs,
-        iswcs: isCustom ? [] : b.recording.iswcs,
-        composers: isCustom ? [] : b.recording.composers,
+        isrcs: isCustom ? null : b.recording.isrcs,
+        iswcs: isCustom ? null : b.recording.iswcs,
+        composers: isCustom ? null : b.recording.composers,
         deezer: isCustom ? null : b.deezer,
         acoustid_gate: isServerUpload ? b.acoustid.gate_passed : false,
         acrcloud: isServerUpload ? b.acrcloud : null,

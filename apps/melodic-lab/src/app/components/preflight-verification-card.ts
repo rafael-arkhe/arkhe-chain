@@ -55,6 +55,7 @@ export function buildAudioPath(title: string, year: number | null): string {
             [class]="state.iconClass"
             aria-hidden="true"
             [svgIcon]="state.icon"
+            [attr.svgicon]="state.icon"
           ></mat-icon>
           <span>Verificação Mecânica de Preflight</span>
         </span>

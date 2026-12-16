@@ -1,5 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
+import { provideMelodicLabIcons } from '../icons/melodic-lab-icons';
 import { PipelineReport } from '../models/pipeline.model';
 import {
   PreflightVerificationCard,
@@ -78,6 +79,7 @@ describe('PreflightVerificationCard', () => {
   it('renders unverified state in neutral slate and amber with schedule icon and zero emerald classes', async () => {
     await TestBed.configureTestingModule({
       imports: [PreflightVerificationCard],
+      providers: [provideMelodicLabIcons()],
     }).compileComponents();
 
     const fixture = TestBed.createComponent(PreflightVerificationCard);
@@ -101,6 +103,7 @@ describe('PreflightVerificationCard', () => {
   it('switches to VERIFICAÇÃO EXTERNA CONCLUÍDA in emerald when audio hashes, anchor, and valid C2PA exist', async () => {
     await TestBed.configureTestingModule({
       imports: [PreflightVerificationCard],
+      providers: [provideMelodicLabIcons()],
     }).compileComponents();
 
     const base = makeReport();
@@ -143,6 +146,7 @@ describe('PreflightVerificationCard', () => {
   it('formats cliPreflightCommand with years when present and omits null years without _null.wav', async () => {
     await TestBed.configureTestingModule({
       imports: [PreflightVerificationCard],
+      providers: [provideMelodicLabIcons()],
     }).compileComponents();
 
     expect(sanitizeForFilename('')).toBe('track');
@@ -175,6 +179,7 @@ describe('PreflightVerificationCard', () => {
 
     await TestBed.configureTestingModule({
       imports: [PreflightVerificationCard],
+      providers: [provideMelodicLabIcons()],
     }).compileComponents();
 
     const fixture = TestBed.createComponent(PreflightVerificationCard);
