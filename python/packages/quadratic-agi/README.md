@@ -6,8 +6,10 @@ Auditoria formal CP-SAT de funções quadráticas h: {±1}^k → {-1, 0, 1} e ve
 
 ## Instalação
 
+O pacote `quadratic-agi` utiliza o ambiente de workspace `uv` na raiz do `arkhe-chain`, que compila a extensão nativa `arkhe-native` (exigida por `arkhe-attestation`). Para habilitar o solver CP-SAT (`ortools`) nos testes e auditorias, sincronize o workspace com o extra `cpsat`:
+
 ```bash
-uv sync
+uv sync --frozen --extra cpsat
 ```
 
 Dependência opcional (equivalência AGL exata para k ≥ 5):

@@ -3,8 +3,14 @@ import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
 import {providePreflightIcons} from '../icons/preflight-icons';
 import {SOLANA_CLUSTERS} from '../models/solana.types';
+import {base58Decode} from '../services/crypto-utils';
 import {buildSampleScenarios} from '../services/sample-ledgers';
-import {SolanaTabComponent} from './solana-tab.component';
+import {SolanaInspectionStore} from '../services/solana-inspection.store';
+import {SolanaWeb3Service} from '../services/solana-web3.service';
+import {
+  CANONICAL_EXAMPLE_SOLANA_SIGNATURE,
+  SolanaTabComponent,
+} from './solana-tab.component';
 
 describe('SolanaTabComponent', () => {
   const scenario = buildSampleScenarios()[0];
@@ -19,6 +25,10 @@ describe('SolanaTabComponent', () => {
         {provide: LiveAnnouncer, useValue: {announce: announceSpy}},
       ],
     }).compileComponents();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   it('renders cluster selector, wallet actions, and transaction inspector controls', () => {
@@ -50,9 +60,6 @@ describe('SolanaTabComponent', () => {
       error: null,
     });
     fixture.componentRef.setInput('currentLedger', scenario.ledger);
-    fixture.componentRef.setInput('inspectSearchSignature', '');
-    fixture.componentRef.setInput('isInspectingTx', false);
-    fixture.componentRef.setInput('inspectedTx', null);
     fixture.detectChanges();
 
     const clusterSpy = vi.fn();
@@ -84,8 +91,9 @@ describe('SolanaTabComponent', () => {
     expect(testnetBtn?.getAttribute('aria-pressed')).toBe('false');
     testnetBtn!.click();
     expect(clusterSpy).toHaveBeenCalledWith('testnet');
+
     const copyBtn = el.querySelector(
-      'arkhe-icon-button button[aria-label="Copiar chave pública"]'
+      'arkhe-icon-button button[aria-label="Copiar chave pública"]',
     ) as HTMLButtonElement;
     expect(copyBtn).toBeTruthy();
     expect(copyBtn.querySelector('mat-icon')?.getAttribute('aria-hidden')).toBe('true');
@@ -123,7 +131,52 @@ describe('SolanaTabComponent', () => {
     fixture.detectChanges();
     expect(announceSpy).toHaveBeenCalledWith(
       expect.stringContaining('Ancoragem finalizada com sucesso.'),
-      'polite'
+      'polite',
     );
+  });
+
+  it('renders store-driven rule badges, phase summary pill, valid canonical prefill, and wallet error alert strip', async () => {
+    const store = TestBed.inject(SolanaInspectionStore);
+    const solanaService = TestBed.inject(SolanaWeb3Service);
+    const refreshSpy = vi.spyOn(solanaService, 'refreshBalance').mockResolvedValue(undefined);
+
+    solanaService.walletState.update(s => ({
+      ...s,
+      connected: true,
+      publicKey: '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin',
+      error: 'Saldo indisponível · RPC offline',
+    }));
+
+    const fixture = TestBed.createComponent(SolanaTabComponent);
+    fixture.componentRef.setInput('currentLedger', scenario.ledger);
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+
+    // Canonical example signature must decode to exactly 64 bytes
+    expect(base58Decode(CANONICAL_EXAMPLE_SOLANA_SIGNATURE).length).toBe(64);
+
+    // Wallet error strip renders with role="alert" and retry/dismiss controls
+    const walletAlert = el.querySelector('[data-testid="solana-wallet-error-strip"]');
+    expect(walletAlert).toBeTruthy();
+    expect(walletAlert?.getAttribute('role')).toBe('alert');
+    expect(walletAlert?.textContent).toContain('Saldo indisponível · RPC offline');
+
+    (el.querySelector('[data-testid="solana-wallet-retry-btn"]') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+    expect(el.querySelector('[data-testid="solana-wallet-error-strip"]')).toBeNull();
+
+    // Invalid signature updates store-driven badges: I4 FAIL and I5–I7 PENDENTE
+    await store.inspect('invalid-00Il-sig');
+    fixture.detectChanges();
+
+    expect(el.querySelector('[data-testid="solana-phase-summary"]')?.textContent).toContain(
+      '1 falha de formato',
+    );
+    expect(el.querySelector('[data-testid="solana-rule-badge-I4"]')?.textContent?.trim()).toBe('FAIL');
+    expect(el.querySelector('[data-testid="solana-rule-badge-I5"]')?.textContent?.trim()).toBe('PENDENTE');
+    expect(el.querySelector('[data-testid="solana-rule-badge-I6"]')?.textContent?.trim()).toBe('PENDENTE');
+    expect(el.querySelector('[data-testid="solana-rule-badge-I7"]')?.textContent?.trim()).toBe('PENDENTE');
   });
 });

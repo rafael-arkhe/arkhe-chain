@@ -6,7 +6,7 @@
   "target": "wasm32-unknown-unknown",
   "profile": "release",
   "features": [],
-  "sha256": "5556b443d509fd22447a3659a9c199817b5901c45a4a2061a6a361bd3d7a776c",
+  "sha256": "e7dd0315162969475a471ac9550712428929561636e010e5bc44efe618e05fe9",
   "exports": [
     "arkhe_agi_abi_version",
     "arkhe_agi_fixed_point_scale",

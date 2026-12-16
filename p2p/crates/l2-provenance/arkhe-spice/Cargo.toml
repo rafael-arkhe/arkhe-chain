@@ -8,7 +8,7 @@ license.workspace = true
 arkhe-core = { package = "arkhe-p2p-core", path = "../../common/arkhe-p2p-core" }
 blake3.workspace = true
 hex.workspace = true
-dcap-qvl = { version = "0.6.3", default-features = false, features = ["std", "rustcrypto", "default-x509"] }
+dcap-qvl = { version = "0.6.6", default-features = false, features = ["std", "rustcrypto", "default-x509"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -24,13 +24,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Arkhe Python & Rust environment (uv + arkhe-native + rsi-jax)
+      - name: Setup Arkhe Python & Rust environment (uv + arkhe-native + cpsat + rsi-jax)
         uses: ./.github/actions/setup-arkhe-python-env
         with:
           python-version: "3.12"
           rust-toolchain: "1.100.1"
           rust-components: rustfmt, clippy
-          uv-sync-args: "--extra rsi-jax"
+          uv-sync-args: "--extra cpsat --extra rsi-jax"
 
       - name: Check arkhe-native and arkhe-ann-py Rust lints
         run: |
@@ -59,10 +59,18 @@ jobs:
           uv run --no-sync pytest \
             python/arkhe-native/tests \
             python/arkhe-attestation/tests \
+            python/arkhe-validators/tests \
             integrations/arkhe-python-runtime/tests \
             cognition/arkhe-runtime/tests/test_gate_invariants.py \
             cognition/arkhe-runtime/tests/test_lifelong_attestation.py \
             python/packages/causal-topological-blockchain/tests \
+            python/packages/quadratic-agi/tests \
+            -v
+
+      - name: Run arkhe-rsi-jax hygiene and provenance test suite
+        run: |
+          uv run --frozen --extra rsi-jax pytest \
+            python/packages/arkhe-rsi-jax/tests/test_arkhe_rsi_jax.py \
             -v
 
       - name: Verify arkhe-vectors CLI backed by arkhe-native
@@ -76,7 +84,8 @@ jobs:
             python/arkhe-native \
             python/arkhe-attestation \
             python/arkhe-validators \
-            integrations/arkhe-python-runtime
+            integrations/arkhe-python-runtime \
+            python/packages/quadratic-agi
 
       - name: Build arkhe-native release wheel
         run: |
@@ -88,7 +97,7 @@ jobs:
   rsi-jax-verification:
     name: RSI JAX Verification (CPU, Wheel & Hygiene)
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     permissions:
       contents: read
     env:
@@ -156,7 +165,9 @@ jobs:
           PY
           )
 
-      - name: Run arkhe-rsi-jax pytest suite
+      - name: Run arkhe-rsi-jax pytest suite with Rust bridge verification
+        env:
+          ARKHE_REQUIRE_CHAIN_BRIDGE: "1"
         run: |
           uv run --no-sync pytest python/packages/arkhe-rsi-jax \
             --ignore=python/packages/arkhe-rsi-jax/tests/test_ewc_replay_transition.py \
