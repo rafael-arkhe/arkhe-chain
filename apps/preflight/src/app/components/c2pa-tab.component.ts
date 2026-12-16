@@ -3,7 +3,6 @@ import {MatIconModule} from '@angular/material/icon';
 import {C2PAAssertion, C2PAManifestDetail} from '../models/arkhe.types';
 import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
 import {C2paInspectionStore} from '../services/c2pa-inspection.store';
-import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
 
 @Component({
   selector: 'app-c2pa-tab',

@@ -262,7 +262,7 @@ import {SampleScenario} from '../services/sample-ledgers';
               </div>
 
               <!-- Quick action in banner -->
-              <div class="flex items-center gap-2">
+              <div class="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   (click)="copyCli.emit()"
@@ -272,6 +272,25 @@ import {SampleScenario} from '../services/sample-ledgers';
                 </button>
                 <button
                   type="button"
+                  data-testid="cockpit-export-report-json-btn"
+                  aria-label="Exportar relatório de verificação em JSON"
+                  (click)="exportReportJson.emit()"
+                  class="px-3.5 py-2 rounded-xl bg-cyan-950/60 hover:bg-cyan-900/60 border border-cyan-700/60 text-cyan-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer">
+                  <mat-icon class="text-sm" aria-hidden="true" svgIcon="data_object"></mat-icon>
+                  <span>Relatório JSON</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="cockpit-export-report-csv-btn"
+                  aria-label="Exportar relatório de verificação em CSV"
+                  (click)="exportReportCsv.emit()"
+                  class="px-3.5 py-2 rounded-xl bg-indigo-950/60 hover:bg-indigo-900/60 border border-indigo-700/60 text-indigo-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer">
+                  <mat-icon class="text-sm" aria-hidden="true" svgIcon="description"></mat-icon>
+                  <span>Relatório CSV</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="cockpit-download-ledger-btn"
                   (click)="downloadLedger.emit()"
                   class="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer">
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="code"></mat-icon>
@@ -649,6 +668,8 @@ export class CockpitTabComponent {
   readonly downloadPythonScript = output<void>();
   readonly copyCli = output<void>();
   readonly downloadLedger = output<void>();
+  readonly exportReportJson = output<void>();
+  readonly exportReportCsv = output<void>();
   readonly selectScenario = output<string>();
   readonly toggleArtifactTrustPolicy = output<void>();
   readonly openAudioTab = output<void>();

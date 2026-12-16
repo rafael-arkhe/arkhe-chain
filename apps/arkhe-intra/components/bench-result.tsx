@@ -27,14 +27,12 @@ export function boundaryTone(line: string): 'reject' | 'held' | 'unavailable' | 
 
 export function BenchResult({
   id,
-  stopped,
   context = null,
 }: {
   id: string;
-  stopped: boolean;
   context?: BenchContext | null;
 }) {
-  const view = runScreen(id, stopped, context);
+  const view = runScreen(id, context);
   if (!view) return <p>Esta função não está na bancada.</p>;
   return (
     <>
