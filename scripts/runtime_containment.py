@@ -99,7 +99,7 @@ def create_plan(output):
         "schema": 1,
         "status": "PLANNED",
         "runtime_verified": False,
-        "created_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "created_at_utc": datetime.datetime.now(datetime.UTC).isoformat(),
         "catalog_sha256": digest(CATALOG),
         "specification_sha256": digest(SPECIFICATION),
         "runtime_source_sha256": digest(runtime),

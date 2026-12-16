@@ -427,12 +427,35 @@ impl LiveState {
                     journal, executor, ..
                 },
             ) => Ok((journal.as_ref(), executor.as_ref())),
-            None | Some(LiveDispatchMode::AsyncDaemon { .. }) => Err(HttpApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "DISPATCH_UNAVAILABLE",
-                "http.error.DISPATCH_UNAVAILABLE",
-            )),
+            None => {
+                tracing::warn!(
+                    service = "arkhe-runtime",
+                    dispatch_mode = "none",
+                    error_code = "DISPATCH_EXECUTOR_UNAVAILABLE",
+                    "fail-closed: executor de despacho síncrono indisponível (dispatch não configurado)"
+                );
+                Err(HttpApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    locale,
+                    "DISPATCH_EXECUTOR_UNAVAILABLE",
+                    "http.error.DISPATCH_EXECUTOR_UNAVAILABLE",
+                ))
+            }
+            Some(LiveDispatchMode::AsyncDaemon { tenant_id, .. }) => {
+                tracing::warn!(
+                    service = "arkhe-runtime",
+                    dispatch_mode = "async_daemon",
+                    tenant_id = %tenant_id,
+                    error_code = "DISPATCH_EXECUTOR_UNAVAILABLE",
+                    "fail-closed: executor de despacho síncrono indisponível em modo AsyncDaemon; habilite DualRollout ou configure federação assíncrona"
+                );
+                Err(HttpApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    locale,
+                    "DISPATCH_EXECUTOR_UNAVAILABLE",
+                    "http.error.DISPATCH_EXECUTOR_UNAVAILABLE",
+                ))
+            }
         }
     }
 }
@@ -479,7 +502,7 @@ fn authenticate(
         });
     }
 
-    if state.allow_static_dev_token && !state.token.is_empty() && token == state.token {
+    if state.allow_static_dev_token && crate::http_auth::verify_bearer_token(headers, &state.token) {
         return Ok(AuthenticatedActor {
             actor: state.actor.clone(),
         });
@@ -598,6 +621,19 @@ async fn retention(
     })))
 }
 
+fn to_bridge_telemetry(input: arkhe_runtime_client::TelemetryInput) -> TelemetryInput {
+    TelemetryInput {
+        cpu_usage: input.cpu_usage,
+        network_latency: input.network_latency,
+        active_connections: input.active_connections,
+        memory_usage: input.memory_usage,
+        external_goal: input.external_goal,
+        scenario_id: None,
+        scenario_metadata: None,
+    }
+}
+
+/// Payload submetido a `POST /v1/work` no servidor HTTP do `arkhe-runtime`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProposedWork {
@@ -620,18 +656,6 @@ pub struct ProposedWork {
     pub closed_mandate_hex: Option<String>,
     #[serde(default)]
     pub authenticated_nonce_hex: Option<String>,
-}
-
-fn to_bridge_telemetry(input: arkhe_runtime_client::TelemetryInput) -> TelemetryInput {
-    TelemetryInput {
-        cpu_usage: input.cpu_usage,
-        network_latency: input.network_latency,
-        active_connections: input.active_connections,
-        memory_usage: input.memory_usage,
-        external_goal: input.external_goal,
-        scenario_id: None,
-        scenario_metadata: None,
-    }
 }
 
 fn to_lean_telemetry_bundle(
@@ -2519,7 +2543,7 @@ mod probe_tests {
         assert_eq!(resp_none.status(), StatusCode::SERVICE_UNAVAILABLE);
         let body_none: Value =
             serde_json::from_slice(&to_bytes(resp_none.into_body(), 4096).await.unwrap()).unwrap();
-        assert_eq!(body_none["code"], "DISPATCH_UNAVAILABLE");
+        assert_eq!(body_none["code"], "DISPATCH_EXECUTOR_UNAVAILABLE");
         assert!(body_none["message"]
             .as_str()
             .unwrap_or_default()
@@ -2538,7 +2562,7 @@ mod probe_tests {
         assert_eq!(resp_async.status(), StatusCode::SERVICE_UNAVAILABLE);
         let body_async: Value =
             serde_json::from_slice(&to_bytes(resp_async.into_body(), 4096).await.unwrap()).unwrap();
-        assert_eq!(body_async["code"], "DISPATCH_UNAVAILABLE");
+        assert_eq!(body_async["code"], "DISPATCH_EXECUTOR_UNAVAILABLE");
         assert!(body_async["message"]
             .as_str()
             .unwrap_or_default()
@@ -2613,7 +2637,7 @@ mod probe_tests {
             assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
             let body: Value =
                 serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
-            assert_eq!(body["code"], "DISPATCH_UNAVAILABLE");
+            assert_eq!(body["code"], "DISPATCH_EXECUTOR_UNAVAILABLE");
         }
     }
 
@@ -2690,7 +2714,7 @@ mod probe_tests {
             assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
             let body: Value =
                 serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
-            assert_eq!(body["code"], "DISPATCH_UNAVAILABLE");
+            assert_eq!(body["code"], "DISPATCH_EXECUTOR_UNAVAILABLE");
         }
     }
 
@@ -2818,5 +2842,132 @@ mod probe_tests {
                 "route {uri} must be mounted and fail-closed on invalid delegated token"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn federated_work_rejects_missing_executor_in_async_mode() {
+        let digest_hex = "11".repeat(32);
+        let sig_hex = "22".repeat(64);
+        let telemetry_attestation = arkhe_runtime_client::SignedHostTelemetryBundle {
+            payload: arkhe_runtime_client::HostTelemetryPayload {
+                intent_digest: Digest32([0x11; 32]),
+                prev_safety_e6: 1_000_000,
+                prev_utility_e6: 1_000_000,
+                prev_capability_e6: 1_000_000,
+                prev_violations: 0,
+                next_safety_e6: 1_000_000,
+                next_utility_e6: 1_000_000,
+                next_capability_e6: 1_000_000,
+                next_violations: 0,
+                perturbation_radius_e6: Some(0),
+                rsi_step_delta: None,
+                issued_at: 100,
+            },
+            signature_hex: sig_hex.clone(),
+        };
+        let payload = json!({
+            "protocol_version": "arkhe.federation.v1",
+            "requested_by": "agent-test",
+            "intent_type": "Publish",
+            "target_digest_hex": digest_hex,
+            "parameters_digest_hex": digest_hex,
+            "context_refs_hex": [],
+            "request_identity_hex": digest_hex,
+            "claimed_created_at": 100,
+            "prompt": "test federated async mode fail-closed",
+            "canonical_digest_hex": digest_hex,
+            "signer_public_key_hex": digest_hex,
+            "signature_hex": sig_hex,
+            "telemetry_attestation": telemetry_attestation
+        });
+
+        for federation in [Some(build_test_federation_coordinator()), None] {
+            let async_pipeline = Arc::new(LiveDispatchPipeline::async_daemon(
+                "tenant-test",
+                Arc::new(DummyAsyncQueue),
+            ));
+            let app = build_router(build_test_live_state(Some(async_pipeline), federation));
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/federated/work")
+                        .header("authorization", "Bearer test-bearer-token")
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(body["code"], "DISPATCH_EXECUTOR_UNAVAILABLE");
+            let msg = body["message"].as_str().unwrap_or_default();
+            assert!(
+                msg.contains("DualRollout") && msg.contains("fail-closed"),
+                "mensagem pt-BR esperada com DualRollout e fail-closed, obtido: {msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn authenticate_rejects_empty_whitespace_and_invalid_tokens() {
+        use axum::http::header::{HeaderValue, AUTHORIZATION};
+
+        let mut valid_headers = HeaderMap::new();
+        valid_headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer test-bearer-token"),
+        );
+        let state = build_test_live_state(None, None);
+        assert!(authenticate(&valid_headers, &state, Locale::PtBr).is_ok());
+
+        let mut invalid_headers = HeaderMap::new();
+        invalid_headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer wrong-token"),
+        );
+        let err = authenticate(&invalid_headers, &state, Locale::PtBr)
+            .expect_err("invalid bearer token must fail closed");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(err.code, "AUTH_REQUIRED");
+
+        for empty_token in ["", "   ", "\t\n"] {
+            let mut empty_state = build_test_live_state(None, None);
+            Arc::get_mut(&mut empty_state)
+                .expect("fresh Arc<LiveState> should be uniquely owned")
+                .token = empty_token.to_string();
+            let mut matching_empty_headers = HeaderMap::new();
+            if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {empty_token}")) {
+                matching_empty_headers.insert(AUTHORIZATION, hv);
+            }
+            let err = authenticate(&matching_empty_headers, &empty_state, Locale::PtBr)
+                .expect_err("empty or whitespace expected token must fail closed");
+            assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+            assert_eq!(err.code, "AUTH_REQUIRED");
+        }
+
+        // Router-level fail-closed check: empty configured token rejects `Authorization: Bearer `.
+        let mut empty_router_state = build_test_live_state(None, None);
+        Arc::get_mut(&mut empty_router_state)
+            .expect("fresh Arc<LiveState> should be uniquely owned")
+            .token = String::new();
+        let app = build_router(empty_router_state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/retention")
+                    .header("authorization", "Bearer ")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["code"], "AUTH_REQUIRED");
     }
 }

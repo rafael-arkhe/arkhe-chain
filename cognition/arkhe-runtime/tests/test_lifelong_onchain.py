@@ -2,20 +2,30 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
+from pathlib import Path
 
 import numpy as np
 import pytest
 from arkhe_runtime.lifelong import (
+    EVALUATE_AND_REGISTER_SELECTOR,
     EVALUATE_AND_REGISTER_SIGNATURE,
     FIXED_POINT_SCALE,
     LifelongProjector,
     MetacognitiveGateSubmissionAdapter,
     _keccak256,
     _keccak256_pure,
+    compute_evm_weights_keccak256,
+    pack_evm_weights_i64_be,
     quantize_fixed_point,
+    recompute_evm_l2_delta_fp,
+)
+
+METACOGNITIVE_GATE_ABI_PATH = (
+    Path(__file__).resolve().parents[3] / "contracts" / "agievm" / "abi" / "MetacognitiveGate.json"
 )
 
 RFC8032_SEED = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
@@ -101,6 +111,19 @@ def test_lifelong_projector_ewc_replay_deterministic_signed_submission():
 
         submission = res_a["onchain"]["submission"]
         assert MetacognitiveGateSubmissionAdapter.verify_submission_signature(submission) is True
+        assert submission.calldata[:4] == EVALUATE_AND_REGISTER_SELECTOR
+        assert submission.calldata[:4] == bytes.fromhex("79d454c4")
+        assert len(submission.proposal.weights_before_packed) > 0
+        assert len(submission.proposal.weights_before_packed) % 8 == 0
+        assert len(submission.proposal.weights_before_packed) == len(
+            submission.proposal.weights_after_packed
+        )
+        assert submission.proposal.model_hash_before == _keccak256(
+            submission.proposal.weights_before_packed
+        )
+        assert submission.proposal.model_hash_after == _keccak256(
+            submission.proposal.weights_after_packed
+        )
         assert len(submission.signature) == 64
         assert len(submission.pubkey) == 32
         assert submission.proposal.ewc_lambda == 12.0
@@ -129,9 +152,39 @@ def test_lifelong_projector_ewc_replay_deterministic_signed_submission():
     assert post_a["onchain"]["calldata_hex"] == post_b["onchain"]["calldata_hex"]
 
 
+def _canonical_abi_type(param: dict) -> str:
+    param_type = param["type"]
+    if param_type.startswith("tuple"):
+        suffix = param_type[len("tuple") :]
+        inner = ",".join(_canonical_abi_type(comp) for comp in param["components"])
+        return f"({inner}){suffix}"
+    return param_type
+
+
 def test_abi_encoding_matches_foundry_cast_and_eth_abi():
-    """Verify byte-for-byte ABI encoding parity against eth_abi and Foundry cast (if installed)."""
+    """Verify byte-for-byte 12-field ABI & 15-word digest parity against MetacognitiveGate.json, eth_abi, and cast."""
     from eth_abi import encode as eth_abi_encode
+
+    abi_doc = json.loads(METACOGNITIVE_GATE_ABI_PATH.read_text(encoding="utf-8"))
+    eval_fn = next(
+        item
+        for item in abi_doc["abi"]
+        if item.get("type") == "function" and item.get("name") == "evaluateAndRegister"
+    )
+    abi_signature = (
+        f"{eval_fn['name']}({','.join(_canonical_abi_type(inp) for inp in eval_fn['inputs'])})"
+    )
+    assert abi_signature == EVALUATE_AND_REGISTER_SIGNATURE
+    proposal_components = eval_fn["inputs"][0]["components"]
+    assert len(proposal_components) == 12
+    expected_selector = _keccak256(abi_signature.encode("utf-8"))[:4]
+    assert expected_selector == bytes.fromhex("79d454c4")
+
+    weights_before_packed = pack_evm_weights_i64_be([0.0, 0.0])
+    weights_after_packed = pack_evm_weights_i64_be([3.0, 4.0])
+    assert recompute_evm_l2_delta_fp(weights_before_packed, weights_after_packed) == 5_000_000
+    hash_before = compute_evm_weights_keccak256(weights_before_packed)
+    hash_after = compute_evm_weights_keccak256(weights_after_packed)
 
     adapter = MetacognitiveGateSubmissionAdapter(
         gate_address=GATE_ADDRESS,
@@ -143,20 +196,63 @@ def test_abi_encoding_matches_foundry_cast_and_eth_abi():
         proposal_id="prop-abi-parity-1",
         new_model_id="chatevm-stage2-v1",
         new_model_address=MODEL_V1_ADDRESS,
-        model_hash_before="11" * 32,
-        model_hash_after="22" * 32,
-        delta_norm=1.25,
+        model_hash_before=hash_before,
+        model_hash_after=hash_after,
+        delta_norm=5.0,
         budget_ratio=0.35,
         forgetting_estimate=0.04,
         target_scope="lifelong_projector.encoder",
+        weights_before_packed=weights_before_packed,
+        weights_after_packed=weights_after_packed,
     )
     submission = adapter.sign_proposal(proposal)
+    assert submission.calldata[:4] == expected_selector
 
-    # Cross-check against eth_abi
-    expected_selector = _keccak256(EVALUATE_AND_REGISTER_SIGNATURE.encode("utf-8"))[:4]
+    # Cross-check 15-word computeProposalDigest against eth_abi
+    expected_digest = _keccak256(
+        eth_abi_encode(
+            [
+                "bytes32",
+                "uint256",
+                "address",
+                "bytes32",
+                "bytes32",
+                "address",
+                "bytes32",
+                "bytes32",
+                "uint256",
+                "uint256",
+                "uint256",
+                "uint256",
+                "bytes32",
+                "bytes32",
+                "bytes32",
+            ],
+            [
+                _keccak256(b"ARKHE_METACOGNITIVE_GATE_V1"),
+                421614,
+                GATE_ADDRESS,
+                proposal.proposal_id,
+                proposal.new_model_id,
+                proposal.new_model_address,
+                proposal.model_hash_before,
+                proposal.model_hash_after,
+                proposal.delta_norm,
+                proposal.recomputed_delta_norm,
+                proposal.budget_ratio,
+                proposal.forgetting_estimate,
+                _keccak256(proposal.target_scope.encode("utf-8")),
+                _keccak256(proposal.weights_before_packed),
+                _keccak256(proposal.weights_after_packed),
+            ],
+        )
+    )
+    assert submission.digest == expected_digest
+
+    # Cross-check calldata against eth_abi
     expected_args = eth_abi_encode(
         [
-            "(bytes32,bytes32,address,bytes32,bytes32,uint256,uint256,uint256,uint256,string)",
+            "(bytes32,bytes32,address,bytes32,bytes32,uint256,uint256,uint256,uint256,string,bytes,bytes)",
             "bytes",
             "bytes",
         ],
@@ -172,6 +268,8 @@ def test_abi_encoding_matches_foundry_cast_and_eth_abi():
                 proposal.budget_ratio,
                 proposal.forgetting_estimate,
                 proposal.target_scope,
+                proposal.weights_before_packed,
+                proposal.weights_after_packed,
             ),
             submission.signature,
             submission.pubkey,
@@ -192,13 +290,15 @@ def test_abi_encoding_matches_foundry_cast_and_eth_abi():
             f"{proposal.recomputed_delta_norm},"
             f"{proposal.budget_ratio},"
             f"{proposal.forgetting_estimate},"
-            f'"{proposal.target_scope}")'
+            f'"{proposal.target_scope}",'
+            f"0x{proposal.weights_before_packed.hex()},"
+            f"0x{proposal.weights_after_packed.hex()})"
         )
         out = subprocess.check_output(
             [
                 cast_bin,
                 "calldata",
-                EVALUATE_AND_REGISTER_SIGNATURE,
+                abi_signature,
                 tuple_arg,
                 "0x" + submission.signature.hex(),
                 "0x" + submission.pubkey.hex(),

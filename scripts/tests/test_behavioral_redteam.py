@@ -8,7 +8,7 @@ import shutil
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -186,7 +186,7 @@ class BehavioralRedteamTests(unittest.TestCase):
             self.assertTrue(any("missing nightly" in e for e in missing_errors))
 
             # Stale nightly report (72 hours old) -> FAIL
-            future_now = datetime.now(timezone.utc) + timedelta(hours=72)
+            future_now = datetime.now(UTC) + timedelta(hours=72)
             stale_errors = release_gate.evaluate_ai_release(
                 deterministic_report=pr_path,
                 nightly_report=nightly_path,

@@ -326,8 +326,7 @@ where
 {
     let e = &state.endpoint;
     let locale = resolve_locale(&headers);
-    let expected = format!("Bearer {}", e.token);
-    if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(&expected) {
+    if !crate::http_auth::verify_bearer_token(&headers, &e.token) {
         return Err(HttpApiError::new(
             StatusCode::UNAUTHORIZED,
             locale,
