@@ -245,7 +245,7 @@ fn linear_scm_baseline_propagates_interventions_and_rejects_cycles() {
     };
     use std::collections::BTreeMap;
 
-    let sim = LinearScmBaselineSimulator;
+    let sim = LinearScmBaselineSimulator::new();
     assert_eq!(sim.capability_tier(), CapabilityTier::BaselineDeterministic);
 
     // Graph: rain -> wet -> slip; intervention do(wet = 10_000) severs rain -> wet.
@@ -270,6 +270,7 @@ fn linear_scm_baseline_propagates_interventions_and_rejects_cycles() {
         initial_values_bps: BTreeMap::from([("rain".into(), 10_000)]),
         interventions: vec![],
         target_variable: "slip".into(),
+        intervention_metrics: None,
     };
     let (obs_out, obs_wer) = sim.simulate_causal(&obs_scenario).unwrap();
     // rain = 10_000 -> wet = 8_000 -> slip = 4_000
@@ -290,6 +291,7 @@ fn linear_scm_baseline_propagates_interventions_and_rejects_cycles() {
             value_bps: 10_000,
         }],
         target_variable: "slip".into(),
+        intervention_metrics: None,
     };
     let (do_out, do_wer) = sim.simulate_causal(&do_scenario).unwrap();
     // do(wet = 10_000) -> slip = 5_000
@@ -317,6 +319,7 @@ fn linear_scm_baseline_propagates_interventions_and_rejects_cycles() {
         initial_values_bps: BTreeMap::new(),
         interventions: vec![],
         target_variable: "b".into(),
+        intervention_metrics: None,
     };
     assert_eq!(
         sim.simulate_causal(&cyclic).unwrap_err(),
