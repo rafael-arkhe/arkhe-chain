@@ -4,7 +4,7 @@ import { ArkheScrollRegionDirective } from '@arkhe/preflight-a11y';
 import { reportPreimage } from '../services/report-integrity';
 import { PipelineReport } from '../models/pipeline.model';
 import { PipelineService } from '../services/pipeline.service';
-import { AsyncStatusBanner, AsyncStatusState } from '../shared/async-state-primitives';
+import { AsyncStatusBanner } from '../shared/async-state-primitives';
 import { MelodicLabIconName } from '../icons/melodic-lab-icons';
 
 export type PreflightCheckTone = 'pending' | 'warning' | 'verified';
