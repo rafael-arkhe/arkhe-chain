@@ -1,0 +1,19 @@
+[package]
+name = "arkhe-http-l10n"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared Axum HTTP localization layer (Accept-Language negotiation, HttpApiError, RequestLocale extractor, and LanguageEnforcementLayer)."
+
+[dependencies]
+arkhe-l10n = { path = "../arkhe-l10n" }
+axum.workspace = true
+serde_json.workspace = true
+tower-layer = "0.3"
+tower-service = "0.3"
+
+[dev-dependencies]
+http-body-util = "0.1"
+serde.workspace = true
+tokio.workspace = true
+tower = { version = "0.5", features = ["util"] }
