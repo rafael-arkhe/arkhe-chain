@@ -2,10 +2,33 @@ import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
 import {providePreflightIcons} from '../icons/preflight-icons';
 import {buildSampleScenarios} from '../services/sample-ledgers';
+import {AudioComparativeMetricsView} from '../models/tab-views.types';
 import {AudioTabComponent} from './audio-tab.component';
 
 describe('AudioTabComponent', () => {
   const scenario = buildSampleScenarios()[0];
+
+  const ledgerMetrics: AudioComparativeMetricsView = {
+    source: 'ledger',
+    sourceLabel: 'Fonte: Ledger',
+    reason: null,
+    clapCosine: '0.8872',
+    pitchContourDtw: '0.942',
+    harmonicChromaCorrelation: '0.891',
+    rhythmOnsetIou: '0.835',
+    melodicStatus: 'calibrated_match',
+  };
+
+  const unmeasuredMetrics: AudioComparativeMetricsView = {
+    source: 'unmeasured',
+    sourceLabel: 'Não medido',
+    reason: 'Áudio local carregado em Deck A. SHA-256 divergente do ledger em Deck A (I1a).',
+    clapCosine: 'Não medido',
+    pitchContourDtw: 'Não medido',
+    harmonicChromaCorrelation: 'Não medido',
+    rhythmOnsetIou: 'Não medido',
+    melodicStatus: null,
+  };
 
   beforeEach(async () => {
     await TestBed.configureTestingModule({
@@ -14,7 +37,7 @@ describe('AudioTabComponent', () => {
     }).compileComponents();
   });
 
-  it('renders both waveform decks with accessible file uploads and emits playback/tamper events', () => {
+  it('renders both waveform decks, live ledger metrics without hardcoded literals, and emits playback/tamper events', () => {
     const fixture = TestBed.createComponent(AudioTabComponent);
     fixture.componentRef.setInput('currentlyPlaying', null);
     fixture.componentRef.setInput('audioPlayProgress', 0);
@@ -25,6 +48,7 @@ describe('AudioTabComponent', () => {
     fixture.componentRef.setInput('audioBSizeKb', '128.0');
     fixture.componentRef.setInput('audioAWaveformPoints', [10, 20, 30]);
     fixture.componentRef.setInput('audioBWaveformPoints', [15, 25, 35]);
+    fixture.componentRef.setInput('audioMetrics', ledgerMetrics);
     fixture.detectChanges();
 
     const playSpy = vi.fn();
@@ -35,6 +59,18 @@ describe('AudioTabComponent', () => {
     const el = fixture.nativeElement as HTMLElement;
     expect(el.textContent).toContain('Match I1a');
     expect(el.textContent).toContain('Match I1b');
+    expect(el.querySelector('[data-testid="audio-metrics-source-badge"]')?.textContent?.trim()).toBe(
+      'Fonte: Ledger',
+    );
+    expect(el.querySelector('[data-testid="audio-metrics-unmeasured-banner"]')).toBeNull();
+    expect(el.querySelector('[data-testid="metric-clap-cosine"]')?.textContent?.trim()).toBe('0.8872');
+    expect(el.querySelector('[data-testid="metric-pitch-contour"]')?.textContent?.trim()).toBe('0.942');
+    expect(el.querySelector('[data-testid="metric-harmonic-chroma"]')?.textContent?.trim()).toBe('0.891');
+    expect(el.querySelector('[data-testid="metric-rhythm-onset"]')?.textContent?.trim()).toBe('0.835');
+    expect(el.textContent).not.toContain('0.042');
+    expect(el.textContent).not.toContain('0.912');
+    expect(el.textContent).not.toContain('0.884');
+    expect(el.textContent).not.toContain('1.275');
     expect(el.querySelectorAll('arkhe-file-upload input[type="file"]').length).toBe(2);
     expect(el.querySelector('arkhe-icon-button button[aria-label="Restaurar áudio padrão do Deck A"]')).toBeTruthy();
     expect(el.querySelector('arkhe-icon-button button[aria-label="Restaurar áudio padrão do Deck B"]')).toBeTruthy();
@@ -70,5 +106,33 @@ describe('AudioTabComponent', () => {
     restoreDeckB.click();
     expect(restoreSpy).toHaveBeenNthCalledWith(1, 'A');
     expect(restoreSpy).toHaveBeenNthCalledWith(2, 'B');
+  });
+
+  it('replaces ledger scores with an explicit unmeasured banner when audioMetrics source is unmeasured', () => {
+    const fixture = TestBed.createComponent(AudioTabComponent);
+    fixture.componentRef.setInput('currentlyPlaying', null);
+    fixture.componentRef.setInput('audioPlayProgress', 0);
+    fixture.componentRef.setInput('currentLedger', scenario.ledger);
+    fixture.componentRef.setInput('audioAComputedSha', 'deadbeef');
+    fixture.componentRef.setInput('audioBComputedSha', scenario.ledger.target_b.sha256);
+    fixture.componentRef.setInput('audioASizeKb', '128.0');
+    fixture.componentRef.setInput('audioBSizeKb', '128.0');
+    fixture.componentRef.setInput('audioAWaveformPoints', [10, 20, 30]);
+    fixture.componentRef.setInput('audioBWaveformPoints', [15, 25, 35]);
+    fixture.componentRef.setInput('audioMetrics', unmeasuredMetrics);
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const banner = el.querySelector('[data-testid="audio-metrics-unmeasured-banner"]');
+    expect(banner).toBeTruthy();
+    expect(banner?.textContent).toContain('Métricas comparativas não medidas');
+    expect(banner?.textContent).toContain('Áudio local carregado em Deck A');
+    expect(el.querySelector('[data-testid="audio-metrics-source-badge"]')?.textContent?.trim()).toBe('Não medido');
+    expect(el.querySelector('[data-testid="metric-clap-cosine"]')?.textContent?.trim()).toBe('Não medido');
+    expect(el.querySelector('[data-testid="metric-pitch-contour"]')?.textContent?.trim()).toBe('Não medido');
+    expect(el.textContent).not.toContain('0.8872');
+    expect(el.textContent).not.toContain('0.942');
+    expect(el.textContent).not.toContain('0.042');
+    expect(el.textContent).not.toContain('0.912');
   });
 });

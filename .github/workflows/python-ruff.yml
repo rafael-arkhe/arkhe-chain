@@ -20,6 +20,6 @@ jobs:
     uses: rafael-arkhe/arkhe/.github/workflows/reusable-python-ruff.yml@9b7f6237f9a96ee555efa0b8d5d082cbbc9c94a4
     with:
       hub_ref: 9b7f6237f9a96ee555efa0b8d5d082cbbc9c94a4
-      python_version: "3.10"
+      python_version: "3.11"
       ruff_version: "0.17.6"
       strict_paths: ""

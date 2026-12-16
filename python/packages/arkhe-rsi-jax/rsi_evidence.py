@@ -2723,7 +2723,7 @@ def collect_runtime_versions(
 
 def utc_timestamp_now() -> str:
     """Return current UTC ISO-8601 timestamp with trailing 'Z'."""
-    return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    return datetime.datetime.now(datetime.UTC).isoformat().replace("+00:00", "Z")
 
 
 def compute_provenance_digest(envelope: Mapping[str, Any]) -> str:

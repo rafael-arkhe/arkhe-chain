@@ -8,7 +8,7 @@ import json
 import re
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -30,7 +30,7 @@ def capture(output, games="ls20,vc33", steps=50):
 
     manifest = {
         "phase": "official_starter_public_smoke",
-        "captured_at_utc": datetime.now(timezone.utc).isoformat(),
+        "captured_at_utc": datetime.now(UTC).isoformat(),
         "starter_commit": command(["git", "rev-parse", "HEAD"]).stdout.strip(),
         "framework_commit": command(["git", "rev-parse", "HEAD"], cwd=FRAMEWORK).stdout.strip(),
         "agent_source_sha256": sha(STARTER / "agent/my_agent.py"),

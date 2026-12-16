@@ -5,7 +5,7 @@ import json
 import subprocess
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from deliver_write import deliver
@@ -74,7 +74,7 @@ def main():
                     "field": "LeadSource",
                     "value": "Web",
                     "source_system": "e2e",
-                    "observed_at": datetime.now(timezone.utc)
+                    "observed_at": datetime.now(UTC)
                     .isoformat(timespec="seconds")
                     .replace("+00:00", "Z"),
                 },

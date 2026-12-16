@@ -48,13 +48,13 @@ jobs:
       - name: Sync unified uv workspace from prebuilt PyO3 wheels cache
         if: steps.pyo3-wheels-cache.outputs.cache-hit == 'true'
         run: |
-          uv sync --frozen --extra rsi-jax --no-install-package arkhe-native --no-install-package arkhe-ann-py
+          uv sync --frozen --extra cpsat --extra rsi-jax --no-install-package arkhe-native --no-install-package arkhe-ann-py
           uv pip install --no-deps --force-reinstall dist/wheels/*.whl
           ls -lh dist/wheels/
 
       - name: Sync unified uv workspace and build PyO3 extensions
         if: steps.pyo3-wheels-cache.outputs.cache-hit != 'true'
-        run: uv sync --frozen --extra rsi-jax
+        run: uv sync --frozen --extra cpsat --extra rsi-jax
 
       - name: Check arkhe-native and arkhe-ann-py Rust lints
         run: |
@@ -70,10 +70,18 @@ jobs:
             python/arkhe-native/tests \
             p2p/crates/l4-governance/arkhe-ann-py/tests/test_arkhe_ann_py.py \
             python/arkhe-attestation/tests \
+            python/arkhe-validators/tests \
             integrations/arkhe-python-runtime/tests \
             cognition/arkhe-runtime/tests/test_gate_invariants.py \
             cognition/arkhe-runtime/tests/test_lifelong_attestation.py \
             python/packages/causal-topological-blockchain/tests \
+            python/packages/quadratic-agi/tests \
+            -v
+
+      - name: Run arkhe-rsi-jax hygiene and provenance test suite
+        run: |
+          uv run --no-sync pytest \
+            python/packages/arkhe-rsi-jax/tests/test_arkhe_rsi_jax.py \
             -v
           ARKHE_REQUIRE_RUST_VERIFIER=1 uv run --no-sync pytest python/packages/arkhe-rsi-jax/tests/test_rsi_evidence_schema.py -v
 
@@ -89,7 +97,8 @@ jobs:
             p2p/crates/l4-governance/arkhe-ann-py \
             python/arkhe-attestation \
             python/arkhe-validators \
-            integrations/arkhe-python-runtime
+            integrations/arkhe-python-runtime \
+            python/packages/quadratic-agi
 
       - name: Build arkhe-native and arkhe-ann-py release wheels
         if: steps.pyo3-wheels-cache.outputs.cache-hit != 'true'
@@ -107,7 +116,7 @@ jobs:
   rsi-jax-verification:
     name: RSI JAX Verification (CPU, Wheel & Hygiene)
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     permissions:
       contents: read
     env:
@@ -184,7 +193,9 @@ jobs:
           PY
           )
 
-      - name: Run arkhe-rsi-jax pytest suite
+      - name: Run arkhe-rsi-jax pytest suite with Rust bridge verification
+        env:
+          ARKHE_REQUIRE_CHAIN_BRIDGE: "1"
         run: |
           uv run --no-sync pytest python/packages/arkhe-rsi-jax \
             --ignore=python/packages/arkhe-rsi-jax/tests/test_ewc_replay_transition.py \

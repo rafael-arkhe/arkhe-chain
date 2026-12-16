@@ -6,7 +6,7 @@ import json
 import re
 import sqlite3
 import subprocess
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from sandbox_tools import Sandbox
@@ -27,7 +27,7 @@ FIELDS = (
 
 
 def stamp(value):
-    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
 
 
 def literal(value):
@@ -101,7 +101,7 @@ def deliver(sandbox, payload, reconcile_only=False):
         return "noop_unconsumed"
     if stamp(lead["SystemModstamp"]) != stamp(payload["Expected_Version__c"]):
         return "stale_requires_new_signed_intent"
-    if stamp(payload["Expires_At__c"]) <= datetime.now(timezone.utc):
+    if stamp(payload["Expires_At__c"]) <= datetime.now(UTC):
         return "expired_requires_new_signed_intent"
     if not approvals:
         status, _ = sandbox.request("POST", "sobjects/Arkhe_Write_Approval__c", payload)
