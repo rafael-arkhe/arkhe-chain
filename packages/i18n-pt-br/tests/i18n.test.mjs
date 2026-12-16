@@ -89,3 +89,21 @@ test("todos os 7 domínios estão presentes, não vazios e sem regressões pt-PT
     assert.deepEqual(findPtPtViolations(catalog), [], `domínio ${domain} contém pt-PT`);
   }
 });
+
+test("catálogo site.pt-br.json define todos os 6 rótulos gates.status.* sem regressões pt-PT", () => {
+  const siteCatalog = JSON.parse(
+    readFileSync(join(PKG_DIR, "dist", "catalogs", "site.pt-br.json"), "utf8"),
+  );
+  const expectedStatuses = {
+    "gates.status.verified": "Verificado",
+    "gates.status.logged": "Registrado",
+    "gates.status.partial": "Parcial",
+    "gates.status.pending": "Pendente",
+    "gates.status.open": "Em aberto",
+    "gates.status.scaffold": "Estrutura inicial",
+  };
+  for (const [key, expected] of Object.entries(expectedStatuses)) {
+    assert.equal(siteCatalog[key], expected, `chave ${key} ausente ou divergente em site.pt-br.json`);
+  }
+  assert.deepEqual(findPtPtViolations(siteCatalog), []);
+});

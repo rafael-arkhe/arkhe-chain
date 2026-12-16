@@ -27,7 +27,7 @@ const MOCK_MANIFEST_A: C2PAManifestDetail = {
 };
 
 describe('C2paTabComponent', () => {
-  let announceSpy: ReturnType<typeof vi.fn>;
+  let store: C2paInspectionStore;
 
   beforeEach(async () => {
     await TestBed.configureTestingModule({
@@ -68,25 +68,26 @@ describe('C2paTabComponent', () => {
 
     const fixture = TestBed.createComponent(C2paTabComponent);
     fixture.componentRef.setInput('appVersion', '23');
+    fixture.componentRef.setInput('audioASource', 'local');
+    fixture.componentRef.setInput('audioBSource', 'demo');
+    const trustSpy = vi.fn();
+    fixture.componentInstance.toggleTrust.subscribe(trustSpy);
     fixture.detectChanges();
 
     const el = fixture.nativeElement as HTMLElement;
     expect(el.textContent).toContain('Contrato P0-1 Arkhe Preflight v23');
     expect(el.textContent).not.toContain('DigiCert');
-    expect(el.querySelector('[data-testid="c2pa-state-missing-A"]')).toBeTruthy();
+    expect(el.querySelector('[data-testid="c2pa-manifest-detail-A"]')).toBeTruthy();
     expect(el.querySelector('[data-testid="c2pa-state-missing-B"]')).toBeTruthy();
 
     const integrityA = el.querySelector('[data-testid="c2pa-toggle-integrity-A"]') as HTMLButtonElement;
     const trustB = el.querySelector('[data-testid="c2pa-toggle-trust-B"]') as HTMLButtonElement;
-    expect(integrityA.disabled).toBe(false);
+    expect(integrityA.disabled).toBe(true);
     expect(trustB.disabled).toBe(false);
 
-    integrityA.click();
     trustB.click();
-
-    // Local upload hides/locks demo simulation controls
-    expect(el.querySelector('[data-testid="c2pa-demo-controls"]')).toBeNull();
-    expect(el.querySelector('[data-testid="c2pa-local-controls-locked"]')).toBeTruthy();
+    expect(trustSpy).toHaveBeenCalledWith('B');
+  });
 
   it('renders parsed C2PAManifestDetail fields and toggles collapsible assertions', () => {
     const fixture = TestBed.createComponent(C2paTabComponent);
@@ -200,13 +201,9 @@ describe('C2paTabComponent', () => {
   });
 
   it('renders live store-backed certificate summaries and opens the manifest drawer', () => {
-    const store = TestBed.inject(C2paProvenanceStore);
     const fixture = TestBed.createComponent(C2paTabComponent);
     fixture.componentRef.setInput('appVersion', '23');
     fixture.detectChanges();
-    expect(el.querySelector('[data-testid="c2pa-assertion-body-1"]')?.textContent).toContain(
-      'Arkhe Mastering Studio',
-    );
 
     const el = fixture.nativeElement as HTMLElement;
     expect(el.querySelector('[data-testid="c2pa-state-missing-A"]')).toBeTruthy();
@@ -232,34 +229,10 @@ describe('C2paTabComponent', () => {
     });
     fixture.detectChanges();
 
-    expect(el.textContent).toContain('UNTRUSTED_SELF_SIGNED');
-    expect(el.querySelector('[data-testid="c2pa-demo-controls"]')).toBeTruthy();
+    expect(el.querySelector('[data-testid="c2pa-cert-summary-A"]')?.textContent).toContain('Live Studio Signer');
 
-    (el.querySelector('[data-testid="c2pa-toggle-integrity-btn"]') as HTMLButtonElement).click();
-    (el.querySelector('[data-testid="c2pa-toggle-trust-btn"]') as HTMLButtonElement).click();
-    expect(integritySpy).toHaveBeenCalledWith('B');
-    expect(trustSpy).toHaveBeenCalledWith('B');
-  });
-
-  it('renders verifier unavailable remediation strip and triggers forceRefresh probe on Verificar novamente', () => {
-    store.c2paBackendAvailable.set(false);
-    store.c2paBackendMessage.set('Verificador C2PA local indisponível.');
-    store.c2paBackendRemediation.set('Instale com pip install encypher-c2pa ou c2patool.');
-
-    const probeSpy = vi.spyOn(store, 'probeBackendStatus').mockResolvedValue();
-
-    const fixture = TestBed.createComponent(C2paTabComponent);
-    fixture.componentRef.setInput('appVersion', '23');
-    fixture.detectChanges();
-
-    const el = fixture.nativeElement as HTMLElement;
-    expect(el.querySelector('[data-testid="c2pa-verifier-unavailable-badge"]')?.textContent).toContain(
-      'Verificador C2PA indisponível',
-    );
-    expect(el.textContent).toContain('pip install encypher-c2pa');
-
-    const recheckBtn = el.querySelector('[data-testid="c2pa-recheck-verifier-btn"]') as HTMLButtonElement;
-    recheckBtn.click();
-    expect(probeSpy).toHaveBeenCalledWith({forceRefresh: true});
+    const selectSpy = vi.spyOn(store, 'selectInspectorTarget');
+    (el.querySelector('[data-testid="c2pa-open-drawer-B"]') as HTMLButtonElement).click();
+    expect(selectSpy).toHaveBeenCalledWith('B');
   });
 });

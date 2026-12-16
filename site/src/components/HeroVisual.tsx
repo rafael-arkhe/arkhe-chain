@@ -1,7 +1,13 @@
 import { motion, useReducedMotion } from 'motion/react';
 
+export interface HeroVisualProps {
+  tipLabel: string;
+  ingestLabel: string;
+  pipelineLabel: string;
+}
+
 /** Tip-extension visual — chain blocks, fail-closed admission point. */
-export function HeroVisual() {
+export function HeroVisual({ tipLabel, ingestLabel, pipelineLabel }: HeroVisualProps) {
   const reduce = useReducedMotion();
 
   return (
@@ -82,7 +88,7 @@ export function HeroVisual() {
           fontFamily="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
           fontSize="11"
         >
-          tip
+          {tipLabel}
         </text>
         <text
           x="500"
@@ -91,7 +97,7 @@ export function HeroVisual() {
           fontFamily="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
           fontSize="9"
         >
-          ingest
+          {ingestLabel}
         </text>
         <path d="M 460 180 L 488 184" stroke="var(--skill)" strokeWidth="1" strokeDasharray="4 3" />
       </motion.g>
@@ -103,7 +109,7 @@ export function HeroVisual() {
         fontFamily="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
         fontSize="11"
       >
-        AKG:VERDICT:v1 → CBOR → ArkheNode::ingest
+        {pipelineLabel}
       </text>
     </svg>
   );

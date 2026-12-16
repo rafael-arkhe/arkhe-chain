@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: Apache-2.0
+pragma solidity 0.8.28;
+
+import {Test} from "forge-std/Test.sol";
+import {Vm} from "forge-std/Vm.sol";
+import {ActionGate} from "../src/ActionGate.sol";
+import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
+import {MockChatModel} from "../src/MockChatModel.sol";
+import {ModelRegistry} from "../src/ModelRegistry.sol";
+import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
+
+/// @title ModelRegistryVersionLockTest
+/// @notice Testes de regressão para o travamento de `registerModelVersion` / `registerModelVersionWithScheme`
+///         ao bootstrap pré-gate, preservação de `activeModelId` em registros sem promoção,
+///         vinculação imutável de esquema de prova em `bindModelProofScheme` e imposição no `ActionGate`.
+contract ModelRegistryVersionLockTest is Test {
+    uint256 private constant SIGNER_PK = 0xA11CE;
+    bytes32 private constant GATE_VERSION = keccak256("agievm-version-lock-v1");
+    bytes32 private constant POLICY_ID = keccak256("policy-version-lock");
+    bytes32 private constant PROPOSAL_HASH = keccak256("proposal-version-lock-001");
+    bytes private constant PROMPT = bytes("executar inferencia verificada");
+    bytes32 private constant ACTIVE_MODEL_UPDATED_TOPIC = keccak256("ActiveModelUpdated(bytes32,bytes32,address)");
+
+    SafetyPlaneStub private safetyPlane;
+    ECDSAVerifier private sigVerifier;
+    ModelRegistry private registry;
+    ActionGate private gate;
+    MockChatModel private modelV1;
+    MockChatModel private modelV2;
+    MockChatModel private modelV3;
+    address private signer;
+
+    function setUp() public {
+        signer = vm.addr(SIGNER_PK);
+        safetyPlane = new SafetyPlaneStub();
+        sigVerifier = new ECDSAVerifier();
+        registry = new ModelRegistry();
+        gate = new ActionGate(safetyPlane, sigVerifier, registry, GATE_VERSION, POLICY_ID);
+
+        modelV1 = new MockChatModel("arkhe-v1", bytes("reply-v1"), keccak256("salt-v1"));
+        modelV2 = new MockChatModel("arkhe-v2", bytes("reply-v2"), keccak256("salt-v2"));
+        modelV3 = new MockChatModel("arkhe-v3", bytes("reply-v3"), keccak256("salt-v3"));
+
+        registry.registerProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1, true);
+        registry.registerProofScheme(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, false);
+    }
+
+    function _signAction(bytes32 proposalHash, bytes32 modelId, uint256 nonce, bytes memory prompt)
+        internal
+        view
+        returns (bytes memory sig, bytes memory pubkey)
+    {
+        bytes32 digest = gate.computeMessageHash(proposalHash, modelId, nonce, prompt);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
+        sig = abi.encodePacked(r, s, v);
+        pubkey = abi.encodePacked(signer);
+    }
+
+    function _countActiveModelUpdated(Vm.Log[] memory logs) internal pure returns (uint256 count) {
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (logs[i].topics.length > 0 && logs[i].topics[0] == ACTIVE_MODEL_UPDATED_TOPIC) {
+                count++;
+            }
+        }
+    }
+
+    function test_register_model_version_does_not_mutate_active_model_id_or_emit_active_updated() public {
+        bytes32 initialModelId = keccak256("bootstrap-initial-active");
+        registry.setModel(initialModelId, address(modelV1));
+        assertEq(registry.activeModelId(), initialModelId);
+
+        vm.recordLogs();
+        bytes32 v2Id = registry.registerModelVersion("arkhe-core", "2.0.0", address(modelV2));
+        Vm.Log[] memory logsV2 = vm.getRecordedLogs();
+
+        assertEq(registry.activeModelId(), initialModelId);
+        assertEq(registry.resolve(v2Id), address(modelV2));
+        assertEq(_countActiveModelUpdated(logsV2), 0);
+
+        vm.recordLogs();
+        bytes32 v3Id = registry.registerModelVersionWithScheme(
+            "arkhe-core", "3.0.0", address(modelV3), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+        );
+        Vm.Log[] memory logsV3 = vm.getRecordedLogs();
+
+        assertEq(registry.activeModelId(), initialModelId);
+        assertEq(registry.resolve(v3Id), address(modelV3));
+        assertEq(registry.proofSchemeOf(v3Id), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
+        assertEq(
+            registry.getVersionRecord("arkhe-core", "3.0.0").proofSchemeId,
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+        );
+        assertEq(_countActiveModelUpdated(logsV3), 0);
+
+        // Promoção via gateAdapter atualiza activeModelId e emite ActiveModelUpdated.
+        registry.setGateAdapter(address(this));
+
+        vm.recordLogs();
+        registry.promote("arkhe-core", "3.0.0");
+        Vm.Log[] memory logsPromote = vm.getRecordedLogs();
+        assertEq(registry.activeModelId(), v3Id);
+        assertEq(_countActiveModelUpdated(logsPromote), 1);
+
+        vm.recordLogs();
+        bytes32 v4Id = registry.registerAndPromote("arkhe-core", "4.0.0", address(modelV1));
+        Vm.Log[] memory logsRegPromote = vm.getRecordedLogs();
+        assertEq(registry.activeModelId(), v4Id);
+        assertEq(_countActiveModelUpdated(logsRegPromote), 1);
+    }
+
+    function test_register_model_version_is_idempotent_before_gate_and_never_overwrites() public {
+        bytes32 firstId = registry.registerModelVersion("arkhe-idemp", "1.0.0", address(modelV1));
+        bytes32 secondId = registry.registerModelVersion("arkhe-idemp", "1.0.0", address(modelV2));
+
+        assertEq(firstId, secondId);
+        assertEq(registry.resolve(firstId), address(modelV1));
+        assertEq(registry.versionHistoryCount("arkhe-idemp"), 1);
+        assertEq(registry.activeModelId(), bytes32(0));
+    }
+
+    function test_register_model_version_with_scheme_validates_scheme_and_enforces_action_gate_checks() public {
+        // Esquema zero deve reverter com InvalidProofSchemeId.
+        vm.expectRevert(ModelRegistry.InvalidProofSchemeId.selector);
+        registry.registerModelVersionWithScheme("arkhe-zk", "1.0.0", address(modelV1), bytes32(0));
+
+        // Esquema não registrado deve reverter com ProofSchemeNotActive.
+        bytes32 unknownScheme = keccak256("UNKNOWN_SCHEME");
+        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ProofSchemeNotActive.selector, unknownScheme));
+        registry.registerModelVersionWithScheme("arkhe-zk", "1.0.0", address(modelV1), unknownScheme);
+
+        // Registra versão com BN254+TEE obrigatório.
+        bytes32 teeModelId = registry.registerModelVersionWithScheme(
+            "arkhe-zk", "1.0.0", address(modelV1), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+        );
+        assertEq(registry.proofSchemeOf(teeModelId), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
+        assertEq(
+            registry.getVersionRecord("arkhe-zk", "1.0.0").proofSchemeId, ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+        );
+
+        // Chamada no ActionGate sem prova duplo fator / TEE deve falhar com REJECTED_MISSING_TEE_ATTESTATION.
+        (bytes memory sig1, bytes memory pubkey) = _signAction(PROPOSAL_HASH, teeModelId, 1, PROMPT);
+        ActionGate.GateResult memory resNoTee =
+            gate.executeAction(PROPOSAL_HASH, teeModelId, 1, PROMPT, sig1, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        assertFalse(resNoTee.approved);
+        assertEq(resNoTee.reasonCode, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
+
+        // Depreciação do esquema bloqueia novos registros com esse esquema e rejeita novas ações no ActionGate.
+        registry.deprecateProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ModelRegistry.ProofSchemeNotActive.selector, ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+            )
+        );
+        registry.registerModelVersionWithScheme(
+            "arkhe-zk", "1.1.0", address(modelV2), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+        );
+
+        ActionGate.GateResult memory resDeprecated =
+            gate.executeAction(PROPOSAL_HASH, teeModelId, 1, PROMPT, sig1, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        assertFalse(resDeprecated.approved);
+        assertEq(resDeprecated.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
+    }
+
+    function test_bind_model_proof_scheme_rejects_overwrites() public {
+        // 1. Modelo registrado sem esquema pode ser vinculado uma única vez.
+        bytes32 v1Id = registry.registerModelVersion("arkhe-bind", "1.0.0", address(modelV1));
+        registry.bindModelProofScheme(v1Id, ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
+        assertEq(registry.proofSchemeOf(v1Id), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
+        assertEq(
+            registry.getVersionRecord("arkhe-bind", "1.0.0").proofSchemeId,
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+        );
+
+        // Tentativa de sobrescrever com outro esquema (ou mesmo esquema) deve reverter com ModelProofSchemeAlreadyBound.
+        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelProofSchemeAlreadyBound.selector, v1Id));
+        registry.bindModelProofScheme(v1Id, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH);
+
+        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelProofSchemeAlreadyBound.selector, v1Id));
+        registry.bindModelProofScheme(v1Id, ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
+
+        // 2. Modelo registrado via registerModelVersionWithScheme já possui esquema imutável.
+        bytes32 v2Id = registry.registerModelVersionWithScheme(
+            "arkhe-bind", "2.0.0", address(modelV2), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+        );
+        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelProofSchemeAlreadyBound.selector, v2Id));
+        registry.bindModelProofScheme(v2Id, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH);
+    }
+}
