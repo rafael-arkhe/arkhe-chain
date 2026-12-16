@@ -1,0 +1,7 @@
+# Lockfile com integridade SHA-256 para o pacote versionado `agi-core`
+# Publicado por `rafael-arkhe/quadratic-agi` (release `agi-core-v0.2.0`,
+# artefato determinístico `agi_core-0.2.0-py3-none-any.whl`).
+# Instalado via:
+#   python3 -m pip install --no-deps --require-hashes --no-index --find-links <wheelhouse> -r cognition/arkhe-runtime/requirements-agi-n1.lock
+agi-core==0.2.0 \
+    --hash=sha256:599d43bc13bc49101324a53f4b5f4d6d1cf5658d3eafd9c4267239bd37622725
