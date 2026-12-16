@@ -1,9 +1,15 @@
 import copy
+import io
+import subprocess
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import check_boundaries
 from cognition_dependencies import audit_cognition_graph
 
 
@@ -82,3 +88,44 @@ class CognitionDependenciesTests(unittest.TestCase):
         self.assertEqual(self.audit(), [])
         self.metadata["packages"][1]["version"] = "3"
         self.assertIn("unapproved cognition dependency: helper", self.audit())
+
+    def test_check_boundaries_reports_static_signing_and_lockfile_failures_together(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            (tmp_root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["cognition/mock-rag"]\n',
+                encoding="utf-8",
+            )
+            (tmp_root / "cognition/mock-rag/src").mkdir(parents=True)
+            (tmp_root / "cognition/mock-rag/Cargo.toml").write_text(
+                '[package]\nname = "mock-rag"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            (tmp_root / "cognition/mock-rag/src/lib.rs").write_text(
+                "pub fn bad(_: SigningKey) {}\n",
+                encoding="utf-8",
+            )
+            (tmp_root / "work/arkhe-work").mkdir(parents=True)
+            (tmp_root / "work/arkhe-work/Cargo.toml").write_text(
+                '[package]\nname = "arkhe-work"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+
+            err = subprocess.CalledProcessError(
+                101,
+                ["cargo", "metadata", "--format-version", "1", "--locked"],
+                stderr="error: the lock file Cargo.lock needs to be updated but --locked was passed\n",
+            )
+            buf = io.StringIO()
+            with (
+                mock.patch.object(check_boundaries.subprocess, "check_output", side_effect=err),
+                redirect_stdout(buf),
+            ):
+                rc = check_boundaries.main(tmp_root)
+
+            output = buf.getvalue()
+            self.assertEqual(rc, 1)
+            self.assertIn("FAIL mock-rag: signing capability token SigningKey", output)
+            self.assertIn(
+                "FAIL lockfile-integrity: cargo metadata --locked failed (exit 101)", output
+            )

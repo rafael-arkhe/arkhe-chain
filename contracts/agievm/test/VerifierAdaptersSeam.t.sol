@@ -29,15 +29,13 @@ contract VerifierAdaptersSeamTest is Test {
         vectorsJson = vm.readFile("../../circuits/schemes/test_vectors.json");
 
         Bls12381GoldenVectors.GoldenVk memory v = Bls12381GoldenVectors.vk();
-        blsVerifier = new Bls12381VerifierAdapter(
-            address(this), Bls12381GoldenVectors.BLS_IMAGE_ID, address(0), address(0), address(0)
-        );
         uint256[4][] memory icRaw = Bls12381GoldenVectors.icArray();
         bytes[] memory icBytes = new bytes[](icRaw.length);
         for (uint256 i = 0; i < icRaw.length; i++) {
             icBytes[i] = abi.encodePacked(icRaw[i]);
         }
-        blsVerifier.setVerifyingKey(
+        blsVerifier = new Bls12381VerifierAdapter(
+            Bls12381GoldenVectors.BLS_IMAGE_ID,
             abi.encodePacked(v.alpha1),
             abi.encodePacked(v.beta2),
             abi.encodePacked(v.gamma2),
@@ -212,12 +210,24 @@ contract VerifierAdaptersSeamTest is Test {
         }
 
         vm.expectRevert(Bls12381VerifierAdapter.InvalidVerifyingKey.selector);
-        new Bls12381VerifierAdapter(address(this), bytes32(0), address(0), address(0), address(0));
+        new Bls12381VerifierAdapter(
+            bytes32(0),
+            abi.encodePacked(v.alpha1),
+            abi.encodePacked(v.beta2),
+            abi.encodePacked(v.gamma2),
+            abi.encodePacked(v.delta2),
+            icBytes
+        );
 
         bytes memory zeroG1 = new bytes(128);
         vm.expectRevert(Bls12381VerifierAdapter.InvalidVerifyingKey.selector);
-        blsVerifier.setVerifyingKey(
-            zeroG1, abi.encodePacked(v.beta2), abi.encodePacked(v.gamma2), abi.encodePacked(v.delta2), icBytes
+        new Bls12381VerifierAdapter(
+            Bls12381GoldenVectors.BLS_IMAGE_ID,
+            zeroG1,
+            abi.encodePacked(v.beta2),
+            abi.encodePacked(v.gamma2),
+            abi.encodePacked(v.delta2),
+            icBytes
         );
 
         vm.expectRevert(PqStarkVerifierAdapter.InvalidStarkParameters.selector);

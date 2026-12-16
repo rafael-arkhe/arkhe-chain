@@ -41,10 +41,9 @@ contract Groth16Verifier {
     address public immutable governance;
     bool public vkConfigured;
     bytes32 public verifyingKeyHash;
-
     /// @dev Ponteiro SSTORE2 contendo os 20 words (640 bytes) da chave de verificação:
     ///      [alpha1(2), beta2(4), gamma2(4), delta2(4), ic0(2), ic1(2), ic2(2)].
-    address private _vkPointer;
+    address public vkPointer;
 
     modifier onlyGovernance() {
         if (msg.sender != governance) revert Unauthorized();
@@ -57,6 +56,8 @@ contract Groth16Verifier {
     }
 
     /// @notice Configura ou rotaciona a chave de verificação Groth16 BN254 sob governança.
+    /// @dev Armazena os 20 words (640 bytes) em bytecode imutável (padrão SSTORE2) para
+    ///      evitar ~40k gas de SLOAD frio durante `verifyProof`.
     function setVerifyingKey(
         uint256[2] calldata alpha1,
         uint256[2][2] calldata beta2,
@@ -75,8 +76,8 @@ contract Groth16Verifier {
         bytes memory packedVk = abi.encode(alpha1, beta2, gamma2, delta2, ic);
         address pointer = _writeDataContract(packedVk);
         if (pointer == address(0)) revert InvalidVerifyingKey();
-        _vkPointer = pointer;
 
+        vkPointer = pointer;
         vkConfigured = true;
         bytes32 vkHash = keccak256(packedVk);
         verifyingKeyHash = vkHash;
@@ -92,7 +93,7 @@ contract Groth16Verifier {
         uint256[2] calldata c,
         uint256[2] calldata input
     ) external view returns (bool) {
-        address pointer = _vkPointer;
+        address pointer = vkPointer;
         if (pointer == address(0)) {
             return false;
         }

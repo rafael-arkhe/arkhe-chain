@@ -54,10 +54,7 @@ pub enum AcalLesionTarget {
 ///
 /// Nunca emite `CONFIRMADO` para simulações determinísticas em memória.
 pub const fn tau_status_label(status: TauEpistemicStatus) -> &'static str {
-    match status {
-        TauEpistemicStatus::DerivadoSimulacaoEmMemoria => "DERIVADO",
-        TauEpistemicStatus::Hipotese => "HIPÓTESE",
-    }
+    status.as_tau_label()
 }
 
 /// Contrato versionado de entrada para um caso do domínio `acal_ablation` em `cognition-bench/v1`.

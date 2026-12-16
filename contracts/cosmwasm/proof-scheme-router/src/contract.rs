@@ -9,12 +9,11 @@ use crate::msg::{
     EvaluateSchemeResponse, EvmProofPolicySnapshot, ExecuteMsg, InstantiateMsg, QueryMsg,
 };
 use crate::state::{
-    Config, ProofSchemePolicy, ProofSchemeStatus, VerifierBackend, CONFIG, MODEL_SCHEMES,
-    SCHEME_BN254_GROTH16, SCHEME_POLICIES, SCHEME_VERIFIERS,
+    canonical_scheme_id, Config, ProofSchemePolicy, ProofSchemeStatus, VerifierBackend, CONFIG,
+    MODEL_SCHEMES, SCHEME_BN254_GROTH16, SCHEME_POLICIES,
 };
 use crate::verifiers::{
-    decode_hex32, validate_verifying_key, verify_proof_by_backend, verify_proof_via_contract,
-    verify_tee_co_attestation,
+    decode_hex32, validate_verifying_key, verify_proof_by_backend, verify_tee_co_attestation,
 };
 
 const CONTRACT_NAME: &str = "crates.io:proof-scheme-router";
@@ -208,36 +207,6 @@ pub fn execute(
                 .add_attribute("previous_governance", previous)
                 .add_attribute("new_governance", validated))
         }
-        ExecuteMsg::RegisterSchemeVerifier {
-            scheme_id,
-            verifier,
-        } => {
-            ensure_governance(deps.as_ref(), &info)?;
-            if scheme_id.trim().is_empty() {
-                return Err(ContractError::UnsupportedProofScheme { scheme_id });
-            }
-            let validated_verifier = deps.api.addr_validate(&verifier)?;
-            SCHEME_VERIFIERS.save(deps.storage, &scheme_id, &validated_verifier)?;
-            Ok(Response::new()
-                .add_attribute("action", "register_scheme_verifier")
-                .add_attribute("scheme_id", scheme_id)
-                .add_attribute("verifier", validated_verifier))
-        }
-        ExecuteMsg::RemoveSchemeVerifier { scheme_id } => {
-            ensure_governance(deps.as_ref(), &info)?;
-            if scheme_id.trim().is_empty() {
-                return Err(ContractError::UnsupportedProofScheme { scheme_id });
-            }
-            let previous = SCHEME_VERIFIERS
-                .may_load(deps.storage, &scheme_id)?
-                .map(|a| a.into_string())
-                .unwrap_or_default();
-            SCHEME_VERIFIERS.remove(deps.storage, &scheme_id);
-            Ok(Response::new()
-                .add_attribute("action", "remove_scheme_verifier")
-                .add_attribute("scheme_id", scheme_id)
-                .add_attribute("previous_verifier", previous))
-        }
         ExecuteMsg::SyncProofPolicySnapshot {
             snapshot,
             signature,
@@ -309,28 +278,37 @@ pub fn execute(
 
             // 4. Aplicação atômica das políticas e vínculos espelhados.
             for policy in &snapshot.scheme_policies {
-                if policy.scheme_id == SCHEME_BN254_GROTH16 && !policy.requires_tee_co_attestation {
+                let mut normalized_policy = policy.clone();
+                normalized_policy.scheme_id = canonical_scheme_id(&policy.scheme_id);
+                if normalized_policy.scheme_id == SCHEME_BN254_GROTH16
+                    && !normalized_policy.requires_tee_co_attestation
+                {
                     return Err(ContractError::Bn254RequiresTeeCoAttestation {});
                 }
-                if let Some(vk) = &policy.verifying_key {
-                    validate_verifying_key(&policy.backend, vk.as_slice())?;
+                if let Some(vk) = &normalized_policy.verifying_key {
+                    validate_verifying_key(&normalized_policy.backend, vk.as_slice())?;
                 }
-                SCHEME_POLICIES.save(deps.storage, &policy.scheme_id, policy)?;
+                SCHEME_POLICIES.save(
+                    deps.storage,
+                    &normalized_policy.scheme_id,
+                    &normalized_policy,
+                )?;
             }
 
             for binding in &snapshot.model_bindings {
+                let canonical_id = canonical_scheme_id(&binding.scheme_id);
                 let policy = SCHEME_POLICIES
-                    .may_load(deps.storage, &binding.scheme_id)?
+                    .may_load(deps.storage, &canonical_id)?
                     .ok_or_else(|| ContractError::UnsupportedProofScheme {
-                        scheme_id: binding.scheme_id.clone(),
+                        scheme_id: canonical_id.clone(),
                     })?;
                 let eval = evaluate_policy(&policy, now);
                 if !eval.active {
                     return Err(ContractError::DeprecatedProofScheme {
-                        scheme_id: binding.scheme_id.clone(),
+                        scheme_id: canonical_id,
                     });
                 }
-                MODEL_SCHEMES.save(deps.storage, &binding.model_id, &binding.scheme_id)?;
+                MODEL_SCHEMES.save(deps.storage, &binding.model_id, &canonical_id)?;
             }
 
             config.last_snapshot_nonce = snapshot.snapshot_nonce;
@@ -351,6 +329,7 @@ pub fn execute(
             tee_attestation,
         } => {
             let config = CONFIG.load(deps.storage)?;
+            let proof_scheme_id = canonical_scheme_id(&proof_scheme_id);
             let bound = MODEL_SCHEMES
                 .may_load(deps.storage, &model_id)?
                 .ok_or_else(|| ContractError::UnknownModel {
@@ -376,19 +355,7 @@ pub fn execute(
 
             let tee = tee_attestation.ok_or(ContractError::MissingTeeAttestation {})?;
 
-            if let Some(verifier_addr) =
-                SCHEME_VERIFIERS.may_load(deps.storage, &proof_scheme_id)?
-            {
-                verify_proof_via_contract(
-                    &deps.querier,
-                    &verifier_addr,
-                    &proof_scheme_id,
-                    &proof_envelope,
-                    &public_inputs_hex,
-                )?;
-            } else {
-                verify_proof_by_backend(&policy, proof_envelope.as_slice(), &public_inputs_hex)?;
-            }
+            verify_proof_by_backend(&policy, proof_envelope.as_slice(), &public_inputs_hex)?;
 
             let action_digest = decode_hex32(&action_digest_hex)
                 .map_err(|reason| ContractError::InvalidProof { reason })?;
@@ -422,10 +389,12 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
     match msg {
         QueryMsg::GetConfig {} => to_json_binary(&CONFIG.load(deps.storage)?),
         QueryMsg::GetSchemePolicy { scheme_id } => {
-            to_json_binary(&SCHEME_POLICIES.may_load(deps.storage, &scheme_id)?)
+            let key = canonical_scheme_id(&scheme_id);
+            to_json_binary(&SCHEME_POLICIES.may_load(deps.storage, &key)?)
         }
         QueryMsg::EvaluateScheme { scheme_id } => {
-            let resp = match SCHEME_POLICIES.may_load(deps.storage, &scheme_id)? {
+            let key = canonical_scheme_id(&scheme_id);
+            let resp = match SCHEME_POLICIES.may_load(deps.storage, &key)? {
                 None => EvaluateSchemeResponse {
                     active: false,
                     reason_code: "REJECTED_UNSUPPORTED_PROOF_SCHEME".into(),
@@ -437,12 +406,6 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
         }
         QueryMsg::GetModelScheme { model_id } => {
             to_json_binary(&MODEL_SCHEMES.may_load(deps.storage, &model_id)?)
-        }
-        QueryMsg::ResolveSchemeVerifier { scheme_id } => {
-            let addr = SCHEME_VERIFIERS
-                .may_load(deps.storage, &scheme_id)?
-                .map(|a| a.into_string());
-            to_json_binary(&addr)
         }
     }
 }

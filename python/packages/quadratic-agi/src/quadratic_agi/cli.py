@@ -64,7 +64,8 @@ def main(argv=None):
         help="Suprimir progresso",
     )
     p_audit.add_argument(
-        "--allow-indeterminate", action="store_true",
+        "--allow-indeterminate",
+        action="store_true",
         help="Permitir auditoria com equivalência AGL indeterminada para k >= 5 sem boolcrypt",
     )
 

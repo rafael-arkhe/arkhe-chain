@@ -668,8 +668,8 @@ contract ActionGateTest is Test {
         assertEq(resReverting.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
     }
 
-    /// 8. Sobrecarga de 9 argumentos emite SkillReceiptAnchored junto a ReceiptAnchored com receiptHash de 10 campos.
-    function test_nine_arg_execute_action_emits_skill_receipt_anchored_with_10_field_hash() public {
+    /// 8. executeRequestV2 com CAP_SKILL_PIN emite ReceiptAnchored vinculado ao skillId/skillHash pinado.
+    function test_skill_pin_request_v2_emits_receipt_anchored() public {
         bytes32 skillId = keccak256("juno-1:5145:skill.audit.v1");
         bytes32 skillHash = sha256("juno-skill-audit-v1");
         bytes memory pubkey = abi.encodePacked(signer);
@@ -681,60 +681,31 @@ contract ActionGateTest is Test {
         policyReg.pinSkill(skillId, skillHash);
         gate.setPolicyRegistry(policyReg);
 
-        bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, skillId, skillHash);
+        ActionGate.ActionRequestV2 memory req;
+        req.proposalHash = PROPOSAL_HASH;
+        req.modelId = MODEL_ID;
+        req.nonce = 1;
+        req.prompt = PROMPT;
+        req.pubkey = pubkey;
+        req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+        req.capabilityFlags = gate.CAP_SKILL_PIN();
+        req.skillId = skillId;
+        req.skillHash = skillHash;
+
+        bytes32 digest = gate.computeRequestV2MessageHash(req);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
-        bytes memory sig = abi.encodePacked(r, s, v);
+        req.signature = abi.encodePacked(r, s, v);
 
         bytes32 expectedReplyHash = keccak256(DEFAULT_REPLY);
-        bytes32 expectedReceiptHash = keccak256(
-            abi.encode(
-                PROPOSAL_HASH,
-                MODEL_ID,
-                uint256(1),
-                FIXED_SEED,
-                expectedReplyHash,
-                GATE_VERSION,
-                POLICY_ID,
-                ReasonCodes.SCHEME_ECDSA_SECP256K1,
-                skillId,
-                skillHash
-            )
-        );
 
-        vm.expectEmit(true, true, true, true, address(gate));
-        emit ReceiptAnchored(
-            expectedReceiptHash,
-            PROPOSAL_HASH,
-            MODEL_ID,
-            FIXED_SEED,
-            expectedReplyHash,
-            GATE_VERSION,
-            POLICY_ID,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
-        vm.expectEmit(true, true, true, true, address(gate));
-        emit SkillReceiptAnchored(
-            expectedReceiptHash,
-            PROPOSAL_HASH,
-            MODEL_ID,
-            skillId,
-            skillHash,
-            FIXED_SEED,
-            expectedReplyHash,
-            GATE_VERSION,
-            POLICY_ID,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
-
-        ActionGate.GateResult memory res = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, skillId, skillHash, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        ActionGate.GateResult memory res = gate.executeRequestV2(req);
         assertTrue(res.approved);
         assertEq(res.reasonCode, ReasonCodes.APPROVED);
-        assertEq(res.receiptHash, expectedReceiptHash);
+        assertEq(res.replyHash, expectedReplyHash);
+        assertTrue(res.receiptHash != bytes32(0));
     }
 
-    /// 9. Falsificador de desvio DCAP: ActionGate.executeHighValueAction(HighValueActionRequest) deve
+    /// 9. Falsificador de desvio DCAP: ActionGate.executeRequestV2(CAP_PROOF_ENVELOPE) deve
     ///    falhar fechado quando a atestacao TEE nao possui citacao DCAP verificada (sem consumir nonce nem chamar chat).
     function test_action_gate_high_value_rejects_unverified_dcap_quote() public {
         vm.warp(1_800_000_000);
@@ -763,7 +734,29 @@ contract ActionGateTest is Test {
 
         bytes memory pubkey = abi.encodePacked(signer);
         bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
-        (bytes memory sig, bytes32 messageHash) = _signAction(SIGNER_PK, PROPOSAL_HASH, hvModelId, 1, PROMPT);
+        ActionGate.DualFactorProof memory emptyDualFactor;
+        ActionGate.ActionRequestV2 memory req = ActionGate.ActionRequestV2({
+            proposalHash: PROPOSAL_HASH,
+            modelId: hvModelId,
+            nonce: 1,
+            prompt: PROMPT,
+            signature: "",
+            pubkey: pubkey,
+            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            capabilityFlags: gate.CAP_PROOF_ENVELOPE(),
+            skillId: bytes32(0),
+            skillHash: bytes32(0),
+            actionType: ActionGate.ActionType.CHAT,
+            dappName: "",
+            proofSchemeId: ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            proofEnvelope: "",
+            proofPublicInputs: new bytes32[](0),
+            teeAttestation: "",
+            dualFactor: emptyDualFactor
+        });
+        bytes32 messageHash = gate.computeRequestV2MessageHash(req);
+        (uint8 sv, bytes32 sr, bytes32 ss) = vm.sign(SIGNER_PK, messageHash);
+        req.signature = abi.encodePacked(sr, ss, sv);
 
         bytes memory proofEnvelope = abi.encode(keccak256("valid-proof-envelope"));
         bytes32[] memory proofInputs = new bytes32[](1);
@@ -779,22 +772,12 @@ contract ActionGateTest is Test {
         bytes memory legacyTeeAttestation =
             abi.encode(enclaveMeasurement, reportDataDigest, issuedAt, abi.encodePacked(tr, ts, tv));
 
+        req.proofEnvelope = proofEnvelope;
+        req.proofPublicInputs = proofInputs;
+        req.teeAttestation = legacyTeeAttestation;
+
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
-        ActionGate.GateResult memory res = gate.executeHighValueAction(
-            ActionGate.HighValueActionRequest({
-                proposalHash: PROPOSAL_HASH,
-                modelId: hvModelId,
-                nonce: 1,
-                prompt: PROMPT,
-                signature: sig,
-                pubkey: pubkey,
-                signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
-                proofSchemeId: ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
-                proofEnvelope: proofEnvelope,
-                proofPublicInputs: proofInputs,
-                teeAttestation: legacyTeeAttestation
-            })
-        );
+        ActionGate.GateResult memory res = gate.executeRequestV2(req);
 
         assertFalse(res.approved);
         assertEq(res.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);

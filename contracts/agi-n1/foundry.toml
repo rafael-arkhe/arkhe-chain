@@ -15,5 +15,6 @@ remappings = [
     "@openzeppelin/contracts/=../agievm/lib/openzeppelin-contracts/contracts/",
     "forge-std/=../agievm/lib/forge-std/src/",
     "@agievm/=../agievm/src/",
+    "@agievm-test/=../agievm/test/",
     "@agi-n1/=./",
 ]
