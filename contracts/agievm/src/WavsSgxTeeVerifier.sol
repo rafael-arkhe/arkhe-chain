@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {IDcapQuoteVerifier} from "./IDcapQuoteVerifier.sol";
+import {IDualFactorTeeVerifier} from "./IDualFactorVerifiers.sol";
 import {ITeeAttestationVerifier} from "./IProofSchemeVerifier.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
@@ -13,7 +14,7 @@ import {ReasonCodes} from "./ReasonCodes.sol";
 ///      3. Status TCB permitido (padrão `keccak256("UpToDate")`);
 ///      4. Quórum configurável de assinantes WAVS/SGX distintos com normalização estrita ECDSA low-`s`;
 ///      5. Vínculo exato por domínio de `reportData` / `digest` à ação ou liquidação.
-contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
+contract WavsSgxTeeVerifier is ITeeAttestationVerifier, IDualFactorTeeVerifier {
     error Unauthorized();
     error ZeroAddress();
     error InvalidMeasurement();
@@ -27,8 +28,10 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
         bytes32 indexed measurementKey, bytes32 indexed mrEnclave, bytes32 indexed mrSigner, bool pinned
     );
     event AttestorAuthorized(address indexed attestor, bool authorized);
+    event WavsSignerUpdated(address indexed signer, bool active);
     event QuorumThresholdUpdated(uint256 previousThreshold, uint256 newThreshold);
     event MaxAttestationAgeUpdated(uint64 previousAge, uint64 newAge);
+    event MaxCollateralAgeUpdated(uint64 previousMaxAge, uint64 newMaxAge);
     event AllowedTcbStatusUpdated(bytes32 indexed tcbStatusHash, bool allowed);
     event EnforceKeccakReportDataUpdated(bool enforce);
     event DcapQuoteVerifierUpdated(address indexed verifier, bool required);
@@ -76,12 +79,14 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
     address public governance;
     uint256 public quorumThreshold;
     uint64 public maxAttestationAgeSecs;
+    uint64 public maxCollateralAge;
     bool public enforceKeccakReportData;
     address public dcapQuoteVerifier;
     bool public requireDcapQuote;
 
     mapping(bytes32 => bool) public pinnedMeasurements;
     mapping(address => bool) public authorizedAttestors;
+    mapping(address => bool) public wavsSigners;
     mapping(bytes32 => bool) public allowedTcbStatuses;
 
     modifier onlyGovernance() {
@@ -91,9 +96,11 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
 
     constructor(address governance_, uint64 maxAttestationAgeSecs_) {
         if (governance_ == address(0)) revert ZeroAddress();
+        uint64 effectiveAge = maxAttestationAgeSecs_ == 0 ? 3600 : maxAttestationAgeSecs_;
         governance = governance_;
         quorumThreshold = 1;
-        maxAttestationAgeSecs = maxAttestationAgeSecs_ == 0 ? 3600 : maxAttestationAgeSecs_;
+        maxAttestationAgeSecs = effectiveAge;
+        maxCollateralAge = effectiveAge;
         enforceKeccakReportData = true;
         emit EnforceKeccakReportDataUpdated(true);
         requireDcapQuote = true;
@@ -102,21 +109,7 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
         emit AllowedTcbStatusUpdated(keccak256("UpToDate"), true);
     }
 
-    /// @notice Retorna o limiar máximo de idade do colateral DCAP (alias compatível com `maxAttestationAgeSecs`).
-    function maxCollateralAge() external view returns (uint64) {
-        return maxAttestationAgeSecs;
-    }
-
-    /// @notice Consulta se `signer` é um assinante WAVS/SGX autorizado (alias de `authorizedAttestors`).
-    function wavsSigners(address signer) external view returns (bool) {
-        return authorizedAttestors[signer];
-    }
-
-    /// @notice Calcula a chave canônica de medição para um par `(mrEnclave, mrSigner)`.
-    function measurementKey(bytes32 mrEnclave, bytes32 mrSigner) public pure returns (bytes32) {
-        return keccak256(abi.encode(mrEnclave, mrSigner));
-    }
-
+    /// @notice Transfere a autoridade de governança do verificador TEE.
     function setGovernance(address newGovernance) external onlyGovernance {
         if (newGovernance == address(0)) revert ZeroAddress();
         address previous = governance;
@@ -124,13 +117,14 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
         emit GovernanceUpdated(previous, newGovernance);
     }
 
+    /// @notice Fixa ou remove uma medição única de enclave (`mrEnclave` / `MRTD`).
     function setPinnedMeasurement(bytes32 measurement, bool allowed) external onlyGovernance {
         if (measurement == bytes32(0)) revert InvalidMeasurement();
         pinnedMeasurements[measurement] = allowed;
         emit EnclaveMeasurementPinned(measurement, allowed);
     }
 
-    /// @notice Fixa ou remove uma medição de enclave `(mrEnclave, mrSigner)` permitida.
+    /// @notice Fixa ou remove um par de medições de enclave `(mrEnclave, mrSigner)`.
     function setPinnedMeasurement(bytes32 mrEnclave, bytes32 mrSigner, bool pinned) external onlyGovernance {
         if (mrEnclave == bytes32(0) || mrSigner == bytes32(0)) revert InvalidMeasurement();
         bytes32 key = measurementKey(mrEnclave, mrSigner);
@@ -139,20 +133,25 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
         emit EnclaveMeasurementPairPinned(key, mrEnclave, mrSigner, pinned);
     }
 
+    /// @notice Autoriza ou revoga um atestador WAVS/SGX (também sincronizado no conjunto de quórum).
     function setAuthorizedAttestor(address attestor, bool authorized) external onlyGovernance {
         if (attestor == address(0)) revert ZeroAddress();
         authorizedAttestors[attestor] = authorized;
+        wavsSigners[attestor] = authorized;
         emit AttestorAuthorized(attestor, authorized);
+        emit WavsSignerUpdated(attestor, authorized);
     }
 
-    /// @notice Alias compatível para registrar/revogar assinante operador do quórum WAVS/SGX.
+    /// @notice Registra ou revoga um assinante operador do quórum WAVS/SGX.
     function setWavsSigner(address signer, bool active) external onlyGovernance {
         if (signer == address(0)) revert ZeroAddress();
+        wavsSigners[signer] = active;
         authorizedAttestors[signer] = active;
+        emit WavsSignerUpdated(signer, active);
         emit AttestorAuthorized(signer, active);
     }
 
-    /// @notice Atualiza o quórum mínimo de assinaturas distintas WAVS/SGX exigidas.
+    /// @notice Atualiza o limiar mínimo de assinaturas distintas do quórum WAVS/SGX.
     function setQuorumThreshold(uint256 newThreshold) external onlyGovernance {
         if (newThreshold == 0) revert InvalidThreshold();
         uint256 previous = quorumThreshold;
@@ -160,11 +159,29 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
         emit QuorumThresholdUpdated(previous, newThreshold);
     }
 
+    /// @notice Atualiza o TTL máximo (em segundos) para co-atestações emitidas.
     function setMaxAttestationAgeSecs(uint64 newMaxAgeSecs) external onlyGovernance {
         if (newMaxAgeSecs == 0) revert InvalidCollateralAge();
         uint64 previous = maxAttestationAgeSecs;
         maxAttestationAgeSecs = newMaxAgeSecs;
+        maxCollateralAge = newMaxAgeSecs;
         emit MaxAttestationAgeUpdated(previous, newMaxAgeSecs);
+        emit MaxCollateralAgeUpdated(previous, newMaxAgeSecs);
+    }
+
+    /// @notice Atualiza o TTL máximo (em segundos) do colateral DCAP.
+    function setMaxCollateralAge(uint64 newMaxAge) external onlyGovernance {
+        if (newMaxAge == 0) revert InvalidCollateralAge();
+        uint64 prev = maxCollateralAge;
+        maxCollateralAge = newMaxAge;
+        maxAttestationAgeSecs = newMaxAge;
+        emit MaxCollateralAgeUpdated(prev, newMaxAge);
+        emit MaxAttestationAgeUpdated(prev, newMaxAge);
+    }
+
+    /// @notice Calcula a chave canônica de fixação de medição de enclave `(mrEnclave, mrSigner)`.
+    function measurementKey(bytes32 mrEnclave, bytes32 mrSigner) public pure returns (bytes32) {
+        return keccak256(abi.encodePacked(mrEnclave, mrSigner));
     }
 
     /// @notice Habilita ou desabilita a vinculação estrita de `reportData` a `keccak256(REPORT_DATA_DOMAIN || digest)`.
@@ -238,7 +255,7 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
         return abi.encodePacked(digest, bytes32(0));
     }
 
-    /// @notice Calcula o digest assinado pelo atestador WAVS/SGX.
+    /// @notice Calcula o digest assinado pelo atestador WAVS/SGX (formato compacto v1).
     function computeAttestationDigest(bytes32 measurement, bytes32 reportDataDigest, uint64 issuedAt)
         public
         view
@@ -294,6 +311,18 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
         );
     }
 
+    /// @notice Alias de compatibilidade para `computeSigningDigest`.
+    function computeQuorumAttestationDigest(
+        bytes32 digest,
+        bytes memory reportData,
+        bytes32 mrEnclave,
+        bytes32 mrSigner,
+        uint64 collateralFetchedAt,
+        bytes32 tcbStatusHash
+    ) public view returns (bytes32) {
+        return computeSigningDigest(digest, reportData, mrEnclave, mrSigner, collateralFetchedAt, tcbStatusHash);
+    }
+
     /// @notice Alias canônico de `computeSigningDigest` para compatibilidade com chamadores DCAP.
     function computeAttestationDigest(
         bytes32 digest,
@@ -308,7 +337,8 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
 
     /// @inheritdoc ITeeAttestationVerifier
     /// @dev Aceita `abi.encode(TeeCoAttestationPayload)` (com `rawDcapQuote` e `tcbStatusHash`, obrigatório quando
-    ///      `requireDcapQuote == true`) ou o formato legado de 4 campos
+    ///      `requireDcapQuote == true`), o formato estruturado `TeeAttestationPayload` (iniciando com offset `0x20`),
+    ///      ou o formato legado de 4 campos
     ///      `abi.encode(bytes32 measurement, bytes32 reportDataDigest, uint64 issuedAt, bytes signaturesPacked)`
     ///      (apenas quando `requireDcapQuote == false`).
     function verifyTeeAttestation(
@@ -357,6 +387,15 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
             return (true, ReasonCodes.APPROVED);
         }
 
+        uint256 firstWord;
+        assembly {
+            firstWord := calldataload(teeAttestation.offset)
+        }
+        if (firstWord == 0x20) {
+            bool ok = _verifyQuorumPayload(expectedReportData, teeAttestation);
+            return ok ? (true, ReasonCodes.APPROVED) : (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+        }
+
         // Formato legado de 4 campos não carrega citação DCAP: falha fechado sempre que `requireDcapQuote == true`.
         if (!_verifyDcapQuote("", expectedReportData, bytes32(0), bytes32(0))) {
             return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
@@ -391,28 +430,31 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
     function verifyAttestation(bytes32 expectedDigest, bytes calldata attestation)
         external
         view
-        override
+        override(ITeeAttestationVerifier, IDualFactorTeeVerifier)
         returns (bool)
     {
-        if (expectedDigest == bytes32(0) || attestation.length == 0) {
+        if (expectedDigest == bytes32(0) || attestation.length == 0 || quorumThreshold == 0) {
             return false;
         }
+        return _verifyQuorumPayload(expectedDigest, attestation);
+    }
 
+    function _verifyQuorumPayload(bytes32 expectedDigest, bytes calldata attestation) internal view returns (bool) {
         TeeAttestationPayload memory payload = abi.decode(attestation, (TeeAttestationPayload));
 
         if (payload.digest != expectedDigest) {
             return false;
         }
-        if (!_isValidReportData(payload.digest, payload.reportData)) {
+        if (!_isValidReportData(expectedDigest, payload.reportData)) {
             return false;
         }
         if (!pinnedMeasurements[measurementKey(payload.mrEnclave, payload.mrSigner)]) {
             return false;
         }
-        if (payload.collateralFetchedAt == 0 || payload.collateralFetchedAt > block.timestamp) {
-            return false;
-        }
-        if (block.timestamp - payload.collateralFetchedAt > maxAttestationAgeSecs) {
+        if (
+            payload.collateralFetchedAt == 0 || payload.collateralFetchedAt > block.timestamp
+                || (block.timestamp - payload.collateralFetchedAt) > maxCollateralAge
+        ) {
             return false;
         }
         if (!allowedTcbStatuses[payload.tcbStatusHash]) {
@@ -428,7 +470,8 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
                 return false;
             }
         }
-        if (payload.signatures.length < quorumThreshold) {
+        uint256 sigCount = payload.signatures.length;
+        if (sigCount < quorumThreshold) {
             return false;
         }
 
@@ -441,16 +484,16 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
             payload.tcbStatusHash
         );
 
-        address[] memory seen = new address[](payload.signatures.length);
+        address[] memory seen = new address[](sigCount);
         uint256 validSigners = 0;
 
-        for (uint256 i = 0; i < payload.signatures.length; i++) {
+        for (uint256 i = 0; i < sigCount; i++) {
             bytes memory sig = payload.signatures[i];
             if (sig.length != 65) {
                 return false;
             }
             address recovered = _recoverPackedSignature(signingDigest, sig, 0);
-            if (recovered == address(0) || !authorizedAttestors[recovered]) {
+            if (recovered == address(0) || (!authorizedAttestors[recovered] && !wavsSigners[recovered])) {
                 return false;
             }
             for (uint256 j = 0; j < validSigners; j++) {
@@ -566,6 +609,9 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
             r := mload(base)
             s := mload(add(base, 0x20))
             v := byte(0, mload(add(base, 0x40)))
+        }
+        if (v < 27) {
+            v += 27;
         }
         if (uint256(s) == 0 || uint256(s) > SECP256K1_HALF_N || (v != 27 && v != 28)) {
             return address(0);
