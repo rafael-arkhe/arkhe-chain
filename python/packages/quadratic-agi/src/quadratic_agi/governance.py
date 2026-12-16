@@ -898,7 +898,9 @@ class CognitionBridgeClient:
         normalized_telemetry: dict[str, float],
         external_goal: str | None,
     ) -> CognitiveDecision:
-        """Executa o worker cognitivo isolado em subprocesso sem credenciais nem sockets."""
+        """Caminho legado/testes: executa o worker cognitivo isolado em subprocesso quando
+        `ARKHE_RUNTIME_URL` não está configurado. Em produção, configure `ARKHE_RUNTIME_URL`
+        para usar `POST /v1/cognition/handoff`."""
         payload = {
             "telemetry": normalized_telemetry,
             "external_goal": external_goal,
