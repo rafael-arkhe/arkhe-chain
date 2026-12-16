@@ -347,8 +347,8 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
         self.last_lower_report
     }
 
-    /// Retorna o estágio atual do watchdog hierárquico.
-    pub fn watchdog_stage(&self) -> WatchdogEscalationStage {
+    /// Retorna o estágio atual do watchdog hierárquico supervisionado pela barreira.
+    pub fn barrier_watchdog_stage(&self) -> WatchdogEscalationStage {
         self.barrier.watchdog_stage()
     }
 

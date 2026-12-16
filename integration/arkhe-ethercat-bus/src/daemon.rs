@@ -58,10 +58,6 @@ pub enum DaemonError {
         #[source]
         source: std::io::Error,
     },
-    #[error(
-        "modo de simulação desabilitado em build de produção (recompile com feature `dev-sim`)"
-    )]
-    SimulationDisabled,
 }
 
 /// Identificador canônico de transporte de hardware em anel duplo.
@@ -356,7 +352,6 @@ impl EtherCatDaemonHandle {
         let shutdown = Arc::new(AtomicBool::new(false));
         let client_link = Arc::new(ClientLinkState::new());
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<ControlCommand>(64);
-        let (rt_ready_tx, rt_ready_rx) = mpsc::sync_channel::<Result<(), DaemonError>>(1);
 
         let rt_shutdown = Arc::clone(&shutdown);
         let rt_client_link = Arc::clone(&client_link);
@@ -370,11 +365,11 @@ impl EtherCatDaemonHandle {
             .spawn(move || {
                 if realtime {
                     if let Err(err) = enable_realtime_scheduling() {
-                        let _ = rt_ready_tx.send(Err(err));
+                        let _ = upper_ready_tx.send(Err(err));
                         return;
                     }
                 }
-                let _ = rt_ready_tx.send(Ok(()));
+                let _ = upper_ready_tx.send(Ok(()));
                 run_rt_loop(
                     bridge,
                     cmd_rx,
@@ -386,15 +381,15 @@ impl EtherCatDaemonHandle {
             })
             .map_err(DaemonError::ThreadSpawn)?;
 
-        match rt_ready_rx.recv() {
+        match upper_ready_rx.recv() {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
-                let _ = rt_thread.join();
+                let _ = rt_upper_thread.join();
                 let _ = std::fs::remove_file(&socket_path);
                 return Err(err);
             }
             Err(_) => {
-                let _ = rt_thread.join();
+                let _ = rt_upper_thread.join();
                 let _ = std::fs::remove_file(&socket_path);
                 return Err(DaemonError::ThreadSpawn(std::io::Error::other(
                     "thread RT encerrou antes do handshake de inicialização",

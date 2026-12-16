@@ -150,11 +150,6 @@ fn main() {
     #[cfg(not(feature = "dev-sim"))]
     let simulate = false;
 
-    #[cfg(feature = "dev-sim")]
-    let simulate = cli.simulate;
-    #[cfg(not(feature = "dev-sim"))]
-    let simulate = false;
-
     let config = DaemonConfig {
         socket_path,
         expected_peer_uid,

@@ -20,7 +20,6 @@ use ethercrab::{
 use ethercrab_wire::{EtherCrabWireRead, EtherCrabWireWrite};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -122,8 +121,6 @@ pub enum EtherCrabTransportError {
     },
     #[error("falha na inicialização EtherCrab na interface '{interface}': {message}")]
     EtherCrabInit { interface: String, message: String },
-    #[error("slots estáticos de PduStorage esgotados no processo (limite {capacity})")]
-    StaticSlotExhausted { capacity: usize },
 }
 
 /// Contribuição esperada de Working Counter por escravo em um ciclo LRW (leitura + escrita).
@@ -134,8 +131,6 @@ pub const EXPECTED_UPPER_WKC: u16 = (UPPER_DOF_COUNT as u16) * WKC_PER_SLAVE;
 pub const EXPECTED_LOWER_WKC: u16 = (LOWER_DOF_COUNT as u16) * WKC_PER_SLAVE;
 /// Working Counter total esperado para todos os 33 drives operacionais.
 pub const EXPECTED_RING_WKC: u16 = (DOF_COUNT as u16) * WKC_PER_SLAVE;
-/// Orçamento padrão de timeout PDU por grupo em microssegundos (600 µs dentro do ciclo de 1 ms).
-pub const DEFAULT_PDU_TIMEOUT_US: u64 = 600;
 
 /// Identificação das duas portas Ethernet do anel redundante.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -785,24 +780,6 @@ const ETHERCRAB_MAX_PDU_DATA: usize = PduStorage::element_size(1100);
 const ETHERCRAB_MAX_GROUP_SUBDEVICES: usize = 32;
 /// Tamanho máximo da Process Data Image por grupo (>= 18 * (15 + 20) = 630 bytes).
 const ETHERCRAB_MAX_GROUP_PDI: usize = 1024;
-/// Pool estático pré-alocado por processo de slots `PduStorage` e `MainDevice` (elimina `Box::leak`).
-const STATIC_PORT_SLOTS: usize = 32;
-
-static PDU_STORAGE_SLOTS: [OnceLock<PduStorage<ETHERCRAB_MAX_FRAMES, ETHERCRAB_MAX_PDU_DATA>>;
-    STATIC_PORT_SLOTS] = [const { OnceLock::new() }; STATIC_PORT_SLOTS];
-static MAIN_DEVICE_SLOTS: [OnceLock<MainDevice<'static>>; STATIC_PORT_SLOTS] =
-    [const { OnceLock::new() }; STATIC_PORT_SLOTS];
-static NEXT_STATIC_SLOT: AtomicUsize = AtomicUsize::new(0);
-
-fn claim_static_pdu_slot() -> Result<usize, EtherCrabTransportError> {
-    let slot = NEXT_STATIC_SLOT.fetch_add(1, Ordering::AcqRel);
-    if slot >= STATIC_PORT_SLOTS {
-        return Err(EtherCrabTransportError::StaticSlotExhausted {
-            capacity: STATIC_PORT_SLOTS,
-        });
-    }
-    Ok(slot)
-}
 
 /// Contador global de alocações ativas de `PduStorage` do EtherCrab (usado na auditoria de memória).
 static ACTIVE_ETHERCRAB_STORAGES: AtomicUsize = AtomicUsize::new(0);
@@ -975,24 +952,6 @@ struct EtherCrabPort {
     group: SubDeviceGroup<ETHERCRAB_MAX_GROUP_SUBDEVICES, ETHERCRAB_MAX_GROUP_PDI, DefaultLock, Op>,
     /// Mapeamento fixo `slot_no_grupo -> JointId` resolvido na inicialização via `StationAliasTable`.
     slot_joints: [Option<JointId>; ETHERCRAB_MAX_GROUP_SUBDEVICES],
-    tx_rx_handle: Option<tokio::task::JoinHandle<()>>,
-}
-
-impl EtherCrabPort {
-    fn shutdown_with_runtime(&mut self, runtime: &tokio::runtime::Runtime) {
-        if let Some(handle) = self.tx_rx_handle.take() {
-            handle.abort();
-            let _ = runtime.block_on(handle);
-        }
-    }
-}
-
-impl Drop for EtherCrabPort {
-    fn drop(&mut self) {
-        if let Some(handle) = self.tx_rx_handle.take() {
-            handle.abort();
-        }
-    }
 }
 
 /// Par redundante (porta primária e secundária) de um grupo lógico EtherCAT (18 ou 15 DOF).
@@ -1003,11 +962,6 @@ struct EtherCrabGroupPair {
 }
 
 impl EtherCrabGroupPair {
-    fn shutdown_with_runtime(&mut self, runtime: &tokio::runtime::Runtime) {
-        self.primary.shutdown_with_runtime(runtime);
-        self.secondary.shutdown_with_runtime(runtime);
-    }
-
     fn write_outputs(&self, wire_rx_scratch: &[u8; RX_PDO_BYTES * DOF_COUNT]) {
         for port in [&self.primary, &self.secondary] {
             for (slot_idx, subdevice) in port
@@ -1035,14 +989,14 @@ impl EtherCrabGroupPair {
                 ethercrab::TxRxResponse<ETHERCRAB_MAX_GROUP_SUBDEVICES, Option<u64>>,
                 ethercrab::error::Error,
             >,
-            tokio::time::error::Elapsed,
+            PollTimeout,
         >,
         secondary_res: Result<
             Result<
                 ethercrab::TxRxResponse<ETHERCRAB_MAX_GROUP_SUBDEVICES, Option<u64>>,
                 ethercrab::error::Error,
             >,
-            tokio::time::error::Elapsed,
+            PollTimeout,
         >,
         wire_tx_scratch: &mut [u8; TX_PDO_BYTES * DOF_COUNT],
         rx_feedback: &mut [TxPdo; DOF_COUNT],
@@ -1159,13 +1113,11 @@ impl EtherCrabGroupPair {
     }
 }
 
-/// Transporte real de anel redundante EtherCAT em grupos duplos baseado em `ethercrab 0.7.1`,
-/// gerenciando `upper_primary/upper_secondary` (18 DOF) e `lower_primary/lower_secondary` (15 DOF)
-/// sobre um único executor `tokio` de thread única com timeout explícito de 600 µs por porta.
+/// Transporte real de anel redundante EtherCAT baseado em `ethercrab 0.7.1`,
+/// com prazo determinístico de PDU (`400 µs` padrão) e sem executor `tokio`.
 pub struct EtherCrabRedundantRing {
     domain: RingDomain,
     config: EtherCrabHardwareConfig,
-    runtime: tokio::runtime::Runtime,
     upper: EtherCrabGroupPair,
     lower: EtherCrabGroupPair,
     wire_rx_scratch: [u8; RX_PDO_BYTES * DOF_COUNT],
@@ -1174,195 +1126,7 @@ pub struct EtherCrabRedundantRing {
     last_dc_system_time_ns: Option<u64>,
 }
 
-impl Drop for EtherCrabRedundantRing {
-    fn drop(&mut self) {
-        self.upper.shutdown_with_runtime(&self.runtime);
-        self.lower.shutdown_with_runtime(&self.runtime);
-    }
-}
-
 impl EtherCrabRedundantRing {
-    /// Inicializa o mestre EtherCrab nos dois pares lógicos de interfaces (`upper` 18 DOF e
-    /// `lower` 15 DOF) sobre um único executor `tokio::runtime::Builder::new_current_thread()`,
-    /// carregando a tabela fixa de station alias na inicialização dos grupos.
-    pub fn connect(config: EtherCrabHardwareConfig) -> Result<Self, EtherCrabTransportError> {
-        let ifaces = [
-            ("upper_primary", config.upper_primary_interface.as_str()),
-            ("upper_secondary", config.upper_secondary_interface.as_str()),
-            ("lower_primary", config.lower_primary_interface.as_str()),
-            ("lower_secondary", config.lower_secondary_interface.as_str()),
-        ];
-        for (label, name) in ifaces {
-            if name.trim().is_empty() {
-                return Err(EtherCrabTransportError::InvalidInterface(format!(
-                    "interface {label} não pode ser vazia"
-                )));
-            }
-        }
-        for i in 0..ifaces.len() {
-            for j in (i + 1)..ifaces.len() {
-                if ifaces[i].1 == ifaces[j].1 {
-                    return Err(EtherCrabTransportError::InvalidInterface(format!(
-                        "interfaces {} e {} devem ser distintas ('{}')",
-                        ifaces[i].0, ifaces[j].0, ifaces[i].1
-                    )));
-                }
-            }
-        }
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(EtherCrabTransportError::RuntimeInit)?;
-
-        let alias_table = StationAliasTable::from_actuator_map(&ActuatorMap::humanoid_33dof());
-        let upper_primary = Self::init_port(
-            &runtime,
-            &config.upper_primary_interface,
-            &config,
-            ActuatorGroup::UpperBody,
-            &alias_table,
-        )?;
-        let upper_secondary = Self::init_port(
-            &runtime,
-            &config.upper_secondary_interface,
-            &config,
-            ActuatorGroup::UpperBody,
-            &alias_table,
-        )?;
-        let lower_primary = Self::init_port(
-            &runtime,
-            &config.lower_primary_interface,
-            &config,
-            ActuatorGroup::LowerBody,
-            &alias_table,
-        )?;
-        let lower_secondary = Self::init_port(
-            &runtime,
-            &config.lower_secondary_interface,
-            &config,
-            ActuatorGroup::LowerBody,
-            &alias_table,
-        )?;
-
-        Ok(Self {
-            domain,
-            config,
-            runtime,
-            upper: EtherCrabGroupPair {
-                group: ActuatorGroup::UpperBody,
-                primary: upper_primary,
-                secondary: upper_secondary,
-            },
-            lower: EtherCrabGroupPair {
-                group: ActuatorGroup::LowerBody,
-                primary: lower_primary,
-                secondary: lower_secondary,
-            },
-            wire_rx_scratch: [0u8; RX_PDO_BYTES * DOF_COUNT],
-            wire_tx_scratch: [0u8; TX_PDO_BYTES * DOF_COUNT],
-            last_health: RingHealth::Healthy,
-            last_dc_system_time_ns: None,
-        })
-    }
-
-    fn init_port(
-        domain: RingDomain,
-        interface: &str,
-        config: &EtherCrabHardwareConfig,
-        expected_group: ActuatorGroup,
-        alias_table: &StationAliasTable,
-    ) -> Result<EtherCrabPort, EtherCrabTransportError> {
-        let slot = claim_static_pdu_slot()?;
-        let storage = PDU_STORAGE_SLOTS[slot].get_or_init(PduStorage::new);
-        let (tx, rx, pdu_loop) =
-            storage
-                .try_split()
-                .map_err(|_| EtherCrabTransportError::EtherCrabInit {
-                    interface: interface.to_string(),
-                    message: "falha ao particionar PduStorage estático".into(),
-                })?;
-
-        let tx_rx_future = tx_rx_task(interface, tx, rx).map_err(|source| {
-            EtherCrabTransportError::InterfaceBind {
-                interface: interface.to_string(),
-                source,
-            }
-        })?;
-
-        let stop_flag = Arc::clone(&resources.tx_rx_stop);
-        let thread_name = format!("arkhe-ec-io-{interface}");
-        let tx_rx_thread = thread::Builder::new()
-            .name(thread_name)
-            .spawn(move || {
-                let waker = Waker::from(Arc::new(ThreadParkWaker(thread::current())));
-                let mut cx = Context::from_waker(&waker);
-                let mut fut = pin!(tx_rx_future);
-                while !stop_flag.load(Ordering::Acquire) {
-                    if fut.as_mut().poll(&mut cx).is_ready() {
-                        break;
-                    }
-                    thread::park_timeout(Duration::from_micros(200));
-                }
-            })
-            .map_err(EtherCrabTransportError::RuntimeInit)?;
-        resources.tx_rx_thread = Some(tx_rx_thread);
-
-        let maindevice = MAIN_DEVICE_SLOTS[slot].get_or_init(|| {
-            MainDevice::new(
-                pdu_loop,
-                config.ethercrab_timeouts(),
-                config.ethercrab_main_device_config(),
-            )
-        });
-
-        let group = runtime
-            .block_on(async {
-                let pre_op = maindevice
-                    .init_single_group::<ETHERCRAB_MAX_GROUP_SUBDEVICES, ETHERCRAB_MAX_GROUP_PDI>(
-                        ethercat_now,
-                    )
-                    .await
-                    .map_err(|err| EtherCrabTransportError::EtherCrabInit {
-                        interface: interface.to_string(),
-                        message: format!("init_single_group falhou: {err:?}"),
-                    })?;
-
-                pre_op.into_op(maindevice).await.map_err(|err| {
-                    EtherCrabTransportError::EtherCrabInit {
-                        interface: interface.to_string(),
-                        message: format!("transição para Operational falhou: {err:?}"),
-                    }
-                })
-            })
-            .inspect_err(|_| {
-                tx_rx_handle.abort();
-            })?;
-
-        // Constrói tabela fixa `slot -> JointId` usando station alias (`alias_address` ou `configured_address`).
-        let mut slot_joints = [None; ETHERCRAB_MAX_GROUP_SUBDEVICES];
-        for (slot_idx, subdevice) in group
-            .iter(maindevice)
-            .enumerate()
-            .take(ETHERCRAB_MAX_GROUP_SUBDEVICES)
-        {
-            let addr = if subdevice.alias_address() != 0 {
-                subdevice.alias_address()
-            } else {
-                subdevice.configured_address()
-            };
-            slot_joints[slot_idx] = alias_table.resolve_for_group(addr, expected_group);
-        }
-
-        Ok(EtherCrabPort {
-            interface: interface.to_string(),
-            maindevice,
-            group,
-            slot_joints,
-            tx_rx_handle: Some(tx_rx_handle),
-        })
-    }
-
     /// Domínio físico atendido por este anel (`UpperBody` ou `LowerBody`).
     pub fn domain(&self) -> RingDomain {
         self.domain
@@ -1382,73 +1146,6 @@ impl EtherCrabRedundantRing {
             &self.lower.primary.interface,
             &self.lower.secondary.interface,
         )
-    }
-
-    /// Executa a troca síncrona PDO para o domínio deste anel usando o mapa de `station_alias`
-    /// validado em `PreOp -> SafeOp` e prazo determinístico de PDU (`pdu_timeout_us`, padrão `400 µs`).
-    pub fn exchange_domain_ring(
-        &mut self,
-        cycle_seq: u64,
-        tx_commands: &[RxPdo],
-        rx_feedback: &mut [TxPdo],
-    ) -> RingCycleReport {
-        let dof_count = self.domain.dof_count();
-        debug_assert_eq!(tx_commands.len(), dof_count);
-        debug_assert_eq!(rx_feedback.len(), dof_count);
-
-        // 1. Empacota os RxPDO do domínio no buffer pré-alocado sem alocações no heap.
-        for (local_idx, cmd) in tx_commands.iter().enumerate().take(dof_count) {
-            let start = local_idx * RX_PDO_BYTES;
-            cmd.pack_to_slice_unchecked(&mut self.wire_rx_scratch[start..start + RX_PDO_BYTES]);
-        }
-
-        // 2. Escreve saídas PDI nos dois grupos (18 DOF upper e 15 DOF lower) via station alias.
-        self.upper.write_outputs(&self.wire_rx_scratch);
-        self.lower.write_outputs(&self.wire_rx_scratch);
-
-        // 3. Dispara troca paralela nos dois pares de portas com timeout explícito de 600 µs.
-        let pdu_timeout = Duration::from_micros(self.config.pdu_timeout_us);
-        let up_group = &self.upper.primary.group;
-        let up_md = self.upper.primary.maindevice;
-        let us_group = &self.upper.secondary.group;
-        let us_md = self.upper.secondary.maindevice;
-        let lp_group = &self.lower.primary.group;
-        let lp_md = self.lower.primary.maindevice;
-        let ls_group = &self.lower.secondary.group;
-        let ls_md = self.lower.secondary.maindevice;
-
-        let (up_res, us_res, lp_res, ls_res) = self.runtime.block_on(async {
-            tokio::join!(
-                tokio::time::timeout(pdu_timeout, up_group.tx_rx_sync_system_time(up_md)),
-                tokio::time::timeout(pdu_timeout, us_group.tx_rx_sync_system_time(us_md)),
-                tokio::time::timeout(pdu_timeout, lp_group.tx_rx_sync_system_time(lp_md)),
-                tokio::time::timeout(pdu_timeout, ls_group.tx_rx_sync_system_time(ls_md)),
-            )
-        });
-
-        // 4. Decodifica TxPDO reais e reconcilia WKC de forma independente para cada grupo.
-        let (mut upper_report, upper_dc) = self.upper.decode_and_reconcile(
-            up_res,
-            us_res,
-            &mut self.wire_tx_scratch,
-            rx_feedback,
-            0,
-        );
-        let (mut lower_report, lower_dc) = self.lower.decode_and_reconcile(
-            lp_res,
-            ls_res,
-            &mut self.wire_tx_scratch,
-            rx_feedback,
-            0,
-        );
-
-        let dc_offset_ns = self.compute_measured_dc_offset_ns(upper_dc.or(lower_dc));
-        upper_report.dc_offset_ns = dc_offset_ns;
-        lower_report.dc_offset_ns = dc_offset_ns;
-
-        let report = reconcile_dual_group_ring_cycle(cycle_seq, upper_report, lower_report);
-        self.last_health = report.health;
-        report
     }
 
     fn execute_sdo(&mut self, request: &SdoRequest) -> SdoResponse {
@@ -1963,37 +1660,6 @@ impl RedundantRingTransport for InMemoryRedundantRing {
         tx_commands: &[RxPdo; DOF_COUNT],
         rx_feedback: &mut [TxPdo; DOF_COUNT],
     ) -> RingCycleReport {
-        // 1. Empacota todos os 33 RxPDO no buffer pré-alocado compatível com ethercrab-wire.
-        for (i, cmd) in tx_commands.iter().enumerate() {
-            let start = i * RX_PDO_BYTES;
-            cmd.pack_to_slice_unchecked(&mut self.wire_rx_scratch[start..start + RX_PDO_BYTES]);
-        }
-
-        // 2. Executa os dois grupos independentes (18 DOF superior e 15 DOF inferior).
-        let upper = self.exchange_group_ring(ActuatorGroup::UpperBody, cycle_seq, rx_feedback);
-        let lower = self.exchange_group_ring(ActuatorGroup::LowerBody, cycle_seq, rx_feedback);
-
-        let report = reconcile_dual_group_ring_cycle(cycle_seq, upper, lower);
-        self.last_health = report.health;
-        report
-    }
-
-    fn domain_health(&self, domain: RingDomain) -> RingHealth {
-        match domain {
-            RingDomain::UpperBody => self.upper_health,
-            RingDomain::LowerBody => self.lower_health,
-        }
-    }
-}
-
-#[cfg(any(test, feature = "dev-sim"))]
-impl RedundantRingTransport for InMemoryRedundantRing {
-    fn exchange_pdo_ring(
-        &mut self,
-        cycle_seq: u64,
-        tx_commands: &[RxPdo; DOF_COUNT],
-        rx_feedback: &mut [TxPdo; DOF_COUNT],
-    ) -> RingCycleReport {
         let dual = self.exchange_dual_ring(cycle_seq, tx_commands, rx_feedback);
         let agg = dual.aggregate();
         self.last_health = agg.health;
@@ -2168,31 +1834,14 @@ mod tests {
             "arkhe_nonexistent_lp2",
             "arkhe_nonexistent_ls3",
         );
-        assert_eq!(nonexistent.pdu_timeout_us, 600);
+        assert_eq!(nonexistent.pdu_timeout_us, DEFAULT_PDU_TIMEOUT_US);
         assert_eq!(
             nonexistent.ethercrab_timeouts().pdu,
-            Duration::from_micros(600)
+            Duration::from_micros(DEFAULT_PDU_TIMEOUT_US)
         );
         assert!(matches!(
             EtherCrabRedundantRing::connect(nonexistent),
             Err(EtherCrabTransportError::InterfaceBind { .. })
         ));
-    }
-
-    #[test]
-    fn single_thread_tokio_enforces_600us_pdu_timeout() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let timeout = Duration::from_micros(DEFAULT_PDU_TIMEOUT_US);
-        let started = std::time::Instant::now();
-        let res = rt
-            .block_on(async { tokio::time::timeout(timeout, std::future::pending::<()>()).await });
-        assert!(res.is_err(), "future pendente deve expirar em 600 µs");
-        assert!(
-            started.elapsed() < Duration::from_millis(50),
-            "timeout de 600 µs não deve bloquear o laço de tempo real"
-        );
     }
 }
