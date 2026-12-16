@@ -379,6 +379,9 @@ class CognitionBridgeConfig:
     """Configuração do cliente IPC JSON stdin/stdout para `arkhe_runtime.bridge_worker`."""
 
     runtime_id: str = "quadratic-agi"
+    runtime_url: str | None = None
+    delegation_key: str | None = None
+    actor: str | None = None
     python_bin: str = sys.executable
     runtime_dir: str | None = None
     worker_module: str = "arkhe_runtime.bridge_worker"
@@ -457,6 +460,9 @@ class CognitionBridgeConfig:
 
         return cls(
             runtime_id=runtime_id,
+            runtime_url=os.environ.get("ARKHE_RUNTIME_URL") or None,
+            delegation_key=os.environ.get("ARKHE_RUNTIME_DELEGATION_KEY") or None,
+            actor=os.environ.get("ARKHE_RUNTIME_ACTOR") or runtime_id,
             python_bin=os.environ.get("ARKHE_PYTHON_BIN", sys.executable),
             runtime_dir=runtime_dir,
             wall_timeout_secs=float(os.environ.get("ARKHE_BRIDGE_TIMEOUT_SECS", "5.0")),
@@ -700,6 +706,7 @@ class CognitionBridgeClient:
         config: CognitionBridgeConfig | None = None,
         *,
         policy: VerificationPolicy | None = None,
+        runtime_bridge: RuntimeBridge | None = None,
     ) -> None:
         if config is None:
             self.config = CognitionBridgeConfig.from_env(policy=policy)
@@ -713,6 +720,22 @@ class CognitionBridgeClient:
             )
         else:
             self.config = config
+        if runtime_bridge is not None:
+            self._runtime_bridge: RuntimeBridge | None = runtime_bridge
+        elif self.config.runtime_url:
+            if not self.config.delegation_key or not self.config.delegation_key.strip():
+                raise GovernanceError(
+                    "FAIL_CLOSED: `delegation_key` (ARKHE_RUNTIME_DELEGATION_KEY) é obrigatória "
+                    "quando `runtime_url` está configurada."
+                )
+            self._runtime_bridge = HttpRuntimeBridge(
+                base_url=self.config.runtime_url,
+                delegation_key=self.config.delegation_key,
+                actor=self.config.actor or self.config.runtime_id,
+                timeout_secs=self.config.wall_timeout_secs,
+            )
+        else:
+            self._runtime_bridge = None
         self._seq = 0
 
     @property
@@ -720,19 +743,86 @@ class CognitionBridgeClient:
         """Retorna a política de verificação efetiva aplicada por este cliente."""
         return self.config.policy
 
+    def handoff_cognition(
+        self,
+        *,
+        goal: str,
+        context: Mapping[str, Any] | None = None,
+        capability: str = "analyze",
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        """Envia handoff cognitivo para `/v1/cognition/handoff` no arkhe-runtime."""
+        if self._runtime_bridge is None:
+            raise GovernanceError(
+                "FAIL_CLOSED: `HttpRuntimeBridge` não configurado; configure `runtime_url` e "
+                "`delegation_key` (ou forneça `runtime_bridge`) para handoff cognitivo."
+            )
+        worker_record: dict[str, Any] = {
+            "goal": goal,
+            "capability": capability,
+            "context": dict(context) if context is not None else {},
+            "runtime_id": self.config.runtime_id,
+        }
+        return self._runtime_bridge.submit_cognition_handoff(
+            worker_record,
+            actor=actor or self.config.actor or self.config.runtime_id,
+        )
+
+    def _decision_from_runtime_payload(
+        self,
+        data: Mapping[str, Any],
+        *,
+        external_goal: str | None,
+    ) -> CognitiveDecision:
+        l4_gate = data.get("l4_gate")
+        if isinstance(l4_gate, Mapping):
+            l4_gate_allowed = bool(l4_gate.get("allowed", False))
+        elif "accepted" in data:
+            l4_gate_allowed = bool(data.get("accepted"))
+        else:
+            l4_gate_allowed = False
+        return CognitiveDecision(
+            anchor=str(data.get("anchor", "NOMINAL_ACTIVE")),
+            action=str(data.get("action", "MAINTAIN_STEADY_STATE")),
+            saturation=float(data.get("saturation", 0.0)),
+            goal=str(data.get("goal") or external_goal or "MAINTAIN_STABILITY"),
+            prediction_error=float(data.get("prediction_error", 0.0)),
+            horizon=int(data.get("horizon", 1)),
+            env_keys_seen=tuple(str(k) for k in data.get("env_keys_seen", [])),
+            fallback_used=False,
+            l4_gate_allowed=l4_gate_allowed,
+        )
+
     def query_cognition(
         self,
         telemetry: Mapping[str, float],
         *,
         external_goal: str | None = None,
     ) -> CognitiveDecision:
-        """Executa o worker cognitivo isolado em subprocesso sem credenciais nem sockets."""
+        """Consulta cognição via `HttpRuntimeBridge` (`/v1/work`) ou worker legado em testes."""
         normalized_telemetry = {
             "cpu_usage": float(telemetry.get("cpu_usage", 0.0)),
             "network_latency": float(telemetry.get("network_latency", 0.0)),
             "active_connections": float(telemetry.get("active_connections", 0.0)),
             "memory_usage": float(telemetry.get("memory_usage", 0.0)),
         }
+
+        if self._runtime_bridge is not None:
+            try:
+                data = self._runtime_bridge.submit_work(
+                    normalized_telemetry,
+                    external_goal=external_goal or f"verify:{self.config.runtime_id}",
+                    capability="simulate",
+                    actor=self.config.actor or self.config.runtime_id,
+                )
+                return self._decision_from_runtime_payload(data, external_goal=external_goal)
+            except Exception as exc:
+                if self.config.allow_deterministic_fallback:
+                    return _deterministic_fallback_decision(normalized_telemetry, external_goal)
+                if isinstance(exc, GovernanceError):
+                    raise
+                raise GovernanceError(f"Falha ao consultar arkhe-runtime HTTP: {exc}") from exc
+
         payload = {
             "telemetry": normalized_telemetry,
             "external_goal": external_goal,
