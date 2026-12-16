@@ -13,21 +13,24 @@ contract SignatureVerifierRouter is ISignatureVerifier {
     ISignatureVerifier public immutable ecdsaVerifier;
     ISignatureVerifier public immutable eip1271Verifier;
     ISignatureVerifier public immutable p256Verifier;
+    ISignatureVerifier public immutable ed25519Verifier;
 
     constructor(
         ISignatureVerifier ecdsaVerifier_,
         ISignatureVerifier eip1271Verifier_,
-        ISignatureVerifier p256Verifier_
+        ISignatureVerifier p256Verifier_,
+        ISignatureVerifier ed25519Verifier_
     ) {
         if (
             address(ecdsaVerifier_) == address(0) || address(eip1271Verifier_) == address(0)
-                || address(p256Verifier_) == address(0)
+                || address(p256Verifier_) == address(0) || address(ed25519Verifier_) == address(0)
         ) {
             revert ZeroAddress();
         }
         ecdsaVerifier = ecdsaVerifier_;
         eip1271Verifier = eip1271Verifier_;
         p256Verifier = p256Verifier_;
+        ed25519Verifier = ed25519Verifier_;
     }
 
     /// @notice Resolve o endereço do verificador configurado para a tag de esquema informada.
