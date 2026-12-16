@@ -5,6 +5,7 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - "cognition/arkhe-cognition-bridge/**"
       - "cognition/arkhe-cognition-sdk/**"
       - "cognition/arkhe-metacognition/**"
       - "governance/arkhe-rsi-verifier/**"
@@ -35,6 +36,8 @@ on:
       - "p2p/services/omninode/**"
       - "p2p/scripts/**"
       - "probes/arkhe-observability/**"
+      - "verification/crates/arkhe-spdx-eval/**"
+      - "verification/crates/arkhe-verify-core/**"
       - "architecture-registry.toml"
       - ".github/actions/setup-foundry/**"
       - ".github/workflows/p2p-zk-contracts.yml"
@@ -43,6 +46,7 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - "cognition/arkhe-cognition-bridge/**"
       - "cognition/arkhe-cognition-sdk/**"
       - "cognition/arkhe-metacognition/**"
       - "governance/arkhe-rsi-verifier/**"
@@ -73,6 +77,8 @@ on:
       - "p2p/services/omninode/**"
       - "p2p/scripts/**"
       - "probes/arkhe-observability/**"
+      - "verification/crates/arkhe-spdx-eval/**"
+      - "verification/crates/arkhe-verify-core/**"
       - "architecture-registry.toml"
       - ".github/actions/setup-foundry/**"
       - ".github/workflows/p2p-zk-contracts.yml"

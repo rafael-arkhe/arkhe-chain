@@ -36,6 +36,3 @@ markers = [
 
 [tool.uv.sources]
 arkhe-attestation = { workspace = true }
-
-[tool.setuptools.package-data]
-quadratic_agi = ["agi_params.json"]

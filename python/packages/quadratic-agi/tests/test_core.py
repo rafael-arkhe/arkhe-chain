@@ -1,8 +1,14 @@
 import pytest
 from quadratic_agi.core.quadratic_audit_v7 import (
+    HAS_ORTOOLS,
     is_affine_subspace_or_coset,
     popcount,
     span_of_diffs,
+)
+
+requires_ortools = pytest.mark.skipif(
+    not HAS_ORTOOLS,
+    reason="ortools (extra cpsat) não instalado",
 )
 
 
@@ -44,6 +50,7 @@ def test_k5_terminates():
         )
 
 
+@requires_ortools
 def test_derivative_bound_preserves_counts():
     """
     O bound derivativo |a_i| + Σ|a_ij| ≤ 4 é consequência da
@@ -58,6 +65,7 @@ def test_derivative_bound_preserves_counts():
     assert r4["total"] == 13699, f"k=4 total={r4['total']}, esperado 13699 — bound incorrecto?"
 
 
+@requires_ortools
 def test_timed_out_flag_semantics():
     """
     A flag timed_out é True quando o solver é interrompido por
@@ -86,6 +94,7 @@ def test_timed_out_flag_semantics():
     assert len(sols) == 1107
 
 
+@requires_ortools
 def test_audit_k5_fail_closed_without_boolcrypt(capsys):
     from quadratic_agi.core.quadratic_audit_v7 import HAS_BOOLCRYPT, audit
 
@@ -101,6 +110,7 @@ def test_audit_k5_fail_closed_without_boolcrypt(capsys):
     assert "quadratic-agi[boolcrypt]" in out
 
 
+@requires_ortools
 def test_audit_certified_and_incomplete_semantics(capsys):
     from quadratic_agi.core.quadratic_audit_v7 import audit
 
@@ -201,11 +211,12 @@ def test_classify_h_graph_cycles_and_order_independence():
     assert classify_h_graph(sol_k4, 4) == ("multi_cycle_7", [3, 3, 3, 3, 4, 4, 4])
 
     # Nenhum grafo enumerado em k=3 recebe rótulo multi_cycle_1
-    sols_k3, timed_out = enumerate_quadratic_h(3, timeout=60, verbose=False)
-    assert not timed_out
-    for sol in sols_k3:
-        gt, _ = classify_h_graph(sol, 3)
-        assert gt != "multi_cycle_1"
+    if HAS_ORTOOLS:
+        sols_k3, timed_out = enumerate_quadratic_h(3, timeout=60, verbose=False)
+        assert not timed_out
+        for sol in sols_k3:
+            gt, _ = classify_h_graph(sol, 3)
+            assert gt != "multi_cycle_1"
 
 
 def test_compute_arf_binary_degenerate_balanced():
@@ -239,6 +250,7 @@ def test_compute_arf_binary_degenerate_balanced():
     assert compute_arf_binary(sol_arf1, 4) == (4, 1)
 
 
+@requires_ortools
 def test_enumerate_quadratic_h_rejects_model_invalid_and_infeasible(monkeypatch):
     from types import SimpleNamespace
 
@@ -285,6 +297,7 @@ def test_enumerate_quadratic_h_rejects_model_invalid_and_infeasible(monkeypatch)
     assert "STATUS_999" in str(exc_other.value)
 
 
+@requires_ortools
 def test_audit_emits_bound_violations_and_blocks_certification(monkeypatch, capsys):
     from quadratic_agi.core import quadratic_audit_v7 as qa
 
@@ -312,6 +325,7 @@ def test_audit_emits_bound_violations_and_blocks_certification(monkeypatch, caps
     assert "bound derivativo" in out
 
 
+@requires_ortools
 def test_audit_blocks_certification_on_empty_solutions(monkeypatch, capsys):
     from quadratic_agi.core import quadratic_audit_v7 as qa
 

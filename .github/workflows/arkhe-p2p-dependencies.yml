@@ -4,6 +4,7 @@ on:
     paths:
       - 'governance/arkhe-rsi-verifier/**'
       - 'integration/arkhe-p2p/**'
+      - 'kernel/arkhe-consensus-core/**'
       - 'kernel/arkhe-core/**'
       - 'p2p/crates/common/arkhe-crypto/**'
       - 'p2p/crates/common/arkhe-p2p-core/**'
@@ -14,6 +15,7 @@ on:
     paths:
       - 'governance/arkhe-rsi-verifier/**'
       - 'integration/arkhe-p2p/**'
+      - 'kernel/arkhe-consensus-core/**'
       - 'kernel/arkhe-core/**'
       - 'p2p/crates/common/arkhe-crypto/**'
       - 'p2p/crates/common/arkhe-p2p-core/**'

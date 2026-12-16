@@ -1,8 +1,9 @@
 use crate::gate::{GateAction, GateDecision};
 use arkhe_core::{hash_blake3, Digest32};
 use arkhe_openclaw::{
-    GovernanceExecutionGate, HumanQuorumAttestation, ProposalScope, ProposalVerdict,
-    SelfImprovementProposal,
+    HumanQuorumAttestation, HumanQuorumRegistry, ProposalScope, ProposalVerdict,
+    SelfImprovementProposal, DEFAULT_ATTESTATION_MAX_AGE_SECS,
+    DEFAULT_ATTESTATION_MAX_FUTURE_SKEW_SECS,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -409,18 +410,15 @@ impl SidecarVerifier {
         )?;
 
         // Rejeita chaves duplicadas e verifica cada atestado contra as chaves fixadas e o registro canônico
-        let _registry = arkhe_openclaw::HumanQuorumRegistry::new(
+        let registry = HumanQuorumRegistry::new(
             self.chain_id.clone(),
             self.epoch,
             self.human_operators.clone(),
             self.human_quorum_threshold,
         )
         .map_err(|e| LeaseError::InvalidPublicKey(e.to_string()))?;
-        let gate =
-            GovernanceExecutionGate::new(self.human_operators.clone(), self.human_quorum_threshold)
-                .map_err(|e| LeaseError::InvalidPublicKey(e.to_string()))?;
 
-        let required = gate.human_quorum_threshold();
+        let required = registry.threshold();
         let mut seen_operators = HashSet::new();
         for att in &cert.attestations {
             if !seen_operators.insert(att.signer_id.clone()) {
@@ -439,13 +437,13 @@ impl SidecarVerifier {
             {
                 return Err(LeaseError::QuorumProposalMismatch);
             }
-            if att.signed_at > now_unix.saturating_add(gate.max_future_skew_secs())
-                || now_unix.saturating_sub(att.signed_at) > gate.max_attestation_age_secs()
+            if att.signed_at > now_unix.saturating_add(DEFAULT_ATTESTATION_MAX_FUTURE_SKEW_SECS)
+                || now_unix.saturating_sub(att.signed_at) > DEFAULT_ATTESTATION_MAX_AGE_SECS
             {
                 return Err(LeaseError::LeaseExpired {
                     expires_at: att
                         .signed_at
-                        .saturating_add(gate.max_attestation_age_secs()),
+                        .saturating_add(DEFAULT_ATTESTATION_MAX_AGE_SECS),
                     now: now_unix,
                 });
             }

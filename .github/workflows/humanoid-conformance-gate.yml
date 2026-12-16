@@ -1,6 +1,7 @@
 name: Humanoid Conformance Gate
 
 on:
+  merge_group:
   pull_request:
     paths:
       - "docs/humanoid/**"
@@ -14,6 +15,7 @@ on:
       - "tests/test_humanoid_conformance_gate.py"
       - "cognition/arkhe-runtime/arkhe_runtime/gate.py"
       - "cognition/arkhe-runtime/arkhe_runtime/perception.py"
+      - "cognition/arkhe-cognition-bridge/**"
       - "cognition/arkhe-cognition-sdk/**"
       - "cognition/arkhe-metacognition/**"
       - "python/arkhe-native/**"
@@ -32,6 +34,7 @@ on:
       - "firmware/arkhe-safety-mcu/**"
       - "firmware/arkhe-safety-mcu-stm32h7-hal/**"
       - "integration/arkhe-ethercat-bus/**"
+      - "integration/arkhe-mcu-audit-adapter/**"
       - "p2p/crates/common/arkhe-tee/**"
       - "storage/sql/crates/arkhe-sql/**"
       - "verification/crates/arkhe-spdx-eval/**"
@@ -112,7 +115,9 @@ jobs:
         run: cargo test -p arkhe-safety-core -p arkhe-safety-mcu -p arkhe-gate -- --nocapture
 
       - name: Test Safety MCU HIL conformance suite (CG-1..CG-7, EtherCAT, WormGraph)
-        run: cargo test -p arkhe-ethercat-bus --test safety_mcu_hil_conformance -- --nocapture
+        run: |
+          cargo test -p arkhe-mcu-audit-adapter -- --nocapture
+          cargo test -p arkhe-ethercat-bus --test safety_mcu_hil_conformance -- --nocapture
 
       - name: Test Rust dual-tier perception & TensorRT backend contract (PC-1..PC-6)
         run: cargo test -p arkhe-perception -- --nocapture

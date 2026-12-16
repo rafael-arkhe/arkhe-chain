@@ -1,4 +1,4 @@
-name: AGIEVM Governance Hub & Adapters CI
+name: AGIEVM Contracts, Governance Hub & Cross-VM Verification
 
 on:
   pull_request:
@@ -7,10 +7,9 @@ on:
       - 'contracts/agievm/**'
       - 'contracts/ArkheValidityBridge.sol'
       - 'contracts/Groth16Verifier.sol'
-      - 'contracts/cosmwasm/arkhe-cw-secp256k1/**'
-      - 'contracts/cosmwasm/bn254-groth16-verifier/**'
-      - 'contracts/cosmwasm/metacognitive-gate/**'
-      - 'contracts/cosmwasm/proof-scheme-router/**'
+      - 'contracts/cosmwasm/**'
+      - 'contracts/golden-vectors/**'
+      - 'orchestration/arkhe-runtime/onchain-client/**'
       - 'orchestration/arkhe-runtime/evm-governance-hub/**'
       - 'orchestration/arkhe-runtime/src/evm_governance_hub.rs'
       - 'orchestration/arkhe-runtime/tests/evm_governance_hub_e2e.rs'
@@ -25,10 +24,9 @@ on:
       - 'contracts/agievm/**'
       - 'contracts/ArkheValidityBridge.sol'
       - 'contracts/Groth16Verifier.sol'
-      - 'contracts/cosmwasm/arkhe-cw-secp256k1/**'
-      - 'contracts/cosmwasm/bn254-groth16-verifier/**'
-      - 'contracts/cosmwasm/metacognitive-gate/**'
-      - 'contracts/cosmwasm/proof-scheme-router/**'
+      - 'contracts/cosmwasm/**'
+      - 'contracts/golden-vectors/**'
+      - 'orchestration/arkhe-runtime/onchain-client/**'
       - 'orchestration/arkhe-runtime/evm-governance-hub/**'
       - 'orchestration/arkhe-runtime/src/evm_governance_hub.rs'
       - 'orchestration/arkhe-runtime/tests/evm_governance_hub_e2e.rs'
@@ -71,8 +69,39 @@ jobs:
       check_abi_export_script: contracts/agievm/scripts/export_abis.py
       timeout_minutes: 15
 
+  agievm-unified-tee-and-golden-vectors:
+    name: Unified TEE Verifier, Cross-VM Golden Vectors & Runtime Anvil E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository with pinned AGIEVM submodules
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Setup registry-pinned Foundry
+        uses: ./.github/actions/setup-foundry
+
+      - name: Setup pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Build AGIEVM contracts and run unified TEE verifier & Solidity golden vector tests
+        working-directory: contracts/agievm
+        run: |
+          forge build
+          forge test -vv --match-path "test/(DualFactorBn254Tee|ProofSchemeMigration|CrossVmGoldenVectors|AegisSkillPinningIntegration).t.sol"
+
+      - name: Run arkhe-runtime on-chain Anvil + Solana MMR integration test
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --locked -p arkhe-onchain-client
+
   stylus-coprocessor:
-    name: Stylus Stateless Coprocessor (Ed25519 & Fixed-Point)
+    name: Stylus Stateless Coprocessor (Ed25519, Fixed-Point & Golden Vectors)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -86,9 +115,14 @@ jobs:
         with:
           components: clippy
 
+      - name: Cache Stylus Rust builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: contracts/agievm/stylus-metacognitive-gate -> target
+
       - name: Test and lint Stylus stateless coprocessor
         run: |
-          cargo test --manifest-path contracts/agievm/stylus-metacognitive-gate/Cargo.toml
+          cargo test --manifest-path contracts/agievm/stylus-metacognitive-gate/Cargo.toml --all-targets
           cargo clippy --manifest-path contracts/agievm/stylus-metacognitive-gate/Cargo.toml --all-targets -- -D warnings
 
       - name: Test and lint Stylus Ed25519 verifier
@@ -103,9 +137,9 @@ jobs:
           cargo clippy --manifest-path contracts/agievm/stylus/p256-verifier/Cargo.toml --features stylus --all-targets -- -D warnings
 
   cosmwasm-mirror-adapters:
-    name: CosmWasm EVM Hub Mirror Adapters
+    name: CosmWasm EVM Hub Mirror Adapters & Golden Vectors
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -131,6 +165,12 @@ jobs:
           cargo clippy --locked -p proof-scheme-router --all-targets -- -D warnings
           RUSTFLAGS="-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp" \
             cargo build --locked --profile wasm-release --target wasm32-unknown-unknown --lib -p proof-scheme-router
+
+      - name: Test CosmWasm xclock-heartbeat-supervisor unit suite
+        working-directory: contracts/cosmwasm/xclock-heartbeat-supervisor
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --lib
 
   arkhe-runtime-evm-hub-e2e:
     name: arkhe-runtime EVM Client & Solana MMR Relayer (Anvil E2E)

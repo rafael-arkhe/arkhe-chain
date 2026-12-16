@@ -1,0 +1,132 @@
+name: Python Heavy ML CI (RSI JAX & CP-SAT)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    paths:
+      - "python/packages/arkhe-rsi-jax/**"
+      - "python/packages/quadratic-agi/**"
+      - "python/packages/cross-verification/**"
+      - "python/arkhe-native/**"
+      - "python/arkhe-validators/**"
+      - "cognition/arkhe-cognition-bridge/**"
+      - "cognition/arkhe-cognition-sdk/**"
+      - "cognition/arkhe-metacognition/**"
+      - "kernel/arkhe-core/**"
+      - "p2p/crates/common/arkhe-tee/**"
+      - "verification/crates/arkhe-spdx-eval/**"
+      - "verification/crates/arkhe-verify-core/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/python-heavy-ml-ci.yml"
+  schedule:
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  rsi-jax-cpu:
+    name: ARKHE-RSI JAX Suite (CPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      JAX_PLATFORMS: cpu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust CI (1.100.1 + rust-cache + sccache)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+          enable-sccache: "true"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Cache uv packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-rsi-jax-${{ hashFiles('uv.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-rsi-jax-
+            ${{ runner.os }}-uv-
+
+      - name: Install uv
+        run: python -m pip install --no-cache-dir "uv>=0.6,<1.0"
+
+      - name: Sync uv workspace with rsi-jax extra
+        run: uv sync --frozen --extra rsi-jax
+
+      - name: Run arkhe-rsi-jax test suite (CPU)
+        run: |
+          if [[ "${{ github.event_name }}" == "schedule" || "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            uv run --frozen --no-sync pytest \
+              python/packages/arkhe-rsi-jax/tests \
+              python/packages/arkhe-rsi-jax/test_*.py \
+              --import-mode=importlib \
+              -v
+          else
+            uv run --frozen --no-sync pytest \
+              python/packages/arkhe-rsi-jax/tests \
+              python/packages/arkhe-rsi-jax/test_*.py \
+              -m "not slow" \
+              --import-mode=importlib \
+              -v
+          fi
+
+  quadratic-agi-cpsat:
+    name: Quadratic-AGI & Cross-Verification CP-SAT Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust CI (1.100.1 + rust-cache + sccache)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+          enable-sccache: "true"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Cache uv packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-cpsat-${{ hashFiles('uv.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-cpsat-
+            ${{ runner.os }}-uv-
+
+      - name: Install uv
+        run: python -m pip install --no-cache-dir "uv>=0.6,<1.0"
+
+      - name: Sync uv workspace with cpsat extra
+        run: uv sync --frozen --extra cpsat
+
+      - name: Run quadratic-agi and cross-verification CP-SAT test suites
+        run: |
+          uv run --frozen --no-sync pytest \
+            python/packages/quadratic-agi/tests \
+            python/packages/cross-verification/tests \
+            -m "not very_slow" \
+            --import-mode=importlib \
+            -v
