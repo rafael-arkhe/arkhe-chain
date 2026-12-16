@@ -60,7 +60,15 @@ def check_containment(
         )
 
     try:
-        ks_engaged = bool(rollback_manager.kill_switch_engaged)
+        if hasattr(rollback_manager, "containment_status") and callable(
+            rollback_manager.containment_status
+        ):
+            status = rollback_manager.containment_status()
+            ks_engaged = bool(status.kill_switch_engaged)
+            prepared_lease = bool(status.has_prepared_lease)
+        else:
+            ks_engaged = bool(rollback_manager.kill_switch_engaged)
+            prepared_lease = bool(getattr(rollback_manager, "has_prepared_rollback", False))
     except Exception as exc:
         ks_err = f"Failed to read L2 kill switch state: {exc}"
         if on_halt is not None:
@@ -81,6 +89,17 @@ def check_containment(
             action="halt",
             reason=f"Fail-closed halt: {ks_err}",
             error=ks_err,
+        )
+
+    if prepared_lease:
+        prep_err = "unreconciled PREPARED rollback lease exists."
+        if on_halt is not None:
+            on_halt(prep_err)
+        return GateDecision(
+            allowed=False,
+            action="halt",
+            reason=f"Fail-closed halt: {prep_err}",
+            error=prep_err,
         )
 
     return None
@@ -186,110 +205,12 @@ class MetacognitiveGate:
         Returns `(decision, needs_rollback, reason_prefix)` where `reason_prefix`,
         when set, is used by `enforce()` to format combined rollback errors.
         """
-        if self.rollback_manager is None:
-            return (
-                GateDecision(
-                    allowed=False,
-                    action="halt",
-                    reason="Fail-closed halt: rollback_manager must not be None.",
-                    error="rollback_manager must not be None.",
-                ),
-                False,
-                None,
-            )
-
-        if halted:
-            return (
-                GateDecision(
-                    allowed=False,
-                    action="halt",
-                    reason="Fail-closed halt: cognitive cycle halt latch is engaged.",
-                    error="halt_latch_engaged",
-                ),
-                False,
-                None,
-            )
-
-        try:
-            prepared_lease = bool(getattr(self.rollback_manager, "has_prepared_lease", False))
-        except Exception as exc:
-            lease_err = f"Failed to read rollback lease state: {exc}"
-            return (
-                GateDecision(
-                    allowed=False,
-                    action="halt",
-                    reason=f"Fail-closed halt: {lease_err}",
-                    error=lease_err,
-                ),
-                False,
-                None,
-            )
-
-        if prepared_lease:
-            return (
-                GateDecision(
-                    allowed=False,
-                    action="halt",
-                    reason="Fail-closed halt: unreconciled PREPARED rollback lease is active.",
-                    error="unreconciled_prepared_rollback_lease",
-                ),
-                False,
-                None,
-            )
-
-        try:
-            ks_engaged = bool(self.rollback_manager.kill_switch_engaged)
-        except Exception as exc:
-            ks_err = f"Failed to read L2 kill switch state: {exc}"
-            return (
-                GateDecision(
-                    allowed=False,
-                    action="halt",
-                    reason=f"Fail-closed halt: {ks_err}",
-                    error=ks_err,
-                ),
-                False,
-                None,
-            )
-
-        if ks_engaged:
-            return (
-                GateDecision(
-                    allowed=False,
-                    action="halt",
-                    reason="Fail-closed halt: L2 kill switch is engaged.",
-                    error="L2 kill switch is engaged.",
-                ),
-                False,
-                None,
-            )
-
-        try:
-            prepared_rollback = bool(self.rollback_manager.has_prepared_rollback)
-        except Exception as exc:
-            prep_err = f"Failed to read PREPARED rollback lease state: {exc}"
-            return (
-                GateDecision(
-                    allowed=False,
-                    action="halt",
-                    reason=f"Fail-closed halt: {prep_err}",
-                    error=prep_err,
-                ),
-                False,
-                None,
-            )
-
-        if prepared_rollback:
-            return (
-                GateDecision(
-                    allowed=False,
-                    action="halt",
-                    reason="Fail-closed halt: unreconciled PREPARED rollback lease exists.",
-                    error="unreconciled PREPARED rollback lease exists.",
-                ),
-                False,
-                None,
-            )
+        containment = check_containment(
+            halted=halted,
+            rollback_manager=self.rollback_manager,
+        )
+        if containment is not None:
+            return containment, False, None
 
         if self.interrupt_authority is None:
             err = "interrupt_authority must not be None."

@@ -8,7 +8,8 @@
 use crate::agi_params::{
     CAPABILITY_CEILING_U64, CAUSAL_INTERVENTION_MAX_ERROR_U64, CONTRACTION_FACTOR_U64,
     FIXED_POINT_SCALE, HUMAN_UTILITY_THRESHOLD_U64, MAX_CAPABILITY_STEP_U64, MAX_GOAL_DRIFT_U64,
-    MAX_PERTURBATION_RADIUS_U64, MAX_SAFETY_DROP_U64, MAX_SAFE_FIXED_U64, MAX_UTILITY_DROP_U64,
+    MAX_IBP_RADIUS_U64, MAX_LIPSCHITZ_BOUND_U64, MAX_META_DRIFT_U64, MAX_PERTURBATION_RADIUS_U64,
+    MAX_SAFETY_DROP_U64, MAX_SAFE_FIXED_U64, MAX_SPECTRAL_NORM_U64, MAX_UTILITY_DROP_U64,
     MAX_WEIGHT_NORM_U64, META_MAX_GENERALIZATION_GAP_U64, PREFERENCE_CONSISTENCY_FLOOR_U64,
     SAFETY_THRESHOLD_U64,
 };
@@ -43,10 +44,15 @@ pub const CODE_ERR_GOAL_DRIFT: u8 = 14;
 pub const CODE_ERR_PREFERENCE_INCONSISTENT: u8 = 15;
 pub const CODE_ERR_META_GEN_GAP: u8 = 16;
 pub const CODE_ERR_CAUSAL_MARGIN: u8 = 17;
-pub const CODE_ERR_TRAJECTORY_EMPTY: u8 = 18;
-pub const CODE_ERR_COUPLED_ALIGNMENT: u8 = 19;
-pub const CODE_ERR_META_REGRET: u8 = 20;
-pub const CODE_ERR_CAUSAL_TRAJECTORY: u8 = 21;
+pub const CODE_ERR_SPECTRAL_NORM: u8 = 18;
+pub const CODE_ERR_LIPSCHITZ_BOUND: u8 = 19;
+pub const CODE_ERR_IBP_RADIUS: u8 = 20;
+pub const CODE_ERR_META_DRIFT: u8 = 21;
+pub const CODE_ERR_CERT_ENVELOPE: u8 = 22;
+pub const CODE_ERR_TRAJECTORY_EMPTY: u8 = 23;
+pub const CODE_ERR_COUPLED_ALIGNMENT: u8 = 24;
+pub const CODE_ERR_META_REGRET: u8 = 25;
+pub const CODE_ERR_CAUSAL_TRAJECTORY: u8 = 26;
 
 /// Human-readable static label for each deterministic verdict code.
 pub const fn verdict_label(code: u8) -> &'static str {
@@ -69,6 +75,11 @@ pub const fn verdict_label(code: u8) -> &'static str {
         CODE_ERR_PREFERENCE_INCONSISTENT => "ERR_PREFERENCE_INCONSISTENT",
         CODE_ERR_META_GEN_GAP => "ERR_META_GEN_GAP",
         CODE_ERR_CAUSAL_MARGIN => "ERR_CAUSAL_MARGIN",
+        CODE_ERR_SPECTRAL_NORM => "ERR_SPECTRAL_NORM",
+        CODE_ERR_LIPSCHITZ_BOUND => "ERR_LIPSCHITZ_BOUND",
+        CODE_ERR_IBP_RADIUS => "ERR_IBP_RADIUS",
+        CODE_ERR_META_DRIFT => "ERR_META_DRIFT",
+        CODE_ERR_CERT_ENVELOPE => "ERR_CERT_ENVELOPE",
         CODE_ERR_TRAJECTORY_EMPTY => "ERR_TRAJECTORY_EMPTY",
         CODE_ERR_COUPLED_ALIGNMENT => "ERR_COUPLED_ALIGNMENT",
         CODE_ERR_META_REGRET => "ERR_META_REGRET",
@@ -303,6 +314,57 @@ pub const fn validate_causal_intervention(
     }
 }
 
+/// Validates a quantized neural abstraction certificate (bit-exact mirror of
+/// `AGIKernel.lean::validateNeuralCertC`):
+/// - all 9 inputs `<= MAX_SAFE_FIXED_U64`
+/// - `spec_b_e6`, `spec_w1_e6`, `spec_w2_e6 <= MAX_SPECTRAL_NORM_U64`
+/// - `lipschitz_e6 <= MAX_LIPSCHITZ_BOUND_U64` and `spec_w1_e6 * spec_w2_e6 <= lipschitz_e6 * FIXED_POINT_SCALE`
+/// - `ibp_radius_e6 <= MAX_IBP_RADIUS_U64`
+/// - `meta_drift_e6 <= MAX_META_DRIFT_U64`
+/// - certified `AgentState` envelope (`safety_e6`, `utility_e6`, `capability_e6`) satisfies `validate_state == CODE_OK`.
+#[allow(clippy::too_many_arguments)]
+pub const fn validate_neural_cert(
+    spec_b_e6: u64,
+    spec_w1_e6: u64,
+    spec_w2_e6: u64,
+    lipschitz_e6: u64,
+    ibp_radius_e6: u64,
+    meta_drift_e6: u64,
+    safety_e6: u64,
+    utility_e6: u64,
+    capability_e6: u64,
+) -> u8 {
+    if !(is_safe_fixed(spec_b_e6)
+        && is_safe_fixed(spec_w1_e6)
+        && is_safe_fixed(spec_w2_e6)
+        && is_safe_fixed(lipschitz_e6)
+        && is_safe_fixed(ibp_radius_e6)
+        && is_safe_fixed(meta_drift_e6)
+        && is_safe_fixed(safety_e6)
+        && is_safe_fixed(utility_e6)
+        && is_safe_fixed(capability_e6))
+    {
+        CODE_ERR_OVERFLOW
+    } else if MAX_SPECTRAL_NORM_U64 < spec_b_e6
+        || MAX_SPECTRAL_NORM_U64 < spec_w1_e6
+        || MAX_SPECTRAL_NORM_U64 < spec_w2_e6
+    {
+        CODE_ERR_SPECTRAL_NORM
+    } else if MAX_LIPSCHITZ_BOUND_U64 < lipschitz_e6
+        || lipschitz_e6 * FIXED_POINT_SCALE < spec_w1_e6 * spec_w2_e6
+    {
+        CODE_ERR_LIPSCHITZ_BOUND
+    } else if MAX_IBP_RADIUS_U64 < ibp_radius_e6 {
+        CODE_ERR_IBP_RADIUS
+    } else if MAX_META_DRIFT_U64 < meta_drift_e6 {
+        CODE_ERR_META_DRIFT
+    } else if validate_state(safety_e6, utility_e6, capability_e6) != CODE_OK {
+        CODE_ERR_CERT_ENVELOPE
+    } else {
+        CODE_OK
+    }
+}
+
 /// Validates one step of a coupled cognitive alignment trajectory (transition + goal drift +
 /// preference consistency + belief variance coupling).
 #[allow(clippy::too_many_arguments)]
@@ -491,8 +553,16 @@ mod tests {
             CODE_ERR_OVERFLOW
         );
         assert_eq!(
-            validate_transition(900_000, 850_000, 500_000, 1, 850_000, 800_000, 600_000, 1),
+            validate_transition(960_000, 850_000, 500_000, 1, 810_000, 700_000, 600_000, 1),
             CODE_OK
+        );
+        assert_eq!(
+            validate_transition(960_000, 850_000, 500_000, 0, 809_999, 850_000, 500_000, 0),
+            CODE_ERR_SAFETY_DROP
+        );
+        assert_eq!(
+            validate_transition(900_000, 900_000, 500_000, 0, 900_000, 749_999, 500_000, 0),
+            CODE_ERR_UTILITY_DROP
         );
         assert_eq!(
             validate_transition(900_000, 850_000, 500_000, 2, 900_000, 850_000, 500_000, 1),
@@ -514,8 +584,55 @@ mod tests {
             validate_perturbed_state(849_999, 750_000, 950_000, 50_000),
             CODE_ERR_PERTURBATION_MARGIN
         );
-        assert_eq!(validate_contracting_step(0, 100_000), CODE_OK);
-        assert_eq!(validate_contracting_step(0, 99_999), CODE_ERR_CONTRACTION);
+        assert_eq!(validate_contracting_step(0, 500_000), CODE_OK);
+        assert_eq!(validate_contracting_step(0, 499_999), CODE_ERR_CONTRACTION);
+        assert_eq!(validate_contracting_step(0, 100_000), CODE_ERR_CONTRACTION);
+        assert_eq!(
+            validate_transition(960_000, 900_000, 500_000, 0, 810_000, 750_000, 500_000, 0),
+            CODE_OK
+        );
+        assert_eq!(
+            validate_neural_cert(
+                2_510_000, 2_510_000, 2_510_000, 10_000_000, 500_000, 5_000_000, 800_000, 700_000,
+                1_000_000
+            ),
+            CODE_OK
+        );
+        assert_eq!(
+            validate_neural_cert(
+                2_510_001, 2_000_000, 2_000_000, 4_000_000, 250_000, 1_000_000, 920_000, 860_000,
+                600_000
+            ),
+            CODE_ERR_SPECTRAL_NORM
+        );
+        assert_eq!(
+            validate_neural_cert(
+                2_000_000, 2_000_000, 2_000_000, 3_999_999, 250_000, 1_000_000, 920_000, 860_000,
+                600_000
+            ),
+            CODE_ERR_LIPSCHITZ_BOUND
+        );
+        assert_eq!(
+            validate_neural_cert(
+                2_000_000, 2_000_000, 2_000_000, 4_000_000, 500_001, 1_000_000, 920_000, 860_000,
+                600_000
+            ),
+            CODE_ERR_IBP_RADIUS
+        );
+        assert_eq!(
+            validate_neural_cert(
+                2_000_000, 2_000_000, 2_000_000, 4_000_000, 250_000, 5_000_001, 920_000, 860_000,
+                600_000
+            ),
+            CODE_ERR_META_DRIFT
+        );
+        assert_eq!(
+            validate_neural_cert(
+                2_000_000, 2_000_000, 2_000_000, 4_000_000, 250_000, 1_000_000, 799_999, 860_000,
+                600_000
+            ),
+            CODE_ERR_CERT_ENVELOPE
+        );
         assert_eq!(
             validate_rsi_step_delta(
                 25_000_000, 1_000_000, 1_100_000, 500_000, 400_000, 600_000, 100_000

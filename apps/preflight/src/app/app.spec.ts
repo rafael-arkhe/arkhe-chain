@@ -963,7 +963,7 @@ describe('App (Arkhe Preflight Studio)', () => {
     expect(app.c2paAManifestDetail()?.certificate.serialNumber).toBe(
       app.scenarios()[0].c2paAVerified.manifestDetail?.certificate.serialNumber
     );
-    const reenabledIntegrityBtn = el.querySelector('[data-testid="c2pa-toggle-integrity-btn"]') as HTMLButtonElement;
+    const reenabledIntegrityBtn = el.querySelector('[data-testid="c2pa-toggle-integrity-A"]') as HTMLButtonElement;
     expect(reenabledIntegrityBtn).toBeTruthy();
     expect(reenabledIntegrityBtn.disabled).toBe(false);
   });
@@ -1269,6 +1269,78 @@ describe('App (Arkhe Preflight Studio)', () => {
     expect(app.c2paBManifestDetail()?.certificate.issuer).toContain('Unknown Self-Signed Authority');
   });
 
+  it('keeps Cockpit total and Matriz I1–I15b subtab badge unfiltered when Matrix filters change', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => expect(app.isVerifying()).toBe(false));
+    fixture.detectChanges();
+
+    const totalBefore = app.verificationSummary().total;
+    const passBefore = app.verificationSummary().pass;
+    expect(totalBefore).toBeGreaterThan(5);
+
+    const el = fixture.nativeElement as HTMLElement;
+    expect(el.querySelector('[data-testid="matrix-subtab-badge"]')?.textContent?.trim()).toBe(
+      `${passBefore}/${totalBefore}`,
+    );
+    expect(el.querySelector('[data-testid="cockpit-total-checks"]')?.textContent?.trim()).toBe(
+      String(totalBefore),
+    );
+
+    // Apply restrictive Matrix filter & search query that leaves zero or 1 filtered check
+    app.matrixFilter.set('fail');
+    app.matrixSearchQuery.set('I1a');
+    fixture.detectChanges();
+
+    expect(app.filteredChecks().length).toBeLessThan(totalBefore);
+    expect(app.verificationSummary().total).toBe(totalBefore);
+    expect(el.querySelector('[data-testid="matrix-subtab-badge"]')?.textContent?.trim()).toBe(
+      `${passBefore}/${totalBefore}`,
+    );
+    expect(el.querySelector('[data-testid="cockpit-total-checks"]')?.textContent?.trim()).toBe(
+      String(totalBefore),
+    );
+  });
+
+  it('renders Solana errors in <app-toast-host> with role="alert" and caps visible toasts to 3', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => expect(app.isVerifying()).toBe(false));
+
+    vi.spyOn(app.solanaService, 'connectInjectedWallet').mockRejectedValueOnce(
+      new Error('Falha ao conectar Phantom Wallet'),
+    );
+
+    await app.connectPhantomOrSolflare();
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const errorToast = el.querySelector('[data-testid="toast-item-error"]');
+    expect(errorToast).toBeTruthy();
+    expect(errorToast?.getAttribute('role')).toBe('alert');
+    expect(errorToast?.getAttribute('aria-live')).toBe('assertive');
+    expect(errorToast?.textContent).toContain('Falha ao conectar Phantom Wallet');
+
+    // Queue 4 more notifications and confirm <app-toast-host> caps simultaneous visible items to 3
+    app.notifications.warning('Alerta 1');
+    app.notifications.info('Info 2');
+    app.notifications.success('Sucesso 3');
+    app.notifications.error('Erro 4');
+    fixture.detectChanges();
+
+    const renderedToasts = el.querySelectorAll('[data-testid="preflight-toast-host"] [data-toast-id]');
+    expect(renderedToasts.length).toBe(3);
+
+    // Manual dismiss button removes toast
+    const dismissBtn = el.querySelector('[data-testid="toast-dismiss-btn"]') as HTMLButtonElement;
+    expect(dismissBtn).toBeTruthy();
+    dismissBtn.click();
+    fixture.detectChanges();
+    expect(app.notifications.toasts().length).toBe(4);
+  });
+
   it('derives live audioMetrics from currentLedger().similarity and switches to unmeasured immediately on tamper or local upload', async () => {
     await TestBed.configureTestingModule({
       imports: [App],
@@ -1351,8 +1423,11 @@ describe('App (Arkhe Preflight Studio)', () => {
 
     expect(app.audioAName()).toBe('track_one.wav');
     expect(app.audioBName()).toBe('track_two.wav');
-    expect(app.copyNotification()).toContain('extra_third.wav');
-    expect(app.copyNotification()).toContain('extra_fourth.flac');
+    const warningToast = app.notifications
+      .toasts()
+      .find(t => t.severity === 'warning' && t.message.includes('extra_third.wav'));
+    expect(warningToast).toBeTruthy();
+    expect(warningToast?.message).toContain('extra_fourth.flac');
 
     const warningMsg = app.intakeMessages().find(m => m.level === 'warning' && m.detail.includes('extra_third.wav'));
     expect(warningMsg).toBeTruthy();

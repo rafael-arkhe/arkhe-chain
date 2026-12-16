@@ -10,6 +10,7 @@ import {ArkheLedger, PreflightVerificationReport} from '../models/arkhe.types';
 import {C2paVerifiedStatus, IntakeMessage, LocalJumbfNotice} from '../models/tab-views.types';
 import {C2paInspectionStore} from '../services/c2pa-inspection.store';
 import {SampleScenario} from '../services/sample-ledgers';
+import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
 
 @Component({
   selector: 'app-cockpit-tab',
@@ -20,9 +21,11 @@ import {SampleScenario} from '../services/sample-ledgers';
     ArkheIconButtonComponent,
     ArkheStatusRegionComponent,
     ArkheToggleButtonDirective,
+    C2paAlertBannerComponent,
   ],
   template: `
     <div class="space-y-6">
+      <app-c2pa-alert-banner />
       <!-- Compact Horizontal Intake Strip (Drag & Drop Audio + JSON Ledger) -->
       <arkhe-file-upload
         inputId="landing-intake-file-input"
@@ -394,7 +397,7 @@ import {SampleScenario} from '../services/sample-ledgers';
             <span>Total de Verificações</span>
             <mat-icon class="text-cyan-400 text-sm" aria-hidden="true" svgIcon="fact_check"></mat-icon>
           </div>
-          <div class="text-2xl font-bold text-white">{{ filteredChecksCount() }}</div>
+          <div class="text-2xl font-bold text-white" data-testid="cockpit-total-checks">{{ totalChecksCount() }}</div>
           <div class="flex items-center gap-2 mt-2 text-[11px] text-slate-400 font-mono">
             <span class="text-emerald-400">✓ {{ passCount() }} pass</span>
             <span class="text-rose-400">✗ {{ failCount() }} fail</span>
@@ -603,7 +606,7 @@ export class CockpitTabComponent {
   readonly scenarios = input.required<readonly SampleScenario[]>();
   readonly selectedScenarioId = input.required<string>();
   readonly appVersion = input.required<string>();
-  readonly filteredChecksCount = input.required<number>();
+  readonly totalChecksCount = input.required<number>();
   readonly passCount = input.required<number>();
   readonly failCount = input.required<number>();
   readonly warnCount = input.required<number>();
@@ -623,6 +626,7 @@ export class CockpitTabComponent {
   readonly audioBName = input<string>('');
   readonly audioAIsLocalUpload = input<boolean>(false);
   readonly audioBIsLocalUpload = input<boolean>(false);
+  readonly c2paAVerified = input<C2paVerifiedStatus | null>(null);
 
   readonly statusA = computed<C2paVerifiedStatus>(() => this.c2paStore.c2paAVerified());
   readonly statusB = computed<C2paVerifiedStatus>(() => this.c2paStore.c2paBVerified());

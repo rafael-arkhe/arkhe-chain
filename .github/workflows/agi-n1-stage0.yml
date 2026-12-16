@@ -15,6 +15,7 @@ on:
       - 'contracts/agievm/src/SafetyPlane.sol'
       - 'contracts/agievm/src/WormGraphReceiptAnchor.sol'
       - 'cognition/arkhe-runtime/pyproject.toml'
+      - 'cognition/arkhe-runtime/requirements-agi-n1.lock'
       - 'cognition/arkhe-runtime/arkhe_runtime/action_gate_client.py'
       - 'cognition/arkhe-runtime/arkhe_runtime/agi_n1_copilot/**'
       - 'cognition/arkhe-runtime/tests/test_agi_n1_copilot.py'
@@ -37,6 +38,7 @@ on:
       - 'contracts/agievm/src/SafetyPlane.sol'
       - 'contracts/agievm/src/WormGraphReceiptAnchor.sol'
       - 'cognition/arkhe-runtime/pyproject.toml'
+      - 'cognition/arkhe-runtime/requirements-agi-n1.lock'
       - 'cognition/arkhe-runtime/arkhe_runtime/action_gate_client.py'
       - 'cognition/arkhe-runtime/arkhe_runtime/agi_n1_copilot/**'
       - 'cognition/arkhe-runtime/tests/test_agi_n1_copilot.py'
@@ -91,29 +93,91 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install arkhe-runtime[agi-n1] and pytest
+      - name: Validate ephemeral GitHub App credentials (fail-closed)
+        env:
+          APP_ID: ${{ secrets.AGI_CORE_APP_ID }}
+          APP_KEY: ${{ secrets.AGI_CORE_APP_PRIVATE_KEY }}
         run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install pytest
-          python3 -m pip install --no-deps -e cognition/arkhe-runtime
-          python3 -c '
-          import pathlib, subprocess, sys, tomllib
-          cfg = tomllib.loads(pathlib.Path("cognition/arkhe-runtime/pyproject.toml").read_text(encoding="utf-8"))
-          extras = cfg["project"]["optional-dependencies"]["agi-n1"]
-          subprocess.check_call([sys.executable, "-m", "pip", "install", *extras])
-          '
+          set -euo pipefail
+          if [ -z "${APP_ID}" ] || [ -z "${APP_KEY}" ]; then
+            echo "::error::FAIL_CLOSED: configure secrets.AGI_CORE_APP_ID e secrets.AGI_CORE_APP_PRIVATE_KEY para baixar a wheel versionada de agi-core."
+            exit 1
+          fi
+
+      - name: Mint ephemeral GitHub App token for quadratic-agi release read
+        id: agi_core_app_token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ secrets.AGI_CORE_APP_ID }}
+          private-key: ${{ secrets.AGI_CORE_APP_PRIVATE_KEY }}
+          owner: rafael-arkhe
+          repositories: quadratic-agi
+          permission-contents: read
+
+      - name: Download pinned agi-core wheel from private release (no git clone)
+        env:
+          EPHEMERAL_TOKEN: ${{ steps.agi_core_app_token.outputs.token }}
+          AGI_CORE_REPO: rafael-arkhe/quadratic-agi
+          AGI_CORE_VERSION: "0.2.0"
+        run: |
+          set -euo pipefail
+          WHEEL_NAME="agi_core-${AGI_CORE_VERSION}-py3-none-any.whl"
+          RELEASE_TAG="agi-core-v${AGI_CORE_VERSION}"
+          WHEELHOUSE="${RUNNER_TEMP}/agi-core-wheelhouse"
+          mkdir -p "${WHEELHOUSE}"
+
+          RELEASE_JSON=$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${EPHEMERAL_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${AGI_CORE_REPO}/releases/tags/${RELEASE_TAG}")
+
+          ASSET_API_URL=$(printf '%s' "${RELEASE_JSON}" | python3 -c '
+          import json, sys
+          target = sys.argv[1]
+          data = json.load(sys.stdin)
+          for asset in data.get("assets", []):
+              if asset.get("name") == target:
+                  print(asset["url"])
+                  raise SystemExit(0)
+          raise SystemExit(f"FAIL_CLOSED: artefato {target} ausente na release")
+          ' "${WHEEL_NAME}")
+
+          curl -fsSL \
+            -H "Accept: application/octet-stream" \
+            -H "Authorization: Bearer ${EPHEMERAL_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -o "${WHEELHOUSE}/${WHEEL_NAME}" \
+            "${ASSET_API_URL}"
+
+      - name: Install hash-locked agi-core wheel, arkhe-runtime and pytest
+        run: |
+          set -euo pipefail
+          python3 -m pip install --no-cache-dir --upgrade pip==25.0.1
+          python3 -m pip install --no-cache-dir --no-deps --require-hashes --no-index \
+            --find-links "${RUNNER_TEMP}/agi-core-wheelhouse" \
+            -r cognition/arkhe-runtime/requirements-agi-n1.lock
+          python3 -m pip install --no-cache-dir pytest==8.3.5
+          python3 -m pip install --no-cache-dir --no-deps -e cognition/arkhe-runtime
 
       - name: Run AGI-N1 copilot shim contract tests without skips
         run: |
           python3 -m pytest cognition/arkhe-runtime/tests/test_agi_n1_copilot.py -v
 
   agi-n1-m4-fork:
-    name: M4 Arbitrum Sepolia Fork Verification (AGI-N1)
+    name: M4 Fork Verification (${{ matrix.network_profile }} / ${{ matrix.block_profile }})
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - network_profile: arbitrum-sepolia
+            chain_id: "421614"
+            block_profile: pinned
     steps:
       - name: Checkout repository with pinned Foundry submodules
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -127,12 +191,38 @@ jobs:
       - name: Run fail-closed M4 Arbitrum Sepolia fork verification
         working-directory: contracts/agi-n1
         env:
+          NETWORK_PROFILE: ${{ matrix.network_profile }}
+          EXPECTED_CHAIN_ID: ${{ matrix.chain_id }}
+          BLOCK_PROFILE: ${{ matrix.block_profile }}
           RPC_URL: ${{ secrets.ARBITRUM_SEPOLIA_RPC_URL }}
           PINNED_BLOCK: ${{ inputs.pinned_block || vars.AGI_N1_M4_PINNED_BLOCK || '' }}
         run: |
           set -euo pipefail
+          if [ -z "${PINNED_BLOCK}" ]; then
+            eval "$(
+              python3 - <<'PY'
+          import json, shlex
+          from pathlib import Path
+          cfg = json.loads(Path("../agievm/m4-fork-config.json").read_text(encoding="utf-8"))
+          if cfg.get("chain_id") != 421614:
+              raise SystemExit("chain_id inválido em ../agievm/m4-fork-config.json")
+          print(f"DEFAULT_PINNED_BLOCK={shlex.quote(str(cfg.get('pinned_block', '')))}")
+          PY
+            )"
+            PINNED_BLOCK="${PINNED_BLOCK:-${DEFAULT_PINNED_BLOCK}}"
+          fi
+          export PINNED_BLOCK
           if [ -z "${RPC_URL}" ] || [ -z "${PINNED_BLOCK}" ]; then
-            echo "::error::Falha fechada no teste fork M4: configure ARBITRUM_SEPOLIA_RPC_URL (RPC_URL) e PINNED_BLOCK."
+            echo "::error::FAIL_CLOSED no teste fork M4 (${NETWORK_PROFILE}/${BLOCK_PROFILE}): configure secrets.ARBITRUM_SEPOLIA_RPC_URL e vars.AGI_N1_M4_PINNED_BLOCK (ou input pinned_block)."
             exit 1
           fi
+          if [[ ! "${RPC_URL}" =~ ^https://.+ ]]; then
+            echo "::error::FAIL_CLOSED no teste fork M4 (${NETWORK_PROFILE}/${BLOCK_PROFILE}): RPC_URL deve iniciar com https://."
+            exit 1
+          fi
+          if ! [[ "${PINNED_BLOCK}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::FAIL_CLOSED no teste fork M4 (${NETWORK_PROFILE}/${BLOCK_PROFILE}): PINNED_BLOCK invalido (${PINNED_BLOCK}); esperado inteiro > 0."
+            exit 1
+          fi
+          echo "Executando M4 fork (${NETWORK_PROFILE}, chainId=${EXPECTED_CHAIN_ID}, block_profile=${BLOCK_PROFILE}, pinned_block=${PINNED_BLOCK})"
           forge test -vv --match-path "**/fork/AgiN1Fork.t.sol"

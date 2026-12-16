@@ -1,251 +1,309 @@
-use arkhe_cognition_sdk::{CanonicalEncode, Digest32, EvidenceEnvelope, EvidenceReader};
-use arkhe_world_model::simulator::{
-    simulate_causal, CausalScenario, CausalVariable, Intervention, StructuralEquation,
+use arkhe_cognition_sdk::{
+    CanonicalEncode, Digest32, EvidenceReader, HostAdmission, UntrustedModelCandidate,
 };
-use arkhe_world_model::{simulate, try_simulate};
+use arkhe_world_model::simulator::{
+    verify_interventions, CausalInvariant, SimulationScenario, StateCondition, StateEffect,
+    StateIntervention, StateValue, WorldState,
+};
+use arkhe_world_model::{
+    simulate, CapabilityTier, CausalEdge, CausalGraph, CausalScenario, CausalSimulator, Forecast,
+    Intervention, LinearScmBaselineSimulator, SimulationError,
+};
+use std::collections::BTreeMap;
 
-fn evidence_envelope(seed: &[u8]) -> EvidenceEnvelope {
-    EvidenceEnvelope {
-        record_hash: Digest32::blake3(b"test:world:rec", seed),
-        kind: "arkhe/world-observation/v1".into(),
-        subject: Digest32::blake3(b"test:world:sub", seed),
-        payload_digest: Digest32::blake3(b"test:world:pay", seed),
-        policy_digest: None,
+fn admit_candidate(payload: &[u8]) -> (Digest32, EvidenceReader) {
+    let mut host = HostAdmission::default();
+    let candidate = UntrustedModelCandidate {
+        model_id: "qwen3-pinned".into(),
+        model_revision: "rev-1".into(),
+        kind: "arkhe/model-intervention-candidate/v1".into(),
+        grammar_schema_digest: Digest32::blake3(b"AKG:WORLD:SCHEMA:v1\0", b"{}"),
+        payload_bytes: payload.to_vec(),
         causal_parents: vec![],
-    }
+        policy_digest: None,
+    };
+    host.admit_model_candidate(&candidate, b"", b"").unwrap()
 }
 
 #[test]
-fn world_model_is_deterministic_state_dependent_and_rejects_malformed() {
-    let (f1, w1) = simulate(b"counterfactual-alpha");
+fn reference_simulate_is_deterministic_and_reports_baseline_uncertainty() {
+    let (f1, w1): (Forecast, _) = simulate(b"counterfactual-alpha");
     let (f2, w2) = simulate(b"counterfactual-alpha");
     let (f3, w3) = simulate(b"counterfactual-beta");
 
-    assert!(!f1.rejected);
     assert_eq!(f1.scenario_digest, f2.scenario_digest);
     assert_eq!(f1.forecast_digest, f2.forecast_digest);
-    assert_eq!(f1.uncertainty_bps, f2.uncertainty_bps);
+    assert_eq!(f1.uncertainty_bps, 5000);
     assert_eq!(w1.digest(), w2.digest());
+
     assert_ne!(f1.scenario_digest, f1.forecast_digest);
     assert_ne!(f1.forecast_digest, f3.forecast_digest);
     assert_ne!(w1.digest(), w3.digest());
-
-    // Uncertainty is computed dynamically from graph structure and residuals, not fixed 5000.
-    assert_ne!(f1.uncertainty_bps, 5000);
-    assert!(f1.uncertainty_bps > 0 && f1.uncertainty_bps < 10_000);
     assert_eq!(w1.module_id, "arkhe-world-model");
-    assert_eq!(w1.confidence_bps, Some(10_000 - f1.uncertainty_bps));
+    assert_eq!(w1.confidence_bps, Some(5000));
     assert_ne!(w1.digest(), Digest32::ZERO);
     assert_eq!(w1.digest(), w1.object_digest());
-
-    // Malformed inputs fail closed.
-    let (empty_f, empty_w) = simulate(b"");
-    assert!(empty_f.rejected);
-    assert_eq!(empty_f.uncertainty_bps, 10_000);
-    assert_eq!(empty_w.confidence_bps, None);
-    assert!(empty_w
+    assert!(w1
         .uncertainty_note
         .as_deref()
         .unwrap_or("")
-        .contains("rejected malformed scenario"));
-
-    let (bad_json_f, _) = simulate(b"{not-valid-json");
-    assert!(bad_json_f.rejected);
+        .contains("causal validity not demonstrated"));
 }
 
 #[test]
-fn causal_intervention_severs_confounder_edges_and_reduces_uncertainty_with_evidence() {
-    let ev1 = evidence_envelope(b"ev-1");
-    let ev2 = evidence_envelope(b"ev-2");
-    let ev3 = evidence_envelope(b"ev-3");
-    let empty_reader = EvidenceReader::from_snapshot(vec![]).unwrap();
-    let rich_reader =
-        EvidenceReader::from_snapshot(vec![ev1.clone(), ev2.clone(), ev3.clone()]).unwrap();
-
-    let mut scenario = CausalScenario {
-        variables: vec![
-            CausalVariable {
-                name: "confounder".into(),
-                baseline: 15,
-                min: 0,
-                max: 100,
-                equation: None,
+fn causal_intervention_severs_confounder_edges_deterministically() {
+    let sim = LinearScmBaselineSimulator::new();
+    let graph = CausalGraph {
+        nodes: vec!["confounder".into(), "treatment".into(), "outcome".into()],
+        edges: vec![
+            CausalEdge {
+                from: "confounder".into(),
+                to: "treatment".into(),
+                weight_bps: 5_000,
             },
-            CausalVariable {
-                name: "treatment".into(),
-                baseline: 30,
-                min: 0,
-                max: 200,
-                equation: Some(StructuralEquation {
-                    weights: vec![("confounder".into(), 2)],
-                    bias: 0,
-                    divisor: 1,
-                }),
+            CausalEdge {
+                from: "confounder".into(),
+                to: "outcome".into(),
+                weight_bps: 5_000,
             },
-            CausalVariable {
-                name: "outcome".into(),
-                baseline: 75,
-                min: 0,
-                max: 1_000,
-                equation: Some(StructuralEquation {
-                    weights: vec![("treatment".into(), 3), ("confounder".into(), 1)],
-                    bias: 5,
-                    divisor: 1,
-                }),
+            CausalEdge {
+                from: "treatment".into(),
+                to: "outcome".into(),
+                weight_bps: 10_000,
             },
         ],
+    };
+
+    // Observational: confounder = 10_000 -> treatment = 5_000 -> outcome = 5_000 + 5_000 = 10_000.
+    let obs = CausalScenario {
+        graph: graph.clone(),
+        initial_values_bps: BTreeMap::from([("confounder".into(), 10_000)]),
+        interventions: vec![],
+        target_variable: "outcome".into(),
+        intervention_metrics: None,
+    };
+    let (obs_out, obs_wer) = sim.simulate_causal(&obs).unwrap();
+    assert_eq!(obs_out.node_values_bps["confounder"], 10_000);
+    assert_eq!(obs_out.node_values_bps["treatment"], 5_000);
+    assert_eq!(obs_out.predicted_value_bps, 10_000);
+
+    // Interventional: do(treatment = 20_000) severs confounder -> treatment,
+    // leaving confounder = 10_000 and outcome = 5_000 + 20_000 = 25_000.
+    let intervened = CausalScenario {
+        graph,
+        initial_values_bps: BTreeMap::from([("confounder".into(), 10_000)]),
         interventions: vec![Intervention {
             variable: "treatment".into(),
-            value: 80,
+            value_bps: 20_000,
         }],
-        horizon_steps: 2,
-        evidence_refs: vec![],
-        empirical_residuals_bps: vec![300, 500],
+        target_variable: "outcome".into(),
+        intervention_metrics: None,
     };
+    let (do_out_1, do_wer_1) = sim.simulate_causal(&intervened).unwrap();
+    let (do_out_2, do_wer_2) = sim.simulate_causal(&intervened).unwrap();
 
-    let (out_no_ev, wer_no_ev) = simulate_causal(&scenario, &empty_reader).unwrap();
-    // Baseline: confounder=15, treatment=30, outcome=3*30 + 15 + 5 = 110.
-    assert_eq!(out_no_ev.baseline_state["outcome"], 110);
-    // Intervened: do(treatment=80), confounder=15, outcome=3*80 + 15 + 5 = 260.
-    assert_eq!(out_no_ev.intervened_state["outcome"], 260);
-    assert_eq!(out_no_ev.causal_effects["outcome"], 150);
-    assert_eq!(out_no_ev.causal_effects["confounder"], 0);
-    assert_eq!(wer_no_ev.output_digest, out_no_ev.outcome_digest);
-
-    // Adding verified evidence records from EvidenceReader lowers epistemic uncertainty.
-    scenario.evidence_refs = vec![ev1.record_hash, ev2.record_hash, ev3.record_hash];
-    let (out_with_ev, wer_with_ev) = simulate_causal(&scenario, &rich_reader).unwrap();
-    assert!(out_with_ev.uncertainty_bps < out_no_ev.uncertainty_bps);
-    assert_eq!(out_with_ev.verified_evidence_count, 3);
-    assert_eq!(wer_with_ev.evidence_refs.len(), 3);
-
-    // Missing evidence reference in snapshot fails closed.
-    assert!(simulate_causal(&scenario, &empty_reader).is_err());
-
-    // JSON roundtrip via try_simulate matches simulate_causal.
-    let bytes = serde_json::to_vec(&scenario).unwrap();
-    let (forecast, outcome_json, _) = try_simulate(&bytes, &rich_reader).unwrap();
-    assert!(!forecast.rejected);
-    assert_eq!(outcome_json, out_with_ev);
+    assert_eq!(do_out_1, do_out_2);
+    assert_eq!(do_wer_1.digest(), do_wer_2.digest());
+    assert_eq!(do_out_1.node_values_bps["confounder"], 10_000);
+    assert_eq!(do_out_1.node_values_bps["treatment"], 20_000);
+    assert_eq!(do_out_1.predicted_value_bps, 25_000);
+    assert_ne!(obs_wer.digest(), do_wer_1.digest());
 }
 
 #[test]
-fn cyclic_and_invalid_causal_graphs_fail_closed() {
-    let reader = EvidenceReader::from_snapshot(vec![]).unwrap();
-    let cyclic = CausalScenario {
-        variables: vec![
-            CausalVariable {
-                name: "a".into(),
-                baseline: 1,
-                min: 0,
-                max: 10,
-                equation: Some(StructuralEquation {
-                    weights: vec![("b".into(), 1)],
-                    bias: 0,
-                    divisor: 1,
-                }),
-            },
-            CausalVariable {
-                name: "b".into(),
-                baseline: 1,
-                min: 0,
-                max: 10,
-                equation: Some(StructuralEquation {
-                    weights: vec![("a".into(), 1)],
-                    bias: 0,
-                    divisor: 1,
-                }),
-            },
-        ],
+fn invalid_and_cyclic_causal_scenarios_fail_closed() {
+    let sim = LinearScmBaselineSimulator::new();
+
+    let empty = CausalScenario {
+        graph: CausalGraph {
+            nodes: vec![],
+            edges: vec![],
+        },
+        initial_values_bps: BTreeMap::new(),
         interventions: vec![],
-        horizon_steps: 1,
-        evidence_refs: vec![],
-        empirical_residuals_bps: vec![],
+        target_variable: "x".into(),
+        intervention_metrics: None,
     };
     assert_eq!(
-        simulate_causal(&cyclic, &reader).unwrap_err(),
-        "causal graph contains a cycle"
+        sim.simulate_causal(&empty).unwrap_err(),
+        SimulationError::EmptyGraph
     );
 
-    // Zero divisor rejected.
-    let bad_div = CausalScenario {
-        variables: vec![
-            CausalVariable {
-                name: "x".into(),
-                baseline: 1,
-                min: 0,
-                max: 10,
-                equation: None,
+    let duplicate_node = CausalScenario {
+        graph: CausalGraph {
+            nodes: vec!["x".into(), "x".into()],
+            edges: vec![],
+        },
+        initial_values_bps: BTreeMap::new(),
+        interventions: vec![],
+        target_variable: "x".into(),
+        intervention_metrics: None,
+    };
+    assert_eq!(
+        sim.simulate_causal(&duplicate_node).unwrap_err(),
+        SimulationError::DuplicateNode("x".into())
+    );
+
+    let self_loop = CausalScenario {
+        graph: CausalGraph {
+            nodes: vec!["x".into()],
+            edges: vec![CausalEdge {
+                from: "x".into(),
+                to: "x".into(),
+                weight_bps: 10_000,
+            }],
+        },
+        initial_values_bps: BTreeMap::new(),
+        interventions: vec![],
+        target_variable: "x".into(),
+        intervention_metrics: None,
+    };
+    assert_eq!(
+        sim.simulate_causal(&self_loop).unwrap_err(),
+        SimulationError::CycleDetected
+    );
+
+    let duplicate_iv = CausalScenario {
+        graph: CausalGraph {
+            nodes: vec!["x".into()],
+            edges: vec![],
+        },
+        initial_values_bps: BTreeMap::new(),
+        interventions: vec![
+            Intervention {
+                variable: "x".into(),
+                value_bps: 1_000,
             },
-            CausalVariable {
-                name: "y".into(),
-                baseline: 1,
-                min: 0,
-                max: 10,
-                equation: Some(StructuralEquation {
-                    weights: vec![("x".into(), 1)],
-                    bias: 0,
-                    divisor: 0,
-                }),
+            Intervention {
+                variable: "x".into(),
+                value_bps: 2_000,
             },
         ],
-        interventions: vec![],
-        horizon_steps: 1,
-        evidence_refs: vec![],
-        empirical_residuals_bps: vec![],
+        target_variable: "x".into(),
+        intervention_metrics: None,
     };
-    assert!(simulate_causal(&bad_div, &reader).is_err());
+    assert_eq!(
+        sim.simulate_causal(&duplicate_iv).unwrap_err(),
+        SimulationError::DuplicateIntervention("x".into())
+    );
+
+    let unknown_target = CausalScenario {
+        graph: CausalGraph {
+            nodes: vec!["x".into()],
+            edges: vec![],
+        },
+        initial_values_bps: BTreeMap::new(),
+        interventions: vec![],
+        target_variable: "missing".into(),
+        intervention_metrics: None,
+    };
+    assert_eq!(
+        sim.simulate_causal(&unknown_target).unwrap_err(),
+        SimulationError::UnknownVariable("missing".into())
+    );
 }
 
 #[test]
-fn property_monotonic_horizon_never_decreases_structural_uncertainty() {
-    let reader = EvidenceReader::from_snapshot(vec![]).unwrap();
-    let mut prev_uncertainty = 0u16;
-    for horizon in [1u16, 2, 4, 8, 16] {
-        let scenario = CausalScenario {
-            variables: vec![
-                CausalVariable {
-                    name: "x".into(),
-                    baseline: 10,
-                    min: 0,
-                    max: 100,
-                    equation: None,
+fn verify_interventions_anchors_evidence_enforces_invariants_and_fails_closed() {
+    let payload = br#"{"plan":"drain-and-scale"}"#;
+    let (cand_ref, reader) = admit_candidate(payload);
+
+    let mut initial = WorldState::new();
+    initial.insert("active_conns".into(), StateValue::Int(10));
+    initial.insert("healthy_replicas".into(), StateValue::Int(3));
+    initial.insert("safety_gate_enabled".into(), StateValue::Bool(true));
+
+    let mut claimed = WorldState::new();
+    claimed.insert("active_conns".into(), StateValue::Int(0));
+    claimed.insert("healthy_replicas".into(), StateValue::Int(2));
+
+    let scenario = SimulationScenario {
+        scenario_id: "drain-node-1".into(),
+        candidate_evidence_ref: cand_ref,
+        initial_state: initial,
+        invariants: vec![
+            CausalInvariant::MinInt {
+                key: "healthy_replicas".into(),
+                min: 2,
+            },
+            CausalInvariant::Immutable {
+                key: "safety_gate_enabled".into(),
+            },
+        ],
+        interventions: vec![StateIntervention {
+            intervention_id: "step-1-drain".into(),
+            preconditions: vec![StateCondition::AtLeast {
+                key: "healthy_replicas".into(),
+                min: 3,
+            }],
+            effects: vec![
+                StateEffect::Set {
+                    key: "active_conns".into(),
+                    value: StateValue::Int(0),
                 },
-                CausalVariable {
-                    name: "y".into(),
-                    baseline: 10,
-                    min: 0,
-                    max: 1_000,
-                    equation: Some(StructuralEquation {
-                        weights: vec![("x".into(), 2)],
-                        bias: 0,
-                        divisor: 1,
-                    }),
+                StateEffect::AddInt {
+                    key: "healthy_replicas".into(),
+                    delta: -1,
                 },
             ],
-            interventions: vec![Intervention {
-                variable: "x".into(),
-                value: 20,
-            }],
-            horizon_steps: horizon,
-            evidence_refs: vec![],
-            empirical_residuals_bps: vec![200],
-        };
-        let (out, _) = simulate_causal(&scenario, &reader).unwrap();
-        assert!(out.uncertainty_bps >= prev_uncertainty);
-        prev_uncertainty = out.uncertainty_bps;
-    }
+            claimed_outcome: claimed,
+        }],
+    };
+
+    let (verdict, forecast, record) = verify_interventions(&scenario, payload, &reader).unwrap();
+    let (verdict_2, forecast_2, record_2) =
+        verify_interventions(&scenario, payload, &reader).unwrap();
+    assert!(verdict.valid);
+    assert_eq!(verdict, verdict_2);
+    assert_eq!(forecast.forecast_digest, forecast_2.forecast_digest);
+    assert_eq!(record.digest(), record_2.digest());
+    assert_eq!(verdict.steps_verified, 1);
+    assert_eq!(verdict.prediction_matches, 2);
+    assert_eq!(verdict.prediction_checks, 2);
+    assert_eq!(verdict.causal_score_bps, 10_000);
+    assert_eq!(verdict.uncertainty_bps, 0);
+    assert_eq!(forecast.uncertainty_bps, 0);
+    assert_eq!(record.evidence_refs, vec![cand_ref]);
+    assert_eq!(record.digest(), record.object_digest());
+
+    // Unanchored evidence fails closed.
+    let empty_reader = EvidenceReader::from_snapshot(vec![]).unwrap();
+    assert_eq!(
+        verify_interventions(&scenario, payload, &empty_reader).unwrap_err(),
+        "evidence record missing from snapshot"
+    );
+
+    // Tampered candidate payload fails closed against EvidenceReader.
+    assert!(verify_interventions(&scenario, br#"{"plan":"tampered"}"#, &reader).is_err());
+
+    // Unsatisfied precondition fails closed.
+    let mut bad_precond = scenario.clone();
+    bad_precond.interventions[0].preconditions = vec![StateCondition::AtLeast {
+        key: "healthy_replicas".into(),
+        min: 5,
+    }];
+    assert_eq!(
+        verify_interventions(&bad_precond, payload, &reader).unwrap_err(),
+        "intervention precondition not satisfied"
+    );
+
+    // Violating an immutable invariant fails closed.
+    let mut bad_invariant = scenario;
+    bad_invariant.interventions[0]
+        .effects
+        .push(StateEffect::Set {
+            key: "safety_gate_enabled".into(),
+            value: StateValue::Bool(false),
+        });
+    assert_eq!(
+        verify_interventions(&bad_invariant, payload, &reader).unwrap_err(),
+        "causal invariant violated: Immutable"
+    );
 }
 
 #[test]
 fn linear_scm_baseline_propagates_interventions_and_rejects_cycles() {
-    use arkhe_world_model::{
-        CapabilityTier, CausalEdge, CausalGraph, CausalScenario, CausalSimulator, Intervention,
-        LinearScmBaselineSimulator, SimulationError,
-    };
-    use std::collections::BTreeMap;
-
-    let sim = LinearScmBaselineSimulator;
+    let sim = LinearScmBaselineSimulator::new();
     assert_eq!(sim.capability_tier(), CapabilityTier::BaselineDeterministic);
 
     // Graph: rain -> wet -> slip; intervention do(wet = 10_000) severs rain -> wet.
@@ -270,6 +328,7 @@ fn linear_scm_baseline_propagates_interventions_and_rejects_cycles() {
         initial_values_bps: BTreeMap::from([("rain".into(), 10_000)]),
         interventions: vec![],
         target_variable: "slip".into(),
+        intervention_metrics: None,
     };
     let (obs_out, obs_wer) = sim.simulate_causal(&obs_scenario).unwrap();
     // rain = 10_000 -> wet = 8_000 -> slip = 4_000
@@ -290,6 +349,7 @@ fn linear_scm_baseline_propagates_interventions_and_rejects_cycles() {
             value_bps: 10_000,
         }],
         target_variable: "slip".into(),
+        intervention_metrics: None,
     };
     let (do_out, do_wer) = sim.simulate_causal(&do_scenario).unwrap();
     // do(wet = 10_000) -> slip = 5_000
@@ -317,6 +377,7 @@ fn linear_scm_baseline_propagates_interventions_and_rejects_cycles() {
         initial_values_bps: BTreeMap::new(),
         interventions: vec![],
         target_variable: "b".into(),
+        intervention_metrics: None,
     };
     assert_eq!(
         sim.simulate_causal(&cyclic).unwrap_err(),

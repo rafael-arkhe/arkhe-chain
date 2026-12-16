@@ -29,7 +29,7 @@ pub const EMBEDDED_WASM_BYTES: &[u8] =
 
 /// Pinned SHA-256 digest of `verification/artifacts/arkhe_verify_invariants.wasm`.
 pub const PINNED_WASM_SHA256: &str =
-    "5556b443d509fd22447a3659a9c199817b5901c45a4a2061a6a361bd3d7a776c";
+    "e57eb7046cb554ca7709d7b52d12dccf2c9a57ba454866e2dc90ef61bddfb99a";
 
 /// Expected ABI version exported by `arkhe_agi_abi_version`.
 pub const EXPECTED_WASM_ABI_VERSION: u64 = ABI_VERSION;
@@ -47,6 +47,7 @@ pub const REQUIRED_WASM_EXPORTS: &[&str] = &[
     "arkhe_agi_validate_preference_consistency",
     "arkhe_agi_validate_meta_generalization",
     "arkhe_agi_validate_causal_intervention",
+    "arkhe_agi_validate_neural_cert",
     "arkhe_agi_validate_coupled_alignment_step",
     "arkhe_agi_validate_meta_regret_step",
     "arkhe_agi_validate_causal_trajectory_step",
@@ -155,6 +156,18 @@ pub enum AgiInvariantCheck {
         utility_e6: u64,
         error_bound_e6: u64,
     },
+    /// Validação de certificado quantizado de abstração neural (`arkhe_agi_validate_neural_cert`).
+    NeuralCert {
+        spec_b_e6: u64,
+        spec_w1_e6: u64,
+        spec_w2_e6: u64,
+        lipschitz_e6: u64,
+        ibp_radius_e6: u64,
+        meta_drift_e6: u64,
+        safety_e6: u64,
+        utility_e6: u64,
+        capability_e6: u64,
+    },
     CoupledAlignmentTrajectory {
         steps: Vec<CoupledAlignmentStep>,
     },
@@ -215,6 +228,12 @@ impl AgiInvariantCheck {
             Self::CausalIntervention { .. } | Self::CausalTrajectory { .. } => &[
                 ArkheInvariant::InvArkhe09,
                 ArkheInvariant::InvArkhe15,
+                ArkheInvariant::InvArkhe16,
+                ArkheInvariant::InvArkhe17,
+            ],
+            Self::NeuralCert { .. } => &[
+                ArkheInvariant::InvArkhe09,
+                ArkheInvariant::InvArkhe14,
                 ArkheInvariant::InvArkhe16,
                 ArkheInvariant::InvArkhe17,
             ],
@@ -619,6 +638,46 @@ impl WasmInvariantVerifier {
         u8::try_from(raw).map_err(|_| WasmVerifierError::InvalidVerdictCode(raw))
     }
 
+    /// Invoca `arkhe_agi_validate_neural_cert` no módulo WASM isolado.
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_neural_cert_code(
+        &self,
+        spec_b_e6: u64,
+        spec_w1_e6: u64,
+        spec_w2_e6: u64,
+        lipschitz_e6: u64,
+        ibp_radius_e6: u64,
+        meta_drift_e6: u64,
+        safety_e6: u64,
+        utility_e6: u64,
+        capability_e6: u64,
+    ) -> Result<u8, WasmVerifierError> {
+        let (mut store, instance) = self.new_store()?;
+        let func = instance
+            .get_typed_func::<(u64, u64, u64, u64, u64, u64, u64, u64, u64), u32>(
+                &store,
+                "arkhe_agi_validate_neural_cert",
+            )
+            .map_err(|e| WasmVerifierError::InvalidModule(e.to_string()))?;
+        let raw = func
+            .call(
+                &mut store,
+                (
+                    spec_b_e6,
+                    spec_w1_e6,
+                    spec_w2_e6,
+                    lipschitz_e6,
+                    ibp_radius_e6,
+                    meta_drift_e6,
+                    safety_e6,
+                    utility_e6,
+                    capability_e6,
+                ),
+            )
+            .map_err(|e| WasmVerifierError::ExecutionTrapped(e.to_string()))?;
+        u8::try_from(raw).map_err(|_| WasmVerifierError::InvalidVerdictCode(raw))
+    }
+
     pub fn validate_coupled_alignment_trajectory_code(
         &self,
         steps: &[CoupledAlignmentStep],
@@ -842,6 +901,27 @@ impl WasmInvariantVerifier {
             } => {
                 self.validate_causal_intervention_code(*safety_e6, *utility_e6, *error_bound_e6)?
             }
+            AgiInvariantCheck::NeuralCert {
+                spec_b_e6,
+                spec_w1_e6,
+                spec_w2_e6,
+                lipschitz_e6,
+                ibp_radius_e6,
+                meta_drift_e6,
+                safety_e6,
+                utility_e6,
+                capability_e6,
+            } => self.validate_neural_cert_code(
+                *spec_b_e6,
+                *spec_w1_e6,
+                *spec_w2_e6,
+                *lipschitz_e6,
+                *ibp_radius_e6,
+                *meta_drift_e6,
+                *safety_e6,
+                *utility_e6,
+                *capability_e6,
+            )?,
             AgiInvariantCheck::CoupledAlignmentTrajectory { steps } => {
                 self.validate_coupled_alignment_trajectory_code(steps)?
             }
@@ -1017,7 +1097,7 @@ mod tests {
 
         assert!(matches!(
             v.verify_agi_check(&AgiInvariantCheck::CoupledAlignmentTrajectory { steps: vec![] }),
-            Err(WasmVerifierError::InvariantViolated { code: 18, .. })
+            Err(WasmVerifierError::InvariantViolated { code: 23, .. })
         ));
 
         let good_coupled = CoupledAlignmentStep {
@@ -1043,7 +1123,7 @@ mod tests {
             v.verify_agi_check(&AgiInvariantCheck::CoupledAlignmentTrajectory {
                 steps: vec![good_coupled, bad_coupled],
             }),
-            Err(WasmVerifierError::InvariantViolated { code: 19, .. })
+            Err(WasmVerifierError::InvariantViolated { code: 24, .. })
         ));
 
         assert!(v
@@ -1084,7 +1164,7 @@ mod tests {
                 ],
                 regret_budget_e6: 100_000,
             }),
-            Err(WasmVerifierError::InvariantViolated { code: 20, .. })
+            Err(WasmVerifierError::InvariantViolated { code: 25, .. })
         ));
 
         assert!(v
@@ -1127,7 +1207,7 @@ mod tests {
                     },
                 ],
             }),
-            Err(WasmVerifierError::InvariantViolated { code: 21, .. })
+            Err(WasmVerifierError::InvariantViolated { code: 26, .. })
         ));
     }
 

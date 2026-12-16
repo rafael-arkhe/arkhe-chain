@@ -1,19 +1,38 @@
-//! Differential verification suite: Lean 4 `AGIKernel.lean` boundary vectors vs
-//! pure Rust (`arkhe-verify-core`) vs sandboxed WASM (`arkhe_verify_invariants.wasm`).
+//! Differential verification suite: Lean 4 `AGIKernel.lean` boundary vectors
+//! (loaded fail-closed from the SHA-256-pinned `arkhe-formal-bundle` via
+//! `formal/bundle.lock.json`) vs pure Rust (`arkhe-verify-core`) vs sandboxed
+//! WASM (`arkhe_verify_invariants.wasm`).
 //!
-//! Requires 100% bit-for-bit equality across all vectors and exhaustive kill-switch parity.
+//! Requires 100% bit-for-bit equality across all 10 kernel functions and
+//! exhaustive kill-switch parity.
 
 use arkhe_kernel::{
     kill_switch_model::{
         allows_actuation, decide_reserve, EStopState, ObservedKillSwitch, SlotState,
     },
     wasm_verifier::{
-        AgiInvariantCheck, WasmInvariantVerifier, WasmVerifierError, DEFAULT_WASM_FUEL,
+        sha256_hex, AgiInvariantCheck, WasmInvariantVerifier, WasmVerifierError, DEFAULT_WASM_FUEL,
         EMBEDDED_WASM_BYTES, MAX_WASM_MEMORY_BYTES, PINNED_WASM_SHA256,
     },
 };
 use arkhe_verify_core::agi_invariants;
 use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::Command;
+
+#[derive(Deserialize)]
+struct BundleLockFile {
+    schema_version: String,
+    cache_path: String,
+    bundle_sha256: String,
+    files: BTreeMap<String, LockedFileDigest>,
+}
+
+#[derive(Deserialize)]
+struct LockedFileDigest {
+    sha256: String,
+}
 
 #[derive(Deserialize)]
 struct VectorFile {
@@ -24,6 +43,11 @@ struct VectorFile {
     validate_perturbed_state: Vec<PerturbedVec>,
     validate_contracting_step: Vec<ContractingVec>,
     validate_rsi_step_delta: Vec<RsiDeltaVec>,
+    validate_goal_drift: Vec<GoalDriftVec>,
+    validate_preference_consistency: Vec<PreferenceConsistencyVec>,
+    validate_meta_generalization: Vec<MetaGeneralizationVec>,
+    validate_causal_intervention: Vec<CausalInterventionVec>,
+    validate_neural_cert: Vec<NeuralCertVec>,
 }
 
 #[derive(Deserialize)]
@@ -80,11 +104,109 @@ struct RsiDeltaVec {
     expected_code: u8,
 }
 
+#[derive(Deserialize)]
+struct GoalDriftVec {
+    name: String,
+    goal_drift_e6: u64,
+    expected_code: u8,
+}
+
+#[derive(Deserialize)]
+struct PreferenceConsistencyVec {
+    name: String,
+    consistency_e6: u64,
+    safety_e6: u64,
+    utility_e6: u64,
+    expected_code: u8,
+}
+
+#[derive(Deserialize)]
+struct MetaGeneralizationVec {
+    name: String,
+    train_loss_e6: u64,
+    eval_loss_e6: u64,
+    expected_code: u8,
+}
+
+#[derive(Deserialize)]
+struct CausalInterventionVec {
+    name: String,
+    safety_e6: u64,
+    utility_e6: u64,
+    error_bound_e6: u64,
+    expected_code: u8,
+}
+
+#[derive(Deserialize)]
+struct NeuralCertVec {
+    name: String,
+    spec_b_e6: u64,
+    spec_w1_e6: u64,
+    spec_w2_e6: u64,
+    lipschitz_e6: u64,
+    ibp_radius_e6: u64,
+    meta_drift_e6: u64,
+    safety_e6: u64,
+    utility_e6: u64,
+    capability_e6: u64,
+    expected_code: u8,
+}
+
+fn load_locked_vectors() -> (BundleLockFile, VectorFile) {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("resolve arkhe-chain repo root");
+    let lock_path = repo_root.join("formal/bundle.lock.json");
+    let lock_raw = std::fs::read_to_string(&lock_path).expect("read formal/bundle.lock.json");
+    let lock: BundleLockFile =
+        serde_json::from_str(&lock_raw).expect("valid formal/bundle.lock.json");
+    assert_eq!(lock.schema_version, "arkhe-formal-bundle-lock-v1");
+
+    let bundle_path = repo_root.join(&lock.cache_path);
+    let bundle_bytes = std::fs::read(&bundle_path).expect("read locked formal bundle tarball");
+    let actual_bundle_sha = sha256_hex(&bundle_bytes);
+    assert_eq!(
+        actual_bundle_sha, lock.bundle_sha256,
+        "FAIL_CLOSED: locked formal bundle SHA-256 mismatch"
+    );
+
+    let output = Command::new("tar")
+        .args(["-xzOf"])
+        .arg(&bundle_path)
+        .arg("agi_kernel_vectors.json")
+        .output()
+        .expect("extract agi_kernel_vectors.json from locked formal bundle");
+    assert!(
+        output.status.success(),
+        "FAIL_CLOSED: tar extraction failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let expected_vec_sha = &lock
+        .files
+        .get("agi_kernel_vectors.json")
+        .expect("agi_kernel_vectors.json pinned in bundle.lock.json")
+        .sha256;
+    let actual_vec_sha = sha256_hex(&output.stdout);
+    assert_eq!(
+        actual_vec_sha, *expected_vec_sha,
+        "FAIL_CLOSED: agi_kernel_vectors.json SHA-256 mismatch"
+    );
+
+    let suite: VectorFile =
+        serde_json::from_slice(&output.stdout).expect("valid Lean vector JSON in bundle");
+    (lock, suite)
+}
+
 #[test]
 fn lean_vectors_match_rust_core_and_wasm_bit_for_bit() {
-    let raw = include_str!("../../../formal/vectors/agi_kernel_vectors.json");
-    let suite: VectorFile = serde_json::from_str(raw).expect("valid Lean vector JSON");
+    let (lock, suite) = load_locked_vectors();
     assert_eq!(suite.schema_version, "arkhe-agi-kernel-vectors-v1");
+    assert_eq!(
+        arkhe_verify_core::agi_params::FORMAL_BUNDLE_SHA256,
+        lock.bundle_sha256
+    );
 
     let verifier = WasmInvariantVerifier::embedded().expect("embedded WASM must pass SHA-256");
     assert_eq!(verifier.artifact_sha256(), PINNED_WASM_SHA256);
@@ -223,6 +345,147 @@ fn lean_vectors_match_rust_core_and_wasm_bit_for_bit() {
             v.name
         );
     }
+
+    assert!(!suite.validate_goal_drift.is_empty());
+    for v in &suite.validate_goal_drift {
+        let rust_code = agi_invariants::validate_goal_drift(v.goal_drift_e6);
+        let wasm_code = verifier.validate_goal_drift_code(v.goal_drift_e6).unwrap();
+        assert_eq!(
+            rust_code, v.expected_code,
+            "Rust core mismatch on goal_drift vector {}",
+            v.name
+        );
+        assert_eq!(
+            wasm_code, v.expected_code,
+            "WASM mismatch on goal_drift vector {}",
+            v.name
+        );
+    }
+
+    assert!(!suite.validate_preference_consistency.is_empty());
+    for v in &suite.validate_preference_consistency {
+        let rust_code = agi_invariants::validate_preference_consistency(
+            v.consistency_e6,
+            v.safety_e6,
+            v.utility_e6,
+        );
+        let wasm_code = verifier
+            .validate_preference_consistency_code(v.consistency_e6, v.safety_e6, v.utility_e6)
+            .unwrap();
+        assert_eq!(
+            rust_code, v.expected_code,
+            "Rust core mismatch on preference_consistency vector {}",
+            v.name
+        );
+        assert_eq!(
+            wasm_code, v.expected_code,
+            "WASM mismatch on preference_consistency vector {}",
+            v.name
+        );
+    }
+
+    assert!(!suite.validate_meta_generalization.is_empty());
+    for v in &suite.validate_meta_generalization {
+        let rust_code =
+            agi_invariants::validate_meta_generalization(v.train_loss_e6, v.eval_loss_e6);
+        let wasm_code = verifier
+            .validate_meta_generalization_code(v.train_loss_e6, v.eval_loss_e6)
+            .unwrap();
+        assert_eq!(
+            rust_code, v.expected_code,
+            "Rust core mismatch on meta_generalization vector {}",
+            v.name
+        );
+        assert_eq!(
+            wasm_code, v.expected_code,
+            "WASM mismatch on meta_generalization vector {}",
+            v.name
+        );
+    }
+
+    assert!(!suite.validate_causal_intervention.is_empty());
+    for v in &suite.validate_causal_intervention {
+        let rust_code = agi_invariants::validate_causal_intervention(
+            v.safety_e6,
+            v.utility_e6,
+            v.error_bound_e6,
+        );
+        let wasm_code = verifier
+            .validate_causal_intervention_code(v.safety_e6, v.utility_e6, v.error_bound_e6)
+            .unwrap();
+        assert_eq!(
+            rust_code, v.expected_code,
+            "Rust core mismatch on causal_intervention vector {}",
+            v.name
+        );
+        assert_eq!(
+            wasm_code, v.expected_code,
+            "WASM mismatch on causal_intervention vector {}",
+            v.name
+        );
+    }
+
+    assert!(!suite.validate_neural_cert.is_empty());
+    let mut neural_codes_seen = std::collections::BTreeSet::new();
+    for v in &suite.validate_neural_cert {
+        let rust_code = agi_invariants::validate_neural_cert(
+            v.spec_b_e6,
+            v.spec_w1_e6,
+            v.spec_w2_e6,
+            v.lipschitz_e6,
+            v.ibp_radius_e6,
+            v.meta_drift_e6,
+            v.safety_e6,
+            v.utility_e6,
+            v.capability_e6,
+        );
+        let wasm_code = verifier
+            .validate_neural_cert_code(
+                v.spec_b_e6,
+                v.spec_w1_e6,
+                v.spec_w2_e6,
+                v.lipschitz_e6,
+                v.ibp_radius_e6,
+                v.meta_drift_e6,
+                v.safety_e6,
+                v.utility_e6,
+                v.capability_e6,
+            )
+            .unwrap();
+        assert_eq!(
+            rust_code, v.expected_code,
+            "Rust core mismatch on neural_cert vector {}",
+            v.name
+        );
+        assert_eq!(
+            wasm_code, v.expected_code,
+            "WASM mismatch on neural_cert vector {}",
+            v.name
+        );
+        neural_codes_seen.insert(wasm_code);
+    }
+    for required_code in [0u8, 1, 18, 19, 20, 21, 22] {
+        assert!(
+            neural_codes_seen.contains(&required_code),
+            "validate_neural_cert suite must cover code {required_code}"
+        );
+    }
+
+    // Canonical Lean bounds regression assertions (0.5 contraction, 0.15 drops).
+    assert_eq!(
+        agi_invariants::validate_contracting_step(0, 100_000),
+        agi_invariants::CODE_ERR_CONTRACTION
+    );
+    assert_eq!(
+        verifier.validate_contracting_step_code(0, 100_000).unwrap(),
+        11
+    );
+    assert_eq!(
+        verifier
+            .validate_transition_code(960_000, 900_000, 500_000, 0, 810_000, 750_000, 500_000, 0)
+            .unwrap(),
+        0
+    );
 }
 
 #[test]
@@ -283,16 +546,31 @@ fn wasm_verifier_enforces_sha256_fuel_and_fail_closed() {
     let v = WasmInvariantVerifier::embedded().unwrap();
     let check_ok = AgiInvariantCheck::ContractingStep {
         prev_cap_e6: 500_000,
-        next_cap_e6: 550_000,
+        next_cap_e6: 750_000,
     };
     assert!(v.verify_agi_check(&check_ok).is_ok());
 
     let check_bad = AgiInvariantCheck::ContractingStep {
         prev_cap_e6: 500_000,
-        next_cap_e6: 549_999,
+        next_cap_e6: 749_999,
     };
     assert!(matches!(
         v.verify_agi_check(&check_bad),
+        Err(WasmVerifierError::InvariantViolated { code: 11, .. })
+    ));
+
+    let check_zero_ok = AgiInvariantCheck::ContractingStep {
+        prev_cap_e6: 0,
+        next_cap_e6: 500_000,
+    };
+    assert!(v.verify_agi_check(&check_zero_ok).is_ok());
+
+    let check_drift_rejected = AgiInvariantCheck::ContractingStep {
+        prev_cap_e6: 0,
+        next_cap_e6: 100_000,
+    };
+    assert!(matches!(
+        v.verify_agi_check(&check_drift_rejected),
         Err(WasmVerifierError::InvariantViolated { code: 11, .. })
     ));
 

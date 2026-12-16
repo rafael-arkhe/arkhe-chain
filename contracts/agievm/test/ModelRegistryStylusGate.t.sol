@@ -82,6 +82,24 @@ contract MockStylusCoprocessor is IStylusMetacognitiveGate {
 
         return (true, STATUS_AUTHORIZED, recomputedDeltaNormFp, modelHashAfter, signingDigest);
     }
+
+    function verifyL2Delta(
+        bytes32 model_hash_before,
+        bytes32 model_hash_after,
+        bytes calldata weights_before_packed,
+        bytes calldata weights_after_packed
+    ) external pure override returns (bool valid, uint256 recomputedDeltaNormFp) {
+        if (
+            weights_before_packed.length == 0 || weights_after_packed.length == 0
+                || weights_before_packed.length % 8 != 0 || weights_before_packed.length != weights_after_packed.length
+        ) {
+            return (false, 0);
+        }
+        if (model_hash_before == bytes32(0) || model_hash_after == bytes32(0)) {
+            return (false, 0);
+        }
+        return (true, 0);
+    }
 }
 
 /// @title EvmHubCoordinatorMock
@@ -200,12 +218,28 @@ contract ModelRegistryStylusGateTest {
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
         registry.registerModel(MODEL_ID_V2, address(modelV2));
 
-        // Mesmo o deployer original não pode chamar registerModel nem setModel após setGateAdapter.
+        // Mesmo o deployer original não pode chamar registerModel, setModel, registerModelVersion nem registerModelVersionWithScheme após setGateAdapter.
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
         registry.registerModel(MODEL_ID_V2, address(modelV2));
 
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
         registry.setModel(MODEL_ID_V2, address(modelV2));
+
+        bytes32 schemeId = registry.PROOF_SCHEME_BN254_GROTH16_TEE_V1();
+
+        vm.expectRevert(ModelRegistry.Unauthorized.selector);
+        registry.registerModelVersion("arkhe-stylus", "2.0.0", address(modelV2));
+
+        vm.expectRevert(ModelRegistry.Unauthorized.selector);
+        registry.registerModelVersionWithScheme("arkhe-stylus", "2.0.0", address(modelV2), schemeId);
+
+        vm.prank(address(coprocessor));
+        vm.expectRevert(ModelRegistry.Unauthorized.selector);
+        registry.registerModelVersion("arkhe-stylus", "2.0.0", address(modelV2));
+
+        vm.prank(address(coprocessor));
+        vm.expectRevert(ModelRegistry.Unauthorized.selector);
+        registry.registerModelVersionWithScheme("arkhe-stylus", "2.0.0", address(modelV2), schemeId);
 
         // Vinculação do gate é única e não pode ser reescrita.
         vm.expectRevert(ModelRegistry.GateAdapterAlreadySet.selector);

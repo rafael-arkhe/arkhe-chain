@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {ISafetyPlane} from "./ISafetyPlane.sol";
 import {ISignatureVerifier} from "./ISignatureVerifier.sol";
+import {IWormGraphN1Anchor} from "./IWormGraphN1Anchor.sol";
 import {ModelRegistry} from "./ModelRegistry.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 import {SafetyPlane} from "./SafetyPlane.sol";
@@ -22,6 +23,9 @@ contract AgiN1GateFacade {
     error EmptyPolicyVersion();
     error InvalidThreshold(uint16 threshold);
     error InvalidSigner();
+    error WormGraphN1AnchorAlreadySet();
+    error WormGraphN1AnchorNotSet();
+    error ReentrancyDetected();
 
     uint16 public constant MAX_BPS = 10_000;
 
@@ -83,6 +87,7 @@ contract AgiN1GateFacade {
     event AuthorizedSignerUpdated(
         bytes32 indexed signerKey, bytes32 indexed signatureScheme, bytes pubkey, bool allowed
     );
+    event WormGraphN1AnchorConfigured(address indexed anchor);
     event AgiN1ReceiptSealed(
         bytes32 indexed receiptHash,
         bytes32 indexed proposalHash,
@@ -116,6 +121,10 @@ contract AgiN1GateFacade {
     mapping(bytes32 => bool) public allowedWriteActions;
     mapping(bytes32 => bool) public authorizedSigners;
     mapping(bytes32 => uint256) public lastNonce;
+    mapping(bytes32 => bool) private _sealedReceiptExists;
+    mapping(bytes32 => SealedReceipt) private _sealedReceipts;
+    IWormGraphN1Anchor public wormGraphN1Anchor;
+    bool private _anchoring;
 
     constructor(
         ISignatureVerifier signatureVerifier_,
@@ -174,6 +183,14 @@ contract AgiN1GateFacade {
         emit AuthorizedSignerUpdated(signerKey, signatureScheme, pubkey, allowed);
     }
 
+    /// @notice Vincula de forma única o `WormGraphN1Anchor` autorizado para ancoragem atômica de recibos N1.
+    function setWormGraphN1Anchor(IWormGraphN1Anchor anchor) external onlyAdmin {
+        if (address(anchor) == address(0)) revert ZeroAddress();
+        if (address(wormGraphN1Anchor) != address(0)) revert WormGraphN1AnchorAlreadySet();
+        wormGraphN1Anchor = anchor;
+        emit WormGraphN1AnchorConfigured(address(anchor));
+    }
+
     /// @notice Calcula o digest canônico separado por domínio vinculando todos os campos de segurança da proposta AGI-N1.
     function computeSigningDigest(Proposal calldata proposal) public view returns (bytes32) {
         return keccak256(
@@ -228,6 +245,35 @@ contract AgiN1GateFacade {
         bytes calldata signature
     ) external returns (FacadeDecision memory decision) {
         return _evaluateProposalInternal(proposal, compliance, signature, true);
+    }
+
+    /// @notice Retorna verdadeiro se o `receiptHash` corresponder a um recibo aprovado e selado por esta fachada.
+    function isReceiptSealed(bytes32 receiptHash) external view returns (bool) {
+        return _sealedReceiptExists[receiptHash];
+    }
+
+    /// @notice Retorna o `SealedReceipt` persistido on-chain para um `receiptHash` aprovado por esta fachada.
+    function getSealedReceipt(bytes32 receiptHash) external view returns (SealedReceipt memory) {
+        return _sealedReceipts[receiptHash];
+    }
+
+    /// @notice Executa o pipeline fail-closed G1 -> G2 -> G3 -> G4 com conformidade M6 e, ao aprovar,
+    ///         ancora atomicamente o recibo selado no `WormGraphN1Anchor` vinculado.
+    /// @dev Falhas na ancoragem revertem atomicamente a transação inteira, preservando nonce e MMR.
+    function evaluateAndAnchorWithCompliance(
+        Proposal calldata proposal,
+        ComplianceContext calldata compliance,
+        bytes calldata signature,
+        bytes32 chatSeed
+    ) external returns (FacadeDecision memory decision, uint64 sequence, bytes32 parentHash, bytes32 mmrRoot) {
+        if (_anchoring) revert ReentrancyDetected();
+        if (address(wormGraphN1Anchor) == address(0)) revert WormGraphN1AnchorNotSet();
+        _anchoring = true;
+        decision = _evaluateProposalInternal(proposal, compliance, signature, true);
+        if (decision.approved) {
+            (sequence, parentHash, mmrRoot) = wormGraphN1Anchor.anchorProposalReceipt(decision.receipt, chatSeed);
+        }
+        _anchoring = false;
     }
 
     function _evaluateProposalInternal(
@@ -611,6 +657,11 @@ contract AgiN1GateFacade {
             regulatoryTrailHash: compliance.regulatoryTrailHash,
             pinnedModelId: pinnedModelId
         });
+
+        if (decisionCode == ReasonCodes.APPROVED && safetyApproved) {
+            _sealedReceiptExists[receiptHash] = true;
+            _sealedReceipts[receiptHash] = receipt;
+        }
 
         // O evento AgiN1ReceiptSealed depende do resultado da avaliação fail-closed G1 -> G2 -> G3 -> G4.
         // forge-lint: disable-next-line(reentrancy-events)

@@ -1,15 +1,22 @@
 use crate::gate::GovernanceExecutionPermit;
 use crate::proposal::{ProposalScope, ProposalVerdict, SelfImprovementProposal};
-use crate::reputation::{
-    AgentReputationTracker, ReputationSnapshotError, ReputationStateSnapshot,
-    DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
-};
+#[cfg(test)]
+use crate::reputation::DEFAULT_MIN_VALIDATOR_REPUTATION_BPS;
+use crate::reputation::{AgentReputationTracker, ReputationSnapshotError, ReputationStateSnapshot};
 use arkhe_ann_spec::{
-    compute_bundle_header_digest, verify_rsi_evidence_bundle_with_policy, RsiEvidenceBundle,
-    RsiEvidenceError, RsiVerificationPolicy, WindingAccumulatorState,
+    compute_bundle_header_digest, RsiEvidenceBundle, RsiEvidenceError, RsiVerificationPolicy,
+    WindingAccumulatorState,
+};
+use arkhe_consensus_core::{
+    CertifiedVote as CoreCertifiedVote, ConsensusCoreError,
+    QuorumCertificate as CoreQuorumCertificate, ValidatorSet as CoreValidatorSet,
 };
 use arkhe_core::Digest32;
 use arkhe_crypto::{DistributedHybridSignature, MlDsa65KeyPair, MlDsa65PublicKey};
+use arkhe_rsi_verifier::{
+    CanonicalRsiVerifier, RsiEvidenceVerifier, RsiVerificationPolicy as VerifierPolicy,
+    RsiVerifierError, SignedRsiEvidenceEnvelope,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -142,6 +149,8 @@ pub enum BftError {
     },
     #[error("Evidência RSI inválida: {0}")]
     InvalidRsiEvidence(#[from] RsiEvidenceError),
+    #[error("Verificação de envelope/política RSI rejeitada: {0}")]
+    RsiVerification(RsiVerifierError),
     #[error("A proposta {0} não foi admitida com evidência RSI verificada antes da votação BFT")]
     ProposalNotAdmitted(Digest32),
     #[error("A proposta {proposal_id} na rodada {round} não atingiu FinalizedCommit")]
@@ -169,6 +178,73 @@ pub enum BftError {
     InvalidExecutionPermit(String),
     #[error("Assinatura híbrida do recibo de aprovação BFT inválida: {0}")]
     InvalidHybridReceiptSignature(String),
+}
+
+fn map_consensus_core_error(err: ConsensusCoreError) -> BftError {
+    match err {
+        ConsensusCoreError::ZeroValidators => BftError::ZeroValidators,
+        ConsensusCoreError::ByzantineThresholdExceeded {
+            byzantine_nodes,
+            total_nodes,
+        } => BftError::ByzantineThresholdExceeded {
+            byzantine_nodes,
+            total_nodes,
+        },
+        ConsensusCoreError::DuplicateValidatorId(id) => BftError::DuplicateVoterId(id),
+        ConsensusCoreError::DuplicateVerifyingKey {
+            voter_id,
+            existing_voter_id,
+        } => BftError::DuplicateVerifyingKey {
+            voter_id,
+            existing_voter_id,
+        },
+        ConsensusCoreError::InvalidVerifyingKey { voter_id } => {
+            BftError::InvalidVerifyingKey { voter_id }
+        }
+        ConsensusCoreError::ValidatorSetHashMismatch => BftError::ValidatorSetHashMismatch {
+            expected: Digest32::ZERO,
+            actual: Digest32::ZERO,
+        },
+        ConsensusCoreError::EpochOverflow => BftError::EpochOverflow,
+        ConsensusCoreError::ChainIdMismatch { expected, actual } => {
+            BftError::ChainIdMismatch { expected, actual }
+        }
+        ConsensusCoreError::EpochMismatch { expected, actual } => {
+            BftError::EpochMismatch { expected, actual }
+        }
+        ConsensusCoreError::ValidatorSetMismatch => BftError::ValidatorSetMismatch {
+            expected: Digest32::ZERO,
+            actual: Digest32::ZERO,
+        },
+        ConsensusCoreError::UnregisteredVoter(id) => BftError::UnregisteredVoter(id),
+        ConsensusCoreError::UnsignedVote => BftError::UnsignedVote,
+        ConsensusCoreError::MalformedSignature { expected, actual } => {
+            BftError::MalformedSignature { expected, actual }
+        }
+        ConsensusCoreError::InvalidSignature { voter_id } => {
+            BftError::InvalidSignature { voter_id }
+        }
+        ConsensusCoreError::InsufficientQuorum { required, actual } => {
+            BftError::InsufficientQuorum { required, actual }
+        }
+        ConsensusCoreError::DuplicateVoteInCertificate { voter_id } => {
+            BftError::DuplicateVoteInCertificate { voter_id }
+        }
+        ConsensusCoreError::InvalidCertificateVote { voter_id } => {
+            BftError::InvalidCertificateVote { voter_id }
+        }
+        ConsensusCoreError::ConflictingVerdictInCertificate { voter_id } => {
+            BftError::ConflictingVerdictInCertificate { voter_id }
+        }
+        ConsensusCoreError::CertificateHashMismatch => BftError::CertificateHashMismatch {
+            expected: Digest32::ZERO,
+            actual: Digest32::ZERO,
+        },
+        ConsensusCoreError::MaxRoundExceeded { .. }
+        | ConsensusCoreError::InvalidBond(_)
+        | ConsensusCoreError::InvalidEquivocationEvidence(_)
+        | ConsensusCoreError::Serialization(_) => BftError::SerializationError(err.to_string()),
+    }
 }
 
 #[derive(Serialize)]
@@ -358,12 +434,19 @@ impl ValidatorSet {
 
     pub fn quorum(&self) -> usize {
         let total = self.validators.len();
-        let quorum = total
-            .checked_mul(2)
-            .map(|n2| n2.div_ceil(3))
-            .unwrap_or(usize::MAX);
-        debug_assert!(quorum >= 1);
-        quorum
+        total.saturating_mul(2) / 3 + 1
+    }
+
+    /// Constrói o [`CoreValidatorSet`] canônico de `arkhe-consensus-core` correspondente a este conjunto.
+    pub fn to_consensus_core(&self) -> Result<CoreValidatorSet, BftError> {
+        self.validate()?;
+        CoreValidatorSet::from_raw_keys(
+            self.chain_id.clone(),
+            self.epoch,
+            self.validators.iter().map(|(id, pk)| (id.clone(), *pk)),
+            self.byzantine_nodes,
+        )
+        .map_err(map_consensus_core_error)
     }
 
     pub fn validator_set_hash(&self) -> Digest32 {
@@ -471,6 +554,10 @@ pub struct BftVote {
     pub approve: bool,
     pub round: u64,
     pub signature: Vec<u8>,
+    /// Assinatura Ed25519 canônica sobre [`CoreCertifiedVote`] para verificação offline
+    /// direta via `arkhe-consensus-core`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consensus_core_signature: Vec<u8>,
 }
 
 impl BftVote {
@@ -490,7 +577,8 @@ impl BftVote {
         Ok(arkhe_core::hash_domain(BFT_VOTE_DOMAIN, &encoded))
     }
 
-    /// Creates a new Ed25519-signed `BftVote` bound to `validator_set`.
+    /// Creates a new Ed25519-signed `BftVote` bound to `validator_set` (producing both
+    /// the OpenCLAW CBOR signature and the canonical `arkhe-consensus-core` signature).
     pub fn new_signed(
         validator_set: &ValidatorSet,
         voter_id: String,
@@ -499,6 +587,17 @@ impl BftVote {
         round: u64,
         signing_key: &SigningKey,
     ) -> Result<Self, BftError> {
+        let core_vs = validator_set.to_consensus_core()?;
+        let core_vote = CoreCertifiedVote::new_signed(
+            &core_vs,
+            voter_id.clone(),
+            round,
+            0,
+            *proposal_id.as_bytes(),
+            approve,
+            signing_key,
+        )
+        .map_err(map_consensus_core_error)?;
         let mut vote = Self {
             chain_id: validator_set.chain_id().to_string(),
             epoch: validator_set.epoch(),
@@ -508,11 +607,36 @@ impl BftVote {
             approve,
             round,
             signature: Vec::new(),
+            consensus_core_signature: core_vote.signature,
         };
         let digest = vote.signing_digest()?;
         let sig = signing_key.sign(digest.as_bytes());
         vote.signature = sig.to_bytes().to_vec();
         Ok(vote)
+    }
+
+    /// Converte este voto para o formato canônico [`CoreCertifiedVote`] de `arkhe-consensus-core`.
+    pub fn to_consensus_core(
+        &self,
+        validator_set: &ValidatorSet,
+    ) -> Result<CoreCertifiedVote, BftError> {
+        let core_vs = validator_set.to_consensus_core()?;
+        let core_vset_hash = if self.validator_set_hash == validator_set.validator_set_hash() {
+            core_vs.validator_set_hash()
+        } else {
+            *self.validator_set_hash.as_bytes()
+        };
+        Ok(CoreCertifiedVote {
+            chain_id: self.chain_id.clone(),
+            epoch: self.epoch,
+            validator_set_hash: core_vset_hash,
+            voter_id: self.voter_id.clone(),
+            height: self.round,
+            round: 0,
+            block_id: *self.proposal_id.as_bytes(),
+            approve: self.approve,
+            signature: self.consensus_core_signature.clone(),
+        })
     }
 
     /// Verifies domain binding, validator membership, and strict Ed25519 signature.
@@ -799,7 +923,32 @@ impl QuorumCertificate {
         }
     }
 
-    /// Independently verifies this `QuorumCertificate` offline against `validator_set`.
+    /// Converte este certificado para o formato canônico [`CoreQuorumCertificate`] de
+    /// `arkhe-consensus-core` e o valida integralmente contra o `CoreValidatorSet`.
+    pub fn to_consensus_core(
+        &self,
+        validator_set: &ValidatorSet,
+    ) -> Result<CoreQuorumCertificate, BftError> {
+        let core_vs = validator_set.to_consensus_core()?;
+        let core_votes: Vec<CoreCertifiedVote> = self
+            .votes
+            .iter()
+            .map(|vote| vote.to_consensus_core(validator_set))
+            .collect::<Result<_, _>>()?;
+        CoreQuorumCertificate::seal(
+            &core_vs,
+            self.round,
+            0,
+            *self.proposal_id.as_bytes(),
+            self.approve,
+            core_votes,
+        )
+        .map_err(map_consensus_core_error)
+    }
+
+    /// Independently verifies this `QuorumCertificate` offline against `validator_set`,
+    /// delegating quorum, membership, uniqueness, verdict consistency, and Ed25519
+    /// verification to `arkhe_consensus_core::QuorumCertificate::verify`.
     pub fn verify(&self, validator_set: &ValidatorSet) -> Result<(), BftError> {
         validator_set.validate()?;
 
@@ -822,31 +971,16 @@ impl QuorumCertificate {
             });
         }
 
-        let required = validator_set.quorum();
-        if self.votes.len() < required {
-            return Err(BftError::InsufficientQuorum {
-                required,
-                actual: self.votes.len(),
-            });
-        }
+        // Delega toda a verificação estrutural, de quórum, unicidade e assinatura canônica
+        // ao verificador canônico do workspace em `arkhe-consensus-core`.
+        let core_vs = validator_set.to_consensus_core()?;
+        let core_cert = self.to_consensus_core(validator_set)?;
+        core_cert
+            .verify(&core_vs)
+            .map_err(map_consensus_core_error)?;
 
-        let mut seen_voters = HashSet::with_capacity(self.votes.len());
+        // Garante também a integridade da assinatura CBOR OpenCLAW de cada voto e do hash do certificado.
         for vote in &self.votes {
-            if vote.proposal_id != self.proposal_id || vote.round != self.round {
-                return Err(BftError::InvalidCertificateVote {
-                    voter_id: vote.voter_id.clone(),
-                });
-            }
-            if vote.approve != self.approve {
-                return Err(BftError::ConflictingVerdictInCertificate {
-                    voter_id: vote.voter_id.clone(),
-                });
-            }
-            if !seen_voters.insert(vote.voter_id.as_str()) {
-                return Err(BftError::DuplicateVoteInCertificate {
-                    voter_id: vote.voter_id.clone(),
-                });
-            }
             vote.verify(validator_set)?;
         }
 
@@ -1100,14 +1234,26 @@ pub struct BftConsensusSimulator {
     equivocation_proofs: HashMap<String, EquivocationProof>,
     reputation: AgentReputationTracker,
     min_reputation_bps: u32,
-    rsi_policy: Option<RsiVerificationPolicy>,
+    rsi_verifier: Option<Box<dyn RsiEvidenceVerifier>>,
     require_rsi_admission: bool,
     admitted_proposals: HashMap<Digest32, AdmittedProposalRecord>,
+}
+
+fn map_rsi_verifier_error(err: RsiVerifierError) -> BftError {
+    match err {
+        RsiVerifierError::CanonicalEvidence(inner) => BftError::InvalidRsiEvidence(inner),
+        RsiVerifierError::EmptyTrustedNostrPubkeys => BftError::EmptyTrustedPubkeys,
+        RsiVerifierError::EvalVerdictHashMismatch { expected, actual } => {
+            BftError::EvalVerdictHashMismatch { expected, actual }
+        }
+        other => BftError::RsiVerification(other),
+    }
 }
 
 impl BftConsensusSimulator {
     /// Initializes a fail-closed BFT consensus simulator with a validated `ValidatorSet`
     /// and the default minimum reputation eligibility threshold.
+    #[cfg(test)]
     pub fn new(validator_set: ValidatorSet) -> Result<Self, BftError> {
         Self::with_min_reputation(validator_set, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS)
     }
@@ -1116,6 +1262,7 @@ impl BftConsensusSimulator {
     ///
     /// Starts with an empty `AgentReputationTracker`: unbonded or unenrolled validator keys are
     /// rejected until explicitly enrolled with bond and past probation.
+    #[cfg(test)]
     pub fn with_min_reputation(
         validator_set: ValidatorSet,
         min_reputation_bps: u32,
@@ -1129,7 +1276,17 @@ impl BftConsensusSimulator {
 
     /// Initializes a fail-closed BFT consensus simulator with an explicit bonded
     /// `AgentReputationTracker` and minimum `reputation_bps`.
+    #[cfg(test)]
     pub fn with_reputation_tracker(
+        validator_set: ValidatorSet,
+        reputation: AgentReputationTracker,
+        min_reputation_bps: u32,
+    ) -> Result<Self, BftError> {
+        Self::new_for_pipeline(validator_set, reputation, min_reputation_bps)
+    }
+
+    /// Construtor interno utilizado exclusivamente por [`crate::L4GovernancePipeline`].
+    pub(crate) fn new_for_pipeline(
         validator_set: ValidatorSet,
         reputation: AgentReputationTracker,
         min_reputation_bps: u32,
@@ -1143,14 +1300,26 @@ impl BftConsensusSimulator {
             equivocation_proofs: HashMap::new(),
             reputation,
             min_reputation_bps,
-            rsi_policy: None,
+            rsi_verifier: None,
             require_rsi_admission: false,
             admitted_proposals: HashMap::new(),
         })
     }
 
+    /// Alias canônico de [`Self::with_reputation_tracker`] para construir um simulador BFT
+    /// fail-closed preservando um [`AgentReputationTracker`] explícito e o limiar mínimo de reputação.
+    #[cfg(test)]
+    pub fn new_with_reputation(
+        validator_set: ValidatorSet,
+        reputation: AgentReputationTracker,
+        min_reputation_bps: u32,
+    ) -> Result<Self, BftError> {
+        Self::with_reputation_tracker(validator_set, reputation, min_reputation_bps)
+    }
+
     /// Inicializa um simulador BFT fail-closed que exige admissão RSI verificada via
-    /// [`verify_rsi_evidence_bundle_with_policy`] antes que qualquer voto BFT seja aceito.
+    /// [`CanonicalRsiVerifier`] (`arkhe-rsi-verifier`) antes que qualquer voto BFT seja aceito.
+    #[cfg(test)]
     pub fn new_with_rsi_governance(
         validator_set: ValidatorSet,
         rsi_policy: RsiVerificationPolicy,
@@ -1158,47 +1327,131 @@ impl BftConsensusSimulator {
         if rsi_policy.trusted_pubkeys.is_empty() {
             return Err(BftError::EmptyTrustedPubkeys);
         }
+        let verifier_policy = VerifierPolicy::from_ann_spec_policy(&rsi_policy, Vec::new());
+        Self::new_with_rsi_verifier(validator_set, CanonicalRsiVerifier::new(verifier_policy))
+    }
+
+    /// Inicializa um simulador BFT fail-closed com [`CanonicalRsiVerifier`] configurado com
+    /// raízes Ed25519, chaves Nostr BIP-340, `ConvergenceBounds` e `max_grad_norm_fp`.
+    #[cfg(test)]
+    pub fn new_with_canonical_rsi_verifier(
+        validator_set: ValidatorSet,
+        policy: VerifierPolicy,
+    ) -> Result<Self, BftError> {
+        if policy.nostr_pubkeys.is_empty() {
+            return Err(BftError::EmptyTrustedPubkeys);
+        }
+        Self::new_with_rsi_verifier(validator_set, CanonicalRsiVerifier::new(policy))
+    }
+
+    /// Inicializa um simulador BFT fail-closed injetando uma implementação customizada ou canônica
+    /// do trait [`RsiEvidenceVerifier`].
+    #[cfg(test)]
+    pub fn new_with_rsi_verifier(
+        validator_set: ValidatorSet,
+        verifier: impl RsiEvidenceVerifier + 'static,
+    ) -> Result<Self, BftError> {
         let mut sim = Self::new(validator_set)?;
-        sim.rsi_policy = Some(rsi_policy);
+        sim.rsi_verifier = Some(Box::new(verifier));
         sim.require_rsi_admission = true;
         Ok(sim)
     }
 
+    pub(crate) fn configure_rsi_policy(
+        &mut self,
+        rsi_policy: RsiVerificationPolicy,
+    ) -> Result<(), BftError> {
+        if rsi_policy.trusted_pubkeys.is_empty() {
+            return Err(BftError::EmptyTrustedPubkeys);
+        }
+        let verifier_policy = VerifierPolicy::from_ann_spec_policy(&rsi_policy, Vec::new());
+        self.rsi_verifier = Some(Box::new(CanonicalRsiVerifier::new(verifier_policy)));
+        self.require_rsi_admission = true;
+        Ok(())
+    }
+
+    /// Rotaciona o `ValidatorSet` para `epoch + 1` excluindo validadores encarcerados ou
+    /// penalizados por equivocação, preservando intacto o `AgentReputationTracker` (cauções,
+    /// cortes por equivocação e prazos probatórios).
+    pub(crate) fn rotate_epoch(
+        &mut self,
+        byzantine_nodes: usize,
+    ) -> Result<&ValidatorSet, BftError> {
+        let mut excluded = self.jailed_validators.clone();
+        for (voter_id, pubkey) in self.validator_set.validators() {
+            if self
+                .reputation
+                .get(pubkey)
+                .is_some_and(|rep| rep.equivocation_slashes() > 0)
+            {
+                excluded.insert(voter_id.clone());
+            }
+        }
+        let next_set = self.validator_set.next_epoch(&excluded, byzantine_nodes)?;
+        self.validator_set = next_set;
+        self.votes.clear();
+        self.certificates.clear();
+        self.jailed_validators.clear();
+        self.equivocation_proofs.clear();
+        Ok(&self.validator_set)
+    }
+
     /// Verifica e admite uma [`SelfImprovementProposal`] respaldada por um [`RsiEvidenceBundle`],
-    /// falhando fechado em caso de política ausente, identificador divergente, evidência RSI
-    /// inválida ou vínculo `eval_verdict_hash` inconsistente com o acumulador final.
+    /// delegando para o trait [`RsiEvidenceVerifier`] e falhando fechado em caso de verificador
+    /// ausente, identificador divergente, evidência RSI inválida ou vínculo `eval_verdict_hash`
+    /// inconsistente com `acc.accumulator_hash()`.
     pub fn admit_proposal(
         &mut self,
         proposal: &SelfImprovementProposal,
         evidence_bundle: &RsiEvidenceBundle,
     ) -> Result<WindingAccumulatorState, BftError> {
-        let policy = self
-            .rsi_policy
-            .as_ref()
+        let verifier = self
+            .rsi_verifier
+            .as_deref()
             .ok_or(BftError::GovernanceNotConfigured)?;
-        if policy.trusted_pubkeys.is_empty() {
-            return Err(BftError::EmptyTrustedPubkeys);
-        }
         if !proposal.verify_id() {
             return Err(BftError::ProposalIdMismatch);
         }
 
-        let acc = verify_rsi_evidence_bundle_with_policy(
-            evidence_bundle,
-            policy.policy_ceiling,
-            policy.max_grad_norm_fp,
-            &policy.trusted_pubkeys,
-        )?;
-
+        let acc = proposal
+            .verify_rsi_bundle(verifier, evidence_bundle)
+            .map_err(map_rsi_verifier_error)?;
         let final_accumulator_hash = acc.accumulator_hash();
-        if proposal.eval_verdict_hash != final_accumulator_hash {
-            return Err(BftError::EvalVerdictHashMismatch {
-                expected: final_accumulator_hash,
-                actual: proposal.eval_verdict_hash,
-            });
-        }
 
         let rsi_evidence_digest = compute_bundle_header_digest(evidence_bundle)?;
+        self.admitted_proposals.insert(
+            proposal.proposal_id,
+            AdmittedProposalRecord {
+                proposal: proposal.clone(),
+                scope: proposal.scope,
+                rsi_evidence_digest,
+                final_accumulator_hash,
+            },
+        );
+        Ok(acc)
+    }
+
+    /// Verifica e admite uma [`SelfImprovementProposal`] respaldada por um
+    /// [`SignedRsiEvidenceEnvelope`] assinado com Ed25519 via [`RsiEvidenceVerifier`].
+    pub fn admit_signed_proposal(
+        &mut self,
+        proposal: &SelfImprovementProposal,
+        envelope: &SignedRsiEvidenceEnvelope,
+    ) -> Result<WindingAccumulatorState, BftError> {
+        let verifier = self
+            .rsi_verifier
+            .as_deref()
+            .ok_or(BftError::GovernanceNotConfigured)?;
+        if !proposal.verify_id() {
+            return Err(BftError::ProposalIdMismatch);
+        }
+
+        let acc = proposal
+            .verify_rsi_evidence(verifier, envelope)
+            .map_err(map_rsi_verifier_error)?;
+        let final_accumulator_hash = acc.accumulator_hash();
+
+        let rsi_evidence_digest = compute_bundle_header_digest(&envelope.bundle)?;
         self.admitted_proposals.insert(
             proposal.proposal_id,
             AdmittedProposalRecord {
@@ -1420,23 +1673,50 @@ impl BftConsensusSimulator {
         self.jailed_validators.contains(voter_id)
     }
 
-    /// Produces a rotated `ValidatorSet` for `epoch + 1`, excluding all jailed
-    /// and below-threshold reputation validators.
+    /// Produces a rotated `ValidatorSet` for `epoch + 1`, excluding all jailed,
+    /// slashed, and below-threshold reputation validators.
     pub fn next_epoch_validator_set(
         &self,
         byzantine_nodes: usize,
     ) -> Result<ValidatorSet, BftError> {
         let mut excluded = self.jailed_validators.clone();
         for (voter_id, pubkey) in self.validator_set.validators() {
-            if !self.reputation.is_eligible_at_epoch(
-                pubkey,
-                self.validator_set.epoch(),
-                self.min_reputation_bps,
-            ) {
+            let is_slashed = self
+                .reputation
+                .get(pubkey)
+                .is_some_and(|rep| rep.equivocation_slashes() > 0);
+            if is_slashed
+                || !self.reputation.is_eligible_at_epoch(
+                    pubkey,
+                    self.validator_set.epoch(),
+                    self.min_reputation_bps,
+                )
+            {
                 excluded.insert(voter_id.clone());
             }
         }
         self.validator_set.next_epoch(&excluded, byzantine_nodes)
+    }
+
+    /// Rotaciona o simulador BFT para `epoch + 1`, excluindo validadores bloqueados,
+    /// penalizados ou inelegíveis do novo `ValidatorSet`, enquanto preserva integralmente
+    /// o `AgentReputationTracker` (bonds e histórico de slashing), o verificador RSI
+    /// (`rsi_verifier` / `require_rsi_admission`) e `min_reputation_bps`.
+    #[cfg(test)]
+    pub fn advance_epoch(self, byzantine_nodes: usize) -> Result<Self, BftError> {
+        let next_validator_set = self.next_epoch_validator_set(byzantine_nodes)?;
+        Ok(Self {
+            validator_set: next_validator_set,
+            votes: HashMap::new(),
+            certificates: HashMap::new(),
+            jailed_validators: HashSet::new(),
+            equivocation_proofs: HashMap::new(),
+            reputation: self.reputation,
+            min_reputation_bps: self.min_reputation_bps,
+            rsi_verifier: self.rsi_verifier,
+            require_rsi_admission: self.require_rsi_admission,
+            admitted_proposals: HashMap::new(),
+        })
     }
 
     /// Verifies and applies external slashing evidence, permanently jailing the offending
@@ -1483,6 +1763,14 @@ impl BftConsensusSimulator {
             .validator_set
             .pubkey_bytes(&vote.voter_id)
             .ok_or_else(|| BftError::UnregisteredVoter(vote.voter_id.clone()))?;
+        if let Some(rep) = self.reputation.get(&pubkey) {
+            if rep.equivocation_slashes() > 0 {
+                return Err(BftError::ValidatorSlashed {
+                    voter_id: vote.voter_id,
+                    equivocation_slashes: rep.equivocation_slashes(),
+                });
+            }
+        }
         let reputation_bps = self
             .reputation
             .effective_reputation_bps(&pubkey, self.validator_set.epoch());
@@ -1741,6 +2029,7 @@ pub(crate) mod tests {
             approve: true,
             round: 1,
             signature: Vec::new(),
+            consensus_core_signature: Vec::new(),
         };
         assert_eq!(sim.cast_vote(unsigned), Err(BftError::UnsignedVote));
 
@@ -1754,6 +2043,7 @@ pub(crate) mod tests {
             approve: true,
             round: 1,
             signature: vec![0xAA; 16],
+            consensus_core_signature: Vec::new(),
         };
         assert_eq!(
             sim.cast_vote(malformed),
@@ -2401,6 +2691,7 @@ pub(crate) mod tests {
             approve: true,
             round: 1,
             signature: Vec::new(),
+            consensus_core_signature: Vec::new(),
         };
         assert_eq!(
             sim.cast_vote(unadmitted_vote),
@@ -2776,6 +3067,414 @@ pub(crate) mod tests {
             cert.verify_with_reputation(&vset, &rep_slashed, &empty_jailed, 0),
             Err(BftError::ValidatorJailed {
                 voter_id: "val_1".to_string(),
+            })
+        );
+    }
+
+    fn make_custom_test_rsi_bundle(
+        privkey_bytes: &[u8; 32],
+        bounds: arkhe_ann_spec::ConvergenceBounds,
+        weight_norm_e6: i64,
+        loss_delta_e6: i64,
+        grad_norm_e6: i64,
+    ) -> (RsiEvidenceBundle, Digest32) {
+        use arkhe_ann_spec::{
+            compute_nostr_state_digest, compute_policy_digest, RsiNostrContent, RsiNostrEvent,
+            RsiStepDeltaPayload, RsiStepDeltaRecord, FIXED_POINT_SCALE,
+            RSI_STEP_DELTA_SCHEMA_VERSION,
+        };
+
+        let modulus = 1000u64;
+        let mut payload = RsiStepDeltaPayload {
+            effective_rank_e6: (4 * FIXED_POINT_SCALE) as i64,
+            entropy_e6: (2 * FIXED_POINT_SCALE) as i64,
+            grad_norm_e6,
+            loss_delta_e6,
+            loss_e6: FIXED_POINT_SCALE as i64,
+            metric_delta_hash: String::new(),
+            mode: "sharp".into(),
+            optimizer: "adam".into(),
+            param_delta_hash: arkhe_core::hash_blake3(b"param-delta-custom").to_hex(),
+            purity_e6: 500_000,
+            schema_version: RSI_STEP_DELTA_SCHEMA_VERSION.into(),
+            script_version: "RSI-v3.3".into(),
+            step_index: 1,
+            visibility_e6: 500_000,
+            weight_norm_e6,
+        };
+        payload.metric_delta_hash = payload.compute_metric_delta_hash().unwrap().to_hex();
+
+        let canonical_delta = payload.to_canonical_json_bytes().unwrap();
+        let delta_digest = arkhe_core::hash_blake3(&canonical_delta);
+        let winding_index = 1u64;
+        let mut transition_input = Vec::with_capacity(32 + 8 + canonical_delta.len());
+        transition_input.extend_from_slice(Digest32::ZERO.as_bytes());
+        transition_input.extend_from_slice(&winding_index.to_be_bytes());
+        transition_input.extend_from_slice(&canonical_delta);
+        let final_acc_hash = arkhe_core::hash_blake3(&transition_input);
+
+        let record = RsiStepDeltaRecord {
+            accumulator_hash: final_acc_hash.to_hex(),
+            delta_digest: delta_digest.to_hex(),
+            payload,
+            previous_accumulator_hash: Digest32::ZERO.to_hex(),
+            winding_index,
+        };
+
+        let mut bundle = RsiEvidenceBundle {
+            convergence_bounds: bounds,
+            dim: 8,
+            final_accumulator_hash: final_acc_hash.to_hex(),
+            mode: "sharp".into(),
+            n_samples: 64,
+            nostr_event: RsiNostrEvent {
+                content: String::new(),
+                created_at: 1_770_000_000,
+                id: String::new(),
+                kind: arkhe_ann_spec::NOSTR_KIND_RSI_EVIDENCE,
+                pubkey: String::new(),
+                sig: String::new(),
+                tags: Vec::new(),
+            },
+            optimizer: "adam".into(),
+            quasi_periodic_modulus: modulus,
+            schema_version: RSI_STEP_DELTA_SCHEMA_VERSION.into(),
+            script_version: "RSI-v3.3".into(),
+            seed: 42,
+            steps: vec![record],
+        };
+
+        let bundle_header_digest = compute_bundle_header_digest(&bundle).unwrap().to_hex();
+        let delta_bundle_digest = arkhe_core::hash_blake3(delta_digest.as_bytes()).to_hex();
+        let policy_digest = compute_policy_digest(&bounds).unwrap().to_hex();
+
+        let mut content = RsiNostrContent {
+            accumulator_hash: Some(final_acc_hash.to_hex()),
+            bundle_header_digest,
+            delta_bundle_digest: Some(delta_bundle_digest),
+            dim: 8,
+            effective_rank: 4.0,
+            lambda_ratio: None,
+            mode: "sharp".into(),
+            policy_digest: Some(policy_digest),
+            purity: 0.5,
+            s_measure: 2.0,
+            schema_version: Some(RSI_STEP_DELTA_SCHEMA_VERSION.into()),
+            state_digest: None,
+            timestamp: "2026-12-13T00:00:00Z".into(),
+            version: "RSI-v3.3".into(),
+            visibility: 0.5,
+        };
+        content.state_digest = Some(compute_nostr_state_digest(&content).unwrap().to_hex());
+
+        bundle.nostr_event =
+            RsiNostrEvent::sign_nip01(&content, privkey_bytes, 1_770_000_000, Vec::new()).unwrap();
+        (bundle, final_acc_hash)
+    }
+
+    #[test]
+    fn test_bft_admit_signed_proposal_via_canonical_rsi_verifier_and_negative_gates() {
+        use arkhe_ann_spec::{ConvergenceBounds, FIXED_POINT_SCALE};
+
+        let (vset, _keys) = make_validator_swarm("arkhe-verifier-gate", 1, 4, 1);
+        let nostr_sk = [0x33u8; 32];
+        let rogue_nostr_sk = [0x44u8; 32];
+        let ed_sk = SigningKey::from_bytes(&[0x55u8; 32]);
+        let rogue_ed_sk = SigningKey::from_bytes(&[0x66u8; 32]);
+
+        let bounds = ConvergenceBounds::default();
+        let (valid_bundle, acc_hash) = make_custom_test_rsi_bundle(
+            &nostr_sk,
+            bounds,
+            (10 * FIXED_POINT_SCALE) as i64,
+            -50_000,
+            (5 * FIXED_POINT_SCALE) as i64,
+        );
+        let trusted_nostr_pk = valid_bundle.nostr_event.pubkey.clone();
+        let valid_envelope = SignedRsiEvidenceEnvelope::sign(valid_bundle.clone(), &ed_sk).unwrap();
+
+        let policy = VerifierPolicy::new(
+            vec![ed_sk.verifying_key().to_bytes()],
+            vec![trusted_nostr_pk.clone()],
+            bounds,
+        )
+        .with_max_grad_norm(10 * FIXED_POINT_SCALE);
+
+        let mut sim =
+            BftConsensusSimulator::new_with_canonical_rsi_verifier(vset.clone(), policy).unwrap();
+
+        let valid_prop = SelfImprovementProposal::new(
+            "agent-verifier".into(),
+            "signed v2 envelope".into(),
+            "bafk2-signed-v2".into(),
+            acc_hash,
+            1_770_000_010,
+            ProposalScope::ProtectedWeights,
+        );
+
+        // 1. Valid signed envelope admitted via RsiEvidenceVerifier trait
+        let acc = sim
+            .admit_signed_proposal(&valid_prop, &valid_envelope)
+            .unwrap();
+        assert_eq!(acc.accumulator_hash(), acc_hash);
+        assert!(sim.is_proposal_admitted(&valid_prop.proposal_id));
+
+        // 2. Rejects weight_norm_e6 exceeding policy ceiling
+        let loose_weight_bounds = ConvergenceBounds {
+            max_weight_norm_fp: 200 * FIXED_POINT_SCALE,
+            ..bounds
+        };
+        let (bad_weight_bundle, bad_weight_acc) = make_custom_test_rsi_bundle(
+            &nostr_sk,
+            loose_weight_bounds,
+            (150 * FIXED_POINT_SCALE) as i64,
+            0,
+            (5 * FIXED_POINT_SCALE) as i64,
+        );
+        let bad_weight_env = SignedRsiEvidenceEnvelope::sign(bad_weight_bundle, &ed_sk).unwrap();
+        let bad_weight_prop = SelfImprovementProposal::new(
+            "agent-bad-weight".into(),
+            "bad weight_norm_e6".into(),
+            "bafk2-bad-weight".into(),
+            bad_weight_acc,
+            1_770_000_011,
+            ProposalScope::Standard,
+        );
+        assert!(matches!(
+            sim.admit_signed_proposal(&bad_weight_prop, &bad_weight_env),
+            Err(BftError::InvalidRsiEvidence(
+                RsiEvidenceError::PolicyCeilingExceeded { .. }
+            ))
+        ));
+
+        // 3. Rejects loss_delta_e6 exceeding policy ceiling
+        let loose_loss_bounds = ConvergenceBounds {
+            max_loss_delta_fp: 500_000,
+            ..bounds
+        };
+        let (bad_loss_bundle, bad_loss_acc) = make_custom_test_rsi_bundle(
+            &nostr_sk,
+            loose_loss_bounds,
+            (10 * FIXED_POINT_SCALE) as i64,
+            250_000,
+            (5 * FIXED_POINT_SCALE) as i64,
+        );
+        let bad_loss_env = SignedRsiEvidenceEnvelope::sign(bad_loss_bundle, &ed_sk).unwrap();
+        let bad_loss_prop = SelfImprovementProposal::new(
+            "agent-bad-loss".into(),
+            "bad loss_delta_e6".into(),
+            "bafk2-bad-loss".into(),
+            bad_loss_acc,
+            1_770_000_012,
+            ProposalScope::Standard,
+        );
+        assert!(matches!(
+            sim.admit_signed_proposal(&bad_loss_prop, &bad_loss_env),
+            Err(BftError::InvalidRsiEvidence(
+                RsiEvidenceError::PolicyCeilingExceeded { .. }
+            ))
+        ));
+
+        // 4. Rejects grad_norm_e6 exceeding max_grad_norm_fp
+        let (bad_grad_bundle, bad_grad_acc) = make_custom_test_rsi_bundle(
+            &nostr_sk,
+            bounds,
+            (10 * FIXED_POINT_SCALE) as i64,
+            0,
+            (25 * FIXED_POINT_SCALE) as i64,
+        );
+        let bad_grad_env = SignedRsiEvidenceEnvelope::sign(bad_grad_bundle, &ed_sk).unwrap();
+        let bad_grad_prop = SelfImprovementProposal::new(
+            "agent-bad-grad".into(),
+            "bad grad_norm_e6".into(),
+            "bafk2-bad-grad".into(),
+            bad_grad_acc,
+            1_770_000_013,
+            ProposalScope::Standard,
+        );
+        assert!(matches!(
+            sim.admit_signed_proposal(&bad_grad_prop, &bad_grad_env),
+            Err(BftError::InvalidRsiEvidence(
+                RsiEvidenceError::ConvergenceViolation {
+                    step: 1,
+                    ref reason,
+                }
+            )) if reason == "grad_norm_exceeds_max"
+        ));
+
+        // 5. Rejects invalid BIP-340 signature
+        let mut bad_bip340_bundle = valid_bundle.clone();
+        bad_bip340_bundle.nostr_event.sig = "00".repeat(64);
+        let bad_bip340_env = SignedRsiEvidenceEnvelope::sign(bad_bip340_bundle, &ed_sk).unwrap();
+        assert!(matches!(
+            sim.admit_signed_proposal(&valid_prop, &bad_bip340_env),
+            Err(BftError::InvalidRsiEvidence(
+                RsiEvidenceError::UnsignedOrUnboundTelemetry(ref reason)
+            )) if reason == "invalid_nostr_signature"
+        ));
+
+        // 6. Rejects unauthorized Nostr pubkey
+        let (rogue_nostr_bundle, rogue_nostr_acc) = make_custom_test_rsi_bundle(
+            &rogue_nostr_sk,
+            bounds,
+            (10 * FIXED_POINT_SCALE) as i64,
+            0,
+            (5 * FIXED_POINT_SCALE) as i64,
+        );
+        let rogue_nostr_env = SignedRsiEvidenceEnvelope::sign(rogue_nostr_bundle, &ed_sk).unwrap();
+        let rogue_nostr_prop = SelfImprovementProposal::new(
+            "agent-rogue-nostr".into(),
+            "rogue nostr".into(),
+            "bafk2-rogue-nostr".into(),
+            rogue_nostr_acc,
+            1_770_000_014,
+            ProposalScope::Standard,
+        );
+        assert!(matches!(
+            sim.admit_signed_proposal(&rogue_nostr_prop, &rogue_nostr_env),
+            Err(BftError::InvalidRsiEvidence(
+                RsiEvidenceError::UnsignedOrUnboundTelemetry(ref reason)
+            )) if reason == "untrusted_nostr_pubkey"
+        ));
+
+        // 7. Rejects unknown schema version fail-closed
+        let mut bad_schema_env = valid_envelope.clone();
+        bad_schema_env.schema_version = "arkhe.rsi.evidence_envelope.v99".into();
+        assert!(matches!(
+            sim.admit_signed_proposal(&valid_prop, &bad_schema_env),
+            Err(BftError::RsiVerification(
+                RsiVerifierError::UnsupportedEnvelopeSchemaVersion { .. }
+            ))
+        ));
+
+        // 8. Rejects untrusted Ed25519 envelope trust root
+        let rogue_ed_env = SignedRsiEvidenceEnvelope::sign(valid_bundle, &rogue_ed_sk).unwrap();
+        assert!(matches!(
+            sim.admit_signed_proposal(&valid_prop, &rogue_ed_env),
+            Err(BftError::RsiVerification(
+                RsiVerifierError::UntrustedAttestationKey { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn test_advance_epoch_preserves_slashing_history_bonds_and_rsi_policy() {
+        let mut registry = Vec::new();
+        let mut keys = Vec::new();
+        for i in 0..5u64 {
+            let mut seed = [0u8; 32];
+            seed[..8].copy_from_slice(&(i + 70).to_le_bytes());
+            let sk = SigningKey::from_bytes(&seed);
+            let id = format!("val_{i}");
+            registry.push((id.clone(), sk.verifying_key()));
+            keys.push((id, sk));
+        }
+        let vset = ValidatorSet::new("arkhe-epoch-continuity", 1, registry, 1).unwrap();
+        let policy = RsiVerificationPolicy::new(
+            vec!["00".repeat(32)],
+            arkhe_ann_spec::ConvergenceBounds::default(),
+        );
+        let mut sim = BftConsensusSimulator::new_with_rsi_governance(vset.clone(), policy).unwrap();
+        for (idx, (_, sk)) in keys.iter().enumerate() {
+            let pk = sk.verifying_key().to_bytes();
+            let bond = crate::reputation::DEFAULT_MIN_VALIDATOR_BOND * (idx as u64 + 2);
+            sim.reputation_tracker_mut()
+                .enroll_validator(pk, bond, 0)
+                .unwrap();
+            sim.reputation_tracker_mut()
+                .get_mut(&pk)
+                .unwrap()
+                .record_successes(10);
+        }
+
+        // Penaliza val_0 por equivocação na época 1
+        let pk0 = keys[0].1.verifying_key().to_bytes();
+        let pk1 = keys[1].1.verifying_key().to_bytes();
+        let bond0_before = sim.reputation_tracker().get(&pk0).unwrap().bonded_stake();
+        let bond1_before = sim.reputation_tracker().get(&pk1).unwrap().bonded_stake();
+        let prop = arkhe_core::hash_blake3(b"epoch-continuity-prop");
+        let v_yes =
+            BftVote::new_signed(&vset, keys[0].0.clone(), prop, true, 1, &keys[0].1).unwrap();
+        let v_no =
+            BftVote::new_signed(&vset, keys[0].0.clone(), prop, false, 1, &keys[0].1).unwrap();
+        let proof = EquivocationProof::new(&vset, v_yes, v_no).unwrap();
+        sim.apply_equivocation_proof(proof).unwrap();
+
+        let bond0_slashed = sim.reputation_tracker().get(&pk0).unwrap().bonded_stake();
+        assert!(bond0_slashed < bond0_before);
+        assert_eq!(
+            sim.reputation_tracker()
+                .get(&pk0)
+                .unwrap()
+                .equivocation_slashes(),
+            1
+        );
+
+        // Avança para a época 2 preservando reputação, slashing, bonds e política RSI
+        let min_rep_before = sim.min_reputation_bps();
+        let mut next_sim = sim.advance_epoch(1).unwrap();
+        assert_eq!(next_sim.validator_set().epoch(), 2);
+        assert!(!next_sim.validator_set().contains_voter("val_0"));
+        assert_eq!(next_sim.validator_set().total_nodes(), 4);
+        assert_eq!(next_sim.min_reputation_bps(), min_rep_before);
+
+        // Histórico de slashing e saldo de bond permanecem preservados na época 2
+        let rep0_next = next_sim.reputation_tracker().get(&pk0).unwrap();
+        assert_eq!(rep0_next.equivocation_slashes(), 1);
+        assert_eq!(rep0_next.bonded_stake(), bond0_slashed);
+        assert_eq!(
+            next_sim
+                .reputation_tracker()
+                .get(&pk1)
+                .unwrap()
+                .bonded_stake(),
+            bond1_before
+        );
+
+        // Política RSI continua ativa na época 2 (voto sem admissão RSI é rejeitado)
+        let un_admitted = BftVote::new_signed(
+            next_sim.validator_set(),
+            keys[1].0.clone(),
+            prop,
+            true,
+            1,
+            &keys[1].1,
+        )
+        .unwrap();
+        assert_eq!(
+            next_sim.cast_vote(un_admitted),
+            Err(BftError::ProposalNotAdmitted(prop))
+        );
+
+        // Mesmo se um novo ValidatorSet reincluir a chave penalizada com new_with_reputation,
+        // cast_vote rejeita fail-closed com ValidatorSlashed.
+        let vset_reinclude = ValidatorSet::new(
+            "arkhe-epoch-continuity",
+            2,
+            keys.iter().map(|(id, sk)| (id.clone(), sk.verifying_key())),
+            1,
+        )
+        .unwrap();
+        let mut sim_reinclude = BftConsensusSimulator::new_with_reputation(
+            vset_reinclude.clone(),
+            next_sim.reputation_tracker().clone(),
+            next_sim.min_reputation_bps(),
+        )
+        .unwrap();
+        let slashed_vote = BftVote::new_signed(
+            &vset_reinclude,
+            keys[0].0.clone(),
+            prop,
+            true,
+            1,
+            &keys[0].1,
+        )
+        .unwrap();
+        assert_eq!(
+            sim_reinclude.cast_vote(slashed_vote),
+            Err(BftError::ValidatorSlashed {
+                voter_id: keys[0].0.clone(),
+                equivocation_slashes: 1,
             })
         );
     }

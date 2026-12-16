@@ -3,22 +3,31 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import math
 import os
+import tarfile
 from collections.abc import Sequence
+from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import blake3
 
 from .._bip340 import (
     _SECP256K1_G,
-    _SECP256K1_N,
-    _SECP256K1_P,
     _bip340_sign,
-    _bip340_verify,
     _point_mul,
-    _tagged_hash,
+)
+from .._bip340 import (
+    _SECP256K1_N as _SECP256K1_N,
+)
+from .._bip340 import (
+    _SECP256K1_P as _SECP256K1_P,
+)
+from .._bip340 import (
+    _tagged_hash as _tagged_hash,
 )
 from ..policy import (
     NON_PRODUCTION_TAG,
@@ -34,126 +43,129 @@ from ..policy import (
 RSI_STEP_DELTA_SCHEMA_VERSION = "arkhe.rsi.step_delta.v2"
 METRIC_SCALE = 1_000_000.0
 FIXED_POINT_SCALE = 1_000_000
+FORMAL_BUNDLE_LOCK_SCHEMA_VERSION = "arkhe-formal-bundle-lock-v1"
+
+
+def _discover_formal_bundle_lock() -> Path:
+    env_override = os.environ.get("ARKHE_FORMAL_BUNDLE_LOCK")
+    if env_override:
+        return Path(env_override)
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        candidate = parent / "formal" / "bundle.lock.json"
+        if candidate.is_file():
+            return candidate
+    raise ValueError(
+        "FAIL_CLOSED: formal/bundle.lock.json não encontrado nos diretórios ancestrais "
+        "e ARKHE_FORMAL_BUNDLE_LOCK não foi definido."
+    )
+
+
+def load_locked_agi_params(lock_path: Path | None = None) -> dict[str, Decimal]:
+    """Carrega `agi_params.json` do bundle formal offline validando SHA-256 (fail-closed)."""
+    resolved_lock = (
+        lock_path if lock_path is not None else _discover_formal_bundle_lock()
+    ).resolve()
+    if not resolved_lock.is_file():
+        raise ValueError(f"FAIL_CLOSED: lockfile formal ausente: {resolved_lock}")
+
+    lock = json.loads(resolved_lock.read_text(encoding="utf-8"))
+    if (
+        not isinstance(lock, dict)
+        or lock.get("schema_version") != FORMAL_BUNDLE_LOCK_SCHEMA_VERSION
+    ):
+        raise ValueError(
+            f"FAIL_CLOSED: schema_version inválido em {resolved_lock}: {lock.get('schema_version')!r}"
+        )
+
+    expected_bundle_sha = lock.get("bundle_sha256")
+    if not isinstance(expected_bundle_sha, str) or len(expected_bundle_sha) != 64:
+        raise ValueError(f"FAIL_CLOSED: bundle_sha256 inválido em {resolved_lock}")
+
+    cache_rel = lock.get("cache_path")
+    if not isinstance(cache_rel, str) or not cache_rel:
+        raise ValueError(f"FAIL_CLOSED: cache_path ausente em {resolved_lock}")
+
+    repo_root = resolved_lock.parent.parent.resolve()
+    bundle_path = (repo_root / cache_rel).resolve()
+    if repo_root not in bundle_path.parents:
+        raise ValueError(f"FAIL_CLOSED: cache_path fora da raiz esperada: {cache_rel!r}")
+    if not bundle_path.is_file():
+        raise ValueError(f"FAIL_CLOSED: bundle formal offline ausente em {bundle_path}")
+
+    tarball_bytes = bundle_path.read_bytes()
+    actual_bundle_sha = hashlib.sha256(tarball_bytes).hexdigest()
+    if actual_bundle_sha != expected_bundle_sha.lower():
+        raise ValueError(
+            f"FAIL_CLOSED: SHA-256 do bundle formal diverge de {resolved_lock}: "
+            f"esperado {expected_bundle_sha}, obtido {actual_bundle_sha}"
+        )
+
+    files_meta = lock.get("files")
+    if not isinstance(files_meta, dict) or "agi_params.json" not in files_meta:
+        raise ValueError(f"FAIL_CLOSED: agi_params.json ausente no mapa files de {resolved_lock}")
+    expected_params_sha = files_meta["agi_params.json"].get("sha256")
+    if not isinstance(expected_params_sha, str) or len(expected_params_sha) != 64:
+        raise ValueError(f"FAIL_CLOSED: sha256 de agi_params.json inválido em {resolved_lock}")
+
+    params_bytes: bytes | None = None
+    with tarfile.open(fileobj=io.BytesIO(tarball_bytes), mode="r:gz") as tf:
+        for member in tf.getmembers():
+            if member.name == "agi_params.json":
+                if not member.isfile():
+                    raise ValueError(
+                        "FAIL_CLOSED: agi_params.json no bundle não é arquivo regular."
+                    )
+                fobj = tf.extractfile(member)
+                if fobj is None:
+                    raise ValueError("FAIL_CLOSED: falha ao extrair agi_params.json do bundle.")
+                params_bytes = fobj.read()
+                break
+
+    if params_bytes is None:
+        raise ValueError("FAIL_CLOSED: agi_params.json não encontrado no bundle formal.")
+
+    actual_params_sha = hashlib.sha256(params_bytes).hexdigest()
+    if actual_params_sha != expected_params_sha.lower():
+        raise ValueError(
+            f"FAIL_CLOSED: SHA-256 de agi_params.json diverge do lockfile: "
+            f"esperado {expected_params_sha}, obtido {actual_params_sha}"
+        )
+
+    raw = json.loads(params_bytes.decode("utf-8"), parse_float=Decimal)
+    if not isinstance(raw, dict):
+        raise ValueError("FAIL_CLOSED: agi_params.json deve ser um objeto JSON.")
+    return {
+        k: Decimal(v)
+        for k, v in raw.items()
+        if not isinstance(v, bool) and isinstance(v, (Decimal, int))
+    }
+
+
+def load_locked_max_weight_norm_fp(lock_path: Path | None = None) -> int:
+    """Retorna `max_weight_norm` em ponto fixo (escala 1e6) a partir do bundle formal travado."""
+    params = load_locked_agi_params(lock_path)
+    if "max_weight_norm" not in params:
+        raise ValueError("FAIL_CLOSED: chave 'max_weight_norm' ausente em agi_params.json.")
+    val = params["max_weight_norm"]
+    if not val.is_finite() or val <= Decimal("0"):
+        raise ValueError(f"FAIL_CLOSED: max_weight_norm inválido em agi_params.json: {val}")
+    scaled = val * Decimal(FIXED_POINT_SCALE)
+    if scaled != int(scaled):
+        raise ValueError(
+            f"FAIL_CLOSED: max_weight_norm excede precisão de {FIXED_POINT_SCALE}: {val}"
+        )
+    return int(scaled)
+
+
+CANONICAL_MAX_WEIGHT_NORM_FP: int = load_locked_max_weight_norm_fp()
 
 DEFAULT_CONVERGENCE_BOUNDS: dict[str, int] = {
     "max_entropy_fp": 100 * FIXED_POINT_SCALE,
     "max_loss_delta_fp": 100_000,
-    "max_weight_norm_fp": 100 * FIXED_POINT_SCALE,
+    "max_weight_norm_fp": CANONICAL_MAX_WEIGHT_NORM_FP,
     "min_entropy_fp": 0,
 }
-
-# Parâmetros da curva secp256k1 para assinatura BIP-340 Schnorr (stdlib pura)
-_SECP256K1_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
-_SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
-_SECP256K1_G = (
-    0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
-    0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8,
-)
-
-
-_PUBKEY_CACHE: dict[int, tuple[int, bytes]] = {}
-
-
-def _jac_double(p: tuple[int, int, int]) -> tuple[int, int, int]:
-    x1, y1, z1 = p
-    if z1 == 0 or y1 == 0:
-        return (0, 1, 0)
-    P = _SECP256K1_P
-    y1_sq = (y1 * y1) % P
-    s = (4 * x1 * y1_sq) % P
-    m = (3 * x1 * x1) % P
-    x3 = (m * m - 2 * s) % P
-    y3 = (m * (s - x3) - 8 * y1_sq * y1_sq) % P
-    z3 = (2 * y1 * z1) % P
-    return (x3, y3, z3)
-
-
-def _jac_add(p1: tuple[int, int, int], p2: tuple[int, int, int]) -> tuple[int, int, int]:
-    x1, y1, z1 = p1
-    x2, y2, z2 = p2
-    if z1 == 0:
-        return p2
-    if z2 == 0:
-        return p1
-    P = _SECP256K1_P
-    z1_sq = (z1 * z1) % P
-    z2_sq = (z2 * z2) % P
-    u1 = (x1 * z2_sq) % P
-    u2 = (x2 * z1_sq) % P
-    s1 = (y1 * z2_sq * z2) % P
-    s2 = (y2 * z1_sq * z1) % P
-    if u1 == u2:
-        if s1 != s2:
-            return (0, 1, 0)
-        return _jac_double(p1)
-    h = (u2 - u1) % P
-    r = (s2 - s1) % P
-    h_sq = (h * h) % P
-    h_cu = (h_sq * h) % P
-    u1_h_sq = (u1 * h_sq) % P
-    x3 = (r * r - h_cu - 2 * u1_h_sq) % P
-    y3 = (r * (u1_h_sq - x3) - s1 * h_cu) % P
-    z3 = (h * z1 * z2) % P
-    return (x3, y3, z3)
-
-
-def _point_mul(k: int, point: tuple[int, int] | None) -> tuple[int, int] | None:
-    if point is None or k == 0:
-        return None
-    res = (0, 1, 0)
-    addend = (point[0], point[1], 1)
-    while k > 0:
-        if k & 1:
-            res = _jac_add(res, addend)
-        addend = _jac_double(addend)
-        k >>= 1
-    x, y, z = res
-    if z == 0:
-        return None
-    P = _SECP256K1_P
-    z_inv = pow(z, P - 2, P)
-    z_inv2 = (z_inv * z_inv) % P
-    return ((x * z_inv2) % P, (y * z_inv2 * z_inv) % P)
-
-
-def _tagged_hash(tag: str, msg: bytes) -> bytes:
-    tag_hash = hashlib.sha256(tag.encode("utf-8")).digest()
-    return hashlib.sha256(tag_hash + tag_hash + msg).digest()
-
-
-def _bip340_sign(msg32: bytes, secret_key_bytes: bytes, aux_rand: bytes) -> Tuple[str, str]:
-    """Assina um digest de 32 bytes segundo BIP-340 Schnorr e retorna (pubkey_hex, sig_hex)."""
-    if len(secret_key_bytes) != 32:
-        raise ValueError("Chave secreta BIP-340 deve ter exatamente 32 bytes.")
-    d0 = int.from_bytes(secret_key_bytes, "big")
-    if d0 == 0 or d0 >= _SECP256K1_N:
-        raise ValueError("Chave secreta BIP-340 fora do intervalo válido da curva secp256k1.")
-    cached = _PUBKEY_CACHE.get(d0)
-    if cached is not None:
-        d, pk_bytes = cached
-    else:
-        P = _point_mul(d0, _SECP256K1_G)
-        assert P is not None
-        d = d0 if (P[1] % 2 == 0) else (_SECP256K1_N - d0)
-        pk_bytes = P[0].to_bytes(32, "big")
-        _PUBKEY_CACHE[d0] = (d, pk_bytes)
-
-    t = bytes(a ^ b for a, b in zip(d.to_bytes(32, "big"), _tagged_hash("BIP0340/aux", aux_rand)))
-    rand = _tagged_hash("BIP0340/nonce", t + pk_bytes + msg32)
-    k0 = int.from_bytes(rand, "big") % _SECP256K1_N
-    if k0 == 0:
-        k0 = 1
-    R = _point_mul(k0, _SECP256K1_G)
-    assert R is not None
-    k = k0 if (R[1] % 2 == 0) else (_SECP256K1_N - k0)
-    r_bytes = R[0].to_bytes(32, "big")
-    e = (
-        int.from_bytes(_tagged_hash("BIP0340/challenge", r_bytes + pk_bytes + msg32), "big")
-        % _SECP256K1_N
-    )
-    s = (k + e * d) % _SECP256K1_N
-    sig_bytes = r_bytes + s.to_bytes(32, "big")
-    return pk_bytes.hex(), sig_bytes.hex()
 
 
 def _canonical_json_bytes(obj: Any) -> bytes:
@@ -252,6 +264,14 @@ def build_rsi_evidence_bundle(
     bounds = dict(DEFAULT_CONVERGENCE_BOUNDS)
     if convergence_bounds is not None:
         bounds.update({k: int(v) for k, v in convergence_bounds.items()})
+    if bounds["max_weight_norm_fp"] <= 0:
+        raise ValueError("FAIL_CLOSED: max_weight_norm_fp deve ser estritamente positivo.")
+    if active_policy.is_production and bounds["max_weight_norm_fp"] > CANONICAL_MAX_WEIGHT_NORM_FP:
+        raise ValueError(
+            "FAIL_CLOSED: max_weight_norm_fp "
+            f"({bounds['max_weight_norm_fp']}) excede o teto canônico de produção "
+            f"({CANONICAL_MAX_WEIGHT_NORM_FP})."
+        )
 
     acc_hash = b"\x00" * 32
     winding_index = 0

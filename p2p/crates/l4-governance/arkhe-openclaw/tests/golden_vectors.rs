@@ -37,11 +37,11 @@ fn test_openclaw_domain_separator_constants_are_canonical() {
     );
     assert_eq!(
         HUMAN_QUORUM_ATTESTATION_DOMAIN,
-        "ARKHE:OPENCLAW:HUMAN_QUORUM_ATTESTATION:v2"
+        "ARKHE:OPENCLAW:HUMAN_QUORUM_ATTESTATION:v3"
     );
     assert_eq!(
         HUMAN_QUORUM_DOMAIN,
-        "ARKHE:OPENCLAW:HUMAN_QUORUM_ATTESTATION:v2"
+        "ARKHE:OPENCLAW:HUMAN_QUORUM_ATTESTATION:v3"
     );
 }
 

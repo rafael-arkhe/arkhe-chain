@@ -16,6 +16,10 @@ export { LiveStatus, resolveNextLiveMessage } from './live-status';
 export type { LiveMessageResolution, LiveStatusProps } from './live-status';
 export { CopyButton } from './copy-button';
 export type { CopyButtonProps } from './copy-button';
+export { PasswordField } from './password-field';
+export type { PasswordFieldProps } from './password-field';
+export { SearchFilterField } from './search-filter-field';
+export type { SearchFilterFieldProps } from './search-filter-field';
 export {
   FOCUSABLE_SELECTOR,
   getFocusableElements,

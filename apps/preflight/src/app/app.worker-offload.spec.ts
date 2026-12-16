@@ -54,7 +54,10 @@ describe('App (Web Worker Offload & Debounce)', () => {
     const app = fixture.componentInstance;
     fixture.detectChanges();
     await fixture.whenStable();
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await vi.waitFor(() => {
+      expect(app.audioAComputedSha()).not.toBe('—');
+      expect(app.audioBComputedSha()).not.toBe('—');
+    });
 
     const audioABefore = app.audioABytes()!;
     const audioBBefore = app.audioBBytes()!;
@@ -289,8 +292,9 @@ describe('App (Web Worker Offload & Debounce)', () => {
 
     expect(app.audioAName()).toBe('track_a.wav');
     expect(app.audioBName()).toBe('track_b.wav');
-    expect(app.copyNotification()).toContain('extra_one.mp3');
-    expect(app.copyNotification()).toContain('extra_two.flac');
+    const warningToast = app.notifications.toasts().find(t => t.severity === 'warning');
+    expect(warningToast?.message).toContain('extra_one.mp3');
+    expect(warningToast?.message).toContain('extra_two.flac');
 
     const warnings = app.intakeMessages().filter(m => m.level === 'warning');
     expect(warnings.length).toBeGreaterThanOrEqual(1);
