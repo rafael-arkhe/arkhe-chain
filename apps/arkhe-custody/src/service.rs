@@ -450,14 +450,17 @@ impl CustodyService {
             .verify(expected_tenant, &mmr_root, None, &self.snapshot_trust)
             .map_err(|e| CustodyError::SnapshotCheckpoint(e.to_string()))?;
 
-        // 2. Pré-validação fail-closed das âncoras de confiança TSA antes de chamadas externas.
+        // Fail fast before any network rail call if offline TSA verification is enabled
+        // without pinned TSA trust anchors.
         if self.verify_tsa_on_commit && self.tsa_trust_anchors_der.is_empty() {
             return Err(CustodyError::Tsa(
                 "verify_tsa_on_commit is enabled but tsa_trust_anchors_der is empty".into(),
             ));
         }
 
-        // 3. Execução paralela: assinatura KMS concorrente com selagem RFC 3161 + CRLs + verificação offline.
+        // Stage 1: Execute KMS signing concurrently with RFC 3161 TSA sealing,
+        // bounded parallel CRL capture, CRL embedding, and offline TSA/OCSP self-checks.
+        // Stage 2 external ledger writes never start unless Stage 1 succeeds completely.
         let kms_fut = self.kms_signer.sign_commitment(&commitment);
         let tsa_seal_fut = async {
             let raw_token_der = self.tsa_client.timestamp_digest(&commitment).await?;
@@ -500,17 +503,22 @@ impl CustodyService {
         let ((kms_signature_b64, kms_key_id), (sealed_token_der, revocation_collateral)) =
             tokio::try_join!(kms_fut, tsa_seal_fut)?;
 
-        // 4. Ancoragem externa opcional síncrona em paralelo (Rekor + Bitcoin OP_RETURN).
+        // Stage 2: Optional eager external anchoring (Rekor + Bitcoin OP_RETURN) concurrently,
+        // strictly after Stage 1 sealing and offline verification pass.
         let (rekor_witness, bitcoin_anchor) = if self.eager_external_anchoring {
             let rekor_fut = async {
                 match &self.rekor_rail {
-                    Some(rail) => Ok(Some(rail.anchor_digest(&commitment).await?)),
+                    Some(rail) => {
+                        Ok::<_, CustodyError>(Some(rail.anchor_digest(&commitment).await?))
+                    }
                     None => Ok(None),
                 }
             };
             let bitcoin_fut = async {
                 match &self.bitcoin_rail {
-                    Some(rail) => Ok(Some(rail.anchor_digest(&commitment).await?)),
+                    Some(rail) => {
+                        Ok::<_, CustodyError>(Some(rail.anchor_digest(&commitment).await?))
+                    }
                     None => Ok(None),
                 }
             };

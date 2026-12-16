@@ -99,7 +99,7 @@ jobs:
           echo "rust_os=$(check_match '^(\.gitmodules|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|os$|os/|evidence/arkhe-wormgraph/)')" >> "$GITHUB_OUTPUT"
           echo "rust_isolated=$(check_match '^(apps/arkhe-shmup/backend/|integration/arkhe-kya/|integration/arkhe-ritual/|integrations/superapp-pilot/|verification/c2pa-sidecar/|verification/crates/arkhe-verify-core/|kernel/|governance/|evidence/|.github/workflows/monorepo-ci\.yml)')" >> "$GITHUB_OUTPUT"
           echo "lean_formal=$(check_match '^formal/lean-llm-agi/')" >> "$GITHUB_OUTPUT"
-          echo "python_runtime=$(check_match '^(cognition/arkhe-runtime/|cognition/arkhe-metacognition/|cognition/arkhe-metacognition-py/|scripts/|tools/)')" >> "$GITHUB_OUTPUT"
+          echo "python_runtime=$(check_match '^(cognition/arkhe-runtime/|cognition/arkhe-metacognition/|python/arkhe-native/|python/arkhe-attestation/|scripts/|tools/)')" >> "$GITHUB_OUTPUT"
 
   rust-core:
     name: Rust — Núcleo, Governança, Verificação, Evidência e Runtime
@@ -156,6 +156,7 @@ jobs:
             -p arkhe-wormgraph \
             -p arkhe-verify-core \
             -p arkhe-runtime
+          cargo test --locked -p arkhe-ann-spec
           cargo test --locked -p arkhe-openclaw
           cargo test --locked --lib -p arkhe-kernel --features sqlite-activation,sqlite-broker
       - name: Testar ponte Rust-Python IPC e verificação de rollback
@@ -435,8 +436,8 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install maturin pytest numpy blake3
-          maturin build --release --manifest-path cognition/arkhe-metacognition-py/Cargo.toml --out /tmp/arkhe-wheels
-          python3 -m pip install /tmp/arkhe-wheels/arkhe_metacognition_py-*.whl -e cognition/arkhe-runtime
+          maturin build --release --manifest-path python/arkhe-native/Cargo.toml --out /tmp/arkhe-wheels
+          python3 -m pip install /tmp/arkhe-wheels/arkhe_native-*.whl -e "python/arkhe-attestation[solidity]" -e cognition/arkhe-runtime
       - name: Executar testes Python
         run: |
           python3 -m unittest discover -s scripts/tests -v

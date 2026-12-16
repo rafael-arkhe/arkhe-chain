@@ -122,7 +122,7 @@ import { PipelineService } from '../services/pipeline.service';
                 <span class="px-2 py-0.5 rounded text-[10px] font-bold font-mono bg-amber-500/20 text-amber-300 border border-amber-500/30">ALVO A</span>
                 @if (pipeline.isCustomSession()) {
                   <span class="text-xs font-mono text-slate-400">
-                    {{ targetA().source === 'uploaded_midi' ? 'MIDI IMPORTADO' : 'NOTAS MANUAIS' }}
+                    {{ targetModeLabel(targetA().inputMode, targetA().source) }}
                   </span>
                 } @else {
                   <span class="text-xs font-mono text-slate-400">{{ targetA().year }} · OBRA ORIGINAL</span>
@@ -142,14 +142,23 @@ import { PipelineService } from '../services/pipeline.service';
             @if (pipeline.isCustomSession()) {
               <div>
                 <span class="text-[color:var(--arkhe-dark-text-muted)] block">ORIGEM:</span>
-                <span class="text-slate-300 truncate block">{{ targetA().source === 'uploaded_midi' ? 'uploaded_midi' : 'provided_notes' }}</span>
+                <span class="text-slate-300 truncate block">{{ targetSourceLabel(targetA()) }}</span>
               </div>
-              <div>
-                <span class="text-[color:var(--arkhe-dark-text-muted)] block">MIDI SHA-256:</span>
-                <span class="text-emerald-300 truncate block" [title]="targetA().midiSha256 || 'Não aplicável'">
-                  {{ targetA().midiSha256 ? targetA().midiSha256.slice(0, 12) + '...' : 'Não aplicável' }}
-                </span>
-              </div>
+              @if (targetSourceLabel(targetA()) === 'browser_audio_yin') {
+                <div>
+                  <span class="text-[color:var(--arkhe-dark-text-muted)] block">ÁUDIO SHA-256:</span>
+                  <span class="text-emerald-300 truncate block" [title]="targetA().sha256 || 'Não aplicável'">
+                    {{ targetA().sha256 ? formatMeasuredHash(targetA().sha256) : 'Não aplicável' }}
+                  </span>
+                </div>
+              } @else {
+                <div>
+                  <span class="text-[color:var(--arkhe-dark-text-muted)] block">MIDI SHA-256:</span>
+                  <span class="text-emerald-300 truncate block" [title]="targetA().midiSha256 || 'Não aplicável'">
+                    {{ targetA().midiSha256 ? targetA().midiSha256.slice(0, 12) + '...' : 'Não aplicável' }}
+                  </span>
+                </div>
+              }
             } @else {
               <div>
                 <span class="text-[color:var(--arkhe-dark-text-muted)] block">ISRC:</span>
@@ -171,7 +180,7 @@ import { PipelineService } from '../services/pipeline.service';
                 <span class="px-2 py-0.5 rounded text-[10px] font-bold font-mono bg-rose-500/20 text-rose-300 border border-rose-500/30">ALVO B</span>
                 @if (pipeline.isCustomSession()) {
                   <span class="text-xs font-mono text-slate-400">
-                    {{ targetB().source === 'uploaded_midi' ? 'MIDI IMPORTADO' : 'NOTAS MANUAIS' }}
+                    {{ targetModeLabel(targetB().inputMode, targetB().source) }}
                   </span>
                 } @else {
                   <span class="text-xs font-mono text-slate-400">{{ targetB().year }} · SUPOSTA INFRAÇÃO</span>
@@ -191,14 +200,23 @@ import { PipelineService } from '../services/pipeline.service';
             @if (pipeline.isCustomSession()) {
               <div>
                 <span class="text-[color:var(--arkhe-dark-text-muted)] block">ORIGEM:</span>
-                <span class="text-slate-300 truncate block">{{ targetB().source === 'uploaded_midi' ? 'uploaded_midi' : 'provided_notes' }}</span>
+                <span class="text-slate-300 truncate block">{{ targetSourceLabel(targetB()) }}</span>
               </div>
-              <div>
-                <span class="text-[color:var(--arkhe-dark-text-muted)] block">MIDI SHA-256:</span>
-                <span class="text-emerald-300 truncate block" [title]="targetB().midiSha256 || 'Não aplicável'">
-                  {{ targetB().midiSha256 ? targetB().midiSha256.slice(0, 12) + '...' : 'Não aplicável' }}
-                </span>
-              </div>
+              @if (targetSourceLabel(targetB()) === 'browser_audio_yin') {
+                <div>
+                  <span class="text-[color:var(--arkhe-dark-text-muted)] block">ÁUDIO SHA-256:</span>
+                  <span class="text-emerald-300 truncate block" [title]="targetB().sha256 || 'Não aplicável'">
+                    {{ targetB().sha256 ? formatMeasuredHash(targetB().sha256) : 'Não aplicável' }}
+                  </span>
+                </div>
+              } @else {
+                <div>
+                  <span class="text-[color:var(--arkhe-dark-text-muted)] block">MIDI SHA-256:</span>
+                  <span class="text-emerald-300 truncate block" [title]="targetB().midiSha256 || 'Não aplicável'">
+                    {{ targetB().midiSha256 ? targetB().midiSha256.slice(0, 12) + '...' : 'Não aplicável' }}
+                  </span>
+                </div>
+              }
             } @else {
               <div>
                 <span class="text-[color:var(--arkhe-dark-text-muted)] block">ISRC:</span>
@@ -237,17 +255,27 @@ export class CaseHero {
     return this.pipeline.activeTargetB();
   }
 
-  targetModeLabel(mode?: string): string {
-    switch (mode) {
-      case 'audio':
-        return 'ÁUDIO LOCAL (YIN)';
-      case 'midi':
-        return 'MIDI LOCAL';
-      case 'manual':
-        return 'NOTAS MANUAIS';
-      default:
-        return 'SESSÃO PERSONALIZADA';
+  targetModeLabel(mode?: string, source?: string): string {
+    if (mode === 'audio' || source === 'browser_audio_yin') {
+      return 'ÁUDIO LOCAL (YIN)';
     }
+    if (mode === 'midi' || source === 'uploaded_midi') {
+      return 'MIDI IMPORTADO';
+    }
+    if (mode === 'manual' || source === 'provided_notes' || source === 'manual_notes') {
+      return 'NOTAS MANUAIS';
+    }
+    return 'SESSÃO PERSONALIZADA';
+  }
+
+  targetSourceLabel(target: { inputMode?: string; source?: string }): string {
+    if (target.source === 'browser_audio_yin' || target.inputMode === 'audio') {
+      return 'browser_audio_yin';
+    }
+    if (target.source === 'uploaded_midi' || target.inputMode === 'midi') {
+      return 'uploaded_midi';
+    }
+    return 'provided_notes';
   }
 
   formatMeasuredHash(hash?: string): string {

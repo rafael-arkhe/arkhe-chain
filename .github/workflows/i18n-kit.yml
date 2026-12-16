@@ -6,11 +6,20 @@ on:
       - "packages/i18n-kit/**"
       - "i18n/**"
       - ".github/workflows/i18n-kit.yml"
+      - "package.json"
+      - "pnpm-workspace.yaml"
+      - "pnpm-lock.yaml"
+      - "packages/*/package.json"
+      - "apps/*/package.json"
+      - "integrations/*/package.json"
   push:
     branches:
       - main
     paths:
       - "packages/i18n-kit/**"
+      - "package.json"
+      - "pnpm-workspace.yaml"
+      - "pnpm-lock.yaml"
   release:
     types: [published]
 
@@ -31,14 +40,20 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 11.25.0
+
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: packages/i18n-kit/package-lock.json
+          node-version: "24"
+          cache: pnpm
+
+      - name: Verify root pnpm-lock.yaml is in sync with workspace manifests
+        run: pnpm install --frozen-lockfile --lockfile-only
 
       - name: Install @arkhe/i18n-kit dependencies
-        run: npm ci --prefix packages/i18n-kit
+        run: pnpm install --frozen-lockfile --filter @arkhe/i18n-kit
 
       - name: Run @arkhe/i18n-kit unit and integration tests
         run: node --test packages/i18n-kit/tests/*.test.mjs
