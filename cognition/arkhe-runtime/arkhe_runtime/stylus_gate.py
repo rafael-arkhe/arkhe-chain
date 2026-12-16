@@ -32,13 +32,8 @@ PROPOSAL_SIGNING_DOMAIN = b"arkhe:stylus-gate:proposal:v1"
 PROOF_HASH_DOMAIN = b"arkhe:stylus-gate:proof:v1"
 TRANSITION_KEY_DOMAIN = b"arkhe:stylus-gate:transition:v1"
 
-# Seletor Solidity ABI de:
-# submitTransition(bytes32[3],address,bytes,uint64[4],bytes,bytes,bytes32,bytes)
-SUBMIT_TRANSITION_SELECTOR = bytes.fromhex("bbf75c1b")
-INITIALIZE_SELECTOR = bytes.fromhex("8522a144")
+# Seletor Solidity ABI mantido para verificação Ed25519:
 VERIFY_SELECTOR = bytes.fromhex("c5f81822")
-GET_STATE_SELECTOR = bytes.fromhex("1865c57d")
-GET_LEDGER_ENTRY_SELECTOR = bytes.fromhex("32d2fbaa")
 
 STATUS_CODE_NAMES: dict[int, str] = {
     0: "AUTHORIZED_FOR_INTEGRATION",
@@ -189,74 +184,6 @@ def _abi_encode_bytes(data: bytes) -> bytes:
     return _abi_encode_uint256(len(data)) + _abi_pad32(data)
 
 
-def encode_submit_transition_calldata(
-    proposal_id: bytes,
-    model_id_after: bytes,
-    model_hash_before: bytes,
-    target_model_address: bytes,
-    target_scope: bytes,
-    declared_delta_norm_fp: int,
-    budget_ratio_fp: int,
-    forgetting_estimate_fp: int,
-    nonce: int,
-    weights_before_packed: bytes,
-    weights_after_packed: bytes,
-    signer_pubkey: bytes,
-    signature: bytes,
-) -> bytes:
-    """Codifica calldata Solidity ABI exata para `IStylusMetacognitiveGate.submitTransition(...)`."""
-    for name, val, expected in (
-        ("proposal_id", proposal_id, 32),
-        ("model_id_after", model_id_after, 32),
-        ("model_hash_before", model_hash_before, 32),
-        ("target_model_address", target_model_address, 20),
-        ("signer_pubkey", signer_pubkey, 32),
-        ("signature", signature, 64),
-    ):
-        if len(val) != expected:
-            raise ValueError(f"{name} deve ter {expected} bytes, recebido {len(val)}")
-
-    # Head layout (13 words = 416 bytes):
-    # [0..2]  bytes32[3] ids_and_predecessor (3 words)
-    # [3]     address target_model_address   (1 word)
-    # [4]     offset target_scope            (1 word)
-    # [5..8]  uint64[4] metrics_fp           (4 words)
-    # [9]     offset weights_before_packed   (1 word)
-    # [10]    offset weights_after_packed    (1 word)
-    # [11]    bytes32 signer_pubkey          (1 word)
-    # [12]    offset signature               (1 word)
-    head_size = 13 * 32
-
-    enc_scope = _abi_encode_bytes(target_scope)
-    enc_before = _abi_encode_bytes(weights_before_packed)
-    enc_after = _abi_encode_bytes(weights_after_packed)
-    enc_sig = _abi_encode_bytes(signature)
-
-    off_scope = head_size
-    off_before = off_scope + len(enc_scope)
-    off_after = off_before + len(enc_before)
-    off_sig = off_after + len(enc_after)
-
-    head = b"".join(
-        [
-            proposal_id,
-            model_id_after,
-            model_hash_before,
-            b"\x00" * 12 + target_model_address,
-            _abi_encode_uint256(off_scope),
-            _abi_encode_uint256(declared_delta_norm_fp),
-            _abi_encode_uint256(budget_ratio_fp),
-            _abi_encode_uint256(forgetting_estimate_fp),
-            _abi_encode_uint256(nonce),
-            _abi_encode_uint256(off_before),
-            _abi_encode_uint256(off_after),
-            signer_pubkey,
-            _abi_encode_uint256(off_sig),
-        ]
-    )
-    return SUBMIT_TRANSITION_SELECTOR + head + enc_scope + enc_before + enc_after + enc_sig
-
-
 def _load_ed25519_private_key(key: bytes | Ed25519PrivateKey) -> Ed25519PrivateKey:
     if isinstance(key, Ed25519PrivateKey):
         return key
@@ -284,23 +211,6 @@ class StylusTransitionPayload:
     signer_pubkey: bytes
     signature: bytes
     signing_digest: bytes
-
-    def encode_calldata(self) -> bytes:
-        return encode_submit_transition_calldata(
-            proposal_id=self.proposal_id,
-            model_id_after=self.model_id_after,
-            model_hash_before=self.model_hash_before,
-            target_model_address=self.target_model_address,
-            target_scope=self.target_scope.encode("utf-8"),
-            declared_delta_norm_fp=self.declared_delta_norm_fp,
-            budget_ratio_fp=self.budget_ratio_fp,
-            forgetting_estimate_fp=self.forgetting_estimate_fp,
-            nonce=self.nonce,
-            weights_before_packed=pack_i64_be(self.weights_before),
-            weights_after_packed=pack_i64_be(self.weights_after),
-            signer_pubkey=self.signer_pubkey,
-            signature=self.signature,
-        )
 
     def to_rust_test_dict(self) -> dict[str, Any]:
         """Serializa no formato JSON consumido por `tests/gate_invariants.rs` no crate Stylus."""
