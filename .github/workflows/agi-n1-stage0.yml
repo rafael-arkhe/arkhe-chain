@@ -86,6 +86,25 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Verify cross-repo read token (fail-closed)
+        env:
+          CROSS_REPO_TOKEN: ${{ secrets.ARKHE_CROSS_REPO_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CROSS_REPO_TOKEN}" ]; then
+            echo "::error::Falha fechada no job agi-n1-copilot-python: configure o segredo ARKHE_CROSS_REPO_READ_TOKEN (read-only para rafael-arkhe/quadratic-agi)."
+            exit 1
+          fi
+
+      - name: Checkout pinned quadratic-agi (agi-core)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: rafael-arkhe/quadratic-agi
+          ref: 58b27adb7817e7f442f786dd04513a61571d9deb
+          path: _deps/quadratic-agi
+          token: ${{ secrets.ARKHE_CROSS_REPO_READ_TOKEN }}
+          persist-credentials: false
+
       - name: Setup Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -93,14 +112,21 @@ jobs:
 
       - name: Install arkhe-runtime[agi-n1] and pytest
         run: |
+          set -euo pipefail
           python3 -m pip install --upgrade pip
           python3 -m pip install pytest
+          python3 -m pip install --no-deps ./_deps/quadratic-agi/packages/agi-core
           python3 -m pip install --no-deps -e cognition/arkhe-runtime
           python3 -c '
           import pathlib, subprocess, sys, tomllib
           cfg = tomllib.loads(pathlib.Path("cognition/arkhe-runtime/pyproject.toml").read_text(encoding="utf-8"))
-          extras = cfg["project"]["optional-dependencies"]["agi-n1"]
-          subprocess.check_call([sys.executable, "-m", "pip", "install", *extras])
+          extras = [
+              req
+              for req in cfg["project"]["optional-dependencies"]["agi-n1"]
+              if not req.strip().lower().startswith("agi-core")
+          ]
+          if extras:
+              subprocess.check_call([sys.executable, "-m", "pip", "install", *extras])
           '
 
       - name: Run AGI-N1 copilot shim contract tests without skips
@@ -132,7 +158,15 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${RPC_URL}" ] || [ -z "${PINNED_BLOCK}" ]; then
-            echo "::error::Falha fechada no teste fork M4: configure ARBITRUM_SEPOLIA_RPC_URL (RPC_URL) e PINNED_BLOCK."
+            echo "::error::Falha fechada no teste fork M4: configure ARBITRUM_SEPOLIA_RPC_URL (RPC_URL) e AGI_N1_M4_PINNED_BLOCK (PINNED_BLOCK)."
+            exit 1
+          fi
+          if [[ ! "${RPC_URL}" =~ ^https://.+ ]]; then
+            echo "::error::Falha fechada no teste fork M4: RPC_URL deve iniciar com https://."
+            exit 1
+          fi
+          if [[ ! "${PINNED_BLOCK}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Falha fechada no teste fork M4: PINNED_BLOCK deve ser um inteiro positivo."
             exit 1
           fi
           forge test -vv --match-path "**/fork/AgiN1Fork.t.sol"
