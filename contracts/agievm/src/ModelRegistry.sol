@@ -46,16 +46,17 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     error ModelAlreadyRegistered(bytes32 modelId);
     error ModelNotRegistered(bytes32 modelId);
     error ModelProofSchemeAlreadyBound(bytes32 modelId);
-    error InvalidProofScheme();
     error InvalidProofSchemeId();
+    error InvalidProofScheme();
+    error Bn254RequiresTeeCoAttestation();
     error ProofSchemeAlreadyRegistered(bytes32 schemeId);
     error ProofSchemeNotActive(bytes32 schemeId);
     error InvalidProofSchemeTransition(bytes32 schemeId, ProofSchemeStatus currentStatus);
-    error Bn254RequiresTeeCoAttestation();
     error EmptyModelName();
     error InvalidModelVersion(string version);
     error ModelVersionNotRegistered(string modelName, string modelVersion);
     error ModelVersionNotPinned(string modelName, string modelVersion);
+    error ModelAddressMismatch(bytes32 modelId, address expected, address actual);
 
     event StylusGateBound(address indexed stylusGate);
     event MetacognitiveGateBound(address indexed gate);
@@ -119,7 +120,6 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     }
 
     /// @notice Resolve o endereço imutável do contrato IChatModel associado a modelId (inclusive históricos).
-    /// @dev Sempre permanece resolúvel para auditoria `replay()` mesmo após depreciação/revogação de esquema.
     function resolve(bytes32 modelId) external view returns (address model) {
         return _models[modelId];
     }
@@ -195,7 +195,6 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     }
 
     /// @notice Configura a política de um esquema de prova (status, `sunsetTimestamp`, `requiresTeeCoAttestation`).
-    /// @dev Impõe imutavelmente `requiresTeeCoAttestation == true` para qualquer esquema BN254.
     function setProofSchemePolicy(
         bytes32 proofSchemeId,
         ProofSchemeStatus status,
@@ -239,22 +238,23 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         _proofSchemeRequiresDualFactor[schemeId] = requiresDualFactor;
 
         emit ProofSchemeRegistered(schemeId, requiresDualFactor);
+        emit ProofSchemePolicyUpdated(schemeId, ProofSchemeStatus.ACTIVE, 0, requiresDualFactor);
         emit ProofSchemeStatusUpdated(schemeId, ProofSchemeStatus.UNREGISTERED, ProofSchemeStatus.ACTIVE);
     }
 
     /// @notice Deprecia imediatamente um esquema de prova sem alterar os mapeamentos históricos `resolve(modelId)`.
     function deprecateProofScheme(bytes32 proofSchemeId) external onlyGovernance {
         ProofSchemePolicy storage policy = _proofSchemePolicies[proofSchemeId];
-        if (proofSchemeId == bytes32(0) || policy.status != ProofSchemeStatus.ACTIVE) {
-            revert InvalidProofSchemeTransition(proofSchemeId, policy.status);
+        ProofSchemeStatus current = policy.status;
+        if (proofSchemeId == bytes32(0) || current != ProofSchemeStatus.ACTIVE) {
+            revert InvalidProofSchemeTransition(proofSchemeId, current);
         }
-        ProofSchemeStatus previous = policy.status;
         policy.status = ProofSchemeStatus.DEPRECATED;
         emit ProofSchemeDeprecated(proofSchemeId);
-        emit ProofSchemeStatusUpdated(proofSchemeId, previous, ProofSchemeStatus.DEPRECATED);
         emit ProofSchemePolicyUpdated(
             proofSchemeId, policy.status, policy.sunsetTimestamp, policy.requiresTeeCoAttestation
         );
+        emit ProofSchemeStatusUpdated(proofSchemeId, current, ProofSchemeStatus.DEPRECATED);
     }
 
     /// @notice Revoga definitivamente um esquema de prova (`ACTIVE` ou `DEPRECATED`).
@@ -267,12 +267,13 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         ) {
             revert InvalidProofSchemeTransition(proofSchemeId, current);
         }
+
         policy.status = ProofSchemeStatus.REVOKED;
         emit ProofSchemeRevoked(proofSchemeId);
-        emit ProofSchemeStatusUpdated(proofSchemeId, current, ProofSchemeStatus.REVOKED);
         emit ProofSchemePolicyUpdated(
             proofSchemeId, policy.status, policy.sunsetTimestamp, policy.requiresTeeCoAttestation
         );
+        emit ProofSchemeStatusUpdated(proofSchemeId, current, ProofSchemeStatus.REVOKED);
     }
 
     /// @notice Vincula um `modelId` já registrado a um `proofSchemeId` ativo.
@@ -305,7 +306,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         return _proofSchemePolicies[schemeId].status;
     }
 
-    /// @notice Retorna true se `schemeId` estiver no estado `ACTIVE`.
+    /// @notice Retorna true se `schemeId` estiver no estado `ACTIVE` e não expirado.
     function isProofSchemeActive(bytes32 schemeId) external view returns (bool) {
         (bool active,,) = evaluateProofScheme(schemeId);
         return active;
@@ -341,8 +342,18 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         return _activeVersionByNameHash[keccak256(bytes(modelName))];
     }
 
+    /// @notice Alias de compatibilidade para `activeVersion`.
+    function activeVersionOf(string calldata modelName) external view returns (string memory) {
+        return _activeVersionByNameHash[keccak256(bytes(modelName))];
+    }
+
     /// @notice Retorna a versão pinada para um `modelName`.
     function pinnedVersion(string calldata modelName) external view returns (string memory) {
+        return _pinnedVersionByNameHash[keccak256(bytes(modelName))];
+    }
+
+    /// @notice Alias de compatibilidade para `pinnedVersion`.
+    function pinnedVersionOf(string calldata modelName) external view returns (string memory) {
         return _pinnedVersionByNameHash[keccak256(bytes(modelName))];
     }
 
@@ -570,7 +581,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     }
 
     /// @notice Pina uma versão exata já registrada para um `modelName` sob governança.
-    function pinModelVersion(string calldata modelName, string calldata modelVersion) external onlyGovernance {
+    function pinModelVersion(string calldata modelName, string calldata modelVersion) public onlyGovernance {
         if (bytes(modelName).length == 0) revert EmptyModelName();
         if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
 
@@ -594,8 +605,14 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         emit ModelVersionPinned(modelId, modelName, modelVersion, _models[modelId]);
     }
 
+    /// @notice Alias de compatibilidade para `pinModelVersion`.
+    function pin(string calldata modelName, string calldata modelVersion) external onlyGovernance returns (bytes32) {
+        pinModelVersion(modelName, modelVersion);
+        return computeModelId(modelName, modelVersion);
+    }
+
     /// @notice Remove o pin vigente de um `modelName` sob governança.
-    function unpinModelVersion(string calldata modelName) external onlyGovernance {
+    function unpinModelVersion(string calldata modelName) public onlyGovernance {
         if (bytes(modelName).length == 0) revert EmptyModelName();
         bytes32 nameHash = keccak256(bytes(modelName));
         string memory prev = _pinnedVersionByNameHash[nameHash];
@@ -605,6 +622,11 @@ contract ModelRegistry is IModelVersionPromotionTarget {
             delete _pinnedVersionByNameHash[nameHash];
         }
         emit ModelVersionUnpinned(modelName, prev);
+    }
+
+    /// @notice Alias de compatibilidade para `unpinModelVersion`.
+    function unpin(string calldata modelName) external onlyGovernance {
+        unpinModelVersion(modelName);
     }
 
     function _recordAndPromoteVersion(
@@ -627,12 +649,18 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         if (!record.registered) {
             record.modelName = modelName;
             record.modelVersion = modelVersion;
+            record.proofSchemeId = _modelProofSchemes[modelId];
             record.registered = true;
             _versionHistoryByNameHash[nameHash].push(modelVersion);
             emit ModelVersionRegistered(modelId, modelName, modelVersion, modelAddress);
         }
 
         if (pinVersion) {
+            string memory previousPinned = _pinnedVersionByNameHash[nameHash];
+            if (bytes(previousPinned).length > 0) {
+                bytes32 prevId = keccak256(abi.encode(modelName, previousPinned));
+                _versionRecords[prevId].pinned = false;
+            }
             record.pinned = true;
             _pinnedVersionByNameHash[nameHash] = modelVersion;
             emit ModelVersionPinned(modelId, modelName, modelVersion, modelAddress);

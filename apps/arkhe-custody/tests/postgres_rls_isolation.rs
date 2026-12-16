@@ -122,6 +122,11 @@ async fn custody_pg_store_enforces_force_rls_and_least_privilege_tenant_isolatio
             .execute(&admin_pool)
             .await
             .expect("apply 20261215000002_custody_records_rls.sql");
+            let admin_store = PgCustodyStore::new(admin_pool.clone());
+            assert!(
+                admin_store.verify_ready().await.is_err(),
+                "PgCustodyStore::verify_ready() must reject SUPERUSER/BYPASSRLS connections"
+            );
             sqlx::raw_sql(
                 r#"
                 DO $$

@@ -7,7 +7,7 @@ import re
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 RPC = "https://rpc.testnet.arc.io"
@@ -199,7 +199,7 @@ def capture(output, lookback):
             "profile": "arkhe/arc-rpc-observation/v1",
             "rpc": RPC,
             "chain_id": chain_id,
-            "captured_at_utc": datetime.now(timezone.utc).isoformat(),
+            "captured_at_utc": datetime.now(UTC).isoformat(),
             "scope": "One observed movement; no completeness claim or consensus proof",
             "finality": {
                 "status": "rpc-reported-finalized",
