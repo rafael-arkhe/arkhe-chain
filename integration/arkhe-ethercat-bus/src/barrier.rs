@@ -514,6 +514,9 @@ impl PreemptionDriver for EtherCatPreemptionDriver {
     }
 }
 
+/// Capacidade máxima fixa do log histórico de reconciliações de preempção (evita crescimento ilimitado).
+pub const MAX_RECONCILIATION_LOG_CAPACITY: usize = 64;
+
 /// Supervisor de barreira que governa a energização e a preempção dos 33 atuadores via FSoE/PLC.
 pub struct BarrierSupervisor {
     active_grant: Option<MediatedGrant>,
@@ -521,6 +524,7 @@ pub struct BarrierSupervisor {
     safety_layer: SafetyLayer,
     last_preemption: Option<Preemption>,
     reconciliation_log: Vec<ReconciliationRecord>,
+    pending_reconciliations: usize,
 }
 
 impl std::fmt::Debug for BarrierSupervisor {
@@ -528,8 +532,12 @@ impl std::fmt::Debug for BarrierSupervisor {
         f.debug_struct("BarrierSupervisor")
             .field("has_active_grant", &self.active_grant.is_some())
             .field("sto_confirmed", &self.fsoe_bridge.is_sto_confirmed())
-            .field("quick_stop_confirmed", &self.fsoe_bridge.is_quick_stop_confirmed())
+            .field(
+                "quick_stop_confirmed",
+                &self.fsoe_bridge.is_quick_stop_confirmed(),
+            )
             .field("reconciliation_count", &self.reconciliation_log.len())
+            .field("pending_reconciliations", &self.pending_reconciliations)
             .finish()
     }
 }
@@ -568,7 +576,8 @@ impl BarrierSupervisor {
             fsoe_bridge,
             safety_layer,
             last_preemption: None,
-            reconciliation_log: Vec::new(),
+            reconciliation_log: Vec::with_capacity(MAX_RECONCILIATION_LOG_CAPACITY),
+            pending_reconciliations: 0,
         }
     }
 
@@ -606,9 +615,14 @@ impl BarrierSupervisor {
         self.last_preemption.as_ref()
     }
 
-    /// Histórico de registros de reconciliação gerados após preempções.
+    /// Histórico de registros de reconciliação gerados após preempções (capacidade limitada).
     pub fn reconciliation_log(&self) -> &[ReconciliationRecord] {
         &self.reconciliation_log
+    }
+
+    /// Contagem em O(1) de preempções pendentes de reconciliação explícita de operador.
+    pub fn pending_reconciliations_count(&self) -> usize {
+        self.pending_reconciliations
     }
 
     /// Solicita concessão mediada junto à `arkhe-barrier` para energizar os 33 drives.
@@ -681,12 +695,20 @@ impl BarrierSupervisor {
         hasher.update(cause.as_bytes());
         let evidence_digest = *hasher.finalize().as_bytes();
 
+        let requires_reconciliation = outcome.requires_reconciliation();
+        if requires_reconciliation {
+            self.pending_reconciliations = self.pending_reconciliations.saturating_add(1);
+        }
+
+        if self.reconciliation_log.len() >= MAX_RECONCILIATION_LOG_CAPACITY {
+            self.reconciliation_log.remove(0);
+        }
         self.reconciliation_log.push(ReconciliationRecord {
             cycle_seq,
             target_id: target_id_str,
             stop_mode: mode,
             reason: format!("{cause} | {outcome:?}"),
-            requires_reconciliation: outcome.requires_reconciliation(),
+            requires_reconciliation,
             affected_drives: DOF_COUNT,
             evidence_digest,
         });
@@ -699,6 +721,7 @@ impl BarrierSupervisor {
     pub fn acknowledge_reconciliation(&mut self) {
         let _ = self.fsoe_bridge.request_operator_reset();
         self.active_grant = None;
+        self.pending_reconciliations = 0;
     }
 }
 

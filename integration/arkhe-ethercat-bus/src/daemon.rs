@@ -10,7 +10,7 @@ use crate::ipc::{
     AuthorizationRequest, AuthorizedStepRequest, IpcRequest, IpcResponse, PreemptionSummary,
     MAX_IPC_FRAME_BYTES,
 };
-use crate::master::{EtherCatMaster, NOMINAL_CYCLE_PERIOD_US};
+use crate::master::{EtherCatMaster, RtTelemetryState, NOMINAL_CYCLE_PERIOD_US};
 #[cfg(any(test, feature = "dev-sim"))]
 use crate::ring::InMemoryRedundantRing;
 use crate::ring::{
@@ -114,6 +114,30 @@ impl DaemonConfig {
             realtime: false,
         }
     }
+}
+
+/// Limite máximo de comandos IPC drenados por ciclo de 1 kHz na thread RT.
+pub const MAX_IPC_COMMANDS_PER_TICK: usize = 4;
+
+/// Resposta de tamanho fixo (`Copy`, zero alocação no heap) retornada pela thread RT
+/// para materialização em [`IpcResponse`] na thread IPC não-RT.
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+enum RtReply {
+    Authorized(RtTelemetryState),
+    Telemetry(RtTelemetryState),
+    Preempted {
+        uncertain: bool,
+        requires_reconciliation: bool,
+        all_drives_safe: bool,
+    },
+    Reconciled,
+    #[cfg(feature = "dev-sim")]
+    Ok,
+    Error {
+        code: &'static str,
+        message: &'static str,
+    },
 }
 
 enum ControlCommand {

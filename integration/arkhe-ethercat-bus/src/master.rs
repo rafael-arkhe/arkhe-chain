@@ -28,6 +28,8 @@ pub const EVIDENCE_RING_CAPACITY: usize = 64;
 pub const NOMINAL_CYCLE_PERIOD_US: u64 = 1_000;
 /// Orçamento máximo de jitter em nanossegundos (100 µs).
 pub const MAX_JITTER_BUDGET_NS: u64 = 100_000;
+/// Tamanho máximo em bytes para o identificador de transporte em [`RtTelemetryState`].
+pub const MAX_TRANSPORT_KIND_BYTES: usize = 64;
 
 /// Erros retornados pelo mestre EtherCAT.
 #[derive(Debug, Clone, PartialEq, Error, Serialize, Deserialize)]
@@ -63,6 +65,73 @@ pub struct BusTelemetrySnapshot {
     pub joints: Vec<JointFeedback>,
     pub fault_events_recorded: usize,
     pub pending_reconciliations: usize,
+}
+
+/// Estado de telemetria de tamanho fixo (`Copy`, zero alocação no heap) produzido
+/// pela thread RT de 1 kHz e materializado em [`BusTelemetrySnapshot`] fora do caminho crítico.
+#[derive(Debug, Clone, Copy)]
+pub struct RtTelemetryState {
+    pub cycle_seq: u64,
+    pub transport_mode: TransportMode,
+    pub upper_dof_count: usize,
+    pub lower_dof_count: usize,
+    pub energized: bool,
+    pub barrier_permitted: bool,
+    transport_kind_bytes: [u8; MAX_TRANSPORT_KIND_BYTES],
+    transport_kind_len: u8,
+    pub hardware_connected: bool,
+    pub watchdog_stage: WatchdogStage,
+    pub ring: RingCycleReport,
+    pub last_cycle_duration_ns: u64,
+    pub max_jitter_ns: u64,
+    pub joints: [JointFeedback; DOF_COUNT],
+    pub fault_events_recorded: usize,
+    pub pending_reconciliations: usize,
+}
+
+impl RtTelemetryState {
+    /// Retorna o identificador textual do tipo de transporte sem alocação.
+    pub fn transport_kind(&self) -> &str {
+        let len = (self.transport_kind_len as usize).min(MAX_TRANSPORT_KIND_BYTES);
+        std::str::from_utf8(&self.transport_kind_bytes[..len]).unwrap_or("")
+    }
+
+    /// Materializa [`BusTelemetrySnapshot`] alocando `Vec`/`String` fora da thread RT.
+    pub fn into_snapshot(self) -> BusTelemetrySnapshot {
+        BusTelemetrySnapshot {
+            cycle_seq: self.cycle_seq,
+            transport_mode: self.transport_mode,
+            upper_dof_count: self.upper_dof_count,
+            lower_dof_count: self.lower_dof_count,
+            energized: self.energized,
+            barrier_permitted: self.barrier_permitted,
+            transport_kind: self.transport_kind().to_string(),
+            hardware_connected: self.hardware_connected,
+            watchdog_stage: self.watchdog_stage.as_str().to_string(),
+            ring: self.ring,
+            last_cycle_duration_ns: self.last_cycle_duration_ns,
+            max_jitter_ns: self.max_jitter_ns,
+            joints: self.joints.to_vec(),
+            fault_events_recorded: self.fault_events_recorded,
+            pending_reconciliations: self.pending_reconciliations,
+        }
+    }
+}
+
+impl From<RtTelemetryState> for BusTelemetrySnapshot {
+    fn from(state: RtTelemetryState) -> Self {
+        state.into_snapshot()
+    }
+}
+
+fn encode_transport_kind(kind: &str) -> ([u8; MAX_TRANSPORT_KIND_BYTES], u8) {
+    let mut buf = [0u8; MAX_TRANSPORT_KIND_BYTES];
+    let mut len = kind.len().min(MAX_TRANSPORT_KIND_BYTES);
+    while len > 0 && !kind.is_char_boundary(len) {
+        len -= 1;
+    }
+    buf[..len].copy_from_slice(&kind.as_bytes()[..len]);
+    (buf, len as u8)
 }
 
 /// Buffer sem bloqueio para troca de comandos e telemetria entre o mestre RT Rust
@@ -179,7 +248,8 @@ pub struct EtherCatMaster<T: RedundantRingTransport> {
     cycle_seq: u64,
     energized: bool,
     safe_stop_mode: SafeStopMode,
-    transport_kind: String,
+    transport_kind_bytes: [u8; MAX_TRANSPORT_KIND_BYTES],
+    transport_kind_len: u8,
     hardware_connected: bool,
     watchdog_stage: WatchdogStage,
     external_watchdog_managed: bool,
@@ -216,6 +286,7 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
         } else {
             hardware_connected
         };
+        let (transport_kind_bytes, transport_kind_len) = encode_transport_kind(&transport_kind);
         let initial_feedback = core::array::from_fn(|i| JointFeedback::initial(JointId::ALL[i]));
         Self {
             transport,
@@ -231,7 +302,8 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
             cycle_seq: 0,
             energized: false,
             safe_stop_mode: SafeStopMode::QuickStop,
-            transport_kind,
+            transport_kind_bytes,
+            transport_kind_len,
             hardware_connected,
             watchdog_stage: WatchdogStage::Nominal,
             external_watchdog_managed: false,
@@ -587,30 +659,32 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
         self.energized
     }
 
-    /// Produz um snapshot serializável da telemetria de 33 DOF para o runtime cognitivo.
-    pub fn telemetry_snapshot(&self) -> BusTelemetrySnapshot {
-        BusTelemetrySnapshot {
+    /// Captura o estado de telemetria de 33 DOF em estrutura `Copy` sem alocações no heap
+    /// e com leitura O(1) de `pending_reconciliations`.
+    pub fn rt_telemetry_state(&self) -> RtTelemetryState {
+        RtTelemetryState {
             cycle_seq: self.cycle_seq,
             transport_mode: self.transport.transport_mode(),
             upper_dof_count: UPPER_DOF_COUNT,
             lower_dof_count: LOWER_DOF_COUNT,
             energized: self.energized,
             barrier_permitted: self.barrier.is_energize_permitted(),
-            transport_kind: self.transport_kind.clone(),
+            transport_kind_bytes: self.transport_kind_bytes,
+            transport_kind_len: self.transport_kind_len,
             hardware_connected: self.hardware_connected,
-            watchdog_stage: self.watchdog_stage.as_str().to_string(),
+            watchdog_stage: self.watchdog_stage,
             ring: self.last_ring_report,
             last_cycle_duration_ns: self.last_cycle_duration_ns,
             max_jitter_ns: self.max_jitter_ns,
-            joints: self.feedback.to_vec(),
+            joints: self.feedback,
             fault_events_recorded: self.evidence_ring.total_recorded(),
-            pending_reconciliations: self
-                .barrier
-                .reconciliation_log()
-                .iter()
-                .filter(|r| r.requires_reconciliation)
-                .count(),
+            pending_reconciliations: self.barrier.pending_reconciliations_count(),
         }
+    }
+
+    /// Produz um snapshot serializável da telemetria de 33 DOF para o runtime cognitivo.
+    pub fn telemetry_snapshot(&self) -> BusTelemetrySnapshot {
+        self.rt_telemetry_state().into_snapshot()
     }
 
     /// Envia imediatamente um quadro de parada segura (Quick Stop ou STO) nos 33 drives.
