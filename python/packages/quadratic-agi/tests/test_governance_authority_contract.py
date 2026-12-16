@@ -139,11 +139,13 @@ def test_rust_governance_authority_client_unix_socket_contract(tmp_path: Path) -
     sidecar_pub = _pubkey_hex(sidecar_key)
     sock_path = tmp_path / "governance-sidecar.sock"
     seen_requests: list[dict[str, Any]] = []
+    ready = threading.Event()
 
     def _serve_once() -> None:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
             srv.bind(str(sock_path))
             srv.listen(2)
+            ready.set()
             srv.settimeout(5.0)
             for _ in range(2):
                 conn, _ = srv.accept()
@@ -165,10 +167,7 @@ def test_rust_governance_authority_client_unix_socket_contract(tmp_path: Path) -
 
     thread = threading.Thread(target=_serve_once, daemon=True)
     thread.start()
-    for _ in range(50):
-        if sock_path.exists():
-            break
-        time.sleep(0.01)
+    assert ready.wait(timeout=2.0)
 
     client = RustGovernanceAuthorityClient(sock_path, sidecar_pub)
     cp = "a" * 64

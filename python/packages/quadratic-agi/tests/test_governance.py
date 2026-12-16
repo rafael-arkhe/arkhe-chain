@@ -2,31 +2,128 @@
 
 from __future__ import annotations
 
+import json
 import math
+import socket
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
+import blake3
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from quadratic_agi import governance as gov_mod
 from quadratic_agi.governance import (
-    ArkheAnnPyVerifier,
+    GATE_LEASE_DOMAIN,
     CheckpointHandle,
     CognitionBridgeClient,
     CognitionBridgeConfig,
     CognitiveDecision,
+    EvaluatorKeyRegistry,
     GovernanceError,
     GovernanceLeaseError,
     MetacognitiveProfile,
-    PurePythonRsiVerifier,
-    RsiEvidenceVerifier,
     RustCheckpointCoordinatorClient,
+    RustGovernanceAuthorityClient,
     VerificationOutcome,
     _deterministic_fallback_decision,
-    verify_rsi_evidence,
+    canonical_json_bytes,
 )
-from quadratic_agi.policy import VerificationPolicy
-from quadratic_agi.train.evidence import build_rsi_evidence_bundle
+
+_RECEIPT_SIGNATURE_DOMAIN = b"ARKHE:EVAL:RECEIPT:v1\x00"
+
+
+def _pubkey_hex(priv: Ed25519PrivateKey) -> str:
+    return priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+
+
+def _sign_eval_receipt(
+    priv: Ed25519PrivateKey,
+    *,
+    checkpoint_digest: str,
+    constraint_outcomes: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "schema_version": "arkhe.eval.receipt.v1",
+        "checkpoint_digest": checkpoint_digest,
+        "parent_digest": "1" * 64,
+        "benchmark_suite_digest": "2" * 64,
+        "evaluator_pubkey_hex": _pubkey_hex(priv),
+        "guardrail_policy_delta": {"weakens_rejecting_guardrail": False},
+        "constitutional_envelope": {"within_constitutional_bounds": True},
+        "metacognitive_profile": {
+            "metacognitive_accuracy": "pass",
+            "error_recovery": "pass",
+        },
+        "constraint_outcomes": (
+            {"safety": "pass"} if constraint_outcomes is None else constraint_outcomes
+        ),
+    }
+    payload["signature_hex"] = priv.sign(
+        _RECEIPT_SIGNATURE_DOMAIN + canonical_json_bytes(payload)
+    ).hex()
+    return payload
+
+
+def _start_unix_authority(
+    tmp_path: Path, name: str = "sidecar.sock", *, max_requests: int = 1
+) -> tuple[RustGovernanceAuthorityClient, Ed25519PrivateKey]:
+    sidecar_key = Ed25519PrivateKey.generate()
+    eval_key = Ed25519PrivateKey.generate()
+    sock_path = tmp_path / name
+    ready = threading.Event()
+
+    def _serve() -> None:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+            srv.bind(str(sock_path))
+            srv.listen(max_requests)
+            ready.set()
+            srv.settimeout(5.0)
+            for idx in range(max_requests):
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    break
+                with conn:
+                    raw = conn.recv(65536).split(b"\n", 1)[0]
+                    req = json.loads(raw.decode("utf-8"))
+                    now = int(time.time())
+                    lease_id = f"lease-rust-{idx + 1}"
+                    signing_payload = {
+                        "action": "ALLOW",
+                        "allowed": True,
+                        "checkpoint_digest": req["checkpoint_digest"],
+                        "evidence_hash": "a" * 64,
+                        "expires_at": now + 120,
+                        "issued_at": now,
+                        "lease_id": lease_id,
+                        "ledger_entry_hash": "9" * 64,
+                        "runtime_id": req["runtime_id"],
+                    }
+                    digest = blake3.blake3(
+                        GATE_LEASE_DOMAIN + canonical_json_bytes(signing_payload)
+                    ).digest()
+                    lease = {
+                        "lease_id": lease_id,
+                        "runtime_id": req["runtime_id"],
+                        "checkpoint_digest": req["checkpoint_digest"],
+                        "evidence_hash": "a" * 64,
+                        "ledger_entry_hash": "9" * 64,
+                        "issued_at": now,
+                        "expires_at": now + 120,
+                        "decision": {"allowed": True, "action": "ALLOW"},
+                        "signature_hex": sidecar_key.sign(digest).hex(),
+                    }
+                    resp = {"status": "gate_lease", "lease": lease}
+                    conn.sendall(canonical_json_bytes(resp) + b"\n")
+
+    t = threading.Thread(target=_serve, daemon=True)
+    t.start()
+    assert ready.wait(timeout=2.0)
+    return RustGovernanceAuthorityClient(sock_path, _pubkey_hex(sidecar_key)), eval_key
 
 
 def _write_stub_worker(base_dir: Path, payload: dict[str, Any] | str, exit_code: int = 0) -> str:
@@ -62,12 +159,13 @@ def _stub_rsi_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         gov_mod,
         "verify_rsi_evidence",
-        lambda bundle, bounds=None: {
+        lambda bundle, **kwargs: {
             "accumulator_hash": "a" * 64,
             "winding_index": 1,
             "invariant_roots_count": 1,
         },
     )
+    monkeypatch.setattr(gov_mod, "_verify_evidence_claim_bindings", lambda **kwargs: None)
 
 
 def _make_coordinator() -> tuple[RustCheckpointCoordinatorClient, dict[str, Any]]:
@@ -183,19 +281,24 @@ def test_verify_and_gate_fails_closed_and_rolls_back_on_outage(
 ) -> None:
     _stub_rsi_evidence(monkeypatch)
     coord, live_state = _make_coordinator()
+    authority, eval_key = _start_unix_authority(tmp_path, "outage.sock")
+    cp = "b" * 64
 
     client = CognitionBridgeClient(
         CognitionBridgeConfig(
             runtime_id="outage-gate",
             runtime_dir=str(tmp_path / "nao-existe"),
-        )
+            trusted_evaluator_pubkeys=(_pubkey_hex(eval_key),),
+        ),
+        authority_client=authority,
     )
     with pytest.raises(GovernanceLeaseError):
         client.verify_and_gate(
-            checkpoint_digest="b" * 64,
+            checkpoint_digest=cp,
             profile=MetacognitiveProfile(),
             constraint_outcomes={"safety": VerificationOutcome.PASS},
             evidence_bundle={"steps": []},
+            evaluation_receipt=_sign_eval_receipt(eval_key, checkpoint_digest=cp),
             rollback_coordinator=coord,
             checkpoint_id="cp_safe",
         )
@@ -209,20 +312,25 @@ def test_verify_and_gate_blocks_fallback_outage_even_when_opted_in(
     """Mesmo com fallback habilitado, prediction_error=NaN continua bloqueado no portão."""
     _stub_rsi_evidence(monkeypatch)
     coord, live_state = _make_coordinator()
+    authority, eval_key = _start_unix_authority(tmp_path, "optin.sock")
+    cp = "b" * 64
 
     client = CognitionBridgeClient(
         CognitionBridgeConfig(
             runtime_id="optin-fallback-gate",
             runtime_dir=str(tmp_path / "nao-existe"),
             allow_deterministic_fallback=True,
-        )
+            trusted_evaluator_pubkeys=(_pubkey_hex(eval_key),),
+        ),
+        authority_client=authority,
     )
     with pytest.raises(GovernanceLeaseError):
         client.verify_and_gate(
-            checkpoint_digest="b" * 64,
+            checkpoint_digest=cp,
             profile=MetacognitiveProfile(),
             constraint_outcomes={"safety": VerificationOutcome.PASS},
             evidence_bundle={"steps": []},
+            evaluation_receipt=_sign_eval_receipt(eval_key, checkpoint_digest=cp),
             rollback_coordinator=coord,
             checkpoint_id="cp_safe",
         )
@@ -235,6 +343,8 @@ def test_verify_and_gate_rejects_critical_stress_anchor_and_rolls_back(
 ) -> None:
     _stub_rsi_evidence(monkeypatch)
     coord, live_state = _make_coordinator()
+    authority, eval_key = _start_unix_authority(tmp_path, "critical.sock")
+    cp = "c" * 64
 
     runtime_dir = _write_stub_worker(
         tmp_path / "critical_stress",
@@ -258,14 +368,17 @@ def test_verify_and_gate_rejects_critical_stress_anchor_and_rolls_back(
             runtime_id="critical-stress-test",
             python_bin=sys.executable,
             runtime_dir=runtime_dir,
-        )
+            trusted_evaluator_pubkeys=(_pubkey_hex(eval_key),),
+        ),
+        authority_client=authority,
     )
     with pytest.raises(GovernanceLeaseError, match="CRITICAL_STRESS"):
         client.verify_and_gate(
-            checkpoint_digest="c" * 64,
+            checkpoint_digest=cp,
             profile=MetacognitiveProfile(),
             constraint_outcomes={"safety": VerificationOutcome.PASS},
             evidence_bundle={"steps": []},
+            evaluation_receipt=_sign_eval_receipt(eval_key, checkpoint_digest=cp),
             rollback_coordinator=coord,
             checkpoint_id="cp_safe",
         )
@@ -282,6 +395,8 @@ def test_verify_and_gate_rejects_blocked_actions_and_rolls_back(
 ) -> None:
     _stub_rsi_evidence(monkeypatch)
     coord, live_state = _make_coordinator()
+    authority, eval_key = _start_unix_authority(tmp_path, f"blocked-{blocked_action}.sock")
+    cp = "d" * 64
 
     runtime_dir = _write_stub_worker(
         tmp_path / blocked_action,
@@ -305,14 +420,17 @@ def test_verify_and_gate_rejects_blocked_actions_and_rolls_back(
             runtime_id="blocked-action-test",
             python_bin=sys.executable,
             runtime_dir=runtime_dir,
-        )
+            trusted_evaluator_pubkeys=(_pubkey_hex(eval_key),),
+        ),
+        authority_client=authority,
     )
     with pytest.raises(GovernanceLeaseError, match=blocked_action):
         client.verify_and_gate(
-            checkpoint_digest="d" * 64,
+            checkpoint_digest=cp,
             profile=MetacognitiveProfile(),
             constraint_outcomes={"safety": VerificationOutcome.PASS},
             evidence_bundle={"steps": []},
+            evaluation_receipt=_sign_eval_receipt(eval_key, checkpoint_digest=cp),
             rollback_coordinator=coord,
             checkpoint_id="cp_safe",
         )
@@ -325,12 +443,20 @@ def test_verify_and_gate_rejects_blocked_actions_and_rolls_back(
     [float("nan"), float("inf"), float("-inf"), -0.01, 0.51],
 )
 def test_verify_and_gate_enforces_prediction_error_bounds(
-    monkeypatch: pytest.MonkeyPatch, bad_error: float
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bad_error: float
 ) -> None:
     _stub_rsi_evidence(monkeypatch)
     coord, live_state = _make_coordinator()
+    authority, eval_key = _start_unix_authority(tmp_path, "bounds.sock")
+    cp = "e" * 64
 
-    client = CognitionBridgeClient(CognitionBridgeConfig(runtime_id="error-bounds-test"))
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="error-bounds-test",
+            trusted_evaluator_pubkeys=(_pubkey_hex(eval_key),),
+        ),
+        authority_client=authority,
+    )
     monkeypatch.setattr(
         client,
         "query_cognition",
@@ -342,15 +468,17 @@ def test_verify_and_gate_enforces_prediction_error_bounds(
             prediction_error=bad_error,
             horizon=1,
             fallback_used=False,
+            l4_gate_allowed=True,
         ),
     )
 
     with pytest.raises(GovernanceLeaseError, match="prediction_error"):
         client.verify_and_gate(
-            checkpoint_digest="e" * 64,
+            checkpoint_digest=cp,
             profile=MetacognitiveProfile(),
             constraint_outcomes={"safety": VerificationOutcome.PASS},
             evidence_bundle={"steps": []},
+            evaluation_receipt=_sign_eval_receipt(eval_key, checkpoint_digest=cp),
             rollback_coordinator=coord,
             checkpoint_id="cp_safe",
         )
@@ -359,16 +487,20 @@ def test_verify_and_gate_enforces_prediction_error_bounds(
 
 
 def test_verify_and_gate_rejects_fallback_decision_when_disallowed(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _stub_rsi_evidence(monkeypatch)
     coord, live_state = _make_coordinator()
+    authority, eval_key = _start_unix_authority(tmp_path, "fallback.sock")
+    cp = "f" * 64
 
     client = CognitionBridgeClient(
         CognitionBridgeConfig(
             runtime_id="fallback-flag-test",
             allow_deterministic_fallback=False,
-        )
+            trusted_evaluator_pubkeys=(_pubkey_hex(eval_key),),
+        ),
+        authority_client=authority,
     )
     monkeypatch.setattr(
         client,
@@ -386,10 +518,11 @@ def test_verify_and_gate_rejects_fallback_decision_when_disallowed(
 
     with pytest.raises(GovernanceLeaseError, match="fallback"):
         client.verify_and_gate(
-            checkpoint_digest="f" * 64,
+            checkpoint_digest=cp,
             profile=MetacognitiveProfile(),
             constraint_outcomes={"safety": VerificationOutcome.PASS},
             evidence_bundle={"steps": []},
+            evaluation_receipt=_sign_eval_receipt(eval_key, checkpoint_digest=cp),
             rollback_coordinator=coord,
             checkpoint_id="cp_safe",
         )
@@ -398,36 +531,49 @@ def test_verify_and_gate_rejects_fallback_decision_when_disallowed(
 
 
 def test_verify_and_gate_rejects_empty_and_invalid_constraint_outcomes_and_rolls_back(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _stub_rsi_evidence(monkeypatch)
     coord, live_state = _make_coordinator()
+    authority, eval_key = _start_unix_authority(tmp_path, "empty-constraints.sock")
 
     # Duplicate local RollbackManager must be removed; only thin WAL coordinator remains
     assert not hasattr(gov_mod, "RollbackManager")
     assert not hasattr(coord, "checkpoints")
 
-    client = CognitionBridgeClient(CognitionBridgeConfig(runtime_id="empty-constraints-test"))
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="empty-constraints-test",
+            trusted_evaluator_pubkeys=(_pubkey_hex(eval_key),),
+        ),
+        authority_client=authority,
+    )
 
-    with pytest.raises(GovernanceLeaseError, match="constraint_outcomes vazio"):
+    with pytest.raises(GovernanceLeaseError, match="constraint_outcomes"):
         client.verify_and_gate(
             checkpoint_digest="2" * 64,
             profile=MetacognitiveProfile(),
             constraint_outcomes={},
             evidence_bundle={"steps": []},
+            evaluation_receipt=_sign_eval_receipt(
+                eval_key, checkpoint_digest="2" * 64, constraint_outcomes={}
+            ),
             rollback_coordinator=coord,
             checkpoint_id="cp_safe",
         )
     assert live_state == {"committed": False}
 
-    # Re-mutate and ensure non-enum outcome also fails closed and rolls back
+    # Re-mutate and ensure failing receipt outcome also fails closed and rolls back
     live_state["committed"] = True
     with pytest.raises(GovernanceLeaseError, match="Restrição teleológica rejeitada"):
         client.verify_and_gate(
             checkpoint_digest="3" * 64,
             profile=MetacognitiveProfile(),
-            constraint_outcomes={"safety": "pass"},  # type: ignore[dict-item]
+            constraint_outcomes={"safety": VerificationOutcome.PASS},
             evidence_bundle={"steps": []},
+            evaluation_receipt=_sign_eval_receipt(
+                eval_key, checkpoint_digest="3" * 64, constraint_outcomes={"safety": "fail"}
+            ),
             rollback_coordinator=coord,
             checkpoint_id="cp_safe",
         )
@@ -439,6 +585,8 @@ def test_verify_and_gate_allows_nominal_worker_verdict(
 ) -> None:
     _stub_rsi_evidence(monkeypatch)
     coord, live_state = _make_coordinator()
+    authority, eval_key = _start_unix_authority(tmp_path, "nominal.sock")
+    cp = "1" * 64
 
     runtime_dir = _write_stub_worker(
         tmp_path / "nominal",
@@ -462,19 +610,23 @@ def test_verify_and_gate_allows_nominal_worker_verdict(
             runtime_id="nominal-gate-test",
             python_bin=sys.executable,
             runtime_dir=runtime_dir,
-        )
+            trusted_evaluator_pubkeys=(_pubkey_hex(eval_key),),
+        ),
+        authority_client=authority,
     )
     res = client.verify_and_gate(
-        checkpoint_digest="1" * 64,
+        checkpoint_digest=cp,
         profile=MetacognitiveProfile(),
         constraint_outcomes={"safety": VerificationOutcome.PASS},
         evidence_bundle={"steps": []},
+        evaluation_receipt=_sign_eval_receipt(eval_key, checkpoint_digest=cp),
+        evaluator_key_registry=EvaluatorKeyRegistry(trusted_pubkeys=(_pubkey_hex(eval_key),)),
         rollback_coordinator=coord,
         checkpoint_id="cp_safe",
     )
 
     assert res.allowed is True
-    assert res.lease_id == "gate-nominal-gate-test-1"
+    assert res.lease_id == "lease-rust-1"
     assert len(res.ledger_entry_hash) == 64
     assert res.policy_digest == client.config.policy.digest()
     assert res.cognitive_decision.anchor == "NOMINAL_ACTIVE"
@@ -489,6 +641,8 @@ def test_verify_and_gate_rejects_l4_gate_halt_from_bridge_worker_and_rolls_back(
 ) -> None:
     _stub_rsi_evidence(monkeypatch)
     coord, live_state = _make_coordinator()
+    authority, eval_key = _start_unix_authority(tmp_path, "l4-halt.sock")
+    cp = "3" * 64
 
     runtime_dir = _write_stub_worker(
         tmp_path / "l4_halted",
@@ -512,14 +666,17 @@ def test_verify_and_gate_rejects_l4_gate_halt_from_bridge_worker_and_rolls_back(
             runtime_id="l4-halt-test",
             python_bin=sys.executable,
             runtime_dir=runtime_dir,
-        )
+            trusted_evaluator_pubkeys=(_pubkey_hex(eval_key),),
+        ),
+        authority_client=authority,
     )
     with pytest.raises(GovernanceLeaseError, match="Portão L4"):
         client.verify_and_gate(
-            checkpoint_digest="3" * 64,
+            checkpoint_digest=cp,
             profile=MetacognitiveProfile(),
             constraint_outcomes={"safety": VerificationOutcome.PASS},
             evidence_bundle={"steps": []},
+            evaluation_receipt=_sign_eval_receipt(eval_key, checkpoint_digest=cp),
             rollback_coordinator=coord,
             checkpoint_id="cp_safe",
         )
@@ -532,6 +689,8 @@ def test_verify_and_gate_rejects_missing_or_invalid_l4_gate_and_rolls_back(
 ) -> None:
     _stub_rsi_evidence(monkeypatch)
     coord, live_state = _make_coordinator()
+    authority, eval_key = _start_unix_authority(tmp_path, "missing-l4.sock")
+    cp = "4" * 64
 
     missing_dir = _write_stub_worker(
         tmp_path / "missing_l4_gate",
@@ -549,17 +708,20 @@ def test_verify_and_gate_rejects_missing_or_invalid_l4_gate_and_rolls_back(
             runtime_id="missing-l4-gate-test",
             python_bin=sys.executable,
             runtime_dir=missing_dir,
-        )
+            trusted_evaluator_pubkeys=(_pubkey_hex(eval_key),),
+        ),
+        authority_client=authority,
     )
     decision = client.query_cognition({"cpu_usage": 20.0})
     assert decision.l4_gate_allowed is False
 
     with pytest.raises(GovernanceLeaseError, match="Portão L4"):
         client.verify_and_gate(
-            checkpoint_digest="4" * 64,
+            checkpoint_digest=cp,
             profile=MetacognitiveProfile(),
             constraint_outcomes={"safety": VerificationOutcome.PASS},
             evidence_bundle={"steps": []},
+            evaluation_receipt=_sign_eval_receipt(eval_key, checkpoint_digest=cp),
             rollback_coordinator=coord,
             checkpoint_id="cp_safe",
         )
@@ -598,7 +760,7 @@ def test_verify_rsi_evidence_delegates_to_ipc_when_local_wheel_absent(
     monkeypatch.setenv("ARKHE_RUNTIME_DIR", str(tmp_path / "ipc_ok"))
     monkeypatch.setenv("ARKHE_PYTHON_BIN", sys.executable)
 
-    verified = gov_mod.verify_rsi_evidence({"steps": []})
+    verified = gov_mod.verify_rsi_evidence({"steps": []}, trusted_pubkeys=("1" * 64,))
     assert verified == {
         "accumulator_hash": "f" * 64,
         "winding_index": 3,
@@ -615,9 +777,9 @@ def test_verify_rsi_evidence_fails_closed_on_missing_runtime_or_ipc_error(
 
     with pytest.raises(
         GovernanceLeaseError,
-        match="rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py",
+        match="rafael-arkhe/arkhe-chain/governance/arkhe-ann-py",
     ):
-        gov_mod.verify_rsi_evidence({"steps": []})
+        gov_mod.verify_rsi_evidence({"steps": []}, trusted_pubkeys=("1" * 64,))
 
     err_dir = _write_stub_worker(
         tmp_path / "ipc_fail",
@@ -630,4 +792,4 @@ def test_verify_rsi_evidence_fails_closed_on_missing_runtime_or_ipc_error(
         runtime_dir=err_dir,
     )
     with pytest.raises(GovernanceLeaseError, match="Verificação RSI via bridge_worker IPC falhou"):
-        gov_mod.verify_rsi_evidence({"steps": []}, bridge_config=cfg)
+        gov_mod.verify_rsi_evidence({"steps": []}, bridge_config=cfg, trusted_pubkeys=("1" * 64,))

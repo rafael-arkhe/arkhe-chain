@@ -102,7 +102,7 @@ def _write_nominal_worker(base_dir: Path) -> str:
     (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
     payload = {
         "anchor": "NOMINAL",
-        "action": "KEEP_STRATEGY",
+        "action": "MAINTAIN_STEADY_STATE",
         "saturation": 0.1,
         "goal": "verify:seam",
         "prediction_error": 0.05,
@@ -146,11 +146,13 @@ def _start_sidecar_server(
     fail_with: str | None = None,
 ) -> tuple[list[dict[str, Any]], threading.Thread]:
     captured: list[dict[str, Any]] = []
+    ready = threading.Event()
 
     def _serve() -> None:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
             srv.bind(str(sock_path))
             srv.listen(1)
+            ready.set()
             srv.settimeout(5.0)
             conn, _ = srv.accept()
             with conn:
@@ -173,10 +175,7 @@ def _start_sidecar_server(
 
     t = threading.Thread(target=_serve, daemon=True)
     t.start()
-    for _ in range(50):
-        if sock_path.exists():
-            break
-        time.sleep(0.01)
+    assert ready.wait(timeout=2.0)
     return captured, t
 
 
@@ -301,7 +300,7 @@ def test_verify_and_gate_forwards_only_signed_receipt_fields_and_rolls_back_on_a
 
     # 3. Mesmo com require_evaluator_receipt=False na política, recibo ausente falha fechado e executa rollback.
     coord2, live_state2 = _make_coordinator()
-    relaxed_policy = VerificationPolicy.permissive_dev(require_evaluator_receipt=False)
+    relaxed_policy = VerificationPolicy.lab(require_evaluator_receipt=False)
     client_relaxed = CognitionBridgeClient(
         CognitionBridgeConfig(
             runtime_id="rt-seam",
