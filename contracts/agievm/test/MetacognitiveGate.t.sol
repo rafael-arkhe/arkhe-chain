@@ -5,7 +5,6 @@ import {IChatModel} from "../src/IChatModel.sol";
 import {IEd25519Verifier} from "../src/IEd25519Verifier.sol";
 import {MetacognitiveGate} from "../src/MetacognitiveGate.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
-import {MockL2NormVerifier} from "./MockL2NormVerifier.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SolidityL2NormVerifier} from "../src/SolidityL2NormVerifier.sol";
@@ -88,7 +87,7 @@ contract MetacognitiveGateTest {
     address private constant AGENTS_DAO_ADDR = address(0xDA02);
 
     MockStylusEd25519Verifier private ed25519Verifier;
-    MockL2NormVerifier private l2Verifier;
+    SolidityL2NormVerifier private l2Verifier;
     ModelRegistry private registry;
     MetacognitiveGate private gate;
     MockChatModel private modelV1;
@@ -97,7 +96,7 @@ contract MetacognitiveGateTest {
 
     function setUp() public {
         ed25519Verifier = new MockStylusEd25519Verifier();
-        l2Verifier = new MockL2NormVerifier();
+        l2Verifier = new SolidityL2NormVerifier();
         initialModelHash = keccak256(l2Verifier.packScalar(0));
         registry = new ModelRegistry();
 
@@ -158,8 +157,8 @@ contract MetacognitiveGateTest {
         bytes32 proposalId,
         bytes32 newModelId,
         address newModelAddr,
-        int256 weightBefore,
-        int256 weightAfter,
+        int64 weightBefore,
+        int64 weightAfter,
         uint256 deltaNorm,
         uint256 budgetRatio,
         uint256 forgettingEstimate

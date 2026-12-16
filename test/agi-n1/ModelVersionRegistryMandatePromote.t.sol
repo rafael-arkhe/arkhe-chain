@@ -126,7 +126,7 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
     string private constant MODEL_V2 = "2.0.0";
 
     MockEd25519AgiN1 private verifier;
-    MockL2NormVerifierAgiN1 private l2Verifier;
+    SolidityL2NormVerifier private l2Verifier;
     ModelRegistry private modelRegistry;
     MetacognitiveGate private gate;
     MockChatModel private modelV1;
@@ -135,7 +135,7 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
     function setUp() public {
         vm.warp(1_765_600_000);
         verifier = new MockEd25519AgiN1();
-        l2Verifier = new MockL2NormVerifierAgiN1();
+        l2Verifier = new SolidityL2NormVerifier();
         weightsV0 = l2Verifier.packScalar(0);
         weightsV1 = l2Verifier.packScalar(1_000_000);
         weightsV2 = l2Verifier.packScalar(1_000_000);
