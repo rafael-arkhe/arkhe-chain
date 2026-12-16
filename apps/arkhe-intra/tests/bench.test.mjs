@@ -90,24 +90,53 @@ test('runScreen mapeia estados reais do backend sem mascarar limites não implem
   }
 });
 
-test('bancada exige governança, usa API real e remove modal e links externos', () => {
+test('bancada exige governança, usa API real, sem estado local setStopped e sem link concorrente na barra lateral', () => {
   assert.equal(existsSync(join(appRoot, 'components/bench-modal.tsx')), false, 'BenchModal must be removed');
 
   const shellSrc = readFileSync(join(appRoot, 'components/shell.tsx'), 'utf8');
-  assert.match(shellSrc, /\['\/bancada',\s*'Bancada Arkhe',\s*PanelsTopLeft,\s*true\]/, '/bancada must be ownerOnly in Shell');
+  assert.match(
+    shellSrc,
+    /\['\/desenvolvimento',\s*'Desenvolvimento Arkhe',\s*Sparkles,\s*true\]/,
+    '/desenvolvimento must be ownerOnly in Shell',
+  );
+  assert.match(
+    shellSrc,
+    /\['\/avaliacoes',\s*'Avaliações de capacidade',\s*Fingerprint,\s*true\]/,
+    '/avaliacoes must be ownerOnly in Shell',
+  );
+  assert.equal(
+    /\['\/bancada',/.test(shellSrc),
+    false,
+    '/bancada must be removed from primary sidebar navigation in Shell',
+  );
 
   const benchPage = readFileSync(join(appRoot, 'app/bancada/page.tsx'), 'utf8');
   const layerPage = readFileSync(join(appRoot, 'app/bancada/[camada]/page.tsx'), 'utf8');
+  const devPage = readFileSync(join(appRoot, 'app/desenvolvimento/page.tsx'), 'utf8');
   const benchResult = readFileSync(join(appRoot, 'components/bench-result.tsx'), 'utf8');
 
   assert.equal(benchResult.includes("'pass'"), false, 'bench-result.tsx must not define a pass tone');
-  for (const forbidden of ['opencode.ai', 'cursor.com', 'learn.chatgpt.com', 'BenchModal', 'Ver função', 'Abrir função']) {
+  for (const forbidden of [
+    'opencode.ai',
+    'cursor.com',
+    'learn.chatgpt.com',
+    'BenchModal',
+    'Ver função',
+    'Abrir função',
+    'setStopped',
+  ]) {
     assert.equal(benchPage.includes(forbidden), false, `/bancada must not contain ${forbidden}`);
     assert.equal(layerPage.includes(forbidden), false, `/bancada/[camada] must not contain ${forbidden}`);
   }
+  assert.equal(benchPage.includes('<form'), false, '/bancada must not render a duplicate proposal form');
+  assert.equal(benchPage.includes('submitProposal'), false, '/bancada must not include submitProposal');
   assert.match(benchPage, /api<DevelopmentOverview>\('development'\)/);
-  assert.match(benchPage, /api<DevelopmentRun>\('development\/runs',\s*payload\)/);
+  assert.match(benchPage, /development\/runs\/\$\{runId\}\/halt/);
+  assert.match(layerPage, /development\/runs\/\$\{runId\}\/halt/);
   assert.match(benchPage, /'\/preview'/);
+  assert.match(benchPage, /\/desenvolvimento\?run=/);
+  assert.match(benchPage, /Limites fora deste caminho/);
+  assert.match(devPage, /\/bancada\?run=/);
   assert.match(benchPage, /user\.data\?\.role === 'owner'/);
   assert.match(layerPage, /user\.data\?\.role === 'owner'/);
 });
