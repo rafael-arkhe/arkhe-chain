@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, ElementRef, inject, signal } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
 import { PipelineService } from '../services/pipeline.service';
 
@@ -28,12 +28,22 @@ import { PipelineService } from '../services/pipeline.service';
       </div>
 
       <!-- Stage Buttons Navigation -->
-      <div class="grid grid-cols-2 md:grid-cols-6 gap-2 text-xs font-mono">
+      <div
+        role="tablist"
+        aria-label="Etapas do pipeline Arkhe"
+        class="grid grid-cols-2 md:grid-cols-6 gap-2 text-xs font-mono"
+      >
         <!-- Stage 1: MusicBrainz -->
         <button
           type="button"
+          role="tab"
+          id="pipeline-stage-tab-1"
+          aria-controls="pipeline-stage-panel"
+          [attr.aria-selected]="selectedStage() === 1 ? 'true' : 'false'"
+          [attr.tabindex]="selectedStage() === 1 ? 0 : -1"
           (click)="selectedStage.set(1)"
-          class="p-3 rounded-xl border text-left transition flex flex-col justify-between"
+          (keydown)="onStageKeydown($event, 1)"
+          class="p-3 rounded-xl border text-left transition flex flex-col justify-between focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)]"
           [class]="selectedStage() === 1 ? 'border-amber-500/60 bg-amber-500/10 text-white' : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700'"
         >
           <div class="flex items-center justify-between">
@@ -47,8 +57,14 @@ import { PipelineService } from '../services/pipeline.service';
         <!-- Stage 2: Deezer -->
         <button
           type="button"
+          role="tab"
+          id="pipeline-stage-tab-2"
+          aria-controls="pipeline-stage-panel"
+          [attr.aria-selected]="selectedStage() === 2 ? 'true' : 'false'"
+          [attr.tabindex]="selectedStage() === 2 ? 0 : -1"
           (click)="selectedStage.set(2)"
-          class="p-3 rounded-xl border text-left transition flex flex-col justify-between"
+          (keydown)="onStageKeydown($event, 2)"
+          class="p-3 rounded-xl border text-left transition flex flex-col justify-between focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)]"
           [class]="selectedStage() === 2 ? 'border-amber-500/60 bg-amber-500/10 text-white' : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700'"
         >
           <div class="flex items-center justify-between">
@@ -62,8 +78,14 @@ import { PipelineService } from '../services/pipeline.service';
         <!-- Stage 3: AcoustID Gate -->
         <button
           type="button"
+          role="tab"
+          id="pipeline-stage-tab-3"
+          aria-controls="pipeline-stage-panel"
+          [attr.aria-selected]="selectedStage() === 3 ? 'true' : 'false'"
+          [attr.tabindex]="selectedStage() === 3 ? 0 : -1"
           (click)="selectedStage.set(3)"
-          class="p-3 rounded-xl border text-left transition flex flex-col justify-between"
+          (keydown)="onStageKeydown($event, 3)"
+          class="p-3 rounded-xl border text-left transition flex flex-col justify-between focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)]"
           [class]="selectedStage() === 3 ? 'border-amber-500/60 bg-amber-500/10 text-white' : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700'"
         >
           <div class="flex items-center justify-between">
@@ -77,8 +99,14 @@ import { PipelineService } from '../services/pipeline.service';
         <!-- Stage 4: ACRCloud -->
         <button
           type="button"
+          role="tab"
+          id="pipeline-stage-tab-4"
+          aria-controls="pipeline-stage-panel"
+          [attr.aria-selected]="selectedStage() === 4 ? 'true' : 'false'"
+          [attr.tabindex]="selectedStage() === 4 ? 0 : -1"
           (click)="selectedStage.set(4)"
-          class="p-3 rounded-xl border text-left transition flex flex-col justify-between"
+          (keydown)="onStageKeydown($event, 4)"
+          class="p-3 rounded-xl border text-left transition flex flex-col justify-between focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)]"
           [class]="selectedStage() === 4 ? 'border-amber-500/60 bg-amber-500/10 text-white' : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700'"
         >
           <div class="flex items-center justify-between">
@@ -92,8 +120,14 @@ import { PipelineService } from '../services/pipeline.service';
         <!-- Stage 4b: CLAP -->
         <button
           type="button"
+          role="tab"
+          id="pipeline-stage-tab-45"
+          aria-controls="pipeline-stage-panel"
+          [attr.aria-selected]="selectedStage() === 45 ? 'true' : 'false'"
+          [attr.tabindex]="selectedStage() === 45 ? 0 : -1"
           (click)="selectedStage.set(45)"
-          class="p-3 rounded-xl border text-left transition flex flex-col justify-between"
+          (keydown)="onStageKeydown($event, 45)"
+          class="p-3 rounded-xl border text-left transition flex flex-col justify-between focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)]"
           [class]="selectedStage() === 45 ? 'border-amber-500/60 bg-amber-500/10 text-white' : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700'"
         >
           <div class="flex items-center justify-between">
@@ -109,8 +143,14 @@ import { PipelineService } from '../services/pipeline.service';
         <!-- Stage 5: Melodic -->
         <button
           type="button"
+          role="tab"
+          id="pipeline-stage-tab-5"
+          aria-controls="pipeline-stage-panel"
+          [attr.aria-selected]="selectedStage() === 5 ? 'true' : 'false'"
+          [attr.tabindex]="selectedStage() === 5 ? 0 : -1"
           (click)="selectedStage.set(5)"
-          class="p-3 rounded-xl border text-left transition flex flex-col justify-between"
+          (keydown)="onStageKeydown($event, 5)"
+          class="p-3 rounded-xl border text-left transition flex flex-col justify-between focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)]"
           [class]="selectedStage() === 5 ? 'border-amber-500/60 bg-amber-500/10 text-white' : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700'"
         >
           <div class="flex items-center justify-between">
@@ -123,7 +163,12 @@ import { PipelineService } from '../services/pipeline.service';
       </div>
 
       <!-- Stage Detailed Drawer / Card -->
-      <div class="p-4 rounded-xl bg-slate-950/90 border border-slate-800 text-xs text-slate-300">
+      <div
+        id="pipeline-stage-panel"
+        role="tabpanel"
+        [attr.aria-labelledby]="'pipeline-stage-tab-' + selectedStage()"
+        class="p-4 rounded-xl bg-slate-950/90 border border-slate-800 text-xs text-slate-300"
+      >
         @switch (selectedStage()) {
           @case (1) {
             <div class="space-y-3">
@@ -361,8 +406,43 @@ import { PipelineService } from '../services/pipeline.service';
   `,
 })
 export class PipelineStepper {
+  private readonly elementRef = inject<ElementRef<HTMLElement>>(ElementRef);
   readonly pipeline = inject(PipelineService);
+  readonly stageOrder = [1, 2, 3, 4, 45, 5] as const;
   readonly selectedStage = signal<number>(5);
+
+  onStageKeydown(event: KeyboardEvent, currentStage: number): void {
+    const currentIndex = this.stageOrder.indexOf(currentStage as (typeof this.stageOrder)[number]);
+    if (currentIndex === -1) {
+      return;
+    }
+
+    let nextIndex: number | null = null;
+    switch (event.key) {
+      case 'ArrowRight':
+        nextIndex = (currentIndex + 1) % this.stageOrder.length;
+        break;
+      case 'ArrowLeft':
+        nextIndex = (currentIndex - 1 + this.stageOrder.length) % this.stageOrder.length;
+        break;
+      case 'Home':
+        nextIndex = 0;
+        break;
+      case 'End':
+        nextIndex = this.stageOrder.length - 1;
+        break;
+      default:
+        return;
+    }
+
+    event.preventDefault();
+    const nextStage = this.stageOrder[nextIndex];
+    this.selectedStage.set(nextStage);
+    const nextTab = this.elementRef.nativeElement.querySelector<HTMLButtonElement>(
+      `#pipeline-stage-tab-${nextStage}`
+    );
+    nextTab?.focus();
+  }
 
   targetA() {
     return this.pipeline.activeTargetA();
