@@ -1,5 +1,9 @@
 use arkhe_core::Digest32;
 pub use arkhe_crypto::ProposalScope;
+use arkhe_rsi_verifier::{
+    RsiEvidenceBundle, RsiEvidenceVerifier, RsiVerifierError, SignedRsiEvidenceEnvelope,
+    WindingAccumulatorState,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +168,42 @@ impl SelfImprovementProposal {
     /// Returns `true` iff `self.proposal_id` matches the canonical hash of the proposal fields.
     pub fn verify_id(&self) -> bool {
         self.proposal_id == self.compute_id()
+    }
+
+    /// Verifica um envelope RSI assinado via [`RsiEvidenceVerifier`] e valida que o
+    /// `accumulator_hash()` final corresponde a `self.eval_verdict_hash`.
+    pub fn verify_rsi_evidence(
+        &self,
+        verifier: &dyn RsiEvidenceVerifier,
+        envelope: &SignedRsiEvidenceEnvelope,
+    ) -> Result<WindingAccumulatorState, RsiVerifierError> {
+        let acc = verifier.verify_envelope(envelope)?;
+        let expected = acc.accumulator_hash();
+        if self.eval_verdict_hash != expected {
+            return Err(RsiVerifierError::EvalVerdictHashMismatch {
+                expected,
+                actual: self.eval_verdict_hash,
+            });
+        }
+        Ok(acc)
+    }
+
+    /// Verifica um pacote RSI v2 via [`RsiEvidenceVerifier`] e valida que o
+    /// `accumulator_hash()` final corresponde a `self.eval_verdict_hash`.
+    pub fn verify_rsi_bundle(
+        &self,
+        verifier: &dyn RsiEvidenceVerifier,
+        bundle: &RsiEvidenceBundle,
+    ) -> Result<WindingAccumulatorState, RsiVerifierError> {
+        let acc = verifier.verify_bundle(bundle)?;
+        let expected = acc.accumulator_hash();
+        if self.eval_verdict_hash != expected {
+            return Err(RsiVerifierError::EvalVerdictHashMismatch {
+                expected,
+                actual: self.eval_verdict_hash,
+            });
+        }
+        Ok(acc)
     }
 }
 

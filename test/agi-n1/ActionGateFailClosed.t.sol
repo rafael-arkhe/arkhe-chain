@@ -38,6 +38,14 @@ contract RevertingSafetyPlaneFailClosed is ISafetyPlane {
         revert("SAFETY_PLANE_UNAVAILABLE");
     }
 
+    function strictConsentRegistry() external pure override returns (bool) {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function prohibitedPiiScopes(bytes32) external pure override returns (bool) {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
     function evaluateCompliance(bytes32, bytes32, bytes32, bytes calldata, ComplianceContext calldata)
         external
         pure
