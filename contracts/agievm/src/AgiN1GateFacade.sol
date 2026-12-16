@@ -624,6 +624,11 @@ contract AgiN1GateFacade {
             pinnedModelId: pinnedModelId
         });
 
+        if (decisionCode == ReasonCodes.APPROVED && safetyApproved) {
+            _sealedReceiptExists[receiptHash] = true;
+            _sealedReceipts[receiptHash] = receipt;
+        }
+
         // O evento AgiN1ReceiptSealed depende do resultado da avaliação fail-closed G1 -> G2 -> G3 -> G4.
         // forge-lint: disable-next-line(reentrancy-events)
         emit AgiN1ReceiptSealed(
