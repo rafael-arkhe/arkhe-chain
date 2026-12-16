@@ -560,30 +560,6 @@ async fn retention(
     })))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProposedWork {
-    pub intent: WorkIntent,
-    #[serde(default)]
-    pub worker_record: Option<WorkerExecutionRecord>,
-    #[serde(default)]
-    pub telemetry: Option<TelemetryInput>,
-    #[serde(default)]
-    pub telemetry_attestation: Option<SignedHostTelemetryBundle>,
-    #[serde(default)]
-    pub review_decision: Option<ReviewDecision>,
-    #[serde(default)]
-    pub human_review: Option<HumanReviewEvidence>,
-    #[serde(default)]
-    pub required_channels: Vec<String>,
-    #[serde(default)]
-    pub payload: Option<Value>,
-    #[serde(default)]
-    pub closed_mandate_hex: Option<String>,
-    #[serde(default)]
-    pub authenticated_nonce_hex: Option<String>,
-}
-
 fn to_bridge_telemetry(input: arkhe_runtime_client::TelemetryInput) -> TelemetryInput {
     TelemetryInput {
         cpu_usage: input.cpu_usage,
