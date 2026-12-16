@@ -66,6 +66,7 @@ pub const STATUS_REJECTED_DELTA_NORM_VIOLATION: u8 = 8;
 pub const STATUS_REJECTED_BUDGET_EXHAUSTED: u8 = 9;
 pub const STATUS_REJECTED_CATASTROPHIC_FORGETTING_RISK: u8 = 10;
 pub const STATUS_REJECTED_CUMULATIVE_BUDGET_EXCEEDED: u8 = 11;
+pub const STATUS_REJECTED_NO_MANDATE: u8 = 12;
 
 pub const DEFAULT_ALLOWED_SCOPES: &[&str] = &[
     "lifelong_projector.encoder",
@@ -103,8 +104,27 @@ pub fn status_name(code: u8) -> &'static str {
         STATUS_REJECTED_BUDGET_EXHAUSTED => "REJECTED_BUDGET_EXHAUSTED",
         STATUS_REJECTED_CATASTROPHIC_FORGETTING_RISK => "REJECTED_CATASTROPHIC_FORGETTING_RISK",
         STATUS_REJECTED_CUMULATIVE_BUDGET_EXCEEDED => "REJECTED_CUMULATIVE_BUDGET_EXCEEDED",
+        STATUS_REJECTED_NO_MANDATE => "REJECTED_NO_MANDATE",
         _ => "REJECTED_UNKNOWN",
     }
+}
+
+/// Verifica se o mandato conjunto DAODAO + Agents DAO está ativo, não revogado,
+/// não consumido e não expirado no timestamp `now_ts` (fail-closed).
+pub fn is_dual_dao_mandate_valid(
+    daodao_approved: bool,
+    agents_dao_approved: bool,
+    revoked: bool,
+    consumed: bool,
+    expires_at: u64,
+    now_ts: u64,
+) -> bool {
+    daodao_approved
+        && agents_dao_approved
+        && !revoked
+        && !consumed
+        && expires_at > 0
+        && now_ts < expires_at
 }
 
 /// Raiz quadrada inteira exata (`floor(sqrt(n))`) sem ponto flutuante e sem divisão `u128`.

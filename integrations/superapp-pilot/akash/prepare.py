@@ -13,7 +13,7 @@ import yaml
 ROOT = Path(__file__).resolve().parent
 PILOT = ROOT.parent
 snapshot = json.loads((ROOT / "resource-query.json").read_text())
-stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%S%fZ")
 out = ROOT / ("prepared-" + stamp)
 out.mkdir()
 exporter = (
