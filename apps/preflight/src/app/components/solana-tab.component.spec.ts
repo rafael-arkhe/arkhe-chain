@@ -126,4 +126,129 @@ describe('SolanaTabComponent', () => {
       'polite'
     );
   });
+
+  it('renders Rule I4 FAIL with PENDENTE on I5-I7 when signatureValid is false, CONSULTANDO while fetching, and wallet error alert banner', () => {
+    const fixture = TestBed.createComponent(SolanaTabComponent);
+    fixture.componentRef.setInput('rpcLatencyMs', 42);
+    fixture.componentRef.setInput('availableClusters', Object.values(SOLANA_CLUSTERS));
+    fixture.componentRef.setInput('solanaCluster', 'devnet');
+    fixture.componentRef.setInput('solanaWallet', {
+      connected: true,
+      connecting: false,
+      publicKey: '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin',
+      balanceLamports: 0,
+      balanceSol: 0,
+      providerType: 'ephemeral',
+      walletName: 'Carteira Efêmera Devnet',
+      cluster: 'devnet',
+      lastUpdated: null,
+      error: 'Saldo indisponível no RPC Devnet.',
+    });
+    fixture.componentRef.setInput('anchorProgress', {
+      active: false,
+      step: 'idle',
+      stepMessage: '',
+      txSignature: null,
+      commitmentBase58: null,
+      memoPayload: null,
+      slot: null,
+      blockTime: null,
+      error: null,
+    });
+    fixture.componentRef.setInput('currentLedger', scenario.ledger);
+    fixture.componentRef.setInput('inspectSearchSignature', 'not-base58-0OIl');
+    fixture.componentRef.setInput('isInspectingTx', false);
+    fixture.componentRef.setInput('inspectedTx', {
+      signature: 'not-base58-0OIl',
+      signatureValid: false,
+      signatureByteLength: null,
+      signatureError: 'Caractere Base58 inválido: "0".',
+      cluster: 'devnet',
+      found: false,
+      fetching: false,
+      error: 'Caractere Base58 inválido: "0".',
+      slot: null,
+      blockTime: null,
+      blockTimeIso: null,
+      confirmationStatus: null,
+      feeLamports: null,
+      feeSol: null,
+      err: null,
+      extractedMemos: [],
+      matchedArkheMemo: null,
+      extractedCommitment: null,
+      expectedCommitment: null,
+      commitmentMatches: false,
+      blockTimeCompliesWithGeneratedAt: false,
+      driftSeconds: null,
+      driftFormatted: '—',
+      programLogs: [],
+      rawResult: null,
+    });
+    fixture.detectChanges();
+
+    const retrySpy = vi.fn();
+    const dismissSpy = vi.fn();
+    fixture.componentInstance.retryWalletBalance.subscribe(retrySpy);
+    fixture.componentInstance.dismissWalletError.subscribe(dismissSpy);
+
+    const el = fixture.nativeElement as HTMLElement;
+
+    // Inline wallet error alert banner with retry and dismiss actions
+    const walletBanner = el.querySelector('[data-testid="solana-wallet-error-banner"]');
+    expect(walletBanner).toBeTruthy();
+    expect(walletBanner?.getAttribute('role')).toBe('alert');
+    expect(walletBanner?.textContent).toContain('Saldo indisponível no RPC Devnet.');
+
+    (el.querySelector('[data-testid="solana-wallet-retry-btn"]') as HTMLButtonElement).click();
+    (el.querySelector('[data-testid="solana-wallet-dismiss-error-btn"]') as HTMLButtonElement).click();
+    expect(retrySpy).toHaveBeenCalledTimes(1);
+    expect(dismissSpy).toHaveBeenCalledTimes(1);
+
+    // Rule I4 renders FAIL and I5-I7 render PENDENTE (never FAIL) when signatureValid is false
+    expect(el.querySelector('[data-testid="solana-rule-i4-badge"]')?.textContent?.trim()).toBe('FAIL');
+    expect(el.querySelector('[data-testid="solana-rule-i4"]')?.textContent).toContain('Caractere Base58 inválido');
+    expect(el.querySelector('[data-testid="solana-rule-i5-badge"]')?.textContent?.trim()).toBe('PENDENTE');
+    expect(el.querySelector('[data-testid="solana-rule-i6-badge"]')?.textContent?.trim()).toBe('PENDENTE');
+    expect(el.querySelector('[data-testid="solana-rule-i7-badge"]')?.textContent?.trim()).toBe('PENDENTE');
+    expect(fixture.componentInstance.inspectionStatusAnnouncement()).toContain('I4 FAIL');
+
+    // While fetching a valid signature, Rule I4 is PASS and I5-I7 render CONSULTANDO instead of FAIL
+    fixture.componentRef.setInput('inspectedTx', {
+      signature: 'qyNxwU2g7rN3dQFtu4GaPgztnyscXn5FQrxX5rb2VLcPZ23vgdNxXDpFA6m2dxNFZFUAXrLtH7oBphaY7YCBUkp',
+      signatureValid: true,
+      signatureByteLength: 64,
+      signatureError: null,
+      cluster: 'devnet',
+      found: false,
+      fetching: true,
+      error: null,
+      slot: null,
+      blockTime: null,
+      blockTimeIso: null,
+      confirmationStatus: null,
+      feeLamports: null,
+      feeSol: null,
+      err: null,
+      extractedMemos: [],
+      matchedArkheMemo: null,
+      extractedCommitment: null,
+      expectedCommitment: null,
+      commitmentMatches: false,
+      blockTimeCompliesWithGeneratedAt: false,
+      driftSeconds: null,
+      driftFormatted: '—',
+      programLogs: [],
+      rawResult: null,
+    });
+    fixture.detectChanges();
+
+    expect(el.querySelector('[data-testid="solana-rule-i4-badge"]')?.textContent?.trim()).toBe('PASS');
+    expect(el.querySelector('[data-testid="solana-rule-i5-badge"]')?.textContent?.trim()).toBe('CONSULTANDO');
+    expect(el.querySelector('[data-testid="solana-rule-i6-badge"]')?.textContent?.trim()).toBe('CONSULTANDO');
+    expect(el.querySelector('[data-testid="solana-rule-i7-badge"]')?.textContent?.trim()).toBe('CONSULTANDO');
+    expect(el.querySelector('[data-testid="solana-rule-i5-badge"]')?.textContent).not.toContain('FAIL');
+    expect(el.querySelector('[data-testid="solana-rule-i6-badge"]')?.textContent).not.toContain('FAIL');
+    expect(el.querySelector('[data-testid="solana-rule-i7-badge"]')?.textContent).not.toContain('FAIL');
+  });
 });

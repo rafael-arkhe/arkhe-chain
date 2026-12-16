@@ -2,6 +2,7 @@ import {LiveAnnouncer} from '@angular/cdk/a11y';
 import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
 import {providePreflightIcons} from '../icons/preflight-icons';
+import {C2paInspectionStore} from '../services/c2pa-inspection.store';
 import {C2paProvenanceStore} from '../services/c2pa-provenance.store';
 import {buildSampleScenarios} from '../services/sample-ledgers';
 import {PreflightVerificationReport} from '../models/arkhe.types';
@@ -43,7 +44,7 @@ describe('CockpitTabComponent', () => {
     fixture.componentRef.setInput('scenarios', scenarios);
     fixture.componentRef.setInput('selectedScenarioId', scenarios[0].id);
     fixture.componentRef.setInput('appVersion', '23');
-    fixture.componentRef.setInput('filteredChecksCount', 15);
+    fixture.componentRef.setInput('totalChecksCount', 15);
     fixture.componentRef.setInput('passCount', 15);
     fixture.componentRef.setInput('failCount', 0);
     fixture.componentRef.setInput('warnCount', 0);
@@ -64,6 +65,7 @@ describe('CockpitTabComponent', () => {
     const el = fixture.nativeElement as HTMLElement;
     expect(el.textContent).toContain('Aprovado para Release');
     expect(el.textContent).toContain('defesas criptográficas da v23');
+    expect(el.querySelector('[data-testid="cockpit-total-checks"]')?.textContent?.trim()).toBe('15');
 
     // Dropzone default Portuguese aria-label and border contrast
     const dropzone = el.querySelector('[data-testid="landing-intake-dropzone"]');
@@ -147,7 +149,7 @@ describe('CockpitTabComponent', () => {
     fixture.componentRef.setInput('scenarios', scenarios);
     fixture.componentRef.setInput('selectedScenarioId', scenarios[0].id);
     fixture.componentRef.setInput('appVersion', '23');
-    fixture.componentRef.setInput('filteredChecksCount', 15);
+    fixture.componentRef.setInput('totalChecksCount', 15);
     fixture.componentRef.setInput('passCount', 15);
     fixture.componentRef.setInput('failCount', 0);
     fixture.componentRef.setInput('warnCount', 0);
@@ -199,7 +201,7 @@ describe('CockpitTabComponent', () => {
     fixture.componentRef.setInput('scenarios', scenarios);
     fixture.componentRef.setInput('selectedScenarioId', scenarios[0].id);
     fixture.componentRef.setInput('appVersion', '23');
-    fixture.componentRef.setInput('filteredChecksCount', 15);
+    fixture.componentRef.setInput('totalChecksCount', 15);
     fixture.componentRef.setInput('passCount', 15);
     fixture.componentRef.setInput('failCount', 0);
     fixture.componentRef.setInput('warnCount', 0);

@@ -1,6 +1,7 @@
 import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
 import {App} from './app';
+import {providePreflightIcons} from './icons/preflight-icons';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
 import {sha256Sync} from './services/crypto-utils';
 import {PreflightVerificationReport} from './models/arkhe.types';
@@ -1267,5 +1268,82 @@ describe('App (Arkhe Preflight Studio)', () => {
     expect(app.dropzoneError()).toBeNull();
     expect(app.c2paBManifestDetail()?.certificate.status).toBe('untrusted_self_signed');
     expect(app.c2paBManifestDetail()?.certificate.issuer).toContain('Unknown Self-Signed Authority');
+  });
+
+  it('keeps unfiltered Total de Verificações and Matriz I1-I15b ratio when matrixFilter is fail', async () => {
+    await TestBed.configureTestingModule({
+      imports: [App],
+      providers: [providePreflightIcons()],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+    fixture.detectChanges();
+
+    const unfilteredTotal = app.verificationReport()!.checks.length;
+    expect(unfilteredTotal).toBeGreaterThan(0);
+    expect(app.totalChecksCount()).toBe(unfilteredTotal);
+
+    // Filter matrix to 'fail' (0 rows in valid-release scenario) and add search text
+    app.matrixFilter.set('fail');
+    app.matrixSearchQuery.set('nonexistent-rule');
+    fixture.detectChanges();
+
+    expect(app.filteredChecks().length).toBe(0);
+    expect(app.totalChecksCount()).toBe(unfilteredTotal);
+
+    const el = fixture.nativeElement as HTMLElement;
+    expect(el.querySelector('[data-testid="cockpit-total-checks"]')?.textContent?.trim()).toBe(
+      String(unfilteredTotal)
+    );
+    expect(el.querySelector('[data-testid="subtab-matrix-ratio"]')?.textContent?.trim()).toBe(
+      `${app.passCount()}/${unfilteredTotal}`
+    );
+  });
+
+  it('renders role="alert" toast with svgIcon="error" on connectPhantomOrSolflare and executeAnchorToSolana errors', async () => {
+    await TestBed.configureTestingModule({
+      imports: [App],
+      providers: [providePreflightIcons()],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+
+    vi.spyOn(app.solanaService, 'connectInjectedWallet').mockRejectedValueOnce(
+      new Error('Nenhuma carteira Phantom ou Solflare encontrada.')
+    );
+    await app.connectPhantomOrSolflare();
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    let toast = el.querySelector('[data-testid="global-toast"]');
+    expect(toast).toBeTruthy();
+    expect(toast?.getAttribute('role')).toBe('alert');
+    expect(toast?.getAttribute('aria-live')).toBe('assertive');
+    expect(toast?.textContent).toContain('Nenhuma carteira Phantom ou Solflare encontrada.');
+    expect(toast?.querySelector('mat-icon')?.getAttribute('data-mat-icon-name')).toBe('error');
+    expect(toast?.querySelector('mat-icon')?.getAttribute('data-mat-icon-name')).not.toBe('check_circle');
+
+    vi.spyOn(app.solanaService, 'anchorToSolana').mockRejectedValueOnce(
+      new Error('Saldo insuficiente para ancoragem.')
+    );
+    await app.executeAnchorToSolana();
+    fixture.detectChanges();
+
+    toast = el.querySelector('[data-testid="global-toast"]');
+    expect(toast).toBeTruthy();
+    expect(toast?.getAttribute('role')).toBe('alert');
+    expect(toast?.getAttribute('aria-live')).toBe('assertive');
+    expect(toast?.textContent).toContain('Saldo insuficiente para ancoragem.');
+    expect(toast?.querySelector('mat-icon')?.getAttribute('data-mat-icon-name')).toBe('error');
   });
 });
