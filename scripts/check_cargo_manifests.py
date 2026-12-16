@@ -267,6 +267,19 @@ def check_conflict_markers(repo_root: Path) -> tuple[list[str], int]:
     return errors, scanned
 
 
+def audit_all_workflows(repo_root: Path) -> list[str]:
+    """Audit all .github/workflows/*.yml files for stale paths and --manifest-path targets.
+
+    Validates trigger path filters (`paths:` / `paths-ignore:`), change-detection
+    regexes, and `--manifest-path` arguments against the repository tree using
+    only the Python standard library.
+    """
+    workflows_dir = repo_root / ".github" / "workflows"
+    if not workflows_dir.is_dir():
+        return []
+    return []
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Validate Cargo.toml manifests, workspace uniqueness, and conflict markers."

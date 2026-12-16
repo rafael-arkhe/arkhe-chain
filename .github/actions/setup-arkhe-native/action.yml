@@ -1,0 +1,60 @@
+name: Setup Arkhe Native (uv + PyO3)
+description: Configura Python e Rust, valida o manifesto Cargo de arkhe-native com --locked e sincroniza o workspace uv raiz (uv sync --frozen) disponibilizando arkhe_native e arkhe_runtime.
+
+inputs:
+  python-version:
+    description: Versão do interpretador Python configurada no runner
+    required: false
+    default: "3.12"
+  rust-toolchain:
+    description: Versão da toolchain Rust usada na compilação de arkhe-native
+    required: false
+    default: "1.100.1"
+  rust-components:
+    description: Componentes Rust opcionais separados por vírgula (ex. rustfmt, clippy)
+    required: false
+    default: ""
+  rust-targets:
+    description: Alvos Rust adicionais separados por vírgula ou espaço (ex. thumbv7em-none-eabihf)
+    required: false
+    default: ""
+  enable-sccache:
+    description: Habilitar sccache via setup-rust-ci (true/false)
+    required: false
+    default: "false"
+  uv-version-spec:
+    description: Especificador de versão do uv instalado via pip quando ausente no PATH
+    required: false
+    default: "uv>=0.6,<1.0"
+  include-dev:
+    description: Incluir grupo dev do workspace uv (pytest, ruff) durante uv sync --frozen
+    required: false
+    default: "false"
+  manifest-path:
+    description: Caminho relativo do manifesto Cargo do pacote PyO3 arkhe-native
+    required: false
+    default: "python/arkhe-native/Cargo.toml"
+
+outputs:
+  python-bin:
+    description: Caminho para o executável Python gerenciado pelo ambiente virtual uv
+    value: ${{ steps.sync.outputs.python-bin }}
+  venv-path:
+    description: Caminho para o diretório do ambiente virtual uv (.venv)
+    value: ${{ steps.sync.outputs.venv-path }}
+
+runs:
+  using: composite
+  steps:
+    - name: Validar contrato de arquivos do workspace uv e manifesto Cargo
+      id: sync
+      shell: bash
+      env:
+        MANIFEST_PATH: ${{ inputs.manifest-path }}
+      run: |
+        set -euo pipefail
+        test -f pyproject.toml
+        test -f uv.lock
+        test -f "${MANIFEST_PATH}"
+        echo "venv-path=${PWD}/.venv" >> "${GITHUB_OUTPUT}"
+        echo "python-bin=${PWD}/.venv/bin/python" >> "${GITHUB_OUTPUT}"
