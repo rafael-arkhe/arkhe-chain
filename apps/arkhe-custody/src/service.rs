@@ -560,12 +560,7 @@ impl CustodyAppState {
     }
 }
 
-#[derive(Serialize)]
-struct ErrorBody {
-    error: String,
-}
-
-fn error_response(err: CustodyError) -> Response {
+fn error_response(err: CustodyError, locale: arkhe_l10n::Locale) -> Response {
     let status = match &err {
         CustodyError::InvalidRequest(_) | CustodyError::SnapshotCheckpoint(_) => {
             StatusCode::BAD_REQUEST
@@ -579,13 +574,25 @@ fn error_response(err: CustodyError) -> Response {
         | CustodyError::Bitcoin(_)
         | CustodyError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
     };
-    (
+    arkhe_http_error::HttpApiError::with_args(
         status,
-        Json(ErrorBody {
-            error: err.to_string(),
-        }),
+        locale,
+        err.error_code(),
+        err.l10n_key(),
+        &[("detail", err.detail())],
     )
-        .into_response()
+    .into_response()
+}
+
+fn unauthorized_response(locale: arkhe_l10n::Locale) -> Response {
+    arkhe_http_error::HttpApiError::new(
+        StatusCode::UNAUTHORIZED,
+        locale,
+        "UNAUTHORIZED",
+        "http.error.CUSTODY_UNAUTHORIZED",
+    )
+    .with_header("www-authenticate", "Bearer")
+    .into_response()
 }
 
 /// Builds an `arkhe-health` registry probing PostgreSQL, KMS, RFC 3161 TSA, and draining state.
@@ -639,14 +646,22 @@ pub fn build_router(state: Arc<CustodyAppState>) -> Router {
     build_router_with_health(state, health_registry)
 }
 
-fn extract_tenant_header(headers: &HeaderMap) -> Result<String, CustodyError> {
+fn extract_tenant_header(headers: &HeaderMap, locale: arkhe_l10n::Locale) -> Result<String, Response> {
     headers
         .get("x-tenant-id")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(ToOwned::to_owned)
-        .ok_or_else(|| CustodyError::InvalidRequest("missing or empty x-tenant-id header".into()))
+        .ok_or_else(|| {
+            arkhe_http_error::HttpApiError::new(
+                StatusCode::BAD_REQUEST,
+                locale,
+                "CUSTODY_INVALID_REQUEST",
+                "http.error.CUSTODY_MISSING_TENANT_HEADER",
+            )
+            .into_response()
+        })
 }
 
 async fn commit_handler(
@@ -654,14 +669,9 @@ async fn commit_handler(
     headers: HeaderMap,
     Json(req): Json<CustodyCommitRequest>,
 ) -> Response {
+    let locale = arkhe_http_error::resolve_locale(&headers);
     if !state.authorize(&headers) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorBody {
-                error: "unauthorized".into(),
-            }),
-        )
-            .into_response();
+        return unauthorized_response(locale);
     }
     if let Some(header_val) = headers.get("x-tenant-id") {
         let Some(header_tenant) = header_val
@@ -670,14 +680,22 @@ async fn commit_handler(
             .map(str::trim)
             .filter(|v| !v.is_empty())
         else {
-            return error_response(CustodyError::InvalidRequest(
-                "invalid x-tenant-id header".into(),
-            ));
+            return arkhe_http_error::HttpApiError::new(
+                StatusCode::BAD_REQUEST,
+                locale,
+                "CUSTODY_INVALID_REQUEST",
+                "http.error.CUSTODY_INVALID_TENANT_HEADER",
+            )
+            .into_response();
         };
         if header_tenant != req.snapshot_checkpoint.tenant_id {
-            return error_response(CustodyError::InvalidRequest(
-                "x-tenant-id header does not match snapshot_checkpoint.tenant_id".into(),
-            ));
+            return arkhe_http_error::HttpApiError::new(
+                StatusCode::BAD_REQUEST,
+                locale,
+                "CUSTODY_INVALID_REQUEST",
+                "http.error.CUSTODY_TENANT_MISMATCH",
+            )
+            .into_response();
         }
     }
     match state.service.commit(req).await {
@@ -685,7 +703,7 @@ async fn commit_handler(
             let receipt = CustodyCommitResponse::from(&bundle);
             (StatusCode::CREATED, Json(receipt)).into_response()
         }
-        Err(err) => error_response(err),
+        Err(err) => error_response(err, locale),
     }
 }
 
@@ -694,23 +712,18 @@ async fn get_proof_handler(
     headers: HeaderMap,
     Path(receipt_id): Path<String>,
 ) -> Response {
+    let locale = arkhe_http_error::resolve_locale(&headers);
     if !state.authorize(&headers) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorBody {
-                error: "unauthorized".into(),
-            }),
-        )
-            .into_response();
+        return unauthorized_response(locale);
     }
-    let tenant_id = match extract_tenant_header(&headers) {
+    let tenant_id = match extract_tenant_header(&headers, locale) {
         Ok(t) => t,
-        Err(err) => return error_response(err),
+        Err(resp) => return resp,
     };
     match state.service.get_proof(&tenant_id, &receipt_id).await {
         Ok(Some(bundle)) => (StatusCode::OK, Json(bundle)).into_response(),
-        Ok(None) => error_response(CustodyError::NotFound(receipt_id)),
-        Err(err) => error_response(err),
+        Ok(None) => error_response(CustodyError::NotFound(receipt_id), locale),
+        Err(err) => error_response(err, locale),
     }
 }
 
@@ -719,21 +732,169 @@ async fn anchor_proof_handler(
     headers: HeaderMap,
     Path(receipt_id): Path<String>,
 ) -> Response {
+    let locale = arkhe_http_error::resolve_locale(&headers);
     if !state.authorize(&headers) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorBody {
-                error: "unauthorized".into(),
-            }),
-        )
-            .into_response();
+        return unauthorized_response(locale);
     }
-    let tenant_id = match extract_tenant_header(&headers) {
+    let tenant_id = match extract_tenant_header(&headers, locale) {
         Ok(t) => t,
-        Err(err) => return error_response(err),
+        Err(resp) => return resp,
     };
     match state.service.anchor_existing(&tenant_id, &receipt_id).await {
         Ok(bundle) => (StatusCode::OK, Json(bundle)).into_response(),
-        Err(err) => error_response(err),
+        Err(err) => error_response(err, locale),
+    }
+}
+
+#[cfg(test)]
+mod http_error_contract_tests {
+    use super::*;
+    use axum::http::header::{CONTENT_LANGUAGE, VARY};
+    use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn error_response_emits_pt_br_by_default_and_negotiates_en_us() {
+        let cases: Vec<(CustodyError, StatusCode, &str, &str, &str)> = vec![
+            (
+                CustodyError::InvalidRequest("bad".into()),
+                StatusCode::BAD_REQUEST,
+                "CUSTODY_INVALID_REQUEST",
+                "Requisição de custódia inválida",
+                "Invalid custody request",
+            ),
+            (
+                CustodyError::SnapshotCheckpoint("bad".into()),
+                StatusCode::BAD_REQUEST,
+                "CUSTODY_SNAPSHOT_CHECKPOINT",
+                "Falha na verificação do checkpoint de snapshot",
+                "Snapshot checkpoint verification failed",
+            ),
+            (
+                CustodyError::Kms("down".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "CUSTODY_KMS_FAILED",
+                "Falha na assinatura KMS",
+                "KMS signing failed",
+            ),
+            (
+                CustodyError::Tsa("down".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "CUSTODY_TSA_FAILED",
+                "Falha na TSA RFC 3161",
+                "RFC 3161 TSA failed",
+            ),
+            (
+                CustodyError::Revocation("crl".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "CUSTODY_REVOCATION_FAILED",
+                "Falha ao capturar colateral de revogação",
+                "Revocation collateral capture failed",
+            ),
+            (
+                CustodyError::Rekor("timeout".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "CUSTODY_REKOR_FAILED",
+                "Falha na submissão ou verificação Rekor",
+                "Rekor submission/verification failed",
+            ),
+            (
+                CustodyError::Bitcoin("rpc".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "CUSTODY_BITCOIN_FAILED",
+                "Falha na transmissão ou verificação Bitcoin",
+                "Bitcoin broadcast/verification failed",
+            ),
+            (
+                CustodyError::Storage("pg".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "CUSTODY_STORAGE_ERROR",
+                "Erro de armazenamento de custódia",
+                "Custody storage error",
+            ),
+            (
+                CustodyError::Verification("sig".into()),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "CUSTODY_VERIFICATION_FAILED",
+                "Falha na verificação offline",
+                "Offline verification failed",
+            ),
+            (
+                CustodyError::NotFound("rec-1".into()),
+                StatusCode::NOT_FOUND,
+                "CUSTODY_NOT_FOUND",
+                "Registro de custódia não encontrado",
+                "Custody record not found",
+            ),
+        ];
+
+        for (err, expected_status, expected_code, pt_prefix, en_prefix) in cases {
+            let pt_resp = error_response(
+                match &err {
+                    CustodyError::InvalidRequest(s) => CustodyError::InvalidRequest(s.clone()),
+                    CustodyError::SnapshotCheckpoint(s) => CustodyError::SnapshotCheckpoint(s.clone()),
+                    CustodyError::Kms(s) => CustodyError::Kms(s.clone()),
+                    CustodyError::Tsa(s) => CustodyError::Tsa(s.clone()),
+                    CustodyError::Revocation(s) => CustodyError::Revocation(s.clone()),
+                    CustodyError::Rekor(s) => CustodyError::Rekor(s.clone()),
+                    CustodyError::Bitcoin(s) => CustodyError::Bitcoin(s.clone()),
+                    CustodyError::Storage(s) => CustodyError::Storage(s.clone()),
+                    CustodyError::Verification(s) => CustodyError::Verification(s.clone()),
+                    CustodyError::NotFound(s) => CustodyError::NotFound(s.clone()),
+                },
+                arkhe_l10n::Locale::PtBr,
+            );
+            assert_eq!(pt_resp.status(), expected_status);
+            assert_eq!(
+                pt_resp.headers().get(CONTENT_LANGUAGE).and_then(|v| v.to_str().ok()),
+                Some("pt-BR")
+            );
+            assert_eq!(
+                pt_resp.headers().get(VARY).and_then(|v| v.to_str().ok()),
+                Some("Accept-Language")
+            );
+            let pt_bytes = pt_resp.into_body().collect().await.unwrap().to_bytes();
+            let pt_json: serde_json::Value = serde_json::from_slice(&pt_bytes).unwrap();
+            assert_eq!(pt_json["code"], expected_code);
+            assert!(
+                pt_json["message"].as_str().unwrap().contains(pt_prefix),
+                "expected pt-BR message containing '{pt_prefix}', got {:?}",
+                pt_json["message"]
+            );
+            assert!(!pt_json["message"].as_str().unwrap().contains(en_prefix));
+
+            let en_resp = error_response(err, arkhe_l10n::Locale::EnUs);
+            assert_eq!(en_resp.status(), expected_status);
+            assert_eq!(
+                en_resp.headers().get(CONTENT_LANGUAGE).and_then(|v| v.to_str().ok()),
+                Some("en-US")
+            );
+            assert_eq!(
+                en_resp.headers().get(VARY).and_then(|v| v.to_str().ok()),
+                Some("Accept-Language")
+            );
+            let en_bytes = en_resp.into_body().collect().await.unwrap().to_bytes();
+            let en_json: serde_json::Value = serde_json::from_slice(&en_bytes).unwrap();
+            assert_eq!(en_json["code"], expected_code);
+            assert!(
+                en_json["message"].as_str().unwrap().contains(en_prefix),
+                "expected en-US message containing '{en_prefix}', got {:?}",
+                en_json["message"]
+            );
+        }
+
+        let unauth_pt = unauthorized_response(arkhe_l10n::Locale::PtBr);
+        assert_eq!(unauth_pt.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            unauth_pt.headers().get(CONTENT_LANGUAGE).and_then(|v| v.to_str().ok()),
+            Some("pt-BR")
+        );
+        assert_eq!(
+            unauth_pt.headers().get(VARY).and_then(|v| v.to_str().ok()),
+            Some("Accept-Language")
+        );
+        let unauth_bytes = unauth_pt.into_body().collect().await.unwrap().to_bytes();
+        let unauth_json: serde_json::Value = serde_json::from_slice(&unauth_bytes).unwrap();
+        assert_eq!(unauth_json["code"], "UNAUTHORIZED");
+        assert_eq!(unauth_json["message"], "Não autorizado.");
     }
 }

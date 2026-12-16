@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 arkhe-chain = { path = "../../kernel/arkhe-chain" }
 arkhe-health = { workspace = true, features = ["axum"] }
+arkhe-http-error.workspace = true
+arkhe-l10n = { path = "../../kernel/arkhe-l10n" }
 arkhe-telemetry = { workspace = true }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 

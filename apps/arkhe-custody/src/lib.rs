@@ -38,3 +38,58 @@ pub enum CustodyError {
     #[error("not found: {0}")]
     NotFound(String),
 }
+
+impl CustodyError {
+    /// Stable machine-readable error code (technical English).
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            CustodyError::InvalidRequest(_) => "CUSTODY_INVALID_REQUEST",
+            CustodyError::SnapshotCheckpoint(_) => "CUSTODY_SNAPSHOT_CHECKPOINT",
+            CustodyError::Kms(_) => "CUSTODY_KMS_FAILED",
+            CustodyError::Tsa(_) => "CUSTODY_TSA_FAILED",
+            CustodyError::Revocation(_) => "CUSTODY_REVOCATION_FAILED",
+            CustodyError::Rekor(_) => "CUSTODY_REKOR_FAILED",
+            CustodyError::Bitcoin(_) => "CUSTODY_BITCOIN_FAILED",
+            CustodyError::Storage(_) => "CUSTODY_STORAGE_ERROR",
+            CustodyError::Verification(_) => "CUSTODY_VERIFICATION_FAILED",
+            CustodyError::NotFound(_) => "CUSTODY_NOT_FOUND",
+        }
+    }
+
+    /// Key in `arkhe-l10n` catalogs for this error variant.
+    pub fn l10n_key(&self) -> &'static str {
+        match self {
+            CustodyError::InvalidRequest(_) => "http.error.CUSTODY_INVALID_REQUEST",
+            CustodyError::SnapshotCheckpoint(_) => "http.error.CUSTODY_SNAPSHOT_CHECKPOINT",
+            CustodyError::Kms(_) => "http.error.CUSTODY_KMS_FAILED",
+            CustodyError::Tsa(_) => "http.error.CUSTODY_TSA_FAILED",
+            CustodyError::Revocation(_) => "http.error.CUSTODY_REVOCATION_FAILED",
+            CustodyError::Rekor(_) => "http.error.CUSTODY_REKOR_FAILED",
+            CustodyError::Bitcoin(_) => "http.error.CUSTODY_BITCOIN_FAILED",
+            CustodyError::Storage(_) => "http.error.CUSTODY_STORAGE_ERROR",
+            CustodyError::Verification(_) => "http.error.CUSTODY_VERIFICATION_FAILED",
+            CustodyError::NotFound(_) => "http.error.CUSTODY_NOT_FOUND",
+        }
+    }
+
+    /// Underlying detail string carried by this error variant.
+    pub fn detail(&self) -> &str {
+        match self {
+            CustodyError::InvalidRequest(d)
+            | CustodyError::SnapshotCheckpoint(d)
+            | CustodyError::Kms(d)
+            | CustodyError::Tsa(d)
+            | CustodyError::Revocation(d)
+            | CustodyError::Rekor(d)
+            | CustodyError::Bitcoin(d)
+            | CustodyError::Storage(d)
+            | CustodyError::Verification(d)
+            | CustodyError::NotFound(d) => d.as_str(),
+        }
+    }
+
+    /// Formats the localized user-facing error message for the given `Locale`.
+    pub fn localized_message(&self, locale: arkhe_l10n::Locale) -> String {
+        arkhe_l10n::t_fmt_for(locale, self.l10n_key(), &[("detail", self.detail())])
+    }
+}
