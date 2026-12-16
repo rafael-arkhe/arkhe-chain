@@ -17,9 +17,9 @@ permissions:
 jobs:
   guardrail-audit:
     name: Guardrail Hub Audit (arkhe-chain)
-    uses: rafael-arkhe/arkhe/.github/workflows/reusable-guardrail-audit.yml@8021882789ffdff5fd388ecf9574b0507915f6a2 # main
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-guardrail-audit.yml@37a2638c314a9b3fd75c7a930ce3b08aca9f1803 # main
     with:
-      hub_ref: 8021882789ffdff5fd388ecf9574b0507915f6a2
+      hub_ref: 37a2638c314a9b3fd75c7a930ce3b08aca9f1803
       validate_precommit: true
       enforce_sha_pins: true
       validate_agents_jobs: true
