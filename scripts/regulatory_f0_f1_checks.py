@@ -34,7 +34,7 @@ commands = [
 ]
 report = {
     "scope": "Local regression gates and disposable PostgreSQL; no production certificate validation, compliance attestation or remote CI",
-    "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    "started_at": datetime.datetime.now(datetime.UTC).isoformat(),
     "gates": [],
 }
 for name, cwd, args in commands:
@@ -95,5 +95,5 @@ report["source_sha256"] = {
         "scripts/regulatory_f0_f1_checks.py",
     ]
 }
-report["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+report["finished_at"] = datetime.datetime.now(datetime.UTC).isoformat()
 (OUT / "results.json").write_text(json.dumps(report, indent=2) + "\n")

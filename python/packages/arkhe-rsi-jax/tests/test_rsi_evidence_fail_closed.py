@@ -15,10 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import rsi_evidence
 
 FIXTURE_PATH = (
-    Path(__file__).resolve().parents[1]
-    / ".."
-    / ".."
-    / "arkhe-chain"
+    Path(__file__).resolve().parents[4]
     / "p2p"
     / "tests"
     / "fixtures"
