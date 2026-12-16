@@ -1,8 +1,9 @@
--- Single-RTT read-only API key lookup helper for arkhe-provenance-mcp.
+-- Single-RTT read-only lookup helper for opaque API key verification in
+-- arkhe-provenance-mcp.
 -- Preserves ENABLE + FORCE ROW LEVEL SECURITY on api_keys and keeps
--- arkhe_cloud_billing_app as NOSUPERUSER NOBYPASSRLS without granting direct
--- cross-tenant table access. Only the 64-character SHA-256 secret_hash digest
--- is accepted; plaintext API keys never enter PostgreSQL.
+-- arkhe_cloud_billing_app NOSUPERUSER NOBYPASSRLS while enabling cold-key
+-- verification by SHA-256 secret_hash in one round-trip (with optional
+-- tenant_hint validation) without scanning tenants or granting BYPASSRLS.
 
 CREATE OR REPLACE FUNCTION arkhe_lookup_api_key_by_hash(
   p_secret_hash text,
@@ -24,17 +25,21 @@ SECURITY DEFINER
 SET search_path = pg_catalog, public
 AS $$
   SELECT
-    ak.id,
-    ak.tenant_id,
-    ak.seat,
-    ak.secret_hash,
-    ak.scopes,
-    ak.status,
-    ak.expires_at,
-    ak.grace_expires_at
-  FROM api_keys ak
-  WHERE ak.secret_hash = p_secret_hash
-    AND (p_tenant_hint IS NULL OR ak.tenant_id = p_tenant_hint)
+    k.id,
+    k.tenant_id,
+    k.seat,
+    k.secret_hash,
+    k.scopes,
+    k.status,
+    k.expires_at,
+    k.grace_expires_at
+  FROM api_keys k
+  WHERE k.secret_hash = p_secret_hash
+    AND (
+      p_tenant_hint IS NULL
+      OR btrim(p_tenant_hint) = ''
+      OR k.tenant_id = btrim(p_tenant_hint)
+    )
   LIMIT 1;
 $$;
 

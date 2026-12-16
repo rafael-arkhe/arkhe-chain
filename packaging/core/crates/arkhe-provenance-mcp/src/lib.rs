@@ -4842,6 +4842,163 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn api_key_cache_bounds_eviction_ttl_and_coalescing_last_used() {
+        let store = ApiKeyStore::with_cache_config(std::time::Duration::from_millis(80), 2);
+        let k1 = store
+            .create(
+                None,
+                "tenant-a",
+                "seat-a",
+                &api_keys::CreateApiKeyRequest {
+                    name: "k1".into(),
+                    seat: Some("seat-a".into()),
+                    scopes: Some(vec!["verify:read".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: Some(30),
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        let k2 = store
+            .create(
+                None,
+                "tenant-a",
+                "seat-a",
+                &api_keys::CreateApiKeyRequest {
+                    name: "k2".into(),
+                    seat: Some("seat-a".into()),
+                    scopes: Some(vec!["verify:read".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: Some(30),
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        let k3 = store
+            .create(
+                None,
+                "tenant-b",
+                "seat-b",
+                &api_keys::CreateApiKeyRequest {
+                    name: "k3".into(),
+                    seat: Some("seat-b".into()),
+                    scopes: Some(vec!["verify:read".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: Some(30),
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let t0 = chrono::Utc::now();
+        // Negative lookups must NEVER be cached.
+        for i in 0..10 {
+            let bogus = format!("ark_test_invalid_{i:048x}");
+            assert_eq!(
+                store.verify_secret(None, None, &bogus, t0).await,
+                Err(api_keys::VerifyKeyError::Invalid)
+            );
+        }
+        assert_eq!(store.cached_entry_count(), 0);
+
+        // Positive lookup caches entry and queues coalesced last_used_at.
+        let v1 = store
+            .verify_secret(None, None, &k1.secret, t0)
+            .await
+            .unwrap();
+        assert_eq!(v1.id, k1.key.id);
+        assert_eq!(v1.tenant_id, "tenant-a");
+        assert_eq!(store.cached_entry_count(), 1);
+        assert_eq!(store.pending_last_used_count(), 1);
+
+        // Repeated warm hits return identical VerifiedApiKey and coalesce into 1 pending entry.
+        let v1_warm = store
+            .verify_secret(None, None, &k1.secret, t0 + chrono::Duration::seconds(1))
+            .await
+            .unwrap();
+        assert_eq!(v1_warm, v1);
+        assert_eq!(store.pending_last_used_count(), 1);
+
+        // Wrong tenant hint on warm hit fails closed without polluting cache.
+        assert_eq!(
+            store
+                .verify_secret(None, Some("tenant-other"), &k1.secret, t0)
+                .await,
+            Err(api_keys::VerifyKeyError::Invalid)
+        );
+
+        // Re-evaluates expires_at against `now` on warm cache hit.
+        assert_eq!(
+            store
+                .verify_secret(None, None, &k1.secret, t0 + chrono::Duration::days(31))
+                .await,
+            Err(api_keys::VerifyKeyError::Expired)
+        );
+
+        // Capacity cap of 2 evicts oldest entry when inserting k2 and k3.
+        store
+            .verify_secret(None, None, &k2.secret, t0)
+            .await
+            .unwrap();
+        assert_eq!(store.cached_entry_count(), 2);
+        store
+            .verify_secret(None, None, &k3.secret, t0)
+            .await
+            .unwrap();
+        assert_eq!(store.cached_entry_count(), 2);
+
+        // Revoke evicts locally immediately and subsequent verify returns Revoked.
+        store.revoke(None, "tenant-a", &k2.key.id).await.unwrap();
+        assert_eq!(
+            store.verify_secret(None, None, &k2.secret, t0).await,
+            Err(api_keys::VerifyKeyError::Revoked)
+        );
+
+        // Rotate evicts old key locally and re-evaluates grace_expires_at on subsequent hits.
+        let rot = store
+            .rotate(None, "tenant-b", &k3.key.id, Some(60))
+            .await
+            .unwrap();
+        assert!(store
+            .verify_secret(None, None, &k3.secret, t0)
+            .await
+            .is_ok());
+        assert_eq!(
+            store
+                .verify_secret(
+                    None,
+                    None,
+                    &k3.secret,
+                    rot.grace_expires_at + chrono::Duration::seconds(1),
+                )
+                .await,
+            Err(api_keys::VerifyKeyError::Expired)
+        );
+
+        // Listener disconnect simulation clears the entire local cache.
+        assert!(store.cached_entry_count() >= 1);
+        store.on_listener_disconnect();
+        assert_eq!(store.cached_entry_count(), 0);
+
+        // Short TTL expires cached entry naturally.
+        store
+            .verify_secret(None, None, &rot.secret, t0)
+            .await
+            .unwrap();
+        assert_eq!(store.cached_entry_count(), 1);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // Re-verifying after TTL succeeds via cold lookup and refreshes entry.
+        store
+            .verify_secret(None, None, &rot.secret, t0)
+            .await
+            .unwrap();
+        assert_eq!(store.cached_entry_count(), 1);
+    }
+
+    #[tokio::test]
     #[ignore = "requires DATABASE_URL with cloud billing RLS migrations applied"]
     async fn scoped_caller_and_authenticate_request_postgres_single_rtt_read_path() {
         use sqlx::Row;
@@ -4908,6 +5065,11 @@ mod tests {
             }],
         };
         let fresh_store = Arc::new(ApiKeyStore::new());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let listener_handle =
+            Arc::clone(&fresh_store).spawn_invalidation_listener(pool.clone(), shutdown_rx);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
         let metrics = Arc::new(MetricsRegistry::default());
         let state = AppState {
             pool: Some(pool.clone()),
@@ -4990,11 +5152,18 @@ mod tests {
             "{raw_forbidden}"
         );
 
-        // 3. Immediate revocation enforcement -> uniform HTTP 401 + auth_rejected_revoked metric.
+        // 3. Immediate revocation enforcement via LISTEN/NOTIFY -> uniform HTTP 401 + auth_rejected_revoked metric.
+        let cached_before_revoke = fresh_store.cached_entry_count();
         writer_store
             .revoke(Some(&pool), &tenant_id, &keys_key.key.id)
             .await
             .expect("revoke keys_key");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while fresh_store.cached_entry_count() >= cached_before_revoke
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         let (st_revoked, raw_revoked) = raw_http_request(
             addr,
             "GET",
@@ -5009,5 +5178,8 @@ mod tests {
             "{raw_revoked}"
         );
         assert_eq!(metrics.auth_rejected_revoked.load(Ordering::Relaxed), 1);
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), listener_handle).await;
     }
 }

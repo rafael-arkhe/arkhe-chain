@@ -1953,8 +1953,8 @@ async fn api_key_verify_single_rtt_concurrent_coalesced_flush_and_revocation() {
 
     // Monotonicity: flushing an older timestamp must NOT regress last_used_at in PostgreSQL.
     fresh_store.record_last_used(
-        &tenant_a,
         &key_a.key.id,
+        &tenant_a,
         expected_latest - chrono::Duration::seconds(120),
     );
     fresh_store
@@ -1972,7 +1972,7 @@ async fn api_key_verify_single_rtt_concurrent_coalesced_flush_and_revocation() {
     // 3. Background loop drains dirty entries on shutdown_rx.
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let drain_store = Arc::new(ApiKeyStore::new());
-    let handle = Arc::clone(&drain_store).spawn_last_used_flush_loop(
+    let handle = Arc::clone(&drain_store).spawn_last_used_flusher(
         pool.clone(),
         Duration::from_secs(60),
         shutdown_rx,

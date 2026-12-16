@@ -16,24 +16,31 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use sqlx::postgres::PgListener;
 use sqlx::{PgPool, Row};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration as StdDuration, Instant};
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 const DEFAULT_GRACE_SECONDS: i64 = 900;
 const MAX_GRACE_SECONDS: i64 = 86_400;
 const ALLOWED_SCOPES: &[&str] = &["verify:read", "billing:read", "keys:manage"];
 
-/// Default interval between background `last_used_at` flush passes.
-pub const DEFAULT_LAST_USED_FLUSH_INTERVAL: std::time::Duration =
-    std::time::Duration::from_secs(30);
-
-/// Default maximum number of pending `(tenant_id, key_id)` entries kept in memory
-/// between background `last_used_at` flush passes.
-pub const DEFAULT_MAX_PENDING_LAST_USED: usize = 10_000;
+/// Canal PostgreSQL `LISTEN/NOTIFY` usado para propagar invalidações de chaves de API entre pods.
+pub const API_KEY_INVALIDATION_CHANNEL: &str = "arkhe_api_key_invalidation";
+/// TTL padrão do cache em memória de chaves verificadas (fallback de segurança caso `NOTIFY` atrase).
+pub const DEFAULT_KEY_CACHE_TTL: StdDuration = StdDuration::from_secs(15);
+/// Capacidade máxima padrão de entradas no cache em memória de chaves verificadas.
+pub const DEFAULT_KEY_CACHE_MAX_ENTRIES: usize = 4_096;
+/// Intervalo padrão de descarga em lote (`flush`) de `last_used_at` para o PostgreSQL.
+pub const DEFAULT_LAST_USED_FLUSH_INTERVAL: StdDuration = StdDuration::from_secs(5);
+/// Limite máximo padrão de entradas pendentes no mapa coalescente de `last_used_at`.
+pub const DEFAULT_LAST_USED_MAX_PENDING: usize = 4_096;
+const LISTENER_RECONNECT_BACKOFF: StdDuration = StdDuration::from_secs(1);
 
 static KEY_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -260,22 +267,196 @@ pub enum ApiKeyError {
     Database(String),
 }
 
+fn evaluate_key_validity(
+    status: &str,
+    expires_at: Option<DateTime<Utc>>,
+    grace_expires_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Result<(), VerifyKeyError> {
+    if status == "revoked" {
+        return Err(VerifyKeyError::Revoked);
+    }
+    if let Some(exp) = expires_at {
+        if now >= exp {
+            return Err(VerifyKeyError::Expired);
+        }
+    }
+    if status == "rotating" {
+        match grace_expires_at {
+            Some(grace_exp) if now < grace_exp => Ok(()),
+            _ => Err(VerifyKeyError::Expired),
+        }
+    } else if status == "active" {
+        Ok(())
+    } else {
+        Err(VerifyKeyError::Invalid)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedApiKey {
+    pub(crate) id: String,
+    pub(crate) tenant_id: String,
+    pub(crate) seat: String,
+    pub(crate) scopes: Vec<String>,
+    pub(crate) status: String,
+    pub(crate) expires_at: Option<DateTime<Utc>>,
+    pub(crate) grace_expires_at: Option<DateTime<Utc>>,
+    pub(crate) cached_at: Instant,
+}
+
+#[derive(Debug)]
+struct ApiKeyCache {
+    entries: HashMap<[u8; 32], CachedApiKey>,
+    id_to_digest: HashMap<String, [u8; 32]>,
+    ttl: StdDuration,
+    max_entries: usize,
+}
+
+impl ApiKeyCache {
+    fn new(ttl: StdDuration, max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            id_to_digest: HashMap::new(),
+            ttl,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn get(&mut self, digest: &[u8; 32]) -> Option<CachedApiKey> {
+        let expired = self
+            .entries
+            .get(digest)
+            .map(|entry| entry.cached_at.elapsed() >= self.ttl)?;
+        if expired {
+            if let Some(removed) = self.entries.remove(digest) {
+                self.id_to_digest.remove(&removed.id);
+            }
+            return None;
+        }
+        self.entries.get(digest).cloned()
+    }
+
+    fn insert(&mut self, digest: [u8; 32], entry: CachedApiKey) {
+        if self.ttl.is_zero() {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&digest) {
+            self.id_to_digest.remove(&prev.id);
+        }
+        if let Some(old_digest) = self.id_to_digest.remove(&entry.id) {
+            self.entries.remove(&old_digest);
+        }
+        if self.entries.len() >= self.max_entries {
+            let ttl = self.ttl;
+            let expired_keys: Vec<[u8; 32]> = self
+                .entries
+                .iter()
+                .filter(|(_, v)| v.cached_at.elapsed() >= ttl)
+                .map(|(k, _)| *k)
+                .collect();
+            for k in expired_keys {
+                if let Some(removed) = self.entries.remove(&k) {
+                    self.id_to_digest.remove(&removed.id);
+                }
+            }
+        }
+        while self.entries.len() >= self.max_entries {
+            let Some(oldest_digest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.cached_at)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_digest) {
+                self.id_to_digest.remove(&removed.id);
+            }
+        }
+        self.id_to_digest.insert(entry.id.clone(), digest);
+        self.entries.insert(digest, entry);
+    }
+
+    fn evict_by_id(&mut self, key_id: &str) -> bool {
+        if let Some(digest) = self.id_to_digest.remove(key_id) {
+            self.entries.remove(&digest);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.id_to_digest.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+#[derive(Debug)]
+struct PendingLastUsed {
+    entries: HashMap<String, (String, DateTime<Utc>)>,
+    max_entries: usize,
+}
+
+impl PendingLastUsed {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn record(&mut self, key_id: &str, tenant_id: &str, used_at: DateTime<Utc>) {
+        if let Some((_, existing_ts)) = self.entries.get_mut(key_id) {
+            if used_at > *existing_ts {
+                *existing_ts = used_at;
+            }
+            return;
+        }
+        if self.entries.len() >= self.max_entries {
+            if let Some(oldest_id) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(id, _)| id.clone())
+            {
+                self.entries.remove(&oldest_id);
+            }
+        }
+        self.entries
+            .insert(key_id.to_string(), (tenant_id.to_string(), used_at));
+    }
+
+    fn drain(&mut self) -> Vec<(String, String, DateTime<Utc>)> {
+        self.entries
+            .drain()
+            .map(|(id, (tenant_id, ts))| (id, tenant_id, ts))
+            .collect()
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// Multi-tenant opaque API key store supporting PostgreSQL `FORCE ROW LEVEL SECURITY`
-/// (`SELECT set_config('app.tenant_id', $1, true)`) and in-memory fallback.
+/// (`SELECT set_config('app.tenant_id', $1, true)`), short-TTL in-memory caching with
+/// `LISTEN/NOTIFY` invalidation, async `last_used_at` batch flushing, and in-memory fallback.
 #[derive(Debug)]
 pub struct ApiKeyStore {
     records: Mutex<BTreeMap<String, ApiKeyRecord>>,
-    pending_last_used: Mutex<BTreeMap<(String, String), DateTime<Utc>>>,
-    max_pending_last_used: usize,
+    cache: Mutex<ApiKeyCache>,
+    pending_last_used: Mutex<PendingLastUsed>,
 }
 
 impl Default for ApiKeyStore {
     fn default() -> Self {
-        Self {
-            records: Mutex::new(BTreeMap::new()),
-            pending_last_used: Mutex::new(BTreeMap::new()),
-            max_pending_last_used: DEFAULT_MAX_PENDING_LAST_USED,
-        }
+        Self::with_cache_config(DEFAULT_KEY_CACHE_TTL, DEFAULT_KEY_CACHE_MAX_ENTRIES)
     }
 }
 
@@ -284,109 +465,117 @@ impl ApiKeyStore {
         Self::default()
     }
 
-    pub fn with_max_pending_last_used(mut self, max_entries: usize) -> Self {
-        self.max_pending_last_used = max_entries;
-        self
+    pub fn with_cache_config(ttl: StdDuration, max_entries: usize) -> Self {
+        Self {
+            records: Mutex::new(BTreeMap::new()),
+            cache: Mutex::new(ApiKeyCache::new(ttl, max_entries)),
+            pending_last_used: Mutex::new(PendingLastUsed::new(DEFAULT_LAST_USED_MAX_PENDING)),
+        }
+    }
+
+    pub fn evict_cached_key(&self, key_id: &str) -> bool {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.evict_by_id(key_id)
+    }
+
+    pub fn clear_cache(&self) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.clear();
+    }
+
+    pub fn cached_entry_count(&self) -> usize {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.len()
     }
 
     pub fn pending_last_used_count(&self) -> usize {
-        self.pending_last_used
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
-    }
-
-    /// Record a dirty `(tenant_id, key_id) -> latest_seen_at` entry in the bounded
-    /// in-memory coalescing map. Existing keys are updated monotonically; when the
-    /// cap is reached, the entry with the oldest timestamp is evicted so memory
-    /// stays bounded under key-spray load.
-    pub fn record_last_used(&self, tenant_id: &str, key_id: &str, seen_at: DateTime<Utc>) {
-        if self.max_pending_last_used == 0 {
-            return;
-        }
-        let mut guard = self
+        let pending = self
             .pending_last_used
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let key = (tenant_id.to_string(), key_id.to_string());
-        if let Some(existing) = guard.get_mut(&key) {
-            if seen_at > *existing {
-                *existing = seen_at;
-            }
-            return;
-        }
-        if guard.len() >= self.max_pending_last_used {
-            if let Some(oldest_key) = guard
-                .iter()
-                .min_by_key(|(_, ts)| **ts)
-                .map(|(k, _)| k.clone())
-            {
-                guard.remove(&oldest_key);
-            }
-        }
-        guard.insert(key, seen_at);
+        pending.len()
     }
 
-    /// Flush all dirty `last_used_at` timestamps grouped by `tenant_id`, running one
-    /// transaction per tenant under `SET LOCAL app.tenant_id` with a batched `unnest`
-    /// `UPDATE` that preserves monotonic timestamps.
+    pub fn record_last_used(&self, key_id: &str, tenant_id: &str, used_at: DateTime<Utc>) {
+        let mut pending = self
+            .pending_last_used
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pending.record(key_id, tenant_id, used_at);
+    }
+
+    /// Processa um payload recebido no canal `arkhe_api_key_invalidation`.
+    pub fn handle_invalidation_payload(&self, payload: &str) -> bool {
+        let trimmed = payload.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if trimmed == "*" {
+            self.clear_cache();
+            return true;
+        }
+        self.evict_cached_key(trimmed)
+    }
+
+    /// Limpa todo o cache local após desconexão/reconexão do `PgListener` para impedir
+    /// que chaves revogadas sobrevivam a uma notificação perdida.
+    pub fn on_listener_disconnect(&self) {
+        self.clear_cache();
+    }
+
+    /// Descarrega em lote os timestamps `last_used_at` coalescidos para o PostgreSQL,
+    /// agrupando por `tenant_id` sob `SET LOCAL app.tenant_id` (preservando `FORCE RLS`).
     pub async fn flush_last_used_once(&self, pool: &PgPool) -> Result<usize, ApiKeyError> {
-        let drained = {
-            let mut guard = self
+        let batch = {
+            let mut pending = self
                 .pending_last_used
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *guard)
+            pending.drain()
         };
-        if drained.is_empty() {
+        if batch.is_empty() {
             return Ok(0);
         }
-
         let mut by_tenant: BTreeMap<String, (Vec<String>, Vec<DateTime<Utc>>)> = BTreeMap::new();
-        for ((tenant_id, key_id), ts) in drained {
+        for (key_id, tenant_id, ts) in batch {
             let entry = by_tenant.entry(tenant_id).or_default();
             entry.0.push(key_id);
             entry.1.push(ts);
         }
 
-        let mut total_flushed: usize = 0;
+        let mut flushed = 0usize;
         let mut first_err: Option<ApiKeyError> = None;
-
-        for (tenant_id, (key_ids, timestamps)) in by_tenant {
-            let res: Result<u64, sqlx::Error> = async {
+        for (tenant_id, (ids, timestamps)) in by_tenant {
+            let res: Result<usize, sqlx::Error> = async {
                 let mut tx = pool.begin().await?;
                 sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
                     .bind(&tenant_id)
                     .execute(&mut *tx)
                     .await?;
-                let done = sqlx::query(
-                    "UPDATE api_keys AS ak \
-                     SET last_used_at = GREATEST(COALESCE(ak.last_used_at, '-infinity'::timestamptz), v.ts) \
+                sqlx::query(
+                    "UPDATE api_keys AS k \
+                     SET last_used_at = GREATEST(COALESCE(k.last_used_at, v.ts), v.ts) \
                      FROM unnest($1::text[], $2::timestamptz[]) AS v(id, ts) \
-                     WHERE ak.id = v.id",
+                     WHERE k.id = v.id",
                 )
-                .bind(&key_ids)
+                .bind(&ids)
                 .bind(&timestamps)
                 .execute(&mut *tx)
                 .await?;
                 tx.commit().await?;
-                Ok(done.rows_affected())
+                Ok(ids.len())
             }
             .await;
 
             match res {
-                Ok(rows) => {
-                    total_flushed += rows as usize;
-                }
+                Ok(count) => flushed += count,
                 Err(err) => {
-                    tracing::warn!(
-                        tenant_id = %tenant_id,
-                        key_count = key_ids.len(),
-                        error = %err,
-                        "failed to flush API key last_used_at batch; re-queueing entries"
-                    );
-                    for (key_id, ts) in key_ids.into_iter().zip(timestamps) {
-                        self.record_last_used(&tenant_id, &key_id, ts);
+                    let mut pending = self
+                        .pending_last_used
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for (id, ts) in ids.into_iter().zip(timestamps) {
+                        pending.record(&id, &tenant_id, ts);
                     }
                     if first_err.is_none() {
                         first_err = Some(ApiKeyError::Database(err.to_string()));
@@ -396,60 +585,139 @@ impl ApiKeyStore {
         }
 
         if let Some(err) = first_err {
-            return Err(err);
+            Err(err)
+        } else {
+            Ok(flushed)
         }
-        Ok(total_flushed)
     }
 
-    /// Spawn a background task that periodically flushes coalesced `last_used_at`
-    /// timestamps to PostgreSQL and drains remaining dirty entries when `shutdown`
-    /// receives `true`.
-    pub fn spawn_last_used_flush_loop(
+    /// Inicia a tarefa em segundo plano `PgListener` que escuta `arkhe_api_key_invalidation`,
+    /// invalida entradas correspondentes e limpa todo o cache em caso de reconexão.
+    pub fn spawn_invalidation_listener(
         self: Arc<Self>,
         pool: PgPool,
-        interval: std::time::Duration,
-        mut shutdown: watch::Receiver<bool>,
-    ) -> tokio::task::JoinHandle<()> {
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) -> JoinHandle<()> {
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            // Consume the immediate startup tick so the first flush happens after `interval`.
-            ticker.tick().await;
             loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
-                        match self.flush_last_used_once(&pool).await {
-                            Ok(flushed) if flushed > 0 => {
-                                tracing::debug!(flushed, "flushed coalesced API key last_used_at batch");
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                let connect_res = tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    res = PgListener::connect_with(&pool) => res,
+                };
+                let mut listener = match connect_res {
+                    Ok(listener) => listener,
+                    Err(err) => {
+                        tracing::warn!(
+                            channel = API_KEY_INVALIDATION_CHANNEL,
+                            error = %err,
+                            "failed to connect PostgreSQL API key invalidation listener; clearing local cache"
+                        );
+                        self.on_listener_disconnect();
+                        tokio::select! {
+                            _ = shutdown_rx.changed() => break,
+                            _ = tokio::time::sleep(LISTENER_RECONNECT_BACKOFF) => continue,
+                        }
+                    }
+                };
+                if let Err(err) = listener.listen(API_KEY_INVALIDATION_CHANNEL).await {
+                    tracing::warn!(
+                        channel = API_KEY_INVALIDATION_CHANNEL,
+                        error = %err,
+                        "failed to LISTEN on API key invalidation channel; clearing local cache"
+                    );
+                    self.on_listener_disconnect();
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        _ = tokio::time::sleep(LISTENER_RECONNECT_BACKOFF) => continue,
+                    }
+                }
+                tracing::info!(
+                    channel = API_KEY_INVALIDATION_CHANNEL,
+                    "PostgreSQL API key invalidation listener active"
+                );
+                loop {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                return;
                             }
-                            Ok(_) => {}
-                            Err(err) => {
-                                tracing::warn!(error = ?err, "API key last_used_at flush pass failed");
+                        }
+                        recv_res = listener.try_recv() => {
+                            match recv_res {
+                                Ok(Some(notification)) => {
+                                    let evicted = self.handle_invalidation_payload(notification.payload());
+                                    tracing::debug!(
+                                        channel = API_KEY_INVALIDATION_CHANNEL,
+                                        key_id = notification.payload(),
+                                        evicted,
+                                        "processed API key invalidation notification"
+                                    );
+                                }
+                                Ok(None) => {
+                                    tracing::warn!(
+                                        channel = API_KEY_INVALIDATION_CHANNEL,
+                                        "API key invalidation listener reconnected after drop; clearing local cache"
+                                    );
+                                    self.on_listener_disconnect();
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        channel = API_KEY_INVALIDATION_CHANNEL,
+                                        error = %err,
+                                        "API key invalidation listener error; clearing local cache and reconnecting"
+                                    );
+                                    self.on_listener_disconnect();
+                                    break;
+                                }
                             }
                         }
                     }
-                    changed = shutdown.changed() => {
-                        if changed.is_err() || *shutdown.borrow() {
+                }
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(LISTENER_RECONNECT_BACKOFF) => {}
+                }
+            }
+        })
+    }
+
+    /// Inicia a tarefa supervisionada que descarrega periodicamente os `last_used_at`
+    /// coalescidos em lote para o PostgreSQL, com descarga final no encerramento gracioso.
+    pub fn spawn_last_used_flusher(
+        self: Arc<Self>,
+        pool: PgPool,
+        interval: StdDuration,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
                             break;
+                        }
+                    }
+                    _ = tokio::time::sleep(interval) => {
+                        if let Err(err) = self.flush_last_used_once(&pool).await {
+                            tracing::warn!(
+                                error = ?err,
+                                "failed to flush coalesced API key last_used_at batch"
+                            );
                         }
                     }
                 }
             }
-            // Final drain on graceful shutdown.
-            match self.flush_last_used_once(&pool).await {
-                Ok(flushed) if flushed > 0 => {
-                    tracing::info!(
-                        flushed,
-                        "drained pending API key last_used_at updates during graceful shutdown"
-                    );
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        error = ?err,
-                        "final API key last_used_at drain failed during shutdown"
-                    );
-                }
+            if let Err(err) = self.flush_last_used_once(&pool).await {
+                tracing::warn!(
+                    error = ?err,
+                    "failed final API key last_used_at flush during shutdown"
+                );
             }
         })
     }
@@ -718,9 +986,18 @@ impl ApiKeyStore {
             .await
             .map_err(|e| ApiKeyError::Database(e.to_string()))?;
 
+            sqlx::query("SELECT pg_notify($1, $2)")
+                .bind(API_KEY_INVALIDATION_CHANNEL)
+                .bind(key_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| ApiKeyError::Database(e.to_string()))?;
+
             tx.commit()
                 .await
                 .map_err(|e| ApiKeyError::Database(e.to_string()))?;
+
+            self.evict_cached_key(key_id);
 
             let new_record = ApiKeyRecord {
                 id: new_id.clone(),
@@ -791,6 +1068,7 @@ impl ApiKeyStore {
             last_used_at: None,
             rotated_to_key_id: None,
         };
+        self.evict_cached_key(key_id);
         let summary = new_record.to_summary();
         let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(old_rec) = guard.get_mut(key_id) {
@@ -837,9 +1115,16 @@ impl ApiKeyStore {
             if done.rows_affected() == 0 {
                 return Err(ApiKeyError::NotFound);
             }
+            sqlx::query("SELECT pg_notify($1, $2)")
+                .bind(API_KEY_INVALIDATION_CHANNEL)
+                .bind(key_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| ApiKeyError::Database(e.to_string()))?;
             tx.commit()
                 .await
                 .map_err(|e| ApiKeyError::Database(e.to_string()))?;
+            self.evict_cached_key(key_id);
             let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(rec) = guard.get_mut(key_id) {
                 rec.status = "revoked".to_string();
@@ -859,6 +1144,8 @@ impl ApiKeyStore {
         rec.status = "revoked".to_string();
         rec.revoked_at = Some(now);
         rec.grace_expires_at = None;
+        drop(guard);
+        self.evict_cached_key(key_id);
         Ok(())
     }
 
@@ -875,21 +1162,50 @@ impl ApiKeyStore {
             return Err(VerifyKeyError::Invalid);
         }
         let candidate_digest = sha256_bytes(raw_secret);
+        let normalized_hint = tenant_hint.map(str::trim).filter(|s| !s.is_empty());
+
+        // Fast path: bounded short-TTL in-memory cache (0 PostgreSQL RTTs, 0 DB write locks).
+        let cached = {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.get(&candidate_digest)
+        };
+        if let Some(entry) = cached {
+            if let Some(hint) = normalized_hint {
+                if entry.tenant_id != hint {
+                    return Err(VerifyKeyError::Invalid);
+                }
+            }
+            evaluate_key_validity(&entry.status, entry.expires_at, entry.grace_expires_at, now)?;
+            self.record_last_used(&entry.id, &entry.tenant_id, now);
+            {
+                let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rec) = guard.get_mut(&entry.id) {
+                    rec.last_used_at = Some(now);
+                }
+            }
+            return Ok(VerifiedApiKey {
+                id: entry.id,
+                tenant_id: entry.tenant_id,
+                seat: entry.seat,
+                scopes: entry.scopes,
+            });
+        }
 
         if let Some(pg) = pool {
-            let candidate_hex = hex::encode(candidate_digest);
-            let normalized_hint = tenant_hint.map(str::trim).filter(|s| !s.is_empty());
+            // Cold path: single read-only PostgreSQL RTT via SECURITY DEFINER lookup.
+            let secret_hash_hex = hex::encode(candidate_digest);
             let row = sqlx::query(
                 "SELECT id, tenant_id, seat, secret_hash, scopes, status, expires_at, grace_expires_at \
                  FROM arkhe_lookup_api_key_by_hash($1, $2)",
             )
-            .bind(&candidate_hex)
+            .bind(&secret_hash_hex)
             .bind(normalized_hint)
             .fetch_optional(pg)
             .await
             .map_err(|_| VerifyKeyError::Invalid)?;
 
             let Some(row) = row else {
+                // Never cache negative lookups to prevent adversarial memory pressure.
                 return Err(VerifyKeyError::Invalid);
             };
             let stored_hex: String = row.get("secret_hash");
@@ -902,30 +1218,35 @@ impl ApiKeyStore {
             let status: String = row.get("status");
             let expires_at: Option<DateTime<Utc>> = row.get("expires_at");
             let grace_expires_at: Option<DateTime<Utc>> = row.get("grace_expires_at");
-            if status == "revoked" {
-                return Err(VerifyKeyError::Revoked);
-            }
-            if let Some(exp) = expires_at {
-                if now >= exp {
-                    return Err(VerifyKeyError::Expired);
-                }
-            }
-            if status == "rotating" {
-                match grace_expires_at {
-                    Some(grace_exp) if now < grace_exp => {}
-                    _ => return Err(VerifyKeyError::Expired),
-                }
-            } else if status != "active" {
-                return Err(VerifyKeyError::Invalid);
-            }
+            evaluate_key_validity(&status, expires_at, grace_expires_at, now)?;
+
             let id: String = row.get("id");
             let tenant_id: String = row.get("tenant_id");
             let seat: String = row.get("seat");
             let scopes: Vec<String> = row.get("scopes");
-            self.record_last_used(&tenant_id, &id, now);
-            let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(rec) = guard.get_mut(&id) {
-                rec.last_used_at = Some(now);
+
+            {
+                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                cache.insert(
+                    candidate_digest,
+                    CachedApiKey {
+                        id: id.clone(),
+                        tenant_id: tenant_id.clone(),
+                        seat: seat.clone(),
+                        scopes: scopes.clone(),
+                        status,
+                        expires_at,
+                        grace_expires_at,
+                        cached_at: Instant::now(),
+                    },
+                );
+            }
+            self.record_last_used(&id, &tenant_id, now);
+            {
+                let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rec) = guard.get_mut(&id) {
+                    rec.last_used_at = Some(now);
+                }
             }
             return Ok(VerifiedApiKey {
                 id,
@@ -936,14 +1257,13 @@ impl ApiKeyStore {
         }
 
         let prefix = raw_secret.chars().take(13).collect::<String>();
-
         let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
         let mut matched_id: Option<String> = None;
         for (id, rec) in guard.iter() {
             if rec.key_prefix != prefix {
                 continue;
             }
-            if let Some(hint) = tenant_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(hint) = normalized_hint {
                 if rec.tenant_id != hint {
                     continue;
                 }
@@ -960,29 +1280,31 @@ impl ApiKeyStore {
             return Err(VerifyKeyError::Invalid);
         };
         let rec = guard.get_mut(&id).expect("matched key exists");
-        if rec.status == "revoked" {
-            return Err(VerifyKeyError::Revoked);
-        }
-        if let Some(exp) = rec.expires_at {
-            if now >= exp {
-                return Err(VerifyKeyError::Expired);
-            }
-        }
-        if rec.status == "rotating" {
-            match rec.grace_expires_at {
-                Some(grace_exp) if now < grace_exp => {}
-                _ => return Err(VerifyKeyError::Expired),
-            }
-        } else if rec.status != "active" {
-            return Err(VerifyKeyError::Invalid);
-        }
+        evaluate_key_validity(&rec.status, rec.expires_at, rec.grace_expires_at, now)?;
         rec.last_used_at = Some(now);
-        Ok(VerifiedApiKey {
+        let cached_entry = CachedApiKey {
             id: rec.id.clone(),
             tenant_id: rec.tenant_id.clone(),
             seat: rec.seat.clone(),
             scopes: rec.scopes.clone(),
-        })
+            status: rec.status.clone(),
+            expires_at: rec.expires_at,
+            grace_expires_at: rec.grace_expires_at,
+            cached_at: Instant::now(),
+        };
+        let verified = VerifiedApiKey {
+            id: rec.id.clone(),
+            tenant_id: rec.tenant_id.clone(),
+            seat: rec.seat.clone(),
+            scopes: rec.scopes.clone(),
+        };
+        drop(guard);
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.insert(candidate_digest, cached_entry);
+        }
+        self.record_last_used(&verified.id, &verified.tenant_id, now);
+        Ok(verified)
     }
 }
 
@@ -1139,25 +1461,24 @@ mod tests {
 
     #[test]
     fn coalescing_map_preserves_monotonic_timestamps_and_evicts_oldest_at_cap() {
-        let store = ApiKeyStore::new().with_max_pending_last_used(2);
+        let mut pending = PendingLastUsed::new(2);
         let t1 = Utc::now();
         let t2 = t1 + Duration::seconds(10);
         let t3 = t1 + Duration::seconds(20);
         let t0 = t1 - Duration::seconds(5);
 
-        store.record_last_used("tenant-a", "key-1", t2);
+        pending.record("key-1", "tenant-a", t2);
         // Older timestamp for same key must not regress.
-        store.record_last_used("tenant-a", "key-1", t0);
-        store.record_last_used("tenant-a", "key-2", t1);
-        assert_eq!(store.pending_last_used_count(), 2);
+        pending.record("key-1", "tenant-a", t0);
+        pending.record("key-2", "tenant-a", t1);
+        assert_eq!(pending.len(), 2);
 
         // Inserting a third key above cap=2 must evict key-2 (oldest timestamp t1 < t2).
-        store.record_last_used("tenant-b", "key-3", t3);
-        assert_eq!(store.pending_last_used_count(), 2);
+        pending.record("key-3", "tenant-b", t3);
+        assert_eq!(pending.len(), 2);
 
-        let guard = store.pending_last_used.lock().unwrap();
-        assert_eq!(guard.get(&("tenant-a".into(), "key-1".into())), Some(&t2));
-        assert_eq!(guard.get(&("tenant-a".into(), "key-2".into())), None);
-        assert_eq!(guard.get(&("tenant-b".into(), "key-3".into())), Some(&t3));
+        assert_eq!(pending.entries.get("key-1"), Some(&("tenant-a".into(), t2)));
+        assert_eq!(pending.entries.get("key-2"), None);
+        assert_eq!(pending.entries.get("key-3"), Some(&("tenant-b".into(), t3)));
     }
 }

@@ -24,7 +24,7 @@ import math
 import random
 from dataclasses import dataclass
 
-import governance_validators
+from . import governance_validators
 
 ER_LOG10S2_MEAN0 = 3.80
 ER_LOG10S2_SIGMA0 = 0.05
