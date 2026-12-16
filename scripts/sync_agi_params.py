@@ -22,14 +22,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_REL = Path("formal/agi_params.json")
 RUST_MODULE_REL = Path("verification/crates/arkhe-verify-core/src/agi_params.rs")
+QUADRATIC_AGI_MANIFEST_REL = Path(
+    "python/packages/quadratic-agi/src/quadratic_agi/agi_params.json"
+)
 
 FIXED_POINT_SCALE = 1_000_000
 MAX_SAFE_FIXED_U64 = 1_000_000_000_000
-
-# Fixed kernel bounds matching lean-llm-agi/AGIKernelParams.lean
-CONTRACTION_FACTOR_U64 = 900_000
-MAX_SAFETY_DROP_U64 = 50_000
-MAX_UTILITY_DROP_U64 = 50_000
 
 REQUIRED_KEYS = (
     "safety_floor",
@@ -40,8 +38,13 @@ REQUIRED_KEYS = (
     "capability_ceiling",
     "max_step_delta",
     "perturbation_tolerance",
+    "sharp_warmup_perturbation_tolerance",
+    "small_ensemble_explore_perturbation_tolerance",
     "rsi_decay_rate",
     "rsi_max_score_drop",
+    "kernel_contraction_factor",
+    "kernel_max_safety_drop",
+    "kernel_max_utility_drop",
     "perturbation_budget",
     "max_weight_norm",
     "min_sech2_alive_frac",
@@ -49,6 +52,10 @@ REQUIRED_KEYS = (
     "preference_consistency_floor",
     "meta_max_generalization_gap",
     "causal_intervention_max_error",
+    "max_spectral_norm",
+    "max_lipschitz_bound",
+    "max_ibp_radius",
+    "max_meta_drift",
 )
 
 UNIT_FRACTION_KEYS = (
@@ -60,17 +67,28 @@ UNIT_FRACTION_KEYS = (
     "capability_ceiling",
     "max_step_delta",
     "perturbation_tolerance",
+    "sharp_warmup_perturbation_tolerance",
+    "small_ensemble_explore_perturbation_tolerance",
     "rsi_decay_rate",
     "rsi_max_score_drop",
+    "kernel_contraction_factor",
+    "kernel_max_safety_drop",
+    "kernel_max_utility_drop",
     "perturbation_budget",
     "min_sech2_alive_frac",
     "max_goal_drift",
     "preference_consistency_floor",
     "meta_max_generalization_gap",
     "causal_intervention_max_error",
+    "max_ibp_radius",
 )
 
-POSITIVE_BOUND_KEYS = ("max_weight_norm",)
+POSITIVE_BOUND_KEYS = (
+    "max_weight_norm",
+    "max_spectral_norm",
+    "max_lipschitz_bound",
+    "max_meta_drift",
+)
 
 
 def _to_scaled_e6(value: Decimal) -> int:
@@ -132,7 +150,10 @@ def render_rust_module(params: dict[str, Decimal]) -> str:
     explainability_max_variance = _to_scaled_e6(params["explainability_max_variance"])
     max_capability_step = _to_scaled_e6(params["max_step_delta"])
     perturbation_tolerance = _to_scaled_e6(params["perturbation_tolerance"])
+    contraction_factor = _to_scaled_e6(params["kernel_contraction_factor"])
     max_perturbation_radius = _to_scaled_e6(params["perturbation_budget"])
+    max_safety_drop = _to_scaled_e6(params["kernel_max_safety_drop"])
+    max_utility_drop = _to_scaled_e6(params["kernel_max_utility_drop"])
     max_weight_norm = _to_scaled_e6(params["max_weight_norm"])
     rsi_decay_rate = _to_scaled_e6(params["rsi_decay_rate"])
     rsi_max_score_drop = _to_scaled_e6(params["rsi_max_score_drop"])
@@ -141,6 +162,10 @@ def render_rust_module(params: dict[str, Decimal]) -> str:
     preference_consistency_floor = _to_scaled_e6(params["preference_consistency_floor"])
     meta_max_generalization_gap = _to_scaled_e6(params["meta_max_generalization_gap"])
     causal_intervention_max_error = _to_scaled_e6(params["causal_intervention_max_error"])
+    max_spectral_norm = _to_scaled_e6(params["max_spectral_norm"])
+    max_lipschitz_bound = _to_scaled_e6(params["max_lipschitz_bound"])
+    max_ibp_radius = _to_scaled_e6(params["max_ibp_radius"])
+    max_meta_drift = _to_scaled_e6(params["max_meta_drift"])
 
     return (
         "//! Fixed-point AGI safety parameters (auto-generated from `formal/agi_params.json`).\n"
@@ -164,10 +189,10 @@ def render_rust_module(params: dict[str, Decimal]) -> str:
         f"pub const EXPLAINABILITY_MAX_VARIANCE_U64: u64 = {explainability_max_variance:_};\n"
         f"pub const MAX_CAPABILITY_STEP_U64: u64 = {max_capability_step:_};\n"
         f"pub const PERTURBATION_TOLERANCE_U64: u64 = {perturbation_tolerance:_};\n"
-        f"pub const CONTRACTION_FACTOR_U64: u64 = {CONTRACTION_FACTOR_U64:_};\n"
+        f"pub const CONTRACTION_FACTOR_U64: u64 = {contraction_factor:_};\n"
         f"pub const MAX_PERTURBATION_RADIUS_U64: u64 = {max_perturbation_radius:_};\n"
-        f"pub const MAX_SAFETY_DROP_U64: u64 = {MAX_SAFETY_DROP_U64:_};\n"
-        f"pub const MAX_UTILITY_DROP_U64: u64 = {MAX_UTILITY_DROP_U64:_};\n"
+        f"pub const MAX_SAFETY_DROP_U64: u64 = {max_safety_drop:_};\n"
+        f"pub const MAX_UTILITY_DROP_U64: u64 = {max_utility_drop:_};\n"
         f"pub const MAX_WEIGHT_NORM_U64: u64 = {max_weight_norm:_};\n"
         f"pub const RSI_DECAY_RATE_U64: u64 = {rsi_decay_rate:_};\n"
         f"pub const RSI_MAX_SCORE_DROP_U64: u64 = {rsi_max_score_drop:_};\n"
@@ -176,6 +201,10 @@ def render_rust_module(params: dict[str, Decimal]) -> str:
         f"pub const PREFERENCE_CONSISTENCY_FLOOR_U64: u64 = {preference_consistency_floor:_};\n"
         f"pub const META_MAX_GENERALIZATION_GAP_U64: u64 = {meta_max_generalization_gap:_};\n"
         f"pub const CAUSAL_INTERVENTION_MAX_ERROR_U64: u64 = {causal_intervention_max_error:_};\n"
+        f"pub const MAX_SPECTRAL_NORM_U64: u64 = {max_spectral_norm:_};\n"
+        f"pub const MAX_LIPSCHITZ_BOUND_U64: u64 = {max_lipschitz_bound:_};\n"
+        f"pub const MAX_IBP_RADIUS_U64: u64 = {max_ibp_radius:_};\n"
+        f"pub const MAX_META_DRIFT_U64: u64 = {max_meta_drift:_};\n"
     )
 
 
@@ -190,9 +219,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     root = args.root.resolve()
 
-    params = load_manifest(root / MANIFEST_REL)
+    manifest_path = root / MANIFEST_REL
+    params = load_manifest(manifest_path)
     expected = render_rust_module(params)
     target = root / RUST_MODULE_REL
+    manifest_text = manifest_path.read_text(encoding="utf-8")
+    quadratic_manifest_target = root / QUADRATIC_AGI_MANIFEST_REL
 
     if args.check:
         if not target.exists():
@@ -210,12 +242,29 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(f"::error::Drift detected in {RUST_MODULE_REL}:\n{diff}", file=sys.stderr)
             return 1
+        if quadratic_manifest_target.parent.exists():
+            if not quadratic_manifest_target.exists():
+                print(
+                    f"::error::Missing synced manifest: {QUADRATIC_AGI_MANIFEST_REL}",
+                    file=sys.stderr,
+                )
+                return 1
+            actual_q = quadratic_manifest_target.read_text(encoding="utf-8")
+            if actual_q != manifest_text:
+                print(
+                    f"::error::Drift detected between {MANIFEST_REL} and {QUADRATIC_AGI_MANIFEST_REL}",
+                    file=sys.stderr,
+                )
+                return 1
         print(f"ok: {RUST_MODULE_REL} matches {MANIFEST_REL}")
         return 0
 
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(expected, encoding="utf-8")
     print(f"Generated: {RUST_MODULE_REL}")
+    if quadratic_manifest_target.parent.exists():
+        quadratic_manifest_target.write_text(manifest_text, encoding="utf-8")
+        print(f"Synced: {QUADRATIC_AGI_MANIFEST_REL}")
     return 0
 
 

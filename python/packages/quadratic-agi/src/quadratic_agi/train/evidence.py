@@ -7,6 +7,8 @@ import json
 import math
 import os
 from collections.abc import Sequence
+from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import blake3
@@ -35,10 +37,38 @@ RSI_STEP_DELTA_SCHEMA_VERSION = "arkhe.rsi.step_delta.v2"
 METRIC_SCALE = 1_000_000.0
 FIXED_POINT_SCALE = 1_000_000
 
+_AGI_PARAMS_MANIFEST_PATH = Path(__file__).resolve().parents[1] / "agi_params.json"
+
+
+def _load_canonical_max_weight_norm_fp(manifest_path: Path = _AGI_PARAMS_MANIFEST_PATH) -> int:
+    """Carrega ``max_weight_norm`` do manifesto canônico ``agi_params.json`` em ponto fixo 1e6."""
+    if not manifest_path.is_file():
+        raise RuntimeError(
+            f"FAIL_CLOSED: manifesto canônico agi_params.json ausente em {manifest_path}."
+        )
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"), parse_float=Decimal)
+    if not isinstance(raw, dict) or "max_weight_norm" not in raw:
+        raise ValueError("FAIL_CLOSED: chave obrigatória 'max_weight_norm' ausente em agi_params.json.")
+    val = raw["max_weight_norm"]
+    if isinstance(val, bool) or not isinstance(val, (Decimal, int)):
+        raise ValueError(f"FAIL_CLOSED: valor inválido para 'max_weight_norm': {val!r}.")
+    dec = Decimal(val)
+    if not dec.is_finite() or dec <= Decimal("0"):
+        raise ValueError(f"FAIL_CLOSED: 'max_weight_norm' deve ser finito e positivo: {val!r}.")
+    scaled = dec * Decimal(FIXED_POINT_SCALE)
+    if scaled != int(scaled):
+        raise ValueError(
+            f"FAIL_CLOSED: 'max_weight_norm' ({val}) excede precisão de 6 casas decimais."
+        )
+    return int(scaled)
+
+
+CANONICAL_MAX_WEIGHT_NORM_FP: int = _load_canonical_max_weight_norm_fp()
+
 DEFAULT_CONVERGENCE_BOUNDS: dict[str, int] = {
     "max_entropy_fp": 100 * FIXED_POINT_SCALE,
     "max_loss_delta_fp": 100_000,
-    "max_weight_norm_fp": 100 * FIXED_POINT_SCALE,
+    "max_weight_norm_fp": CANONICAL_MAX_WEIGHT_NORM_FP,
     "min_entropy_fp": 0,
 }
 
@@ -252,6 +282,14 @@ def build_rsi_evidence_bundle(
     bounds = dict(DEFAULT_CONVERGENCE_BOUNDS)
     if convergence_bounds is not None:
         bounds.update({k: int(v) for k, v in convergence_bounds.items()})
+    if bounds["max_weight_norm_fp"] <= 0:
+        raise ValueError("FAIL_CLOSED: max_weight_norm_fp deve ser estritamente positivo.")
+    if active_policy.is_production and bounds["max_weight_norm_fp"] > CANONICAL_MAX_WEIGHT_NORM_FP:
+        raise ValueError(
+            "FAIL_CLOSED: max_weight_norm_fp "
+            f"({bounds['max_weight_norm_fp']}) excede o teto canônico de produção "
+            f"({CANONICAL_MAX_WEIGHT_NORM_FP})."
+        )
 
     acc_hash = b"\x00" * 32
     winding_index = 0
