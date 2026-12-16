@@ -15,7 +15,6 @@ import { YoutubeMusicExplorer } from './components/youtube-music-explorer';
 import { PipelineService } from './services/pipeline.service';
 import { I18nService } from './services/i18n.service';
 import { NativeDialogRef, NativeDialogService } from './shared/accessible-dialog';
-import { DeferredPanelError, DeferredPanelSkeleton } from './shared/async-state-primitives';
 
 export type DeferredPanelKey =
   | 'contour'
@@ -42,8 +41,6 @@ export type DeferredPanelKey =
     CalibrationView,
     ReportExportView,
     YoutubeMusicExplorer,
-    DeferredPanelSkeleton,
-    DeferredPanelError,
   ],
   templateUrl: './app.html',
   styleUrl: './app.css',
