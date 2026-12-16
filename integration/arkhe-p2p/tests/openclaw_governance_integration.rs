@@ -308,4 +308,12 @@ fn openclaw_rsi_admission_gate_receipt_and_bonded_reputation_contract() {
             &[keys[0].1.verifying_key().to_bytes()],
         )
         .unwrap();
+
+    // 4. Costura de contrato BFT -> Cognition (BftAdmissionGateInput):
+    //    garante que o digest de evidência `arkhe-ann-spec` e o `proposal_id`
+    //    admitidos pelo `arkhe-openclaw` são não-nulos e vinculados ao recibo.
+    assert_ne!(receipt.final_accumulator_hash, Digest32::ZERO);
+    assert_ne!(permit.proposal_id, Digest32::ZERO);
+    assert_eq!(receipt.final_accumulator_hash, final_acc_digest);
+    assert_eq!(permit.proposal_id, proposal.proposal_id);
 }

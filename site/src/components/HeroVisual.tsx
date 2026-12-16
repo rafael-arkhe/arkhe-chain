@@ -13,14 +13,14 @@ export function HeroVisual() {
     >
       <defs>
         <linearGradient id="fade" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stopColor="#3d8f8a" stopOpacity="0.35" />
-          <stop offset="100%" stopColor="#141a1f" stopOpacity="0" />
+          <stop offset="0%" stopColor="var(--skill)" stopOpacity="0.14" />
+          <stop offset="100%" stopColor="var(--panel)" stopOpacity="0" />
         </linearGradient>
         <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
           <path
             d="M 32 0 L 0 0 0 32"
             fill="none"
-            stroke="#243038"
+            stroke="var(--border-strong)"
             strokeWidth="0.5"
             opacity="0.45"
           />
@@ -41,8 +41,8 @@ export function HeroVisual() {
             y={b.y}
             width={b.w}
             height={b.h}
-            fill="#141a1f"
-            stroke="#3d8f8a"
+            fill="var(--panel)"
+            stroke="var(--skill)"
             strokeWidth="1"
             opacity={b.opacity}
             initial={{ opacity: 0, y: reduce ? 0 : 12 }}
@@ -52,7 +52,7 @@ export function HeroVisual() {
           <text
             x={b.x + 12}
             y={b.y + 32}
-            fill="#8a9aa6"
+            fill="var(--text-muted)"
             fontFamily="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
             fontSize="10"
           >
@@ -71,14 +71,14 @@ export function HeroVisual() {
           y="148"
           width="104"
           height="72"
-          fill="#0c0f12"
-          stroke="#e8ecef"
+          fill="var(--surface)"
+          stroke="var(--text-primary)"
           strokeWidth="1.5"
         />
         <text
           x="500"
           y="178"
-          fill="#e8ecef"
+          fill="var(--text-primary)"
           fontFamily="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
           fontSize="11"
         >
@@ -87,19 +87,19 @@ export function HeroVisual() {
         <text
           x="500"
           y="198"
-          fill="#4d9e7a"
+          fill="var(--skill)"
           fontFamily="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
           fontSize="9"
         >
           ingest
         </text>
-        <path d="M 460 180 L 488 184" stroke="#3d8f8a" strokeWidth="1" strokeDasharray="4 3" />
+        <path d="M 460 180 L 488 184" stroke="var(--skill)" strokeWidth="1" strokeDasharray="4 3" />
       </motion.g>
 
       <text
         x="48"
         y="48"
-        fill="#8a9aa6"
+        fill="var(--text-muted)"
         fontFamily="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
         fontSize="11"
       >
