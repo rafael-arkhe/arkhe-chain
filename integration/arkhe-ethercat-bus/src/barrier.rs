@@ -18,6 +18,7 @@ use arkhe_safety_core::{DualChannelJointSample, UPPER_DOF_COUNT};
 use arkhe_safety_core::{
     FsoeAck, FsoeBridgeError, FsoeCommand, FsoePlcBridge, FsoeSafetyFrame, HardwareEStopState,
     SafetyAdmitReceipt, SafetyLayer, SafetyLimits, SafetyVerifyError, SbcBrakeState,
+    WATCHDOG_ACTIVE_STOP_MS, WATCHDOG_DE_ENERGIZED_MS, WATCHDOG_GUIDED_FALLING_MS,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
@@ -587,6 +588,7 @@ pub struct BarrierSupervisor {
     active_grant: Option<MediatedGrant>,
     fsoe_bridge: Arc<dyn FsoePlcBridge + Send + Sync>,
     safety_layer: SafetyLayer,
+    watchdog_stage: WatchdogEscalationStage,
     last_preemption: Option<Preemption>,
     reconciliation_log: Vec<ReconciliationRecord>,
 }
@@ -595,6 +597,7 @@ impl std::fmt::Debug for BarrierSupervisor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BarrierSupervisor")
             .field("has_active_grant", &self.active_grant.is_some())
+            .field("watchdog_stage", &self.watchdog_stage)
             .field("sto_confirmed", &self.fsoe_bridge.is_sto_confirmed())
             .field("quick_stop_confirmed", &self.fsoe_bridge.is_quick_stop_confirmed())
             .field("reconciliation_count", &self.reconciliation_log.len())
@@ -635,8 +638,28 @@ impl BarrierSupervisor {
             active_grant: None,
             fsoe_bridge,
             safety_layer,
+            watchdog_stage: WatchdogEscalationStage::Nominal,
             last_preemption: None,
             reconciliation_log: Vec::new(),
+        }
+    }
+
+    /// Retorna o estágio atual do watchdog hierárquico (`Nominal`, `ActiveStop`, `GuidedFalling`, `DeEnergized`).
+    pub fn watchdog_stage(&self) -> WatchdogEscalationStage {
+        self.watchdog_stage
+    }
+
+    /// Atualiza o estágio do watchdog hierárquico (monotonicamente até reset explícito de heartbeat).
+    pub fn update_watchdog_stage(&mut self, stage: WatchdogEscalationStage) {
+        if stage > self.watchdog_stage {
+            self.watchdog_stage = stage;
+        }
+    }
+
+    /// Restaura o watchdog para `Nominal` quando um heartbeat válido é recebido antes de `DeEnergized`.
+    pub fn reset_watchdog_stage(&mut self) {
+        if self.watchdog_stage != WatchdogEscalationStage::DeEnergized {
+            self.watchdog_stage = WatchdogEscalationStage::Nominal;
         }
     }
 

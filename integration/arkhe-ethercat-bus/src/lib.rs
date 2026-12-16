@@ -20,7 +20,7 @@ pub use actuators::{
 pub use barrier::{
     BarrierError, BarrierSupervisor, EtherCatPreemptionDriver, EtherCatPreemptionTransport,
     FailClosedDisconnectedTransport, FailClosedFsoePlcBridge, ReconciliationRecord,
-    RedundantRingPreemptionTransport, SafeStopMode,
+    RedundantRingPreemptionTransport, SafeStopMode, WatchdogEscalationStage,
 };
 #[cfg(any(test, feature = "sim-test-only"))]
 pub use barrier::SimulatedFsoePlcBridge;
@@ -37,11 +37,13 @@ pub use master::{
 #[cfg(any(test, feature = "dev-sim"))]
 pub use ring::InMemoryRedundantRing;
 pub use ring::{
-    reconcile_dual_group_ring_cycle, reconcile_group_ring_cycle, reconcile_ring_cycle,
-    EtherCrabHardwareConfig, EtherCrabRedundantRing, EtherCrabTransportError, GroupRingCycleReport,
-    PortId, RedundantRingTransport, RingCycleReport, RingFaultEvent, RingHealth, StationAliasTable,
-    TransportMode, DEFAULT_PDU_TIMEOUT_US, EXPECTED_LOWER_WKC, EXPECTED_RING_WKC,
-    EXPECTED_UPPER_WKC, WKC_PER_SLAVE,
+    active_ethercrab_storage_allocations, reconcile_dual_group_ring_cycle,
+    reconcile_group_ring_cycle, reconcile_ring_cycle, DualRingCycleReport, DualRingTransport,
+    EtherCrabDualRing, EtherCrabDualRingConfig, EtherCrabHardwareConfig, EtherCrabRedundantRing,
+    EtherCrabTransportError, GroupRingCycleReport, PortId, RedundantRingTransport, RingCycleReport,
+    RingDomain, RingFaultEvent, RingHealth, StationAliasTable, TransportMode,
+    DEFAULT_PDU_TIMEOUT_US, EXPECTED_LOWER_WKC, EXPECTED_RING_WKC, EXPECTED_UPPER_WKC,
+    LOWER_RING_WKC, MAX_DOMAIN_DOFS, UPPER_RING_WKC, WKC_PER_SLAVE,
 };
 pub use safety_mcu::{
     safety_limits_from_actuator_map, SafetyMcuBusError, SafetyMcuCycleReport,

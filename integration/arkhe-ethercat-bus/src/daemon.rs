@@ -14,9 +14,11 @@ use crate::ipc::{
 use crate::master::{EtherCatMaster, NOMINAL_CYCLE_PERIOD_US};
 #[cfg(any(test, feature = "dev-sim"))]
 use crate::ring::InMemoryRedundantRing;
+#[cfg(feature = "dev-sim")]
+use crate::ring::RingDomain;
 use crate::ring::{
-    EtherCrabHardwareConfig, EtherCrabRedundantRing, EtherCrabTransportError,
-    RedundantRingTransport, DEFAULT_PDU_TIMEOUT_US,
+    EtherCrabDualRing, EtherCrabHardwareConfig, EtherCrabTransportError, RedundantRingTransport,
+    DEFAULT_PDU_TIMEOUT_US,
 };
 use crate::safety_mcu::SafetyMcuEtherCatBridge;
 use arkhe_barrier::preempt::Preemption;
@@ -52,16 +54,6 @@ pub enum DaemonError {
     },
     #[error("falha ao iniciar thread RT do daemon: {0}")]
     ThreadSpawn(std::io::Error),
-    #[error("falha ao configurar escalonamento SCHED_FIFO na thread '{thread}': {source}")]
-    RealtimeSchedulingFailed {
-        thread: String,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error(
-        "modo de simulação desabilitado em build de produção (recompile com feature `dev-sim`)"
-    )]
-    SimulationDisabled,
 }
 
 /// Identificador canônico de transporte de hardware em anel duplo.
@@ -101,7 +93,10 @@ impl DaemonConfig {
             socket_path,
             expected_peer_uid: None,
             verifying_key,
-            watchdog_timeout_ms: 2_000,
+            watchdog_timeout_ms: arkhe_safety_core::WATCHDOG_DE_ENERGIZED_MS,
+            watchdog_active_stop_ms: arkhe_safety_core::WATCHDOG_ACTIVE_STOP_MS,
+            watchdog_guided_falling_ms: arkhe_safety_core::WATCHDOG_GUIDED_FALLING_MS,
+            watchdog_de_energized_ms: arkhe_safety_core::WATCHDOG_DE_ENERGIZED_MS,
             cycle_period_us: NOMINAL_CYCLE_PERIOD_US,
             pdu_timeout_us: DEFAULT_PDU_TIMEOUT_US,
             simulate: false,
@@ -120,7 +115,10 @@ impl DaemonConfig {
             socket_path,
             expected_peer_uid: None,
             verifying_key,
-            watchdog_timeout_ms: 2_000,
+            watchdog_timeout_ms: arkhe_safety_core::WATCHDOG_DE_ENERGIZED_MS,
+            watchdog_active_stop_ms: arkhe_safety_core::WATCHDOG_ACTIVE_STOP_MS,
+            watchdog_guided_falling_ms: arkhe_safety_core::WATCHDOG_GUIDED_FALLING_MS,
+            watchdog_de_energized_ms: arkhe_safety_core::WATCHDOG_DE_ENERGIZED_MS,
             cycle_period_us: NOMINAL_CYCLE_PERIOD_US,
             pdu_timeout_us: DEFAULT_PDU_TIMEOUT_US,
             simulate: true,
@@ -216,7 +214,6 @@ trait DaemonTransportOps: RedundantRingTransport + Send + 'static {
     }
 }
 
-impl DaemonTransportOps for EtherCrabRedundantRing {}
 impl DaemonTransportOps for EtherCrabDualRing {}
 
 #[cfg(any(test, feature = "dev-sim"))]
