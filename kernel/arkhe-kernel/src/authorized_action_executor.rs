@@ -537,6 +537,22 @@ impl McuSafetyPlaneClient<LoopbackMcuTransport> {
         ));
         Self::with_transport(transport, gov_key, mcu_vk, [0x42u8; 32], 5_000)
     }
+
+    /// Cria um cliente loopback energizado exclusivamente para testes e bancadas (`test-utils`).
+    ///
+    /// Verifica explicitamente que o boot fail-closed da MCU inicia em [`WatchdogStage::DeEnergized`]
+    /// antes de aplicar o reset físico auditável (`physical_key_reset_estop`).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn new_loopback_energized_for_test(limits: SafetyLimits) -> Self {
+        let client = Self::new_loopback(limits);
+        assert_eq!(
+            client.watchdog_stage(),
+            Ok(WatchdogStage::DeEnergized),
+            "boot fail-closed da MCU deve iniciar em DeEnergized antes do reset físico de bancada"
+        );
+        client.transport().physical_key_reset_estop();
+        client
+    }
 }
 
 impl<T: McuTransport> McuSafetyPlaneClient<T> {
