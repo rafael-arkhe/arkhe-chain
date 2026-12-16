@@ -491,8 +491,8 @@ export default function Development() {
                 ))}
               </div>
             </div>
-            <label className="filter catalog-search">
-              <Search size={17} />
+            <div className="filter catalog-search">
+              <Search size={17} aria-hidden="true" />
               <input
                 aria-label="Filtrar catálogo de módulos"
                 placeholder="Filtrar por crate, caminho ou critério…"
@@ -506,10 +506,10 @@ export default function Development() {
                   aria-label="Limpar filtro de módulos"
                   onClick={() => setCatalogFilter('')}
                 >
-                  <X size={15} />
+                  <X size={15} aria-hidden="true" />
                 </button>
               ) : null}
-            </label>
+            </div>
             <div className="development-catalog">
               {filteredCatalog.map(row => (
                 <article key={row.id} data-boundary={row.boundary}>
