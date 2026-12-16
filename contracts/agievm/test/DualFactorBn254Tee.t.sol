@@ -1029,24 +1029,24 @@ contract DualFactorBn254TeeTest is Test {
         bytes memory pubkey = abi.encodePacked(agentSigner);
         bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
 
-        bytes32 skillDigest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID_HV, 1, PROMPT, skillId, skillHash);
+        ActionGate.ActionRequestV2 memory skillReq;
+        skillReq.proposalHash = PROPOSAL_HASH;
+        skillReq.modelId = MODEL_ID_HV;
+        skillReq.nonce = 1;
+        skillReq.prompt = PROMPT;
+        skillReq.pubkey = pubkey;
+        skillReq.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+        skillReq.capabilityFlags = gate.CAP_SKILL_PIN();
+        skillReq.skillId = skillId;
+        skillReq.skillHash = skillHash;
+        bytes32 skillDigest = gate.computeRequestV2MessageHash(skillReq);
         (uint8 vs, bytes32 rs, bytes32 ss) = vm.sign(AGENT_PK, skillDigest);
-        bytes memory skillSig = abi.encodePacked(rs, ss, vs);
+        skillReq.signature = abi.encodePacked(rs, ss, vs);
 
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
 
         // 7a. Modelo com esquema duplo fator ativo -> REJECTED_MISSING_TEE_ATTESTATION
-        ActionGate.GateResult memory dfSkillRes = gate.executeAction(
-            PROPOSAL_HASH,
-            MODEL_ID_HV,
-            1,
-            PROMPT,
-            skillId,
-            skillHash,
-            skillSig,
-            pubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        ActionGate.GateResult memory dfSkillRes = gate.executeRequestV2(skillReq);
         assertFalse(dfSkillRes.approved);
         assertEq(dfSkillRes.reasonCode, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
         assertEq(gate.lastNonce(signerKey), 0);
@@ -1054,17 +1054,7 @@ contract DualFactorBn254TeeTest is Test {
         // 7b. Esquema de prova revogado -> REJECTED_DEPRECATED_PROOF_SCHEME
         registry.revokeProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
 
-        ActionGate.GateResult memory revSkillRes = gate.executeAction(
-            PROPOSAL_HASH,
-            MODEL_ID_HV,
-            1,
-            PROMPT,
-            skillId,
-            skillHash,
-            skillSig,
-            pubkey,
-            ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
+        ActionGate.GateResult memory revSkillRes = gate.executeRequestV2(skillReq);
         assertFalse(revSkillRes.approved);
         assertEq(revSkillRes.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
         assertEq(gate.lastNonce(signerKey), 0);

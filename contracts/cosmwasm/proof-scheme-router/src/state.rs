@@ -6,6 +6,45 @@ pub const SCHEME_BN254_GROTH16: &str = "PROOF_SCHEME_BN254_GROTH16";
 pub const SCHEME_BLS12_381_GROTH16: &str = "PROOF_SCHEME_BLS12_381_GROTH16";
 pub const SCHEME_PQ_STARK_HASH: &str = "PROOF_SCHEME_PQ_STARK_HASH";
 
+/// Identificadores canônicos derivados por `keccak256` em paridade exata com `ReasonCodes.sol`.
+pub const SCHEME_ID_BN254_GROTH16_HEX: &str =
+    "0x15871e53162fb5e77cda3132b8566f1eab17eb02cbb028bfb25027e1c5b11c4c";
+pub const SCHEME_ID_BLS12_381_GROTH16_HEX: &str =
+    "0xd51bae8be05673a4f91326185fcc8a393171a8154078282d10f1bee27e417a74";
+pub const SCHEME_ID_PQ_STARK_HASH_HEX: &str =
+    "0xd8235ae526199a5aac16bf21d512e05a93df309fbf891f83adb281c64460efb7";
+
+/// Normaliza tanto nomes simbólicos quanto digests `keccak256` (`0x...`) para a chave canônica.
+pub fn canonical_scheme_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case(SCHEME_ID_BN254_GROTH16_HEX)
+        || trimmed == SCHEME_BN254_GROTH16
+    {
+        return SCHEME_BN254_GROTH16.to_string();
+    }
+    if trimmed.eq_ignore_ascii_case(SCHEME_ID_BLS12_381_GROTH16_HEX)
+        || trimmed == SCHEME_BLS12_381_GROTH16
+    {
+        return SCHEME_BLS12_381_GROTH16.to_string();
+    }
+    if trimmed.eq_ignore_ascii_case(SCHEME_ID_PQ_STARK_HASH_HEX)
+        || trimmed == SCHEME_PQ_STARK_HASH
+    {
+        return SCHEME_PQ_STARK_HASH.to_string();
+    }
+    trimmed.to_string()
+}
+
+/// Retorna o identificador `keccak256` hex canônico para esquemas conhecidos.
+pub fn scheme_id_to_keccak_hex(scheme_id: &str) -> Option<&'static str> {
+    match canonical_scheme_id(scheme_id).as_str() {
+        SCHEME_BN254_GROTH16 => Some(SCHEME_ID_BN254_GROTH16_HEX),
+        SCHEME_BLS12_381_GROTH16 => Some(SCHEME_ID_BLS12_381_GROTH16_HEX),
+        SCHEME_PQ_STARK_HASH => Some(SCHEME_ID_PQ_STARK_HASH_HEX),
+        _ => None,
+    }
+}
+
 /// Estado de ciclo de vida de um esquema de prova espelhado do hub EVM.
 #[cw_serde]
 pub enum ProofSchemeStatus {

@@ -44,7 +44,7 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_MODEL_NOT_PINNED = keccak256("REJECTED_MODEL_NOT_PINNED");
     bytes32 internal constant REJECTED_COMPLIANCE_VIOLATION = keccak256("REJECTED_COMPLIANCE_VIOLATION");
 
-    // Códigos canônicos da integração Arkhe–Juno (PinnedSkillRegistry e ReceiptAnchor CosmWasm).
+    // Códigos canônicos da integração Arkhe–Juno (AegisPolicyRegistry e ReceiptAnchor CosmWasm).
     bytes32 internal constant REJECTED_UNPINNED_SKILL = keccak256("REJECTED_UNPINNED_SKILL");
     bytes32 internal constant REJECTED_REVOKED_SKILL = keccak256("REJECTED_REVOKED_SKILL");
     bytes32 internal constant REJECTED_SKILL_HASH_MISMATCH = keccak256("REJECTED_SKILL_HASH_MISMATCH");
@@ -57,13 +57,16 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_NO_MANDATE = keccak256("REJECTED_NO_MANDATE");
     bytes32 internal constant REJECTED_INSUFFICIENT_TRUST = keccak256("REJECTED_INSUFFICIENT_TRUST");
 
+    // Códigos canônicos de alegações AEGIS no SafetyPlane.
+    bytes32 internal constant REJECTED_UNREGISTERED_CLAIM = keccak256("REJECTED_UNREGISTERED_CLAIM");
+
     // Códigos canônicos de verificação duplo fator ZK/PQ + TEE e ciclo de vida de esquemas de prova.
     bytes32 internal constant REJECTED_DEPRECATED_PROOF_SCHEME = keccak256("REJECTED_DEPRECATED_PROOF_SCHEME");
     bytes32 internal constant REJECTED_UNSUPPORTED_PROOF_SCHEME = keccak256("REJECTED_UNSUPPORTED_PROOF_SCHEME");
-    bytes32 internal constant REJECTED_INVALID_PROOF = keccak256("REJECTED_INVALID_PROOF");
     bytes32 internal constant REJECTED_MISSING_TEE_ATTESTATION = keccak256("REJECTED_MISSING_TEE_ATTESTATION");
     bytes32 internal constant REJECTED_INVALID_TEE_ATTESTATION = keccak256("REJECTED_INVALID_TEE_ATTESTATION");
     bytes32 internal constant REJECTED_INVALID_ZK_PROOF = keccak256("REJECTED_INVALID_ZK_PROOF");
+    bytes32 internal constant REJECTED_INVALID_PROOF = keccak256("REJECTED_INVALID_PROOF");
 
     bytes32 internal constant PROOF_SCHEME_BN254_GROTH16 = keccak256("PROOF_SCHEME_BN254_GROTH16");
     bytes32 internal constant PROOF_SCHEME_BLS12_381_GROTH16 = keccak256("PROOF_SCHEME_BLS12_381_GROTH16");
