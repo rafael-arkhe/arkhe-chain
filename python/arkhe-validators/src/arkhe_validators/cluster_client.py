@@ -38,7 +38,7 @@ try:
 except ImportError:  # pragma: no cover - permite validação offline sem requests
     requests = None  # type: ignore[assignment]
 
-import governance_validators
+from . import governance_validators
 
 logger = logging.getLogger("ClusterClient")
 

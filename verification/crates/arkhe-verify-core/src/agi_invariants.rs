@@ -553,8 +553,16 @@ mod tests {
             CODE_ERR_OVERFLOW
         );
         assert_eq!(
-            validate_transition(900_000, 850_000, 500_000, 1, 850_000, 800_000, 600_000, 1),
+            validate_transition(960_000, 850_000, 500_000, 1, 810_000, 700_000, 600_000, 1),
             CODE_OK
+        );
+        assert_eq!(
+            validate_transition(960_000, 850_000, 500_000, 0, 809_999, 850_000, 500_000, 0),
+            CODE_ERR_SAFETY_DROP
+        );
+        assert_eq!(
+            validate_transition(900_000, 900_000, 500_000, 0, 900_000, 749_999, 500_000, 0),
+            CODE_ERR_UTILITY_DROP
         );
         assert_eq!(
             validate_transition(900_000, 850_000, 500_000, 2, 900_000, 850_000, 500_000, 1),

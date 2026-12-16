@@ -244,7 +244,7 @@ Declarado e **nunca reportado como `PASS`**:
 |:---|:---|:---|
 | Perfis `historical` e `full` | `INCONCLUSIVE` | Sem verificação de token RFC 3161 e sem os caminhos de evidência de treino, runtime, capacidades e governança |
 | `operation: rotate` que sobrevive às etapas implementadas | `INCONCLUSIVE` | Multi-assinatura, *proof-of-possession* e fronteira de ativação não implementados. Um `rotate` adulterado continua a dar `FAIL`, como o V07b mostra |
-| Assinaturas ML-DSA-65 | `INCONCLUSIVE` | Nenhum verificador ML-DSA ligado no caminho do AID |
+| Assinaturas ML-DSA-65 (em builds sem a feature `full`) | `INCONCLUSIVE` | Em builds `full` (`fips204` vinculado), assinaturas ML-DSA-65 são verificadas com contexto vazio (`b""`); builds sem `fips204` retornam `INCONCLUSIVE` |
 | Checkpoints, ponta oficial, unicidade da génese (V16) | Ausentes | Nenhum tipo neste módulo. Um pacote prova a transição, não que o snapshot é a ponta, nem que a génese é única. Sem isto não há deteção de clones nem barreira ao *replay* de um snapshot antigo e perfeitamente válido |
 | Provas de inclusão (V13d) | Ausentes | A árvore e a prova de consistência estão implementadas; a prova de inclusão de um evento não |
 

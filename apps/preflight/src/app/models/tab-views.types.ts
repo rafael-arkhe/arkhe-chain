@@ -59,3 +59,16 @@ export interface ClopperPearsonResult {
   percentage: string;
   passesGate: boolean;
 }
+
+export type AudioMetricsSource = 'ledger' | 'unmeasured';
+
+export interface AudioComparativeMetricsView {
+  source: AudioMetricsSource;
+  sourceLabel: string;
+  reason: string | null;
+  clapCosine: string;
+  pitchContourDtw: string;
+  harmonicChromaCorrelation: string;
+  rhythmOnsetIou: string;
+  melodicStatus: string | null;
+}

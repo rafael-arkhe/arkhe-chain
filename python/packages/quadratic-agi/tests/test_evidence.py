@@ -19,6 +19,7 @@ from quadratic_agi.train.evidence import (
     _SECP256K1_G,
     _SECP256K1_N,
     _SECP256K1_P,
+    CANONICAL_MAX_WEIGHT_NORM_FP,
     DEFAULT_CONVERGENCE_BOUNDS,
     RSI_STEP_DELTA_SCHEMA_VERSION,
     _blake3_bytes,
@@ -296,3 +297,59 @@ def test_load_locked_max_weight_norm_fp_fails_closed_on_bundle_hash_mismatch(
 
     with pytest.raises(ValueError, match="FAIL_CLOSED: SHA-256"):
         load_locked_max_weight_norm_fp(tampered_lock)
+
+
+def test_default_convergence_bounds_match_canonical_agi_params() -> None:
+    assert CANONICAL_MAX_WEIGHT_NORM_FP == 25_000_000
+    assert DEFAULT_CONVERGENCE_BOUNDS["max_weight_norm_fp"] == 25_000_000
+
+    bundle = build_rsi_evidence_bundle(
+        SAMPLE_TRAJECTORIES,
+        signing_key_hex="42" * 32,
+    )
+    assert bundle["convergence_bounds"]["max_weight_norm_fp"] == 25_000_000
+
+
+def test_production_policy_rejects_weight_norm_bound_above_canonical() -> None:
+    sk_hex = "42" * 32
+    # Limite exato e limite mais estrito são aceitos em produção
+    ok_exact = build_rsi_evidence_bundle(
+        SAMPLE_TRAJECTORIES,
+        convergence_bounds={"max_weight_norm_fp": 25_000_000},
+        signing_key_hex=sk_hex,
+        policy=VerificationPolicy.strict(),
+    )
+    assert ok_exact["convergence_bounds"]["max_weight_norm_fp"] == 25_000_000
+
+    ok_tighter = build_rsi_evidence_bundle(
+        SAMPLE_TRAJECTORIES,
+        convergence_bounds={"max_weight_norm_fp": 20_000_000},
+        signing_key_hex=sk_hex,
+        policy=VerificationPolicy.strict(),
+    )
+    assert ok_tighter["convergence_bounds"]["max_weight_norm_fp"] == 20_000_000
+
+    # Qualquer valor acima de 25_000_000 falha fechado sob política de produção
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        build_rsi_evidence_bundle(
+            SAMPLE_TRAJECTORIES,
+            convergence_bounds={"max_weight_norm_fp": 25_000_001},
+            signing_key_hex=sk_hex,
+            policy=VerificationPolicy.strict(),
+        )
+
+    with pytest.raises(ValueError, match="FAIL_CLOSED"):
+        build_rsi_evidence_bundle(
+            SAMPLE_TRAJECTORIES,
+            convergence_bounds={"max_weight_norm_fp": 100_000_000},
+            signing_key_hex=sk_hex,
+            policy=VerificationPolicy.strict(),
+        )
+
+    # Perfil de laboratório não produtivo permite override explícito
+    lab_bundle = build_rsi_evidence_bundle(
+        SAMPLE_TRAJECTORIES,
+        convergence_bounds={"max_weight_norm_fp": 100_000_000},
+        policy=VerificationPolicy.lab(),
+    )
+    assert lab_bundle["convergence_bounds"]["max_weight_norm_fp"] == 100_000_000
