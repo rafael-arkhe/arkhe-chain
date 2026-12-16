@@ -82,6 +82,13 @@ interface ISafetyPlane {
     /// @param scope Identificador `bytes32` do escopo de consentimento LGPD.
     function isConsentScopeActive(bytes32 scope) external view returns (bool);
 
+    /// @notice Retorna verdadeiro quando o registro estrito de `consentScope` (M6) está ativo.
+    function strictConsentRegistry() external view returns (bool);
+
+    /// @notice Retorna verdadeiro quando o `consentScope` está marcado como proibido para tratamento de PII.
+    /// @param scope Identificador `bytes32` do escopo de consentimento LGPD.
+    function prohibitedPiiScopes(bytes32 scope) external view returns (bool);
+
     /// @notice Avalia conformidade M6 (LGPD, guarda de PII bruto, `consentScope` e Decreto 13.135/2026).
     /// @param proposalHash Hash canônico da proposta de ação.
     /// @param modelId Identificador imutável do modelo no ModelRegistry.
