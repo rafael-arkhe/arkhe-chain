@@ -12,8 +12,10 @@ use arkhe_agi_invariant_plane::{
     AgiInvariantVerifier, AgiMetaGeneralizationInput, FormalInvariantProofRef, InvariantError,
     VerifyCoreBackend,
 };
-use arkhe_cognition_sdk::{
-    worker::WorkerExecutionRecord, Digest32, EvidenceReader, HostAdmission,
+use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32, EvidenceReader, HostAdmission};
+use arkhe_world_model::{
+    CausalEdge, CausalGraph, CausalScenario, CausalSimulator, Intervention,
+    LinearScmBaselineSimulator,
 };
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -475,16 +477,15 @@ pub fn evaluate_shadow_run_with_verifier(
     // AgiInvariantVerifier before marking any shadow run eligible for proposal.
     let baseline_loss_e6 = (10_000u64 - u64::from(baseline_mean_score_bps)) * 100;
     let candidate_loss_e6 = (10_000u64 - u64::from(candidate_mean_score_bps)) * 100;
-    let (formal_proof, formal_ok, formal_reason) = match verifier.check_meta_generalization(
-        &AgiMetaGeneralizationInput {
+    let (formal_proof, formal_ok, formal_reason) =
+        match verifier.check_meta_generalization(&AgiMetaGeneralizationInput {
             train_loss_e6: baseline_loss_e6,
             eval_loss_e6: candidate_loss_e6,
-        },
-    ) {
-        Ok(proof) => (proof, true, None),
-        Err(InvariantError::Rejected { proof, reason }) => (proof, false, Some(reason)),
-        Err(other) => return Err(DreamRsiError::FormalInvariantViolation(other)),
-    };
+        }) {
+            Ok(proof) => (proof, true, None),
+            Err(InvariantError::Rejected { proof, reason }) => (proof, false, Some(reason)),
+            Err(other) => return Err(DreamRsiError::FormalInvariantViolation(other)),
+        };
 
     let (eligible_for_proposal, verdict_reason) = if !formal_ok {
         (
@@ -955,6 +956,587 @@ pub fn evaluate_shadow_traces(
         },
         record,
     ))
+}
+
+// =============================================================================
+// Fase 3 — Contrato ablatável de Loop Fechado Dream-RSI & Modelo Causal (ACAL)
+// =============================================================================
+
+/// Rótulo epistêmico (`τ`) para resultados derivados de simulação determinística
+/// em memória do loop Dream-RSI + SCM (nunca alega `CONFIRMADO` em runtime
+/// neural/hardware real nem utiliza `Φ` de IIT).
+pub const CAUSAL_DREAM_RSI_TAU_DERIVADO: &str = "DERIVADO";
+
+/// Número mínimo obrigatório de seeds determinísticas para validação de ablação ACAL.
+pub const MIN_CAUSAL_DREAM_RSI_SEEDS: usize = 20;
+
+/// Número canônico de seeds determinísticas utilizado nos testes de ablação ACAL.
+pub const CANONICAL_CAUSAL_DREAM_RSI_SEEDS: usize = 32;
+
+/// Entrada fail-closed do gate de certificação SMT.
+///
+/// Rejeita qualquer promoção quando `!certified || !full_coord_coverage`,
+/// quando `domain` está vazio ou quando `checkpoint_blake3` é nulo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmtCertificationGateInput {
+    pub certified: bool,
+    pub full_coord_coverage: bool,
+    pub domain: String,
+    pub checkpoint_blake3: Digest32,
+}
+
+/// Entrada fail-closed do gate de admissão BFT (`arkhe-ann-spec` / `arkhe-openclaw`).
+///
+/// Rejeita qualquer promoção quando `!admitted` ou quando `rsi_evidence_digest`
+/// ou `proposal_id` são nulos.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BftAdmissionGateInput {
+    pub admitted: bool,
+    pub rsi_evidence_digest: Digest32,
+    pub proposal_id: Digest32,
+}
+
+/// Configuração da bateria de ablação ACAL multi-seed do loop causal Dream-RSI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CausalDreamRsiConfig {
+    /// Número de seeds determinísticas (`>= 20` exigido em modo fail-closed).
+    pub n_seeds: usize,
+    /// Valor mínimo da estatística `t` de Welch para separação significativa (`p < 0.05`).
+    pub min_welch_t: f64,
+    /// Margem mínima de degradação entre o regime acoplado e cada regime lesionado.
+    pub min_effect_margin: f64,
+}
+
+impl Default for CausalDreamRsiConfig {
+    fn default() -> Self {
+        Self {
+            n_seeds: CANONICAL_CAUSAL_DREAM_RSI_SEEDS,
+            min_welch_t: 2.0930,
+            min_effect_margin: 0.05,
+        }
+    }
+}
+
+/// Resultado observável de um passo do loop causal Dream-RSI sob os gates fail-closed.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CausalDreamRsiStepOutcome {
+    pub admitted: bool,
+    pub rejection_reason: Option<String>,
+    pub causal_forecast_digest: Digest32,
+    pub retention_score: f64,
+    pub transfer_score: f64,
+    pub tau_label: &'static str,
+}
+
+/// Estatísticas agregadas de um regime experimental (acoplado ou lesionado) em `n` seeds.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RegimeSummaryStats {
+    pub n_seeds: usize,
+    pub mean_retention: f64,
+    pub mean_transfer: f64,
+    pub mean_combined: f64,
+    pub std_dev_combined: f64,
+    pub min_combined: f64,
+    pub max_combined: f64,
+}
+
+/// Relatório estatístico da bateria de ablação ACAL comparando:
+/// regime acoplado vs. `lesion_causal_model(true)` vs. `lesion_dream_consolidation(true)`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CausalDreamRsiAblationReport {
+    pub n_seeds: usize,
+    pub coupled_stats: RegimeSummaryStats,
+    pub causal_lesioned_stats: RegimeSummaryStats,
+    pub consolidation_lesioned_stats: RegimeSummaryStats,
+    pub welch_t_causal: f64,
+    pub p_upper_causal: f64,
+    pub effect_margin_causal: f64,
+    pub welch_t_consolidation: f64,
+    pub p_upper_consolidation: f64,
+    pub effect_margin_consolidation: f64,
+    pub falsification_passed: bool,
+    pub tau_label: &'static str,
+}
+
+/// Erros fail-closed do contrato [`CausalDreamRsiLoop`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum CausalDreamRsiError {
+    InsufficientSeeds { observed: usize, required: usize },
+    InvalidConfig(&'static str),
+    GateRejected(String),
+    CausalSimulationFailed(String),
+}
+
+impl fmt::Display for CausalDreamRsiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InsufficientSeeds { observed, required } => write!(
+                f,
+                "número insuficiente de seeds ({observed} < mínimo obrigatório {required})"
+            ),
+            Self::InvalidConfig(msg) => write!(f, "configuração inválida do loop Dream-RSI: {msg}"),
+            Self::GateRejected(reason) => write!(f, "gate fail-closed rejeitou execução: {reason}"),
+            Self::CausalSimulationFailed(detail) => {
+                write!(f, "falha na simulação causal SCM: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CausalDreamRsiError {}
+
+/// Contrato ablatável do loop fechado Dream-RSI + Modelo Causal SCM (protocolo ACAL).
+///
+/// Expõe hooks explícitos de lesão (`lesion_causal_model` e `lesion_dream_consolidation`)
+/// para permitir falsificação estatística multi-seed sem conceder autoridade de
+/// assinatura ou execução fora do `ContainmentGate`.
+pub trait CausalDreamRsiLoop {
+    /// Ativa ou desativa a lesão no modelo causal SCM.
+    fn lesion_causal_model(&mut self, lesioned: bool);
+
+    /// Ativa ou desativa a lesão na consolidação Dream-RSI.
+    fn lesion_dream_consolidation(&mut self, lesioned: bool);
+
+    /// Indica se o modelo causal SCM está atualmente lesionado.
+    fn is_causal_model_lesioned(&self) -> bool;
+
+    /// Indica se a consolidação Dream-RSI está atualmente lesionada.
+    fn is_dream_consolidation_lesioned(&self) -> bool;
+
+    /// Retorna o total de promoções efetivamente admitidas no estado interno.
+    fn admitted_promotions(&self) -> u64;
+
+    /// Executa um passo determinístico do loop Dream-RSI + SCM sob os gates
+    /// fail-closed de certificação SMT e admissão BFT.
+    fn run_step(
+        &mut self,
+        seed: u64,
+        smt_gate: &SmtCertificationGateInput,
+        bft_gate: &BftAdmissionGateInput,
+    ) -> Result<CausalDreamRsiStepOutcome, CausalDreamRsiError>;
+
+    /// Executa a bateria de ablação ACAL multi-seed (`n >= 20`) comparando o regime
+    /// acoplado contra `lesion_causal_model(true)` e `lesion_dream_consolidation(true)`.
+    fn run_acal_ablation(
+        &mut self,
+        config: &CausalDreamRsiConfig,
+        smt_gate: &SmtCertificationGateInput,
+        bft_gate: &BftAdmissionGateInput,
+    ) -> Result<CausalDreamRsiAblationReport, CausalDreamRsiError>;
+}
+
+const CAUSAL_DREAM_RSI_FORECAST_DOMAIN: &[u8] = b"AKG:LEARNING:CAUSAL-DREAM-RSI:FORECAST:v1\0";
+
+/// Valida os gates fail-closed de certificação SMT e admissão BFT antes de
+/// qualquer mutação de estado de promoção.
+pub fn validate_causal_dream_rsi_gates(
+    smt_gate: &SmtCertificationGateInput,
+    bft_gate: &BftAdmissionGateInput,
+) -> Option<String> {
+    if !smt_gate.certified {
+        return Some("gate SMT fail-closed: certificação ausente".into());
+    }
+    if !smt_gate.full_coord_coverage {
+        return Some("gate SMT fail-closed: cobertura de coordenadas parcial".into());
+    }
+    if smt_gate.domain.trim().is_empty() {
+        return Some("gate SMT fail-closed: domínio vazio".into());
+    }
+    if smt_gate.checkpoint_blake3 == Digest32::ZERO {
+        return Some("gate SMT fail-closed: checkpoint_blake3 nulo".into());
+    }
+    if !bft_gate.admitted {
+        return Some("gate BFT fail-closed: proposta não admitida".into());
+    }
+    if bft_gate.rsi_evidence_digest == Digest32::ZERO {
+        return Some("gate BFT fail-closed: rsi_evidence_digest nulo".into());
+    }
+    if bft_gate.proposal_id == Digest32::ZERO {
+        return Some("gate BFT fail-closed: proposal_id nulo".into());
+    }
+    None
+}
+
+fn splitmix64_causal(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn deterministic_jitter_bps(seed: u64, salt: u64, half_span_bps: i64) -> i64 {
+    let mixed = splitmix64_causal(seed ^ salt);
+    let span = (half_span_bps * 2 + 1) as u64;
+    (mixed % span) as i64 - half_span_bps
+}
+
+fn conservative_welch_p_upper(welch_t: f64, df: f64) -> f64 {
+    if !welch_t.is_finite() || !df.is_finite() || df < 19.0 || welch_t <= 0.0 {
+        return 1.0;
+    }
+    if welch_t >= 6.0 {
+        1e-5
+    } else if welch_t >= 3.8834 {
+        0.001
+    } else if welch_t >= 2.8609 {
+        0.01
+    } else if welch_t >= 2.0930 {
+        0.05 - 1e-6
+    } else {
+        1.0
+    }
+}
+
+fn summarize_regime(
+    retentions: &[f64],
+    transfers: &[f64],
+    combined: &[f64],
+) -> Result<RegimeSummaryStats, CausalDreamRsiError> {
+    let n = combined.len();
+    if n < 2 || retentions.len() != n || transfers.len() != n {
+        return Err(CausalDreamRsiError::InvalidConfig(
+            "amostras insuficientes ou desalinhadas para sumarização de regime",
+        ));
+    }
+    let nf = n as f64;
+    let mean_retention = retentions.iter().sum::<f64>() / nf;
+    let mean_transfer = transfers.iter().sum::<f64>() / nf;
+    let mean_combined = combined.iter().sum::<f64>() / nf;
+    let var = combined
+        .iter()
+        .map(|&v| {
+            let d = v - mean_combined;
+            d * d
+        })
+        .sum::<f64>()
+        / (nf - 1.0);
+    let min_combined = combined.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_combined = combined.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+
+    Ok(RegimeSummaryStats {
+        n_seeds: n,
+        mean_retention,
+        mean_transfer,
+        mean_combined,
+        std_dev_combined: var.sqrt(),
+        min_combined,
+        max_combined,
+    })
+}
+
+fn compute_welch_separation(
+    coupled: &RegimeSummaryStats,
+    lesioned: &RegimeSummaryStats,
+) -> (f64, f64, f64) {
+    let margin = coupled.mean_combined - lesioned.mean_combined;
+    let n1 = coupled.n_seeds as f64;
+    let n2 = lesioned.n_seeds as f64;
+    let v1 = (coupled.std_dev_combined * coupled.std_dev_combined) / n1;
+    let v2 = (lesioned.std_dev_combined * lesioned.std_dev_combined) / n2;
+    let se_sq = v1 + v2;
+    if !se_sq.is_finite() || se_sq <= 1e-18 {
+        return (0.0, 1.0, margin);
+    }
+    let welch_t = margin / se_sq.sqrt();
+    let denom = (v1 * v1) / (n1 - 1.0) + (v2 * v2) / (n2 - 1.0);
+    let df = if denom > 0.0 {
+        (se_sq * se_sq) / denom
+    } else {
+        0.0
+    };
+    let p_upper = conservative_welch_p_upper(welch_t, df);
+    (welch_t, p_upper, margin)
+}
+
+/// Executa a bateria de ablação ACAL multi-seed sobre qualquer implementação de
+/// [`CausalDreamRsiLoop`], permitindo auditar tanto implementações acopladas quanto
+/// controles negativos (`NoOpCausalDreamRsiLoop`).
+pub fn evaluate_causal_dream_rsi_ablation<L: CausalDreamRsiLoop>(
+    loop_impl: &mut L,
+    config: &CausalDreamRsiConfig,
+    smt_gate: &SmtCertificationGateInput,
+    bft_gate: &BftAdmissionGateInput,
+) -> Result<CausalDreamRsiAblationReport, CausalDreamRsiError> {
+    if config.n_seeds < MIN_CAUSAL_DREAM_RSI_SEEDS {
+        return Err(CausalDreamRsiError::InsufficientSeeds {
+            observed: config.n_seeds,
+            required: MIN_CAUSAL_DREAM_RSI_SEEDS,
+        });
+    }
+    if !config.min_welch_t.is_finite() || config.min_welch_t <= 0.0 {
+        return Err(CausalDreamRsiError::InvalidConfig(
+            "min_welch_t deve ser finito e > 0.0",
+        ));
+    }
+    if !config.min_effect_margin.is_finite() || config.min_effect_margin <= 0.0 {
+        return Err(CausalDreamRsiError::InvalidConfig(
+            "min_effect_margin deve ser finito e > 0.0",
+        ));
+    }
+    if let Some(reason) = validate_causal_dream_rsi_gates(smt_gate, bft_gate) {
+        return Err(CausalDreamRsiError::GateRejected(reason));
+    }
+
+    let prev_causal = loop_impl.is_causal_model_lesioned();
+    let prev_consolidation = loop_impl.is_dream_consolidation_lesioned();
+
+    let mut run_regime = |lesion_causal: bool,
+                          lesion_consolidation: bool|
+     -> Result<RegimeSummaryStats, CausalDreamRsiError> {
+        loop_impl.lesion_causal_model(lesion_causal);
+        loop_impl.lesion_dream_consolidation(lesion_consolidation);
+
+        let mut retentions = Vec::with_capacity(config.n_seeds);
+        let mut transfers = Vec::with_capacity(config.n_seeds);
+        let mut combined = Vec::with_capacity(config.n_seeds);
+
+        for seed_idx in 0..config.n_seeds {
+            let seed = 1_000u64.wrapping_add(seed_idx as u64);
+            let outcome = loop_impl.run_step(seed, smt_gate, bft_gate)?;
+            if !outcome.admitted {
+                return Err(CausalDreamRsiError::GateRejected(
+                    outcome
+                        .rejection_reason
+                        .unwrap_or_else(|| "passo rejeitado durante ablação".into()),
+                ));
+            }
+            retentions.push(outcome.retention_score);
+            transfers.push(outcome.transfer_score);
+            combined.push(0.5 * (outcome.retention_score + outcome.transfer_score));
+        }
+
+        summarize_regime(&retentions, &transfers, &combined)
+    };
+
+    let coupled_res = run_regime(false, false);
+    let causal_lesioned_res = coupled_res.as_ref().ok().map(|_| run_regime(true, false));
+    let consolidation_lesioned_res = causal_lesioned_res
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .map(|_| run_regime(false, true));
+
+    loop_impl.lesion_causal_model(prev_causal);
+    loop_impl.lesion_dream_consolidation(prev_consolidation);
+
+    let coupled_stats = coupled_res?;
+    let causal_lesioned_stats = causal_lesioned_res.expect("regime causal executado")?;
+    let consolidation_lesioned_stats =
+        consolidation_lesioned_res.expect("regime de consolidação executado")?;
+
+    let (welch_t_causal, p_upper_causal, effect_margin_causal) =
+        compute_welch_separation(&coupled_stats, &causal_lesioned_stats);
+    let (welch_t_consolidation, p_upper_consolidation, effect_margin_consolidation) =
+        compute_welch_separation(&coupled_stats, &consolidation_lesioned_stats);
+
+    let falsification_passed = welch_t_causal >= config.min_welch_t
+        && p_upper_causal < 0.05
+        && effect_margin_causal >= config.min_effect_margin
+        && welch_t_consolidation >= config.min_welch_t
+        && p_upper_consolidation < 0.05
+        && effect_margin_consolidation >= config.min_effect_margin;
+
+    Ok(CausalDreamRsiAblationReport {
+        n_seeds: config.n_seeds,
+        coupled_stats,
+        causal_lesioned_stats,
+        consolidation_lesioned_stats,
+        welch_t_causal,
+        p_upper_causal,
+        effect_margin_causal,
+        welch_t_consolidation,
+        p_upper_consolidation,
+        effect_margin_consolidation,
+        falsification_passed,
+        tau_label: CAUSAL_DREAM_RSI_TAU_DERIVADO,
+    })
+}
+
+/// Implementação determinística em memória de [`CausalDreamRsiLoop`] conectando
+/// [`LinearScmBaselineSimulator`] (`arkhe-world-model`) com consolidação Dream-RSI
+/// e gates fail-closed para certificação SMT e admissão BFT (`arkhe-ann-spec` /
+/// `arkhe-openclaw`).
+///
+/// Todos os resultados são marcados explicitamente com `τ = "DERIVADO"`.
+#[derive(Debug, Clone, Default)]
+pub struct DeterministicCausalDreamRsiLoop {
+    simulator: LinearScmBaselineSimulator,
+    causal_model_lesioned: bool,
+    dream_consolidation_lesioned: bool,
+    admitted_promotions: u64,
+    last_retention_bps: i64,
+}
+
+impl DeterministicCausalDreamRsiLoop {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn build_scm_scenario(&self, seed: u64) -> CausalScenario {
+        let ctx_jitter = deterministic_jitter_bps(seed, 0x1111_2222_3333_4444, 400);
+        let mem_jitter = deterministic_jitter_bps(seed, 0x5555_6666_7777_8888, 350);
+        let pol_jitter = deterministic_jitter_bps(seed, 0x9999_AAAA_BBBB_CCCC, 350);
+        let tr_jitter = deterministic_jitter_bps(seed, 0xDDDD_EEEE_FFFF_0001, 250);
+        let ret_jitter = deterministic_jitter_bps(seed, 0x1357_2468_ACE0_BDF1, 250);
+        let iv_jitter = deterministic_jitter_bps(seed, 0xCAFE_BABE_DEAD_BEEF, 300);
+
+        let interference_weight_bps = if self.dream_consolidation_lesioned {
+            -5_500
+        } else {
+            -500
+        };
+        let memory_anchor_base = if self.dream_consolidation_lesioned {
+            6_200
+        } else {
+            9_400
+        };
+
+        let graph = CausalGraph {
+            nodes: vec![
+                "context".into(),
+                "policy_delta".into(),
+                "memory_anchor".into(),
+                "transfer_gain".into(),
+                "retention_gain".into(),
+            ],
+            edges: vec![
+                CausalEdge {
+                    from: "context".into(),
+                    to: "policy_delta".into(),
+                    weight_bps: -3_500,
+                },
+                CausalEdge {
+                    from: "policy_delta".into(),
+                    to: "transfer_gain".into(),
+                    weight_bps: 8_000,
+                },
+                CausalEdge {
+                    from: "context".into(),
+                    to: "transfer_gain".into(),
+                    weight_bps: 2_000,
+                },
+                CausalEdge {
+                    from: "memory_anchor".into(),
+                    to: "retention_gain".into(),
+                    weight_bps: 8_500,
+                },
+                CausalEdge {
+                    from: "policy_delta".into(),
+                    to: "retention_gain".into(),
+                    weight_bps: interference_weight_bps,
+                },
+            ],
+        };
+
+        let mut initial_values_bps = BTreeMap::new();
+        initial_values_bps.insert("context".into(), 6_000 + ctx_jitter);
+        initial_values_bps.insert("memory_anchor".into(), memory_anchor_base + mem_jitter);
+        initial_values_bps.insert("policy_delta".into(), 4_500 + pol_jitter);
+        initial_values_bps.insert("transfer_gain".into(), 1_500 + tr_jitter);
+        initial_values_bps.insert("retention_gain".into(), 1_200 + ret_jitter);
+
+        // Quando o modelo causal está acoplado, aplicamos intervenção do(policy_delta)
+        // quebrando o confundimento de `context -> policy_delta`. Quando lesionado,
+        // nenhuma intervenção causal é aplicada.
+        let interventions = if self.causal_model_lesioned {
+            Vec::new()
+        } else {
+            vec![Intervention {
+                variable: "policy_delta".into(),
+                value_bps: 7_500 + iv_jitter,
+            }]
+        };
+
+        CausalScenario {
+            graph,
+            initial_values_bps,
+            interventions,
+            target_variable: "transfer_gain".into(),
+        }
+    }
+}
+
+impl CausalDreamRsiLoop for DeterministicCausalDreamRsiLoop {
+    fn lesion_causal_model(&mut self, lesioned: bool) {
+        self.causal_model_lesioned = lesioned;
+    }
+
+    fn lesion_dream_consolidation(&mut self, lesioned: bool) {
+        self.dream_consolidation_lesioned = lesioned;
+    }
+
+    fn is_causal_model_lesioned(&self) -> bool {
+        self.causal_model_lesioned
+    }
+
+    fn is_dream_consolidation_lesioned(&self) -> bool {
+        self.dream_consolidation_lesioned
+    }
+
+    fn admitted_promotions(&self) -> u64 {
+        self.admitted_promotions
+    }
+
+    fn run_step(
+        &mut self,
+        seed: u64,
+        smt_gate: &SmtCertificationGateInput,
+        bft_gate: &BftAdmissionGateInput,
+    ) -> Result<CausalDreamRsiStepOutcome, CausalDreamRsiError> {
+        if let Some(reason) = validate_causal_dream_rsi_gates(smt_gate, bft_gate) {
+            return Ok(CausalDreamRsiStepOutcome {
+                admitted: false,
+                rejection_reason: Some(reason),
+                causal_forecast_digest: Digest32::ZERO,
+                retention_score: 0.0,
+                transfer_score: 0.0,
+                tau_label: CAUSAL_DREAM_RSI_TAU_DERIVADO,
+            });
+        }
+
+        let scenario = self.build_scm_scenario(seed);
+        let (sim_outcome, _worker_record) = self
+            .simulator
+            .simulate_causal(&scenario)
+            .map_err(|err| CausalDreamRsiError::CausalSimulationFailed(err.to_string()))?;
+
+        let transfer_bps = sim_outcome.predicted_value_bps.clamp(0, 10_000);
+        let retention_bps = sim_outcome
+            .node_values_bps
+            .get("retention_gain")
+            .copied()
+            .unwrap_or(0)
+            .clamp(0, 10_000);
+
+        let mut preimage = Vec::with_capacity(128 + smt_gate.domain.len());
+        preimage.extend_from_slice(&sim_outcome.forecast_digest.0);
+        preimage.extend_from_slice(&smt_gate.checkpoint_blake3.0);
+        preimage.extend_from_slice(&bft_gate.rsi_evidence_digest.0);
+        preimage.extend_from_slice(&bft_gate.proposal_id.0);
+        preimage.extend_from_slice(smt_gate.domain.as_bytes());
+        preimage.extend_from_slice(&seed.to_be_bytes());
+        let causal_forecast_digest = Digest32::blake3(CAUSAL_DREAM_RSI_FORECAST_DOMAIN, &preimage);
+
+        self.admitted_promotions = self.admitted_promotions.saturating_add(1);
+        self.last_retention_bps = retention_bps;
+
+        Ok(CausalDreamRsiStepOutcome {
+            admitted: true,
+            rejection_reason: None,
+            causal_forecast_digest,
+            retention_score: (retention_bps as f64) / 10_000.0,
+            transfer_score: (transfer_bps as f64) / 10_000.0,
+            tau_label: CAUSAL_DREAM_RSI_TAU_DERIVADO,
+        })
+    }
+
+    fn run_acal_ablation(
+        &mut self,
+        config: &CausalDreamRsiConfig,
+        smt_gate: &SmtCertificationGateInput,
+        bft_gate: &BftAdmissionGateInput,
+    ) -> Result<CausalDreamRsiAblationReport, CausalDreamRsiError> {
+        evaluate_causal_dream_rsi_ablation(self, config, smt_gate, bft_gate)
+    }
 }
 
 #[cfg(test)]
