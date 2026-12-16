@@ -31,21 +31,87 @@ async function integrationHealth({kernelConfigPath, fetchImpl=globalThis.fetch, 
   }
   return result;
 }
+const PT_BR_FALLBACK_ERRORS = {
+  'chladni.http.host_rejected': 'Host rejeitado',
+  'chladni.http.origin_rejected': 'Origem rejeitada',
+  'chladni.http.read_only_dashboard': 'Painel somente leitura',
+  'chladni.http.invalid_url': 'URL inválida',
+  'chladni.http.not_found': 'Não encontrado',
+  'chladni.http.asset_unavailable': 'Recurso do painel indisponível',
+};
+const EN_US_ERRORS = {
+  'chladni.http.host_rejected': 'Host rejected',
+  'chladni.http.origin_rejected': 'Origin rejected',
+  'chladni.http.read_only_dashboard': 'Read-only dashboard',
+  'chladni.http.invalid_url': 'Invalid URL',
+  'chladni.http.not_found': 'Not found',
+  'chladni.http.asset_unavailable': 'Dashboard asset unavailable',
+};
+function loadPtBrMessages(publicDir) {
+  try {
+    const raw = fs.readFileSync(path.join(publicDir, 'i18n', 'pt-BR.json'), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.messages === 'object' && parsed.messages !== null) {
+      return { ...PT_BR_FALLBACK_ERRORS, ...parsed.messages };
+    }
+  } catch {}
+  return { ...PT_BR_FALLBACK_ERRORS };
+}
+function resolveLocale(acceptLanguage) {
+  if (typeof acceptLanguage !== 'string' || !acceptLanguage.trim()) return 'pt-BR';
+  let bestLocale = null;
+  let bestQ = -1;
+  for (const part of acceptLanguage.split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const segments = trimmed.split(';').map((s) => s.trim());
+    const tag = (segments[0] || '').toLowerCase();
+    let q = 1000;
+    let valid = true;
+    for (let i = 1; i < segments.length; i++) {
+      const seg = segments[i];
+      if (!seg) continue;
+      if (seg.toLowerCase().startsWith('q=')) {
+        const val = Number(seg.slice(2));
+        if (!Number.isFinite(val) || val < 0 || val > 1) {
+          valid = false;
+          break;
+        }
+        q = Math.round(val * 1000);
+      }
+    }
+    if (!valid || q === 0) continue;
+    let candidate = null;
+    if (tag === 'pt-br' || tag === 'pt' || tag.startsWith('pt-')) candidate = 'pt-BR';
+    else if (tag === 'en-us' || tag === 'en' || tag.startsWith('en-')) candidate = 'en-US';
+    if (candidate && q > bestQ) {
+      bestQ = q;
+      bestLocale = candidate;
+    }
+  }
+  return bestLocale || 'pt-BR';
+}
 function createDashboardServer(options={}) {
   const publicDir=options.publicDir||path.join(__dirname,'public');
+  const ptBrMessages=loadPtBrMessages(publicDir);
   return http.createServer(async(req,res)=>{
     const headers={'Content-Security-Policy':CSP,'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Cache-Control':'no-store','X-Frame-Options':'DENY'};
-    function send(status,type,body){res.writeHead(status,{...headers,'Content-Type':type});res.end(req.method==='HEAD'?'':body);}
-    if(!allowedHost(req.headers.host)) return send(403,'text/plain','Host rejected');
-    if(req.headers.origin){try {const origin=new URL(req.headers.origin);if(origin.host!==req.headers.host||origin.protocol!=='http:')throw new Error();}catch{return send(403,'text/plain','Origin rejected');}}
-    if(!['GET','HEAD'].includes(req.method))return send(405,'text/plain','Read-only dashboard');
-    let url;try{url=new URL(req.url,'http://localhost');}catch{return send(400,'text/plain','Invalid URL');}
+    const locale=resolveLocale(req.headers['accept-language']);
+    function send(status,type,body,extraHeaders={}){res.writeHead(status,{...headers,'Content-Type':type,...extraHeaders});res.end(req.method==='HEAD'?'':body);}
+    function sendError(status,key){
+      const msg=locale==='en-US'?(EN_US_ERRORS[key]||PT_BR_FALLBACK_ERRORS[key]):(ptBrMessages[key]||PT_BR_FALLBACK_ERRORS[key]);
+      return send(status,'text/plain; charset=utf-8',msg,{'Content-Language':locale,'Vary':'Accept-Language'});
+    }
+    if(!allowedHost(req.headers.host)) return sendError(403,'chladni.http.host_rejected');
+    if(req.headers.origin){try {const origin=new URL(req.headers.origin);if(origin.host!==req.headers.host||origin.protocol!=='http:')throw new Error();}catch{return sendError(403,'chladni.http.origin_rejected');}}
+    if(!['GET','HEAD'].includes(req.method))return sendError(405,'chladni.http.read_only_dashboard');
+    let url;try{url=new URL(req.url,'http://localhost');}catch{return sendError(400,'chladni.http.invalid_url');}
     if(url.pathname==='/api/kernel-health'){const health=await integrationHealth(options);return send(200,'application/json',JSON.stringify({status:health.kernel.status,authority:'none',verification:'not_performed'}));}
     if(url.pathname==='/api/integration-health')return send(200,'application/json',JSON.stringify(await integrationHealth(options)));
     if(url.pathname==='/health')return send(200,'application/json',JSON.stringify({status:'ok',version:'27.0',authority:'none'}));
-    const file=ASSETS[url.pathname];if(!file)return send(404,'text/plain','Not found');
+    const file=ASSETS[url.pathname];if(!file)return sendError(404,'chladni.http.not_found');
     try {send(200,TYPES[path.extname(file)]||'application/octet-stream',fs.readFileSync(path.join(publicDir,file)));}
-    catch {send(503,'text/plain','Dashboard asset unavailable');}
+    catch {sendError(503,'chladni.http.asset_unavailable');}
   });
 }
-module.exports={createDashboardServer,integrationHealth,allowedHost,CSP};
+module.exports={createDashboardServer,integrationHealth,allowedHost,resolveLocale,CSP};
