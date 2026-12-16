@@ -73,6 +73,12 @@ jobs:
             echo "$KV_TREE" | grep -E '(risc0-circuit-.*-sys|rsa v|x509-cert v|p256 v|p384 v|fips204 v|arkhe-verify-primitives v)' >&2
             exit 1
           fi
+          WORMGRAPH_TREE="$(cargo tree --locked -p arkhe-wormgraph --all-features)"
+          if echo "$WORMGRAPH_TREE" | grep -qE '(arkhe-safety-mcu v|arkhe-safety-mcu-stm32h7-hal v)'; then
+            echo "ERROR: arkhe-wormgraph --all-features must not depend on arkhe-safety-mcu or arkhe-safety-mcu-stm32h7-hal" >&2
+            echo "$WORMGRAPH_TREE" | grep -E '(arkhe-safety-mcu v|arkhe-safety-mcu-stm32h7-hal v)' >&2
+            exit 1
+          fi
 
   agievm-compile-gate:
     name: AGIEVM Foundry Compile, Unit Tests & ABI Gate
