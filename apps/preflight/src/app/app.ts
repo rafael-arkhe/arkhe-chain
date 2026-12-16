@@ -12,6 +12,7 @@ import {
   VerificationMode
 } from './models/arkhe.types';
 import {
+  AudioComparativeMetricsView,
   C2paInspectState,
   C2paVerifiedStatus,
   ClopperPearsonResult,
@@ -22,6 +23,8 @@ import {
   MmrSvgVisual
 } from './models/tab-views.types';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
+import {AudioMetricsDspResult} from './services/preflight-worker.protocol';
+import {ReportExportService} from './services/report-export.service';
 import {C2paInspectionStore} from './services/c2pa-inspection.store';
 import {SolanaWeb3Service} from './services/solana-web3.service';
 import {I18nService} from './services/i18n.service';
@@ -56,6 +59,9 @@ export type NavTab =
 
 const MAX_AUDIO_UPLOAD_BYTES = 25 * 1024 * 1024;
 export const MAX_LOCAL_AUDIO_BYTES = MAX_AUDIO_UPLOAD_BYTES;
+const DSP_TARGET_SAMPLE_RATE = 16000;
+const DSP_MAX_DURATION_SEC = 30;
+const DSP_MAX_SAMPLES = DSP_TARGET_SAMPLE_RATE * DSP_MAX_DURATION_SEC;
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,
   selector: 'app-root',
@@ -82,6 +88,7 @@ export const MAX_LOCAL_AUDIO_BYTES = MAX_AUDIO_UPLOAD_BYTES;
 })
 export class App {
   private verifier = inject(ArkheVerifierService);
+  private reportExporter = inject(ReportExportService);
   private destroyRef = inject(DestroyRef);
   readonly c2paStore = inject(C2paInspectionStore);
   readonly solanaService = inject(SolanaWeb3Service);
@@ -140,10 +147,14 @@ export class App {
   readonly audioBJumbfScan = signal<JumbfScanResult | null>(null);
   readonly audioAIsLocalUpload = signal<boolean>(false);
   readonly audioBIsLocalUpload = signal<boolean>(false);
+  readonly audioATampered = signal<boolean>(false);
+  readonly audioBTampered = signal<boolean>(false);
   readonly audioASource = this.c2paStore.audioASource;
   readonly audioBSource = this.c2paStore.audioBSource;
   readonly intakeAudioTarget = signal<'A' | 'B'>('A');
-  readonly intakeMessages = signal<IntakeMessage[]>([]);
+  readonly intakeMessages = this.c2paStore.intakeMessages;
+  readonly browserAudioMetrics = signal<AudioComparativeMetricsView | null>(null);
+  private audioMetricsSeq = 0;
   readonly c2paBackendAvailable = this.c2paStore.c2paBackendAvailable;
   readonly c2paInstalledVersion = this.c2paStore.c2paInstalledVersion;
   readonly c2paBackendMessage = this.c2paStore.c2paBackendMessage;
@@ -471,6 +482,36 @@ export class App {
 
   readonly cliOutput = computed(() => this.generateCliOutput());
 
+  readonly audioComparativeMetrics = computed<AudioComparativeMetricsView>(() => {
+    const usesBrowserDsp =
+      this.audioAIsLocalUpload() ||
+      this.audioBIsLocalUpload() ||
+      this.audioATampered() ||
+      this.audioBTampered();
+
+    if (usesBrowserDsp) {
+      const localView = this.browserAudioMetrics();
+      if (localView) {
+        return localView;
+      }
+      return {
+        source: 'unmeasured',
+        badgeLabel: 'Analisando PCM Local…',
+        methodNote:
+          'Aproximação PCM local em execução no Web Worker (16 kHz mono, até 30 s) — não equivale a embeddings neurais CLAP de servidor.',
+        cards: [
+          {id: 'rms', label: 'Distância de Energia RMS', value: '…', detail: 'Diferença de amplitude PCM local', tone: 'neutral'},
+          {id: 'zcr', label: 'Delta de Cruzamento por Zero (ZCR)', value: '…', detail: 'Variação temporal de sinal PCM', tone: 'cyan'},
+          {id: 'centroid', label: 'Cosseno do Centroide Espectral', value: '…', detail: 'Janelamento Hann · aproximação DSP local', tone: 'amber'},
+          {id: 'chroma', label: 'Correlação Croma (12 bins)', value: '…', detail: 'Perfil cromático PCM local', tone: 'purple'},
+        ],
+        errorDetail: null,
+      };
+    }
+
+    return this.buildLedgerAudioMetricsView(this.currentLedger());
+  });
+
   constructor() {
     this.c2paStore.resetBothToDemo(this.scenarios()[0]);
 
@@ -660,9 +701,12 @@ export class App {
     this.audioBName.set(found.audioBName);
     this.audioAIsLocalUpload.set(false);
     this.audioBIsLocalUpload.set(false);
+    this.audioATampered.set(false);
+    this.audioBTampered.set(false);
+    this.audioMetricsSeq++;
+    this.browserAudioMetrics.set(null);
     this.audioAJumbfScan.set(null);
     this.audioBJumbfScan.set(null);
-    this.c2paStore.resetFromScenario(found.c2paAVerified, found.c2paBVerified);
     this.audioASeq++;
     this.audioBSeq++;
     this.audioARegistration = this.registerAudioBuffer('A', found.audioABytes, false);
@@ -864,6 +908,16 @@ export class App {
     } else if (audioFiles.length >= 2) {
       await this.loadLocalAudioFile('A', audioFiles[0]);
       await this.loadLocalAudioFile('B', audioFiles[1]);
+      if (audioFiles.length > 2) {
+        const ignoredNames = audioFiles.slice(2).map(f => f.name || 'arquivo sem nome');
+        const ignoredList = ignoredNames.join(', ');
+        this.c2paStore.addIntakeMessage(
+          'warning',
+          `${ignoredNames.length} arquivo(s) de áudio extra(s) ignorado(s)`,
+          `Apenas os 2 primeiros arquivos de áudio foram carregados (Alvo A e Alvo B). Arquivos ignorados: ${ignoredList}.`
+        );
+        this.showToast(`Arquivos extras ignorados (${ignoredNames.length}): ${ignoredList}`);
+      }
     }
   }
 
@@ -916,8 +970,6 @@ export class App {
     const bytes = new Uint8Array(arrayBuffer);
 
     this.dropzoneError.set(null);
-    // Clear static demo C2PA state immediately so uploaded audio never shows fake trusted status
-    const c2paSeq = this.c2paStore.beginLocalUpload(target);
 
     if (target === 'A') {
       this.userUploadedA = true;
@@ -939,10 +991,13 @@ export class App {
     void this.c2paStore.inspectLocalAudio(target, file, bytes, this.currentLedger().trust_policy);
 
     if (target === 'A') {
+      this.audioATampered.set(false);
       this.audioARegistration = this.registerAudioBuffer('A', bytes, true);
     } else {
+      this.audioBTampered.set(false);
       this.audioBRegistration = this.registerAudioBuffer('B', bytes, true);
     }
+    void this.computeLocalAudioMetrics();
     void this.executeVerification();
   }
 
@@ -956,19 +1011,32 @@ export class App {
         this.audioASource.set('demo');
         this.audioABytes.set(bytes);
         this.audioAIsLocalUpload.set(false);
+        this.audioATampered.set(false);
         this.audioAJumbfScan.set(null);
         this.audioAName.set(scn.audioAName);
-        this.c2paStore.resetTargetFromScenario('A', scn.c2paAVerified);
+        this.c2paStore.resetTargetToDemo('A', scn.audioAName, scn.c2paAVerified);
         this.audioARegistration = this.registerAudioBuffer('A', bytes, false);
       } else {
         this.audioBSeq++;
         this.audioBSource.set('demo');
         this.audioBBytes.set(bytes);
         this.audioBIsLocalUpload.set(false);
+        this.audioBTampered.set(false);
         this.audioBJumbfScan.set(null);
         this.audioBName.set(scn.audioBName);
-        this.c2paStore.resetTargetFromScenario('B', scn.c2paBVerified);
+        this.c2paStore.resetTargetToDemo('B', scn.audioBName, scn.c2paBVerified);
         this.audioBRegistration = this.registerAudioBuffer('B', bytes, false);
+      }
+      if (
+        !this.audioAIsLocalUpload() &&
+        !this.audioBIsLocalUpload() &&
+        !this.audioATampered() &&
+        !this.audioBTampered()
+      ) {
+        this.audioMetricsSeq++;
+        this.browserAudioMetrics.set(null);
+      } else {
+        void this.computeLocalAudioMetrics();
       }
       void this.executeVerification();
       this.showToast(`Áudio ${target} restaurado para o padrão do cenário.`);
@@ -983,13 +1051,16 @@ export class App {
     tampered.set([0xde, 0xad, 0xbe, 0xef], existing.length);
 
     if (target === 'A') {
+      this.audioATampered.set(true);
       this.audioABytes.set(tampered);
       this.audioARegistration = this.registerAudioBuffer('A', tampered);
     } else {
+      this.audioBTampered.set(true);
       this.audioBBytes.set(tampered);
       this.audioBRegistration = this.registerAudioBuffer('B', tampered);
     }
 
+    void this.computeLocalAudioMetrics();
     void this.executeVerification();
     this.showToast(`Áudio ${target} corrompido com bytes de injeção (dispara falha em I1${target.toLowerCase()}).`);
   }
@@ -1151,6 +1222,89 @@ export class App {
     document.body.appendChild(downloadAnchor);
     downloadAnchor.click();
     downloadAnchor.remove();
+  }
+
+  exportVerificationReportJson() {
+    const report = this.verificationReport();
+    if (!report) {
+      this.showToast('Nenhum relatório de verificação disponível para exportação.');
+      return;
+    }
+    const fileName = this.reportExporter.downloadJsonReport({
+      report,
+      ledger: this.currentLedger(),
+      audioMetrics: this.audioComparativeMetrics(),
+      appVersion: this.appVersion(),
+      audioAName: this.audioAName(),
+      audioBName: this.audioBName(),
+    });
+    this.showToast(`Relatório JSON exportado: ${fileName}`);
+  }
+
+  exportVerificationReportCsv() {
+    const report = this.verificationReport();
+    if (!report) {
+      this.showToast('Nenhum relatório de verificação disponível para exportação.');
+      return;
+    }
+    const fileName = this.reportExporter.downloadCsvReport({
+      report,
+      ledger: this.currentLedger(),
+      audioMetrics: this.audioComparativeMetrics(),
+      appVersion: this.appVersion(),
+      audioAName: this.audioAName(),
+      audioBName: this.audioBName(),
+    });
+    this.showToast(`Relatório CSV exportado: ${fileName}`);
+  }
+
+  printVerificationReport() {
+    const report = this.verificationReport();
+    if (!report) {
+      this.showToast('Nenhum relatório de verificação disponível para impressão.');
+      return;
+    }
+    this.reportExporter.printReport({
+      report,
+      ledger: this.currentLedger(),
+      audioMetrics: this.audioComparativeMetrics(),
+      appVersion: this.appVersion(),
+      audioAName: this.audioAName(),
+      audioBName: this.audioBName(),
+    });
+  }
+
+  async computeLocalAudioMetrics(): Promise<void> {
+    const seq = ++this.audioMetricsSeq;
+    const bytesA = this.audioABytes();
+    const bytesB = this.audioBBytes();
+    if (!bytesA || !bytesB) {
+      this.browserAudioMetrics.set(
+        this.buildUnmeasuredAudioMetricsView('Carregue ambos os arquivos de áudio (Alvo A e Alvo B) para calcular métricas comparativas.')
+      );
+      return;
+    }
+
+    try {
+      const [pcmA, pcmB] = await Promise.all([
+        this.decodeToDownsampledMonoPcm(bytesA),
+        this.decodeToDownsampledMonoPcm(bytesB),
+      ]);
+      if (seq !== this.audioMetricsSeq) return;
+
+      const metrics = await this.verifier.computeAudioMetrics(pcmA, pcmB, DSP_TARGET_SAMPLE_RATE);
+      if (seq !== this.audioMetricsSeq) return;
+
+      this.browserAudioMetrics.set(this.buildBrowserDspAudioMetricsView(metrics));
+    } catch (error: unknown) {
+      if (seq !== this.audioMetricsSeq) return;
+      const reason = error instanceof Error ? error.message : String(error);
+      this.browserAudioMetrics.set(
+        this.buildUnmeasuredAudioMetricsView(
+          `Falha ao decodificar áudio via Web Audio API: ${reason}`
+        )
+      );
+    }
   }
 
   updateMmrCalcLeaf(val: string) {
@@ -1330,7 +1484,7 @@ export class App {
   }
 
   dismissC2paBackendNotice() {
-    this.c2paStore.dismissBackendRemediation();
+    this.c2paStore.c2paBackendRemediation.set(null);
   }
 
   selectInspectorTarget(target: 'A' | 'B') {
@@ -1461,6 +1615,159 @@ export class App {
     const day = Number(match[3]);
     if (monthIdx < 0 || monthIdx > 11 || Number.isNaN(day)) return isoDate;
     return `${day} ${months[monthIdx]} ${year}`;
+  }
+
+  private buildLedgerAudioMetricsView(ledger: ArkheLedger): AudioComparativeMetricsView {
+    const sim = ledger.similarity;
+    const melodicSim = sim?.melodic?.similarity as Record<string, unknown> | undefined;
+    const fmt = (val: unknown, digits = 3): string =>
+      typeof val === 'number' && Number.isFinite(val) ? val.toFixed(digits) : '—';
+
+    return {
+      source: 'ledger',
+      badgeLabel: 'Métricas do Ledger',
+      methodNote:
+        'Valores declarados no ledger verificado (similaridade CLAP e contorno melódico de referência).',
+      cards: [
+        {
+          id: 'clap_cosine',
+          label: 'Similaridade Cosseno CLAP',
+          value: fmt(sim?.clap_cosine, 4),
+          detail: 'Embedding neural semântico (ledger)',
+          tone: 'cyan',
+        },
+        {
+          id: 'pitch_contour_dtw',
+          label: 'Contorno Melódico (Pitch DTW)',
+          value: fmt(melodicSim?.['pitch_contour_dtw'], 3),
+          detail: 'Correlação F0 dinâmica (ledger)',
+          tone: 'amber',
+        },
+        {
+          id: 'harmonic_chroma_correlation',
+          label: 'Correlação Harmônica (Chroma)',
+          value: fmt(melodicSim?.['harmonic_chroma_correlation'], 3),
+          detail: 'Perfil cromático de 12 classes (ledger)',
+          tone: 'purple',
+        },
+        {
+          id: 'rhythm_onset_iou',
+          label: 'Sobreposição Rítmica (Onset IoU)',
+          value: fmt(melodicSim?.['rhythm_onset_iou'], 3),
+          detail: 'Alinhamento de ataques rítmicos (ledger)',
+          tone: 'emerald',
+        },
+      ],
+      errorDetail: null,
+    };
+  }
+
+  private buildBrowserDspAudioMetricsView(metrics: AudioMetricsDspResult): AudioComparativeMetricsView {
+    return {
+      source: 'browser_dsp',
+      badgeLabel: 'DSP Local (Navegador)',
+      methodNote: `Aproximação PCM local calculada no Web Worker (${metrics.sampleRate / 1000} kHz mono, ${metrics.analyzedDurationSec} s analisados em ${metrics.computeTimeMs.toFixed(1)} ms) — não equivale a embeddings neurais CLAP de servidor.`,
+      cards: [
+        {
+          id: 'rms_energy_distance',
+          label: 'Distância de Energia RMS',
+          value: metrics.rmsEnergyDistance.toFixed(4),
+          detail: 'Diferença de amplitude PCM local',
+          tone: 'neutral',
+        },
+        {
+          id: 'zero_crossing_delta',
+          label: 'Delta de Cruzamento por Zero',
+          value: metrics.zeroCrossingDelta.toFixed(4),
+          detail: 'Variação temporal ZCR (PCM local)',
+          tone: 'cyan',
+        },
+        {
+          id: 'spectral_centroid_cosine',
+          label: 'Cosseno do Centroide Espectral',
+          value: metrics.spectralCentroidCosine.toFixed(4),
+          detail: 'Janela Hann · aproximação DSP local',
+          tone: 'amber',
+        },
+        {
+          id: 'chroma_correlation',
+          label: 'Correlação Croma (12 bins)',
+          value: metrics.chromaCorrelation.toFixed(4),
+          detail: 'Perfil cromático PCM local (não CLAP)',
+          tone: 'purple',
+        },
+      ],
+      errorDetail: null,
+    };
+  }
+
+  private buildUnmeasuredAudioMetricsView(errorDetail: string): AudioComparativeMetricsView {
+    return {
+      source: 'unmeasured',
+      badgeLabel: 'Não Medido',
+      methodNote:
+        'A análise DSP local PCM não pôde ser concluída para os arquivos carregados.',
+      cards: [
+        {id: 'rms_energy_distance', label: 'Distância de Energia RMS', value: '—', detail: 'Indisponível', tone: 'neutral'},
+        {id: 'zero_crossing_delta', label: 'Delta de Cruzamento por Zero', value: '—', detail: 'Indisponível', tone: 'cyan'},
+        {id: 'spectral_centroid_cosine', label: 'Cosseno do Centroide Espectral', value: '—', detail: 'Indisponível', tone: 'amber'},
+        {id: 'chroma_correlation', label: 'Correlação Croma (12 bins)', value: '—', detail: 'Indisponível', tone: 'purple'},
+      ],
+      errorDetail,
+    };
+  }
+
+  private async decodeToDownsampledMonoPcm(bytes: Uint8Array): Promise<Float32Array> {
+    if (typeof window === 'undefined') {
+      throw new Error('Ambiente sem suporte a Web Audio API.');
+    }
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as {webkitAudioContext?: typeof AudioContext}).webkitAudioContext;
+    if (!AudioCtx) {
+      throw new Error('Web Audio API indisponível neste navegador.');
+    }
+    if (!this.audioContext || this.audioContext.state === 'closed') {
+      this.audioContext = new AudioCtx();
+    }
+
+    const arrayBuffer = new ArrayBuffer(bytes.byteLength);
+    new Uint8Array(arrayBuffer).set(bytes);
+    const decoded = await this.audioContext.decodeAudioData(arrayBuffer);
+
+    const srcRate = decoded.sampleRate > 0 ? decoded.sampleRate : DSP_TARGET_SAMPLE_RATE;
+    const channelCount = Math.max(1, decoded.numberOfChannels || 1);
+    const maxSrcSamples = Math.min(decoded.length, Math.floor(srcRate * DSP_MAX_DURATION_SEC));
+
+    const mono = new Float32Array(maxSrcSamples);
+    if (typeof decoded.getChannelData === 'function') {
+      for (let ch = 0; ch < channelCount; ch++) {
+        const channelData = decoded.getChannelData(ch);
+        const limit = Math.min(maxSrcSamples, channelData.length);
+        for (let i = 0; i < limit; i++) {
+          mono[i] += channelData[i] / channelCount;
+        }
+      }
+    }
+
+    if (srcRate === DSP_TARGET_SAMPLE_RATE) {
+      return mono.length > DSP_MAX_SAMPLES ? mono.subarray(0, DSP_MAX_SAMPLES) : mono;
+    }
+
+    const targetLen = Math.min(
+      DSP_MAX_SAMPLES,
+      Math.max(1, Math.floor((mono.length * DSP_TARGET_SAMPLE_RATE) / srcRate))
+    );
+    const ratio = srcRate / DSP_TARGET_SAMPLE_RATE;
+    const resampled = new Float32Array(targetLen);
+    for (let i = 0; i < targetLen; i++) {
+      const srcIdx = i * ratio;
+      const idx0 = Math.floor(srcIdx);
+      const idx1 = Math.min(mono.length - 1, idx0 + 1);
+      const frac = srcIdx - idx0;
+      resampled[i] = mono[idx0] * (1 - frac) + mono[idx1] * frac;
+    }
+    return resampled;
   }
 
   private showToast(msg: string) {

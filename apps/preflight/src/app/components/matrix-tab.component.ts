@@ -70,23 +70,54 @@ import {AccessibleDialogComponent} from './accessible-dialog.component';
           </button>
         </div>
 
-        <!-- Search input -->
-        <div class="w-64">
-          <arkhe-form-field
-            controlId="matrix-search-input"
-            label="Buscar verificação"
-            [visuallyHiddenLabel]="true"
-            type="text"
-            placeholder="Buscar verificação..."
-            [value]="matrixSearchQuery()"
-            controlClass="w-full bg-slate-950 rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-200 focus:border-cyan-500"
-            (valueChange)="matrixSearchQueryChange.emit($event)">
-            <mat-icon
-              arkheFieldPrefix
-              class="absolute left-2.5 top-2 text-slate-400 text-sm pointer-events-none"
-              aria-hidden="true"
-              svgIcon="search"></mat-icon>
-          </arkhe-form-field>
+        <!-- Search input & Report Export controls -->
+        <div class="flex flex-wrap items-center gap-2">
+          <div class="w-56">
+            <arkhe-form-field
+              controlId="matrix-search-input"
+              label="Buscar verificação"
+              [visuallyHiddenLabel]="true"
+              type="text"
+              placeholder="Buscar verificação..."
+              [value]="matrixSearchQuery()"
+              controlClass="w-full bg-slate-950 rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-200 focus:border-cyan-500"
+              (valueChange)="matrixSearchQueryChange.emit($event)">
+              <mat-icon
+                arkheFieldPrefix
+                class="absolute left-2.5 top-2 text-slate-400 text-sm pointer-events-none"
+                aria-hidden="true"
+                svgIcon="search"></mat-icon>
+            </arkhe-form-field>
+          </div>
+          <div class="flex items-center gap-1.5 text-xs">
+            <button
+              type="button"
+              data-testid="matrix-export-report-json"
+              [disabled]="!verificationReport()"
+              (click)="exportReportJson.emit()"
+              class="px-2.5 py-1.5 rounded-lg bg-cyan-950/60 hover:bg-cyan-900/70 border border-cyan-700/60 text-cyan-200 font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50">
+              <mat-icon class="text-sm" aria-hidden="true" svgIcon="data_object"></mat-icon>
+              <span>JSON</span>
+            </button>
+            <button
+              type="button"
+              data-testid="matrix-export-report-csv"
+              [disabled]="!verificationReport()"
+              (click)="exportReportCsv.emit()"
+              class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50">
+              <mat-icon class="text-sm" aria-hidden="true" svgIcon="table_chart"></mat-icon>
+              <span>CSV</span>
+            </button>
+            <button
+              type="button"
+              data-testid="matrix-print-report"
+              [disabled]="!verificationReport()"
+              (click)="printReport.emit()"
+              class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50">
+              <mat-icon class="text-sm" aria-hidden="true" svgIcon="print"></mat-icon>
+              <span>Imprimir</span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -241,6 +272,9 @@ export class MatrixTabComponent {
   readonly openCheck = output<PreflightCheck>();
   readonly closeCheck = output<void>();
   readonly downloadPythonScript = output<void>();
+  readonly exportReportJson = output<void>();
+  readonly exportReportCsv = output<void>();
+  readonly printReport = output<void>();
 
   readonly filterStatusAnnouncement = computed(() => {
     const shown = this.filteredChecks().length;
