@@ -1,6 +1,5 @@
 import { Injectable, signal, computed } from '@angular/core';
 import {
-  AnalysisSessionMode,
   CasePreset,
   MelodicNote,
   MelodicSimilarityResult,
@@ -19,12 +18,14 @@ export interface CustomTargetInput {
   artist: string;
   notes: MelodicNote[];
   bpm?: number;
-  inputMode: Exclude<TargetInputMode, 'preset'>;
+  inputMode?: Exclude<TargetInputMode, 'preset'>;
+  source?: 'browser_audio_yin' | 'uploaded_midi' | 'provided_notes' | 'manual_notes';
   sha256?: string;
   midiSha256?: string;
   fileName?: string;
   durationSeconds?: number;
   trackName?: string;
+  voicedFrameRatio?: number;
 }
 
 @Injectable({

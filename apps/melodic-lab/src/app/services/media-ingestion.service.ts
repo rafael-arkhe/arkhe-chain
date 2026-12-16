@@ -1,11 +1,13 @@
 import { Injectable } from '@angular/core';
 import { MelodicNote } from '../models/pipeline.model';
 import { AudioPitchAnalysisResult, extractMelodicNotesFromPcm } from './audio-pitch-tracker';
-import type { AudioPitchWorkerResponse } from './audio-pitch.worker';
-import { MidiTrackSummary, parseMidiFile } from './midi-parser';
+import type { AudioPitchWorkerMessage } from './audio-pitch.worker';
+import { ParsedMidiTrack, parseMidiFile } from './midi-parser';
 
 export const MAX_UPLOAD_FILE_BYTES = 25 * 1024 * 1024; // 25 MB
 export const MAX_AUDIO_DURATION_SECONDS = 120; // 120 seconds
+export const MAX_WAVEFORM_BUCKETS = 96;
+export const LOW_VOICING_THRESHOLD = 0.25;
 export const SUPPORTED_MIDI_EXTENSIONS = ['.mid', '.midi'] as const;
 export const SUPPORTED_AUDIO_EXTENSIONS = ['.wav', '.mp3', '.ogg', '.flac'] as const;
 export const SUPPORTED_UPLOAD_EXTENSIONS = [
@@ -13,12 +15,25 @@ export const SUPPORTED_UPLOAD_EXTENSIONS = [
   ...SUPPORTED_AUDIO_EXTENSIONS,
 ] as const;
 
+export type MediaIngestionStage = 'hashing' | 'decoding' | 'tracking';
+
+export interface MediaIngestionProgress {
+  stage: MediaIngestionStage;
+  progress: number;
+  label: string;
+}
+
+export interface MediaIngestionOptions {
+  signal?: AbortSignal;
+  onProgress?: (progress: MediaIngestionProgress) => void;
+}
+
 export interface IngestedMidiResult {
   kind: 'midi';
   fileName: string;
   sha256: string;
   bpm: number;
-  tracks: MidiTrackSummary[];
+  tracks: ParsedMidiTrack[];
   selectedTrackIndex: number;
   notes: MelodicNote[];
   durationSeconds: number;
@@ -32,6 +47,7 @@ export interface IngestedAudioResult {
   notes: MelodicNote[];
   durationSeconds: number;
   voicedFrameRatio: number;
+  waveformPeaks: number[];
 }
 
 export type IngestedMediaResult = IngestedMidiResult | IngestedAudioResult;
@@ -97,39 +113,58 @@ export class MediaIngestionService {
     });
   }
 
-  async ingestFile(file: File, options?: { signal?: AbortSignal }): Promise<IngestedMediaResult> {
+  async ingestFile(file: File, options?: MediaIngestionOptions): Promise<IngestedMediaResult> {
     const kind = this.validateFile(file);
-    if (options?.signal?.aborted) {
+    const signal = options?.signal;
+    const emit = (stage: MediaIngestionStage, progress: number, label: string) => {
+      options?.onProgress?.({
+        stage,
+        progress: Math.max(0, Math.min(1, progress)),
+        label,
+      });
+    };
+
+    if (signal?.aborted) {
       throw new DOMException('Análise cancelada pelo usuário.', 'AbortError');
     }
 
+    emit('hashing', 0.1, 'Lendo arquivo e calculando SHA-256…');
     const buffer = await this.readFileAsArrayBuffer(file);
-    if (options?.signal?.aborted) {
+    if (signal?.aborted) {
       throw new DOMException('Análise cancelada pelo usuário.', 'AbortError');
     }
 
     const sha256 = await this.computeSha256Hex(buffer);
+    if (signal?.aborted) {
+      throw new DOMException('Análise cancelada pelo usuário.', 'AbortError');
+    }
+    emit('hashing', 1, 'SHA-256 verificado');
 
     if (kind === 'midi') {
-      const parsed = parseMidiFile(buffer);
-      const selected = parsed.tracks[parsed.defaultTrackIndex];
+      emit('decoding', 0.5, 'Analisando faixas MIDI…');
+      const parsed = parseMidiFile(buffer, file.name);
+      const selectedTrackIndex = 0;
+      const selected = parsed.tracks[selectedTrackIndex];
       if (!selected || selected.notes.length < 2) {
         throw new Error('O arquivo MIDI precisa conter ao menos 2 notas para o alinhamento Smith-Waterman.');
       }
+      const durationSeconds = this.estimateMidiDurationSeconds(selected.notes, parsed.bpm);
+      emit('decoding', 1, 'MIDI carregado');
       return {
         kind: 'midi',
         fileName: file.name,
         sha256,
         bpm: parsed.bpm,
         tracks: parsed.tracks,
-        selectedTrackIndex: parsed.defaultTrackIndex,
+        selectedTrackIndex,
         notes: selected.notes,
-        durationSeconds: selected.durationSeconds,
+        durationSeconds,
       };
     }
 
+    emit('decoding', 0.2, 'Decodificando áudio localmente…');
     const audioBuffer = await this.decodeAudio(buffer.slice(0));
-    if (options?.signal?.aborted) {
+    if (signal?.aborted) {
       throw new DOMException('Análise cancelada pelo usuário.', 'AbortError');
     }
 
@@ -140,13 +175,24 @@ export class MediaIngestionService {
     }
 
     const mono = this.mixDownToMono(audioBuffer);
-    const analysis = await this.runPitchTrackingInWorker(mono, audioBuffer.sampleRate, options?.signal);
+    const waveformPeaks = this.computeWaveformPeaks(mono, MAX_WAVEFORM_BUCKETS);
+    emit('decoding', 1, 'Áudio decodificado');
+
+    emit('tracking', 0, 'Extraindo melodia (YIN)…');
+    const analysis = await this.runPitchTrackingInWorker(
+      mono,
+      audioBuffer.sampleRate,
+      signal,
+      (trackingProgress) => emit('tracking', trackingProgress, 'Extraindo melodia (YIN)…'),
+    );
 
     if (analysis.notes.length < 2) {
       throw new Error(
         'Não foi possível extrair ao menos 2 notas melódicas deste áudio. Tente um trecho vocal ou monofônico mais nítido.',
       );
     }
+
+    emit('tracking', 1, 'Extração melódica concluída');
 
     return {
       kind: 'audio',
@@ -156,7 +202,49 @@ export class MediaIngestionService {
       notes: analysis.notes,
       durationSeconds: Math.round(audioBuffer.duration * 10) / 10,
       voicedFrameRatio: analysis.voicedFrameRatio,
+      waveformPeaks,
     };
+  }
+
+  estimateMidiDurationSeconds(notes: MelodicNote[], bpm: number): number {
+    if (!notes.length || bpm <= 0) return 0;
+    let maxEndBeats = 0;
+    for (const note of notes) {
+      const end = note.onset + note.duration;
+      if (end > maxEndBeats) {
+        maxEndBeats = end;
+      }
+    }
+    return Math.round(((maxEndBeats * 60) / bpm) * 10) / 10;
+  }
+
+  computeWaveformPeaks(samples: Float32Array, maxBuckets = MAX_WAVEFORM_BUCKETS): number[] {
+    if (!samples.length || maxBuckets <= 0) {
+      return [];
+    }
+    const bucketCount = Math.min(maxBuckets, samples.length);
+    const samplesPerBucket = samples.length / bucketCount;
+    const rawPeaks = new Float32Array(bucketCount);
+    let maxPeak = 0;
+
+    for (let b = 0; b < bucketCount; b++) {
+      const start = Math.floor(b * samplesPerBucket);
+      const end = Math.min(samples.length, Math.max(start + 1, Math.floor((b + 1) * samplesPerBucket)));
+      let peak = 0;
+      for (let i = start; i < end; i++) {
+        const amp = Math.abs(samples[i]);
+        if (amp > peak) peak = amp;
+      }
+      rawPeaks[b] = peak;
+      if (peak > maxPeak) maxPeak = peak;
+    }
+
+    const peaks: number[] = new Array(bucketCount);
+    for (let b = 0; b < bucketCount; b++) {
+      const normalized = maxPeak > 0 ? rawPeaks[b] / maxPeak : 0;
+      peaks[b] = Math.round(normalized * 1000) / 1000;
+    }
+    return peaks;
   }
 
   protected async decodeAudio(buffer: ArrayBuffer): Promise<AudioBuffer> {
@@ -215,6 +303,7 @@ export class MediaIngestionService {
     samples: Float32Array,
     sampleRate: number,
     signal?: AbortSignal,
+    onProgress?: (progress: number) => void,
   ): Promise<AudioPitchAnalysisResult> {
     if (signal?.aborted) {
       return Promise.reject(new DOMException('Análise cancelada pelo usuário.', 'AbortError'));
@@ -222,7 +311,23 @@ export class MediaIngestionService {
 
     const worker = this.createPitchWorker();
     if (!worker) {
-      return Promise.resolve().then(() => extractMelodicNotesFromPcm(samples, sampleRate));
+      return Promise.resolve().then(() => {
+        if (signal?.aborted) {
+          throw new DOMException('Análise cancelada pelo usuário.', 'AbortError');
+        }
+        let lastSentAt = 0;
+        const throttledProgress = onProgress
+          ? (progress: number) => {
+              const now = Date.now();
+              if (progress < 1 && now - lastSentAt < 100) {
+                return;
+              }
+              lastSentAt = now;
+              onProgress(progress);
+            }
+          : undefined;
+        return extractMelodicNotesFromPcm(samples, sampleRate, throttledProgress);
+      });
     }
 
     const requestId = ++this.workerRequestSeq;
@@ -240,8 +345,12 @@ export class MediaIngestionService {
 
       signal?.addEventListener('abort', onAbort, { once: true });
 
-      worker.onmessage = (event: MessageEvent<AudioPitchWorkerResponse>) => {
+      worker.onmessage = (event: MessageEvent<AudioPitchWorkerMessage>) => {
         if (event.data.requestId !== requestId) return;
+        if (event.data.type === 'progress') {
+          onProgress?.(event.data.progress);
+          return;
+        }
         cleanup();
         if (event.data.error) {
           reject(new Error(event.data.error));
