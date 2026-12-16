@@ -5,7 +5,6 @@
 //! (`10 ms ActiveStop -> 500 ms GuidedFalling -> 2000 ms DeEnergized`) delegada ao
 //! [`SafetyMcuEtherCatBridge`].
 
-use crate::actuators::{JointCommand, DOF_COUNT};
 use crate::barrier::SafeStopMode;
 use crate::ipc::{
     AuthorizationRequest, AuthorizedStepRequest, IpcRequest, IpcResponse, PreemptionSummary,
@@ -284,10 +283,10 @@ impl EtherCatDaemonHandle {
                 max_jitter_us: 100,
                 pdu_timeout_us: config.pdu_timeout_us,
             };
-            let ring = EtherCrabRedundantRing::connect(hw_cfg)?;
+            let ring = EtherCrabDualRing::connect(hw_cfg)?;
             let master = EtherCatMaster::with_transport_metadata(
                 ring,
-                EtherCatMaster::<EtherCrabRedundantRing>::HARDWARE_TRANSPORT_KIND,
+                EtherCatMaster::<EtherCrabDualRing>::HARDWARE_TRANSPORT_KIND,
                 true,
             );
             Self::spawn_with_master(config, master, governance_vk)
@@ -353,10 +352,13 @@ impl EtherCatDaemonHandle {
         let client_link = Arc::new(ClientLinkState::new());
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<ControlCommand>(64);
 
-        let rt_shutdown = Arc::clone(&shutdown);
+        let rt_upper_shutdown = Arc::clone(&shutdown);
+        let rt_lower_shutdown = Arc::clone(&shutdown);
         let rt_client_link = Arc::clone(&client_link);
         let verifying_key = config.verifying_key;
-        let cycle_period_ns = config.cycle_period_us.max(50).saturating_mul(1_000);
+        let cycle_period_us = config.cycle_period_us.max(50);
+        let cycle_period_ns = cycle_period_us.saturating_mul(1_000);
+        let cycle_period = Duration::from_micros(cycle_period_us);
         let realtime = config.realtime;
 
         let (upper_ready_tx, upper_ready_rx) = mpsc::sync_channel::<Result<(), DaemonError>>(1);
@@ -374,28 +376,57 @@ impl EtherCatDaemonHandle {
                     bridge,
                     cmd_rx,
                     rt_client_link,
-                    rt_shutdown,
+                    rt_upper_shutdown,
                     verifying_key,
                     cycle_period_ns,
                 );
             })
             .map_err(DaemonError::ThreadSpawn)?;
 
-        match upper_ready_rx.recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
+        let (lower_ready_tx, lower_ready_rx) = mpsc::sync_channel::<Result<(), DaemonError>>(1);
+        let rt_lower_thread = match thread::Builder::new()
+            .name("arkhe-ethercat-rt-lower".into())
+            .spawn(move || {
+                if realtime {
+                    if let Err(err) = enable_realtime_scheduling() {
+                        let _ = lower_ready_tx.send(Err(err));
+                        return;
+                    }
+                }
+                let _ = lower_ready_tx.send(Ok(()));
+                run_rt_lower_companion_loop(rt_lower_shutdown, cycle_period);
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
                 shutdown.store(true, Ordering::SeqCst);
                 let _ = rt_upper_thread.join();
                 let _ = std::fs::remove_file(&socket_path);
-                return Err(err);
+                return Err(DaemonError::ThreadSpawn(err));
             }
-            Err(_) => {
-                shutdown.store(true, Ordering::SeqCst);
-                let _ = rt_upper_thread.join();
-                let _ = std::fs::remove_file(&socket_path);
-                return Err(DaemonError::ThreadSpawn(std::io::Error::other(
-                    "thread RT encerrou antes do handshake de inicialização",
-                )));
+        };
+
+        for (label, rx) in [
+            ("arkhe-ethercat-rt-upper", upper_ready_rx),
+            ("arkhe-ethercat-rt-lower", lower_ready_rx),
+        ] {
+            match rx.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    shutdown.store(true, Ordering::SeqCst);
+                    let _ = rt_upper_thread.join();
+                    let _ = rt_lower_thread.join();
+                    let _ = std::fs::remove_file(&socket_path);
+                    return Err(err);
+                }
+                Err(_) => {
+                    shutdown.store(true, Ordering::SeqCst);
+                    let _ = rt_upper_thread.join();
+                    let _ = rt_lower_thread.join();
+                    let _ = std::fs::remove_file(&socket_path);
+                    return Err(DaemonError::ThreadSpawn(std::io::Error::other(format!(
+                        "thread RT '{label}' encerrou antes do handshake de inicialização"
+                    ))));
+                }
             }
         }
 
@@ -697,6 +728,7 @@ fn run_rt_loop<T: DaemonTransportOps>(
                     ) {
                         Ok(_) => match bridge.master_mut().request_energize() {
                             Ok(()) => {
+                                bridge.reset_after_operator_reconciliation();
                                 let _ = bridge.record_client_heartbeat();
                                 IpcResponse::Authorized {
                                     telemetry: Box::new(bridge.master().telemetry_snapshot()),
@@ -761,11 +793,15 @@ fn run_rt_loop<T: DaemonTransportOps>(
                     let _ = reply.try_send(IpcResponse::Reconciled);
                 }
                 #[cfg(feature = "dev-sim")]
-                Ok(ControlCommand::InjectCableBreak { segment, reply }) => {
+                Ok(ControlCommand::InjectCableBreak {
+                    domain,
+                    segment,
+                    reply,
+                }) => {
                     let resp = match bridge
                         .master_mut()
                         .transport_mut()
-                        .try_inject_cable_break(segment)
+                        .try_inject_cable_break(domain, segment)
                     {
                         Ok(()) => IpcResponse::Ok,
                         Err(msg) => IpcResponse::Error {
@@ -776,11 +812,15 @@ fn run_rt_loop<T: DaemonTransportOps>(
                     let _ = reply.try_send(resp);
                 }
                 #[cfg(feature = "dev-sim")]
-                Ok(ControlCommand::RepairCable { segment, reply }) => {
+                Ok(ControlCommand::RepairCable {
+                    domain,
+                    segment,
+                    reply,
+                }) => {
                     let resp = match bridge
                         .master_mut()
                         .transport_mut()
-                        .try_repair_cable(segment)
+                        .try_repair_cable(domain, segment)
                     {
                         Ok(()) => IpcResponse::Ok,
                         Err(msg) => IpcResponse::Error {

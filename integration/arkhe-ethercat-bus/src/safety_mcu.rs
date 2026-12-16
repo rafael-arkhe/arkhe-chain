@@ -405,6 +405,7 @@ mod tests {
         let gov_key = SigningKey::from_bytes(&[0x52; 32]);
         let master = EtherCatMaster::new(InMemoryRedundantRing::new());
         let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
+        bridge.reset_after_operator_reconciliation();
 
         let intent_digest = [0x99; 32];
         let token = ProceedToken::sign(&gov_key, intent_digest, [0x77; 32], 1, 0, 10_000);
@@ -477,7 +478,10 @@ mod tests {
         assert!(matches!(
             err_stale,
             SafetyMcuBusError::McuRejected(McuCommandError::DualChannelTorqueRejected(
-                SafetyLayerViolation::ToctouStaleSample { joint_index: 18, .. }
+                SafetyLayerViolation::ToctouStaleSample {
+                    joint_index: 18,
+                    ..
+                }
             ))
         ));
         assert!(!bridge.mcu().is_contactor_energized());

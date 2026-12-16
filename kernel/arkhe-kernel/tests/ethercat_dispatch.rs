@@ -92,9 +92,11 @@ fn ethercat_aae_1_valid_33dof_ed25519_commands_reach_master_and_invalid_tokens_b
 
     // Envelope conservador compatível com os 33 DOF do ActuatorMap.
     let limits = SafetyLimits::new(15.0, 4.0, -0.04, 0.18);
+    let mcu_client = McuSafetyPlaneClient::new_loopback(limits);
+    mcu_client.transport().physical_key_reset_estop();
     let executor = AuthorizedActionExecutor::open_halted(
         &db_path,
-        McuSafetyPlaneClient::new_loopback(limits),
+        mcu_client,
         Ed25519AuthorizationStore::from_signing_key(&key),
         dispatcher,
     )

@@ -200,20 +200,14 @@ class _RustEtherCatBridge:
             ctypes.c_void_p,
             ctypes.c_char_p,
             ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
         ]
         self._lib.arkhe_ethercat_authorize_json.restype = ctypes.c_int32
         self._authorize_dev_fn = getattr(self._lib, "arkhe_ethercat_authorize_dev", None)
         if self._authorize_dev_fn is not None:
             self._authorize_dev_fn.argtypes = [ctypes.c_void_p]
             self._authorize_dev_fn.restype = ctypes.c_int32
-        self._lib.arkhe_ethercat_step_action_json.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_char_p,
-            ctypes.c_size_t,
-            ctypes.c_char_p,
-            ctypes.c_size_t,
-        ]
-        self._lib.arkhe_ethercat_authorize_json.restype = ctypes.c_int32
         self._lib.arkhe_ethercat_step_action_json.argtypes = [
             ctypes.c_void_p,
             ctypes.c_char_p,
@@ -271,20 +265,28 @@ class _RustEtherCatBridge:
                 self.close()
                 raise
 
-    def authorize_json(self, payload: str | bytes | dict) -> None:
+    def authorize_json(self, payload: str | bytes | dict) -> dict:
         if isinstance(payload, dict):
             encoded = json.dumps(payload).encode("utf-8")
         elif isinstance(payload, str):
             encoded = payload.encode("utf-8")
         else:
             encoded = bytes(payload)
-        rc = self._lib.arkhe_ethercat_authorize_json(
+        written = self._lib.arkhe_ethercat_authorize_json(
             self._handle,
             encoded,
             len(encoded),
+            self._buf,
+            self._BUFFER_CAPACITY,
         )
-        if rc != 0:
-            raise RuntimeError(f"falha na concessão mediada da arkhe-barrier (código {rc})")
+        if written <= 0:
+            raise EtherCatTransportError(
+                f"falha na concessão mediada da arkhe-barrier (código {written})"
+            )
+        return json.loads(self._buf.raw[:written].decode("utf-8"))
+
+    def authorize(self, payload: str | bytes | dict) -> dict:
+        return self.authorize_json(payload)
 
     def authorize_dev(self) -> None:
         if self._authorize_dev_fn is None:
@@ -520,34 +522,94 @@ class EtherCatHumanoidBody:
         socket_path: str | Path | None = None,
         *,
         allow_simulation_fallback: bool = False,
+        allow_python_fallback: bool = False,
+        simulation: bool | None = None,
         authorization_json: str | bytes | dict | None = None,
+        authorization_payload: str | bytes | dict | None = None,
         transport: str = "ipc",
     ):
         self._legacy_projection = SimulatedBody()
         self.transport = transport
         discovered = _discover_bridge_library(library_path)
+        fallback_opted_in = bool(allow_simulation_fallback or allow_python_fallback)
         if discovered is not None:
+            if simulation is None:
+                simulation_opt_in = os.environ.get(
+                    "ARKHE_ETHERCAT_SIMULATION", ""
+                ).strip().lower() in ("1", "true", "yes")
+            else:
+                simulation_opt_in = bool(simulation)
+
             self._bridge: _RustEtherCatBridge | _InMemory33DofFallback = _RustEtherCatBridge(
                 discovered,
                 socket_path=socket_path,
-                authorization_json=authorization_json,
             )
             self.backend = "rust-ethercat-bridge"
-        elif allow_simulation_fallback:
+            self.socket_path = self._bridge._socket_path
+            try:
+                initial = self._bridge.snapshot()
+                transport_mode = initial.get("transport_mode")
+                if transport_mode == "InMemorySimulation" and not simulation_opt_in:
+                    raise EtherCatTransportError(
+                        "daemon EtherCAT operando em InMemorySimulation exige opt-in explícito "
+                        "(simulation=True ou ARKHE_ETHERCAT_SIMULATION=1)"
+                    )
+                if transport_mode == "EtherCrabHardware" and simulation_opt_in:
+                    raise EtherCatTransportError(
+                        "modo simulation=True é incompatível com daemon em hardware real "
+                        "(EtherCrabHardware)"
+                    )
+                self.transport_mode = str(transport_mode or "Unknown")
+
+                auth_source = (
+                    authorization_payload
+                    if authorization_payload is not None
+                    else authorization_json
+                )
+                if auth_source is None:
+                    env_auth = os.environ.get("ARKHE_ETHERCAT_AUTH_JSON", "").strip()
+                    if env_auth:
+                        auth_source = env_auth
+                if auth_source is not None:
+                    initial = self._bridge.authorize(auth_source)
+                initial["backend"] = self.backend
+                self.last_snapshot: dict | None = initial
+            except Exception:
+                self._bridge.close()
+                raise
+        elif fallback_opted_in:
             self._bridge = _InMemory33DofFallback()
             self.backend = "in-memory-fallback"
+            self.transport_mode = "simulation"
+            self.last_snapshot = None
         else:
-            raise RuntimeError(
+            raise EtherCatTransportError(
                 "Biblioteca nativa libarkhe_python_bridge não encontrada (modo fail-closed). "
                 "Compile com 'cargo build -p arkhe-python-bridge', defina "
                 "ARKHE_ETHERCAT_BRIDGE_LIB ou passe allow_simulation_fallback=True "
                 "explicitamente para simulação em memória."
             )
-        self.last_snapshot: dict | None = None
 
-    def authorize_barrier_json(self, payload: str | bytes | dict) -> None:
+    def authorize(self, authorization_payload: str | bytes | dict) -> dict:
+        """Envia `BarrierQualification` e `ChannelPolicyBinding` assinados ao daemon."""
+        snapshot = self._bridge.authorize_json(authorization_payload)
+        if isinstance(snapshot, dict):
+            snapshot["backend"] = self.backend
+            self.last_snapshot = snapshot
+            return snapshot
+        snap = self.snapshot()
+        return snap
+
+    def authorize_barrier_json(self, payload: str | bytes | dict) -> dict:
         """Verifica um payload JSON de `BarrierQualification` e energiza os 33 drives via ponte nativa."""
-        self._bridge.authorize_json(payload)
+        return self.authorize(payload)
+
+    def snapshot(self) -> dict:
+        """Lê o snapshot atual de telemetria de 33 DOF sem alterar comandos."""
+        snap = self._bridge.snapshot()
+        snap["backend"] = self.backend
+        self.last_snapshot = snap
+        return snap
 
     def authorize_simulation(self) -> None:
         """Autoriza explicitamente a energização quando em modo `allow_simulation_fallback=True`."""
@@ -559,7 +621,11 @@ class EtherCatHumanoidBody:
         self._bridge.authorize_simulation()
 
     def apply(self, telemetry: dict, action: str) -> dict:
-        snapshot = self._bridge.step_action(action or "")
+        action_str = (action or "").strip()
+        if isinstance(self._bridge, _RustEtherCatBridge) and not action_str.startswith("{"):
+            snapshot = self._bridge.snapshot()
+        else:
+            snapshot = self._bridge.step_action(action or "")
         snapshot["backend"] = self.backend
         self.last_snapshot = snapshot
 

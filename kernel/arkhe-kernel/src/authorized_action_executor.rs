@@ -41,7 +41,7 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Separação de domínio BLAKE3 para o vínculo canônico `(proposal_hash, state_hash, nonce, context_id)`.
@@ -521,7 +521,6 @@ pub struct McuSafetyPlaneClient<T: McuTransport = LoopbackMcuTransport> {
     policy_digest: [u8; 32],
     sequence: AtomicU64,
     token_ttl_ms: u64,
-    token_cache: RwLock<HashMap<[u8; 32], ProceedToken>>,
 }
 
 impl McuSafetyPlaneClient<LoopbackMcuTransport> {
@@ -554,7 +553,6 @@ impl<T: McuTransport> McuSafetyPlaneClient<T> {
             policy_digest,
             sequence: AtomicU64::new(0),
             token_ttl_ms: token_ttl_ms.max(100),
-            token_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -564,28 +562,14 @@ impl<T: McuTransport> McuSafetyPlaneClient<T> {
         seq: u64,
         uptime_ms: u64,
     ) -> ProceedToken {
-        if let Ok(cache) = self.token_cache.read() {
-            if let Some(&cached) = cache.get(&intent_digest) {
-                if uptime_ms < cached.expires_at_ms {
-                    return cached;
-                }
-            }
-        }
-        let token = ProceedToken::sign(
+        ProceedToken::sign(
             &self.governance_signing_key,
             intent_digest,
             self.policy_digest,
             seq,
             uptime_ms,
             uptime_ms.saturating_add(self.token_ttl_ms),
-        );
-        if let Ok(mut cache) = self.token_cache.write() {
-            if cache.len() > 256 {
-                cache.clear();
-            }
-            cache.insert(intent_digest, token);
-        }
-        token
+        )
     }
 
     pub fn transport(&self) -> &Arc<T> {

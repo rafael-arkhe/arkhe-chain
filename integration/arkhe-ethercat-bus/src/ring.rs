@@ -19,8 +19,13 @@ use ethercrab::{
 };
 use ethercrab_wire::{EtherCrabWireRead, EtherCrabWireWrite};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::future::Future;
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll, RawWaker, RawWakerVTable, Wake, Waker};
+use std::thread::{self, JoinHandle, Thread};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 /// Domínio físico de cada anel redundante EtherCAT (SNU TOCABI / especificação canônica):
@@ -123,6 +128,74 @@ pub enum EtherCrabTransportError {
     EtherCrabInit { interface: String, message: String },
     #[error("slots estáticos de PduStorage esgotados no processo (limite {capacity})")]
     StaticSlotExhausted { capacity: usize },
+    #[error("station alias inválido no domínio {domain:?}: {message}")]
+    InvalidStationAlias { domain: RingDomain, message: String },
+}
+
+/// Valida os `station_alias` lidos do EEPROM na transição `PreOp -> SafeOp` para um domínio
+/// (`UpperBody`: 18 DOF, aliases `1..=18`; `LowerBody`: 15 DOF, aliases `19..=33`).
+///
+/// Falha em modo fail-closed se houver alias zero, desconhecido, fora do domínio, duplicado
+/// ou contagem divergente do esperado.
+pub fn validate_domain_station_aliases(
+    domain: RingDomain,
+    discovered_aliases: &[u16],
+    actuator_map: &ActuatorMap,
+) -> Result<[Option<JointId>; MAX_DOMAIN_DOFS], EtherCrabTransportError> {
+    let expected_count = domain.dof_count();
+    if discovered_aliases.len() != expected_count {
+        return Err(EtherCrabTransportError::InvalidStationAlias {
+            domain,
+            message: format!(
+                "esperados {expected_count} escravos no domínio {domain:?}, encontrados {}",
+                discovered_aliases.len()
+            ),
+        });
+    }
+
+    let mut slot_to_joint = [None; MAX_DOMAIN_DOFS];
+    let mut seen = [false; DOF_COUNT];
+
+    for (slot, &alias) in discovered_aliases.iter().enumerate() {
+        if alias == 0 {
+            return Err(EtherCrabTransportError::InvalidStationAlias {
+                domain,
+                message: format!(
+                    "escravo na posição {slot} possui station_alias=0 (EEPROM não configurado)"
+                ),
+            });
+        }
+        let Some(spec) = actuator_map
+            .specs()
+            .iter()
+            .find(|spec| spec.station_alias == alias)
+        else {
+            return Err(EtherCrabTransportError::InvalidStationAlias {
+                domain,
+                message: format!("station_alias {alias} não cadastrado no ActuatorMap"),
+            });
+        };
+        if spec.group != domain.actuator_group() {
+            return Err(EtherCrabTransportError::InvalidStationAlias {
+                domain,
+                message: format!(
+                    "station_alias {alias} pertence a {:?}, incompatível com domínio {domain:?}",
+                    spec.group
+                ),
+            });
+        }
+        let idx = spec.id.index();
+        if seen[idx] {
+            return Err(EtherCrabTransportError::InvalidStationAlias {
+                domain,
+                message: format!("station_alias duplicado {alias} para junta {:?}", spec.id),
+            });
+        }
+        seen[idx] = true;
+        slot_to_joint[slot] = Some(spec.id);
+    }
+
+    Ok(slot_to_joint)
 }
 
 /// Contribuição esperada de Working Counter por escravo em um ciclo LRW (leitura + escrita).
@@ -398,12 +471,18 @@ impl EtherCrabDualRingConfig {
     /// Valida que todas as quatro interfaces são não vazias e mutuamente distintas.
     pub fn validate(&self) -> Result<(), EtherCrabTransportError> {
         let ifaces = [
-            ("upper.primary", self.hardware.upper_primary_interface.trim()),
+            (
+                "upper.primary",
+                self.hardware.upper_primary_interface.trim(),
+            ),
             (
                 "upper.secondary",
                 self.hardware.upper_secondary_interface.trim(),
             ),
-            ("lower.primary", self.hardware.lower_primary_interface.trim()),
+            (
+                "lower.primary",
+                self.hardware.lower_primary_interface.trim(),
+            ),
             (
                 "lower.secondary",
                 self.hardware.lower_secondary_interface.trim(),
@@ -1560,6 +1639,115 @@ impl EtherCrabRedundantRing {
 /// Alias compatível para o transporte determinístico de anel duplo EtherCrab.
 pub type EtherCrabDualRing = EtherCrabRedundantRing;
 
+impl DualRingTransport for EtherCrabRedundantRing {
+    fn exchange_domain_pdo(
+        &mut self,
+        domain: RingDomain,
+        cycle_seq: u64,
+        tx_commands: &[RxPdo],
+        rx_feedback: &mut [TxPdo],
+    ) -> RingCycleReport {
+        let offset = domain.global_offset();
+        let dof_count = domain.dof_count();
+        for (local_idx, cmd) in tx_commands.iter().enumerate().take(dof_count) {
+            let start = (offset + local_idx) * RX_PDO_BYTES;
+            cmd.pack_to_slice_unchecked(&mut self.wire_rx_scratch[start..start + RX_PDO_BYTES]);
+        }
+
+        let pdu_deadline = Duration::from_micros(self.config.pdu_timeout_us.max(50));
+        let mut full_feedback = [TxPdo::default(); DOF_COUNT];
+        let (mut group_report, dc_time) = match domain {
+            RingDomain::UpperBody => {
+                self.upper.write_outputs(&self.wire_rx_scratch);
+                let (p_res, s_res) = match (
+                    self.upper.primary.group.as_ref(),
+                    self.upper.secondary.group.as_ref(),
+                ) {
+                    (Some(pg), Some(sg)) => poll_pair_with_deadline(
+                        pg.tx_rx_sync_system_time(self.upper.primary.resources.maindevice()),
+                        sg.tx_rx_sync_system_time(self.upper.secondary.resources.maindevice()),
+                        pdu_deadline,
+                    ),
+                    _ => (None, None),
+                };
+                self.upper.decode_and_reconcile(
+                    p_res,
+                    s_res,
+                    &mut self.wire_tx_scratch,
+                    &mut full_feedback,
+                    0,
+                )
+            }
+            RingDomain::LowerBody => {
+                self.lower.write_outputs(&self.wire_rx_scratch);
+                let (p_res, s_res) = match (
+                    self.lower.primary.group.as_ref(),
+                    self.lower.secondary.group.as_ref(),
+                ) {
+                    (Some(pg), Some(sg)) => poll_pair_with_deadline(
+                        pg.tx_rx_sync_system_time(self.lower.primary.resources.maindevice()),
+                        sg.tx_rx_sync_system_time(self.lower.secondary.resources.maindevice()),
+                        pdu_deadline,
+                    ),
+                    _ => (None, None),
+                };
+                self.lower.decode_and_reconcile(
+                    p_res,
+                    s_res,
+                    &mut self.wire_tx_scratch,
+                    &mut full_feedback,
+                    0,
+                )
+            }
+        };
+
+        let copy_len = rx_feedback.len().min(dof_count);
+        rx_feedback[..copy_len].copy_from_slice(&full_feedback[offset..offset + copy_len]);
+        let dc_offset_ns = self.compute_measured_dc_offset_ns(dc_time);
+        group_report.dc_offset_ns = dc_offset_ns;
+
+        match domain {
+            RingDomain::UpperBody => {
+                self.upper_health = group_report.health;
+                RingCycleReport {
+                    cycle_seq,
+                    primary_wkc: group_report.primary_wkc,
+                    secondary_wkc: group_report.secondary_wkc,
+                    reconciled_wkc: group_report.reconciled_wkc,
+                    expected_wkc: group_report.expected_wkc,
+                    health: group_report.health,
+                    bidirectional_active: group_report.bidirectional_active,
+                    dc_offset_ns,
+                    upper: group_report,
+                    lower: GroupRingCycleReport::initial(ActuatorGroup::LowerBody),
+                }
+            }
+            RingDomain::LowerBody => {
+                self.lower_health = group_report.health;
+                RingCycleReport {
+                    cycle_seq,
+                    primary_wkc: group_report.primary_wkc,
+                    secondary_wkc: group_report.secondary_wkc,
+                    reconciled_wkc: group_report.reconciled_wkc,
+                    expected_wkc: group_report.expected_wkc,
+                    health: group_report.health,
+                    bidirectional_active: group_report.bidirectional_active,
+                    dc_offset_ns,
+                    upper: GroupRingCycleReport::initial(ActuatorGroup::UpperBody),
+                    lower: group_report,
+                }
+            }
+        }
+    }
+
+    fn domain_health(&self, domain: RingDomain) -> RingHealth {
+        match domain {
+            RingDomain::UpperBody => self.upper_health,
+            RingDomain::LowerBody => self.lower_health,
+        }
+    }
+}
+
 impl RedundantRingTransport for EtherCrabRedundantRing {
     fn exchange_pdo_ring(
         &mut self,
@@ -1567,17 +1755,11 @@ impl RedundantRingTransport for EtherCrabRedundantRing {
         tx_commands: &[RxPdo; DOF_COUNT],
         rx_feedback: &mut [TxPdo; DOF_COUNT],
     ) -> RingCycleReport {
-        let offset = self.domain.global_offset();
-        let len = self.domain.dof_count();
-        self.exchange_domain_ring(
-            cycle_seq,
-            &tx_commands[offset..offset + len],
-            &mut rx_feedback[offset..offset + len],
-        )
+        self.execute_dual_ring_pdo(cycle_seq, tx_commands, rx_feedback)
     }
 
     fn execute_sdo(&mut self, request: &SdoRequest) -> SdoResponse {
-        self.execute_domain_sdo(request)
+        self.execute_group_sdo(request)
     }
 
     fn ring_health(&self) -> RingHealth {
@@ -1594,7 +1776,6 @@ impl RedundantRingTransport for EtherCrabRedundantRing {
 #[derive(Debug, Clone)]
 struct VirtualCia402Drive {
     joint: JointId,
-    station_alias: u16,
     state: Cia402State,
     position_rad: f32,
     velocity_rad_s: f32,
@@ -1608,10 +1789,9 @@ struct VirtualCia402Drive {
 
 #[cfg(any(test, feature = "dev-sim"))]
 impl VirtualCia402Drive {
-    fn new(joint: JointId, station_alias: u16) -> Self {
+    fn new(joint: JointId) -> Self {
         Self {
             joint,
-            station_alias,
             state: Cia402State::SwitchOnDisabled,
             position_rad: 0.0,
             velocity_rad_s: 0.0,
@@ -1709,10 +1889,7 @@ impl InMemoryRedundantRing {
     pub fn new() -> Self {
         let actuator_map = ActuatorMap::humanoid_33dof();
         let alias_table = StationAliasTable::from_actuator_map(&actuator_map);
-        let drives = core::array::from_fn(|i| {
-            let joint = JointId::ALL[i];
-            VirtualCia402Drive::new(joint, actuator_map.spec(joint).station_alias)
-        });
+        let drives = core::array::from_fn(|i| VirtualCia402Drive::new(JointId::ALL[i]));
         let upper_aliases = core::array::from_fn(|i| actuator_map.upper_body()[i].station_alias);
         let lower_aliases = core::array::from_fn(|i| actuator_map.lower_body()[i].station_alias);
         Self {
@@ -1807,6 +1984,15 @@ impl InMemoryRedundantRing {
     /// Retorna se todos os 33 escravos permaneceram no estado AL `Operational`.
     pub fn all_drives_al_operational(&self) -> bool {
         self.drives.iter().all(|d| d.operational_al_state)
+    }
+
+    /// Retorna se todos os escravos de um domínio específico permaneceram no estado AL `Operational`.
+    pub fn domain_drives_al_operational(&self, domain: RingDomain) -> bool {
+        let offset = domain.global_offset();
+        let len = domain.dof_count();
+        self.drives[offset..offset + len]
+            .iter()
+            .all(|d| d.operational_al_state)
     }
 
     /// Retorna a tabela fixa de station alias usada na resolução de juntas.
@@ -2209,5 +2395,37 @@ mod tests {
             EtherCrabRedundantRing::connect(nonexistent),
             Err(EtherCrabTransportError::InterfaceBind { .. })
         ));
+        assert_eq!(
+            active_ethercrab_storage_allocations(),
+            0,
+            "falha de inicialização deve liberar PduStorage via RAII sem vazamento"
+        );
+    }
+
+    #[test]
+    fn deterministic_poll_enforces_400us_pdu_timeout_without_tokio() {
+        let timeout = Duration::from_micros(DEFAULT_PDU_TIMEOUT_US);
+        assert_eq!(timeout, Duration::from_micros(400));
+
+        let started = Instant::now();
+        let single: Option<()> = poll_with_deadline(std::future::pending::<()>(), timeout, true);
+        assert!(single.is_none(), "future pendente deve expirar em 400 µs");
+        assert!(
+            started.elapsed() < Duration::from_millis(20),
+            "timeout determinístico de 400 µs não deve bloquear o laço de tempo real"
+        );
+
+        let pair_started = Instant::now();
+        let (p1, p2) = poll_pair_with_deadline(
+            std::future::ready(42u16),
+            std::future::pending::<u16>(),
+            timeout,
+        );
+        assert_eq!(p1, Some(42));
+        assert_eq!(p2, None);
+        assert!(
+            pair_started.elapsed() < Duration::from_millis(20),
+            "poll_pair_with_deadline deve respeitar o prazo de 400 µs"
+        );
     }
 }

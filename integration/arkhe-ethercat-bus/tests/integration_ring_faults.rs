@@ -11,15 +11,15 @@ use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, QUALIFI
 #[cfg(feature = "dev-sim")]
 use arkhe_ethercat_bus::{
     coe_index, reconcile_dual_group_ring_cycle, reconcile_group_ring_cycle, ActuatorGroup,
-    ActuatorMap, Cia402State, EtherCatMaster, InMemoryRedundantRing, JointCommand, JointId,
-    MasterError, OperationMode, RingHealth, SafeStopMode, SafetyViolation, SdoAddress, SdoError,
-    SdoOperation, SdoRequest, SdoValue, StationAliasTable, TransportMode, DOF_COUNT,
-    EXPECTED_LOWER_WKC, EXPECTED_RING_WKC, EXPECTED_UPPER_WKC, LOWER_DOF_COUNT,
-    MAX_JITTER_BUDGET_NS, UPPER_DOF_COUNT, WKC_PER_SLAVE,
+    Cia402State, DualRingTransport, EtherCatMaster, InMemoryRedundantRing, JointCommand,
+    MasterError, OperationMode, RingHealth, RxPdo, SafeStopMode, SafetyViolation, SdoAddress,
+    SdoError, SdoOperation, SdoRequest, SdoValue, StationAliasTable, TransportMode, TxPdo,
+    DOF_COUNT, EXPECTED_LOWER_WKC, EXPECTED_RING_WKC, EXPECTED_UPPER_WKC, LOWER_DOF_COUNT,
+    LOWER_RING_WKC, MAX_JITTER_BUDGET_NS, UPPER_DOF_COUNT, UPPER_RING_WKC, WKC_PER_SLAVE,
 };
 use arkhe_ethercat_bus::{
-    EtherCrabHardwareConfig, EtherCrabRedundantRing, EtherCrabTransportError,
-    RedundantRingTransport, DEFAULT_PDU_TIMEOUT_US,
+    validate_domain_station_aliases, ActuatorMap, EtherCrabHardwareConfig, EtherCrabRedundantRing,
+    EtherCrabTransportError, JointId, RedundantRingTransport, RingDomain, DEFAULT_PDU_TIMEOUT_US,
 };
 #[cfg(feature = "dev-sim")]
 use ed25519_dalek::SigningKey;
@@ -345,6 +345,7 @@ fn station_alias_validation_fails_closed_on_zero_duplicate_or_cross_domain_alias
     ));
 }
 
+#[cfg(feature = "dev-sim")]
 #[test]
 fn double_cable_break_triggers_sto_and_preempted_uncertain() {
     let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());
@@ -515,7 +516,7 @@ fn ethercrab_transport_implements_redundant_ring_and_fails_closed_on_missing_nic
         "arkhe_nonexistent_ls3",
     );
     assert_eq!(cfg.pdu_timeout_us, DEFAULT_PDU_TIMEOUT_US);
-    assert_eq!(cfg.pdu_timeout_us, 600);
+    assert_eq!(cfg.pdu_timeout_us, 400);
     let err = EtherCrabRedundantRing::connect(cfg)
         .err()
         .expect("interface inexistente deve falhar de forma explícita");

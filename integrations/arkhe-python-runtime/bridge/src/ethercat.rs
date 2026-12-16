@@ -138,7 +138,10 @@ impl EtherCatBridgeSession {
     /// Injeta ruptura de cabo no daemon em modo simulação (`dev-sim` apenas).
     #[cfg(feature = "dev-sim")]
     pub fn inject_cable_break(&mut self, segment: usize) -> Result<(), String> {
-        match self.exchange(&IpcRequest::InjectCableBreak { segment })? {
+        match self.exchange(&IpcRequest::InjectCableBreak {
+            segment,
+            domain: None,
+        })? {
             IpcResponse::Ok => Ok(()),
             IpcResponse::Error { code, message } => Err(format!("{code}: {message}")),
             other => Err(format!(
@@ -150,7 +153,10 @@ impl EtherCatBridgeSession {
     /// Repara cabo no daemon em modo simulação (`dev-sim` apenas).
     #[cfg(feature = "dev-sim")]
     pub fn repair_cable(&mut self, segment: usize) -> Result<(), String> {
-        match self.exchange(&IpcRequest::RepairCable { segment })? {
+        match self.exchange(&IpcRequest::RepairCable {
+            segment,
+            domain: None,
+        })? {
             IpcResponse::Ok => Ok(()),
             IpcResponse::Error { code, message } => Err(format!("{code}: {message}")),
             other => Err(format!("resposta inesperada para RepairCable: {other:?}")),

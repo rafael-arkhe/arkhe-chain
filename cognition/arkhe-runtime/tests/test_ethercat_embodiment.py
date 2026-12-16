@@ -5,11 +5,13 @@ no runtime cognitivo (`embodiment.py` e `orchestrator.py`) via daemon RT + ponte
 from __future__ import annotations
 
 import copy
+import ctypes
 import inspect
 import json
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -22,6 +24,7 @@ from arkhe_runtime.embodiment import (
     UPPER_DOF_COUNT,
     EtherCatHumanoidBody,
     EtherCatTransportError,
+    _discover_bridge_library,
     _InMemory33DofFallback,
 )
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
@@ -214,10 +217,164 @@ def _ensure_bridge_library() -> Path:
     )
 
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _discover_daemon_binary() -> Path | None:
+    env_bin = os.environ.get("ARKHE_ETHERCAT_DAEMON_BIN")
+    if env_bin:
+        candidate = Path(env_bin)
+        if candidate.is_file():
+            return candidate
+    for profile in ("release", "debug"):
+        candidate = REPO_ROOT / "target" / profile / "arkhe-ethercat-daemon"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _build_dev_auth_bundle(lib_path: Path, socket_path: Path, signing_seed: bytes) -> dict:
+    lib = ctypes.CDLL(str(lib_path))
+    lib.arkhe_ethercat_build_dev_auth_json.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_uint32,
+        ctypes.c_int64,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
+    lib.arkhe_ethercat_build_dev_auth_json.restype = ctypes.c_int32
+
+    sock_bytes = str(socket_path).encode("utf-8")
+    buf = ctypes.create_string_buffer(262_144)
+    uid = os.geteuid() if hasattr(os, "geteuid") else 1000
+    written = lib.arkhe_ethercat_build_dev_auth_json(
+        sock_bytes,
+        len(sock_bytes),
+        signing_seed,
+        len(signing_seed),
+        uid,
+        int(time.time()),
+        buf,
+        len(buf),
+    )
+    if written <= 0:
+        raise RuntimeError(f"falha ao gerar payload de teste dev-sim (código {written})")
+    return json.loads(buf.raw[:written].decode("utf-8"))
+
+
+class _SimDaemonFixture:
+    """Inicia uma instância isolada do `arkhe-ethercat-daemon --simulate` para testes."""
+
+    def __init__(self, *, watchdog_ms: int = 250, cycle_period_us: int = 1000):
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="arkhe-ethercat-test-")
+        self.socket_path = Path(self._tmpdir.name) / "ethercat-bridge.sock"
+        self.lib_path = _discover_bridge_library()
+        if self.lib_path is None:
+            raise RuntimeError("libarkhe_python_bridge não encontrada para testes de integração")
+        self.daemon_bin = _discover_daemon_binary()
+        if self.daemon_bin is None:
+            raise RuntimeError("binário arkhe-ethercat-daemon não encontrado para testes")
+
+        bundle = _build_dev_auth_bundle(self.lib_path, self.socket_path, bytes([61] * 32))
+        self.auth_payload = bundle["auth"]
+        self.verifying_key_hex = bundle["verifying_key_hex"]
+        self.proc: subprocess.Popen | None = None
+        self.watchdog_ms = watchdog_ms
+        self.cycle_period_us = cycle_period_us
+
+    def start(self) -> None:
+        self.proc = subprocess.Popen(
+            [
+                str(self.daemon_bin),
+                "--simulate",
+                "--no-realtime",
+                "--socket-path",
+                str(self.socket_path),
+                "--verifying-key-hex",
+                self.verifying_key_hex,
+                "--watchdog-ms",
+                str(self.watchdog_ms),
+                "--cycle-period-us",
+                str(self.cycle_period_us),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if self.socket_path.exists():
+                return
+            if self.proc.poll() is not None:
+                err = (
+                    self.proc.stderr.read().decode("utf-8", errors="replace")
+                    if self.proc.stderr
+                    else ""
+                )
+                raise RuntimeError(f"daemon encerrou prematuramente: {err}")
+            time.sleep(0.02)
+        raise RuntimeError(f"timeout aguardando socket do daemon em {self.socket_path}")
+
+    def stop(self) -> None:
+        if self.proc is not None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=3.0)
+            if self.proc.stderr is not None:
+                self.proc.stderr.close()
+            self.proc = None
+        self._tmpdir.cleanup()
+
+
 class EtherCatEmbodimentTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.bridge_library = _ensure_bridge_library()
+
+    def setUp(self) -> None:
+        self._saved_env = {
+            k: os.environ.get(k)
+            for k in (
+                "ARKHE_ETHERCAT_SOCKET",
+                "ARKHE_ETHERCAT_SIMULATION",
+                "ARKHE_ETHERCAT_AUTH_JSON",
+                "ARKHE_ETHERCAT_BRIDGE_LIB",
+            )
+        }
+        self._fixture: _SimDaemonFixture | None = None
+
+    def tearDown(self) -> None:
+        if self._fixture is not None:
+            self._fixture.stop()
+            self._fixture = None
+        for k, v in self._saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def _start_sim_daemon(
+        self,
+        *,
+        watchdog_ms: int = 250,
+        cycle_period_us: int = 1000,
+        export_auth: bool = True,
+    ) -> _SimDaemonFixture:
+        fixture = _SimDaemonFixture(watchdog_ms=watchdog_ms, cycle_period_us=cycle_period_us)
+        fixture.start()
+        self._fixture = fixture
+        os.environ["ARKHE_ETHERCAT_SOCKET"] = str(fixture.socket_path)
+        os.environ["ARKHE_ETHERCAT_SIMULATION"] = "1"
+        if export_auth:
+            os.environ["ARKHE_ETHERCAT_AUTH_JSON"] = json.dumps(fixture.auth_payload)
+        else:
+            os.environ.pop("ARKHE_ETHERCAT_AUTH_JSON", None)
+        return fixture
 
     def test_missing_bridge_library_fails_closed_by_default(self):
         with mock.patch.object(embodiment, "_discover_bridge_library", return_value=None):
@@ -250,7 +407,7 @@ class EtherCatEmbodimentTests(unittest.TestCase):
         self.assertFalse(energized["hardware_connected"])
 
     def test_orchestrator_defaults_to_ethercat_33dof_body(self):
-        self._start_sim_daemon(export_auth=True)
+        fixture = self._start_sim_daemon(export_auth=False)
         cycle = AgenticCognitiveCycle()
         self.assertIsInstance(cycle.body, EtherCatHumanoidBody)
         self.assertEqual(cycle.body.backend, "rust-ethercat-bridge")
@@ -268,23 +425,28 @@ class EtherCatEmbodimentTests(unittest.TestCase):
         self.assertFalse(snap_before["hardware_connected"])
         self.assertEqual(snap_before["ring"]["reconciled_wkc"], 99)
 
-        cycle.body.authorize_barrier_json(_build_test_barrier_auth_request())
+        cycle.body.authorize_barrier_json(fixture.auth_payload)
         report_after = cycle.step(NOMINAL)
         snap_after = report_after["embodiment_33dof"]
         self.assertTrue(snap_after["energized"])
         self.assertTrue(snap_after["barrier_permitted"])
         self.assertEqual(snap_after["transport_kind"], "in-memory-simulation")
         self.assertFalse(snap_after["hardware_connected"])
+        cycle.body.close()
 
     def test_bridge_rejects_tampered_authorization_json(self):
+        fixture = self._start_sim_daemon(export_auth=False)
         body = EtherCatHumanoidBody()
-        tampered = copy.deepcopy(_build_test_barrier_auth_request())
-        tampered["qualification"]["signature"] = "00" * 64
-        with self.assertRaises(RuntimeError):
-            body.authorize_barrier_json(tampered)
-        snap = body.apply(NOMINAL, "MAINTAIN_STEADY_STATE")["ethercat_33dof"]
-        self.assertFalse(snap["energized"])
-        self.assertFalse(snap["barrier_permitted"])
+        try:
+            tampered = copy.deepcopy(fixture.auth_payload)
+            tampered["qualification"]["signature"] = "00" * 64
+            with self.assertRaises(RuntimeError):
+                body.authorize_barrier_json(tampered)
+            snap = body.apply(NOMINAL, "MAINTAIN_STEADY_STATE")["ethercat_33dof"]
+            self.assertFalse(snap["energized"])
+            self.assertFalse(snap["barrier_permitted"])
+        finally:
+            body.close()
 
     def test_python_runtime_does_not_access_raw_network_sockets(self):
         emb_src = inspect.getsource(embodiment)
@@ -306,16 +468,17 @@ class EtherCatEmbodimentTests(unittest.TestCase):
             self.assertFalse(snap["barrier_permitted"])
 
     def test_single_cable_break_and_barrier_preemption_via_bridge(self):
-        self._start_sim_daemon(export_auth=True)
+        fixture = self._start_sim_daemon(export_auth=False)
         body = EtherCatHumanoidBody()
         # Verifica se a biblioteca nativa Rust compilada foi carregada
         self.assertEqual(body.backend, "rust-ethercat-bridge")
-        body.authorize_barrier_json(_build_test_barrier_auth_request())
 
         initial = body.apply(NOMINAL, "MAINTAIN_STEADY_STATE")["ethercat_33dof"]
-        self.assertEqual(initial["transport_mode"], "simulation")
+        self.assertEqual(initial["transport_mode"], "InMemorySimulation")
         self.assertFalse(initial["energized"])
         self.assertFalse(initial["barrier_permitted"])
+
+        body.authorize_barrier_json(fixture.auth_payload)
 
         body.inject_cable_break(18)
         degraded = body.apply(NOMINAL, "SCALE_UP_RESOURCES")["ethercat_33dof"]
@@ -379,7 +542,9 @@ class EtherCatEmbodimentTests(unittest.TestCase):
             body.close()
 
     def test_client_disconnect_triggers_daemon_watchdog_sto(self):
-        fixture = self._start_sim_daemon(watchdog_ms=150, export_auth=False)
+        fixture = self._start_sim_daemon(
+            watchdog_ms=150, cycle_period_us=100, export_auth=False
+        )
 
         # Cliente energiza os 33 drives e encerra abruptamente (simulando crash do processo Python)
         body = EtherCatHumanoidBody(
@@ -390,19 +555,25 @@ class EtherCatEmbodimentTests(unittest.TestCase):
         self.assertTrue(body.last_snapshot["energized"])
         body.close()
 
-        # Aguarda o watchdog do daemon acionar Safe Torque Off
-        time.sleep(0.08)
+        # Aguarda a escalada hierárquica (10 ms -> 500 ms -> 2000 ms) acionar DeEnergized/STO
+        deadline = time.monotonic() + 2.0
+        snap = None
+        while time.monotonic() < deadline:
+            time.sleep(0.05)
+            observer = EtherCatHumanoidBody(socket_path=fixture.socket_path, simulation=True)
+            try:
+                snap = observer.snapshot()
+            finally:
+                observer.close()
+            if not snap["energized"]:
+                break
 
-        observer = EtherCatHumanoidBody(socket_path=fixture.socket_path, simulation=True)
-        try:
-            snap = observer.snapshot()
-            self.assertFalse(snap["energized"])
-            self.assertFalse(snap["barrier_permitted"])
-            self.assertGreaterEqual(snap["pending_reconciliations"], 1)
-            for joint in snap["joints"]:
-                self.assertEqual(joint["state"], "SwitchOnDisabled")
-        finally:
-            observer.close()
+        self.assertIsNotNone(snap)
+        self.assertFalse(snap["energized"])
+        self.assertFalse(snap["barrier_permitted"])
+        self.assertGreaterEqual(snap["pending_reconciliations"], 1)
+        for joint in snap["joints"]:
+            self.assertEqual(joint["state"], "SwitchOnDisabled")
 
 
 if __name__ == "__main__":
