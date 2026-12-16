@@ -142,7 +142,9 @@ class _StubJsonRpcGateServer:
         self._thread: threading.Thread | None = None
         self.rpc_url = ""
 
-    def _encode_gate_decision(self, decision_code: str, safety_approved: bool, veto_hash: str) -> tuple[str, str]:
+    def _encode_gate_decision(
+        self, decision_code: str, safety_approved: bool, veto_hash: str
+    ) -> tuple[str, str]:
         context_hash = keccak256_hex(b"ctx:stub")
         receipt_hash = keccak256_hex(
             f"receipt:{decision_code}:{safety_approved}:{veto_hash}:{self._block}".encode()
@@ -293,23 +295,33 @@ class AgiN1CopilotShimContractTests(unittest.TestCase):
         self.assertEqual(py_files, ["__init__.py"])
         self.assertEqual(json_files, [])
 
-    def test_abi_parity_with_canonical_agi_n1_action_gate_json(self) -> None:
-        """Valida paridade de seletores e evento `ReceiptSealed` com `contracts/agi-n1/abi/AgiN1ActionGate.json`."""
+    def test_abi_parity_with_canonical_agi_n1_gate_facade_json(self) -> None:
+        """Valida paridade de seletores e evento `AgiN1ReceiptSealed` com `contracts/agi-n1/abi/AgiN1GateFacade.json`."""
         repo_root = Path(__file__).resolve().parents[3]
-        canonical_abi_path = repo_root / "contracts" / "agi-n1" / "abi" / "AgiN1ActionGate.json"
+        abi_dir = repo_root / "contracts" / "agi-n1" / "abi"
+        canonical_abi_path = abi_dir / "AgiN1GateFacade.json"
+        manifest_path = abi_dir / "manifest.json"
         self.assertTrue(canonical_abi_path.is_file(), f"ABI canônica ausente: {canonical_abi_path}")
+        self.assertTrue(manifest_path.is_file(), f"Manifesto ABI ausente: {manifest_path}")
 
-        raw_canonical = json.loads(canonical_abi_path.read_text(encoding="utf-8"))
-        self.assertEqual(raw_canonical["contract"], "AgiN1ActionGate")
+        raw_abi_bytes = canonical_abi_path.read_bytes()
+        raw_canonical = json.loads(raw_abi_bytes.decode("utf-8"))
+        self.assertEqual(raw_canonical["contract"], "AgiN1GateFacade")
         self.assertEqual(raw_canonical["schema_version"], "agi-n1-abi-v1")
 
         canonical_bytes = json.dumps(
             raw_canonical["abi"], separators=(",", ":"), sort_keys=True
         ).encode("utf-8")
-        self.assertEqual(
-            hashlib.sha256(canonical_bytes).hexdigest(),
-            raw_canonical["abi_sha256"],
-        )
+        computed_abi_sha256 = hashlib.sha256(canonical_bytes).hexdigest()
+        computed_file_sha256 = hashlib.sha256(raw_abi_bytes).hexdigest()
+        self.assertEqual(computed_abi_sha256, raw_canonical["abi_sha256"])
+
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["schema_version"], "agi-n1-abi-v1")
+        facade_manifest = manifest["contracts"]["AgiN1GateFacade"]
+        self.assertEqual(facade_manifest["file"], "AgiN1GateFacade.json")
+        self.assertEqual(facade_manifest["abi_sha256"], computed_abi_sha256)
+        self.assertEqual(facade_manifest["file_sha256"], computed_file_sha256)
 
         canonical_selectors: dict[str, bytes] = {}
         canonical_events: dict[str, str] = {}
@@ -321,17 +333,19 @@ class AgiN1CopilotShimContractTests(unittest.TestCase):
                 sig = _abi_entry_signature(entry)
                 canonical_events[entry["name"]] = keccak256_hex(sig.encode("utf-8"))
 
-        agi_core_bundle = copilot_shim.load_action_gate_abi()
-        self.assertEqual(agi_core_bundle["contract"], "AgiN1ActionGate")
-        for fn_name in ("computeSigningDigest", "evaluate"):
+        agi_core_bundle = copilot_shim.load_action_gate_abi(canonical_abi_path)
+        self.assertEqual(agi_core_bundle["contract"], "AgiN1GateFacade")
+        self.assertEqual(agi_core_bundle["abi_sha256"], computed_abi_sha256)
+        self.assertEqual(agi_core_bundle["file_sha256"], computed_file_sha256)
+        for fn_name in ("computeSigningDigest", "evaluateProposal"):
             self.assertEqual(
                 agi_core_bundle["selectors"][fn_name],
                 canonical_selectors[fn_name],
                 f"Divergência de seletor ABI para {fn_name}",
             )
         self.assertEqual(
-            agi_core_bundle["event_topics"]["ReceiptSealed"],
-            canonical_events["ReceiptSealed"],
+            agi_core_bundle["event_topics"]["AgiN1ReceiptSealed"],
+            canonical_events["AgiN1ReceiptSealed"],
         )
 
     def test_deprecation_warning_on_reload_and_client_instantiation(self) -> None:
@@ -358,8 +372,7 @@ class AgiN1CopilotShimContractTests(unittest.TestCase):
         self.assertIsInstance(client.canonical_client, ActionGateCopilotClient)
         self.assertTrue(
             any(
-                issubclass(w.category, DeprecationWarning)
-                and "agi_core.copilot" in str(w.message)
+                issubclass(w.category, DeprecationWarning) and "agi_core.copilot" in str(w.message)
                 for w in caught_init
             )
         )
@@ -536,7 +549,12 @@ class AgiN1CopilotShimContractTests(unittest.TestCase):
                 ("safety_veto", REASON_REJECTED_SAFETY_VETO, False, keccak256_hex(b"veto-1")),
                 ("indeterminate", REASON_REJECTED_INDETERMINATE, False, ZERO_BYTES32),
                 ("policy_violation", REASON_REJECTED_POLICY_VIOLATION, True, ZERO_BYTES32),
-                ("insufficient_evidence", REASON_REJECTED_INSUFFICIENT_EVIDENCE, True, ZERO_BYTES32),
+                (
+                    "insufficient_evidence",
+                    REASON_REJECTED_INSUFFICIENT_EVIDENCE,
+                    True,
+                    ZERO_BYTES32,
+                ),
                 ("invalid_signature", REASON_REJECTED_INVALID_SIGNATURE, False, ZERO_BYTES32),
             ]
             for label, code, safety_ok, veto_hash in rejected_cases:

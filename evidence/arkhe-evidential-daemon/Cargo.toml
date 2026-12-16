@@ -1,0 +1,36 @@
+[package]
+name = "arkhe-evidential-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Daemon evidencial isolado fora do processo envolvendo arkhe-wormgraph sobre socket Unix 0o600 com SO_PEERCRED, assinatura ML-DSA-65 fixada e rollback atômico âncora-antes-do-WAL."
+
+[features]
+default = []
+# Opt-in exclusivo para desenvolvimento/testes; desabilitado em produção para rejeitar provas forjáveis.
+dev-insecure-anchors = ["arkhe-wormgraph/dev-insecure-anchors"]
+
+[[bin]]
+name = "arkhe-evidential-daemon"
+path = "src/main.rs"
+
+[dependencies]
+arkhe-core = { path = "../../kernel/arkhe-core" }
+arkhe-mmr.workspace = true
+arkhe-safety-transport.workspace = true
+arkhe-wormgraph = { path = "../arkhe-wormgraph" }
+async-trait.workspace = true
+blake3.workspace = true
+clap.workspace = true
+fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-65"] }
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+libc = "0.2"
+tempfile.workspace = true

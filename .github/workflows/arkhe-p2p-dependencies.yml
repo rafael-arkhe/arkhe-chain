@@ -2,6 +2,7 @@ name: arkhe-p2p dependency policy
 on:
   push:
     paths:
+      - 'governance/arkhe-rsi-verifier/**'
       - 'integration/arkhe-p2p/**'
       - 'kernel/arkhe-core/**'
       - 'p2p/crates/common/arkhe-crypto/**'
@@ -11,6 +12,7 @@ on:
       - '.github/workflows/arkhe-p2p-dependencies.yml'
   pull_request:
     paths:
+      - 'governance/arkhe-rsi-verifier/**'
       - 'integration/arkhe-p2p/**'
       - 'kernel/arkhe-core/**'
       - 'p2p/crates/common/arkhe-crypto/**'
