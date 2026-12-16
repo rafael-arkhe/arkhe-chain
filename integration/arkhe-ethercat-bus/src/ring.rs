@@ -841,7 +841,7 @@ impl EtherCrabRedundantRing {
     }
 
     fn init_port(
-        domain: RingDomain,
+        runtime: &tokio::runtime::Runtime,
         interface: &str,
         config: &EtherCrabHardwareConfig,
         expected_group: ActuatorGroup,
@@ -863,6 +863,10 @@ impl EtherCrabRedundantRing {
                 source,
             }
         })?;
+
+        let tx_rx_handle = runtime.spawn(async move {
+            let _ = tx_rx_future.await;
+        });
 
         let maindevice = MAIN_DEVICE_SLOTS[slot].get_or_init(|| {
             MainDevice::new(
@@ -935,21 +939,32 @@ impl EtherCrabRedundantRing {
         )
     }
 
-    /// Executa a troca síncrona PDO para o domínio deste anel usando o mapa de `station_alias`
-    /// validado em `PreOp -> SafeOp` e prazo determinístico de PDU (`pdu_timeout_us`, padrão `400 µs`).
-    pub fn exchange_domain_ring(
+    fn compute_measured_dc_offset_ns(&mut self, dc_system_time: Option<u64>) -> i64 {
+        let Some(current_dc) = dc_system_time else {
+            return 0;
+        };
+        let expected_period_ns = (self.config.cycle_period_us.saturating_mul(1_000)) as i64;
+        let offset = if let Some(prev_dc) = self.last_dc_system_time_ns {
+            let actual_delta = current_dc.wrapping_sub(prev_dc) as i64;
+            actual_delta.saturating_sub(expected_period_ns)
+        } else {
+            (current_dc as i64).saturating_sub(ethercat_now() as i64)
+        };
+        self.last_dc_system_time_ns = Some(current_dc);
+        offset
+    }
+}
+
+impl RedundantRingTransport for EtherCrabRedundantRing {
+    fn exchange_pdo_ring(
         &mut self,
         cycle_seq: u64,
-        tx_commands: &[RxPdo],
-        rx_feedback: &mut [TxPdo],
+        tx_commands: &[RxPdo; DOF_COUNT],
+        rx_feedback: &mut [TxPdo; DOF_COUNT],
     ) -> RingCycleReport {
-        let dof_count = self.domain.dof_count();
-        debug_assert_eq!(tx_commands.len(), dof_count);
-        debug_assert_eq!(rx_feedback.len(), dof_count);
-
-        // 1. Empacota os RxPDO do domínio no buffer pré-alocado sem alocações no heap.
-        for (local_idx, cmd) in tx_commands.iter().enumerate().take(dof_count) {
-            let start = local_idx * RX_PDO_BYTES;
+        // 1. Empacota todos os 33 RxPDO no buffer pré-alocado sem alocações no heap.
+        for (i, cmd) in tx_commands.iter().enumerate() {
+            let start = i * RX_PDO_BYTES;
             cmd.pack_to_slice_unchecked(&mut self.wire_rx_scratch[start..start + RX_PDO_BYTES]);
         }
 
@@ -1043,116 +1058,74 @@ impl EtherCrabRedundantRing {
             };
         };
 
-        let sdo_deadline = Duration::from_millis(50);
-        let result = poll_with_deadline(
-            async {
-                match &request.operation {
-                    SdoOperation::Read => match (index, subindex) {
-                        coe_index::ERROR_REGISTER => subdevice
-                            .sdo_read::<u8>(index, subindex)
-                            .await
-                            .map(|v| Some(SdoValue::U8(v)))
-                            .map_err(|_| SdoError::SlaveUnreachable),
-                        coe_index::STATUSWORD | coe_index::MAX_TORQUE => subdevice
-                            .sdo_read::<u16>(index, subindex)
-                            .await
-                            .map(|v| Some(SdoValue::U16(v)))
-                            .map_err(|_| SdoError::SlaveUnreachable),
-                        coe_index::MAX_PROFILE_VELOCITY => subdevice
-                            .sdo_read::<u32>(index, subindex)
-                            .await
-                            .map(|v| Some(SdoValue::U32(v)))
-                            .map_err(|_| SdoError::SlaveUnreachable),
-                        coe_index::SOFTWARE_POSITION_LIMIT_MIN
-                        | coe_index::SOFTWARE_POSITION_LIMIT_MAX
-                        | coe_index::DRIVE_TEMPERATURE_C => subdevice
-                            .sdo_read::<f32>(index, subindex)
-                            .await
-                            .map(|v| Some(SdoValue::F32(v)))
-                            .map_err(|_| SdoError::SlaveUnreachable),
-                        _ => Err(SdoError::ObjectNotFound { index, subindex }),
-                    },
-                    SdoOperation::Write(val) => match val {
-                        SdoValue::U8(v) => subdevice
-                            .sdo_write(index, subindex, *v)
-                            .await
-                            .map(|()| None)
-                            .map_err(|_| SdoError::SlaveUnreachable),
-                        SdoValue::I8(v) => subdevice
-                            .sdo_write(index, subindex, *v)
-                            .await
-                            .map(|()| None)
-                            .map_err(|_| SdoError::SlaveUnreachable),
-                        SdoValue::U16(v) => subdevice
-                            .sdo_write(index, subindex, *v)
-                            .await
-                            .map(|()| None)
-                            .map_err(|_| SdoError::SlaveUnreachable),
-                        SdoValue::U32(v) => subdevice
-                            .sdo_write(index, subindex, *v)
-                            .await
-                            .map(|()| None)
-                            .map_err(|_| SdoError::SlaveUnreachable),
-                        SdoValue::I32(v) => subdevice
-                            .sdo_write(index, subindex, *v)
-                            .await
-                            .map(|()| None)
-                            .map_err(|_| SdoError::SlaveUnreachable),
-                        SdoValue::F32(v) => subdevice
-                            .sdo_write(index, subindex, *v)
-                            .await
-                            .map(|()| None)
-                            .map_err(|_| SdoError::SlaveUnreachable),
-                        SdoValue::Text(_) => Err(SdoError::ReadOnlyObject { index, subindex }),
-                    },
-                }
-            },
-            sdo_deadline,
-            false,
-        )
-        .unwrap_or(Err(SdoError::SlaveUnreachable));
+        let result = self.runtime.block_on(async {
+            match &request.operation {
+                SdoOperation::Read => match (index, subindex) {
+                    coe_index::ERROR_REGISTER => subdevice
+                        .sdo_read::<u8>(index, subindex)
+                        .await
+                        .map(|v| Some(SdoValue::U8(v)))
+                        .map_err(|_| SdoError::SlaveUnreachable),
+                    coe_index::STATUSWORD | coe_index::MAX_TORQUE => subdevice
+                        .sdo_read::<u16>(index, subindex)
+                        .await
+                        .map(|v| Some(SdoValue::U16(v)))
+                        .map_err(|_| SdoError::SlaveUnreachable),
+                    coe_index::MAX_PROFILE_VELOCITY => subdevice
+                        .sdo_read::<u32>(index, subindex)
+                        .await
+                        .map(|v| Some(SdoValue::U32(v)))
+                        .map_err(|_| SdoError::SlaveUnreachable),
+                    coe_index::SOFTWARE_POSITION_LIMIT_MIN
+                    | coe_index::SOFTWARE_POSITION_LIMIT_MAX
+                    | coe_index::DRIVE_TEMPERATURE_C => subdevice
+                        .sdo_read::<f32>(index, subindex)
+                        .await
+                        .map(|v| Some(SdoValue::F32(v)))
+                        .map_err(|_| SdoError::SlaveUnreachable),
+                    _ => Err(SdoError::ObjectNotFound { index, subindex }),
+                },
+                SdoOperation::Write(val) => match val {
+                    SdoValue::U8(v) => subdevice
+                        .sdo_write(index, subindex, *v)
+                        .await
+                        .map(|()| None)
+                        .map_err(|_| SdoError::SlaveUnreachable),
+                    SdoValue::I8(v) => subdevice
+                        .sdo_write(index, subindex, *v)
+                        .await
+                        .map(|()| None)
+                        .map_err(|_| SdoError::SlaveUnreachable),
+                    SdoValue::U16(v) => subdevice
+                        .sdo_write(index, subindex, *v)
+                        .await
+                        .map(|()| None)
+                        .map_err(|_| SdoError::SlaveUnreachable),
+                    SdoValue::U32(v) => subdevice
+                        .sdo_write(index, subindex, *v)
+                        .await
+                        .map(|()| None)
+                        .map_err(|_| SdoError::SlaveUnreachable),
+                    SdoValue::I32(v) => subdevice
+                        .sdo_write(index, subindex, *v)
+                        .await
+                        .map(|()| None)
+                        .map_err(|_| SdoError::SlaveUnreachable),
+                    SdoValue::F32(v) => subdevice
+                        .sdo_write(index, subindex, *v)
+                        .await
+                        .map(|()| None)
+                        .map_err(|_| SdoError::SlaveUnreachable),
+                    SdoValue::Text(_) => Err(SdoError::ReadOnlyObject { index, subindex }),
+                },
+            }
+        });
 
         SdoResponse {
             request_id: request.request_id,
             address: request.address,
             result,
         }
-    }
-
-    fn compute_measured_dc_offset_ns(&mut self, dc_system_time: Option<u64>) -> i64 {
-        let Some(current_dc) = dc_system_time else {
-            return 0;
-        };
-        let expected_period_ns = (self.config.cycle_period_us.saturating_mul(1_000)) as i64;
-        let offset = if let Some(prev_dc) = self.last_dc_system_time_ns {
-            let actual_delta = current_dc.wrapping_sub(prev_dc) as i64;
-            actual_delta.saturating_sub(expected_period_ns)
-        } else {
-            (current_dc as i64).saturating_sub(ethercat_now() as i64)
-        };
-        self.last_dc_system_time_ns = Some(current_dc);
-        offset
-    }
-}
-
-impl RedundantRingTransport for EtherCrabRedundantRing {
-    fn exchange_pdo_ring(
-        &mut self,
-        cycle_seq: u64,
-        tx_commands: &[RxPdo; DOF_COUNT],
-        rx_feedback: &mut [TxPdo; DOF_COUNT],
-    ) -> RingCycleReport {
-        let offset = self.domain.global_offset();
-        let len = self.domain.dof_count();
-        self.exchange_domain_ring(
-            cycle_seq,
-            &tx_commands[offset..offset + len],
-            &mut rx_feedback[offset..offset + len],
-        )
-    }
-
-    fn execute_sdo(&mut self, request: &SdoRequest) -> SdoResponse {
-        self.execute_domain_sdo(request)
     }
 
     fn ring_health(&self) -> RingHealth {
