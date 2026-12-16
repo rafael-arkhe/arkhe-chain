@@ -8,9 +8,10 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
 @Component({
   selector: 'app-c2pa-tab',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule],
+  imports: [MatIconModule, C2paAlertBannerComponent],
   template: `
     <div class="space-y-4">
+      <app-c2pa-alert-banner />
       <!-- P0-1 Contract Highlight Banner -->
       <div class="bg-gradient-to-r from-indigo-950/40 to-slate-900 border border-indigo-500/30 rounded-2xl p-5">
         <div class="flex items-start justify-between gap-4">
