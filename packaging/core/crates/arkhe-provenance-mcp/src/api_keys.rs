@@ -20,11 +20,23 @@ use sqlx::{PgPool, Row};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration as StdDuration;
 
 const DEFAULT_GRACE_SECONDS: i64 = 900;
 const MAX_GRACE_SECONDS: i64 = 86_400;
 const ALLOWED_SCOPES: &[&str] = &["verify:read", "billing:read", "keys:manage"];
+
+/// Default upper bound on distinct `(tenant_id, key_id)` entries queued for
+/// asynchronous `last_used_at` persistence between flush ticks.
+pub const DEFAULT_MAX_PENDING_LAST_USED: usize = 10_000;
+
+/// Default maximum number of concurrent per-tenant PostgreSQL probes when
+/// `x-arkhe-tenant` is omitted and multiple tenants share a 13-character prefix.
+pub const DEFAULT_MAX_CONCURRENT_TENANT_PROBES: usize = 4;
+
+/// Default interval in seconds between background `last_used_at` flush passes.
+pub const DEFAULT_LAST_USED_FLUSH_INTERVAL_SECS: u64 = 5;
 
 static KEY_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -251,17 +263,250 @@ pub enum ApiKeyError {
     Database(String),
 }
 
+/// Summary of a single coalesced `last_used_at` flush pass.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FlushLastUsedReport {
+    pub flushed: usize,
+    pub tenants: usize,
+    pub failed_tenants: usize,
+}
+
 /// Multi-tenant opaque API key store supporting PostgreSQL `FORCE ROW LEVEL SECURITY`
 /// (`SELECT set_config('app.tenant_id', $1, true)`) and in-memory fallback.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ApiKeyStore {
     records: Mutex<BTreeMap<String, ApiKeyRecord>>,
     prefix_tenants: Mutex<BTreeMap<String, Vec<String>>>,
+    pending_last_used: Mutex<BTreeMap<(String, String), DateTime<Utc>>>,
+    max_pending_last_used: usize,
+    max_concurrent_tenant_probes: usize,
+    dropped_last_used_updates: AtomicU64,
+}
+
+impl Default for ApiKeyStore {
+    fn default() -> Self {
+        Self {
+            records: Mutex::new(BTreeMap::new()),
+            prefix_tenants: Mutex::new(BTreeMap::new()),
+            pending_last_used: Mutex::new(BTreeMap::new()),
+            max_pending_last_used: DEFAULT_MAX_PENDING_LAST_USED,
+            max_concurrent_tenant_probes: DEFAULT_MAX_CONCURRENT_TENANT_PROBES,
+            dropped_last_used_updates: AtomicU64::new(0),
+        }
+    }
 }
 
 impl ApiKeyStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_max_pending_last_used(mut self, max_entries: usize) -> Self {
+        self.max_pending_last_used = max_entries;
+        self
+    }
+
+    pub fn with_max_concurrent_tenant_probes(mut self, max_concurrency: usize) -> Self {
+        self.max_concurrent_tenant_probes = max_concurrency.max(1);
+        self
+    }
+
+    pub fn max_concurrent_tenant_probes(&self) -> usize {
+        self.max_concurrent_tenant_probes
+    }
+
+    pub fn pending_last_used_len(&self) -> usize {
+        let guard = self
+            .pending_last_used
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.len()
+    }
+
+    pub fn dropped_last_used_updates(&self) -> u64 {
+        self.dropped_last_used_updates.load(Ordering::Relaxed)
+    }
+
+    /// Record a successful key verification timestamp into the bounded coalescing map.
+    /// Never blocks on database I/O; repeated verifications of the same key coalesce
+    /// monotonically to the latest timestamp.
+    pub fn record_last_used(&self, tenant_id: &str, key_id: &str, seen_at: DateTime<Utc>) {
+        let mut pending = self
+            .pending_last_used
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = (tenant_id.to_string(), key_id.to_string());
+        if let Some(existing) = pending.get_mut(&key) {
+            if seen_at > *existing {
+                *existing = seen_at;
+            }
+            return;
+        }
+        if pending.len() >= self.max_pending_last_used {
+            self.dropped_last_used_updates
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        pending.insert(key, seen_at);
+    }
+
+    fn requeue_last_used_entries(&self, tenant_id: &str, entries: Vec<(String, DateTime<Utc>)>) {
+        let mut pending = self
+            .pending_last_used
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (key_id, seen_at) in entries {
+            let key = (tenant_id.to_string(), key_id);
+            if let Some(existing) = pending.get_mut(&key) {
+                if seen_at > *existing {
+                    *existing = seen_at;
+                }
+            } else if pending.len() < self.max_pending_last_used {
+                pending.insert(key, seen_at);
+            } else {
+                self.dropped_last_used_updates
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn apply_last_used_to_memory(&self, entries: &[(String, DateTime<Utc>)]) {
+        let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        for (key_id, seen_at) in entries {
+            if let Some(rec) = guard.get_mut(key_id) {
+                if rec.last_used_at.is_none_or(|prev| *seen_at > prev) {
+                    rec.last_used_at = Some(*seen_at);
+                }
+            }
+        }
+    }
+
+    /// Drain the coalesced `last_used_at` map and flush batched updates per tenant
+    /// under `SET LOCAL app.tenant_id` (PostgreSQL) or into the in-memory store.
+    pub async fn flush_last_used(&self, pool: Option<&PgPool>) -> FlushLastUsedReport {
+        let drained = {
+            let mut pending = self
+                .pending_last_used
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if pending.is_empty() {
+                return FlushLastUsedReport::default();
+            }
+            std::mem::take(&mut *pending)
+        };
+
+        let mut by_tenant: BTreeMap<String, Vec<(String, DateTime<Utc>)>> = BTreeMap::new();
+        for ((tenant_id, key_id), seen_at) in drained {
+            by_tenant.entry(tenant_id).or_default().push((key_id, seen_at));
+        }
+
+        let mut report = FlushLastUsedReport::default();
+        if let Some(pg) = pool {
+            for (tenant_id, entries) in by_tenant {
+                let ids: Vec<String> = entries.iter().map(|(id, _)| id.clone()).collect();
+                let timestamps: Vec<DateTime<Utc>> = entries.iter().map(|(_, ts)| *ts).collect();
+                let flush_res: Result<(), sqlx::Error> = async {
+                    let mut tx = pg.begin().await?;
+                    sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+                        .bind(&tenant_id)
+                        .execute(&mut *tx)
+                        .await?;
+                    sqlx::query(
+                        "UPDATE api_keys AS k \
+                         SET last_used_at = GREATEST(COALESCE(k.last_used_at, v.last_used_at), v.last_used_at) \
+                         FROM UNNEST($1::text[], $2::timestamptz[]) AS v(id, last_used_at) \
+                         WHERE k.id = v.id",
+                    )
+                    .bind(&ids)
+                    .bind(&timestamps)
+                    .execute(&mut *tx)
+                    .await?;
+                    tx.commit().await?;
+                    Ok(())
+                }
+                .await;
+
+                match flush_res {
+                    Ok(()) => {
+                        self.apply_last_used_to_memory(&entries);
+                        report.flushed += entries.len();
+                        report.tenants += 1;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            tenant_id = %tenant_id,
+                            keys = entries.len(),
+                            error = %err,
+                            "failed to flush coalesced api_keys last_used_at batch"
+                        );
+                        self.requeue_last_used_entries(&tenant_id, entries);
+                        report.failed_tenants += 1;
+                    }
+                }
+            }
+        } else {
+            for (_tenant_id, entries) in by_tenant {
+                self.apply_last_used_to_memory(&entries);
+                report.flushed += entries.len();
+                report.tenants += 1;
+            }
+        }
+
+        report
+    }
+
+    /// Spawn a background worker that periodically flushes coalesced `last_used_at`
+    /// updates and performs a final drain when `shutdown` is signaled.
+    pub fn spawn_last_used_flusher(
+        self: Arc<Self>,
+        pool: Option<PgPool>,
+        interval: StdDuration,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            if *shutdown.borrow() {
+                let _ = self.flush_last_used(pool.as_ref()).await;
+                return;
+            }
+            let tick_interval = if interval.is_zero() {
+                StdDuration::from_millis(50)
+            } else {
+                interval
+            };
+            let mut ticker = tokio::time::interval(tick_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Consume the immediate first tick so the first periodic flush waits one interval.
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let report = self.flush_last_used(pool.as_ref()).await;
+                        if report.flushed > 0 || report.failed_tenants > 0 {
+                            tracing::debug!(
+                                flushed = report.flushed,
+                                tenants = report.tenants,
+                                failed_tenants = report.failed_tenants,
+                                "completed api_keys last_used_at flush pass"
+                            );
+                        }
+                    }
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            let report = self.flush_last_used(pool.as_ref()).await;
+                            if report.flushed > 0 || report.failed_tenants > 0 {
+                                tracing::info!(
+                                    flushed = report.flushed,
+                                    tenants = report.tenants,
+                                    failed_tenants = report.failed_tenants,
+                                    "drained api_keys last_used_at buffer on shutdown"
+                                );
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        })
     }
 
     pub fn has_any_keys(&self) -> bool {
