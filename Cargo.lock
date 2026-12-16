@@ -2601,6 +2601,7 @@ dependencies = [
 name = "arkhe-safety-core"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek 2.2.0",
  "sha2 0.10.9",
 ]
 
@@ -12133,7 +12134,7 @@ dependencies = [
  "rand_chacha 0.3.1",
  "serde_json",
  "sha2 0.10.9",
- "sha3",
+ "sha3 0.10.8",
  "thiserror 2.0.21",
  "winter-air",
  "winter-crypto",
@@ -18279,7 +18280,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1cdb247bc142438798edb04067ab72a22cf815f57abbd7b78a6fa986fc101db8"
 dependencies = [
  "blake3",
- "sha3",
+ "sha3 0.10.8",
  "winter-math",
  "winter-utils",
 ]
