@@ -2,6 +2,7 @@ import {ChangeDetectionStrategy, Component, input, output} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
 import {ArkheFileUploadComponent, ArkheIconButtonComponent} from '@arkhe/preflight-a11y';
 import {ArkheLedger} from '../models/arkhe.types';
+import {AudioComparativeMetricsView} from '../models/tab-views.types';
 
 @Component({
   selector: 'app-audio-tab',
@@ -257,31 +258,91 @@ import {ArkheLedger} from '../models/arkhe.types';
       </div>
 
       <!-- Comparative Metrics -->
-      <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5">
-        <h3 class="text-sm font-semibold text-white mb-3 flex items-center gap-2">
-          <mat-icon class="text-indigo-400" svgIcon="compare"></mat-icon>
-          <span>Métricas Comparativas Acústicas e Vetoriais</span>
-        </h3>
+      <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h3 class="text-sm font-semibold text-white flex items-center gap-2">
+            <mat-icon class="text-indigo-400" aria-hidden="true" svgIcon="compare"></mat-icon>
+            <span>Métricas Comparativas Acústicas e Vetoriais</span>
+          </h3>
+          <div class="flex flex-wrap items-center gap-2">
+            <span
+              data-testid="audio-metrics-source-badge"
+              class="text-[11px] font-mono font-semibold px-2.5 py-0.5 rounded-full border"
+              [class.bg-emerald-950/70]="audioMetrics().source === 'ledger'"
+              [class.border-emerald-700/60]="audioMetrics().source === 'ledger'"
+              [class.text-emerald-300]="audioMetrics().source === 'ledger'"
+              [class.bg-amber-950/70]="audioMetrics().source === 'unmeasured'"
+              [class.border-amber-700/60]="audioMetrics().source === 'unmeasured'"
+              [class.text-amber-300]="audioMetrics().source === 'unmeasured'">
+              {{ audioMetrics().sourceLabel }}
+            </span>
+            @if (audioMetrics().source === 'ledger' && audioMetrics().melodicStatus; as mStatus) {
+              <span class="text-[10px] font-mono text-indigo-300 bg-indigo-950/60 border border-indigo-800/50 px-2 py-0.5 rounded">
+                {{ mStatus }}
+              </span>
+            }
+          </div>
+        </div>
+
+        @if (audioMetrics().source === 'unmeasured') {
+          <div
+            role="status"
+            data-testid="audio-metrics-unmeasured-banner"
+            class="rounded-xl border border-amber-500/40 bg-amber-950/30 px-4 py-3 flex items-start gap-3 text-xs">
+            <mat-icon class="text-amber-400 text-[18px] shrink-0 mt-0.5" aria-hidden="true" svgIcon="warning"></mat-icon>
+            <div class="space-y-0.5 min-w-0">
+              <div class="font-semibold text-amber-200">Métricas comparativas não medidas para o áudio atual</div>
+              <p class="text-slate-200 leading-relaxed">
+                {{ audioMetrics().reason || 'Os bytes locais divergem do ledger assinado. Execute o pipeline forense CLI para recalcular CLAP e contorno melódico.' }}
+              </p>
+            </div>
+          </div>
+        }
+
         <div class="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
           <div class="bg-slate-950/50 p-3.5 rounded-xl border border-slate-800/80">
-            <span class="text-slate-400 block text-[11px]">Distância Acústica</span>
-            <span class="text-lg font-bold text-white font-mono mt-1 block">0.042</span>
-            <span class="text-[10px] text-emerald-400 font-mono">Diferença espectral mínima</span>
-          </div>
-          <div class="bg-slate-950/50 p-3.5 rounded-xl border border-slate-800/80">
             <span class="text-slate-400 block text-[11px]">Similaridade Cosseno CLAP</span>
-            <span class="text-lg font-bold text-cyan-300 font-mono mt-1 block">0.912</span>
+            <span
+              data-testid="metric-clap-cosine"
+              class="text-lg font-bold font-mono mt-1 block"
+              [class.text-cyan-300]="audioMetrics().source === 'ledger'"
+              [class.text-slate-400]="audioMetrics().source === 'unmeasured'">
+              {{ audioMetrics().clapCosine }}
+            </span>
             <span class="text-[10px] text-slate-400 font-mono">Embedding neural semântico</span>
           </div>
           <div class="bg-slate-950/50 p-3.5 rounded-xl border border-slate-800/80">
-            <span class="text-slate-400 block text-[11px]">Contorno Melódico (Pitch)</span>
-            <span class="text-lg font-bold text-amber-300 font-mono mt-1 block">0.884</span>
+            <span class="text-slate-400 block text-[11px]">Contorno Melódico (Pitch DTW)</span>
+            <span
+              data-testid="metric-pitch-contour"
+              class="text-lg font-bold font-mono mt-1 block"
+              [class.text-amber-300]="audioMetrics().source === 'ledger'"
+              [class.text-slate-400]="audioMetrics().source === 'unmeasured'">
+              {{ audioMetrics().pitchContourDtw }}
+            </span>
             <span class="text-[10px] text-slate-400 font-mono">Correlação F0 dinâmica</span>
           </div>
           <div class="bg-slate-950/50 p-3.5 rounded-xl border border-slate-800/80">
-            <span class="text-slate-400 block text-[11px]">Razão Melódica Efetiva</span>
-            <span class="text-lg font-bold text-purple-300 font-mono mt-1 block">1.275</span>
-            <span class="text-[10px] text-emerald-400 font-mono">&gt; 1.0 (Derivação válida)</span>
+            <span class="text-slate-400 block text-[11px]">Correlação Harmônica (Chroma)</span>
+            <span
+              data-testid="metric-harmonic-chroma"
+              class="text-lg font-bold font-mono mt-1 block"
+              [class.text-emerald-300]="audioMetrics().source === 'ledger'"
+              [class.text-slate-400]="audioMetrics().source === 'unmeasured'">
+              {{ audioMetrics().harmonicChromaCorrelation }}
+            </span>
+            <span class="text-[10px] text-slate-400 font-mono">Alinhamento tonal CQT</span>
+          </div>
+          <div class="bg-slate-950/50 p-3.5 rounded-xl border border-slate-800/80">
+            <span class="text-slate-400 block text-[11px]">Sobreposição Rítmica (Onset IoU)</span>
+            <span
+              data-testid="metric-rhythm-onset"
+              class="text-lg font-bold font-mono mt-1 block"
+              [class.text-purple-300]="audioMetrics().source === 'ledger'"
+              [class.text-slate-400]="audioMetrics().source === 'unmeasured'">
+              {{ audioMetrics().rhythmOnsetIou }}
+            </span>
+            <span class="text-[10px] text-slate-400 font-mono">Alinhamento de ataques rítmicos</span>
           </div>
         </div>
       </div>
@@ -298,6 +359,7 @@ export class AudioTabComponent {
   readonly audioBSizeKb = input.required<string>();
   readonly audioAWaveformPoints = input.required<readonly number[]>();
   readonly audioBWaveformPoints = input.required<readonly number[]>();
+  readonly audioMetrics = input.required<AudioComparativeMetricsView>();
 
   readonly playAudio = output<'A' | 'B'>();
   readonly downloadWav = output<'A' | 'B'>();
