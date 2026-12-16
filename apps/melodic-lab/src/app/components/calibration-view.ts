@@ -1,7 +1,11 @@
-import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
 import { PipelineService } from '../services/pipeline.service';
-import { AccessibleRangeSlider } from '../shared/accessible-form-controls';
+import {
+  AccessibleRangeSlider,
+  AccessibleSelect,
+  AccessibleSelectOption,
+} from '../shared/accessible-form-controls';
 
 interface CalibrationScatterPoint {
   score: number;
@@ -12,7 +16,7 @@ interface CalibrationScatterPoint {
 @Component({
   selector: 'app-calibration-view',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule, AccessibleRangeSlider],
+  imports: [MatIconModule, AccessibleRangeSlider, AccessibleSelect],
   template: `
     <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-5 space-y-5">
       <!-- Section Header -->
@@ -179,6 +183,45 @@ interface CalibrationScatterPoint {
           }
         </div>
 
+        <!-- Companion Equivalent Benchmark Selector (WCAG 2.2 SC 2.5.8) -->
+        <div class="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2">
+          <app-accessible-select
+            class="flex-1 min-w-0"
+            controlId="calibration-benchmark-select"
+            label="Selecionar ponto de benchmark"
+            wrapperClass="flex flex-col sm:flex-row sm:items-center gap-2 [&>div]:flex-1 [&>div]:min-w-0"
+            labelClass="text-xs font-mono text-slate-300 whitespace-nowrap shrink-0"
+            selectClass="w-full min-h-8 font-mono"
+            [value]="selectedPointValue()"
+            [options]="benchmarkSelectOptions()"
+            (valueChange)="onSelectBenchmarkPoint($event)"
+          />
+          <div class="flex items-center gap-1.5 self-end sm:self-auto shrink-0">
+            <button
+              type="button"
+              data-testid="calibration-prev-point"
+              aria-label="Ponto de benchmark anterior"
+              title="Ponto anterior"
+              [disabled]="sortedValScores().length === 0"
+              (click)="selectPreviousPoint()"
+              class="min-h-8 min-w-8 h-8 w-8 inline-flex items-center justify-center rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)]"
+            >
+              <mat-icon class="text-base" aria-hidden="true" svgIcon="chevron_left"></mat-icon>
+            </button>
+            <button
+              type="button"
+              data-testid="calibration-next-point"
+              aria-label="Próximo ponto de benchmark"
+              title="Próximo ponto"
+              [disabled]="sortedValScores().length === 0"
+              (click)="selectNextPoint()"
+              class="min-h-8 min-w-8 h-8 w-8 inline-flex items-center justify-center rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[color:var(--arkhe-a11y-focus-color,#22d3ee)]"
+            >
+              <mat-icon class="text-base" aria-hidden="true" svgIcon="chevron_right"></mat-icon>
+            </button>
+          </div>
+        </div>
+
         @if (selectedPoint(); as point) {
           <div
             role="status"
@@ -208,8 +251,39 @@ export class CalibrationView {
   readonly pipeline = inject(PipelineService);
   readonly selectedPoint = signal<CalibrationScatterPoint | null>(null);
 
+  readonly sortedValScores = computed<CalibrationScatterPoint[]>(() =>
+    [...this.pipeline.calibrationResult().val_scores].sort((a, b) => a.score - b.score)
+  );
+
+  readonly selectedPointIndex = computed<number>(() => {
+    const point = this.selectedPoint();
+    if (!point) {
+      return -1;
+    }
+    return this.sortedValScores().indexOf(point);
+  });
+
+  readonly selectedPointValue = computed<string>(() => {
+    const idx = this.selectedPointIndex();
+    return idx >= 0 ? String(idx) : '';
+  });
+
+  readonly benchmarkSelectOptions = computed<AccessibleSelectOption[]>(() => [
+    { value: '', label: 'Selecione um ponto de benchmark...' },
+    ...this.sortedValScores().map((item, idx) => ({
+      value: String(idx),
+      label: this.formatBenchmarkOptionLabel(item),
+    })),
+  ]);
+
   cal() {
     return this.pipeline.calibrationResult();
+  }
+
+  formatBenchmarkOptionLabel(item: CalibrationScatterPoint): string {
+    const classLabel = item.label === 'positive' ? 'Positivo' : 'Negativo';
+    const name = item.name || (item.label === 'positive' ? 'Precedente Positivo' : 'Negativo Nulo');
+    return `${name} — ${classLabel} · ${(item.score * 100).toFixed(1)}%`;
   }
 
   getScatterPointLabel(item: CalibrationScatterPoint): string {
@@ -222,11 +296,45 @@ export class CalibrationView {
     this.selectedPoint.set(item);
   }
 
+  onSelectBenchmarkPoint(rawValue: string): void {
+    if (rawValue === '') {
+      this.selectedPoint.set(null);
+      return;
+    }
+    const idx = Number(rawValue);
+    const points = this.sortedValScores();
+    if (Number.isInteger(idx) && idx >= 0 && idx < points.length) {
+      this.selectedPoint.set(points[idx]);
+    }
+  }
+
+  selectPreviousPoint(): void {
+    const points = this.sortedValScores();
+    if (points.length === 0) {
+      return;
+    }
+    const currentIdx = this.selectedPointIndex();
+    const nextIdx = currentIdx <= 0 ? points.length - 1 : currentIdx - 1;
+    this.selectedPoint.set(points[nextIdx]);
+  }
+
+  selectNextPoint(): void {
+    const points = this.sortedValScores();
+    if (points.length === 0) {
+      return;
+    }
+    const currentIdx = this.selectedPointIndex();
+    const nextIdx = currentIdx < 0 || currentIdx >= points.length - 1 ? 0 : currentIdx + 1;
+    this.selectedPoint.set(points[nextIdx]);
+  }
+
   onAlphaChange(val: number): void {
+    this.selectedPoint.set(null);
     this.pipeline.alpha.set(val);
   }
 
   onFractionChange(val: number): void {
+    this.selectedPoint.set(null);
     this.pipeline.calibrationFraction.set(val);
   }
 

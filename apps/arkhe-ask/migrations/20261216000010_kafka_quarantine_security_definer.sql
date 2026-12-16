@@ -26,6 +26,7 @@ REVOKE ALL ON ask_kafka_quarantine FROM PUBLIC, arkhe_ask_app, arkhe_ask_relay, 
 ALTER TABLE ask_kafka_quarantine ENABLE ROW LEVEL SECURITY;
 ALTER TABLE ask_kafka_quarantine FORCE ROW LEVEL SECURITY;
 
+DROP POLICY IF EXISTS quarantine_worker_access_ask_kafka_quarantine ON ask_kafka_quarantine;
 DROP POLICY IF EXISTS deny_direct_access_ask_kafka_quarantine ON ask_kafka_quarantine;
 CREATE POLICY deny_direct_access_ask_kafka_quarantine ON ask_kafka_quarantine
   USING (false)

@@ -2,10 +2,11 @@
 //!
 //! Encapsulates the raw [`PgPool`] so callers cannot accidentally execute queries
 //! against RLS-protected tables (`chunks`, `ask_verified_outbox`,
-//! `ask_custody_receipts`) without first establishing either:
+//! `ask_custody_receipts`, `ask_kafka_quarantine`) without first establishing either:
 //! - a tenant context (`SELECT set_config('app.tenant_id', $1, true)`) via [`RlsPool::begin_tenant`],
-//! - the least-privilege outbox relay role (`SET LOCAL ROLE arkhe_ask_relay`) via [`RlsPool::begin_relay`], or
-//! - the least-privilege custody worker role (`SET LOCAL ROLE arkhe_ask_custody_worker`) via [`RlsPool::begin_custody_worker`].
+//! - the least-privilege outbox relay role (`SET LOCAL ROLE arkhe_ask_relay`) via [`RlsPool::begin_relay`],
+//! - the least-privilege custody worker role (`SET LOCAL ROLE arkhe_ask_custody_worker`) via [`RlsPool::begin_custody_worker`], or
+//! - the least-privilege quarantine worker role (`SET LOCAL ROLE arkhe_ask_quarantine_worker`) via [`RlsPool::begin_quarantine_worker`].
 
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 
@@ -77,7 +78,7 @@ impl RlsPool {
         Ok(CustodyWorkerTx { tx })
     }
 
-    /// Begin a Kafka quarantine worker transaction under `SET LOCAL ROLE arkhe_ask_quarantine_worker`.
+    /// Begin a Kafka poison-pill quarantine worker transaction under `SET LOCAL ROLE arkhe_ask_quarantine_worker`.
     pub async fn begin_quarantine_worker(&self) -> Result<QuarantineWorkerTx<'_>, String> {
         let mut tx = self
             .pool
@@ -106,7 +107,6 @@ impl RlsPool {
         }
         Ok(())
     }
-
     /// Begin a transaction for non-RLS system metadata tables
     /// (`ask_proof_anchors`, `ask_kafka_cursors`). Callers that subsequently
     /// access an RLS-protected table within the same transaction must call

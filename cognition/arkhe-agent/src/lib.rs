@@ -1,11 +1,16 @@
 #![forbid(unsafe_code)]
 
 use arkhe_cognition_sdk::{work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
+use arkhe_learning::{
+    BftAdmissionGateInput, CausalDreamRsiError, CausalDreamRsiLoop, CausalDreamRsiStepOutcome,
+    SmtCertificationGateInput,
+};
 use arkhe_metacognition::{
     AccessMarker, AttentionProcessObservation, AttentionSchemaSelfModel, AttentionSchemaSnapshot,
     BroadcastEvent, BroadcastToMetacognition, CompetingSignal, ControlTransition,
-    ProcessSelfReport,
+    ProcessSelfReport, TauEpistemicStatus,
 };
+use serde::{Deserialize, Serialize};
 
 pub mod budget_pco;
 pub mod eval_learning;
@@ -13,6 +18,115 @@ pub mod planner;
 pub mod verified_plan;
 
 pub use planner::{Planner, PlanningError, PlanningTask, TopologicalDagPlanner};
+
+/// Versão canônica do contrato de benchmark de ablação ACAL em `cognition-bench/v1`.
+pub const ACAL_BENCH_SCHEMA_VERSION: &str = "acal-bench/v1";
+
+/// Protocolo ACAL avaliado em um caso do domínio `acal_ablation`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcalProtocolKind {
+    /// Acoplamento ablatável GWT ↔ HOT (`BroadcastToMetacognition` + `NoiseThresholdCalibrator`).
+    GwtHot,
+    /// Dissociação funcional Attention Schema + Self-Model de Processos (`AttentionSchemaSelfModel`).
+    AttentionSchema,
+}
+
+/// Alvo explícito de lesão ou controle negativo em um caso de benchmark ACAL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcalLesionTarget {
+    /// Sistema acoplado completo (sem lesão).
+    None,
+    /// Ablação do monitor metacognitivo (`lesion_metacognition`).
+    LesionMetacognition,
+    /// Ablação do canal de broadcast (`lesion_broadcast`).
+    LesionBroadcast,
+    /// Ablação do Attention Schema (`lesion_attention_schema`).
+    LesionAttentionSchema,
+    /// Ablação do Self-Model de Processos (`lesion_process_self_model`).
+    LesionProcessSelfModel,
+    /// Controle negativo explícito com hooks no-op (deve falhar em modo fail-closed).
+    NoopNegativeControl,
+}
+
+/// Rótulo textual explícito de disciplina epistemológica τ (`DERIVADO` ou `HIPÓTESE`).
+///
+/// Nunca emite `CONFIRMADO` para simulações determinísticas em memória.
+pub const fn tau_status_label(status: TauEpistemicStatus) -> &'static str {
+    match status {
+        TauEpistemicStatus::DerivadoSimulacaoEmMemoria => "DERIVADO",
+        TauEpistemicStatus::Hipotese => "HIPÓTESE",
+    }
+}
+
+/// Contrato versionado de entrada para um caso do domínio `acal_ablation` em `cognition-bench/v1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcalBenchmarkCase {
+    /// Identificador único do caso no dataset JSONL.
+    pub case_id: String,
+    /// Protocolo ACAL avaliado (`gwt_hot` ou `attention_schema`).
+    pub protocol: AcalProtocolKind,
+    /// Alvo explícito de lesão ou controle negativo.
+    pub lesion_target: AcalLesionTarget,
+    /// Quantidade de seeds determinísticas (`>= MIN_BASELINE_SEEDS` para casos válidos).
+    pub seed_count: usize,
+    /// Seed inicial da sequência determinística.
+    pub initial_seed: u64,
+    /// Passos por episódio (usado no protocolo `attention_schema`).
+    #[serde(default)]
+    pub steps_per_seed: Option<usize>,
+    /// Quando `true`, o caso espera rejeição fail-closed (ex.: controle negativo no-op ou `n < 20`).
+    #[serde(default)]
+    pub expect_fail_closed: bool,
+    /// Classificação epistemológica τ declarada para os resultados do caso.
+    pub tau_status: TauEpistemicStatus,
+}
+
+/// Relatório versionado de saída produzido para cada caso do domínio `acal_ablation`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AcalCaseReport {
+    /// Versão do esquema de relatório ACAL (`acal-bench/v1`).
+    pub schema_version: String,
+    /// Identificador do caso avaliado.
+    pub case_id: String,
+    /// Protocolo ACAL avaliado.
+    pub protocol: AcalProtocolKind,
+    /// Alvo explícito de lesão / controle negativo avaliado.
+    pub lesion_target: AcalLesionTarget,
+    /// Classificação epistemológica τ dos resultados estatísticos (`DerivadoSimulacaoEmMemoria`).
+    pub tau_status: TauEpistemicStatus,
+    /// Rótulo textual τ dos resultados (`"DERIVADO"` ou `"HIPÓTESE"`).
+    pub tau_label: String,
+    /// Classificação epistemológica τ dos limiares de critério (`Hipotese` para AST; `DerivadoSimulacaoEmMemoria` para `NOISE_THRESHOLD`).
+    pub criteria_tau_status: TauEpistemicStatus,
+    /// Rótulo textual τ dos limiares de critério (`"HIPÓTESE"` ou `"DERIVADO"`).
+    pub criteria_tau_label: String,
+    /// Quantidade de seeds determinísticas executadas.
+    pub seed_count: usize,
+    /// Estatística `t` de Welch observada entre regime acoplado e lesionado.
+    pub welch_t_statistic: Option<f64>,
+    /// Graus de liberdade de Welch–Satterthwaite.
+    pub welch_df: Option<f64>,
+    /// Cota superior conservadora para o p-valor bilateral do teste `t` de Welch.
+    pub p_value_upper_bound: Option<f64>,
+    /// Limiar de ruído derivado (quando aplicável ao protocolo GWT+HOT).
+    pub derived_threshold: Option<f64>,
+    /// Média amostral observada no regime acoplado.
+    pub coupled_mean: Option<f64>,
+    /// Média amostral observada no regime lesionado.
+    pub lesioned_mean: Option<f64>,
+    /// Deriva absoluta de primeira ordem entre acoplado e lesionado (protocolo AST).
+    pub first_order_abs_drift: Option<f64>,
+    /// Indica se o caso esperava rejeição fail-closed.
+    pub expect_fail_closed: bool,
+    /// Indica se o modo fail-closed foi efetivamente acionado.
+    pub fail_closed_triggered: bool,
+    /// Indica se o caso satisfez o contrato esperado.
+    pub passed: bool,
+    /// Nota resumida auditável da execução (sem alegações fenomenais ou de AGI).
+    pub notes: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct PlanStep {
@@ -153,6 +267,42 @@ pub fn broadcast_plan_to_metacognition<M: BroadcastToMetacognition>(
         evidence_refs: vec![plan.plan_digest],
     };
     monitor.on_broadcast(&event)
+}
+
+/// Executa um ciclo fechado do loop causal Dream-RSI no consumidor `arkhe-agent`
+/// e, somente quando admitido pelos gates fail-closed de certificação SMT e
+/// admissão BFT, propaga o digest causal para o monitor metacognitivo
+/// [`BroadcastToMetacognition`].
+///
+/// Mantém aderência estrita ao ADR-001: não concede autoridade de assinatura ou
+/// execução fora do `ContainmentGate`.
+pub fn run_causal_dream_rsi_cycle<L: CausalDreamRsiLoop, M: BroadcastToMetacognition>(
+    seed: u64,
+    smt_gate: &SmtCertificationGateInput,
+    bft_gate: &BftAdmissionGateInput,
+    loop_impl: &mut L,
+    monitor: &mut M,
+    noise_level: f64,
+) -> Result<(CausalDreamRsiStepOutcome, Option<AccessMarker>), CausalDreamRsiError> {
+    let outcome = loop_impl.run_step(seed, smt_gate, bft_gate)?;
+    if !outcome.admitted {
+        return Ok((outcome, None));
+    }
+    let combined_score = 0.5 * (outcome.retention_score + outcome.transfer_score);
+    let salience_bps = (combined_score * 10_000.0).round().clamp(0.0, 10_000.0) as u16;
+    let event = BroadcastEvent {
+        broadcast_id: outcome.causal_forecast_digest,
+        source_module: "arkhe-agent/causal-dream-rsi".into(),
+        salience_bps,
+        noise_level,
+        evidence_refs: vec![
+            smt_gate.checkpoint_blake3,
+            bft_gate.rsi_evidence_digest,
+            bft_gate.proposal_id,
+        ],
+    };
+    let marker = monitor.on_broadcast(&event);
+    Ok((outcome, marker))
 }
 
 pub fn plan(intent: &WorkIntent, steps: Vec<PlanStep>) -> (Plan, WorkerExecutionRecord) {

@@ -726,7 +726,7 @@ async fn isolated_http_pool_serves_readyz_and_ask_while_worker_pool_is_wedged() 
         sqlx::raw_sql(ddl).execute(&setup_pool).await.unwrap();
     }
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "GRANT USAGE ON SCHEMA {schema} TO arkhe_ask_app, arkhe_ask_relay, arkhe_ask_custody_worker"
+        "GRANT USAGE ON SCHEMA {schema} TO arkhe_ask_app, arkhe_ask_relay, arkhe_ask_custody_worker, arkhe_ask_quarantine_worker"
     )))
     .execute(&setup_pool)
     .await
