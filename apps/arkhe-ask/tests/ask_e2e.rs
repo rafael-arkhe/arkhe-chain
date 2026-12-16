@@ -107,7 +107,7 @@ async fn hallucinated_entity_is_refused_with_nothing() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let body = body_json(response).await;
-    assert_eq!(body["error"], "unsupported_claim");
+    assert_eq!(body["code"], "unsupported_claim");
     assert_eq!(body["entity"], "Sydney");
     assert!(body.get("claims").is_none(), "no claims may be returned");
     assert!(body.get("answer").is_none(), "no answer may be returned");

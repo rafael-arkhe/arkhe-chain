@@ -154,11 +154,12 @@ async fn ensure_vector(pool: &sqlx::PgPool) {
     static READY: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
     READY
         .get_or_init(|| async {
-            let (installed,): (bool,) =
-                sqlx::query_as("SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'vector')")
-                    .fetch_one(pool)
-                    .await
-                    .unwrap();
+            let (installed,): (bool,) = sqlx::query_as(
+                "SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname = 'vector')",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
             if !installed {
                 sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
                     .execute(pool)
@@ -305,7 +306,7 @@ async fn full_pipeline_real_llm_rejects_hallucination() {
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["error"], "unsupported_claim");
+    assert_eq!(body["code"], "unsupported_claim");
     assert_eq!(body["entity"], "Sydney");
     assert!(body.get("answer").is_none());
     assert!(body.get("claims").is_none());

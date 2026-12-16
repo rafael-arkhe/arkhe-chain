@@ -149,7 +149,7 @@ pub fn instrument(app: Router) -> Router {
             )
         }),
     );
-    arkhe_telemetry::instrument(app)
+    arkhe_telemetry::instrument(app).layer(arkhe_http_l10n::LanguageEnforcementLayer::new())
 }
 
 pub async fn init() -> Result<TelemetryGuard, String> {

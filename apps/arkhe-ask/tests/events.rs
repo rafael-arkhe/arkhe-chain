@@ -93,10 +93,8 @@ async fn only_verified_responses_are_journaled_and_storage_failure_withholds_ans
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(
-        body,
-        serde_json::json!({"error":"proof_journal_unavailable"})
-    );
+    assert_eq!(body["code"], "proof_journal_unavailable");
+    assert_eq!(body["message"], "Diário de provas indisponível.");
 }
 
 fn event() -> VerifiedEvent {

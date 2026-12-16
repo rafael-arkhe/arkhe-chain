@@ -1279,6 +1279,8 @@ dependencies = [
  "arkhe-core",
  "arkhe-custody",
  "arkhe-health",
+ "arkhe-http-l10n",
+ "arkhe-l10n",
  "arkhe-observability",
  "arkhe-rag",
  "arkhe-runtime",
@@ -1575,6 +1577,8 @@ version = "0.1.0"
 dependencies = [
  "arkhe-chain",
  "arkhe-health",
+ "arkhe-http-l10n",
+ "arkhe-l10n",
  "arkhe-telemetry",
  "arkhe-verify-core",
  "async-trait",
@@ -1810,6 +1814,21 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "arkhe-http-l10n"
+version = "0.1.0"
+dependencies = [
+ "arkhe-l10n",
+ "axum 0.8.9",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower 0.5.3",
+ "tower-layer",
+ "tower-service",
 ]
 
 [[package]]
@@ -2075,6 +2094,7 @@ dependencies = [
 name = "arkhe-observability"
 version = "0.1.0"
 dependencies = [
+ "arkhe-http-l10n",
  "axum 0.8.9",
  "http-body-util",
  "metrics",
@@ -2445,6 +2465,7 @@ dependencies = [
  "arkhe-anonymize",
  "arkhe-core",
  "arkhe-flow",
+ "arkhe-http-l10n",
  "arkhe-l10n",
  "arkhe-observability",
  "arkhe-platform",

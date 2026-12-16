@@ -7,10 +7,11 @@ description = "Shared Prometheus metrics exposition, low-cardinality Axum HTTP m
 
 [features]
 default = ["axum"]
-axum = ["dep:axum"]
+axum = ["dep:axum", "dep:arkhe-http-l10n"]
 tokio-server = ["dep:tokio"]
 
 [dependencies]
+arkhe-http-l10n = { workspace = true, optional = true }
 axum = { version = "0.8", optional = true }
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }

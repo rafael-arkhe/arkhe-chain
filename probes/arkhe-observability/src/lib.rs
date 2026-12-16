@@ -366,7 +366,14 @@ pub mod axum_metrics {
                 .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok());
             if !verify_bearer_header(auth, expected) {
-                return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+                let locale = arkhe_http_l10n::resolve_locale(&headers);
+                return arkhe_http_l10n::HttpApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    locale,
+                    "unauthorized",
+                    "http.unauthorized",
+                )
+                .into_response();
             }
         }
         metrics_handler().await
@@ -379,9 +386,13 @@ pub mod axum_metrics {
         S: Clone + Send + Sync + 'static,
     {
         let _ = prometheus_handle();
-        router.layer(middleware::from_fn(move |req: Request, next: Next| async move {
-            track_http_metrics(service, req, next).await
-        }))
+        router
+            .layer(arkhe_http_l10n::LanguageEnforcementLayer::new())
+            .layer(middleware::from_fn(
+                move |req: Request, next: Next| async move {
+                    track_http_metrics(service, req, next).await
+                },
+            ))
     }
 
     /// Registers `GET /metrics` and attaches low-cardinality HTTP metrics middleware.

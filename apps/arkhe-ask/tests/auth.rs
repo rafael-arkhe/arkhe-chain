@@ -165,7 +165,8 @@ async fn invalid_tokens_never_reach_the_pipeline() {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "case {name}");
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let json: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json, json!({"error":"unauthorized"}), "case {name}");
+        assert_eq!(json["code"], "unauthorized", "case {name}");
+        assert_eq!(json["message"], "Não autorizado.", "case {name}");
     }
 }
 

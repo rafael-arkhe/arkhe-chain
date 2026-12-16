@@ -20,6 +20,7 @@ use std::pin::Pin;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::http_error::{HttpApiError, RequestLocale};
 use crate::meter_worker::{current_cycle_window, QuotaAlertRule};
 use crate::{AppState, BillingRead, ScopedCaller};
 
@@ -1670,6 +1671,7 @@ pub fn is_anchoring_allowed_status(status: &str) -> bool {
 /// from `tenant_billing_accounts`.
 pub async fn billing_account_http(
     State(state): State<AppState>,
+    RequestLocale(locale): RequestLocale,
     caller: ScopedCaller<BillingRead>,
 ) -> axum::response::Response {
     let tenant_id = caller.tenant_id();
@@ -1691,12 +1693,21 @@ pub async fn billing_account_http(
             )
                 .into_response()
         }
-        Ok(None) => (
+        Ok(None) => HttpApiError::new(
             StatusCode::NOT_FOUND,
-            Json(json!({"error": "billing account not found for tenant"})),
+            locale,
+            "BILLING_ACCOUNT_NOT_FOUND",
+            "billing.err.account_not_found",
         )
-            .into_response(),
-        Err((status, msg)) => (status, Json(json!({"error": msg}))).into_response(),
+        .into_response(),
+        Err((status, msg)) => HttpApiError::with_args(
+            status,
+            locale,
+            "BILLING_ERROR",
+            "billing.err.generic",
+            &[("detail", &msg)],
+        )
+        .into_response(),
     }
 }
 
@@ -1715,6 +1726,7 @@ pub struct CreateCheckoutSessionRequest {
 /// and return the hosted checkout URL.
 pub async fn create_checkout_session_http(
     State(state): State<AppState>,
+    RequestLocale(locale): RequestLocale,
     caller: ScopedCaller<BillingRead>,
     Json(req): Json<CreateCheckoutSessionRequest>,
 ) -> axum::response::Response {
@@ -1722,62 +1734,88 @@ pub async fn create_checkout_session_http(
     let (Some(checkout_cfg), Some(stripe_client)) =
         (&state.cloud.stripe_checkout, &state.cloud.stripe_client)
     else {
-        return (
+        return HttpApiError::new(
             StatusCode::NOT_IMPLEMENTED,
-            Json(json!({"error": "stripe checkout is not configured"})),
+            locale,
+            "STRIPE_CHECKOUT_NOT_CONFIGURED",
+            "billing.err.stripe_checkout_not_configured",
         )
-            .into_response();
+        .into_response();
     };
     if !is_valid_plan_tier(&req.plan_tier) {
-        return (
+        return HttpApiError::with_args(
             StatusCode::BAD_REQUEST,
-            Json(json!({"error": format!("unknown plan_tier '{}'", req.plan_tier)})),
+            locale,
+            "UNKNOWN_PLAN_TIER",
+            "billing.err.unknown_plan_tier",
+            &[("plan_tier", req.plan_tier.as_str())],
         )
-            .into_response();
+        .into_response();
     }
     let Some(price_id) = checkout_cfg.price_id_for_tier(&req.plan_tier) else {
-        return (
+        return HttpApiError::with_args(
             StatusCode::BAD_REQUEST,
-            Json(
-                json!({"error": format!("plan_tier '{}' has no configured price", req.plan_tier)}),
-            ),
+            locale,
+            "PLAN_NO_PRICE",
+            "billing.err.plan_no_price",
+            &[("plan_tier", req.plan_tier.as_str())],
         )
-            .into_response();
+        .into_response();
     };
     if let Some(ref currency) = req.currency {
         let upper = currency.to_ascii_uppercase();
         if !matches!(upper.as_str(), "USD" | "BRL") {
-            return (
+            return HttpApiError::with_args(
                 StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("unsupported currency '{currency}'")})),
+                locale,
+                "UNSUPPORTED_CURRENCY",
+                "billing.err.unsupported_currency",
+                &[("currency", currency.as_str())],
             )
-                .into_response();
+            .into_response();
         }
     }
     let success_url = match checkout_cfg.validate_redirect_url(&req.success_url) {
         Ok(u) => u,
         Err(err) => {
-            return (
+            let detail = err.to_string();
+            return HttpApiError::with_args(
                 StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("invalid success_url: {err}")})),
+                locale,
+                "INVALID_SUCCESS_URL",
+                "billing.err.invalid_success_url",
+                &[("detail", detail.as_str())],
             )
-                .into_response();
+            .into_response();
         }
     };
     let cancel_url = match checkout_cfg.validate_redirect_url(&req.cancel_url) {
         Ok(u) => u,
         Err(err) => {
-            return (
+            let detail = err.to_string();
+            return HttpApiError::with_args(
                 StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("invalid cancel_url: {err}")})),
+                locale,
+                "INVALID_CANCEL_URL",
+                "billing.err.invalid_cancel_url",
+                &[("detail", detail.as_str())],
             )
-                .into_response();
+            .into_response();
         }
     };
 
     let existing_account = match load_tenant_account(&state, &tenant_id).await {
         Ok(acc) => acc,
-        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
+        Err((status, msg)) => {
+            return HttpApiError::with_args(
+                status,
+                locale,
+                "BILLING_ERROR",
+                "billing.err.generic",
+                &[("detail", &msg)],
+            )
+            .into_response();
+        }
     };
 
     let stripe_customer_id = match existing_account {
@@ -1786,11 +1824,15 @@ pub async fn create_checkout_session_http(
             let customer = match stripe_client.create_customer(&tenant_id).await {
                 Ok(c) => c,
                 Err(err) => {
-                    return (
+                    let detail = err.to_string();
+                    return HttpApiError::with_args(
                         StatusCode::BAD_GATEWAY,
-                        Json(json!({"error": format!("failed to create stripe customer: {err}")})),
+                        locale,
+                        "STRIPE_CUSTOMER_FAILED",
+                        "billing.err.stripe_customer_failed",
+                        &[("detail", detail.as_str())],
                     )
-                        .into_response();
+                    .into_response();
                 }
             };
             let initial_account = TenantBillingAccount {
@@ -1802,7 +1844,14 @@ pub async fn create_checkout_session_http(
                 updated_at: Utc::now(),
             };
             if let Err((status, msg)) = persist_tenant_account(&state, &initial_account).await {
-                return (status, Json(json!({"error": msg}))).into_response();
+                return HttpApiError::with_args(
+                    status,
+                    locale,
+                    "BILLING_ERROR",
+                    "billing.err.generic",
+                    &[("detail", &msg)],
+                )
+                .into_response();
             }
             customer.id
         }
@@ -1822,11 +1871,15 @@ pub async fn create_checkout_session_http(
     {
         Ok(s) => s,
         Err(err) => {
-            return (
+            let detail = err.to_string();
+            return HttpApiError::with_args(
                 StatusCode::BAD_GATEWAY,
-                Json(json!({"error": format!("failed to create checkout session: {err}")})),
+                locale,
+                "CHECKOUT_SESSION_FAILED",
+                "billing.err.checkout_session_failed",
+                &[("detail", detail.as_str())],
             )
-                .into_response();
+            .into_response();
         }
     };
 
@@ -1853,6 +1906,7 @@ pub struct CreatePortalSessionRequest {
 /// for the authenticated tenant's `stripe_customer_id`.
 pub async fn create_portal_session_http(
     State(state): State<AppState>,
+    RequestLocale(locale): RequestLocale,
     caller: ScopedCaller<BillingRead>,
     Json(req): Json<CreatePortalSessionRequest>,
 ) -> axum::response::Response {
@@ -1860,33 +1914,50 @@ pub async fn create_portal_session_http(
     let (Some(checkout_cfg), Some(stripe_client)) =
         (&state.cloud.stripe_checkout, &state.cloud.stripe_client)
     else {
-        return (
+        return HttpApiError::new(
             StatusCode::NOT_IMPLEMENTED,
-            Json(json!({"error": "stripe billing portal is not configured"})),
+            locale,
+            "PORTAL_NOT_CONFIGURED",
+            "billing.err.portal_not_configured",
         )
-            .into_response();
+        .into_response();
     };
     let return_url = match checkout_cfg.validate_redirect_url(&req.return_url) {
         Ok(u) => u,
         Err(err) => {
-            return (
+            let detail = err.to_string();
+            return HttpApiError::with_args(
                 StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("invalid return_url: {err}")})),
+                locale,
+                "INVALID_RETURN_URL",
+                "billing.err.invalid_return_url",
+                &[("detail", detail.as_str())],
             )
-                .into_response();
+            .into_response();
         }
     };
 
     let account = match load_tenant_account(&state, &tenant_id).await {
         Ok(Some(acc)) => acc,
         Ok(None) => {
-            return (
+            return HttpApiError::new(
                 StatusCode::NOT_FOUND,
-                Json(json!({"error": "no billing account exists for tenant"})),
+                locale,
+                "BILLING_ACCOUNT_NOT_FOUND",
+                "billing.err.account_not_found",
             )
-                .into_response();
+            .into_response();
         }
-        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
+        Err((status, msg)) => {
+            return HttpApiError::with_args(
+                status,
+                locale,
+                "BILLING_ERROR",
+                "billing.err.generic",
+                &[("detail", &msg)],
+            )
+            .into_response();
+        }
     };
 
     let session = match stripe_client
@@ -1895,11 +1966,15 @@ pub async fn create_portal_session_http(
     {
         Ok(s) => s,
         Err(err) => {
-            return (
+            let detail = err.to_string();
+            return HttpApiError::with_args(
                 StatusCode::BAD_GATEWAY,
-                Json(json!({"error": format!("failed to create portal session: {err}")})),
+                locale,
+                "PORTAL_SESSION_FAILED",
+                "billing.err.portal_session_failed",
+                &[("detail", detail.as_str())],
             )
-                .into_response();
+            .into_response();
         }
     };
 
@@ -2045,6 +2120,7 @@ fn parse_invoice_cursor(raw: &str) -> Result<(DateTime<Utc>, String), &'static s
 /// for the authenticated tenant.
 pub async fn billing_usage_http(
     State(state): State<AppState>,
+    RequestLocale(locale): RequestLocale,
     caller: ScopedCaller<BillingRead>,
     headers: HeaderMap,
     Query(query): Query<UsageQuery>,
@@ -2052,11 +2128,13 @@ pub async fn billing_usage_http(
     let tenant_id = caller.tenant_id();
     if let Some(hdr_tenant) = header_text(&headers, "x-arkhe-tenant") {
         if hdr_tenant != tenant_id {
-            return (
+            return HttpApiError::new(
                 StatusCode::FORBIDDEN,
-                Json(json!({"error": "cross-tenant billing usage access is forbidden"})),
+                locale,
+                "CROSS_TENANT_USAGE",
+                "billing.err.cross_tenant_usage",
             )
-                .into_response();
+            .into_response();
         }
     }
 
@@ -2064,11 +2142,13 @@ pub async fn billing_usage_http(
         "day" => "day",
         "month" => "month",
         _ => {
-            return (
+            return HttpApiError::new(
                 StatusCode::BAD_REQUEST,
-                Json(json!({"error": "granularity must be 'day' or 'month'"})),
+                locale,
+                "INVALID_GRANULARITY",
+                "billing.err.invalid_granularity",
             )
-                .into_response();
+            .into_response();
         }
     };
     let monthly = granularity == "month";
@@ -2080,11 +2160,14 @@ pub async fn billing_usage_http(
             Some(raw) => match parse_window_bound(raw, false) {
                 Ok(dt) => dt,
                 Err(msg) => {
-                    return (
+                    return HttpApiError::with_args(
                         StatusCode::BAD_REQUEST,
-                        Json(json!({"error": format!("invalid 'from' parameter: {msg}")})),
+                        locale,
+                        "INVALID_FROM",
+                        "billing.err.invalid_from",
+                        &[("detail", msg)],
                     )
-                        .into_response();
+                    .into_response();
                 }
             },
             None => default_from,
@@ -2093,35 +2176,56 @@ pub async fn billing_usage_http(
             Some(raw) => match parse_window_bound(raw, true) {
                 Ok(dt) => dt,
                 Err(msg) => {
-                    return (
+                    return HttpApiError::with_args(
                         StatusCode::BAD_REQUEST,
-                        Json(json!({"error": format!("invalid 'to' parameter: {msg}")})),
+                        locale,
+                        "INVALID_TO",
+                        "billing.err.invalid_to",
+                        &[("detail", msg)],
                     )
-                        .into_response();
+                    .into_response();
                 }
             },
             None => default_to,
         };
         if from >= to {
-            return (
+            return HttpApiError::new(
                 StatusCode::BAD_REQUEST,
-                Json(json!({"error": "'from' must be strictly earlier than 'to'"})),
+                locale,
+                "FROM_AFTER_TO",
+                "billing.err.from_after_to",
             )
-                .into_response();
+            .into_response();
         }
         (format!("{:04}-{:02}", from.year(), from.month()), from, to)
     } else {
         match parse_cycle_window(query.cycle.as_deref(), now) {
             Ok(window) => window,
             Err(msg) => {
-                return (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response();
+                return HttpApiError::with_args(
+                    StatusCode::BAD_REQUEST,
+                    locale,
+                    "INVALID_CYCLE",
+                    "billing.err.generic",
+                    &[("detail", msg)],
+                )
+                .into_response();
             }
         }
     };
 
     let account = match load_tenant_account(&state, &tenant_id).await {
         Ok(acc) => acc,
-        Err((status, msg)) => return (status, Json(json!({"error": msg}))).into_response(),
+        Err((status, msg)) => {
+            return HttpApiError::with_args(
+                status,
+                locale,
+                "BILLING_ERROR",
+                "billing.err.generic",
+                &[("detail", &msg)],
+            )
+            .into_response();
+        }
     };
 
     let local_usage_fut = async {
@@ -2197,11 +2301,13 @@ pub async fn billing_usage_http(
         Ok(res) => res,
         Err(err) => {
             tracing::error!(tenant_id = %tenant_id, error = %err, "postgres usage lookup failed");
-            return (
+            return HttpApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": "failed to query tenant metered usage"})),
+                locale,
+                "USAGE_QUERY_FAILED",
+                "billing.err.usage_query_failed",
             )
-                .into_response();
+            .into_response();
         }
     };
 
@@ -2429,6 +2535,7 @@ pub async fn billing_usage_http(
 /// `hosted_invoice_url` and `invoice_pdf_url` when available from Stripe.
 pub async fn billing_invoices_http(
     State(state): State<AppState>,
+    RequestLocale(locale): RequestLocale,
     caller: ScopedCaller<BillingRead>,
     headers: HeaderMap,
     Query(query): Query<InvoicesQuery>,
@@ -2436,28 +2543,39 @@ pub async fn billing_invoices_http(
     let tenant_id = caller.tenant_id();
     if let Some(hdr_tenant) = header_text(&headers, "x-arkhe-tenant") {
         if hdr_tenant != tenant_id {
-            return (
+            return HttpApiError::new(
                 StatusCode::FORBIDDEN,
-                Json(json!({"error": "cross-tenant billing invoice access is forbidden"})),
+                locale,
+                "CROSS_TENANT_INVOICES",
+                "billing.err.cross_tenant_invoices",
             )
-                .into_response();
+            .into_response();
         }
     }
 
     let limit = query.limit.unwrap_or(20);
     if limit == 0 || limit > 100 {
-        return (
+        return HttpApiError::new(
             StatusCode::BAD_REQUEST,
-            Json(json!({"error": "limit must be between 1 and 100"})),
+            locale,
+            "INVALID_LIMIT",
+            "billing.err.invalid_limit",
         )
-            .into_response();
+        .into_response();
     }
 
     let cursor = match query.cursor.as_deref() {
         Some(raw) => match parse_invoice_cursor(raw) {
             Ok(parsed) => Some(parsed),
             Err(msg) => {
-                return (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response();
+                return HttpApiError::with_args(
+                    StatusCode::BAD_REQUEST,
+                    locale,
+                    "INVALID_CURSOR",
+                    "billing.err.invalid_cursor",
+                    &[("detail", msg)],
+                )
+                .into_response();
             }
         },
         None => None,
@@ -2469,11 +2587,13 @@ pub async fn billing_invoices_http(
             Ok(res) => res,
             Err(err) => {
                 tracing::error!(tenant_id = %tenant_id, error = %err, "postgres invoice lookup failed");
-                return (
+                return HttpApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": "failed to query tenant invoices"})),
+                    locale,
+                    "INVOICES_QUERY_FAILED",
+                    "billing.err.invoices_query_failed",
                 )
-                    .into_response();
+                .into_response();
             }
         }
     } else if let Some(ledger) = &state.cloud.billing_ledger {
@@ -2654,17 +2774,20 @@ fn validate_alert_destination(channel: &str, destination: &str) -> Result<(), &'
 /// `GET /v1/billing/alerts`: return configured quota alert thresholds for the authenticated tenant.
 pub async fn billing_get_alerts_http(
     State(state): State<AppState>,
+    RequestLocale(locale): RequestLocale,
     caller: ScopedCaller<BillingRead>,
     headers: HeaderMap,
 ) -> axum::response::Response {
     let tenant_id = caller.tenant_id();
     if let Some(hdr_tenant) = header_text(&headers, "x-arkhe-tenant") {
         if hdr_tenant != tenant_id {
-            return (
+            return HttpApiError::new(
                 StatusCode::FORBIDDEN,
-                Json(json!({"error": "cross-tenant billing alerts access is forbidden"})),
+                locale,
+                "CROSS_TENANT_ALERTS",
+                "billing.err.cross_tenant_alerts",
             )
-                .into_response();
+            .into_response();
         }
     }
 
@@ -2684,11 +2807,13 @@ pub async fn billing_get_alerts_http(
             Ok(_) => state.cloud.quota_alerts.get_rules(&tenant_id),
             Err(err) => {
                 tracing::error!(tenant_id = %tenant_id, error = %err, "postgres quota alerts lookup failed");
-                return (
+                return HttpApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": "failed to load quota alerts"})),
+                    locale,
+                    "ALERTS_LOAD_FAILED",
+                    "billing.err.alerts_load_failed",
                 )
-                    .into_response();
+                .into_response();
             }
         }
     } else {
@@ -2711,6 +2836,7 @@ pub async fn billing_get_alerts_http(
 /// `PUT /v1/billing/alerts`: validate and persist quota alert thresholds for the authenticated tenant.
 pub async fn billing_put_alerts_http(
     State(state): State<AppState>,
+    RequestLocale(locale): RequestLocale,
     caller: ScopedCaller<BillingRead>,
     headers: HeaderMap,
     Json(input): Json<QuotaAlertsPutInput>,
@@ -2718,59 +2844,80 @@ pub async fn billing_put_alerts_http(
     let tenant_id = caller.tenant_id();
     if let Some(hdr_tenant) = header_text(&headers, "x-arkhe-tenant") {
         if hdr_tenant != tenant_id {
-            return (
+            return HttpApiError::new(
                 StatusCode::FORBIDDEN,
-                Json(json!({"error": "cross-tenant billing alerts access is forbidden"})),
+                locale,
+                "CROSS_TENANT_ALERTS",
+                "billing.err.cross_tenant_alerts",
             )
-                .into_response();
+            .into_response();
         }
     }
     if let Some(req_tenant) = &input.tenant_id {
         if req_tenant != &tenant_id {
-            return (
+            return HttpApiError::new(
                 StatusCode::FORBIDDEN,
-                Json(json!({"error": "cannot modify quota alerts for another tenant"})),
+                locale,
+                "MODIFY_OTHER_TENANT_ALERTS",
+                "billing.err.modify_other_tenant_alerts",
             )
-                .into_response();
+            .into_response();
         }
     }
     if input.thresholds.len() > 20 {
-        return (
+        return HttpApiError::new(
             StatusCode::BAD_REQUEST,
-            Json(json!({"error": "at most 20 quota alert thresholds are allowed"})),
+            locale,
+            "TOO_MANY_ALERTS",
+            "billing.err.too_many_alerts",
         )
-            .into_response();
+        .into_response();
     }
 
     let mut seen_pcts = HashSet::new();
     let mut validated: Vec<QuotaAlertRule> = Vec::with_capacity(input.thresholds.len());
     for item in input.thresholds {
         if !(1..=100).contains(&item.threshold_percent) {
-            return (
+            return HttpApiError::new(
                 StatusCode::BAD_REQUEST,
-                Json(json!({"error": "threshold_percent must be an integer between 1 and 100"})),
+                locale,
+                "INVALID_THRESHOLD_PERCENT",
+                "billing.err.invalid_threshold_percent",
             )
-                .into_response();
+            .into_response();
         }
         let pct = item.threshold_percent as u8;
         if !seen_pcts.insert(pct) {
-            return (
+            let pct_s = pct.to_string();
+            return HttpApiError::with_args(
                 StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("duplicate threshold_percent {pct}")})),
+                locale,
+                "DUPLICATE_THRESHOLD_PERCENT",
+                "billing.err.duplicate_threshold_percent",
+                &[("pct", pct_s.as_str())],
             )
-                .into_response();
+            .into_response();
         }
         let channel = item.channel.trim().to_ascii_lowercase();
         if !matches!(channel.as_str(), "email" | "webhook") {
-            return (
+            return HttpApiError::new(
                 StatusCode::BAD_REQUEST,
-                Json(json!({"error": "channel must be 'email' or 'webhook'"})),
+                locale,
+                "INVALID_ALERT_CHANNEL",
+                "billing.err.invalid_alert_channel",
             )
-                .into_response();
+            .into_response();
         }
         if item.enabled || !item.destination.trim().is_empty() {
             if let Err(msg) = validate_alert_destination(&channel, &item.destination) {
-                return (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response();
+                return HttpApiError::with_args(
+                    StatusCode::BAD_REQUEST,
+                    locale,
+                    "INVALID_ALERT_DESTINATION",
+                    "billing.err.generic",
+                    &[("detail", msg)],
+                )
+                .into_response();
             }
         }
         validated.push(QuotaAlertRule {
@@ -2802,11 +2949,13 @@ pub async fn billing_put_alerts_http(
             .collect();
         if let Err(err) = pg_replace_quota_alerts(pool, &tenant_id, &rows).await {
             tracing::error!(tenant_id = %tenant_id, error = %err, "failed to persist quota alerts under RLS");
-            return (
+            return HttpApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": "failed to persist quota alerts"})),
+                locale,
+                "ALERTS_PERSIST_FAILED",
+                "billing.err.alerts_persist_failed",
             )
-                .into_response();
+            .into_response();
         }
     }
 

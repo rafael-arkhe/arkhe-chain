@@ -12,6 +12,8 @@ use arkhe_chain::{
     RekorEntrySigner, RekorInclusionWitness,
 };
 use arkhe_health::{AsyncHealthCheck, ComponentStatus, HealthRegistry, SyncHealthCheck};
+use arkhe_http_l10n::{HttpApiError, LanguageEnforcementLayer, RequestLocale};
+use arkhe_l10n::Locale;
 use arkhe_verify_core::rfc3161::{
     build_timestamp_req_der, parse_timestamp_resp_der, verify_cms_ocsp_responses_offline,
     verify_rfc3161_cms_token_with_crls,
@@ -560,32 +562,80 @@ impl CustodyAppState {
     }
 }
 
-#[derive(Serialize)]
-struct ErrorBody {
-    error: String,
+fn unauthorized_response(locale: Locale) -> Response {
+    HttpApiError::new(
+        StatusCode::UNAUTHORIZED,
+        locale,
+        "UNAUTHORIZED",
+        "custody.err.unauthorized",
+    )
+    .into_response()
 }
 
-fn error_response(err: CustodyError) -> Response {
-    let status = match &err {
-        CustodyError::InvalidRequest(_) | CustodyError::SnapshotCheckpoint(_) => {
-            StatusCode::BAD_REQUEST
-        }
-        CustodyError::NotFound(_) => StatusCode::NOT_FOUND,
-        CustodyError::Verification(_) => StatusCode::UNPROCESSABLE_ENTITY,
-        CustodyError::Kms(_)
-        | CustodyError::Tsa(_)
-        | CustodyError::Revocation(_)
-        | CustodyError::Rekor(_)
-        | CustodyError::Bitcoin(_)
-        | CustodyError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+fn error_response(err: CustodyError, locale: Locale) -> Response {
+    let (status, code, key, detail) = match &err {
+        CustodyError::InvalidRequest(detail) => (
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            "custody.err.invalid_request",
+            detail.as_str(),
+        ),
+        CustodyError::SnapshotCheckpoint(detail) => (
+            StatusCode::BAD_REQUEST,
+            "SNAPSHOT_CHECKPOINT_INVALID",
+            "custody.err.snapshot_checkpoint",
+            detail.as_str(),
+        ),
+        CustodyError::NotFound(detail) => (
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "custody.err.not_found",
+            detail.as_str(),
+        ),
+        CustodyError::Verification(detail) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "VERIFICATION_FAILED",
+            "custody.err.verification",
+            detail.as_str(),
+        ),
+        CustodyError::Kms(detail) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "KMS_UNAVAILABLE",
+            "custody.err.kms",
+            detail.as_str(),
+        ),
+        CustodyError::Tsa(detail) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "TSA_UNAVAILABLE",
+            "custody.err.tsa",
+            detail.as_str(),
+        ),
+        CustodyError::Revocation(detail) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "REVOCATION_UNAVAILABLE",
+            "custody.err.revocation",
+            detail.as_str(),
+        ),
+        CustodyError::Rekor(detail) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "REKOR_UNAVAILABLE",
+            "custody.err.rekor",
+            detail.as_str(),
+        ),
+        CustodyError::Bitcoin(detail) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "BITCOIN_UNAVAILABLE",
+            "custody.err.bitcoin",
+            detail.as_str(),
+        ),
+        CustodyError::Storage(detail) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "STORAGE_UNAVAILABLE",
+            "custody.err.storage",
+            detail.as_str(),
+        ),
     };
-    (
-        status,
-        Json(ErrorBody {
-            error: err.to_string(),
-        }),
-    )
-        .into_response()
+    HttpApiError::with_args(status, locale, code, key, &[("detail", detail)]).into_response()
 }
 
 /// Builds an `arkhe-health` registry probing PostgreSQL, KMS, RFC 3161 TSA, and draining state.
@@ -630,6 +680,7 @@ pub fn build_router_with_health(
         )
         .with_state(state)
         .merge(arkhe_health::axum::router(health_registry))
+        .layer(LanguageEnforcementLayer::new())
 }
 
 /// Builds the authenticated Axum router for `arkhe-custody`.
@@ -639,29 +690,32 @@ pub fn build_router(state: Arc<CustodyAppState>) -> Router {
     build_router_with_health(state, health_registry)
 }
 
-fn extract_tenant_header(headers: &HeaderMap) -> Result<String, CustodyError> {
+fn extract_tenant_header(headers: &HeaderMap, locale: Locale) -> Result<String, Response> {
     headers
         .get("x-tenant-id")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(ToOwned::to_owned)
-        .ok_or_else(|| CustodyError::InvalidRequest("missing or empty x-tenant-id header".into()))
+        .ok_or_else(|| {
+            HttpApiError::new(
+                StatusCode::BAD_REQUEST,
+                locale,
+                "MISSING_TENANT_HEADER",
+                "custody.err.missing_tenant_header",
+            )
+            .into_response()
+        })
 }
 
 async fn commit_handler(
     State(state): State<Arc<CustodyAppState>>,
+    RequestLocale(locale): RequestLocale,
     headers: HeaderMap,
     Json(req): Json<CustodyCommitRequest>,
 ) -> Response {
     if !state.authorize(&headers) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorBody {
-                error: "unauthorized".into(),
-            }),
-        )
-            .into_response();
+        return unauthorized_response(locale);
     }
     if let Some(header_val) = headers.get("x-tenant-id") {
         let Some(header_tenant) = header_val
@@ -670,14 +724,22 @@ async fn commit_handler(
             .map(str::trim)
             .filter(|v| !v.is_empty())
         else {
-            return error_response(CustodyError::InvalidRequest(
-                "invalid x-tenant-id header".into(),
-            ));
+            return HttpApiError::new(
+                StatusCode::BAD_REQUEST,
+                locale,
+                "INVALID_TENANT_HEADER",
+                "custody.err.invalid_tenant_header",
+            )
+            .into_response();
         };
         if header_tenant != req.snapshot_checkpoint.tenant_id {
-            return error_response(CustodyError::InvalidRequest(
-                "x-tenant-id header does not match snapshot_checkpoint.tenant_id".into(),
-            ));
+            return HttpApiError::new(
+                StatusCode::BAD_REQUEST,
+                locale,
+                "TENANT_MISMATCH",
+                "custody.err.tenant_mismatch",
+            )
+            .into_response();
         }
     }
     match state.service.commit(req).await {
@@ -685,55 +747,45 @@ async fn commit_handler(
             let receipt = CustodyCommitResponse::from(&bundle);
             (StatusCode::CREATED, Json(receipt)).into_response()
         }
-        Err(err) => error_response(err),
+        Err(err) => error_response(err, locale),
     }
 }
 
 async fn get_proof_handler(
     State(state): State<Arc<CustodyAppState>>,
+    RequestLocale(locale): RequestLocale,
     headers: HeaderMap,
     Path(receipt_id): Path<String>,
 ) -> Response {
     if !state.authorize(&headers) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorBody {
-                error: "unauthorized".into(),
-            }),
-        )
-            .into_response();
+        return unauthorized_response(locale);
     }
-    let tenant_id = match extract_tenant_header(&headers) {
+    let tenant_id = match extract_tenant_header(&headers, locale) {
         Ok(t) => t,
-        Err(err) => return error_response(err),
+        Err(resp) => return resp,
     };
     match state.service.get_proof(&tenant_id, &receipt_id).await {
         Ok(Some(bundle)) => (StatusCode::OK, Json(bundle)).into_response(),
-        Ok(None) => error_response(CustodyError::NotFound(receipt_id)),
-        Err(err) => error_response(err),
+        Ok(None) => error_response(CustodyError::NotFound(receipt_id), locale),
+        Err(err) => error_response(err, locale),
     }
 }
 
 async fn anchor_proof_handler(
     State(state): State<Arc<CustodyAppState>>,
+    RequestLocale(locale): RequestLocale,
     headers: HeaderMap,
     Path(receipt_id): Path<String>,
 ) -> Response {
     if !state.authorize(&headers) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorBody {
-                error: "unauthorized".into(),
-            }),
-        )
-            .into_response();
+        return unauthorized_response(locale);
     }
-    let tenant_id = match extract_tenant_header(&headers) {
+    let tenant_id = match extract_tenant_header(&headers, locale) {
         Ok(t) => t,
-        Err(err) => return error_response(err),
+        Err(resp) => return resp,
     };
     match state.service.anchor_existing(&tenant_id, &receipt_id).await {
         Ok(bundle) => (StatusCode::OK, Json(bundle)).into_response(),
-        Err(err) => error_response(err),
+        Err(err) => error_response(err, locale),
     }
 }
