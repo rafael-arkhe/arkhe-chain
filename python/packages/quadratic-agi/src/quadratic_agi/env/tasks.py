@@ -46,8 +46,8 @@ class TaskGenerator:
         self.bounded_batch_size = (
             k5_max_solutions if k5_max_solutions is not None else bounded_batch_size
         )
-        self._sol_cache: Dict[int, List[dict]] = {}
-        self._bounded_pool: Dict[tuple[int, int, int], List[dict]] = {}
+        self._sol_cache: dict[int, list[dict]] = {}
+        self._bounded_pool: dict[tuple[int, int, int], list[dict]] = {}
 
     def _get_solutions(
         self,
@@ -74,9 +74,9 @@ class TaskGenerator:
         self,
         k: int,
         *,
-        timeout: Optional[int] = None,
-        max_solutions: Optional[int] = None,
-    ) -> List[dict]:
+        timeout: int | None = None,
+        max_solutions: int | None = None,
+    ) -> list[dict]:
         effective_timeout = self.bounded_timeout if timeout is None else timeout
         effective_max_solutions = (
             self.bounded_batch_size if max_solutions is None else max_solutions

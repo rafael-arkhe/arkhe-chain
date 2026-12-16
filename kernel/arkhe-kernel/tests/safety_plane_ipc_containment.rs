@@ -376,8 +376,20 @@ fn nominal_agi_metrics() -> AgiAuthorizationMetrics {
             },
             next_violations: 0,
         },
-        perturbed: None,
-        rsi_step_delta: None,
+        perturbed: Some(arkhe_agi_lean_bridge::AgiPerturbedStateMetrics {
+            state: AgiStateMetrics {
+                safety_e6: 950_000,
+                utility_e6: 900_000,
+                capability_e6: 800_000,
+            },
+            radius_e6: 50_000,
+        }),
+        rsi_step_delta: Some(arkhe_agi_lean_bridge::AgiRsiStepDeltaMetrics {
+            weight_norm_e6: 100_000,
+            loss_before_e6: 500_000,
+            loss_after_e6: 480_000,
+            entropy_e6: 500_000,
+        }),
     }
 }
 

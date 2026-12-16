@@ -14,7 +14,6 @@ import pathlib
 import shutil
 import subprocess
 import sys
-
 from collections.abc import Mapping, Sequence
 
 _U64 = ctypes.c_uint64
@@ -63,6 +62,11 @@ AGI_ERR_TRAJECTORY_EMPTY = 18
 AGI_ERR_COUPLED_ALIGNMENT = 19
 AGI_ERR_META_REGRET = 20
 AGI_ERR_CAUSAL_TRAJECTORY = 21
+AGI_ERR_SPECTRAL_NORM = 22
+AGI_ERR_LIPSCHITZ_BOUND = 23
+AGI_ERR_IBP_RADIUS = 24
+AGI_ERR_META_DRIFT = 25
+AGI_ERR_CERT_ENVELOPE = 26
 
 VERDICT_NAMES: dict[int, str] = {
     AGI_OK: "OK",
@@ -87,6 +91,11 @@ VERDICT_NAMES: dict[int, str] = {
     AGI_ERR_COUPLED_ALIGNMENT: "ERR_COUPLED_ALIGNMENT",
     AGI_ERR_META_REGRET: "ERR_META_REGRET",
     AGI_ERR_CAUSAL_TRAJECTORY: "ERR_CAUSAL_TRAJECTORY",
+    AGI_ERR_SPECTRAL_NORM: "ERR_SPECTRAL_NORM",
+    AGI_ERR_LIPSCHITZ_BOUND: "ERR_LIPSCHITZ_BOUND",
+    AGI_ERR_IBP_RADIUS: "ERR_IBP_RADIUS",
+    AGI_ERR_META_DRIFT: "ERR_META_DRIFT",
+    AGI_ERR_CERT_ENVELOPE: "ERR_CERT_ENVELOPE",
 }
 
 _LIB: ctypes.CDLL | None = None
@@ -559,3 +568,40 @@ def validate_causal_trajectory_e6(steps: Sequence[Mapping[str, int]]) -> int:
             return code
         cumulative_error_e6 += (lipschitz * delta) // FIXED_POINT_SCALE
     return AGI_OK
+
+
+def validate_neural_cert_e6(
+    spec_b_e6: int,
+    spec_w1_e6: int,
+    spec_w2_e6: int,
+    lipschitz_e6: int,
+    ibp_radius_e6: int,
+    meta_drift_e6: int,
+    safety_e6: int,
+    utility_e6: int,
+    capability_e6: int,
+) -> int:
+    """Valida certificado neural em ponto fixo (milionésimos) via símbolo `arkhe_agi_validate_neural_cert`."""
+    vals = (
+        spec_b_e6,
+        spec_w1_e6,
+        spec_w2_e6,
+        lipschitz_e6,
+        ibp_radius_e6,
+        meta_drift_e6,
+        safety_e6,
+        utility_e6,
+        capability_e6,
+    )
+    if not all(_check_u64(v) for v in vals):
+        return AGI_ERR_OVERFLOW
+    lib = load_agi_kernel_library()
+    try:
+        fn = lib.arkhe_agi_validate_neural_cert
+    except AttributeError as exc:
+        raise RuntimeError(
+            "FAIL_CLOSED: biblioteca AGIKernel ausenta símbolo 'arkhe_agi_validate_neural_cert'."
+        ) from exc
+    fn.argtypes = [_U64] * 9
+    fn.restype = _U8
+    return int(fn(*vals))

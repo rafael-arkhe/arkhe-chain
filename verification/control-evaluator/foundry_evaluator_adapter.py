@@ -86,11 +86,11 @@ ADAPTER_VERSION = "0.2"
 
 
 def now():
-    return datetime.datetime.now(datetime.timezone.utc)
+    return datetime.datetime.now(datetime.UTC)
 
 
 def iso(dt):
-    return dt.astimezone(datetime.timezone.utc).replace(microsecond=0).isoformat()
+    return dt.astimezone(datetime.UTC).replace(microsecond=0).isoformat()
 
 
 def sha256_hex(b):
@@ -502,11 +502,11 @@ def main():
         if args.evidence_produced_at:
             produced = datetime.datetime.fromisoformat(args.evidence_produced_at)
             if produced.tzinfo is None:
-                produced = produced.replace(tzinfo=datetime.timezone.utc)
+                produced = produced.replace(tzinfo=datetime.UTC)
             src = "--evidence-produced-at"
         else:
             produced = datetime.datetime.fromtimestamp(
-                os.path.getmtime(args.forge_json), datetime.timezone.utc
+                os.path.getmtime(args.forge_json), datetime.UTC
             )
             src = "mtime of the forge JSON"
         prov = Provenance(

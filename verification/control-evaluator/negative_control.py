@@ -20,7 +20,7 @@ import os
 import subprocess
 import sys
 
-UTC = datetime.timezone.utc
+UTC = datetime.UTC
 
 
 def iso(dt):
