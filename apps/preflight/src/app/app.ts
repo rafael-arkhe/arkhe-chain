@@ -24,8 +24,8 @@ import {
 } from './models/tab-views.types';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
 import {AudioMetricsDspResult} from './services/preflight-worker.protocol';
-import {ReportExportService} from './services/report-export.service';
 import {C2paInspectionStore} from './services/c2pa-inspection.store';
+import {ReportExportFormat, ReportExportService} from './services/report-export.service';
 import {SolanaWeb3Service} from './services/solana-web3.service';
 import {I18nService} from './services/i18n.service';
 import {SOLANA_CLUSTERS, SolanaCluster} from './models/solana.types';
@@ -490,13 +490,45 @@ export class App {
       this.audioBTampered();
 
     if (usesBrowserDsp) {
+      const localDecks: string[] = [];
+      if (this.audioAIsLocalUpload() || this.audioASource() === 'local') localDecks.push('Deck A');
+      if (this.audioBIsLocalUpload() || this.audioBSource() === 'local') localDecks.push('Deck B');
+      const tamperedDecks: string[] = [];
+      if (this.audioATampered()) tamperedDecks.push('Deck A (I1a)');
+      if (this.audioBTampered()) tamperedDecks.push('Deck B (I1b)');
+
+      const reasonParts: string[] = [];
+      if (localDecks.length > 0) {
+        reasonParts.push(`Áudio local carregado em ${localDecks.join(' e ')}`);
+      }
+      if (tamperedDecks.length > 0) {
+        reasonParts.push(`SHA-256 divergente do ledger em ${tamperedDecks.join(' e ')}`);
+      }
+      const deckReason =
+        reasonParts.length > 0
+          ? `${reasonParts.join('. ')}.`
+          : 'Os bytes locais divergem do ledger assinado.';
+
       const localView = this.browserAudioMetrics();
       if (localView) {
+        if (localView.source === 'unmeasured') {
+          return {
+            ...localView,
+            reason: localView.errorDetail ? `${deckReason} ${localView.errorDetail}` : deckReason,
+          };
+        }
         return localView;
       }
       return {
         source: 'unmeasured',
         badgeLabel: 'Analisando PCM Local…',
+        sourceLabel: 'Não medido',
+        reason: deckReason,
+        clapCosine: 'Não medido',
+        pitchContourDtw: 'Não medido',
+        harmonicChromaCorrelation: 'Não medido',
+        rhythmOnsetIou: 'Não medido',
+        melodicStatus: null,
         methodNote:
           'Aproximação PCM local em execução no Web Worker (16 kHz mono, até 30 s) — não equivale a embeddings neurais CLAP de servidor.',
         cards: [
@@ -511,6 +543,8 @@ export class App {
 
     return this.buildLedgerAudioMetricsView(this.currentLedger());
   });
+
+  readonly audioMetrics = this.audioComparativeMetrics;
 
   constructor() {
     this.c2paStore.resetBothToDemo(this.scenarios()[0]);
@@ -1053,10 +1087,12 @@ export class App {
     if (target === 'A') {
       this.audioATampered.set(true);
       this.audioABytes.set(tampered);
+      this.audioAComputedSha.set('—');
       this.audioARegistration = this.registerAudioBuffer('A', tampered);
     } else {
       this.audioBTampered.set(true);
       this.audioBBytes.set(tampered);
+      this.audioBComputedSha.set('—');
       this.audioBRegistration = this.registerAudioBuffer('B', tampered);
     }
 
@@ -1222,6 +1258,21 @@ export class App {
     document.body.appendChild(downloadAnchor);
     downloadAnchor.click();
     downloadAnchor.remove();
+  }
+
+  exportVerificationReport(format: ReportExportFormat) {
+    const report = this.verificationReport();
+    if (!report) {
+      this.showToast('Nenhum relatório de verificação disponível para exportação.');
+      return;
+    }
+    const fileName = this.reportExporter.buildFileName(
+      format,
+      this.currentLedger().target_a.title,
+      this.appVersion(),
+    );
+    this.reportExporter.downloadReport(report, format, fileName);
+    this.showToast(`Relatório ${format.toUpperCase()} exportado: ${fileName}`);
   }
 
   exportVerificationReportJson() {
@@ -1623,37 +1674,53 @@ export class App {
     const fmt = (val: unknown, digits = 3): string =>
       typeof val === 'number' && Number.isFinite(val) ? val.toFixed(digits) : '—';
 
+    const clapCosine = fmt(sim?.clap_cosine, 4);
+    const pitchContourDtw = fmt(melodicSim?.['pitch_contour_dtw'], 3);
+    const harmonicChromaCorrelation = fmt(melodicSim?.['harmonic_chroma_correlation'], 3);
+    const rhythmOnsetIou = fmt(melodicSim?.['rhythm_onset_iou'], 3);
+
     return {
       source: 'ledger',
       badgeLabel: 'Métricas do Ledger',
+      sourceLabel: 'Fonte: Ledger',
+      reason: null,
+      clapCosine,
+      pitchContourDtw,
+      harmonicChromaCorrelation,
+      rhythmOnsetIou,
+      melodicStatus: sim?.melodic?.status ?? null,
       methodNote:
         'Valores declarados no ledger verificado (similaridade CLAP e contorno melódico de referência).',
       cards: [
         {
           id: 'clap_cosine',
+          valueTestId: 'metric-clap-cosine',
           label: 'Similaridade Cosseno CLAP',
-          value: fmt(sim?.clap_cosine, 4),
+          value: clapCosine,
           detail: 'Embedding neural semântico (ledger)',
           tone: 'cyan',
         },
         {
           id: 'pitch_contour_dtw',
+          valueTestId: 'metric-pitch-contour',
           label: 'Contorno Melódico (Pitch DTW)',
-          value: fmt(melodicSim?.['pitch_contour_dtw'], 3),
+          value: pitchContourDtw,
           detail: 'Correlação F0 dinâmica (ledger)',
           tone: 'amber',
         },
         {
           id: 'harmonic_chroma_correlation',
+          valueTestId: 'metric-harmonic-chroma',
           label: 'Correlação Harmônica (Chroma)',
-          value: fmt(melodicSim?.['harmonic_chroma_correlation'], 3),
+          value: harmonicChromaCorrelation,
           detail: 'Perfil cromático de 12 classes (ledger)',
           tone: 'purple',
         },
         {
           id: 'rhythm_onset_iou',
+          valueTestId: 'metric-rhythm-onset',
           label: 'Sobreposição Rítmica (Onset IoU)',
-          value: fmt(melodicSim?.['rhythm_onset_iou'], 3),
+          value: rhythmOnsetIou,
           detail: 'Alinhamento de ataques rítmicos (ledger)',
           tone: 'emerald',
         },
@@ -1666,6 +1733,9 @@ export class App {
     return {
       source: 'browser_dsp',
       badgeLabel: 'DSP Local (Navegador)',
+      sourceLabel: 'DSP Local (Navegador)',
+      reason: null,
+      melodicStatus: null,
       methodNote: `Aproximação PCM local calculada no Web Worker (${metrics.sampleRate / 1000} kHz mono, ${metrics.analyzedDurationSec} s analisados em ${metrics.computeTimeMs.toFixed(1)} ms) — não equivale a embeddings neurais CLAP de servidor.`,
       cards: [
         {
@@ -1705,6 +1775,13 @@ export class App {
     return {
       source: 'unmeasured',
       badgeLabel: 'Não Medido',
+      sourceLabel: 'Não medido',
+      reason: errorDetail,
+      clapCosine: 'Não medido',
+      pitchContourDtw: 'Não medido',
+      harmonicChromaCorrelation: 'Não medido',
+      rhythmOnsetIou: 'Não medido',
+      melodicStatus: null,
       methodNote:
         'A análise DSP local PCM não pôde ser concluída para os arquivos carregados.',
       cards: [

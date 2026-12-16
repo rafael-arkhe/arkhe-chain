@@ -131,7 +131,7 @@ groups = {
 }
 report = {
     "group": args.group,
-    "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    "started_at": datetime.datetime.now(datetime.UTC).isoformat(),
     "scope": "Local root workspace and Intra; isolated test data; external services are not implicitly qualified.",
     "gates": [],
 }
@@ -170,7 +170,7 @@ for spec in groups[args.group]:
     print(json.dumps(gate), flush=True)
     if result.returncode:
         print("\n".join(output.splitlines()[-18:]), flush=True)
-report["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+report["finished_at"] = datetime.datetime.now(datetime.UTC).isoformat()
 (out / f"{args.group}-results.json").write_text(
     json.dumps(report, indent=2) + "\n", encoding="utf-8"
 )

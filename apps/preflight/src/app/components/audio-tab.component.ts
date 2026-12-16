@@ -3,7 +3,6 @@ import {MatIconModule} from '@angular/material/icon';
 import {ArkheFileUploadComponent, ArkheIconButtonComponent} from '@arkhe/preflight-a11y';
 import {ArkheLedger} from '../models/arkhe.types';
 import {AudioComparativeMetricsView} from '../models/tab-views.types';
-
 const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
   source: 'unmeasured',
   badgeLabel: 'Não Medido',
@@ -272,33 +271,47 @@ const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
             <mat-icon class="text-indigo-400" aria-hidden="true" svgIcon="compare"></mat-icon>
             <span>Métricas Comparativas Acústicas e Vetoriais</span>
           </h3>
-          <span
-            data-testid="audio-metrics-source-badge"
-            class="text-[11px] font-mono font-semibold px-2.5 py-0.5 rounded-full border"
-            [class.bg-emerald-950/70]="audioMetrics().source === 'ledger'"
-            [class.text-emerald-300]="audioMetrics().source === 'ledger'"
-            [class.border-emerald-700/60]="audioMetrics().source === 'ledger'"
-            [class.bg-cyan-950/70]="audioMetrics().source === 'browser_dsp'"
-            [class.text-cyan-300]="audioMetrics().source === 'browser_dsp'"
-            [class.border-cyan-700/60]="audioMetrics().source === 'browser_dsp'"
-            [class.bg-amber-950/70]="audioMetrics().source === 'unmeasured'"
-            [class.text-amber-300]="audioMetrics().source === 'unmeasured'"
-            [class.border-amber-700/60]="audioMetrics().source === 'unmeasured'">
-            {{ audioMetrics().badgeLabel }}
-          </span>
+          <div class="flex flex-wrap items-center gap-2">
+            <span
+              data-testid="audio-metrics-source-badge"
+              class="text-[11px] font-mono font-semibold px-2.5 py-0.5 rounded-full border"
+              [class.bg-emerald-950/70]="audioMetrics().source === 'ledger'"
+              [class.text-emerald-300]="audioMetrics().source === 'ledger'"
+              [class.border-emerald-700/60]="audioMetrics().source === 'ledger'"
+              [class.bg-cyan-950/70]="audioMetrics().source === 'browser_dsp'"
+              [class.text-cyan-300]="audioMetrics().source === 'browser_dsp'"
+              [class.border-cyan-700/60]="audioMetrics().source === 'browser_dsp'"
+              [class.bg-amber-950/70]="audioMetrics().source === 'unmeasured'"
+              [class.text-amber-300]="audioMetrics().source === 'unmeasured'"
+              [class.border-amber-700/60]="audioMetrics().source === 'unmeasured'">
+              {{ audioMetrics().badgeLabel }}
+            </span>
+            @if (audioMetrics().source === 'ledger' && audioMetrics().melodicStatus; as mStatus) {
+              <span class="text-[10px] font-mono text-indigo-300 bg-indigo-950/60 border border-indigo-800/50 px-2 py-0.5 rounded">
+                {{ mStatus }}
+              </span>
+            }
+          </div>
         </div>
 
         <p data-testid="audio-metrics-method-note" class="text-[11px] text-slate-400 mb-3">
           {{ audioMetrics().methodNote }}
         </p>
 
-        @if (audioMetrics().source === 'unmeasured' && audioMetrics().errorDetail) {
+        @if (audioMetrics().source === 'unmeasured') {
           <div
             role="status"
-            data-testid="audio-metrics-unmeasured-error"
-            class="mb-3 rounded-xl border border-amber-500/40 bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-200 flex items-center gap-2">
-            <mat-icon class="text-sm text-amber-400 shrink-0" aria-hidden="true" svgIcon="warning"></mat-icon>
-            <span>{{ audioMetrics().errorDetail }}</span>
+            data-testid="audio-metrics-unmeasured-banner"
+            class="mb-3 rounded-xl border border-amber-500/40 bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-200 flex items-start gap-2.5">
+            <mat-icon class="text-sm text-amber-400 shrink-0 mt-0.5" aria-hidden="true" svgIcon="warning"></mat-icon>
+            <div class="space-y-0.5 min-w-0">
+              <div class="font-semibold text-amber-200">Métricas comparativas não medidas para o áudio atual</div>
+              @if (audioMetrics().errorDetail; as errDetail) {
+                <p data-testid="audio-metrics-unmeasured-error" class="text-slate-200 leading-relaxed">{{ errDetail }}</p>
+              } @else if (audioMetrics().reason; as reasonText) {
+                <p class="text-slate-200 leading-relaxed">{{ reasonText }}</p>
+              }
+            </div>
           </div>
         }
 
@@ -309,6 +322,7 @@ const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
               class="bg-slate-950/50 p-3.5 rounded-xl border border-slate-800/80">
               <span class="text-slate-400 block text-[11px]">{{ card.label }}</span>
               <span
+                [attr.data-testid]="card.valueTestId ?? ('metric-' + card.id)"
                 class="text-lg font-bold font-mono mt-1 block"
                 [class.text-white]="card.tone === 'neutral'"
                 [class.text-cyan-300]="card.tone === 'cyan'"

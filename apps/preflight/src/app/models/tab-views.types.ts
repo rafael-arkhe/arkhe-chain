@@ -61,6 +61,7 @@ export interface ClopperPearsonResult {
 }
 
 export type AudioComparativeMetricsSource = 'ledger' | 'browser_dsp' | 'unmeasured';
+export type AudioMetricsSource = AudioComparativeMetricsSource;
 
 export interface AudioComparativeMetricCard {
   id: string;
@@ -68,6 +69,7 @@ export interface AudioComparativeMetricCard {
   value: string;
   detail: string;
   tone: 'neutral' | 'cyan' | 'amber' | 'purple' | 'emerald' | 'rose';
+  valueTestId?: string;
 }
 
 export interface AudioComparativeMetricsView {
@@ -76,4 +78,11 @@ export interface AudioComparativeMetricsView {
   methodNote: string;
   cards: readonly AudioComparativeMetricCard[];
   errorDetail?: string | null;
+  sourceLabel?: string;
+  reason?: string | null;
+  clapCosine?: string;
+  pitchContourDtw?: string;
+  harmonicChromaCorrelation?: string;
+  rhythmOnsetIou?: string;
+  melodicStatus?: string | null;
 }

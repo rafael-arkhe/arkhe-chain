@@ -2,10 +2,31 @@ import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
 import {providePreflightIcons} from '../icons/preflight-icons';
 import {buildSampleScenarios} from '../services/sample-ledgers';
+import {AudioComparativeMetricsView} from '../models/tab-views.types';
 import {AudioTabComponent} from './audio-tab.component';
 
 describe('AudioTabComponent', () => {
   const scenario = buildSampleScenarios()[0];
+
+  const ledgerMetrics: AudioComparativeMetricsView = {
+    source: 'ledger',
+    badgeLabel: 'Métricas do Ledger',
+    sourceLabel: 'Fonte: Ledger',
+    methodNote: 'Valores declarados no ledger verificado.',
+    reason: null,
+    clapCosine: '0.8872',
+    pitchContourDtw: '0.942',
+    harmonicChromaCorrelation: '0.891',
+    rhythmOnsetIou: '0.835',
+    melodicStatus: 'calibrated_match',
+    cards: [
+      {id: 'clap_cosine', valueTestId: 'metric-clap-cosine', label: 'Similaridade Cosseno CLAP', value: '0.8872', detail: 'Embedding neural', tone: 'cyan'},
+      {id: 'pitch_contour_dtw', valueTestId: 'metric-pitch-contour', label: 'Contorno Melódico (Pitch DTW)', value: '0.942', detail: 'Correlação F0', tone: 'amber'},
+      {id: 'harmonic_chroma_correlation', valueTestId: 'metric-harmonic-chroma', label: 'Correlação Harmônica (Chroma)', value: '0.891', detail: '12 classes', tone: 'purple'},
+      {id: 'rhythm_onset_iou', valueTestId: 'metric-rhythm-onset', label: 'Sobreposição Rítmica (Onset IoU)', value: '0.835', detail: 'Ataques rítmicos', tone: 'emerald'},
+    ],
+    errorDetail: null,
+  };
 
   beforeEach(async () => {
     await TestBed.configureTestingModule({
@@ -14,7 +35,7 @@ describe('AudioTabComponent', () => {
     }).compileComponents();
   });
 
-  it('renders both waveform decks with accessible file uploads and emits playback/tamper events', () => {
+  it('renders both waveform decks, live ledger metrics without hardcoded literals, and emits playback/tamper events', () => {
     const fixture = TestBed.createComponent(AudioTabComponent);
     fixture.componentRef.setInput('currentlyPlaying', null);
     fixture.componentRef.setInput('audioPlayProgress', 0);
@@ -25,6 +46,7 @@ describe('AudioTabComponent', () => {
     fixture.componentRef.setInput('audioBSizeKb', '128.0');
     fixture.componentRef.setInput('audioAWaveformPoints', [10, 20, 30]);
     fixture.componentRef.setInput('audioBWaveformPoints', [15, 25, 35]);
+    fixture.componentRef.setInput('audioMetrics', ledgerMetrics);
     fixture.detectChanges();
 
     const playSpy = vi.fn();
@@ -35,6 +57,18 @@ describe('AudioTabComponent', () => {
     const el = fixture.nativeElement as HTMLElement;
     expect(el.textContent).toContain('Match I1a');
     expect(el.textContent).toContain('Match I1b');
+    expect(el.querySelector('[data-testid="audio-metrics-source-badge"]')?.textContent?.trim()).toBe(
+      'Métricas do Ledger',
+    );
+    expect(el.querySelector('[data-testid="audio-metrics-unmeasured-banner"]')).toBeNull();
+    expect(el.querySelector('[data-testid="metric-clap-cosine"]')?.textContent?.trim()).toBe('0.8872');
+    expect(el.querySelector('[data-testid="metric-pitch-contour"]')?.textContent?.trim()).toBe('0.942');
+    expect(el.querySelector('[data-testid="metric-harmonic-chroma"]')?.textContent?.trim()).toBe('0.891');
+    expect(el.querySelector('[data-testid="metric-rhythm-onset"]')?.textContent?.trim()).toBe('0.835');
+    expect(el.textContent).not.toContain('0.042');
+    expect(el.textContent).not.toContain('0.912');
+    expect(el.textContent).not.toContain('0.884');
+    expect(el.textContent).not.toContain('1.275');
     expect(el.querySelectorAll('arkhe-file-upload input[type="file"]').length).toBe(2);
     expect(el.querySelector('arkhe-icon-button button[aria-label="Restaurar áudio padrão do Deck A"]')).toBeTruthy();
     expect(el.querySelector('arkhe-icon-button button[aria-label="Restaurar áudio padrão do Deck B"]')).toBeTruthy();
@@ -83,18 +117,7 @@ describe('AudioTabComponent', () => {
     fixture.componentRef.setInput('audioBSizeKb', '128.0');
     fixture.componentRef.setInput('audioAWaveformPoints', [10, 20, 30]);
     fixture.componentRef.setInput('audioBWaveformPoints', [15, 25, 35]);
-    fixture.componentRef.setInput('audioMetrics', {
-      source: 'ledger',
-      badgeLabel: 'Métricas do Ledger',
-      methodNote: 'Valores declarados no ledger verificado.',
-      cards: [
-        {id: 'clap_cosine', label: 'Similaridade Cosseno CLAP', value: '0.8872', detail: 'Embedding neural', tone: 'cyan'},
-        {id: 'pitch_contour_dtw', label: 'Contorno Melódico (Pitch DTW)', value: '0.942', detail: 'Correlação F0', tone: 'amber'},
-        {id: 'harmonic_chroma_correlation', label: 'Correlação Harmônica (Chroma)', value: '0.891', detail: '12 classes', tone: 'purple'},
-        {id: 'rhythm_onset_iou', label: 'Sobreposição Rítmica (Onset IoU)', value: '0.835', detail: 'Ataques rítmicos', tone: 'emerald'},
-      ],
-      errorDetail: null,
-    });
+    fixture.componentRef.setInput('audioMetrics', ledgerMetrics);
     fixture.detectChanges();
 
     const el = fixture.nativeElement as HTMLElement;
@@ -142,6 +165,7 @@ describe('AudioTabComponent', () => {
     fixture.detectChanges();
 
     expect(el.querySelector('[data-testid="audio-metrics-source-badge"]')?.textContent?.trim()).toBe('Não Medido');
+    expect(el.querySelector('[data-testid="audio-metrics-unmeasured-banner"]')).toBeTruthy();
     expect(el.querySelector('[data-testid="audio-metrics-unmeasured-error"]')?.textContent).toContain('formato corrompido');
   });
 });

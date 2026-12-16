@@ -92,28 +92,31 @@ import {AccessibleDialogComponent} from './accessible-dialog.component';
           <div class="flex items-center gap-1.5 text-xs">
             <button
               type="button"
-              data-testid="matrix-export-report-json"
+              data-testid="matrix-export-report-json-btn"
+              aria-label="Exportar relatório de verificação em JSON"
               [disabled]="!verificationReport()"
               (click)="exportReportJson.emit()"
-              class="px-2.5 py-1.5 rounded-lg bg-cyan-950/60 hover:bg-cyan-900/70 border border-cyan-700/60 text-cyan-200 font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50">
+              class="px-2.5 py-1.5 rounded-lg bg-cyan-950/60 hover:bg-cyan-900/70 border border-cyan-700/60 text-cyan-200 font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
               <mat-icon class="text-sm" aria-hidden="true" svgIcon="data_object"></mat-icon>
-              <span>JSON</span>
+              <span>Relatório JSON</span>
             </button>
             <button
               type="button"
-              data-testid="matrix-export-report-csv"
+              data-testid="matrix-export-report-csv-btn"
+              aria-label="Exportar relatório de verificação em CSV"
               [disabled]="!verificationReport()"
               (click)="exportReportCsv.emit()"
-              class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50">
+              class="px-2.5 py-1.5 rounded-lg bg-indigo-950/60 hover:bg-indigo-900/60 border border-indigo-700/60 text-indigo-200 font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
               <mat-icon class="text-sm" aria-hidden="true" svgIcon="table_chart"></mat-icon>
-              <span>CSV</span>
+              <span>Relatório CSV</span>
             </button>
             <button
               type="button"
               data-testid="matrix-print-report"
+              aria-label="Imprimir relatório de verificação"
               [disabled]="!verificationReport()"
               (click)="printReport.emit()"
-              class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50">
+              class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
               <mat-icon class="text-sm" aria-hidden="true" svgIcon="print"></mat-icon>
               <span>Imprimir</span>
             </button>

@@ -2,6 +2,8 @@ import {Injectable} from '@angular/core';
 import {ArkheLedger, PreflightVerificationReport} from '../models/arkhe.types';
 import {AudioComparativeMetricsView} from '../models/tab-views.types';
 
+export type ReportExportFormat = 'json' | 'csv';
+
 export interface ReportExportContext {
   report: PreflightVerificationReport;
   ledger: ArkheLedger;
@@ -13,6 +15,23 @@ export interface ReportExportContext {
 
 const PRINT_ROOT_ID = 'arkhe-print-report-root';
 const FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
+const RFC4180_SPECIAL_RE = /[",\r\n]/;
+
+const FLAT_CSV_HEADERS = [
+  'timestamp',
+  'mode',
+  'trust_policy',
+  'overall_status',
+  'is_release_grade',
+  'content_hash',
+  'tx_signature',
+  'check_id',
+  'check_name',
+  'result',
+  'severity',
+  'category',
+  'detail',
+] as const;
 
 function escapeHtml(value: unknown): string {
   const raw = value === null || value === undefined ? '' : String(value);
@@ -84,9 +103,10 @@ export class ReportExportService {
     if (FORMULA_PREFIX_RE.test(text)) {
       text = `'${text}`;
     }
-    const needsQuotes = /[",\r\n]/.test(text);
-    const escaped = text.replace(/"/g, '""');
-    return needsQuotes ? `"${escaped}"` : escaped;
+    if (RFC4180_SPECIAL_RE.test(text)) {
+      return `"${text.replace(/"/g, '""')}"`;
+    }
+    return text;
   }
 
   serializeCsvReport(ctx: ReportExportContext): string {
@@ -134,6 +154,65 @@ export class ReportExportService {
     const csv = this.serializeCsvReport(ctx);
     this.triggerBlobDownload(csv, fileName, 'text/csv;charset=utf-8');
     return fileName;
+  }
+
+  serializeJson(report: PreflightVerificationReport): string {
+    return JSON.stringify(report, null, 2);
+  }
+
+  serializeCsv(report: PreflightVerificationReport): string {
+    const lines: string[] = [FLAT_CSV_HEADERS.join(',')];
+    for (const check of report.checks) {
+      const row = [
+        report.timestamp,
+        report.mode,
+        report.trustPolicy,
+        report.overallStatus,
+        report.isReleaseGrade,
+        report.contentHash ?? '',
+        report.txSignature ?? '',
+        check.id,
+        check.name,
+        check.result,
+        check.severity,
+        check.category ?? '',
+        check.detail,
+      ].map(cell => this.escapeCsvCell(cell));
+      lines.push(row.join(','));
+    }
+    return lines.join('\r\n');
+  }
+
+  createJsonBlob(report: PreflightVerificationReport): Blob {
+    return new Blob([this.serializeJson(report)], {
+      type: 'application/json;charset=utf-8',
+    });
+  }
+
+  createCsvBlob(report: PreflightVerificationReport): Blob {
+    return new Blob([this.serializeCsv(report)], {
+      type: 'text/csv;charset=utf-8',
+    });
+  }
+
+  buildFileName(format: ReportExportFormat, ledgerTitle: string, appVersion: string): string {
+    const slug =
+      ledgerTitle
+        .slice(0, 20)
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '') || 'ledger';
+    const cleanVersion = appVersion.replace(/[^a-zA-Z0-9._-]/g, '');
+    return `arkhe_preflight_report_${slug}_v${cleanVersion}.${format}`;
+  }
+
+  downloadReport(
+    report: PreflightVerificationReport,
+    format: ReportExportFormat,
+    fileName: string,
+  ): void {
+    const blob = format === 'json' ? this.createJsonBlob(report) : this.createCsvBlob(report);
+    this.triggerRawBlobDownload(blob, fileName);
   }
 
   buildPrintableReportHtml(ctx: ReportExportContext): string {
@@ -249,10 +328,17 @@ export class ReportExportService {
       return;
     }
     const blob = new Blob([content], {type: mimeType});
+    this.triggerRawBlobDownload(blob, fileName);
+  }
+
+  private triggerRawBlobDownload(blob: Blob, fileName: string): void {
+    if (typeof document === 'undefined' || typeof URL === 'undefined') {
+      return;
+    }
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = fileName;
+    anchor.setAttribute('href', url);
+    anchor.setAttribute('download', fileName);
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();

@@ -143,7 +143,7 @@ describe('MatrixTabComponent', () => {
     );
   });
 
-  it('emits JSON, CSV, and Print Report events from matrix header controls', () => {
+  it('emits JSON, CSV, and Print Report events from matrix header controls and disables them when report is null', () => {
     const fixture = TestBed.createComponent(MatrixTabComponent);
     fixture.componentRef.setInput('verificationReport', sampleReport);
     fixture.componentRef.setInput('filteredChecks', [sampleCheck]);
@@ -165,13 +165,26 @@ describe('MatrixTabComponent', () => {
     fixture.componentInstance.printReport.subscribe(printSpy);
 
     const el = fixture.nativeElement as HTMLElement;
-    (el.querySelector('[data-testid="matrix-export-report-json"]') as HTMLButtonElement).click();
-    (el.querySelector('[data-testid="matrix-export-report-csv"]') as HTMLButtonElement).click();
-    (el.querySelector('[data-testid="matrix-print-report"]') as HTMLButtonElement).click();
+    const jsonBtn = el.querySelector('[data-testid="matrix-export-report-json-btn"]') as HTMLButtonElement;
+    const csvBtn = el.querySelector('[data-testid="matrix-export-report-csv-btn"]') as HTMLButtonElement;
+    const printBtn = el.querySelector('[data-testid="matrix-print-report"]') as HTMLButtonElement;
+    expect(jsonBtn.disabled).toBe(false);
+    expect(csvBtn.disabled).toBe(false);
+    expect(printBtn.disabled).toBe(false);
+
+    jsonBtn.click();
+    csvBtn.click();
+    printBtn.click();
 
     expect(jsonSpy).toHaveBeenCalledTimes(1);
     expect(csvSpy).toHaveBeenCalledTimes(1);
     expect(printSpy).toHaveBeenCalledTimes(1);
+
+    fixture.componentRef.setInput('verificationReport', null);
+    fixture.detectChanges();
+    expect(jsonBtn.disabled).toBe(true);
+    expect(csvBtn.disabled).toBe(true);
+    expect(printBtn.disabled).toBe(true);
   });
 
   it('exports PreflightVerificationReport as JSON, RFC 4180 formula-safe CSV, and printable HTML via ReportExportService', () => {
