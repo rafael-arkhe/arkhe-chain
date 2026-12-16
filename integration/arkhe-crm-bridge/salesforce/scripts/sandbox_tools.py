@@ -7,7 +7,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 
 class Sandbox:
@@ -44,7 +44,7 @@ class Sandbox:
         )
         started = time.perf_counter()
         if evidence is not None:
-            evidence["client_started_at"] = datetime.now(timezone.utc).isoformat()
+            evidence["client_started_at"] = datetime.now(UTC).isoformat()
         try:
             with urllib.request.urlopen(request, timeout=45) as response:
                 if evidence is not None:
@@ -66,7 +66,7 @@ class Sandbox:
             return error.code, json.loads(body) if body else None
         finally:
             if evidence is not None:
-                evidence["client_finished_at"] = datetime.now(timezone.utc).isoformat()
+                evidence["client_finished_at"] = datetime.now(UTC).isoformat()
                 evidence["client_elapsed_ms"] = round((time.perf_counter() - started) * 1000, 3)
 
     def query(self, soql):

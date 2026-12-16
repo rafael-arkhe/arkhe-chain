@@ -6,7 +6,7 @@ import json
 import os
 import subprocess
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,7 +63,7 @@ def main():
     (output / "config.json").write_bytes(args.config.read_bytes())
     (output / "runner.py").write_bytes(Path(__file__).read_bytes())
     manifest = {
-        "started_utc": datetime.now(timezone.utc).isoformat(),
+        "started_utc": datetime.now(UTC).isoformat(),
         "dataset_sha256": sha(args.dataset),
         "config_sha256": sha(args.config),
         "runner_sha256": sha(Path(__file__)),
