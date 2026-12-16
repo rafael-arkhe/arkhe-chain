@@ -2,6 +2,15 @@ import {ChangeDetectionStrategy, Component, input, output} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
 import {ArkheFileUploadComponent, ArkheIconButtonComponent} from '@arkhe/preflight-a11y';
 import {ArkheLedger} from '../models/arkhe.types';
+import {AudioComparativeMetricsView} from '../models/tab-views.types';
+
+const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
+  source: 'unmeasured',
+  badgeLabel: 'Não Medido',
+  methodNote: 'Aguardando métricas comparativas do ledger ou análise DSP local no navegador.',
+  cards: [],
+  errorDetail: null,
+};
 
 @Component({
   selector: 'app-audio-tab',
@@ -257,32 +266,61 @@ import {ArkheLedger} from '../models/arkhe.types';
       </div>
 
       <!-- Comparative Metrics -->
-      <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5">
-        <h3 class="text-sm font-semibold text-white mb-3 flex items-center gap-2">
-          <mat-icon class="text-indigo-400" svgIcon="compare"></mat-icon>
-          <span>Métricas Comparativas Acústicas e Vetoriais</span>
-        </h3>
+      <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5" data-testid="audio-comparative-metrics-panel">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+          <h3 class="text-sm font-semibold text-white flex items-center gap-2">
+            <mat-icon class="text-indigo-400" aria-hidden="true" svgIcon="compare"></mat-icon>
+            <span>Métricas Comparativas Acústicas e Vetoriais</span>
+          </h3>
+          <span
+            data-testid="audio-metrics-source-badge"
+            class="text-[11px] font-mono font-semibold px-2.5 py-0.5 rounded-full border"
+            [class.bg-emerald-950/70]="audioMetrics().source === 'ledger'"
+            [class.text-emerald-300]="audioMetrics().source === 'ledger'"
+            [class.border-emerald-700/60]="audioMetrics().source === 'ledger'"
+            [class.bg-cyan-950/70]="audioMetrics().source === 'browser_dsp'"
+            [class.text-cyan-300]="audioMetrics().source === 'browser_dsp'"
+            [class.border-cyan-700/60]="audioMetrics().source === 'browser_dsp'"
+            [class.bg-amber-950/70]="audioMetrics().source === 'unmeasured'"
+            [class.text-amber-300]="audioMetrics().source === 'unmeasured'"
+            [class.border-amber-700/60]="audioMetrics().source === 'unmeasured'">
+            {{ audioMetrics().badgeLabel }}
+          </span>
+        </div>
+
+        <p data-testid="audio-metrics-method-note" class="text-[11px] text-slate-400 mb-3">
+          {{ audioMetrics().methodNote }}
+        </p>
+
+        @if (audioMetrics().source === 'unmeasured' && audioMetrics().errorDetail) {
+          <div
+            role="status"
+            data-testid="audio-metrics-unmeasured-error"
+            class="mb-3 rounded-xl border border-amber-500/40 bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-200 flex items-center gap-2">
+            <mat-icon class="text-sm text-amber-400 shrink-0" aria-hidden="true" svgIcon="warning"></mat-icon>
+            <span>{{ audioMetrics().errorDetail }}</span>
+          </div>
+        }
+
         <div class="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
-          <div class="bg-slate-950/50 p-3.5 rounded-xl border border-slate-800/80">
-            <span class="text-slate-400 block text-[11px]">Distância Acústica</span>
-            <span class="text-lg font-bold text-white font-mono mt-1 block">0.042</span>
-            <span class="text-[10px] text-emerald-400 font-mono">Diferença espectral mínima</span>
-          </div>
-          <div class="bg-slate-950/50 p-3.5 rounded-xl border border-slate-800/80">
-            <span class="text-slate-400 block text-[11px]">Similaridade Cosseno CLAP</span>
-            <span class="text-lg font-bold text-cyan-300 font-mono mt-1 block">0.912</span>
-            <span class="text-[10px] text-slate-400 font-mono">Embedding neural semântico</span>
-          </div>
-          <div class="bg-slate-950/50 p-3.5 rounded-xl border border-slate-800/80">
-            <span class="text-slate-400 block text-[11px]">Contorno Melódico (Pitch)</span>
-            <span class="text-lg font-bold text-amber-300 font-mono mt-1 block">0.884</span>
-            <span class="text-[10px] text-slate-400 font-mono">Correlação F0 dinâmica</span>
-          </div>
-          <div class="bg-slate-950/50 p-3.5 rounded-xl border border-slate-800/80">
-            <span class="text-slate-400 block text-[11px]">Razão Melódica Efetiva</span>
-            <span class="text-lg font-bold text-purple-300 font-mono mt-1 block">1.275</span>
-            <span class="text-[10px] text-emerald-400 font-mono">&gt; 1.0 (Derivação válida)</span>
-          </div>
+          @for (card of audioMetrics().cards; track card.id) {
+            <div
+              [attr.data-testid]="'audio-metric-card-' + card.id"
+              class="bg-slate-950/50 p-3.5 rounded-xl border border-slate-800/80">
+              <span class="text-slate-400 block text-[11px]">{{ card.label }}</span>
+              <span
+                class="text-lg font-bold font-mono mt-1 block"
+                [class.text-white]="card.tone === 'neutral'"
+                [class.text-cyan-300]="card.tone === 'cyan'"
+                [class.text-amber-300]="card.tone === 'amber'"
+                [class.text-purple-300]="card.tone === 'purple'"
+                [class.text-emerald-300]="card.tone === 'emerald'"
+                [class.text-rose-300]="card.tone === 'rose'">
+                {{ card.value }}
+              </span>
+              <span class="text-[10px] text-slate-400 font-mono">{{ card.detail }}</span>
+            </div>
+          }
         </div>
       </div>
     </div>
@@ -298,6 +336,7 @@ export class AudioTabComponent {
   readonly audioBSizeKb = input.required<string>();
   readonly audioAWaveformPoints = input.required<readonly number[]>();
   readonly audioBWaveformPoints = input.required<readonly number[]>();
+  readonly audioMetrics = input<AudioComparativeMetricsView>(DEFAULT_UNMEASURED_METRICS);
 
   readonly playAudio = output<'A' | 'B'>();
   readonly downloadWav = output<'A' | 'B'>();
