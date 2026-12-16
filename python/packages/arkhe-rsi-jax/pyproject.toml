@@ -29,6 +29,7 @@ dev = [
 
 [tool.setuptools]
 py-modules = [
+    "agi_params",
     "arkhe_chain_bridge",
     "arkhe_chain_handoff",
     "arkhe_rsi_v3_0",
@@ -37,10 +38,13 @@ py-modules = [
     "dream_rsi_benchmark",
     "dream_rsi_eval",
     "interference_transformer",
+    "neural_certificate",
     "rsi_core",
     "rsi_evidence",
     "rsi_numeric_guards",
     "rsi_provenance",
+    "sidecar",
+    "smt_tanh_audit",
     "validate_rsi_artifacts",
 ]
 

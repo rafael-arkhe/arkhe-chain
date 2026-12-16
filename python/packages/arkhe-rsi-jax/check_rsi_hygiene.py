@@ -7,7 +7,10 @@ order_trend.txt) ou diretorios de saida (results/, results3/) nao sejam
 rastreados no Git sem isencao explicita.
 
 Uso:
-  python check_rsi_hygiene.py [--repo-root PATH] [--exemptions FILE]
+  python check_rsi_hygiene.py [--repo-root PATH] [--prefix PREFIX] [--exemptions FILE]
+
+Contrato fail-closed: se nenhum arquivo rastreado corresponder ao prefixo alvo,
+o verificador deve falhar com codigo de saida 1.
 """
 
 from __future__ import annotations
@@ -107,6 +110,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Diretorio raiz do repositorio Git (default: raiz do repo).",
     )
     parser.add_argument(
+        "--prefix",
+        type=str,
+        default=DEFAULT_TARGET_PREFIX,
+        help=f"Prefixo relativo no repositorio Git a inspecionar (default: {DEFAULT_TARGET_PREFIX}).",
+    )
+    parser.add_argument(
         "--exemptions",
         type=Path,
         default=None,
@@ -118,6 +127,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     repo_root = args.repo_root.resolve()
+    prefix = PurePosixPath(args.prefix).as_posix()
     exemptions_path = (
         args.exemptions.resolve()
         if args.exemptions is not None
@@ -125,8 +135,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     exemptions = load_exemptions(exemptions_path)
-    tracked = list_tracked_files(repo_root, prefix=DEFAULT_TARGET_PREFIX)
-    violations = find_violations(tracked, exemptions=exemptions, prefix=DEFAULT_TARGET_PREFIX)
+    tracked = list_tracked_files(repo_root, prefix=prefix)
+    violations = find_violations(tracked, exemptions=exemptions, prefix=prefix)
 
     if violations:
         print(
