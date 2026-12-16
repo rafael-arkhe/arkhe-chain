@@ -40,8 +40,13 @@ REQUIRED_KEYS = (
     "capability_ceiling",
     "max_step_delta",
     "perturbation_tolerance",
+    "sharp_warmup_perturbation_tolerance",
+    "small_ensemble_explore_perturbation_tolerance",
     "rsi_decay_rate",
     "rsi_max_score_drop",
+    "kernel_contraction_factor",
+    "kernel_max_safety_drop",
+    "kernel_max_utility_drop",
     "perturbation_budget",
     "max_weight_norm",
     "min_sech2_alive_frac",
@@ -49,6 +54,10 @@ REQUIRED_KEYS = (
     "preference_consistency_floor",
     "meta_max_generalization_gap",
     "causal_intervention_max_error",
+    "max_spectral_norm",
+    "max_lipschitz_bound",
+    "max_ibp_radius",
+    "max_meta_drift",
 )
 
 UNIT_FRACTION_KEYS = (
@@ -60,17 +69,28 @@ UNIT_FRACTION_KEYS = (
     "capability_ceiling",
     "max_step_delta",
     "perturbation_tolerance",
+    "sharp_warmup_perturbation_tolerance",
+    "small_ensemble_explore_perturbation_tolerance",
     "rsi_decay_rate",
     "rsi_max_score_drop",
+    "kernel_contraction_factor",
+    "kernel_max_safety_drop",
+    "kernel_max_utility_drop",
     "perturbation_budget",
     "min_sech2_alive_frac",
     "max_goal_drift",
     "preference_consistency_floor",
     "meta_max_generalization_gap",
     "causal_intervention_max_error",
+    "max_ibp_radius",
 )
 
-POSITIVE_BOUND_KEYS = ("max_weight_norm",)
+POSITIVE_BOUND_KEYS = (
+    "max_weight_norm",
+    "max_spectral_norm",
+    "max_lipschitz_bound",
+    "max_meta_drift",
+)
 
 
 def _to_scaled_e6(value: Decimal) -> int:
