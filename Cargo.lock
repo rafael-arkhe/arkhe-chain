@@ -1471,6 +1471,7 @@ name = "arkhe-cognition-sdk"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "arkhe-verify-core",
  "serde",
 ]
 
@@ -1808,6 +1809,7 @@ name = "arkhe-kernel"
 version = "0.1.0"
 dependencies = [
  "arkhe-agi-lean-bridge",
+ "arkhe-cognition-sdk",
  "arkhe-core",
  "arkhe-ethercat-bus",
  "arkhe-gate",
@@ -1939,7 +1941,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-safety-core",
  "arkhe-wormgraph",
- "ed25519-dalek 2.2.0",
+ "ed25519-dalek",
  "tokio",
 ]
 
@@ -2133,6 +2135,7 @@ name = "arkhe-openclaw"
 version = "0.1.0"
 dependencies = [
  "arkhe-ann-spec",
+ "arkhe-consensus-core",
  "arkhe-crypto",
  "arkhe-p2p-core",
  "arkhe-rsi-verifier",
@@ -2441,7 +2444,7 @@ dependencies = [
 [[package]]
 name = "arkhe-pqc-core"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=934f8e423171fa5f884268a0bfdeed3be430bcae#934f8e423171fa5f884268a0bfdeed3be430bcae"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb#598d2d0e07026c1dd8366a9ded7a108b904367fb"
 dependencies = [
  "fips204",
 ]
@@ -3096,7 +3099,7 @@ dependencies = [
 [[package]]
 name = "arkhe-verify-primitives"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=934f8e423171fa5f884268a0bfdeed3be430bcae#934f8e423171fa5f884268a0bfdeed3be430bcae"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb#598d2d0e07026c1dd8366a9ded7a108b904367fb"
 dependencies = [
  "arkhe-pqc-core",
  "blake3",

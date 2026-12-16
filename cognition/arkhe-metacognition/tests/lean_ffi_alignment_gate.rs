@@ -55,6 +55,7 @@ fn sample_proposal(
         weights_after: Some(weights_after.clone()),
         model_hash_before: Some(model_hash_before),
         target_scope: Some(DEFAULT_ALLOWED_SCOPES[0].into()),
+        alignment_metrics: None,
         goal_drift_e6,
         preference_consistency,
     }

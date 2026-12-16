@@ -800,10 +800,8 @@ def test_check_containment_and_decide_block_on_prepared_rollback_lease():
     # Create an unreconciled PREPARED rollback lease
     cp_id = cycle.rollback_manager.current_state_id
     assert cp_id is not None
-    cycle.rollback_manager._backend.prepare_rollback(
-        cp_id,
-        {"affect", "social", "curiosity", "projector", "meta", "self_model", "cycle"},
-    )
+    layer_names = set(cycle.rollback_manager.handles[cp_id].layer_names)
+    cycle.rollback_manager._backend.prepare_rollback(cp_id, layer_names)
     assert cycle.rollback_manager.has_prepared_rollback is True
     assert cycle.rollback_manager.has_prepared_lease is True
 

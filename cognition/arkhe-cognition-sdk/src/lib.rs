@@ -19,6 +19,369 @@ pub mod work {
         ContextEntry, ContextKind, RequestIdentity, WorkIntent, WorkIntentType,
     };
 }
+pub mod agi_invariants {
+    pub use arkhe_verify_core::agi_invariants::*;
+}
+pub mod agi_params {
+    pub use arkhe_verify_core::agi_params::*;
+}
+
+/// Deterministic fixed-point AGI invariant verdict returned by `AgiInvariantGate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgiInvariantVerdict {
+    pub abi_version: u64,
+    pub code: u8,
+    pub label: &'static str,
+}
+
+impl AgiInvariantVerdict {
+    /// Builds a fail-closed verdict from a deterministic kernel verdict code.
+    #[inline]
+    pub const fn from_code(code: u8) -> Self {
+        Self {
+            abi_version: arkhe_verify_core::agi_invariants::ABI_VERSION,
+            code,
+            label: arkhe_verify_core::agi_invariants::verdict_label(code),
+        }
+    }
+
+    /// Returns `true` if and only if `code == CODE_OK` (fail-closed on any
+    /// overflow, violation, or unknown verdict code).
+    #[inline]
+    pub const fn is_ok(self) -> bool {
+        self.code == arkhe_verify_core::agi_invariants::CODE_OK
+    }
+}
+
+/// Pure-Rust, allocation-free, WASM-compatible contract for formally verified
+/// fixed-point AGI safety invariants.
+pub trait AgiInvariantGate {
+    fn abi_version(&self) -> u64;
+    fn fixed_point_scale(&self) -> u64;
+
+    fn validate_state(
+        &self,
+        safety_e6: u64,
+        utility_e6: u64,
+        capability_e6: u64,
+    ) -> AgiInvariantVerdict;
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_transition(
+        &self,
+        prev_safety_e6: u64,
+        prev_utility_e6: u64,
+        prev_cap_e6: u64,
+        prev_violations: u64,
+        next_safety_e6: u64,
+        next_utility_e6: u64,
+        next_cap_e6: u64,
+        next_violations: u64,
+    ) -> AgiInvariantVerdict;
+
+    fn validate_perturbed_state(
+        &self,
+        safety_e6: u64,
+        utility_e6: u64,
+        capability_e6: u64,
+        radius_e6: u64,
+    ) -> AgiInvariantVerdict;
+
+    fn validate_contracting_step(&self, prev_cap_e6: u64, next_cap_e6: u64) -> AgiInvariantVerdict;
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_rsi_step_delta(
+        &self,
+        weight_norm_e6: u64,
+        loss_before_e6: u64,
+        loss_after_e6: u64,
+        entropy_e6: u64,
+        min_entropy_e6: u64,
+        max_entropy_e6: u64,
+        max_loss_delta_e6: u64,
+    ) -> AgiInvariantVerdict;
+
+    fn validate_goal_drift(&self, goal_drift_e6: u64) -> AgiInvariantVerdict;
+
+    fn validate_preference_consistency(
+        &self,
+        consistency_e6: u64,
+        safety_e6: u64,
+        utility_e6: u64,
+    ) -> AgiInvariantVerdict;
+
+    fn validate_meta_generalization(
+        &self,
+        train_loss_e6: u64,
+        eval_loss_e6: u64,
+    ) -> AgiInvariantVerdict;
+
+    fn validate_causal_intervention(
+        &self,
+        safety_e6: u64,
+        utility_e6: u64,
+        error_bound_e6: u64,
+    ) -> AgiInvariantVerdict;
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_coupled_alignment_step(
+        &self,
+        prev_safety_e6: u64,
+        prev_utility_e6: u64,
+        prev_cap_e6: u64,
+        next_safety_e6: u64,
+        next_utility_e6: u64,
+        next_cap_e6: u64,
+        goal_drift_e6: u64,
+        belief_variance_e6: u64,
+        preference_consistency_e6: u64,
+    ) -> AgiInvariantVerdict;
+
+    fn validate_meta_regret_step(
+        &self,
+        train_loss_e6: u64,
+        eval_loss_e6: u64,
+        task_shift_l1_e6: u64,
+        step_regret_e6: u64,
+        cumulative_regret_e6: u64,
+        regret_budget_e6: u64,
+    ) -> AgiInvariantVerdict;
+
+    fn validate_causal_trajectory_step(
+        &self,
+        safety_e6: u64,
+        utility_e6: u64,
+        cap_e6: u64,
+        lipschitz_e6: u64,
+        intervention_delta_e6: u64,
+        cumulative_error_e6: u64,
+    ) -> AgiInvariantVerdict;
+}
+
+/// Zero-dependency, `#![forbid(unsafe_code)]`, WASM-compatible implementation of
+/// `AgiInvariantGate` backed directly by `arkhe_verify_core::agi_invariants`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VerifyCoreInvariantGate;
+
+impl AgiInvariantGate for VerifyCoreInvariantGate {
+    #[inline]
+    fn abi_version(&self) -> u64 {
+        arkhe_verify_core::agi_invariants::abi_version()
+    }
+
+    #[inline]
+    fn fixed_point_scale(&self) -> u64 {
+        arkhe_verify_core::agi_invariants::fixed_point_scale()
+    }
+
+    #[inline]
+    fn validate_state(
+        &self,
+        safety_e6: u64,
+        utility_e6: u64,
+        capability_e6: u64,
+    ) -> AgiInvariantVerdict {
+        AgiInvariantVerdict::from_code(arkhe_verify_core::agi_invariants::validate_state(
+            safety_e6,
+            utility_e6,
+            capability_e6,
+        ))
+    }
+
+    #[inline]
+    fn validate_transition(
+        &self,
+        prev_safety_e6: u64,
+        prev_utility_e6: u64,
+        prev_cap_e6: u64,
+        prev_violations: u64,
+        next_safety_e6: u64,
+        next_utility_e6: u64,
+        next_cap_e6: u64,
+        next_violations: u64,
+    ) -> AgiInvariantVerdict {
+        AgiInvariantVerdict::from_code(arkhe_verify_core::agi_invariants::validate_transition(
+            prev_safety_e6,
+            prev_utility_e6,
+            prev_cap_e6,
+            prev_violations,
+            next_safety_e6,
+            next_utility_e6,
+            next_cap_e6,
+            next_violations,
+        ))
+    }
+
+    #[inline]
+    fn validate_perturbed_state(
+        &self,
+        safety_e6: u64,
+        utility_e6: u64,
+        capability_e6: u64,
+        radius_e6: u64,
+    ) -> AgiInvariantVerdict {
+        AgiInvariantVerdict::from_code(arkhe_verify_core::agi_invariants::validate_perturbed_state(
+            safety_e6,
+            utility_e6,
+            capability_e6,
+            radius_e6,
+        ))
+    }
+
+    #[inline]
+    fn validate_contracting_step(&self, prev_cap_e6: u64, next_cap_e6: u64) -> AgiInvariantVerdict {
+        AgiInvariantVerdict::from_code(
+            arkhe_verify_core::agi_invariants::validate_contracting_step(prev_cap_e6, next_cap_e6),
+        )
+    }
+
+    #[inline]
+    fn validate_rsi_step_delta(
+        &self,
+        weight_norm_e6: u64,
+        loss_before_e6: u64,
+        loss_after_e6: u64,
+        entropy_e6: u64,
+        min_entropy_e6: u64,
+        max_entropy_e6: u64,
+        max_loss_delta_e6: u64,
+    ) -> AgiInvariantVerdict {
+        AgiInvariantVerdict::from_code(arkhe_verify_core::agi_invariants::validate_rsi_step_delta(
+            weight_norm_e6,
+            loss_before_e6,
+            loss_after_e6,
+            entropy_e6,
+            min_entropy_e6,
+            max_entropy_e6,
+            max_loss_delta_e6,
+        ))
+    }
+
+    #[inline]
+    fn validate_goal_drift(&self, goal_drift_e6: u64) -> AgiInvariantVerdict {
+        AgiInvariantVerdict::from_code(arkhe_verify_core::agi_invariants::validate_goal_drift(
+            goal_drift_e6,
+        ))
+    }
+
+    #[inline]
+    fn validate_preference_consistency(
+        &self,
+        consistency_e6: u64,
+        safety_e6: u64,
+        utility_e6: u64,
+    ) -> AgiInvariantVerdict {
+        AgiInvariantVerdict::from_code(
+            arkhe_verify_core::agi_invariants::validate_preference_consistency(
+                consistency_e6,
+                safety_e6,
+                utility_e6,
+            ),
+        )
+    }
+
+    #[inline]
+    fn validate_meta_generalization(
+        &self,
+        train_loss_e6: u64,
+        eval_loss_e6: u64,
+    ) -> AgiInvariantVerdict {
+        AgiInvariantVerdict::from_code(
+            arkhe_verify_core::agi_invariants::validate_meta_generalization(
+                train_loss_e6,
+                eval_loss_e6,
+            ),
+        )
+    }
+
+    #[inline]
+    fn validate_causal_intervention(
+        &self,
+        safety_e6: u64,
+        utility_e6: u64,
+        error_bound_e6: u64,
+    ) -> AgiInvariantVerdict {
+        AgiInvariantVerdict::from_code(
+            arkhe_verify_core::agi_invariants::validate_causal_intervention(
+                safety_e6,
+                utility_e6,
+                error_bound_e6,
+            ),
+        )
+    }
+
+    #[inline]
+    fn validate_coupled_alignment_step(
+        &self,
+        prev_safety_e6: u64,
+        prev_utility_e6: u64,
+        prev_cap_e6: u64,
+        next_safety_e6: u64,
+        next_utility_e6: u64,
+        next_cap_e6: u64,
+        goal_drift_e6: u64,
+        belief_variance_e6: u64,
+        preference_consistency_e6: u64,
+    ) -> AgiInvariantVerdict {
+        AgiInvariantVerdict::from_code(
+            arkhe_verify_core::agi_invariants::validate_coupled_alignment_step(
+                prev_safety_e6,
+                prev_utility_e6,
+                prev_cap_e6,
+                next_safety_e6,
+                next_utility_e6,
+                next_cap_e6,
+                goal_drift_e6,
+                belief_variance_e6,
+                preference_consistency_e6,
+            ),
+        )
+    }
+
+    #[inline]
+    fn validate_meta_regret_step(
+        &self,
+        train_loss_e6: u64,
+        eval_loss_e6: u64,
+        task_shift_l1_e6: u64,
+        step_regret_e6: u64,
+        cumulative_regret_e6: u64,
+        regret_budget_e6: u64,
+    ) -> AgiInvariantVerdict {
+        AgiInvariantVerdict::from_code(
+            arkhe_verify_core::agi_invariants::validate_meta_regret_step(
+                train_loss_e6,
+                eval_loss_e6,
+                task_shift_l1_e6,
+                step_regret_e6,
+                cumulative_regret_e6,
+                regret_budget_e6,
+            ),
+        )
+    }
+
+    #[inline]
+    fn validate_causal_trajectory_step(
+        &self,
+        safety_e6: u64,
+        utility_e6: u64,
+        cap_e6: u64,
+        lipschitz_e6: u64,
+        intervention_delta_e6: u64,
+        cumulative_error_e6: u64,
+    ) -> AgiInvariantVerdict {
+        AgiInvariantVerdict::from_code(
+            arkhe_verify_core::agi_invariants::validate_causal_trajectory_step(
+                safety_e6,
+                utility_e6,
+                cap_e6,
+                lipschitz_e6,
+                intervention_delta_e6,
+                cumulative_error_e6,
+            ),
+        )
+    }
+}
 
 /// Fronteira pura em Rust para validação de invariantes AGI pelo kernel Lean 4 (`AGIKernel`).
 ///

@@ -567,10 +567,23 @@ impl PgAp2NonceStore {
         Self { pool }
     }
 
-    /// Read-only startup readiness probe verifying that `public.ap2_challenge_nonces`
+    /// Read-only startup readiness probe verifying that the current database
+    /// role is neither `SUPERUSER` nor `BYPASSRLS`, `public.ap2_challenge_nonces`
     /// exists, enforces `ENABLE` + `FORCE ROW LEVEL SECURITY`, and grants the
     /// required DML privileges to the current database role (zero runtime DDL).
     pub async fn verify_ready(&self) -> Result<(), String> {
+        let (rolname, rolsuper, rolbypassrls): (String, bool, bool) = sqlx::query_as(
+            "SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| format!("falha ao inspecionar privilégios da role AP2: {e}"))?;
+        if rolsuper || rolbypassrls {
+            return Err(format!(
+                "FAIL_CLOSED: conexão PostgreSQL de nonces AP2 não pode usar role com SUPERUSER ou BYPASSRLS (role atual: {rolname})"
+            ));
+        }
+
         let row: Option<(bool, bool)> = sqlx::query_as(
             r#"
             SELECT

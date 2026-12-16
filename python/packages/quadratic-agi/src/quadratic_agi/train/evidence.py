@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import math
 import os
+import tarfile
 from collections.abc import Sequence
 from decimal import Decimal
 from pathlib import Path
@@ -41,36 +43,122 @@ from ..policy import (
 RSI_STEP_DELTA_SCHEMA_VERSION = "arkhe.rsi.step_delta.v2"
 METRIC_SCALE = 1_000_000.0
 FIXED_POINT_SCALE = 1_000_000
+FORMAL_BUNDLE_LOCK_SCHEMA_VERSION = "arkhe-formal-bundle-lock-v1"
 
-_AGI_PARAMS_MANIFEST_PATH = Path(__file__).resolve().parents[1] / "agi_params.json"
+
+def _discover_formal_bundle_lock() -> Path:
+    env_override = os.environ.get("ARKHE_FORMAL_BUNDLE_LOCK")
+    if env_override:
+        return Path(env_override)
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        candidate = parent / "formal" / "bundle.lock.json"
+        if candidate.is_file():
+            return candidate
+    raise ValueError(
+        "FAIL_CLOSED: formal/bundle.lock.json não encontrado nos diretórios ancestrais "
+        "e ARKHE_FORMAL_BUNDLE_LOCK não foi definido."
+    )
 
 
-def _load_canonical_max_weight_norm_fp(manifest_path: Path = _AGI_PARAMS_MANIFEST_PATH) -> int:
-    """Carrega ``max_weight_norm`` do manifesto canônico ``agi_params.json`` em ponto fixo 1e6."""
-    if not manifest_path.is_file():
-        raise RuntimeError(
-            f"FAIL_CLOSED: manifesto canônico agi_params.json ausente em {manifest_path}."
-        )
-    raw = json.loads(manifest_path.read_text(encoding="utf-8"), parse_float=Decimal)
-    if not isinstance(raw, dict) or "max_weight_norm" not in raw:
+def load_locked_agi_params(lock_path: Path | None = None) -> dict[str, Decimal]:
+    """Carrega `agi_params.json` do bundle formal offline validando SHA-256 (fail-closed)."""
+    resolved_lock = (
+        lock_path if lock_path is not None else _discover_formal_bundle_lock()
+    ).resolve()
+    if not resolved_lock.is_file():
+        raise ValueError(f"FAIL_CLOSED: lockfile formal ausente: {resolved_lock}")
+
+    lock = json.loads(resolved_lock.read_text(encoding="utf-8"))
+    if (
+        not isinstance(lock, dict)
+        or lock.get("schema_version") != FORMAL_BUNDLE_LOCK_SCHEMA_VERSION
+    ):
         raise ValueError(
-            "FAIL_CLOSED: chave obrigatória 'max_weight_norm' ausente em agi_params.json."
+            f"FAIL_CLOSED: schema_version inválido em {resolved_lock}: {lock.get('schema_version')!r}"
         )
-    val = raw["max_weight_norm"]
-    if isinstance(val, bool) or not isinstance(val, (Decimal, int)):
-        raise ValueError(f"FAIL_CLOSED: valor inválido para 'max_weight_norm': {val!r}.")
-    dec = Decimal(val)
-    if not dec.is_finite() or dec <= Decimal("0"):
-        raise ValueError(f"FAIL_CLOSED: 'max_weight_norm' deve ser finito e positivo: {val!r}.")
-    scaled = dec * Decimal(FIXED_POINT_SCALE)
+
+    expected_bundle_sha = lock.get("bundle_sha256")
+    if not isinstance(expected_bundle_sha, str) or len(expected_bundle_sha) != 64:
+        raise ValueError(f"FAIL_CLOSED: bundle_sha256 inválido em {resolved_lock}")
+
+    cache_rel = lock.get("cache_path")
+    if not isinstance(cache_rel, str) or not cache_rel:
+        raise ValueError(f"FAIL_CLOSED: cache_path ausente em {resolved_lock}")
+
+    repo_root = resolved_lock.parent.parent.resolve()
+    bundle_path = (repo_root / cache_rel).resolve()
+    if repo_root not in bundle_path.parents:
+        raise ValueError(f"FAIL_CLOSED: cache_path fora da raiz esperada: {cache_rel!r}")
+    if not bundle_path.is_file():
+        raise ValueError(f"FAIL_CLOSED: bundle formal offline ausente em {bundle_path}")
+
+    tarball_bytes = bundle_path.read_bytes()
+    actual_bundle_sha = hashlib.sha256(tarball_bytes).hexdigest()
+    if actual_bundle_sha != expected_bundle_sha.lower():
+        raise ValueError(
+            f"FAIL_CLOSED: SHA-256 do bundle formal diverge de {resolved_lock}: "
+            f"esperado {expected_bundle_sha}, obtido {actual_bundle_sha}"
+        )
+
+    files_meta = lock.get("files")
+    if not isinstance(files_meta, dict) or "agi_params.json" not in files_meta:
+        raise ValueError(f"FAIL_CLOSED: agi_params.json ausente no mapa files de {resolved_lock}")
+    expected_params_sha = files_meta["agi_params.json"].get("sha256")
+    if not isinstance(expected_params_sha, str) or len(expected_params_sha) != 64:
+        raise ValueError(f"FAIL_CLOSED: sha256 de agi_params.json inválido em {resolved_lock}")
+
+    params_bytes: bytes | None = None
+    with tarfile.open(fileobj=io.BytesIO(tarball_bytes), mode="r:gz") as tf:
+        for member in tf.getmembers():
+            if member.name == "agi_params.json":
+                if not member.isfile():
+                    raise ValueError(
+                        "FAIL_CLOSED: agi_params.json no bundle não é arquivo regular."
+                    )
+                fobj = tf.extractfile(member)
+                if fobj is None:
+                    raise ValueError("FAIL_CLOSED: falha ao extrair agi_params.json do bundle.")
+                params_bytes = fobj.read()
+                break
+
+    if params_bytes is None:
+        raise ValueError("FAIL_CLOSED: agi_params.json não encontrado no bundle formal.")
+
+    actual_params_sha = hashlib.sha256(params_bytes).hexdigest()
+    if actual_params_sha != expected_params_sha.lower():
+        raise ValueError(
+            f"FAIL_CLOSED: SHA-256 de agi_params.json diverge do lockfile: "
+            f"esperado {expected_params_sha}, obtido {actual_params_sha}"
+        )
+
+    raw = json.loads(params_bytes.decode("utf-8"), parse_float=Decimal)
+    if not isinstance(raw, dict):
+        raise ValueError("FAIL_CLOSED: agi_params.json deve ser um objeto JSON.")
+    return {
+        k: Decimal(v)
+        for k, v in raw.items()
+        if not isinstance(v, bool) and isinstance(v, (Decimal, int))
+    }
+
+
+def load_locked_max_weight_norm_fp(lock_path: Path | None = None) -> int:
+    """Retorna `max_weight_norm` em ponto fixo (escala 1e6) a partir do bundle formal travado."""
+    params = load_locked_agi_params(lock_path)
+    if "max_weight_norm" not in params:
+        raise ValueError("FAIL_CLOSED: chave 'max_weight_norm' ausente em agi_params.json.")
+    val = params["max_weight_norm"]
+    if not val.is_finite() or val <= Decimal("0"):
+        raise ValueError(f"FAIL_CLOSED: max_weight_norm inválido em agi_params.json: {val}")
+    scaled = val * Decimal(FIXED_POINT_SCALE)
     if scaled != int(scaled):
         raise ValueError(
-            f"FAIL_CLOSED: 'max_weight_norm' ({val}) excede precisão de 6 casas decimais."
+            f"FAIL_CLOSED: max_weight_norm excede precisão de {FIXED_POINT_SCALE}: {val}"
         )
     return int(scaled)
 
 
-CANONICAL_MAX_WEIGHT_NORM_FP: int = _load_canonical_max_weight_norm_fp()
+CANONICAL_MAX_WEIGHT_NORM_FP: int = load_locked_max_weight_norm_fp()
 
 DEFAULT_CONVERGENCE_BOUNDS: dict[str, int] = {
     "max_entropy_fp": 100 * FIXED_POINT_SCALE,
