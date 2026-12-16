@@ -123,7 +123,7 @@ def prepare(output):
         "runtime_source_sha256": digest(ROOT / catalog["runtime_source"]),
         "specification_sha256": digest(ROOT / "docs/RUNTIME-CONTAINMENT.md"),
         "requests": receipts,
-        "created_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "created_at_utc": datetime.datetime.now(datetime.UTC).isoformat(),
         "executor_implemented": False,
         "host_oracles_implemented": False,
     }

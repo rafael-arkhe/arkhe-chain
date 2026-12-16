@@ -18,7 +18,7 @@ pub const MAX_HEADER_CHAIN_DEPTH: usize = 256;
 /// Bitcoin mainnet and testnet minimum proof-of-work limit (`nBits` difficulty 1: `0x1d00ffff`).
 pub const POW_LIMIT_BITS_MAINNET: u32 = 0x1d00_ffff;
 /// Bitcoin regtest proof-of-work limit (`0x207fffff`), forbidden in production policies.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 const POW_LIMIT_BITS_REGTEST: u32 = 0x207f_ffff;
 /// Work contributed by a single difficulty-1 block (`floor(2^256 / (target(0x1d00ffff) + 1))`).
 const MIN_MAINNET_BLOCK_WORK: u128 = 0x1_0001_0001;
@@ -312,7 +312,7 @@ impl BitcoinChainPolicy {
 
     /// Test-only regtest SPV policy permitting `0x207fffff` headers while still enforcing
     /// pinned checkpoint linkage and cumulative chainwork.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn regtest_for_tests(
         checkpoint_hash: [u8; 32],
         min_confirmations: u32,

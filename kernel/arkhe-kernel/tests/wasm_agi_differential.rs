@@ -296,6 +296,21 @@ fn wasm_verifier_enforces_sha256_fuel_and_fail_closed() {
         Err(WasmVerifierError::InvariantViolated { code: 11, .. })
     ));
 
+    let check_zero_ok = AgiInvariantCheck::ContractingStep {
+        prev_cap_e6: 0,
+        next_cap_e6: 500_000,
+    };
+    assert!(v.verify_agi_check(&check_zero_ok).is_ok());
+
+    let check_zero_old_relaxed = AgiInvariantCheck::ContractingStep {
+        prev_cap_e6: 0,
+        next_cap_e6: 100_000,
+    };
+    assert!(matches!(
+        v.verify_agi_check(&check_zero_old_relaxed),
+        Err(WasmVerifierError::InvariantViolated { code: 11, .. })
+    ));
+
     let starved = v.with_fuel_budget(0);
     assert!(matches!(
         starved.verify_agi_check(&check_ok),

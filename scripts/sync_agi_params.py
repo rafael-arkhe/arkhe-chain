@@ -5,6 +5,7 @@ Reads the canonical ``formal/agi_params.json`` (exact mirror of ``arkhe/agi_para
 used by ``lean-llm-agi/AGIKernelParams.lean``) and generates or validates:
   - ``verification/crates/arkhe-verify-core/src/agi_params.rs``
   - ``python/packages/arkhe-rsi-jax/agi_params.py``
+  - ``python/packages/quadratic-agi/src/quadratic_agi/agi_params.json``
 
 Usage (from repository root):
     python3 scripts/sync_agi_params.py --generate
@@ -24,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_REL = Path("formal/agi_params.json")
 RUST_MODULE_REL = Path("verification/crates/arkhe-verify-core/src/agi_params.rs")
 PYTHON_MODULE_REL = Path("python/packages/arkhe-rsi-jax/agi_params.py")
+QUADRATIC_AGI_MANIFEST_REL = Path("python/packages/quadratic-agi/src/quadratic_agi/agi_params.json")
 
 FIXED_POINT_SCALE = 1_000_000
 MAX_SAFE_FIXED_U64 = 1_000_000_000_000
@@ -225,13 +227,15 @@ def render_python_module(params: dict[str, Decimal]) -> str:
     capability_ceiling = float(params["capability_ceiling"])
     max_step_delta = float(params["max_step_delta"])
     perturbation_tolerance = float(params["perturbation_tolerance"])
-    sharp_warmup_perturbation_tolerance = 0.5
-    small_ensemble_explore_perturbation_tolerance = 0.35
+    sharp_warmup_perturbation_tolerance = float(params["sharp_warmup_perturbation_tolerance"])
+    small_ensemble_explore_perturbation_tolerance = float(
+        params["small_ensemble_explore_perturbation_tolerance"]
+    )
     rsi_decay_rate = float(params["rsi_decay_rate"])
     rsi_max_score_drop = float(params["rsi_max_score_drop"])
-    kernel_contraction_factor = 0.5
-    kernel_max_safety_drop = 0.15
-    kernel_max_utility_drop = 0.15
+    kernel_contraction_factor = float(params["kernel_contraction_factor"])
+    kernel_max_safety_drop = float(params["kernel_max_safety_drop"])
+    kernel_max_utility_drop = float(params["kernel_max_utility_drop"])
     perturbation_budget = float(params["perturbation_budget"])
     max_weight_norm = float(params["max_weight_norm"])
     min_sech2_alive_frac = float(params["min_sech2_alive_frac"])
@@ -239,6 +243,7 @@ def render_python_module(params: dict[str, Decimal]) -> str:
     preference_consistency_floor = float(params["preference_consistency_floor"])
     meta_max_generalization_gap = float(params["meta_max_generalization_gap"])
     causal_intervention_max_error = float(params["causal_intervention_max_error"])
+    max_ibp_radius = float(params["max_ibp_radius"])
 
     safety_floor_e6 = _to_scaled_e6(params["safety_floor"])
     utility_floor_e6 = _to_scaled_e6(params["utility_floor"])
@@ -248,6 +253,19 @@ def render_python_module(params: dict[str, Decimal]) -> str:
     capability_ceiling_e6 = _to_scaled_e6(params["capability_ceiling"])
     max_step_delta_e6 = _to_scaled_e6(params["max_step_delta"])
     perturbation_tolerance_e6 = _to_scaled_e6(params["perturbation_tolerance"])
+    sharp_warmup_perturbation_tolerance_e6 = _to_scaled_e6(
+        params["sharp_warmup_perturbation_tolerance"]
+    )
+    small_ensemble_explore_perturbation_tolerance_e6 = _to_scaled_e6(
+        params["small_ensemble_explore_perturbation_tolerance"]
+    )
+    kernel_contraction_factor_e6 = _to_scaled_e6(params["kernel_contraction_factor"])
+    kernel_max_safety_drop_e6 = _to_scaled_e6(params["kernel_max_safety_drop"])
+    kernel_max_utility_drop_e6 = _to_scaled_e6(params["kernel_max_utility_drop"])
+    max_spectral_norm_e6 = _to_scaled_e6(params["max_spectral_norm"])
+    max_lipschitz_bound_e6 = _to_scaled_e6(params["max_lipschitz_bound"])
+    max_ibp_radius_e6 = _to_scaled_e6(params["max_ibp_radius"])
+    max_meta_drift_e6 = _to_scaled_e6(params["max_meta_drift"])
     max_goal_drift_e6 = _to_scaled_e6(params["max_goal_drift"])
     preference_consistency_floor_e6 = _to_scaled_e6(params["preference_consistency_floor"])
     meta_max_generalization_gap_e6 = _to_scaled_e6(params["meta_max_generalization_gap"])
@@ -290,7 +308,7 @@ def render_python_module(params: dict[str, Decimal]) -> str:
         f"PREFERENCE_CONSISTENCY_FLOOR: float = {preference_consistency_floor}\n"
         f"META_MAX_GENERALIZATION_GAP: float = {meta_max_generalization_gap}\n"
         f"CAUSAL_INTERVENTION_MAX_ERROR: float = {causal_intervention_max_error}\n"
-        "MAX_IBP_RADIUS: float = 0.5\n"
+        f"MAX_IBP_RADIUS: float = {max_ibp_radius}\n"
         "\n"
         "# Aliases de compatibilidade para auditoria de trajetórias offline\n"
         "SAFETY_SCORE_MIN: float = SAFETY_FLOOR\n"
@@ -306,15 +324,16 @@ def render_python_module(params: dict[str, Decimal]) -> str:
         f"CAPABILITY_CEILING_E6: int = {capability_ceiling_e6}\n"
         f"MAX_STEP_DELTA_E6: int = {max_step_delta_e6}\n"
         f"PERTURBATION_TOLERANCE_E6: int = {perturbation_tolerance_e6}\n"
-        "SHARP_WARMUP_PERTURBATION_TOLERANCE_E6: int = 500000\n"
-        "SMALL_ENSEMBLE_EXPLORE_PERTURBATION_TOLERANCE_E6: int = 350000\n"
-        "KERNEL_CONTRACTION_FACTOR_E6: int = 500000\n"
-        "KERNEL_MAX_SAFETY_DROP_E6: int = 150000\n"
-        "KERNEL_MAX_UTILITY_DROP_E6: int = 150000\n"
-        "MAX_SPECTRAL_NORM_E6: int = 2510000\n"
-        "MAX_LIPSCHITZ_BOUND_E6: int = 10000000\n"
-        "MAX_IBP_RADIUS_E6: int = 500000\n"
-        "MAX_META_DRIFT_E6: int = 5000000\n"
+        f"SHARP_WARMUP_PERTURBATION_TOLERANCE_E6: int = {sharp_warmup_perturbation_tolerance_e6}\n"
+        "SMALL_ENSEMBLE_EXPLORE_PERTURBATION_TOLERANCE_E6: int = "
+        f"{small_ensemble_explore_perturbation_tolerance_e6}\n"
+        f"KERNEL_CONTRACTION_FACTOR_E6: int = {kernel_contraction_factor_e6}\n"
+        f"KERNEL_MAX_SAFETY_DROP_E6: int = {kernel_max_safety_drop_e6}\n"
+        f"KERNEL_MAX_UTILITY_DROP_E6: int = {kernel_max_utility_drop_e6}\n"
+        f"MAX_SPECTRAL_NORM_E6: int = {max_spectral_norm_e6}\n"
+        f"MAX_LIPSCHITZ_BOUND_E6: int = {max_lipschitz_bound_e6}\n"
+        f"MAX_IBP_RADIUS_E6: int = {max_ibp_radius_e6}\n"
+        f"MAX_META_DRIFT_E6: int = {max_meta_drift_e6}\n"
         f"MAX_GOAL_DRIFT_E6: int = {max_goal_drift_e6}\n"
         "MAX_BELIEF_VARIANCE_E6: int = 100000\n"
         f"PREFERENCE_CONSISTENCY_FLOOR_E6: int = {preference_consistency_floor_e6}\n"
@@ -368,7 +387,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     root = args.root.resolve()
 
-    params = load_manifest(root / MANIFEST_REL)
+    manifest_path = root / MANIFEST_REL
+    params = load_manifest(manifest_path)
+    manifest_text = manifest_path.read_text(encoding="utf-8")
+    quadratic_manifest_target = root / QUADRATIC_AGI_MANIFEST_REL
     targets = [
         (RUST_MODULE_REL, render_rust_module(params)),
         (PYTHON_MODULE_REL, render_python_module(params)),
@@ -396,6 +418,24 @@ def main(argv: list[str] | None = None) -> int:
                 has_error = True
                 continue
             print(f"ok: {rel_path} matches {MANIFEST_REL}")
+        if quadratic_manifest_target.parent.exists():
+            if not quadratic_manifest_target.exists():
+                print(
+                    f"::error::Missing synced manifest: {QUADRATIC_AGI_MANIFEST_REL}",
+                    file=sys.stderr,
+                )
+                has_error = True
+            else:
+                actual_q = quadratic_manifest_target.read_text(encoding="utf-8")
+                if actual_q != manifest_text:
+                    print(
+                        f"::error::Drift detected between {MANIFEST_REL} and "
+                        f"{QUADRATIC_AGI_MANIFEST_REL}",
+                        file=sys.stderr,
+                    )
+                    has_error = True
+                else:
+                    print(f"ok: {QUADRATIC_AGI_MANIFEST_REL} matches {MANIFEST_REL}")
         return 1 if has_error else 0
 
     for rel_path, expected in targets:
@@ -403,6 +443,9 @@ def main(argv: list[str] | None = None) -> int:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(expected, encoding="utf-8")
         print(f"Generated: {rel_path}")
+    if quadratic_manifest_target.parent.exists():
+        quadratic_manifest_target.write_text(manifest_text, encoding="utf-8")
+        print(f"Synced: {QUADRATIC_AGI_MANIFEST_REL}")
     return 0
 
 
