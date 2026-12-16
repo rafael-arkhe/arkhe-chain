@@ -493,3 +493,116 @@ fn test_derived_noise_threshold_baseline_and_falsification_guardrail() {
         Err(BaselineCalibrationError::InsufficientSeeds { .. })
     ));
 }
+
+#[test]
+fn live_acal_telemetry_adapter_fails_on_lesion_noop_and_enforces_fail_closed_calibration() {
+    use arkhe_metacognition::{
+        AttentionProcessObservation, ControlTransition, FalsificationCriteria,
+        LiveAcalTelemetryAdapter, LiveAstTelemetryAdapter, LiveGwtHotTelemetryAdapter,
+        LiveTelemetrySignal, SelfModelScope,
+    };
+
+    let make_signal = |seed: u64| LiveTelemetrySignal {
+        signal_id: Digest32::blake3(b"AKG:AGENT:LIVE:SIG:v1\0", &seed.to_le_bytes()),
+        source_module: "arkhe-agent".into(),
+        salience_bps: 8_200,
+        prediction_error: 0.08 + ((seed % 7) as f64) * 0.01,
+        saturation: 0.15 + ((seed % 5) as f64) * 0.02,
+        cpu_usage: 28.0 + ((seed % 6) as f64) * 4.0,
+        network_latency: 18.0 + ((seed % 4) as f64) * 10.0,
+        memory_usage: 45.0,
+        active_connections: 16.0,
+        evidence_refs: vec![],
+    };
+
+    // 1. Live ingestion starts tagged DERIVADO with AST criteria tagged HIPÓTESE.
+    let mut gate = MetacognitiveGate::default();
+    let sig0 = make_signal(0);
+    let gwt_trace = gate.ingest_live_broadcast_signal(&sig0);
+    assert_eq!(gwt_trace.tau_label, "DERIVADO");
+    assert!(gwt_trace
+        .access_marker
+        .as_ref()
+        .and_then(|m| m.calibrated_confidence_bps)
+        .is_some());
+
+    let obs0 = AttentionProcessObservation {
+        step_index: 0,
+        competing_signals: vec![],
+        attended_focus_id: sig0.signal_id,
+        actual_focus_share_bps: 7_500,
+        actual_competition_bps: 2_500,
+        actual_transition: ControlTransition::Acquire,
+        first_order_task_succeeded: true,
+    };
+    let ast_trace = gate.ingest_live_attention_observation(&obs0);
+    assert_eq!(ast_trace.tau_label, "DERIVADO");
+    assert_eq!(ast_trace.criteria_tau_status, TauEpistemicStatus::Hipotese);
+    assert_eq!(
+        ast_trace.self_report.modeling_scope,
+        SelfModelScope::ProcessDynamics
+    );
+    assert!(ast_trace.self_report.process_confidence_bps.is_some());
+
+    // 2. All four explicit lesion_* pass-through hooks must apply (not no-op).
+    assert!(gate.acal_lesion_metacognition().applied);
+    assert!(gate.acal_lesion_broadcast().applied);
+    assert!(gate.acal_lesion_attention_schema().applied);
+    assert!(gate.acal_lesion_process_self_model().applied);
+
+    // 3. Multi-seed live telemetry separation (n = 32) promotes DERIVADO -> CONFIRMADO
+    //    while n < 20 and p >= 0.05 fail closed without mutating threshold.
+    let mut coupled = Vec::with_capacity(32);
+    let mut lesioned = Vec::with_capacity(32);
+    for seed in 0..32u64 {
+        let sig = make_signal(seed);
+        let mut g_c = MetacognitiveGate::default();
+        let mut g_l = MetacognitiveGate::default();
+        let _ = g_l.acal_lesion_metacognition();
+        coupled.push(
+            g_c.ingest_live_broadcast_signal(&sig)
+                .access_marker
+                .unwrap()
+                .effective_noise,
+        );
+        lesioned.push(
+            g_l.ingest_live_broadcast_signal(&sig)
+                .access_marker
+                .unwrap()
+                .effective_noise,
+        );
+    }
+
+    let mut calib_gate = MetacognitiveGate::default();
+    let before = calib_gate.noise_threshold();
+    assert!(matches!(
+        calib_gate.verify_live_noise_separation(
+            &coupled[..(MIN_BASELINE_SEEDS - 1)],
+            &lesioned[..(MIN_BASELINE_SEEDS - 1)],
+            &FalsificationCriteria::default(),
+        ),
+        Err(BaselineCalibrationError::InsufficientSeeds { .. })
+    ));
+    assert_eq!(calib_gate.noise_threshold(), before);
+
+    assert!(matches!(
+        calib_gate.verify_live_noise_separation(
+            &coupled,
+            &coupled,
+            &FalsificationCriteria::default(),
+        ),
+        Err(BaselineCalibrationError::FalsificationTriggered(_))
+    ));
+    assert_eq!(calib_gate.noise_threshold(), before);
+
+    let report = calib_gate
+        .verify_live_noise_separation(&coupled, &lesioned, &FalsificationCriteria::default())
+        .expect("n=32 live signals must pass Welch t-test separation");
+    assert!(report.p_value_upper_bound < 0.05);
+    assert_eq!(
+        report.tau_status,
+        TauEpistemicStatus::ConfirmadoRuntimeVerificado
+    );
+    let confirmed_trace = calib_gate.ingest_live_broadcast_signal(&make_signal(99));
+    assert_eq!(confirmed_trace.tau_label, "CONFIRMADO");
+}

@@ -44,13 +44,16 @@ mat-icon.mat-icon svg {
   backdrop-filter: blur(4px);
 }
 
+dialog.melodic-dialog,
 .melodic-dialog-panel {
+  margin: auto;
   padding: 1rem;
   border: 0;
   background: transparent;
   color: inherit;
   box-sizing: border-box;
-  max-width: min(100vw, 44rem);
+  width: 100%;
+  max-width: min(100vw, 56rem);
   max-height: 90vh;
   overflow: visible;
   outline: none;

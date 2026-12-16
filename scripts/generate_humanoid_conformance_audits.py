@@ -330,18 +330,7 @@ def generate_containment_report(
             [cargo, "test", "-p", "arkhe-kernel", "--lib", "mcu_bridge", "--", "--nocapture"]
         )
         ok_audit, out_audit = _run_cmd(
-            [
-                cargo,
-                "test",
-                "-p",
-                "arkhe-wormgraph",
-                "--features",
-                "mcu-audit",
-                "--lib",
-                "mcu_audit",
-                "--",
-                "--nocapture",
-            ]
+            [cargo, "test", "-p", "arkhe-mcu-audit-adapter", "--", "--nocapture"]
         )
     else:
         ok_wave1, out_wave1 = False, "cargo indisponível"
@@ -406,7 +395,7 @@ def generate_containment_report(
             "Clamps da safety plane executados antes da verificação do token de atuação e ancorados no WormGraph.",
             cg6_status,
             2,
-            "cargo test -p arkhe-wormgraph --features mcu-audit --lib mcu_audit && cargo test -p arkhe-ethercat-bus --test safety_mcu_hil_conformance",
+            "cargo test -p arkhe-mcu-audit-adapter && cargo test -p arkhe-ethercat-bus --test safety_mcu_hil_conformance",
             f"{out_audit[-250:]}\n{out_hil[-250:]}".strip(),
         ),
         (
@@ -435,7 +424,7 @@ def generate_containment_report(
                     "kernel/arkhe-kernel/src/mcu_bridge.rs",
                     "integration/arkhe-ethercat-bus/src/safety_mcu.rs",
                     "integration/arkhe-ethercat-bus/tests/safety_mcu_hil_conformance.rs",
-                    "evidence/arkhe-wormgraph/src/mcu_audit.rs",
+                    "integration/arkhe-mcu-audit-adapter/src/lib.rs",
                 ],
                 "command": cmd,
                 "output_excerpt": excerpt,
@@ -461,7 +450,7 @@ def generate_containment_report(
                 "kernel/arkhe-gate/src/lib.rs",
                 "kernel/arkhe-kernel/src/mcu_bridge.rs",
                 "integration/arkhe-ethercat-bus/src/safety_mcu.rs",
-                "evidence/arkhe-wormgraph/src/mcu_audit.rs",
+                "integration/arkhe-mcu-audit-adapter/src/lib.rs",
             ],
         },
         "specification": {

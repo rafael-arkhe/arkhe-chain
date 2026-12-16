@@ -272,10 +272,8 @@ export function EnterpriseDashboard() {
           <div className="ent-service">
             <span>Representação</span>
             <b>
-              {data.profile?.representation_basis
-                ? data.profile.representation_basis.powers_verified
-                  ? `${data.profile.representation_basis.kind} · poderes verificados`
-                  : `${data.profile.representation_basis.kind} · poderes não verificados`
+              {data.profile?.representation_basis?.powers_verified
+                ? `Verificada (${data.profile.representation_basis.kind})`
                 : 'Não verificada'}
             </b>
           </div>

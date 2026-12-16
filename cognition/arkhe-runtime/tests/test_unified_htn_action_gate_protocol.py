@@ -190,6 +190,29 @@ def test_single_action_gate_dispatch_per_step_for_evm_and_wormgraph_clients() ->
     assert r_wg["action_gate"]["approved"] is True
     assert r_wg["action_gate_receipt"]["approved"] is True
 
+    # 3. EtherCatHumanoidBody acoplado a action_gate_client exige ActuationGrant e nunca atua na rejeição.
+    from unittest import mock
+
+    from arkhe_runtime import embodiment as emb_mod
+    from arkhe_runtime.embodiment import ActuationGateError, EtherCatHumanoidBody
+
+    with mock.patch.object(emb_mod, "_discover_bridge_library", return_value=None):
+        gated_body = EtherCatHumanoidBody(allow_simulation_fallback=True)
+    cycle_gated = AgenticCognitiveCycle(
+        body=gated_body,
+        action_gate_client=LocalActionGateClient(),
+    )
+    assert gated_body.require_actuation_grant is True
+    # Chamada direta sem grant falha fechado
+    try:
+        gated_body.apply(NOMINAL, "SCALE_UP_RESOURCES")
+        raise AssertionError("Expected ActuationGateError without grant")
+    except ActuationGateError:
+        pass
+    r_gated = cycle_gated.step(NOMINAL, external_goal="COMPETENCE")
+    assert r_gated["actuation_allowed"] is True
+    assert r_gated["embodiment_33dof"] is not None
+
 
 def test_decide_mutate_false_is_side_effect_free_with_episodic_clients() -> None:
     sim = LocalActionGateSimulator()

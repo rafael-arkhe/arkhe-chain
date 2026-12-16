@@ -270,8 +270,6 @@ pub mod episodic;
 pub mod evm_anchor;
 pub mod fencing;
 pub mod identity;
-#[cfg(feature = "mcu-audit")]
-pub mod mcu_audit;
 pub mod postgres;
 pub mod regenerate;
 pub mod replica;

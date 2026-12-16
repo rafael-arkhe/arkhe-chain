@@ -34,6 +34,7 @@ tokio.workspace = true
 arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
-arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph", features = ["mcu-audit"] }
+arkhe-mcu-audit-adapter = { path = "../arkhe-mcu-audit-adapter" }
+arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph" }
 ed25519-dalek.workspace = true
 tempfile.workspace = true

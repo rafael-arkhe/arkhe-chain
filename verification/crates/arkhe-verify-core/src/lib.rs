@@ -2,6 +2,8 @@
 pub mod absence;
 #[cfg(any(feature = "full", feature = "kernel-verifier"))]
 pub mod action_proof;
+#[cfg(feature = "full")]
+pub mod afir;
 pub mod agi_invariants;
 pub mod agi_params;
 #[cfg(feature = "full")]

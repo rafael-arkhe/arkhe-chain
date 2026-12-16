@@ -18,7 +18,7 @@ import { PipelineService } from '../services/pipeline.service';
           @if (pipeline.isCustomSession()) {
             <div class="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-emerald-400/10 border border-emerald-400/20 text-emerald-300 text-xs font-mono">
               <mat-icon class="text-sm" svgIcon="music_note"></mat-icon>
-              <span>COMPARAÇÃO PERSONALIZADA · ANÁLISE LOCAL</span>
+              <span>SESSÃO PERSONALIZADA ISOLADA · ANÁLISE LOCAL</span>
             </div>
 
             <h1 class="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">
