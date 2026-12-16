@@ -1,0 +1,157 @@
+name: Verifier Parity Gate (EVM + CosmWasm)
+
+on:
+  pull_request:
+    paths:
+      - 'contracts/*.sol'
+      - 'contracts/agievm/**'
+      - 'contracts/cosmwasm/**'
+      - 'circuits/schemes/**'
+      - 'orchestration/arkhe-runtime/evm-governance-hub/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'architecture-registry.toml'
+      - '.gitmodules'
+      - '.github/actions/setup-foundry/**'
+      - '.github/workflows/verifier-parity-gate.yml'
+  merge_group:
+  push:
+    branches:
+      - main
+    paths:
+      - 'contracts/*.sol'
+      - 'contracts/agievm/**'
+      - 'contracts/cosmwasm/**'
+      - 'circuits/schemes/**'
+      - 'orchestration/arkhe-runtime/evm-governance-hub/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'architecture-registry.toml'
+      - '.gitmodules'
+      - '.github/actions/setup-foundry/**'
+      - '.github/workflows/verifier-parity-gate.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: verifier-parity-gate-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  evm-verifiers:
+    name: EVM Verifiers (Foundry Build, Tests, Golden Vectors & ABI Parity)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository with pinned AGIEVM submodules
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Setup registry-pinned Foundry
+        uses: ./.github/actions/setup-foundry
+
+      - name: Check Solidity formatting
+        working-directory: contracts/agievm
+        run: forge fmt --check
+
+      - name: Build AGIEVM contracts
+        working-directory: contracts/agievm
+        run: forge build --force
+
+      - name: Run AGIEVM unit and integration test suite
+        working-directory: contracts/agievm
+        run: forge test -vv --no-match-path "test/fork/*"
+
+      - name: Verify EVM golden vectors and verifier adapter seams
+        working-directory: contracts/agievm
+        run: >
+          forge test -vv
+          --match-contract "VerifierAdaptersSeamTest|ProofSchemeMigrationTest|DualFactorBn254TeeTest"
+
+      - name: Verify deterministic ABI snapshots (no drift)
+        run: python3 contracts/agievm/scripts/export_abis.py --check
+
+  cosmwasm-verifiers:
+    name: CosmWasm Verifiers (Check, Tests, Clippy, Golden Vectors & WASM Build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain with wasm32 target
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts for CosmWasm parity gate
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: verifier-parity-cosmwasm
+
+      - name: Check CosmWasm verifier workspace crates
+        run: >
+          cargo check --locked
+          -p arkhe-cw-secp256k1
+          -p bn254-groth16-verifier
+          -p metacognitive-gate
+          -p proof-scheme-router
+          -p receipt-anchor
+          -p xclock-heartbeat-supervisor
+
+      - name: Run CosmWasm verifier unit and multi-test suite
+        run: >
+          cargo test --locked
+          -p arkhe-cw-secp256k1
+          -p bn254-groth16-verifier
+          -p metacognitive-gate
+          -p proof-scheme-router
+          -p receipt-anchor
+
+      - name: Verify CosmWasm cross-chain golden vector parity
+        run: >
+          cargo test --locked -p proof-scheme-router
+          cosmwasm_verifies_published_cross_chain_test_vectors -- --nocapture
+
+      - name: Lint CosmWasm verifier crates with Clippy (-D warnings)
+        run: >
+          cargo clippy --locked
+          -p arkhe-cw-secp256k1
+          -p bn254-groth16-verifier
+          -p metacognitive-gate
+          -p proof-scheme-router
+          -p receipt-anchor
+          -p xclock-heartbeat-supervisor
+          --all-targets -- -D warnings
+
+      - name: Build CosmWasm verifier contracts for wasm32-unknown-unknown
+        env:
+          RUSTFLAGS: "-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp"
+        run: >
+          cargo build --locked --profile wasm-release --target wasm32-unknown-unknown --lib
+          -p bn254-groth16-verifier
+          -p metacognitive-gate
+          -p proof-scheme-router
+          -p receipt-anchor
+          -p xclock-heartbeat-supervisor
+
+  verifier-parity-gate:
+    name: Unified EVM + CosmWasm Verifier Parity Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs:
+      - evm-verifiers
+      - cosmwasm-verifiers
+    steps:
+      - name: Confirm cross-stack verifier parity passed
+        run: echo "EVM and CosmWasm verifier parity gate passed."

@@ -33,7 +33,8 @@ pub(crate) async fn run_migrations_if_privileged(pool: &PgPool) -> Result<(), St
                  AND to_regclass('ask_custody_batches') IS NOT NULL \
                  AND to_regclass('ask_custody_receipts') IS NOT NULL \
                  AND to_regclass('ask_kafka_quarantine') IS NOT NULL \
-                 AND to_regprocedure('ask_assert_tenant()') IS NOT NULL) \
+                 AND to_regprocedure('ask_assert_tenant()') IS NOT NULL \
+                 AND to_regprocedure('ask_quarantine_count()') IS NOT NULL) \
          FROM pg_roles WHERE rolname = current_user",
     )
     .fetch_one(pool)

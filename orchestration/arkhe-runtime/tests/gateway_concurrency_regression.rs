@@ -28,9 +28,7 @@ use arkhe_runtime::governed_gateway::{
     build_mounted_router, ActivatePolicyRequest, GovernedExecuteRequest, GovernedMountConfig,
     GovernedSigningKeysConfig, GovernedTrustStoreConfig, KillSwitchToggleRequest, TrustAnchorEntry,
 };
-use arkhe_runtime::solana_swap_gateway::{
-    router as solana_swap_router, SolanaSwapGatewayState,
-};
+use arkhe_runtime::solana_swap_gateway::{router as solana_swap_router, SolanaSwapGatewayState};
 use arkhe_verify_core::rfc9421::{
     base64_encode, format_content_digest, sign_0x_http_response, HttpRequestEvidence,
     HttpResponseEvidence,
@@ -72,10 +70,8 @@ impl TestTempDir {
     fn new(prefix: &str) -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "arkhe-gw-conc-{prefix}-{}-{n}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("arkhe-gw-conc-{prefix}-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self { path: dir }
     }

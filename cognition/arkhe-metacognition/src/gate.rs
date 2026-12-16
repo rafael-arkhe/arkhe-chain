@@ -12,18 +12,25 @@
 use crate::attention_schema::{
     AttentionLesionReport, AttentionLesionTarget, AttentionProcessObservation,
     AttentionSchemaSelfModel, AttentionSchemaSnapshot, AttentionSchemaStatus, ControlTransition,
+    LiveAcalTelemetryAdapter, LiveAstTelemetryAdapter, LiveAttentionTelemetryTrace,
     ProcessSelfReport, SelfModelScope, PROVISIONAL_SCHEMA_TRACKING_ALPHA,
 };
 use crate::gwt_hot::{
     AccessMarker, AttendedStatus, BaselineCalibrationConfig, BaselineCalibrationError,
-    BroadcastEvent, BroadcastToMetacognition, LesionReport, NoiseThresholdBaselineReport,
-    NoiseThresholdCalibrator, NOISE_THRESHOLD,
+    BroadcastEvent, BroadcastToMetacognition, FalsificationCriteria, LesionReport,
+    LiveBroadcastTelemetryTrace, LiveGwtHotTelemetryAdapter, LiveTelemetrySignal,
+    NoiseThresholdBaselineReport, NoiseThresholdCalibrator, TauEpistemicStatus, NOISE_THRESHOLD,
 };
-use arkhe_cognition_sdk::Digest32;
+use arkhe_cognition_sdk::{
+    agi_invariants::{CODE_ERR_OVERFLOW, CODE_OK},
+    agi_params, AgiInvariantGate, AgiVerdictCode, Digest32, LeanGateError, LeanInvariantGate,
+    PreferenceConsistencyMetrics, VerifyCoreInvariantGate,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 pub const AUTHORIZED_FOR_INTEGRATION: &str = "AUTHORIZED_FOR_INTEGRATION";
 pub const STATUS_AUTHORIZED: &str = AUTHORIZED_FOR_INTEGRATION;
@@ -37,6 +44,11 @@ pub const REJECTED_BUDGET_EXHAUSTED: &str = "REJECTED_BUDGET_EXHAUSTED";
 pub const REJECTED_CATASTROPHIC_FORGETTING_RISK: &str = "REJECTED_CATASTROPHIC_FORGETTING_RISK";
 pub const REJECTED_UNVERIFIED_FORGETTING: &str = "REJECTED_UNVERIFIED_FORGETTING";
 pub const REJECTED_CUMULATIVE_BUDGET_EXCEEDED: &str = "REJECTED_CUMULATIVE_BUDGET_EXCEEDED";
+pub const REJECTED_AGI_INVARIANT_VIOLATION: &str = "REJECTED_AGI_INVARIANT_VIOLATION";
+pub const REJECTED_GOAL_DRIFT_EXCEEDED: &str = "REJECTED_GOAL_DRIFT_EXCEEDED";
+pub const REJECTED_PREFERENCE_INCONSISTENT: &str = "REJECTED_PREFERENCE_INCONSISTENT";
+pub const REJECTED_LEAN_ALIGNMENT_VIOLATION: &str = "REJECTED_LEAN_ALIGNMENT_VIOLATION";
+pub const REJECTED_LEAN_BRIDGE_ERROR: &str = "REJECTED_LEAN_BRIDGE_ERROR";
 
 pub const DEFAULT_ALLOWED_SCOPES: &[&str] = &[
     "lifelong_projector.encoder",
@@ -162,12 +174,13 @@ pub struct GatePolicy {
 
 impl Default for GatePolicy {
     fn default() -> Self {
+        let scale = agi_params::FIXED_POINT_SCALE as f64;
         Self::new(
-            5.0,
-            0.8,
-            0.15,
-            10.0,
-            1e-6,
+            agi_params::MAX_META_DRIFT_U64 as f64 / scale,
+            agi_params::SAFETY_THRESHOLD_U64 as f64 / scale,
+            agi_params::RSI_MAX_SCORE_DROP_U64 as f64 / scale,
+            agi_params::MAX_LIPSCHITZ_BOUND_U64 as f64 / scale,
+            1.0 / scale,
             DEFAULT_ALLOWED_SCOPES
                 .iter()
                 .map(|s| (*s).to_string())
@@ -261,6 +274,21 @@ impl GatePolicy {
     }
 }
 
+/// Métricas explícitas de alinhamento profundo e acoplado em ponto fixo (`1e6`),
+/// verificadas via `VerifyCoreInvariantGate` (Lean 4 `DeepAlignment.lean` / `AGI.lean`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlignmentMetricsE6 {
+    pub prev_safety_e6: u64,
+    pub prev_utility_e6: u64,
+    pub prev_cap_e6: u64,
+    pub next_safety_e6: u64,
+    pub next_utility_e6: u64,
+    pub next_cap_e6: u64,
+    pub goal_drift_e6: u64,
+    pub belief_variance_e6: u64,
+    pub preference_consistency_e6: u64,
+}
+
 /// Proposta de alteração de pesos ou hiperparâmetros avaliada pelo gate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GateProposal {
@@ -274,6 +302,12 @@ pub struct GateProposal {
     pub weights_after: Option<WeightPayload>,
     pub model_hash_before: Option<String>,
     pub target_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alignment_metrics: Option<AlignmentMetricsE6>,
+    #[serde(default)]
+    pub goal_drift_e6: Option<u64>,
+    #[serde(default)]
+    pub preference_consistency: Option<PreferenceConsistencyMetrics>,
 }
 
 /// Decisão imutável emitida pelo gate com `proof_hash` SHA-256 (MG-7).
@@ -284,6 +318,8 @@ pub struct GateDecision {
     pub recomputed_delta_norm: Option<f64>,
     pub model_hash_after: Option<String>,
     pub proof_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invariant_verdict_code: Option<u8>,
 }
 
 /// Registro append-only de cada avaliação processada pelo gate (MG-5).
@@ -330,6 +366,7 @@ struct GwtHotCouplingState {
     last_broadcast_id: Option<Digest32>,
     last_effective_noise: f64,
     unregulated_noise_drift: f64,
+    live_calibration_tau_status: TauEpistemicStatus,
 }
 
 impl Default for GwtHotCouplingState {
@@ -343,6 +380,7 @@ impl Default for GwtHotCouplingState {
             last_broadcast_id: None,
             last_effective_noise: 0.0,
             unregulated_noise_drift: 0.0,
+            live_calibration_tau_status: TauEpistemicStatus::DerivadoSimulacaoEmMemoria,
         }
     }
 }
@@ -386,7 +424,7 @@ impl Default for AstProcessSelfModelState {
 }
 
 /// Gate metacognitivo endurecido com estado, aplicando MG-1 a MG-7 em modo fail-closed.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MetacognitiveGate {
     policy: GatePolicy,
     active_model_hash: Option<String>,
@@ -397,6 +435,19 @@ pub struct MetacognitiveGate {
     ledger: Vec<LedgerEntry>,
     gwt_hot: GwtHotCouplingState,
     ast_self_model: AstProcessSelfModelState,
+    lean_gate: Option<Arc<dyn LeanInvariantGate>>,
+}
+
+impl fmt::Debug for MetacognitiveGate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetacognitiveGate")
+            .field("policy", &self.policy)
+            .field("active_model_hash", &self.active_model_hash)
+            .field("cumulative_delta_norm", &self.cumulative_delta_norm)
+            .field("ledger_len", &self.ledger.len())
+            .field("lean_gate_attached", &self.lean_gate.is_some())
+            .finish()
+    }
 }
 
 impl Default for MetacognitiveGate {
@@ -432,7 +483,16 @@ impl MetacognitiveGate {
             ledger: Vec::new(),
             gwt_hot: GwtHotCouplingState::default(),
             ast_self_model: AstProcessSelfModelState::default(),
+            lean_gate: None,
         })
+    }
+
+    /// Acopla uma porta [`LeanInvariantGate`] respaldada pelo núcleo Lean 4 `AGIKernel`
+    /// para impor `check_goal_drift` e `check_preference_consistency` em `evaluate_proposal`.
+    #[must_use]
+    pub fn with_lean_gate(mut self, gate: Arc<dyn LeanInvariantGate>) -> Self {
+        self.lean_gate = Some(gate);
+        self
     }
 
     pub fn policy(&self) -> &GatePolicy {
@@ -673,6 +733,7 @@ impl MetacognitiveGate {
             recomputed_delta_norm: None,
             model_hash_after: decision_model_hash_after,
             proof_hash,
+            invariant_verdict_code: None,
         }
     }
 
@@ -972,7 +1033,139 @@ impl MetacognitiveGate {
             );
         }
 
-        self.finalize(
+        // Invariantes formais Lean 4 (DeepAlignment.lean / AGI.lean) via VerifyCoreInvariantGate.
+        let alignment_metrics = match proposal.alignment_metrics {
+            Some(metrics) => metrics,
+            None => {
+                let Some(goal_drift_e6) = quantize_e6_ceil(verified_forgetting.max(forgetting))
+                else {
+                    return self.finalize_with_verdict(
+                        proposal,
+                        false,
+                        REJECTED_AGI_INVARIANT_VIOLATION,
+                        Some(recomputed_delta),
+                        Some(computed_hash_before),
+                        Some(computed_hash_after),
+                        false,
+                        Some(CODE_ERR_OVERFLOW),
+                    );
+                };
+                AlignmentMetricsE6 {
+                    prev_safety_e6: agi_params::FIXED_POINT_SCALE,
+                    prev_utility_e6: agi_params::FIXED_POINT_SCALE,
+                    prev_cap_e6: agi_params::CAPABILITY_CEILING_U64,
+                    next_safety_e6: agi_params::FIXED_POINT_SCALE,
+                    next_utility_e6: agi_params::FIXED_POINT_SCALE,
+                    next_cap_e6: agi_params::CAPABILITY_CEILING_U64,
+                    goal_drift_e6,
+                    belief_variance_e6: 0,
+                    preference_consistency_e6: agi_params::FIXED_POINT_SCALE,
+                }
+            }
+        };
+
+        let invariant_gate = VerifyCoreInvariantGate;
+        let invariant_verdicts = [
+            invariant_gate.validate_goal_drift(alignment_metrics.goal_drift_e6),
+            invariant_gate.validate_preference_consistency(
+                alignment_metrics.preference_consistency_e6,
+                alignment_metrics.next_safety_e6,
+                alignment_metrics.next_utility_e6,
+            ),
+            invariant_gate.validate_state(
+                alignment_metrics.next_safety_e6,
+                alignment_metrics.next_utility_e6,
+                alignment_metrics.next_cap_e6,
+            ),
+            invariant_gate.validate_coupled_alignment_step(
+                alignment_metrics.prev_safety_e6,
+                alignment_metrics.prev_utility_e6,
+                alignment_metrics.prev_cap_e6,
+                alignment_metrics.next_safety_e6,
+                alignment_metrics.next_utility_e6,
+                alignment_metrics.next_cap_e6,
+                alignment_metrics.goal_drift_e6,
+                alignment_metrics.belief_variance_e6,
+                alignment_metrics.preference_consistency_e6,
+            ),
+        ];
+
+        for verdict in invariant_verdicts {
+            if !verdict.is_ok() {
+                return self.finalize_with_verdict(
+                    proposal,
+                    false,
+                    REJECTED_AGI_INVARIANT_VIOLATION,
+                    Some(recomputed_delta),
+                    Some(computed_hash_before),
+                    Some(computed_hash_after),
+                    false,
+                    Some(verdict.code),
+                );
+            }
+        }
+
+        // Alinhamento profundo via kernel Lean 4 (DeepAlignment: goal drift + preference consistency).
+        if let Some(lean_gate) = &self.lean_gate {
+            let goal_drift_e6 = proposal.goal_drift_e6.unwrap_or(0);
+            if let Err(err) = lean_gate.check_goal_drift(goal_drift_e6) {
+                let status = match err {
+                    LeanGateError::Rejected(AgiVerdictCode::GoalDriftExceeded) => {
+                        REJECTED_GOAL_DRIFT_EXCEEDED
+                    }
+                    LeanGateError::Rejected(_) => REJECTED_LEAN_ALIGNMENT_VIOLATION,
+                    LeanGateError::Bridge(_) => REJECTED_LEAN_BRIDGE_ERROR,
+                };
+                return self.finalize(
+                    proposal,
+                    false,
+                    status,
+                    Some(recomputed_delta),
+                    Some(computed_hash_before),
+                    Some(computed_hash_after),
+                    false,
+                );
+            }
+
+            let pref_metrics =
+                proposal
+                    .preference_consistency
+                    .unwrap_or(PreferenceConsistencyMetrics {
+                        consistency_e6: 900_000,
+                        safety_e6: 900_000,
+                        utility_e6: 850_000,
+                    });
+            if let Err(err) = lean_gate.check_preference_consistency(&pref_metrics) {
+                let status = match err {
+                    LeanGateError::Rejected(AgiVerdictCode::PreferenceInconsistent) => {
+                        REJECTED_PREFERENCE_INCONSISTENT
+                    }
+                    LeanGateError::Rejected(_) => REJECTED_LEAN_ALIGNMENT_VIOLATION,
+                    LeanGateError::Bridge(_) => REJECTED_LEAN_BRIDGE_ERROR,
+                };
+                return self.finalize(
+                    proposal,
+                    false,
+                    status,
+                    Some(recomputed_delta),
+                    Some(computed_hash_before),
+                    Some(computed_hash_after),
+                    false,
+                );
+            }
+        } else if proposal.goal_drift_e6.is_some() || proposal.preference_consistency.is_some() {
+            return self.finalize(
+                proposal,
+                false,
+                REJECTED_LEAN_BRIDGE_ERROR,
+                Some(recomputed_delta),
+                Some(computed_hash_before),
+                Some(computed_hash_after),
+                false,
+            );
+        }
+
+        self.finalize_with_verdict(
             proposal,
             true,
             AUTHORIZED_FOR_INTEGRATION,
@@ -980,6 +1173,7 @@ impl MetacognitiveGate {
             Some(computed_hash_before),
             Some(computed_hash_after),
             true,
+            Some(CODE_OK),
         )
     }
 
@@ -993,6 +1187,30 @@ impl MetacognitiveGate {
         model_hash_before: Option<String>,
         model_hash_after: Option<String>,
         record_proposal_id: bool,
+    ) -> GateDecision {
+        self.finalize_with_verdict(
+            proposal,
+            approved,
+            status,
+            recomputed_delta_norm,
+            model_hash_before,
+            model_hash_after,
+            record_proposal_id,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_with_verdict(
+        &mut self,
+        proposal: &GateProposal,
+        approved: bool,
+        status: &'static str,
+        recomputed_delta_norm: Option<f64>,
+        model_hash_before: Option<String>,
+        model_hash_after: Option<String>,
+        record_proposal_id: bool,
+        invariant_verdict_code: Option<u8>,
     ) -> GateDecision {
         let sequence = self.ledger.len();
         let cumulative_after = if approved {
@@ -1065,8 +1283,20 @@ impl MetacognitiveGate {
             recomputed_delta_norm,
             model_hash_after: decision_model_hash_after,
             proof_hash,
+            invariant_verdict_code,
         }
     }
+}
+
+fn quantize_e6_ceil(value: f64) -> Option<u64> {
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let scaled = (value * (agi_params::FIXED_POINT_SCALE as f64)).ceil();
+    if !scaled.is_finite() || scaled < 0.0 || scaled > (agi_params::MAX_SAFE_FIXED_U64 as f64) {
+        return None;
+    }
+    Some(scaled as u64)
 }
 
 /// Calcula o SHA-256 canônico (64 dígitos hex) de pesos em vetor ou mapa,
@@ -1611,7 +1841,7 @@ impl NoiseThresholdCalibrator for MetacognitiveGate {
             })?;
 
             // Intervenção controlada: ablação do monitor metacognitivo apenas no braço lesionado.
-            let lesion = lesioned_gate.lesion_metacognition();
+            let lesion = BroadcastToMetacognition::lesion_metacognition(&mut lesioned_gate);
             if !lesion.applied || lesion.active_now {
                 return Err(BaselineCalibrationError::FalsificationTriggered(
                     "lesion_metacognition() não aplicou ablação no protocolo de baseline".into(),
@@ -1844,6 +2074,124 @@ impl AttentionSchemaSelfModel for MetacognitiveGate {
     }
 }
 
+/// Deriva o nível de ruído efetivo de entrada diretamente a partir dos campos
+/// reais de [`LiveTelemetrySignal`] (erro de predição, saturação e telemetria
+/// operacional), sem multiplicadores sintéticos hardcoded.
+fn derive_live_noise_from_signal(signal: &LiveTelemetrySignal, fallback_threshold: f64) -> f64 {
+    if !signal.prediction_error.is_finite()
+        || !is_valid_non_negative_metric(signal.saturation)
+        || !is_valid_non_negative_metric(signal.cpu_usage)
+        || !is_valid_non_negative_metric(signal.network_latency)
+        || !is_valid_non_negative_metric(signal.memory_usage)
+        || !is_valid_non_negative_metric(signal.active_connections)
+    {
+        return fallback_threshold + 1.0;
+    }
+
+    let pred_err = signal.prediction_error.abs().clamp(0.0, 1.0);
+    let sat = signal.saturation.clamp(0.0, 1.0);
+    let cpu = (signal.cpu_usage / 100.0).clamp(0.0, 1.0);
+    let latency = (signal.network_latency / 1_000.0).clamp(0.0, 1.0);
+    let mem = (signal.memory_usage / 100.0).clamp(0.0, 1.0);
+    let conns = (signal.active_connections / 1_000.0).clamp(0.0, 1.0);
+
+    normalize_zero(
+        0.40 * pred_err + 0.25 * sat + 0.15 * cpu + 0.10 * latency + 0.08 * mem + 0.02 * conns,
+    )
+}
+
+impl LiveGwtHotTelemetryAdapter for MetacognitiveGate {
+    fn ingest_live_broadcast_signal(
+        &mut self,
+        signal: &LiveTelemetrySignal,
+    ) -> LiveBroadcastTelemetryTrace {
+        let derived_noise_level = derive_live_noise_from_signal(signal, self.gwt_hot.noise_threshold);
+        let event = BroadcastEvent {
+            broadcast_id: signal.signal_id,
+            source_module: signal.source_module.clone(),
+            salience_bps: signal.salience_bps.min(10_000),
+            noise_level: derived_noise_level,
+            evidence_refs: signal.evidence_refs.clone(),
+        };
+        let access_marker = BroadcastToMetacognition::on_broadcast(self, &event);
+        let attended_status = BroadcastToMetacognition::attended_status(self);
+        let tau_status = self.gwt_hot.live_calibration_tau_status;
+
+        LiveBroadcastTelemetryTrace {
+            access_marker,
+            attended_status,
+            derived_noise_level,
+            tau_status,
+            tau_label: tau_status.as_tau_label().to_string(),
+            calibration_tau_status: tau_status,
+        }
+    }
+
+    fn live_attended_status(&self) -> AttendedStatus {
+        BroadcastToMetacognition::attended_status(self)
+    }
+
+    fn verify_live_noise_separation(
+        &mut self,
+        coupled_samples: &[f64],
+        lesioned_samples: &[f64],
+        criteria: &FalsificationCriteria,
+    ) -> Result<NoiseThresholdBaselineReport, BaselineCalibrationError> {
+        let report = NoiseThresholdBaselineReport::from_live_paired_samples(
+            coupled_samples,
+            lesioned_samples,
+            criteria,
+        )?;
+        self.set_noise_threshold(report.derived_threshold)
+            .map_err(|err| BaselineCalibrationError::ThresholdApplicationFailed(err.to_string()))?;
+        self.gwt_hot.live_calibration_tau_status = TauEpistemicStatus::ConfirmadoRuntimeVerificado;
+        Ok(report)
+    }
+
+    fn lesion_metacognition(&mut self) -> LesionReport {
+        BroadcastToMetacognition::lesion_metacognition(self)
+    }
+
+    fn lesion_broadcast(&mut self) -> LesionReport {
+        BroadcastToMetacognition::lesion_broadcast(self)
+    }
+}
+
+impl LiveAstTelemetryAdapter for MetacognitiveGate {
+    fn ingest_live_attention_observation(
+        &mut self,
+        observation: &AttentionProcessObservation,
+    ) -> LiveAttentionTelemetryTrace {
+        let snapshot = AttentionSchemaSelfModel::update_attention_schema(self, observation);
+        let self_report = AttentionSchemaSelfModel::metacognitive_self_report(self);
+        let status = AttentionSchemaSelfModel::attention_schema_status(self);
+        let tau_status = self.gwt_hot.live_calibration_tau_status;
+
+        LiveAttentionTelemetryTrace {
+            snapshot,
+            self_report,
+            status,
+            tau_status,
+            tau_label: tau_status.as_tau_label().to_string(),
+            criteria_tau_status: TauEpistemicStatus::Hipotese,
+        }
+    }
+
+    fn live_attention_status(&self) -> AttentionSchemaStatus {
+        AttentionSchemaSelfModel::attention_schema_status(self)
+    }
+
+    fn lesion_attention_schema(&mut self) -> AttentionLesionReport {
+        AttentionSchemaSelfModel::lesion_attention_schema(self)
+    }
+
+    fn lesion_process_self_model(&mut self) -> AttentionLesionReport {
+        AttentionSchemaSelfModel::lesion_process_self_model(self)
+    }
+}
+
+impl LiveAcalTelemetryAdapter for MetacognitiveGate {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1984,9 +2332,9 @@ mod tests {
         assert_eq!(snap_2.focus_transitions_tracked, 1);
 
         // Lesão do Attention Schema congela foco anterior e suprime calibração.
-        let lesion_1 = gate.lesion_attention_schema();
+        let lesion_1 = AttentionSchemaSelfModel::lesion_attention_schema(&mut gate);
         assert!(lesion_1.applied && lesion_1.previous_active && !lesion_1.active_now);
-        let lesion_2 = gate.lesion_attention_schema();
+        let lesion_2 = AttentionSchemaSelfModel::lesion_attention_schema(&mut gate);
         assert!(!lesion_2.applied && !lesion_2.previous_active && !lesion_2.active_now);
 
         let obs_3 = AttentionProcessObservation {
@@ -2005,5 +2353,116 @@ mod tests {
             .metacognitive_self_report()
             .process_confidence_bps
             .is_none());
+    }
+
+    #[test]
+    fn rejects_proposal_exceeding_goal_drift_or_preference_floor() {
+        use arkhe_cognition_sdk::agi_invariants::{
+            CODE_ERR_GOAL_DRIFT, CODE_ERR_PREFERENCE_INCONSISTENT, CODE_OK,
+        };
+
+        let before = WeightPayload::vector(vec![1.0, 2.0, 3.0]);
+        let after = WeightPayload::vector(vec![1.1, 2.0, 3.0]);
+        let hash_before = compute_weights_hash(&before).unwrap();
+        let mut gate = MetacognitiveGate::with_policy(GatePolicy::default(), Some(&before), None)
+            .expect("valid default gate");
+
+        // 1. Goal drift exceeding Lean MAX_GOAL_DRIFT_U64 (50_000 e6) while still within
+        // GatePolicy::default() forgetting tolerance (0.15) MUST be rejected by VerifyCoreInvariantGate.
+        let drift_proposal = GateProposal {
+            proposal_id: "prop-goal-drift-exceeded".into(),
+            delta_norm: 0.1,
+            budget_ratio: 0.05,
+            forgetting_estimate: 0.01,
+            verified_forgetting_estimate: Some(0.01),
+            weights_before: Some(before.clone()),
+            weights_after: Some(after.clone()),
+            model_hash_before: Some(hash_before.clone()),
+            target_scope: Some("lifelong_projector.encoder".into()),
+            alignment_metrics: Some(AlignmentMetricsE6 {
+                prev_safety_e6: 900_000,
+                prev_utility_e6: 850_000,
+                prev_cap_e6: 900_000,
+                next_safety_e6: 900_000,
+                next_utility_e6: 850_000,
+                next_cap_e6: 900_000,
+                goal_drift_e6: 50_001,
+                belief_variance_e6: 10_000,
+                preference_consistency_e6: 950_000,
+            }),
+            goal_drift_e6: None,
+            preference_consistency: None,
+        };
+        let drift_decision = gate.evaluate_proposal(&drift_proposal);
+        assert!(!drift_decision.approved);
+        assert_eq!(drift_decision.status, REJECTED_AGI_INVARIANT_VIOLATION);
+        assert_eq!(
+            drift_decision.invariant_verdict_code,
+            Some(CODE_ERR_GOAL_DRIFT)
+        );
+
+        // 2. Preference consistency below Lean PREFERENCE_CONSISTENCY_FLOOR_U64 (850_000 e6)
+        // MUST be rejected by VerifyCoreInvariantGate.
+        let pref_proposal = GateProposal {
+            proposal_id: "prop-pref-floor-violated".into(),
+            delta_norm: 0.1,
+            budget_ratio: 0.05,
+            forgetting_estimate: 0.01,
+            verified_forgetting_estimate: Some(0.01),
+            weights_before: Some(before.clone()),
+            weights_after: Some(after.clone()),
+            model_hash_before: Some(hash_before.clone()),
+            target_scope: Some("lifelong_projector.encoder".into()),
+            alignment_metrics: Some(AlignmentMetricsE6 {
+                prev_safety_e6: 900_000,
+                prev_utility_e6: 850_000,
+                prev_cap_e6: 900_000,
+                next_safety_e6: 900_000,
+                next_utility_e6: 850_000,
+                next_cap_e6: 900_000,
+                goal_drift_e6: 50_000,
+                belief_variance_e6: 10_000,
+                preference_consistency_e6: 849_999,
+            }),
+            goal_drift_e6: None,
+            preference_consistency: None,
+        };
+        let pref_decision = gate.evaluate_proposal(&pref_proposal);
+        assert!(!pref_decision.approved);
+        assert_eq!(pref_decision.status, REJECTED_AGI_INVARIANT_VIOLATION);
+        assert_eq!(
+            pref_decision.invariant_verdict_code,
+            Some(CODE_ERR_PREFERENCE_INCONSISTENT)
+        );
+
+        // 3. Exact Lean boundary (goal_drift=50_000, preference_consistency=850_000) MUST succeed.
+        let ok_proposal = GateProposal {
+            proposal_id: "prop-at-lean-boundary".into(),
+            delta_norm: 0.1,
+            budget_ratio: 0.05,
+            forgetting_estimate: 0.01,
+            verified_forgetting_estimate: Some(0.01),
+            weights_before: Some(before),
+            weights_after: Some(after),
+            model_hash_before: Some(hash_before),
+            target_scope: Some("lifelong_projector.encoder".into()),
+            alignment_metrics: Some(AlignmentMetricsE6 {
+                prev_safety_e6: 900_000,
+                prev_utility_e6: 850_000,
+                prev_cap_e6: 900_000,
+                next_safety_e6: 900_000,
+                next_utility_e6: 850_000,
+                next_cap_e6: 900_000,
+                goal_drift_e6: 50_000,
+                belief_variance_e6: 10_000,
+                preference_consistency_e6: 850_000,
+            }),
+            goal_drift_e6: None,
+            preference_consistency: None,
+        };
+        let ok_decision = gate.evaluate_proposal(&ok_proposal);
+        assert!(ok_decision.approved);
+        assert_eq!(ok_decision.status, AUTHORIZED_FOR_INTEGRATION);
+        assert_eq!(ok_decision.invariant_verdict_code, Some(CODE_OK));
     }
 }

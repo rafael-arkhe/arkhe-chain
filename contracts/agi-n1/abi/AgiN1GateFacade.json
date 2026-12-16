@@ -948,6 +948,136 @@
       "inputs": [
         {
           "internalType": "bytes32",
+          "name": "receiptHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "getSealedReceipt",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "proposalHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "modelId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "string",
+              "name": "modelName",
+              "type": "string"
+            },
+            {
+              "internalType": "string",
+              "name": "modelVersion",
+              "type": "string"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "policyId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "string",
+              "name": "policyVersion",
+              "type": "string"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "contextHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint16",
+              "name": "evidenceCoverage",
+              "type": "uint16"
+            },
+            {
+              "internalType": "uint16",
+              "name": "riskScore",
+              "type": "uint16"
+            },
+            {
+              "internalType": "bool",
+              "name": "safetyApproved",
+              "type": "bool"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "safetyReasonCode",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "safetyVetoHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "decisionCode",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "receiptHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "consentScope",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "piiCommitment",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "regulatoryTrailHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "pinnedModelId",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct AgiN1GateFacade.SealedReceipt",
+          "name": "",
+          "type": "tuple"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "receiptHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "isReceiptSealed",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
           "name": "",
           "type": "bytes32"
         }
@@ -1347,7 +1477,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "34d27789f095290c1944cddc9e9457acc53fff4c47f5eac6d8ee90d51143d9b6",
+  "abi_sha256": "eaf903f4112d83febeaf7319a2afe5758c45dad1cc3731e5ed2d37a7603a6509",
   "contract": "AgiN1GateFacade",
   "evm_version": "cancun",
   "schema_version": "agi-n1-abi-v1",

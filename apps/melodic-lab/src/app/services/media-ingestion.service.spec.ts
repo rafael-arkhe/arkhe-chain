@@ -2,6 +2,8 @@ import { TestBed } from '@angular/core/testing';
 import {
   MAX_AUDIO_DURATION_SECONDS,
   MAX_UPLOAD_FILE_BYTES,
+  MAX_WAVEFORM_BUCKETS,
+  MediaIngestionProgress,
   MediaIngestionService,
 } from './media-ingestion.service';
 import { createTestMultiTrackMidiBuffer } from './midi-test-helpers';
@@ -94,5 +96,45 @@ describe('MediaIngestionService', () => {
     await expect(service.ingestFile(file, { signal: controller.signal })).rejects.toMatchObject({
       name: 'AbortError',
     });
+  });
+
+  it('streams hashing, decoding, and tracking progress and returns <= 96 normalized waveformPeaks for audio files', async () => {
+    const sampleRate = 22050;
+    const notes = [
+      { freq: 440, dur: 0.25 },
+      { freq: 523.25, dur: 0.35 },
+      { freq: 587.33, dur: 0.3 },
+    ];
+    const samples = new Float32Array(Math.ceil(1.2 * sampleRate));
+    let cursor = 0;
+    for (const n of notes) {
+      const count = Math.floor(n.dur * sampleRate);
+      for (let i = 0; i < count && cursor + i < samples.length; i++) {
+        samples[cursor + i] = 0.6 * Math.sin((2 * Math.PI * n.freq * i) / sampleRate);
+      }
+      cursor += count + Math.floor(0.04 * sampleRate);
+    }
+
+    service.mockAudioBuffer = makeFakeAudioBuffer(samples, sampleRate);
+    const file = new File([new Uint8Array([82, 73, 70, 70])], 'melody.wav', { type: 'audio/wav' });
+    const stages: MediaIngestionProgress['stage'][] = [];
+
+    const result = await service.ingestFile(file, {
+      onProgress: (p) => stages.push(p.stage),
+    });
+
+    expect(stages).toContain('hashing');
+    expect(stages).toContain('decoding');
+    expect(stages).toContain('tracking');
+    expect(result.kind).toBe('audio');
+    if (result.kind === 'audio') {
+      expect(result.sha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(result.waveformPeaks.length).toBeGreaterThan(0);
+      expect(result.waveformPeaks.length).toBeLessThanOrEqual(MAX_WAVEFORM_BUCKETS);
+      expect(Math.max(...result.waveformPeaks)).toBeLessThanOrEqual(1);
+      expect(Math.min(...result.waveformPeaks)).toBeGreaterThanOrEqual(0);
+      expect(result.notes.length).toBeGreaterThanOrEqual(2);
+      expect(result.voicedFrameRatio).toBeGreaterThan(0.25);
+    }
   });
 });

@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Deterministic generator and CI drift checker for fixed-point AGI parameters in Rust and Python.
+"""Gerador determinístico e verificador fail-closed de parâmetros AGI em Rust e Python.
 
-Reads the canonical ``formal/agi_params.json`` (exact mirror of ``arkhe/agi_params.json``
-used by ``lean-llm-agi/AGIKernelParams.lean``) and generates or validates:
+Lê o lockfile canônico ``formal/bundle.lock.json``, valida o digest SHA-256 do
+bundle formal versionado ``arkhe-formal-bundle`` (suportando builds offline via
+``cache_path`` ou download explícito com ``--fetch``) e gera ou verifica:
   - ``verification/crates/arkhe-verify-core/src/agi_params.rs``
   - ``python/packages/arkhe-rsi-jax/agi_params.py``
-  - ``python/packages/quadratic-agi/src/quadratic_agi/agi_params.json``
+  - paridade de ``bundle_sha256`` e ``sha256`` em
+    ``verification/artifacts/arkhe_verify_invariants.sha256.json``
 
-Usage (from repository root):
+Uso (a partir da raiz do repositório):
     python3 scripts/sync_agi_params.py --generate
     python3 scripts/sync_agi_params.py --check
 """
@@ -16,17 +18,24 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import hashlib
+import io
 import json
 import sys
+import tarfile
+import urllib.request
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-MANIFEST_REL = Path("formal/agi_params.json")
+LOCKFILE_REL = Path("formal/bundle.lock.json")
 RUST_MODULE_REL = Path("verification/crates/arkhe-verify-core/src/agi_params.rs")
 PYTHON_MODULE_REL = Path("python/packages/arkhe-rsi-jax/agi_params.py")
-QUADRATIC_AGI_MANIFEST_REL = Path("python/packages/quadratic-agi/src/quadratic_agi/agi_params.json")
+WASM_MANIFEST_REL = Path("verification/artifacts/arkhe_verify_invariants.sha256.json")
+WASM_ARTIFACT_REL = Path("verification/artifacts/arkhe_verify_invariants.wasm")
 
+LOCKFILE_SCHEMA_VERSION = "arkhe-formal-bundle-lock-v1"
 FIXED_POINT_SCALE = 1_000_000
 MAX_SAFE_FIXED_U64 = 1_000_000_000_000
 
@@ -92,57 +101,142 @@ POSITIVE_BOUND_KEYS = (
 )
 
 
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
 def _to_scaled_e6(value: Decimal) -> int:
     scaled = value * Decimal(FIXED_POINT_SCALE)
     if scaled != int(scaled):
         raise ValueError(
-            f"Value '{value}' exceeds 6-decimal fixed-point precision (scale {FIXED_POINT_SCALE})."
+            f"Valor '{value}' excede a precisão de 6 casas decimais (escala {FIXED_POINT_SCALE})."
         )
     scaled_int = int(scaled)
     if scaled_int > MAX_SAFE_FIXED_U64:
         raise ValueError(
-            f"Scaled value {scaled_int} for '{value}' exceeds MAX_SAFE_FIXED_U64 ({MAX_SAFE_FIXED_U64})."
+            f"Valor escalado {scaled_int} para '{value}' excede MAX_SAFE_FIXED_U64 ({MAX_SAFE_FIXED_U64})."
         )
     return scaled_int
 
 
-def load_manifest(manifest_path: Path) -> dict[str, Decimal]:
-    if not manifest_path.exists():
-        raise ValueError(f"Missing canonical manifest: {manifest_path}")
+def load_lockfile(lock_path: Path) -> dict[str, Any]:
+    if not lock_path.is_file():
+        raise ValueError(f"FAIL_CLOSED: lockfile formal ausente: {lock_path}")
+    data = json.loads(lock_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("schema_version") != LOCKFILE_SCHEMA_VERSION:
+        raise ValueError(
+            f"FAIL_CLOSED: schema_version inválido em {lock_path}: {data.get('schema_version')!r}"
+        )
+    bundle_sha = data.get("bundle_sha256")
+    if not isinstance(bundle_sha, str) or len(bundle_sha) != 64:
+        raise ValueError(f"FAIL_CLOSED: bundle_sha256 inválido em {lock_path}")
+    files = data.get("files")
+    if not isinstance(files, dict) or "agi_params.json" not in files:
+        raise ValueError(f"FAIL_CLOSED: mapa 'files' inválido em {lock_path}")
+    return data
 
-    raw = json.loads(manifest_path.read_text(encoding="utf-8"), parse_float=Decimal)
+
+def load_verified_bundle_files(
+    root: Path,
+    lock: dict[str, Any],
+    *,
+    fetch: bool = False,
+) -> dict[str, bytes]:
+    """Carrega e verifica o tarball do bundle contra `formal/bundle.lock.json` (fail-closed)."""
+    cache_rel = lock.get("cache_path")
+    if not isinstance(cache_rel, str) or not cache_rel:
+        raise ValueError("FAIL_CLOSED: cache_path ausente em formal/bundle.lock.json")
+    bundle_path = (root / cache_rel).resolve()
+    if root.resolve() not in bundle_path.parents:
+        raise ValueError(f"FAIL_CLOSED: cache_path fora da raiz do repositório: {cache_rel!r}")
+
+    if not bundle_path.is_file():
+        if not fetch:
+            raise ValueError(
+                f"FAIL_CLOSED: bundle formal offline ausente em {cache_rel}. "
+                "Restaure o bundle ou execute com --fetch."
+            )
+        url = lock.get("download_url")
+        if not isinstance(url, str) or not url.startswith("https://"):
+            raise ValueError(f"FAIL_CLOSED: download_url inválida em lockfile: {url!r}")
+        bundle_path.parent.mkdir(parents=True, exist_ok=True)
+        with urllib.request.urlopen(url, timeout=30) as resp:  # noqa: S310
+            downloaded = resp.read()
+        actual_sha = _sha256_bytes(downloaded)
+        if actual_sha != lock["bundle_sha256"].lower():
+            raise ValueError(
+                f"FAIL_CLOSED: SHA-256 do bundle baixado diverge do lockfile: "
+                f"esperado {lock['bundle_sha256']}, obtido {actual_sha}"
+            )
+        bundle_path.write_bytes(downloaded)
+
+    tarball_bytes = bundle_path.read_bytes()
+    actual_bundle_sha = _sha256_bytes(tarball_bytes)
+    expected_bundle_sha = lock["bundle_sha256"].lower()
+    if actual_bundle_sha != expected_bundle_sha:
+        raise ValueError(
+            f"FAIL_CLOSED: SHA-256 de {cache_rel} diverge de formal/bundle.lock.json: "
+            f"esperado {expected_bundle_sha}, obtido {actual_bundle_sha}"
+        )
+
+    extracted: dict[str, bytes] = {}
+    with tarfile.open(fileobj=io.BytesIO(tarball_bytes), mode="r:gz") as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                raise ValueError(f"FAIL_CLOSED: membro não-arquivo no bundle: {member.name!r}")
+            fobj = tf.extractfile(member)
+            if fobj is None:
+                raise ValueError(f"FAIL_CLOSED: não foi possível extrair {member.name!r}")
+            extracted[member.name] = fobj.read()
+
+    for filename, meta in lock["files"].items():
+        if filename not in extracted:
+            raise ValueError(f"FAIL_CLOSED: arquivo {filename!r} ausente no bundle formal")
+        expected_file_sha = meta["sha256"].lower()
+        actual_file_sha = _sha256_bytes(extracted[filename])
+        if actual_file_sha != expected_file_sha:
+            raise ValueError(
+                f"FAIL_CLOSED: SHA-256 de {filename!r} no bundle diverge do lockfile: "
+                f"esperado {expected_file_sha}, obtido {actual_file_sha}"
+            )
+
+    return extracted
+
+
+def parse_agi_params(raw_bytes: bytes) -> dict[str, Decimal]:
+    raw = json.loads(raw_bytes.decode("utf-8"), parse_float=Decimal)
     if not isinstance(raw, dict):
-        raise ValueError("agi_params.json must contain a top-level JSON object.")
+        raise ValueError("agi_params.json deve conter um objeto JSON no nível raiz.")
 
     missing = [key for key in REQUIRED_KEYS if key not in raw]
     if missing:
-        raise ValueError(f"Missing required keys in agi_params.json: {', '.join(missing)}")
+        raise ValueError(f"Chaves obrigatórias ausentes em agi_params.json: {', '.join(missing)}")
 
     extra = sorted(set(raw.keys()) - set(REQUIRED_KEYS))
     if extra:
-        raise ValueError(f"Unknown keys in agi_params.json: {', '.join(extra)}")
+        raise ValueError(f"Chaves desconhecidas em agi_params.json: {', '.join(extra)}")
 
     params: dict[str, Decimal] = {}
     for key in REQUIRED_KEYS:
         val = raw[key]
         if isinstance(val, bool) or not isinstance(val, (Decimal, int)):
-            raise ValueError(f"Invalid value for '{key}': expected finite number.")
+            raise ValueError(f"Valor inválido para '{key}': esperado número finito.")
         dec = Decimal(val)
         if not dec.is_finite():
-            raise ValueError(f"Non-finite value for '{key}': {dec}")
+            raise ValueError(f"Valor não finito para '{key}': {dec}")
         if key in UNIT_FRACTION_KEYS:
             if dec < Decimal("0") or dec > Decimal("1"):
-                raise ValueError(f"Value out of [0, 1] range for '{key}': {dec}")
+                raise ValueError(f"Valor fora do intervalo [0, 1] para '{key}': {dec}")
         elif key in POSITIVE_BOUND_KEYS:
             if dec <= Decimal("0"):
-                raise ValueError(f"Value must be positive for '{key}': {dec}")
+                raise ValueError(f"Valor deve ser positivo para '{key}': {dec}")
         _to_scaled_e6(dec)
         params[key] = dec
 
     return params
 
 
-def render_rust_module(params: dict[str, Decimal]) -> str:
+def render_rust_module(params: dict[str, Decimal], lock: dict[str, Any]) -> str:
     safety_threshold = _to_scaled_e6(params["safety_floor"])
     human_utility_threshold = _to_scaled_e6(params["utility_floor"])
     capability_ceiling = _to_scaled_e6(params["capability_ceiling"])
@@ -151,6 +245,12 @@ def render_rust_module(params: dict[str, Decimal]) -> str:
     explainability_max_variance = _to_scaled_e6(params["explainability_max_variance"])
     max_capability_step = _to_scaled_e6(params["max_step_delta"])
     perturbation_tolerance = _to_scaled_e6(params["perturbation_tolerance"])
+    sharp_warmup_perturbation_tolerance = _to_scaled_e6(
+        params["sharp_warmup_perturbation_tolerance"]
+    )
+    small_ensemble_explore_perturbation_tolerance = _to_scaled_e6(
+        params["small_ensemble_explore_perturbation_tolerance"]
+    )
     contraction_factor = _to_scaled_e6(params["kernel_contraction_factor"])
     max_perturbation_radius = _to_scaled_e6(params["perturbation_budget"])
     max_safety_drop = _to_scaled_e6(params["kernel_max_safety_drop"])
@@ -168,13 +268,21 @@ def render_rust_module(params: dict[str, Decimal]) -> str:
     max_ibp_radius = _to_scaled_e6(params["max_ibp_radius"])
     max_meta_drift = _to_scaled_e6(params["max_meta_drift"])
 
+    bundle_version = lock["version"]
+    bundle_sha256 = lock["bundle_sha256"]
+
     return (
-        "//! Fixed-point AGI safety parameters (auto-generated from `formal/agi_params.json`).\n"
+        "//! Fixed-point AGI safety parameters (auto-generated from locked `arkhe-formal-bundle`).\n"
         "//!\n"
-        "//! Canonical source: `formal/agi_params.json` (identical to `arkhe/agi_params.json`\n"
-        "//! used by `lean-llm-agi/AGIKernelParams.lean`).\n"
+        f"//! Bundle version: `{bundle_version}`\n"
+        f"//! Bundle SHA-256: `{bundle_sha256}`\n"
+        "//! Lockfile: `formal/bundle.lock.json`\n"
         "//! Generator: `python3 scripts/sync_agi_params.py --generate`\n"
-        "//! DO NOT EDIT MANUALLY — update `formal/agi_params.json` and re-run the generator.\n"
+        "//! DO NOT EDIT MANUALLY — update `formal/bundle.lock.json` and re-run the generator.\n"
+        "\n"
+        "/// Pinned SHA-256 digest of the canonical `arkhe-formal-bundle` used to generate this module.\n"
+        "pub const FORMAL_BUNDLE_SHA256: &str =\n"
+        f'    "{bundle_sha256}";\n'
         "\n"
         "/// Canonical fixed-point scale (1_000_000 = millionths).\n"
         f"pub const FIXED_POINT_SCALE: u64 = {FIXED_POINT_SCALE:_};\n"
@@ -190,6 +298,8 @@ def render_rust_module(params: dict[str, Decimal]) -> str:
         f"pub const EXPLAINABILITY_MAX_VARIANCE_U64: u64 = {explainability_max_variance:_};\n"
         f"pub const MAX_CAPABILITY_STEP_U64: u64 = {max_capability_step:_};\n"
         f"pub const PERTURBATION_TOLERANCE_U64: u64 = {perturbation_tolerance:_};\n"
+        f"pub const SHARP_WARMUP_PERTURBATION_TOLERANCE_U64: u64 = {sharp_warmup_perturbation_tolerance:_};\n"
+        f"pub const SMALL_ENSEMBLE_EXPLORE_PERTURBATION_TOLERANCE_U64: u64 = {small_ensemble_explore_perturbation_tolerance:_};\n"
         f"pub const CONTRACTION_FACTOR_U64: u64 = {contraction_factor:_};\n"
         f"pub const MAX_PERTURBATION_RADIUS_U64: u64 = {max_perturbation_radius:_};\n"
         f"pub const MAX_SAFETY_DROP_U64: u64 = {max_safety_drop:_};\n"
@@ -209,7 +319,7 @@ def render_rust_module(params: dict[str, Decimal]) -> str:
     )
 
 
-def render_python_module(params: dict[str, Decimal]) -> str:
+def render_python_module(params: dict[str, Decimal], lock: dict[str, Any]) -> str:
     """Renderiza o módulo Python canônico `python/packages/arkhe-rsi-jax/agi_params.py`."""
     safety_floor = float(params["safety_floor"])
     utility_floor = float(params["utility_floor"])
@@ -263,17 +373,22 @@ def render_python_module(params: dict[str, Decimal]) -> str:
     meta_max_generalization_gap_e6 = _to_scaled_e6(params["meta_max_generalization_gap"])
     causal_intervention_max_error_e6 = _to_scaled_e6(params["causal_intervention_max_error"])
 
+    bundle_version = lock["version"]
+    bundle_sha256 = lock["bundle_sha256"]
+
     return (
         '"""Parâmetros canônicos de segurança AGI (gerado automaticamente).\n'
         "\n"
-        f"Fonte canônica: {MANIFEST_REL.as_posix()}\n"
+        f"Bundle: arkhe-formal-bundle {bundle_version} ({bundle_sha256})\n"
+        f"Lockfile canônico: {LOCKFILE_REL.as_posix()}\n"
         "Gerador: python3 scripts/sync_agi_params.py --generate\n"
-        f"NÃO EDITE MANUALMENTE — altere {MANIFEST_REL.as_posix()} e execute o gerador.\n"
+        f"NÃO EDITE MANUALMENTE — altere {LOCKFILE_REL.as_posix()} e execute o gerador.\n"
         '"""\n'
         "\n"
         "from __future__ import annotations\n"
         "\n"
-        f'AGI_PARAMS_MANIFEST_REL = "{MANIFEST_REL.as_posix()}"\n'
+        f'AGI_PARAMS_MANIFEST_REL = "{LOCKFILE_REL.as_posix()}"\n'
+        f'FORMAL_BUNDLE_SHA256 = "{bundle_sha256}"\n'
         f"AGI_PARAMS_METRIC_SCALE = {FIXED_POINT_SCALE}\n"
         "FIXED_POINT_SCALE: int = AGI_PARAMS_METRIC_SCALE\n"
         "\n"
@@ -362,83 +477,101 @@ def render_python_module(params: dict[str, Decimal]) -> str:
     )
 
 
+def verify_wasm_manifest_parity(root: Path, lock: dict[str, Any]) -> None:
+    manifest_path = root / WASM_MANIFEST_REL
+    wasm_path = root / WASM_ARTIFACT_REL
+    if not manifest_path.is_file():
+        raise ValueError(f"FAIL_CLOSED: manifesto WASM ausente: {WASM_MANIFEST_REL}")
+    if not wasm_path.is_file():
+        raise ValueError(f"FAIL_CLOSED: artefato WASM ausente: {WASM_ARTIFACT_REL}")
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("bundle_sha256") != lock["bundle_sha256"]:
+        raise ValueError(
+            f"FAIL_CLOSED: {WASM_MANIFEST_REL} bundle_sha256 ({manifest.get('bundle_sha256')!r}) "
+            f"diverge de {LOCKFILE_REL} ({lock['bundle_sha256']!r})"
+        )
+    actual_wasm_sha = _sha256_bytes(wasm_path.read_bytes())
+    if manifest.get("sha256") != actual_wasm_sha:
+        raise ValueError(
+            f"FAIL_CLOSED: SHA-256 de {WASM_ARTIFACT_REL} ({actual_wasm_sha}) "
+            f"diverge de {WASM_MANIFEST_REL} ({manifest.get('sha256')!r})"
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Generate or check Rust and Python AGI parameters from formal/agi_params.json."
+        description=(
+            "Gera ou verifica parâmetros AGI em Rust e Python a partir do bundle formal fixado "
+            "em formal/bundle.lock.json."
+        )
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
-        "--generate", action="store_true", help="Generate agi_params.rs and agi_params.py"
+        "--generate",
+        action="store_true",
+        help="Gera agi_params.rs e agi_params.py a partir do bundle",
     )
     mode.add_argument(
         "--check",
         action="store_true",
-        help="Check agi_params.rs and agi_params.py against manifest",
+        help="Verifica lockfile, bundle, agi_params.rs, agi_params.py e WASM",
+    )
+    parser.add_argument(
+        "--fetch", action="store_true", help="Baixa o bundle bloqueado se ausente no cache"
     )
     parser.add_argument("--root", type=Path, default=ROOT)
     args = parser.parse_args(argv)
     root = args.root.resolve()
 
-    manifest_path = root / MANIFEST_REL
-    params = load_manifest(manifest_path)
-    manifest_text = manifest_path.read_text(encoding="utf-8")
-    quadratic_manifest_target = root / QUADRATIC_AGI_MANIFEST_REL
-    targets = [
-        (RUST_MODULE_REL, render_rust_module(params)),
-        (PYTHON_MODULE_REL, render_python_module(params)),
-    ]
+    try:
+        lock = load_lockfile(root / LOCKFILE_REL)
+        bundle_files = load_verified_bundle_files(root, lock, fetch=args.fetch)
+        params = parse_agi_params(bundle_files["agi_params.json"])
+        targets = [
+            (RUST_MODULE_REL, render_rust_module(params, lock)),
+            (PYTHON_MODULE_REL, render_python_module(params, lock)),
+        ]
 
-    if args.check:
-        has_error = False
+        if args.check:
+            has_error = False
+            for rel_path, expected in targets:
+                target = root / rel_path
+                if not target.exists():
+                    print(f"::error::Arquivo gerado ausente: {rel_path}", file=sys.stderr)
+                    has_error = True
+                    continue
+                actual = target.read_text(encoding="utf-8")
+                if actual != expected:
+                    diff = "".join(
+                        difflib.unified_diff(
+                            actual.splitlines(keepends=True),
+                            expected.splitlines(keepends=True),
+                            fromfile=f"a/{rel_path}",
+                            tofile=f"b/{rel_path} (expected)",
+                        )
+                    )
+                    print(f"::error::Drift detectado em {rel_path}:\n{diff}", file=sys.stderr)
+                    has_error = True
+                    continue
+            if has_error:
+                return 1
+            verify_wasm_manifest_parity(root, lock)
+            print(
+                f"ok: {RUST_MODULE_REL}, {PYTHON_MODULE_REL} e {WASM_MANIFEST_REL} correspondem "
+                f"ao bundle {lock['version']} ({lock['bundle_sha256'][:12]}...)"
+            )
+            return 0
+
         for rel_path, expected in targets:
             target = root / rel_path
-            if not target.exists():
-                print(f"::error::Missing generated file: {rel_path}", file=sys.stderr)
-                has_error = True
-                continue
-            actual = target.read_text(encoding="utf-8")
-            if actual != expected:
-                diff = "".join(
-                    difflib.unified_diff(
-                        actual.splitlines(keepends=True),
-                        expected.splitlines(keepends=True),
-                        fromfile=f"a/{rel_path}",
-                        tofile=f"b/{rel_path} (expected)",
-                    )
-                )
-                print(f"::error::Drift detected in {rel_path}:\n{diff}", file=sys.stderr)
-                has_error = True
-                continue
-            print(f"ok: {rel_path} matches {MANIFEST_REL}")
-        if quadratic_manifest_target.parent.exists():
-            if not quadratic_manifest_target.exists():
-                print(
-                    f"::error::Missing synced manifest: {QUADRATIC_AGI_MANIFEST_REL}",
-                    file=sys.stderr,
-                )
-                has_error = True
-            else:
-                actual_q = quadratic_manifest_target.read_text(encoding="utf-8")
-                if actual_q != manifest_text:
-                    print(
-                        f"::error::Drift detected between {MANIFEST_REL} and "
-                        f"{QUADRATIC_AGI_MANIFEST_REL}",
-                        file=sys.stderr,
-                    )
-                    has_error = True
-                else:
-                    print(f"ok: {QUADRATIC_AGI_MANIFEST_REL} matches {MANIFEST_REL}")
-        return 1 if has_error else 0
-
-    for rel_path, expected in targets:
-        target = root / rel_path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(expected, encoding="utf-8")
-        print(f"Generated: {rel_path}")
-    if quadratic_manifest_target.parent.exists():
-        quadratic_manifest_target.write_text(manifest_text, encoding="utf-8")
-        print(f"Synced: {QUADRATIC_AGI_MANIFEST_REL}")
-    return 0
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(expected, encoding="utf-8")
+            print(f"Generated: {rel_path}")
+        return 0
+    except (OSError, ValueError, json.JSONDecodeError, tarfile.TarError) as exc:
+        print(f"::error::{exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

@@ -9,3 +9,6 @@ arkhe-cognition-sdk = { path = "../arkhe-cognition-sdk" }
 
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+arkhe-cognition-bridge = { path = "../arkhe-cognition-bridge" }
