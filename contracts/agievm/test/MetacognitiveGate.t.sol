@@ -84,7 +84,7 @@ contract MetacognitiveGateTest {
     function setUp() public {
         ed25519Verifier = new MockStylusEd25519Verifier();
         l2Verifier = new MockL2NormVerifier();
-        initialModelHash = keccak256(l2Verifier.packScalar(0));
+        initialModelHash = l2Verifier.computeWeightsHash(l2Verifier.packScalar(0));
         registry = new ModelRegistry();
 
         modelV1 = new MockChatModel("chatevm-v1", bytes("reply-v1"), keccak256("salt-v1"));
@@ -144,8 +144,8 @@ contract MetacognitiveGateTest {
         bytes32 proposalId,
         bytes32 newModelId,
         address newModelAddr,
-        int256 weightBefore,
-        int256 weightAfter,
+        int64 weightBefore,
+        int64 weightAfter,
         uint256 deltaNorm,
         uint256 budgetRatio,
         uint256 forgettingEstimate
@@ -156,8 +156,8 @@ contract MetacognitiveGateTest {
             proposalId: proposalId,
             newModelId: newModelId,
             newModelAddress: newModelAddr,
-            modelHashBefore: keccak256(wb),
-            modelHashAfter: keccak256(wa),
+            modelHashBefore: l2Verifier.computeWeightsHash(wb),
+            modelHashAfter: l2Verifier.computeWeightsHash(wa),
             deltaNorm: deltaNorm,
             recomputedDeltaNorm: deltaNorm,
             budgetRatio: budgetRatio,

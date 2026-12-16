@@ -93,9 +93,9 @@ contract MetacognitiveGateMandateTest is Test {
         weightsV0 = l2Verifier.packScalar(0);
         weightsV1 = l2Verifier.packScalar(1_000_000);
         weightsV2 = l2Verifier.packScalar(2_000_000);
-        initialHash = keccak256(weightsV0);
-        hashV1 = keccak256(weightsV1);
-        hashV2 = keccak256(weightsV2);
+        initialHash = l2Verifier.computeWeightsHash(weightsV0);
+        hashV1 = l2Verifier.computeWeightsHash(weightsV1);
+        hashV2 = l2Verifier.computeWeightsHash(weightsV2);
         registry = new ModelRegistry();
         modelV1 = new MockChatModel("pilot-v1", bytes("reply-v1"), keccak256("salt-v1"));
 
