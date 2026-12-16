@@ -2103,9 +2103,22 @@ def verify_gate_decision_lease(
             )
             return dict(lease)
         except Exception as exc:
+            err_msg = str(exc)
+            if "[InvalidSignature]" in err_msg:
+                reason = "invalid_lease_signature"
+            elif "[LeaseExpired]" in err_msg:
+                reason = "lease_expired"
+            elif "[GateDenied]" in err_msg:
+                reason = "authority_denied"
+            elif "[CheckpointMismatch]" in err_msg:
+                reason = "checkpoint_digest_mismatch"
+            elif "[InvalidDigest]" in err_msg:
+                reason = "invalid_sidecar_pubkey"
+            else:
+                reason = "invalid_lease"
             raise SchemaValidationError(
                 f"Rust GateDecisionLease verification failed: {exc}",
-                reason="invalid_lease",
+                reason=reason,
             ) from exc
 
     decision = lease.get("decision")
@@ -2707,7 +2720,7 @@ def collect_runtime_versions(
 
 def utc_timestamp_now() -> str:
     """Return current UTC ISO-8601 timestamp with trailing 'Z'."""
-    return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    return datetime.datetime.now(datetime.UTC).isoformat().replace("+00:00", "Z")
 
 
 def compute_provenance_digest(envelope: Mapping[str, Any]) -> str:

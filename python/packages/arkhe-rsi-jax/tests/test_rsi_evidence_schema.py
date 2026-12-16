@@ -479,7 +479,7 @@ def test_prepare_nostr_event_header_digest_fallback_and_explicit(mod):
         created_at=1770000100,
     )
     c_default = rsi_evidence.validate_nostr_event(
-        ev_default, trusted_pubkeys=[TEST_NOSTR_PUBKEY_HEX]
+        ev_default, trusted_pubkeys={TEST_NOSTR_PUBKEY_HEX}
     )
     assert c_default["bundle_header_digest"] == rsi_evidence.ZERO_DIGEST_HEX
 
@@ -494,7 +494,7 @@ def test_prepare_nostr_event_header_digest_fallback_and_explicit(mod):
         created_at=1770000100,
     )
     c_explicit = rsi_evidence.validate_nostr_event(
-        ev_explicit, trusted_pubkeys=[TEST_NOSTR_PUBKEY_HEX]
+        ev_explicit, trusted_pubkeys={TEST_NOSTR_PUBKEY_HEX}
     )
     assert c_explicit["bundle_header_digest"] == explicit_digest
 

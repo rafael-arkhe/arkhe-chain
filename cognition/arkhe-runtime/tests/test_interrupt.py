@@ -1100,3 +1100,190 @@ def test_rollback_clears_in_flight_state_on_success_and_failures(monkeypatch):
         manager_ks.rollback("cp1")
     assert manager_ks.active_rollback_state_id is None
     assert manager_ks._backend._in_flight_rollback_id is None
+
+
+def test_rollback_fencing_conflict_during_commit_engages_kill_switch(monkeypatch):
+    manager, store = _make_in_memory_manager("layer1")
+    manager.save_checkpoint("cp1", {"layer1": {"x": 1}})
+    manager.save_checkpoint("cp2", {"layer1": {"x": 2}})
+    store["layer1"] = {"x": 2}
+
+    orig_commit = manager._backend.commit_rollback
+
+    def fence_by_other_worker_then_commit(
+        rollback_id,
+        handle,
+        observed_digest,
+        *,
+        owner_id=None,
+        fencing_epoch=None,
+    ):
+        # Simulate another worker fencing and committing the PREPARED row before this worker commits
+        with sqlite3.connect(str(manager.db_path)) as conn:
+            conn.execute(
+                """
+                UPDATE cognitive_rollback_journal
+                SET owner_id = 'other-worker',
+                    fencing_epoch = fencing_epoch + 1,
+                    phase = 'COMMITTED'
+                WHERE rollback_id = ?
+                """,
+                (rollback_id,),
+            )
+            conn.commit()
+        return orig_commit(
+            rollback_id,
+            handle,
+            observed_digest,
+            owner_id=owner_id,
+            fencing_epoch=fencing_epoch,
+        )
+
+    monkeypatch.setattr(manager._backend, "commit_rollback", fence_by_other_worker_then_commit)
+
+    with pytest.raises(KillSwitchEngagedError):
+        manager.rollback("cp1")
+
+    assert manager.kill_switch_engaged is True
+
+
+def test_recover_stale_lease_engages_kill_switch_on_compensated_fencing_conflict(
+    tmp_path, monkeypatch
+):
+    db_path = tmp_path / "stale_fence.sqlite3"
+    live = {"layer1": {"x": 2}}
+    worker_a = RollbackManager(
+        restore_hooks={"layer1": lambda st: live.__setitem__("layer1", dict(st))},
+        capture_hooks={"layer1": lambda: dict(live["layer1"])},
+        db_path=db_path,
+        owner_id="worker-a",
+        lease_ttl_seconds=60,
+    )
+    worker_a.save_checkpoint("cp1", {"layer1": {"x": 1}})
+    worker_a.save_checkpoint("cp2", {"layer1": {"x": 2}})
+    rollback_id, _, _, _ = worker_a._backend.prepare_rollback("cp1", {"layer1"})
+
+    # Expire worker_a's lease so worker_b fences it
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "UPDATE cognitive_rollback_journal SET lease_expires_at = 1 WHERE rollback_id = ?",
+            (rollback_id,),
+        )
+        conn.commit()
+
+    worker_b = RollbackManager(
+        restore_hooks={"layer1": lambda st: live.__setitem__("layer1", dict(st))},
+        capture_hooks={"layer1": lambda: dict(live["layer1"])},
+        db_path=db_path,
+        owner_id="worker-b",
+        lease_ttl_seconds=60,
+    )
+    # Re-create an expired PREPARED row to test worker_b.recover_stale_lease() explicitly
+    # (constructor already recovered the first one cleanly).
+    assert worker_b.has_prepared_rollback is False
+    rb2, _, _, _ = worker_a._backend.prepare_rollback("cp1", {"layer1"})
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "UPDATE cognitive_rollback_journal SET lease_expires_at = 1 WHERE rollback_id = ?",
+            (rb2,),
+        )
+        conn.commit()
+
+    orig_record_failure = worker_b._backend.record_rollback_failure
+
+    def simulate_fencing_loss_on_compensated(
+        rollback_id_arg,
+        phase,
+        reason,
+        *,
+        observed_live_digest=None,
+        owner_id=None,
+        fencing_epoch=None,
+    ):
+        if phase == "COMPENSATED":
+            return 0
+        return orig_record_failure(
+            rollback_id_arg,
+            phase,
+            reason,
+            observed_live_digest=observed_live_digest,
+            owner_id=owner_id,
+            fencing_epoch=fencing_epoch,
+        )
+
+    monkeypatch.setattr(
+        worker_b._backend, "record_rollback_failure", simulate_fencing_loss_on_compensated
+    )
+
+    result = worker_b.recover_stale_lease()
+    assert result == "HALTED_SPLIT_BRAIN"
+    assert worker_b.kill_switch_engaged is True
+
+
+def test_reconcile_prepared_rollback_rejects_active_cross_owner_and_fences_expired(tmp_path):
+    db_path = tmp_path / "reconcile_fence.sqlite3"
+    live = {"layer1": {"x": 2}}
+
+    worker_a = RollbackManager(
+        restore_hooks={"layer1": lambda st: live.__setitem__("layer1", dict(st))},
+        capture_hooks={"layer1": lambda: dict(live["layer1"])},
+        db_path=db_path,
+        owner_id="worker-a",
+        lease_ttl_seconds=300,
+    )
+    worker_a.save_checkpoint("cp1", {"layer1": {"x": 1}})
+    worker_a.save_checkpoint("cp2", {"layer1": {"x": 2}})
+
+    worker_b = RollbackManager(
+        restore_hooks={"layer1": lambda st: live.__setitem__("layer1", dict(st))},
+        capture_hooks={"layer1": lambda: dict(live["layer1"])},
+        db_path=db_path,
+        owner_id="worker-b",
+        lease_ttl_seconds=300,
+    )
+
+    rollback_id, _, _, _ = worker_a._backend.prepare_rollback("cp1", {"layer1"})
+    with sqlite3.connect(str(db_path)) as conn:
+        orig_epoch = conn.execute(
+            "SELECT fencing_epoch FROM cognitive_rollback_journal WHERE rollback_id = ?",
+            (rollback_id,),
+        ).fetchone()[0]
+
+    # 1. Another live worker MUST NOT overwrite an active unexpired PREPARED lease
+    with pytest.raises(RollbackVerificationError):
+        worker_b.reconcile_prepared_rollback()
+
+    assert worker_b.has_prepared_rollback is True
+    assert worker_b.kill_switch_engaged is False
+
+    # 2. Once expired, worker_b fences by incrementing fencing_epoch and reconciles cleanly
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "UPDATE cognitive_rollback_journal SET lease_expires_at = 1 WHERE rollback_id = ?",
+            (rollback_id,),
+        )
+        conn.commit()
+
+    assert worker_b.reconcile_prepared_rollback() == "COMPENSATED"
+    assert worker_b.has_prepared_rollback is False
+    assert worker_b.kill_switch_engaged is False
+    with sqlite3.connect(str(db_path)) as conn:
+        row_owner, row_epoch, row_phase = conn.execute(
+            "SELECT owner_id, fencing_epoch, phase FROM cognitive_rollback_journal WHERE rollback_id = ?",
+            (rollback_id,),
+        ).fetchone()
+    assert row_owner == "worker-b"
+    assert row_epoch == orig_epoch + 1
+    assert row_phase == "COMPENSATED"
+
+    # 3. Same non-in-flight owner can still reconcile its own orphaned unexpired lease
+    rb_same, _, _, _ = worker_a._backend.prepare_rollback("cp1", {"layer1"})
+    assert worker_a.has_prepared_lease is True
+    assert worker_a.reconcile_prepared_rollback() == "COMPENSATED"
+    assert worker_a.has_prepared_lease is False
+    with sqlite3.connect(str(db_path)) as conn:
+        same_phase = conn.execute(
+            "SELECT phase FROM cognitive_rollback_journal WHERE rollback_id = ?",
+            (rb_same,),
+        ).fetchone()[0]
+    assert same_phase == "COMPENSATED"
