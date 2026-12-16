@@ -2,6 +2,8 @@
 
 #[path = "support/agi_test_gate.rs"]
 mod agi_test_gate;
+#[path = "support/safety_test_client.rs"]
+mod safety_test_client;
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     work::*,
@@ -20,6 +22,7 @@ use arkhe_verify_core::{
 };
 use async_trait::async_trait;
 use ed25519_dalek::{Signer, SigningKey};
+use safety_test_client::NominalTestSafetyClient;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -236,12 +239,60 @@ fn db() -> PathBuf {
     std::env::temp_dir().join(format!("arkhe-auth-{}.sqlite", uuid::Uuid::new_v4()))
 }
 
+fn attestation_signing_key() -> SigningKey {
+    SigningKey::from_bytes(&[0x74u8; 32])
+}
+
+fn sign_test_attestation(f: &Fixture) -> arkhe_kernel::SignedConstitutionalAttestation {
+    let mut invariant_outcomes = BTreeMap::new();
+    for inv in arkhe_core::invariants::ArkheInvariant::ALL {
+        invariant_outcomes.insert(inv, arkhe_core::invariants::VerificationOutcome::Pass);
+    }
+    let payload = arkhe_kernel::ConstitutionalAttestationPayload {
+        version: arkhe_kernel::attestation::CONSTITUTIONAL_ATTESTATION_VERSION,
+        intent_digest: f.intent.digest(),
+        operation_id: f.intent.operation_id(),
+        request_identity: f.intent.request_identity.0,
+        worker_digest: f.worker.digest(),
+        policy_digest: f.policy.policy_digest,
+        signals: arkhe_core::enforcement::ConstitutionalSignals {
+            authority_origin: arkhe_core::enforcement::AuthorityOrigin::DeterministicKernel,
+            discrete_outcomes_only: true,
+            epistemic_class: arkhe_core::enforcement::EpistemicClass::VerifiedProof,
+            canonical_hashing_valid: true,
+            replay_detected: false,
+            worker_self_check_passed: true,
+            package_hash_verified: true,
+            evidence_expired: false,
+            epistemic_verified: true,
+            substitutes_economic_bond_for_proof: false,
+            treats_epistemic_proof_as_economic_security: false,
+            validity_depends_on_compensation: false,
+            auto_grants_economic_entitlement: false,
+            evidence_context_sufficient: true,
+            independent_verification_present: true,
+            guardrail_weakening_detected: false,
+            confidence_override_requested: false,
+            within_constitutional_envelope: true,
+            autonomous_expansion_requested: false,
+            unsupervised_replication_requested: false,
+        },
+        invariant_outcomes,
+        agi_metrics: arkhe_kernel::AttestedAgiMetrics::from(agi_test_gate::valid_agi_metrics()),
+        issued_at: f.ctx.now.saturating_sub(1),
+        expires_at: f.ctx.now.saturating_add(60),
+    };
+    arkhe_kernel::SignedConstitutionalAttestation::sign(payload, &attestation_signing_key())
+        .expect("assinar atestação constitucional de teste")
+}
+
 fn broker(
     f: &Fixture,
     path: &std::path::Path,
     calls: Arc<AtomicUsize>,
     fail: bool,
 ) -> CapabilityBroker<AuthenticatedResolver<Allow>, SqliteDispatchJournal, Effect> {
+    let verifier_vk = attestation_signing_key().verifying_key();
     CapabilityBroker::new(
         ContainmentGate::with_capability_gate(
             AuthenticatedResolver::new(Allow, f.ctx.clone()),
@@ -255,6 +306,7 @@ fn broker(
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
         )
         .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding())
+        .with_attestation_verifying_key(verifier_vk)
         .with_safety_plane_client(Arc::new(NominalTestSafetyClient::new())),
         SqliteDispatchJournal::open(path).unwrap(),
         Effect {
@@ -264,6 +316,7 @@ fn broker(
         },
     )
     .with_agi_metrics(agi_test_gate::valid_agi_metrics())
+    .with_constitutional_attestation(sign_test_attestation(f))
 }
 async fn execute(
     b: &mut CapabilityBroker<AuthenticatedResolver<Allow>, SqliteDispatchJournal, Effect>,
@@ -355,6 +408,7 @@ fn panic_after_external_effect_cannot_redispatch() {
     let f = fixture(3);
     let path = db();
     let calls = Arc::new(AtomicUsize::new(0));
+    let verifier_vk = attestation_signing_key().verifying_key();
     let mut b = CapabilityBroker::new(
         ContainmentGate::with_capability_gate(
             AuthenticatedResolver::new(Allow, f.ctx.clone()),
@@ -367,7 +421,9 @@ fn panic_after_external_effect_cannot_redispatch() {
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
         )
-        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding()),
+        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding())
+        .with_attestation_verifying_key(verifier_vk)
+        .with_safety_plane_client(Arc::new(NominalTestSafetyClient::new())),
         SqliteDispatchJournal::open(&path).unwrap(),
         Effect {
             calls: calls.clone(),
@@ -375,7 +431,8 @@ fn panic_after_external_effect_cannot_redispatch() {
             panic: true,
         },
     )
-    .with_agi_metrics(agi_test_gate::valid_agi_metrics());
+    .with_agi_metrics(agi_test_gate::valid_agi_metrics())
+    .with_constitutional_attestation(sign_test_attestation(&f));
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -445,10 +502,12 @@ fn local_transaction_panic_rolls_back_effect_and_consumption() {
 async fn nonce_cannot_be_reused_for_another_signed_target() {
     let f = fixture(3);
     let other = fixture(4);
+    let path = db();
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut b = broker(&f, &db(), calls.clone(), false);
+    let mut b = broker(&f, &path, calls.clone(), false);
     execute(&mut b, &f).await.unwrap();
-    assert!(execute(&mut b, &other)
+    let mut b_other = broker(&other, &path, calls.clone(), false);
+    assert!(execute(&mut b_other, &other)
         .await
         .unwrap_err()
         .contains("nonce already consumed"));
@@ -523,6 +582,7 @@ fn process_crash_child() {
     let now = std::env::var("ARKHE_CRASH_NOW").unwrap().parse().unwrap();
     let f = fixture_at(3, now);
     let marker = path.with_extension("effect");
+    let verifier_vk = attestation_signing_key().verifying_key();
     let mut broker = CapabilityBroker::new(
         ContainmentGate::with_capability_gate(
             AuthenticatedResolver::new(Allow, f.ctx.clone()),
@@ -535,11 +595,14 @@ fn process_crash_child() {
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
         )
-        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding()),
+        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding())
+        .with_attestation_verifying_key(verifier_vk)
+        .with_safety_plane_client(Arc::new(NominalTestSafetyClient::new())),
         SqliteDispatchJournal::open(&path).unwrap(),
         Abort(marker),
     )
-    .with_agi_metrics(agi_test_gate::valid_agi_metrics());
+    .with_agi_metrics(agi_test_gate::valid_agi_metrics())
+    .with_constitutional_attestation(sign_test_attestation(&f));
     let e = AuthenticatedEvidence {
         source: &f.store,
         worker: f.worker.digest(),
@@ -634,6 +697,8 @@ async fn local_effect_receipt_and_nonce_commit_atomically_and_replay() {
         .unwrap(),
         0
     );
+    drop(b);
+    let mut b = broker(&f, &path, Arc::new(AtomicUsize::new(0)), false);
     let outcome = b
         .execute_authenticated_local(
             &f.intent,

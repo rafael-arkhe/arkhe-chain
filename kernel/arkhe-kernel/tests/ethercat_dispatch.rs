@@ -94,7 +94,7 @@ fn ethercat_aae_1_valid_33dof_ed25519_commands_reach_master_and_invalid_tokens_b
     let limits = SafetyLimits::new(15.0, 4.0, -0.04, 0.18);
     let executor = AuthorizedActionExecutor::open_halted(
         &db_path,
-        McuSafetyPlaneClient::new_loopback(limits),
+        McuSafetyPlaneClient::new_loopback_energized_for_test(limits),
         Ed25519AuthorizationStore::from_signing_key(&key),
         dispatcher,
     )
@@ -189,7 +189,9 @@ fn ethercat_aae_2_and_3_replay_blocked_concurrently_and_after_restart() {
         let executor = Arc::new(
             AuthorizedActionExecutor::open_halted(
                 &db_path,
-                McuSafetyPlaneClient::new_loopback(SafetyLimits::new(20.0, 4.0, -0.05, 0.5)),
+                McuSafetyPlaneClient::new_loopback_energized_for_test(SafetyLimits::new(
+                    20.0, 4.0, -0.05, 0.5,
+                )),
                 Ed25519AuthorizationStore::from_signing_key(&key),
                 EtherCatMailboxDispatcher::new(master.mailbox()),
             )
@@ -239,7 +241,9 @@ fn ethercat_aae_2_and_3_replay_blocked_concurrently_and_after_restart() {
     let mut restarted_master = EtherCatMaster::new(InMemoryRedundantRing::new());
     let restarted = AuthorizedActionExecutor::open_halted(
         &db_path,
-        McuSafetyPlaneClient::new_loopback(SafetyLimits::new(20.0, 4.0, -0.05, 0.5)),
+        McuSafetyPlaneClient::new_loopback_energized_for_test(SafetyLimits::new(
+            20.0, 4.0, -0.05, 0.5,
+        )),
         Ed25519AuthorizationStore::from_signing_key(&key),
         EtherCatMailboxDispatcher::new(restarted_master.mailbox()),
     )
@@ -267,7 +271,7 @@ fn ethercat_aae_4_safety_plane_clamps_before_token_and_enforces_cg3() {
 
     let executor = AuthorizedActionExecutor::open_halted(
         &db_path,
-        McuSafetyPlaneClient::new_loopback(limits),
+        McuSafetyPlaneClient::new_loopback_energized_for_test(limits),
         Ed25519AuthorizationStore::from_signing_key(&key),
         EtherCatMailboxDispatcher::new(master.mailbox()),
     )
@@ -346,7 +350,7 @@ fn ethercat_aae_5_watchdog_stages_zero_outputs_and_heartbeat_recovers() {
 
     let executor = AuthorizedActionExecutor::open_halted(
         &db_path,
-        McuSafetyPlaneClient::new_loopback(limits),
+        McuSafetyPlaneClient::new_loopback_energized_for_test(limits),
         Ed25519AuthorizationStore::from_signing_key(&key),
         EtherCatMailboxDispatcher::new(master.mailbox()),
     )
@@ -429,6 +433,21 @@ fn ethercat_aae_5_watchdog_stages_zero_outputs_and_heartbeat_recovers() {
         "comando bloqueado em DeEnergized nunca deve alcançar o mestre EtherCAT"
     );
 
+    // 4) Heartbeat em DeEnergized é recusado com REJECTED_AUTHORITY_VIOLATION;
+    //    apenas o reset físico por chave recupera para WatchdogStage::Nominal.
+    assert_eq!(
+        executor.forward_heartbeat(2_100_000_000),
+        Err((
+            BlockedCode::BlockedSafetyViolation,
+            REJECTED_AUTHORITY_VIOLATION.to_owned(),
+        ))
+    );
+    executor
+        .safety_plane()
+        .transport()
+        .physical_key_reset_estop();
+    assert_eq!(executor.watchdog_stage().unwrap(), WatchdogStage::Nominal);
+
     let p_nom = make_joint_proposal(joint, digest_u64(4), 32.0, 2.5, 0.25);
     let t_nom = sign_authorization_token(
         &key,
@@ -464,7 +483,7 @@ fn ethercat_aae_6_end_to_end_admission_and_mailbox_dispatch_p99_under_100_us() {
 
     let executor = AuthorizedActionExecutor::open_halted(
         &db_path,
-        McuSafetyPlaneClient::new_loopback(limits),
+        McuSafetyPlaneClient::new_loopback_energized_for_test(limits),
         Ed25519AuthorizationStore::from_signing_key(&key),
         EtherCatMailboxDispatcher::new(master.mailbox()),
     )
@@ -540,7 +559,7 @@ fn seam_mcu_loopback_transport_and_ethercat_pdo_cycle() {
     let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());
     let dispatcher = EtherCatMailboxDispatcher::new(master.mailbox());
     let limits = SafetyLimits::new(15.0, 4.0, -0.04, 0.18);
-    let mcu_client = McuSafetyPlaneClient::new_loopback(limits);
+    let mcu_client = McuSafetyPlaneClient::new_loopback_energized_for_test(limits);
 
     let joint = JointId::LeftHipPitch;
     let prop = make_joint_proposal(joint, digest_u64(9001), 12.0, 2.0, 0.10);

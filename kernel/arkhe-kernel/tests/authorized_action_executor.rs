@@ -111,7 +111,7 @@ fn cleanup_db(path: &PathBuf) {
 }
 
 fn default_mcu_client() -> McuSafetyPlaneClient {
-    McuSafetyPlaneClient::new_loopback(SafetyLimits::default())
+    McuSafetyPlaneClient::new_loopback_energized_for_test(SafetyLimits::default())
 }
 
 fn digest(seed: u8) -> Digest32 {
@@ -435,7 +435,7 @@ fn aae_4_safety_plane_clamps_torque_velocity_position_before_token_and_enforces_
 
     let executor = AuthorizedActionExecutor::open_halted(
         &db_path,
-        McuSafetyPlaneClient::new_loopback(limits),
+        McuSafetyPlaneClient::new_loopback_energized_for_test(limits),
         store,
         RecordingDispatcher::new(),
     )
@@ -585,6 +585,20 @@ fn aae_5_fail_closed_kill_switch_dependency_outage_and_watchdog_timeout() {
         executor.watchdog_stage().unwrap(),
         WatchdogStage::DeEnergized
     );
+
+    // Heartbeat nunca pode re-energizar a MCU em DeEnergized; apenas reset físico recupera Nominal.
+    assert_eq!(
+        executor.forward_heartbeat(2_500_000_000),
+        Err((
+            BlockedCode::BlockedSafetyViolation,
+            REJECTED_AUTHORITY_VIOLATION.to_owned(),
+        ))
+    );
+    executor
+        .safety_plane()
+        .transport()
+        .physical_key_reset_estop();
+    assert_eq!(executor.watchdog_stage().unwrap(), WatchdogStage::Nominal);
 
     // Desconexão do MCU de segurança falha fechado com BLOCKED_DEPENDENCY_UNAVAILABLE.
     executor.safety_plane().transport().set_connected(false);
