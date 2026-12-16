@@ -58,7 +58,13 @@ test('runScreen mapeia estados reais do backend sem mascarar limites não implem
 
   assert.equal(runScreen('policy', false, { run: passedRun, preview: previewPending })?.line, 'Aprovada em sandbox');
   assert.equal(runScreen('gate', false, { run: passedRun, preview: previewPending })?.line, 'Aguardando governança');
-  assert.equal(runScreen('gate', true, { run: passedRun, preview: previewPending })?.line, 'Reject · paragem de emergência');
+  assert.equal(runScreen('gate', true, { run: passedRun, preview: previewPending })?.line, 'Aguardando governança');
+  const interruptedRun = { ...passedRun, state: 'interrupted', failure: 'halted-by-governance' };
+  const interruptedGate = runScreen('gate', false, { run: interruptedRun, preview: previewPending });
+  assert.equal(interruptedGate?.line, 'Reject · execução interrompida');
+  assert.equal(interruptedGate?.fields.find(([label]) => label === 'Decisão')?.[1], 'Reject');
+  assert.equal(interruptedGate?.fields.find(([label]) => label === 'Razão')?.[1], 'execução interrompida');
+  assert.equal(runScreen('gate', true, { run: interruptedRun, preview: previewPending })?.line, 'Reject · execução interrompida');
   assert.match(runScreen('evidence', false, { run: passedRun, preview: previewPending })?.line ?? '', /^Gravada · 7b12a0f47b12/);
   assert.equal(runScreen('receipt', false, { run: passedRun, preview: previewPending })?.line, 'Por emitir');
   assert.equal(runScreen('preview', false, { run: passedRun, preview: previewPending })?.line, 'Qualificação pendente · pedido pronto');
