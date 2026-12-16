@@ -3,7 +3,6 @@ pragma solidity 0.8.28;
 
 import {ActionGate} from "../src/ActionGate.sol";
 import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
-import {SafetyPlane} from "../src/SafetyPlane.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {IChatModel} from "../src/IChatModel.sol";
 import {IERC1271} from "../src/IERC1271.sol";
@@ -11,6 +10,7 @@ import {IP256StylusVerifier} from "../src/IP256StylusVerifier.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {SafetyPlane} from "../src/SafetyPlane.sol";
 
 interface VmStage3 {
     struct Log {
