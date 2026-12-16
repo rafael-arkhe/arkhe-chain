@@ -168,6 +168,7 @@ fn response_pair(
         confidence_bps: None,
         uncertainty_note: note.map(str::to_string),
         execution_id: format!("rag:{}", answer_digest.to_hex()),
+        formal_invariant_proof: None,
     };
     (response, record)
 }

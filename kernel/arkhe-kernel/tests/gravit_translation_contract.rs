@@ -109,7 +109,8 @@ fn translate(request: &[u8], decision: &[u8], artifact: &[u8]) -> Candidate {
         evidence_refs: vec![source],
         confidence_bps: None, // No theta -> authority conversion.
         uncertainty_note: Some("Digest-binding test; no production trust established".into()),
-        execution_id: source.to_hex(), // Never the external decision_id.
+        execution_id: source.to_hex(), // Never the external decision_id.,
+        formal_invariant_proof: None,
     };
     let intent = WorkIntent {
         requested_by: "gravit-contract-test".into(),

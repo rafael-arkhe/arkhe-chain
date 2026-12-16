@@ -199,6 +199,7 @@ impl OllamaAnalyzer {
                 assessment.reason
             )),
             execution_id: uuid::Uuid::new_v4().to_string(),
+            formal_invariant_proof: None,
         };
         if let Some(attestor) = &self.attestor {
             attestor.attest(&record).await?;

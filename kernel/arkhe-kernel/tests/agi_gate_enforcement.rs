@@ -105,6 +105,7 @@ fn fixture() -> (
         confidence_bps: Some(9500),
         uncertainty_note: None,
         execution_id: "exec-agi-gate-test".into(),
+        formal_invariant_proof: None,
     };
     let intent = WorkIntent {
         intent_type: WorkIntentType::Publish,

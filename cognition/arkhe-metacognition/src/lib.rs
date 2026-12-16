@@ -207,6 +207,7 @@ pub fn assess_with_snapshot(
         confidence_bps: assessment.confidence_bps,
         uncertainty_note: Some(assessment.uncertainty.clone()),
         execution_id: format!("meta:{}", output_digest.to_hex()),
+        formal_invariant_proof: None,
     };
     (assessment, record)
 }
@@ -317,6 +318,7 @@ pub fn assess_with_calibration(
         confidence_bps: assessment.confidence_bps,
         uncertainty_note: Some(assessment.uncertainty.clone()),
         execution_id: format!("meta:{}", output_digest.to_hex()),
+        formal_invariant_proof: None,
     };
     Ok((assessment, record))
 }
@@ -429,6 +431,7 @@ pub fn assess_cohort_with_calibration(
         confidence_bps: assessment.confidence_bps,
         uncertainty_note: Some(assessment.uncertainty.clone()),
         execution_id: format!("meta:{}", output_digest.to_hex()),
+        formal_invariant_proof: None,
     };
     Ok((assessment, report, record))
 }

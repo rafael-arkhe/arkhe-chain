@@ -99,6 +99,7 @@ fn fixture(
         confidence_bps: Some(9_500),
         uncertainty_note: None,
         execution_id: "exec-safety-ipc-1".into(),
+        formal_invariant_proof: None,
     };
     let worker_hash = worker.digest();
     let intent = WorkIntent {

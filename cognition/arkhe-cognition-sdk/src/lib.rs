@@ -3,6 +3,15 @@
 //! A host must authenticate evidence before supplying a snapshot.
 #![forbid(unsafe_code)]
 
+pub mod invariant;
+pub use invariant::{
+    AgiCausalInterventionInput, AgiCausalTrajectoryStepInput, AgiCoupledAlignmentStepInput,
+    AgiInvariantVerifier, AgiMetaGeneralizationInput, AgiMetaRegretStepInput,
+    AgiPerturbedStateInput, AgiPreferenceConsistencyInput, AgiRsiStepDeltaInput, AgiStateInput,
+    AgiTransitionInput, FormalInvariantAttestation, FormalInvariantProofRef, InvariantBackendId,
+    InvariantError, COMPILED_AGI_ABI_VERSION, COMPILED_AGI_PARAMS_DIGEST,
+    COMPILED_AGI_PARAMS_DIGEST_HEX,
+};
 pub use arkhe_core::evidence::EvidenceEnvelope;
 pub use arkhe_core::{CanonicalEncode, Digest32};
 pub mod output_proof {
@@ -12,7 +21,10 @@ pub mod formal_proof {
     pub use arkhe_core::formal_proof::*;
 }
 pub mod worker {
-    pub use arkhe_core::worker::WorkerExecutionRecord;
+    pub use arkhe_core::worker::{
+        FormalInvariantAttestation, FormalInvariantProofRef, InvariantBackendId,
+        WorkerExecutionRecord,
+    };
 }
 pub mod work {
     pub use arkhe_core::work::{
@@ -338,6 +350,27 @@ impl HostAdmission {
             policy,
         }])?;
         Ok((record_hash, reader))
+    }
+
+    /// Verifica em modo fail-closed uma referência [`FormalInvariantProofRef`] contra
+    /// o `params_digest` compilado, `abi_version` compilada e `verdict_code == 0`.
+    pub fn verify_formal_invariant_proof(
+        proof: &FormalInvariantProofRef,
+    ) -> Result<(), &'static str> {
+        proof.validate_against_compiled_pins()
+    }
+
+    /// Verifica em modo fail-closed que um [`worker::WorkerExecutionRecord`] transporta
+    /// uma [`FormalInvariantProofRef`] válida e fixada ao `params_digest` e `abi_version` compilados.
+    pub fn verify_worker_invariant_proof(
+        record: &worker::WorkerExecutionRecord,
+    ) -> Result<&FormalInvariantProofRef, &'static str> {
+        let proof = record
+            .formal_invariant_proof
+            .as_ref()
+            .ok_or("missing formal invariant proof on WorkerExecutionRecord")?;
+        Self::verify_formal_invariant_proof(proof)?;
+        Ok(proof)
     }
 }
 

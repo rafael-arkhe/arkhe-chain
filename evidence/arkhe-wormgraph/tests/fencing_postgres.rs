@@ -44,6 +44,7 @@ async fn storage_fences_old_login_and_export_recovers_contents() {
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: tenant.clone(),
+        formal_invariant_proof: None,
     };
     aws.commit_verified_worker(&worker).await.unwrap();
     let mmr = rebuild(&[worker.digest()]).unwrap();

@@ -35,6 +35,7 @@ pub fn simulate(scenario: &[u8]) -> (Forecast, WorkerExecutionRecord) {
         confidence_bps: Some(5000),
         uncertainty_note: Some("reference simulator; causal validity not demonstrated".into()),
         execution_id: format!("world:{}", forecast_digest.to_hex()),
+        formal_invariant_proof: None,
     };
     (forecast, record)
 }

@@ -693,6 +693,7 @@ impl FederationCoordinator {
             confidence_bps: Some(proposal.confidence_bps.min(10_000) as u16),
             uncertainty_note: Some(format!("formal_verdict={}", verdict.reason)),
             execution_id: proposal.proposal_id.clone(),
+            formal_invariant_proof: None,
         };
 
         let authorization_ref = match gate.authorize(&core_intent, Some(&worker_record), policy) {

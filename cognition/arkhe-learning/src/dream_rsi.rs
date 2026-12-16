@@ -518,6 +518,7 @@ pub fn evaluate_shadow_run(
             "dream-rsi shadow evaluation only; no promotion or execution authority".into(),
         ),
         execution_id: format!("dream-rsi:{}", report_digest.to_hex()),
+        formal_invariant_proof: None,
     };
 
     Ok((report, record))

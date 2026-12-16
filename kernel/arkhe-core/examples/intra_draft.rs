@@ -67,6 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "Local document snapshot; no publication authorization or external effect.".into(),
         ),
         execution_id: intent.request_identity.0.to_hex(),
+        formal_invariant_proof: None,
     };
     println!(
         "{}",

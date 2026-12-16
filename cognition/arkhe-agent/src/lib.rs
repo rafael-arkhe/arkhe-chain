@@ -175,6 +175,7 @@ pub fn plan(intent: &WorkIntent, steps: Vec<PlanStep>) -> (Plan, WorkerExecution
         confidence_bps: None,
         uncertainty_note: Some("plan is a proposal, not authorization".into()),
         execution_id: format!("agent:{}", plan_digest.to_hex()),
+        formal_invariant_proof: None,
     };
     (plan, record)
 }

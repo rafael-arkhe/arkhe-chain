@@ -295,6 +295,7 @@ fn admitted_fixture(
         confidence_bps: Some(9_500),
         uncertainty_note: None,
         execution_id: "exec-const-1".into(),
+        formal_invariant_proof: None,
     };
     let worker_hash = worker.digest();
     let review_decision = ReviewDecision {
@@ -349,6 +350,7 @@ fn admitted_fixture(
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "human-exec-1".into(),
+        formal_invariant_proof: None,
     };
     let human_hash = human_attestation.digest();
 
@@ -1046,6 +1048,7 @@ async fn empty_context_without_explicit_metrics_rejects_in_authorize_and_authori
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "exec-adv-1".into(),
+        formal_invariant_proof: None,
     };
     let gate = gate_for(&empty_intent, &pol, false);
     assert!(matches!(

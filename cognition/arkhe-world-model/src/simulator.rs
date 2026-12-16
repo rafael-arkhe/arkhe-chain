@@ -296,6 +296,7 @@ impl CausalSimulator for LinearScmBaselineSimulator {
                     .into(),
             ),
             execution_id: format!("world-scm:{}", forecast_digest.to_hex()),
+            formal_invariant_proof: None,
         };
 
         Ok((outcome, record))
@@ -600,6 +601,7 @@ pub fn verify_interventions(
             "deterministic causal simulation verified {steps_verified} interventions (prediction_agreement={prediction_matches}/{prediction_checks}, uncertainty_bps={uncertainty_bps})"
         )),
         execution_id: format!("world:{}", forecast_digest.to_hex()),
+        formal_invariant_proof: None,
     };
     Ok((verdict, forecast, record))
 }

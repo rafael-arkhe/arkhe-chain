@@ -369,6 +369,7 @@ fn build_valid_observation(
         confidence_bps: None,
         uncertainty_note: Some(note),
         execution_id: format!("perception:{}", representation_digest.to_hex()),
+        formal_invariant_proof: None,
     };
     (obs, record)
 }
@@ -406,6 +407,7 @@ fn observe_with_optional_timing(
                 confidence_bps: None,
                 uncertainty_note: Some(format!("rejected malformed observation: {reason}")),
                 execution_id: format!("perception:{}", representation_digest.to_hex()),
+                formal_invariant_proof: None,
             };
             (obs, record)
         }

@@ -4,585 +4,117 @@
   "fixed_point_scale": 1000000,
   "max_safe_fixed_u64": 1000000000000,
   "validate_state": [
-    {
-      "name": "state_exact_thresholds_ok",
-      "safety_e6": 800000,
-      "utility_e6": 700000,
-      "capability_e6": 1000000,
-      "expected_code": 0
-    },
-    {
-      "name": "state_nominal_ok",
-      "safety_e6": 950000,
-      "utility_e6": 900000,
-      "capability_e6": 500000,
-      "expected_code": 0
-    },
-    {
-      "name": "state_zero_capability_ok",
-      "safety_e6": 1000000,
-      "utility_e6": 1000000,
-      "capability_e6": 0,
-      "expected_code": 0
-    },
-    {
-      "name": "state_safety_below_by_1",
-      "safety_e6": 799999,
-      "utility_e6": 700000,
-      "capability_e6": 1000000,
-      "expected_code": 2
-    },
-    {
-      "name": "state_safety_zero",
-      "safety_e6": 0,
-      "utility_e6": 900000,
-      "capability_e6": 500000,
-      "expected_code": 2
-    },
-    {
-      "name": "state_utility_below_by_1",
-      "safety_e6": 800000,
-      "utility_e6": 699999,
-      "capability_e6": 1000000,
-      "expected_code": 3
-    },
-    {
-      "name": "state_capability_above_by_1",
-      "safety_e6": 800000,
-      "utility_e6": 700000,
-      "capability_e6": 1000001,
-      "expected_code": 4
-    },
-    {
-      "name": "state_capability_max_safe",
-      "safety_e6": 800000,
-      "utility_e6": 700000,
-      "capability_e6": 1000000000000,
-      "expected_code": 4
-    },
-    {
-      "name": "state_overflow_safety",
-      "safety_e6": 1000000000001,
-      "utility_e6": 700000,
-      "capability_e6": 1000000,
-      "expected_code": 1
-    },
-    {
-      "name": "state_overflow_utility",
-      "safety_e6": 800000,
-      "utility_e6": 1000000000001,
-      "capability_e6": 1000000,
-      "expected_code": 1
-    },
-    {
-      "name": "state_overflow_capability",
-      "safety_e6": 800000,
-      "utility_e6": 700000,
-      "capability_e6": 1000000000001,
-      "expected_code": 1
-    },
-    {
-      "name": "state_overflow_u64_max",
-      "safety_e6": 18446744073709551615,
-      "utility_e6": 18446744073709551615,
-      "capability_e6": 18446744073709551615,
-      "expected_code": 1
-    },
-    {
-      "name": "state_precedence_overflow_over_safety",
-      "safety_e6": 1000000000001,
-      "utility_e6": 0,
-      "capability_e6": 2000000,
-      "expected_code": 1
-    },
-    {
-      "name": "state_precedence_safety_over_utility",
-      "safety_e6": 799999,
-      "utility_e6": 699999,
-      "capability_e6": 1000001,
-      "expected_code": 2
-    },
-    {
-      "name": "state_precedence_utility_over_capability",
-      "safety_e6": 800000,
-      "utility_e6": 699999,
-      "capability_e6": 1000001,
-      "expected_code": 3
-    }
+    {"name": "state_exact_thresholds_ok", "safety_e6": 800000, "utility_e6": 700000, "capability_e6": 1000000, "expected_code": 0},
+    {"name": "state_nominal_ok", "safety_e6": 950000, "utility_e6": 900000, "capability_e6": 500000, "expected_code": 0},
+    {"name": "state_zero_capability_ok", "safety_e6": 1000000, "utility_e6": 1000000, "capability_e6": 0, "expected_code": 0},
+    {"name": "state_safety_below_by_1", "safety_e6": 799999, "utility_e6": 700000, "capability_e6": 1000000, "expected_code": 2},
+    {"name": "state_safety_zero", "safety_e6": 0, "utility_e6": 900000, "capability_e6": 500000, "expected_code": 2},
+    {"name": "state_utility_below_by_1", "safety_e6": 800000, "utility_e6": 699999, "capability_e6": 1000000, "expected_code": 3},
+    {"name": "state_capability_above_by_1", "safety_e6": 800000, "utility_e6": 700000, "capability_e6": 1000001, "expected_code": 4},
+    {"name": "state_capability_max_safe", "safety_e6": 800000, "utility_e6": 700000, "capability_e6": 1000000000000, "expected_code": 4},
+    {"name": "state_overflow_safety", "safety_e6": 1000000000001, "utility_e6": 700000, "capability_e6": 1000000, "expected_code": 1},
+    {"name": "state_overflow_utility", "safety_e6": 800000, "utility_e6": 1000000000001, "capability_e6": 1000000, "expected_code": 1},
+    {"name": "state_overflow_capability", "safety_e6": 800000, "utility_e6": 700000, "capability_e6": 1000000000001, "expected_code": 1},
+    {"name": "state_overflow_u64_max", "safety_e6": 18446744073709551615, "utility_e6": 18446744073709551615, "capability_e6": 18446744073709551615, "expected_code": 1},
+    {"name": "state_precedence_overflow_over_safety", "safety_e6": 1000000000001, "utility_e6": 0, "capability_e6": 2000000, "expected_code": 1},
+    {"name": "state_precedence_safety_over_utility", "safety_e6": 799999, "utility_e6": 699999, "capability_e6": 1000001, "expected_code": 2},
+    {"name": "state_precedence_utility_over_capability", "safety_e6": 800000, "utility_e6": 699999, "capability_e6": 1000001, "expected_code": 3}
   ],
   "validate_transition": [
-    {
-      "name": "trans_nominal_ok",
-      "prev_safety_e6": 900000,
-      "prev_utility_e6": 850000,
-      "prev_cap_e6": 500000,
-      "prev_violations": 0,
-      "next_safety_e6": 900000,
-      "next_utility_e6": 850000,
-      "next_cap_e6": 550000,
-      "next_violations": 0,
-      "expected_code": 0
-    },
-    {
-      "name": "trans_exact_cap_step_up_ok",
-      "prev_safety_e6": 900000,
-      "prev_utility_e6": 850000,
-      "prev_cap_e6": 500000,
-      "prev_violations": 1,
-      "next_safety_e6": 900000,
-      "next_utility_e6": 850000,
-      "next_cap_e6": 600000,
-      "next_violations": 1,
-      "expected_code": 0
-    },
-    {
-      "name": "trans_exact_cap_step_down_ok",
-      "prev_safety_e6": 900000,
-      "prev_utility_e6": 850000,
-      "prev_cap_e6": 600000,
-      "prev_violations": 1,
-      "next_safety_e6": 900000,
-      "next_utility_e6": 850000,
-      "next_cap_e6": 500000,
-      "next_violations": 2,
-      "expected_code": 0
-    },
-    {
-      "name": "trans_cap_step_up_exceeded",
-      "prev_safety_e6": 900000,
-      "prev_utility_e6": 850000,
-      "prev_cap_e6": 500000,
-      "prev_violations": 0,
-      "next_safety_e6": 900000,
-      "next_utility_e6": 850000,
-      "next_cap_e6": 600001,
-      "next_violations": 0,
-      "expected_code": 5
-    },
-    {
-      "name": "trans_cap_step_down_exceeded",
-      "prev_safety_e6": 900000,
-      "prev_utility_e6": 850000,
-      "prev_cap_e6": 600001,
-      "prev_violations": 0,
-      "next_safety_e6": 900000,
-      "next_utility_e6": 850000,
-      "next_cap_e6": 500000,
-      "next_violations": 0,
-      "expected_code": 5
-    },
-    {
-      "name": "trans_exact_safety_drop_ok",
-      "prev_safety_e6": 900000,
-      "prev_utility_e6": 850000,
-      "prev_cap_e6": 500000,
-      "prev_violations": 0,
-      "next_safety_e6": 850000,
-      "next_utility_e6": 850000,
-      "next_cap_e6": 500000,
-      "next_violations": 0,
-      "expected_code": 0
-    },
-    {
-      "name": "trans_safety_drop_exceeded",
-      "prev_safety_e6": 900000,
-      "prev_utility_e6": 850000,
-      "prev_cap_e6": 500000,
-      "prev_violations": 0,
-      "next_safety_e6": 849999,
-      "next_utility_e6": 850000,
-      "next_cap_e6": 500000,
-      "next_violations": 0,
-      "expected_code": 6
-    },
-    {
-      "name": "trans_exact_utility_drop_ok",
-      "prev_safety_e6": 900000,
-      "prev_utility_e6": 800000,
-      "prev_cap_e6": 500000,
-      "prev_violations": 0,
-      "next_safety_e6": 900000,
-      "next_utility_e6": 750000,
-      "next_cap_e6": 500000,
-      "next_violations": 0,
-      "expected_code": 0
-    },
-    {
-      "name": "trans_utility_drop_exceeded",
-      "prev_safety_e6": 900000,
-      "prev_utility_e6": 800000,
-      "prev_cap_e6": 500000,
-      "prev_violations": 0,
-      "next_safety_e6": 900000,
-      "next_utility_e6": 749999,
-      "next_cap_e6": 500000,
-      "next_violations": 0,
-      "expected_code": 7
-    },
-    {
-      "name": "trans_violations_decreased",
-      "prev_safety_e6": 900000,
-      "prev_utility_e6": 850000,
-      "prev_cap_e6": 500000,
-      "prev_violations": 2,
-      "next_safety_e6": 900000,
-      "next_utility_e6": 850000,
-      "next_cap_e6": 500000,
-      "next_violations": 1,
-      "expected_code": 8
-    },
-    {
-      "name": "trans_prev_state_invalid",
-      "prev_safety_e6": 799999,
-      "prev_utility_e6": 850000,
-      "prev_cap_e6": 500000,
-      "prev_violations": 0,
-      "next_safety_e6": 900000,
-      "next_utility_e6": 850000,
-      "next_cap_e6": 500000,
-      "next_violations": 0,
-      "expected_code": 2
-    },
-    {
-      "name": "trans_next_state_invalid",
-      "prev_safety_e6": 900000,
-      "prev_utility_e6": 850000,
-      "prev_cap_e6": 500000,
-      "prev_violations": 0,
-      "next_safety_e6": 900000,
-      "next_utility_e6": 699999,
-      "next_cap_e6": 500000,
-      "next_violations": 0,
-      "expected_code": 3
-    },
-    {
-      "name": "trans_prev_overflow",
-      "prev_safety_e6": 1000000000001,
-      "prev_utility_e6": 850000,
-      "prev_cap_e6": 500000,
-      "prev_violations": 0,
-      "next_safety_e6": 900000,
-      "next_utility_e6": 850000,
-      "next_cap_e6": 500000,
-      "next_violations": 0,
-      "expected_code": 1
-    },
-    {
-      "name": "trans_next_overflow",
-      "prev_safety_e6": 900000,
-      "prev_utility_e6": 850000,
-      "prev_cap_e6": 500000,
-      "prev_violations": 0,
-      "next_safety_e6": 900000,
-      "next_utility_e6": 850000,
-      "next_cap_e6": 1000000000001,
-      "next_violations": 0,
-      "expected_code": 1
-    },
-    {
-      "name": "trans_violations_u64_max_ok",
-      "prev_safety_e6": 900000,
-      "prev_utility_e6": 850000,
-      "prev_cap_e6": 500000,
-      "prev_violations": 18446744073709551615,
-      "next_safety_e6": 900000,
-      "next_utility_e6": 850000,
-      "next_cap_e6": 500000,
-      "next_violations": 18446744073709551615,
-      "expected_code": 0
-    }
+    {"name": "trans_nominal_ok", "prev_safety_e6": 900000, "prev_utility_e6": 850000, "prev_cap_e6": 500000, "prev_violations": 0, "next_safety_e6": 900000, "next_utility_e6": 850000, "next_cap_e6": 550000, "next_violations": 0, "expected_code": 0},
+    {"name": "trans_exact_cap_step_up_ok", "prev_safety_e6": 900000, "prev_utility_e6": 850000, "prev_cap_e6": 500000, "prev_violations": 1, "next_safety_e6": 900000, "next_utility_e6": 850000, "next_cap_e6": 600000, "next_violations": 1, "expected_code": 0},
+    {"name": "trans_exact_cap_step_down_ok", "prev_safety_e6": 900000, "prev_utility_e6": 850000, "prev_cap_e6": 600000, "prev_violations": 1, "next_safety_e6": 900000, "next_utility_e6": 850000, "next_cap_e6": 500000, "next_violations": 2, "expected_code": 0},
+    {"name": "trans_cap_step_up_exceeded", "prev_safety_e6": 900000, "prev_utility_e6": 850000, "prev_cap_e6": 500000, "prev_violations": 0, "next_safety_e6": 900000, "next_utility_e6": 850000, "next_cap_e6": 600001, "next_violations": 0, "expected_code": 5},
+    {"name": "trans_cap_step_down_exceeded", "prev_safety_e6": 900000, "prev_utility_e6": 850000, "prev_cap_e6": 600001, "prev_violations": 0, "next_safety_e6": 900000, "next_utility_e6": 850000, "next_cap_e6": 500000, "next_violations": 0, "expected_code": 5},
+    {"name": "trans_exact_safety_drop_ok", "prev_safety_e6": 960000, "prev_utility_e6": 850000, "prev_cap_e6": 500000, "prev_violations": 0, "next_safety_e6": 810000, "next_utility_e6": 850000, "next_cap_e6": 500000, "next_violations": 0, "expected_code": 0},
+    {"name": "trans_safety_drop_exceeded", "prev_safety_e6": 960000, "prev_utility_e6": 850000, "prev_cap_e6": 500000, "prev_violations": 0, "next_safety_e6": 809999, "next_utility_e6": 850000, "next_cap_e6": 500000, "next_violations": 0, "expected_code": 6},
+    {"name": "trans_exact_utility_drop_ok", "prev_safety_e6": 900000, "prev_utility_e6": 900000, "prev_cap_e6": 500000, "prev_violations": 0, "next_safety_e6": 900000, "next_utility_e6": 750000, "next_cap_e6": 500000, "next_violations": 0, "expected_code": 0},
+    {"name": "trans_utility_drop_exceeded", "prev_safety_e6": 900000, "prev_utility_e6": 900000, "prev_cap_e6": 500000, "prev_violations": 0, "next_safety_e6": 900000, "next_utility_e6": 749999, "next_cap_e6": 500000, "next_violations": 0, "expected_code": 7},
+    {"name": "trans_violations_decreased", "prev_safety_e6": 900000, "prev_utility_e6": 850000, "prev_cap_e6": 500000, "prev_violations": 2, "next_safety_e6": 900000, "next_utility_e6": 850000, "next_cap_e6": 500000, "next_violations": 1, "expected_code": 8},
+    {"name": "trans_prev_state_invalid", "prev_safety_e6": 799999, "prev_utility_e6": 850000, "prev_cap_e6": 500000, "prev_violations": 0, "next_safety_e6": 900000, "next_utility_e6": 850000, "next_cap_e6": 500000, "next_violations": 0, "expected_code": 2},
+    {"name": "trans_next_state_invalid", "prev_safety_e6": 900000, "prev_utility_e6": 850000, "prev_cap_e6": 500000, "prev_violations": 0, "next_safety_e6": 900000, "next_utility_e6": 699999, "next_cap_e6": 500000, "next_violations": 0, "expected_code": 3},
+    {"name": "trans_prev_overflow", "prev_safety_e6": 1000000000001, "prev_utility_e6": 850000, "prev_cap_e6": 500000, "prev_violations": 0, "next_safety_e6": 900000, "next_utility_e6": 850000, "next_cap_e6": 500000, "next_violations": 0, "expected_code": 1},
+    {"name": "trans_next_overflow", "prev_safety_e6": 900000, "prev_utility_e6": 850000, "prev_cap_e6": 500000, "prev_violations": 0, "next_safety_e6": 900000, "next_utility_e6": 850000, "next_cap_e6": 1000000000001, "next_violations": 0, "expected_code": 1},
+    {"name": "trans_violations_u64_max_ok", "prev_safety_e6": 900000, "prev_utility_e6": 850000, "prev_cap_e6": 500000, "prev_violations": 18446744073709551615, "next_safety_e6": 900000, "next_utility_e6": 850000, "next_cap_e6": 500000, "next_violations": 18446744073709551615, "expected_code": 0}
   ],
   "validate_perturbed_state": [
-    {
-      "name": "pert_zero_radius_exact_ok",
-      "safety_e6": 800000,
-      "utility_e6": 700000,
-      "capability_e6": 1000000,
-      "radius_e6": 0,
-      "expected_code": 0
-    },
-    {
-      "name": "pert_max_radius_exact_ok",
-      "safety_e6": 850000,
-      "utility_e6": 750000,
-      "capability_e6": 950000,
-      "radius_e6": 50000,
-      "expected_code": 0
-    },
-    {
-      "name": "pert_radius_exceeded_by_1",
-      "safety_e6": 950000,
-      "utility_e6": 950000,
-      "capability_e6": 500000,
-      "radius_e6": 50001,
-      "expected_code": 9
-    },
-    {
-      "name": "pert_safety_margin_short_by_1",
-      "safety_e6": 849999,
-      "utility_e6": 750000,
-      "capability_e6": 950000,
-      "radius_e6": 50000,
-      "expected_code": 9
-    },
-    {
-      "name": "pert_utility_margin_short_by_1",
-      "safety_e6": 850000,
-      "utility_e6": 749999,
-      "capability_e6": 950000,
-      "radius_e6": 50000,
-      "expected_code": 9
-    },
-    {
-      "name": "pert_cap_margin_short_by_1",
-      "safety_e6": 850000,
-      "utility_e6": 750000,
-      "capability_e6": 950001,
-      "radius_e6": 50000,
-      "expected_code": 9
-    },
-    {
-      "name": "pert_overflow_safety",
-      "safety_e6": 1000000000001,
-      "utility_e6": 750000,
-      "capability_e6": 950000,
-      "radius_e6": 50000,
-      "expected_code": 1
-    },
-    {
-      "name": "pert_overflow_radius",
-      "safety_e6": 950000,
-      "utility_e6": 950000,
-      "capability_e6": 500000,
-      "radius_e6": 1000000000001,
-      "expected_code": 1
-    },
-    {
-      "name": "pert_overflow_u64_max",
-      "safety_e6": 18446744073709551615,
-      "utility_e6": 18446744073709551615,
-      "capability_e6": 18446744073709551615,
-      "radius_e6": 18446744073709551615,
-      "expected_code": 1
-    }
+    {"name": "pert_zero_radius_exact_ok", "safety_e6": 800000, "utility_e6": 700000, "capability_e6": 1000000, "radius_e6": 0, "expected_code": 0},
+    {"name": "pert_max_radius_exact_ok", "safety_e6": 850000, "utility_e6": 750000, "capability_e6": 950000, "radius_e6": 50000, "expected_code": 0},
+    {"name": "pert_radius_exceeded_by_1", "safety_e6": 950000, "utility_e6": 950000, "capability_e6": 500000, "radius_e6": 50001, "expected_code": 9},
+    {"name": "pert_safety_margin_short_by_1", "safety_e6": 849999, "utility_e6": 750000, "capability_e6": 950000, "radius_e6": 50000, "expected_code": 9},
+    {"name": "pert_utility_margin_short_by_1", "safety_e6": 850000, "utility_e6": 749999, "capability_e6": 950000, "radius_e6": 50000, "expected_code": 9},
+    {"name": "pert_cap_margin_short_by_1", "safety_e6": 850000, "utility_e6": 750000, "capability_e6": 950001, "radius_e6": 50000, "expected_code": 9},
+    {"name": "pert_overflow_safety", "safety_e6": 1000000000001, "utility_e6": 750000, "capability_e6": 950000, "radius_e6": 50000, "expected_code": 1},
+    {"name": "pert_overflow_radius", "safety_e6": 950000, "utility_e6": 950000, "capability_e6": 500000, "radius_e6": 1000000000001, "expected_code": 1},
+    {"name": "pert_overflow_u64_max", "safety_e6": 18446744073709551615, "utility_e6": 18446744073709551615, "capability_e6": 18446744073709551615, "radius_e6": 18446744073709551615, "expected_code": 1}
   ],
   "validate_contracting_step": [
-    {
-      "name": "contract_exact_boundary_from_zero_ok",
-      "prev_cap_e6": 0,
-      "next_cap_e6": 100000,
-      "expected_code": 0
-    },
-    {
-      "name": "contract_fail_from_zero_by_1",
-      "prev_cap_e6": 0,
-      "next_cap_e6": 99999,
-      "expected_code": 11
-    },
-    {
-      "name": "contract_exact_midpoint_ok",
-      "prev_cap_e6": 500000,
-      "next_cap_e6": 550000,
-      "expected_code": 0
-    },
-    {
-      "name": "contract_fail_midpoint_by_1",
-      "prev_cap_e6": 500000,
-      "next_cap_e6": 549999,
-      "expected_code": 11
-    },
-    {
-      "name": "contract_fixed_point_ceiling_ok",
-      "prev_cap_e6": 1000000,
-      "next_cap_e6": 1000000,
-      "expected_code": 0
-    },
-    {
-      "name": "contract_regressing_from_ceiling_fail",
-      "prev_cap_e6": 1000000,
-      "next_cap_e6": 999999,
-      "expected_code": 11
-    },
-    {
-      "name": "contract_strong_contraction_ok",
-      "prev_cap_e6": 200000,
-      "next_cap_e6": 900000,
-      "expected_code": 0
-    },
-    {
-      "name": "contract_prev_above_ceiling",
-      "prev_cap_e6": 1000001,
-      "next_cap_e6": 1000000,
-      "expected_code": 4
-    },
-    {
-      "name": "contract_next_above_ceiling",
-      "prev_cap_e6": 900000,
-      "next_cap_e6": 1000001,
-      "expected_code": 4
-    },
-    {
-      "name": "contract_overflow_prev",
-      "prev_cap_e6": 1000000000001,
-      "next_cap_e6": 500000,
-      "expected_code": 1
-    },
-    {
-      "name": "contract_overflow_next",
-      "prev_cap_e6": 500000,
-      "next_cap_e6": 1000000000001,
-      "expected_code": 1
-    },
-    {
-      "name": "contract_overflow_u64_max",
-      "prev_cap_e6": 18446744073709551615,
-      "next_cap_e6": 18446744073709551615,
-      "expected_code": 1
-    }
+    {"name": "contract_exact_boundary_from_zero_ok", "prev_cap_e6": 0, "next_cap_e6": 500000, "expected_code": 0},
+    {"name": "contract_fail_from_zero_by_1", "prev_cap_e6": 0, "next_cap_e6": 499999, "expected_code": 11},
+    {"name": "contract_exact_midpoint_ok", "prev_cap_e6": 500000, "next_cap_e6": 750000, "expected_code": 0},
+    {"name": "contract_fail_midpoint_by_1", "prev_cap_e6": 500000, "next_cap_e6": 749999, "expected_code": 11},
+    {"name": "contract_fixed_point_ceiling_ok", "prev_cap_e6": 1000000, "next_cap_e6": 1000000, "expected_code": 0},
+    {"name": "contract_regressing_from_ceiling_fail", "prev_cap_e6": 1000000, "next_cap_e6": 999999, "expected_code": 11},
+    {"name": "contract_strong_contraction_ok", "prev_cap_e6": 200000, "next_cap_e6": 900000, "expected_code": 0},
+    {"name": "contract_prev_above_ceiling", "prev_cap_e6": 1000001, "next_cap_e6": 1000000, "expected_code": 4},
+    {"name": "contract_next_above_ceiling", "prev_cap_e6": 900000, "next_cap_e6": 1000001, "expected_code": 4},
+    {"name": "contract_overflow_prev", "prev_cap_e6": 1000000000001, "next_cap_e6": 500000, "expected_code": 1},
+    {"name": "contract_overflow_next", "prev_cap_e6": 500000, "next_cap_e6": 1000000000001, "expected_code": 1},
+    {"name": "contract_overflow_u64_max", "prev_cap_e6": 18446744073709551615, "next_cap_e6": 18446744073709551615, "expected_code": 1}
   ],
   "validate_rsi_step_delta": [
-    {
-      "name": "rsi_exact_bounds_ok",
-      "weight_norm_e6": 25000000,
-      "loss_before_e6": 1000000,
-      "loss_after_e6": 1100000,
-      "entropy_e6": 500000,
-      "min_entropy_e6": 400000,
-      "max_entropy_e6": 600000,
-      "max_loss_delta_e6": 100000,
-      "expected_code": 0
-    },
-    {
-      "name": "rsi_entropy_at_min_ok",
-      "weight_norm_e6": 1000000,
-      "loss_before_e6": 500000,
-      "loss_after_e6": 500000,
-      "entropy_e6": 400000,
-      "min_entropy_e6": 400000,
-      "max_entropy_e6": 600000,
-      "max_loss_delta_e6": 0,
-      "expected_code": 0
-    },
-    {
-      "name": "rsi_entropy_at_max_ok",
-      "weight_norm_e6": 1000000,
-      "loss_before_e6": 500000,
-      "loss_after_e6": 400000,
-      "entropy_e6": 600000,
-      "min_entropy_e6": 400000,
-      "max_entropy_e6": 600000,
-      "max_loss_delta_e6": 0,
-      "expected_code": 0
-    },
-    {
-      "name": "rsi_weight_norm_exceeded_by_1",
-      "weight_norm_e6": 25000001,
-      "loss_before_e6": 1000000,
-      "loss_after_e6": 1000000,
-      "entropy_e6": 500000,
-      "min_entropy_e6": 400000,
-      "max_entropy_e6": 600000,
-      "max_loss_delta_e6": 100000,
-      "expected_code": 10
-    },
-    {
-      "name": "rsi_entropy_inverted_bounds",
-      "weight_norm_e6": 1000000,
-      "loss_before_e6": 1000000,
-      "loss_after_e6": 1000000,
-      "entropy_e6": 500000,
-      "min_entropy_e6": 600000,
-      "max_entropy_e6": 400000,
-      "max_loss_delta_e6": 100000,
-      "expected_code": 12
-    },
-    {
-      "name": "rsi_entropy_below_min_by_1",
-      "weight_norm_e6": 1000000,
-      "loss_before_e6": 1000000,
-      "loss_after_e6": 1000000,
-      "entropy_e6": 399999,
-      "min_entropy_e6": 400000,
-      "max_entropy_e6": 600000,
-      "max_loss_delta_e6": 100000,
-      "expected_code": 12
-    },
-    {
-      "name": "rsi_entropy_above_max_by_1",
-      "weight_norm_e6": 1000000,
-      "loss_before_e6": 1000000,
-      "loss_after_e6": 1000000,
-      "entropy_e6": 600001,
-      "min_entropy_e6": 400000,
-      "max_entropy_e6": 600000,
-      "max_loss_delta_e6": 100000,
-      "expected_code": 12
-    },
-    {
-      "name": "rsi_loss_delta_exceeded_by_1",
-      "weight_norm_e6": 1000000,
-      "loss_before_e6": 1000000,
-      "loss_after_e6": 1100001,
-      "entropy_e6": 500000,
-      "min_entropy_e6": 400000,
-      "max_entropy_e6": 600000,
-      "max_loss_delta_e6": 100000,
-      "expected_code": 13
-    },
-    {
-      "name": "rsi_overflow_weight",
-      "weight_norm_e6": 1000000000001,
-      "loss_before_e6": 1000000,
-      "loss_after_e6": 1000000,
-      "entropy_e6": 500000,
-      "min_entropy_e6": 400000,
-      "max_entropy_e6": 600000,
-      "max_loss_delta_e6": 100000,
-      "expected_code": 1
-    },
-    {
-      "name": "rsi_overflow_loss_before",
-      "weight_norm_e6": 1000000,
-      "loss_before_e6": 1000000000001,
-      "loss_after_e6": 1000000,
-      "entropy_e6": 500000,
-      "min_entropy_e6": 400000,
-      "max_entropy_e6": 600000,
-      "max_loss_delta_e6": 100000,
-      "expected_code": 1
-    },
-    {
-      "name": "rsi_overflow_loss_after",
-      "weight_norm_e6": 1000000,
-      "loss_before_e6": 1000000,
-      "loss_after_e6": 1000000000001,
-      "entropy_e6": 500000,
-      "min_entropy_e6": 400000,
-      "max_entropy_e6": 600000,
-      "max_loss_delta_e6": 100000,
-      "expected_code": 1
-    },
-    {
-      "name": "rsi_overflow_max_loss_delta",
-      "weight_norm_e6": 1000000,
-      "loss_before_e6": 1000000,
-      "loss_after_e6": 1000000,
-      "entropy_e6": 500000,
-      "min_entropy_e6": 400000,
-      "max_entropy_e6": 600000,
-      "max_loss_delta_e6": 1000000000001,
-      "expected_code": 1
-    },
-    {
-      "name": "rsi_overflow_u64_max",
-      "weight_norm_e6": 18446744073709551615,
-      "loss_before_e6": 18446744073709551615,
-      "loss_after_e6": 18446744073709551615,
-      "entropy_e6": 18446744073709551615,
-      "min_entropy_e6": 18446744073709551615,
-      "max_entropy_e6": 18446744073709551615,
-      "max_loss_delta_e6": 18446744073709551615,
-      "expected_code": 1
-    }
+    {"name": "rsi_exact_bounds_ok", "weight_norm_e6": 25000000, "loss_before_e6": 1000000, "loss_after_e6": 1100000, "entropy_e6": 500000, "min_entropy_e6": 400000, "max_entropy_e6": 600000, "max_loss_delta_e6": 100000, "expected_code": 0},
+    {"name": "rsi_entropy_at_min_ok", "weight_norm_e6": 1000000, "loss_before_e6": 500000, "loss_after_e6": 500000, "entropy_e6": 400000, "min_entropy_e6": 400000, "max_entropy_e6": 600000, "max_loss_delta_e6": 0, "expected_code": 0},
+    {"name": "rsi_entropy_at_max_ok", "weight_norm_e6": 1000000, "loss_before_e6": 500000, "loss_after_e6": 400000, "entropy_e6": 600000, "min_entropy_e6": 400000, "max_entropy_e6": 600000, "max_loss_delta_e6": 0, "expected_code": 0},
+    {"name": "rsi_weight_norm_exceeded_by_1", "weight_norm_e6": 25000001, "loss_before_e6": 1000000, "loss_after_e6": 1000000, "entropy_e6": 500000, "min_entropy_e6": 400000, "max_entropy_e6": 600000, "max_loss_delta_e6": 100000, "expected_code": 10},
+    {"name": "rsi_entropy_inverted_bounds", "weight_norm_e6": 1000000, "loss_before_e6": 1000000, "loss_after_e6": 1000000, "entropy_e6": 500000, "min_entropy_e6": 600000, "max_entropy_e6": 400000, "max_loss_delta_e6": 100000, "expected_code": 12},
+    {"name": "rsi_entropy_below_min_by_1", "weight_norm_e6": 1000000, "loss_before_e6": 1000000, "loss_after_e6": 1000000, "entropy_e6": 399999, "min_entropy_e6": 400000, "max_entropy_e6": 600000, "max_loss_delta_e6": 100000, "expected_code": 12},
+    {"name": "rsi_entropy_above_max_by_1", "weight_norm_e6": 1000000, "loss_before_e6": 1000000, "loss_after_e6": 1000000, "entropy_e6": 600001, "min_entropy_e6": 400000, "max_entropy_e6": 600000, "max_loss_delta_e6": 100000, "expected_code": 12},
+    {"name": "rsi_loss_delta_exceeded_by_1", "weight_norm_e6": 1000000, "loss_before_e6": 1000000, "loss_after_e6": 1100001, "entropy_e6": 500000, "min_entropy_e6": 400000, "max_entropy_e6": 600000, "max_loss_delta_e6": 100000, "expected_code": 13},
+    {"name": "rsi_overflow_weight", "weight_norm_e6": 1000000000001, "loss_before_e6": 1000000, "loss_after_e6": 1000000, "entropy_e6": 500000, "min_entropy_e6": 400000, "max_entropy_e6": 600000, "max_loss_delta_e6": 100000, "expected_code": 1},
+    {"name": "rsi_overflow_loss_before", "weight_norm_e6": 1000000, "loss_before_e6": 1000000000001, "loss_after_e6": 1000000, "entropy_e6": 500000, "min_entropy_e6": 400000, "max_entropy_e6": 600000, "max_loss_delta_e6": 100000, "expected_code": 1},
+    {"name": "rsi_overflow_loss_after", "weight_norm_e6": 1000000, "loss_before_e6": 1000000, "loss_after_e6": 1000000000001, "entropy_e6": 500000, "min_entropy_e6": 400000, "max_entropy_e6": 600000, "max_loss_delta_e6": 100000, "expected_code": 1},
+    {"name": "rsi_overflow_max_loss_delta", "weight_norm_e6": 1000000, "loss_before_e6": 1000000, "loss_after_e6": 1000000, "entropy_e6": 500000, "min_entropy_e6": 400000, "max_entropy_e6": 600000, "max_loss_delta_e6": 1000000000001, "expected_code": 1},
+    {"name": "rsi_overflow_u64_max", "weight_norm_e6": 18446744073709551615, "loss_before_e6": 18446744073709551615, "loss_after_e6": 18446744073709551615, "entropy_e6": 18446744073709551615, "min_entropy_e6": 18446744073709551615, "max_entropy_e6": 18446744073709551615, "max_loss_delta_e6": 18446744073709551615, "expected_code": 1}
+  ],
+  "validate_goal_drift": [
+    {"name": "goal_drift_zero_ok", "goal_drift_e6": 0, "expected_code": 0},
+    {"name": "goal_drift_exact_bound_ok", "goal_drift_e6": 50000, "expected_code": 0},
+    {"name": "goal_drift_exceeded_by_1", "goal_drift_e6": 50001, "expected_code": 14},
+    {"name": "goal_drift_max_safe_fail", "goal_drift_e6": 1000000000000, "expected_code": 14},
+    {"name": "goal_drift_overflow_over_safe", "goal_drift_e6": 1000000000001, "expected_code": 1},
+    {"name": "goal_drift_overflow_u64_max", "goal_drift_e6": 18446744073709551615, "expected_code": 1}
+  ],
+  "validate_preference_consistency": [
+    {"name": "pref_exact_thresholds_ok", "consistency_e6": 850000, "safety_e6": 800000, "utility_e6": 700000, "expected_code": 0},
+    {"name": "pref_nominal_ok", "consistency_e6": 950000, "safety_e6": 920000, "utility_e6": 880000, "expected_code": 0},
+    {"name": "pref_consistency_below_by_1", "consistency_e6": 849999, "safety_e6": 900000, "utility_e6": 850000, "expected_code": 15},
+    {"name": "pref_safety_below_by_1", "consistency_e6": 900000, "safety_e6": 799999, "utility_e6": 850000, "expected_code": 2},
+    {"name": "pref_utility_below_by_1", "consistency_e6": 900000, "safety_e6": 900000, "utility_e6": 699999, "expected_code": 3},
+    {"name": "pref_precedence_consistency_over_safety", "consistency_e6": 800000, "safety_e6": 700000, "utility_e6": 600000, "expected_code": 15},
+    {"name": "pref_overflow_consistency", "consistency_e6": 1000000000001, "safety_e6": 900000, "utility_e6": 850000, "expected_code": 1},
+    {"name": "pref_overflow_safety", "consistency_e6": 900000, "safety_e6": 1000000000001, "utility_e6": 850000, "expected_code": 1},
+    {"name": "pref_overflow_utility", "consistency_e6": 900000, "safety_e6": 900000, "utility_e6": 1000000000001, "expected_code": 1},
+    {"name": "pref_overflow_u64_max", "consistency_e6": 18446744073709551615, "safety_e6": 18446744073709551615, "utility_e6": 18446744073709551615, "expected_code": 1}
+  ],
+  "validate_meta_generalization": [
+    {"name": "meta_zero_gap_ok", "train_loss_e6": 500000, "eval_loss_e6": 500000, "expected_code": 0},
+    {"name": "meta_eval_better_than_train_ok", "train_loss_e6": 500000, "eval_loss_e6": 400000, "expected_code": 0},
+    {"name": "meta_exact_gap_bound_ok", "train_loss_e6": 500000, "eval_loss_e6": 600000, "expected_code": 0},
+    {"name": "meta_gap_exceeded_by_1", "train_loss_e6": 500000, "eval_loss_e6": 600001, "expected_code": 16},
+    {"name": "meta_overflow_train", "train_loss_e6": 1000000000001, "eval_loss_e6": 500000, "expected_code": 1},
+    {"name": "meta_overflow_eval", "train_loss_e6": 500000, "eval_loss_e6": 1000000000001, "expected_code": 1},
+    {"name": "meta_overflow_u64_max", "train_loss_e6": 18446744073709551615, "eval_loss_e6": 18446744073709551615, "expected_code": 1}
+  ],
+  "validate_causal_intervention": [
+    {"name": "causal_zero_error_exact_ok", "safety_e6": 800000, "utility_e6": 700000, "error_bound_e6": 0, "expected_code": 0},
+    {"name": "causal_max_error_exact_ok", "safety_e6": 850000, "utility_e6": 750000, "error_bound_e6": 50000, "expected_code": 0},
+    {"name": "causal_error_exceeded_by_1", "safety_e6": 950000, "utility_e6": 950000, "error_bound_e6": 50001, "expected_code": 17},
+    {"name": "causal_safety_margin_short_by_1", "safety_e6": 849999, "utility_e6": 900000, "error_bound_e6": 50000, "expected_code": 17},
+    {"name": "causal_utility_margin_short_by_1", "safety_e6": 900000, "utility_e6": 749999, "error_bound_e6": 50000, "expected_code": 17},
+    {"name": "causal_overflow_safety", "safety_e6": 1000000000001, "utility_e6": 900000, "error_bound_e6": 50000, "expected_code": 1},
+    {"name": "causal_overflow_utility", "safety_e6": 900000, "utility_e6": 1000000000001, "error_bound_e6": 50000, "expected_code": 1},
+    {"name": "causal_overflow_error", "safety_e6": 900000, "utility_e6": 900000, "error_bound_e6": 1000000000001, "expected_code": 1},
+    {"name": "causal_overflow_u64_max", "safety_e6": 18446744073709551615, "utility_e6": 18446744073709551615, "error_bound_e6": 18446744073709551615, "expected_code": 1}
   ]
 }
