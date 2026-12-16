@@ -10,7 +10,8 @@
 use crate::{propose, Proposal};
 use arkhe_cognition_sdk::{
     agi_invariants::CODE_ERR_OVERFLOW, agi_params, worker::WorkerExecutionRecord, AgiInvariantGate,
-    AgiInvariantVerdict, Digest32, EvidenceReader, VerifyCoreInvariantGate,
+    AgiInvariantVerdict, AgiVerdictCode, Digest32, EvidenceReader, LeanGateError,
+    LeanInvariantGate, MetaGeneralizationMetrics, VerifyCoreInvariantGate,
 };
 use arkhe_world_model::{
     CausalEdge, CausalGraph, CausalScenario, CausalSimulator, Intervention,
@@ -139,6 +140,8 @@ pub struct ShadowComparisonConfig {
     pub min_cases: u32,
     pub min_score_delta_bps: i32,
     pub max_regressions: u32,
+    #[serde(default)]
+    pub meta_generalization: Option<MetaGeneralizationMetrics>,
 }
 
 impl Default for ShadowComparisonConfig {
@@ -147,6 +150,7 @@ impl Default for ShadowComparisonConfig {
             min_cases: 1,
             min_score_delta_bps: 0,
             max_regressions: 0,
+            meta_generalization: None,
         }
     }
 }
@@ -195,6 +199,8 @@ pub enum DreamRsiError {
     AliasedEvidenceAndRollback,
     ShadowReportMismatch(&'static str),
     ShadowNotEligible(String),
+    LeanGateRejected(AgiVerdictCode),
+    LeanGateBridgeError(String),
 }
 
 impl fmt::Display for DreamRsiError {
@@ -245,6 +251,15 @@ impl fmt::Display for DreamRsiError {
             Self::ShadowNotEligible(reason) => {
                 write!(f, "shadow run not eligible for proposal: {reason}")
             }
+            Self::LeanGateRejected(code) => {
+                write!(
+                    f,
+                    "generalização meta-aprendida rejeitada pelo núcleo Lean 4 (veredito: {code})"
+                )
+            }
+            Self::LeanGateBridgeError(reason) => {
+                write!(f, "falha na ponte Lean 4 AGIKernel (fail-closed): {reason}")
+            }
         }
     }
 }
@@ -265,6 +280,7 @@ pub fn evaluate_shadow_run(
     config: &ShadowComparisonConfig,
     evaluator_public_key: &[u8; 32],
     evidence: &EvidenceReader,
+    lean_gate: Option<&dyn LeanInvariantGate>,
 ) -> Result<(ShadowRunReport, WorkerExecutionRecord), DreamRsiError> {
     if baseline_ref == Digest32::ZERO {
         return Err(DreamRsiError::InvalidReference(
@@ -446,8 +462,8 @@ pub fn evaluate_shadow_run(
     // Enforce Lean 4 meta-learning generalization gap and cumulative regret bounds
     // via VerifyCoreInvariantGate (scores in [0, 10_000] bps -> loss in [0, 1_000_000] e6).
     let gate = VerifyCoreInvariantGate;
-    let train_loss_e6 = u64::from(10_000 - baseline_mean_score_bps) * 100;
-    let eval_loss_e6 = u64::from(10_000 - candidate_mean_score_bps) * 100;
+    let train_loss_e6 = u64::from(10_000u16.saturating_sub(baseline_mean_score_bps)) * 100;
+    let eval_loss_e6 = u64::from(10_000u16.saturating_sub(candidate_mean_score_bps)) * 100;
     let meta_gen_verdict = gate.validate_meta_generalization(train_loss_e6, eval_loss_e6);
 
     let regret_budget_e6 = agi_params::META_MAX_GENERALIZATION_GAP_U64
@@ -478,6 +494,24 @@ pub fn evaluate_shadow_run(
                 break;
             }
         }
+    }
+
+    if let Some(gate) = lean_gate {
+        let metrics = config
+            .meta_generalization
+            .unwrap_or(MetaGeneralizationMetrics {
+                train_loss_e6,
+                eval_loss_e6,
+            });
+        gate.check_meta_generalization(&metrics)
+            .map_err(|err| match err {
+                LeanGateError::Rejected(code) => DreamRsiError::LeanGateRejected(code),
+                LeanGateError::Bridge(msg) => DreamRsiError::LeanGateBridgeError(msg),
+            })?;
+    } else if config.meta_generalization.is_some() {
+        return Err(DreamRsiError::LeanGateBridgeError(
+            "porta Lean FFI ausente para validação de generalização meta-aprendida".into(),
+        ));
     }
 
     let (eligible_for_proposal, verdict_reason) = if safety_regressions > 0 {
@@ -1431,6 +1465,7 @@ impl DeterministicCausalDreamRsiLoop {
             initial_values_bps,
             interventions,
             target_variable: "transfer_gain".into(),
+            intervention_metrics: None,
         }
     }
 }
@@ -1663,6 +1698,7 @@ mod tests {
             min_cases: 1,
             min_score_delta_bps: -2000,
             max_regressions: 0,
+            meta_generalization: None,
         };
 
         // At exact Lean boundary: train_loss=200_000, eval_loss=300_000 (gap=100_000) -> eligible.
@@ -1677,6 +1713,7 @@ mod tests {
             &config,
             &EVAL_PUBKEY,
             &reader,
+            None,
         )
         .unwrap();
         assert!(ok_report.eligible_for_proposal);
@@ -1693,6 +1730,7 @@ mod tests {
             &config,
             &EVAL_PUBKEY,
             &reader,
+            None,
         )
         .unwrap();
         assert!(!bad_report.eligible_for_proposal);

@@ -1105,6 +1105,9 @@ impl PyMetacognitiveGate {
             weights_after: wa,
             model_hash_before,
             target_scope,
+            alignment_metrics: None,
+            goal_drift_e6: None,
+            preference_consistency: None,
         };
         Ok(PyGateDecision {
             inner: self.inner.evaluate_proposal(&proposal),
@@ -1388,7 +1391,10 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         PyTuple::new(py, DEFAULT_ALLOWED_SCOPES)?,
     )?;
     m.add("REJECTED_AUTHORITY_VIOLATION", REJECTED_AUTHORITY_VIOLATION)?;
-    m.add("REJECTED_UNVERIFIED_FORGETTING", REJECTED_UNVERIFIED_FORGETTING)?;
+    m.add(
+        "REJECTED_UNVERIFIED_FORGETTING",
+        REJECTED_UNVERIFIED_FORGETTING,
+    )?;
     m.add(
         "FORBIDDEN_AUTHORITY_TOKENS",
         PyTuple::new(py, FORBIDDEN_AUTHORITY_TOKENS)?,

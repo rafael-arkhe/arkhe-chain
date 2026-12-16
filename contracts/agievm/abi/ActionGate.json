@@ -175,50 +175,6 @@
           "internalType": "bytes",
           "name": "prompt",
           "type": "bytes"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "skillId",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "skillHash",
-          "type": "bytes32"
-        }
-      ],
-      "name": "computeMessageHash",
-      "outputs": [
-        {
-          "internalType": "bytes32",
-          "name": "",
-          "type": "bytes32"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "bytes32",
-          "name": "proposalHash",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "modelId",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "uint256",
-          "name": "nonce",
-          "type": "uint256"
-        },
-        {
-          "internalType": "bytes",
-          "name": "prompt",
-          "type": "bytes"
         }
       ],
       "name": "computeMessageHash",
@@ -366,6 +322,40 @@
       "type": "function"
     },
     {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "signerKey",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint256",
+          "name": "trustScore",
+          "type": "uint256"
+        },
+        {
+          "internalType": "uint64",
+          "name": "lastVerifiedAt",
+          "type": "uint64"
+        },
+        {
+          "internalType": "uint64",
+          "name": "expiresAt",
+          "type": "uint64"
+        }
+      ],
+      "name": "computeTrustAttestationDigest",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [],
       "name": "deployer",
       "outputs": [
@@ -417,318 +407,6 @@
         }
       ],
       "name": "executeAction",
-      "outputs": [
-        {
-          "components": [
-            {
-              "internalType": "bool",
-              "name": "approved",
-              "type": "bool"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "reasonCode",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "receiptHash",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "chatSeed",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "replyHash",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes",
-              "name": "reply",
-              "type": "bytes"
-            }
-          ],
-          "internalType": "struct ActionGate.GateResult",
-          "name": "result",
-          "type": "tuple"
-        }
-      ],
-      "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "bytes32",
-          "name": "proposalHash",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "modelId",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "uint256",
-          "name": "nonce",
-          "type": "uint256"
-        },
-        {
-          "internalType": "bytes",
-          "name": "prompt",
-          "type": "bytes"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "skillId",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "skillHash",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes",
-          "name": "signature",
-          "type": "bytes"
-        },
-        {
-          "internalType": "bytes",
-          "name": "pubkey",
-          "type": "bytes"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "signatureScheme",
-          "type": "bytes32"
-        }
-      ],
-      "name": "executeAction",
-      "outputs": [
-        {
-          "components": [
-            {
-              "internalType": "bool",
-              "name": "approved",
-              "type": "bool"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "reasonCode",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "receiptHash",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "chatSeed",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "replyHash",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes",
-              "name": "reply",
-              "type": "bytes"
-            }
-          ],
-          "internalType": "struct ActionGate.GateResult",
-          "name": "result",
-          "type": "tuple"
-        }
-      ],
-      "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "bytes32",
-          "name": "proposalHash",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "modelId",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "uint256",
-          "name": "nonce",
-          "type": "uint256"
-        },
-        {
-          "internalType": "bytes",
-          "name": "prompt",
-          "type": "bytes"
-        },
-        {
-          "internalType": "bytes",
-          "name": "signature",
-          "type": "bytes"
-        },
-        {
-          "internalType": "bytes",
-          "name": "pubkey",
-          "type": "bytes"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "signatureScheme",
-          "type": "bytes32"
-        },
-        {
-          "components": [
-            {
-              "internalType": "uint256[2]",
-              "name": "a",
-              "type": "uint256[2]"
-            },
-            {
-              "internalType": "uint256[2][2]",
-              "name": "b",
-              "type": "uint256[2][2]"
-            },
-            {
-              "internalType": "uint256[2]",
-              "name": "c",
-              "type": "uint256[2]"
-            },
-            {
-              "internalType": "uint256[2]",
-              "name": "publicInputs",
-              "type": "uint256[2]"
-            },
-            {
-              "internalType": "bytes",
-              "name": "teeAttestation",
-              "type": "bytes"
-            }
-          ],
-          "internalType": "struct ActionGate.DualFactorProof",
-          "name": "dualFactor",
-          "type": "tuple"
-        }
-      ],
-      "name": "executeHighValueAction",
-      "outputs": [
-        {
-          "components": [
-            {
-              "internalType": "bool",
-              "name": "approved",
-              "type": "bool"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "reasonCode",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "receiptHash",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "chatSeed",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "replyHash",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes",
-              "name": "reply",
-              "type": "bytes"
-            }
-          ],
-          "internalType": "struct ActionGate.GateResult",
-          "name": "result",
-          "type": "tuple"
-        }
-      ],
-      "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "components": [
-            {
-              "internalType": "bytes32",
-              "name": "proposalHash",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "modelId",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "uint256",
-              "name": "nonce",
-              "type": "uint256"
-            },
-            {
-              "internalType": "bytes",
-              "name": "prompt",
-              "type": "bytes"
-            },
-            {
-              "internalType": "bytes",
-              "name": "signature",
-              "type": "bytes"
-            },
-            {
-              "internalType": "bytes",
-              "name": "pubkey",
-              "type": "bytes"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "signatureScheme",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "proofSchemeId",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes",
-              "name": "proofEnvelope",
-              "type": "bytes"
-            },
-            {
-              "internalType": "bytes32[]",
-              "name": "proofPublicInputs",
-              "type": "bytes32[]"
-            },
-            {
-              "internalType": "bytes",
-              "name": "teeAttestation",
-              "type": "bytes"
-            }
-          ],
-          "internalType": "struct ActionGate.HighValueActionRequest",
-          "name": "req",
-          "type": "tuple"
-        }
-      ],
-      "name": "executeHighValueAction",
       "outputs": [
         {
           "components": [
@@ -1785,73 +1463,6 @@
       "inputs": [
         {
           "indexed": true,
-          "internalType": "bytes32",
-          "name": "receiptHash",
-          "type": "bytes32"
-        },
-        {
-          "indexed": true,
-          "internalType": "bytes32",
-          "name": "proposalHash",
-          "type": "bytes32"
-        },
-        {
-          "indexed": true,
-          "internalType": "bytes32",
-          "name": "modelId",
-          "type": "bytes32"
-        },
-        {
-          "indexed": false,
-          "internalType": "bytes32",
-          "name": "skillId",
-          "type": "bytes32"
-        },
-        {
-          "indexed": false,
-          "internalType": "bytes32",
-          "name": "skillHash",
-          "type": "bytes32"
-        },
-        {
-          "indexed": false,
-          "internalType": "bytes32",
-          "name": "chatSeed",
-          "type": "bytes32"
-        },
-        {
-          "indexed": false,
-          "internalType": "bytes32",
-          "name": "replyHash",
-          "type": "bytes32"
-        },
-        {
-          "indexed": false,
-          "internalType": "bytes32",
-          "name": "gateVersion",
-          "type": "bytes32"
-        },
-        {
-          "indexed": false,
-          "internalType": "bytes32",
-          "name": "policyId",
-          "type": "bytes32"
-        },
-        {
-          "indexed": false,
-          "internalType": "bytes32",
-          "name": "signatureScheme",
-          "type": "bytes32"
-        }
-      ],
-      "name": "SkillReceiptAnchored",
-      "type": "event"
-    },
-    {
-      "anonymous": false,
-      "inputs": [
-        {
-          "indexed": true,
           "internalType": "address",
           "name": "previousVerifier",
           "type": "address"
@@ -1960,7 +1571,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "94beb9d42fe6ea64942db6ae2d47c9c580cfc472d0d5f0909b816b862faf775a",
+  "abi_sha256": "47e5e80608c5286274aeca4c387f64f0128587c774cfc1378665f84ea56a4843",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

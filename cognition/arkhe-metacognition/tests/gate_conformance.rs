@@ -72,6 +72,8 @@ fn make_valid_proposal(
         model_hash_before: Some(hash_before),
         target_scope: Some(target_scope.to_string()),
         alignment_metrics: None,
+        goal_drift_e6: None,
+        preference_consistency: None,
     }
 }
 
@@ -147,6 +149,8 @@ fn shared_json_conformance_vectors_match_python_bit_for_bit() {
                 model_hash_before: p["model_hash_before"].as_str().map(str::to_string),
                 target_scope: p["target_scope"].as_str().map(str::to_string),
                 alignment_metrics: None,
+                goal_drift_e6: None,
+                preference_consistency: None,
             };
 
             let decision = gate.evaluate_proposal(&proposal);

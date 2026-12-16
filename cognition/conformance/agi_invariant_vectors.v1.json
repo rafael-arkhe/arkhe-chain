@@ -58,7 +58,7 @@
       "prev_safety_e6": 900000, "prev_utility_e6": 850000, "prev_cap_e6": 500000,
       "next_safety_e6": 880000, "next_utility_e6": 840000, "next_cap_e6": 550000,
       "goal_drift_e6": 40000, "belief_variance_e6": 100001, "preference_consistency_e6": 900000,
-      "expected_code": 19
+      "expected_code": 24
     }
   ],
   "validate_meta_regret_step": [
@@ -78,13 +78,13 @@
       "name": "meta_regret_budget_exceeded",
       "train_loss_e6": 200000, "eval_loss_e6": 250000, "task_shift_l1_e6": 500000,
       "step_regret_e6": 40001, "cumulative_regret_e6": 60000, "regret_budget_e6": 100000,
-      "expected_code": 20
+      "expected_code": 25
     },
     {
       "name": "meta_regret_task_shift_exceeded",
       "train_loss_e6": 200000, "eval_loss_e6": 250000, "task_shift_l1_e6": 2000001,
       "step_regret_e6": 10000, "cumulative_regret_e6": 10000, "regret_budget_e6": 100000,
-      "expected_code": 20
+      "expected_code": 25
     }
   ],
   "validate_causal_trajectory_step": [
@@ -98,13 +98,13 @@
       "name": "causal_traj_lipschitz_exceeded",
       "safety_e6": 900000, "utility_e6": 850000, "cap_e6": 500000,
       "lipschitz_e6": 1000001, "intervention_delta_e6": 10000, "cumulative_error_e6": 0,
-      "expected_code": 21
+      "expected_code": 26
     },
     {
       "name": "causal_traj_total_error_exceeded",
       "safety_e6": 900000, "utility_e6": 850000, "cap_e6": 500000,
       "lipschitz_e6": 1000000, "intervention_delta_e6": 30001, "cumulative_error_e6": 20000,
-      "expected_code": 21
+      "expected_code": 26
     }
   ]
 }

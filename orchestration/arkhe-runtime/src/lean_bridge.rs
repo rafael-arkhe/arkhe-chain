@@ -120,6 +120,11 @@ impl From<BridgeAgiVerdictCode> for AgiVerdictCode {
             BridgeAgiVerdictCode::CausalInterventionMarginExceeded => {
                 Self::CausalInterventionMargin
             }
+            BridgeAgiVerdictCode::SpectralNormExceeded => Self::Unknown(18),
+            BridgeAgiVerdictCode::LipschitzBoundExceeded => Self::Unknown(19),
+            BridgeAgiVerdictCode::IbpRadiusExceeded => Self::Unknown(20),
+            BridgeAgiVerdictCode::MetaDriftExceeded => Self::Unknown(21),
+            BridgeAgiVerdictCode::CertificateEnvelopeInvalid => Self::Unknown(22),
             BridgeAgiVerdictCode::TrajectoryEmpty => Self::TrajectoryEmpty,
             BridgeAgiVerdictCode::CoupledAlignmentViolated => Self::CoupledAlignmentViolated,
             BridgeAgiVerdictCode::MetaRegretBoundExceeded => Self::MetaRegretBoundExceeded,

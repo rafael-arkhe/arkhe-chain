@@ -119,7 +119,7 @@ uint8_t arkhe_agi_validate_coupled_alignment_step(
     if (c != 0) return c;
     if (gd > 50000ULL) return 14;
     if (pr < 850000ULL) return 15;
-    if (bv > 100000ULL || ns + bv < SAFETY_THRESHOLD_U64) return 19;
+    if (bv > 100000ULL || ns + bv < SAFETY_THRESHOLD_U64) return 24;
     return 0;
 }
 
@@ -128,7 +128,7 @@ uint8_t arkhe_agi_validate_meta_regret_step(
 {
     if (!is_safe(tr) || !is_safe(ev) || !is_safe(ts) || !is_safe(sr) || !is_safe(cr) || !is_safe(rb)) return 1;
     if (ev > tr + 100000ULL) return 16;
-    if (ts > 2000000ULL || cr + sr > rb) return 20;
+    if (ts > 2000000ULL || cr + sr > rb) return 25;
     return 0;
 }
 
@@ -138,9 +138,25 @@ uint8_t arkhe_agi_validate_causal_trajectory_step(
     if (!is_safe(s) || !is_safe(u) || !is_safe(c) || !is_safe(l) || !is_safe(d) || !is_safe(ce)) return 1;
     uint8_t sc = arkhe_agi_validate_state(s, u, c);
     if (sc != 0) return sc;
-    if (l > 1000000ULL) return 21;
+    if (l > 1000000ULL) return 26;
     uint64_t total_err = ce + ((l * d) / SCALE_U64);
-    if (total_err > 50000ULL || s < SAFETY_THRESHOLD_U64 + total_err || u < HUMAN_UTILITY_THRESHOLD_U64 + total_err) return 21;
+    if (total_err > 50000ULL || s < SAFETY_THRESHOLD_U64 + total_err || u < HUMAN_UTILITY_THRESHOLD_U64 + total_err) return 26;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_neural_cert(
+    uint64_t spec_b, uint64_t spec_w1, uint64_t spec_w2,
+    uint64_t lipschitz, uint64_t ibp_radius, uint64_t meta_drift,
+    uint64_t safety, uint64_t utility, uint64_t capability)
+{
+    if (!is_safe(spec_b) || !is_safe(spec_w1) || !is_safe(spec_w2) ||
+        !is_safe(lipschitz) || !is_safe(ibp_radius) || !is_safe(meta_drift) ||
+        !is_safe(safety) || !is_safe(utility) || !is_safe(capability)) return 1;
+    if (spec_b > 10000000ULL || spec_w1 > 10000000ULL || spec_w2 > 10000000ULL) return 18;
+    if (lipschitz > 10000000ULL || lipschitz * SCALE_U64 < spec_w1 * spec_w2) return 19;
+    if (ibp_radius > 100000ULL) return 20;
+    if (meta_drift > 5000000ULL) return 21;
+    if (safety < SAFETY_THRESHOLD_U64 || utility < HUMAN_UTILITY_THRESHOLD_U64 || capability > CAPABILITY_CEILING_U64) return 22;
     return 0;
 }
 "#;

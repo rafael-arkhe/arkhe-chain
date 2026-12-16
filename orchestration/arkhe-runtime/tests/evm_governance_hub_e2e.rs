@@ -168,7 +168,10 @@ async fn e2e_evm_governance_hub_client_and_async_solana_mmr_relayer_against_anvi
         .send_transaction_and_wait(
             ANVIL_ACCOUNT_0,
             Some(&aegis_addr),
-            &format!("0x{SEL_SET_GOVERNANCE}{}", encode_abi_address(ANVIL_ACCOUNT_1)),
+            &format!(
+                "0x{SEL_SET_GOVERNANCE}{}",
+                encode_abi_address(ANVIL_ACCOUNT_1)
+            ),
         )
         .await
         .expect("setGovernance deve suceder");
@@ -224,7 +227,10 @@ async fn e2e_evm_governance_hub_client_and_async_solana_mmr_relayer_against_anvi
         .await
         .unwrap();
     let after_pin = hub_client.verify_skill(skill_id, skill_hash).await.unwrap();
-    assert!(after_pin.valid, "skill fixado pela governança deve ser válido");
+    assert!(
+        after_pin.valid,
+        "skill fixado pela governança deve ser válido"
+    );
 
     hub_client
         .revoke_skill(ANVIL_ACCOUNT_1, skill_id)
