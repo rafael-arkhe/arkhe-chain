@@ -636,7 +636,14 @@ class AgenticCognitiveCycle:
                         allow_mutate = False
                     else:
                         try:
-                            allow_mutate = not bool(self.rollback_manager.kill_switch_engaged)
+                            if hasattr(self.rollback_manager, "containment_status") and callable(
+                                self.rollback_manager.containment_status
+                            ):
+                                allow_mutate = not bool(
+                                    self.rollback_manager.containment_status().blocked
+                                )
+                            else:
+                                allow_mutate = not bool(self.rollback_manager.kill_switch_engaged)
                         except Exception:
                             allow_mutate = False
                 if allow_mutate:

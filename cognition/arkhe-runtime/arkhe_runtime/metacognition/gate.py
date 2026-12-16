@@ -60,7 +60,15 @@ def check_containment(
         )
 
     try:
-        ks_engaged = bool(rollback_manager.kill_switch_engaged)
+        if hasattr(rollback_manager, "containment_status") and callable(
+            rollback_manager.containment_status
+        ):
+            status = rollback_manager.containment_status()
+            ks_engaged = bool(status.kill_switch_engaged)
+            prepared_lease = bool(status.has_prepared_lease)
+        else:
+            ks_engaged = bool(rollback_manager.kill_switch_engaged)
+            prepared_lease = bool(getattr(rollback_manager, "has_prepared_rollback", False))
     except Exception as exc:
         ks_err = f"Failed to read L2 kill switch state: {exc}"
         if on_halt is not None:
@@ -81,6 +89,17 @@ def check_containment(
             action="halt",
             reason=f"Fail-closed halt: {ks_err}",
             error=ks_err,
+        )
+
+    if prepared_lease:
+        prep_err = "unreconciled PREPARED rollback lease exists."
+        if on_halt is not None:
+            on_halt(prep_err)
+        return GateDecision(
+            allowed=False,
+            action="halt",
+            reason=f"Fail-closed halt: {prep_err}",
+            error=prep_err,
         )
 
     return None

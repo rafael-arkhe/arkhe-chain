@@ -391,6 +391,227 @@ class Checkpoint:
         return hmac.compare_digest(self.digest, expected_digest)
 
 
+class _RollbackLeaseCoordinator:
+    """Single fenced state machine for all PREPARED rollback lease SQL transitions."""
+
+    def containment_status(self, conn: sqlite3.Connection) -> ContainmentStatus:
+        """Reads L2 kill switch and active PREPARED lease atomically in one transaction."""
+        ks_row = conn.execute(
+            "SELECT engaged FROM broker_global_kill_switch WHERE id = 1"
+        ).fetchone()
+        ks_engaged = ks_row is None or ks_row[0] != 0
+        prep_row = conn.execute(
+            """
+            SELECT rollback_id, owner_id, fencing_epoch
+            FROM cognitive_rollback_journal
+            WHERE phase = 'PREPARED'
+            LIMIT 1
+            """
+        ).fetchone()
+        if prep_row is None:
+            return ContainmentStatus(
+                kill_switch_engaged=ks_engaged,
+                has_prepared_lease=False,
+            )
+        return ContainmentStatus(
+            kill_switch_engaged=ks_engaged,
+            has_prepared_lease=True,
+            prepared_rollback_id=int(prep_row[0]),
+            prepared_owner_id=str(prep_row[1]),
+            prepared_fencing_epoch=int(prep_row[2]),
+        )
+
+    def prepare(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        state_id: str,
+        stored_digest: str,
+        stored_live_digest: str,
+        prev_id: str | None,
+        owner_id: str,
+        lease_ttl_seconds: int,
+        now: int,
+    ) -> tuple[int, int]:
+        active_prepared = conn.execute(
+            """
+            SELECT rollback_id, owner_id, fencing_epoch, lease_expires_at
+            FROM cognitive_rollback_journal
+            WHERE phase = 'PREPARED'
+            LIMIT 1
+            """
+        ).fetchone()
+        if active_prepared is not None:
+            raise RollbackVerificationError(
+                f"Concurrent rollback already in PREPARED phase "
+                f"(rollback_id={active_prepared[0]}, owner_id={active_prepared[1]}, "
+                f"fencing_epoch={active_prepared[2]})."
+            )
+
+        epoch_row = conn.execute(
+            "SELECT COALESCE(MAX(fencing_epoch), 0) FROM cognitive_rollback_journal"
+        ).fetchone()
+        fencing_epoch = int(epoch_row[0]) + 1 if epoch_row is not None else 1
+        lease_expires_at = now + lease_ttl_seconds
+
+        try:
+            cur = conn.execute(
+                """
+                INSERT INTO cognitive_rollback_journal
+                (target_checkpoint_id, target_digest, target_live_digest, previous_checkpoint_id,
+                 phase, recorded_at, owner_id, fencing_epoch, lease_expires_at)
+                VALUES (?, ?, ?, ?, 'PREPARED', ?, ?, ?, ?)
+                """,
+                (
+                    state_id,
+                    stored_digest,
+                    stored_live_digest,
+                    prev_id,
+                    now,
+                    owner_id,
+                    fencing_epoch,
+                    lease_expires_at,
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise RollbackVerificationError(
+                f"Concurrent rollback already in PREPARED phase: {exc}"
+            ) from exc
+        return int(cur.lastrowid), fencing_epoch
+
+    def fence_prepared(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        caller_owner_id: str,
+        caller_in_flight_rollback_id: int | None,
+        lease_ttl_seconds: int,
+        now: int,
+        allow_own_unattached: bool = False,
+        reject_live_other_owner: bool = False,
+    ) -> dict[str, Any] | None:
+        row = conn.execute(
+            """
+            SELECT rollback_id, target_checkpoint_id, target_digest, target_live_digest,
+                   previous_checkpoint_id, owner_id, fencing_epoch, lease_expires_at
+            FROM cognitive_rollback_journal
+            WHERE phase = 'PREPARED'
+            LIMIT 1
+            """
+        ).fetchone()
+        if row is None:
+            return None
+
+        (
+            rollback_id,
+            target_checkpoint_id,
+            target_digest,
+            target_live_digest,
+            previous_checkpoint_id,
+            old_owner_id,
+            old_epoch,
+            old_expires_at,
+        ) = row
+
+        in_flight_here = (
+            old_owner_id == caller_owner_id and caller_in_flight_rollback_id == rollback_id
+        )
+        if in_flight_here:
+            if reject_live_other_owner:
+                raise RollbackVerificationError(
+                    f"Cannot reconcile active in-flight PREPARED rollback lease "
+                    f"(rollback_id={rollback_id}, owner_id={old_owner_id!r}, "
+                    f"fencing_epoch={old_epoch})."
+                )
+            return None
+
+        is_expired = int(old_expires_at) <= now
+        is_dead_other = old_owner_id != caller_owner_id and _is_dead_local_process(old_owner_id)
+        is_own_unattached = allow_own_unattached and old_owner_id == caller_owner_id
+        if not (is_expired or is_dead_other or is_own_unattached):
+            if reject_live_other_owner:
+                raise RollbackVerificationError(
+                    f"Cannot reconcile active PREPARED rollback lease "
+                    f"(rollback_id={rollback_id}) owned by live worker "
+                    f"{old_owner_id!r} (fencing_epoch={old_epoch})."
+                )
+            return None
+
+        new_epoch = int(old_epoch) + 1
+        new_expires_at = now + lease_ttl_seconds
+        cur = conn.execute(
+            """
+            UPDATE cognitive_rollback_journal
+            SET owner_id = ?, fencing_epoch = ?, lease_expires_at = ?, recorded_at = ?
+            WHERE rollback_id = ? AND owner_id = ? AND fencing_epoch = ? AND phase = 'PREPARED'
+            """,
+            (
+                caller_owner_id,
+                new_epoch,
+                new_expires_at,
+                now,
+                rollback_id,
+                old_owner_id,
+                old_epoch,
+            ),
+        )
+        if cur.rowcount != 1:
+            return None
+
+        return {
+            "rollback_id": int(rollback_id),
+            "target_checkpoint_id": target_checkpoint_id,
+            "target_digest": target_digest,
+            "target_live_digest": target_live_digest,
+            "previous_checkpoint_id": previous_checkpoint_id,
+            "old_owner_id": old_owner_id,
+            "old_epoch": int(old_epoch),
+            "new_epoch": new_epoch,
+        }
+
+    def transition_prepared(
+        self,
+        conn: sqlite3.Connection,
+        rollback_id: int,
+        target_phase: str,
+        *,
+        owner_id: str,
+        fencing_epoch: int,
+        observed_live_digest: str | None = None,
+        error_reason: str | None = None,
+        now: int | None = None,
+    ) -> int:
+        if not isinstance(owner_id, str) or not owner_id.strip():
+            raise RollbackVerificationError(
+                f"Cannot transition rollback {rollback_id}: invalid owner_id {owner_id!r}."
+            )
+        if isinstance(fencing_epoch, bool) or not isinstance(fencing_epoch, int):
+            raise RollbackVerificationError(
+                f"Cannot transition rollback {rollback_id}: missing fencing_epoch for owner {owner_id!r}."
+            )
+        ts = int(time.time()) if now is None else now
+        cur = conn.execute(
+            """
+            UPDATE cognitive_rollback_journal
+            SET phase = ?,
+                error_reason = ?,
+                observed_live_digest = COALESCE(?, observed_live_digest),
+                recorded_at = ?
+            WHERE rollback_id = ? AND owner_id = ? AND fencing_epoch = ? AND phase = 'PREPARED'
+            """,
+            (
+                target_phase,
+                error_reason,
+                observed_live_digest,
+                ts,
+                rollback_id,
+                owner_id,
+                fencing_epoch,
+            ),
+        )
+        return int(cur.rowcount)
+
+
 class _SqliteWalCheckpointBackend:
     """SQLite WAL checkpoint store matching `arkhe-kernel::governed_execution` schema."""
 
@@ -413,6 +634,7 @@ class _SqliteWalCheckpointBackend:
         self._owner_id = owner_id if owner_id is not None else _generate_owner_id()
         self._lease_ttl_seconds = lease_ttl_seconds
         self._live_state_capturer = live_state_capturer
+        self._coordinator = _RollbackLeaseCoordinator()
         self._prepared_epochs: dict[int, int] = {}
         self._in_flight_rollback_id: int | None = None
         self._owns_temp = db_path is None
@@ -605,26 +827,30 @@ class _SqliteWalCheckpointBackend:
                 f"(rollback_id={active_prepared[0]})."
             )
 
-    def has_prepared_rollback(self) -> bool:
+    def containment_status(self) -> ContainmentStatus:
+        """Reads kill switch and PREPARED lease state in a single SQLite read transaction."""
         with self._connect() as conn:
-            row = conn.execute(
-                "SELECT 1 FROM cognitive_rollback_journal WHERE phase = 'PREPARED' LIMIT 1"
-            ).fetchone()
-            return row is not None
+            conn.execute("BEGIN DEFERRED;")
+            try:
+                status = self._coordinator.containment_status(conn)
+                conn.execute("COMMIT;")
+                return status
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+
+    def has_prepared_lease(self) -> bool:
+        return self.containment_status().has_prepared_lease
+
+    def has_prepared_rollback(self) -> bool:
+        return self.containment_status().has_prepared_lease
 
     def is_persisted_kill_switch_engaged(self) -> bool:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT engaged FROM broker_global_kill_switch WHERE id = 1"
-            ).fetchone()
-            return row is None or row[0] != 0
+        return self.containment_status().kill_switch_engaged
 
     def kill_switch_engaged(self) -> bool:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT engaged FROM broker_global_kill_switch WHERE id = 1"
-            ).fetchone()
-            return row is None or row[0] != 0
+        return self.containment_status().kill_switch_engaged
 
     def _engage_kill_switch_in_tx(
         self, conn: sqlite3.Connection, operator: str, reason: str, now_ns: int
@@ -829,68 +1055,45 @@ class _SqliteWalCheckpointBackend:
     def recover_stale_lease(
         self,
         live_state_capturer: Callable[[tuple[str, ...]], tuple[dict[str, Any], bool]] | None = None,
+        *,
+        allow_own_unattached: bool = False,
+        reject_live_other_owner: bool = False,
+        operator: str = "arkhe-runtime:rollback-recovery",
     ) -> str | None:
         """Atomically fences and reconciles an expired or dead-owner PREPARED rollback lease.
 
         Returns the resulting terminal phase ('COMMITTED', 'COMPENSATED', or
-        'HALTED_SPLIT_BRAIN'), or None if no stale PREPARED lease existed.
+        'HALTED_SPLIT_BRAIN'), or None if no eligible PREPARED lease existed.
         """
         capturer = live_state_capturer or self._live_state_capturer
         now = int(time.time())
 
-        # Step 1: Atomically detect and fence the stale PREPARED lease inside BEGIN IMMEDIATE.
+        # Step 1: Atomically detect and fence the PREPARED lease inside BEGIN IMMEDIATE.
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                row = conn.execute(
-                    """
-                    SELECT rollback_id, target_checkpoint_id, target_digest, target_live_digest,
-                           previous_checkpoint_id, owner_id, fencing_epoch, lease_expires_at
-                    FROM cognitive_rollback_journal
-                    WHERE phase = 'PREPARED'
-                    LIMIT 1
-                    """
-                ).fetchone()
-                if row is None:
-                    conn.execute("COMMIT;")
-                    return None
-
-                (
-                    rollback_id,
-                    target_checkpoint_id,
-                    target_digest,
-                    target_live_digest,
-                    previous_checkpoint_id,
-                    old_owner_id,
-                    old_epoch,
-                    old_expires_at,
-                ) = row
-
-                if not self._is_lease_stale(rollback_id, old_owner_id, old_expires_at, now):
-                    conn.execute("COMMIT;")
-                    return None
-
-                new_epoch = int(old_epoch) + 1
-                new_expires_at = now + self._lease_ttl_seconds
-                cur = conn.execute(
-                    """
-                    UPDATE cognitive_rollback_journal
-                    SET owner_id = ?, fencing_epoch = ?, lease_expires_at = ?, recorded_at = ?
-                    WHERE rollback_id = ? AND owner_id = ? AND fencing_epoch = ? AND phase = 'PREPARED'
-                    """,
-                    (
-                        self._owner_id,
-                        new_epoch,
-                        new_expires_at,
-                        now,
-                        rollback_id,
-                        old_owner_id,
-                        old_epoch,
-                    ),
+                fenced = self._coordinator.fence_prepared(
+                    conn,
+                    caller_owner_id=self._owner_id,
+                    caller_in_flight_rollback_id=self._in_flight_rollback_id,
+                    lease_ttl_seconds=self._lease_ttl_seconds,
+                    now=now,
+                    allow_own_unattached=allow_own_unattached,
+                    reject_live_other_owner=reject_live_other_owner,
                 )
-                if cur.rowcount != 1:
+                if fenced is None:
                     conn.execute("COMMIT;")
                     return None
+
+                rollback_id = fenced["rollback_id"]
+                target_checkpoint_id = fenced["target_checkpoint_id"]
+                target_digest = fenced["target_digest"]
+                target_live_digest = fenced["target_live_digest"]
+                previous_checkpoint_id = fenced["previous_checkpoint_id"]
+                old_owner_id = fenced["old_owner_id"]
+                old_epoch = fenced["old_epoch"]
+                new_epoch = fenced["new_epoch"]
+                self._prepared_epochs[rollback_id] = new_epoch
 
                 # Load verified target and previous checkpoints while holding the snapshot.
                 target_loaded = None
@@ -1005,9 +1208,18 @@ class _SqliteWalCheckpointBackend:
             except KillSwitchEngagedError as exc:
                 reason = f"kill switch already engaged during recovery: {exc}"
                 matched_phase = None
+            except RollbackVerificationError as exc:
+                ks_epoch = self.engage_kill_switch(
+                    operator,
+                    f"fencing_mismatch_during_recovery_commit:rollback_id={rollback_id}:{exc}",
+                )
+                raise KillSwitchEngagedError(
+                    f"Rollback recovery lost fencing ownership on commit ({exc}); "
+                    f"persisted L2 kill switch engaged (epoch={ks_epoch})."
+                ) from exc
 
         if matched_phase == "COMPENSATED":
-            self.record_rollback_failure(
+            updated = self.record_rollback_failure(
                 rollback_id,
                 "COMPENSATED",
                 reason,
@@ -1015,6 +1227,16 @@ class _SqliteWalCheckpointBackend:
                 owner_id=self._owner_id,
                 fencing_epoch=new_epoch,
             )
+            if updated != 1:
+                ks_epoch = self.engage_kill_switch(
+                    operator,
+                    f"fencing_mismatch_during_recovery:rollback_id={rollback_id}:"
+                    f"target={target_checkpoint_id}:updated={updated}:{reason}",
+                )
+                raise KillSwitchEngagedError(
+                    f"Rollback recovery lost fencing ownership during compensation "
+                    f"(updated={updated}); persisted L2 kill switch engaged (epoch={ks_epoch})."
+                )
             return "COMPENSATED"
 
         # Unverified or split-brain live state -> engage persisted L2 kill switch fail-closed.
@@ -1022,8 +1244,8 @@ class _SqliteWalCheckpointBackend:
             f"stale_prepared_lease_split_brain:rollback_id={rollback_id}:"
             f"target={target_checkpoint_id}:old_owner={old_owner_id}:{reason}"
         )
-        ks_epoch = self.engage_kill_switch("arkhe-runtime:rollback-recovery", split_reason)
-        self.record_rollback_failure(
+        ks_epoch = self.engage_kill_switch(operator, split_reason)
+        updated = self.record_rollback_failure(
             rollback_id,
             "HALTED_SPLIT_BRAIN",
             f"kill_switch_epoch={ks_epoch}: {split_reason}",
@@ -1031,6 +1253,11 @@ class _SqliteWalCheckpointBackend:
             owner_id=self._owner_id,
             fencing_epoch=new_epoch,
         )
+        if updated != 1:
+            raise KillSwitchEngagedError(
+                f"Rollback recovery lost fencing ownership while recording split-brain "
+                f"(updated={updated}); persisted L2 kill switch engaged (epoch={ks_epoch})."
+            )
         return "HALTED_SPLIT_BRAIN"
 
     def prepare_rollback(
@@ -1088,55 +1315,20 @@ class _SqliteWalCheckpointBackend:
                         f"missing layers: {missing}"
                     )
 
-                active_prepared = conn.execute(
-                    """
-                    SELECT rollback_id, owner_id, fencing_epoch, lease_expires_at
-                    FROM cognitive_rollback_journal
-                    WHERE phase = 'PREPARED'
-                    LIMIT 1
-                    """
-                ).fetchone()
-                if active_prepared is not None:
-                    raise RollbackVerificationError(
-                        f"Concurrent rollback already in PREPARED phase "
-                        f"(rollback_id={active_prepared[0]}, owner_id={active_prepared[1]}, "
-                        f"fencing_epoch={active_prepared[2]})."
-                    )
-
-                epoch_row = conn.execute(
-                    "SELECT COALESCE(MAX(fencing_epoch), 0) FROM cognitive_rollback_journal"
-                ).fetchone()
-                fencing_epoch = int(epoch_row[0]) + 1 if epoch_row is not None else 1
-                lease_expires_at = now + eff_ttl
-
                 prev_row = conn.execute(
                     "SELECT active_checkpoint_id FROM cognitive_checkpoint_active WHERE id = 1"
                 ).fetchone()
                 prev_id = prev_row[0] if prev_row is not None else None
-                try:
-                    cur = conn.execute(
-                        """
-                        INSERT INTO cognitive_rollback_journal
-                        (target_checkpoint_id, target_digest, target_live_digest, previous_checkpoint_id,
-                         phase, recorded_at, owner_id, fencing_epoch, lease_expires_at)
-                        VALUES (?, ?, ?, ?, 'PREPARED', ?, ?, ?, ?)
-                        """,
-                        (
-                            state_id,
-                            stored_digest,
-                            stored_live_digest,
-                            prev_id,
-                            now,
-                            eff_owner_id,
-                            fencing_epoch,
-                            lease_expires_at,
-                        ),
-                    )
-                except sqlite3.IntegrityError as exc:
-                    raise RollbackVerificationError(
-                        f"Concurrent rollback already in PREPARED phase: {exc}"
-                    ) from exc
-                rollback_id = int(cur.lastrowid)
+                rollback_id, fencing_epoch = self._coordinator.prepare(
+                    conn,
+                    state_id=state_id,
+                    stored_digest=stored_digest,
+                    stored_live_digest=stored_live_digest,
+                    prev_id=prev_id,
+                    owner_id=eff_owner_id,
+                    lease_ttl_seconds=eff_ttl,
+                    now=now,
+                )
                 self._prepared_epochs[rollback_id] = fencing_epoch
                 conn.execute("COMMIT;")
             except Exception:
@@ -1174,19 +1366,21 @@ class _SqliteWalCheckpointBackend:
             conn.execute("BEGIN IMMEDIATE;")
             try:
                 self._assert_kill_switch_disengaged(conn)
-                cur = conn.execute(
-                    """
-                    UPDATE cognitive_rollback_journal
-                    SET phase = 'COMMITTED', observed_live_digest = ?, recorded_at = ?
-                    WHERE rollback_id = ? AND owner_id = ? AND fencing_epoch = ? AND phase = 'PREPARED'
-                    """,
-                    (observed_live_digest, now, rollback_id, eff_owner_id, eff_epoch),
+                updated = self._coordinator.transition_prepared(
+                    conn,
+                    rollback_id,
+                    "COMMITTED",
+                    owner_id=eff_owner_id,
+                    fencing_epoch=eff_epoch,
+                    observed_live_digest=observed_live_digest,
+                    error_reason=None,
+                    now=now,
                 )
-                if cur.rowcount != 1:
+                if updated != 1:
                     raise RollbackVerificationError(
                         f"Cannot commit rollback {rollback_id}: expected 1 PREPARED journal row "
                         f"for owner_id={eff_owner_id!r}, fencing_epoch={eff_epoch}, "
-                        f"updated {cur.rowcount}."
+                        f"updated {updated}."
                     )
                 conn.execute(
                     """
@@ -1216,37 +1410,25 @@ class _SqliteWalCheckpointBackend:
         eff_epoch = (
             fencing_epoch if fencing_epoch is not None else self._prepared_epochs.get(rollback_id)
         )
+        if eff_epoch is None:
+            raise RollbackVerificationError(
+                f"Cannot record rollback failure for {rollback_id}: "
+                f"missing fencing_epoch for owner '{eff_owner_id}'."
+            )
         now = int(time.time())
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                if eff_epoch is not None:
-                    cur = conn.execute(
-                        """
-                        UPDATE cognitive_rollback_journal
-                        SET phase = ?, error_reason = ?, observed_live_digest = COALESCE(?, observed_live_digest), recorded_at = ?
-                        WHERE rollback_id = ? AND owner_id = ? AND fencing_epoch = ? AND phase = 'PREPARED'
-                        """,
-                        (
-                            phase,
-                            reason,
-                            observed_live_digest,
-                            now,
-                            rollback_id,
-                            eff_owner_id,
-                            eff_epoch,
-                        ),
-                    )
-                else:
-                    cur = conn.execute(
-                        """
-                        UPDATE cognitive_rollback_journal
-                        SET phase = ?, error_reason = ?, observed_live_digest = COALESCE(?, observed_live_digest), recorded_at = ?
-                        WHERE rollback_id = ? AND owner_id = ? AND phase = 'PREPARED'
-                        """,
-                        (phase, reason, observed_live_digest, now, rollback_id, eff_owner_id),
-                    )
-                updated = int(cur.rowcount)
+                updated = self._coordinator.transition_prepared(
+                    conn,
+                    rollback_id,
+                    phase,
+                    owner_id=eff_owner_id,
+                    fencing_epoch=eff_epoch,
+                    observed_live_digest=observed_live_digest,
+                    error_reason=reason,
+                    now=now,
+                )
                 conn.execute("COMMIT;")
                 return updated
             except Exception:
@@ -1383,10 +1565,14 @@ class RollbackManager:
         """Configured rollback lease TTL in seconds."""
         return self._backend.lease_ttl_seconds
 
+    def containment_status(self) -> ContainmentStatus:
+        """Atomically reads both L2 kill switch and active PREPARED lease state."""
+        return self._backend.containment_status()
+
     @property
     def has_prepared_lease(self) -> bool:
         """Returns True if an unreconciled PREPARED rollback lease exists in SQLite WAL."""
-        return self._backend.has_prepared_lease()
+        return self._backend.containment_status().has_prepared_lease
 
     @property
     def current_state_id(self) -> str | None:
@@ -1657,13 +1843,23 @@ class RollbackManager:
                         except Exception:
                             comp_ok = False
                     if comp_ok:
-                        self._backend.record_rollback_failure(
+                        updated = self._backend.record_rollback_failure(
                             rollback_id,
                             "COMPENSATED",
                             reason,
                             owner_id=self.owner_id,
                             fencing_epoch=fencing_epoch,
                         )
+                        if updated != 1:
+                            epoch = self._backend.engage_kill_switch(
+                                "arkhe-runtime:rollback-adapter",
+                                f"fencing_mismatch_during_compensation:{state_id}:"
+                                f"rollback_id={rollback_id}:updated={updated}:{reason}",
+                            )
+                            raise KillSwitchEngagedError(
+                                f"Rollback to '{state_id}' lost fencing ownership during compensation "
+                                f"(updated={updated}); persisted L2 kill switch engaged (epoch={epoch})."
+                            )
                         if self._backend.is_persisted_kill_switch_engaged():
                             raise KillSwitchEngagedError(
                                 f"Rollback to '{state_id}' failed ({reason}); "
