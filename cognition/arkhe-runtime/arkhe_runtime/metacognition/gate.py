@@ -83,6 +83,30 @@ def check_containment(
             error=ks_err,
         )
 
+    try:
+        prepared_rollback = bool(rollback_manager.has_prepared_rollback)
+    except Exception as exc:
+        prep_err = f"unable to verify PREPARED rollback lease state: {exc}"
+        if on_halt is not None:
+            on_halt(prep_err)
+        return GateDecision(
+            allowed=False,
+            action="halt",
+            reason=f"Fail-closed halt: {prep_err}",
+            error=prep_err,
+        )
+
+    if prepared_rollback:
+        prep_err = "unreconciled PREPARED rollback lease exists."
+        if on_halt is not None:
+            on_halt(prep_err)
+        return GateDecision(
+            allowed=False,
+            action="halt",
+            reason=f"Fail-closed halt: {prep_err}",
+            error=prep_err,
+        )
+
     return None
 
 
