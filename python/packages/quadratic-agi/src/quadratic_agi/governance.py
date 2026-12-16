@@ -823,6 +823,19 @@ class CognitionBridgeClient:
                     raise
                 raise GovernanceError(f"Falha ao consultar arkhe-runtime HTTP: {exc}") from exc
 
+        allow_test_subprocess = (
+            os.environ.get("ARKHE_ALLOW_TEST_SUBPROCESS_WORKER", "").strip().lower()
+            in {"1", "true", "yes"}
+        )
+        if not allow_test_subprocess:
+            if self.config.allow_deterministic_fallback:
+                return _deterministic_fallback_decision(normalized_telemetry, external_goal)
+            raise GovernanceError(
+                "FAIL_CLOSED: `HttpRuntimeBridge` não configurado (`ARKHE_RUNTIME_URL` e "
+                "`ARKHE_RUNTIME_DELEGATION_KEY` obrigatórios em produção; o subprocesso legado "
+                "`bridge_worker` é restrito a testes via `ARKHE_ALLOW_TEST_SUBPROCESS_WORKER=1`)."
+            )
+
         payload = {
             "telemetry": normalized_telemetry,
             "external_goal": external_goal,

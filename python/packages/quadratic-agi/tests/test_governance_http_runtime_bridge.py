@@ -170,3 +170,19 @@ def test_governance_http_runtime_bridge_fails_closed_on_runtime_error() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_governance_rejects_unconfigured_subprocess_bridge_in_production(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sem HttpRuntimeBridge configurado, query_cognition deve falhar fechado sem chamar subprocesso."""
+    monkeypatch.delenv("ARKHE_ALLOW_TEST_SUBPROCESS_WORKER", raising=False)
+    client = CognitionBridgeClient(
+        CognitionBridgeConfig(
+            runtime_id="quadratic-agi-prod",
+            runtime_dir="/tmp",
+            allow_deterministic_fallback=False,
+        )
+    )
+    with pytest.raises(GovernanceError, match="FAIL_CLOSED"):
+        client.query_cognition({"cpu_usage": 15.0}, external_goal="verify:prod")
