@@ -545,171 +545,6 @@ fn claim_static_pdu_slot() -> Result<usize, EtherCrabTransportError> {
     Ok(slot)
 }
 
-/// Contador global de alocações ativas de `PduStorage` do EtherCrab (usado na auditoria de memória).
-static ACTIVE_ETHERCRAB_STORAGES: AtomicUsize = AtomicUsize::new(0);
-
-/// Retorna quantas alocações de `PduStorage` do EtherCrab estão vivas no momento.
-/// Deve retornar `0` após o descarte ou falha de inicialização de todas as instâncias.
-pub fn active_ethercrab_storage_allocations() -> usize {
-    ACTIVE_ETHERCRAB_STORAGES.load(Ordering::Acquire)
-}
-
-fn noop_raw_waker() -> RawWaker {
-    fn no_op(_: *const ()) {}
-    fn clone(_: *const ()) -> RawWaker {
-        noop_raw_waker()
-    }
-    const VTABLE: RawWakerVTable = RawWakerVTable::new(clone, no_op, no_op, no_op);
-    RawWaker::new(std::ptr::null(), &VTABLE)
-}
-
-/// Executa polling determinístico de uma `Future` até completar ou expirar o prazo,
-/// sem `tokio::runtime::Runtime` e sem alocações no heap.
-fn poll_with_deadline<F: Future>(fut: F, deadline: Duration, spin: bool) -> Option<F::Output> {
-    let waker = unsafe { Waker::from_raw(noop_raw_waker()) };
-    let mut cx = Context::from_waker(&waker);
-    let mut fut = pin!(fut);
-    let start = Instant::now();
-
-    loop {
-        if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
-            return Some(out);
-        }
-        if start.elapsed() >= deadline {
-            return None;
-        }
-        if spin {
-            std::hint::spin_loop();
-        } else {
-            thread::sleep(Duration::from_micros(50));
-        }
-    }
-}
-
-/// Executa polling determinístico simultâneo de duas `Future`s (portas primária e secundária)
-/// com prazo rígido de PDU (padrão `400 µs`), sem `tokio` e sem alocações no heap.
-fn poll_pair_with_deadline<F1: Future, F2: Future>(
-    f1: F1,
-    f2: F2,
-    deadline: Duration,
-) -> (Option<F1::Output>, Option<F2::Output>) {
-    let waker = unsafe { Waker::from_raw(noop_raw_waker()) };
-    let mut cx = Context::from_waker(&waker);
-    let mut f1 = pin!(f1);
-    let mut f2 = pin!(f2);
-    let mut out1: Option<F1::Output> = None;
-    let mut out2: Option<F2::Output> = None;
-    let start = Instant::now();
-
-    loop {
-        if out1.is_none() {
-            if let Poll::Ready(val) = f1.as_mut().poll(&mut cx) {
-                out1 = Some(val);
-            }
-        }
-        if out2.is_none() {
-            if let Poll::Ready(val) = f2.as_mut().poll(&mut cx) {
-                out2 = Some(val);
-            }
-        }
-        if out1.is_some() && out2.is_some() {
-            return (out1, out2);
-        }
-        if start.elapsed() >= deadline {
-            return (out1, out2);
-        }
-        std::hint::spin_loop();
-    }
-}
-
-struct ThreadParkWaker(Thread);
-
-impl Wake for ThreadParkWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.unpark();
-    }
-}
-
-/// Guarda RAII para garantir liberação de `PduStorage`, `MainDevice` e thread TX/RX
-/// tanto em `Drop` normal quanto em qualquer caminho de erro durante `init_port`.
-struct OwnedEtherCrabPortResources {
-    storage_ptr: *mut PduStorage<ETHERCRAB_MAX_FRAMES, ETHERCRAB_MAX_PDU_DATA>,
-    maindevice_ptr: Option<*mut MainDevice<'static>>,
-    tx_rx_stop: Arc<AtomicBool>,
-    tx_rx_thread: Option<JoinHandle<()>>,
-}
-
-// SAFETY: Os ponteiros brutos `storage_ptr` e `maindevice_ptr` têm propriedade exclusiva
-// desta estrutura e seus tipos internos (`PduStorage` e `MainDevice`) são `Send`.
-unsafe impl Send for OwnedEtherCrabPortResources {}
-
-impl OwnedEtherCrabPortResources {
-    fn new_storage() -> Self {
-        let storage_ptr = Box::into_raw(Box::new(PduStorage::<
-            ETHERCRAB_MAX_FRAMES,
-            ETHERCRAB_MAX_PDU_DATA,
-        >::new()));
-        ACTIVE_ETHERCRAB_STORAGES.fetch_add(1, Ordering::AcqRel);
-        Self {
-            storage_ptr,
-            maindevice_ptr: None,
-            tx_rx_stop: Arc::new(AtomicBool::new(false)),
-            tx_rx_thread: None,
-        }
-    }
-
-    /// SAFETY: O ciclo de vida da referência estática é encerrado antes da desalocação
-    /// em `Drop`, que para e aguarda a thread TX/RX e libera `MainDevice` antes de `PduStorage`.
-    unsafe fn storage_static_ref(
-        &self,
-    ) -> &'static PduStorage<ETHERCRAB_MAX_FRAMES, ETHERCRAB_MAX_PDU_DATA> {
-        &*self.storage_ptr
-    }
-
-    fn set_maindevice(&mut self, maindevice: MainDevice<'static>) -> &'static MainDevice<'static> {
-        let ptr = Box::into_raw(Box::new(maindevice));
-        self.maindevice_ptr = Some(ptr);
-        // SAFETY: Válido enquanto `self` existir; liberado somente em `Drop` após
-        // encerrar a thread TX/RX e o `SubDeviceGroup`.
-        unsafe { &*ptr }
-    }
-
-    fn maindevice(&self) -> &'static MainDevice<'static> {
-        let ptr = self
-            .maindevice_ptr
-            .expect("MainDevice deve estar inicializado antes do uso");
-        // SAFETY: `self` mantém `maindevice_ptr` válido até `Drop`.
-        unsafe { &*ptr }
-    }
-}
-
-impl Drop for OwnedEtherCrabPortResources {
-    fn drop(&mut self) {
-        // 1. Sinaliza parada e aguarda a thread TX/RX encerrar e descartar `PduTx`/`PduRx`.
-        self.tx_rx_stop.store(true, Ordering::Release);
-        if let Some(handle) = self.tx_rx_thread.take() {
-            handle.thread().unpark();
-            let _ = handle.join();
-        }
-        // 2. Libera `MainDevice` e seu `PduLoop` antes de desalocar `PduStorage`.
-        if let Some(md_ptr) = self.maindevice_ptr.take() {
-            unsafe {
-                let md = Box::from_raw(md_ptr);
-                let _pdu_loop = md.release_all();
-            }
-        }
-        // 3. Desaloca o `PduStorage` e atualiza o contador de auditoria de memória.
-        unsafe {
-            drop(Box::from_raw(self.storage_ptr));
-        }
-        ACTIVE_ETHERCRAB_STORAGES.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 struct EtherCrabPort {
     interface: String,
     maindevice: &'static MainDevice<'static>,
@@ -904,7 +739,6 @@ impl EtherCrabGroupPair {
 /// gerenciando `upper_primary/upper_secondary` (18 DOF) e `lower_primary/lower_secondary` (15 DOF)
 /// sobre um único executor `tokio` de thread única com timeout explícito de 600 µs por porta.
 pub struct EtherCrabRedundantRing {
-    domain: RingDomain,
     config: EtherCrabHardwareConfig,
     runtime: tokio::runtime::Runtime,
     upper: EtherCrabGroupPair,
@@ -987,7 +821,6 @@ impl EtherCrabRedundantRing {
         )?;
 
         Ok(Self {
-            domain,
             config,
             runtime,
             upper: EtherCrabGroupPair {
@@ -1030,24 +863,6 @@ impl EtherCrabRedundantRing {
                 source,
             }
         })?;
-
-        let stop_flag = Arc::clone(&resources.tx_rx_stop);
-        let thread_name = format!("arkhe-ec-io-{interface}");
-        let tx_rx_thread = thread::Builder::new()
-            .name(thread_name)
-            .spawn(move || {
-                let waker = Waker::from(Arc::new(ThreadParkWaker(thread::current())));
-                let mut cx = Context::from_waker(&waker);
-                let mut fut = pin!(tx_rx_future);
-                while !stop_flag.load(Ordering::Acquire) {
-                    if fut.as_mut().poll(&mut cx).is_ready() {
-                        break;
-                    }
-                    thread::park_timeout(Duration::from_micros(200));
-                }
-            })
-            .map_err(EtherCrabTransportError::RuntimeInit)?;
-        resources.tx_rx_thread = Some(tx_rx_thread);
 
         let maindevice = MAIN_DEVICE_SLOTS[slot].get_or_init(|| {
             MainDevice::new(
@@ -1102,11 +917,6 @@ impl EtherCrabRedundantRing {
             slot_joints,
             tx_rx_handle: Some(tx_rx_handle),
         })
-    }
-
-    /// Domínio físico atendido por este anel (`UpperBody` ou `LowerBody`).
-    pub fn domain(&self) -> RingDomain {
-        self.domain
     }
 
     /// Configuração de hardware associada a este transporte.
@@ -1359,7 +1169,6 @@ impl RedundantRingTransport for EtherCrabRedundantRing {
 #[derive(Debug, Clone)]
 struct VirtualCia402Drive {
     joint: JointId,
-    station_alias: u16,
     state: Cia402State,
     position_rad: f32,
     velocity_rad_s: f32,
@@ -1373,10 +1182,9 @@ struct VirtualCia402Drive {
 
 #[cfg(any(test, feature = "dev-sim"))]
 impl VirtualCia402Drive {
-    fn new(joint: JointId, station_alias: u16) -> Self {
+    fn new(joint: JointId) -> Self {
         Self {
             joint,
-            station_alias,
             state: Cia402State::SwitchOnDisabled,
             position_rad: 0.0,
             velocity_rad_s: 0.0,
@@ -1455,8 +1263,6 @@ pub struct InMemoryRedundantRing {
     /// Buffers pré-alocados de serialização `ethercrab-wire` (zero alocação no laço RT).
     wire_rx_scratch: [u8; RX_PDO_BYTES * DOF_COUNT],
     wire_tx_scratch: [u8; TX_PDO_BYTES * DOF_COUNT],
-    upper_health: RingHealth,
-    lower_health: RingHealth,
     last_health: RingHealth,
     actuator_map: ActuatorMap,
 }
@@ -1486,8 +1292,6 @@ impl InMemoryRedundantRing {
             lower_cable_intact: [true; LOWER_DOF_COUNT + 1],
             wire_rx_scratch: [0u8; RX_PDO_BYTES * DOF_COUNT],
             wire_tx_scratch: [0u8; TX_PDO_BYTES * DOF_COUNT],
-            upper_health: RingHealth::Healthy,
-            lower_health: RingHealth::Healthy,
             last_health: RingHealth::Healthy,
             actuator_map,
         }
@@ -1717,39 +1521,6 @@ impl RedundantRingTransport for InMemoryRedundantRing {
         let report = reconcile_dual_group_ring_cycle(cycle_seq, upper, lower);
         self.last_health = report.health;
         report
-    }
-
-    fn domain_health(&self, domain: RingDomain) -> RingHealth {
-        match domain {
-            RingDomain::UpperBody => self.upper_health,
-            RingDomain::LowerBody => self.lower_health,
-        }
-    }
-}
-
-#[cfg(any(test, feature = "dev-sim"))]
-impl RedundantRingTransport for InMemoryRedundantRing {
-    fn exchange_pdo_ring(
-        &mut self,
-        cycle_seq: u64,
-        tx_commands: &[RxPdo; DOF_COUNT],
-        rx_feedback: &mut [TxPdo; DOF_COUNT],
-    ) -> RingCycleReport {
-        let dual = self.exchange_dual_ring(cycle_seq, tx_commands, rx_feedback);
-        let agg = dual.aggregate();
-        self.last_health = agg.health;
-        agg
-    }
-
-    fn exchange_dual_ring_report(
-        &mut self,
-        cycle_seq: u64,
-        tx_commands: &[RxPdo; DOF_COUNT],
-        rx_feedback: &mut [TxPdo; DOF_COUNT],
-    ) -> DualRingCycleReport {
-        let dual = self.exchange_dual_ring(cycle_seq, tx_commands, rx_feedback);
-        self.last_health = dual.aggregate().health;
-        dual
     }
 
     fn execute_sdo(&mut self, request: &SdoRequest) -> SdoResponse {

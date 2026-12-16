@@ -5,7 +5,6 @@
 //! (`10 ms ActiveStop -> 500 ms GuidedFalling -> 2000 ms DeEnergized`) delegada ao
 //! [`SafetyMcuEtherCatBridge`].
 
-use crate::actuators::{JointCommand, DOF_COUNT};
 use crate::barrier::SafeStopMode;
 use crate::ipc::{
     AuthorizationRequest, AuthorizedStepRequest, IpcRequest, IpcResponse, PreemptionSummary,
@@ -191,7 +190,6 @@ trait DaemonTransportOps: RedundantRingTransport + Send + 'static {
 }
 
 impl DaemonTransportOps for EtherCrabRedundantRing {}
-impl DaemonTransportOps for EtherCrabDualRing {}
 
 #[cfg(any(test, feature = "dev-sim"))]
 impl DaemonTransportOps for InMemoryRedundantRing {
@@ -256,27 +254,11 @@ impl EtherCatDaemonHandle {
         }
     }
 
-    /// Inicia o daemon com um transporte injetado e metadados explícitos (seam para testes).
-    #[cfg(any(test, feature = "dev-sim"))]
-    pub fn spawn_with_hardware_seam(
-        config: DaemonConfig,
-        ring: InMemoryRedundantRing,
-    ) -> Result<Self, DaemonError> {
-        if config.verifying_key == [0u8; 32] {
-            return Err(DaemonError::InvalidVerifyingKey);
-        }
-        let master = EtherCatMaster::with_transport_metadata(ring, HARDWARE_TRANSPORT_KIND, true);
-        Self::spawn_with_master(config, master)
-    }
-
     fn spawn_with_master<T: DaemonTransportOps>(
         config: DaemonConfig,
         master: EtherCatMaster<T>,
         governance_vk: VerifyingKey,
     ) -> Result<Self, DaemonError> {
-        let governance_verifying_key = VerifyingKey::from_bytes(&config.verifying_key)
-            .map_err(|_| DaemonError::InvalidVerifyingKey)?;
-
         let socket_path = config.socket_path.clone();
         if let Some(parent) = socket_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -323,9 +305,8 @@ impl EtherCatDaemonHandle {
         let cycle_period_ns = config.cycle_period_us.max(50).saturating_mul(1_000);
         let realtime = config.realtime;
 
-        let (upper_ready_tx, upper_ready_rx) = mpsc::sync_channel::<Result<(), DaemonError>>(1);
-        let rt_upper_thread = thread::Builder::new()
-            .name("arkhe-ethercat-rt-upper".into())
+        let rt_thread = thread::Builder::new()
+            .name("arkhe-ethercat-rt".into())
             .spawn(move || {
                 if realtime {
                     if let Err(err) = enable_realtime_scheduling() {
@@ -380,8 +361,7 @@ impl EtherCatDaemonHandle {
         Ok(Self {
             socket_path,
             shutdown,
-            rt_upper_thread: Some(rt_upper_thread),
-            rt_lower_thread: Some(rt_lower_thread),
+            rt_thread: Some(rt_thread),
             ipc_thread: Some(ipc_thread),
         })
     }
@@ -401,10 +381,7 @@ impl EtherCatDaemonHandle {
         if let Some(handle) = self.ipc_thread.take() {
             let _ = handle.join();
         }
-        if let Some(handle) = self.rt_upper_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.rt_lower_thread.take() {
+        if let Some(handle) = self.rt_thread.take() {
             let _ = handle.join();
         }
         let _ = std::fs::remove_file(&self.socket_path);
@@ -538,88 +515,6 @@ fn summarize_preemption(
         all_drives_safe,
         target_id,
         reason,
-    }
-}
-
-#[cfg(target_os = "linux")]
-struct MonotonicClockPacer {
-    next_deadline: libc::timespec,
-    period_ns: i64,
-}
-
-#[cfg(target_os = "linux")]
-impl MonotonicClockPacer {
-    fn new(period: Duration) -> Self {
-        let mut now = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        unsafe {
-            libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now);
-        }
-        let period_ns = period.as_nanos().min(i64::MAX as u128) as i64;
-        let mut pacer = Self {
-            next_deadline: now,
-            period_ns,
-        };
-        pacer.advance();
-        pacer
-    }
-
-    fn advance(&mut self) {
-        let total_ns = self.next_deadline.tv_nsec + self.period_ns;
-        self.next_deadline.tv_sec += total_ns / 1_000_000_000;
-        self.next_deadline.tv_nsec = total_ns % 1_000_000_000;
-    }
-
-    fn wait_next_tick(&mut self) {
-        loop {
-            let rc = unsafe {
-                libc::clock_nanosleep(
-                    libc::CLOCK_MONOTONIC,
-                    libc::TIMER_ABSTIME,
-                    &self.next_deadline,
-                    std::ptr::null_mut(),
-                )
-            };
-            if rc != libc::EINTR {
-                break;
-            }
-        }
-        self.advance();
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-struct MonotonicClockPacer {
-    next_deadline: Instant,
-    period: Duration,
-}
-
-#[cfg(not(target_os = "linux"))]
-impl MonotonicClockPacer {
-    fn new(period: Duration) -> Self {
-        Self {
-            next_deadline: Instant::now() + period,
-            period,
-        }
-    }
-
-    fn wait_next_tick(&mut self) {
-        let now = Instant::now();
-        if self.next_deadline > now {
-            thread::sleep(self.next_deadline - now);
-            self.next_deadline += self.period;
-        } else {
-            self.next_deadline = now + self.period;
-        }
-    }
-}
-
-fn run_rt_lower_companion_loop(shutdown: Arc<AtomicBool>, cycle_period: Duration) {
-    let mut pacer = MonotonicClockPacer::new(cycle_period);
-    while !shutdown.load(Ordering::Acquire) {
-        pacer.wait_next_tick();
     }
 }
 
