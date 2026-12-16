@@ -1267,6 +1267,17 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
         }
     }
 
+    pub(crate) fn consume_envelope_internal(
+        &mut self,
+        envelope: &SignedGovernanceEnvelope,
+        validator_set: &ValidatorSet,
+        human_registry: &HumanQuorumRegistry,
+        ctx: &GovernanceVerificationContext<'_>,
+        now: u64,
+    ) -> Result<GovernanceExecutionPermit, GovernanceGateError> {
+        self.consume_envelope(envelope, validator_set, human_registry, ctx, now)
+    }
+
     /// Verifica um `SignedGovernanceEnvelope` pelo pipeline compartilhado e registra
     /// atomicamente `(chain_id, proposal_id)` e `envelope_hash` no `ReplayProtectionStore`.
     pub fn consume_envelope(

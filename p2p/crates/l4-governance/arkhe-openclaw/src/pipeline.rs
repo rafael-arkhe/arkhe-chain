@@ -384,6 +384,23 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
         )?)
     }
 
+    /// Consome um [`SignedGovernanceEnvelope`] já selado contra o estado do pipeline e
+    /// o registra no [`ReplayProtectionStore`] (falha fechado em replay).
+    pub fn consume_envelope(
+        &mut self,
+        envelope: &SignedGovernanceEnvelope,
+        ctx: &GovernanceVerificationContext<'_>,
+        now_unix: u64,
+    ) -> Result<GovernanceExecutionPermit, L4PipelineError> {
+        Ok(self.gate.consume_envelope_internal(
+            envelope,
+            self.bft.validator_set(),
+            &self.human_registry,
+            ctx,
+            now_unix,
+        )?)
+    }
+
     /// Verificação offline (somente leitura) de um [`SignedGovernanceEnvelope`] para auditores.
     pub fn verify_envelope_offline(
         envelope: &SignedGovernanceEnvelope,

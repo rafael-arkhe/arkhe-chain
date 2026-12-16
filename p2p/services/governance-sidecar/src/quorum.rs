@@ -20,12 +20,11 @@ use arkhe_metacognition::{
     MetacognitiveGate as WeightMetacognitiveGate, WeightPayload,
 };
 use arkhe_openclaw::{
-    AgentReputationTracker, BftConsensusSimulator, BftError, BftRoundState, BftVote,
-    GovernanceExecutionGate, GovernanceExecutionPermit, GovernanceGateError,
-    GovernanceVerificationContext, HumanQuorumAttestation, HumanQuorumRegistry, ProposalVerdict,
-    ReplayProtectionStore, SelfImprovementProposal, SignedGovernanceEnvelope, ValidatorSet,
-    DEFAULT_MAX_ATTESTATION_AGE_SECS, DEFAULT_MIN_VALIDATOR_BOND,
-    DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+    AgentReputationTracker, BftError, BftRoundState, BftVote, GovernanceExecutionPermit,
+    GovernanceGateError, HumanQuorumAttestation, HumanQuorumRegistry, L4GovernancePipeline,
+    L4PipelineError, ProposalVerdict, ReplayProtectionStore, SelfImprovementProposal,
+    SignedGovernanceEnvelope, ValidatorSet, DEFAULT_MAX_ATTESTATION_AGE_SECS,
+    DEFAULT_MIN_VALIDATOR_BOND, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -68,6 +67,24 @@ pub enum GovernanceError {
     WeightGate(String),
     #[error("Erro de recibo do avaliador: {0}")]
     Receipt(#[from] ReceiptError),
+}
+
+impl From<L4PipelineError> for GovernanceError {
+    fn from(err: L4PipelineError) -> Self {
+        match err {
+            L4PipelineError::Bft(e) => GovernanceError::Bft(e),
+            L4PipelineError::Gate(e) => GovernanceError::Gate(e),
+            L4PipelineError::Reputation(e) => GovernanceError::InvalidProposal(e.to_string()),
+            L4PipelineError::ProposalNotAdmitted(id) => {
+                GovernanceError::InvalidProposal(format!("Proposta não admitida no pipeline: {id}"))
+            }
+            L4PipelineError::MissingQuorumCertificate { proposal_id, round } => {
+                GovernanceError::InvalidProposal(format!(
+                    "Certificado de quórum BFT ausente para {proposal_id} na rodada {round}"
+                ))
+            }
+        }
+    }
 }
 
 /// Configuration for initializing the unified `GovernanceEngine`.
@@ -279,17 +296,15 @@ pub struct WeightGateStateSnapshot {
 /// Unified Rust governance authority embedding:
 /// - `L4GovernanceGate` (L4 metacognitive & teleological enforcement)
 /// - `arkhe_metacognition::MetacognitiveGate` (MG-1..MG-7 weight gating)
-/// - `BftConsensusSimulator` (`arkhe-openclaw`)
-/// - `GovernanceExecutionGate` (`arkhe-openclaw`, fail-closed Invariant I-07)
+/// - `L4GovernancePipeline` (`arkhe-openclaw`, consenso BFT + portão fail-closed I-07)
 /// - `verify_rsi_evidence_bundle` (`arkhe-ann-spec`)
 /// - Append-only hash-chained `AuditLedger`
 pub struct GovernanceEngine {
     signing_key: SigningKey,
     gate: L4GovernanceGate,
     weight_gates: HashMap<String, WeightMetacognitiveGate>,
-    execution_gate: GovernanceExecutionGate<AuditLedgerReplayStore>,
+    pipeline: L4GovernancePipeline<AuditLedgerReplayStore>,
     validator_set: ValidatorSet,
-    bft: BftConsensusSimulator,
     human_operators: HashMap<String, VerifyingKey>,
     human_registry: HumanQuorumRegistry,
     human_quorum_threshold: usize,
@@ -300,7 +315,6 @@ pub struct GovernanceEngine {
     proposals: HashMap<Digest32, ProposalRecord>,
     lease_counter: u64,
     policy: AuthorityPolicyManifest,
-    gateway_policy: GatewayTrustPolicy,
     constitutional_verifier: ConstitutionalVerifier,
     promotion_tracker: PromotionTracker,
     chunk_store: WeightChunkStore,
@@ -319,12 +333,6 @@ impl GovernanceEngine {
             None => GovernanceReplayJournal::in_memory()?,
         };
         let replay_store = AuditLedgerReplayStore::from_ledger(Arc::clone(&ledger))?;
-        let execution_gate = GovernanceExecutionGate::with_replay_store(
-            config.human_operators.clone(),
-            config.human_quorum_threshold,
-            replay_store,
-        )?
-        .with_gateway_policy(config.gateway_policy.clone());
         let human_registry = HumanQuorumRegistry::new(
             SIDECAR_CHAIN_ID,
             SIDECAR_INITIAL_EPOCH,
@@ -400,11 +408,22 @@ impl GovernanceEngine {
                 rep.record_success();
             }
         }
-        let bft = BftConsensusSimulator::with_reputation_tracker(
+        let trusted_hex: Vec<String> = policy
+            .trusted_telemetry_pubkeys
+            .iter()
+            .map(hex::encode)
+            .collect();
+        let rsi_policy = RsiVerificationPolicy::new(trusted_hex, policy.convergence_bounds);
+        let pipeline = L4GovernancePipeline::with_replay_store(
             validator_set.clone(),
             reputation_tracker,
+            rsi_policy,
             DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
-        )?;
+            config.human_operators.clone(),
+            config.human_quorum_threshold,
+            replay_store,
+        )?
+        .with_gateway_policy(config.gateway_policy.clone());
 
         let gate = L4GovernanceGate::with_full_policy(
             policy.convergence_bounds,
@@ -417,9 +436,8 @@ impl GovernanceEngine {
             signing_key: config.sidecar_signing_key,
             gate,
             weight_gates: HashMap::new(),
-            execution_gate,
+            pipeline,
             validator_set,
-            bft,
             human_operators: config.human_operators,
             human_registry,
             human_quorum_threshold: config.human_quorum_threshold,
@@ -430,7 +448,6 @@ impl GovernanceEngine {
             proposals: HashMap::new(),
             lease_counter: 0,
             policy,
-            gateway_policy: config.gateway_policy,
             constitutional_verifier,
             promotion_tracker: PromotionTracker::default(),
             chunk_store: WeightChunkStore::default(),
@@ -458,7 +475,7 @@ impl GovernanceEngine {
     }
 
     pub fn validator_set(&self) -> &ValidatorSet {
-        self.bft.validator_set()
+        self.pipeline.validator_set()
     }
 
     pub fn human_registry(&self) -> &HumanQuorumRegistry {
@@ -477,8 +494,8 @@ impl GovernanceEngine {
         hex::encode(self.signing_key.verifying_key().to_bytes())
     }
 
-    pub fn execution_gate(&self) -> &GovernanceExecutionGate<AuditLedgerReplayStore> {
-        &self.execution_gate
+    pub fn pipeline(&self) -> &L4GovernancePipeline<AuditLedgerReplayStore> {
+        &self.pipeline
     }
 
     pub fn verifier(&self) -> SidecarVerifier {
@@ -491,7 +508,7 @@ impl GovernanceEngine {
     }
 
     pub fn validator_count(&self) -> usize {
-        self.bft.total_nodes()
+        self.pipeline.validator_set().total_nodes()
     }
 
     pub fn human_operator_count(&self) -> usize {
@@ -1300,8 +1317,10 @@ impl GovernanceEngine {
             ));
         }
 
+        self.pipeline.admit_proposal(&proposal, bundle)?;
+
         for vote in bft_votes {
-            self.bft.cast_vote(vote.clone())?;
+            self.pipeline.cast_vote(vote.clone())?;
             self.append_ledger(
                 AuditEventType::BftVoteCast,
                 &vote.voter_id,
@@ -1314,10 +1333,12 @@ impl GovernanceEngine {
             )?;
         }
 
-        let bft_state = self.bft.evaluate_proposal(&proposal.proposal_id, round);
+        let bft_state = self
+            .pipeline
+            .evaluate_proposal(&proposal.proposal_id, round);
         let verdict = self
-            .execution_gate
-            .evaluate_verdict(&bft_state, proposal.scope);
+            .pipeline
+            .proposal_verdict(&proposal.proposal_id, round)?;
 
         let ledger_entry = self.append_ledger(
             AuditEventType::ProposalSubmitted,
@@ -1341,33 +1362,16 @@ impl GovernanceEngine {
 
         if !proposal.scope.requires_human_quorum() {
             if let Some(qc) = self
-                .bft
+                .pipeline
                 .quorum_certificate(&proposal.proposal_id, round)
                 .cloned()
             {
                 if qc.approve {
-                    let bundle = evidence_bundle.ok_or_else(|| {
-                        GovernanceError::InvalidEvidence(
-                            "RsiEvidenceBundle verificado é obrigatório para autorização de execução"
-                                .to_string(),
-                        )
-                    })?;
-                    let rsi_policy = self.rsi_verification_policy();
-                    let ctx = GovernanceVerificationContext {
-                        reputation: self.bft.reputation_tracker(),
-                        jailed_validators: self.bft.jailed_validators(),
-                        min_reputation_bps: self.bft.min_reputation_bps(),
-                        evidence_bundle: bundle,
-                        rsi_policy: &rsi_policy,
-                        gateway_policy: &self.gateway_policy,
-                    };
-                    let (sealed, permit) = self.execution_gate.authorize_execution_with_envelope(
-                        &proposal,
+                    let (sealed, permit) = self.pipeline.authorize_execution_with_envelope(
+                        &proposal.proposal_id,
+                        round,
                         &admission_certificates,
-                        &qc,
-                        &self.validator_set,
                         &[],
-                        &ctx,
                         now,
                     )?;
                     let lease_id = self.next_lease_id(runtime_id, now);
@@ -1597,33 +1601,16 @@ impl GovernanceEngine {
         if updated_attestations.len() >= self.human_registry.threshold()
             && record.bft_state == BftRoundState::FinalizedCommit
         {
-            if let Some(qc) = self
-                .bft
+            if self
+                .pipeline
                 .quorum_certificate(&proposal_id, record.round)
-                .cloned()
+                .is_some()
             {
-                let bundle = record.evidence_bundle.as_ref().ok_or_else(|| {
-                    GovernanceError::InvalidEvidence(
-                        "RsiEvidenceBundle verificado é obrigatório para selagem e autorização"
-                            .to_string(),
-                    )
-                })?;
-                let rsi_policy = self.rsi_verification_policy();
-                let ctx = GovernanceVerificationContext {
-                    reputation: self.bft.reputation_tracker(),
-                    jailed_validators: self.bft.jailed_validators(),
-                    min_reputation_bps: self.bft.min_reputation_bps(),
-                    evidence_bundle: bundle,
-                    rsi_policy: &rsi_policy,
-                    gateway_policy: &self.gateway_policy,
-                };
-                let (sealed, permit) = self.execution_gate.authorize_execution_with_envelope(
-                    &record.proposal,
+                let (sealed, permit) = self.pipeline.authorize_execution_with_envelope(
+                    &record.proposal.proposal_id,
+                    record.round,
                     &record.admission_certificates,
-                    &qc,
-                    self.bft.validator_set(),
                     &updated_attestations,
-                    &ctx,
                     now,
                 )?;
 
@@ -1726,12 +1713,10 @@ impl GovernanceEngine {
         let mut updated_attestations = record.human_attestations.clone();
 
         for att in attestations {
-            if let Err(err) = self.execution_gate.verify_attestation(
-                &record.proposal,
-                &self.validator_set,
-                &att,
-                now,
-            ) {
+            if let Err(err) =
+                self.pipeline
+                    .verify_attestation(&record.proposal.proposal_id, &att, now)
+            {
                 self.append_ledger(
                     AuditEventType::HumanQuorumSignature,
                     &att.signer_id,
@@ -1743,7 +1728,7 @@ impl GovernanceEngine {
                     }),
                     now,
                 )?;
-                return Err(GovernanceError::Gate(err));
+                return Err(err.into());
             }
 
             if existing_signers.insert(att.signer_id.clone()) {
@@ -1773,33 +1758,16 @@ impl GovernanceEngine {
         if updated_attestations.len() >= self.human_registry.threshold()
             && record.bft_state == BftRoundState::FinalizedCommit
         {
-            if let Some(qc) = self
-                .bft
+            if self
+                .pipeline
                 .quorum_certificate(&record.proposal.proposal_id, record.round)
-                .cloned()
+                .is_some()
             {
-                let bundle = record.evidence_bundle.as_ref().ok_or_else(|| {
-                    GovernanceError::InvalidEvidence(
-                        "RsiEvidenceBundle verificado é obrigatório para autorização de execução"
-                            .to_string(),
-                    )
-                })?;
-                let rsi_policy = self.rsi_verification_policy();
-                let ctx = GovernanceVerificationContext {
-                    reputation: self.bft.reputation_tracker(),
-                    jailed_validators: self.bft.jailed_validators(),
-                    min_reputation_bps: self.bft.min_reputation_bps(),
-                    evidence_bundle: bundle,
-                    rsi_policy: &rsi_policy,
-                    gateway_policy: &self.gateway_policy,
-                };
-                let (sealed, permit) = match self.execution_gate.authorize_execution_with_envelope(
-                    &record.proposal,
+                let (sealed, permit) = match self.pipeline.authorize_execution_with_envelope(
+                    &record.proposal.proposal_id,
+                    record.round,
                     &record.admission_certificates,
-                    &qc,
-                    &self.validator_set,
                     &updated_attestations,
-                    &ctx,
                     now,
                 ) {
                     Ok(res) => res,

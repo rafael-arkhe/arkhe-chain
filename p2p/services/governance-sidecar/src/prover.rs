@@ -108,7 +108,7 @@ mod tests {
     use arkhe_openclaw::BftVote;
     use arkhe_sp1_prover::{strip_sp1_proof_prefix, GROTH16_PROOF_LEN};
     use async_trait::async_trait;
-    use ed25519_dalek::{Signer, SigningKey};
+    use ed25519_dalek::SigningKey;
 
     struct StubBftBackend;
 
