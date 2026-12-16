@@ -18,6 +18,40 @@ use arkhe_verify_core::agi_params::{
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::Command;
+
+#[derive(Deserialize)]
+struct BundleLockFile {
+    schema_version: String,
+    cache_path: String,
+}
+
+fn load_bundle_member(member: &str) -> String {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("resolve arkhe-chain repo root");
+    let lock_path = repo_root.join("formal/bundle.lock.json");
+    let lock_raw = std::fs::read_to_string(&lock_path).expect("read formal/bundle.lock.json");
+    let lock: BundleLockFile =
+        serde_json::from_str(&lock_raw).expect("valid formal/bundle.lock.json");
+    assert_eq!(lock.schema_version, "arkhe-formal-bundle-lock-v1");
+
+    let bundle_path = repo_root.join(&lock.cache_path);
+    let output = Command::new("tar")
+        .args(["-xzOf"])
+        .arg(&bundle_path)
+        .arg(member)
+        .output()
+        .expect("extract member from locked formal bundle");
+    assert!(
+        output.status.success(),
+        "FAIL_CLOSED: tar extraction of {member} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("valid UTF-8 bundle member")
+}
 
 #[derive(Deserialize)]
 struct VectorFile {
@@ -102,8 +136,8 @@ fn verdict_code_of(res: Result<FormalInvariantProofRef, InvariantError>) -> u8 {
 
 #[test]
 fn compiled_params_digest_matches_rust_blake3_over_formal_agi_params_json() {
-    let raw = include_str!("../../../formal/agi_params.json");
-    let map: BTreeMap<String, f64> = serde_json::from_str(raw).expect("valid agi_params.json");
+    let raw = load_bundle_member("agi_params.json");
+    let map: BTreeMap<String, f64> = serde_json::from_str(&raw).expect("valid agi_params.json");
     assert_eq!(map.len(), 26, "canonical agi_params.json must have 26 keys");
 
     let mut hasher = blake3::Hasher::new();
@@ -118,13 +152,16 @@ fn compiled_params_digest_matches_rust_blake3_over_formal_agi_params_json() {
     assert_eq!(computed.to_hex(), COMPILED_AGI_PARAMS_DIGEST_HEX);
 }
 
-fn run_all_boundary_vectors<V: AgiInvariantVerifier>(verifier: &V, expected_backend: InvariantBackendId) {
+fn run_all_boundary_vectors<V: AgiInvariantVerifier>(
+    verifier: &V,
+    expected_backend: InvariantBackendId,
+) {
     assert_eq!(verifier.backend_id(), expected_backend);
     assert_eq!(verifier.params_digest(), COMPILED_AGI_PARAMS_DIGEST);
     assert_eq!(verifier.abi_version(), COMPILED_AGI_ABI_VERSION);
 
-    let raw = include_str!("../../../formal/vectors/agi_kernel_vectors.json");
-    let suite: VectorFile = serde_json::from_str(raw).expect("valid vector JSON");
+    let raw = load_bundle_member("agi_kernel_vectors.json");
+    let suite: VectorFile = serde_json::from_str(&raw).expect("valid vector JSON");
 
     for v in &suite.validate_state {
         let code = verdict_code_of(verifier.check_state(&AgiStateInput {

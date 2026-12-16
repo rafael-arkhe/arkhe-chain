@@ -1487,6 +1487,7 @@ name = "arkhe-cognition-sdk"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "arkhe-verify-core",
  "serde",
 ]
 
@@ -1824,6 +1825,7 @@ name = "arkhe-kernel"
 version = "0.1.0"
 dependencies = [
  "arkhe-agi-lean-bridge",
+ "arkhe-cognition-sdk",
  "arkhe-core",
  "arkhe-ethercat-bus",
  "arkhe-gate",
@@ -2151,6 +2153,7 @@ name = "arkhe-openclaw"
 version = "0.1.0"
 dependencies = [
  "arkhe-ann-spec",
+ "arkhe-consensus-core",
  "arkhe-crypto",
  "arkhe-p2p-core",
  "arkhe-rsi-verifier",

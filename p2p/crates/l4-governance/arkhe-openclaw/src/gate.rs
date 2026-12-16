@@ -1,4 +1,6 @@
-use crate::bft::{BftConsensusSimulator, BftError, BftRoundState, QuorumCertificate, ValidatorSet};
+#[cfg(test)]
+use crate::bft::{BftConsensusSimulator, BftRoundState};
+use crate::bft::{BftError, QuorumCertificate, ValidatorSet};
 use crate::proposal::{ProposalVerdict, SelfImprovementProposal};
 use crate::reputation::{AgentReputationTracker, ReputationSnapshotError, ReputationStateSnapshot};
 use arkhe_ann_spec::{
@@ -18,9 +20,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub use crate::proposal::ProposalScope;
 
-pub const HUMAN_QUORUM_DOMAIN: &str = "ARKHE:OPENCLAW:HUMAN_QUORUM_ATTESTATION:v2";
+pub const HUMAN_QUORUM_DOMAIN: &str = "ARKHE:OPENCLAW:HUMAN_QUORUM_ATTESTATION:v3";
 pub const HUMAN_QUORUM_REGISTRY_DOMAIN: &str = "ARKHE:OPENCLAW:HUMAN_QUORUM_REGISTRY:v1";
-pub const HUMAN_QUORUM_ATTESTATION_DOMAIN: &str = "ARKHE:OPENCLAW:HUMAN_QUORUM_ATTESTATION:v2";
+pub const HUMAN_QUORUM_ATTESTATION_DOMAIN: &str = "ARKHE:OPENCLAW:HUMAN_QUORUM_ATTESTATION:v3";
 pub const SIGNED_GOVERNANCE_ENVELOPE_DOMAIN: &str = "ARKHE:OPENCLAW:SIGNED_GOVERNANCE_ENVELOPE:v2";
 pub const SIGNED_GOVERNANCE_ENVELOPE_RECEIPT_DOMAIN: &str =
     "ARKHE:OPENCLAW:SIGNED_GOVERNANCE_ENVELOPE_RECEIPT:v2";
@@ -831,7 +833,7 @@ impl SignedGovernanceEnvelope {
             quorum_certificate,
             human_attestations,
         )?;
-        GovernanceExecutionGate::<InMemoryReplayStore>::verify_envelope_stateless_with_window(
+        GovernanceExecutionGate::<InMemoryReplayStore>::verify_envelope_stateless_internal(
             &envelope,
             validator_set,
             human_registry,
@@ -888,6 +890,7 @@ pub struct GovernanceExecutionGate<S: ReplayProtectionStore = InMemoryReplayStor
     replay_store: S,
 }
 
+#[cfg(test)]
 impl GovernanceExecutionGate<InMemoryReplayStore> {
     /// Constrói um `GovernanceExecutionGate` fail-closed com `InMemoryReplayStore`.
     ///
@@ -907,7 +910,17 @@ impl GovernanceExecutionGate<InMemoryReplayStore> {
 
 impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
     /// Constrói um `GovernanceExecutionGate` fail-closed com um `ReplayProtectionStore` plugável.
+    #[cfg(test)]
     pub fn with_replay_store(
+        human_signers: HashMap<String, VerifyingKey>,
+        human_quorum_threshold: usize,
+        replay_store: S,
+    ) -> Result<Self, GovernanceGateError> {
+        Self::new_for_pipeline(human_signers, human_quorum_threshold, replay_store)
+    }
+
+    /// Construtor interno utilizado exclusivamente por [`crate::L4GovernancePipeline`].
+    pub(crate) fn new_for_pipeline(
         human_signers: HashMap<String, VerifyingKey>,
         human_quorum_threshold: usize,
         replay_store: S,
@@ -997,6 +1010,7 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
     /// Verificação somente leitura (sem estado de replay) de um `SignedGovernanceEnvelope`
     /// para auditores offline, aplicando reputação BFT, `jailed_validators`, segurança ativa
     /// `3f + 1`, evidência RSI e quórum humano I-07.
+    #[cfg(test)]
     pub fn verify_envelope_stateless(
         envelope: &SignedGovernanceEnvelope,
         validator_set: &ValidatorSet,
@@ -1005,7 +1019,7 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
         now: u64,
         max_attestation_age_secs: u64,
     ) -> Result<GovernanceExecutionPermit, GovernanceGateError> {
-        Self::verify_envelope_stateless_with_window(
+        Self::verify_envelope_stateless_internal(
             envelope,
             validator_set,
             human_registry,
@@ -1018,7 +1032,28 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
 
     /// Pipeline único e compartilhado de verificação sem estado com controle explícito de
     /// idade máxima e tolerância de desvio futuro para atestados humanos.
+    #[cfg(test)]
     pub fn verify_envelope_stateless_with_window(
+        envelope: &SignedGovernanceEnvelope,
+        validator_set: &ValidatorSet,
+        human_registry: &HumanQuorumRegistry,
+        ctx: &GovernanceVerificationContext<'_>,
+        now: u64,
+        max_attestation_age_secs: u64,
+        max_future_skew_secs: u64,
+    ) -> Result<GovernanceExecutionPermit, GovernanceGateError> {
+        Self::verify_envelope_stateless_internal(
+            envelope,
+            validator_set,
+            human_registry,
+            ctx,
+            now,
+            max_attestation_age_secs,
+            max_future_skew_secs,
+        )
+    }
+
+    pub(crate) fn verify_envelope_stateless_internal(
         envelope: &SignedGovernanceEnvelope,
         validator_set: &ValidatorSet,
         human_registry: &HumanQuorumRegistry,
@@ -1267,9 +1302,7 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
         }
     }
 
-    /// Verifica um `SignedGovernanceEnvelope` pelo pipeline compartilhado e registra
-    /// atomicamente `(chain_id, proposal_id)` e `envelope_hash` no `ReplayProtectionStore`.
-    pub fn consume_envelope(
+    pub(crate) fn consume_envelope_internal(
         &mut self,
         envelope: &SignedGovernanceEnvelope,
         validator_set: &ValidatorSet,
@@ -1277,7 +1310,7 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
         ctx: &GovernanceVerificationContext<'_>,
         now: u64,
     ) -> Result<GovernanceExecutionPermit, GovernanceGateError> {
-        let permit = Self::verify_envelope_stateless_with_window(
+        let permit = Self::verify_envelope_stateless_internal(
             envelope,
             validator_set,
             human_registry,
@@ -1292,6 +1325,20 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
             permit.envelope_hash,
         )?;
         Ok(permit)
+    }
+
+    /// Verifica um `SignedGovernanceEnvelope` pelo pipeline compartilhado e registra
+    /// atomicamente `(chain_id, proposal_id)` e `envelope_hash` no `ReplayProtectionStore`.
+    #[cfg(test)]
+    pub fn consume_envelope(
+        &mut self,
+        envelope: &SignedGovernanceEnvelope,
+        validator_set: &ValidatorSet,
+        human_registry: &HumanQuorumRegistry,
+        ctx: &GovernanceVerificationContext<'_>,
+        now: u64,
+    ) -> Result<GovernanceExecutionPermit, GovernanceGateError> {
+        self.consume_envelope_internal(envelope, validator_set, human_registry, ctx, now)
     }
 
     fn verify_registry_human_quorum(
@@ -1461,6 +1508,7 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
     ///
     /// Pesos protegidos e emendas constitucionais sempre mapeiam `FinalizedCommit`
     /// para `ProposalVerdict::RequiresHumanQuorum`, nunca `ApprovedByBft`.
+    #[cfg(test)]
     pub fn evaluate_verdict(
         &self,
         bft_state: &BftRoundState,
@@ -1480,6 +1528,7 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
     }
 
     /// Auxiliar de conveniência para avaliar o consenso BFT diretamente no `BftConsensusSimulator`.
+    #[cfg(test)]
     pub fn evaluate_from_bft(
         &self,
         bft: &BftConsensusSimulator,
@@ -1614,13 +1663,8 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
         Ok(())
     }
 
-    /// Sela um `SignedGovernanceEnvelope` canônico, executa o pipeline compartilhado de
-    /// verificação (integridade do `proposal_id`, certificados de admissão do gateway,
-    /// evidência RSI, reputação BFT, `jailed_validators`, segurança ativa `3f + 1` e
-    /// quórum humano Ed25519 I-07), registra o consumo contra replay e retorna
-    /// `(SignedGovernanceEnvelope, GovernanceExecutionPermit)`.
     #[allow(clippy::too_many_arguments)]
-    pub fn authorize_execution_with_envelope(
+    pub(crate) fn authorize_execution_with_envelope_internal(
         &mut self,
         proposal: &SelfImprovementProposal,
         admission_certificates: &[RsiAdmissionCertificate],
@@ -1649,13 +1693,47 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
             quorum_cert.clone(),
             attestations.to_vec(),
         )?;
-        let permit =
-            self.consume_envelope(&envelope, validator_set, &human_registry, ctx, now_unix)?;
+        let permit = self.consume_envelope_internal(
+            &envelope,
+            validator_set,
+            &human_registry,
+            ctx,
+            now_unix,
+        )?;
         Ok((envelope, permit))
+    }
+
+    /// Sela um `SignedGovernanceEnvelope` canônico, executa o pipeline compartilhado de
+    /// verificação (integridade do `proposal_id`, certificados de admissão do gateway,
+    /// evidência RSI, reputação BFT, `jailed_validators`, segurança ativa `3f + 1` e
+    /// quórum humano Ed25519 I-07), registra o consumo contra replay e retorna
+    /// `(SignedGovernanceEnvelope, GovernanceExecutionPermit)`.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_execution_with_envelope(
+        &mut self,
+        proposal: &SelfImprovementProposal,
+        admission_certificates: &[RsiAdmissionCertificate],
+        quorum_cert: &QuorumCertificate,
+        validator_set: &ValidatorSet,
+        attestations: &[HumanQuorumAttestation],
+        ctx: &GovernanceVerificationContext<'_>,
+        now_unix: u64,
+    ) -> Result<(SignedGovernanceEnvelope, GovernanceExecutionPermit), GovernanceGateError> {
+        self.authorize_execution_with_envelope_internal(
+            proposal,
+            admission_certificates,
+            quorum_cert,
+            validator_set,
+            attestations,
+            ctx,
+            now_unix,
+        )
     }
 
     /// Autoriza a execução de uma proposta através do pipeline unificado de
     /// `SignedGovernanceEnvelope` e registra o consumo no `ReplayProtectionStore`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn authorize_execution(
         &mut self,
@@ -1667,7 +1745,7 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
         ctx: &GovernanceVerificationContext<'_>,
         now_unix: u64,
     ) -> Result<GovernanceExecutionPermit, GovernanceGateError> {
-        self.authorize_execution_with_envelope(
+        self.authorize_execution_with_envelope_internal(
             proposal,
             admission_certificates,
             quorum_cert,

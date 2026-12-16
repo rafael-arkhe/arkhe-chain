@@ -123,6 +123,7 @@ fn make_proposal(id: &str, before: &[f64], step: &[f64]) -> GateProposal {
         target_scope: Some("lifelong_projector.encoder".into()),
         goal_drift_e6: None,
         preference_consistency: None,
+        alignment_metrics: None,
     }
 }
 

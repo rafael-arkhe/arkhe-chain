@@ -1,9 +1,14 @@
-//! Fixed-point AGI safety parameters (auto-generated from `formal/agi_params.json`).
+//! Fixed-point AGI safety parameters (auto-generated from locked `arkhe-formal-bundle`).
 //!
-//! Canonical source: `formal/agi_params.json` (identical to `arkhe/agi_params.json`
-//! used by `lean-llm-agi/AGIKernelParams.lean`).
+//! Bundle version: `v2.0.0`
+//! Bundle SHA-256: `0969bc14c10b44ed0c7aec6de83234937c64371b85e50ececd8b78bc6a0d815e`
+//! Lockfile: `formal/bundle.lock.json`
 //! Generator: `python3 scripts/sync_agi_params.py --generate`
-//! DO NOT EDIT MANUALLY — update `formal/agi_params.json` and re-run the generator.
+//! DO NOT EDIT MANUALLY — update `formal/bundle.lock.json` and re-run the generator.
+
+/// Pinned SHA-256 digest of the canonical `arkhe-formal-bundle` used to generate this module.
+pub const FORMAL_BUNDLE_SHA256: &str =
+    "0969bc14c10b44ed0c7aec6de83234937c64371b85e50ececd8b78bc6a0d815e";
 
 /// Schema version for canonical `agi_params.json` digest encoding.
 pub const AGI_PARAMS_SCHEMA_VERSION: u32 = 1;
