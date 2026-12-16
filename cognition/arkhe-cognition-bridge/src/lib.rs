@@ -6,6 +6,14 @@
 //! authorization authority until validated by `ContainmentGate`.
 #![forbid(unsafe_code)]
 
+pub mod acal;
+
+pub use acal::{
+    AcalBridgeAdapter, AcalBridgeIngestReport, AcalBroadcastEventIpc, AcalCompetingSignalIpc,
+    AcalLesionMode, AcalProcessObservationIpc, AcalSchemaError, AcalSelfReportIpc, AcalTauLabel,
+    AcalTelemetryIpc, ACAL_IPC_SCHEMA_VERSION,
+};
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
