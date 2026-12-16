@@ -723,9 +723,19 @@
     "source": "registry+https://github.com/rust-lang/crates.io-index",
     "version": "0.4.11"
   },
-  "errno": {
+  "errno": [
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.8"
+    },
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.3.15"
+    }
+  ],
+  "errno-dragonfly": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "0.3.15"
+    "version": "0.1.2"
   },
   "fallible-iterator": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1219,16 +1229,10 @@
     "source": "registry+https://github.com/rust-lang/crates.io-index",
     "version": "0.1.25"
   },
-  "linux-raw-sys": [
-    {
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "0.12.1"
-    },
-    {
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "0.4.15"
-    }
-  ],
+  "linux-raw-sys": {
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "version": "0.12.1"
+  },
   "litemap": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
     "version": "0.8.3"
@@ -1787,16 +1791,10 @@
     "source": "registry+https://github.com/rust-lang/crates.io-index",
     "version": "0.4.1"
   },
-  "rustix": [
-    {
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "0.38.44"
-    },
-    {
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "1.1.6"
-    }
-  ],
+  "rustix": {
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "version": "1.1.6"
+  },
   "rustls": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
     "version": "0.23.49"
@@ -2093,7 +2091,7 @@
   },
   "tempfile": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "3.15.0"
+    "version": "3.27.0"
   },
   "thiserror": [
     {
@@ -2373,9 +2371,21 @@
     "source": "registry+https://github.com/rust-lang/crates.io-index",
     "version": "1.2.1"
   },
+  "winapi": {
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "version": "0.3.9"
+  },
+  "winapi-i686-pc-windows-gnu": {
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "version": "0.4.0"
+  },
   "winapi-util": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
     "version": "0.1.11"
+  },
+  "winapi-x86_64-pc-windows-gnu": {
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "version": "0.4.0"
   },
   "windows-core": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -2430,53 +2440,143 @@
     },
     {
       "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.48.0"
+    },
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
       "version": "0.52.0"
     },
     {
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "0.59.0"
+      "version": "0.60.2"
     },
     {
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "version": "0.61.2"
     }
   ],
-  "windows-targets": {
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "0.52.6"
-  },
-  "windows_aarch64_gnullvm": {
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "0.52.6"
-  },
-  "windows_aarch64_msvc": {
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "0.52.6"
-  },
-  "windows_i686_gnu": {
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "0.52.6"
-  },
-  "windows_i686_gnullvm": {
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "0.52.6"
-  },
-  "windows_i686_msvc": {
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "0.52.6"
-  },
-  "windows_x86_64_gnu": {
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "0.52.6"
-  },
-  "windows_x86_64_gnullvm": {
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "0.52.6"
-  },
-  "windows_x86_64_msvc": {
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "0.52.6"
-  },
+  "windows-targets": [
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.48.5"
+    },
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.52.6"
+    },
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.53.5"
+    }
+  ],
+  "windows_aarch64_gnullvm": [
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.48.5"
+    },
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.52.6"
+    },
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.53.1"
+    }
+  ],
+  "windows_aarch64_msvc": [
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.48.5"
+    },
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.52.6"
+    },
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.53.1"
+    }
+  ],
+  "windows_i686_gnu": [
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.48.5"
+    },
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.52.6"
+    },
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.53.1"
+    }
+  ],
+  "windows_i686_gnullvm": [
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.52.6"
+    },
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.53.1"
+    }
+  ],
+  "windows_i686_msvc": [
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.48.5"
+    },
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.52.6"
+    },
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.53.1"
+    }
+  ],
+  "windows_x86_64_gnu": [
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.48.5"
+    },
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.52.6"
+    },
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.53.1"
+    }
+  ],
+  "windows_x86_64_gnullvm": [
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.48.5"
+    },
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.52.6"
+    },
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.53.1"
+    }
+  ],
+  "windows_x86_64_msvc": [
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.48.5"
+    },
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.52.6"
+    },
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.53.1"
+    }
+  ],
   "winnow": [
     {
       "source": "registry+https://github.com/rust-lang/crates.io-index",

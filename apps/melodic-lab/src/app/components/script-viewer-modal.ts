@@ -142,6 +142,7 @@ interface KeyFunctionChip {
             >{{ line }}</div>
           }
         }
+      </div>
     </div>
   `,
 })
@@ -205,10 +206,10 @@ export class ScriptViewerModal {
       this.scriptContent.set(text);
       this.loadState.set('ready');
     } catch {
+      const msg = 'Não foi possível carregar o script. Verifique o servidor e tente novamente.';
       this.pythonCode.set('');
       this.scriptContent.set('');
       this.loadState.set('error');
-      const msg = 'Não foi possível carregar o script. Verifique o servidor e tente novamente.';
       this.loadError.set(msg);
       this.errorMessage.set(msg);
     }

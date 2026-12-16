@@ -1630,6 +1630,7 @@ dependencies = [
  "arkhe-core",
  "arkhe-governance",
  "arkhe-kernel",
+ "arkhe-mcu-audit-adapter",
  "arkhe-safety-core",
  "arkhe-safety-mcu",
  "arkhe-wormgraph",
@@ -1969,6 +1970,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-mcu-audit-adapter"
+version = "0.1.0"
+dependencies = [
+ "arkhe-safety-core",
+ "arkhe-wormgraph",
+ "ed25519-dalek 2.2.0",
+ "tokio",
+]
+
+[[package]]
 name = "arkhe-memory"
 version = "0.1.0"
 dependencies = [
@@ -2137,6 +2148,19 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "arkhe-onchain-client"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -2590,6 +2614,7 @@ dependencies = [
  "arkhe-learning",
  "arkhe-metacognition",
  "arkhe-observability",
+ "arkhe-onchain-client",
  "arkhe-perception",
  "arkhe-rag",
  "arkhe-runtime-client",
@@ -3163,7 +3188,6 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-mmr",
- "arkhe-safety-core",
  "arkhe-sql",
  "arkhe-verify-core",
  "async-trait",
