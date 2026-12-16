@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {AgiN1GateFacade} from "@agievm/AgiN1GateFacade.sol";
 import {ISafetyPlane} from "@agievm/ISafetyPlane.sol";
 import {ISignatureVerifier} from "@agievm/ISignatureVerifier.sol";
+import {IWormGraphN1Anchor} from "@agievm/IWormGraphN1Anchor.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
 import {WormGraphReceiptAnchor} from "@agievm/WormGraphReceiptAnchor.sol";
 import {HumanDecisionRecord} from "@agi-n1/AgiN1Types.sol";
@@ -11,12 +12,14 @@ import {HumanDecisionRecord} from "@agi-n1/AgiN1Types.sol";
 /// @title WormGraphN1Anchor
 /// @notice Camada de ancoragem episódica N1 sobre o `WormGraphReceiptAnchor` canônico da AGIEVM.
 /// @dev Compõe `WormGraphReceiptAnchor` sem duplicá-lo, garantindo que:
-///      1) Apenas recibos N1 aprovados (`APPROVED` e `safetyApproved == true`) e selados on-chain
-///         pelo `AgiN1GateFacade` com `pinnedModelId != 0` e `consentScope` permitido podem ser ancorados;
+///      1) Apenas o `AgiN1GateFacade` autorizado (`onlyGate`) pode ancorar recibos N1 aprovados
+///         (`APPROVED` e `safetyApproved == true`) e selados on-chain pelo `AgiN1GateFacade`, com
+///         `pinnedModelId != 0`, `consentScope` válido (respeitando `strictConsentRegistry`) e fora
+///         de `prohibitedPiiScopes`;
 ///      2) Episódios `HumanDecision` só podem ser registrados para recibos previamente ancorados
 ///         e aprovados, com `consentScope` em conformidade e assinatura verificável via `ISignatureVerifier`;
 ///      3) O copiloto nunca possui autoridade sobre o efeito final.
-contract WormGraphN1Anchor {
+contract WormGraphN1Anchor is IWormGraphN1Anchor {
     error Unauthorized();
     error ZeroAddress();
     error ReceiptNotApproved();
@@ -66,14 +69,19 @@ contract WormGraphN1Anchor {
     );
 
     address public immutable admin;
+    AgiN1GateFacade public immutable gateFacade;
     WormGraphReceiptAnchor public immutable receiptAnchor;
     ISignatureVerifier public immutable signatureVerifier;
     ISafetyPlane public immutable safetyPlane;
-    AgiN1GateFacade public immutable gateFacade;
 
     mapping(bytes32 => N1AnchoredProposal) private _proposals;
     mapping(bytes32 => HumanDecisionRecord) private _humanDecisions;
     mapping(bytes32 => bool) public hasHumanDecision;
+
+    modifier onlyGate() {
+        if (msg.sender != address(gateFacade)) revert Unauthorized();
+        _;
+    }
 
     constructor(
         WormGraphReceiptAnchor receiptAnchor_,
@@ -88,16 +96,20 @@ contract WormGraphN1Anchor {
             revert ZeroAddress();
         }
         admin = msg.sender;
+        gateFacade = gateFacade_;
         receiptAnchor = receiptAnchor_;
         signatureVerifier = signatureVerifier_;
         safetyPlane = safetyPlane_;
-        gateFacade = gateFacade_;
     }
 
-    /// @notice Ancora um `SealedReceipt` N1 aprovado e selado pelo `AgiN1GateFacade` na MMR do `WormGraphReceiptAnchor`.
-    /// @dev Rejeita em modo fail-closed recibos não selados no gate, metadados divergentes, vetados ou com consentimento inválido/proibido.
+    /// @inheritdoc IWormGraphN1Anchor
+    /// @dev Restrito ao `AgiN1GateFacade` autorizado (`onlyGate`). Exige recibo selado on-chain no gate sem
+    ///      divergência de metadados e rejeita em modo fail-closed qualquer recibo vetado, sem versão fixada,
+    ///      com escopo proibido para PII ou com consentimento ausente/inativo.
     function anchorProposalReceipt(AgiN1GateFacade.SealedReceipt calldata receipt, bytes32 chatSeed)
         external
+        override
+        onlyGate
         returns (uint64 sequence, bytes32 parentHash, bytes32 mmrRoot)
     {
         if (receipt.decisionCode != ReasonCodes.APPROVED || !receipt.safetyApproved) {
@@ -121,7 +133,7 @@ contract WormGraphN1Anchor {
         ) {
             revert InvalidReceiptMetadata();
         }
-        _enforceConsentScopePolicy(sealedReceipt.consentScope);
+        _validateConsentScope(sealedReceipt.consentScope);
 
         (sequence, parentHash, mmrRoot) =
             receiptAnchor.anchorReceipt(sealedReceipt.receiptHash, sealedReceipt.pinnedModelId, chatSeed);
@@ -196,7 +208,7 @@ contract WormGraphN1Anchor {
         if (hasHumanDecision[receiptHash]) {
             revert HumanDecisionAlreadyRecorded(receiptHash);
         }
-        _enforceConsentScopePolicy(proposal.consentScope);
+        _validateConsentScope(proposal.consentScope);
 
         bytes32 decisionHash =
             computeHumanDecisionDigest(receiptHash, attendant, decisionKind, finalActionHash, handleTimeMs);
@@ -243,15 +255,15 @@ contract WormGraphN1Anchor {
         return _humanDecisions[receiptHash];
     }
 
-    function _enforceConsentScopePolicy(bytes32 consentScope) private view {
+    function _validateConsentScope(bytes32 consentScope) private view {
+        if (safetyPlane.prohibitedPiiScopes(consentScope)) {
+            revert ProhibitedPiiScope(consentScope);
+        }
         if (consentScope == bytes32(0)) {
             if (safetyPlane.strictConsentRegistry()) {
                 revert ConsentScopeRevokedOrInactive(consentScope);
             }
             return;
-        }
-        if (safetyPlane.prohibitedPiiScopes(consentScope)) {
-            revert ProhibitedPiiScope(consentScope);
         }
         if (!safetyPlane.isConsentScopeActive(consentScope)) {
             revert ConsentScopeRevokedOrInactive(consentScope);
