@@ -1198,6 +1198,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-agi-invariant-plane"
+version = "0.1.0"
+dependencies = [
+ "arkhe-agi-lean-bridge",
+ "arkhe-cognition-sdk",
+ "arkhe-verify-core",
+ "blake3",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "arkhe-agi-lean-bridge"
 version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe?rev=d332245398f4e3ae7a594cfa8be7ec988ffe76a8#d332245398f4e3ae7a594cfa8be7ec988ffe76a8"
@@ -12133,7 +12145,7 @@ dependencies = [
  "rand_chacha 0.3.1",
  "serde_json",
  "sha2 0.10.9",
- "sha3",
+ "sha3 0.10.8",
  "thiserror 2.0.21",
  "winter-air",
  "winter-crypto",
@@ -18279,7 +18291,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1cdb247bc142438798edb04067ab72a22cf815f57abbd7b78a6fa986fc101db8"
 dependencies = [
  "blake3",
- "sha3",
+ "sha3 0.10.8",
  "winter-math",
  "winter-utils",
 ]

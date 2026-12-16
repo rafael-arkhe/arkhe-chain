@@ -1,0 +1,19 @@
+[package]
+name = "arkhe-agi-invariant-plane"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+lean-ffi-audit = ["dep:arkhe-agi-lean-bridge"]
+
+[dependencies]
+arkhe-cognition-sdk = { path = "../arkhe-cognition-sdk" }
+arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", default-features = false }
+arkhe-agi-lean-bridge = { workspace = true, optional = true }
+
+[dev-dependencies]
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true

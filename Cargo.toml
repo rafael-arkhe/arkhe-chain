@@ -35,6 +35,7 @@ members = [
 
   # Cognition
   "cognition/arkhe-cognition-sdk",
+  "cognition/arkhe-agi-invariant-plane",
   "cognition/arkhe-cognition-bridge",
   "cognition/arkhe-perception",
   "cognition/arkhe-perception-posix",
@@ -179,6 +180,7 @@ arkhe-pix-receipt = { path = "integration/arkhe-pix/crates/arkhe-pix-receipt" }
 arkhe-pix-bcb = { path = "integration/arkhe-pix/crates/arkhe-pix-bcb" }
 arkhe-pix-bcb-native = { path = "integration/arkhe-pix/crates/arkhe-pix-bcb-native" }
 arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }
+arkhe-agi-invariant-plane = { path = "cognition/arkhe-agi-invariant-plane" }
 arkhe-agi-lean-bridge = { git = "https://github.com/rafael-arkhe/arkhe", rev = "d332245398f4e3ae7a594cfa8be7ec988ffe76a8" }
 arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "19278761d4f84f319fc48601d936894675e31edc" }
 arkhe-p2p = { path = "integration/arkhe-p2p" }
