@@ -973,3 +973,23 @@ jobs:
         run: python3 scripts/check_workflow_permissions.py
       - name: Run workflow permissions audit unit tests
         run: python3 -m unittest scripts/tests/test_check_workflow_permissions.py -v
+
+  pnpm-lockfile-guard:
+    name: pnpm Lockfile Sync Guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 11.25.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: pnpm
+      - name: Verify pnpm-lock.yaml matches workspace manifests
+        run: pnpm install --frozen-lockfile --lockfile-only --ignore-scripts
