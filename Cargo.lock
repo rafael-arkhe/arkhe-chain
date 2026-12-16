@@ -1894,6 +1894,7 @@ version = "0.1.0"
 name = "arkhe-learning"
 version = "0.1.0"
 dependencies = [
+ "arkhe-cognition-bridge",
  "arkhe-cognition-sdk",
  "arkhe-world-model",
  "ed25519-dalek 2.2.0",
@@ -1959,6 +1960,7 @@ dependencies = [
 name = "arkhe-metacognition"
 version = "0.1.0"
 dependencies = [
+ "arkhe-cognition-bridge",
  "arkhe-cognition-sdk",
  "hex",
  "serde",
@@ -3108,6 +3110,7 @@ dependencies = [
 name = "arkhe-world-model"
 version = "0.1.0"
 dependencies = [
+ "arkhe-cognition-bridge",
  "arkhe-cognition-sdk",
  "serde",
  "serde_json",
