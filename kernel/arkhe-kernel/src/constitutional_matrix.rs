@@ -484,7 +484,7 @@ impl ConstitutionalEnforcementMatrix {
         inv: ArkheInvariant,
         export_symbol: &'static str,
         exec_ctx: &MatrixExecutionContext<'_>,
-        enforcer_outcome: VerificationOutcome,
+        _enforcer_outcome: VerificationOutcome,
     ) -> Result<VerifiedInvariantExecution, String> {
         let Some(verifier) = exec_ctx.wasm_verifier else {
             return Err(format!(
@@ -544,34 +544,27 @@ impl ConstitutionalEnforcementMatrix {
                 })
             }
             "arkhe_agi_validate_rsi_step_delta" => {
-                if let Some(rsi) = exec_ctx.agi_metrics.and_then(|m| m.rsi_step_delta) {
-                    let ceiling = arkhe_agi_lean_bridge::LeanPolicyCeiling::default();
-                    let eval =
-                        verifier.verify_agi_check_outcome(&AgiInvariantCheck::RsiStepDelta {
-                            weight_norm_e6: rsi.weight_norm_e6,
-                            loss_before_e6: rsi.loss_before_e6,
-                            loss_after_e6: rsi.loss_after_e6,
-                            entropy_e6: rsi.entropy_e6,
-                            min_entropy_e6: ceiling.min_entropy_e6,
-                            max_entropy_e6: ceiling.max_entropy_e6,
-                            max_loss_delta_e6: ceiling.max_loss_delta_e6,
-                        });
-                    Ok(VerifiedInvariantExecution {
-                        engine: format!("wasm_verifier:{export_symbol}"),
-                        artifact_sha256: Some(eval.artifact_sha256),
-                        outcome: eval.outcome,
-                    })
-                } else {
-                    // O símbolo WASM de step-delta RSI não foi executado neste pedido;
-                    // registra estritamente o verificador Rust nativo executado pelo enforcer.
-                    Ok(VerifiedInvariantExecution {
-                        engine:
-                            "rust_native:arkhe-kernel::constitutional::governance_gate_verifier"
-                                .to_string(),
-                        artifact_sha256: None,
-                        outcome: enforcer_outcome,
-                    })
-                }
+                let Some(rsi) = exec_ctx.agi_metrics.and_then(|m| m.rsi_step_delta) else {
+                    return Err(format!(
+                        "FAIL_CLOSED: invariante {} exige métricas rsi_step_delta no envelope para executar wasm_verifier:{export_symbol}",
+                        inv.id()
+                    ));
+                };
+                let ceiling = arkhe_agi_lean_bridge::LeanPolicyCeiling::default();
+                let eval = verifier.verify_agi_check_outcome(&AgiInvariantCheck::RsiStepDelta {
+                    weight_norm_e6: rsi.weight_norm_e6,
+                    loss_before_e6: rsi.loss_before_e6,
+                    loss_after_e6: rsi.loss_after_e6,
+                    entropy_e6: rsi.entropy_e6,
+                    min_entropy_e6: ceiling.min_entropy_e6,
+                    max_entropy_e6: ceiling.max_entropy_e6,
+                    max_loss_delta_e6: ceiling.max_loss_delta_e6,
+                });
+                Ok(VerifiedInvariantExecution {
+                    engine: format!("wasm_verifier:{export_symbol}"),
+                    artifact_sha256: Some(eval.artifact_sha256),
+                    outcome: eval.outcome,
+                })
             }
             other => Err(format!(
                 "FAIL_CLOSED: símbolo wasm_verifier desconhecido `{other}` para {}",
@@ -585,7 +578,7 @@ impl ConstitutionalEnforcementMatrix {
         inv: ArkheInvariant,
         binding: &InvariantBinding,
         exec_ctx: &MatrixExecutionContext<'_>,
-        enforcer_outcome: VerificationOutcome,
+        _enforcer_outcome: VerificationOutcome,
     ) -> Result<VerifiedInvariantExecution, String> {
         let Some(agi_gate) = exec_ctx.agi_gate else {
             return Err(format!(
@@ -639,68 +632,53 @@ impl ConstitutionalEnforcementMatrix {
                 })
             }
             ArkheInvariant::InvArkhe17 => {
-                let mut ran_perturbed = false;
-                let mut ran_rsi = false;
-                if let Some(p) = &metrics.perturbed {
-                    ran_perturbed = true;
-                    let outcome = agi_gate_result_to_outcome(gate.validate_perturbed_state(p));
-                    if outcome != VerificationOutcome::Pass {
-                        let engine = match backend_kind {
-                            AgiGateBackendKind::Lean4Native => binding.engine.descriptor(),
-                            AgiGateBackendKind::Wasm => {
-                                "wasm_verifier:arkhe_agi_validate_perturbed_state".to_string()
-                            }
-                        };
-                        return Ok(VerifiedInvariantExecution {
-                            engine,
-                            artifact_sha256: Some(sha),
-                            outcome,
-                        });
-                    }
-                }
-                if let Some(rsi) = &metrics.rsi_step_delta {
-                    ran_rsi = true;
-                    let outcome = agi_gate_result_to_outcome(gate.validate_rsi_step_delta(rsi));
-                    if outcome != VerificationOutcome::Pass {
-                        let engine = match backend_kind {
-                            AgiGateBackendKind::Lean4Native => binding.engine.descriptor(),
-                            AgiGateBackendKind::Wasm => {
-                                "wasm_verifier:arkhe_agi_validate_rsi_step_delta".to_string()
-                            }
-                        };
-                        return Ok(VerifiedInvariantExecution {
-                            engine,
-                            artifact_sha256: Some(sha),
-                            outcome,
-                        });
-                    }
-                }
-                if !ran_perturbed && !ran_rsi {
-                    // Nenhuma checagem formal de perturbação ou RSI step-delta foi executada;
-                    // registra estritamente o verificador Rust nativo executado pelo enforcer.
+                let Some(p) = &metrics.perturbed else {
+                    return Err(format!(
+                        "FAIL_CLOSED: invariante {} exige métricas obrigatórias `perturbed` no envelope para verificação formal",
+                        inv.id()
+                    ));
+                };
+                let Some(rsi) = &metrics.rsi_step_delta else {
+                    return Err(format!(
+                        "FAIL_CLOSED: invariante {} exige métricas obrigatórias `rsi_step_delta` no envelope para verificação formal",
+                        inv.id()
+                    ));
+                };
+                let perturbed_outcome =
+                    agi_gate_result_to_outcome(gate.validate_perturbed_state(p));
+                if perturbed_outcome != VerificationOutcome::Pass {
+                    let engine = match backend_kind {
+                        AgiGateBackendKind::Lean4Native => binding.engine.descriptor(),
+                        AgiGateBackendKind::Wasm => {
+                            "wasm_verifier:arkhe_agi_validate_perturbed_state".to_string()
+                        }
+                    };
                     return Ok(VerifiedInvariantExecution {
-                        engine:
-                            "rust_native:arkhe-kernel::constitutional::governance_gate_verifier"
-                                .to_string(),
-                        artifact_sha256: None,
-                        outcome: enforcer_outcome,
+                        engine,
+                        artifact_sha256: Some(sha),
+                        outcome: perturbed_outcome,
+                    });
+                }
+                let rsi_outcome = agi_gate_result_to_outcome(gate.validate_rsi_step_delta(rsi));
+                if rsi_outcome != VerificationOutcome::Pass {
+                    let engine = match backend_kind {
+                        AgiGateBackendKind::Lean4Native => binding.engine.descriptor(),
+                        AgiGateBackendKind::Wasm => {
+                            "wasm_verifier:arkhe_agi_validate_rsi_step_delta".to_string()
+                        }
+                    };
+                    return Ok(VerifiedInvariantExecution {
+                        engine,
+                        artifact_sha256: Some(sha),
+                        outcome: rsi_outcome,
                     });
                 }
                 let engine = match backend_kind {
                     AgiGateBackendKind::Lean4Native => binding.engine.descriptor(),
-                    AgiGateBackendKind::Wasm => match (ran_perturbed, ran_rsi) {
-                        (true, true) => {
-                            "wasm_verifier:arkhe_agi_validate_perturbed_state+arkhe_agi_validate_rsi_step_delta"
-                                .to_string()
-                        }
-                        (true, false) => {
-                            "wasm_verifier:arkhe_agi_validate_perturbed_state".to_string()
-                        }
-                        (false, true) => {
-                            "wasm_verifier:arkhe_agi_validate_rsi_step_delta".to_string()
-                        }
-                        (false, false) => unreachable!(),
-                    },
+                    AgiGateBackendKind::Wasm => {
+                        "wasm_verifier:arkhe_agi_validate_perturbed_state+arkhe_agi_validate_rsi_step_delta"
+                            .to_string()
+                    }
                 };
                 Ok(VerifiedInvariantExecution {
                     engine,
@@ -1041,17 +1019,49 @@ mod tests {
             signals,
         };
 
+        // Without perturbed and rsi_step_delta, matrix evaluation must fail closed (zero rust_native fallback).
         let enforcer = default_constitutional_enforcer();
-        let exec_ctx = MatrixExecutionContext {
+        let missing_exec_ctx = MatrixExecutionContext {
             enforcer: &enforcer,
             constitutional_ctx: &ctx,
             wasm_verifier: Some(&wasm),
             agi_gate: Some(&agi_gate),
             agi_metrics: Some(&metrics),
         };
+        let err = matrix
+            .evaluate_and_build_receipt(&missing_exec_ctx, Digest32::ZERO)
+            .expect_err("omitting rsi_step_delta and perturbed must fail closed without rust_native fallback");
+        assert!(
+            err.contains("FAIL_CLOSED") && err.contains("rsi_step_delta"),
+            "unexpected error: {err}"
+        );
+
+        let full_metrics = AgiAuthorizationMetrics {
+            perturbed: Some(arkhe_agi_lean_bridge::AgiPerturbedStateMetrics {
+                state: metrics.transition.next,
+                radius_e6: 10_000,
+            }),
+            rsi_step_delta: Some(arkhe_agi_lean_bridge::AgiRsiStepDeltaMetrics {
+                weight_norm_e6: 5_000_000,
+                loss_before_e6: 1_000_000,
+                loss_after_e6: 1_050_000,
+                entropy_e6: 500_000,
+            }),
+            ..metrics
+        };
+        let full_enforcer = default_constitutional_enforcer();
+        let exec_ctx = MatrixExecutionContext {
+            enforcer: &full_enforcer,
+            constitutional_ctx: &ctx,
+            wasm_verifier: Some(&wasm),
+            agi_gate: Some(&agi_gate),
+            agi_metrics: Some(&full_metrics),
+        };
         let receipt = matrix
             .evaluate_and_build_receipt(&exec_ctx, Digest32::ZERO)
-            .expect("valid execution with embedded WASM must produce receipt");
+            .expect(
+                "valid execution with embedded WASM and mandatory metrics must produce receipt",
+            );
 
         assert!(receipt.is_complete_pass());
         for eval in &receipt.evaluations {
@@ -1070,13 +1080,29 @@ mod tests {
                 );
             }
         }
-        // Without rsi_step_delta, InvArkhe14 must NOT claim wasm_verifier:arkhe_agi_validate_rsi_step_delta.
+        // InvArkhe14 and InvArkhe17 MUST execute WASM verification (zero rust_native fallback).
         let inv14 = receipt
             .evaluations
             .iter()
             .find(|e| e.invariant == ArkheInvariant::InvArkhe14)
             .unwrap();
-        assert!(inv14.engine.starts_with("rust_native:"));
+        assert_eq!(
+            inv14.engine,
+            "wasm_verifier:arkhe_agi_validate_rsi_step_delta"
+        );
+        assert_eq!(inv14.artifact_sha256.as_deref(), Some(PINNED_WASM_SHA256));
+
+        let inv17 = receipt
+            .evaluations
+            .iter()
+            .find(|e| e.invariant == ArkheInvariant::InvArkhe17)
+            .unwrap();
+        assert_eq!(
+            inv17.engine,
+            "wasm_verifier:arkhe_agi_validate_perturbed_state+arkhe_agi_validate_rsi_step_delta"
+        );
+        assert_eq!(inv17.artifact_sha256.as_deref(), Some(PINNED_WASM_SHA256));
+
         // InvArkhe13 & InvArkhe15 ran transition check on embedded WASM and must record wasm_verifier:arkhe_agi_validate_transition.
         let inv13 = receipt
             .evaluations

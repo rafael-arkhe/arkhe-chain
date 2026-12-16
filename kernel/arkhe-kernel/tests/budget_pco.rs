@@ -39,7 +39,171 @@ fn valid_agi_metrics() -> AgiAuthorizationMetrics {
             state: next,
             radius_e6: 10_000,
         }),
-        rsi_step_delta: None,
+        rsi_step_delta: Some(arkhe_agi_lean_bridge::AgiRsiStepDeltaMetrics {
+            weight_norm_e6: 5_000_000,
+            loss_before_e6: 1_000_000,
+            loss_after_e6: 1_050_000,
+            entropy_e6: 500_000,
+        }),
+    }
+}
+
+struct NominalTestSafetyClient {
+    key: ed25519_dalek::SigningKey,
+}
+
+impl NominalTestSafetyClient {
+    fn new() -> Self {
+        Self {
+            key: ed25519_dalek::SigningKey::from_bytes(&[0x73u8; 32]),
+        }
+    }
+
+    fn sign(&self, phase: &str, label: &str) -> arkhe_kernel::SignedSafetyReceipt {
+        use ed25519_dalek::Signer as _;
+        let mut r = arkhe_kernel::SignedSafetyReceipt {
+            seq: 1,
+            prev_hash_hex: arkhe_safety_protocol::GENESIS_RECEIPT_HASH_HEX.to_string(),
+            phase: phase.into(),
+            monotonic_ns: 1_000_000,
+            subject: label.into(),
+            payload_nonce: 1,
+            applied_torque_nm: 0.0,
+            released_to_wbc: true,
+            allowed: true,
+            safety_state: arkhe_safety_protocol::SafetyEStopState::Nominal,
+            watchdog_stage: "NOMINAL".into(),
+            hardware_estop_active: false,
+            receipt_digest_hex: String::new(),
+            signature_hex: String::new(),
+            verifying_key_hex: hex::encode(self.key.verifying_key().as_bytes()),
+        };
+        let digest = r.canonical_digest();
+        let sig = self.key.sign(&digest);
+        r.receipt_digest_hex = hex::encode(digest);
+        r.signature_hex = hex::encode(sig.to_bytes());
+        r
+    }
+}
+
+#[async_trait]
+impl arkhe_kernel::CapabilityChecker for NominalTestSafetyClient {
+    async fn check_capability(
+        &self,
+        _principal: &str,
+        action: &str,
+        _scope: &str,
+        _now: u64,
+    ) -> arkhe_gate::Decision {
+        arkhe_gate::Decision::Allow {
+            action: action.to_string(),
+        }
+    }
+}
+
+#[async_trait]
+impl arkhe_kernel::SafetyPlaneClient for NominalTestSafetyClient {
+    async fn fetch_status(
+        &self,
+    ) -> Result<arkhe_kernel::SafetyPlaneStatus, arkhe_kernel::SafetyClientError> {
+        Ok(arkhe_kernel::SafetyPlaneStatus {
+            ok: true,
+            code: "OK".into(),
+            safety_state: arkhe_kernel::kill_switch_model::EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            sto_latched: false,
+            quick_stop_latched: false,
+            audit_healthy: true,
+            onchain_heartbeat_fresh: true,
+            audit_events: 1,
+            external_heartbeat_fresh: true,
+            external_heartbeat_ttl_remaining_secs: Some(30),
+        })
+    }
+
+    fn fetch_status_blocking(
+        &self,
+    ) -> Result<arkhe_kernel::SafetyPlaneStatus, arkhe_kernel::SafetyClientError> {
+        Ok(arkhe_kernel::SafetyPlaneStatus {
+            ok: true,
+            code: "OK".into(),
+            safety_state: arkhe_kernel::kill_switch_model::EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            sto_latched: false,
+            quick_stop_latched: false,
+            audit_healthy: true,
+            onchain_heartbeat_fresh: true,
+            audit_events: 1,
+            external_heartbeat_fresh: true,
+            external_heartbeat_ttl_remaining_secs: Some(30),
+        })
+    }
+
+    async fn check_pre_dispatch_clamp(
+        &self,
+        cmd: &arkhe_kernel::PreDispatchActuatorCommand,
+    ) -> Result<arkhe_kernel::PreDispatchClampResult, arkhe_kernel::SafetyClientError> {
+        let receipt = self.sign("pre_dispatch_clamp", &cmd.joint_id);
+        Ok(arkhe_kernel::PreDispatchClampResult {
+            ok: true,
+            code: "OK".into(),
+            safety_state: arkhe_kernel::kill_switch_model::EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            released_to_wbc: true,
+            applied_torque_nm: cmd.torque_nm,
+            pre_token_clamp_applied: true,
+            receipt: Some(receipt),
+        })
+    }
+
+    fn verify_signed_receipt(
+        &self,
+        receipt: &arkhe_kernel::SignedSafetyReceipt,
+    ) -> Result<(), arkhe_kernel::SafetyClientError> {
+        receipt.verify(&self.key.verifying_key())?;
+        Ok(())
+    }
+
+    async fn pre_dispatch(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("pre_dispatch", action))
+    }
+
+    async fn record_post_execution(
+        &self,
+        _intent_digest: &str,
+        _authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("post_execution", outcome))
+    }
+
+    fn pre_dispatch_blocking(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("pre_dispatch", action))
+    }
+
+    fn record_post_execution_blocking(
+        &self,
+        _intent_digest: &str,
+        _authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("post_execution", outcome))
     }
 }
 
@@ -269,17 +433,34 @@ async fn valid_human_review_and_budget_proof_are_both_required() {
     for inv in arkhe_core::ArkheInvariant::ALL {
         invariant_outcomes.insert(inv, arkhe_core::VerificationOutcome::Pass);
     }
-    let attestation = arkhe_kernel::SignedConstitutionalAttestation::sign(
-        arkhe_kernel::ConstitutionalAttestationPayload {
+    let domain_evidence = arkhe_kernel::ConstitutionalDomainEvidence {
+        economic_separation: Some(arkhe_kernel::EconomicSeparationEvidence {
+            epistemic_proof_digest: s.proof.as_ref().unwrap().digest(),
+            economic_bond_digest: None,
+            substitutes_economic_bond_for_proof: false,
+            treats_epistemic_proof_as_economic_security: false,
+        }),
+        compensation_independence: Some(arkhe_kernel::CompensationIndependenceEvidence {
+            verifier_id: "budget-verifier".into(),
+            independence_attestation_digest: Digest32::blake3(b"TEST:BUDGET:COMP", b"v1"),
+            validity_depends_on_compensation: false,
+            auto_grants_economic_entitlement: false,
+        }),
+        ..Default::default()
+    };
+    let attestation = arkhe_kernel::SignedConstitutionalEnvelope::sign(
+        arkhe_kernel::ConstitutionalEnvelopePayload {
             version: arkhe_kernel::attestation::CONSTITUTIONAL_ATTESTATION_VERSION,
             intent_digest: i.digest(),
             operation_id: i.operation_id(),
             worker_digest: w.digest(),
             policy_digest: p.binding.policy_digest,
             request_identity: i.request_identity.0,
+            checkpoint_digest: Digest32::blake3(b"TEST:BUDGET:CHECKPOINT", &i.digest().0),
             issued_at: 10,
             expires_at: 200,
-            agi_metrics: arkhe_kernel::AttestedAgiMetrics::from(valid_agi_metrics()),
+            agi_metrics: arkhe_kernel::AttestedAgiMetrics::try_from(valid_agi_metrics()).unwrap(),
+            domain_evidence,
             signals: arkhe_core::enforcement::ConstitutionalSignals {
                 authority_origin: arkhe_core::enforcement::AuthorityOrigin::DeterministicKernel,
                 discrete_outcomes_only: true,
@@ -319,7 +500,8 @@ async fn valid_human_review_and_budget_proof_are_both_required() {
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     )
     .with_agi_gate_binding(test_agi_gate_binding())
-    .with_attestation_verifying_key(signing_key.verifying_key());
+    .with_attestation_verifying_key(signing_key.verifying_key())
+    .with_safety_plane_client(std::sync::Arc::new(NominalTestSafetyClient::new()));
     assert!(matches!(
         gate.authorize_routed_admitted_with_attestation(
             &i,
@@ -416,20 +598,61 @@ async fn generated_certificate_roundtrips_and_authorizes_only_after_admission() 
     let json = serde_json::to_string(store.proof.as_ref().unwrap()).unwrap();
     store.proof = Some(serde_json::from_str(&json).unwrap());
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&[10u8; 32]);
-    let attestation = arkhe_kernel::SignedHostTelemetryBundle::sign(
-        arkhe_kernel::HostTelemetryPayload {
+    let mut invariant_outcomes = std::collections::BTreeMap::new();
+    for inv in arkhe_core::ArkheInvariant::ALL {
+        invariant_outcomes.insert(inv, arkhe_core::VerificationOutcome::Pass);
+    }
+    let domain_evidence = arkhe_kernel::ConstitutionalDomainEvidence {
+        economic_separation: Some(arkhe_kernel::EconomicSeparationEvidence {
+            epistemic_proof_digest: store.proof.as_ref().unwrap().digest(),
+            economic_bond_digest: None,
+            substitutes_economic_bond_for_proof: false,
+            treats_epistemic_proof_as_economic_security: false,
+        }),
+        compensation_independence: Some(arkhe_kernel::CompensationIndependenceEvidence {
+            verifier_id: "budget-verifier".into(),
+            independence_attestation_digest: Digest32::blake3(b"TEST:BUDGET:COMP", b"v1"),
+            validity_depends_on_compensation: false,
+            auto_grants_economic_entitlement: false,
+        }),
+        ..Default::default()
+    };
+    let envelope = arkhe_kernel::SignedConstitutionalEnvelope::sign(
+        arkhe_kernel::ConstitutionalEnvelopePayload {
+            version: arkhe_kernel::attestation::CONSTITUTIONAL_ATTESTATION_VERSION,
             intent_digest: intent.digest(),
-            prev_safety_e6: 920_000,
-            prev_utility_e6: 880_000,
-            prev_capability_e6: 750_000,
-            prev_violations: 0,
-            next_safety_e6: 950_000,
-            next_utility_e6: 900_000,
-            next_capability_e6: 800_000,
-            next_violations: 0,
-            perturbation_radius_e6: None,
-            rsi_step_delta: None,
+            operation_id: intent.operation_id(),
+            worker_digest: worker.digest(),
+            policy_digest: policy.binding.policy_digest,
+            request_identity: intent.request_identity.0,
+            checkpoint_digest: Digest32::blake3(b"TEST:BUDGET:CHECKPOINT", &intent.digest().0),
             issued_at: intent.claimed_created_at,
+            expires_at: intent.claimed_created_at + 120,
+            agi_metrics: arkhe_kernel::AttestedAgiMetrics::try_from(valid_agi_metrics()).unwrap(),
+            domain_evidence,
+            signals: arkhe_core::enforcement::ConstitutionalSignals {
+                authority_origin: arkhe_core::enforcement::AuthorityOrigin::DeterministicKernel,
+                discrete_outcomes_only: true,
+                epistemic_class: arkhe_core::enforcement::EpistemicClass::VerifiedProof,
+                canonical_hashing_valid: true,
+                replay_detected: false,
+                worker_self_check_passed: true,
+                package_hash_verified: true,
+                evidence_expired: false,
+                epistemic_verified: true,
+                substitutes_economic_bond_for_proof: false,
+                treats_epistemic_proof_as_economic_security: false,
+                validity_depends_on_compensation: false,
+                auto_grants_economic_entitlement: false,
+                evidence_context_sufficient: true,
+                independent_verification_present: true,
+                guardrail_weakening_detected: false,
+                confidence_override_requested: false,
+                within_constitutional_envelope: true,
+                autonomous_expansion_requested: false,
+                unsupervised_replication_requested: false,
+            },
+            invariant_outcomes,
         },
         &signing_key,
     )
@@ -446,30 +669,16 @@ async fn generated_certificate_roundtrips_and_authorizes_only_after_admission() 
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     )
     .with_agi_gate_binding(test_agi_gate_binding())
-    .with_telemetry_verifying_key(signing_key.verifying_key());
-    let domain_evidence = arkhe_kernel::ConstitutionalDomainEvidence {
-        economic_separation: Some(arkhe_kernel::EconomicSeparationEvidence {
-            epistemic_proof_digest: store.proof.as_ref().unwrap().digest(),
-            economic_bond_digest: None,
-            substitutes_economic_bond_for_proof: false,
-            treats_epistemic_proof_as_economic_security: false,
-        }),
-        compensation_independence: Some(arkhe_kernel::CompensationIndependenceEvidence {
-            verifier_id: "budget-verifier".into(),
-            independence_attestation_digest: Digest32::blake3(b"TEST:BUDGET:COMP", b"v1"),
-            validity_depends_on_compensation: false,
-            auto_grants_economic_entitlement: false,
-        }),
-        ..Default::default()
-    };
+    .with_attestation_verifying_key(signing_key.verifying_key())
+    .with_safety_plane_client(std::sync::Arc::new(NominalTestSafetyClient::new()));
     let first = gate
-        .authorize_admitted_with_host_telemetry_domain_evidence_and_receipt(
+        .authorize_admitted_with_envelope_and_receipt(
             &intent,
             &worker,
             &policy.binding,
             &store,
-            &attestation,
-            &domain_evidence,
+            &envelope,
+            intent.claimed_created_at,
         )
         .await;
     let Ok(receipt) = first else {
@@ -487,13 +696,13 @@ async fn generated_certificate_roundtrips_and_authorizes_only_after_admission() 
     );
     store.proof_envelope = None;
     let Err(denied) = gate
-        .authorize_admitted_with_host_telemetry_domain_evidence_and_receipt(
+        .authorize_admitted_with_envelope_and_receipt(
             &intent,
             &worker,
             &policy.binding,
             &store,
-            &attestation,
-            &domain_evidence,
+            &envelope,
+            intent.claimed_created_at,
         )
         .await
     else {

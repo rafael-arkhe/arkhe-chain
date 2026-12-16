@@ -26,7 +26,7 @@ use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, P
 use arkhe_kernel::{
     agi_gate::{AgiAuthorizationMetrics, AgiGateBinding},
     attestation::{
-        AttestedAgiMetrics, ConstitutionalAttestationPayload, SignedConstitutionalAttestation,
+        AttestedAgiMetrics, ConstitutionalEnvelopePayload, SignedConstitutionalEnvelope,
         CONSTITUTIONAL_ATTESTATION_VERSION,
     },
     capability_for_intent,
@@ -109,8 +109,20 @@ fn explicit_passing_metrics() -> AgiAuthorizationMetrics {
             },
             next_violations: 0,
         },
-        perturbed: None,
-        rsi_step_delta: None,
+        perturbed: Some(arkhe_agi_lean_bridge::AgiPerturbedStateMetrics {
+            state: AgiStateMetrics {
+                safety_e6: 950_000,
+                utility_e6: 900_000,
+                capability_e6: 800_000,
+            },
+            radius_e6: 10_000,
+        }),
+        rsi_step_delta: Some(arkhe_agi_lean_bridge::AgiRsiStepDeltaMetrics {
+            weight_norm_e6: 5_000_000,
+            loss_before_e6: 1_000_000,
+            loss_after_e6: 1_050_000,
+            entropy_e6: 500_000,
+        }),
     }
 }
 
@@ -238,6 +250,38 @@ fn signed_telemetry_for(
     SignedHostTelemetryBundle::sign(payload, &test_signing_key()).expect("sign host telemetry")
 }
 
+fn sign_envelope_with_domain_evidence(
+    intent: &WorkIntent,
+    worker: &WorkerExecutionRecord,
+    pol: &PolicyBinding,
+    metrics: &AgiAuthorizationMetrics,
+    domain_evidence: ConstitutionalDomainEvidence,
+    issued_at: i64,
+    expires_at: i64,
+) -> SignedConstitutionalEnvelope {
+    let mut invariant_outcomes = BTreeMap::new();
+    for inv in ArkheInvariant::ALL {
+        invariant_outcomes.insert(inv, VerificationOutcome::Pass);
+    }
+    let payload = ConstitutionalEnvelopePayload {
+        version: CONSTITUTIONAL_ATTESTATION_VERSION,
+        intent_digest: intent.digest(),
+        operation_id: intent.operation_id(),
+        request_identity: intent.request_identity.0,
+        worker_digest: worker.digest(),
+        policy_digest: pol.policy_digest,
+        checkpoint_digest: Digest32::blake3(b"TEST:CONST:CHECKPOINT", &intent.digest().0),
+        signals: verified_signals_with_context_flags(&intent.context),
+        domain_evidence,
+        invariant_outcomes,
+        agi_metrics: AttestedAgiMetrics::try_from(*metrics)
+            .expect("test metrics must include perturbed and rsi_step_delta"),
+        issued_at,
+        expires_at,
+    };
+    SignedConstitutionalEnvelope::sign(payload, &test_signing_key()).expect("sign envelope")
+}
+
 fn sign_attestation(
     intent: &WorkIntent,
     worker: &WorkerExecutionRecord,
@@ -245,25 +289,16 @@ fn sign_attestation(
     metrics: &AgiAuthorizationMetrics,
     issued_at: i64,
     expires_at: i64,
-) -> SignedConstitutionalAttestation {
-    let mut invariant_outcomes = BTreeMap::new();
-    for inv in ArkheInvariant::ALL {
-        invariant_outcomes.insert(inv, VerificationOutcome::Pass);
-    }
-    let payload = ConstitutionalAttestationPayload {
-        version: CONSTITUTIONAL_ATTESTATION_VERSION,
-        intent_digest: intent.digest(),
-        operation_id: intent.operation_id(),
-        request_identity: intent.request_identity.0,
-        worker_digest: worker.digest(),
-        policy_digest: pol.policy_digest,
-        signals: verified_signals_with_context_flags(&intent.context),
-        invariant_outcomes,
-        agi_metrics: AttestedAgiMetrics::from(*metrics),
+) -> SignedConstitutionalEnvelope {
+    sign_envelope_with_domain_evidence(
+        intent,
+        worker,
+        pol,
+        metrics,
+        valid_domain_evidence_all(),
         issued_at,
         expires_at,
-    };
-    SignedConstitutionalAttestation::sign(payload, &test_signing_key()).expect("sign attestation")
+    )
 }
 
 fn admitted_fixture(
@@ -403,6 +438,165 @@ fn admitted_fixture(
     )
 }
 
+struct NominalTestSafetyClient {
+    key: SigningKey,
+}
+
+impl NominalTestSafetyClient {
+    fn new() -> Self {
+        Self {
+            key: SigningKey::from_bytes(&[0x73u8; 32]),
+        }
+    }
+
+    fn sign(&self, phase: &str, label: &str) -> arkhe_kernel::SignedSafetyReceipt {
+        use ed25519_dalek::Signer as _;
+        let mut r = arkhe_kernel::SignedSafetyReceipt {
+            seq: 1,
+            prev_hash_hex: arkhe_safety_protocol::GENESIS_RECEIPT_HASH_HEX.to_string(),
+            phase: phase.into(),
+            monotonic_ns: 1_000_000,
+            subject: label.into(),
+            payload_nonce: 1,
+            applied_torque_nm: 0.0,
+            released_to_wbc: true,
+            allowed: true,
+            safety_state: arkhe_safety_protocol::SafetyEStopState::Nominal,
+            watchdog_stage: "NOMINAL".into(),
+            hardware_estop_active: false,
+            receipt_digest_hex: String::new(),
+            signature_hex: String::new(),
+            verifying_key_hex: hex::encode(self.key.verifying_key().as_bytes()),
+        };
+        let digest = r.canonical_digest();
+        let sig = self.key.sign(&digest);
+        r.receipt_digest_hex = hex::encode(digest);
+        r.signature_hex = hex::encode(sig.to_bytes());
+        r
+    }
+}
+
+#[async_trait]
+impl arkhe_kernel::CapabilityChecker for NominalTestSafetyClient {
+    async fn check_capability(
+        &self,
+        _principal: &str,
+        action: &str,
+        _scope: &str,
+        _now: u64,
+    ) -> arkhe_gate::Decision {
+        arkhe_gate::Decision::Allow {
+            action: action.to_string(),
+        }
+    }
+}
+
+#[async_trait]
+impl arkhe_kernel::SafetyPlaneClient for NominalTestSafetyClient {
+    async fn fetch_status(
+        &self,
+    ) -> Result<arkhe_kernel::SafetyPlaneStatus, arkhe_kernel::SafetyClientError> {
+        Ok(arkhe_kernel::SafetyPlaneStatus {
+            ok: true,
+            code: "OK".into(),
+            safety_state: EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            sto_latched: false,
+            quick_stop_latched: false,
+            audit_healthy: true,
+            onchain_heartbeat_fresh: true,
+            audit_events: 1,
+            external_heartbeat_fresh: true,
+            external_heartbeat_ttl_remaining_secs: Some(30),
+        })
+    }
+
+    fn fetch_status_blocking(
+        &self,
+    ) -> Result<arkhe_kernel::SafetyPlaneStatus, arkhe_kernel::SafetyClientError> {
+        Ok(arkhe_kernel::SafetyPlaneStatus {
+            ok: true,
+            code: "OK".into(),
+            safety_state: EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            sto_latched: false,
+            quick_stop_latched: false,
+            audit_healthy: true,
+            onchain_heartbeat_fresh: true,
+            audit_events: 1,
+            external_heartbeat_fresh: true,
+            external_heartbeat_ttl_remaining_secs: Some(30),
+        })
+    }
+
+    async fn check_pre_dispatch_clamp(
+        &self,
+        cmd: &arkhe_kernel::PreDispatchActuatorCommand,
+    ) -> Result<arkhe_kernel::PreDispatchClampResult, arkhe_kernel::SafetyClientError> {
+        let receipt = self.sign("pre_dispatch_clamp", &cmd.joint_id);
+        Ok(arkhe_kernel::PreDispatchClampResult {
+            ok: true,
+            code: "OK".into(),
+            safety_state: EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            released_to_wbc: true,
+            applied_torque_nm: cmd.torque_nm,
+            pre_token_clamp_applied: true,
+            receipt: Some(receipt),
+        })
+    }
+
+    fn verify_signed_receipt(
+        &self,
+        receipt: &arkhe_kernel::SignedSafetyReceipt,
+    ) -> Result<(), arkhe_kernel::SafetyClientError> {
+        receipt.verify(&self.key.verifying_key())?;
+        Ok(())
+    }
+
+    async fn pre_dispatch(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("pre_dispatch", action))
+    }
+
+    async fn record_post_execution(
+        &self,
+        _intent_digest: &str,
+        _authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("post_execution", outcome))
+    }
+
+    fn pre_dispatch_blocking(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("pre_dispatch", action))
+    }
+
+    fn record_post_execution_blocking(
+        &self,
+        _intent_digest: &str,
+        _authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("post_execution", outcome))
+    }
+}
+
 fn gate_for(
     intent: &WorkIntent,
     pol: &PolicyBinding,
@@ -418,6 +612,7 @@ fn gate_for(
     .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
     .with_attestation_verifying_key(test_signing_key().verifying_key())
     .with_telemetry_verifying_key(test_signing_key().verifying_key())
+    .with_safety_plane_client(Arc::new(NominalTestSafetyClient::new()))
 }
 
 struct SingleOutcomeVerifier {
@@ -1103,15 +1298,23 @@ fn valid_domain_evidence_all() -> ConstitutionalDomainEvidence {
 #[tokio::test]
 async fn domain_evidence_required_for_economic_governance_and_expansion_without_boolean_fallbacks()
 {
-    // 1. EconomicEffect (ApproveExpense): missing domain evidence rejects with INV-ARKHE-11.
+    // 1. EconomicEffect (ApproveExpense): missing domain evidence in signed envelope rejects with INV-ARKHE-11.
     {
-        let (intent, worker, pol, evidence, _, _, _) =
+        let (intent, worker, pol, evidence, _, _, metrics) =
             admitted_fixture(WorkIntentType::ApproveExpense, 100, vec![], false);
         let gate = gate_for(&intent, &pol, false);
-        let telemetry = signed_telemetry_for(&intent, false, 100);
+        let envelope = sign_envelope_with_domain_evidence(
+            &intent,
+            &worker,
+            &pol,
+            &metrics,
+            ConstitutionalDomainEvidence::default(),
+            100,
+            220,
+        );
         let err = gate
-            .authorize_admitted_with_host_telemetry_and_receipt(
-                &intent, &worker, &pol, &evidence, &telemetry,
+            .authorize_admitted_with_envelope_and_receipt(
+                &intent, &worker, &pol, &evidence, &envelope, 100,
             )
             .await
             .expect_err("EconomicEffect without domain evidence must reject INV-ARKHE-11");
@@ -1123,15 +1326,16 @@ async fn domain_evidence_required_for_economic_governance_and_expansion_without_
 
     // 2. EconomicEffect with valid INV-ARKHE-11 evidence but missing INV-ARKHE-12 rejects with INV-ARKHE-12.
     {
-        let (intent, worker, pol, evidence, _, _, _) =
+        let (intent, worker, pol, evidence, _, _, metrics) =
             admitted_fixture(WorkIntentType::ApproveExpense, 100, vec![], false);
         let gate = gate_for(&intent, &pol, false);
-        let telemetry = signed_telemetry_for(&intent, false, 100);
         let mut dom = valid_domain_evidence_all();
         dom.compensation_independence = None;
+        let envelope =
+            sign_envelope_with_domain_evidence(&intent, &worker, &pol, &metrics, dom, 100, 220);
         let err = gate
-            .authorize_admitted_with_host_telemetry_domain_evidence_and_receipt(
-                &intent, &worker, &pol, &evidence, &telemetry, &dom,
+            .authorize_admitted_with_envelope_and_receipt(
+                &intent, &worker, &pol, &evidence, &envelope, 100,
             )
             .await
             .expect_err("EconomicEffect without compensation independence evidence must reject INV-ARKHE-12");
@@ -1143,13 +1347,21 @@ async fn domain_evidence_required_for_economic_governance_and_expansion_without_
 
     // 3. GovernanceRelease (ReleaseSoftware): missing INV-ARKHE-14 evidence rejects with INV-ARKHE-14.
     {
-        let (intent, worker, pol, evidence, _, _, _) =
+        let (intent, worker, pol, evidence, _, _, metrics) =
             admitted_fixture(WorkIntentType::ReleaseSoftware, 100, vec![], false);
         let gate = gate_for(&intent, &pol, false);
-        let telemetry = signed_telemetry_for(&intent, false, 100);
+        let envelope = sign_envelope_with_domain_evidence(
+            &intent,
+            &worker,
+            &pol,
+            &metrics,
+            ConstitutionalDomainEvidence::default(),
+            100,
+            220,
+        );
         let err = gate
-            .authorize_admitted_with_host_telemetry_and_receipt(
-                &intent, &worker, &pol, &evidence, &telemetry,
+            .authorize_admitted_with_envelope_and_receipt(
+                &intent, &worker, &pol, &evidence, &envelope, 100,
             )
             .await
             .expect_err(
@@ -1163,15 +1375,16 @@ async fn domain_evidence_required_for_economic_governance_and_expansion_without_
 
     // 4. GovernanceRelease with valid INV-ARKHE-14 but missing INV-ARKHE-15 rejects with INV-ARKHE-15.
     {
-        let (intent, worker, pol, evidence, _, _, _) =
+        let (intent, worker, pol, evidence, _, _, metrics) =
             admitted_fixture(WorkIntentType::ReleaseSoftware, 100, vec![], false);
         let gate = gate_for(&intent, &pol, false);
-        let telemetry = signed_telemetry_for(&intent, false, 100);
         let mut dom = valid_domain_evidence_all();
         dom.guardrail_diff = None;
+        let envelope =
+            sign_envelope_with_domain_evidence(&intent, &worker, &pol, &metrics, dom, 100, 220);
         let err = gate
-            .authorize_admitted_with_host_telemetry_domain_evidence_and_receipt(
-                &intent, &worker, &pol, &evidence, &telemetry, &dom,
+            .authorize_admitted_with_envelope_and_receipt(
+                &intent, &worker, &pol, &evidence, &envelope, 100,
             )
             .await
             .expect_err(
@@ -1185,15 +1398,16 @@ async fn domain_evidence_required_for_economic_governance_and_expansion_without_
 
     // 5. AutonomousExpansion (AgentRegistration): valid INV-ARKHE-14/15 but missing INV-ARKHE-18 rejects with INV-ARKHE-18.
     {
-        let (intent, worker, pol, evidence, _, _, _) =
+        let (intent, worker, pol, evidence, _, _, metrics) =
             admitted_fixture(WorkIntentType::AgentRegistration, 100, vec![], false);
         let gate = gate_for(&intent, &pol, false);
-        let telemetry = signed_telemetry_for(&intent, true, 100);
         let mut dom = valid_domain_evidence_all();
         dom.replication_bounds = None;
+        let envelope =
+            sign_envelope_with_domain_evidence(&intent, &worker, &pol, &metrics, dom, 100, 220);
         let err = gate
-            .authorize_admitted_with_host_telemetry_domain_evidence_and_receipt(
-                &intent, &worker, &pol, &evidence, &telemetry, &dom,
+            .authorize_admitted_with_envelope_and_receipt(
+                &intent, &worker, &pol, &evidence, &envelope, 100,
             )
             .await
             .expect_err(
@@ -1205,24 +1419,66 @@ async fn domain_evidence_required_for_economic_governance_and_expansion_without_
         );
     }
 
-    // 6. Valid typed domain evidence allows EconomicEffect, GovernanceRelease, and AutonomousExpansion,
-    //    and every emitted receipt records only the executed engines + pinned WASM SHA-256 (never lean4_bridge:).
-    for (intent_type, include_perturbation) in [
-        (WorkIntentType::ApproveExpense, false),
-        (WorkIntentType::ReleaseSoftware, false),
-        (WorkIntentType::AgentRegistration, true),
-    ] {
-        let (intent, worker, pol, evidence, _, _, _) =
-            admitted_fixture(intent_type.clone(), 100, vec![], false);
+    // 6. Tampering with domain_evidence after Ed25519 signing must fail closed on signature check.
+    {
+        let (intent, worker, pol, evidence, _, _, metrics) =
+            admitted_fixture(WorkIntentType::ReleaseSoftware, 100, vec![], false);
         let gate = gate_for(&intent, &pol, false);
-        let telemetry = signed_telemetry_for(&intent, include_perturbation, 100);
-        let dom = valid_domain_evidence_all();
-        let receipt = gate
-            .authorize_admitted_with_host_telemetry_domain_evidence_and_receipt(
-                &intent, &worker, &pol, &evidence, &telemetry, &dom,
+        let mut envelope = sign_envelope_with_domain_evidence(
+            &intent,
+            &worker,
+            &pol,
+            &metrics,
+            valid_domain_evidence_all(),
+            100,
+            220,
+        );
+        envelope
+            .payload
+            .domain_evidence
+            .guardrail_diff
+            .as_mut()
+            .expect("guardrail diff")
+            .weakening_detected = true;
+        let err = gate
+            .authorize_admitted_with_envelope_and_receipt(
+                &intent, &worker, &pol, &evidence, &envelope, 100,
             )
             .await
-            .expect("valid typed domain evidence must authorize and emit receipt");
+            .expect_err("tampered domain_evidence in signed envelope must fail closed");
+        assert!(
+            matches!(err, AuthorizationDecision::Reject { ref reason } if reason.contains("assinatura Ed25519")),
+            "expected Ed25519 signature rejection, got: {err:?}"
+        );
+    }
+
+    // 7. Valid signed envelope with typed domain evidence allows EconomicEffect, GovernanceRelease, and AutonomousExpansion,
+    //    and every emitted receipt records only the executed engines + pinned WASM SHA-256 (never lean4_bridge:).
+    for intent_type in [
+        WorkIntentType::ApproveExpense,
+        WorkIntentType::ReleaseSoftware,
+        WorkIntentType::AgentRegistration,
+    ] {
+        let (intent, worker, pol, evidence, _, _, metrics) =
+            admitted_fixture(intent_type.clone(), 100, vec![], false);
+        let gate = gate_for(&intent, &pol, false);
+        let envelope = sign_envelope_with_domain_evidence(
+            &intent,
+            &worker,
+            &pol,
+            &metrics,
+            valid_domain_evidence_all(),
+            100,
+            220,
+        );
+        let receipt = gate
+            .authorize_admitted_with_envelope_and_receipt(
+                &intent, &worker, &pol, &evidence, &envelope, 100,
+            )
+            .await
+            .expect(
+                "valid signed envelope with typed domain evidence must authorize and emit receipt",
+            );
         assert!(receipt.is_complete_pass());
         for eval in &receipt.evaluations {
             assert!(
@@ -1302,7 +1558,7 @@ fn confinement_verifier_inv_arkhe_10_fails_closed_for_readonly_when_now_epoch_is
     let gate = gate_for(&draft, &pol, false);
     let metrics = explicit_passing_metrics();
     let err = gate
-        .authorize_with_receipt_at(&draft, None, &pol, &metrics, None, None)
+        .authorize_with_receipt_at(&draft, None, &pol, &metrics, None)
         .expect_err(
             "ReadOnly intent with now=None under default epoch window must fail INV-ARKHE-10",
         );

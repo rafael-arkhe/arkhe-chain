@@ -3,12 +3,12 @@
 //!
 //! Este cliente nunca tem acesso à chave privada Ed25519 do serviço verificador;
 //! ele apenas submete artefatos imutáveis via Unix domain socket e recebe um pacote
-//! [`SignedConstitutionalAttestation`] ou falha fechado em caso de indisponibilidade.
+//! [`SignedConstitutionalEnvelope`] ou falha fechado em caso de indisponibilidade.
 
 use std::path::{Path, PathBuf};
 
 use arkhe_attestation_daemon::{send_ipc_command, AttestationIpcCommand, AttestationRequest};
-use arkhe_kernel::SignedConstitutionalAttestation;
+use arkhe_kernel::SignedConstitutionalEnvelope;
 use ed25519_dalek::VerifyingKey;
 use thiserror::Error;
 
@@ -60,13 +60,13 @@ impl AttestationClient {
     }
 
     /// Submete artefatos imutáveis ao serviço verificador isolado e retorna o pacote
-    /// [`SignedConstitutionalAttestation`] assinado com Ed25519.
+    /// [`SignedConstitutionalEnvelope`] assinado com Ed25519.
     ///
     /// Em caso de queda, timeout ou recusa do serviço, falha fechado sem fallback.
     pub async fn request_attestation(
         &self,
         request: AttestationRequest,
-    ) -> Result<SignedConstitutionalAttestation, AttestationClientError> {
+    ) -> Result<SignedConstitutionalEnvelope, AttestationClientError> {
         let resp = send_ipc_command(
             &self.socket_path,
             &AttestationIpcCommand::Attest {
@@ -83,7 +83,7 @@ impl AttestationClient {
         }
         resp.attestation.ok_or_else(|| {
             AttestationClientError::Unavailable(
-                "resposta sem pacote SignedConstitutionalAttestation".into(),
+                "resposta sem pacote SignedConstitutionalEnvelope".into(),
             )
         })
     }

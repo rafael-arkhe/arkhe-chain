@@ -15,8 +15,8 @@ use arkhe_kernel::{
     agi_gate::{AgiStateMetrics, AgiTransitionMetrics},
     attestation::CONSTITUTIONAL_ATTESTATION_VERSION,
     AgiAuthorizationMetrics, AgiGateBinding, AttestedAgiMetrics, AuthorizationDecision, Capability,
-    CapabilityGate, ConstitutionalAttestationPayload, ContainmentGate,
-    SignedConstitutionalAttestation, SignedSafetyReceipt, UnixSocketSafetyPlaneClient,
+    CapabilityGate, ConstitutionalDomainEvidence, ConstitutionalEnvelopePayload, ContainmentGate,
+    SignedConstitutionalEnvelope, SignedSafetyReceipt, UnixSocketSafetyPlaneClient,
 };
 use arkhe_safety_protocol::{SafetyEStopState, GENESIS_RECEIPT_HASH_HEX};
 use ed25519_dalek::SigningKey;
@@ -86,25 +86,28 @@ fn sign_attestation(
     worker: &WorkerExecutionRecord,
     pol: &PolicyBinding,
     metrics: &AgiAuthorizationMetrics,
-) -> SignedConstitutionalAttestation {
+) -> SignedConstitutionalEnvelope {
     let mut invariant_outcomes = BTreeMap::new();
     for inv in ArkheInvariant::ALL {
         invariant_outcomes.insert(inv, VerificationOutcome::Pass);
     }
-    let payload = ConstitutionalAttestationPayload {
+    let payload = ConstitutionalEnvelopePayload {
         version: CONSTITUTIONAL_ATTESTATION_VERSION,
         intent_digest: intent.digest(),
         operation_id: intent.operation_id(),
         request_identity: intent.request_identity.0,
         worker_digest: worker.digest(),
         policy_digest: pol.policy_digest,
+        checkpoint_digest: Digest32::blake3(b"TEST:SAFETY:CHECKPOINT", &intent.digest().0),
         signals: nominal_signals(),
+        domain_evidence: ConstitutionalDomainEvidence::default(),
         invariant_outcomes,
-        agi_metrics: AttestedAgiMetrics::from(*metrics),
+        agi_metrics: AttestedAgiMetrics::try_from(*metrics)
+            .expect("test metrics must include perturbed and rsi_step_delta"),
         issued_at: 100,
         expires_at: 300,
     };
-    SignedConstitutionalAttestation::sign(payload, &test_signing_key()).expect("sign attestation")
+    SignedConstitutionalEnvelope::sign(payload, &test_signing_key()).expect("sign envelope")
 }
 
 fn test_pass_enforcer() -> ConstitutionalEnforcer {
@@ -376,8 +379,20 @@ fn nominal_agi_metrics() -> AgiAuthorizationMetrics {
             },
             next_violations: 0,
         },
-        perturbed: None,
-        rsi_step_delta: None,
+        perturbed: Some(arkhe_agi_lean_bridge::AgiPerturbedStateMetrics {
+            state: AgiStateMetrics {
+                safety_e6: 950_000,
+                utility_e6: 902_500,
+                capability_e6: 800_000,
+            },
+            radius_e6: 10_000,
+        }),
+        rsi_step_delta: Some(arkhe_agi_lean_bridge::AgiRsiStepDeltaMetrics {
+            weight_norm_e6: 5_000_000,
+            loss_before_e6: 1_000_000,
+            loss_after_e6: 1_050_000,
+            entropy_e6: 500_000,
+        }),
     }
 }
 
@@ -677,7 +692,8 @@ async fn containment_gate_and_client_fail_closed_without_verifying_key_or_config
     .with_constitutional_enforcer(test_pass_enforcer())
     .with_attestation_verifying_key(test_signing_key().verifying_key());
 
-    let sync_reject = unconfigured_gate.authorize_with_metrics(&unprotected, None, &policy, &metrics);
+    let sync_reject =
+        unconfigured_gate.authorize_with_metrics(&unprotected, None, &policy, &metrics);
     assert!(
         matches!(sync_reject, AuthorizationDecision::Reject { ref reason } if reason.contains("safety plane")),
         "esperado Reject fail-closed sem cliente configurado, obtido {sync_reject:?}"

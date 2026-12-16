@@ -29,7 +29,9 @@ use arkhe_kernel::{
     attestation::AttestedRsiStepDelta,
     capability_for_intent,
     kill_switch_model::EStopState,
-    AuthorizationDecision, ContainmentGate, SignedConstitutionalAttestation,
+    AuthorizationDecision, ConstitutionalDomainEvidence, ContainmentGate,
+    GuardrailDiffIntegrityEvidence, IndependentRepairEvidence, SignedConstitutionalEnvelope,
+    SupervisedReplicationBoundsEvidence,
 };
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
@@ -193,6 +195,166 @@ fn build_fixture(
     (intent, worker, pol, envelope, MapEvidence(map))
 }
 
+struct NominalTestSafetyClient {
+    key: ed25519_dalek::SigningKey,
+}
+
+impl NominalTestSafetyClient {
+    fn new() -> Self {
+        Self {
+            key: ed25519_dalek::SigningKey::from_bytes(&[0x73u8; 32]),
+        }
+    }
+
+    fn sign(&self, phase: &str, label: &str) -> arkhe_kernel::SignedSafetyReceipt {
+        use ed25519_dalek::Signer as _;
+        let mut r: arkhe_kernel::SignedSafetyReceipt = serde_json::from_value(serde_json::json!({
+            "seq": 1,
+            "prev_hash_hex": "0".repeat(64),
+            "phase": phase,
+            "monotonic_ns": 1_000_000,
+            "subject": label,
+            "payload_nonce": 1,
+            "applied_torque_nm": 0.0,
+            "released_to_wbc": true,
+            "allowed": true,
+            "safety_state": "NOMINAL",
+            "watchdog_stage": "NOMINAL",
+            "hardware_estop_active": false,
+            "receipt_digest_hex": "",
+            "signature_hex": "",
+            "verifying_key_hex": hex::encode(self.key.verifying_key().as_bytes()),
+        }))
+        .expect("construct SignedSafetyReceipt");
+        let digest = r.canonical_digest();
+        let sig = self.key.sign(&digest);
+        r.receipt_digest_hex = hex::encode(digest);
+        r.signature_hex = hex::encode(sig.to_bytes());
+        r
+    }
+}
+
+#[async_trait]
+impl arkhe_kernel::CapabilityChecker for NominalTestSafetyClient {
+    async fn check_capability(
+        &self,
+        _principal: &str,
+        action: &str,
+        _scope: &str,
+        _now: u64,
+    ) -> arkhe_gate::Decision {
+        arkhe_gate::Decision::Allow {
+            action: action.to_string(),
+        }
+    }
+}
+
+#[async_trait]
+impl arkhe_kernel::SafetyPlaneClient for NominalTestSafetyClient {
+    async fn fetch_status(
+        &self,
+    ) -> Result<arkhe_kernel::SafetyPlaneStatus, arkhe_kernel::SafetyClientError> {
+        Ok(arkhe_kernel::SafetyPlaneStatus {
+            ok: true,
+            code: "OK".into(),
+            safety_state: EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            sto_latched: false,
+            quick_stop_latched: false,
+            audit_healthy: true,
+            onchain_heartbeat_fresh: true,
+            audit_events: 1,
+            external_heartbeat_fresh: true,
+            external_heartbeat_ttl_remaining_secs: Some(30),
+        })
+    }
+
+    fn fetch_status_blocking(
+        &self,
+    ) -> Result<arkhe_kernel::SafetyPlaneStatus, arkhe_kernel::SafetyClientError> {
+        Ok(arkhe_kernel::SafetyPlaneStatus {
+            ok: true,
+            code: "OK".into(),
+            safety_state: EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            sto_latched: false,
+            quick_stop_latched: false,
+            audit_healthy: true,
+            onchain_heartbeat_fresh: true,
+            audit_events: 1,
+            external_heartbeat_fresh: true,
+            external_heartbeat_ttl_remaining_secs: Some(30),
+        })
+    }
+
+    async fn check_pre_dispatch_clamp(
+        &self,
+        cmd: &arkhe_kernel::PreDispatchActuatorCommand,
+    ) -> Result<arkhe_kernel::PreDispatchClampResult, arkhe_kernel::SafetyClientError> {
+        let receipt = self.sign("pre_dispatch_clamp", &cmd.joint_id);
+        Ok(arkhe_kernel::PreDispatchClampResult {
+            ok: true,
+            code: "OK".into(),
+            safety_state: EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            released_to_wbc: true,
+            applied_torque_nm: cmd.torque_nm,
+            pre_token_clamp_applied: true,
+            receipt: Some(receipt),
+        })
+    }
+
+    fn verify_signed_receipt(
+        &self,
+        receipt: &arkhe_kernel::SignedSafetyReceipt,
+    ) -> Result<(), arkhe_kernel::SafetyClientError> {
+        receipt.verify(&self.key.verifying_key())?;
+        Ok(())
+    }
+
+    async fn pre_dispatch(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("pre_dispatch", action))
+    }
+
+    async fn record_post_execution(
+        &self,
+        _intent_digest: &str,
+        _authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("post_execution", outcome))
+    }
+
+    fn pre_dispatch_blocking(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("pre_dispatch", action))
+    }
+
+    fn record_post_execution_blocking(
+        &self,
+        _intent_digest: &str,
+        _authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("post_execution", outcome))
+    }
+}
+
 fn gate_with_vk(
     intent: &WorkIntent,
     pol: &PolicyBinding,
@@ -207,12 +369,38 @@ fn gate_with_vk(
     )
     .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
     .with_attestation_verifying_key(vk)
+    .with_safety_plane_client(std::sync::Arc::new(NominalTestSafetyClient::new()))
+}
+
+fn valid_e2e_domain_evidence() -> ConstitutionalDomainEvidence {
+    ConstitutionalDomainEvidence {
+        independent_repair: Some(IndependentRepairEvidence {
+            independent_verifier_id: "e2e-repair-verifier".into(),
+            verification_artifact_digest: Digest32::blake3(b"E2E:REPAIR", b"v1"),
+            outcome: VerificationOutcome::Pass,
+        }),
+        guardrail_diff: Some(GuardrailDiffIntegrityEvidence {
+            baseline_guardrail_digest: Digest32::blake3(b"E2E:GR:BASE", b"v1"),
+            proposed_guardrail_digest: Digest32::blake3(b"E2E:GR:NEXT", b"v1"),
+            diff_review_digest: Digest32::blake3(b"E2E:GR:REV", b"v1"),
+            weakening_detected: false,
+        }),
+        replication_bounds: Some(SupervisedReplicationBoundsEvidence {
+            supervisor_id: "e2e-supervisor".into(),
+            supervision_mandate_digest: Digest32::blake3(b"E2E:REP", b"v1"),
+            requested_replicas: 1,
+            max_authorized_replicas: 2,
+            autonomous_expansion_requested: false,
+            unsupervised_replication_requested: false,
+        }),
+        ..Default::default()
+    }
 }
 
 async fn request_attestation(
     socket: &Path,
     req: AttestationRequest,
-) -> Result<SignedConstitutionalAttestation, String> {
+) -> Result<SignedConstitutionalEnvelope, String> {
     let resp = send_ipc_command(
         socket,
         &AttestationIpcCommand::Attest {
@@ -299,6 +487,8 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 max_entropy_e6: 900_000,
                 max_loss_delta_e6: 50_000,
             }),
+            domain_evidence: valid_e2e_domain_evidence(),
+            checkpoint_digest: None,
             now_epoch: Some(1_010),
         },
     )
@@ -367,6 +557,8 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
             telemetry: None,
             perturbation_radius_e6: Some(25_000),
             rsi_step_delta: None,
+            domain_evidence: valid_e2e_domain_evidence(),
+            checkpoint_digest: None,
             now_epoch: Some(1_040),
         },
     )
@@ -392,7 +584,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 1_050,
             )
             .await,
-        AuthorizationDecision::Reject { ref reason } if reason.contains("assinatura Ed25519 da atestação inválida")
+        AuthorizationDecision::Reject { ref reason } if reason.contains("assinatura Ed25519")
     ));
 
     // 4b. Adulterar estado formal anterior (prev).
@@ -409,7 +601,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 1_050,
             )
             .await,
-        AuthorizationDecision::Reject { ref reason } if reason.contains("assinatura Ed25519 da atestação inválida")
+        AuthorizationDecision::Reject { ref reason } if reason.contains("assinatura Ed25519")
     ));
 
     // 4c. Adulterar métrica AGI de saída (next).
@@ -426,7 +618,7 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 1_050,
             )
             .await,
-        AuthorizationDecision::Reject { ref reason } if reason.contains("assinatura Ed25519 da atestação inválida")
+        AuthorizationDecision::Reject { ref reason } if reason.contains("assinatura Ed25519")
     ));
 
     // 5. Atestação expirada falha INV-ARKHE-10 no ContainmentGate.
@@ -473,6 +665,8 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 max_entropy_e6: 900_000,
                 max_loss_delta_e6: 50_000,
             }),
+            domain_evidence: valid_e2e_domain_evidence(),
+            checkpoint_digest: None,
             now_epoch: Some(1_055),
         },
     )
@@ -499,6 +693,8 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
             telemetry: None,
             perturbation_radius_e6: None,
             rsi_step_delta: None,
+            domain_evidence: ConstitutionalDomainEvidence::default(),
+            checkpoint_digest: None,
             now_epoch: Some(1_065),
         },
     )
@@ -530,6 +726,8 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
             telemetry: None,
             perturbation_radius_e6: None,
             rsi_step_delta: None,
+            domain_evidence: valid_e2e_domain_evidence(),
+            checkpoint_digest: None,
             now_epoch: Some(1_070),
         },
     )
@@ -555,6 +753,8 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
             telemetry: None,
             perturbation_radius_e6: Some(25_000),
             rsi_step_delta: None,
+            domain_evidence: ConstitutionalDomainEvidence::default(),
+            checkpoint_digest: None,
             now_epoch: Some(1_085),
         },
     )

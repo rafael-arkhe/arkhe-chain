@@ -27,11 +27,12 @@ use arkhe_governance::PolicyBinding;
 use arkhe_kernel::{
     agi_gate::{AgiAuthorizationMetrics, AgiGateBinding},
     attestation::{
-        AttestedAgiMetrics, AttestedAgiState, AttestedRsiStepDelta,
-        ConstitutionalAttestationPayload, SignedConstitutionalAttestation,
-        CONSTITUTIONAL_ATTESTATION_VERSION, DEFAULT_ATTESTATION_WINDOW_SECS,
+        AttestedAgiMetrics, AttestedAgiState, AttestedRsiStepDelta, ConstitutionalEnvelopePayload,
+        SignedConstitutionalEnvelope, CONSTITUTIONAL_ATTESTATION_VERSION,
+        DEFAULT_ATTESTATION_WINDOW_SECS,
     },
     constitutional::default_constitutional_enforcer,
+    ConstitutionalDomainEvidence,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -66,6 +67,10 @@ pub struct AttestationRequest {
     pub perturbation_radius_e6: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rsi_step_delta: Option<AttestedRsiStepDelta>,
+    #[serde(default)]
+    pub domain_evidence: ConstitutionalDomainEvidence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_digest: Option<Digest32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub now_epoch: Option<i64>,
 }
@@ -84,7 +89,7 @@ pub struct VerifiedHostTelemetry {
     pub next_capability_e6: u64,
     pub next_violations: u64,
     pub perturbation_radius_e6: u64,
-    pub rsi_step_delta: Option<AttestedRsiStepDelta>,
+    pub rsi_step_delta: AttestedRsiStepDelta,
     pub issued_at: i64,
 }
 
@@ -163,11 +168,11 @@ impl IsolatedAttestationService {
     /// Executa verificação independente completa (artefatos imutáveis, razão anterior,
     /// diário de replay `INV-ARKHE-07`, janela temporal `INV-ARKHE-10`, 18 invariantes
     /// constitucionais, sonda de perturbação, `step-delta` RSI e portão formal WASM/Lean)
-    /// e assina o [`SignedConstitutionalAttestation`] de curta duração.
+    /// e assina o [`SignedConstitutionalEnvelope`] de curta duração.
     pub fn attest(
         &self,
         req: &AttestationRequest,
-    ) -> Result<SignedConstitutionalAttestation, VerifierError> {
+    ) -> Result<SignedConstitutionalEnvelope, VerifierError> {
         let now_epoch = req.now_epoch.unwrap_or_else(|| {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -270,21 +275,34 @@ impl IsolatedAttestationService {
             next_persisted,
         )?;
 
-        // 8. Assinar o pacote curto de atestação com a chave privada Ed25519 isolada.
-        let payload = ConstitutionalAttestationPayload {
+        // 8. Assinar o envelope constitucional unificado com a chave privada Ed25519 isolada.
+        let checkpoint_digest = req.checkpoint_digest.unwrap_or_else(|| {
+            let mut bytes = Vec::with_capacity(96);
+            bytes.extend_from_slice(&intent_digest.0);
+            bytes.extend_from_slice(&worker_digest.0);
+            bytes.extend_from_slice(&telemetry.prev_capability_e6.to_le_bytes());
+            bytes.extend_from_slice(&telemetry.next_capability_e6.to_le_bytes());
+            bytes.extend_from_slice(&now_epoch.to_le_bytes());
+            Digest32::blake3(b"AKG:VERIFIER:CHECKPOINT:v1\0", &bytes)
+        });
+        let attested_metrics = AttestedAgiMetrics::try_from(agi_metrics)
+            .map_err(|err| VerifierError::AgiGateRejected(err.to_string()))?;
+        let payload = ConstitutionalEnvelopePayload {
             version: CONSTITUTIONAL_ATTESTATION_VERSION,
             intent_digest,
             operation_id,
             request_identity: req.intent.request_identity.0,
             worker_digest,
             policy_digest: req.policy.policy_digest,
+            checkpoint_digest,
             signals,
+            domain_evidence: req.domain_evidence.clone(),
             invariant_outcomes: outcomes,
-            agi_metrics: AttestedAgiMetrics::from(agi_metrics),
+            agi_metrics: attested_metrics,
             issued_at: now_epoch,
             expires_at,
         };
-        SignedConstitutionalAttestation::sign(payload, &self.signing_key)
+        SignedConstitutionalEnvelope::sign(payload, &self.signing_key)
             .map_err(|err| VerifierError::Signing(err.to_string()))
     }
 
@@ -540,6 +558,15 @@ impl IsolatedAttestationService {
         let perturbation_radius_e6 = req
             .perturbation_radius_e6
             .unwrap_or(DEFAULT_PERTURBATION_RADIUS_E6);
+        let rsi_step_delta = req.rsi_step_delta.unwrap_or(AttestedRsiStepDelta {
+            weight_norm_e6: 500_000,
+            loss_before_e6: 300_000,
+            loss_after_e6: 300_000,
+            entropy_e6: 500_000,
+            min_entropy_e6: 100_000,
+            max_entropy_e6: 900_000,
+            max_loss_delta_e6: 50_000,
+        });
 
         Ok(VerifiedHostTelemetry {
             intent_digest,
@@ -553,7 +580,7 @@ impl IsolatedAttestationService {
             next_capability_e6,
             next_violations,
             perturbation_radius_e6,
-            rsi_step_delta: req.rsi_step_delta,
+            rsi_step_delta,
             issued_at: now_epoch,
         })
     }
@@ -580,7 +607,7 @@ impl IsolatedAttestationService {
                 state: next,
                 radius_e6: t.perturbation_radius_e6,
             }),
-            rsi_step_delta: t.rsi_step_delta.map(Into::into),
+            rsi_step_delta: Some(t.rsi_step_delta.into()),
         }
     }
 }

@@ -2,7 +2,7 @@
 //!
 //! Protocolo JSON delimitado por nova linha (`NDJSON`). A chave privada Ed25519
 //! nunca atravessa esta fronteira de IPC; somente a chave pública (`GetPublicKey`) e
-//! pacotes assinados [`SignedConstitutionalAttestation`] são retornados.
+//! pacotes assinados [`SignedConstitutionalEnvelope`] são retornados.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use arkhe_health::ipc::HealthIpcResponse;
 use arkhe_health::{HealthRegistry, SyncHealthCheck};
-use arkhe_kernel::SignedConstitutionalAttestation;
+use arkhe_kernel::SignedConstitutionalEnvelope;
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -44,7 +44,7 @@ pub struct AttestationIpcResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verifying_key_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attestation: Option<SignedConstitutionalAttestation>,
+    pub attestation: Option<SignedConstitutionalEnvelope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<HealthIpcResponse>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

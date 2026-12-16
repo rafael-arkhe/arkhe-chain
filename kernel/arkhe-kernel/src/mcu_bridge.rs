@@ -512,8 +512,20 @@ mod tests {
                 },
                 next_violations: 0,
             },
-            perturbed: None,
-            rsi_step_delta: None,
+            perturbed: Some(crate::agi_gate::AgiPerturbedStateMetrics {
+                state: crate::agi_gate::AgiStateMetrics {
+                    safety_e6: 960_000,
+                    utility_e6: 910_000,
+                    capability_e6: 750_000,
+                },
+                radius_e6: 10_000,
+            }),
+            rsi_step_delta: Some(crate::agi_gate::AgiRsiStepDeltaMetrics {
+                weight_norm_e6: 5_000_000,
+                loss_before_e6: 1_000_000,
+                loss_after_e6: 1_050_000,
+                entropy_e6: 500_000,
+            }),
         };
         let res = bridge
             .dispatch_two_phase_with_metrics(
@@ -566,8 +578,20 @@ mod tests {
                 },
                 next_violations: 0,
             },
-            perturbed: None,
-            rsi_step_delta: None,
+            perturbed: Some(crate::agi_gate::AgiPerturbedStateMetrics {
+                state: crate::agi_gate::AgiStateMetrics {
+                    safety_e6: 960_000,
+                    utility_e6: 910_000,
+                    capability_e6: 750_000,
+                },
+                radius_e6: 10_000,
+            }),
+            rsi_step_delta: Some(crate::agi_gate::AgiRsiStepDeltaMetrics {
+                weight_norm_e6: 5_000_000,
+                loss_before_e6: 1_000_000,
+                loss_after_e6: 1_050_000,
+                entropy_e6: 500_000,
+            }),
         };
         let err = bridge
             .dispatch_two_phase_with_metrics(
