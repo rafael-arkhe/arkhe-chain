@@ -26,7 +26,7 @@ FIXED_POINT_SCALE = 1_000_000
 METACOGNITIVE_GATE_DOMAIN_TAG = b"ARKHE_METACOGNITIVE_GATE_V1"
 EVALUATE_AND_REGISTER_SIGNATURE = (
     "evaluateAndRegister("
-    "(bytes32,bytes32,address,bytes32,bytes32,uint256,uint256,uint256,uint256,string),"
+    "(bytes32,bytes32,address,bytes32,bytes32,uint256,uint256,uint256,uint256,string,bytes,bytes),"
     "bytes,bytes)"
 )
 DEFAULT_MODEL_ADDRESS = "0x0000000000000000000000000000000000000001"
@@ -179,10 +179,14 @@ def compute_proposal_digest(
     budget_ratio: int,
     forgetting_estimate: int,
     target_scope: str,
+    weights_before_packed: bytes = b"",
+    weights_after_packed: bytes = b"",
 ) -> bytes:
-    """Reproduz exatamente `MetacognitiveGate.computeProposalDigest(Proposal)` em Solidity."""
+    """Reproduz exatamente `MetacognitiveGate.computeProposalDigest(Proposal)` (15 palavras) em Solidity."""
     domain_hash = keccak256(METACOGNITIVE_GATE_DOMAIN_TAG)
     scope_hash = keccak256(target_scope.encode("utf-8"))
+    weights_before_hash = keccak256(weights_before_packed)
+    weights_after_hash = keccak256(weights_after_packed)
     encoded = b"".join(
         [
             domain_hash,
@@ -198,6 +202,8 @@ def compute_proposal_digest(
             _abi_encode_uint256(int(budget_ratio)),
             _abi_encode_uint256(int(forgetting_estimate)),
             scope_hash,
+            weights_before_hash,
+            weights_after_hash,
         ]
     )
     return keccak256(encoded)
@@ -217,29 +223,45 @@ def encode_proposal_evaluate_calldata(
     target_scope: str,
     signature: bytes,
     pubkey: bytes,
+    weights_before_packed: bytes = b"",
+    weights_after_packed: bytes = b"",
 ) -> bytes:
-    """Codifica calldata ABI completo de `MetacognitiveGate.evaluateAndRegister(Proposal,bytes,bytes)`."""
+    """Codifica calldata ABI completo de `MetacognitiveGate.evaluateAndRegister(Proposal,bytes,bytes)` (12 campos)."""
     if len(signature) != 64:
         raise ValueError(f"assinatura Ed25519 deve ter 64 bytes, recebido {len(signature)}")
     if len(pubkey) != 32:
         raise ValueError(f"chave pública Ed25519 deve ter 32 bytes, recebido {len(pubkey)}")
 
     selector = keccak256(EVALUATE_AND_REGISTER_SIGNATURE.encode("utf-8"))[:4]
-    scope_bytes = target_scope.encode("utf-8")
-    proposal_encoded = b"".join(
-        [
-            _to_bytes32(proposal_id),
-            _to_bytes32(new_model_id),
-            _abi_encode_address(new_model_address),
-            _to_bytes32(model_hash_before),
-            _to_bytes32(model_hash_after),
-            _abi_encode_uint256(int(delta_norm)),
-            _abi_encode_uint256(int(recomputed_delta_norm)),
-            _abi_encode_uint256(int(budget_ratio)),
-            _abi_encode_uint256(int(forgetting_estimate)),
-            _abi_encode_uint256(320),
-        ]
-    ) + _abi_encode_dynamic_bytes(scope_bytes)
+    scope_encoded = _abi_encode_dynamic_bytes(target_scope.encode("utf-8"))
+    weights_before_encoded = _abi_encode_dynamic_bytes(weights_before_packed)
+    weights_after_encoded = _abi_encode_dynamic_bytes(weights_after_packed)
+
+    offset_scope = 384
+    offset_weights_before = offset_scope + len(scope_encoded)
+    offset_weights_after = offset_weights_before + len(weights_before_encoded)
+
+    proposal_encoded = (
+        b"".join(
+            [
+                _to_bytes32(proposal_id),
+                _to_bytes32(new_model_id),
+                _abi_encode_address(new_model_address),
+                _to_bytes32(model_hash_before),
+                _to_bytes32(model_hash_after),
+                _abi_encode_uint256(int(delta_norm)),
+                _abi_encode_uint256(int(recomputed_delta_norm)),
+                _abi_encode_uint256(int(budget_ratio)),
+                _abi_encode_uint256(int(forgetting_estimate)),
+                _abi_encode_uint256(offset_scope),
+                _abi_encode_uint256(offset_weights_before),
+                _abi_encode_uint256(offset_weights_after),
+            ]
+        )
+        + scope_encoded
+        + weights_before_encoded
+        + weights_after_encoded
+    )
     sig_encoded = _abi_encode_dynamic_bytes(signature)
     pk_encoded = _abi_encode_dynamic_bytes(pubkey)
 
@@ -279,6 +301,8 @@ class GateTransitionAttestation:
     signer_pubkey_hex: str
     calldata_hex: str
     proof_hash: str = ""
+    weights_before_packed: bytes = b""
+    weights_after_packed: bytes = b""
 
     @property
     def model_address(self) -> str:
@@ -292,8 +316,8 @@ class GateTransitionAttestation:
 
     def to_contract_tuple(
         self,
-    ) -> tuple[tuple[str, str, str, str, str, int, int, int, int, str], str, str]:
-        """Retorna `(Proposal, signature, pubkey)` prontos para `MetacognitiveGate.evaluateAndRegister`."""
+    ) -> tuple[tuple[str, str, str, str, str, int, int, int, int, str, str, str], str, str]:
+        """Retorna `(Proposal, signature, pubkey)` (12 campos) prontos para `MetacognitiveGate.evaluateAndRegister`."""
         proposal_tuple = (
             self.proposal_id_bytes32,
             self.new_model_id_bytes32,
@@ -305,6 +329,8 @@ class GateTransitionAttestation:
             self.budget_ratio,
             self.forgetting_estimate,
             self.target_scope,
+            "0x" + self.weights_before_packed.hex(),
+            "0x" + self.weights_after_packed.hex(),
         )
         return proposal_tuple, "0x" + self.signature_hex, "0x" + self.signer_pubkey_hex
 
@@ -353,6 +379,8 @@ def verify_attestation_signature(
         budget_ratio=attestation.budget_ratio,
         forgetting_estimate=attestation.forgetting_estimate,
         target_scope=attestation.target_scope,
+        weights_before_packed=attestation.weights_before_packed,
+        weights_after_packed=attestation.weights_after_packed,
     )
     if attestation.proposal_digest_hex.lower() != "0x" + expected_digest.hex():
         return False
@@ -436,6 +464,8 @@ class SidecarEd25519Attester:
         forgetting_estimate: float = 0.0,
         target_scope: str = DEFAULT_TARGET_SCOPE,
         proof_hash: str = "",
+        weights_before_packed: bytes = b"",
+        weights_after_packed: bytes = b"",
     ) -> GateTransitionAttestation:
         effective_model_id = model_hash_after if new_model_id is None else new_model_id
         delta_fp = _quantize_fixed_point(delta_norm)
@@ -463,6 +493,8 @@ class SidecarEd25519Attester:
             budget_ratio=budget_fp,
             forgetting_estimate=forgetting_fp,
             target_scope=target_scope,
+            weights_before_packed=weights_before_packed,
+            weights_after_packed=weights_after_packed,
         )
 
         proposal_payload = {
@@ -476,6 +508,8 @@ class SidecarEd25519Attester:
             "budget_ratio": budget_fp,
             "forgetting_estimate": forgetting_fp,
             "target_scope": target_scope,
+            "weights_before_packed": "0x" + weights_before_packed.hex(),
+            "weights_after_packed": "0x" + weights_after_packed.hex(),
             "proof_hash": proof_hash,
         }
 
@@ -493,6 +527,8 @@ class SidecarEd25519Attester:
             target_scope=target_scope,
             signature=sig_bytes,
             pubkey=pub_bytes,
+            weights_before_packed=weights_before_packed,
+            weights_after_packed=weights_after_packed,
         )
 
         return GateTransitionAttestation(
@@ -514,6 +550,8 @@ class SidecarEd25519Attester:
             signer_pubkey_hex=pub_bytes.hex(),
             calldata_hex="0x" + calldata.hex(),
             proof_hash=proof_hash,
+            weights_before_packed=bytes(weights_before_packed),
+            weights_after_packed=bytes(weights_after_packed),
         )
 
     def _request_ipc_signature(

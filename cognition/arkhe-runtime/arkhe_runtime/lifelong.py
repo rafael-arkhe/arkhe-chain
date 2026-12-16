@@ -50,6 +50,9 @@ from arkhe_runtime.stylus_gate import (
     StylusSubmissionResult,
     StylusTransitionPayload,
     build_signed_stylus_transition,
+    compute_weights_hash_fp,
+    flatten_quantized_weights,
+    pack_i64_be,
 )
 
 _ENCODER = ("W1", "b1", "W2", "b2")
@@ -57,7 +60,7 @@ FIXED_POINT_SCALE = 1_000_000
 METACOGNITIVE_GATE_DOMAIN_TAG = b"ARKHE_METACOGNITIVE_GATE_V1"
 EVALUATE_AND_REGISTER_SIGNATURE = (
     "evaluateAndRegister("
-    "(bytes32,bytes32,address,bytes32,bytes32,uint256,uint256,uint256,uint256,string),"
+    "(bytes32,bytes32,address,bytes32,bytes32,uint256,uint256,uint256,uint256,string,bytes,bytes),"
     "bytes,bytes)"
 )
 
@@ -217,7 +220,7 @@ def _abi_encode_dynamic_bytes(payload: bytes) -> bytes:
 
 @dataclass(frozen=True)
 class OnChainGateProposal:
-    """Fixed-point proposal payload matching `MetacognitiveGate.Proposal` in Solidity."""
+    """Proposta em ponto fixo correspondente à struct `MetacognitiveGate.Proposal` (12 campos) em Solidity."""
 
     proposal_id: bytes
     new_model_id: bytes
@@ -229,13 +232,17 @@ class OnChainGateProposal:
     budget_ratio: int
     forgetting_estimate: int
     target_scope: str
+    weights_before_packed: bytes = b""
+    weights_after_packed: bytes = b""
     ewc_lambda: float = 0.0
     replay_count: int = 0
 
     def compute_digest(self, chain_id: int, gate_address: str) -> bytes:
-        """Compute exact `MetacognitiveGate.computeProposalDigest(Proposal)` keccak256 digest."""
+        """Calcula exatamente o digest keccak256 de `MetacognitiveGate.computeProposalDigest(Proposal)` (15 palavras)."""
         domain_tag = _keccak256(METACOGNITIVE_GATE_DOMAIN_TAG)
         scope_hash = _keccak256(self.target_scope.encode("utf-8"))
+        weights_before_hash = _keccak256(self.weights_before_packed)
+        weights_after_hash = _keccak256(self.weights_after_packed)
         encoded = b"".join(
             [
                 _abi_word_bytes32(domain_tag),
@@ -251,14 +258,23 @@ class OnChainGateProposal:
                 _abi_word_uint(self.budget_ratio),
                 _abi_word_uint(self.forgetting_estimate),
                 _abi_word_bytes32(scope_hash),
+                _abi_word_bytes32(weights_before_hash),
+                _abi_word_bytes32(weights_after_hash),
             ]
         )
         return _keccak256(encoded)
 
     def abi_encode_tuple(self) -> bytes:
-        """ABI-encode the Solidity `Proposal` struct tuple."""
-        scope_bytes = self.target_scope.encode("utf-8")
-        # 10 fields: 9 static words + 1 dynamic string offset (10 * 32 = 320)
+        """Codifica em ABI a tupla Solidity `Proposal` (12 campos: 9 palavras estáticas + 3 dinâmicas)."""
+        scope_encoded = _abi_encode_dynamic_bytes(self.target_scope.encode("utf-8"))
+        weights_before_encoded = _abi_encode_dynamic_bytes(self.weights_before_packed)
+        weights_after_encoded = _abi_encode_dynamic_bytes(self.weights_after_packed)
+
+        # 12 campos: 9 palavras estáticas + 3 offsets dinâmicos (12 * 32 = 384 bytes)
+        offset_scope = 384
+        offset_weights_before = offset_scope + len(scope_encoded)
+        offset_weights_after = offset_weights_before + len(weights_before_encoded)
+
         head = b"".join(
             [
                 _abi_word_bytes32(self.proposal_id),
@@ -270,10 +286,12 @@ class OnChainGateProposal:
                 _abi_word_uint(self.recomputed_delta_norm),
                 _abi_word_uint(self.budget_ratio),
                 _abi_word_uint(self.forgetting_estimate),
-                _abi_word_uint(320),
+                _abi_word_uint(offset_scope),
+                _abi_word_uint(offset_weights_before),
+                _abi_word_uint(offset_weights_after),
             ]
         )
-        return head + _abi_encode_dynamic_bytes(scope_bytes)
+        return head + scope_encoded + weights_before_encoded + weights_after_encoded
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -287,6 +305,8 @@ class OnChainGateProposal:
             "budget_ratio": self.budget_ratio,
             "forgetting_estimate": self.forgetting_estimate,
             "target_scope": self.target_scope,
+            "weights_before_packed": "0x" + self.weights_before_packed.hex(),
+            "weights_after_packed": "0x" + self.weights_after_packed.hex(),
             "fixed_point_scale": FIXED_POINT_SCALE,
             "ewc_lambda": self.ewc_lambda,
             "replay_count": self.replay_count,
@@ -392,6 +412,8 @@ class MetacognitiveGateSubmissionAdapter:
         forgetting_estimate: float,
         recomputed_delta_norm: float | None = None,
         target_scope: str = "lifelong_projector.encoder",
+        weights_before_packed: bytes = b"",
+        weights_after_packed: bytes = b"",
         ewc_lambda: float = 0.0,
         replay_count: int = 0,
     ) -> OnChainGateProposal:
@@ -407,6 +429,8 @@ class MetacognitiveGateSubmissionAdapter:
             budget_ratio=quantize_fixed_point(budget_ratio),
             forgetting_estimate=quantize_fixed_point(forgetting_estimate),
             target_scope=target_scope,
+            weights_before_packed=bytes(weights_before_packed),
+            weights_after_packed=bytes(weights_after_packed),
             ewc_lambda=float(ewc_lambda),
             replay_count=int(replay_count),
         )
@@ -487,6 +511,8 @@ class MetacognitiveGateSubmissionAdapter:
         forgetting_estimate: float,
         recomputed_delta_norm: float | None = None,
         target_scope: str = "lifelong_projector.encoder",
+        weights_before_packed: bytes = b"",
+        weights_after_packed: bytes = b"",
         ewc_lambda: float = 0.0,
         replay_count: int = 0,
     ) -> dict[str, Any]:
@@ -501,6 +527,8 @@ class MetacognitiveGateSubmissionAdapter:
             forgetting_estimate=forgetting_estimate,
             recomputed_delta_norm=recomputed_delta_norm,
             target_scope=target_scope,
+            weights_before_packed=weights_before_packed,
+            weights_after_packed=weights_after_packed,
             ewc_lambda=ewc_lambda,
             replay_count=replay_count,
         )
@@ -577,9 +605,7 @@ class LifelongProjector:
         self.b_r = 0.0
         self.W_x = rng.normal(0.0, 0.1, (state_dim, 4))
         self.b_x = np.zeros(4)
-        effective_profile = (
-            gate_profile if gate_profile is not None else GateProfile.PRODUCTION
-        )
+        effective_profile = gate_profile if gate_profile is not None else GateProfile.PRODUCTION
         resolved_trusted_pubkeys = trusted_evaluator_pubkeys
         if (
             evaluator_key_registry is None
@@ -898,7 +924,8 @@ class LifelongProjector:
         update_encoder: bool = True,
         adapter: MetacognitiveGateSubmissionAdapter | None = None,
     ) -> dict[str, Any]:
-        """Run EWC/replay step locally and submit approved transition to `MetacognitiveGate.sol`."""
+        """Executa o passo EWC/replay localmente e submete a transição aprovada com pesos i64 empacotados ao `MetacognitiveGate.sol`."""
+        weights_before_snapshot = self._encoder_weights()
         local_result = self.propose_and_apply(
             raw,
             proposal_id,
@@ -914,16 +941,25 @@ class LifelongProjector:
         if not model_hash_after:
             local_result["onchain"] = None
             return local_result
+        weights_after_snapshot = self._encoder_weights()
+        q_before = flatten_quantized_weights(weights_before_snapshot)
+        q_after = flatten_quantized_weights(weights_after_snapshot)
+        weights_before_packed = pack_i64_be(q_before)
+        weights_after_packed = pack_i64_be(q_after)
+        compact_hash_before = compute_weights_hash_fp(q_before)
+        compact_hash_after = compute_weights_hash_fp(q_after)
         local_result["onchain"] = active_adapter.submit_transition(
             proposal_id=proposal_id,
             new_model_id=new_model_id,
             new_model_address=new_model_address,
-            model_hash_before=local_result["model_hash_before"],
-            model_hash_after=model_hash_after,
+            model_hash_before=compact_hash_before,
+            model_hash_after=compact_hash_after,
             delta_norm=local_result["delta_norm"],
             budget_ratio=local_result["budget_ratio"],
             forgetting_estimate=local_result["forgetting_estimate"],
             target_scope="lifelong_projector.encoder",
+            weights_before_packed=weights_before_packed,
+            weights_after_packed=weights_after_packed,
             ewc_lambda=self.ewc_lambda,
             replay_count=len(self.replay),
         )

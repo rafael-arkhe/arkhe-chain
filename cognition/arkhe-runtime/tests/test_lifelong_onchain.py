@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -17,6 +19,11 @@ from arkhe_runtime.lifelong import (
     _keccak256_pure,
     quantize_fixed_point,
 )
+from arkhe_runtime.stylus_gate import compute_weights_hash_fp, pack_i64_be
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+METACOGNITIVE_GATE_ABI_PATH = REPO_ROOT / "contracts" / "agievm" / "abi" / "MetacognitiveGate.json"
+EXPECTED_EVALUATE_AND_REGISTER_SELECTOR = bytes.fromhex("79d454c4")
 
 RFC8032_SEED = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
 RFC8032_PUBKEY = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
@@ -101,6 +108,12 @@ def test_lifelong_projector_ewc_replay_deterministic_signed_submission():
 
         submission = res_a["onchain"]["submission"]
         assert MetacognitiveGateSubmissionAdapter.verify_submission_signature(submission) is True
+        assert submission.calldata[:4] == EXPECTED_EVALUATE_AND_REGISTER_SELECTOR
+        assert len(submission.proposal.weights_before_packed) > 0
+        assert len(submission.proposal.weights_before_packed) % 8 == 0
+        assert len(submission.proposal.weights_after_packed) == len(
+            submission.proposal.weights_before_packed
+        )
         assert len(submission.signature) == 64
         assert len(submission.pubkey) == 32
         assert submission.proposal.ewc_lambda == 12.0
@@ -129,9 +142,39 @@ def test_lifelong_projector_ewc_replay_deterministic_signed_submission():
     assert post_a["onchain"]["calldata_hex"] == post_b["onchain"]["calldata_hex"]
 
 
+def _canonical_abi_type(param: dict) -> str:
+    ptype = param["type"]
+    if ptype.startswith("tuple"):
+        suffix = ptype[len("tuple") :]
+        inner = ",".join(_canonical_abi_type(c) for c in param["components"])
+        return f"({inner}){suffix}"
+    return ptype
+
+
 def test_abi_encoding_matches_foundry_cast_and_eth_abi():
-    """Verify byte-for-byte ABI encoding parity against eth_abi and Foundry cast (if installed)."""
+    """Verifica paridade byte-a-byte da ABI (12 campos, 0x79d454c4) contra MetacognitiveGate.json, eth_abi e Foundry cast."""
     from eth_abi import encode as eth_abi_encode
+
+    # Deriva assinatura e seletor diretamente do artefato exportado MetacognitiveGate.json
+    abi_artifact = json.loads(METACOGNITIVE_GATE_ABI_PATH.read_text(encoding="utf-8"))
+    abi_entries = abi_artifact["abi"] if isinstance(abi_artifact, dict) else abi_artifact
+    eval_entry = next(
+        item
+        for item in abi_entries
+        if item.get("type") == "function" and item.get("name") == "evaluateAndRegister"
+    )
+    proposal_components = eval_entry["inputs"][0]["components"]
+    component_names = [c["name"] for c in proposal_components]
+    assert len(proposal_components) == 12
+    assert "weightsBeforePacked" in component_names
+    assert "weightsAfterPacked" in component_names
+
+    abi_signature = (
+        f"evaluateAndRegister({','.join(_canonical_abi_type(inp) for inp in eval_entry['inputs'])})"
+    )
+    assert abi_signature == EVALUATE_AND_REGISTER_SIGNATURE
+    expected_selector = _keccak256(abi_signature.encode("utf-8"))[:4]
+    assert expected_selector == EXPECTED_EVALUATE_AND_REGISTER_SELECTOR
 
     adapter = MetacognitiveGateSubmissionAdapter(
         gate_address=GATE_ADDRESS,
@@ -139,24 +182,49 @@ def test_abi_encoding_matches_foundry_cast_and_eth_abi():
         ed25519_private_key=RFC8032_SEED,
         transport=lambda _t, _c: None,
     )
+    weights_before_q = [0, 0]
+    weights_after_q = [3_000_000, 4_000_000]
+    weights_before_packed = pack_i64_be(weights_before_q)
+    weights_after_packed = pack_i64_be(weights_after_q)
+    hash_before = compute_weights_hash_fp(weights_before_q)
+    hash_after = compute_weights_hash_fp(weights_after_q)
+
     proposal = adapter.build_proposal(
         proposal_id="prop-abi-parity-1",
         new_model_id="chatevm-stage2-v1",
         new_model_address=MODEL_V1_ADDRESS,
-        model_hash_before="11" * 32,
-        model_hash_after="22" * 32,
-        delta_norm=1.25,
-        budget_ratio=0.35,
+        model_hash_before=hash_before,
+        model_hash_after=hash_after,
+        delta_norm=5.0,
+        budget_ratio=0.5,
+        forgetting_estimate=0.04,
+        target_scope="lifelong_projector.encoder",
+        weights_before_packed=weights_before_packed,
+        weights_after_packed=weights_after_packed,
+    )
+    # Garante que weights_before_packed e weights_after_packed entram no digest canônico (palavras 14 e 15)
+    proposal_without_weights = adapter.build_proposal(
+        proposal_id="prop-abi-parity-1",
+        new_model_id="chatevm-stage2-v1",
+        new_model_address=MODEL_V1_ADDRESS,
+        model_hash_before=hash_before,
+        model_hash_after=hash_after,
+        delta_norm=5.0,
+        budget_ratio=0.5,
         forgetting_estimate=0.04,
         target_scope="lifelong_projector.encoder",
     )
+    assert proposal.compute_digest(421614, GATE_ADDRESS) != proposal_without_weights.compute_digest(
+        421614, GATE_ADDRESS
+    )
+
     submission = adapter.sign_proposal(proposal)
+    assert submission.calldata[:4] == EXPECTED_EVALUATE_AND_REGISTER_SELECTOR
 
     # Cross-check against eth_abi
-    expected_selector = _keccak256(EVALUATE_AND_REGISTER_SIGNATURE.encode("utf-8"))[:4]
     expected_args = eth_abi_encode(
         [
-            "(bytes32,bytes32,address,bytes32,bytes32,uint256,uint256,uint256,uint256,string)",
+            "(bytes32,bytes32,address,bytes32,bytes32,uint256,uint256,uint256,uint256,string,bytes,bytes)",
             "bytes",
             "bytes",
         ],
@@ -172,6 +240,8 @@ def test_abi_encoding_matches_foundry_cast_and_eth_abi():
                 proposal.budget_ratio,
                 proposal.forgetting_estimate,
                 proposal.target_scope,
+                proposal.weights_before_packed,
+                proposal.weights_after_packed,
             ),
             submission.signature,
             submission.pubkey,
@@ -192,7 +262,9 @@ def test_abi_encoding_matches_foundry_cast_and_eth_abi():
             f"{proposal.recomputed_delta_norm},"
             f"{proposal.budget_ratio},"
             f"{proposal.forgetting_estimate},"
-            f'"{proposal.target_scope}")'
+            f'"{proposal.target_scope}",'
+            f"0x{proposal.weights_before_packed.hex()},"
+            f"0x{proposal.weights_after_packed.hex()})"
         )
         out = subprocess.check_output(
             [
