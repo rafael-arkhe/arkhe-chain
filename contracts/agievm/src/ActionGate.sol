@@ -607,30 +607,10 @@ contract ActionGate {
             return _rejected(reasonCode);
         }
 
-        bytes32 proofDigest = bytes32(0);
-        if (hasProofEnvelope) {
-            (bool envelopeOk, bytes32 envelopeReason, bytes32 computedDigest) =
-                _verifyProofEnvelopeCapability(req, messageHash);
-            if (!envelopeOk) {
-                return _rejected(envelopeReason);
-            }
-            proofDigest = computedDigest;
-        }
-
-        if (hasDualFactor) {
-            if (req.proofSchemeId != bytes32(0)) {
-                bytes32 boundScheme = modelRegistry.proofSchemeOf(req.modelId);
-                if (boundScheme != bytes32(0) && boundScheme != req.proofSchemeId) {
-                    return _rejected(ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
-                }
-            }
-            (bool dfOk, bytes32 dfReason) = _verifyDualFactor(messageHash, req.modelId, req.dualFactor);
-            if (!dfOk) {
-                return _rejected(dfReason);
-            }
-            if (!hasProofEnvelope) {
-                proofDigest = keccak256(abi.encode(req.dualFactor));
-            }
+        (bool hvOk, bytes32 hvReason, bytes32 proofDigest) =
+            _verifyHighValueProof(req, messageHash, hasProofEnvelope, hasDualFactor);
+        if (!hvOk) {
+            return _rejected(hvReason);
         }
 
         lastNonce[signerKey] = req.nonce;
@@ -692,6 +672,42 @@ contract ActionGate {
         });
     }
 
+    /// @dev Costura interna única de verificação para ações de alto valor (`CAP_PROOF_ENVELOPE` e
+    ///      `CAP_DUAL_FACTOR_BN254_TEE`), garantindo fail-closed consistente no caminho canônico `ActionRequestV2`.
+    function _verifyHighValueProof(
+        ActionRequestV2 memory req,
+        bytes32 messageHash,
+        bool hasProofEnvelope,
+        bool hasDualFactor
+    ) internal view returns (bool ok, bytes32 reasonCode, bytes32 proofDigest) {
+        if (hasProofEnvelope) {
+            (bool envelopeOk, bytes32 envelopeReason, bytes32 computedDigest) =
+                _verifyProofEnvelopeCapability(req, messageHash);
+            if (!envelopeOk) {
+                return (false, envelopeReason, bytes32(0));
+            }
+            proofDigest = computedDigest;
+        }
+
+        if (hasDualFactor) {
+            if (req.proofSchemeId != bytes32(0)) {
+                bytes32 boundScheme = modelRegistry.proofSchemeOf(req.modelId);
+                if (boundScheme != bytes32(0) && boundScheme != req.proofSchemeId) {
+                    return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME, bytes32(0));
+                }
+            }
+            (bool dfOk, bytes32 dfReason) = _verifyDualFactor(messageHash, req.modelId, req.dualFactor);
+            if (!dfOk) {
+                return (false, dfReason, bytes32(0));
+            }
+            if (!hasProofEnvelope) {
+                proofDigest = keccak256(abi.encode(req.dualFactor));
+            }
+        }
+
+        return (true, ReasonCodes.APPROVED, proofDigest);
+    }
+
     function _verifyProofEnvelopeCapability(ActionRequestV2 memory req, bytes32 messageHash)
         internal
         view
@@ -729,7 +745,7 @@ contract ActionGate {
         return (true, ReasonCodes.APPROVED, proofDigest);
     }
 
-    /// @dev Pipeline interno único de preflight e resolução de modelo imposto a todos os 5 entrypoints `execute*`.
+    /// @dev Pipeline interno único de preflight e resolução de modelo imposto a todos os entrypoints `execute*`.
     ///      Ordem estrita: `safetyPlane.evaluateAction` -> `_verifySignature` -> confiança atestada (`_verifyAttestedTrust`)
     ///      -> `nonce` monotônico -> verificação opcional de skill -> `modelRegistry.resolve` -> `_checkModelProofScheme`.
     function _preflightAndResolve(PreflightRequest memory req, bytes calldata signature, bytes calldata pubkey)
