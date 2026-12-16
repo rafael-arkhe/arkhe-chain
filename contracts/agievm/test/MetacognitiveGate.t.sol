@@ -56,19 +56,6 @@ contract MockStylusEd25519Verifier is IEd25519Verifier {
         }
         return (false, ReasonCodes.REJECTED_INVALID_SIGNATURE);
     }
-
-    function verifyMessage(bytes calldata message, bytes calldata signature, bytes calldata pubkey)
-        external
-        view
-        override
-        returns (bool)
-    {
-        return verifyEd25519(keccak256(message), signature, pubkey);
-    }
-
-    function supportedScheme() external pure override returns (bytes32) {
-        return ReasonCodes.SCHEME_ED25519;
-    }
 }
 
 contract MetacognitiveGateTest {
