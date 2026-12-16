@@ -8,7 +8,10 @@
 //! attestations whose payloads are verified against admitted evidence digests
 //! via `EvidenceReader::verify_payload`.
 use crate::{propose, Proposal};
-use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32, EvidenceReader};
+use arkhe_cognition_sdk::{
+    agi_invariants::CODE_ERR_OVERFLOW, agi_params, worker::WorkerExecutionRecord, AgiInvariantGate,
+    AgiInvariantVerdict, Digest32, EvidenceReader, VerifyCoreInvariantGate,
+};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -436,6 +439,43 @@ pub fn evaluate_shadow_run(
     let candidate_mean_score_bps = (candidate_sum / n) as u16;
     let score_delta_bps = i32::from(candidate_mean_score_bps) - i32::from(baseline_mean_score_bps);
 
+    // Enforce Lean 4 meta-learning generalization gap and cumulative regret bounds
+    // via VerifyCoreInvariantGate (scores in [0, 10_000] bps -> loss in [0, 1_000_000] e6).
+    let gate = VerifyCoreInvariantGate;
+    let train_loss_e6 = u64::from(10_000 - baseline_mean_score_bps) * 100;
+    let eval_loss_e6 = u64::from(10_000 - candidate_mean_score_bps) * 100;
+    let meta_gen_verdict = gate.validate_meta_generalization(train_loss_e6, eval_loss_e6);
+
+    let regret_budget_e6 = agi_params::META_MAX_GENERALIZATION_GAP_U64
+        .saturating_mul(n)
+        .min(agi_params::MAX_SAFE_FIXED_U64);
+    let mut cumulative_regret_e6: u64 = 0;
+    let mut meta_regret_failure: Option<AgiInvariantVerdict> = None;
+    for (_, case) in &verified_cases {
+        let case_train_loss_e6 = u64::from(10_000 - case.baseline_score_bps) * 100;
+        let case_eval_loss_e6 = u64::from(10_000 - case.candidate_score_bps) * 100;
+        let step_regret_e6 = case_eval_loss_e6.saturating_sub(case_train_loss_e6);
+        let verdict = gate.validate_meta_regret_step(
+            case_train_loss_e6,
+            case_eval_loss_e6,
+            step_regret_e6,
+            step_regret_e6,
+            cumulative_regret_e6,
+            regret_budget_e6,
+        );
+        if !verdict.is_ok() {
+            meta_regret_failure = Some(verdict);
+            break;
+        }
+        match cumulative_regret_e6.checked_add(step_regret_e6) {
+            Some(next) if next <= agi_params::MAX_SAFE_FIXED_U64 => cumulative_regret_e6 = next,
+            _ => {
+                meta_regret_failure = Some(AgiInvariantVerdict::from_code(CODE_ERR_OVERFLOW));
+                break;
+            }
+        }
+    }
+
     let (eligible_for_proposal, verdict_reason) = if safety_regressions > 0 {
         (
             false,
@@ -468,6 +508,22 @@ pub fn evaluate_shadow_run(
             format!(
                 "blocked: score delta {score_delta_bps} bps below minimum {} bps",
                 config.min_score_delta_bps
+            ),
+        )
+    } else if !meta_gen_verdict.is_ok() {
+        (
+            false,
+            format!(
+                "blocked: AGI invariant gate rejected meta-generalization ({}, code={})",
+                meta_gen_verdict.label, meta_gen_verdict.code
+            ),
+        )
+    } else if let Some(regret_verdict) = meta_regret_failure {
+        (
+            false,
+            format!(
+                "blocked: AGI invariant gate rejected meta-regret trajectory ({}, code={})",
+                regret_verdict.label, regret_verdict.code
             ),
         )
     } else {
