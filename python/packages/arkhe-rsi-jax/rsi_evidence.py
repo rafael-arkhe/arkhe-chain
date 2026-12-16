@@ -2031,7 +2031,7 @@ def validate_evidence_bundle_rust(
             )
         normalized_pubkeys: set[str] | None = None
     else:
-        normalized_pubkeys = _validate_trusted_pubkeys(trusted_pubkeys)
+        normalized_pubkeys, _ = _validate_trusted_pubkeys(trusted_pubkeys)
     if _arkhe_ann_py is None:
         raise SchemaValidationError(
             "Native Rust verifier 'arkhe_ann_py' is not installed",
@@ -2291,7 +2291,7 @@ def validate_evidence_bundle(
             )
         normalized_pubkeys: set[str] | None = None
     else:
-        normalized_pubkeys = _validate_trusted_pubkeys(trusted_pubkeys)
+        normalized_pubkeys, _ = _validate_trusted_pubkeys(trusted_pubkeys)
 
     if not isinstance(bundle, Mapping):
         raise SchemaValidationError("Evidence bundle must be a JSON object")

@@ -31,7 +31,9 @@ def test_hygiene_fails_closed_on_empty_prefix(capsys):
     rc = hygiene.main(["--prefix", "nonexistent/arkhe-rsi-jax"])
     captured = capsys.readouterr()
     assert rc == 1
-    assert "fail-closed" in captured.err.lower() or "nenhum arquivo rastreado" in captured.err.lower()
+    assert (
+        "fail-closed" in captured.err.lower() or "nenhum arquivo rastreado" in captured.err.lower()
+    )
 
 
 def test_hygiene_flags_forbidden_tracked_artifacts():
@@ -66,9 +68,7 @@ def test_hygiene_respects_explicit_exemption(tmp_path):
         "python/packages/arkhe-rsi-jax/results/unapproved.npz",
     ]
     violations = hygiene.find_violations(tracked, exemptions=exemptions)
-    assert [p for p, _ in violations] == [
-        "python/packages/arkhe-rsi-jax/results/unapproved.npz"
-    ]
+    assert [p for p, _ in violations] == ["python/packages/arkhe-rsi-jax/results/unapproved.npz"]
 
 
 # ==============================================================================
@@ -598,6 +598,7 @@ static const uint64_t CAP_MAX = 1000000ULL;
 static const uint64_t MAX_CAP_STEP = 100000ULL;
 static const uint64_t MAX_WEIGHT_NORM = 25000000ULL;
 
+uint64_t arkhe_agi_abi_version(uint8_t unit) { (void)unit; return 2ULL; }
 uint64_t arkhe_agi_fixed_point_scale(uint8_t unit) { (void)unit; return SCALE; }
 
 uint8_t arkhe_agi_validate_state(uint64_t s, uint64_t u, uint64_t c) {
@@ -663,6 +664,25 @@ uint8_t arkhe_agi_validate_meta_generalization(uint64_t train_loss, uint64_t eva
 uint8_t arkhe_agi_validate_causal_intervention(uint64_t s, uint64_t u, uint64_t err) {
     if (s > MAX_SAFE || u > MAX_SAFE || err > MAX_SAFE) return 1;
     if (err > 50000ULL || s < SAFETY_MIN + err || u < UTILITY_MIN + err) return 17;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_coupled_alignment_step(
+    uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e,
+    uint64_t f, uint64_t g, uint64_t h, uint64_t i) {
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_meta_regret_step(
+    uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_causal_trajectory_step(
+    uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f;
     return 0;
 }
 """
