@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+test-support = []
+
 [[example]]
 name = "delegated_audit_ledger"
 path = "../../examples/delegated_audit_ledger.rs"

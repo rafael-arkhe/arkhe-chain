@@ -30,6 +30,8 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+arkhe-chain = { path = "../../kernel/arkhe-chain", features = ["test-support"] }
+arkhe-supervisor = { workspace = true, features = ["http"] }
 http-body-util = "0.1"
 p256 = { version = "0.14", features = ["ecdsa"] }
 tower = { version = "0.5", features = ["util"] }

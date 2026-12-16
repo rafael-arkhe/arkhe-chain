@@ -13,8 +13,12 @@ use arkhe_verify_core::rfc3161::{
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
+
+/// Limite padrão de concorrência para busca paralela de CRLs por CDP.
+pub const DEFAULT_MAX_CDP_CONCURRENCY: usize = 4;
 
 /// Self-contained revocation collateral captured at seal time and persisted in custody bundles.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +79,8 @@ pub struct HttpRevocationFetcher {
     pub require_collateral: bool,
     /// Optional pinned TSA trust anchors used to resolve issuers when not embedded in CMS certs.
     trust_anchors_der: Vec<Vec<u8>>,
+    /// Limite máximo de downloads simultâneos de CRLs por CDP.
+    max_concurrency: usize,
 }
 
 impl HttpRevocationFetcher {
@@ -87,11 +93,18 @@ impl HttpRevocationFetcher {
             client,
             require_collateral,
             trust_anchors_der: Vec::new(),
+            max_concurrency: DEFAULT_MAX_CDP_CONCURRENCY,
         })
     }
 
     pub fn with_trust_anchors(mut self, trust_anchors_der: Vec<Vec<u8>>) -> Self {
         self.trust_anchors_der = trust_anchors_der;
+        self
+    }
+
+    /// Configura o limite máximo de downloads paralelos de CRLs por CDP (mínimo 1).
+    pub fn with_max_concurrency(mut self, max_concurrency: usize) -> Self {
+        self.max_concurrency = max_concurrency.max(1);
         self
     }
 }
@@ -119,28 +132,57 @@ impl RevocationFetcher for HttpRevocationFetcher {
             }
         }
 
-        let mut crls_der_b64 = Vec::new();
-        let mut source_urls = Vec::new();
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(self.max_concurrency.max(1)));
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, url) in cdp_urls.into_iter().enumerate() {
+            let client = self.client.clone();
+            let permit_sem = Arc::clone(&semaphore);
+            join_set.spawn(async move {
+                let _permit = permit_sem.acquire_owned().await.map_err(|e| {
+                    CustodyError::Revocation(format!("CRL semaphore closed for {url}: {e}"))
+                })?;
+                let resp =
+                    client.get(&url).send().await.map_err(|e| {
+                        CustodyError::Revocation(format!("CRL GET {url} failed: {e}"))
+                    })?;
+                if !resp.status().is_success() {
+                    return Err(CustodyError::Revocation(format!(
+                        "CRL GET {url} returned HTTP {}",
+                        resp.status()
+                    )));
+                }
+                let bytes = resp.bytes().await.map_err(|e| {
+                    CustodyError::Revocation(format!("CRL body read {url} failed: {e}"))
+                })?;
+                let der = normalize_crl_der(&bytes)?;
+                Ok::<_, CustodyError>((idx, url, STANDARD.encode(&der)))
+            });
+        }
 
-        for url in &cdp_urls {
-            let resp = self
-                .client
-                .get(url)
-                .send()
-                .await
-                .map_err(|e| CustodyError::Revocation(format!("CRL GET {url} failed: {e}")))?;
-            if !resp.status().is_success() {
-                return Err(CustodyError::Revocation(format!(
-                    "CRL GET {url} returned HTTP {}",
-                    resp.status()
-                )));
+        let mut ordered: BTreeMap<usize, (String, String)> = BTreeMap::new();
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(Ok((idx, url, crl_b64))) => {
+                    ordered.insert(idx, (url, crl_b64));
+                }
+                Ok(Err(err)) => {
+                    join_set.abort_all();
+                    return Err(err);
+                }
+                Err(join_err) => {
+                    join_set.abort_all();
+                    return Err(CustodyError::Revocation(format!(
+                        "CRL fetch task failed: {join_err}"
+                    )));
+                }
             }
-            let bytes = resp.bytes().await.map_err(|e| {
-                CustodyError::Revocation(format!("CRL body read {url} failed: {e}"))
-            })?;
-            let der = normalize_crl_der(&bytes)?;
-            crls_der_b64.push(STANDARD.encode(&der));
-            source_urls.push(url.clone());
+        }
+
+        let mut crls_der_b64 = Vec::with_capacity(ordered.len());
+        let mut source_urls = Vec::with_capacity(ordered.len());
+        for (_idx, (url, crl_b64)) in ordered {
+            source_urls.push(url);
+            crls_der_b64.push(crl_b64);
         }
 
         if self.require_collateral && crls_der_b64.is_empty() {
@@ -209,4 +251,143 @@ pub fn embed_revocation_collateral_into_token(
     }
     embed_crls_in_cms_token(cms_token_der, &crls)
         .map_err(|e| CustodyError::Revocation(format!("failed to embed CRLs into CMS token: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_verify_core::rfc3161::{
+        build_p256_crl_der, build_p256_tsa_chain_with_cdp_from_seeds,
+        build_rfc3161_cms_token_from_seed,
+    };
+    use axum::extract::Path;
+    use axum::http::header;
+    use axum::routing::get;
+    use axum::Router;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn bounded_parallel_cdp_fetch_respects_limit_and_btreeset_order() {
+        let root_seed = [0x51u8; 32];
+        let leaf_seed = [0x52u8; 32];
+        let not_before = 1_760_000_000u64;
+        let not_after = 1_800_000_000u64;
+        let gen_time = 1_770_000_000u64;
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+        // 6 distinct CRLs with descending delays so later URLs finish faster than earlier ones.
+        let crl_count = 6usize;
+        let max_concurrency = 2usize;
+
+        let (root_cert_der, _) = build_p256_tsa_chain_with_cdp_from_seeds(
+            &root_seed, &leaf_seed, not_before, not_after, None,
+        )
+        .unwrap();
+
+        let mut crl_payloads: HashMap<String, (Vec<u8>, Duration)> = HashMap::new();
+        let mut expected_crls_b64 = Vec::with_capacity(crl_count);
+        for i in 0..crl_count {
+            let name = format!("crl-{i:02}.crl");
+            // Distinct CRL bytes per CDP (different thisUpdate offset).
+            let crl_der = build_p256_crl_der(
+                &root_cert_der,
+                &root_seed,
+                gen_time - 600 + (i as u64) * 10,
+                gen_time + 86_400,
+                &[],
+            )
+            .unwrap();
+            expected_crls_b64.push(STANDARD.encode(&crl_der));
+            // Reverse delay order: crl-00 is slowest, crl-05 is fastest.
+            let delay = Duration::from_millis(((crl_count - i) as u64) * 35);
+            crl_payloads.insert(name, (crl_der, delay));
+        }
+        let crl_payloads = Arc::new(crl_payloads);
+
+        let in_flight_srv = Arc::clone(&in_flight);
+        let max_in_flight_srv = Arc::clone(&max_in_flight);
+        let payloads_srv = Arc::clone(&crl_payloads);
+        let router = Router::new().route(
+            "/{name}",
+            get(move |Path(name): Path<String>| {
+                let in_flight = Arc::clone(&in_flight_srv);
+                let max_in_flight = Arc::clone(&max_in_flight_srv);
+                let payloads = Arc::clone(&payloads_srv);
+                async move {
+                    let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(active, Ordering::SeqCst);
+                    let (bytes, delay) = payloads.get(&name).cloned().expect("known CRL path");
+                    tokio::time::sleep(delay).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    ([(header::CONTENT_TYPE, "application/pkix-crl")], bytes)
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+        // Embed 6 certs in reverse URL order into the CMS token to verify BTreeSet sorting.
+        let mut cms_certs = Vec::with_capacity(crl_count + 1);
+        let mut expected_urls = Vec::with_capacity(crl_count);
+        for i in 0..crl_count {
+            expected_urls.push(format!("{base_url}/crl-{i:02}.crl"));
+        }
+        for i in (0..crl_count).rev() {
+            let url = format!("{base_url}/crl-{i:02}.crl");
+            let mut cert_seed = leaf_seed;
+            cert_seed[0] = leaf_seed[0].wrapping_add(i as u8);
+            let (_, cert_der) = build_p256_tsa_chain_with_cdp_from_seeds(
+                &root_seed,
+                &cert_seed,
+                not_before,
+                not_after,
+                Some(&url),
+            )
+            .unwrap();
+            cms_certs.push(cert_der);
+        }
+        cms_certs.push(root_cert_der);
+
+        let token_der =
+            build_rfc3161_cms_token_from_seed(&[0xab; 32], 1, gen_time, &leaf_seed, &cms_certs)
+                .unwrap();
+
+        let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
+            .unwrap()
+            .with_max_concurrency(max_concurrency);
+
+        // Sum of all 6 delays = (210 + 175 + 140 + 105 + 70 + 35) = 735ms.
+        // With max_concurrency = 2, 3 waves should take ~385ms, well below 735ms.
+        let started = Instant::now();
+        let collateral = fetcher.fetch_for_cms_token(&token_der).await.unwrap();
+        let elapsed = started.elapsed();
+
+        server_handle.abort();
+
+        let observed_max = max_in_flight.load(Ordering::SeqCst);
+        assert!(
+            observed_max >= 2,
+            "expected concurrent CDP fetches, observed max_in_flight={observed_max}"
+        );
+        assert!(
+            observed_max <= max_concurrency,
+            "expected max_in_flight <= {max_concurrency}, observed {observed_max}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(620),
+            "expected bounded parallel CDP fetch faster than sequential 735ms sum, took {elapsed:?}"
+        );
+        assert_eq!(collateral.source_urls, expected_urls);
+        assert_eq!(collateral.crls_der_b64, expected_crls_b64);
+    }
 }
