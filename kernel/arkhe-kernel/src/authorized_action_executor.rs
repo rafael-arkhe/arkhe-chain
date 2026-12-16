@@ -23,7 +23,9 @@ pub use crate::broker_sqlite::{
 use crate::kill_switch_model::{evaluate_kill_switch, ObservedKillSwitch};
 use arkhe_core::Digest32;
 #[cfg(feature = "ethercat-dispatch")]
-use arkhe_ethercat_bus::{JointCommand, JointId, NonBlockingBusMailbox, OperationMode, DOF_COUNT};
+use arkhe_ethercat_types::{
+    JointCommand, JointId, NonBlockingBusMailbox, OperationMode, DOF_COUNT,
+};
 pub use arkhe_gate::{
     SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlane, SafetyRejection, WatchdogStage,
     REJECTED_AUTHORITY_VIOLATION,

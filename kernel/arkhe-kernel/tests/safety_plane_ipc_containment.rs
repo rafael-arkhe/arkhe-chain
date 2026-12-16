@@ -677,7 +677,8 @@ async fn containment_gate_and_client_fail_closed_without_verifying_key_or_config
     .with_constitutional_enforcer(test_pass_enforcer())
     .with_attestation_verifying_key(test_signing_key().verifying_key());
 
-    let sync_reject = unconfigured_gate.authorize_with_metrics(&unprotected, None, &policy, &metrics);
+    let sync_reject =
+        unconfigured_gate.authorize_with_metrics(&unprotected, None, &policy, &metrics);
     assert!(
         matches!(sync_reject, AuthorizationDecision::Reject { ref reason } if reason.contains("safety plane")),
         "esperado Reject fail-closed sem cliente configurado, obtido {sync_reject:?}"

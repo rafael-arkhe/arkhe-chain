@@ -1,5 +1,4 @@
 //! Offline proof-carrying budget proposal. Authorizes no real payment.
-use arkhe_verify_core::budget_pco;
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     output_proof::{BudgetInput, BudgetProof, BudgetSpec},
@@ -9,6 +8,7 @@ use arkhe_core::{
 };
 use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{AuthorizationDecision, ContainmentGate};
+use arkhe_verify_core::budget_pco;
 use async_trait::async_trait;
 
 struct BudgetPolicy(BudgetSpec);

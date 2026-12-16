@@ -1,5 +1,5 @@
-//! Contratos leves de topologia de anel redundante EtherCAT (33 DOF: 18 superiores
-//! + 15 inferiores), reconciliação de Working Counter (WKC) sem alocação e traits de
+//! Contratos leves de topologia de anel redundante EtherCAT (33 DOF: 18 superiores e
+//! 15 inferiores), reconciliação de Working Counter (WKC) sem alocação e traits de
 //! transporte desacoplados de `ethercrab` e `tokio`.
 
 use crate::actuators::{

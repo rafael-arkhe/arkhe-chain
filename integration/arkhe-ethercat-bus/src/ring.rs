@@ -371,8 +371,7 @@ impl Drop for OwnedEtherCrabPortResources {
         if let Some(md_ptr) = self.maindevice_ptr.take() {
             unsafe {
                 let md = Box::from_raw(md_ptr);
-                let pdu_loop = md.release_all();
-                drop(pdu_loop);
+                let _pdu_loop = md.release_all();
             }
         }
         // 3. Desaloca o `PduStorage` e atualiza o contador de auditoria de memória.
@@ -486,7 +485,7 @@ impl EtherCrabRedundantRing {
                 let mut cx = Context::from_waker(&waker);
                 let mut fut = pin!(tx_rx_future);
                 while !stop_flag.load(Ordering::Acquire) {
-                    if let Poll::Ready(_) = fut.as_mut().poll(&mut cx) {
+                    if fut.as_mut().poll(&mut cx).is_ready() {
                         break;
                     }
                     thread::park_timeout(Duration::from_micros(200));
