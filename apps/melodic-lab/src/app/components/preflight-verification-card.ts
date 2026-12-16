@@ -45,6 +45,7 @@ export function buildAudioPath(title: string, year: number | null): string {
     @let state = preflightVerification();
     <div
       data-testid="preflight-verification-card"
+      [attr.data-preflight-state]="state.verified ? 'verified' : 'unexecuted'"
       class="p-5 rounded-xl bg-slate-950/90 border flex flex-col gap-4 font-mono text-xs"
       [class]="state.cardBorderClass"
     >
@@ -59,7 +60,11 @@ export function buildAudioPath(title: string, year: number | null): string {
           ></mat-icon>
           <span>Verificação Mecânica de Preflight</span>
         </span>
-        <span class="px-2.5 py-0.5 rounded-lg text-[10px] font-bold border" [class]="state.badgeClass">
+        <span
+          data-testid="preflight-status-badge"
+          class="px-2.5 py-0.5 rounded-lg text-[10px] font-bold border"
+          [class]="state.badgeClass"
+        >
           {{ state.badgeLabel }}
         </span>
       </div>
@@ -79,7 +84,12 @@ export function buildAudioPath(title: string, year: number | null): string {
               ></mat-icon>
               <span class="text-slate-200 font-sans text-xs truncate">{{ check.label }}</span>
             </div>
-            <span class="text-[10px] font-bold shrink-0" [class]="getCheckTagClass(check.tone)">
+            <span
+              [attr.data-preflight-check]="check.id"
+              [attr.data-check-tone]="check.tone"
+              class="text-[10px] font-bold shrink-0"
+              [class]="getCheckTagClass(check.tone)"
+            >
               {{ check.statusTag }}
             </span>
           </li>

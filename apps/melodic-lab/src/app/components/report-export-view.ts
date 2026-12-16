@@ -49,7 +49,7 @@ import { PreflightVerificationCard, buildAudioPath, sanitizeForFilename } from '
           </button>
           <button type="button" (click)="store.loadHistory()" [disabled]="store.busy() || store.loadingHistory()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-white text-xs font-mono transition disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer">
             <mat-icon class="text-sm text-slate-300" aria-hidden="true" svgIcon="refresh"></mat-icon>
-            <span>Atualizar histórico</span>
+            <span>{{ store.loadingHistory() ? 'Atualizando…' : 'Atualizar histórico' }}</span>
           </button>
         </div>
 
@@ -61,7 +61,7 @@ import { PreflightVerificationCard, buildAudioPath, sanitizeForFilename } from '
             <button type="button" (click)="store.downloadSaved(entry.id)" class="text-amber-300 hover:text-amber-200 underline cursor-pointer">Baixar análise salva</button>
           </div>
         } @empty {
-          @if (!store.historyError()) {
+          @if (!store.historyError() && !store.loadingHistory()) {
             <div data-testid="report-history-empty" class="rounded-xl border border-dashed border-slate-800 bg-slate-950/50 px-4 py-3 text-xs text-slate-400 flex items-center gap-2">
               <mat-icon class="text-sm text-slate-500 shrink-0" aria-hidden="true" svgIcon="info"></mat-icon>
               <span>Nenhuma análise salva no servidor ainda. Clique em <strong class="text-slate-200">Salvar análise no servidor</strong> para registrar este relatório.</span>
@@ -184,6 +184,7 @@ export class ReportExportView {
 
   readonly report = this.pipeline.generatedReport;
   readonly history = this.store.history;
+  readonly loadingHistory = this.store.loadingHistory;
   readonly status = this.store.status;
   readonly historyError = this.store.historyError;
 
