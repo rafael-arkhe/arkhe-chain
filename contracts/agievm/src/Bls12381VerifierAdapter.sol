@@ -6,13 +6,13 @@ import {ReasonCodes} from "./ReasonCodes.sol";
 
 /// @title Bls12381VerifierAdapter
 /// @notice Verificador Groth16 completo sobre BLS12-381 (~128 bits de segurança) com chave de
-///         verificação fixada por governança, usando os pré-compilados EIP-2537:
-///         `0x0b` (BLS12_G1ADD), `0x0c` (BLS12_G1MSM) e `0x0f` (BLS12_PAIRING_CHECK).
+///         verificação imutável armazenada via SSTORE2 na implantação, usando os pré-compilados
+///         EIP-2537 canônicos: `0x0b` (BLS12_G1ADD), `0x0c` (BLS12_G1MSM) e `0x0f` (BLS12_PAIRING_CHECK).
 /// @dev Verifica a equação Groth16 completa:
 ///      `e(-A, B) * e(alpha1, beta2) * e(vk_x, gamma2) * e(C, delta2) == 1`
 ///      onde `vk_x = IC[0] + sum_i (publicInputs[i] * IC[i + 1])`.
-///      Opera estritamente em modo fail-closed diante de VK não configurada, escalares >= r,
-///      coordenadas >= p, pontos degenerados ou falha de pré-compilado.
+///      Opera estritamente em modo fail-closed diante de escalares >= r, coordenadas >= p,
+///      pontos degenerados ou falha/ausência de pré-compilado EIP-2537.
 contract Bls12381VerifierAdapter is IProofSchemeVerifier {
     /// @notice Endereços canônicos dos pré-compilados EIP-2537 (Pectra/Prague).
     address public constant EIP2537_G1ADD_PRECOMPILE = address(0x0b);
@@ -31,89 +31,70 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
     uint256 internal constant MSM_ENTRY_BYTES = 160;
     uint256 internal constant PAIRING_4_BYTES = 1536; // 4 * (128 + 256)
 
-    error Unauthorized();
+    /// @notice Deslocamentos de bytes no contrato de dados SSTORE2 da chave de verificação (após byte STOP 0x00).
+    uint256 internal constant VK_OFFSET_ALPHA1_BETA2 = 1; // 128 + 256 = 384 bytes
+    uint256 internal constant VK_OFFSET_GAMMA2 = 385; // 256 bytes
+    uint256 internal constant VK_OFFSET_DELTA2 = 641; // 256 bytes
+    uint256 internal constant VK_OFFSET_IC0 = 897; // ic.length * 128 bytes
+
     error InvalidVerifyingKey();
-
-    event VerifyingKeyUpdated(bytes32 indexed vkHash, uint256 publicInputCount, address indexed updatedBy);
-
-    /// @notice Autoridade de governança responsável por fixar/rotacionar a chave de verificação.
-    address public immutable governance;
 
     /// @notice Identificador de imagem / circuito fixado para este verificador BLS12-381.
     bytes32 public immutable pinnedImageId;
 
-    /// @notice Endereços efetivos dos pré-compilados EIP-2537 (padrão 0x0b, 0x0c, 0x0f).
-    address public immutable g1AddPrecompile;
-    address public immutable g1MsmPrecompile;
-    address public immutable pairingPrecompile;
+    /// @notice Quantidade exata de entradas públicas exigidas pela chave de verificação (`ic.length - 1`).
+    uint256 public immutable publicInputCount;
 
-    bool public vkConfigured;
-    bytes32 public verifyingKeyHash;
-    uint256 public publicInputCount;
+    /// @notice Resumo criptográfico imutável da chave de verificação fixada.
+    bytes32 public immutable verifyingKeyHash;
 
-    bytes private _alpha1;
-    bytes private _beta2;
-    bytes private _gamma2;
-    bytes private _delta2;
-    bytes[] private _ic;
+    /// @dev Ponteiro SSTORE2 imutável contendo `[alpha1(128B), beta2(256B), gamma2(256B), delta2(256B), ic[0..n](128B*(n+1))]`.
+    address private immutable _vkPointer;
 
-    modifier onlyGovernance() {
-        if (msg.sender != governance) revert Unauthorized();
-        _;
-    }
-
+    /// @notice Implanta o adaptador BLS12-381 com chave de verificação imutável armazenada via SSTORE2.
+    /// @param pinnedImageId_ Identificador de imagem / circuito fixado (não nulo).
+    /// @param alpha1_ Ponto G1 alpha (128 bytes EIP-2537).
+    /// @param beta2_ Ponto G2 beta (256 bytes EIP-2537).
+    /// @param gamma2_ Ponto G2 gamma (256 bytes EIP-2537).
+    /// @param delta2_ Ponto G2 delta (256 bytes EIP-2537).
+    /// @param ic_ Vetor de pontos G1 IC[0..n] (cada um com 128 bytes EIP-2537, mínimo 2 pontos).
     constructor(
-        address governance_,
         bytes32 pinnedImageId_,
-        address g1AddPrecompile_,
-        address g1MsmPrecompile_,
-        address pairingPrecompile_
+        bytes memory alpha1_,
+        bytes memory beta2_,
+        bytes memory gamma2_,
+        bytes memory delta2_,
+        bytes[] memory ic_
     ) {
-        if (governance_ == address(0)) revert Unauthorized();
-        if (pinnedImageId_ == bytes32(0)) revert InvalidVerifyingKey();
-        governance = governance_;
+        if (pinnedImageId_ == bytes32(0) || ic_.length < 2) {
+            revert InvalidVerifyingKey();
+        }
+        if (
+            !_isValidG1Memory(alpha1_) || !_isValidG2Memory(beta2_) || !_isValidG2Memory(gamma2_)
+                || !_isValidG2Memory(delta2_)
+        ) {
+            revert InvalidVerifyingKey();
+        }
+        for (uint256 i = 0; i < ic_.length; i++) {
+            if (!_isValidG1Memory(ic_[i])) {
+                revert InvalidVerifyingKey();
+            }
+        }
+
+        bytes memory packedVk = abi.encodePacked(alpha1_, beta2_, gamma2_, delta2_);
+        for (uint256 i = 0; i < ic_.length; i++) {
+            packedVk = abi.encodePacked(packedVk, ic_[i]);
+        }
+
+        address pointer = _writeDataContract(packedVk);
+        if (pointer == address(0)) {
+            revert InvalidVerifyingKey();
+        }
+
         pinnedImageId = pinnedImageId_;
-        g1AddPrecompile = g1AddPrecompile_ == address(0) ? EIP2537_G1ADD_PRECOMPILE : g1AddPrecompile_;
-        g1MsmPrecompile = g1MsmPrecompile_ == address(0) ? EIP2537_G1MSM_PRECOMPILE : g1MsmPrecompile_;
-        pairingPrecompile = pairingPrecompile_ == address(0) ? EIP2537_PAIRING_PRECOMPILE : pairingPrecompile_;
-    }
-
-    /// @notice Configura ou rotaciona a chave de verificação Groth16 BLS12-381 sob governança.
-    /// @param alpha1 Ponto G1 alpha (128 bytes EIP-2537).
-    /// @param beta2 Ponto G2 beta (256 bytes EIP-2537).
-    /// @param gamma2 Ponto G2 gamma (256 bytes EIP-2537).
-    /// @param delta2 Ponto G2 delta (256 bytes EIP-2537).
-    /// @param ic Vetor de pontos G1 IC[0..n] (cada um com 128 bytes EIP-2537, mínimo 2 pontos).
-    function setVerifyingKey(
-        bytes calldata alpha1,
-        bytes calldata beta2,
-        bytes calldata gamma2,
-        bytes calldata delta2,
-        bytes[] calldata ic
-    ) external onlyGovernance {
-        if (ic.length < 2) revert InvalidVerifyingKey();
-        if (!_isValidG1Calldata(alpha1)) revert InvalidVerifyingKey();
-        if (!_isValidG2Calldata(beta2)) revert InvalidVerifyingKey();
-        if (!_isValidG2Calldata(gamma2)) revert InvalidVerifyingKey();
-        if (!_isValidG2Calldata(delta2)) revert InvalidVerifyingKey();
-        for (uint256 i = 0; i < ic.length; i++) {
-            if (!_isValidG1Calldata(ic[i])) revert InvalidVerifyingKey();
-        }
-
-        _alpha1 = alpha1;
-        _beta2 = beta2;
-        _gamma2 = gamma2;
-        _delta2 = delta2;
-        delete _ic;
-        for (uint256 i = 0; i < ic.length; i++) {
-            _ic.push(ic[i]);
-        }
-
-        publicInputCount = ic.length - 1;
-        vkConfigured = true;
-        bytes32 vkHash = keccak256(abi.encode(pinnedImageId, alpha1, beta2, gamma2, delta2, ic));
-        verifyingKeyHash = vkHash;
-        emit VerifyingKeyUpdated(vkHash, publicInputCount, msg.sender);
+        publicInputCount = ic_.length - 1;
+        verifyingKeyHash = keccak256(abi.encode(pinnedImageId_, alpha1_, beta2_, gamma2_, delta2_, ic_));
+        _vkPointer = pointer;
     }
 
     /// @inheritdoc IProofSchemeVerifier
@@ -128,7 +109,8 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
         if (proofSchemeId != ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
         }
-        if (!vkConfigured || publicInputs.length != publicInputCount || proofEnvelope.length < 640) {
+        uint256 n = publicInputCount;
+        if (publicInputs.length != n || proofEnvelope.length < 640) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
@@ -147,43 +129,47 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
-        if (pinnedImageId != bytes32(0) && imageId != pinnedImageId) {
+        if (imageId != pinnedImageId) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
         if (!_isValidG1Memory(proofA) || !_isValidG2Memory(proofB) || !_isValidG1Memory(proofC)) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
-        uint256 n = publicInputs.length;
         for (uint256 i = 0; i < n; i++) {
             if (uint256(publicInputs[i]) >= BLS12_381_R) {
                 return (false, ReasonCodes.REJECTED_INVALID_PROOF);
             }
         }
 
+        address vkPtr = _vkPointer;
+
         // 1. Calcula msm = sum_{i=0}^{n-1} publicInputs[i] * IC[i + 1] via EIP-2537 0x0c (BLS12_G1MSM).
         bytes memory msmInput = new bytes(n * MSM_ENTRY_BYTES);
         for (uint256 i = 0; i < n; i++) {
-            bytes memory icPoint = _ic[i + 1];
-            uint256 offset = i * MSM_ENTRY_BYTES;
-            _copyBytes(msmInput, offset, icPoint, G1_BYTES);
+            uint256 icCodeOffset = VK_OFFSET_IC0 + ((i + 1) * G1_BYTES);
+            uint256 dstOffset = i * MSM_ENTRY_BYTES;
             bytes32 scalar = publicInputs[i];
             assembly {
-                mstore(add(add(msmInput, 0x20), add(offset, 128)), scalar)
+                let dst := add(add(msmInput, 0x20), dstOffset)
+                extcodecopy(vkPtr, dst, icCodeOffset, 128)
+                mstore(add(dst, 128), scalar)
             }
         }
 
-        (bytes memory msmResult, bool msmOk) = _callPrecompile(g1MsmPrecompile, msmInput, G1_BYTES);
+        (bytes memory msmResult, bool msmOk) = _callPrecompile(EIP2537_G1MSM_PRECOMPILE, msmInput, G1_BYTES);
         if (!msmOk) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
 
         // 2. Calcula vk_x = IC[0] + msm via EIP-2537 0x0b (BLS12_G1ADD).
         bytes memory addInput = new bytes(2 * G1_BYTES);
-        _copyBytes(addInput, 0, _ic[0], G1_BYTES);
+        assembly {
+            extcodecopy(vkPtr, add(addInput, 0x20), 897, 128)
+        }
         _copyBytes(addInput, G1_BYTES, msmResult, G1_BYTES);
 
-        (bytes memory vkX, bool addOk) = _callPrecompile(g1AddPrecompile, addInput, G1_BYTES);
+        (bytes memory vkX, bool addOk) = _callPrecompile(EIP2537_G1ADD_PRECOMPILE, addInput, G1_BYTES);
         if (!addOk) {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
@@ -195,14 +181,19 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
         bytes memory pairingInput = new bytes(PAIRING_4_BYTES);
         _copyBytes(pairingInput, 0, negA, G1_BYTES);
         _copyBytes(pairingInput, 128, proofB, G2_BYTES);
-        _copyBytes(pairingInput, 384, _alpha1, G1_BYTES);
-        _copyBytes(pairingInput, 512, _beta2, G2_BYTES);
         _copyBytes(pairingInput, 768, vkX, G1_BYTES);
-        _copyBytes(pairingInput, 896, _gamma2, G2_BYTES);
         _copyBytes(pairingInput, 1152, proofC, G1_BYTES);
-        _copyBytes(pairingInput, 1280, _delta2, G2_BYTES);
+        assembly {
+            let dst := add(pairingInput, 0x20)
+            // Par 1: alpha1 (128B) || beta2 (256B)
+            extcodecopy(vkPtr, add(dst, 384), 1, 384)
+            // Par 2: gamma2 (256B)
+            extcodecopy(vkPtr, add(dst, 896), 385, 256)
+            // Par 3: delta2 (256B)
+            extcodecopy(vkPtr, add(dst, 1280), 641, 256)
+        }
 
-        address target = pairingPrecompile;
+        address target = EIP2537_PAIRING_PRECOMPILE;
         bool callOk;
         uint256 returnSize;
         uint256 resultWord;
@@ -314,39 +305,6 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
         return orAll != 0;
     }
 
-    function _isValidG1Calldata(bytes calldata p) internal pure returns (bool) {
-        if (p.length != G1_BYTES) return false;
-        uint256 xHi;
-        uint256 xLo;
-        uint256 yHi;
-        uint256 yLo;
-        assembly {
-            xHi := calldataload(p.offset)
-            xLo := calldataload(add(p.offset, 0x20))
-            yHi := calldataload(add(p.offset, 0x40))
-            yLo := calldataload(add(p.offset, 0x60))
-        }
-        if ((xHi | xLo | yHi | yLo) == 0) return false;
-        return _isCanonicalFp(xHi, xLo) && _isCanonicalFp(yHi, yLo);
-    }
-
-    function _isValidG2Calldata(bytes calldata p) internal pure returns (bool) {
-        if (p.length != G2_BYTES) return false;
-        uint256 orAll;
-        for (uint256 i = 0; i < 4; i++) {
-            uint256 hi;
-            uint256 lo;
-            uint256 offset = i * 64;
-            assembly {
-                hi := calldataload(add(p.offset, offset))
-                lo := calldataload(add(p.offset, add(offset, 0x20)))
-            }
-            if (!_isCanonicalFp(hi, lo)) return false;
-            orAll |= hi | lo;
-        }
-        return orAll != 0;
-    }
-
     function _copyBytes(bytes memory dst, uint256 dstOffset, bytes memory src, uint256 len) internal pure {
         assembly {
             let dstPtr := add(add(dst, 0x20), dstOffset)
@@ -354,6 +312,19 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
             for { let i := 0 } lt(i, len) { i := add(i, 0x20) } {
                 mstore(add(dstPtr, i), mload(add(srcPtr, i)))
             }
+        }
+    }
+
+    function _writeDataContract(bytes memory data) internal returns (address pointer) {
+        bytes memory runtimeCode = abi.encodePacked(bytes1(0x00), data);
+        if (runtimeCode.length > type(uint16).max) {
+            revert InvalidVerifyingKey();
+        }
+        // forge-lint: disable-next-line(unsafe-typecast)
+        bytes memory initCode =
+            abi.encodePacked(hex"61", uint16(runtimeCode.length), hex"80600c6000396000f3", runtimeCode);
+        assembly {
+            pointer := create(0, add(initCode, 32), mload(initCode))
         }
     }
 }
