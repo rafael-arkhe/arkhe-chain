@@ -40,6 +40,7 @@ test-unbound-agi = []
 test-utils = []
 
 [dev-dependencies]
+arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
 arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus", features = ["dev-sim"] }
 base64 = "0.22"
 sha2.workspace = true

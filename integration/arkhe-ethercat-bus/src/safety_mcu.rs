@@ -127,6 +127,19 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
         self.master.set_watchdog_stage(self.mcu.stage());
     }
 
+    /// Executa um passo já decodificado `(CanFdIntentFrame, [JointCommand; DOF_COUNT])`
+    /// sem decodificação hexadecimal nem alocações no heap, preservando estritamente
+    /// `safety -> token -> execution`.
+    pub fn execute_decoded_step(
+        &mut self,
+        frame: &CanFdIntentFrame,
+        commands: &[JointCommand; DOF_COUNT],
+    ) -> Result<SafetyMcuCycleReport, SafetyMcuBusError> {
+        let report = self.step_1khz_cycle(Some(frame), commands)?;
+        self.last_requested = *commands;
+        Ok(report)
+    }
+
     /// Valida e executa um `AuthorizedStepRequest` assinado pelo `AuthorizedActionExecutor`
     /// seguindo estritamente `safety -> token -> execution`.
     pub fn execute_authorized_step(
@@ -136,9 +149,7 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
         let (frame, commands) = request
             .into_mcu_frame_and_commands()
             .map_err(SafetyMcuBusError::InvalidStepRequest)?;
-        let report = self.step_1khz_cycle(Some(&frame), &commands)?;
-        self.last_requested = commands;
-        Ok(report)
+        self.execute_decoded_step(&frame, &commands)
     }
 
     /// Executa um ciclo autônomo de 1 kHz do daemon usando os últimos comandos conhecidos,

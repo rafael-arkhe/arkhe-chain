@@ -85,6 +85,20 @@ class ObstacleMapSnapshot:
     captured_at_ns: int = 0
 
 
+class ActuationGateError(RuntimeError):
+    """Erro fail-closed quando atuação física é tentada sem um ActuationGrant válido."""
+
+
+@dataclass(frozen=True)
+class ActuationGrant:
+    """Token de capacidade de uso único emitido após aprovação do ActionGate."""
+
+    action: str
+    step_index: int
+    receipt_hash: str
+    approved: bool = True
+
+
 def decode_obstacle_map(modalities: dict | None) -> ObstacleMapSnapshot | None:
     """Decodifica um mapa de obstáculos estruturado publicado pelo tier de visão."""
     if not modalities:
@@ -527,9 +541,12 @@ class EtherCatHumanoidBody:
         authorization_json: str | bytes | dict | None = None,
         authorization_payload: str | bytes | dict | None = None,
         transport: str = "ipc",
+        require_actuation_grant: bool = False,
     ):
         self._legacy_projection = SimulatedBody()
         self.transport = transport
+        self.require_actuation_grant = bool(require_actuation_grant)
+        self._consumed_grants: set[tuple[int, str, str]] = set()
         discovered = _discover_bridge_library(library_path)
         fallback_opted_in = bool(allow_simulation_fallback or allow_python_fallback)
         if discovered is not None:
@@ -600,6 +617,52 @@ class EtherCatHumanoidBody:
         snap = self.snapshot()
         return snap
 
+    def _verify_actuation_grant(self, action: str, grant: ActuationGrant | None) -> None:
+        if not self.require_actuation_grant and grant is None:
+            return
+        if not isinstance(grant, ActuationGrant):
+            raise ActuationGateError(
+                "FAIL_CLOSED: ActuationGrant obrigatório para atuação em EtherCatHumanoidBody."
+            )
+        if grant.approved is not True:
+            raise ActuationGateError(
+                "FAIL_CLOSED: ActuationGrant não aprovado (approved deve ser True)."
+            )
+        expected_action = action or ""
+        if (
+            not isinstance(grant.action, str)
+            or not grant.action.strip()
+            or grant.action != expected_action
+        ):
+            raise ActuationGateError(
+                f"FAIL_CLOSED: ActuationGrant incompatível com a ação solicitada "
+                f"(grant={grant.action!r}, action={expected_action!r})."
+            )
+        if (
+            isinstance(grant.step_index, bool)
+            or not isinstance(grant.step_index, int)
+            or grant.step_index < 0
+        ):
+            raise ActuationGateError(
+                f"FAIL_CLOSED: ActuationGrant com step_index inválido ({grant.step_index!r})."
+            )
+        if not isinstance(grant.receipt_hash, str):
+            raise ActuationGateError("FAIL_CLOSED: ActuationGrant sem receipt_hash válido.")
+        normalized_hash = grant.receipt_hash.strip()
+        hex_body = (
+            normalized_hash[2:] if normalized_hash.startswith(("0x", "0X")) else normalized_hash
+        )
+        if not normalized_hash or (hex_body and set(hex_body) == {"0"}):
+            raise ActuationGateError(
+                f"FAIL_CLOSED: ActuationGrant com receipt_hash nulo ou vazio ({grant.receipt_hash!r})."
+            )
+        token_key = (grant.step_index, grant.action, normalized_hash)
+        if token_key in self._consumed_grants:
+            raise ActuationGateError(
+                "FAIL_CLOSED: ActuationGrant já foi consumido (token de uso único)."
+            )
+        self._consumed_grants.add(token_key)
+
     def authorize_barrier_json(self, payload: str | bytes | dict) -> dict:
         """Verifica um payload JSON de `BarrierQualification` e energiza os 33 drives via ponte nativa."""
         return self.authorize(payload)
@@ -620,7 +683,14 @@ class EtherCatHumanoidBody:
             )
         self._bridge.authorize_simulation()
 
-    def apply(self, telemetry: dict, action: str) -> dict:
+    def apply(
+        self,
+        telemetry: dict,
+        action: str,
+        *,
+        grant: ActuationGrant | None = None,
+    ) -> dict:
+        self._verify_actuation_grant(action, grant)
         action_str = (action or "").strip()
         if isinstance(self._bridge, _RustEtherCatBridge) and not action_str.startswith("{"):
             snapshot = self._bridge.snapshot()

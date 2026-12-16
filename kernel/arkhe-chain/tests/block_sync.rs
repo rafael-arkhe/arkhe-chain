@@ -813,6 +813,7 @@ async fn a_peer_behind_the_local_tip_does_not_seal_the_next_block() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     .unwrap();
@@ -1053,6 +1054,7 @@ async fn a_vote_refusal_does_not_let_another_accept_finish_the_pass() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -1143,6 +1145,7 @@ async fn a_vote_proposer_does_not_let_another_accept_finish_the_pass() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -1233,6 +1236,7 @@ async fn a_vote_signature_does_not_let_another_accept_finish_the_pass() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -1323,6 +1327,7 @@ async fn a_vote_round_does_not_let_another_accept_finish_the_pass() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -1413,6 +1418,7 @@ async fn a_vote_part_does_not_let_another_accept_finish_the_pass() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -1504,6 +1510,7 @@ async fn a_vote_chain_id_does_not_let_another_accept_finish_the_pass() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -1565,6 +1572,7 @@ async fn a_vote_genesis_does_not_let_another_accept_finish_the_pass() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -1633,6 +1641,7 @@ async fn an_outsider_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -1698,6 +1707,7 @@ async fn a_missing_body_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -1764,6 +1774,7 @@ async fn a_short_announced_tip_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -1832,6 +1843,7 @@ async fn a_malformed_body_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -2059,6 +2071,7 @@ async fn a_full_registry_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS + arkhe_chain::ATTEST_SIGNER_QUOTA as u64),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -2217,6 +2230,7 @@ async fn a_signer_over_quota_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS + 1),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -2487,6 +2501,7 @@ async fn a_consumed_approval_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -2676,6 +2691,7 @@ async fn a_shared_attest_signer_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -2856,6 +2872,7 @@ async fn a_failed_evaluation_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -3014,6 +3031,7 @@ async fn a_missing_evaluation_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -3172,6 +3190,7 @@ async fn a_wrong_artifact_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -3330,6 +3349,7 @@ async fn a_wrong_action_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -3488,6 +3508,7 @@ async fn a_wrong_policy_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -3619,6 +3640,7 @@ async fn a_request_execution_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -3728,6 +3750,7 @@ async fn a_unknown_approval_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -3850,6 +3873,7 @@ async fn a_ungranted_revocation_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -3975,6 +3999,7 @@ async fn a_replayed_attest_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -4095,6 +4120,7 @@ async fn a_closed_attest_window_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -4215,6 +4241,7 @@ async fn a_foreign_attest_domain_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -4335,6 +4362,7 @@ async fn a_bad_attest_version_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -4441,6 +4469,7 @@ async fn a_bad_account_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -4547,6 +4576,7 @@ async fn a_short_mldsa_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -4653,6 +4683,7 @@ async fn a_long_payload_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -4759,6 +4790,7 @@ async fn a_bad_verdict_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -4865,6 +4897,7 @@ async fn a_foreign_subject_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -4969,6 +5002,7 @@ async fn a_rejected_verdict_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -5078,6 +5112,7 @@ async fn a_short_balance_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -5182,6 +5217,7 @@ async fn a_self_transfer_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -5286,6 +5322,7 @@ async fn a_bad_nonce_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -5390,6 +5427,7 @@ async fn a_bad_sender_signature_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -5494,6 +5532,7 @@ async fn a_zero_timestamp_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -5598,6 +5637,7 @@ async fn a_state_mismatch_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -5702,6 +5742,7 @@ async fn a_parent_mismatch_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -5805,6 +5846,7 @@ async fn an_unknown_proposer_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -5908,6 +5950,7 @@ async fn a_bad_proposer_signature_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -5975,6 +6018,7 @@ async fn a_bad_body_hash_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -6048,6 +6092,7 @@ async fn a_different_genesis_does_not_let_another_peer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     {
@@ -6112,6 +6157,7 @@ async fn a_missed_peer_does_not_let_another_answer_seal() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     .unwrap();
@@ -6177,6 +6223,7 @@ async fn a_submitted_transaction_does_not_wait_on_a_silent_peer() {
         txs: Vec::new(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     .unwrap();
@@ -6257,6 +6304,7 @@ async fn a_seal_waits_until_a_named_peer_has_answered() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     .unwrap();
@@ -6332,6 +6380,7 @@ async fn a_refused_dial_keeps_the_operator_up_until_the_peer_answers() {
         txs: Vec::new(),
         seal_at: None,
         announce: None,
+        settlement: None,
     })
     .await
     .unwrap();
@@ -6409,6 +6458,7 @@ async fn a_sync_limit_keeps_the_operator_up_and_the_next_call_finishes() {
         txs: Vec::new(),
         seal_at: None,
         announce: None,
+        settlement: None,
     })
     .await
     .unwrap();
@@ -7020,6 +7070,7 @@ async fn the_operator_attests_the_synced_height_without_changing_the_tip() {
         txs: Vec::new(),
         seal_at: None,
         announce: None,
+        settlement: None,
     })
     .await
     .unwrap();
@@ -7067,6 +7118,7 @@ async fn a_sealed_block_is_synced_and_attested_by_the_named_peer() {
         txs: encode_tx_list(&[common::transfer(0, GENESIS_ACCOUNT, "bob", 25)]).unwrap(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     .unwrap();
@@ -7084,6 +7136,7 @@ async fn a_sealed_block_is_synced_and_attested_by_the_named_peer() {
         txs: Vec::new(),
         seal_at: None,
         announce: None,
+        settlement: None,
     })
     .await
     .unwrap();
@@ -7142,6 +7195,7 @@ async fn a_named_peer_submits_the_transaction_the_sealer_was_waiting_for() {
         txs: Vec::new(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     .unwrap();
@@ -7188,6 +7242,7 @@ async fn a_named_peer_submits_the_transaction_the_sealer_was_waiting_for() {
         txs: encode_tx_list(&[good]).unwrap(),
         seal_at: None,
         announce: None,
+        settlement: None,
     })
     .await
     .unwrap();
@@ -7241,6 +7296,7 @@ async fn a_second_submitted_transaction_seals_the_next_block() {
         txs: Vec::new(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     .unwrap();
@@ -7262,6 +7318,7 @@ async fn a_second_submitted_transaction_seals_the_next_block() {
         .unwrap(),
         seal_at: None,
         announce: None,
+        settlement: None,
     })
     .await
     .unwrap();
@@ -7316,6 +7373,7 @@ async fn a_later_catch_up_imports_the_block_sealed_after_startup() {
         txs: Vec::new(),
         seal_at: Some(TS),
         announce: None,
+        settlement: None,
     })
     .await
     .unwrap();
@@ -7333,6 +7391,7 @@ async fn a_later_catch_up_imports_the_block_sealed_after_startup() {
         txs: Vec::new(),
         seal_at: None,
         announce: None,
+        settlement: None,
     })
     .await
     .unwrap();
@@ -7397,6 +7456,7 @@ async fn a_peer_file_dials_the_address_written_by_announce() {
         txs: Vec::new(),
         seal_at: None,
         announce: Some(announce.clone()),
+        settlement: None,
     })
     .await
     .unwrap();
@@ -7425,6 +7485,7 @@ async fn a_peer_file_dials_the_address_written_by_announce() {
         txs: Vec::new(),
         seal_at: None,
         announce: None,
+        settlement: None,
     })
     .await
     .unwrap();
@@ -7458,6 +7519,7 @@ async fn the_process_status_counts_a_waiting_transaction() {
         txs,
         seal_at: None,
         announce: None,
+        settlement: None,
     })
     .await
     .unwrap();

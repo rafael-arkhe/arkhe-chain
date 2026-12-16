@@ -23,16 +23,18 @@ pub use barrier::{
     BarrierError, BarrierSupervisor, EtherCatPreemptionDriver, EtherCatPreemptionTransport,
     FailClosedDisconnectedTransport, FailClosedFsoePlcBridge, ReconciliationRecord,
     RedundantRingPreemptionTransport, SafeStopMode, WatchdogEscalationStage,
+    MAX_RECONCILIATION_LOG_CAPACITY,
 };
 pub use cia402::{Cia402State, OperationMode, RxPdo, TxPdo, RX_PDO_BYTES, TX_PDO_BYTES};
-pub use daemon::{DaemonConfig, DaemonError, EtherCatDaemonHandle};
+pub use daemon::{DaemonConfig, DaemonError, EtherCatDaemonHandle, MAX_IPC_COMMANDS_PER_TICK};
 pub use ipc::{
     AuthorizationRequest, AuthorizedStepRequest, IpcRequest, IpcResponse, PreemptionSummary,
     DEFAULT_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
 };
 pub use master::{
-    BusTelemetrySnapshot, EtherCatMaster, MasterError, NonBlockingBusMailbox,
-    EVIDENCE_RING_CAPACITY, MAX_JITTER_BUDGET_NS, NOMINAL_CYCLE_PERIOD_US,
+    BusTelemetrySnapshot, EtherCatMaster, MasterError, NonBlockingBusMailbox, RtTelemetryState,
+    EVIDENCE_RING_CAPACITY, MAX_JITTER_BUDGET_NS, MAX_TRANSPORT_KIND_BYTES,
+    NOMINAL_CYCLE_PERIOD_US,
 };
 #[cfg(any(test, feature = "dev-sim"))]
 pub use ring::InMemoryRedundantRing;
