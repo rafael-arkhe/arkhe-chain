@@ -463,16 +463,7 @@ pub enum DaemonError {
     },
     #[error("falha ao iniciar thread RT do daemon: {0}")]
     ThreadSpawn(std::io::Error),
-    #[error("falha ao configurar escalonamento SCHED_FIFO na thread '{thread}': {source}")]
-    RealtimeSchedulingFailed {
-        thread: String,
-        #[source]
-        source: std::io::Error,
-    },
 }
-
-/// Identificador canônico de transporte de hardware em anel duplo.
-pub const HARDWARE_TRANSPORT_KIND: &str = "ethercrab-dual-ring";
 
 /// Configuração operacional do `arkhe-ethercat-daemon`.
 #[derive(Debug, Clone)]
@@ -481,9 +472,6 @@ pub struct DaemonConfig {
     pub expected_peer_uid: Option<u32>,
     pub verifying_key: [u8; 32],
     pub watchdog_timeout_ms: u64,
-    pub watchdog_active_stop_ms: u64,
-    pub watchdog_guided_falling_ms: u64,
-    pub watchdog_de_energized_ms: u64,
     pub cycle_period_us: u64,
     pub pdu_timeout_us: u64,
     pub simulate: bool,
@@ -509,9 +497,6 @@ impl DaemonConfig {
             expected_peer_uid: None,
             verifying_key,
             watchdog_timeout_ms: 2_000,
-            watchdog_active_stop_ms: arkhe_safety_core::WATCHDOG_ACTIVE_STOP_MS,
-            watchdog_guided_falling_ms: arkhe_safety_core::WATCHDOG_GUIDED_FALLING_MS,
-            watchdog_de_energized_ms: arkhe_safety_core::WATCHDOG_DE_ENERGIZED_MS,
             cycle_period_us: NOMINAL_CYCLE_PERIOD_US,
             pdu_timeout_us: DEFAULT_PDU_TIMEOUT_US,
             simulate: false,
@@ -531,9 +516,6 @@ impl DaemonConfig {
             expected_peer_uid: None,
             verifying_key,
             watchdog_timeout_ms: 2_000,
-            watchdog_active_stop_ms: arkhe_safety_core::WATCHDOG_ACTIVE_STOP_MS,
-            watchdog_guided_falling_ms: arkhe_safety_core::WATCHDOG_GUIDED_FALLING_MS,
-            watchdog_de_energized_ms: arkhe_safety_core::WATCHDOG_DE_ENERGIZED_MS,
             cycle_period_us: NOMINAL_CYCLE_PERIOD_US,
             pdu_timeout_us: DEFAULT_PDU_TIMEOUT_US,
             simulate: true,
@@ -650,21 +632,6 @@ impl EtherCatDaemonHandle {
             );
             Self::spawn_with_master(config, master, governance_vk)
         }
-    }
-
-    /// Inicia o daemon com um transporte injetado e metadados explícitos (seam para testes).
-    #[cfg(any(test, feature = "dev-sim"))]
-    pub fn spawn_with_hardware_seam(
-        config: DaemonConfig,
-        ring: InMemoryRedundantRing,
-    ) -> Result<Self, DaemonError> {
-        if config.verifying_key == [0u8; 32] {
-            return Err(DaemonError::InvalidVerifyingKey);
-        }
-        let governance_vk = VerifyingKey::from_bytes(&config.verifying_key)
-            .map_err(|_| DaemonError::InvalidVerifyingKey)?;
-        let master = EtherCatMaster::with_transport_metadata(ring, HARDWARE_TRANSPORT_KIND, true);
-        Self::spawn_with_master(config, master, governance_vk)
     }
 
     fn spawn_with_master<T: DaemonTransportOps>(

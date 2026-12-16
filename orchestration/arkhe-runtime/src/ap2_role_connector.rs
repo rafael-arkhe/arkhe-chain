@@ -1222,8 +1222,7 @@ fn check_proxy_bearer(
     expected_token: &str,
     locale: arkhe_l10n::Locale,
 ) -> Result<(), HttpApiError> {
-    let expected = format!("Bearer {expected_token}");
-    if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(expected.as_str()) {
+    if !crate::http_auth::verify_bearer_token(headers, expected_token) {
         return Err(HttpApiError::new(
             StatusCode::UNAUTHORIZED,
             locale,
