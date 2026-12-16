@@ -568,9 +568,11 @@ pub trait SettlementRpc {
     fn settle(&self, request: &SettleRequest<'_>) -> Result<RpcOutcome, ChainError>;
 }
 
+#[cfg(any(test, feature = "test-stubs"))]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AbsentRpc;
 
+#[cfg(any(test, feature = "test-stubs"))]
 impl SettlementRpc for AbsentRpc {
     fn settle(&self, _request: &SettleRequest<'_>) -> Result<RpcOutcome, ChainError> {
         Err(ChainError::RpcAbsent)

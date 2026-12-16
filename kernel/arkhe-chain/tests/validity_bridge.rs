@@ -1,10 +1,38 @@
 mod common;
 
 use arkhe_chain::{
-    check_shape, AbsentRpc, ChainError, Groth16Verifier, RejectingVerifier, RpcOutcome,
-    SettleRequest, SettlementRpc, UndeployedVerifier, ValidityBridge, GENESIS_ACCOUNT,
-    GENESIS_SUPPLY,
+    check_shape, ChainError, Groth16Verifier, RejectingVerifier, RpcOutcome, SettleRequest,
+    SettlementRpc, ValidityBridge, GENESIS_ACCOUNT, GENESIS_SUPPLY,
 };
+#[cfg(feature = "test-stubs")]
+use arkhe_chain::{AbsentRpc, UndeployedVerifier};
+
+#[cfg(not(feature = "test-stubs"))]
+#[derive(Debug, Default, Clone, Copy)]
+struct UndeployedVerifier;
+
+#[cfg(not(feature = "test-stubs"))]
+impl Groth16Verifier for UndeployedVerifier {
+    fn verify(
+        &self,
+        _selector: [u8; 4],
+        _seal: &[u8],
+        _anchor: &[u8; 37],
+    ) -> Result<bool, ChainError> {
+        Err(ChainError::VerifierAbsent)
+    }
+}
+
+#[cfg(not(feature = "test-stubs"))]
+#[derive(Debug, Default, Clone, Copy)]
+struct AbsentRpc;
+
+#[cfg(not(feature = "test-stubs"))]
+impl SettlementRpc for AbsentRpc {
+    fn settle(&self, _request: &SettleRequest<'_>) -> Result<RpcOutcome, ChainError> {
+        Err(ChainError::RpcAbsent)
+    }
+}
 
 const TS: u64 = 1_700_000_000;
 
@@ -362,13 +390,11 @@ fn contract_evm_static_call_verifier_parity_and_auth_check() {
     );
 }
 
+type CapturedRequests = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
 fn spawn_scripted_jsonrpc_server(
     responses: Vec<(&'static str, String, std::time::Duration)>,
-) -> (
-    String,
-    std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
-    std::thread::JoinHandle<()>,
-) {
+) -> (String, CapturedRequests, std::thread::JoinHandle<()>) {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
