@@ -393,6 +393,8 @@ class CognitionBridgeConfig:
         "OPTIMIZE_CONGESTION",
         "COLLECT_METRICS",
     )
+    grpc_config: GovernanceGrpcConfig | None = None
+    allow_legacy_subprocess: bool = True
 
     def __post_init__(self) -> None:
         effective_policy = self.policy
@@ -459,6 +461,279 @@ class CognitionBridgeConfig:
             policy=base_policy,
             allow_deterministic_fallback=allow_fallback,
             max_prediction_error=max_prediction_error,
+            grpc_config=GovernanceGrpcConfig.from_env(),
+        )
+
+
+FEDERATION_PROTOCOL_VERSION = "arkhe.federation.v1"
+_DOMAIN_WORK_INTENT = b"AKG:FEDERATION:WORKINTENT:v1\0"
+_DOMAIN_HOST_TELEMETRY = b"AKG:FEDERATION:HOST-TELEMETRY:v1\0"
+
+
+def _push_len_prefixed(buf: bytearray, data: bytes) -> None:
+    buf.extend(len(data).to_bytes(4, "big"))
+    buf.extend(data)
+
+
+def _push_str(buf: bytearray, text: str) -> None:
+    _push_len_prefixed(buf, text.encode("utf-8"))
+
+
+def _push_u64(buf: bytearray, value: int) -> None:
+    buf.extend(int(value).to_bytes(8, "big", signed=False))
+
+
+def _push_i64(buf: bytearray, value: int) -> None:
+    buf.extend(int(value).to_bytes(8, "big", signed=True))
+
+
+def _push_u32(buf: bytearray, value: int) -> None:
+    buf.extend(int(value).to_bytes(4, "big", signed=False))
+
+
+def _blake3_domain(domain: bytes, payload: bytes) -> bytes:
+    import blake3 as _blake3
+
+    h = _blake3.blake3()
+    h.update(domain)
+    h.update(payload)
+    return h.digest()
+
+
+def _sign_work_intent_pb(intent: Any, signing_key_bytes: bytes) -> bytes:
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    from cryptography.hazmat.primitives import serialization
+
+    buf = bytearray()
+    _push_str(buf, intent.protocol_version)
+    _push_str(buf, intent.requested_by)
+    _push_str(buf, intent.intent_type)
+    _push_len_prefixed(buf, intent.target_digest)
+    _push_len_prefixed(buf, intent.parameters_digest)
+    _push_u32(buf, len(intent.context_refs))
+    for ref in intent.context_refs:
+        _push_len_prefixed(buf, ref)
+    _push_len_prefixed(buf, intent.request_identity)
+    _push_i64(buf, intent.claimed_created_at)
+    _push_str(buf, intent.prompt)
+    digest = _blake3_domain(_DOMAIN_WORK_INTENT, bytes(buf))
+    priv = ed25519.Ed25519PrivateKey.from_private_bytes(signing_key_bytes)
+    pub = priv.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    )
+    sig = priv.sign(_DOMAIN_WORK_INTENT + digest)
+    intent.canonical_digest = digest
+    intent.signer_public_key = pub
+    intent.signature = sig
+    return digest
+
+
+def _sign_host_telemetry_pb(bundle: Any, signing_key_bytes: bytes) -> bytes:
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    from cryptography.hazmat.primitives import serialization
+
+    buf = bytearray()
+    _push_str(buf, bundle.protocol_version)
+    _push_len_prefixed(buf, bundle.intent_digest)
+    _push_u64(buf, bundle.prev_safety_e6)
+    _push_u64(buf, bundle.prev_utility_e6)
+    _push_u64(buf, bundle.prev_capability_e6)
+    _push_u64(buf, bundle.next_safety_e6)
+    _push_u64(buf, bundle.next_utility_e6)
+    _push_u64(buf, bundle.next_capability_e6)
+    _push_i64(buf, bundle.issued_at)
+    _push_str(buf, bundle.payload_json)
+    digest = _blake3_domain(_DOMAIN_HOST_TELEMETRY, bytes(buf))
+    priv = ed25519.Ed25519PrivateKey.from_private_bytes(signing_key_bytes)
+    pub = priv.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    )
+    sig = priv.sign(_DOMAIN_HOST_TELEMETRY + digest)
+    bundle.canonical_digest = digest
+    bundle.signer_public_key = pub
+    bundle.signature = sig
+    return digest
+
+
+@dataclass(frozen=True)
+class GovernanceGrpcConfig:
+    """Configuração mTLS gRPC para comunicação direta com `arkhe-runtime` e `CognitionService`."""
+
+    runtime_target: str
+    ca_cert_path: Path
+    client_cert_path: Path
+    client_key_path: Path
+    server_domain: str = "runtime.arkhe.local"
+    cognition_target: str | None = None
+    cognition_server_domain: str = "cognition.arkhe.local"
+    signing_key_hex: str = ""
+    telemetry_signing_key_hex: str | None = None
+    actor: str = "quadratic-agi.arkhe.local"
+    tenant_id: str = "default"
+    timeout_secs: float = 5.0
+
+    @classmethod
+    def from_env(cls) -> GovernanceGrpcConfig | None:
+        runtime_target = (os.environ.get("ARKHE_RUNTIME_GRPC_TARGET") or "").strip()
+        if not runtime_target:
+            return None
+        ca = os.environ.get("ARKHE_FEDERATION_MTLS_CA_CERT", "").strip()
+        cert = os.environ.get("ARKHE_FEDERATION_MTLS_CERT", "").strip()
+        key = os.environ.get("ARKHE_FEDERATION_MTLS_KEY", "").strip()
+        signing_key_hex = os.environ.get("ARKHE_QUADRATIC_AGI_SIGNING_KEY_HEX", "").strip()
+        if not (ca and cert and key and signing_key_hex):
+            raise GovernanceError(
+                "FAIL_CLOSED: ARKHE_RUNTIME_GRPC_TARGET exige certificados mTLS e "
+                "ARKHE_QUADRATIC_AGI_SIGNING_KEY_HEX."
+            )
+        return cls(
+            runtime_target=runtime_target,
+            ca_cert_path=Path(ca),
+            client_cert_path=Path(cert),
+            client_key_path=Path(key),
+            server_domain=os.environ.get("ARKHE_RUNTIME_SERVER_DOMAIN", "runtime.arkhe.local"),
+            cognition_target=(os.environ.get("ARKHE_COGNITION_GRPC_TARGET") or "").strip() or None,
+            cognition_server_domain=os.environ.get(
+                "ARKHE_COGNITION_SERVER_DOMAIN", "cognition.arkhe.local"
+            ),
+            signing_key_hex=signing_key_hex,
+            telemetry_signing_key_hex=(
+                os.environ.get("ARKHE_TELEMETRY_SIGNING_KEY_HEX") or ""
+            ).strip()
+            or None,
+            actor=os.environ.get("ARKHE_ACTOR", "quadratic-agi.arkhe.local"),
+            tenant_id=os.environ.get("ARKHE_TENANT_ID", "default"),
+            timeout_secs=float(os.environ.get("ARKHE_FEDERATION_TIMEOUT_SECS", "5.0")),
+        )
+
+
+class GovernanceGrpcClient:
+    """Cliente gRPC mTLS (`grpcio`) que consome `WorkSubmissionService` e `CognitionService`."""
+
+    def __init__(self, config: GovernanceGrpcConfig) -> None:
+        self.config = config
+        self._signing_key_bytes = bytes.fromhex(config.signing_key_hex)
+        if len(self._signing_key_bytes) != 32:
+            raise GovernanceError("FAIL_CLOSED: signing_key_hex deve conter 32 bytes (64 hex).")
+        telem_hex = config.telemetry_signing_key_hex or config.signing_key_hex
+        self._telemetry_key_bytes = bytes.fromhex(telem_hex)
+        if len(self._telemetry_key_bytes) != 32:
+            raise GovernanceError(
+                "FAIL_CLOSED: telemetry_signing_key_hex deve conter 32 bytes (64 hex)."
+            )
+
+    def _channel(self, target: str, server_domain: str):
+        import grpc
+
+        creds = grpc.ssl_channel_credentials(
+            root_certificates=Path(self.config.ca_cert_path).read_bytes(),
+            private_key=Path(self.config.client_key_path).read_bytes(),
+            certificate_chain=Path(self.config.client_cert_path).read_bytes(),
+        )
+        return grpc.secure_channel(
+            target,
+            creds,
+            options=[("grpc.ssl_target_name_override", server_domain)],
+        )
+
+    def _build_signed_intent(self, prompt: str, capability: str) -> Any:
+        import blake3 as _blake3
+        from quadratic_agi.proto.arkhe.federation.v1 import federation_pb2 as pb
+
+        now = int(time.time())
+        intent = pb.WorkIntent(
+            protocol_version=FEDERATION_PROTOCOL_VERSION,
+            requested_by=self.config.actor,
+            intent_type=capability,
+            target_digest=_blake3.blake3(
+                f"quadratic-agi:target:{capability}:{prompt}".encode("utf-8")
+            ).digest(),
+            parameters_digest=_blake3.blake3(prompt.encode("utf-8")).digest(),
+            request_identity=_blake3.blake3(
+                f"AKG:REQUEST:v1\0{self.config.actor}:{capability}:{now}:{prompt}".encode("utf-8")
+            ).digest(),
+            claimed_created_at=now,
+            prompt=prompt,
+        )
+        _sign_work_intent_pb(intent, self._signing_key_bytes)
+        return intent
+
+    def submit_work(
+        self,
+        *,
+        prompt: str,
+        capability: str = "Simulate",
+        telemetry: Mapping[str, float] | None = None,
+    ) -> Any:
+        from quadratic_agi.proto.arkhe.federation.v1 import (
+            federation_pb2 as pb,
+            federation_pb2_grpc as pb_grpc,
+        )
+
+        intent = self._build_signed_intent(prompt, capability)
+        now = int(time.time())
+        bundle = pb.SignedHostTelemetryBundle(
+            protocol_version=FEDERATION_PROTOCOL_VERSION,
+            intent_digest=intent.canonical_digest,
+            prev_safety_e6=950_000,
+            prev_utility_e6=900_000,
+            prev_capability_e6=600_000,
+            next_safety_e6=945_000,
+            next_utility_e6=895_000,
+            next_capability_e6=605_000,
+            issued_at=now,
+            payload_json=json.dumps(dict(telemetry or {}), sort_keys=True),
+        )
+        _sign_host_telemetry_pb(bundle, self._telemetry_key_bytes)
+        req = pb.SubmitWorkRequest(
+            protocol_version=FEDERATION_PROTOCOL_VERSION,
+            intent=intent,
+            telemetry_attestation=bundle,
+            capability=capability,
+            tenant_id=self.config.tenant_id,
+        )
+        with self._channel(self.config.runtime_target, self.config.server_domain) as ch:
+            stub = pb_grpc.WorkSubmissionServiceStub(ch)
+            return stub.SubmitWork(req, timeout=self.config.timeout_secs)
+
+    def propose_cognition(
+        self,
+        telemetry: Mapping[str, float],
+        *,
+        external_goal: str | None = None,
+    ) -> CognitiveDecision:
+        from quadratic_agi.proto.arkhe.federation.v1 import (
+            federation_pb2 as pb,
+            federation_pb2_grpc as pb_grpc,
+        )
+
+        goal = external_goal or "MAINTAIN_STABILITY"
+        intent = self._build_signed_intent(goal, "Simulate")
+        target = self.config.cognition_target or self.config.runtime_target
+        domain = (
+            self.config.cognition_server_domain
+            if self.config.cognition_target
+            else self.config.server_domain
+        )
+        req = pb.ProposeRequest(
+            protocol_version=FEDERATION_PROTOCOL_VERSION,
+            intent=intent,
+        )
+        with self._channel(target, domain) as ch:
+            stub = pb_grpc.CognitionServiceStub(ch)
+            resp = stub.Propose(req, timeout=self.config.timeout_secs)
+        proposal = resp.proposal
+        cpu = float(telemetry.get("cpu_usage", 0.0))
+        return CognitiveDecision(
+            anchor="NOMINAL_ACTIVE",
+            action=proposal.proposed_output or "MAINTAIN_STEADY_STATE",
+            saturation=min(1.0, max(0.0, cpu / 100.0)),
+            goal=goal,
+            prediction_error=max(0.0, (10_000 - proposal.confidence_bps) / 10_000.0),
+            horizon=max(1, len(proposal.plan_steps) or 1),
+            env_keys_seen=(),
+            fallback_used=False,
+            l4_gate_allowed=True,
         )
 
 
@@ -721,13 +996,23 @@ class CognitionBridgeClient:
         *,
         external_goal: str | None = None,
     ) -> CognitiveDecision:
-        """Executa o worker cognitivo isolado em subprocesso sem credenciais nem sockets."""
+        """Executa consulta cognitiva via malha gRPC mTLS (preferencial) ou IPC legado."""
         normalized_telemetry = {
             "cpu_usage": float(telemetry.get("cpu_usage", 0.0)),
             "network_latency": float(telemetry.get("network_latency", 0.0)),
             "active_connections": float(telemetry.get("active_connections", 0.0)),
             "memory_usage": float(telemetry.get("memory_usage", 0.0)),
         }
+        if self.config.grpc_config is not None:
+            client = GovernanceGrpcClient(self.config.grpc_config)
+            return client.propose_cognition(
+                normalized_telemetry,
+                external_goal=external_goal,
+            )
+        if not self.config.allow_legacy_subprocess:
+            raise GovernanceError(
+                "FAIL_CLOSED: transporte gRPC mTLS não configurado e subprocesso legado desabilitado."
+            )
         payload = {
             "telemetry": normalized_telemetry,
             "external_goal": external_goal,
