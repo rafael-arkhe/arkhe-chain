@@ -139,4 +139,42 @@ describe('MatrixTabComponent', () => {
       'polite'
     );
   });
+
+  it('renders Report JSON and Report CSV export buttons, emits events, and disables them when report is null', () => {
+    const fixture = TestBed.createComponent(MatrixTabComponent);
+    fixture.componentRef.setInput('verificationReport', sampleReport);
+    fixture.componentRef.setInput('filteredChecks', [sampleCheck]);
+    fixture.componentRef.setInput('matrixFilter', 'all');
+    fixture.componentRef.setInput('matrixSearchQuery', '');
+    fixture.componentRef.setInput('passCount', 0);
+    fixture.componentRef.setInput('failCount', 1);
+    fixture.componentRef.setInput('warnCount', 0);
+    fixture.componentRef.setInput('selectedCheck', null);
+    fixture.componentRef.setInput('appVersion', '24');
+    fixture.componentRef.setInput('releaseDate', '1 nov 2026');
+    fixture.detectChanges();
+
+    const jsonSpy = vi.fn();
+    const csvSpy = vi.fn();
+    fixture.componentInstance.exportReportJson.subscribe(jsonSpy);
+    fixture.componentInstance.exportReportCsv.subscribe(csvSpy);
+
+    const el = fixture.nativeElement as HTMLElement;
+    const jsonBtn = el.querySelector('[data-testid="matrix-export-report-json-btn"]') as HTMLButtonElement;
+    const csvBtn = el.querySelector('[data-testid="matrix-export-report-csv-btn"]') as HTMLButtonElement;
+    expect(jsonBtn).toBeTruthy();
+    expect(csvBtn).toBeTruthy();
+    expect(jsonBtn.disabled).toBe(false);
+    expect(csvBtn.disabled).toBe(false);
+
+    jsonBtn.click();
+    csvBtn.click();
+    expect(jsonSpy).toHaveBeenCalledTimes(1);
+    expect(csvSpy).toHaveBeenCalledTimes(1);
+
+    fixture.componentRef.setInput('verificationReport', null);
+    fixture.detectChanges();
+    expect(jsonBtn.disabled).toBe(true);
+    expect(csvBtn.disabled).toBe(true);
+  });
 });

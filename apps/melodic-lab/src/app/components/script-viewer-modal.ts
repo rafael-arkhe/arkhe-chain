@@ -194,6 +194,7 @@ export class ScriptViewerModal {
   async loadScript(): Promise<void> {
     this.loadState.set('loading');
     this.loadError.set(null);
+    this.errorMessage.set(null);
     this.highlightedLine.set(null);
     this.activeFunction.set(null);
     try {
@@ -207,7 +208,9 @@ export class ScriptViewerModal {
       this.pythonCode.set('');
       this.scriptContent.set('');
       this.loadState.set('error');
-      this.loadError.set('Não foi possível carregar o script. Verifique o servidor e tente novamente.');
+      const msg = 'Não foi possível carregar o script. Verifique o servidor e tente novamente.';
+      this.loadError.set(msg);
+      this.errorMessage.set(msg);
     }
   }
 
