@@ -11,7 +11,9 @@ Substitui a dependência arquivada `agi-core` por:
 from __future__ import annotations
 
 import atexit
+import base64
 import copy
+import hashlib
 import hmac
 import inspect
 import json
@@ -22,6 +24,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -928,4 +933,269 @@ class CognitionBridgeClient:
             lease_id=lease_id,
             ledger_entry_hash=ledger_entry_hash,
             policy_digest=policy_digest,
+        )
+
+
+RUNTIME_TOKEN_AUDIENCE = "arkhe-runtime"
+RUNTIME_DEFAULT_ISSUER = "quadratic-agi"
+RUNTIME_DEFAULT_SCOPE = "work:submit evidence:read"
+DEFAULT_DELEGATED_TOKEN_TTL_SECS = 60
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(encoded: str) -> bytes:
+    pad = "=" * (-len(encoded) % 4)
+    return base64.urlsafe_b64decode(encoded + pad)
+
+
+def sign_delegated_runtime_token(
+    *,
+    tenant_id: str,
+    signing_key: bytes,
+    issuer: str = RUNTIME_DEFAULT_ISSUER,
+    scope: str = RUNTIME_DEFAULT_SCOPE,
+    ttl_secs: int = DEFAULT_DELEGATED_TOKEN_TTL_SECS,
+    now_unix: int | None = None,
+) -> str:
+    """Assina um token delegado `v1.<b64>.<sig>` com HMAC-SHA256 compatível com `arkhe-runtime`."""
+    if not signing_key or not signing_key.strip():
+        raise GovernanceError("FAIL_CLOSED: chave de delegação HMAC-SHA256 vazia.")
+    actor = tenant_id.strip()
+    if not actor:
+        raise GovernanceError("FAIL_CLOSED: tenant_id/actor vazio para token delegado.")
+    if ttl_secs <= 0:
+        raise GovernanceError("FAIL_CLOSED: ttl_secs deve ser positivo.")
+    now = int(time.time()) if now_unix is None else int(now_unix)
+    claims = {
+        "tenant_id": actor,
+        "iss": issuer,
+        "aud": RUNTIME_TOKEN_AUDIENCE,
+        "scope": scope,
+        "iat": now,
+        "exp": now + ttl_secs,
+        "jti": str(uuid.uuid4()),
+    }
+    payload_b64 = _b64url_encode(
+        json.dumps(claims, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    )
+    signing_input = f"v1.{payload_b64}"
+    sig = hmac.new(signing_key, signing_input.encode("ascii"), hashlib.sha256).digest()
+    return f"{signing_input}.{_b64url_encode(sig)}"
+
+
+def verify_delegated_runtime_token(
+    token: str,
+    signing_key: bytes,
+    *,
+    now_unix: int | None = None,
+) -> dict[str, Any]:
+    """Verifica assinatura HMAC-SHA256, audiência e expiração de um token delegado `v1.<b64>.<sig>`."""
+    if not signing_key:
+        raise GovernanceError("FAIL_CLOSED: chave de delegação não configurada.")
+    parts = token.strip().split(".")
+    if len(parts) != 3 or parts[0] != "v1" or not parts[1] or not parts[2]:
+        raise GovernanceError("FAIL_CLOSED: formato de token delegado inválido.")
+    signing_input = f"v1.{parts[1]}"
+    expected_sig = hmac.new(signing_key, signing_input.encode("ascii"), hashlib.sha256).digest()
+    try:
+        provided_sig = _b64url_decode(parts[2])
+    except Exception as exc:
+        raise GovernanceError("FAIL_CLOSED: assinatura base64 inválida.") from exc
+    if not hmac.compare_digest(expected_sig, provided_sig):
+        raise GovernanceError("FAIL_CLOSED: assinatura HMAC-SHA256 inválida.")
+    try:
+        claims = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
+    except Exception as exc:
+        raise GovernanceError("FAIL_CLOSED: claims JSON inválidos.") from exc
+    if not isinstance(claims, dict):
+        raise GovernanceError("FAIL_CLOSED: claims inválidos.")
+    now = int(time.time()) if now_unix is None else int(now_unix)
+    tenant = str(claims.get("tenant_id", "")).strip()
+    aud = claims.get("aud")
+    iat = claims.get("iat")
+    exp = claims.get("exp")
+    if (
+        not tenant
+        or aud != RUNTIME_TOKEN_AUDIENCE
+        or not isinstance(iat, int)
+        or not isinstance(exp, int)
+        or exp <= now
+        or exp <= iat
+    ):
+        raise GovernanceError("FAIL_CLOSED: token delegado expirado ou com claims inválidos.")
+    return claims
+
+
+@runtime_checkable
+class RuntimeBridge(Protocol):
+    """Contrato de transporte fail-closed para submeter trabalho e handoffs ao `arkhe-runtime`."""
+
+    def submit_work(
+        self,
+        telemetry: Mapping[str, float],
+        *,
+        external_goal: str | None = None,
+        capability: str = "simulate",
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        """Submete um `ProposedWork` a `POST /v1/work`."""
+        ...
+
+    def submit_cognition_handoff(
+        self,
+        worker_record: Mapping[str, Any],
+        *,
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        """Submete um `WorkerExecutionRecord` a `POST /v1/cognition/handoff`."""
+        ...
+
+
+class HttpRuntimeBridge:
+    """Adaptador HTTP fail-closed apontando para `/v1/work` e `/v1/cognition/handoff` do `arkhe-runtime`."""
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        delegation_key: bytes | str | None = None,
+        static_dev_token: str | None = None,
+        actor: str = "quadratic-agi",
+        timeout_secs: float = 10.0,
+    ) -> None:
+        cleaned = base_url.strip().rstrip("/")
+        if not cleaned or not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+            raise GovernanceError("FAIL_CLOSED: base_url do arkhe-runtime inválida ou vazia.")
+        self.base_url = cleaned
+        if isinstance(delegation_key, str):
+            delegation_bytes = delegation_key.strip().encode("utf-8")
+        elif delegation_key is not None:
+            delegation_bytes = bytes(delegation_key)
+        else:
+            delegation_bytes = b""
+        self._delegation_key = delegation_bytes if delegation_bytes else None
+        self._static_dev_token = (
+            static_dev_token.strip() if static_dev_token and static_dev_token.strip() else None
+        )
+        self.actor = actor.strip() or "quadratic-agi"
+        self.timeout_secs = float(timeout_secs)
+
+    def _authorization_header(self, actor: str) -> str:
+        if self._delegation_key is not None:
+            token = sign_delegated_runtime_token(
+                tenant_id=actor,
+                signing_key=self._delegation_key,
+            )
+            return f"Bearer {token}"
+        if self._static_dev_token is not None:
+            return f"Bearer {self._static_dev_token}"
+        raise GovernanceError(
+            "FAIL_CLOSED: nenhuma credencial configurada (ARKHE_RUNTIME_DELEGATION_KEY requerida)."
+        )
+
+    def _post_json(self, path: str, body: Mapping[str, Any], *, actor: str) -> dict[str, Any]:
+        url = f"{self.base_url}{path}"
+        data = json.dumps(body, sort_keys=True).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=data,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Authorization": self._authorization_header(actor),
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_secs) as resp:
+                status = getattr(resp, "status", 200)
+                raw = resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+            raise GovernanceError(
+                f"FAIL_CLOSED: arkhe-runtime retornou HTTP {exc.code} em {path}: {detail}"
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise GovernanceError(
+                f"FAIL_CLOSED: arkhe-runtime indisponível em {url}: {exc}"
+            ) from exc
+        if status < 200 or status >= 300:
+            raise GovernanceError(f"FAIL_CLOSED: arkhe-runtime retornou HTTP {status} em {path}")
+        try:
+            parsed = json.loads(raw)
+        except Exception as exc:
+            raise GovernanceError(
+                f"FAIL_CLOSED: resposta JSON inválida do arkhe-runtime em {path}: {exc}"
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise GovernanceError(
+                f"FAIL_CLOSED: resposta do arkhe-runtime em {path} não é objeto JSON."
+            )
+        return parsed
+
+    @staticmethod
+    def _blake3_bytes(domain: bytes, payload: bytes) -> list[int]:
+        return list(blake3.blake3(domain + payload).digest())
+
+    def submit_work(
+        self,
+        telemetry: Mapping[str, float],
+        *,
+        external_goal: str | None = None,
+        capability: str = "simulate",
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        effective_actor = (actor or self.actor).strip() or self.actor
+        now = int(time.time())
+        prompt = external_goal or f"governance:{effective_actor}"
+        target = self._blake3_bytes(b"AKG:CLIENT:TARGET:v1\0", f"{capability}|default".encode())
+        params_digest = self._blake3_bytes(b"AKG:CLIENT:PARAMS:v1\0", prompt.encode("utf-8"))
+        req_id = self._blake3_bytes(
+            b"AKG:REQUEST:v1\0",
+            f"{effective_actor}|{capability}|{prompt}|{now}".encode(),
+        )
+        intent_type_map = {
+            "publish": "Publish",
+            "simulate": "Simulate",
+            "query": "QueryKnowledgeBase",
+            "triage": "TriageReport",
+            "implement": "Implement",
+            "release_software": "ReleaseSoftware",
+        }
+        intent_type = intent_type_map.get(capability.strip().lower(), "Simulate")
+        payload = {
+            "intent": {
+                "requested_by": effective_actor,
+                "intent_type": intent_type,
+                "target": target,
+                "parameters_digest": params_digest,
+                "context": [],
+                "context_refs": [],
+                "request_identity": req_id,
+                "claimed_created_at": now,
+            },
+            "telemetry": {
+                "cpu_usage": float(telemetry.get("cpu_usage", 25.0)),
+                "network_latency": float(telemetry.get("network_latency", 15.0)),
+                "active_connections": float(telemetry.get("active_connections", 1.0)),
+                "memory_usage": float(telemetry.get("memory_usage", 30.0)),
+                "external_goal": prompt,
+            },
+        }
+        return self._post_json("/v1/work", payload, actor=effective_actor)
+
+    def submit_cognition_handoff(
+        self,
+        worker_record: Mapping[str, Any],
+        *,
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        effective_actor = (actor or self.actor).strip() or self.actor
+        return self._post_json(
+            "/v1/cognition/handoff",
+            {"worker_record": dict(worker_record)},
+            actor=effective_actor,
         )
