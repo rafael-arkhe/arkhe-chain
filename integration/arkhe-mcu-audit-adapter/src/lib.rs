@@ -171,6 +171,7 @@ impl McuContainmentAuditSink {
     }
 
     /// Enfileiramento não bloqueante pela ponte do host (`try_send` nunca aguarda nem bloqueia laços de 1 kHz).
+    #[allow(clippy::result_large_err)]
     pub fn try_enqueue(
         &self,
         signed_frame: SignedContainmentEventFrame,
