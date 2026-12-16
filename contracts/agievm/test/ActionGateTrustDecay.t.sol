@@ -411,7 +411,7 @@ contract ActionGateTrustDecayTest is Test {
     }
 
     /// 8. Chamadores sem atestação on-chain falham fechado em todos os pontos de entrada de execução
-    ///    (`executeAction` 9-arg e ambas sobrecargas de `executeHighValueAction`).
+    ///    (`executeAction` 9-arg e `executeRequestV2` com `CAP_PROOF_ENVELOPE` e `CAP_DUAL_FACTOR_BN254_TEE`).
     function test_unattested_caller_fails_closed_across_all_execution_entry_points() public {
         gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
 
@@ -445,45 +445,44 @@ contract ActionGateTrustDecayTest is Test {
             assertEq(gate.lastNonce(signerKey), 0);
         }
 
-        // 8b. executeHighValueAction(HighValueActionRequest) sem atestação on-chain
+        // 8b. executeRequestV2 (CAP_PROOF_ENVELOPE) sem atestação on-chain
         {
             bytes32 propHvReq = keccak256("prop-unattested-hv-req");
-            bytes memory sigHvReq = _signAction(propHvReq, MODEL_ID, 1);
-            bytes32[] memory emptyInputs = new bytes32[](0);
-            ActionGate.GateResult memory resHvReq = gate.executeHighValueAction(
-                ActionGate.HighValueActionRequest({
-                    proposalHash: propHvReq,
-                    modelId: MODEL_ID,
-                    nonce: 1,
-                    prompt: PROMPT,
-                    signature: sigHvReq,
-                    pubkey: signerPubkey,
-                    signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
-                    proofSchemeId: ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
-                    proofEnvelope: "",
-                    proofPublicInputs: emptyInputs,
-                    teeAttestation: ""
-                })
-            );
+            ActionGate.ActionRequestV2 memory reqEnv;
+            reqEnv.proposalHash = propHvReq;
+            reqEnv.modelId = MODEL_ID;
+            reqEnv.nonce = 1;
+            reqEnv.prompt = PROMPT;
+            reqEnv.pubkey = signerPubkey;
+            reqEnv.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+            reqEnv.capabilityFlags = gate.CAP_PROOF_ENVELOPE();
+            reqEnv.proofSchemeId = ReasonCodes.PROOF_SCHEME_BN254_GROTH16;
+            bytes32 digestEnv = gate.computeRequestV2MessageHash(reqEnv);
+            (uint8 ve, bytes32 re, bytes32 se) = vm.sign(SIGNER_PK, digestEnv);
+            reqEnv.signature = abi.encodePacked(re, se, ve);
+
+            ActionGate.GateResult memory resHvReq = gate.executeRequestV2(reqEnv);
             assertFalse(resHvReq.approved);
             assertEq(resHvReq.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
             assertEq(gate.lastNonce(signerKey), 0);
         }
 
-        // 8c. executeHighValueAction(DualFactorProof) sem atestação on-chain
+        // 8c. executeRequestV2 (CAP_DUAL_FACTOR_BN254_TEE) sem atestação on-chain
         {
             bytes32 propHvDf = keccak256("prop-unattested-hv-df");
-            bytes memory sigHvDf = _signAction(propHvDf, MODEL_ID, 1);
-            ActionGate.DualFactorProof memory emptyDf = ActionGate.DualFactorProof({
-                a: [uint256(0), uint256(0)],
-                b: [[uint256(0), uint256(0)], [uint256(0), uint256(0)]],
-                c: [uint256(0), uint256(0)],
-                publicInputs: [uint256(0), uint256(0)],
-                teeAttestation: ""
-            });
-            ActionGate.GateResult memory resHvDf = gate.executeHighValueAction(
-                propHvDf, MODEL_ID, 1, PROMPT, sigHvDf, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1, emptyDf
-            );
+            ActionGate.ActionRequestV2 memory reqDf;
+            reqDf.proposalHash = propHvDf;
+            reqDf.modelId = MODEL_ID;
+            reqDf.nonce = 1;
+            reqDf.prompt = PROMPT;
+            reqDf.pubkey = signerPubkey;
+            reqDf.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+            reqDf.capabilityFlags = gate.CAP_DUAL_FACTOR_BN254_TEE();
+            bytes32 digestDf = gate.computeRequestV2MessageHash(reqDf);
+            (uint8 vd, bytes32 rd, bytes32 sd) = vm.sign(SIGNER_PK, digestDf);
+            reqDf.signature = abi.encodePacked(rd, sd, vd);
+
+            ActionGate.GateResult memory resHvDf = gate.executeRequestV2(reqDf);
             assertFalse(resHvDf.approved);
             assertEq(resHvDf.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
             assertEq(gate.lastNonce(signerKey), 0);

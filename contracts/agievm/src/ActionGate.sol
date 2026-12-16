@@ -45,20 +45,6 @@ contract ActionGate {
         bytes reply;
     }
 
-    struct HighValueActionRequest {
-        bytes32 proposalHash;
-        bytes32 modelId;
-        uint256 nonce;
-        bytes prompt;
-        bytes signature;
-        bytes pubkey;
-        bytes32 signatureScheme;
-        bytes32 proofSchemeId;
-        bytes proofEnvelope;
-        bytes32[] proofPublicInputs;
-        bytes teeAttestation;
-    }
-
     struct DualFactorProof {
         uint256[2] a;
         uint256[2][2] b;
@@ -704,118 +690,6 @@ contract ActionGate {
             replyHash: replyHash,
             reply: answer.reply
         });
-    }
-
-    /// @notice Executa uma ação de alto valor exigindo simultaneamente prova ZK/PQ válida via
-    ///         `IProofSchemeVerifier` e co-atestação TEE WAVS/SGX via `ITeeAttestationVerifier`.
-    /// @dev Falha fechado se o esquema estiver depreciado, revogado, expirado (`block.timestamp >= sunsetTimestamp`),
-    ///      desconhecido, ou se faltar/falhar a prova ZK ou a co-atestação TEE.
-    function executeHighValueAction(HighValueActionRequest calldata req) external returns (GateResult memory result) {
-        bytes32 messageHash = computeMessageHash(req.proposalHash, req.modelId, req.nonce, req.prompt);
-        PreflightRequest memory preflight;
-        preflight.proposalHash = req.proposalHash;
-        preflight.modelId = req.modelId;
-        preflight.nonce = req.nonce;
-        preflight.messageHash = messageHash;
-        preflight.signatureScheme = req.signatureScheme;
-        preflight.hasDualFactor = true;
-
-        (bool ok, bytes32 reasonCode, bytes32 signerKey, address modelAddr) =
-            _preflightAndResolve(preflight, req.signature, req.pubkey);
-        if (!ok) {
-            return _rejected(reasonCode);
-        }
-
-        {
-            bytes32 boundScheme = modelRegistry.modelProofScheme(req.modelId);
-            if (boundScheme != bytes32(0) && boundScheme != req.proofSchemeId) {
-                return _rejected(ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
-            }
-            (bool schemeActive, bytes32 schemeReason,) = modelRegistry.evaluateProofScheme(req.proofSchemeId);
-            if (!schemeActive) {
-                return _rejected(schemeReason);
-            }
-        }
-
-        if (address(proofSchemeRouter) == address(0)) {
-            return _rejected(ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
-        }
-        if (req.teeAttestation.length == 0) {
-            return _rejected(ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
-        }
-        if (address(teeAttestationVerifier) == address(0)) {
-            return _rejected(ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
-        }
-
-        {
-            (bool proofOk, bytes32 proofReason) =
-                proofSchemeRouter.verifyProofEnvelope(req.proofSchemeId, req.proofEnvelope, req.proofPublicInputs);
-            if (!proofOk) {
-                return _rejected(proofReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_PROOF : proofReason);
-            }
-        }
-
-        bytes32 proofDigest = keccak256(req.proofEnvelope);
-        {
-            (bool teeOk, bytes32 teeReason) = teeAttestationVerifier.verifyTeeAttestation(
-                req.proofSchemeId, messageHash, proofDigest, req.teeAttestation
-            );
-            if (!teeOk) {
-                return _rejected(teeReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION : teeReason);
-            }
-        }
-
-        result = _executeAndAnchor(
-            signerKey,
-            modelAddr,
-            req.proposalHash,
-            req.modelId,
-            req.nonce,
-            req.prompt,
-            req.signatureScheme,
-            abi.encode(req.proofSchemeId, proofDigest)
-        );
-
-        // forge-lint: disable-next-line(reentrancy-events)
-        emit HighValueActionVerified(result.receiptHash, req.modelId, req.proofSchemeId, proofDigest);
-
-        return result;
-    }
-
-    /// @notice Executa uma ação de alto valor com prova duplo fator BN254 Groth16 + TEE WAVS/SGX.
-    function executeHighValueAction(
-        bytes32 proposalHash,
-        bytes32 modelId,
-        uint256 nonce,
-        bytes calldata prompt,
-        bytes calldata signature,
-        bytes calldata pubkey,
-        bytes32 signatureScheme,
-        DualFactorProof calldata dualFactor
-    ) external returns (GateResult memory result) {
-        bytes32 messageHash = computeMessageHash(proposalHash, modelId, nonce, prompt);
-        PreflightRequest memory preflight;
-        preflight.proposalHash = proposalHash;
-        preflight.modelId = modelId;
-        preflight.nonce = nonce;
-        preflight.messageHash = messageHash;
-        preflight.signatureScheme = signatureScheme;
-        preflight.hasDualFactor = true;
-
-        (bool ok, bytes32 reasonCode, bytes32 signerKey, address modelAddr) =
-            _preflightAndResolve(preflight, signature, pubkey);
-        if (!ok) {
-            return _rejected(reasonCode);
-        }
-
-        {
-            (bool dfOk, bytes32 dfReason) = _verifyDualFactor(messageHash, modelId, dualFactor);
-            if (!dfOk) {
-                return _rejected(dfReason);
-            }
-        }
-
-        return _executeAndAnchor(signerKey, modelAddr, proposalHash, modelId, nonce, prompt, signatureScheme, "");
     }
 
     function _verifyProofEnvelopeCapability(ActionRequestV2 memory req, bytes32 messageHash)
