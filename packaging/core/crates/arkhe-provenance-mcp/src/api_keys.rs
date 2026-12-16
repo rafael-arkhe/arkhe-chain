@@ -29,7 +29,12 @@ use tokio::task::JoinHandle;
 
 const DEFAULT_GRACE_SECONDS: i64 = 900;
 const MAX_GRACE_SECONDS: i64 = 86_400;
-const ALLOWED_SCOPES: &[&str] = &["verify:read", "billing:read", "keys:manage"];
+const ALLOWED_SCOPES: &[&str] = &[
+    "verify:read",
+    "billing:read",
+    "billing:manage",
+    "keys:manage",
+];
 
 /// Default upper bound on distinct `(tenant_id, key_id)` entries queued for
 /// asynchronous `last_used_at` persistence between flush ticks.
