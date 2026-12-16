@@ -107,15 +107,12 @@ export const unimplementedLayerIds = [
   'consensus',
 ];
 
+const implementedLayerSet = new Set(implementedLayerIds);
 const unimplementedLayerSet = new Set(unimplementedLayerIds);
 
-export const implementedLayers = implementedLayerIds
-  .map(id => screens.find(screen => screen.id === id))
-  .filter(Boolean);
+export const implementedLayers = screens.filter(screen => implementedLayerSet.has(screen.id));
 
-export const unimplementedLayers = unimplementedLayerIds
-  .map(id => screens.find(screen => screen.id === id))
-  .filter(Boolean);
+export const unimplementedLayers = screens.filter(screen => unimplementedLayerSet.has(screen.id));
 
 /** @param {string} id */
 function screenFields(id) {

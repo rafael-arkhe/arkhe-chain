@@ -203,4 +203,43 @@ test('shell oculta Evolução de não-owners, remove /bancada e remove botão lo
       assert.equal(src.includes(forbidden), false, `${label} must not contain ${forbidden}`);
     }
   }
+
+  // /bancada and /bancada/[camada] must be thin redirect wrappers to /desenvolvimento
+  assert.match(benchPage, /redirect\(/, '/bancada must redirect to /desenvolvimento');
+  assert.match(benchPage, /buildBancadaRedirectUrl/, '/bancada must forward query params via buildBancadaRedirectUrl');
+  assert.equal(benchPage.includes('useState(false)'), false, '/bancada must not keep local stop state');
+  assert.match(layerPage, /redirect\(/, '/bancada/[camada] must redirect to /desenvolvimento');
+  assert.match(layerPage, /buildBancadaRedirectUrl/, '/bancada/[camada] must forward run and layer params');
+  assert.equal(layerPage.includes('useState(false)'), false, '/bancada/[camada] must not keep local stop state');
+
+  // /desenvolvimento must sync ?run=, embed 8 active layers, collapse 5 unimplemented layers, and preserve owner gate + reject
+  assert.match(devPage, /useSearchParams/, '/desenvolvimento must read ?run= and ?layer= from URL');
+  assert.match(devPage, /params\.set\('run'/, '/desenvolvimento must sync selected run to ?run=<id>');
+  assert.match(devPage, /implementedLayers\.map/, '/desenvolvimento must render the 8 backend-backed layers');
+  assert.match(devPage, /unimplementedLayers\.map/, '/desenvolvimento must render the 5 unimplemented layers');
+  assert.match(
+    devPage,
+    /<details className="development-unimplemented-disclosure">/,
+    '/desenvolvimento must render unimplemented layers inside a collapsed <details> disclosure',
+  );
+  assert.ok(
+    devPage.includes('Limites não implementados'),
+    '/desenvolvimento must label the disclosure Limites não implementados',
+  );
+  assert.ok(
+    devPage.includes('Rejeitar proposta'),
+    '/desenvolvimento must keep the persisted Rejeitar proposta action',
+  );
+  assert.ok(
+    devPage.includes("development/runs/' + effectiveSelected + '/reject"),
+    '/desenvolvimento must wire Rejeitar proposta to the backend reject endpoint',
+  );
+  assert.match(devPage, /user\.data\?\.role === 'owner'/, '/desenvolvimento must preserve owner defense-in-depth check');
+  assert.ok(
+    devPage.includes('Esta bancada exige uma credencial de governança.'),
+    '/desenvolvimento must display owner-only notice for direct visits',
+  );
+
+  const avaliacoesPage = readFileSync(join(appRoot, 'app/avaliacoes/page.tsx'), 'utf8');
+  assert.match(avaliacoesPage, /user\.data\?\.role\s*===\s*'owner'/, '/avaliacoes must preserve owner defense-in-depth check');
 });
