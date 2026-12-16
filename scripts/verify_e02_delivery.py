@@ -5,7 +5,7 @@ import json
 import os
 import shutil
 import subprocess
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -31,7 +31,7 @@ report = {
         key: env.get(key)
         for key in ["GITHUB_REPOSITORY", "GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"]
     },
-    "started_at": datetime.now(timezone.utc).isoformat(),
+    "started_at": datetime.now(UTC).isoformat(),
     "commands": [],
 }
 for name, cwd, command in commands:
@@ -74,7 +74,7 @@ report["sha256"] = {
     p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
     for p in sorted(set(paths))
 }
-report["finished_at"] = datetime.now(timezone.utc).isoformat()
+report["finished_at"] = datetime.now(UTC).isoformat()
 report["status"] = (
     "PASS"
     if len(report["commands"]) == len(commands)

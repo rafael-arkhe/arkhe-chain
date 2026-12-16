@@ -2252,6 +2252,22 @@ pub(crate) mod tests {
     pub(crate) fn make_signed_test_rsi_bundle(
         privkey_bytes: &[u8; 32],
     ) -> (RsiEvidenceBundle, Digest32) {
+        use arkhe_ann_spec::FIXED_POINT_SCALE;
+
+        make_signed_test_rsi_bundle_with_metrics(
+            privkey_bytes,
+            (10 * FIXED_POINT_SCALE) as i64,
+            -50_000,
+            (5 * FIXED_POINT_SCALE) as i64,
+        )
+    }
+
+    fn make_signed_test_rsi_bundle_with_metrics(
+        privkey_bytes: &[u8; 32],
+        weight_norm_e6: i64,
+        loss_delta_e6: i64,
+        grad_norm_e6: i64,
+    ) -> (RsiEvidenceBundle, Digest32) {
         use arkhe_ann_spec::{
             compute_nostr_state_digest, compute_policy_digest, ConvergenceBounds, RsiNostrContent,
             RsiNostrEvent, RsiStepDeltaPayload, RsiStepDeltaRecord, FIXED_POINT_SCALE,
@@ -2263,8 +2279,8 @@ pub(crate) mod tests {
         let mut payload = RsiStepDeltaPayload {
             effective_rank_e6: (4 * FIXED_POINT_SCALE) as i64,
             entropy_e6: (2 * FIXED_POINT_SCALE) as i64,
-            grad_norm_e6: (5 * FIXED_POINT_SCALE) as i64,
-            loss_delta_e6: -50_000,
+            grad_norm_e6,
+            loss_delta_e6,
             loss_e6: FIXED_POINT_SCALE as i64,
             metric_delta_hash: String::new(),
             mode: "sharp".into(),
@@ -2275,7 +2291,7 @@ pub(crate) mod tests {
             script_version: "RSI-v3.3".into(),
             step_index: 1,
             visibility_e6: 500_000,
-            weight_norm_e6: (10 * FIXED_POINT_SCALE) as i64,
+            weight_norm_e6,
         };
         payload.metric_delta_hash = payload.compute_metric_delta_hash().unwrap().to_hex();
 
@@ -2927,5 +2943,107 @@ pub(crate) mod tests {
                 equivocation_slashes: 1,
             })
         );
+    }
+
+    #[test]
+    fn test_admit_proposal_rejects_convergence_bounds_grad_norm_bip340_and_untrusted_pubkey() {
+        use arkhe_ann_spec::{ConvergenceBounds, DEFAULT_MAX_GRAD_NORM_FP, FIXED_POINT_SCALE};
+
+        let (vset, _keys) = make_validator_swarm("arkhe-mainnet", 1, 4, 1);
+        let trusted_privkey = [0x33u8; 32];
+        let rogue_privkey = [0x44u8; 32];
+        let bounds = ConvergenceBounds::default();
+
+        let (baseline_bundle, _baseline_acc) = make_signed_test_rsi_bundle(&trusted_privkey);
+        let trusted_pubkey = baseline_bundle.nostr_event.pubkey.clone();
+        let policy = RsiVerificationPolicy::new(vec![trusted_pubkey], bounds);
+        assert_eq!(policy.max_grad_norm_fp, DEFAULT_MAX_GRAD_NORM_FP);
+
+        let mut sim = BftConsensusSimulator::new_with_rsi_governance(vset.clone(), policy).unwrap();
+        *sim.reputation_tracker_mut() = make_enrolled_tracker(&vset);
+
+        let make_prop = |tag: &str, acc_hash: Digest32, ts: u64| {
+            SelfImprovementProposal::new(
+                "agent-adversary".into(),
+                format!("proposta negativa {tag}"),
+                format!("bafk2-{tag}"),
+                acc_hash,
+                ts,
+                crate::proposal::ProposalScope::ProtectedWeights,
+            )
+        };
+
+        // 1. weight_norm_e6 acima de max_weight_norm_fp -> falha fechada
+        let (over_weight_bundle, over_weight_acc) = make_signed_test_rsi_bundle_with_metrics(
+            &trusted_privkey,
+            (bounds.max_weight_norm_fp + 1) as i64,
+            -50_000,
+            (5 * FIXED_POINT_SCALE) as i64,
+        );
+        let over_weight_prop = make_prop("over-weight", over_weight_acc, 1_770_000_101);
+        assert!(matches!(
+            sim.admit_proposal(&over_weight_prop, &over_weight_bundle),
+            Err(BftError::InvalidRsiEvidence(
+                RsiEvidenceError::ConvergenceViolation { step: 1, .. }
+            ))
+        ));
+        assert!(!sim.is_proposal_admitted(&over_weight_prop.proposal_id));
+
+        // 2. loss_delta_e6 acima de max_loss_delta_fp -> falha fechada
+        let (over_loss_bundle, over_loss_acc) = make_signed_test_rsi_bundle_with_metrics(
+            &trusted_privkey,
+            (10 * FIXED_POINT_SCALE) as i64,
+            bounds.max_loss_delta_fp + 1,
+            (5 * FIXED_POINT_SCALE) as i64,
+        );
+        let over_loss_prop = make_prop("over-loss-delta", over_loss_acc, 1_770_000_102);
+        assert!(matches!(
+            sim.admit_proposal(&over_loss_prop, &over_loss_bundle),
+            Err(BftError::InvalidRsiEvidence(
+                RsiEvidenceError::ConvergenceViolation { step: 1, .. }
+            ))
+        ));
+        assert!(!sim.is_proposal_admitted(&over_loss_prop.proposal_id));
+
+        // 3. grad_norm_e6 acima de max_grad_norm_fp -> falha fechada
+        let (over_grad_bundle, over_grad_acc) = make_signed_test_rsi_bundle_with_metrics(
+            &trusted_privkey,
+            (10 * FIXED_POINT_SCALE) as i64,
+            -50_000,
+            (DEFAULT_MAX_GRAD_NORM_FP + 1) as i64,
+        );
+        let over_grad_prop = make_prop("over-grad-norm", over_grad_acc, 1_770_000_103);
+        assert!(matches!(
+            sim.admit_proposal(&over_grad_prop, &over_grad_bundle),
+            Err(BftError::InvalidRsiEvidence(
+                RsiEvidenceError::ConvergenceViolation { step: 1, .. }
+            ))
+        ));
+        assert!(!sim.is_proposal_admitted(&over_grad_prop.proposal_id));
+
+        // 4. Assinatura BIP-340 corrompida (hex válido de 128 caracteres) -> falha fechada
+        let (mut bad_sig_bundle, bad_sig_acc) = make_signed_test_rsi_bundle(&trusted_privkey);
+        let mut sig_bytes = bad_sig_bundle.nostr_event.sig.into_bytes();
+        sig_bytes[0] = if sig_bytes[0] == b'0' { b'1' } else { b'0' };
+        bad_sig_bundle.nostr_event.sig = String::from_utf8(sig_bytes).unwrap();
+        let bad_sig_prop = make_prop("corrupted-bip340", bad_sig_acc, 1_770_000_104);
+        assert!(matches!(
+            sim.admit_proposal(&bad_sig_prop, &bad_sig_bundle),
+            Err(BftError::InvalidRsiEvidence(
+                RsiEvidenceError::UnsignedOrUnboundTelemetry(_)
+            ))
+        ));
+        assert!(!sim.is_proposal_admitted(&bad_sig_prop.proposal_id));
+
+        // 5. nostr_event.pubkey ausente de trusted_pubkeys -> falha fechada
+        let (untrusted_bundle, untrusted_acc) = make_signed_test_rsi_bundle(&rogue_privkey);
+        let untrusted_prop = make_prop("untrusted-pubkey", untrusted_acc, 1_770_000_105);
+        assert!(matches!(
+            sim.admit_proposal(&untrusted_prop, &untrusted_bundle),
+            Err(BftError::InvalidRsiEvidence(
+                RsiEvidenceError::UnsignedOrUnboundTelemetry(_)
+            ))
+        ));
+        assert!(!sim.is_proposal_admitted(&untrusted_prop.proposal_id));
     }
 }
