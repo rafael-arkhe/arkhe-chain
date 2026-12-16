@@ -861,6 +861,19 @@ impl<S: RequiredScope> ScopedCaller<S> {
     pub fn first_disallowed_scope<'a>(&self, requested: &'a [String]) -> Option<&'a str> {
         self.caller.first_disallowed_scope(requested)
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(tenant_id: &str) -> Self {
+        Self {
+            caller: AuthenticatedCaller {
+                seat: tenant_id.to_string(),
+                tenant: Some(tenant_id.to_string()),
+                roles: vec!["billing".to_string()],
+                scopes: vec!["billing:read".to_string()],
+            },
+            _scope: std::marker::PhantomData,
+        }
+    }
 }
 
 impl<S: RequiredScope> axum::extract::FromRequestParts<AppState> for ScopedCaller<S> {
