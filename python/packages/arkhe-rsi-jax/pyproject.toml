@@ -27,23 +27,6 @@ dev = [
     "scipy>=1.13.0,<2.0.0",
 ]
 
-[tool.setuptools]
-py-modules = [
-    "arkhe_chain_bridge",
-    "arkhe_chain_handoff",
-    "arkhe_rsi_v3_0",
-    "arkhe_rsi_v3_1",
-    "arkhe_rsi_v3_3",
-    "dream_rsi_benchmark",
-    "dream_rsi_eval",
-    "interference_transformer",
-    "rsi_core",
-    "rsi_evidence",
-    "rsi_numeric_guards",
-    "rsi_provenance",
-    "validate_rsi_artifacts",
-]
-
 [tool.setuptools.packages.find]
 where = ["src"]
 
