@@ -17,6 +17,7 @@ on:
       - 'scripts/check_architecture_registry.py'
       - '.github/workflows/cosmwasm-contracts.yml'
       - 'rust-toolchain.toml'
+  merge_group:
   workflow_dispatch:
 
 permissions:
