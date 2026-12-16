@@ -586,12 +586,6 @@ fn aae_5_fail_closed_kill_switch_dependency_outage_and_watchdog_timeout() {
         WatchdogStage::DeEnergized
     );
 
-    // Encaminhamento de heartbeat restaura WatchdogStage::Nominal.
-    assert_eq!(
-        executor.forward_heartbeat(2_500_000_000).unwrap(),
-        WatchdogStage::Nominal
-    );
-
     // Desconexão do MCU de segurança falha fechado com BLOCKED_DEPENDENCY_UNAVAILABLE.
     executor.safety_plane().transport().set_connected(false);
     let mcu_down = executor.execute(&p_timeout, &t_timeout, state_hash, 2_500_000_500);

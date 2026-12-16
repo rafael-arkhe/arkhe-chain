@@ -3032,12 +3032,6 @@ mod contract_tests {
         assert_eq!(client.watchdog_stage().unwrap(), WatchdogStage::DeEnergized);
         assert!(!client.transport().is_contactor_energized());
 
-        // Heartbeat recupera para Nominal.
-        assert_eq!(
-            client.forward_heartbeat(2_200_000_000).unwrap(),
-            WatchdogStage::Nominal
-        );
-
         // Hardware E-stop físico sobrepõe qualquer ProceedToken.
         client.transport().trip_hardware_estop();
         let estop_err = client

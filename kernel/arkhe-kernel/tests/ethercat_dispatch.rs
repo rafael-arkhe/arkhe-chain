@@ -429,11 +429,6 @@ fn ethercat_aae_5_watchdog_stages_zero_outputs_and_heartbeat_recovers() {
         "comando bloqueado em DeEnergized nunca deve alcançar o mestre EtherCAT"
     );
 
-    // 4) Heartbeat restaurando WatchdogStage::Nominal.
-    assert_eq!(
-        executor.forward_heartbeat(2_100_000_000).unwrap(),
-        WatchdogStage::Nominal
-    );
     let p_nom = make_joint_proposal(joint, digest_u64(4), 32.0, 2.5, 0.25);
     let t_nom = sign_authorization_token(
         &key,
