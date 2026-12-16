@@ -155,6 +155,7 @@
   "http.error.DISPATCH_BROKER_UNAVAILABLE": "Dispatch broker is currently unavailable.",
   "http.error.DISPATCH_CONFLICT": "Dispatch conflict detected for this operation.",
   "http.error.DISPATCH_ENQUEUE_FAILED": "Failed to enqueue dispatch job.",
+  "http.error.DISPATCH_EXECUTOR_UNAVAILABLE": "Synchronous dispatch executor is unavailable in AsyncDaemon mode or with unconfigured dispatch; execution blocked fail-closed. Enable DualRollout or configure async federation.",
   "http.error.DISPATCH_EXTERNAL_UNCERTAIN": "External dispatch outcome is uncertain and requires reconciliation.",
   "http.error.DISPATCH_KILL_SWITCH_ENGAGED": "Global dispatch kill switch is engaged.",
   "http.error.DISPATCH_KILL_SWITCH_UPDATE_FAILED": "Failed to update dispatch kill switch state.",
