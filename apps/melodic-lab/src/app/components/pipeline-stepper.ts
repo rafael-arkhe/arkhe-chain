@@ -259,11 +259,7 @@ import { PipelineService } from '../services/pipeline.service';
                 </h3>
                 <span class="text-purple-400 font-mono text-[11px] flex items-center gap-1">
                   <span class="w-1.5 h-1.5 rounded-full bg-purple-400"></span>
-                  @if (pipeline.sessionMode() === 'server_upload') {
-                    Status da sessão: {{ pipeline.activeIdentityStatus() }}
-                  } @else {
-                    Identificação externa não executada
-                  }
+                  Identificação externa não executada
                 </span>
               </div>
               <p class="text-slate-400">

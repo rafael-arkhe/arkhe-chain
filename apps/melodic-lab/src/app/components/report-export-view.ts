@@ -4,7 +4,7 @@ import { ArkheScrollRegionDirective } from '@arkhe/preflight-a11y';
 import { reportPreimage } from '../services/report-integrity';
 import { PipelineReport } from '../models/pipeline.model';
 import { PipelineService } from '../services/pipeline.service';
-import { AsyncStatusBanner, AsyncStatusState } from '../shared/async-state-primitives';
+import { AsyncStatusBanner } from '../shared/async-state-primitives';
 import { MelodicLabIconName } from '../icons/melodic-lab-icons';
 
 export type PreflightCheckTone = 'pending' | 'warning' | 'verified';
@@ -224,9 +224,7 @@ export interface PreflightCheckPill {
               VERIFICAÇÃO EXTERNA NÃO EXECUTADA
             </span>
           </div>
-          <pre class="p-2.5 rounded-lg bg-slate-900 border border-slate-800/80 text-[11px] text-slate-200 overflow-x-auto select-all">python3 preflight_check.py arkhe_report.json \
-  --audio-a "data/{{ sanitizeForFilename(report().target_a.title) }}_{{ report().target_a.year }}.wav" \
-  --audio-b "data/{{ sanitizeForFilename(report().target_b.title) }}_{{ report().target_b.year }}.wav"</pre>
+          <pre class="p-2.5 rounded-lg bg-slate-900 border border-slate-800/80 text-[11px] text-slate-200 overflow-x-auto select-all">{{ cliPreflightCommand() }}</pre>
           <div class="text-[10px] text-slate-400 flex flex-wrap gap-x-3 gap-y-1 pt-1">
             <span class="text-slate-400">Hash do arquivo: não medido</span>
             <span class="text-slate-400">Hash do relatório: calculado na exportação</span>
@@ -425,11 +423,7 @@ export class ReportExportView {
   }
 
   async loadHistory(): Promise<void> {
-    this.loadingHistory.set(true);
-    this.statusState.set({
-      tone: 'loading',
-      message: 'Carregando histórico de análises salvas…',
-    });
+    this.status.set('Carregando histórico de análises salvas…');
     try {
       const response = await fetch('/api/reports');
       if (!response.ok) throw new Error();
@@ -445,10 +439,7 @@ export class ReportExportView {
   async saveReport(): Promise<void> {
     if (this.busy()) return;
     this.busy.set(true);
-    this.statusState.set({
-      tone: 'loading',
-      message: 'Salvando análise no servidor…',
-    });
+    this.status.set('Salvando análise no servidor…');
     try {
       const response = await fetch('/api/reports', {
         method: 'POST',
