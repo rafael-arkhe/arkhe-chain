@@ -992,17 +992,9 @@ class AgenticCognitiveCycle:
                         checkpoint_handle=pre_step_handle.handle_token,
                     )
 
-            predicted_next = self.body.apply(telemetry, action) if action else dict(telemetry)
-            saturation_next = self.causal.estimate_probabilities(
-                float(predicted_next["cpu_usage"]),
-                float(predicted_next["network_latency"]),
-            )["Saturação"]
-            cycle_reward = (
-                float(hierarchy["saturation_now"] - saturation_next) - ethics["penalty"] / 100.0
-            )
-
             action_gate_payload: dict[str, Any] | None = None
             action_gate_receipt_dict: dict[str, Any] | None = None
+            ag_result: Any = None
             actuation_allowed = True
             if (
                 self.action_gate_client is not None
@@ -1027,18 +1019,136 @@ class AgenticCognitiveCycle:
                     step_index=self.step_index,
                     causal_parents=causal_parents,
                 )
-                if (
-                    actuation_allowed
-                    and self.episodic_memory is not None
-                    and ag_result.receipt_hash
-                ):
-                    self.episodic_memory.record_local_metadata(
-                        ag_result.receipt_hash,
-                        action=action,
-                        goal=drive["goal"],
-                        outcome="APPROVED",
-                        reward=cycle_reward,
+
+            if not actuation_allowed:
+                try:
+                    self.rollback_manager.rollback(checkpoint_id)
+                except Exception as rb_exc:
+                    reason = f"action gate rejected step and rollback failed: {rb_exc}"
+                    self._latch_halt(reason)
+                    halt_payload = self._build_halt_payload(
+                        telemetry=telemetry,
+                        decision=decision,
+                        l4_gate_payload={
+                            "allowed": False,
+                            "action": "halt",
+                            "reason": f"Fail-closed halt: {reason}",
+                            "error": str(rb_exc),
+                            "restored_checkpoint_id": None,
+                            "restored_checkpoint_digest": None,
+                            "restored_handle_token": None,
+                        },
+                        checkpoint_handle=pre_step_handle.handle_token,
                     )
+                    halt_payload["action_gate"] = action_gate_payload
+                    halt_payload["action_gate_receipt"] = action_gate_receipt_dict
+                    return halt_payload
+
+                meu, purge, probs = self.causal.evaluate_decisions(
+                    float(telemetry.get("cpu_usage", 0.0)),
+                    float(telemetry.get("network_latency", 0.0)),
+                )
+                serialized_gate = _serialize_l4_decision(gate_decision)
+                return {
+                    "halted": False,
+                    "actuation_allowed": False,
+                    "l4_gate": serialized_gate,
+                    "metacognitive_gate": serialized_gate,
+                    "checkpoint_handle": pre_step_handle.handle_token,
+                    "cognitive_anchor": anchor,
+                    "latent_state_vector": latent.tolist(),
+                    "goal": drive,
+                    "plan": {
+                        "subgoals": [
+                            {
+                                "name": node["subgoal"],
+                                "chosen": (
+                                    None if node["chosen"] is None else node["chosen"]["action"]
+                                ),
+                                "value": (
+                                    None if node["chosen"] is None else node["chosen"]["value"]
+                                ),
+                            }
+                            for node in hierarchy["subgoals"]
+                        ],
+                        "selected_action": action,
+                        "selected_value": hierarchy["selected_value"],
+                        "classic_utility": hierarchy["classic_utility"],
+                        "htn": hierarchy.get("htn"),
+                        "htn_method": hierarchy.get("htn_method"),
+                        "htn_fallback": hierarchy.get("htn_fallback", True),
+                        "anchored_episodes_considered": hierarchy.get(
+                            "anchored_episodes_considered", 0
+                        ),
+                    },
+                    "recalled_receipt_count": len(decision.get("recalled_receipts", ())),
+                    "action_gate": action_gate_payload,
+                    "action_gate_receipt": action_gate_receipt_dict,
+                    "episodic_recall": {
+                        "episodes_count": len(decision.get("anchored_episodes") or []),
+                        "strict_onchain_finality": self.strict_onchain_finality,
+                        "query_error": decision.get("wormgraph_query_error"),
+                    },
+                    "ethics": ethics,
+                    "affect": {
+                        "valence": self.affect.valence,
+                        "arousal": self.affect.arousal,
+                        "curiosity": self.affect.curiosity,
+                        "attention": [0.25, 0.25, 0.25, 0.25],
+                    },
+                    "prediction_error": prediction_error,
+                    "curiosity_bonus_by_action": decision["curiosity_bonus"],
+                    "social": {"beliefs": [], "act": None},
+                    "cycle_reward": 0.0,
+                    "lifelong": {
+                        "applied": False,
+                        "status": "REJECTED_BY_ACTION_GATE",
+                        "consolidated": False,
+                    },
+                    "meta": {
+                        "alpha": self.meta.alpha,
+                        "lr": self.meta.lr,
+                        "horizon": self.meta.horizon,
+                        "replay_capacity": self.meta.replay_capacity,
+                    },
+                    "self_model": {
+                        "identity": self.self_model.identity,
+                        "capabilities": list(self.self_model.capabilities),
+                        "limits": [],
+                        "workspace": copy.deepcopy(self.self_model.workspace),
+                    },
+                    "predicted_next_telemetry": dict(telemetry),
+                    "embodiment_33dof": None,
+                    "purge_policy": {"utilities": meu, "selected": purge, "probabilities": probs},
+                    "sensory_energy": energy,
+                    "obstacle_count": (
+                        len(decision["obstacle_map"].obstacles)
+                        if decision["obstacle_map"] is not None
+                        else 0
+                    ),
+                    "ethics_intact": self.ethics.intact(),
+                }
+
+            predicted_next = self.body.apply(telemetry, action) if action else dict(telemetry)
+            saturation_next = self.causal.estimate_probabilities(
+                float(predicted_next["cpu_usage"]),
+                float(predicted_next["network_latency"]),
+            )["Saturação"]
+            cycle_reward = (
+                float(hierarchy["saturation_now"] - saturation_next) - ethics["penalty"] / 100.0
+            )
+            if (
+                ag_result is not None
+                and self.episodic_memory is not None
+                and ag_result.receipt_hash
+            ):
+                self.episodic_memory.record_local_metadata(
+                    ag_result.receipt_hash,
+                    action=action,
+                    goal=drive["goal"],
+                    outcome="APPROVED",
+                    reward=cycle_reward,
+                )
             lifelong = self.projector.propose_and_apply(
                 raw,
                 f"enc-{self.step_index}-{self._checkpoint_seq}",
