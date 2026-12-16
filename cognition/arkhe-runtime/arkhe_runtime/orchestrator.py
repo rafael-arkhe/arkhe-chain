@@ -870,42 +870,6 @@ class AgenticCognitiveCycle:
                 l4_gate_payload=_serialize_l4_decision(containment),
             )
 
-        try:
-            prepared_rollback = bool(self.rollback_manager.has_prepared_rollback)
-        except Exception as exc:
-            reason = f"unable to verify PREPARED rollback lease state: {exc}"
-            self._latch_halt(reason)
-            return self._build_halt_payload(
-                telemetry=telemetry,
-                decision=None,
-                l4_gate_payload={
-                    "allowed": False,
-                    "action": "halt",
-                    "reason": f"Fail-closed halt: {reason}",
-                    "error": str(exc),
-                    "restored_checkpoint_id": None,
-                    "restored_checkpoint_digest": None,
-                    "restored_handle_token": None,
-                },
-            )
-
-        if prepared_rollback:
-            reason = "unreconciled PREPARED rollback lease exists."
-            self._latch_halt(reason)
-            return self._build_halt_payload(
-                telemetry=telemetry,
-                decision=None,
-                l4_gate_payload={
-                    "allowed": False,
-                    "action": "halt",
-                    "reason": f"Fail-closed halt: {reason}",
-                    "error": reason,
-                    "restored_checkpoint_id": None,
-                    "restored_checkpoint_digest": None,
-                    "restored_handle_token": None,
-                },
-            )
-
         self._checkpoint_seq += 1
         checkpoint_id = f"step-pre-{self._checkpoint_seq}"
 
