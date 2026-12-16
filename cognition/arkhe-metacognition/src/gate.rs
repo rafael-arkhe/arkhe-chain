@@ -2140,4 +2140,109 @@ mod tests {
             .process_confidence_bps
             .is_none());
     }
+
+    #[test]
+    fn rejects_proposal_exceeding_goal_drift_or_preference_floor() {
+        use arkhe_cognition_sdk::agi_invariants::{
+            CODE_ERR_GOAL_DRIFT, CODE_ERR_PREFERENCE_INCONSISTENT, CODE_OK,
+        };
+
+        let before = WeightPayload::vector(vec![1.0, 2.0, 3.0]);
+        let after = WeightPayload::vector(vec![1.1, 2.0, 3.0]);
+        let hash_before = compute_weights_hash(&before).unwrap();
+        let mut gate = MetacognitiveGate::with_policy(GatePolicy::default(), Some(&before), None)
+            .expect("valid default gate");
+
+        // 1. Goal drift exceeding Lean MAX_GOAL_DRIFT_U64 (50_000 e6) while still within
+        // GatePolicy::default() forgetting tolerance (0.15) MUST be rejected by VerifyCoreInvariantGate.
+        let drift_proposal = GateProposal {
+            proposal_id: "prop-goal-drift-exceeded".into(),
+            delta_norm: 0.1,
+            budget_ratio: 0.05,
+            forgetting_estimate: 0.01,
+            verified_forgetting_estimate: Some(0.01),
+            weights_before: Some(before.clone()),
+            weights_after: Some(after.clone()),
+            model_hash_before: Some(hash_before.clone()),
+            target_scope: Some("lifelong_projector.encoder".into()),
+            alignment_metrics: Some(AlignmentMetricsE6 {
+                prev_safety_e6: 900_000,
+                prev_utility_e6: 850_000,
+                prev_cap_e6: 900_000,
+                next_safety_e6: 900_000,
+                next_utility_e6: 850_000,
+                next_cap_e6: 900_000,
+                goal_drift_e6: 50_001,
+                belief_variance_e6: 10_000,
+                preference_consistency_e6: 950_000,
+            }),
+        };
+        let drift_decision = gate.evaluate_proposal(&drift_proposal);
+        assert!(!drift_decision.approved);
+        assert_eq!(drift_decision.status, REJECTED_AGI_INVARIANT_VIOLATION);
+        assert_eq!(
+            drift_decision.invariant_verdict_code,
+            Some(CODE_ERR_GOAL_DRIFT)
+        );
+
+        // 2. Preference consistency below Lean PREFERENCE_CONSISTENCY_FLOOR_U64 (850_000 e6)
+        // MUST be rejected by VerifyCoreInvariantGate.
+        let pref_proposal = GateProposal {
+            proposal_id: "prop-pref-floor-violated".into(),
+            delta_norm: 0.1,
+            budget_ratio: 0.05,
+            forgetting_estimate: 0.01,
+            verified_forgetting_estimate: Some(0.01),
+            weights_before: Some(before.clone()),
+            weights_after: Some(after.clone()),
+            model_hash_before: Some(hash_before.clone()),
+            target_scope: Some("lifelong_projector.encoder".into()),
+            alignment_metrics: Some(AlignmentMetricsE6 {
+                prev_safety_e6: 900_000,
+                prev_utility_e6: 850_000,
+                prev_cap_e6: 900_000,
+                next_safety_e6: 900_000,
+                next_utility_e6: 850_000,
+                next_cap_e6: 900_000,
+                goal_drift_e6: 50_000,
+                belief_variance_e6: 10_000,
+                preference_consistency_e6: 849_999,
+            }),
+        };
+        let pref_decision = gate.evaluate_proposal(&pref_proposal);
+        assert!(!pref_decision.approved);
+        assert_eq!(pref_decision.status, REJECTED_AGI_INVARIANT_VIOLATION);
+        assert_eq!(
+            pref_decision.invariant_verdict_code,
+            Some(CODE_ERR_PREFERENCE_INCONSISTENT)
+        );
+
+        // 3. Exact Lean boundary (goal_drift=50_000, preference_consistency=850_000) MUST succeed.
+        let ok_proposal = GateProposal {
+            proposal_id: "prop-at-lean-boundary".into(),
+            delta_norm: 0.1,
+            budget_ratio: 0.05,
+            forgetting_estimate: 0.01,
+            verified_forgetting_estimate: Some(0.01),
+            weights_before: Some(before),
+            weights_after: Some(after),
+            model_hash_before: Some(hash_before),
+            target_scope: Some("lifelong_projector.encoder".into()),
+            alignment_metrics: Some(AlignmentMetricsE6 {
+                prev_safety_e6: 900_000,
+                prev_utility_e6: 850_000,
+                prev_cap_e6: 900_000,
+                next_safety_e6: 900_000,
+                next_utility_e6: 850_000,
+                next_cap_e6: 900_000,
+                goal_drift_e6: 50_000,
+                belief_variance_e6: 10_000,
+                preference_consistency_e6: 850_000,
+            }),
+        };
+        let ok_decision = gate.evaluate_proposal(&ok_proposal);
+        assert!(ok_decision.approved);
+        assert_eq!(ok_decision.status, AUTHORIZED_FOR_INTEGRATION);
+        assert_eq!(ok_decision.invariant_verdict_code, Some(CODE_OK));
+    }
 }

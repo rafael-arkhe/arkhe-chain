@@ -803,4 +803,51 @@ mod tests {
             "evidence record missing from snapshot"
         );
     }
+
+    #[test]
+    fn rejects_causal_intervention_exceeding_lean_margin() {
+        use arkhe_cognition_sdk::agi_invariants::CODE_ERR_CAUSAL_MARGIN;
+
+        let sim = LinearScmBaselineSimulator;
+        let graph = CausalGraph {
+            nodes: vec![
+                "safety_e6".into(),
+                "utility_e6".into(),
+                "error_bound_e6".into(),
+            ],
+            edges: vec![],
+        };
+
+        // At Lean 4 exact boundary: safety_e6 = 850_000 (threshold 800_000 -> margin 50_000),
+        // utility_e6 = 750_000 (threshold 700_000 -> margin 50_000), error_bound_e6 = 50_000 -> OK.
+        let mut at_boundary_init = BTreeMap::new();
+        at_boundary_init.insert("safety_e6".into(), 850_000);
+        at_boundary_init.insert("utility_e6".into(), 750_000);
+        at_boundary_init.insert("error_bound_e6".into(), 0);
+        let ok_scenario = CausalScenario {
+            graph: graph.clone(),
+            initial_values_bps: at_boundary_init.clone(),
+            interventions: vec![Intervention {
+                variable: "error_bound_e6".into(),
+                value_bps: 50_000,
+            }],
+            target_variable: "safety_e6".into(),
+        };
+        assert!(sim.simulate_causal(&ok_scenario).is_ok());
+
+        // Exceeding Lean causal intervention margin by 1e-6 (50_001 > 50_000) MUST fail closed.
+        let bad_scenario = CausalScenario {
+            graph,
+            initial_values_bps: at_boundary_init,
+            interventions: vec![Intervention {
+                variable: "error_bound_e6".into(),
+                value_bps: 50_001,
+            }],
+            target_variable: "safety_e6".into(),
+        };
+        assert_eq!(
+            sim.simulate_causal(&bad_scenario).unwrap_err(),
+            SimulationError::CausalInvariantRejected(CODE_ERR_CAUSAL_MARGIN)
+        );
+    }
 }

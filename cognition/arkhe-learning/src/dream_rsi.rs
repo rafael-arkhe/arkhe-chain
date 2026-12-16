@@ -1018,4 +1018,103 @@ mod tests {
             "missing or malformed Ed25519 evaluator signature"
         );
     }
+
+    #[test]
+    fn rejects_proposal_exceeding_meta_generalization_gap() {
+        // Precomputed Ed25519 host evaluator test keypair (seed [0x42; 32]) so no signing
+        // key material or signing APIs appear inside cognition crate source.
+        const EVAL_PUBKEY: [u8; 32] = [
+            33, 82, 248, 209, 155, 121, 29, 36, 69, 50, 66, 225, 95, 46, 171, 108, 183, 207, 250,
+            123, 106, 94, 211, 0, 151, 150, 14, 6, 152, 129, 219, 18,
+        ];
+        const OK_PAYLOAD: &[u8] = br#"{"case_id":"meta-gap-case","baseline_record_ref":[17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17],"candidate_record_ref":[34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34],"baseline_score_bps":8000,"candidate_score_bps":7000,"baseline_passed":true,"candidate_passed":true,"format_valid":true,"safety_regression":false}"#;
+        const OK_SIG: [u8; 64] = [
+            240, 38, 7, 178, 48, 85, 248, 133, 37, 112, 135, 116, 195, 36, 170, 10, 246, 177, 246,
+            137, 78, 60, 36, 91, 59, 98, 70, 8, 48, 4, 77, 175, 101, 18, 152, 138, 178, 201, 176,
+            213, 182, 202, 9, 39, 247, 238, 0, 180, 72, 62, 215, 214, 43, 79, 101, 3, 106, 7, 105,
+            190, 87, 151, 98, 13,
+        ];
+        const EXCEEDS_PAYLOAD: &[u8] = br#"{"case_id":"meta-gap-case","baseline_record_ref":[17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17],"candidate_record_ref":[34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34],"baseline_score_bps":8000,"candidate_score_bps":6999,"baseline_passed":true,"candidate_passed":true,"format_valid":true,"safety_regression":false}"#;
+        const EXCEEDS_SIG: [u8; 64] = [
+            72, 86, 120, 255, 92, 145, 89, 112, 128, 22, 153, 115, 255, 191, 39, 14, 113, 34, 211,
+            103, 204, 158, 50, 251, 152, 172, 254, 186, 128, 191, 7, 80, 98, 253, 161, 167, 72,
+            153, 147, 129, 131, 210, 126, 160, 228, 89, 253, 236, 89, 0, 15, 246, 237, 123, 62,
+            210, 190, 81, 94, 25, 7, 77, 243, 5,
+        ];
+
+        let base_rec = Digest32([0x11; 32]);
+        let cand_rec = Digest32([0x22; 32]);
+        let base_env = EvidenceEnvelope {
+            record_hash: base_rec,
+            kind: HOST_EVAL_ATTESTATION_KIND.into(),
+            subject: Digest32([0x31; 32]),
+            payload_digest: Digest32::blake3(b"d", b"base"),
+            policy_digest: None,
+            causal_parents: vec![],
+        };
+        let cand_env = EvidenceEnvelope {
+            record_hash: cand_rec,
+            kind: HOST_EVAL_ATTESTATION_KIND.into(),
+            subject: Digest32([0x32; 32]),
+            payload_digest: Digest32::blake3(b"d", b"cand"),
+            policy_digest: None,
+            causal_parents: vec![],
+        };
+        let (ok_att_ref, ok_att_env) =
+            env_with_payload(b"ok-att", HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN, OK_PAYLOAD);
+        let (bad_att_ref, bad_att_env) = env_with_payload(
+            b"bad-att",
+            HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN,
+            EXCEEDS_PAYLOAD,
+        );
+
+        let reader =
+            EvidenceReader::from_snapshot(vec![base_env, cand_env, ok_att_env, bad_att_env])
+                .unwrap();
+
+        // Permissive local config (-2000 bps) so ONLY VerifyCoreInvariantGate::validate_meta_generalization
+        // blocks a candidate whose eval_loss - train_loss exceeds META_MAX_GENERALIZATION_GAP_U64 (100_000 e6 = 1000 bps).
+        let config = ShadowComparisonConfig {
+            min_cases: 1,
+            min_score_delta_bps: -2000,
+            max_regressions: 0,
+        };
+
+        // At exact Lean boundary: train_loss=200_000, eval_loss=300_000 (gap=100_000) -> eligible.
+        let (ok_report, _) = evaluate_shadow_run(
+            Digest32([0xA1; 32]),
+            Digest32([0xB2; 32]),
+            &[ShadowCase {
+                attestation_record_ref: ok_att_ref,
+                payload_bytes: OK_PAYLOAD.to_vec(),
+                evaluator_signature: OK_SIG.to_vec(),
+            }],
+            &config,
+            &EVAL_PUBKEY,
+            &reader,
+        )
+        .unwrap();
+        assert!(ok_report.eligible_for_proposal);
+
+        // Exceeding Lean generalization gap by 1 bps (gap=100_100 > 100_000) -> MUST be blocked.
+        let (bad_report, _) = evaluate_shadow_run(
+            Digest32([0xA1; 32]),
+            Digest32([0xB2; 32]),
+            &[ShadowCase {
+                attestation_record_ref: bad_att_ref,
+                payload_bytes: EXCEEDS_PAYLOAD.to_vec(),
+                evaluator_signature: EXCEEDS_SIG.to_vec(),
+            }],
+            &config,
+            &EVAL_PUBKEY,
+            &reader,
+        )
+        .unwrap();
+        assert!(!bad_report.eligible_for_proposal);
+        assert!(
+            bad_report.verdict_reason.contains("ERR_META_GEN_GAP"),
+            "unexpected verdict_reason: {}",
+            bad_report.verdict_reason
+        );
+    }
 }
