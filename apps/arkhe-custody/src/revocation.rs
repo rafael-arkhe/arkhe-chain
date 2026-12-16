@@ -14,7 +14,13 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+/// Limite padrão de downloads concorrentes de CRLs via CDP.
+pub const DEFAULT_MAX_CONCURRENT_CRL_FETCHES: usize = 4;
 
 /// Self-contained revocation collateral captured at seal time and persisted in custody bundles.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +81,8 @@ pub struct HttpRevocationFetcher {
     pub require_collateral: bool,
     /// Optional pinned TSA trust anchors used to resolve issuers when not embedded in CMS certs.
     trust_anchors_der: Vec<Vec<u8>>,
+    /// Limite máximo de downloads concorrentes de CRLs via CDP.
+    max_concurrent_fetches: usize,
 }
 
 impl HttpRevocationFetcher {
@@ -87,11 +95,18 @@ impl HttpRevocationFetcher {
             client,
             require_collateral,
             trust_anchors_der: Vec::new(),
+            max_concurrent_fetches: DEFAULT_MAX_CONCURRENT_CRL_FETCHES,
         })
     }
 
     pub fn with_trust_anchors(mut self, trust_anchors_der: Vec<Vec<u8>>) -> Self {
         self.trust_anchors_der = trust_anchors_der;
+        self
+    }
+
+    /// Configura o limite máximo de downloads concorrentes de CRLs via CDP (mínimo 1).
+    pub fn with_max_concurrent_fetches(mut self, max_concurrent_fetches: usize) -> Self {
+        self.max_concurrent_fetches = max_concurrent_fetches.max(1);
         self
     }
 }
@@ -119,28 +134,48 @@ impl RevocationFetcher for HttpRevocationFetcher {
             }
         }
 
-        let mut crls_der_b64 = Vec::new();
-        let mut source_urls = Vec::new();
-
-        for url in &cdp_urls {
-            let resp = self
-                .client
-                .get(url)
-                .send()
+        let semaphore = Arc::new(Semaphore::new(self.max_concurrent_fetches.max(1)));
+        let mut join_set = JoinSet::new();
+        for (idx, url) in cdp_urls.into_iter().enumerate() {
+            let permit = semaphore
+                .clone()
+                .acquire_owned()
                 .await
-                .map_err(|e| CustodyError::Revocation(format!("CRL GET {url} failed: {e}")))?;
-            if !resp.status().is_success() {
-                return Err(CustodyError::Revocation(format!(
-                    "CRL GET {url} returned HTTP {}",
-                    resp.status()
-                )));
-            }
-            let bytes = resp.bytes().await.map_err(|e| {
-                CustodyError::Revocation(format!("CRL body read {url} failed: {e}"))
-            })?;
-            let der = normalize_crl_der(&bytes)?;
-            crls_der_b64.push(STANDARD.encode(&der));
-            source_urls.push(url.clone());
+                .map_err(|_| CustodyError::Revocation("CRL fetch semaphore closed".into()))?;
+            let client = self.client.clone();
+            join_set.spawn(async move {
+                let _permit = permit;
+                let resp =
+                    client.get(&url).send().await.map_err(|e| {
+                        CustodyError::Revocation(format!("CRL GET {url} failed: {e}"))
+                    })?;
+                if !resp.status().is_success() {
+                    return Err(CustodyError::Revocation(format!(
+                        "CRL GET {url} returned HTTP {}",
+                        resp.status()
+                    )));
+                }
+                let bytes = resp.bytes().await.map_err(|e| {
+                    CustodyError::Revocation(format!("CRL body read {url} failed: {e}"))
+                })?;
+                let der = normalize_crl_der(&bytes)?;
+                Ok::<_, CustodyError>((idx, url, STANDARD.encode(&der)))
+            });
+        }
+
+        let mut fetched = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            let item = joined
+                .map_err(|e| CustodyError::Revocation(format!("CRL fetch task failed: {e}")))??;
+            fetched.push(item);
+        }
+        fetched.sort_by_key(|(idx, _, _)| *idx);
+
+        let mut crls_der_b64 = Vec::with_capacity(fetched.len());
+        let mut source_urls = Vec::with_capacity(fetched.len());
+        for (_, url, crl_b64) in fetched {
+            crls_der_b64.push(crl_b64);
+            source_urls.push(url);
         }
 
         if self.require_collateral && crls_der_b64.is_empty() {

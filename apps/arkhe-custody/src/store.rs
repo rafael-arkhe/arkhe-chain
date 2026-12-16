@@ -4,7 +4,8 @@ use crate::bundle::MultiRailCustodyBundle;
 use crate::CustodyError;
 use async_trait::async_trait;
 use sqlx::{PgPool, Row};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 use tokio::sync::RwLock;
 
 /// Persistence contract for multi-rail custody bundles.
@@ -18,17 +19,56 @@ pub trait CustodyStore: Send + Sync {
         receipt_id: &str,
     ) -> Result<Option<MultiRailCustodyBundle>, CustodyError>;
     async fn update_bundle(&self, bundle: &MultiRailCustodyBundle) -> Result<(), CustodyError>;
+
+    /// Lista pares `(tenant_id, receipt_id)` pendentes de ancoragem externa (Rekor e/ou Bitcoin).
+    async fn list_unanchored(
+        &self,
+        _require_rekor: bool,
+        _require_bitcoin: bool,
+        _limit: usize,
+    ) -> Result<Vec<(String, String)>, CustodyError> {
+        Ok(Vec::new())
+    }
 }
 
 /// PostgreSQL-backed durable custody store using `sqlx::PgPool`.
 #[derive(Debug, Clone)]
 pub struct PgCustodyStore {
     pool: PgPool,
+    sweep_tenants: Arc<RwLock<BTreeSet<String>>>,
 }
 
 impl PgCustodyStore {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            sweep_tenants: Arc::new(RwLock::new(BTreeSet::new())),
+        }
+    }
+
+    /// Configura a lista inicial de tenants autorizados para varredura de recuperação sob FORCE RLS.
+    pub fn with_sweep_tenants(self, tenants: impl IntoIterator<Item = String>) -> Self {
+        let mut set = BTreeSet::new();
+        for tenant in tenants {
+            let trimmed = tenant.trim();
+            if !trimmed.is_empty() {
+                set.insert(trimmed.to_string());
+            }
+        }
+        Self {
+            pool: self.pool,
+            sweep_tenants: Arc::new(RwLock::new(set)),
+        }
+    }
+
+    /// Registra um `tenant_id` autorizado para varreduras periódicas de registros não ancorados.
+    pub async fn register_sweep_tenant(&self, tenant_id: &str) {
+        let trimmed = tenant_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut guard = self.sweep_tenants.write().await;
+        guard.insert(trimmed.to_string());
     }
 
     /// Executa consulta leve somente leitura (`SELECT 1`) para sonda de prontidão PostgreSQL.
@@ -166,6 +206,7 @@ impl CustodyStore for PgCustodyStore {
         tx.commit()
             .await
             .map_err(|e| CustodyError::Storage(format!("commit custody insert tx failed: {e}")))?;
+        self.register_sweep_tenant(tenant_id).await;
         Ok(())
     }
 
@@ -277,6 +318,68 @@ impl CustodyStore for PgCustodyStore {
         }
         Ok(())
     }
+
+    async fn list_unanchored(
+        &self,
+        require_rekor: bool,
+        require_bitcoin: bool,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>, CustodyError> {
+        if (!require_rekor && !require_bitcoin) || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let tenants: Vec<String> = {
+            let guard = self.sweep_tenants.read().await;
+            guard.iter().cloned().collect()
+        };
+        let mut pending = Vec::new();
+        for tenant_id in tenants {
+            if pending.len() >= limit {
+                break;
+            }
+            let remaining = (limit - pending.len()) as i64;
+            let mut tx = self.pool.begin().await.map_err(|e| {
+                CustodyError::Storage(format!("begin custody unanchored sweep tx failed: {e}"))
+            })?;
+            sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+                .bind(&tenant_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| CustodyError::Storage(format!("set app.tenant_id failed: {e}")))?;
+
+            let rows = sqlx::query(
+                r#"
+                SELECT receipt_id
+                FROM custody_records
+                WHERE tenant_id = $1
+                  AND (($2 AND rekor_log_index IS NULL) OR ($3 AND bitcoin_txid IS NULL))
+                ORDER BY created_at_unix ASC, receipt_id ASC
+                LIMIT $4
+                "#,
+            )
+            .bind(&tenant_id)
+            .bind(require_rekor)
+            .bind(require_bitcoin)
+            .bind(remaining)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| {
+                CustodyError::Storage(format!("sweep unanchored custody records failed: {e}"))
+            })?;
+
+            tx.commit().await.map_err(|e| {
+                CustodyError::Storage(format!("commit custody unanchored sweep tx failed: {e}"))
+            })?;
+
+            for row in rows {
+                let receipt_id: String = row.try_get("receipt_id").map_err(|e| {
+                    CustodyError::Storage(format!("decode receipt_id column failed: {e}"))
+                })?;
+                pending.push((tenant_id.clone(), receipt_id));
+            }
+        }
+        Ok(pending)
+    }
 }
 
 /// In-memory custody store for unit and integration testing without a live Postgres instance.
@@ -333,5 +436,37 @@ impl CustodyStore for InMemoryCustodyStore {
             }
             _ => Err(CustodyError::NotFound(bundle.receipt_id.clone())),
         }
+    }
+
+    async fn list_unanchored(
+        &self,
+        require_rekor: bool,
+        require_bitcoin: bool,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>, CustodyError> {
+        if (!require_rekor && !require_bitcoin) || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let guard = self.records.read().await;
+        let mut items: Vec<(i64, String, String)> = guard
+            .values()
+            .filter(|b| {
+                (require_rekor && b.rekor_witness.is_none())
+                    || (require_bitcoin && b.bitcoin_anchor.is_none())
+            })
+            .map(|b| {
+                (
+                    b.created_at_unix,
+                    b.snapshot_checkpoint.tenant_id.clone(),
+                    b.receipt_id.clone(),
+                )
+            })
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+        items.truncate(limit);
+        Ok(items
+            .into_iter()
+            .map(|(_, tenant_id, receipt_id)| (tenant_id, receipt_id))
+            .collect())
     }
 }

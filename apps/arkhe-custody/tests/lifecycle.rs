@@ -1,6 +1,6 @@
 use arkhe_custody::revocation::{RevocationCollateral, RevocationFetcher};
 use arkhe_custody::service::{
-    build_router, CustodyAppState, CustodyService, KmsCheckpointSigner, TsaClient,
+    build_api_router, CustodyAppState, CustodyService, KmsCheckpointSigner, TsaClient,
 };
 use arkhe_custody::store::InMemoryCustodyStore;
 use arkhe_custody::CustodyError;
@@ -55,7 +55,7 @@ async fn custody_http_lifecycle_exposes_readyz_and_executes_teardown_on_shutdown
         None,
         None,
     ));
-    let app = build_router(Arc::new(CustodyAppState {
+    let app = build_api_router(Arc::new(CustodyAppState {
         service,
         bearer_token: "test-token".into(),
     }));

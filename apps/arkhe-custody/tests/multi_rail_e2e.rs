@@ -1,7 +1,7 @@
 use arkhe_chain::{
     build_btc_merkle_branch, compute_btc_merkle_root, double_sha256, BitcoinBroadcastPolicy,
-    ChainError, HttpBitcoinRpc, HttpRekorSubmitter, PsbtSigner, RekorEntrySigner,
-    BTC_OP_RETURN_LEN,
+    BitcoinChainPolicy, ChainError, HttpBitcoinRpc, HttpRekorSubmitter, PsbtSigner,
+    RekorEntrySigner, BTC_OP_RETURN_LEN,
 };
 use arkhe_custody::bundle::{
     verify_custody_bundle_offline, CustodyCommitRequest, CustodyCommitResponse,
@@ -486,14 +486,21 @@ async fn full_multi_rail_custody_commit_and_offline_verification_without_network
                 .with_trusted_root_json(trusted_root_json.clone()),
             Arc::new(MockRekorSigner),
         ))),
-        Some(Arc::new(LiveBitcoinRail::new(
-            HttpBitcoinRpc::new(&btc_base),
-            BitcoinBroadcastPolicy {
-                min_confirmations: 2,
-                ..BitcoinBroadcastPolicy::default()
-            },
-            Arc::new(MockPsbtHsmSigner),
-        ))),
+        Some(Arc::new(
+            LiveBitcoinRail::new(
+                HttpBitcoinRpc::new(&btc_base),
+                BitcoinBroadcastPolicy {
+                    min_confirmations: 2,
+                    ..BitcoinBroadcastPolicy::default()
+                },
+                Arc::new(MockPsbtHsmSigner),
+            )
+            .with_chain_policy(BitcoinChainPolicy::regtest_for_tests(
+                [0x02u8; 32],
+                2,
+                4,
+            )),
+        )),
     );
     let app = build_router(Arc::new(CustodyAppState {
         service: Arc::new(service),
@@ -587,6 +594,7 @@ async fn full_multi_rail_custody_commit_and_offline_verification_without_network
         require_rekor: true,
         require_bitcoin: true,
         min_bitcoin_confirmations: 2,
+        bitcoin_chain_policy: Some(BitcoinChainPolicy::regtest_for_tests([0x02u8; 32], 2, 4)),
     };
     let report = verify_custody_bundle_offline(&bundle, &trust).unwrap();
     assert_eq!(

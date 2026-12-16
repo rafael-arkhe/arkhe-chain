@@ -6,6 +6,7 @@ use crate::bundle::{
 };
 use crate::revocation::{embed_revocation_collateral_into_token, RevocationFetcher};
 use crate::store::CustodyStore;
+use crate::worker::AnchorJob;
 use crate::CustodyError;
 use arkhe_chain::{
     btc_op_return, BitcoinBroadcastPolicy, HttpBitcoinRpc, HttpRekorSubmitter, PsbtSigner,
@@ -25,10 +26,13 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
+use tokio::sync::{mpsc, Mutex};
+use tracing::warn;
 
 /// Remote KMS/HSM signer for custody commitment checkpoints.
 #[async_trait]
@@ -325,6 +329,8 @@ impl BitcoinRail for LiveBitcoinRail {
     }
 }
 
+type AnchoringLockMap = Arc<Mutex<HashMap<(String, String), Weak<Mutex<()>>>>>;
+
 /// Core multi-rail custody service.
 pub struct CustodyService {
     store: Arc<dyn CustodyStore>,
@@ -339,6 +345,10 @@ pub struct CustodyService {
     pub eager_external_anchoring: bool,
     /// When true (default), verifies the sealed RFC 3161 token + embedded CRLs before persisting.
     pub verify_tsa_on_commit: bool,
+    /// Canal opcional para enfileirar jobs de ancoragem externa em segundo plano.
+    anchor_sender: Option<mpsc::Sender<AnchorJob>>,
+    /// Mapa de travas por `(tenant_id, receipt_id)` para serializar ancoragem concorrente e evitar transmissões duplicadas.
+    anchoring_locks: AnchoringLockMap,
 }
 
 impl CustodyService {
@@ -364,6 +374,8 @@ impl CustodyService {
             bitcoin_rail,
             eager_external_anchoring: true,
             verify_tsa_on_commit: true,
+            anchor_sender: None,
+            anchoring_locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -375,6 +387,48 @@ impl CustodyService {
     pub fn with_verify_tsa_on_commit(mut self, verify: bool) -> Self {
         self.verify_tsa_on_commit = verify;
         self
+    }
+
+    /// Conecta o canal limitado do worker assíncrono para enfileirar recibos em modo diferido.
+    pub fn with_anchor_sender(mut self, sender: mpsc::Sender<AnchorJob>) -> Self {
+        self.anchor_sender = Some(sender);
+        self
+    }
+
+    /// Indica se há ao menos um trilho de ancoragem externa (Rekor ou Bitcoin) configurado.
+    pub fn has_external_rails(&self) -> bool {
+        self.rekor_rail.is_some() || self.bitcoin_rail.is_some()
+    }
+
+    /// Lista jobs pendentes de ancoragem no `CustodyStore` considerando apenas trilhos configurados.
+    pub async fn list_unanchored(&self, limit: usize) -> Result<Vec<AnchorJob>, CustodyError> {
+        let rows = self
+            .store
+            .list_unanchored(
+                self.rekor_rail.is_some(),
+                self.bitcoin_rail.is_some(),
+                limit,
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(tenant_id, receipt_id)| AnchorJob {
+                tenant_id,
+                receipt_id,
+            })
+            .collect())
+    }
+
+    async fn acquire_anchoring_lock(&self, tenant_id: &str, receipt_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.anchoring_locks.lock().await;
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        let key = (tenant_id.to_string(), receipt_id.to_string());
+        if let Some(existing) = locks.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let fresh = Arc::new(Mutex::new(()));
+        locks.insert(key, Arc::downgrade(&fresh));
+        fresh
     }
 
     /// Commits a digest-only request across snapshot checkpoint validation, KMS signing,
@@ -396,67 +450,73 @@ impl CustodyService {
             .verify(expected_tenant, &mmr_root, None, &self.snapshot_trust)
             .map_err(|e| CustodyError::SnapshotCheckpoint(e.to_string()))?;
 
-        // 2. Remote KMS/HSM Ed25519 signature over commitment digest.
-        let (kms_signature_b64, kms_key_id) = self.kms_signer.sign_commitment(&commitment).await?;
-
-        // 3. RFC 3161 TSA timestamping over commitment digest (never raw text).
-        let raw_token_der = self.tsa_client.timestamp_digest(&commitment).await?;
-
-        // 4. Capture fresh CRL/OCSP collateral and embed CRLs into CMS SignedData.crls.
-        let revocation_collateral = self
-            .revocation_fetcher
-            .fetch_for_cms_token(&raw_token_der)
-            .await?;
-        let sealed_token_der =
-            embed_revocation_collateral_into_token(&raw_token_der, &revocation_collateral)?;
-
-        // 5. Verify RFC 3161 token + embedded CRLs offline before accepting the seal.
-        if self.verify_tsa_on_commit {
-            if self.tsa_trust_anchors_der.is_empty() {
-                return Err(CustodyError::Tsa(
-                    "verify_tsa_on_commit is enabled but tsa_trust_anchors_der is empty".into(),
-                ));
-            }
-            let extra_crls = revocation_collateral.decode_crls()?;
-            let verified_tsa = verify_rfc3161_cms_token_with_crls(
-                &sealed_token_der,
-                &commitment,
-                &self.tsa_trust_anchors_der,
-                &extra_crls,
-            )
-            .map_err(|e| CustodyError::Tsa(format!("sealed RFC 3161 self-check failed: {e}")))?;
-
-            let ocsp_responses = revocation_collateral.decode_ocsp_responses()?;
-            if !ocsp_responses.is_empty() {
-                verify_cms_ocsp_responses_offline(
-                    &sealed_token_der,
-                    &self.tsa_trust_anchors_der,
-                    &ocsp_responses,
-                    verified_tsa.gen_time,
-                )
-                .map_err(|e| {
-                    CustodyError::Tsa(format!("sealed RFC 6960 OCSP self-check failed: {e}"))
-                })?;
-            }
+        // 2. Pré-validação fail-closed das âncoras de confiança TSA antes de chamadas externas.
+        if self.verify_tsa_on_commit && self.tsa_trust_anchors_der.is_empty() {
+            return Err(CustodyError::Tsa(
+                "verify_tsa_on_commit is enabled but tsa_trust_anchors_der is empty".into(),
+            ));
         }
 
-        // 6. Optional eager external anchoring (Rekor + Bitcoin OP_RETURN).
-        let rekor_witness = if self.eager_external_anchoring {
-            match &self.rekor_rail {
-                Some(rail) => Some(rail.anchor_digest(&commitment).await?),
-                None => None,
+        // 3. Execução paralela: assinatura KMS concorrente com selagem RFC 3161 + CRLs + verificação offline.
+        let kms_fut = self.kms_signer.sign_commitment(&commitment);
+        let tsa_seal_fut = async {
+            let raw_token_der = self.tsa_client.timestamp_digest(&commitment).await?;
+            let revocation_collateral = self
+                .revocation_fetcher
+                .fetch_for_cms_token(&raw_token_der)
+                .await?;
+            let sealed_token_der =
+                embed_revocation_collateral_into_token(&raw_token_der, &revocation_collateral)?;
+
+            if self.verify_tsa_on_commit {
+                let extra_crls = revocation_collateral.decode_crls()?;
+                let verified_tsa = verify_rfc3161_cms_token_with_crls(
+                    &sealed_token_der,
+                    &commitment,
+                    &self.tsa_trust_anchors_der,
+                    &extra_crls,
+                )
+                .map_err(|e| {
+                    CustodyError::Tsa(format!("sealed RFC 3161 self-check failed: {e}"))
+                })?;
+
+                let ocsp_responses = revocation_collateral.decode_ocsp_responses()?;
+                if !ocsp_responses.is_empty() {
+                    verify_cms_ocsp_responses_offline(
+                        &sealed_token_der,
+                        &self.tsa_trust_anchors_der,
+                        &ocsp_responses,
+                        verified_tsa.gen_time,
+                    )
+                    .map_err(|e| {
+                        CustodyError::Tsa(format!("sealed RFC 6960 OCSP self-check failed: {e}"))
+                    })?;
+                }
             }
-        } else {
-            None
+
+            Ok::<_, CustodyError>((sealed_token_der, revocation_collateral))
         };
 
-        let bitcoin_anchor = if self.eager_external_anchoring {
-            match &self.bitcoin_rail {
-                Some(rail) => Some(rail.anchor_digest(&commitment).await?),
-                None => None,
-            }
+        let ((kms_signature_b64, kms_key_id), (sealed_token_der, revocation_collateral)) =
+            tokio::try_join!(kms_fut, tsa_seal_fut)?;
+
+        // 4. Ancoragem externa opcional síncrona em paralelo (Rekor + Bitcoin OP_RETURN).
+        let (rekor_witness, bitcoin_anchor) = if self.eager_external_anchoring {
+            let rekor_fut = async {
+                match &self.rekor_rail {
+                    Some(rail) => Ok(Some(rail.anchor_digest(&commitment).await?)),
+                    None => Ok(None),
+                }
+            };
+            let bitcoin_fut = async {
+                match &self.bitcoin_rail {
+                    Some(rail) => Ok(Some(rail.anchor_digest(&commitment).await?)),
+                    None => Ok(None),
+                }
+            };
+            tokio::try_join!(rekor_fut, bitcoin_fut)?
         } else {
-            None
+            (None, None)
         };
 
         let bundle = MultiRailCustodyBundle {
@@ -477,6 +537,23 @@ impl CustodyService {
         };
 
         self.store.insert_bundle(&bundle).await?;
+
+        if !self.eager_external_anchoring && self.has_external_rails() {
+            if let Some(ref sender) = self.anchor_sender {
+                let job = AnchorJob {
+                    tenant_id: bundle.snapshot_checkpoint.tenant_id.clone(),
+                    receipt_id: bundle.receipt_id.clone(),
+                };
+                if let Err(err) = sender.try_send(job) {
+                    warn!(
+                        receipt_id = %bundle.receipt_id,
+                        error = %err,
+                        "canal de ancoragem em segundo plano indisponível; varredura periódica recuperará o recibo"
+                    );
+                }
+            }
+        }
+
         Ok(bundle)
     }
 
@@ -495,6 +572,9 @@ impl CustodyService {
         tenant_id: &str,
         receipt_id: &str,
     ) -> Result<MultiRailCustodyBundle, CustodyError> {
+        let receipt_lock = self.acquire_anchoring_lock(tenant_id, receipt_id).await;
+        let _lock_guard = receipt_lock.lock().await;
+
         let mut bundle = self
             .store
             .get_bundle(tenant_id, receipt_id)
@@ -502,18 +582,69 @@ impl CustodyService {
             .ok_or_else(|| CustodyError::NotFound(receipt_id.to_string()))?;
         let commitment = decode_hex32(&bundle.commitment_digest_hex, "commitment_digest_hex")?;
 
-        if bundle.rekor_witness.is_none() {
-            if let Some(ref rail) = self.rekor_rail {
-                bundle.rekor_witness = Some(rail.anchor_digest(&commitment).await?);
+        let need_rekor = bundle.rekor_witness.is_none() && self.rekor_rail.is_some();
+        let need_bitcoin = bundle.bitcoin_anchor.is_none() && self.bitcoin_rail.is_some();
+        if !need_rekor && !need_bitcoin {
+            return Ok(bundle);
+        }
+
+        let rekor_fut = async {
+            let outcome = if need_rekor {
+                match &self.rekor_rail {
+                    Some(rail) => rail.anchor_digest(&commitment).await.map(Some),
+                    None => Ok(None),
+                }
+            } else {
+                Ok(None)
+            };
+            Ok::<_, CustodyError>(outcome)
+        };
+        let bitcoin_fut = async {
+            let outcome = if need_bitcoin {
+                match &self.bitcoin_rail {
+                    Some(rail) => rail.anchor_digest(&commitment).await.map(Some),
+                    None => Ok(None),
+                }
+            } else {
+                Ok(None)
+            };
+            Ok::<_, CustodyError>(outcome)
+        };
+
+        let (rekor_res, bitcoin_res) = tokio::try_join!(rekor_fut, bitcoin_fut)?;
+
+        let mut changed = false;
+        let mut first_err: Option<CustodyError> = None;
+
+        match rekor_res {
+            Ok(Some(witness)) => {
+                bundle.rekor_witness = Some(witness);
+                changed = true;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                first_err = Some(err);
             }
         }
-        if bundle.bitcoin_anchor.is_none() {
-            if let Some(ref rail) = self.bitcoin_rail {
-                bundle.bitcoin_anchor = Some(rail.anchor_digest(&commitment).await?);
+        match bitcoin_res {
+            Ok(Some(anchor)) => {
+                bundle.bitcoin_anchor = Some(anchor);
+                changed = true;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
             }
         }
 
-        self.store.update_bundle(&bundle).await?;
+        if changed {
+            self.store.update_bundle(&bundle).await?;
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(bundle)
     }
 
@@ -616,11 +747,8 @@ pub fn build_health_registry(
     )
 }
 
-/// Builds the authenticated Axum router for `arkhe-custody` with a custom `HealthRegistry`.
-pub fn build_router_with_health(
-    state: Arc<CustodyAppState>,
-    health_registry: Arc<HealthRegistry>,
-) -> Router {
+/// Constrói apenas as rotas de API autenticadas de `arkhe-custody` (sem `/healthz` e `/readyz`).
+pub fn build_api_router(state: Arc<CustodyAppState>) -> Router {
     Router::new()
         .route("/v1/custody/commit", post(commit_handler))
         .route("/v1/custody/proofs/{receipt_id}", get(get_proof_handler))
@@ -629,7 +757,14 @@ pub fn build_router_with_health(
             post(anchor_proof_handler),
         )
         .with_state(state)
-        .merge(arkhe_health::axum::router(health_registry))
+}
+
+/// Builds the authenticated Axum router for `arkhe-custody` with a custom `HealthRegistry`.
+pub fn build_router_with_health(
+    state: Arc<CustodyAppState>,
+    health_registry: Arc<HealthRegistry>,
+) -> Router {
+    build_api_router(state).merge(arkhe_health::axum::router(health_registry))
 }
 
 /// Builds the authenticated Axum router for `arkhe-custody`.
