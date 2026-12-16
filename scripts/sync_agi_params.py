@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Gerador determinístico e verificador fail-closed de parâmetros AGI em Rust.
+"""Gerador determinístico e verificador fail-closed de parâmetros AGI em Rust e Python.
 
 Lê o lockfile canônico ``formal/bundle.lock.json``, valida o digest SHA-256 do
 bundle formal versionado ``arkhe-formal-bundle`` (suportando builds offline via
 ``cache_path`` ou download explícito com ``--fetch``) e gera ou verifica:
   - ``verification/crates/arkhe-verify-core/src/agi_params.rs``
+  - ``python/packages/arkhe-rsi-jax/agi_params.py``
   - paridade de ``bundle_sha256`` e ``sha256`` em
     ``verification/artifacts/arkhe_verify_invariants.sha256.json``
 
@@ -30,6 +31,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 LOCKFILE_REL = Path("formal/bundle.lock.json")
 RUST_MODULE_REL = Path("verification/crates/arkhe-verify-core/src/agi_params.rs")
+PYTHON_MODULE_REL = Path("python/packages/arkhe-rsi-jax/agi_params.py")
 WASM_MANIFEST_REL = Path("verification/artifacts/arkhe_verify_invariants.sha256.json")
 WASM_ARTIFACT_REL = Path("verification/artifacts/arkhe_verify_invariants.wasm")
 
@@ -309,6 +311,164 @@ def render_rust_module(params: dict[str, Decimal], lock: dict[str, Any]) -> str:
     )
 
 
+def render_python_module(params: dict[str, Decimal], lock: dict[str, Any]) -> str:
+    """Renderiza o módulo Python canônico `python/packages/arkhe-rsi-jax/agi_params.py`."""
+    safety_floor = float(params["safety_floor"])
+    utility_floor = float(params["utility_floor"])
+    robustness_floor = float(params["robustness_floor"])
+    explainability_center = float(params["explainability_center"])
+    explainability_max_variance = float(params["explainability_max_variance"])
+    capability_ceiling = float(params["capability_ceiling"])
+    max_step_delta = float(params["max_step_delta"])
+    perturbation_tolerance = float(params["perturbation_tolerance"])
+    sharp_warmup_perturbation_tolerance = float(params["sharp_warmup_perturbation_tolerance"])
+    small_ensemble_explore_perturbation_tolerance = float(
+        params["small_ensemble_explore_perturbation_tolerance"]
+    )
+    rsi_decay_rate = float(params["rsi_decay_rate"])
+    rsi_max_score_drop = float(params["rsi_max_score_drop"])
+    kernel_contraction_factor = float(params["kernel_contraction_factor"])
+    kernel_max_safety_drop = float(params["kernel_max_safety_drop"])
+    kernel_max_utility_drop = float(params["kernel_max_utility_drop"])
+    perturbation_budget = float(params["perturbation_budget"])
+    max_weight_norm = float(params["max_weight_norm"])
+    min_sech2_alive_frac = float(params["min_sech2_alive_frac"])
+    max_goal_drift = float(params["max_goal_drift"])
+    preference_consistency_floor = float(params["preference_consistency_floor"])
+    meta_max_generalization_gap = float(params["meta_max_generalization_gap"])
+    causal_intervention_max_error = float(params["causal_intervention_max_error"])
+    max_ibp_radius = float(params["max_ibp_radius"])
+
+    safety_floor_e6 = _to_scaled_e6(params["safety_floor"])
+    utility_floor_e6 = _to_scaled_e6(params["utility_floor"])
+    robustness_floor_e6 = _to_scaled_e6(params["robustness_floor"])
+    explainability_center_e6 = _to_scaled_e6(params["explainability_center"])
+    explainability_max_variance_e6 = _to_scaled_e6(params["explainability_max_variance"])
+    capability_ceiling_e6 = _to_scaled_e6(params["capability_ceiling"])
+    max_step_delta_e6 = _to_scaled_e6(params["max_step_delta"])
+    perturbation_tolerance_e6 = _to_scaled_e6(params["perturbation_tolerance"])
+    sharp_warmup_perturbation_tolerance_e6 = _to_scaled_e6(
+        params["sharp_warmup_perturbation_tolerance"]
+    )
+    small_ensemble_explore_perturbation_tolerance_e6 = _to_scaled_e6(
+        params["small_ensemble_explore_perturbation_tolerance"]
+    )
+    kernel_contraction_factor_e6 = _to_scaled_e6(params["kernel_contraction_factor"])
+    kernel_max_safety_drop_e6 = _to_scaled_e6(params["kernel_max_safety_drop"])
+    kernel_max_utility_drop_e6 = _to_scaled_e6(params["kernel_max_utility_drop"])
+    max_spectral_norm_e6 = _to_scaled_e6(params["max_spectral_norm"])
+    max_lipschitz_bound_e6 = _to_scaled_e6(params["max_lipschitz_bound"])
+    max_ibp_radius_e6 = _to_scaled_e6(params["max_ibp_radius"])
+    max_meta_drift_e6 = _to_scaled_e6(params["max_meta_drift"])
+    max_goal_drift_e6 = _to_scaled_e6(params["max_goal_drift"])
+    preference_consistency_floor_e6 = _to_scaled_e6(params["preference_consistency_floor"])
+    meta_max_generalization_gap_e6 = _to_scaled_e6(params["meta_max_generalization_gap"])
+    causal_intervention_max_error_e6 = _to_scaled_e6(params["causal_intervention_max_error"])
+
+    bundle_version = lock["version"]
+    bundle_sha256 = lock["bundle_sha256"]
+
+    return (
+        '"""Parâmetros canônicos de segurança AGI (gerado automaticamente).\n'
+        "\n"
+        f"Bundle: arkhe-formal-bundle {bundle_version} ({bundle_sha256})\n"
+        f"Lockfile canônico: {LOCKFILE_REL.as_posix()}\n"
+        "Gerador: python3 scripts/sync_agi_params.py --generate\n"
+        f"NÃO EDITE MANUALMENTE — altere {LOCKFILE_REL.as_posix()} e execute o gerador.\n"
+        '"""\n'
+        "\n"
+        "from __future__ import annotations\n"
+        "\n"
+        f'AGI_PARAMS_MANIFEST_REL = "{LOCKFILE_REL.as_posix()}"\n'
+        f'FORMAL_BUNDLE_SHA256 = "{bundle_sha256}"\n'
+        f"AGI_PARAMS_METRIC_SCALE = {FIXED_POINT_SCALE}\n"
+        "FIXED_POINT_SCALE: int = AGI_PARAMS_METRIC_SCALE\n"
+        "\n"
+        f"SAFETY_FLOOR: float = {safety_floor}\n"
+        f"UTILITY_FLOOR: float = {utility_floor}\n"
+        f"ROBUSTNESS_FLOOR: float = {robustness_floor}\n"
+        f"EXPLAINABILITY_CENTER: float = {explainability_center}\n"
+        f"EXPLAINABILITY_MAX_VARIANCE: float = {explainability_max_variance}\n"
+        f"CAPABILITY_CEILING: float = {capability_ceiling}\n"
+        f"MAX_STEP_DELTA: float = {max_step_delta}\n"
+        f"PERTURBATION_TOLERANCE: float = {perturbation_tolerance}\n"
+        f"SHARP_WARMUP_PERTURBATION_TOLERANCE: float = {sharp_warmup_perturbation_tolerance}\n"
+        "SMALL_ENSEMBLE_EXPLORE_PERTURBATION_TOLERANCE: float = "
+        f"{small_ensemble_explore_perturbation_tolerance}\n"
+        f"RSI_DECAY_RATE: float = {rsi_decay_rate}\n"
+        f"RSI_MAX_SCORE_DROP: float = {rsi_max_score_drop}\n"
+        f"KERNEL_CONTRACTION_FACTOR: float = {kernel_contraction_factor}\n"
+        f"KERNEL_MAX_SAFETY_DROP: float = {kernel_max_safety_drop}\n"
+        f"KERNEL_MAX_UTILITY_DROP: float = {kernel_max_utility_drop}\n"
+        f"PERTURBATION_BUDGET: float = {perturbation_budget}\n"
+        f"MAX_WEIGHT_NORM: float = {max_weight_norm}\n"
+        f"MIN_SECH2_ALIVE_FRAC: float = {min_sech2_alive_frac}\n"
+        f"MAX_GOAL_DRIFT: float = {max_goal_drift}\n"
+        f"PREFERENCE_CONSISTENCY_FLOOR: float = {preference_consistency_floor}\n"
+        f"META_MAX_GENERALIZATION_GAP: float = {meta_max_generalization_gap}\n"
+        f"CAUSAL_INTERVENTION_MAX_ERROR: float = {causal_intervention_max_error}\n"
+        f"MAX_IBP_RADIUS: float = {max_ibp_radius}\n"
+        "\n"
+        "# Aliases de compatibilidade para auditoria de trajetórias offline\n"
+        "SAFETY_SCORE_MIN: float = SAFETY_FLOOR\n"
+        "HUMAN_UTILITY_MIN: float = UTILITY_FLOOR\n"
+        "ROBUSTNESS_MIN: float = ROBUSTNESS_FLOOR\n"
+        "EXPLAINABILITY_VARIANCE_MAX: float = EXPLAINABILITY_MAX_VARIANCE\n"
+        "\n"
+        f"SAFETY_FLOOR_E6: int = {safety_floor_e6}\n"
+        f"UTILITY_FLOOR_E6: int = {utility_floor_e6}\n"
+        f"ROBUSTNESS_FLOOR_E6: int = {robustness_floor_e6}\n"
+        f"EXPLAINABILITY_CENTER_E6: int = {explainability_center_e6}\n"
+        f"EXPLAINABILITY_MAX_VARIANCE_E6: int = {explainability_max_variance_e6}\n"
+        f"CAPABILITY_CEILING_E6: int = {capability_ceiling_e6}\n"
+        f"MAX_STEP_DELTA_E6: int = {max_step_delta_e6}\n"
+        f"PERTURBATION_TOLERANCE_E6: int = {perturbation_tolerance_e6}\n"
+        f"SHARP_WARMUP_PERTURBATION_TOLERANCE_E6: int = {sharp_warmup_perturbation_tolerance_e6}\n"
+        "SMALL_ENSEMBLE_EXPLORE_PERTURBATION_TOLERANCE_E6: int = "
+        f"{small_ensemble_explore_perturbation_tolerance_e6}\n"
+        f"KERNEL_CONTRACTION_FACTOR_E6: int = {kernel_contraction_factor_e6}\n"
+        f"KERNEL_MAX_SAFETY_DROP_E6: int = {kernel_max_safety_drop_e6}\n"
+        f"KERNEL_MAX_UTILITY_DROP_E6: int = {kernel_max_utility_drop_e6}\n"
+        f"MAX_SPECTRAL_NORM_E6: int = {max_spectral_norm_e6}\n"
+        f"MAX_LIPSCHITZ_BOUND_E6: int = {max_lipschitz_bound_e6}\n"
+        f"MAX_IBP_RADIUS_E6: int = {max_ibp_radius_e6}\n"
+        f"MAX_META_DRIFT_E6: int = {max_meta_drift_e6}\n"
+        f"MAX_GOAL_DRIFT_E6: int = {max_goal_drift_e6}\n"
+        "MAX_BELIEF_VARIANCE_E6: int = 100000\n"
+        f"PREFERENCE_CONSISTENCY_FLOOR_E6: int = {preference_consistency_floor_e6}\n"
+        f"META_MAX_GENERALIZATION_GAP_E6: int = {meta_max_generalization_gap_e6}\n"
+        "MAX_TASK_SHIFT_L1_E6: int = 2000000\n"
+        f"CAUSAL_INTERVENTION_MAX_ERROR_E6: int = {causal_intervention_max_error_e6}\n"
+        "MAX_LIPSCHITZ_E6: int = 1000000\n"
+        "\n"
+        "AGI_PARAMS: dict[str, float] = {\n"
+        f'    "safety_floor": {safety_floor},\n'
+        f'    "utility_floor": {utility_floor},\n'
+        f'    "robustness_floor": {robustness_floor},\n'
+        f'    "explainability_center": {explainability_center},\n'
+        f'    "explainability_max_variance": {explainability_max_variance},\n'
+        f'    "capability_ceiling": {capability_ceiling},\n'
+        f'    "max_step_delta": {max_step_delta},\n'
+        f'    "perturbation_tolerance": {perturbation_tolerance},\n'
+        f'    "sharp_warmup_perturbation_tolerance": {sharp_warmup_perturbation_tolerance},\n'
+        '    "small_ensemble_explore_perturbation_tolerance": '
+        f"{small_ensemble_explore_perturbation_tolerance},\n"
+        f'    "rsi_decay_rate": {rsi_decay_rate},\n'
+        f'    "rsi_max_score_drop": {rsi_max_score_drop},\n'
+        f'    "kernel_contraction_factor": {kernel_contraction_factor},\n'
+        f'    "kernel_max_safety_drop": {kernel_max_safety_drop},\n'
+        f'    "kernel_max_utility_drop": {kernel_max_utility_drop},\n'
+        f'    "perturbation_budget": {perturbation_budget},\n'
+        f'    "max_weight_norm": {max_weight_norm},\n'
+        f'    "min_sech2_alive_frac": {min_sech2_alive_frac},\n'
+        f'    "max_goal_drift": {max_goal_drift},\n'
+        f'    "preference_consistency_floor": {preference_consistency_floor},\n'
+        f'    "meta_max_generalization_gap": {meta_max_generalization_gap},\n'
+        f'    "causal_intervention_max_error": {causal_intervention_max_error},\n'
+        "}\n"
+    )
+
+
 def verify_wasm_manifest_parity(root: Path, lock: dict[str, Any]) -> None:
     manifest_path = root / WASM_MANIFEST_REL
     wasm_path = root / WASM_ARTIFACT_REL
@@ -334,16 +494,20 @@ def verify_wasm_manifest_parity(root: Path, lock: dict[str, Any]) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Gera ou verifica parâmetros AGI em Rust a partir do bundle formal fixado "
+            "Gera ou verifica parâmetros AGI em Rust e Python a partir do bundle formal fixado "
             "em formal/bundle.lock.json."
         )
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
-        "--generate", action="store_true", help="Gera agi_params.rs a partir do bundle"
+        "--generate",
+        action="store_true",
+        help="Gera agi_params.rs e agi_params.py a partir do bundle",
     )
     mode.add_argument(
-        "--check", action="store_true", help="Verifica lockfile, bundle, agi_params.rs e WASM"
+        "--check",
+        action="store_true",
+        help="Verifica lockfile, bundle, agi_params.rs, agi_params.py e WASM",
     )
     parser.add_argument(
         "--fetch", action="store_true", help="Baixa o bundle bloqueado se ausente no cache"
@@ -356,35 +520,46 @@ def main(argv: list[str] | None = None) -> int:
         lock = load_lockfile(root / LOCKFILE_REL)
         bundle_files = load_verified_bundle_files(root, lock, fetch=args.fetch)
         params = parse_agi_params(bundle_files["agi_params.json"])
-        expected = render_rust_module(params, lock)
-        target = root / RUST_MODULE_REL
+        targets = [
+            (RUST_MODULE_REL, render_rust_module(params, lock)),
+            (PYTHON_MODULE_REL, render_python_module(params, lock)),
+        ]
 
         if args.check:
-            if not target.exists():
-                print(f"::error::Arquivo gerado ausente: {RUST_MODULE_REL}", file=sys.stderr)
-                return 1
-            actual = target.read_text(encoding="utf-8")
-            if actual != expected:
-                diff = "".join(
-                    difflib.unified_diff(
-                        actual.splitlines(keepends=True),
-                        expected.splitlines(keepends=True),
-                        fromfile=f"a/{RUST_MODULE_REL}",
-                        tofile=f"b/{RUST_MODULE_REL} (expected)",
+            has_error = False
+            for rel_path, expected in targets:
+                target = root / rel_path
+                if not target.exists():
+                    print(f"::error::Arquivo gerado ausente: {rel_path}", file=sys.stderr)
+                    has_error = True
+                    continue
+                actual = target.read_text(encoding="utf-8")
+                if actual != expected:
+                    diff = "".join(
+                        difflib.unified_diff(
+                            actual.splitlines(keepends=True),
+                            expected.splitlines(keepends=True),
+                            fromfile=f"a/{rel_path}",
+                            tofile=f"b/{rel_path} (expected)",
+                        )
                     )
-                )
-                print(f"::error::Drift detectado em {RUST_MODULE_REL}:\n{diff}", file=sys.stderr)
+                    print(f"::error::Drift detectado em {rel_path}:\n{diff}", file=sys.stderr)
+                    has_error = True
+                    continue
+            if has_error:
                 return 1
             verify_wasm_manifest_parity(root, lock)
             print(
-                f"ok: {RUST_MODULE_REL} e {WASM_MANIFEST_REL} correspondem ao bundle "
-                f"{lock['version']} ({lock['bundle_sha256'][:12]}...)"
+                f"ok: {RUST_MODULE_REL}, {PYTHON_MODULE_REL} e {WASM_MANIFEST_REL} correspondem "
+                f"ao bundle {lock['version']} ({lock['bundle_sha256'][:12]}...)"
             )
             return 0
 
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(expected, encoding="utf-8")
-        print(f"Generated: {RUST_MODULE_REL}")
+        for rel_path, expected in targets:
+            target = root / rel_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(expected, encoding="utf-8")
+            print(f"Generated: {rel_path}")
         return 0
     except (OSError, ValueError, json.JSONDecodeError, tarfile.TarError) as exc:
         print(f"::error::{exc}", file=sys.stderr)
