@@ -38,10 +38,11 @@ pub use master::{
 pub use ring::InMemoryRedundantRing;
 pub use ring::{
     reconcile_dual_group_ring_cycle, reconcile_group_ring_cycle, reconcile_ring_cycle,
-    EtherCrabHardwareConfig, EtherCrabRedundantRing, EtherCrabTransportError, GroupRingCycleReport,
-    PortId, RedundantRingTransport, RingCycleReport, RingFaultEvent, RingHealth, StationAliasTable,
-    TransportMode, DEFAULT_PDU_TIMEOUT_US, EXPECTED_LOWER_WKC, EXPECTED_RING_WKC,
-    EXPECTED_UPPER_WKC, WKC_PER_SLAVE,
+    validate_domain_station_aliases, DualRingCycleReport, EtherCrabHardwareConfig,
+    EtherCrabRedundantRing, EtherCrabTransportError, GroupRingCycleReport, PortId,
+    RedundantRingTransport, RingCycleReport, RingDomain, RingFaultEvent, RingHealth,
+    StationAliasTable, TransportMode, DEFAULT_PDU_TIMEOUT_US, EXPECTED_LOWER_WKC,
+    EXPECTED_RING_WKC, EXPECTED_UPPER_WKC, LOWER_RING_WKC, UPPER_RING_WKC, WKC_PER_SLAVE,
 };
 pub use safety_mcu::{
     safety_limits_from_actuator_map, SafetyMcuBusError, SafetyMcuCycleReport,

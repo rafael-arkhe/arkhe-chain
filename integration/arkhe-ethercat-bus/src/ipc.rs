@@ -4,8 +4,6 @@
 use crate::actuators::{JointCommand, DOF_COUNT};
 use crate::barrier::SafeStopMode;
 use crate::master::BusTelemetrySnapshot;
-#[cfg(feature = "dev-sim")]
-use crate::ring::RingDomain;
 use arkhe_barrier::{BarrierQualification, ChannelPolicyBinding};
 use arkhe_safety_mcu::{CanFdCommandKind, CanFdIntentFrame, ProceedToken};
 use serde::{Deserialize, Serialize};
@@ -210,20 +208,12 @@ pub enum IpcRequest {
     },
     /// Registra reconciliação explícita de operador após preempção.
     AcknowledgeReconciliation,
-    /// Injeta ruptura física de cabo em um segmento de um domínio do anel simulado (`dev-sim` apenas).
+    /// Injeta ruptura física de cabo em um segmento do anel simulado (`dev-sim` apenas).
     #[cfg(feature = "dev-sim")]
-    InjectCableBreak {
-        #[serde(default)]
-        domain: Option<RingDomain>,
-        segment: usize,
-    },
-    /// Repara um segmento de cabo rompido em um domínio do anel simulado (`dev-sim` apenas).
+    InjectCableBreak { segment: usize },
+    /// Repara um segmento de cabo rompido no anel simulado (`dev-sim` apenas).
     #[cfg(feature = "dev-sim")]
-    RepairCable {
-        #[serde(default)]
-        domain: Option<RingDomain>,
-        segment: usize,
-    },
+    RepairCable { segment: usize },
 }
 
 /// Respostas retornadas pelo servidor IPC do `arkhe-ethercat-daemon`.

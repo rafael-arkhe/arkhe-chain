@@ -18,6 +18,7 @@ use arkhe_safety_core::{DualChannelJointSample, UPPER_DOF_COUNT};
 use arkhe_safety_core::{
     FsoeAck, FsoeBridgeError, FsoeCommand, FsoePlcBridge, FsoeSafetyFrame, HardwareEStopState,
     SafetyAdmitReceipt, SafetyLayer, SafetyLimits, SafetyVerifyError, SbcBrakeState,
+    WATCHDOG_ACTIVE_STOP_MS, WATCHDOG_DE_ENERGIZED_MS, WATCHDOG_GUIDED_FALLING_MS,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
@@ -587,6 +588,7 @@ pub struct BarrierSupervisor {
     active_grant: Option<MediatedGrant>,
     fsoe_bridge: Arc<dyn FsoePlcBridge + Send + Sync>,
     safety_layer: SafetyLayer,
+    watchdog_stage: WatchdogEscalationStage,
     last_preemption: Option<Preemption>,
     reconciliation_log: Vec<ReconciliationRecord>,
 }
@@ -635,6 +637,7 @@ impl BarrierSupervisor {
             active_grant: None,
             fsoe_bridge,
             safety_layer,
+            watchdog_stage: WatchdogEscalationStage::Nominal,
             last_preemption: None,
             reconciliation_log: Vec::new(),
         }
@@ -672,6 +675,25 @@ impl BarrierSupervisor {
     /// Retorna o último resultado de preempção da barreira.
     pub fn last_preemption(&self) -> Option<&Preemption> {
         self.last_preemption.as_ref()
+    }
+
+    /// Estágio atual do watchdog hierárquico supervisionado pela barreira.
+    pub fn watchdog_stage(&self) -> WatchdogEscalationStage {
+        self.watchdog_stage
+    }
+
+    /// Atualiza o estágio do watchdog hierárquico de forma monotônica até `DeEnergized`.
+    pub fn update_watchdog_stage(&mut self, stage: WatchdogEscalationStage) {
+        if stage > self.watchdog_stage {
+            self.watchdog_stage = stage;
+        }
+    }
+
+    /// Restaura o estágio do watchdog para `Nominal` quando ainda não desenergizado.
+    pub fn reset_watchdog_stage(&mut self) {
+        if self.watchdog_stage != WatchdogEscalationStage::DeEnergized {
+            self.watchdog_stage = WatchdogEscalationStage::Nominal;
+        }
     }
 
     /// Histórico de registros de reconciliação gerados após preempções.

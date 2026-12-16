@@ -12,7 +12,7 @@ use crate::barrier::{
 use crate::cia402::{control_bits, Cia402State, RxPdo, TxPdo};
 use crate::ring::{
     GroupRingCycleReport, RedundantRingTransport, RingCycleReport, RingFaultEvent, RingHealth,
-    TransportMode,
+    TransportMode, LOWER_RING_WKC, UPPER_RING_WKC,
 };
 use crate::sdo::{SdoChannel, SdoError, SdoRequest, SdoResponse};
 use arkhe_barrier::preempt::Preemption;
@@ -264,6 +264,8 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
                 health: RingHealth::Healthy,
                 bidirectional_active: false,
                 dc_offset_ns: 0,
+                upper: GroupRingCycleReport::initial(crate::actuators::ActuatorGroup::UpperBody),
+                lower: GroupRingCycleReport::initial(crate::actuators::ActuatorGroup::LowerBody),
             },
             last_lower_report: RingCycleReport {
                 cycle_seq: 0,
@@ -274,6 +276,8 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
                 health: RingHealth::Healthy,
                 bidirectional_active: false,
                 dc_offset_ns: 0,
+                upper: GroupRingCycleReport::initial(crate::actuators::ActuatorGroup::UpperBody),
+                lower: GroupRingCycleReport::initial(crate::actuators::ActuatorGroup::LowerBody),
             },
             last_cycle_duration_ns: 0,
             max_jitter_ns: 0,
@@ -347,8 +351,8 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
         self.last_lower_report
     }
 
-    /// Retorna o estágio atual do watchdog hierárquico.
-    pub fn watchdog_stage(&self) -> WatchdogEscalationStage {
+    /// Retorna o estágio atual do watchdog hierárquico supervisionado pela barreira.
+    pub fn watchdog_escalation_stage(&self) -> WatchdogEscalationStage {
         self.barrier.watchdog_stage()
     }
 

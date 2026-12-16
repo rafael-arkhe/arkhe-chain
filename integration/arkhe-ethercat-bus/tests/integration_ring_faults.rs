@@ -12,14 +12,14 @@ use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, QUALIFI
 use arkhe_ethercat_bus::{
     coe_index, reconcile_dual_group_ring_cycle, reconcile_group_ring_cycle, ActuatorGroup,
     ActuatorMap, Cia402State, EtherCatMaster, InMemoryRedundantRing, JointCommand, JointId,
-    MasterError, OperationMode, RingHealth, SafeStopMode, SafetyViolation, SdoAddress, SdoError,
-    SdoOperation, SdoRequest, SdoValue, StationAliasTable, TransportMode, DOF_COUNT,
-    EXPECTED_LOWER_WKC, EXPECTED_RING_WKC, EXPECTED_UPPER_WKC, LOWER_DOF_COUNT,
-    MAX_JITTER_BUDGET_NS, UPPER_DOF_COUNT, WKC_PER_SLAVE,
+    MasterError, OperationMode, RingHealth, RxPdo, SafeStopMode, SafetyViolation, SdoAddress,
+    SdoError, SdoOperation, SdoRequest, SdoValue, StationAliasTable, TransportMode, TxPdo,
+    DOF_COUNT, EXPECTED_LOWER_WKC, EXPECTED_RING_WKC, EXPECTED_UPPER_WKC, LOWER_DOF_COUNT,
+    LOWER_RING_WKC, MAX_JITTER_BUDGET_NS, UPPER_DOF_COUNT, UPPER_RING_WKC, WKC_PER_SLAVE,
 };
 use arkhe_ethercat_bus::{
-    EtherCrabHardwareConfig, EtherCrabRedundantRing, EtherCrabTransportError,
-    RedundantRingTransport, DEFAULT_PDU_TIMEOUT_US,
+    validate_domain_station_aliases, EtherCrabHardwareConfig, EtherCrabRedundantRing,
+    EtherCrabTransportError, RedundantRingTransport, RingDomain, DEFAULT_PDU_TIMEOUT_US,
 };
 #[cfg(feature = "dev-sim")]
 use ed25519_dalek::SigningKey;
