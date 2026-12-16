@@ -29,7 +29,7 @@ pub const EMBEDDED_WASM_BYTES: &[u8] =
 
 /// Pinned SHA-256 digest of `verification/artifacts/arkhe_verify_invariants.wasm`.
 pub const PINNED_WASM_SHA256: &str =
-    "5556b443d509fd22447a3659a9c199817b5901c45a4a2061a6a361bd3d7a776c";
+    "e7dd0315162969475a471ac9550712428929561636e010e5bc44efe618e05fe9";
 
 /// Expected ABI version exported by `arkhe_agi_abi_version`.
 pub const EXPECTED_WASM_ABI_VERSION: u64 = ABI_VERSION;

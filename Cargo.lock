@@ -1325,11 +1325,14 @@ dependencies = [
  "arkhe-governance",
  "arkhe-health",
  "arkhe-kernel",
+ "arkhe-mmr",
  "arkhe-supervisor",
  "arkhe-telemetry",
+ "arkhe-wormgraph",
  "async-trait",
  "clap",
  "ed25519-dalek 2.2.0",
+ "fips204",
  "hex",
  "rand 0.8.8",
  "rusqlite",
@@ -1575,6 +1578,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-chain",
  "arkhe-health",
+ "arkhe-supervisor",
  "arkhe-telemetry",
  "arkhe-verify-core",
  "async-trait",
@@ -1641,6 +1645,29 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "arkhe-evidential-daemon"
+version = "0.1.0"
+dependencies = [
+ "arkhe-core",
+ "arkhe-mmr",
+ "arkhe-safety-transport",
+ "arkhe-wormgraph",
+ "async-trait",
+ "blake3",
+ "clap",
+ "fips204",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -2119,6 +2146,7 @@ dependencies = [
  "arkhe-ann-spec",
  "arkhe-crypto",
  "arkhe-p2p-core",
+ "arkhe-rsi-verifier",
  "ed25519-dalek 2.2.0",
  "rand 0.8.8",
  "serde",
@@ -2527,6 +2555,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-rsi-verifier"
+version = "0.1.0"
+dependencies = [
+ "arkhe-ann-spec",
+ "arkhe-p2p-core",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "k256 0.14.0",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "arkhe-runtime"
 version = "0.1.0"
 dependencies = [
@@ -2572,6 +2616,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sqlx",
+ "subtle",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
@@ -2601,6 +2646,7 @@ dependencies = [
 name = "arkhe-safety-core"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek 2.2.0",
  "sha2 0.10.9",
 ]
 
@@ -3118,7 +3164,6 @@ dependencies = [
  "arkhe-core",
  "arkhe-mmr",
  "arkhe-safety-core",
- "arkhe-safety-mcu",
  "arkhe-sql",
  "arkhe-verify-core",
  "async-trait",
