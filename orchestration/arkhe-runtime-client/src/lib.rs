@@ -744,7 +744,9 @@ pub struct AgiPipelineReceiptBundle {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkExecutionResponse {
     pub record_hash: String,
+    #[serde(default)]
     pub intent_digest: String,
+    #[serde(default)]
     pub worker_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cognitive_proposal_hash: Option<String>,
@@ -758,6 +760,16 @@ pub struct WorkExecutionResponse {
     pub execution_receipt_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt_bundle: Option<AgiPipelineReceiptBundle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<usize>,
 }
 
 /// Erros retornados pelo `ArkheRuntimeClient`.
@@ -926,6 +938,25 @@ impl ArkheRuntimeClient {
         parse_json_response(resp).await
     }
 
+    /// Submete um payload JSON `ProposedWork` ao endpoint `POST /v1/work` autenticando como `actor`.
+    pub async fn submit_work_value_for_actor(
+        &self,
+        actor: &str,
+        work: &Value,
+    ) -> Result<Value, RuntimeClientError> {
+        let url = format!("{}/v1/work", self.base_url);
+        let resp = self
+            .apply_auth(self.http.post(&url).json(work), actor)
+            .await?
+            .send()
+            .await
+            .map_err(|source| RuntimeClientError::Transport {
+                url: url.clone(),
+                source,
+            })?;
+        parse_json_response(resp).await
+    }
+
     /// Submete um `SimpleWorkRequest` ao endpoint `POST /v1/work/simple`.
     pub async fn submit_simple_work(
         &self,
@@ -1081,6 +1112,26 @@ impl ArkheRuntimeClient {
         let canonical_kind = validate_object_kind(kind)?;
         self.get_object_for_actor(actor, canonical_kind, digest_hex)
             .await
+    }
+
+    /// Consulta um `EvidenceEnvelope` como JSON genérico via `GET /v1/evidence/{digest}` autenticando como `actor`.
+    pub async fn get_evidence_value_for_actor(
+        &self,
+        actor: &str,
+        digest_hex: &str,
+    ) -> Result<Value, RuntimeClientError> {
+        validate_digest_hex(digest_hex)?;
+        let url = format!("{}/v1/evidence/{digest_hex}", self.base_url);
+        let resp = self
+            .apply_auth(self.http.get(&url), actor)
+            .await?
+            .send()
+            .await
+            .map_err(|source| RuntimeClientError::Transport {
+                url: url.clone(),
+                source,
+            })?;
+        parse_json_response(resp).await
     }
 
     /// Verifica a sonda de liveness `GET /healthz` do `arkhe-runtime`.
@@ -1277,6 +1328,11 @@ mod tests {
                             execution_receipt_digest: None,
                             execution_receipt_hex: None,
                             receipt_bundle: None,
+                            output: None,
+                            model_id: None,
+                            cost: None,
+                            input_tokens: None,
+                            output_tokens: None,
                         })
                     },
                 ),
