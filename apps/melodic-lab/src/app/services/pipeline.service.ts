@@ -9,6 +9,7 @@ import {
   CalibrationPair,
   CalibrationResult,
   PipelineReport,
+  ServerAnalysisJob,
   TargetInputMode,
   TargetMetadata,
 } from '../models/pipeline.model';
@@ -19,7 +20,8 @@ export interface CustomTargetInput {
   artist: string;
   notes: MelodicNote[];
   bpm?: number;
-  inputMode: Exclude<TargetInputMode, 'preset'>;
+  inputMode?: Exclude<TargetInputMode, 'preset'>;
+  source?: 'uploaded_midi' | 'provided_notes';
   sha256?: string;
   midiSha256?: string;
   fileName?: string;
@@ -42,11 +44,17 @@ export class PipelineService {
   readonly randomSeed = signal<number>(42);
 
   // Active Target overrides (e.g. if edited in custom mode)
+  readonly sessionMode = signal<AnalysisSessionMode>('preset');
+  readonly activeJobId = signal<string | null>(null);
+  readonly activeScriptSha256 = signal<string>('');
+  readonly activeIdentityStatus = signal<string>('not_run_preset_metadata');
+  readonly activeClapAvailable = signal<boolean>(false);
+  readonly activeManifestVersions = signal<Record<string, string | null>>({});
+  readonly activeClapPipelineVersion = signal<string>('not_run');
   readonly isCustomSession = signal<boolean>(false);
   readonly activeTargetA = signal<TargetMetadata>(this.presets()[0].targetA);
   readonly activeTargetB = signal<TargetMetadata>(this.presets()[0].targetB);
-  readonly activeClapCosine = signal<number>(this.presets()[0].clapCosine);
-  readonly isCustomSession = signal<boolean>(false);
+  readonly activeClapCosine = signal<number | null>(this.presets()[0].clapCosine);
 
   // Pipeline stage execution controls
   readonly activeStage = signal<number>(5); // 1 to 5
@@ -103,79 +111,32 @@ export class PipelineService {
   selectPreset(presetId: string): void {
     const preset = this.presets().find((p) => p.id === presetId);
     if (!preset) return;
+    this.sessionMode.set('preset');
+    this.activeJobId.set(null);
+    this.activeScriptSha256.set('');
+    this.activeIdentityStatus.set('not_run_preset_metadata');
+    this.activeClapAvailable.set(false);
+    this.activeManifestVersions.set({});
+    this.activeClapPipelineVersion.set('not_run');
     this.isCustomSession.set(false);
     this.activePresetId.set(presetId);
     this.activeTargetA.set(preset.targetA);
     this.activeTargetB.set(preset.targetB);
     this.activeClapCosine.set(preset.clapCosine);
-    this.isCustomSession.set(false);
-  }
-
-  createCustomTarget(options: {
-    id: 'A' | 'B';
-    title: string;
-    artist: string;
-    notes: MelodicNote[];
-    bpm?: number;
-    midiSha256?: string;
-    source?: 'uploaded_midi' | 'provided_notes';
-  }): TargetMetadata {
-    const title = options.title.trim() || `Personalizada ${options.id}`;
-    const artist = options.artist.trim() || `Autor ${options.id}`;
-    const source = options.source ?? 'provided_notes';
-    const midiSha256 = source === 'uploaded_midi' ? (options.midiSha256 ?? '') : '';
-
-    return {
-      id: options.id,
-      title,
-      artist,
-      year: null,
-      historicalContext: '',
-      recording: {
-        mbid: '',
-        title,
-        artist,
-        isrcs: [],
-        iswcs: [],
-        composers: [],
-      },
-      deezer: null,
-      acoustid: {
-        fingerprint: '',
-        duration: 0,
-        recordings: [],
-        gate_passed: false,
-      },
-      acrcloud: {
-        status: 'skipped',
-        recordings: [],
-      },
-      sha256: '',
-      midiSha256,
-      separation: 'not_requested',
-      source,
-      notes: options.notes,
-      bpm: options.bpm && options.bpm > 0 ? Math.round(options.bpm) : 120,
-      originalKey: '',
-    };
-  }
-
-  applyCustomTargets(targetA: TargetMetadata, targetB: TargetMetadata): void {
-    this.activeTargetA.set(targetA);
-    this.activeTargetB.set(targetB);
-    this.activeClapCosine.set(0);
-    this.isCustomSession.set(true);
   }
 
   createCustomTarget(input: CustomTargetInput): TargetMetadata {
     const title = input.title.trim() || `Personalizada ${input.id}`;
     const artist = input.artist.trim() || `Autor ${input.id}`;
+    const resolvedMode: Exclude<TargetInputMode, 'preset'> =
+      input.inputMode ?? (input.source === 'uploaded_midi' ? 'midi' : 'manual');
     const sourceLabel =
-      input.inputMode === 'audio'
+      input.source ??
+      (resolvedMode === 'audio'
         ? 'browser_audio_yin'
-        : input.inputMode === 'midi'
+        : resolvedMode === 'midi'
           ? 'uploaded_midi'
-          : 'manual_notes';
+          : 'manual_notes');
 
     return {
       id: input.id,
@@ -205,8 +166,8 @@ export class PipelineService {
         status: 'skipped',
         recordings: [],
       },
-      sha256: input.inputMode === 'audio' ? (input.sha256 ?? '') : '',
-      midiSha256: input.inputMode === 'midi' ? (input.midiSha256 ?? '') : '',
+      sha256: resolvedMode === 'audio' ? (input.sha256 ?? '') : '',
+      midiSha256: resolvedMode === 'midi' ? (input.midiSha256 ?? '') : '',
       separation: 'not_requested',
       source: sourceLabel,
       notes: input.notes,
@@ -216,7 +177,7 @@ export class PipelineService {
       youtubeVideoId: undefined,
       hookTimestamp: undefined,
       hookLyrics: undefined,
-      inputMode: input.inputMode,
+      inputMode: resolvedMode,
       fileName: input.fileName,
       durationSeconds: input.durationSeconds,
       trackName: input.trackName,
@@ -225,6 +186,13 @@ export class PipelineService {
   }
 
   applyCustomTargets(targetA: TargetMetadata, targetB: TargetMetadata): void {
+    this.sessionMode.set('custom_manual');
+    this.activeJobId.set(null);
+    this.activeScriptSha256.set('');
+    this.activeIdentityStatus.set('not_run_custom_session');
+    this.activeClapAvailable.set(false);
+    this.activeManifestVersions.set({});
+    this.activeClapPipelineVersion.set('not_run');
     this.isCustomSession.set(true);
     this.activeTargetA.set(targetA);
     this.activeTargetB.set(targetB);
@@ -690,6 +658,7 @@ export class PipelineService {
 
   buildReport(): PipelineReport {
     const mode = this.sessionMode();
+    const isServerUpload = mode === 'server_upload';
     const a = this.activeTargetA();
     const b = this.activeTargetB();
     const sim = this.similarityResult();
@@ -699,34 +668,20 @@ export class PipelineService {
 
     const sourceA = a.source === 'uploaded_midi' ? 'uploaded_midi' : 'provided_notes';
     const sourceB = b.source === 'uploaded_midi' ? 'uploaded_midi' : 'provided_notes';
-    const midiShaA = sourceA === 'uploaded_midi' ? a.midiSha256 : '';
-    const midiShaB = sourceB === 'uploaded_midi' ? b.midiSha256 : '';
+    const midiShaA = sourceA === 'uploaded_midi' || isServerUpload ? a.midiSha256 : '';
+    const midiShaB = sourceB === 'uploaded_midi' || isServerUpload ? b.midiSha256 : '';
     const hasUploadedMidi = sourceA === 'uploaded_midi' || sourceB === 'uploaded_midi';
 
     const timestamp = new Date().toISOString();
 
-    const identityStatus = isCustom
-      ? hasUpload
-        ? 'not_run_custom_upload'
-        : 'not_run_custom_notes'
-      : 'not_run_preset_metadata';
-
-    const melodicStatus = isCustom
-      ? hasUpload
-        ? 'client_local_extraction_alignment'
-        : 'custom_notes_alignment'
-      : 'provided_notes_alignment';
-
-    const melodicWarning = isCustom
-      ? hasUpload
-        ? 'Extração melódica executada localmente no navegador; identidade externa, separação de voz (Demucs) e embeddings CLAP não executados nesta sessão.'
-        : 'Análise das notas manuais personalizadas; identidade externa, áudio, MIDI, separação e embeddings não medidos nesta execução.'
-      : 'Análise das notas fornecidas; identidade, áudio, MIDI, separação e embeddings não medidos nesta execução.';
-
     const report: PipelineReport = {
       generated_at: timestamp,
       identity_stage: {
-        status: isCustom ? 'not_run_custom_session' : 'not_run_preset_metadata',
+        status: isServerUpload
+          ? this.activeIdentityStatus()
+          : isCustom
+            ? 'not_run_custom_session'
+            : 'not_run_preset_metadata',
       },
       target_a: {
         title: a.title,
@@ -737,9 +692,9 @@ export class PipelineService {
         iswcs: isCustom ? [] : a.recording.iswcs,
         composers: isCustom ? [] : a.recording.composers,
         deezer: isCustom ? null : a.deezer,
-        acoustid_gate: false,
-        acrcloud: null,
-        sha256: isCustom ? a.sha256 || '' : '',
+        acoustid_gate: isServerUpload ? a.acoustid.gate_passed : false,
+        acrcloud: isServerUpload ? a.acrcloud : null,
+        sha256: isCustom || isServerUpload ? a.sha256 || '' : '',
       },
       target_b: {
         title: b.title,
@@ -750,12 +705,10 @@ export class PipelineService {
         iswcs: isCustom ? [] : b.recording.iswcs,
         composers: isCustom ? [] : b.recording.composers,
         deezer: isCustom ? null : b.deezer,
-        acoustid_gate: false,
-        acrcloud: null,
-        sha256: isCustom ? b.sha256 || '' : '',
+        acoustid_gate: isServerUpload ? b.acoustid.gate_passed : false,
+        acrcloud: isServerUpload ? b.acrcloud : null,
+        sha256: isCustom || isServerUpload ? b.sha256 || '' : '',
       },
-      target_a: formatTarget(a),
-      target_b: formatTarget(b),
       similarity: {
         clap_cosine: isServerUpload && this.activeClapAvailable() ? this.activeClapCosine() : null,
         clap_available: isServerUpload ? this.activeClapAvailable() : false,
