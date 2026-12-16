@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-import {ITeeAttestationVerifier, IProofSchemeVerifier} from "./agievm/src/IProofSchemeVerifier.sol";
+import {IDualFactorTeeVerifier} from "./agievm/src/IDualFactorVerifiers.sol";
+import {IProofSchemeVerifier, ITeeAttestationVerifier} from "./agievm/src/IProofSchemeVerifier.sol";
 import {ReasonCodes} from "./agievm/src/ReasonCodes.sol";
 
 interface IGroth16Verifier {
@@ -15,7 +16,7 @@ interface IGroth16Verifier {
 
 /// @title ArkheValidityBridge
 /// @notice Entrada de liquidação de estado com verificação obrigatória de duplo fator
-///         (prova ZK + atestação TEE WAVS/SGX simultâneas) e ciclo de vida
+///         (prova ZK/PQ + co-atestação TEE WAVS/SGX simultâneas) e ciclo de vida
 ///         de esquemas de prova sob governança.
 /// @dev Nunca permite liquidação baseada exclusivamente em BN254 devido à margem ~68-bit
 ///      do logaritmo discreto; opera estritamente em modo fail-closed.
@@ -28,10 +29,18 @@ contract ArkheValidityBridge {
     uint256 public constant BLS12_381_SCALAR_FIELD =
         0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001;
 
+    bytes32 public constant PROOF_SCHEME_BN254_GROTH16 =
+        keccak256("PROOF_SCHEME_BN254_GROTH16");
     bytes32 public constant PROOF_SCHEME_BN254_GROTH16_TEE_V1 =
         keccak256("PROOF_SCHEME_BN254_GROTH16_TEE_V1");
     bytes32 public constant REJECTED_DEPRECATED_PROOF_SCHEME =
         keccak256("REJECTED_DEPRECATED_PROOF_SCHEME");
+    bytes32 public constant REJECTED_UNSUPPORTED_PROOF_SCHEME =
+        keccak256("REJECTED_UNSUPPORTED_PROOF_SCHEME");
+    bytes32 public constant REJECTED_MISSING_TEE_ATTESTATION =
+        keccak256("REJECTED_MISSING_TEE_ATTESTATION");
+    bytes32 public constant REJECTED_INVALID_TEE_ATTESTATION =
+        keccak256("REJECTED_INVALID_TEE_ATTESTATION");
 
     enum ProofSchemeStatus {
         UNREGISTERED,
@@ -59,6 +68,12 @@ contract ArkheValidityBridge {
         bytes32 indexed stateRoot,
         bytes32 indexed proofSchemeId,
         bytes32 settlementDigest
+    );
+    event BlockSettledWithCoAttestation(
+        uint256 indexed blockNumber,
+        bytes32 indexed stateRoot,
+        bytes32 indexed proofSchemeId,
+        bytes32 proofDigest
     );
     event VerifierUpdated(address indexed oldVerifier, address indexed newVerifier);
     event TeeVerifierUpdated(address indexed oldTeeVerifier, address indexed newTeeVerifier);
@@ -107,34 +122,36 @@ contract ArkheValidityBridge {
         zkVerifier = newVerifier;
     }
 
-    function setTeeVerifier(address newTeeVerifier) external onlyGovernance {
-        emit TeeVerifierUpdated(teeVerifier, newTeeVerifier);
-        teeVerifier = newTeeVerifier;
-    }
-
     function setProofSchemeRouter(IProofSchemeVerifier newRouter) external onlyGovernance {
         emit ProofSchemeRouterUpdated(address(proofSchemeRouter), address(newRouter));
         proofSchemeRouter = newRouter;
     }
 
+    function setTeeVerifier(address newTeeVerifier) external onlyGovernance {
+        emit TeeVerifierUpdated(teeVerifier, newTeeVerifier);
+        teeVerifier = newTeeVerifier;
+    }
+
+    /// @notice Configura a política de um esquema de prova na ponte.
+    /// @dev Impõe imutavelmente `requiresTeeCoAttestation == true` para BN254.
     function setProofSchemePolicy(
         bytes32 schemeId,
         ProofSchemeStatus status,
         uint64 sunsetTimestamp,
         bool requiresTeeCoAttestation
     ) external onlyGovernance {
-        if (schemeId == bytes32(0)) revert InvalidProofScheme();
+        if (schemeId == bytes32(0) || status == ProofSchemeStatus.UNREGISTERED) {
+            revert InvalidProofScheme();
+        }
         if (
-            (schemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16
-                || schemeId == PROOF_SCHEME_BN254_GROTH16_TEE_V1) && !requiresTeeCoAttestation
+            (schemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16 || schemeId == PROOF_SCHEME_BN254_GROTH16_TEE_V1)
+                && !requiresTeeCoAttestation
         ) {
             revert Bn254RequiresTeeCoAttestation();
         }
         proofSchemeStatus[schemeId] = status;
         proofSchemePolicies[schemeId] = ProofSchemePolicy({
-            status: status,
-            sunsetTimestamp: sunsetTimestamp,
-            requiresTeeCoAttestation: requiresTeeCoAttestation
+            status: status, sunsetTimestamp: sunsetTimestamp, requiresTeeCoAttestation: requiresTeeCoAttestation
         });
         emit ProofSchemePolicyUpdated(schemeId, status, sunsetTimestamp, requiresTeeCoAttestation);
     }
@@ -153,12 +170,16 @@ contract ArkheValidityBridge {
     }
 
     function deprecateProofScheme(bytes32 schemeId) external onlyGovernance {
-        if (proofSchemeStatus[schemeId] != ProofSchemeStatus.ACTIVE) {
+        if (schemeId == bytes32(0) || proofSchemeStatus[schemeId] != ProofSchemeStatus.ACTIVE) {
             revert InvalidProofScheme();
         }
         proofSchemeStatus[schemeId] = ProofSchemeStatus.DEPRECATED;
-        proofSchemePolicies[schemeId].status = ProofSchemeStatus.DEPRECATED;
+        ProofSchemePolicy storage policy = proofSchemePolicies[schemeId];
+        policy.status = ProofSchemeStatus.DEPRECATED;
         emit ProofSchemeDeprecated(schemeId);
+        emit ProofSchemePolicyUpdated(
+            schemeId, policy.status, policy.sunsetTimestamp, policy.requiresTeeCoAttestation
+        );
     }
 
     function revokeProofScheme(bytes32 schemeId) external onlyGovernance {
@@ -167,15 +188,34 @@ contract ArkheValidityBridge {
             revert InvalidProofScheme();
         }
         proofSchemeStatus[schemeId] = ProofSchemeStatus.REVOKED;
-        proofSchemePolicies[schemeId].status = ProofSchemeStatus.REVOKED;
+        ProofSchemePolicy storage policy = proofSchemePolicies[schemeId];
+        policy.status = ProofSchemeStatus.REVOKED;
         emit ProofSchemeRevoked(schemeId);
+        emit ProofSchemePolicyUpdated(
+            schemeId, policy.status, policy.sunsetTimestamp, policy.requiresTeeCoAttestation
+        );
+    }
+
+    function getProofSchemePolicy(bytes32 proofSchemeId) external view returns (ProofSchemePolicy memory) {
+        return proofSchemePolicies[proofSchemeId];
+    }
+
+    function evaluateProofScheme(bytes32 proofSchemeId) public view returns (bool active, bytes32 reasonCode) {
+        ProofSchemePolicy memory policy = proofSchemePolicies[proofSchemeId];
+        if (policy.status == ProofSchemeStatus.UNREGISTERED) {
+            return (false, REJECTED_UNSUPPORTED_PROOF_SCHEME);
+        }
+        if (policy.status == ProofSchemeStatus.DEPRECATED || policy.status == ProofSchemeStatus.REVOKED) {
+            return (false, REJECTED_DEPRECATED_PROOF_SCHEME);
+        }
+        if (policy.sunsetTimestamp != 0 && block.timestamp >= policy.sunsetTimestamp) {
+            return (false, REJECTED_DEPRECATED_PROOF_SCHEME);
+        }
+        return (true, bytes32(0));
     }
 
     /// @notice Calcula o digest canônico separado por domínio para liquidação de bloco (sem esquema).
-    function computeSettlementDigest(
-        uint256 blockNumber,
-        bytes32 stateRoot
-    ) public view returns (bytes32) {
+    function computeSettlementDigest(uint256 blockNumber, bytes32 stateRoot) public view returns (bytes32) {
         return keccak256(
             abi.encode(
                 keccak256("ARKHE_VALIDITY_BRIDGE_SETTLEMENT_V1"),
@@ -187,7 +227,7 @@ contract ArkheValidityBridge {
         );
     }
 
-    /// @notice Calcula o digest canônico separado por domínio para liquidação de bloco.
+    /// @notice Calcula o digest canônico separado por domínio para liquidação de bloco (duplo fator explícito).
     function computeSettlementDigest(
         uint256 blockNumber,
         bytes32 stateRoot,
@@ -205,7 +245,8 @@ contract ArkheValidityBridge {
         );
     }
 
-    /// @notice Liquida um bloco utilizando roteador multi-esquema e co-atestação TEE WAVS/SGX.
+    /// @notice Liquida um bloco exigindo simultaneamente prova ZK/PQ válida via roteador multi-esquema
+    ///         e co-atestação TEE WAVS/SGX vinculada por domínio.
     function settleBlockWithCoAttestedProof(
         uint256 blockNumber,
         bytes32 stateRoot,
@@ -221,15 +262,9 @@ contract ArkheValidityBridge {
             revert BlockAlreadySettled(blockNumber);
         }
 
-        ProofSchemePolicy memory policy = proofSchemePolicies[proofSchemeId];
-        if (policy.status == ProofSchemeStatus.UNREGISTERED) {
-            revert SettlementRejected(ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
-        }
-        if (
-            policy.status != ProofSchemeStatus.ACTIVE
-                || (policy.sunsetTimestamp != 0 && block.timestamp >= policy.sunsetTimestamp)
-        ) {
-            revert SettlementRejected(ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
+        (bool schemeActive, bytes32 schemeReason) = evaluateProofScheme(proofSchemeId);
+        if (!schemeActive) {
+            revert SettlementRejected(schemeReason);
         }
         if (address(proofSchemeRouter) == address(0)) {
             revert SettlementRejected(ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
@@ -250,20 +285,22 @@ contract ArkheValidityBridge {
             revert SettlementRejected(proofReason);
         }
 
+        bytes32 proofDigest = keccak256(proofEnvelope);
         // Co-atestação TEE WAVS/SGX é obrigatória em modo fail-closed para todos os esquemas ativos.
         if (teeVerifier == address(0) || teeAttestation.length == 0) {
             revert SettlementRejected(ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
         }
         (bool teeOk, bytes32 teeReason) = ITeeAttestationVerifier(teeVerifier)
-            .verifyTeeAttestation(
-                proofSchemeId, settlementDigest, keccak256(proofEnvelope), teeAttestation
-            );
+            .verifyTeeAttestation(proofSchemeId, settlementDigest, proofDigest, teeAttestation);
         if (!teeOk) {
-            revert SettlementRejected(teeReason);
+            revert SettlementRejected(
+                teeReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION : teeReason
+            );
         }
 
         settledBlocks[blockNumber] = stateRoot;
         emit BlockSettled(blockNumber, stateRoot, proofSchemeId, settlementDigest);
+        emit BlockSettledWithCoAttestation(blockNumber, stateRoot, proofSchemeId, proofDigest);
     }
 
     function _publicInputsBindSettlement(
@@ -342,7 +379,7 @@ contract ArkheValidityBridge {
 
         // 2. Verificação simultânea da atestação TEE WAVS/SGX vinculada ao digest exato da liquidação.
         bytes32 settlementDigest = computeSettlementDigest(blockNumber, stateRoot, proofSchemeId);
-        if (!ITeeAttestationVerifier(teeVerifier).verifyAttestation(settlementDigest, teeAttestation))
+        if (!IDualFactorTeeVerifier(teeVerifier).verifyAttestation(settlementDigest, teeAttestation))
         {
             revert InvalidTeeAttestation();
         }
