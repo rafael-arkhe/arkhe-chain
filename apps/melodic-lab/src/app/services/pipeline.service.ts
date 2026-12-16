@@ -25,6 +25,7 @@ export interface CustomTargetInput {
   fileName?: string;
   durationSeconds?: number;
   trackName?: string;
+  voicedFrameRatio?: number;
 }
 
 @Injectable({
@@ -169,6 +170,7 @@ export class PipelineService {
       fileName: input.fileName,
       durationSeconds: input.durationSeconds,
       trackName: input.trackName,
+      voicedFrameRatio: input.voicedFrameRatio,
       isCustom: true,
     };
   }
@@ -523,6 +525,11 @@ export class PipelineService {
     const hasAudio = sourceA === 'browser_audio_yin' || sourceB === 'browser_audio_yin';
     const hasUploadedMidi = sourceA === 'uploaded_midi' || sourceB === 'uploaded_midi';
     const hasUpload = hasAudio || hasUploadedMidi;
+    const identityStatus = isCustom
+      ? hasUpload
+        ? 'not_run_custom_upload'
+        : 'not_run_custom_notes'
+      : 'not_run_preset_metadata';
 
     const timestamp = new Date().toISOString();
 
@@ -536,37 +543,27 @@ export class PipelineService {
       ? 'Extração melódica executada localmente no navegador; identidade externa, separação de voz (Demucs) e embeddings CLAP não executados nesta sessão.'
       : 'Análise das notas fornecidas; identidade, áudio, MIDI, separação e embeddings não medidos nesta execução.';
 
+    const formatTarget = (target: TargetMetadata, audioSha: string): PipelineReport['target_a'] => ({
+      title: target.title,
+      artist: target.artist,
+      year: isCustom ? null : target.year,
+      mbid: isCustom ? null : target.recording.mbid,
+      isrcs: isCustom ? null : target.recording.isrcs,
+      iswcs: isCustom ? null : target.recording.iswcs,
+      composers: isCustom ? null : target.recording.composers,
+      deezer: isCustom ? null : target.deezer,
+      acoustid_gate: false,
+      acrcloud: null,
+      sha256: audioSha,
+    });
+
     const report: PipelineReport = {
       generated_at: timestamp,
       identity_stage: {
-        status: isCustom ? 'not_run_custom_session' : 'not_run_preset_metadata',
+        status: identityStatus,
       },
-      target_a: {
-        title: a.title,
-        artist: a.artist,
-        year: isCustom ? null : a.year,
-        mbid: isCustom ? null : a.recording.mbid,
-        isrcs: isCustom ? [] : a.recording.isrcs,
-        iswcs: isCustom ? [] : a.recording.iswcs,
-        composers: isCustom ? [] : a.recording.composers,
-        deezer: isCustom ? null : a.deezer,
-        acoustid_gate: false,
-        acrcloud: null,
-        sha256: audioShaA,
-      },
-      target_b: {
-        title: b.title,
-        artist: b.artist,
-        year: isCustom ? null : b.year,
-        mbid: isCustom ? null : b.recording.mbid,
-        isrcs: isCustom ? [] : b.recording.isrcs,
-        iswcs: isCustom ? [] : b.recording.iswcs,
-        composers: isCustom ? [] : b.recording.composers,
-        deezer: isCustom ? null : b.deezer,
-        acoustid_gate: false,
-        acrcloud: null,
-        sha256: audioShaB,
-      },
+      target_a: formatTarget(a, audioShaA),
+      target_b: formatTarget(b, audioShaB),
       similarity: {
         clap_cosine: null,
         clap_available: false,

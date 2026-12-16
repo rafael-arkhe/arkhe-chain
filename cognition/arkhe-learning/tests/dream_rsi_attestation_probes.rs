@@ -140,6 +140,7 @@ fn probe12_evaluate_shadow_run_rejects_unsigned_wrong_key_and_digest_mismatch() 
             &ShadowComparisonConfig::default(),
             &trusted_pubkey,
             &reader,
+            None,
         ),
         Err(DreamRsiError::InvalidEvaluatorSignature(_))
     ));
@@ -161,6 +162,7 @@ fn probe12_evaluate_shadow_run_rejects_unsigned_wrong_key_and_digest_mismatch() 
             &ShadowComparisonConfig::default(),
             &trusted_pubkey,
             &reader_wrong_key,
+            None,
         ),
         Err(DreamRsiError::InvalidEvaluatorSignature(_))
     ));
@@ -179,10 +181,11 @@ fn probe12_evaluate_shadow_run_rejects_unsigned_wrong_key_and_digest_mismatch() 
         evaluate_shadow_run(
             baseline_ref,
             candidate_ref,
-            &[valid_case.clone()],
+            std::slice::from_ref(&valid_case),
             &ShadowComparisonConfig::default(),
             &trusted_pubkey,
             &reader_mismatch,
+            None,
         ),
         Err(DreamRsiError::EvidenceDigestMismatch { .. })
     ));
@@ -218,6 +221,7 @@ fn probe12_evaluate_shadow_run_rejects_unsigned_wrong_key_and_digest_mismatch() 
         &ShadowComparisonConfig::default(),
         &trusted_pubkey,
         &ok_reader,
+        None,
     )
     .unwrap();
     assert!(report.eligible_for_proposal);

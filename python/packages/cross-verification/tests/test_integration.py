@@ -2,8 +2,15 @@ import cross_verification.quadratic as quadratic_mod
 import pytest
 from cross_verification.quadratic import register_quadratic_falsifiers
 from q_agi.core.verifier import AssumptionVerifier
+from quadratic_agi.core.quadratic_audit_v7 import HAS_ORTOOLS
+
+requires_ortools = pytest.mark.skipif(
+    not HAS_ORTOOLS,
+    reason="ortools (extra cpsat) não instalado",
+)
 
 
+@requires_ortools
 def test_cross_verification_k3():
     v = AssumptionVerifier()
     register_quadratic_falsifiers(v)
@@ -11,6 +18,7 @@ def test_cross_verification_k3():
     assert v.status("quadratic_agi_k3_counts") == "verified"
 
 
+@requires_ortools
 def test_cross_verification_k4_escapes():
     v = AssumptionVerifier()
     register_quadratic_falsifiers(v)
@@ -18,6 +26,7 @@ def test_cross_verification_k4_escapes():
     assert v.status("quadratic_agi_k4_escapes") == "verified"
 
 
+@requires_ortools
 def test_cross_verification_bound():
     v = AssumptionVerifier()
     register_quadratic_falsifiers(v)

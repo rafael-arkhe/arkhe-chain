@@ -414,10 +414,7 @@ pub struct SolanaMmrRelayer {
 
 impl SolanaMmrRelayer {
     /// Cria um novo relayer apontando para `solana_rpc_url` e o programa `arkhe-verify`.
-    pub fn new(
-        solana_rpc_url: impl Into<String>,
-        authority_pubkey: impl Into<String>,
-    ) -> Self {
+    pub fn new(solana_rpc_url: impl Into<String>, authority_pubkey: impl Into<String>) -> Self {
         Self {
             solana_rpc_url: solana_rpc_url.into(),
             program_id: ARKHE_VERIFY_PROGRAM_ID.to_string(),

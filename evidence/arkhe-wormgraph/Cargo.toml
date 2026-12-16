@@ -14,7 +14,6 @@ evm-anchor = ["dep:reqwest", "dep:sha3"]
 
 [dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core" }
-arkhe-safety-core = { path = "../../kernel/arkhe-safety-core", features = ["ed25519"] }
 arkhe-mmr.workspace = true
 blake3.workspace = true
 async-trait.workspace = true

@@ -1,29 +1,29 @@
-//! Asynchronous host-side WormGraph audit sink for hardware-signed safety MCU
-//! containment telemetry frames (`CG-6`).
+//! Adaptador operacional assíncrono de auditoria no host para ancoragem de frames
+//! de telemetria de contenção assinados em hardware pela MCU de segurança (`CG-6`).
 //!
-//! Guarantees:
-//! - Runs asynchronously on the host (`tokio::sync::mpsc`) and NEVER blocks the 1 kHz
-//!   MCU control loop.
-//! - Verifies every [`SignedContainmentEventFrame`]'s Ed25519 hardware signature before
-//!   committing to `AKG-MMR-v2` ([`MmrWormGraph`]).
-//! - Produces independently verifiable [`AnchoredContainmentAudit`] records pairing the
-//!   hardware-signed MCU frame, optional `arkhe-kernel` authorization receipt digest,
-//!   and an O(log N) `AKG-MMR-v2` [`InclusionProof`].
+//! Garantias:
+//! - Executa de forma assíncrona no host (`tokio::sync::mpsc`) e NUNCA bloqueia o laço
+//!   de controle de 1 kHz da MCU (`try_send`).
+//! - Verifica a assinatura Ed25519 de hardware de cada [`SignedContainmentEventFrame`]
+//!   antes de confirmar em `AKG-MMR-v2` ([`MmrWormGraph`]).
+//! - Produz registros [`AnchoredContainmentAudit`] verificáveis de forma independente,
+//!   pareando o frame assinado pela MCU, o resumo opcional do recibo de autorização de
+//!   `arkhe-kernel` e uma [`InclusionProof`] `AKG-MMR-v2` de tamanho O(log N).
 
-use crate::akg_mmr::{verify_inclusion_proof, InclusionProof, MmrWormGraph};
 use arkhe_safety_core::{SignedContainmentEventFrame, CONTAINMENT_EVENT_FRAME_BYTES};
+use arkhe_wormgraph::akg_mmr::{verify_inclusion_proof, InclusionProof, MmrWormGraph};
 use ed25519_dalek::VerifyingKey;
 use std::sync::Arc;
 use tokio::sync::{mpsc, RwLock};
 
-/// Incoming audit envelope sent from the host bridge to the asynchronous WormGraph worker.
+/// Envelope de auditoria enviado pela ponte do host ao worker assíncrono do WormGraph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct McuAuditEnvelope {
     pub signed_frame: SignedContainmentEventFrame,
     pub authorization_receipt_digest: Option<[u8; 32]>,
 }
 
-/// Persistent, verifiable audit record anchored in `evidence/arkhe-wormgraph` (`AKG-MMR-v2`).
+/// Registro de auditoria persistente e verificável ancorado em `evidence/arkhe-wormgraph` (`AKG-MMR-v2`).
 #[derive(Debug, Clone)]
 pub struct AnchoredContainmentAudit {
     pub leaf_index: usize,
@@ -34,7 +34,7 @@ pub struct AnchoredContainmentAudit {
     pub authorization_receipt_digest: Option<[u8; 32]>,
 }
 
-/// Canonical payload bytes committed into `MmrWormGraph` for a signed MCU containment frame.
+/// Bytes canônicos de payload confirmados em `MmrWormGraph` para um frame de contenção assinado pela MCU.
 pub fn encode_wormgraph_payload(envelope: &McuAuditEnvelope) -> Vec<u8> {
     let mut payload = Vec::with_capacity(16 + CONTAINMENT_EVENT_FRAME_BYTES + 64 + 33);
     payload.extend_from_slice(b"AKG:MCU:AUDIT:v1");
@@ -52,8 +52,8 @@ pub fn encode_wormgraph_payload(envelope: &McuAuditEnvelope) -> Vec<u8> {
     payload
 }
 
-/// Independently verify both the MCU Ed25519 hardware signature AND the `AKG-MMR-v2`
-/// inclusion proof of an [`AnchoredContainmentAudit`] record (`CG-6`).
+/// Verifica de forma independente a assinatura Ed25519 de hardware da MCU E a prova
+/// de inclusão `AKG-MMR-v2` de um registro [`AnchoredContainmentAudit`] (`CG-6`).
 pub fn verify_anchored_audit(
     mcu_verifying_key: &VerifyingKey,
     anchored: &AnchoredContainmentAudit,
@@ -71,7 +71,7 @@ pub fn verify_anchored_audit(
     Ok(())
 }
 
-/// Internal WormGraph store holding anchored MCU containment records.
+/// Armazenamento interno de WormGraph contendo registros de contenção da MCU ancorados.
 #[derive(Debug, Default)]
 pub struct McuAuditStore {
     graph: MmrWormGraph,
@@ -84,7 +84,7 @@ impl McuAuditStore {
         Self::default()
     }
 
-    /// Verify and anchor a single MCU containment event frame into `AKG-MMR-v2`.
+    /// Verifica e ancora um único frame de evento de contenção da MCU em `AKG-MMR-v2`.
     pub fn anchor_verified(
         &mut self,
         mcu_verifying_key: &VerifyingKey,
@@ -130,7 +130,7 @@ impl McuAuditStore {
         self.rejected_invalid_signatures
     }
 
-    /// Generate a fresh inclusion proof against the latest MMR root for any previously anchored leaf.
+    /// Gera uma nova prova de inclusão contra a raiz MMR mais recente para qualquer folha já ancorada.
     pub fn generate_latest_proof(
         &self,
         leaf_index: usize,
@@ -143,8 +143,8 @@ impl McuAuditStore {
     }
 }
 
-/// Non-blocking asynchronous host audit sink that drains signed MCU containment frames
-/// into `evidence/arkhe-wormgraph` without ever blocking the 1 kHz MCU control loop (`CG-6`).
+/// Sink assíncrono não bloqueante de auditoria no host que drena frames assinados pela MCU
+/// para `evidence/arkhe-wormgraph` sem bloquear o laço de controle de 1 kHz (`CG-6`).
 pub struct McuContainmentAuditSink {
     tx: mpsc::Sender<McuAuditEnvelope>,
     store: Arc<RwLock<McuAuditStore>>,
@@ -152,8 +152,8 @@ pub struct McuContainmentAuditSink {
 }
 
 impl McuContainmentAuditSink {
-    /// Spawn a background async worker that verifies MCU Ed25519 signatures and anchors
-    /// frames into `MmrWormGraph` (`AKG-MMR-v2`).
+    /// Inicia um worker assíncrono em segundo plano que verifica assinaturas Ed25519 da MCU
+    /// e ancora frames em `MmrWormGraph` (`AKG-MMR-v2`).
     pub fn spawn(mcu_verifying_key: VerifyingKey, channel_capacity: usize) -> Self {
         let (tx, mut rx) = mpsc::channel::<McuAuditEnvelope>(channel_capacity.max(1));
         let store = Arc::new(RwLock::new(McuAuditStore::new()));
@@ -169,7 +169,8 @@ impl McuContainmentAuditSink {
         Self { tx, store, worker }
     }
 
-    /// Non-blocking enqueue from the host bridge (`try_send` never awaits or blocks 1 kHz loops).
+    /// Enfileiramento não bloqueante pela ponte do host (`try_send` nunca aguarda nem bloqueia laços de 1 kHz).
+    #[allow(clippy::result_large_err)]
     pub fn try_enqueue(
         &self,
         signed_frame: SignedContainmentEventFrame,
@@ -181,12 +182,12 @@ impl McuContainmentAuditSink {
         })
     }
 
-    /// Read-only handle to inspect anchored records and MMR proofs.
+    /// Referência somente leitura para inspecionar registros ancorados e provas MMR.
     pub fn store(&self) -> Arc<RwLock<McuAuditStore>> {
         Arc::clone(&self.store)
     }
 
-    /// Close the channel and wait for all queued MCU containment frames to be anchored.
+    /// Fecha o canal e aguarda a ancoragem de todos os frames de contenção enfileirados.
     pub async fn flush_and_shutdown(self) -> Arc<RwLock<McuAuditStore>> {
         drop(self.tx);
         let _ = self.worker.await;
@@ -233,7 +234,7 @@ mod tests {
                 .expect("non-blocking enqueue must succeed");
         }
 
-        // Also enqueue a forged frame signed by a wrong key -> must be rejected fail-closed.
+        // Enfileira também um frame forjado assinado por chave incorreta -> rejeição fail-closed.
         let wrong_key = SigningKey::from_bytes(&[0xEEu8; 32]);
         let forged = SignedContainmentEventFrame::sign(
             ContainmentEventFrame {

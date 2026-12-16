@@ -217,6 +217,72 @@ async fn rls_audit_denies_missing_force_rls_policies_public_grants_and_unexempt_
         .await
         .unwrap();
 
+    // 5b. Adding a SECURITY DEFINER function without locked search_path must fail.
+    sqlx::query(
+        "CREATE FUNCTION rogue_unsafe_definer() RETURNS integer \
+         LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$",
+    )
+    .execute(&test_pool)
+    .await
+    .unwrap();
+    let unsafe_definer = run_migrate_bin(
+        &test_url,
+        &[
+            "--manifest",
+            manifest_arg,
+            "--suite",
+            "arkhe-custody",
+            "rls-audit",
+        ],
+    );
+    assert!(
+        !unsafe_definer.status.success(),
+        "rls-audit must fail on SECURITY DEFINER function missing locked search_path or revoking PUBLIC EXECUTE"
+    );
+    let stderr = String::from_utf8_lossy(&unsafe_definer.stderr);
+    assert!(
+        stderr.contains("rogue_unsafe_definer")
+            && stderr.contains("search_path")
+            && stderr.contains("PUBLIC"),
+        "expected rogue_unsafe_definer search_path and PUBLIC EXECUTE diagnostics, got: {stderr}"
+    );
+    sqlx::query("DROP FUNCTION rogue_unsafe_definer()")
+        .execute(&test_pool)
+        .await
+        .unwrap();
+
+    // 5c. A SECURITY DEFINER function with locked search_path but PUBLIC EXECUTE must still fail.
+    sqlx::query(
+        "CREATE FUNCTION rogue_public_definer() RETURNS integer \
+         LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public AS $$ SELECT 1 $$",
+    )
+    .execute(&test_pool)
+    .await
+    .unwrap();
+    let public_definer = run_migrate_bin(
+        &test_url,
+        &[
+            "--manifest",
+            manifest_arg,
+            "--suite",
+            "arkhe-custody",
+            "rls-audit",
+        ],
+    );
+    assert!(
+        !public_definer.status.success(),
+        "rls-audit must fail on SECURITY DEFINER function with PUBLIC EXECUTE"
+    );
+    let stderr = String::from_utf8_lossy(&public_definer.stderr);
+    assert!(
+        stderr.contains("rogue_public_definer") && stderr.contains("PUBLIC"),
+        "expected rogue_public_definer PUBLIC EXECUTE diagnostic, got: {stderr}"
+    );
+    sqlx::query("DROP FUNCTION rogue_public_definer()")
+        .execute(&test_pool)
+        .await
+        .unwrap();
+
     // 6. Empty rls_roles in manifest must fail closed.
     let tmp_dir = std::env::temp_dir().join(format!("arkhe-rls-audit-{}", std::process::id()));
     std::fs::create_dir_all(&tmp_dir).unwrap();
