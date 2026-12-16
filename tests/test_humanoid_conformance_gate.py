@@ -52,8 +52,10 @@ try:
     )
 
     _HAS_ARKHE_RUNTIME_GATE = True
-except (ModuleNotFoundError, SyntaxError):
+    _ARKHE_RUNTIME_GATE_IMPORT_ERROR: Exception | None = None
+except (ModuleNotFoundError, SyntaxError) as exc:
     _HAS_ARKHE_RUNTIME_GATE = False
+    _ARKHE_RUNTIME_GATE_IMPORT_ERROR = exc
     REJECTED_AUTHORITY_VIOLATION = "REJECTED_AUTHORITY_VIOLATION"
     MetacognitiveGate = None  # type: ignore[assignment,misc]
     SelfImprovementProposal = None  # type: ignore[assignment,misc]
@@ -711,10 +713,12 @@ class KeylessOidcHumanoidConformanceTests(unittest.TestCase):
 
 
 class Wave1ReleaseBlockersTests(unittest.TestCase):
-    @unittest.skipUnless(
-        _HAS_ARKHE_RUNTIME_GATE, "arkhe_metacognition_py PyO3 wheel não instalado neste ambiente"
-    )
     def test_mg6_metacognitive_gate_rejects_self_modification_and_freezes_thresholds(self) -> None:
+        self.assertTrue(
+            _HAS_ARKHE_RUNTIME_GATE,
+            "arkhe_native / arkhe_runtime.gate é obrigatório (sem skip silencioso): "
+            f"{_ARKHE_RUNTIME_GATE_IMPORT_ERROR}",
+        )
         gate = MetacognitiveGate(
             max_delta_norm=5.0, max_budget_ratio=0.8, max_forgetting_tolerance=0.15
         )

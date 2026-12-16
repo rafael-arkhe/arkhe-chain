@@ -24,22 +24,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Rust CI (1.100.1 + rust-cache + sccache)
-        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
-        with:
-          toolchain: "1.100.1"
-          components: rustfmt, clippy
-          enable-sccache: "true"
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Setup unified uv workspace and arkhe-native PyO3
+        uses: ./.github/actions/setup-arkhe-native
         with:
           python-version: "3.12"
-
-      - name: Install uv
-        run: python -m pip install --no-cache-dir "uv>=0.6,<1.0"
-
-      - name: Sync unified uv workspace and build arkhe-native
-        run: uv sync --frozen
+          rust-toolchain: "1.100.1"
+          rust-components: "rustfmt, clippy"
+          enable-sccache: "true"
+          include-dev: "true"
 
       - name: Check arkhe-native Rust lints
         run: |
