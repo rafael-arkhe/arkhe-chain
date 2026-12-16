@@ -4,18 +4,27 @@ pragma solidity 0.8.28;
 import {IL2NormVerifier} from "../src/MetacognitiveGate.sol";
 
 /// @title MockL2NormVerifier
-/// @notice Verificador determinístico de norma L2 em ponto fixo (escala 1e6) para testes Foundry,
-///         validando os compromissos `keccak256` dos vetores `int256[]` empacotados e recomputando
-///         a norma L2 exata on-chain.
+/// @notice Doble de teste exclusivo em `contracts/agievm/test/` para paridade contratual de `IL2NormVerifier`,
+///         validando compromissos `keccak256` sobre vetores `int64` big-endian empacotados (8 bytes por elemento).
 contract MockL2NormVerifier is IL2NormVerifier {
-    function packVector(int256[] memory values) external pure returns (bytes memory) {
-        return abi.encode(values);
+    uint256 public constant MAX_VECTOR_ELEMENTS = 4096;
+
+    function packVector(int64[] memory values) external pure returns (bytes memory packed) {
+        uint256 len = values.length;
+        packed = new bytes(len * 8);
+        for (uint256 i = 0; i < len; i++) {
+            bytes8 word = bytes8(uint64(values[i]));
+            uint256 offset = i * 8;
+            for (uint256 j = 0; j < 8; j++) {
+                packed[offset + j] = word[j];
+            }
+        }
     }
 
     function packScalar(int256 value) public pure returns (bytes memory) {
-        int256[] memory arr = new int256[](1);
-        arr[0] = value;
-        return abi.encode(arr);
+        require(value >= type(int64).min && value <= type(int64).max, "int64 overflow");
+        // forge-lint: disable-next-line(unsafe-typecast)
+        return abi.encodePacked(bytes8(uint64(int64(value))));
     }
 
     function verifyL2Delta(
@@ -24,22 +33,24 @@ contract MockL2NormVerifier is IL2NormVerifier {
         bytes calldata weightsBeforePacked,
         bytes calldata weightsAfterPacked
     ) external pure override returns (bool valid, uint256 recomputedDeltaNormFp) {
-        if (weightsBeforePacked.length == 0 || weightsAfterPacked.length == 0) {
+        uint256 byteLen = weightsBeforePacked.length;
+        if (byteLen == 0 || byteLen != weightsAfterPacked.length || (byteLen % 8) != 0) {
+            return (false, 0);
+        }
+        uint256 elementCount = byteLen / 8;
+        if (elementCount > MAX_VECTOR_ELEMENTS) {
             return (false, 0);
         }
         if (keccak256(weightsBeforePacked) != modelHashBefore || keccak256(weightsAfterPacked) != modelHashAfter) {
             return (false, 0);
         }
 
-        int256[] memory wb = abi.decode(weightsBeforePacked, (int256[]));
-        int256[] memory wa = abi.decode(weightsAfterPacked, (int256[]));
-        if (wb.length == 0 || wb.length != wa.length) {
-            return (false, 0);
-        }
-
         uint256 sumSq = 0;
-        for (uint256 i = 0; i < wb.length; i++) {
-            int256 diff = wa[i] - wb[i];
+        for (uint256 i = 0; i < elementCount; i++) {
+            uint256 offset = i * 8;
+            int64 beforeVal = int64(uint64(bytes8(weightsBeforePacked[offset:offset + 8])));
+            int64 afterVal = int64(uint64(bytes8(weightsAfterPacked[offset:offset + 8])));
+            int256 diff = int256(afterVal) - int256(beforeVal);
             uint256 absDiff = diff >= 0 ? uint256(diff) : uint256(-diff);
             sumSq += absDiff * absDiff;
         }
@@ -48,7 +59,7 @@ contract MockL2NormVerifier is IL2NormVerifier {
 
     function _sqrt(uint256 x) private pure returns (uint256) {
         if (x == 0) return 0;
-        uint256 z = (x + 1) / 2;
+        uint256 z = (x / 2) + 1;
         uint256 y = x;
         while (z < y) {
             y = z;

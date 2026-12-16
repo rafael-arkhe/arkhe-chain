@@ -142,7 +142,9 @@ class _StubJsonRpcGateServer:
         self._thread: threading.Thread | None = None
         self.rpc_url = ""
 
-    def _encode_gate_decision(self, decision_code: str, safety_approved: bool, veto_hash: str) -> tuple[str, str]:
+    def _encode_gate_decision(
+        self, decision_code: str, safety_approved: bool, veto_hash: str
+    ) -> tuple[str, str]:
         context_hash = keccak256_hex(b"ctx:stub")
         receipt_hash = keccak256_hex(
             f"receipt:{decision_code}:{safety_approved}:{veto_hash}:{self._block}".encode()
@@ -334,20 +336,24 @@ class AgiN1CopilotShimContractTests(unittest.TestCase):
                 sig = _abi_entry_signature(entry)
                 canonical_events[entry["name"]] = keccak256_hex(sig.encode("utf-8"))
 
-        agi_core_bundle = copilot_shim.load_action_gate_abi()
+        agi_core_bundle = copilot_shim.load_action_gate_abi(canonical_abi_path)
         self.assertEqual(agi_core_bundle["contract"], "AgiN1GateFacade")
         self.assertEqual(agi_core_bundle["abi_sha256"], expected_abi_sha256)
         self.assertEqual(agi_core_bundle["file_sha256"], expected_file_sha256)
-        for fn_name in ("computeSigningDigest", "evaluateProposal"):
+
+        bundled_abi = copilot_shim.load_action_gate_abi()
+        self.assertEqual(bundled_abi["contract"], "AgiN1GateFacade")
+        for bundle in (agi_core_bundle, bundled_abi):
+            for fn_name in ("computeSigningDigest", "evaluateProposal"):
+                self.assertEqual(
+                    bundle["selectors"][fn_name],
+                    canonical_selectors[fn_name],
+                    f"Divergência de seletor ABI para {fn_name}",
+                )
             self.assertEqual(
-                agi_core_bundle["selectors"][fn_name],
-                canonical_selectors[fn_name],
-                f"Divergência de seletor ABI para {fn_name}",
+                bundle["event_topics"]["AgiN1ReceiptSealed"],
+                canonical_events["AgiN1ReceiptSealed"],
             )
-        self.assertEqual(
-            agi_core_bundle["event_topics"]["AgiN1ReceiptSealed"],
-            canonical_events["AgiN1ReceiptSealed"],
-        )
 
     def test_deprecation_warning_on_reload_and_client_instantiation(self) -> None:
         """Shim emite DeprecationWarning claro apontando para `agi_core.copilot`."""
@@ -373,8 +379,7 @@ class AgiN1CopilotShimContractTests(unittest.TestCase):
         self.assertIsInstance(client.canonical_client, ActionGateCopilotClient)
         self.assertTrue(
             any(
-                issubclass(w.category, DeprecationWarning)
-                and "agi_core.copilot" in str(w.message)
+                issubclass(w.category, DeprecationWarning) and "agi_core.copilot" in str(w.message)
                 for w in caught_init
             )
         )
@@ -551,7 +556,12 @@ class AgiN1CopilotShimContractTests(unittest.TestCase):
                 ("safety_veto", REASON_REJECTED_SAFETY_VETO, False, keccak256_hex(b"veto-1")),
                 ("indeterminate", REASON_REJECTED_INDETERMINATE, False, ZERO_BYTES32),
                 ("policy_violation", REASON_REJECTED_POLICY_VIOLATION, True, ZERO_BYTES32),
-                ("insufficient_evidence", REASON_REJECTED_INSUFFICIENT_EVIDENCE, True, ZERO_BYTES32),
+                (
+                    "insufficient_evidence",
+                    REASON_REJECTED_INSUFFICIENT_EVIDENCE,
+                    True,
+                    ZERO_BYTES32,
+                ),
                 ("invalid_signature", REASON_REJECTED_INVALID_SIGNATURE, False, ZERO_BYTES32),
             ]
             for label, code, safety_ok, veto_hash in rejected_cases:

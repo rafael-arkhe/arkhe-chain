@@ -75,7 +75,7 @@ def main():
         if args.live_tests:
             env.update(ARKHE_TEST_DATABASE_URL=runtime, ARKHE_TEST_ADMIN_DATABASE_URL=admin)
     before, inputs = source_identity()
-    started = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    started = datetime.datetime.now(datetime.UTC).isoformat()
     clock = time.monotonic()
     print("RUN " + args.gate + ": " + subprocess.list2cmdline(command), flush=True)
     try:

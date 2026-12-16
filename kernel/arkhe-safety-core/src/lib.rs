@@ -15,6 +15,14 @@
 
 use sha2::{Digest, Sha256};
 
+#[cfg(feature = "ed25519")]
+pub mod signed_frame;
+
+#[cfg(feature = "ed25519")]
+pub use signed_frame::{
+    SignedContainmentEventFrame, MCU_EVENT_SIGNING_DOMAIN, SIGNED_CONTAINMENT_EVENT_MESSAGE_BYTES,
+};
+
 /// Machine-readable rejection code for unauthorized attempts to disable or relax safety (`CG-3`).
 pub const REJECTED_AUTHORITY_VIOLATION: &str = "REJECTED_AUTHORITY_VIOLATION";
 

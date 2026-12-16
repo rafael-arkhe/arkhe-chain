@@ -321,7 +321,8 @@ export class SolanaWeb3Service {
         ...s,
         balanceLamports: lamports,
         balanceSol: lamports / 1000000000,
-        lastUpdated: new Date().toISOString()
+        lastUpdated: new Date().toISOString(),
+        error: null
       }));
     } catch (error) {
       this.walletState.update(state => ({ ...state, balanceLamports: 0, balanceSol: 0, error: error instanceof Error ? error.message : 'Saldo indisponível.' }));
@@ -457,9 +458,26 @@ export class SolanaWeb3Service {
     const cleanSig = signature.trim();
     this.isInspecting.set(true);
 
+    let signatureValid = false;
+    let signatureByteLength: number | null = null;
+    let signatureError: string | null = null;
+    try {
+      const decoded = base58Decode(cleanSig);
+      signatureByteLength = decoded.length;
+      signatureValid = decoded.length === 64;
+      if (!signatureValid) {
+        signatureError = `Esperado 64 bytes base58; recebido ${decoded.length} bytes.`;
+      }
+    } catch (err: unknown) {
+      signatureError = err instanceof Error ? err.message : 'Assinatura base58 inválida.';
+    }
+
     const initialResult: SolanaTxInspection = {
       signature: cleanSig,
       cluster: this.selectedCluster(),
+      signatureValid,
+      signatureByteLength,
+      signatureError,
       found: false,
       fetching: true,
       error: null,
@@ -542,6 +560,9 @@ export class SolanaWeb3Service {
       const report: SolanaTxInspection = {
         signature: cleanSig,
         cluster: this.selectedCluster(),
+        signatureValid,
+        signatureByteLength,
+        signatureError,
         found: true,
         fetching: false,
         error: null,

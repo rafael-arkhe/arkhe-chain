@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -25,10 +24,8 @@ AGI_N1_ROOT = Path(__file__).resolve().parent.parent
 AGIEVM_ROOT = AGI_N1_ROOT.parent / "agievm"
 ABI_DIR = AGI_N1_ROOT / "abi"
 README_PATH = AGI_N1_ROOT / "README.md"
-
-README_HASH_ROW_RE = re.compile(
-    r"^\|\s*`([^`]+)`(?:\s*\(`([^`]+)`\))?\s*\|\s*`([^`]+)`\s*\|\s*`([0-9a-fA-F]{64})`\s*\|$"
-)
+README_ABI_START = "<!-- BEGIN:AGI_N1_ABI_HASHES -->"
+README_ABI_END = "<!-- END:AGI_N1_ABI_HASHES -->"
 
 # (nome_logico, workspace_foundry, ref_forge_inspect, caminho_fonte_no_repo)
 CONTRACTS: tuple[tuple[str, Path, str, str], ...] = (
@@ -95,7 +92,60 @@ def render_contract_payload(
     return rendered, abi_sha256
 
 
-def render_all() -> dict[Path, str]:
+def render_readme_abi_table(manifest_contracts: dict[str, dict[str, str]]) -> str:
+    """Renderiza o bloco Markdown determinístico de hashes ABI para contracts/agi-n1/README.md."""
+    lines = [
+        README_ABI_START,
+        "| Contrato | Arquivo ABI | `SHA-256` (JSON canônico minificado) |",
+        "| --- | --- | --- |",
+    ]
+    for contract_name, _, _, source_path in CONTRACTS:
+        entry = manifest_contracts[contract_name]
+        lines.append(
+            f"| `{contract_name}` (`{source_path}`) | `abi/{entry['file']}` | `{entry['abi_sha256']}` |"
+        )
+    lines.append(README_ABI_END)
+    return "\n".join(lines)
+
+
+def update_readme_abi_block(readme_text: str, manifest_contracts: dict[str, dict[str, str]]) -> str:
+    """Substitui o bloco marcado de hashes ABI no README.md de forma determinística."""
+    start_idx = readme_text.find(README_ABI_START)
+    end_idx = readme_text.find(README_ABI_END)
+    if start_idx == -1 or end_idx == -1 or end_idx < start_idx:
+        raise ValueError(
+            f"Marcadores {README_ABI_START} / {README_ABI_END} ausentes ou inválidos em README.md."
+        )
+    end_idx += len(README_ABI_END)
+    table_block = render_readme_abi_table(manifest_contracts)
+    return readme_text[:start_idx] + table_block + readme_text[end_idx:]
+
+
+def check_readme_drift(manifest_contracts: dict[str, dict[str, str]]) -> list[str]:
+    """Valida se contracts/agi-n1/README.md contém a tabela marcada sincronizada com manifest.json."""
+    if not README_PATH.is_file():
+        return [f"arquivo ausente: {README_PATH.relative_to(AGI_N1_ROOT)}"]
+
+    actual_readme = README_PATH.read_text(encoding="utf-8")
+    try:
+        expected_readme = update_readme_abi_block(actual_readme, manifest_contracts)
+    except ValueError as exc:
+        return [f"drift detectado em README.md: {exc}"]
+
+    drifts: list[str] = []
+    if actual_readme != expected_readme:
+        drifts.append(f"drift detectado em: {README_PATH.relative_to(AGI_N1_ROOT)}")
+
+    for contract_name in sorted(manifest_contracts):
+        abi_sha256 = manifest_contracts[contract_name]["abi_sha256"]
+        if abi_sha256 not in actual_readme:
+            drifts.append(
+                f"abi_sha256 ausente ou divergente em README.md para {contract_name}: {abi_sha256}"
+            )
+    return drifts
+
+
+def render_all() -> tuple[dict[Path, str], dict[str, dict[str, str]]]:
     """Gera todos os arquivos JSON determinísticos em memória."""
     outputs: dict[Path, str] = {}
     manifest_contracts: dict[str, dict[str, str]] = {}
@@ -120,52 +170,7 @@ def render_all() -> dict[Path, str]:
         "contracts": manifest_contracts,
     }
     outputs[ABI_DIR / "manifest.json"] = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
-    return outputs
-
-
-def parse_readme_hash_table(readme_text: str) -> dict[str, tuple[str, str]]:
-    """Extrai o mapeamento `{contrato: (caminho_abi, sha256)}` da tabela de hashes em README.md."""
-    entries: dict[str, tuple[str, str]] = {}
-    for raw_line in readme_text.splitlines():
-        match = README_HASH_ROW_RE.match(raw_line.strip())
-        if match:
-            contract_name, _source, abi_rel_path, sha256_hex = match.groups()
-            entries[contract_name] = (abi_rel_path, sha256_hex.lower())
-    return entries
-
-
-def check_readme_hashes(
-    manifest_contracts: dict[str, dict[str, str]],
-    readme_path: Path = README_PATH,
-) -> list[str]:
-    """Valida que a tabela SHA-256 de `contracts/agi-n1/README.md` bate com `abi/manifest.json`."""
-    drifts: list[str] = []
-    if not readme_path.is_file():
-        return [f"README ausente para validação de hashes: {readme_path.name}"]
-
-    readme_entries = parse_readme_hash_table(readme_path.read_text(encoding="utf-8"))
-    for contract_name, meta in sorted(manifest_contracts.items()):
-        expected_abi_path = f"abi/{meta['file']}"
-        expected_sha256 = str(meta["abi_sha256"]).lower()
-        if contract_name not in readme_entries:
-            drifts.append(f"contrato ausente na tabela de hashes de README.md: {contract_name}")
-            continue
-        actual_abi_path, actual_sha256 = readme_entries[contract_name]
-        if actual_abi_path != expected_abi_path:
-            drifts.append(
-                f"caminho ABI divergente em README.md para {contract_name}: "
-                f"esperado {expected_abi_path}, obtido {actual_abi_path}"
-            )
-        if actual_sha256 != expected_sha256:
-            drifts.append(
-                f"SHA-256 divergente em README.md para {contract_name}: "
-                f"esperado {expected_sha256}, obtido {actual_sha256}"
-            )
-
-    for extra_contract in sorted(set(readme_entries.keys()) - set(manifest_contracts.keys())):
-        drifts.append(f"contrato órfão na tabela de hashes de README.md: {extra_contract}")
-
-    return drifts
+    return outputs, manifest_contracts
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -175,11 +180,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Valida se os arquivos versionados em contracts/agi-n1/abi/ estão sem drift.",
+        help="Valida se os arquivos versionados em contracts/agi-n1/abi/ e README.md estão sem drift.",
     )
     args = parser.parse_args(argv)
 
-    expected_outputs = render_all()
+    expected_outputs, manifest_contracts = render_all()
 
     if args.check:
         drifts: list[str] = []
@@ -197,8 +202,7 @@ def main(argv: list[str] | None = None) -> int:
                 if existing.is_file() and existing not in expected_paths:
                     drifts.append(f"arquivo órfão em abi/: {existing.relative_to(AGI_N1_ROOT)}")
 
-        expected_manifest = json.loads(expected_outputs[ABI_DIR / "manifest.json"])
-        drifts.extend(check_readme_hashes(expected_manifest["contracts"]))
+        drifts.extend(check_readme_drift(manifest_contracts))
 
         if drifts:
             print("Falha na verificação de drift de ABIs AGI-N1:", file=sys.stderr)
@@ -218,6 +222,14 @@ def main(argv: list[str] | None = None) -> int:
     for path, content in expected_outputs.items():
         path.write_text(content, encoding="utf-8")
         print(f"ABI exportado: {path.relative_to(AGI_N1_ROOT)}")
+
+    if not README_PATH.is_file():
+        print(f"Arquivo ausente: {README_PATH.relative_to(AGI_N1_ROOT)}", file=sys.stderr)
+        return 1
+    actual_readme = README_PATH.read_text(encoding="utf-8")
+    updated_readme = update_readme_abi_block(actual_readme, manifest_contracts)
+    README_PATH.write_text(updated_readme, encoding="utf-8")
+    print(f"Tabela ABI sincronizada: {README_PATH.relative_to(AGI_N1_ROOT)}")
     return 0
 
 

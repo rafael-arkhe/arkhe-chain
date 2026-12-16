@@ -37,8 +37,9 @@ def _find_lean_shared_library() -> pathlib.Path | None:
             lean_bin = str(elan_lean)
 
     if lean_bin is not None:
-        repo_root = pathlib.Path(__file__).resolve().parent
-        gov_dir = repo_root / "src" / "Governance"
+        cwd_gov_dir = pathlib.Path.cwd() / "src" / "Governance"
+        pkg_gov_dir = pathlib.Path(__file__).resolve().parent / "src" / "Governance"
+        gov_dir = cwd_gov_dir if cwd_gov_dir.is_dir() else pkg_gov_dir
         try:
             proc = subprocess.run(
                 [lean_bin, "--print-libdir"],
@@ -77,16 +78,21 @@ def _default_library_path() -> pathlib.Path:
     if env_override:
         return pathlib.Path(env_override)
     ext = ".dylib" if sys.platform == "darwin" else ".so"
-    repo_root = pathlib.Path(__file__).resolve().parent
-    return (
-        repo_root
-        / "src"
+    lib_rel = (
+        pathlib.Path("src")
         / "Governance"
         / ".lake"
         / "build"
         / "lib"
         / f"libgovernance__proofs_Governance{ext}"
     )
+    cwd_candidate = pathlib.Path.cwd() / lib_rel
+    if cwd_candidate.is_file():
+        return cwd_candidate
+    pkg_candidate = pathlib.Path(__file__).resolve().parent / lib_rel
+    if pkg_candidate.is_file():
+        return pkg_candidate
+    return cwd_candidate
 
 
 def load_governance_library(path: str | os.PathLike[str] | None = None) -> ctypes.CDLL:
