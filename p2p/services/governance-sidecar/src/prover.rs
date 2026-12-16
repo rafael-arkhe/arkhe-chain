@@ -153,18 +153,8 @@ mod tests {
 
         let mut votes = Vec::new();
         for (id, sk) in keys.iter().take(3) {
-            let mut vote = BftVote {
-                chain_id: vs.chain_id().to_string(),
-                epoch: vs.epoch(),
-                validator_set_hash: vs.validator_set_hash(),
-                voter_id: id.clone(),
-                proposal_id,
-                approve: true,
-                round: 1,
-                signature: Vec::new(),
-            };
-            let digest = vote.signing_digest().expect("digest");
-            vote.signature = sk.sign(digest.as_bytes()).to_bytes().to_vec();
+            let vote = BftVote::new_signed(&vs, id.clone(), proposal_id, true, 1, sk)
+                .expect("signed vote");
             votes.push(vote);
         }
         let cert = QuorumCertificate {

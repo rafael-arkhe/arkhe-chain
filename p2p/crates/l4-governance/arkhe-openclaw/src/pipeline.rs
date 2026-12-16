@@ -406,3 +406,142 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reputation::{
+        DEFAULT_MIN_VALIDATOR_BOND, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS, DEFAULT_PROBATION_EPOCHS,
+    };
+
+    fn make_validators(
+        chain_id: &str,
+        epoch: u64,
+        count: usize,
+        byzantine: usize,
+    ) -> (ValidatorSet, Vec<(String, SigningKey)>) {
+        let mut keys = Vec::with_capacity(count);
+        let mut entries = Vec::with_capacity(count);
+        for i in 0..count {
+            let sk = SigningKey::from_bytes(&[(i as u8) + 1; 32]);
+            let id = format!("val_{i}");
+            entries.push((id.clone(), sk.verifying_key()));
+            keys.push((id, sk));
+        }
+        let vset = ValidatorSet::new(chain_id, epoch, entries, byzantine).unwrap();
+        (vset, keys)
+    }
+
+    #[test]
+    fn pipeline_rejects_duplicate_human_verifying_keys_at_construction() {
+        let (vset, _) = make_validators("arkhe-pipeline-test", 1, 4, 1);
+        let tracker = AgentReputationTracker::new();
+        let policy =
+            RsiVerificationPolicy::new(vec!["00".repeat(32)], ConvergenceBounds::default());
+
+        let dup_sk = SigningKey::from_bytes(&[77u8; 32]);
+        let mut humans = HashMap::new();
+        humans.insert("human_a".to_string(), dup_sk.verifying_key());
+        humans.insert("human_b".to_string(), dup_sk.verifying_key());
+
+        let err = L4GovernancePipeline::new(
+            vset,
+            tracker,
+            policy,
+            DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+            humans,
+            1,
+        )
+        .err()
+        .expect("chaves humanas duplicadas devem falhar na construção");
+        assert!(matches!(
+            err,
+            L4PipelineError::Gate(GovernanceGateError::DuplicateVerifyingKey { .. })
+        ));
+    }
+
+    #[test]
+    fn pipeline_advance_epoch_preserves_reputation_slashing_and_probation() {
+        let (vset, keys) = make_validators("arkhe-pipeline-epoch", 1, 4, 1);
+        let mut tracker = AgentReputationTracker::new();
+        // Enrolled at epoch 0 -> eligible at epoch 1
+        for (_, sk) in &keys[0..3] {
+            let pk = sk.verifying_key().to_bytes();
+            tracker
+                .enroll_validator(pk, DEFAULT_MIN_VALIDATOR_BOND, 0)
+                .unwrap();
+            tracker.get_mut(&pk).unwrap().record_success();
+        }
+        // Enrolled at epoch 1 with probation=1 -> ineligible at epoch 1, eligible at epoch 2
+        let pk3 = keys[3].1.verifying_key().to_bytes();
+        tracker
+            .enroll_validator(pk3, DEFAULT_MIN_VALIDATOR_BOND, 1)
+            .unwrap();
+        tracker.get_mut(&pk3).unwrap().record_success();
+
+        let policy =
+            RsiVerificationPolicy::new(vec!["11".repeat(32)], ConvergenceBounds::default());
+        let human_sk = SigningKey::from_bytes(&[88u8; 32]);
+        let mut humans = HashMap::new();
+        humans.insert("human_0".to_string(), human_sk.verifying_key());
+
+        let mut pipeline = L4GovernancePipeline::new(
+            vset.clone(),
+            tracker,
+            policy,
+            DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+            humans,
+            1,
+        )
+        .unwrap();
+
+        // Slash validator 0 via equivocation proof in epoch 1
+        let prop_id = arkhe_core::hash_blake3(b"equivocation-epoch-test");
+        let vote_yes =
+            BftVote::new_signed(&vset, keys[0].0.clone(), prop_id, true, 1, &keys[0].1).unwrap();
+        let vote_no =
+            BftVote::new_signed(&vset, keys[0].0.clone(), prop_id, false, 1, &keys[0].1).unwrap();
+        let proof = EquivocationProof::new(&vset, vote_yes, vote_no).unwrap();
+        pipeline.apply_equivocation_proof(proof).unwrap();
+
+        let pk0 = keys[0].1.verifying_key().to_bytes();
+        assert_eq!(
+            pipeline
+                .reputation_tracker()
+                .get(&pk0)
+                .unwrap()
+                .equivocation_slashes(),
+            1
+        );
+        let slashed_bond = pipeline
+            .reputation_tracker()
+            .get(&pk0)
+            .unwrap()
+            .bonded_stake();
+        assert_eq!(slashed_bond, DEFAULT_MIN_VALIDATOR_BOND / 2);
+
+        // Advance to epoch 2 (3 remaining validators -> byzantine_nodes = 0)
+        let next_vset = pipeline.advance_epoch(0).unwrap().clone();
+        assert_eq!(next_vset.epoch(), 2);
+        assert_eq!(pipeline.human_registry().epoch(), 2);
+        assert!(!next_vset.contains_voter(&keys[0].0));
+        assert!(next_vset.contains_voter(&keys[3].0));
+
+        // Slashed validator state is preserved across epoch rotation (no reset!)
+        let rep0 = pipeline.reputation_tracker().get(&pk0).unwrap();
+        assert_eq!(rep0.equivocation_slashes(), 1);
+        assert_eq!(rep0.bonded_stake(), DEFAULT_MIN_VALIDATOR_BOND / 2);
+        assert!(!pipeline.reputation_tracker().is_eligible_at_epoch(
+            &pk0,
+            2,
+            DEFAULT_MIN_VALIDATOR_REPUTATION_BPS
+        ));
+
+        // Probationary validator 3 matured at epoch 1 + DEFAULT_PROBATION_EPOCHS == 2
+        assert!(pipeline.reputation_tracker().is_eligible_at_epoch(
+            &pk3,
+            1 + DEFAULT_PROBATION_EPOCHS,
+            DEFAULT_MIN_VALIDATOR_REPUTATION_BPS
+        ));
+    }
+}

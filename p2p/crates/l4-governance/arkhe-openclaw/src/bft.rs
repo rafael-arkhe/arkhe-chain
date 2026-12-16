@@ -8,6 +8,10 @@ use arkhe_ann_spec::{
     compute_bundle_header_digest, verify_rsi_evidence_bundle_with_policy, RsiEvidenceBundle,
     RsiEvidenceError, RsiVerificationPolicy, WindingAccumulatorState,
 };
+use arkhe_consensus_core::{
+    CertifiedVote as CoreCertifiedVote, ConsensusCoreError,
+    QuorumCertificate as CoreQuorumCertificate, ValidatorSet as CoreValidatorSet,
+};
 use arkhe_core::Digest32;
 use arkhe_crypto::{DistributedHybridSignature, MlDsa65KeyPair, MlDsa65PublicKey};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -169,6 +173,73 @@ pub enum BftError {
     InvalidExecutionPermit(String),
     #[error("Assinatura híbrida do recibo de aprovação BFT inválida: {0}")]
     InvalidHybridReceiptSignature(String),
+}
+
+fn map_consensus_core_error(err: ConsensusCoreError) -> BftError {
+    match err {
+        ConsensusCoreError::ZeroValidators => BftError::ZeroValidators,
+        ConsensusCoreError::ByzantineThresholdExceeded {
+            byzantine_nodes,
+            total_nodes,
+        } => BftError::ByzantineThresholdExceeded {
+            byzantine_nodes,
+            total_nodes,
+        },
+        ConsensusCoreError::DuplicateValidatorId(id) => BftError::DuplicateVoterId(id),
+        ConsensusCoreError::DuplicateVerifyingKey {
+            voter_id,
+            existing_voter_id,
+        } => BftError::DuplicateVerifyingKey {
+            voter_id,
+            existing_voter_id,
+        },
+        ConsensusCoreError::InvalidVerifyingKey { voter_id } => {
+            BftError::InvalidVerifyingKey { voter_id }
+        }
+        ConsensusCoreError::ValidatorSetHashMismatch => BftError::ValidatorSetHashMismatch {
+            expected: Digest32::ZERO,
+            actual: Digest32::ZERO,
+        },
+        ConsensusCoreError::EpochOverflow => BftError::EpochOverflow,
+        ConsensusCoreError::ChainIdMismatch { expected, actual } => {
+            BftError::ChainIdMismatch { expected, actual }
+        }
+        ConsensusCoreError::EpochMismatch { expected, actual } => {
+            BftError::EpochMismatch { expected, actual }
+        }
+        ConsensusCoreError::ValidatorSetMismatch => BftError::ValidatorSetMismatch {
+            expected: Digest32::ZERO,
+            actual: Digest32::ZERO,
+        },
+        ConsensusCoreError::UnregisteredVoter(id) => BftError::UnregisteredVoter(id),
+        ConsensusCoreError::UnsignedVote => BftError::UnsignedVote,
+        ConsensusCoreError::MalformedSignature { expected, actual } => {
+            BftError::MalformedSignature { expected, actual }
+        }
+        ConsensusCoreError::InvalidSignature { voter_id } => {
+            BftError::InvalidSignature { voter_id }
+        }
+        ConsensusCoreError::InsufficientQuorum { required, actual } => {
+            BftError::InsufficientQuorum { required, actual }
+        }
+        ConsensusCoreError::DuplicateVoteInCertificate { voter_id } => {
+            BftError::DuplicateVoteInCertificate { voter_id }
+        }
+        ConsensusCoreError::InvalidCertificateVote { voter_id } => {
+            BftError::InvalidCertificateVote { voter_id }
+        }
+        ConsensusCoreError::ConflictingVerdictInCertificate { voter_id } => {
+            BftError::ConflictingVerdictInCertificate { voter_id }
+        }
+        ConsensusCoreError::CertificateHashMismatch => BftError::CertificateHashMismatch {
+            expected: Digest32::ZERO,
+            actual: Digest32::ZERO,
+        },
+        ConsensusCoreError::MaxRoundExceeded { .. }
+        | ConsensusCoreError::InvalidBond(_)
+        | ConsensusCoreError::InvalidEquivocationEvidence(_)
+        | ConsensusCoreError::Serialization(_) => BftError::SerializationError(err.to_string()),
+    }
 }
 
 #[derive(Serialize)]
@@ -358,12 +429,19 @@ impl ValidatorSet {
 
     pub fn quorum(&self) -> usize {
         let total = self.validators.len();
-        let quorum = total
-            .checked_mul(2)
-            .map(|n2| n2.div_ceil(3))
-            .unwrap_or(usize::MAX);
-        debug_assert!(quorum >= 1);
-        quorum
+        total.saturating_mul(2) / 3 + 1
+    }
+
+    /// Constrói o [`CoreValidatorSet`] canônico de `arkhe-consensus-core` correspondente a este conjunto.
+    pub fn to_consensus_core(&self) -> Result<CoreValidatorSet, BftError> {
+        self.validate()?;
+        CoreValidatorSet::from_raw_keys(
+            self.chain_id.clone(),
+            self.epoch,
+            self.validators.iter().map(|(id, pk)| (id.clone(), *pk)),
+            self.byzantine_nodes,
+        )
+        .map_err(map_consensus_core_error)
     }
 
     pub fn validator_set_hash(&self) -> Digest32 {
@@ -471,6 +549,10 @@ pub struct BftVote {
     pub approve: bool,
     pub round: u64,
     pub signature: Vec<u8>,
+    /// Assinatura Ed25519 canônica sobre [`CoreCertifiedVote`] para verificação offline
+    /// direta via `arkhe-consensus-core`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consensus_core_signature: Vec<u8>,
 }
 
 impl BftVote {
@@ -490,7 +572,8 @@ impl BftVote {
         Ok(arkhe_core::hash_domain(BFT_VOTE_DOMAIN, &encoded))
     }
 
-    /// Creates a new Ed25519-signed `BftVote` bound to `validator_set`.
+    /// Creates a new Ed25519-signed `BftVote` bound to `validator_set` (producing both
+    /// the OpenCLAW CBOR signature and the canonical `arkhe-consensus-core` signature).
     pub fn new_signed(
         validator_set: &ValidatorSet,
         voter_id: String,
@@ -499,6 +582,17 @@ impl BftVote {
         round: u64,
         signing_key: &SigningKey,
     ) -> Result<Self, BftError> {
+        let core_vs = validator_set.to_consensus_core()?;
+        let core_vote = CoreCertifiedVote::new_signed(
+            &core_vs,
+            voter_id.clone(),
+            round,
+            0,
+            *proposal_id.as_bytes(),
+            approve,
+            signing_key,
+        )
+        .map_err(map_consensus_core_error)?;
         let mut vote = Self {
             chain_id: validator_set.chain_id().to_string(),
             epoch: validator_set.epoch(),
@@ -508,11 +602,36 @@ impl BftVote {
             approve,
             round,
             signature: Vec::new(),
+            consensus_core_signature: core_vote.signature,
         };
         let digest = vote.signing_digest()?;
         let sig = signing_key.sign(digest.as_bytes());
         vote.signature = sig.to_bytes().to_vec();
         Ok(vote)
+    }
+
+    /// Converte este voto para o formato canônico [`CoreCertifiedVote`] de `arkhe-consensus-core`.
+    pub fn to_consensus_core(
+        &self,
+        validator_set: &ValidatorSet,
+    ) -> Result<CoreCertifiedVote, BftError> {
+        let core_vs = validator_set.to_consensus_core()?;
+        let core_vset_hash = if self.validator_set_hash == validator_set.validator_set_hash() {
+            core_vs.validator_set_hash()
+        } else {
+            *self.validator_set_hash.as_bytes()
+        };
+        Ok(CoreCertifiedVote {
+            chain_id: self.chain_id.clone(),
+            epoch: self.epoch,
+            validator_set_hash: core_vset_hash,
+            voter_id: self.voter_id.clone(),
+            height: self.round,
+            round: 0,
+            block_id: *self.proposal_id.as_bytes(),
+            approve: self.approve,
+            signature: self.consensus_core_signature.clone(),
+        })
     }
 
     /// Verifies domain binding, validator membership, and strict Ed25519 signature.
@@ -799,7 +918,32 @@ impl QuorumCertificate {
         }
     }
 
-    /// Independently verifies this `QuorumCertificate` offline against `validator_set`.
+    /// Converte este certificado para o formato canônico [`CoreQuorumCertificate`] de
+    /// `arkhe-consensus-core` e o valida integralmente contra o `CoreValidatorSet`.
+    pub fn to_consensus_core(
+        &self,
+        validator_set: &ValidatorSet,
+    ) -> Result<CoreQuorumCertificate, BftError> {
+        let core_vs = validator_set.to_consensus_core()?;
+        let core_votes: Vec<CoreCertifiedVote> = self
+            .votes
+            .iter()
+            .map(|vote| vote.to_consensus_core(validator_set))
+            .collect::<Result<_, _>>()?;
+        CoreQuorumCertificate::seal(
+            &core_vs,
+            self.round,
+            0,
+            *self.proposal_id.as_bytes(),
+            self.approve,
+            core_votes,
+        )
+        .map_err(map_consensus_core_error)
+    }
+
+    /// Independently verifies this `QuorumCertificate` offline against `validator_set`,
+    /// delegating quorum, membership, uniqueness, verdict consistency, and Ed25519
+    /// verification to `arkhe_consensus_core::QuorumCertificate::verify`.
     pub fn verify(&self, validator_set: &ValidatorSet) -> Result<(), BftError> {
         validator_set.validate()?;
 
@@ -822,31 +966,16 @@ impl QuorumCertificate {
             });
         }
 
-        let required = validator_set.quorum();
-        if self.votes.len() < required {
-            return Err(BftError::InsufficientQuorum {
-                required,
-                actual: self.votes.len(),
-            });
-        }
+        // Delega toda a verificação estrutural, de quórum, unicidade e assinatura canônica
+        // ao verificador canônico do workspace em `arkhe-consensus-core`.
+        let core_vs = validator_set.to_consensus_core()?;
+        let core_cert = self.to_consensus_core(validator_set)?;
+        core_cert
+            .verify(&core_vs)
+            .map_err(map_consensus_core_error)?;
 
-        let mut seen_voters = HashSet::with_capacity(self.votes.len());
+        // Garante também a integridade da assinatura CBOR OpenCLAW de cada voto e do hash do certificado.
         for vote in &self.votes {
-            if vote.proposal_id != self.proposal_id || vote.round != self.round {
-                return Err(BftError::InvalidCertificateVote {
-                    voter_id: vote.voter_id.clone(),
-                });
-            }
-            if vote.approve != self.approve {
-                return Err(BftError::ConflictingVerdictInCertificate {
-                    voter_id: vote.voter_id.clone(),
-                });
-            }
-            if !seen_voters.insert(vote.voter_id.as_str()) {
-                return Err(BftError::DuplicateVoteInCertificate {
-                    voter_id: vote.voter_id.clone(),
-                });
-            }
             vote.verify(validator_set)?;
         }
 
@@ -1778,6 +1907,7 @@ pub(crate) mod tests {
             approve: true,
             round: 1,
             signature: Vec::new(),
+            consensus_core_signature: Vec::new(),
         };
         assert_eq!(sim.cast_vote(unsigned), Err(BftError::UnsignedVote));
 
@@ -1791,6 +1921,7 @@ pub(crate) mod tests {
             approve: true,
             round: 1,
             signature: vec![0xAA; 16],
+            consensus_core_signature: Vec::new(),
         };
         assert_eq!(
             sim.cast_vote(malformed),
@@ -2422,6 +2553,7 @@ pub(crate) mod tests {
             approve: true,
             round: 1,
             signature: Vec::new(),
+            consensus_core_signature: Vec::new(),
         };
         assert_eq!(
             sim.cast_vote(unadmitted_vote),
