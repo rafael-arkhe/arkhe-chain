@@ -303,8 +303,10 @@ impl EtherCatDaemonHandle {
         if config.verifying_key == [0u8; 32] {
             return Err(DaemonError::InvalidVerifyingKey);
         }
+        let governance_vk = VerifyingKey::from_bytes(&config.verifying_key)
+            .map_err(|_| DaemonError::InvalidVerifyingKey)?;
         let master = EtherCatMaster::with_transport_metadata(ring, HARDWARE_TRANSPORT_KIND, true);
-        Self::spawn_with_master(config, master)
+        Self::spawn_with_master(config, master, governance_vk)
     }
 
     fn spawn_with_master<T: DaemonTransportOps>(
@@ -312,9 +314,6 @@ impl EtherCatDaemonHandle {
         master: EtherCatMaster<T>,
         governance_vk: VerifyingKey,
     ) -> Result<Self, DaemonError> {
-        let governance_verifying_key = VerifyingKey::from_bytes(&config.verifying_key)
-            .map_err(|_| DaemonError::InvalidVerifyingKey)?;
-
         let socket_path = config.socket_path.clone();
         if let Some(parent) = socket_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -353,7 +352,6 @@ impl EtherCatDaemonHandle {
         let shutdown = Arc::new(AtomicBool::new(false));
         let client_link = Arc::new(ClientLinkState::new());
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<ControlCommand>(64);
-        let (rt_ready_tx, rt_ready_rx) = mpsc::sync_channel::<Result<(), DaemonError>>(1);
 
         let rt_shutdown = Arc::clone(&shutdown);
         let rt_client_link = Arc::clone(&client_link);
@@ -367,11 +365,11 @@ impl EtherCatDaemonHandle {
             .spawn(move || {
                 if realtime {
                     if let Err(err) = enable_realtime_scheduling() {
-                        let _ = rt_ready_tx.send(Err(err));
+                        let _ = upper_ready_tx.send(Err(err));
                         return;
                     }
                 }
-                let _ = rt_ready_tx.send(Ok(()));
+                let _ = upper_ready_tx.send(Ok(()));
                 run_rt_loop(
                     bridge,
                     cmd_rx,
@@ -383,15 +381,17 @@ impl EtherCatDaemonHandle {
             })
             .map_err(DaemonError::ThreadSpawn)?;
 
-        match rt_ready_rx.recv() {
+        match upper_ready_rx.recv() {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
-                let _ = rt_thread.join();
+                shutdown.store(true, Ordering::SeqCst);
+                let _ = rt_upper_thread.join();
                 let _ = std::fs::remove_file(&socket_path);
                 return Err(err);
             }
             Err(_) => {
-                let _ = rt_thread.join();
+                shutdown.store(true, Ordering::SeqCst);
+                let _ = rt_upper_thread.join();
                 let _ = std::fs::remove_file(&socket_path);
                 return Err(DaemonError::ThreadSpawn(std::io::Error::other(
                     "thread RT encerrou antes do handshake de inicialização",
