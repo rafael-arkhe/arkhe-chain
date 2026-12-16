@@ -85,15 +85,6 @@ jobs:
             echo "ERROR: arkhe-kernel normal dependency tree must not enable risc0-zkvm prove or client features" >&2
             exit 1
           fi
-      - name: Verify arkhe-wormgraph dependency tree excludes safety MCU firmware crates
-        shell: bash
-        run: |
-          set -euo pipefail
-          WORMGRAPH_TREE=$(cargo tree --locked -p arkhe-wormgraph --all-features)
-          if echo "$WORMGRAPH_TREE" | grep -E 'arkhe-safety-mcu(-stm32h7-hal)?'; then
-            echo "ERROR: arkhe-wormgraph --all-features dependency tree must not contain arkhe-safety-mcu or arkhe-safety-mcu-stm32h7-hal" >&2
-            exit 1
-          fi
       - run: python scripts/record_gate.py cargo-check -- cargo check --workspace --locked
       - name: Verify CosmWasm contracts compile for wasm32-unknown-unknown
         env:
@@ -130,6 +121,12 @@ jobs:
           if echo "$KV_TREE" | grep -qE '(risc0-circuit-.*-sys|rsa v|x509-cert v|p256 v|p384 v|fips204 v|arkhe-verify-primitives v)'; then
             echo "ERROR: kernel-verifier profile includes forbidden crates" >&2
             echo "$KV_TREE" | grep -E '(risc0-circuit-.*-sys|rsa v|x509-cert v|p256 v|p384 v|fips204 v|arkhe-verify-primitives v)' >&2
+            exit 1
+          fi
+          WORMGRAPH_TREE="$(cargo tree --locked -p arkhe-wormgraph --all-features)"
+          if echo "$WORMGRAPH_TREE" | grep -qE '(arkhe-safety-mcu v|arkhe-safety-mcu-stm32h7-hal v)'; then
+            echo "ERROR: arkhe-wormgraph --all-features must not depend on arkhe-safety-mcu or arkhe-safety-mcu-stm32h7-hal" >&2
+            echo "$WORMGRAPH_TREE" | grep -E '(arkhe-safety-mcu v|arkhe-safety-mcu-stm32h7-hal v)' >&2
             exit 1
           fi
       - run: python scripts/record_gate.py runtime-router-probes -- cargo test --locked -p arkhe-runtime --lib probe_tests
@@ -613,13 +610,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with: { version: 11.25.0 }
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: packages/i18n-kit/package-lock.json
+        with: { node-version: "24", cache: pnpm }
+      - name: Verify root pnpm-lock.yaml is in sync with workspace manifests
+        run: pnpm install --frozen-lockfile --lockfile-only
       - name: Install @arkhe/i18n-kit dependencies
-        run: npm ci --prefix packages/i18n-kit
+        run: pnpm install --frozen-lockfile --filter @arkhe/i18n-kit
       - name: Run @arkhe/i18n-kit unit tests
         run: node --test packages/i18n-kit/tests/*.test.mjs
       - name: Validate pt-BR templates, catalogs, Stitch discovery and zero HTML drift
@@ -800,7 +798,7 @@ jobs:
           DATABASE_URL="$ARKHE_ASK_ADMIN_DATABASE_URL" ./target/debug/arkhe-sql-migrate --suite arkhe-ask rls-audit
           psql -X -v ON_ERROR_STOP=1 "$ARKHE_ASK_ADMIN_DATABASE_URL" <<'SQL'
           ALTER ROLE arkhe_ask_app LOGIN PASSWORD 'arkhe_ask_app_ci';
-          GRANT USAGE ON SCHEMA public TO arkhe_ask_app, arkhe_ask_relay, arkhe_ask_custody_worker;
+          GRANT USAGE ON SCHEMA public TO arkhe_ask_app, arkhe_ask_relay, arkhe_ask_custody_worker, arkhe_ask_quarantine_worker;
           SQL
           for topic in "$KAFKA_TEST_TOPIC" "$KAFKA_TRACE_TEST_TOPIC" "$KAFKA_CRASH_TEST_TOPIC"; do
             docker run --rm --network host apache/kafka:3.9.1 \
@@ -982,3 +980,23 @@ jobs:
         run: python3 scripts/check_workflow_permissions.py
       - name: Run workflow permissions audit unit tests
         run: python3 -m unittest scripts/tests/test_check_workflow_permissions.py -v
+
+  pnpm-lockfile-guard:
+    name: pnpm Lockfile Sync Guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 11.25.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: pnpm
+      - name: Verify pnpm-lock.yaml matches workspace manifests
+        run: pnpm install --frozen-lockfile --lockfile-only --ignore-scripts

@@ -16,7 +16,8 @@ on:
       - "cognition/arkhe-runtime/arkhe_runtime/perception.py"
       - "cognition/arkhe-cognition-sdk/**"
       - "cognition/arkhe-metacognition/**"
-      - "cognition/arkhe-metacognition-py/**"
+      - "python/arkhe-native/**"
+      - "python/arkhe-attestation/**"
       - "cognition/arkhe-perception/**"
       - "barrier/arkhe-barrier/**"
       - "evidence/arkhe-wormgraph/**"
@@ -150,8 +151,8 @@ jobs:
       - name: Build and install Rust canonical MetacognitiveGate PyO3 wheel
         run: |
           python3 -m pip install maturin numpy
-          maturin build --release --manifest-path cognition/arkhe-metacognition-py/Cargo.toml --out /tmp/arkhe-wheels
-          python3 -m pip install /tmp/arkhe-wheels/arkhe_metacognition_py-*.whl -e cognition/arkhe-runtime
+          maturin build --release --manifest-path python/arkhe-native/Cargo.toml --out /tmp/arkhe-wheels
+          python3 -m pip install /tmp/arkhe-wheels/arkhe_native-*.whl -e "python/arkhe-attestation[solidity]" -e cognition/arkhe-runtime
 
       - name: Compile-check arkhe_runtime Python modules
         run: python3 -m compileall -q cognition/arkhe-runtime/arkhe_runtime
@@ -183,8 +184,8 @@ jobs:
           python3 -m pip install --quiet cryptography numpy maturin
           rustup toolchain install 1.100.1 --profile minimal --no-self-update
           rustup default 1.100.1
-          maturin build --release --manifest-path cognition/arkhe-metacognition-py/Cargo.toml --out /tmp/arkhe-wheels
-          python3 -m pip install /tmp/arkhe-wheels/arkhe_metacognition_py-*.whl -e cognition/arkhe-runtime
+          maturin build --release --manifest-path python/arkhe-native/Cargo.toml --out /tmp/arkhe-wheels
+          python3 -m pip install /tmp/arkhe-wheels/arkhe_native-*.whl -e "python/arkhe-attestation[solidity]" -e cognition/arkhe-runtime
 
       - name: Generate live AAE, MG & CG conformance predicates
         env:

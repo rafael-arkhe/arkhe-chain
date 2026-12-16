@@ -121,23 +121,49 @@ describe('ReportExportView', () => {
 
     await TestBed.configureTestingModule({
       imports: [ReportExportView],
+      providers: [provideMelodicLabIcons()],
     }).compileComponents();
 
     const fixture = TestBed.createComponent(ReportExportView);
     fixture.detectChanges();
-    await fixture.whenStable();
+    await vi.waitFor(() => {
+      expect(fixture.componentInstance.status()).toBe('Histórico indisponível. Verifique o servidor.');
+    });
     fixture.detectChanges();
 
     expect(fixture.componentInstance.history()).toEqual([]);
-    expect(fixture.componentInstance.status()).toBe('Histórico indisponível. Verifique o servidor.');
     expect(fixture.componentInstance.historyError()).toBe(true);
+    expect(fixture.componentInstance.loadingHistory()).toBe(false);
 
     const el = fixture.nativeElement as HTMLElement;
-    const alertEl = el.querySelector<HTMLElement>('[role="alert"]');
+    const banner = el.querySelector<HTMLElement>('app-async-status-banner');
+    expect(banner).toBeTruthy();
+
+    const alertEl = banner?.querySelector<HTMLElement>('[role="alert"]');
     expect(alertEl).toBeTruthy();
+    expect(alertEl?.getAttribute('data-status-tone')).toBe('error');
     expect(alertEl?.textContent).toContain('Histórico indisponível. Verifique o servidor.');
-    expect(alertEl?.classList.contains('text-rose-400')).toBe(true);
     expect(el.querySelector('[data-testid="report-history-empty"]')).toBeNull();
+
+    const retryBtn = Array.from(banner?.querySelectorAll('button') ?? []).find((btn) =>
+      btn.textContent?.includes('Tentar novamente'),
+    );
+    expect(retryBtn).toBeTruthy();
+    retryBtn?.click();
+    fixture.detectChanges();
+
+    await vi.waitFor(() => {
+      expect(fixture.componentInstance.history()).toEqual(recoveredEntries);
+    });
+    fixture.detectChanges();
+
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(fixture.componentInstance.historyError()).toBe(false);
+    expect(fixture.componentInstance.loadingHistory()).toBe(false);
+    expect(fixture.componentInstance.status()).toBe('Histórico atualizado.');
+    expect(el.textContent).toContain('Recuperado do Servidor');
+    expect(el.querySelector('[role="alert"]')).toBeNull();
+    expect(banner?.querySelector('[role="status"]')?.textContent).toContain('Histórico atualizado.');
   });
 
   it('renders empty-state guidance when /api/reports returns an empty list without error', async () => {
@@ -267,6 +293,83 @@ describe('ReportExportView', () => {
     expect(pipelineCli).not.toContain('--year-b');
 
     expect(preflightCli).toContain('--audio-a "data/tema_a.wav"');
+    expect(preflightCli).toContain('--audio-b "data/tema_b.wav"');
+    expect(preflightCli).not.toContain('_null.wav');
     expect(preflightCli).not.toContain('1972');
+
+    const cardLabels = Array.from(el.querySelectorAll('span')).map((span) => span.textContent?.trim());
+    expect(cardLabels.filter((label) => label === 'SHA-256 DO ÁUDIO ALVO A')).toHaveLength(1);
+    expect(cardLabels.filter((label) => label === 'SHA-256 DO ÁUDIO ALVO B')).toHaveLength(1);
+    expect(cardLabels.filter((label) => label === 'SHA-256 DO MIDI ALVO A')).toHaveLength(1);
+    expect(cardLabels.filter((label) => label === 'SHA-256 DO MIDI ALVO B')).toHaveLength(1);
+  });
+
+  it('renders verified preflight badge and emerald check pills when audio hashes, anchor, and valid C2PA are present', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    await TestBed.configureTestingModule({
+      imports: [ReportExportView],
+      providers: [provideMelodicLabIcons()],
+    }).compileComponents();
+
+    const pipeline = TestBed.inject(PipelineService);
+    const baseReport = pipeline.generatedReport();
+    const verifiedReport = {
+      ...baseReport,
+      target_a: { ...baseReport.target_a, sha256: 'a'.repeat(64) },
+      target_b: { ...baseReport.target_b, sha256: 'b'.repeat(64) },
+      report_hash: 'c'.repeat(64),
+      anchor: {
+        network: 'solana-devnet' as const,
+        tx_signature: '5xK9mPqR7vN2wL8zT4yB1cF6hJ3dG9sA2eU7kM4pQ8rV1nX6wZ',
+        mmr_root: '0x9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08',
+        leaf_index: 1,
+        timestamp: '2026-01-01T00:00:00Z',
+        explorer_url: 'https://explorer.solana.com/tx/5xK9?cluster=devnet',
+      },
+      c2pa: {
+        manifest_id: 'urn:uuid:arkhe-c2pa-verified',
+        signer_did: 'did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK',
+        algorithm: 'Ed25519' as const,
+        claim_generator: 'arkhe-melodic-pipeline/11',
+        valid: true,
+      },
+    };
+    vi.spyOn(pipeline, 'generatedReport').mockReturnValue(verifiedReport);
+
+    const fixture = TestBed.createComponent(ReportExportView);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const preflightCard = el.querySelector<HTMLElement>('[data-testid="preflight-verification-card"]');
+    expect(preflightCard).toBeTruthy();
+    expect(preflightCard?.getAttribute('data-preflight-state')).toBe('verified');
+    expect(preflightCard?.classList.contains('border-emerald-500/40')).toBe(true);
+
+    const icon = preflightCard?.querySelector('mat-icon');
+    expect(icon?.getAttribute('svgicon')).toBe('verified');
+
+    const badge = preflightCard?.querySelector<HTMLElement>('[data-testid="preflight-status-badge"]');
+    expect(badge?.textContent?.trim()).toBe('VERIFICAÇÃO EXTERNA CONCLUÍDA');
+    expect(badge?.classList.contains('text-emerald-300')).toBe(true);
+
+    const verifiedPills = Array.from(
+      preflightCard?.querySelectorAll<HTMLElement>('[data-check-tone="verified"]') ?? [],
+    );
+    expect(verifiedPills).toHaveLength(4);
+    for (const pill of verifiedPills) {
+      expect(pill.classList.contains('text-emerald-300')).toBe(true);
+    }
+    expect(preflightCard?.textContent).toContain('Hash do arquivo: verificado');
+    expect(preflightCard?.textContent).toContain('Hash do relatório: calculado');
+    expect(preflightCard?.textContent).toContain('Ancoragem: verificada');
+    expect(preflightCard?.textContent).toContain('C2PA: verificado');
   });
 });

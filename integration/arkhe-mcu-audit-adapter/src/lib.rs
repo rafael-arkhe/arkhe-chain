@@ -10,8 +10,7 @@
 //!   pareando o frame assinado pela MCU, o resumo opcional do recibo de autorização de
 //!   `arkhe-kernel` e uma [`InclusionProof`] `AKG-MMR-v2` de tamanho O(log N).
 
-use arkhe_safety_core::CONTAINMENT_EVENT_FRAME_BYTES;
-use arkhe_safety_mcu::SignedContainmentEventFrame;
+use arkhe_safety_core::{SignedContainmentEventFrame, CONTAINMENT_EVENT_FRAME_BYTES};
 use arkhe_wormgraph::akg_mmr::{verify_inclusion_proof, InclusionProof, MmrWormGraph};
 use ed25519_dalek::VerifyingKey;
 use std::sync::Arc;
@@ -272,5 +271,48 @@ mod tests {
                 &latest_root
             ));
         }
+    }
+
+    #[test]
+    fn mcu_audit_signing_message_parity_matches_92_byte_wire_contract() {
+        use arkhe_safety_core::MCU_EVENT_SIGNING_DOMAIN;
+
+        let frame = ContainmentEventFrame {
+            seq: 11,
+            mcu_uptime_ms: 2_048,
+            kind: ContainmentEventKind::EStopTripped,
+            stage: WatchdogStage::DeEnergized,
+            estop_tripped: true,
+            contactor_energized: false,
+            joint_index: 3,
+            detail_code: 0xE501,
+            clamped_torque_milli_nm: 0,
+            clamped_velocity_milli_radps: 0,
+            intent_digest: [0x7E; 32],
+        };
+        let frame_bytes = frame.to_bytes();
+        assert_eq!(frame_bytes.len(), 72);
+
+        let mut expected_msg = [0u8; 92];
+        expected_msg[..20].copy_from_slice(b"AKG:MCU:CONTAIN:v1\0\0");
+        expected_msg[20..].copy_from_slice(&frame_bytes);
+
+        let actual_msg = SignedContainmentEventFrame::signing_message(&frame);
+        assert_eq!(MCU_EVENT_SIGNING_DOMAIN, b"AKG:MCU:CONTAIN:v1\0\0");
+        assert_eq!(actual_msg, expected_msg);
+
+        let mcu_key = SigningKey::from_bytes(&[0x55u8; 32]);
+        let signed = SignedContainmentEventFrame::sign(frame, &mcu_key);
+        let mut store = McuAuditStore::new();
+        let anchored = store
+            .anchor_verified(
+                &mcu_key.verifying_key(),
+                McuAuditEnvelope {
+                    signed_frame: signed,
+                    authorization_receipt_digest: Some([0x12; 32]),
+                },
+            )
+            .expect("valid signed frame must anchor");
+        assert!(verify_anchored_audit(&mcu_key.verifying_key(), &anchored).is_ok());
     }
 }
