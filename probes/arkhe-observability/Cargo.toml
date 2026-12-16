@@ -11,6 +11,7 @@ axum = ["dep:axum"]
 tokio-server = ["dep:tokio"]
 
 [dependencies]
+arkhe-l10n = { path = "../../kernel/arkhe-l10n" }
 axum = { version = "0.8", optional = true }
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }

@@ -366,7 +366,25 @@ pub mod axum_metrics {
                 .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok());
             if !verify_bearer_header(auth, expected) {
-                return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+                let accept_language = headers
+                    .get(header::ACCEPT_LANGUAGE)
+                    .and_then(|v| v.to_str().ok());
+                let locale = arkhe_l10n::Locale::from_accept_language(accept_language);
+                let message = arkhe_l10n::t_for(locale, "http.error.OBSERVABILITY_UNAUTHORIZED");
+                let body = format!(
+                    r#"{{"code":"UNAUTHORIZED","error":{message:?},"message":{message:?}}}"#
+                );
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    [
+                        (header::CONTENT_TYPE, "application/json"),
+                        (header::CONTENT_LANGUAGE, locale.as_str()),
+                        (header::VARY, "Accept-Language"),
+                        (header::WWW_AUTHENTICATE, "Bearer"),
+                    ],
+                    body,
+                )
+                    .into_response();
             }
         }
         metrics_handler().await
@@ -595,6 +613,86 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(auth.status(), axum::http::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn metrics_handler_with_bearer_localizes_401_and_negotiates_accept_language() {
+        let app = instrument_router_with_bearer(
+            Router::new().route("/health", get(|| async { "ok" })),
+            "test-l10n-bearer-svc",
+            Some("secret-token".to_string()),
+        );
+
+        let pt_resp = app
+            .clone()
+            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(pt_resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            pt_resp
+                .headers()
+                .get(axum::http::header::CONTENT_LANGUAGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("pt-BR")
+        );
+        assert_eq!(
+            pt_resp
+                .headers()
+                .get(axum::http::header::VARY)
+                .and_then(|v| v.to_str().ok()),
+            Some("Accept-Language")
+        );
+        let pt_body = String::from_utf8(
+            pt_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_ne!(pt_body, "unauthorized\n");
+        assert!(pt_body.contains("\"code\":\"UNAUTHORIZED\""));
+        assert!(pt_body.contains("Não autorizado."));
+
+        let en_resp = app
+            .oneshot(
+                Request::get("/metrics")
+                    .header("accept-language", "en-US")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(en_resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            en_resp
+                .headers()
+                .get(axum::http::header::CONTENT_LANGUAGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("en-US")
+        );
+        assert_eq!(
+            en_resp
+                .headers()
+                .get(axum::http::header::VARY)
+                .and_then(|v| v.to_str().ok()),
+            Some("Accept-Language")
+        );
+        let en_body = String::from_utf8(
+            en_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(en_body.contains("\"code\":\"UNAUTHORIZED\""));
+        assert!(en_body.contains("Unauthorized."));
     }
 
     #[test]

@@ -2090,6 +2090,7 @@ dependencies = [
 name = "arkhe-observability"
 version = "0.1.0"
 dependencies = [
+ "arkhe-l10n",
  "axum 0.8.9",
  "http-body-util",
  "metrics",

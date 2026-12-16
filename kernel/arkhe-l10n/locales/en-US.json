@@ -263,6 +263,7 @@
   "http.error.NO_CHECKPOINT_AVAILABLE": "No MMR checkpoint is currently available.",
   "http.error.OBJECT_NOT_FOUND": "Canonical object not found.",
   "http.error.OBJECT_TYPE_NOT_FOUND": "Object type not found.",
+  "http.error.OBSERVABILITY_UNAUTHORIZED": "Unauthorized.",
   "http.error.OPERATOR_AUTH_REQUIRED": "Operator authentication required.",
   "http.error.POLICY_ACTIVATION_REJECTED": "Policy activation rejected.",
   "http.error.POLICY_BUNDLE_REJECTED": "Signed policy bundle was rejected during verification.",
