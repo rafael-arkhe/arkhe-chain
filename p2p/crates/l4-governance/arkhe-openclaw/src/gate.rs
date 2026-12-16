@@ -1376,6 +1376,7 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
         max_future_skew_secs: u64,
     ) -> Result<Vec<String>, GovernanceGateError> {
         let mut seen_signers: HashSet<String> = HashSet::new();
+        let mut seen_keys: HashMap<[u8; 32], String> = HashMap::new();
         let mut verified_signers: Vec<String> = Vec::new();
         for att in attestations {
             if att.chain_id != registry.chain_id() {
@@ -1397,6 +1398,14 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
                 return Err(GovernanceGateError::DuplicateHumanSigner(
                     att.signer_id.clone(),
                 ));
+            }
+            if let Some(existing_signer_id) =
+                seen_keys.insert(verifying_key.to_bytes(), att.signer_id.clone())
+            {
+                return Err(GovernanceGateError::DuplicateVerifyingKey {
+                    signer_id: att.signer_id.clone(),
+                    existing_signer_id,
+                });
             }
             if att.proposal_id != proposal.proposal_id {
                 return Err(GovernanceGateError::ProposalIdMismatch {

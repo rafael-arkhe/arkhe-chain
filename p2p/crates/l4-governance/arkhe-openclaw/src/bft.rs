@@ -1306,6 +1306,17 @@ impl BftConsensusSimulator {
         })
     }
 
+    /// Alias canônico de [`Self::with_reputation_tracker`] para construir um simulador BFT
+    /// fail-closed preservando um [`AgentReputationTracker`] explícito e o limiar mínimo de reputação.
+    #[cfg(test)]
+    pub fn new_with_reputation(
+        validator_set: ValidatorSet,
+        reputation: AgentReputationTracker,
+        min_reputation_bps: u32,
+    ) -> Result<Self, BftError> {
+        Self::with_reputation_tracker(validator_set, reputation, min_reputation_bps)
+    }
+
     /// Inicializa um simulador BFT fail-closed que exige admissão RSI verificada via
     /// [`CanonicalRsiVerifier`] (`arkhe-rsi-verifier`) antes que qualquer voto BFT seja aceito.
     #[cfg(test)]
@@ -1662,23 +1673,50 @@ impl BftConsensusSimulator {
         self.jailed_validators.contains(voter_id)
     }
 
-    /// Produces a rotated `ValidatorSet` for `epoch + 1`, excluding all jailed
-    /// and below-threshold reputation validators.
+    /// Produces a rotated `ValidatorSet` for `epoch + 1`, excluding all jailed,
+    /// slashed, and below-threshold reputation validators.
     pub fn next_epoch_validator_set(
         &self,
         byzantine_nodes: usize,
     ) -> Result<ValidatorSet, BftError> {
         let mut excluded = self.jailed_validators.clone();
         for (voter_id, pubkey) in self.validator_set.validators() {
-            if !self.reputation.is_eligible_at_epoch(
-                pubkey,
-                self.validator_set.epoch(),
-                self.min_reputation_bps,
-            ) {
+            let is_slashed = self
+                .reputation
+                .get(pubkey)
+                .is_some_and(|rep| rep.equivocation_slashes() > 0);
+            if is_slashed
+                || !self.reputation.is_eligible_at_epoch(
+                    pubkey,
+                    self.validator_set.epoch(),
+                    self.min_reputation_bps,
+                )
+            {
                 excluded.insert(voter_id.clone());
             }
         }
         self.validator_set.next_epoch(&excluded, byzantine_nodes)
+    }
+
+    /// Rotaciona o simulador BFT para `epoch + 1`, excluindo validadores bloqueados,
+    /// penalizados ou inelegíveis do novo `ValidatorSet`, enquanto preserva integralmente
+    /// o `AgentReputationTracker` (bonds e histórico de slashing), o verificador RSI
+    /// (`rsi_verifier` / `require_rsi_admission`) e `min_reputation_bps`.
+    #[cfg(test)]
+    pub fn advance_epoch(self, byzantine_nodes: usize) -> Result<Self, BftError> {
+        let next_validator_set = self.next_epoch_validator_set(byzantine_nodes)?;
+        Ok(Self {
+            validator_set: next_validator_set,
+            votes: HashMap::new(),
+            certificates: HashMap::new(),
+            jailed_validators: HashSet::new(),
+            equivocation_proofs: HashMap::new(),
+            reputation: self.reputation,
+            min_reputation_bps: self.min_reputation_bps,
+            rsi_verifier: self.rsi_verifier,
+            require_rsi_admission: self.require_rsi_admission,
+            admitted_proposals: HashMap::new(),
+        })
     }
 
     /// Verifies and applies external slashing evidence, permanently jailing the offending
@@ -1725,6 +1763,14 @@ impl BftConsensusSimulator {
             .validator_set
             .pubkey_bytes(&vote.voter_id)
             .ok_or_else(|| BftError::UnregisteredVoter(vote.voter_id.clone()))?;
+        if let Some(rep) = self.reputation.get(&pubkey) {
+            if rep.equivocation_slashes() > 0 {
+                return Err(BftError::ValidatorSlashed {
+                    voter_id: vote.voter_id,
+                    equivocation_slashes: rep.equivocation_slashes(),
+                });
+            }
+        }
         let reputation_bps = self
             .reputation
             .effective_reputation_bps(&pubkey, self.validator_set.epoch());
@@ -3309,6 +3355,128 @@ pub(crate) mod tests {
                 RsiVerifierError::UntrustedAttestationKey { .. }
             ))
         ));
+    }
+
+    #[test]
+    fn test_advance_epoch_preserves_slashing_history_bonds_and_rsi_policy() {
+        let mut registry = Vec::new();
+        let mut keys = Vec::new();
+        for i in 0..5u64 {
+            let mut seed = [0u8; 32];
+            seed[..8].copy_from_slice(&(i + 70).to_le_bytes());
+            let sk = SigningKey::from_bytes(&seed);
+            let id = format!("val_{i}");
+            registry.push((id.clone(), sk.verifying_key()));
+            keys.push((id, sk));
+        }
+        let vset = ValidatorSet::new("arkhe-epoch-continuity", 1, registry, 1).unwrap();
+        let policy = RsiVerificationPolicy::new(
+            vec!["00".repeat(32)],
+            arkhe_ann_spec::ConvergenceBounds::default(),
+        );
+        let mut sim = BftConsensusSimulator::new_with_rsi_governance(vset.clone(), policy).unwrap();
+        for (idx, (_, sk)) in keys.iter().enumerate() {
+            let pk = sk.verifying_key().to_bytes();
+            let bond = crate::reputation::DEFAULT_MIN_VALIDATOR_BOND * (idx as u64 + 2);
+            sim.reputation_tracker_mut()
+                .enroll_validator(pk, bond, 0)
+                .unwrap();
+            sim.reputation_tracker_mut()
+                .get_mut(&pk)
+                .unwrap()
+                .record_successes(10);
+        }
+
+        // Penaliza val_0 por equivocação na época 1
+        let pk0 = keys[0].1.verifying_key().to_bytes();
+        let pk1 = keys[1].1.verifying_key().to_bytes();
+        let bond0_before = sim.reputation_tracker().get(&pk0).unwrap().bonded_stake();
+        let bond1_before = sim.reputation_tracker().get(&pk1).unwrap().bonded_stake();
+        let prop = arkhe_core::hash_blake3(b"epoch-continuity-prop");
+        let v_yes =
+            BftVote::new_signed(&vset, keys[0].0.clone(), prop, true, 1, &keys[0].1).unwrap();
+        let v_no =
+            BftVote::new_signed(&vset, keys[0].0.clone(), prop, false, 1, &keys[0].1).unwrap();
+        let proof = EquivocationProof::new(&vset, v_yes, v_no).unwrap();
+        sim.apply_equivocation_proof(proof).unwrap();
+
+        let bond0_slashed = sim.reputation_tracker().get(&pk0).unwrap().bonded_stake();
+        assert!(bond0_slashed < bond0_before);
+        assert_eq!(
+            sim.reputation_tracker()
+                .get(&pk0)
+                .unwrap()
+                .equivocation_slashes(),
+            1
+        );
+
+        // Avança para a época 2 preservando reputação, slashing, bonds e política RSI
+        let min_rep_before = sim.min_reputation_bps();
+        let mut next_sim = sim.advance_epoch(1).unwrap();
+        assert_eq!(next_sim.validator_set().epoch(), 2);
+        assert!(!next_sim.validator_set().contains_voter("val_0"));
+        assert_eq!(next_sim.validator_set().total_nodes(), 4);
+        assert_eq!(next_sim.min_reputation_bps(), min_rep_before);
+
+        // Histórico de slashing e saldo de bond permanecem preservados na época 2
+        let rep0_next = next_sim.reputation_tracker().get(&pk0).unwrap();
+        assert_eq!(rep0_next.equivocation_slashes(), 1);
+        assert_eq!(rep0_next.bonded_stake(), bond0_slashed);
+        assert_eq!(
+            next_sim
+                .reputation_tracker()
+                .get(&pk1)
+                .unwrap()
+                .bonded_stake(),
+            bond1_before
+        );
+
+        // Política RSI continua ativa na época 2 (voto sem admissão RSI é rejeitado)
+        let un_admitted = BftVote::new_signed(
+            next_sim.validator_set(),
+            keys[1].0.clone(),
+            prop,
+            true,
+            1,
+            &keys[1].1,
+        )
+        .unwrap();
+        assert_eq!(
+            next_sim.cast_vote(un_admitted),
+            Err(BftError::ProposalNotAdmitted(prop))
+        );
+
+        // Mesmo se um novo ValidatorSet reincluir a chave penalizada com new_with_reputation,
+        // cast_vote rejeita fail-closed com ValidatorSlashed.
+        let vset_reinclude = ValidatorSet::new(
+            "arkhe-epoch-continuity",
+            2,
+            keys.iter().map(|(id, sk)| (id.clone(), sk.verifying_key())),
+            1,
+        )
+        .unwrap();
+        let mut sim_reinclude = BftConsensusSimulator::new_with_reputation(
+            vset_reinclude.clone(),
+            next_sim.reputation_tracker().clone(),
+            next_sim.min_reputation_bps(),
+        )
+        .unwrap();
+        let slashed_vote = BftVote::new_signed(
+            &vset_reinclude,
+            keys[0].0.clone(),
+            prop,
+            true,
+            1,
+            &keys[0].1,
+        )
+        .unwrap();
+        assert_eq!(
+            sim_reinclude.cast_vote(slashed_vote),
+            Err(BftError::ValidatorSlashed {
+                voter_id: keys[0].0.clone(),
+                equivocation_slashes: 1,
+            })
+        );
     }
 
     #[test]

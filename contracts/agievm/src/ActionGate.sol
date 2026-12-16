@@ -45,20 +45,6 @@ contract ActionGate {
         bytes reply;
     }
 
-    struct HighValueActionRequest {
-        bytes32 proposalHash;
-        bytes32 modelId;
-        uint256 nonce;
-        bytes prompt;
-        bytes signature;
-        bytes pubkey;
-        bytes32 signatureScheme;
-        bytes32 proofSchemeId;
-        bytes proofEnvelope;
-        bytes32[] proofPublicInputs;
-        bytes teeAttestation;
-    }
-
     struct DualFactorProof {
         uint256[2] a;
         uint256[2][2] b;
@@ -71,23 +57,6 @@ contract ActionGate {
         uint256 trustScore;
         uint64 lastVerifiedAt;
         bool attested;
-    }
-
-    struct PreflightRequest {
-        bytes32 proposalHash;
-        bytes32 modelId;
-        uint256 nonce;
-        bytes32 messageHash;
-        bytes32 signatureScheme;
-        bool hasDualFactor;
-        bool unknownCapabilities;
-        bool checkAegisSkill;
-        bool checkTypedSkillPin;
-        ActionType actionType;
-        bool dappNameEmpty;
-        bytes32 skillId;
-        bytes32 typedSkillId;
-        bytes32 skillHash;
     }
 
     struct ActionRequestV2 {
@@ -131,19 +100,6 @@ contract ActionGate {
         bytes32 signatureScheme
     );
 
-    event SkillReceiptAnchored(
-        bytes32 indexed receiptHash,
-        bytes32 indexed proposalHash,
-        bytes32 indexed modelId,
-        bytes32 skillId,
-        bytes32 skillHash,
-        bytes32 chatSeed,
-        bytes32 replyHash,
-        bytes32 gateVersion,
-        bytes32 policyId,
-        bytes32 signatureScheme
-    );
-
     event ActionReceiptV2Anchored(
         bytes32 indexed receiptHash,
         bytes32 indexed proposalHash,
@@ -180,6 +136,7 @@ contract ActionGate {
     uint256 public constant TRUST_DECAY_SCALE = 1e18;
     uint256 internal constant LN2_WAD = 693_147_180_559_945_309;
     uint256 internal constant MAX_DECAY_X = 42 * 1e18;
+    bytes32 internal constant TRUST_ATTESTATION_DOMAIN = keccak256("ARKHE_ACTION_GATE_TRUST_ATTESTATION_V1");
 
     bytes4 internal constant EIP1271_MAGIC_VALUE = 0x1626ba7e;
     uint256 internal constant EIP1271_GAS_CAP = 100_000;
@@ -255,7 +212,7 @@ contract ActionGate {
         _;
     }
 
-    /// @notice Transfere o endereço de governança autorizado a vincular `PinnedSkillRegistry`.
+    /// @notice Transfere o endereço de governança autorizado a vincular `AegisPolicyRegistry`.
     function setGovernance(address newGovernance) external onlyGovernance {
         if (newGovernance == address(0)) revert ZeroAddress();
         address previous = governance;
@@ -318,8 +275,8 @@ contract ActionGate {
         emit TeeAttestationVerifierUpdated(previous, address(teeVerifier_));
     }
 
-    /// @notice Configura explicitamente o contrato `AegisPolicyRegistry` para verificação fail-closed de skills.
-    function setPolicyRegistry(AegisPolicyRegistry policyRegistry_) external onlyDeployer {
+    /// @notice Configura explicitamente o contrato `AegisPolicyRegistry` para verificação fail-closed de skills; restrito à governança.
+    function setPolicyRegistry(AegisPolicyRegistry policyRegistry_) external onlyGovernance {
         if (address(policyRegistry_) == address(0)) revert ZeroAddress();
         address previous = address(policyRegistry);
         policyRegistry = policyRegistry_;
@@ -429,8 +386,22 @@ contract ActionGate {
         return computeEffectiveTrust(att.trustScore, trustDecayLambdaWad, elapsedDays);
     }
 
-    /// @notice Calcula o digest canônico separado por domínio para assinatura Stage 0.
-    function computeMessageHash(bytes32 proposalHash, bytes32 modelId, uint256 nonce, bytes calldata prompt)
+    /// @notice Calcula o digest canônico separado por domínio para atestação off-chain de confiança assinada por `trustAttestor`.
+    function computeTrustAttestationDigest(
+        bytes32 signerKey,
+        uint256 trustScore,
+        uint64 lastVerifiedAt,
+        uint64 expiresAt
+    ) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                TRUST_ATTESTATION_DOMAIN, block.chainid, address(this), signerKey, trustScore, lastVerifiedAt, expiresAt
+            )
+        );
+    }
+
+    /// @notice Calcula o digest canônico separado por domínio para assinatura da ação Stage 0.
+    function computeMessageHash(bytes32 proposalHash, bytes32 modelId, uint256 nonce, bytes memory prompt)
         public
         view
         returns (bytes32)
@@ -438,31 +409,6 @@ contract ActionGate {
         return keccak256(
             abi.encode(
                 block.chainid, address(this), gateVersion, policyId, proposalHash, modelId, nonce, keccak256(prompt)
-            )
-        );
-    }
-
-    /// @notice Calcula o digest canônico separado por domínio vinculando `skillId` e `skillHash` à assinatura da ação.
-    function computeMessageHash(
-        bytes32 proposalHash,
-        bytes32 modelId,
-        uint256 nonce,
-        bytes calldata prompt,
-        bytes32 skillId,
-        bytes32 skillHash
-    ) public view returns (bytes32) {
-        return keccak256(
-            abi.encode(
-                block.chainid,
-                address(this),
-                gateVersion,
-                policyId,
-                proposalHash,
-                modelId,
-                nonce,
-                keccak256(prompt),
-                skillId,
-                skillHash
             )
         );
     }
@@ -527,98 +473,95 @@ contract ActionGate {
         bytes calldata pubkey,
         bytes32 signatureScheme
     ) external returns (GateResult memory result) {
-        PreflightRequest memory preflight;
-        preflight.proposalHash = proposalHash;
-        preflight.modelId = modelId;
-        preflight.nonce = nonce;
-        preflight.messageHash = computeMessageHash(proposalHash, modelId, nonce, prompt);
-        preflight.signatureScheme = signatureScheme;
-
-        (bool ok, bytes32 reasonCode, bytes32 signerKey, address modelAddr) =
-            _preflightAndResolve(preflight, signature, pubkey);
-        if (!ok) {
-            return _rejected(reasonCode);
-        }
-
-        return _executeAndAnchor(signerKey, modelAddr, proposalHash, modelId, nonce, prompt, signatureScheme, "");
+        ActionRequestV2 memory req;
+        req.proposalHash = proposalHash;
+        req.modelId = modelId;
+        req.nonce = nonce;
+        req.prompt = prompt;
+        req.signature = signature;
+        req.pubkey = pubkey;
+        req.signatureScheme = signatureScheme;
+        return _preflightAndExecute(req, false);
     }
 
-    /// @notice Executa uma ação condicionada ao pipeline M1 e à verificação fail-closed de `(skillId, skillHash)` no `AegisPolicyRegistry`.
-    /// @dev Valida o skill exclusivamente no `AegisPolicyRegistry` antes de atualizar `lastNonce` ou invocar `IChatModel.chat(prompt)`.
-    function executeAction(
-        bytes32 proposalHash,
-        bytes32 modelId,
-        uint256 nonce,
-        bytes calldata prompt,
-        bytes32 skillId,
-        bytes32 skillHash,
-        bytes calldata signature,
-        bytes calldata pubkey,
-        bytes32 signatureScheme
-    ) external returns (GateResult memory result) {
-        PreflightRequest memory preflight;
-        preflight.proposalHash = proposalHash;
-        preflight.modelId = modelId;
-        preflight.nonce = nonce;
-        preflight.messageHash = computeMessageHash(proposalHash, modelId, nonce, prompt, skillId, skillHash);
-        preflight.signatureScheme = signatureScheme;
-        preflight.checkAegisSkill = true;
-        preflight.skillId = skillId;
-        preflight.skillHash = skillHash;
-
-        (bool ok, bytes32 reasonCode, bytes32 signerKey, address modelAddr) =
-            _preflightAndResolve(preflight, signature, pubkey);
-        if (!ok) {
-            return _rejected(reasonCode);
-        }
-
-        result = _executeAndAnchor(
-            signerKey, modelAddr, proposalHash, modelId, nonce, prompt, signatureScheme, abi.encode(skillId, skillHash)
-        );
-
-        // forge-lint: disable-next-line(reentrancy-events)
-        emit SkillReceiptAnchored(
-            result.receiptHash,
-            proposalHash,
-            modelId,
-            skillId,
-            skillHash,
-            result.chatSeed,
-            result.replyHash,
-            gateVersion,
-            policyId,
-            signatureScheme
-        );
-
-        return result;
-    }
-
-    /// @notice Executa uma ação versionada V2 (`ActionRequestV2`) pelo pipeline unificado `_preflightAndResolve`.
+    /// @notice Executa uma requisição tipada versionada V2 delegando integralmente para `_preflightAndExecute`.
+    /// @dev Impõe SafetyPlane, assinatura, decaimento de confiança atestada, nonce monotônico, capacidades opcionais,
+    ///      ModelRegistry e política de esquema de prova antes de mutar `lastNonce` ou chamar `IChatModel.chat()`.
     function executeRequestV2(ActionRequestV2 calldata req) external returns (GateResult memory result) {
-        bytes32 messageHash = computeRequestV2MessageHash(req);
-        bool hasProofEnvelope = (req.capabilityFlags & CAP_PROOF_ENVELOPE) != 0;
-        bool hasDualFactor = (req.capabilityFlags & CAP_DUAL_FACTOR_BN254_TEE) != 0;
+        return _preflightAndExecute(req, true);
+    }
 
-        PreflightRequest memory preflight;
-        preflight.proposalHash = req.proposalHash;
-        preflight.modelId = req.modelId;
-        preflight.nonce = req.nonce;
-        preflight.messageHash = messageHash;
-        preflight.signatureScheme = req.signatureScheme;
-        preflight.hasDualFactor = hasProofEnvelope || hasDualFactor;
-        preflight.unknownCapabilities = (req.capabilityFlags & ~CAP_KNOWN_MASK) != 0;
-        preflight.checkAegisSkill = (req.capabilityFlags & CAP_SKILL_PIN) != 0;
-        preflight.checkTypedSkillPin = (req.capabilityFlags & CAP_TYPED_ACTION) != 0;
-        preflight.actionType = req.actionType;
-        preflight.dappNameEmpty = bytes(req.dappName).length == 0;
-        preflight.skillId = req.skillId;
-        preflight.typedSkillId = keccak256(bytes(req.dappName));
-        preflight.skillHash = req.skillHash;
+    /// @dev Pipeline único e canônico de validação pré-voo e execução compartilhado entre `executeAction` e `executeRequestV2`.
+    function _preflightAndExecute(ActionRequestV2 memory req, bool isV2) internal returns (GateResult memory result) {
+        bytes32 signerKey = keccak256(abi.encodePacked(req.signatureScheme, req.pubkey));
 
-        (bool ok, bytes32 reasonCode, bytes32 signerKey, address modelAddr) =
-            _preflightAndResolve(preflight, req.signature, req.pubkey);
-        if (!ok) {
-            return _rejected(reasonCode);
+        // 1. Verificação única do plano de segurança (M1: inclui heartbeat TTL Juno x/clock v2)
+        {
+            (bool allowed, bytes32 safetyReason) = safetyPlane.evaluateAction(req.proposalHash, req.modelId, signerKey);
+            if (!allowed) {
+                return _rejected(safetyReason);
+            }
+        }
+
+        // 2. Verificação de assinatura via tabela leve de despacho
+        bytes32 messageHash = isV2
+            ? computeRequestV2MessageHash(req)
+            : computeMessageHash(req.proposalHash, req.modelId, req.nonce, req.prompt);
+        {
+            (bool validSig, bytes32 verifyReason) =
+                _verifySignature(messageHash, req.signature, req.pubkey, req.signatureScheme);
+            if (!validSig) {
+                return _rejected(verifyReason);
+            }
+        }
+
+        // 3. Endurecimento por decaimento monotônico de confiança atestada (fail-closed)
+        {
+            (bool trustOk, bytes32 trustReason) = _verifyAttestedTrust(signerKey);
+            if (!trustOk) {
+                return _rejected(trustReason);
+            }
+        }
+
+        // 4. Verificação monotônica de nonce por signatário + esquema
+        if (req.nonce <= lastNonce[signerKey]) {
+            return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
+        }
+
+        // 5. Validação de capacidades V2 (skill pin / ação tipada)
+        if (isV2) {
+            if ((req.capabilityFlags & ~CAP_KNOWN_MASK) != 0) {
+                return _rejected(ReasonCodes.REJECTED_POLICY_VIOLATION);
+            }
+            if ((req.capabilityFlags & CAP_SKILL_PIN) != 0) {
+                (bool skillAllowed, bytes32 skillReason) = _verifyAegisSkill(req.skillId, req.skillHash);
+                if (!skillAllowed) {
+                    return _rejected(skillReason);
+                }
+            }
+            if ((req.capabilityFlags & CAP_TYPED_ACTION) != 0) {
+                (bool typedSkillValid, bytes32 typedSkillReason) =
+                    _verifySkillPin(req.actionType, req.dappName, req.skillHash);
+                if (!typedSkillValid) {
+                    return _rejected(typedSkillReason);
+                }
+            }
+        }
+
+        // 6. Resolução do modelo via ModelRegistry e verificação de política/ciclo de vida do esquema de prova
+        address modelAddr = modelRegistry.resolve(req.modelId);
+        if (modelAddr == address(0)) {
+            return _rejected(ReasonCodes.REJECTED_UNKNOWN_MODEL);
+        }
+
+        bool hasProofEnvelope = isV2 && ((req.capabilityFlags & CAP_PROOF_ENVELOPE) != 0);
+        bool hasDualFactor = isV2 && ((req.capabilityFlags & CAP_DUAL_FACTOR_BN254_TEE) != 0);
+        {
+            (bool schemeOk, bytes32 schemeReason) =
+                _checkModelProofScheme(req.modelId, hasProofEnvelope || hasDualFactor);
+            if (!schemeOk) {
+                return _rejected(schemeReason);
+            }
         }
 
         bytes32 proofDigest = bytes32(0);
@@ -647,32 +590,51 @@ contract ActionGate {
             }
         }
 
+        // 7. Registro do nonce monotônico e invocação de IChatModel.chat(bytes)
         lastNonce[signerKey] = req.nonce;
         IChatModel.Answer memory answer = IChatModel(modelAddr).chat(req.prompt);
 
+        // 8. Ancoragem do recibo (Stage 0 8-field ou V2 15-field)
         bytes32 replyHash = keccak256(answer.reply);
-        bytes32 receiptHash = _computeReceiptHashV2(req, answer.seed, replyHash, proofDigest);
+        bytes32 receiptHash;
+        if (isV2) {
+            receiptHash = _computeReceiptHashV2(req, answer.seed, replyHash, proofDigest);
+            // forge-lint: disable-next-line(reentrancy-events)
+            emit ActionReceiptV2Anchored(
+                receiptHash,
+                req.proposalHash,
+                req.modelId,
+                req.nonce,
+                answer.seed,
+                replyHash,
+                gateVersion,
+                policyId,
+                req.signatureScheme,
+                req.capabilityFlags,
+                req.actionType,
+                req.dappName,
+                req.skillId,
+                req.skillHash,
+                req.proofSchemeId,
+                proofDigest
+            );
+        } else {
+            receiptHash = keccak256(
+                abi.encode(
+                    req.proposalHash,
+                    req.modelId,
+                    req.nonce,
+                    answer.seed,
+                    replyHash,
+                    gateVersion,
+                    policyId,
+                    req.signatureScheme
+                )
+            );
+        }
 
-        // forge-lint: disable-next-line(reentrancy-events)
-        emit ActionReceiptV2Anchored(
-            receiptHash,
-            req.proposalHash,
-            req.modelId,
-            req.nonce,
-            answer.seed,
-            replyHash,
-            gateVersion,
-            policyId,
-            req.signatureScheme,
-            req.capabilityFlags,
-            req.actionType,
-            req.dappName,
-            req.skillId,
-            req.skillHash,
-            req.proofSchemeId,
-            proofDigest
-        );
-
+        // O evento ReceiptAnchored depende de answer.seed e answer.reply retornados por IChatModel.chat (view),
+        // e lastNonce já foi atualizado antes da chamada externa.
         // forge-lint: disable-next-line(reentrancy-events)
         emit ReceiptAnchored(
             receiptHash,
@@ -704,118 +666,6 @@ contract ActionGate {
             replyHash: replyHash,
             reply: answer.reply
         });
-    }
-
-    /// @notice Executa uma ação de alto valor exigindo simultaneamente prova ZK/PQ válida via
-    ///         `IProofSchemeVerifier` e co-atestação TEE WAVS/SGX via `ITeeAttestationVerifier`.
-    /// @dev Falha fechado se o esquema estiver depreciado, revogado, expirado (`block.timestamp >= sunsetTimestamp`),
-    ///      desconhecido, ou se faltar/falhar a prova ZK ou a co-atestação TEE.
-    function executeHighValueAction(HighValueActionRequest calldata req) external returns (GateResult memory result) {
-        bytes32 messageHash = computeMessageHash(req.proposalHash, req.modelId, req.nonce, req.prompt);
-        PreflightRequest memory preflight;
-        preflight.proposalHash = req.proposalHash;
-        preflight.modelId = req.modelId;
-        preflight.nonce = req.nonce;
-        preflight.messageHash = messageHash;
-        preflight.signatureScheme = req.signatureScheme;
-        preflight.hasDualFactor = true;
-
-        (bool ok, bytes32 reasonCode, bytes32 signerKey, address modelAddr) =
-            _preflightAndResolve(preflight, req.signature, req.pubkey);
-        if (!ok) {
-            return _rejected(reasonCode);
-        }
-
-        {
-            bytes32 boundScheme = modelRegistry.modelProofScheme(req.modelId);
-            if (boundScheme != bytes32(0) && boundScheme != req.proofSchemeId) {
-                return _rejected(ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
-            }
-            (bool schemeActive, bytes32 schemeReason,) = modelRegistry.evaluateProofScheme(req.proofSchemeId);
-            if (!schemeActive) {
-                return _rejected(schemeReason);
-            }
-        }
-
-        if (address(proofSchemeRouter) == address(0)) {
-            return _rejected(ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
-        }
-        if (req.teeAttestation.length == 0) {
-            return _rejected(ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
-        }
-        if (address(teeAttestationVerifier) == address(0)) {
-            return _rejected(ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
-        }
-
-        {
-            (bool proofOk, bytes32 proofReason) =
-                proofSchemeRouter.verifyProofEnvelope(req.proofSchemeId, req.proofEnvelope, req.proofPublicInputs);
-            if (!proofOk) {
-                return _rejected(proofReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_PROOF : proofReason);
-            }
-        }
-
-        bytes32 proofDigest = keccak256(req.proofEnvelope);
-        {
-            (bool teeOk, bytes32 teeReason) = teeAttestationVerifier.verifyTeeAttestation(
-                req.proofSchemeId, messageHash, proofDigest, req.teeAttestation
-            );
-            if (!teeOk) {
-                return _rejected(teeReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION : teeReason);
-            }
-        }
-
-        result = _executeAndAnchor(
-            signerKey,
-            modelAddr,
-            req.proposalHash,
-            req.modelId,
-            req.nonce,
-            req.prompt,
-            req.signatureScheme,
-            abi.encode(req.proofSchemeId, proofDigest)
-        );
-
-        // forge-lint: disable-next-line(reentrancy-events)
-        emit HighValueActionVerified(result.receiptHash, req.modelId, req.proofSchemeId, proofDigest);
-
-        return result;
-    }
-
-    /// @notice Executa uma ação de alto valor com prova duplo fator BN254 Groth16 + TEE WAVS/SGX.
-    function executeHighValueAction(
-        bytes32 proposalHash,
-        bytes32 modelId,
-        uint256 nonce,
-        bytes calldata prompt,
-        bytes calldata signature,
-        bytes calldata pubkey,
-        bytes32 signatureScheme,
-        DualFactorProof calldata dualFactor
-    ) external returns (GateResult memory result) {
-        bytes32 messageHash = computeMessageHash(proposalHash, modelId, nonce, prompt);
-        PreflightRequest memory preflight;
-        preflight.proposalHash = proposalHash;
-        preflight.modelId = modelId;
-        preflight.nonce = nonce;
-        preflight.messageHash = messageHash;
-        preflight.signatureScheme = signatureScheme;
-        preflight.hasDualFactor = true;
-
-        (bool ok, bytes32 reasonCode, bytes32 signerKey, address modelAddr) =
-            _preflightAndResolve(preflight, signature, pubkey);
-        if (!ok) {
-            return _rejected(reasonCode);
-        }
-
-        {
-            (bool dfOk, bytes32 dfReason) = _verifyDualFactor(messageHash, modelId, dualFactor);
-            if (!dfOk) {
-                return _rejected(dfReason);
-            }
-        }
-
-        return _executeAndAnchor(signerKey, modelAddr, proposalHash, modelId, nonce, prompt, signatureScheme, "");
     }
 
     function _verifyProofEnvelopeCapability(ActionRequestV2 memory req, bytes32 messageHash)
@@ -855,126 +705,6 @@ contract ActionGate {
         return (true, ReasonCodes.APPROVED, proofDigest);
     }
 
-    /// @dev Pipeline interno único de preflight e resolução de modelo imposto a todos os 5 entrypoints `execute*`.
-    ///      Ordem estrita: `safetyPlane.evaluateAction` -> `_verifySignature` -> confiança atestada (`_verifyAttestedTrust`)
-    ///      -> `nonce` monotônico -> verificação opcional de skill -> `modelRegistry.resolve` -> `_checkModelProofScheme`.
-    function _preflightAndResolve(PreflightRequest memory req, bytes calldata signature, bytes calldata pubkey)
-        internal
-        returns (bool ok, bytes32 reasonCode, bytes32 signerKey, address modelAddr)
-    {
-        signerKey = keccak256(abi.encodePacked(req.signatureScheme, pubkey));
-
-        // 1. Verificação única do plano de segurança (M1: inclui heartbeat TTL Juno x/clock v2)
-        {
-            (bool allowed, bytes32 safetyReason) = safetyPlane.evaluateAction(req.proposalHash, req.modelId, signerKey);
-            if (!allowed) {
-                return (false, safetyReason, signerKey, address(0));
-            }
-        }
-
-        // 2. Verificação de assinatura via tabela leve de despacho
-        {
-            (bool validSig, bytes32 verifyReason) =
-                _verifySignature(req.messageHash, signature, pubkey, req.signatureScheme);
-            if (!validSig) {
-                return (false, verifyReason, signerKey, address(0));
-            }
-        }
-
-        // 3. Endurecimento fail-closed por decaimento monotônico de confiança atestada
-        {
-            (bool trustOk, bytes32 trustReason) = _verifyAttestedTrust(signerKey);
-            if (!trustOk) {
-                return (false, trustReason, signerKey, address(0));
-            }
-        }
-
-        // 4. Verificação monotônica de nonce por signatário + esquema
-        if (req.nonce <= lastNonce[signerKey]) {
-            return (false, ReasonCodes.REJECTED_REPLAY_NONCE, signerKey, address(0));
-        }
-
-        // 5. Verificação opcional fail-closed de capacidades e skill no AegisPolicyRegistry
-        if (req.unknownCapabilities) {
-            return (false, ReasonCodes.REJECTED_POLICY_VIOLATION, signerKey, address(0));
-        }
-        if (req.checkAegisSkill) {
-            (bool skillAllowed, bytes32 skillReason) = _verifyAegisSkill(req.skillId, req.skillHash);
-            if (!skillAllowed) {
-                return (false, skillReason, signerKey, address(0));
-            }
-        }
-        if (req.checkTypedSkillPin && req.actionType == ActionType.TOOL_CALL) {
-            if (req.dappNameEmpty) {
-                return (false, ReasonCodes.REJECTED_UNPINNED_SKILL, signerKey, address(0));
-            }
-            (bool skillAllowed, bytes32 skillReason) = _verifyAegisSkill(req.typedSkillId, req.skillHash);
-            if (!skillAllowed) {
-                return (false, skillReason, signerKey, address(0));
-            }
-        }
-
-        // 6. Resolução do modelo via ModelRegistry
-        modelAddr = modelRegistry.resolve(req.modelId);
-        if (modelAddr == address(0)) {
-            return (false, ReasonCodes.REJECTED_UNKNOWN_MODEL, signerKey, address(0));
-        }
-
-        // 7. Verificação de ciclo de vida e duplo fator do esquema de prova do modelo
-        {
-            (bool schemeOk, bytes32 schemeReason) = _checkModelProofScheme(req.modelId, req.hasDualFactor);
-            if (!schemeOk) {
-                return (false, schemeReason, signerKey, address(0));
-            }
-        }
-
-        return (true, ReasonCodes.APPROVED, signerKey, modelAddr);
-    }
-
-    /// @dev Atualiza `lastNonce[signerKey]`, invoca `IChatModel.chat(prompt)`, ancora o recibo e emite `ReceiptAnchored`.
-    function _executeAndAnchor(
-        bytes32 signerKey,
-        address modelAddr,
-        bytes32 proposalHash,
-        bytes32 modelId,
-        uint256 nonce,
-        bytes calldata prompt,
-        bytes32 signatureScheme,
-        bytes memory extraReceiptTail
-    ) internal returns (GateResult memory result) {
-        lastNonce[signerKey] = nonce;
-        IChatModel.Answer memory answer = IChatModel(modelAddr).chat(prompt);
-
-        bytes32 replyHash = keccak256(answer.reply);
-        bytes memory baseEncoded =
-            abi.encode(proposalHash, modelId, nonce, answer.seed, replyHash, gateVersion, policyId, signatureScheme);
-        bytes32 receiptHash = extraReceiptTail.length == 0
-            ? keccak256(baseEncoded)
-            : keccak256(bytes.concat(baseEncoded, extraReceiptTail));
-
-        // O evento ReceiptAnchored depende de answer.seed e answer.reply retornados por IChatModel.chat (view),
-        // e lastNonce já foi atualizado antes da chamada externa.
-        // forge-lint: disable-next-line(reentrancy-events)
-        emit ReceiptAnchored(
-            receiptHash, proposalHash, modelId, answer.seed, replyHash, gateVersion, policyId, signatureScheme
-        );
-
-        if (address(receiptAnchor) != address(0)) {
-            (uint64 anchoredSeq, bytes32 parentHash, bytes32 newMmrRoot) =
-                receiptAnchor.anchorReceipt(receiptHash, modelId, answer.seed);
-            assert(anchoredSeq > 0 && newMmrRoot != bytes32(0) && (anchoredSeq == 1 || parentHash != bytes32(0)));
-        }
-
-        return GateResult({
-            approved: true,
-            reasonCode: ReasonCodes.APPROVED,
-            receiptHash: receiptHash,
-            chatSeed: answer.seed,
-            replyHash: replyHash,
-            reply: answer.reply
-        });
-    }
-
     function _verifyAttestedTrust(bytes32 signerKey) internal view returns (bool ok, bytes32 reasonCode) {
         if (!trustEnforcementEnabled) {
             return (true, ReasonCodes.APPROVED);
@@ -1000,6 +730,21 @@ contract ActionGate {
             return (false, ReasonCodes.REJECTED_LOW_TRUST);
         }
         return (true, ReasonCodes.APPROVED);
+    }
+
+    /// @dev Verifica em modo fail-closed o pin de skill para ações `ActionType.TOOL_CALL` no `AegisPolicyRegistry`.
+    function _verifySkillPin(ActionType actionType, string memory dappName, bytes32 skillHash)
+        internal
+        view
+        returns (bool valid, bytes32 reasonCode)
+    {
+        if (actionType != ActionType.TOOL_CALL) {
+            return (true, ReasonCodes.APPROVED);
+        }
+        if (bytes(dappName).length == 0) {
+            return (false, ReasonCodes.REJECTED_UNPINNED_SKILL);
+        }
+        return _verifyAegisSkill(keccak256(bytes(dappName)), skillHash);
     }
 
     /// @dev Valida `(skillId, skillHash)` em modo fail-closed no `AegisPolicyRegistry` resolvido.
@@ -1204,7 +949,7 @@ contract ActionGate {
         }
         (bool active, bytes32 schemeReason, bool requiresTee) = modelRegistry.evaluateProofScheme(schemeId);
         if (!active) {
-            return (false, schemeReason);
+            return (false, schemeReason == bytes32(0) ? ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME : schemeReason);
         }
         if (!hasDualFactor && (requiresTee || modelRegistry.proofSchemeRequiresDualFactor(schemeId))) {
             return (false, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);

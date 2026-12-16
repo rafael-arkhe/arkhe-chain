@@ -548,3 +548,323 @@ fn openclaw_rsi_admission_gate_receipt_and_bonded_reputation_contract() {
     .unwrap();
     pipeline.cast_vote(matured_vote).unwrap();
 }
+
+#[test]
+fn openclaw_rsi_verifier_rejects_excessive_metrics_and_invalid_bip340_sig() {
+    let (bundle, nostr_pubkey, final_acc_digest, _, _) = build_verified_rsi_bundle();
+    let policy = RsiVerificationPolicy::new(vec![nostr_pubkey], ConvergenceBounds::default());
+
+    let mut validators = Vec::new();
+    for i in 0u8..4 {
+        let sk = SigningKey::from_bytes(&[i + 21; 32]);
+        validators.push((format!("validator_{i}"), sk.verifying_key()));
+    }
+    let vset = ValidatorSet::new("arkhe-rsi-negative", 1, validators, 1).unwrap();
+    let human_sk = SigningKey::from_bytes(&[85u8; 32]);
+    let mut humans = HashMap::new();
+    humans.insert("human_0".to_string(), human_sk.verifying_key());
+    let mut pipeline = L4GovernancePipeline::new(
+        vset,
+        AgentReputationTracker::new(),
+        policy.clone(),
+        DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+        humans,
+        1,
+    )
+    .unwrap();
+    let proposal = SelfImprovementProposal::new(
+        "agent-core".into(),
+        "Proposta com evidência RSI adulterada".into(),
+        "bafk2-bad-rsi".into(),
+        final_acc_digest,
+        1_770_000_000,
+        ProposalScope::ProtectedWeights,
+    );
+
+    // 1. weight_norm_e6 acima do limite
+    let mut bad_weight = bundle.clone();
+    bad_weight.steps[0].payload.weight_norm_e6 =
+        i64::try_from(ConvergenceBounds::default().max_weight_norm_fp).unwrap() + 1;
+    assert!(matches!(
+        pipeline.admit_proposal(&proposal, &bad_weight),
+        Err(L4PipelineError::Bft(BftError::InvalidRsiEvidence(_)))
+    ));
+
+    // 2. loss_delta_e6 acima do limite
+    let mut bad_loss = bundle.clone();
+    bad_loss.steps[0].payload.loss_delta_e6 = ConvergenceBounds::default().max_loss_delta_fp + 1;
+    assert!(matches!(
+        pipeline.admit_proposal(&proposal, &bad_loss),
+        Err(L4PipelineError::Bft(BftError::InvalidRsiEvidence(_)))
+    ));
+
+    // 3. grad_norm_e6 acima do limite da política
+    let mut bad_grad = bundle.clone();
+    bad_grad.steps[0].payload.grad_norm_e6 = i64::try_from(policy.max_grad_norm_fp).unwrap() + 1;
+    assert!(matches!(
+        pipeline.admit_proposal(&proposal, &bad_grad),
+        Err(L4PipelineError::Bft(BftError::InvalidRsiEvidence(_)))
+    ));
+
+    // 4. Assinatura BIP-340 Nostr inválida
+    let mut bad_sig = bundle;
+    bad_sig.nostr_event.sig = "11".repeat(64);
+    assert!(matches!(
+        pipeline.admit_proposal(&proposal, &bad_sig),
+        Err(L4PipelineError::Bft(BftError::InvalidRsiEvidence(_)))
+    ));
+}
+
+#[test]
+fn openclaw_bft_enforces_probation_bond_slashing_and_advance_epoch_continuity() {
+    let (bundle, nostr_pubkey, final_acc_digest, _, _) = build_verified_rsi_bundle();
+    let policy = RsiVerificationPolicy::new(vec![nostr_pubkey], ConvergenceBounds::default());
+
+    let mut keys = Vec::new();
+    let mut validators = Vec::new();
+    for i in 0u8..5 {
+        let sk = SigningKey::from_bytes(&[i + 41; 32]);
+        let id = format!("validator_{i}");
+        validators.push((id.clone(), sk.verifying_key()));
+        keys.push((id, sk));
+    }
+    let vset = ValidatorSet::new("arkhe-bft-continuity", 1, validators, 1).unwrap();
+    let proposal = SelfImprovementProposal::new(
+        "agent-core".into(),
+        "Proposta de continuidade BFT".into(),
+        "bafk2-bft-continuity".into(),
+        final_acc_digest,
+        1_770_000_000,
+        ProposalScope::Standard,
+    );
+    let prop_id = proposal.proposal_id;
+
+    let human_sk = SigningKey::from_bytes(&[86u8; 32]);
+    let mut humans = HashMap::new();
+    humans.insert("human_0".to_string(), human_sk.verifying_key());
+
+    // 1. Validador abaixo de min_bond é rejeitado na inscrição; não inscrito falha em cast_vote
+    let mut probation_pipeline = L4GovernancePipeline::new(
+        vset.clone(),
+        AgentReputationTracker::new(),
+        policy.clone(),
+        DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+        humans.clone(),
+        1,
+    )
+    .unwrap();
+    probation_pipeline
+        .admit_proposal(&proposal, &bundle)
+        .unwrap();
+    let pk0 = keys[0].1.verifying_key().to_bytes();
+    assert!(probation_pipeline
+        .enroll_validator(pk0, DEFAULT_MIN_VALIDATOR_BOND - 1, 0)
+        .is_err());
+
+    let unbonded_vote =
+        BftVote::new_signed(&vset, keys[0].0.clone(), prop_id, true, 1, &keys[0].1).unwrap();
+    assert!(matches!(
+        probation_pipeline.cast_vote(unbonded_vote),
+        Err(L4PipelineError::Bft(
+            BftError::InsufficientReputation { .. }
+        ))
+    ));
+
+    // 2. Validador em período probatório (inscrito na época 1, probation=1) falha em cast_vote na época 1
+    probation_pipeline
+        .enroll_validator(pk0, DEFAULT_MIN_VALIDATOR_BOND, 1)
+        .unwrap();
+    let probation_vote =
+        BftVote::new_signed(&vset, keys[0].0.clone(), prop_id, true, 1, &keys[0].1).unwrap();
+    assert!(matches!(
+        probation_pipeline.cast_vote(probation_vote),
+        Err(L4PipelineError::Bft(
+            BftError::InsufficientReputation { .. }
+        ))
+    ));
+
+    // 3. Slashing por equivocação e preservação de histórico + bonds em advance_epoch
+    let mut tracker = AgentReputationTracker::new();
+    for (idx, (_, sk)) in keys.iter().enumerate() {
+        let pk = sk.verifying_key().to_bytes();
+        tracker
+            .enroll_validator(pk, DEFAULT_MIN_VALIDATOR_BOND * (idx as u64 + 2), 0)
+            .unwrap();
+        tracker.get_mut(&pk).unwrap().record_successes(10);
+    }
+    let mut pipeline = L4GovernancePipeline::new(
+        vset.clone(),
+        tracker,
+        policy,
+        DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+        humans,
+        1,
+    )
+    .unwrap();
+
+    let pk1 = keys[1].1.verifying_key().to_bytes();
+    let bond1_before = pipeline
+        .reputation_tracker()
+        .get(&pk1)
+        .unwrap()
+        .bonded_stake();
+    let v_yes =
+        BftVote::new_signed(&vset, keys[0].0.clone(), prop_id, true, 1, &keys[0].1).unwrap();
+    let v_no =
+        BftVote::new_signed(&vset, keys[0].0.clone(), prop_id, false, 1, &keys[0].1).unwrap();
+    let proof = EquivocationProof::new(&vset, v_yes, v_no).unwrap();
+    pipeline.apply_equivocation_proof(proof).unwrap();
+
+    let slashed_bond = pipeline
+        .reputation_tracker()
+        .get(&pk0)
+        .unwrap()
+        .bonded_stake();
+    assert_eq!(
+        pipeline
+            .reputation_tracker()
+            .get(&pk0)
+            .unwrap()
+            .equivocation_slashes(),
+        1
+    );
+
+    let next_vset = pipeline.advance_epoch(1).unwrap().clone();
+    assert_eq!(next_vset.epoch(), 2);
+    assert!(!next_vset.contains_voter("validator_0"));
+    assert_eq!(
+        pipeline
+            .reputation_tracker()
+            .get(&pk0)
+            .unwrap()
+            .equivocation_slashes(),
+        1
+    );
+    assert_eq!(
+        pipeline
+            .reputation_tracker()
+            .get(&pk0)
+            .unwrap()
+            .bonded_stake(),
+        slashed_bond
+    );
+    assert_eq!(
+        pipeline
+            .reputation_tracker()
+            .get(&pk1)
+            .unwrap()
+            .bonded_stake(),
+        bond1_before
+    );
+}
+
+#[test]
+fn openclaw_gate_rejects_cross_scope_attestation_replay() {
+    let (bundle, nostr_pubkey, final_acc_digest, delta_bundle_digest, nostr_event_id) =
+        build_verified_rsi_bundle();
+    let policy = RsiVerificationPolicy::new(vec![nostr_pubkey], ConvergenceBounds::default());
+
+    let mut keys = Vec::new();
+    let mut validators = Vec::new();
+    for i in 0u8..4 {
+        let sk = SigningKey::from_bytes(&[i + 61; 32]);
+        let id = format!("validator_{i}");
+        validators.push((id.clone(), sk.verifying_key()));
+        keys.push((id, sk));
+    }
+    let vset = ValidatorSet::new("arkhe-scope-replay", 1, validators, 1).unwrap();
+    let mut tracker = AgentReputationTracker::new();
+    for (_, sk) in &keys {
+        let pk = sk.verifying_key().to_bytes();
+        tracker
+            .enroll_validator(pk, DEFAULT_MIN_VALIDATOR_BOND, 0)
+            .unwrap();
+        tracker.get_mut(&pk).unwrap().record_success();
+    }
+
+    let human_sk = SigningKey::from_bytes(&[89u8; 32]);
+    let mut humans = HashMap::new();
+    humans.insert("human_0".to_string(), human_sk.verifying_key());
+
+    let gw_pqc = MlDsa65KeyPair::generate();
+    let gw_ed = SigningKey::from_bytes(&[97u8; 32]);
+    let gw_policy = GatewayTrustPolicy::single(GatewayTrustRoot {
+        gateway_id: "gateway-0".into(),
+        pqc_pubkey: gw_pqc.public.clone(),
+        ed25519_pubkey: gw_ed.verifying_key().to_bytes(),
+    });
+
+    let mut pipeline = L4GovernancePipeline::new(
+        vset.clone(),
+        tracker,
+        policy,
+        DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+        humans,
+        1,
+    )
+    .unwrap()
+    .with_gateway_policy(gw_policy);
+
+    let protected_proposal = SelfImprovementProposal::new(
+        "agent-core".into(),
+        "Atualização protegida".into(),
+        "bafk2-protected".into(),
+        final_acc_digest,
+        1_770_000_000,
+        ProposalScope::ProtectedWeights,
+    );
+    pipeline
+        .admit_proposal(&protected_proposal, &bundle)
+        .unwrap();
+    for (voter_id, sk) in &keys[0..3] {
+        let vote = BftVote::new_signed(
+            &vset,
+            voter_id.clone(),
+            protected_proposal.proposal_id,
+            true,
+            1,
+            sk,
+        )
+        .unwrap();
+        pipeline.cast_vote(vote).unwrap();
+    }
+
+    let cert = RsiAdmissionCertificate::issue(
+        protected_proposal.proposal_id,
+        final_acc_digest,
+        delta_bundle_digest,
+        nostr_event_id,
+        ProposalScope::ProtectedWeights,
+        hash_blake3(b"manifest-scope-replay"),
+        1_770_000_005,
+        "gateway-0".into(),
+        &gw_pqc,
+        &gw_ed,
+    )
+    .unwrap();
+
+    // Atestado assinado para uma proposta ProtectedWeights com escopo adulterado para Standard
+    let mut cross_scope_att = HumanQuorumAttestation::new_signed(
+        vset.chain_id(),
+        vset.epoch(),
+        "human_0".to_string(),
+        &protected_proposal,
+        true,
+        1_770_000_010,
+        &human_sk,
+    )
+    .unwrap();
+    cross_scope_att.scope = ProposalScope::Standard;
+    assert!(matches!(
+        pipeline.authorize_execution(
+            &protected_proposal.proposal_id,
+            1,
+            std::slice::from_ref(&cert),
+            &[cross_scope_att],
+            1_770_000_020,
+        ),
+        Err(L4PipelineError::Gate(
+            GovernanceGateError::ScopeMismatch { .. }
+        ))
+    ));
+}
