@@ -9,6 +9,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+pytestmark = pytest.mark.fast
+
 RSI_DIR = Path(__file__).resolve().parents[1]
 if str(RSI_DIR) not in sys.path:
     sys.path.insert(0, str(RSI_DIR))
@@ -23,6 +25,13 @@ import validate_rsi_artifacts as validator  # noqa: E402
 
 def test_hygiene_passes_on_current_repo():
     assert hygiene.main([]) == 0
+
+
+def test_hygiene_fails_closed_on_empty_prefix(capsys):
+    rc = hygiene.main(["--prefix", "nonexistent/arkhe-rsi-jax"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "fail-closed" in captured.err.lower() or "nenhum arquivo rastreado" in captured.err.lower()
 
 
 def test_hygiene_flags_forbidden_tracked_artifacts():

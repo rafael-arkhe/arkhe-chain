@@ -57,9 +57,12 @@ def classify_violation(rel_path: str, prefix: str = DEFAULT_TARGET_PREFIX) -> st
     """Retorna motivo da violacao se ``rel_path`` for um artefato proibido, ou None."""
     posix = PurePosixPath(rel_path)
     parts = posix.parts
-    if not parts or parts[0] != prefix:
+    prefix_parts = PurePosixPath(prefix).parts
+    if not prefix_parts or len(parts) <= len(prefix_parts):
         return None
-    sub_parts = parts[1:]
+    if parts[: len(prefix_parts)] != prefix_parts:
+        return None
+    sub_parts = parts[len(prefix_parts) :]
     if not sub_parts:
         return None
 
@@ -70,7 +73,8 @@ def classify_violation(rel_path: str, prefix: str = DEFAULT_TARGET_PREFIX) -> st
         return f"artefato binario/imagem gerado nao permitido no Git ({posix.suffix})"
 
     if sub_parts[0] in FORBIDDEN_DIRS:
-        return f"arquivo dentro do diretorio de saida gerado '{prefix}/{sub_parts[0]}/'"
+        norm_prefix = PurePosixPath(prefix).as_posix()
+        return f"arquivo dentro do diretorio de saida gerado '{norm_prefix}/{sub_parts[0]}/'"
 
     if name in FORBIDDEN_BASENAMES:
         return f"relatorio de benchmark gerado nao permitido no Git ({name})"
@@ -136,6 +140,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     exemptions = load_exemptions(exemptions_path)
     tracked = list_tracked_files(repo_root, prefix=prefix)
+    if not tracked:
+        print(
+            "::error::arkhe-rsi-jax hygiene FALHOU (fail-closed): nenhum arquivo rastreado "
+            f"encontrado sob '{prefix}' em '{repo_root}'.",
+            file=sys.stderr,
+        )
+        return 1
     violations = find_violations(tracked, exemptions=exemptions, prefix=prefix)
 
     if violations:
