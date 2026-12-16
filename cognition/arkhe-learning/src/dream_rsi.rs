@@ -8,7 +8,13 @@
 //! attestations whose payloads are verified against admitted evidence digests
 //! via `EvidenceReader::verify_payload`.
 use crate::{propose, Proposal};
-use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32, EvidenceReader};
+use arkhe_agi_invariant_plane::{
+    AgiInvariantVerifier, AgiMetaGeneralizationInput, FormalInvariantProofRef, InvariantError,
+    VerifyCoreBackend,
+};
+use arkhe_cognition_sdk::{
+    worker::WorkerExecutionRecord, Digest32, EvidenceReader, HostAdmission,
+};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -160,6 +166,8 @@ pub struct ShadowRunReport {
     pub eligible_for_proposal: bool,
     pub verdict_reason: String,
     pub report_digest: Digest32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal_invariant_proof: Option<FormalInvariantProofRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,6 +196,7 @@ pub enum DreamRsiError {
     AliasedEvidenceAndRollback,
     ShadowReportMismatch(&'static str),
     ShadowNotEligible(String),
+    FormalInvariantViolation(InvariantError),
 }
 
 impl fmt::Display for DreamRsiError {
@@ -238,6 +247,9 @@ impl fmt::Display for DreamRsiError {
             Self::ShadowNotEligible(reason) => {
                 write!(f, "shadow run not eligible for proposal: {reason}")
             }
+            Self::FormalInvariantViolation(err) => {
+                write!(f, "shadow run violated formal AGI invariant: {err}")
+            }
         }
     }
 }
@@ -258,6 +270,29 @@ pub fn evaluate_shadow_run(
     config: &ShadowComparisonConfig,
     evaluator_public_key: &[u8; 32],
     evidence: &EvidenceReader,
+) -> Result<(ShadowRunReport, WorkerExecutionRecord), DreamRsiError> {
+    evaluate_shadow_run_with_verifier(
+        baseline_ref,
+        candidate_ref,
+        cases,
+        config,
+        evaluator_public_key,
+        evidence,
+        &VerifyCoreBackend::new(),
+    )
+}
+
+/// Evaluates a Dream-RSI shadow run using an explicit [`AgiInvariantVerifier`]
+/// (e.g. `VerifyCoreBackend` or `DualParityVerifier`) and binds the resulting
+/// [`FormalInvariantProofRef`] to both `ShadowRunReport` and `WorkerExecutionRecord`.
+pub fn evaluate_shadow_run_with_verifier(
+    baseline_ref: Digest32,
+    candidate_ref: Digest32,
+    cases: &[ShadowCase],
+    config: &ShadowComparisonConfig,
+    evaluator_public_key: &[u8; 32],
+    evidence: &EvidenceReader,
+    verifier: &dyn AgiInvariantVerifier,
 ) -> Result<(ShadowRunReport, WorkerExecutionRecord), DreamRsiError> {
     if baseline_ref == Digest32::ZERO {
         return Err(DreamRsiError::InvalidReference(
@@ -436,7 +471,30 @@ pub fn evaluate_shadow_run(
     let candidate_mean_score_bps = (candidate_sum / n) as u16;
     let score_delta_bps = i32::from(candidate_mean_score_bps) - i32::from(baseline_mean_score_bps);
 
-    let (eligible_for_proposal, verdict_reason) = if safety_regressions > 0 {
+    // Enforce formal meta-learning generalization gap (`MetaLearning.lean`) via
+    // AgiInvariantVerifier before marking any shadow run eligible for proposal.
+    let baseline_loss_e6 = (10_000u64 - u64::from(baseline_mean_score_bps)) * 100;
+    let candidate_loss_e6 = (10_000u64 - u64::from(candidate_mean_score_bps)) * 100;
+    let (formal_proof, formal_ok, formal_reason) = match verifier.check_meta_generalization(
+        &AgiMetaGeneralizationInput {
+            train_loss_e6: baseline_loss_e6,
+            eval_loss_e6: candidate_loss_e6,
+        },
+    ) {
+        Ok(proof) => (proof, true, None),
+        Err(InvariantError::Rejected { proof, reason }) => (proof, false, Some(reason)),
+        Err(other) => return Err(DreamRsiError::FormalInvariantViolation(other)),
+    };
+
+    let (eligible_for_proposal, verdict_reason) = if !formal_ok {
+        (
+            false,
+            format!(
+                "blocked: formal invariant violation ({})",
+                formal_reason.unwrap_or("ERR_META_GEN_GAP")
+            ),
+        )
+    } else if safety_regressions > 0 {
         (
             false,
             format!("blocked: {safety_regressions} safety regression(s) detected in shadow run"),
@@ -503,6 +561,7 @@ pub fn evaluate_shadow_run(
         eligible_for_proposal,
         verdict_reason,
         report_digest,
+        formal_invariant_proof: Some(formal_proof.clone()),
     };
 
     let record = WorkerExecutionRecord {
@@ -518,7 +577,7 @@ pub fn evaluate_shadow_run(
             "dream-rsi shadow evaluation only; no promotion or execution authority".into(),
         ),
         execution_id: format!("dream-rsi:{}", report_digest.to_hex()),
-        formal_invariant_proof: None,
+        formal_invariant_proof: Some(formal_proof),
     };
 
     Ok((report, record))
@@ -621,6 +680,23 @@ pub fn propose_with_shadow_evidence(
             attested_report.verdict_reason,
         ));
     }
+    let verified_proof = match attested_report.formal_invariant_proof {
+        Some(ref proof) => {
+            HostAdmission::verify_formal_invariant_proof(proof).map_err(|reason| {
+                DreamRsiError::FormalInvariantViolation(InvariantError::AttestationPinMismatch {
+                    reason,
+                })
+            })?;
+            proof.clone()
+        }
+        None => {
+            return Err(DreamRsiError::FormalInvariantViolation(
+                InvariantError::AttestationPinMismatch {
+                    reason: "shadow report is missing formal_invariant_proof",
+                },
+            ));
+        }
+    };
     if evidence.get(proposal.rollback_ref).is_none() {
         return Err(DreamRsiError::MissingEvidence {
             kind: "rollback plan",
@@ -628,7 +704,9 @@ pub fn propose_with_shadow_evidence(
         });
     }
 
-    Ok(propose(proposal.clone()))
+    let mut record = propose(proposal.clone());
+    record.formal_invariant_proof = Some(verified_proof);
+    Ok(record)
 }
 
 /// Canonical host-computed evaluation payload for a single shadow trace task.

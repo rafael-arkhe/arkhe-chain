@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+arkhe-agi-invariant-plane = { workspace = true }
 arkhe-cognition-sdk = { path = "../arkhe-cognition-sdk" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 

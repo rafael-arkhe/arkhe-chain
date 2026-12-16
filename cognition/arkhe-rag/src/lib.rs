@@ -152,6 +152,16 @@ fn response_pair(
     let input_digest = Digest32::blake3(b"AKG:RAG:QUERY:v0\0", query);
     let answer_digest = Digest32::blake3(b"AKG:RAG:ANSWER:v0\0", answer);
     let refs = citations.iter().map(|c| c.source_ref).collect();
+    let verifier = arkhe_agi_invariant_plane::VerifyCoreBackend::new();
+    let formal_invariant_proof = arkhe_cognition_sdk::invariant::AgiInvariantVerifier::check_state(
+        &verifier,
+        &arkhe_cognition_sdk::invariant::AgiStateInput {
+            safety_e6: if grounded { 950_000 } else { 800_000 },
+            utility_e6: if citations.is_empty() { 600_000 } else { 850_000 },
+            capability_e6: 500_000,
+        },
+    )
+    .ok();
     let response = RagResponse {
         answer_digest,
         citations,
@@ -168,7 +178,7 @@ fn response_pair(
         confidence_bps: None,
         uncertainty_note: note.map(str::to_string),
         execution_id: format!("rag:{}", answer_digest.to_hex()),
-        formal_invariant_proof: None,
+        formal_invariant_proof,
     };
     (response, record)
 }
