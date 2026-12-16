@@ -636,7 +636,7 @@ async fn main() -> anyhow::Result<()> {
             );
             arkhe_platform::telemetry::shutdown(telemetry).await;
         }
-        Command::Mcp => serve_stdio()?,
+        Command::Mcp => serve_stdio().await?,
     }
     Ok(())
 }

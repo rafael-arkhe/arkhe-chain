@@ -10,6 +10,7 @@ pub mod billing_api;
 pub mod cloud;
 pub mod consumer;
 pub mod http_error;
+pub mod mcp;
 pub mod meter_worker;
 pub mod supervisor;
 pub use api_keys::ApiKeyStore;
@@ -272,6 +273,7 @@ pub fn router_with(state: AppState) -> Router {
             "/v1/billing/webhooks/stripe",
             post(cloud::stripe_webhook_http),
         )
+        .nest_service("/mcp", mcp::streamable_http_service())
         .layer(axum::middleware::from_fn(cloud::http_trace_middleware))
         .with_state(state);
     arkhe_observability::apply_http_metrics_layer(app, "arkhe-verify")
@@ -548,52 +550,8 @@ fn mcp_tool_call(message: &Value) -> Value {
     }
 }
 
-pub fn serve_stdio() -> anyhow::Result<()> {
-    use std::io::BufReader;
-    let mut reader = BufReader::new(std::io::stdin().lock());
-    let mut stdout = std::io::stdout().lock();
-    loop {
-        let Some(message) = read_frame(&mut reader)? else {
-            break;
-        };
-        if let Some(response) = handle_mcp_message(&message) {
-            write_frame(&mut stdout, &response)?;
-        }
-    }
-    Ok(())
-}
-
-fn read_frame(reader: &mut impl std::io::BufRead) -> anyhow::Result<Option<Value>> {
-    let mut content_length = None;
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            return Ok(None);
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
-            content_length = Some(rest.trim().parse::<usize>()?);
-        }
-    }
-    let length =
-        content_length.ok_or_else(|| anyhow::anyhow!("mcp frame is missing Content-Length"))?;
-    if length > 1_048_576 {
-        anyhow::bail!("mcp frame is larger than 1 MiB");
-    }
-    let mut buffer = vec![0u8; length];
-    reader.read_exact(&mut buffer)?;
-    Ok(Some(serde_json::from_slice(&buffer)?))
-}
-
-fn write_frame(writer: &mut impl std::io::Write, message: &Value) -> anyhow::Result<()> {
-    let bytes = serde_json::to_vec(message)?;
-    write!(writer, "Content-Length: {}\r\n\r\n", bytes.len())?;
-    writer.write_all(&bytes)?;
-    writer.flush()?;
-    Ok(())
+pub async fn serve_stdio() -> anyhow::Result<()> {
+    mcp::serve_rmcp_stdio().await
 }
 
 pub fn judge(request: &VerifyRequest) -> Verdict {
