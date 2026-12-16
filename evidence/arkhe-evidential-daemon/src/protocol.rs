@@ -276,4 +276,7 @@ pub trait EvidentialWalStore: Send + Sync {
     fn load_entries(&self) -> Result<Vec<WalEntry>, EvidentialError>;
     fn append_atomic(&self, entry: &WalEntry) -> Result<(), EvidentialError>;
     fn len(&self) -> Result<u64, EvidentialError>;
+    fn is_empty(&self) -> Result<bool, EvidentialError> {
+        Ok(self.len()? == 0)
+    }
 }

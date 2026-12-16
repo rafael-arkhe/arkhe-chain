@@ -10,10 +10,9 @@
 use arkhe_core::{evidence::EvidenceEnvelope, Digest32};
 use arkhe_evidential_daemon::{
     protocol::{
-        AnchorCommitment, AnchorProof, EvidentialError, EvidentialIpcCommand,
-        EvidentialPeerCredentials, EvidentialPeerPolicy, EvidenceAnchor,
-        CODE_ANCHOR_FAILED_WAL_ROLLED_BACK, CODE_OK, CODE_UNAUTHORIZED_PEER_PID,
-        CODE_UNAUTHORIZED_PEER_UID,
+        AnchorCommitment, AnchorProof, EvidenceAnchor, EvidentialError, EvidentialIpcCommand,
+        EvidentialPeerCredentials, EvidentialPeerPolicy, CODE_ANCHOR_FAILED_WAL_ROLLED_BACK,
+        CODE_OK, CODE_UNAUTHORIZED_PEER_PID, CODE_UNAUTHORIZED_PEER_UID,
     },
     EvidentialDaemonClient, EvidentialDaemonEngine, MlDsa65DaemonSigner,
 };
@@ -22,7 +21,7 @@ use async_trait::async_trait;
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -77,6 +76,7 @@ async fn wait_for_socket(sock: &Path, child: &mut Child, timeout: Duration) {
     panic!("timeout aguardando socket {}", sock.display());
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_daemon(
     sock: &Path,
     wal: &Path,
@@ -196,7 +196,12 @@ async fn out_of_process_daemon_enforces_0600_socket_and_so_peercred_uid_and_pid(
         &uid.saturating_add(999).to_string(),
         None,
     );
-    wait_for_socket(&unauth_uid_sock, &mut unauth_uid_daemon.0, Duration::from_secs(5)).await;
+    wait_for_socket(
+        &unauth_uid_sock,
+        &mut unauth_uid_daemon.0,
+        Duration::from_secs(5),
+    )
+    .await;
 
     // Socket deve ter permissão estrita 0o600.
     let mode = std::fs::metadata(&unauth_uid_sock)
@@ -225,7 +230,12 @@ async fn out_of_process_daemon_enforces_0600_socket_and_so_peercred_uid_and_pid(
         &uid.to_string(),
         Some(&(pid.saturating_add(100_000)).to_string()),
     );
-    wait_for_socket(&unauth_pid_sock, &mut unauth_pid_daemon.0, Duration::from_secs(5)).await;
+    wait_for_socket(
+        &unauth_pid_sock,
+        &mut unauth_pid_daemon.0,
+        Duration::from_secs(5),
+    )
+    .await;
 
     let pid_client = EvidentialDaemonClient::new(&unauth_pid_sock, &daemon_pk_hex).unwrap();
     let denied_pid = pid_client.status().await.unwrap();
@@ -447,15 +457,10 @@ async fn default_build_rejects_forgeable_zero_or_unverified_anchor_proof() {
         anchor_pk_hex: anchor_pk_hex.clone(),
     });
 
-    let engine = EvidentialDaemonEngine::open(
-        &wal_path,
-        policy,
-        signer,
-        forged_anchor,
-        anchor_pk_hex,
-    )
-    .await
-    .unwrap();
+    let engine =
+        EvidentialDaemonEngine::open(&wal_path, policy, signer, forged_anchor, anchor_pk_hex)
+            .await
+            .unwrap();
 
     let wal_before = std::fs::read(&wal_path).unwrap_or_default();
     let env = sample_envelope(b"forged-rec", b"forged-payload", vec![]);
