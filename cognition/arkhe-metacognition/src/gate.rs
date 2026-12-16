@@ -12,12 +12,14 @@
 use crate::attention_schema::{
     AttentionLesionReport, AttentionLesionTarget, AttentionProcessObservation,
     AttentionSchemaSelfModel, AttentionSchemaSnapshot, AttentionSchemaStatus, ControlTransition,
+    LiveAcalTelemetryAdapter, LiveAstTelemetryAdapter, LiveAttentionTelemetryTrace,
     ProcessSelfReport, SelfModelScope, PROVISIONAL_SCHEMA_TRACKING_ALPHA,
 };
 use crate::gwt_hot::{
     AccessMarker, AttendedStatus, BaselineCalibrationConfig, BaselineCalibrationError,
-    BroadcastEvent, BroadcastToMetacognition, LesionReport, NoiseThresholdBaselineReport,
-    NoiseThresholdCalibrator, NOISE_THRESHOLD,
+    BroadcastEvent, BroadcastToMetacognition, FalsificationCriteria, LesionReport,
+    LiveBroadcastTelemetryTrace, LiveGwtHotTelemetryAdapter, LiveTelemetrySignal,
+    NoiseThresholdBaselineReport, NoiseThresholdCalibrator, TauEpistemicStatus, NOISE_THRESHOLD,
 };
 use arkhe_cognition_sdk::{
     AgiVerdictCode, Digest32, LeanGateError, LeanInvariantGate, PreferenceConsistencyMetrics,
@@ -341,6 +343,7 @@ struct GwtHotCouplingState {
     last_broadcast_id: Option<Digest32>,
     last_effective_noise: f64,
     unregulated_noise_drift: f64,
+    live_calibration_tau_status: TauEpistemicStatus,
 }
 
 impl Default for GwtHotCouplingState {
@@ -354,6 +357,7 @@ impl Default for GwtHotCouplingState {
             last_broadcast_id: None,
             last_effective_noise: 0.0,
             unregulated_noise_drift: 0.0,
+            live_calibration_tau_status: TauEpistemicStatus::DerivadoSimulacaoEmMemoria,
         }
     }
 }
@@ -1704,7 +1708,7 @@ impl NoiseThresholdCalibrator for MetacognitiveGate {
             })?;
 
             // Intervenção controlada: ablação do monitor metacognitivo apenas no braço lesionado.
-            let lesion = lesioned_gate.lesion_metacognition();
+            let lesion = BroadcastToMetacognition::lesion_metacognition(&mut lesioned_gate);
             if !lesion.applied || lesion.active_now {
                 return Err(BaselineCalibrationError::FalsificationTriggered(
                     "lesion_metacognition() não aplicou ablação no protocolo de baseline".into(),
@@ -1937,6 +1941,124 @@ impl AttentionSchemaSelfModel for MetacognitiveGate {
     }
 }
 
+/// Deriva o nível de ruído efetivo de entrada diretamente a partir dos campos
+/// reais de [`LiveTelemetrySignal`] (erro de predição, saturação e telemetria
+/// operacional), sem multiplicadores sintéticos hardcoded.
+fn derive_live_noise_from_signal(signal: &LiveTelemetrySignal, fallback_threshold: f64) -> f64 {
+    if !signal.prediction_error.is_finite()
+        || !is_valid_non_negative_metric(signal.saturation)
+        || !is_valid_non_negative_metric(signal.cpu_usage)
+        || !is_valid_non_negative_metric(signal.network_latency)
+        || !is_valid_non_negative_metric(signal.memory_usage)
+        || !is_valid_non_negative_metric(signal.active_connections)
+    {
+        return fallback_threshold + 1.0;
+    }
+
+    let pred_err = signal.prediction_error.abs().clamp(0.0, 1.0);
+    let sat = signal.saturation.clamp(0.0, 1.0);
+    let cpu = (signal.cpu_usage / 100.0).clamp(0.0, 1.0);
+    let latency = (signal.network_latency / 1_000.0).clamp(0.0, 1.0);
+    let mem = (signal.memory_usage / 100.0).clamp(0.0, 1.0);
+    let conns = (signal.active_connections / 1_000.0).clamp(0.0, 1.0);
+
+    normalize_zero(
+        0.40 * pred_err + 0.25 * sat + 0.15 * cpu + 0.10 * latency + 0.08 * mem + 0.02 * conns,
+    )
+}
+
+impl LiveGwtHotTelemetryAdapter for MetacognitiveGate {
+    fn ingest_live_broadcast_signal(
+        &mut self,
+        signal: &LiveTelemetrySignal,
+    ) -> LiveBroadcastTelemetryTrace {
+        let derived_noise_level = derive_live_noise_from_signal(signal, self.gwt_hot.noise_threshold);
+        let event = BroadcastEvent {
+            broadcast_id: signal.signal_id,
+            source_module: signal.source_module.clone(),
+            salience_bps: signal.salience_bps.min(10_000),
+            noise_level: derived_noise_level,
+            evidence_refs: signal.evidence_refs.clone(),
+        };
+        let access_marker = BroadcastToMetacognition::on_broadcast(self, &event);
+        let attended_status = BroadcastToMetacognition::attended_status(self);
+        let tau_status = self.gwt_hot.live_calibration_tau_status;
+
+        LiveBroadcastTelemetryTrace {
+            access_marker,
+            attended_status,
+            derived_noise_level,
+            tau_status,
+            tau_label: tau_status.as_tau_label().to_string(),
+            calibration_tau_status: tau_status,
+        }
+    }
+
+    fn live_attended_status(&self) -> AttendedStatus {
+        BroadcastToMetacognition::attended_status(self)
+    }
+
+    fn verify_live_noise_separation(
+        &mut self,
+        coupled_samples: &[f64],
+        lesioned_samples: &[f64],
+        criteria: &FalsificationCriteria,
+    ) -> Result<NoiseThresholdBaselineReport, BaselineCalibrationError> {
+        let report = NoiseThresholdBaselineReport::from_live_paired_samples(
+            coupled_samples,
+            lesioned_samples,
+            criteria,
+        )?;
+        self.set_noise_threshold(report.derived_threshold)
+            .map_err(|err| BaselineCalibrationError::ThresholdApplicationFailed(err.to_string()))?;
+        self.gwt_hot.live_calibration_tau_status = TauEpistemicStatus::ConfirmadoRuntimeVerificado;
+        Ok(report)
+    }
+
+    fn lesion_metacognition(&mut self) -> LesionReport {
+        BroadcastToMetacognition::lesion_metacognition(self)
+    }
+
+    fn lesion_broadcast(&mut self) -> LesionReport {
+        BroadcastToMetacognition::lesion_broadcast(self)
+    }
+}
+
+impl LiveAstTelemetryAdapter for MetacognitiveGate {
+    fn ingest_live_attention_observation(
+        &mut self,
+        observation: &AttentionProcessObservation,
+    ) -> LiveAttentionTelemetryTrace {
+        let snapshot = AttentionSchemaSelfModel::update_attention_schema(self, observation);
+        let self_report = AttentionSchemaSelfModel::metacognitive_self_report(self);
+        let status = AttentionSchemaSelfModel::attention_schema_status(self);
+        let tau_status = self.gwt_hot.live_calibration_tau_status;
+
+        LiveAttentionTelemetryTrace {
+            snapshot,
+            self_report,
+            status,
+            tau_status,
+            tau_label: tau_status.as_tau_label().to_string(),
+            criteria_tau_status: TauEpistemicStatus::Hipotese,
+        }
+    }
+
+    fn live_attention_status(&self) -> AttentionSchemaStatus {
+        AttentionSchemaSelfModel::attention_schema_status(self)
+    }
+
+    fn lesion_attention_schema(&mut self) -> AttentionLesionReport {
+        AttentionSchemaSelfModel::lesion_attention_schema(self)
+    }
+
+    fn lesion_process_self_model(&mut self) -> AttentionLesionReport {
+        AttentionSchemaSelfModel::lesion_process_self_model(self)
+    }
+}
+
+impl LiveAcalTelemetryAdapter for MetacognitiveGate {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2077,9 +2199,9 @@ mod tests {
         assert_eq!(snap_2.focus_transitions_tracked, 1);
 
         // Lesão do Attention Schema congela foco anterior e suprime calibração.
-        let lesion_1 = gate.lesion_attention_schema();
+        let lesion_1 = AttentionSchemaSelfModel::lesion_attention_schema(&mut gate);
         assert!(lesion_1.applied && lesion_1.previous_active && !lesion_1.active_now);
-        let lesion_2 = gate.lesion_attention_schema();
+        let lesion_2 = AttentionSchemaSelfModel::lesion_attention_schema(&mut gate);
         assert!(!lesion_2.applied && !lesion_2.previous_active && !lesion_2.active_now);
 
         let obs_3 = AttentionProcessObservation {

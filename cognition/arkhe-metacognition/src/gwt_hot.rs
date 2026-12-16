@@ -28,16 +28,44 @@ pub const MIN_BASELINE_SEEDS: usize = 20;
 /// empírico de [`NOISE_THRESHOLD`] (`n = 32 >= 20`).
 pub const CANONICAL_BASELINE_SEEDS: usize = 32;
 
-/// Classificação epistemológica (disciplina τ) associada à derivação de
-/// [`NOISE_THRESHOLD`].
+/// Classificação epistemológica (disciplina τ) associada a métricas, limiares
+/// e rastros de telemetria ACAL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TauEpistemicStatus {
-    /// Valor provisório não derivado empiricamente.
+    /// Valor provisório não derivado empiricamente (`HIPÓTESE`).
     Hipotese,
     /// Valor derivado empiricamente a partir do modelo determinístico /
-    /// simulação em memória do runtime cognitivo (não `CONFIRMADO` em runtime
-    /// neural/motor ou hardware real).
+    /// simulação em memória do runtime cognitivo (`DERIVADO`, não `CONFIRMADO`
+    /// em runtime neural/motor ou hardware real).
     DerivadoSimulacaoEmMemoria,
+    /// Valor verificado empiricamente via protocolo multi-seed (`n >= 20`,
+    /// Welch `p < 0.05`) sobre sinais de telemetria vivos do runtime (`CONFIRMADO`).
+    ConfirmadoRuntimeVerificado,
+    /// Medição bruta observada em execução sem validação estatística multi-seed (`REPORTADO`).
+    Reportado,
+    /// Evidência ou medição ausente (`NÃO ENCONTRADO`).
+    NaoEncontrado,
+}
+
+impl TauEpistemicStatus {
+    /// Rótulo canônico da disciplina epistemológica τ.
+    pub const fn as_tau_label(self) -> &'static str {
+        match self {
+            Self::Hipotese => "HIPÓTESE",
+            Self::DerivadoSimulacaoEmMemoria => "DERIVADO",
+            Self::ConfirmadoRuntimeVerificado => "CONFIRMADO",
+            Self::Reportado => "REPORTADO",
+            Self::NaoEncontrado => "NÃO ENCONTRADO",
+        }
+    }
+
+    /// Verifica se uma string corresponde a um rótulo τ válido.
+    pub fn is_valid_tau_label(label: &str) -> bool {
+        matches!(
+            label,
+            "CONFIRMADO" | "REPORTADO" | "DERIVADO" | "HIPÓTESE" | "NÃO ENCONTRADO"
+        )
+    }
 }
 
 /// Configuração determinística do protocolo multi-seed de calibração do
@@ -330,6 +358,24 @@ impl NoiseThresholdBaselineReport {
             tau_status: TauEpistemicStatus::DerivadoSimulacaoEmMemoria,
         })
     }
+
+    /// Deriva e valida em modo fail-closed o relatório estatístico a partir de
+    /// amostras pareadas coletadas sobre entradas vivas de telemetria do runtime.
+    ///
+    /// Só promove `tau_status` para [`TauEpistemicStatus::ConfirmadoRuntimeVerificado`]
+    /// após satisfazer todos os critérios pré-registrados (`n >= 20`, Welch `p < 0.05`
+    /// e margem não-sobreposta).
+    pub fn from_live_paired_samples(
+        coupled_samples: &[f64],
+        lesioned_samples: &[f64],
+        criteria: &FalsificationCriteria,
+    ) -> Result<Self, BaselineCalibrationError> {
+        let mut report = Self::from_paired_samples(coupled_samples, lesioned_samples, criteria)?;
+        report.derivation_rule =
+            "runtime_live_multi_seed_midpoint: (coupled.mean + lesioned.mean) / 2.0".into();
+        report.tau_status = TauEpistemicStatus::ConfirmadoRuntimeVerificado;
+        Ok(report)
+    }
 }
 
 impl Default for BaselineCalibrationConfig {
@@ -588,5 +634,84 @@ pub trait BroadcastToMetacognition {
 
     /// Abla (lesiona) o canal de broadcast (GWT), impedindo que novos eventos
     /// cheguem ao monitor metacognitivo.
+    fn lesion_broadcast(&mut self) -> LesionReport;
+}
+
+/// Sinal vivo de telemetria encaminhado pelo runtime Rust (`arkhe-runtime`)
+/// para o adaptador de monitoramento GWT ↔ HOT, sem multiplicadores sintéticos.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveTelemetrySignal {
+    /// Identificador criptográfico da proposta ou evento avaliado.
+    pub signal_id: Digest32,
+    /// Módulo produtor do sinal vivo (ex.: `"arkhe-runtime/cognition_bridge"`).
+    pub source_module: String,
+    /// Saliência derivada da proposta/telemetria em basis points (`0..=10_000`).
+    pub salience_bps: u16,
+    /// Erro de predição reportado pela proposta cognitiva (`>= 0.0`).
+    pub prediction_error: f64,
+    /// Saturação reportada pela proposta cognitiva (`0.0..=1.0` nominal).
+    pub saturation: f64,
+    /// Uso de CPU observado na telemetria viva (`0.0..=100.0`).
+    pub cpu_usage: f64,
+    /// Latência de rede observada na telemetria viva em milissegundos (`>= 0.0`).
+    pub network_latency: f64,
+    /// Uso de memória observado na telemetria viva (`0.0..=100.0`).
+    pub memory_usage: f64,
+    /// Conexões ativas observadas na telemetria viva (`>= 0.0`).
+    pub active_connections: f64,
+    /// Referências de evidência vinculadas ao sinal vivo.
+    pub evidence_refs: Vec<Digest32>,
+}
+
+/// Rastro estritamente observacional emitido pelo adaptador vivo GWT ↔ HOT.
+///
+/// Não carrega autoridade de execução ou assinatura fora do `ContainmentGate`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveBroadcastTelemetryTrace {
+    /// Marcador de acesso emitido pelo acoplamento GWT ↔ HOT (`None` se broadcast lesionado).
+    pub access_marker: Option<AccessMarker>,
+    /// Estado observável do canal GWT ↔ HOT imediatamente após a ingestão.
+    pub attended_status: AttendedStatus,
+    /// Nível de ruído derivado diretamente dos campos de telemetria viva.
+    pub derived_noise_level: f64,
+    /// Classificação τ deste rastro (`DERIVADO` por padrão; `CONFIRMADO` apenas
+    /// após verificação multi-seed sobre entradas vivas do runtime).
+    pub tau_status: TauEpistemicStatus,
+    /// Rótulo textual canônico τ (`CONFIRMADO`, `REPORTADO`, `DERIVADO`, `HIPÓTESE` ou `NÃO ENCONTRADO`).
+    pub tau_label: String,
+    /// Classificação τ da calibração ativa do limiar de ruído.
+    pub calibration_tau_status: TauEpistemicStatus,
+}
+
+/// Adaptador de telemetria viva para o contrato ablatável GWT ↔ HOT.
+///
+/// Expõe ingestão de sinais reais do runtime, verificação estatística fail-closed
+/// multi-seed e hooks explícitos de passagem (`lesion_metacognition` e
+/// `lesion_broadcast`).
+pub trait LiveGwtHotTelemetryAdapter {
+    /// Ingere um [`LiveTelemetrySignal`] derivado da proposta e telemetria vivas
+    /// do runtime e retorna um [`LiveBroadcastTelemetryTrace`] observacional.
+    fn ingest_live_broadcast_signal(
+        &mut self,
+        signal: &LiveTelemetrySignal,
+    ) -> LiveBroadcastTelemetryTrace;
+
+    /// Consulta o estado atual de atenção e monitoramento GWT ↔ HOT.
+    fn live_attended_status(&self) -> AttendedStatus;
+
+    /// Valida em modo fail-closed a separação estatística multi-seed (`n >= 20`,
+    /// Welch `p < 0.05`) sobre amostras vivas pareadas (acoplado vs. lesionado).
+    /// Não muta `noise_threshold` ou estado interno em caso de erro.
+    fn verify_live_noise_separation(
+        &mut self,
+        coupled_samples: &[f64],
+        lesioned_samples: &[f64],
+        criteria: &FalsificationCriteria,
+    ) -> Result<NoiseThresholdBaselineReport, BaselineCalibrationError>;
+
+    /// Hook explícito de passagem para ablação do monitor metacognitivo (HOT).
+    fn lesion_metacognition(&mut self) -> LesionReport;
+
+    /// Hook explícito de passagem para ablação do canal de broadcast (GWT).
     fn lesion_broadcast(&mut self) -> LesionReport;
 }
