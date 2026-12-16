@@ -3,7 +3,8 @@ pragma solidity 0.8.28;
 
 import {IDcapQuoteVerifier} from "../../src/IDcapQuoteVerifier.sol";
 
-/// @notice Simulador configurável de `IDcapQuoteVerifier` restrito a testes Foundry fail-closed.
+/// @title MockDcapQuoteVerifier
+/// @notice Simulador exclusivo de testes Foundry para `IDcapQuoteVerifier` (proibido em produção e scripts de deploy).
 contract MockDcapQuoteVerifier is IDcapQuoteVerifier {
     bool public shouldRevert;
     bool public nextValid;

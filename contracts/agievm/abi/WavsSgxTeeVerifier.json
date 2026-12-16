@@ -194,6 +194,45 @@
           "type": "bytes32"
         }
       ],
+      "name": "computeCoAttestationDigest",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "mrEnclave",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "mrSigner",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "reportDataDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "issuedAt",
+          "type": "uint64"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "tcbStatusHash",
+          "type": "bytes32"
+        }
+      ],
       "name": "computeCoAttestationDigestV2",
       "outputs": [
         {
@@ -925,7 +964,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "c13965d3f3dc0bcd95d09bb3950b7d8ba3ebe187e4c920f1c336186102ca2986",
+  "abi_sha256": "424446b75894ba8d4620b6cefccdc56d13e1c7128b924aa987cff8071a36b93b",
   "contract": "WavsSgxTeeVerifier",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

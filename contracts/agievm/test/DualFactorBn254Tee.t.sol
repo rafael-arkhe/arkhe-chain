@@ -671,9 +671,17 @@ contract DualFactorBn254TeeTest is Test {
     /// 6. ActionGate e ArkheValidityBridge rejeitam reportData não vinculado ao digest,
     ///    status TCB não permitido e citações Intel DCAP ausentes/inválidas/revertentes.
     function test_action_gate_rejects_unbound_report_data_and_invalid_dcap_quote() public {
-        // Estado padrão: reportData vinculado ao digest e DCAP obrigatório por padrão (fail-closed).
+        // Estado padrão de uma instância fresca: reportData vinculado ao digest e DCAP obrigatório por padrão (fail-closed).
         assertTrue(teeVerifier.enforceKeccakReportData());
         assertTrue(teeVerifier.requireDcapQuote());
+        WavsSgxTeeVerifier defaultFreshTee = new WavsSgxTeeVerifier(address(this), 3600);
+        assertTrue(defaultFreshTee.enforceKeccakReportData());
+        assertTrue(defaultFreshTee.requireDcapQuote());
+        assertEq(defaultFreshTee.dcapQuoteVerifier(), address(0));
+
+        // setDcapQuoteVerifier(address(0), true) deve reverter com ZeroAddress.
+        vm.expectRevert(WavsSgxTeeVerifier.ZeroAddress.selector);
+        defaultFreshTee.setDcapQuoteVerifier(address(0), true);
 
         // Setters sob onlyGovernance rejeitam chamadores não autorizados, tcbStatusHash nulo e address(0) obrigatório.
         vm.startPrank(agentSigner);
@@ -803,7 +811,16 @@ contract DualFactorBn254TeeTest is Test {
         assertFalse(zeroVerifierRes.approved);
         assertEq(zeroVerifierRes.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
 
-        _settleBridgeWithTee(blockNum, stateRoot, bridgeQuoteTee, true);
+        // setDcapQuoteVerifier(address(0), true) reverte com ZeroAddress.
+        vm.expectRevert(WavsSgxTeeVerifier.ZeroAddress.selector);
+        teeVerifier.setDcapQuoteVerifier(address(0), true);
+
+        defaultFreshTee.setQuorumThreshold(2);
+        defaultFreshTee.setPinnedMeasurement(PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, true);
+        defaultFreshTee.setWavsSigner(wavs1, true);
+        defaultFreshTee.setWavsSigner(wavs2, true);
+        assertFalse(defaultFreshTee.verifyAttestation(msgHash, gateQuoteTee));
+        assertFalse(defaultFreshTee.verifyAttestation(settlementDigest, bridgeQuoteTee));
 
         gate.setDualFactorVerifiers(address(zkVerifier), address(teeVerifier));
         bridge.setTeeVerifier(address(teeVerifier));
@@ -1375,5 +1392,230 @@ contract DualFactorBn254TeeTest is Test {
             fx.blockNum, fx.stateRoot, ReasonCodes.PROOF_SCHEME_BN254_GROTH16, fx.brEnvelope, fx.brInputs, brTeeOk
         );
         assertEq(bridge.settledBlocks(fx.blockNum), fx.stateRoot);
+    }
+
+    /// 8. Falsificador de desvio DCAP em `verifyTeeAttestation()`:
+    ///    `ActionGate.executeHighValueAction(HighValueActionRequest)`, `ActionGate.executeRequestV2` (CAP_PROOF_ENVELOPE)
+    ///    e `ArkheValidityBridge.settleBlockWithCoAttestedProof` devem falhar fechado quando falta citacao DCAP valida,
+    ///    sem consumir nonce nem invocar `IChatModel.chat()`.
+    function test_execute_high_value_and_v2_reject_dcap_bypass_on_co_attestation_payload() public {
+        Bn254Groth16Adapter bn254Adapter = new Bn254Groth16Adapter(address(zkVerifier));
+        ProofSchemeRouter router = new ProofSchemeRouter(address(this));
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(bn254Adapter));
+
+        registry.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            ModelRegistry.ProofSchemeStatus.ACTIVE,
+            uint64(block.timestamp + 30 days),
+            true
+        );
+        registry.setModelWithScheme(MODEL_ID_V2, address(mockModel), ReasonCodes.PROOF_SCHEME_BN254_GROTH16);
+
+        // Instancia fresca de WavsSgxTeeVerifier deve impor requireDcapQuote == true por padrao.
+        WavsSgxTeeVerifier freshTee = new WavsSgxTeeVerifier(address(this), 3600);
+        freshTee.setPinnedMeasurement(PINNED_MR_ENCLAVE, true);
+        freshTee.setAuthorizedAttestor(wavs1, true);
+
+        gate.setProofSchemeRouter(router);
+        gate.setTeeAttestationVerifier(freshTee);
+
+        bridge.setProofSchemeRouter(IProofSchemeVerifier(address(router)));
+        bridge.setTeeVerifier(address(freshTee));
+        bridge.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            ArkheValidityBridge.ProofSchemeStatus.ACTIVE,
+            uint64(block.timestamp + 30 days),
+            true
+        );
+
+        bytes memory pubkey = abi.encodePacked(agentSigner);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+        uint64 issuedAt = uint64(block.timestamp);
+
+        // Ao longo das 4 tentativas rejeitadas + 1 tentativa válida com DCAP, chat() só pode ser invocado 1 vez.
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 1);
+
+        // 8a. ActionGate.executeHighValueAction(HighValueActionRequest) rejeita atestacao legada sem DCAP.
+        {
+            (bytes memory sig, bytes32 msgHash) = _signAction(AGENT_PK, PROPOSAL_HASH, MODEL_ID_V2, 1, PROMPT);
+            uint256[2] memory pubInputs = [uint256(msgHash) % BN254_R, uint256(MODEL_ID_V2) % BN254_R];
+            (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) =
+                _makeValidProof(pubInputs[0], pubInputs[1]);
+            bytes memory proofEnvelope = abi.encode(a, b, c);
+            bytes32[] memory proofInputs = new bytes32[](2);
+            proofInputs[0] = bytes32(pubInputs[0]);
+            proofInputs[1] = bytes32(pubInputs[1]);
+
+            bytes32 reportData = freshTee.computeReportDataDigest(
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgHash, keccak256(proofEnvelope)
+            );
+            bytes32 attestDigest = freshTee.computeAttestationDigest(PINNED_MR_ENCLAVE, reportData, issuedAt);
+            (uint8 tv, bytes32 tr, bytes32 ts) = vm.sign(WAVS_PK_1, attestDigest);
+            bytes memory legacyTee = abi.encode(PINNED_MR_ENCLAVE, reportData, issuedAt, abi.encodePacked(tr, ts, tv));
+
+            ActionGate.GateResult memory hvRes = gate.executeHighValueAction(
+                ActionGate.HighValueActionRequest({
+                    proposalHash: PROPOSAL_HASH,
+                    modelId: MODEL_ID_V2,
+                    nonce: 1,
+                    prompt: PROMPT,
+                    signature: sig,
+                    pubkey: pubkey,
+                    signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
+                    proofSchemeId: ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+                    proofEnvelope: proofEnvelope,
+                    proofPublicInputs: proofInputs,
+                    teeAttestation: legacyTee
+                })
+            );
+            assertFalse(hvRes.approved);
+            assertEq(hvRes.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+            assertEq(gate.lastNonce(signerKey), 0);
+        }
+
+        // 8b. ActionGate.executeRequestV2 (CAP_PROOF_ENVELOPE) rejeita atestacao legada sem DCAP.
+        {
+            (ActionGate.ActionRequestV2 memory req, bytes32 msgHash) = _buildDualFactorRequestV2(
+                AGENT_PK,
+                PROPOSAL_HASH,
+                MODEL_ID_V2,
+                1,
+                PROMPT,
+                gate.CAP_PROOF_ENVELOPE(),
+                bytes32(0),
+                bytes32(0),
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16
+            );
+            uint256[2] memory pubInputs = [uint256(msgHash) % BN254_R, uint256(MODEL_ID_V2) % BN254_R];
+            (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) =
+                _makeValidProof(pubInputs[0], pubInputs[1]);
+            bytes memory proofEnvelope = abi.encode(a, b, c);
+            bytes32[] memory proofInputs = new bytes32[](2);
+            proofInputs[0] = bytes32(pubInputs[0]);
+            proofInputs[1] = bytes32(pubInputs[1]);
+
+            bytes32 reportData = freshTee.computeReportDataDigest(
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgHash, keccak256(proofEnvelope)
+            );
+            bytes32 attestDigest = freshTee.computeAttestationDigest(PINNED_MR_ENCLAVE, reportData, issuedAt);
+            (uint8 tv, bytes32 tr, bytes32 ts) = vm.sign(WAVS_PK_1, attestDigest);
+            bytes memory legacyTee = abi.encode(PINNED_MR_ENCLAVE, reportData, issuedAt, abi.encodePacked(tr, ts, tv));
+
+            req.proofEnvelope = proofEnvelope;
+            req.proofPublicInputs = proofInputs;
+            req.teeAttestation = legacyTee;
+
+            ActionGate.GateResult memory v2Res = gate.executeRequestV2(req);
+            assertFalse(v2Res.approved);
+            assertEq(v2Res.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+            assertEq(gate.lastNonce(signerKey), 0);
+        }
+
+        // 8c. ArkheValidityBridge.settleBlockWithCoAttestedProof rejeita atestacao legada sem DCAP.
+        {
+            uint256 blockNum = 777;
+            bytes32 stateRoot = keccak256("state-root-dcap-bypass-777");
+            bytes32 settlementDigest = bridge.computeSettlementDigest(blockNum, stateRoot);
+            uint256[2] memory pubInputs = [uint256(stateRoot) % BN254_R, blockNum];
+            (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) =
+                _makeValidProof(pubInputs[0], pubInputs[1]);
+            bytes memory proofEnvelope = abi.encode(a, b, c);
+            bytes32[] memory proofInputs = new bytes32[](2);
+            proofInputs[0] = bytes32(pubInputs[0]);
+            proofInputs[1] = bytes32(pubInputs[1]);
+
+            bytes32 reportData = freshTee.computeReportDataDigest(
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, settlementDigest, keccak256(proofEnvelope)
+            );
+            bytes32 attestDigest = freshTee.computeAttestationDigest(PINNED_MR_ENCLAVE, reportData, issuedAt);
+            (uint8 tv, bytes32 tr, bytes32 ts) = vm.sign(WAVS_PK_1, attestDigest);
+            bytes memory legacyTee = abi.encode(PINNED_MR_ENCLAVE, reportData, issuedAt, abi.encodePacked(tr, ts, tv));
+
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    ArkheValidityBridge.SettlementRejected.selector, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION
+                )
+            );
+            bridge.settleBlockWithCoAttestedProof(
+                blockNum, stateRoot, ReasonCodes.PROOF_SCHEME_BN254_GROTH16, proofEnvelope, proofInputs, legacyTee
+            );
+            assertEq(bridge.settledBlocks(blockNum), bytes32(0));
+        }
+
+        // 8d. TeeCoAttestationPayload com status TCB não permitido falha fechado; com citação DCAP válida aprova nos 3 entrypoints.
+        MockDcapQuoteVerifier dcapVerifier = new MockDcapQuoteVerifier(true, TCB_REVOKED);
+        freshTee.setDcapQuoteVerifier(address(dcapVerifier), true);
+        freshTee.setPinnedMeasurement(PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, true);
+
+        // Disallowed TCB status returned by IDcapQuoteVerifier -> rejeita sem consumir nonce.
+        {
+            (bytes memory sig, bytes32 msgHash) = _signAction(AGENT_PK, PROPOSAL_HASH, MODEL_ID_V2, 1, PROMPT);
+            uint256[2] memory pubInputs = [uint256(msgHash) % BN254_R, uint256(MODEL_ID_V2) % BN254_R];
+            (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) =
+                _makeValidProof(pubInputs[0], pubInputs[1]);
+            bytes memory proofEnvelope = abi.encode(a, b, c);
+            bytes32[] memory proofInputs = new bytes32[](2);
+            proofInputs[0] = bytes32(pubInputs[0]);
+            proofInputs[1] = bytes32(pubInputs[1]);
+
+            bytes32 reportData = freshTee.computeReportDataDigest(
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgHash, keccak256(proofEnvelope)
+            );
+            bytes32 coDigest = freshTee.computeCoAttestationDigest(
+                PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, reportData, issuedAt, TCB_UP_TO_DATE
+            );
+            (uint8 tv, bytes32 tr, bytes32 ts) = vm.sign(WAVS_PK_1, coDigest);
+            bytes memory coTee = abi.encode(
+                WavsSgxTeeVerifier.TeeCoAttestationPayload({
+                    mrEnclave: PINNED_MR_ENCLAVE,
+                    mrSigner: PINNED_MR_SIGNER,
+                    reportDataDigest: reportData,
+                    issuedAt: issuedAt,
+                    tcbStatusHash: TCB_UP_TO_DATE,
+                    signaturesPacked: abi.encodePacked(tr, ts, tv),
+                    rawDcapQuote: hex"03000200deadbeef"
+                })
+            );
+
+            ActionGate.GateResult memory badTcbRes = gate.executeHighValueAction(
+                ActionGate.HighValueActionRequest({
+                    proposalHash: PROPOSAL_HASH,
+                    modelId: MODEL_ID_V2,
+                    nonce: 1,
+                    prompt: PROMPT,
+                    signature: sig,
+                    pubkey: pubkey,
+                    signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
+                    proofSchemeId: ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+                    proofEnvelope: proofEnvelope,
+                    proofPublicInputs: proofInputs,
+                    teeAttestation: coTee
+                })
+            );
+            assertFalse(badTcbRes.approved);
+            assertEq(badTcbRes.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+            assertEq(gate.lastNonce(signerKey), 0);
+
+            // Agora com citação DCAP válida e TCB UpToDate -> aprova e consome nonce 1.
+            dcapVerifier.setResult(true, TCB_UP_TO_DATE, false);
+            ActionGate.GateResult memory okHvRes = gate.executeHighValueAction(
+                ActionGate.HighValueActionRequest({
+                    proposalHash: PROPOSAL_HASH,
+                    modelId: MODEL_ID_V2,
+                    nonce: 1,
+                    prompt: PROMPT,
+                    signature: sig,
+                    pubkey: pubkey,
+                    signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
+                    proofSchemeId: ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+                    proofEnvelope: proofEnvelope,
+                    proofPublicInputs: proofInputs,
+                    teeAttestation: coTee
+                })
+            );
+            assertTrue(okHvRes.approved);
+            assertEq(okHvRes.reasonCode, ReasonCodes.APPROVED);
+            assertEq(gate.lastNonce(signerKey), 1);
+        }
     }
 }

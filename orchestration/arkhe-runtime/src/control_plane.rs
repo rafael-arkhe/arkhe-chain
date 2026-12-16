@@ -846,8 +846,7 @@ pub struct ControlPlaneEndpoint<E: EvidenceReader + 'static, Q: BrokerDispatchEn
 type ApiError = HttpApiError;
 
 fn check_auth(headers: &HeaderMap, expected_token: &str, locale: Locale) -> Result<(), ApiError> {
-    let expected = format!("Bearer {expected_token}");
-    if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(&expected) {
+    if !crate::http_auth::verify_bearer_token(headers, expected_token) {
         return Err(HttpApiError::new(
             StatusCode::UNAUTHORIZED,
             locale,
@@ -972,4 +971,38 @@ pub fn router<E: EvidenceReader + 'static, Q: BrokerDispatchEnqueue + 'static>(
         "arkhe-control-plane",
         None,
     )
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+    use axum::http::header::{HeaderValue, AUTHORIZATION};
+
+    #[test]
+    fn check_auth_accepts_valid_and_rejects_invalid_or_empty_expected_tokens() {
+        let mut valid_headers = HeaderMap::new();
+        valid_headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer cp-secret"));
+        assert!(check_auth(&valid_headers, "cp-secret", Locale::PtBr).is_ok());
+
+        let mut wrong_headers = HeaderMap::new();
+        wrong_headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer cp-wrong!"));
+        let err = check_auth(&wrong_headers, "cp-secret", Locale::PtBr)
+            .expect_err("wrong bearer token must be rejected");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(err.code, "AUTH_REQUIRED");
+
+        let mut empty_bearer = HeaderMap::new();
+        empty_bearer.insert(AUTHORIZATION, HeaderValue::from_static("Bearer "));
+        let err = check_auth(&empty_bearer, "", Locale::PtBr)
+            .expect_err("empty expected token must fail closed");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(err.code, "AUTH_REQUIRED");
+
+        let mut space_bearer = HeaderMap::new();
+        space_bearer.insert(AUTHORIZATION, HeaderValue::from_static("Bearer   "));
+        let err = check_auth(&space_bearer, "  ", Locale::PtBr)
+            .expect_err("whitespace-only expected token must fail closed");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(err.code, "AUTH_REQUIRED");
+    }
 }
