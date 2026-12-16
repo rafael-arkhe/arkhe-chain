@@ -156,6 +156,7 @@ jobs:
             -p arkhe-wormgraph \
             -p arkhe-verify-core \
             -p arkhe-runtime
+          cargo test --locked -p arkhe-ann-spec
           cargo test --locked -p arkhe-openclaw
           cargo test --locked --lib -p arkhe-kernel --features sqlite-activation,sqlite-broker
       - name: Testar ponte Rust-Python IPC e verificação de rollback
@@ -436,7 +437,7 @@ jobs:
           python3 -m pip install --upgrade pip
           python3 -m pip install maturin pytest numpy blake3
           maturin build --release --manifest-path python/arkhe-native/Cargo.toml --out /tmp/arkhe-wheels
-          python3 -m pip install /tmp/arkhe-wheels/arkhe_native-*.whl -e python/arkhe-attestation[solidity] -e cognition/arkhe-runtime
+          python3 -m pip install /tmp/arkhe-wheels/arkhe_native-*.whl -e "python/arkhe-attestation[solidity]" -e cognition/arkhe-runtime
       - name: Executar testes Python
         run: |
           python3 -m unittest discover -s scripts/tests -v

@@ -16,7 +16,7 @@ import argparse
 import hashlib
 import json
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -192,7 +192,7 @@ def _parse_utc(timestamp: str, label: str) -> datetime | None:
         parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
         if parsed.tzinfo is None:
             return None
-        return parsed.astimezone(timezone.utc)
+        return parsed.astimezone(UTC)
     except Exception:
         return None
 
@@ -209,7 +209,7 @@ def verify_behavioral_gates(
 ) -> list[str]:
     """Fail-closed verification requiring passing deterministic PR + fresh nightly reports."""
     errors: list[str] = []
-    now = now_utc or datetime.now(timezone.utc)
+    now = now_utc or datetime.now(UTC)
 
     # 1. Deterministic PR behavioral suite report
     if not deterministic_report_path.is_file():

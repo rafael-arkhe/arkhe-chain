@@ -13,7 +13,7 @@ sender, reader, summary = map(Path, sys.argv[1:4])
 root = Path(__file__).resolve().parents[1]
 run = json.loads(sender.read_text(encoding="utf-8"))
 version = run.get("protocol", {}).get("version", 1)
-stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
+stamp = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H%M%SZ")
 out = root / "docs/evidence" / f"{stamp}-e01-funded-matrix-v{version}"
 out.mkdir()
 sources = [
