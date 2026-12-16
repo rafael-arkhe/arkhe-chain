@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 
 use arkhe_cognition_sdk::{work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
+use arkhe_learning::{
+    BftAdmissionGateInput, CausalDreamRsiError, CausalDreamRsiLoop, CausalDreamRsiStepOutcome,
+    SmtCertificationGateInput,
+};
 use arkhe_metacognition::{
     AccessMarker, AttentionProcessObservation, AttentionSchemaSelfModel, AttentionSchemaSnapshot,
     BroadcastEvent, BroadcastToMetacognition, CompetingSignal, ControlTransition,
@@ -153,6 +157,42 @@ pub fn broadcast_plan_to_metacognition<M: BroadcastToMetacognition>(
         evidence_refs: vec![plan.plan_digest],
     };
     monitor.on_broadcast(&event)
+}
+
+/// Executa um ciclo fechado do loop causal Dream-RSI no consumidor `arkhe-agent`
+/// e, somente quando admitido pelos gates fail-closed de certificação SMT e
+/// admissão BFT, propaga o digest causal para o monitor metacognitivo
+/// [`BroadcastToMetacognition`].
+///
+/// Mantém aderência estrita ao ADR-001: não concede autoridade de assinatura ou
+/// execução fora do `ContainmentGate`.
+pub fn run_causal_dream_rsi_cycle<L: CausalDreamRsiLoop, M: BroadcastToMetacognition>(
+    seed: u64,
+    smt_gate: &SmtCertificationGateInput,
+    bft_gate: &BftAdmissionGateInput,
+    loop_impl: &mut L,
+    monitor: &mut M,
+    noise_level: f64,
+) -> Result<(CausalDreamRsiStepOutcome, Option<AccessMarker>), CausalDreamRsiError> {
+    let outcome = loop_impl.run_step(seed, smt_gate, bft_gate)?;
+    if !outcome.admitted {
+        return Ok((outcome, None));
+    }
+    let combined_score = 0.5 * (outcome.retention_score + outcome.transfer_score);
+    let salience_bps = (combined_score * 10_000.0).round().clamp(0.0, 10_000.0) as u16;
+    let event = BroadcastEvent {
+        broadcast_id: outcome.causal_forecast_digest,
+        source_module: "arkhe-agent/causal-dream-rsi".into(),
+        salience_bps,
+        noise_level,
+        evidence_refs: vec![
+            smt_gate.checkpoint_blake3,
+            bft_gate.rsi_evidence_digest,
+            bft_gate.proposal_id,
+        ],
+    };
+    let marker = monitor.on_broadcast(&event);
+    Ok((outcome, marker))
 }
 
 pub fn plan(intent: &WorkIntent, steps: Vec<PlanStep>) -> (Plan, WorkerExecutionRecord) {
