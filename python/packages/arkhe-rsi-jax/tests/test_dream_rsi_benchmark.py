@@ -28,7 +28,6 @@ def _find_arkhe_chain_dir() -> Path | None:
             return p
     for candidate in (
         RSI_DIR.parent / ".vendor" / "arkhe-chain",
-        Path("/app/arkhe-chain"),
     ):
         if (candidate / "Cargo.toml").is_file():
             return candidate

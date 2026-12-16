@@ -21,8 +21,8 @@ import sys
 from collections.abc import Iterable, Sequence
 from pathlib import Path, PurePosixPath
 
-DEFAULT_TARGET_PREFIX = "arkhe-rsi-jax"
-DEFAULT_EXEMPTIONS_REL = "arkhe-rsi-jax/.rsi-artifact-exemptions.txt"
+DEFAULT_TARGET_PREFIX = "python/packages/arkhe-rsi-jax"
+DEFAULT_EXEMPTIONS_REL = "python/packages/arkhe-rsi-jax/.rsi-artifact-exemptions.txt"
 
 FORBIDDEN_SUFFIXES = (".npz", ".png")
 FORBIDDEN_BASENAMES = frozenset({"stress_results.txt", "order_trend.txt"})
@@ -106,7 +106,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--repo-root",
         type=Path,
-        default=Path(__file__).resolve().parents[1],
+        default=Path(__file__).resolve().parents[3],
         help="Diretorio raiz do repositorio Git (default: raiz do repo).",
     )
     parser.add_argument(
@@ -147,7 +147,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"  - {path}: {reason}", file=sys.stderr)
         print(
             "Remova os arquivos com 'git rm' e publique artefatos verificados via CI "
-            "(.github/workflows/arkhe-rsi-jax-ci.yml).",
+            "(.github/workflows/python-monorepo-ci.yml).",
             file=sys.stderr,
         )
         return 1

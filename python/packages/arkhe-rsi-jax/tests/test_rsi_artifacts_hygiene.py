@@ -27,37 +27,39 @@ def test_hygiene_passes_on_current_repo():
 
 def test_hygiene_flags_forbidden_tracked_artifacts():
     tracked = [
-        "arkhe-rsi-jax/arkhe_rsi_v3_1.py",
-        "arkhe-rsi-jax/results/arkhe_rsi_v3_1_sharp_state.npz",
-        "arkhe-rsi-jax/results3/arkhe_rsi_v3_3_sharp_adam.png",
-        "arkhe-rsi-jax/stress_results.txt",
-        "arkhe-rsi-jax/order_trend.txt",
-        "arkhe-rsi-jax/foo_state_metadata.json",
+        "python/packages/arkhe-rsi-jax/arkhe_rsi_v3_1.py",
+        "python/packages/arkhe-rsi-jax/results/arkhe_rsi_v3_1_sharp_state.npz",
+        "python/packages/arkhe-rsi-jax/results3/arkhe_rsi_v3_3_sharp_adam.png",
+        "python/packages/arkhe-rsi-jax/stress_results.txt",
+        "python/packages/arkhe-rsi-jax/order_trend.txt",
+        "python/packages/arkhe-rsi-jax/foo_state_metadata.json",
     ]
     violations = hygiene.find_violations(tracked)
     offending_paths = {p for p, _ in violations}
     assert offending_paths == {
-        "arkhe-rsi-jax/results/arkhe_rsi_v3_1_sharp_state.npz",
-        "arkhe-rsi-jax/results3/arkhe_rsi_v3_3_sharp_adam.png",
-        "arkhe-rsi-jax/stress_results.txt",
-        "arkhe-rsi-jax/order_trend.txt",
-        "arkhe-rsi-jax/foo_state_metadata.json",
+        "python/packages/arkhe-rsi-jax/results/arkhe_rsi_v3_1_sharp_state.npz",
+        "python/packages/arkhe-rsi-jax/results3/arkhe_rsi_v3_3_sharp_adam.png",
+        "python/packages/arkhe-rsi-jax/stress_results.txt",
+        "python/packages/arkhe-rsi-jax/order_trend.txt",
+        "python/packages/arkhe-rsi-jax/foo_state_metadata.json",
     }
 
 
 def test_hygiene_respects_explicit_exemption(tmp_path):
     exempt_file = tmp_path / ".rsi-artifact-exemptions.txt"
     exempt_file.write_text(
-        "# explicit exemption\narkhe-rsi-jax/results/allowed_fixture.npz\n",
+        "# explicit exemption\npython/packages/arkhe-rsi-jax/results/allowed_fixture.npz\n",
         encoding="utf-8",
     )
     exemptions = hygiene.load_exemptions(exempt_file)
     tracked = [
-        "arkhe-rsi-jax/results/allowed_fixture.npz",
-        "arkhe-rsi-jax/results/unapproved.npz",
+        "python/packages/arkhe-rsi-jax/results/allowed_fixture.npz",
+        "python/packages/arkhe-rsi-jax/results/unapproved.npz",
     ]
     violations = hygiene.find_violations(tracked, exemptions=exemptions)
-    assert [p for p, _ in violations] == ["arkhe-rsi-jax/results/unapproved.npz"]
+    assert [p for p, _ in violations] == [
+        "python/packages/arkhe-rsi-jax/results/unapproved.npz"
+    ]
 
 
 # ==============================================================================
