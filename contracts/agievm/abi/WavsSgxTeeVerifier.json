@@ -248,6 +248,50 @@
       "inputs": [
         {
           "internalType": "bytes32",
+          "name": "digest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes",
+          "name": "reportData",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "mrEnclave",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "mrSigner",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "collateralFetchedAt",
+          "type": "uint64"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "tcbStatusHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "computeQuorumAttestationDigest",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
           "name": "proofSchemeId",
           "type": "bytes32"
         },
@@ -605,6 +649,19 @@
     {
       "inputs": [
         {
+          "internalType": "uint64",
+          "name": "newMaxAge",
+          "type": "uint64"
+        }
+      ],
+      "name": "setMaxCollateralAge",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "bytes32",
           "name": "mrEnclave",
           "type": "bytes32"
@@ -741,7 +798,7 @@
       "inputs": [
         {
           "internalType": "address",
-          "name": "signer",
+          "name": "",
           "type": "address"
         }
       ],
@@ -919,6 +976,25 @@
       "inputs": [
         {
           "indexed": false,
+          "internalType": "uint64",
+          "name": "previousMaxAge",
+          "type": "uint64"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint64",
+          "name": "newMaxAge",
+          "type": "uint64"
+        }
+      ],
+      "name": "MaxCollateralAgeUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": false,
           "internalType": "uint256",
           "name": "previousThreshold",
           "type": "uint256"
@@ -931,6 +1007,25 @@
         }
       ],
       "name": "QuorumThresholdUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "signer",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "active",
+          "type": "bool"
+        }
+      ],
+      "name": "WavsSignerUpdated",
       "type": "event"
     },
     {
@@ -964,7 +1059,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "424446b75894ba8d4620b6cefccdc56d13e1c7128b924aa987cff8071a36b93b",
+  "abi_sha256": "e16c8a3c6ad7f8a5404f30612cbbc2c0e85c56bbfc78322bbc54c85c724cdd19",
   "contract": "WavsSgxTeeVerifier",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

@@ -5,9 +5,9 @@ import {IChatModel} from "../src/IChatModel.sol";
 import {IEd25519Verifier} from "../src/IEd25519Verifier.sol";
 import {MetacognitiveGate} from "../src/MetacognitiveGate.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
-import {MockL2NormVerifier} from "./MockL2NormVerifier.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {SolidityL2NormVerifier} from "../src/SolidityL2NormVerifier.sol";
 
 interface Vm {
     function expectRevert(bytes4 selector) external;
@@ -87,7 +87,7 @@ contract MetacognitiveGateTest {
     address private constant AGENTS_DAO_ADDR = address(0xDA02);
 
     MockStylusEd25519Verifier private ed25519Verifier;
-    MockL2NormVerifier private l2Verifier;
+    SolidityL2NormVerifier private l2Verifier;
     ModelRegistry private registry;
     MetacognitiveGate private gate;
     MockChatModel private modelV1;
@@ -96,7 +96,7 @@ contract MetacognitiveGateTest {
 
     function setUp() public {
         ed25519Verifier = new MockStylusEd25519Verifier();
-        l2Verifier = new MockL2NormVerifier();
+        l2Verifier = new SolidityL2NormVerifier();
         initialModelHash = keccak256(l2Verifier.packScalar(0));
         registry = new ModelRegistry();
 
@@ -157,8 +157,8 @@ contract MetacognitiveGateTest {
         bytes32 proposalId,
         bytes32 newModelId,
         address newModelAddr,
-        int256 weightBefore,
-        int256 weightAfter,
+        int64 weightBefore,
+        int64 weightAfter,
         uint256 deltaNorm,
         uint256 budgetRatio,
         uint256 forgettingEstimate
@@ -504,5 +504,98 @@ contract MetacognitiveGateTest {
         assert(!dOverwrite.approved);
         assert(dOverwrite.status == ReasonCodes.REJECTED_APPROVAL_REPLAY);
         assert(registry.resolve(MODEL_V1_ID) == address(modelV1));
+    }
+
+    /// 7. Seam test: MetacognitiveGate acoplado ao SolidityL2NormVerifier de produção aprova vetor int64 válido
+    ///    e rejeita compromisso keccak256 adulterado ou delta L2 falsificado.
+    function test_seam_metacognitive_gate_with_solidity_l2_norm_verifier() public {
+        SolidityL2NormVerifier prodL2 = new SolidityL2NormVerifier();
+        ModelRegistry prodRegistry = new ModelRegistry();
+
+        int64[] memory beforeVec = new int64[](2);
+        beforeVec[0] = 0;
+        beforeVec[1] = 0;
+        int64[] memory afterVec = new int64[](2);
+        afterVec[0] = 3_000_000;
+        afterVec[1] = 4_000_000;
+
+        bytes memory wb = prodL2.packVector(beforeVec);
+        bytes memory wa = prodL2.packVector(afterVec);
+        bytes32 hashBefore = keccak256(wb);
+        bytes32 hashAfter = keccak256(wa);
+
+        MetacognitiveGate.GatePolicy memory policy = MetacognitiveGate.GatePolicy({
+            maxDeltaNorm: 5_000_000,
+            maxBudgetRatio: 800_000,
+            maxForgettingTolerance: 150_000,
+            maxCumulativeDeltaNorm: 10_000_000,
+            deltaTolerance: 1
+        });
+        string[] memory scopes = new string[](1);
+        scopes[0] = "lifelong_projector.encoder";
+        bytes[] memory signers = new bytes[](1);
+        signers[0] = TRAINER_PUBKEY;
+
+        MetacognitiveGate prodGate = new MetacognitiveGate(
+            ed25519Verifier, prodL2, prodRegistry, policy, scopes, signers, hashBefore, DAODAO_ADDR, AGENTS_DAO_ADDR
+        );
+        prodRegistry.setGateAdapter(address(prodGate));
+
+        // 1. Proposta com compromisso keccak256 adulterado deve falhar fechado (REJECTED_FALSIFIED_METRICS).
+        MetacognitiveGate.Proposal memory badHashProp = MetacognitiveGate.Proposal({
+            proposalId: keccak256("seam-bad-hash"),
+            newModelId: MODEL_V1_ID,
+            newModelAddress: address(modelV1),
+            modelHashBefore: hashBefore,
+            modelHashAfter: keccak256("tampered-after"),
+            deltaNorm: 5_000_000,
+            recomputedDeltaNorm: 5_000_000,
+            budgetRatio: 500_000,
+            forgettingEstimate: 10_000,
+            targetScope: "lifelong_projector.encoder",
+            weightsBeforePacked: wb,
+            weightsAfterPacked: wa
+        });
+        bytes32 badDigest = prodGate.computeProposalDigest(badHashProp);
+        bytes memory badSig = abi.encodePacked(
+            keccak256(abi.encodePacked("R", badDigest, TRAINER_PUBKEY)),
+            keccak256(abi.encodePacked("S", badDigest, TRAINER_PUBKEY))
+        );
+        ed25519Verifier.registerValidSignature(badDigest, badSig, TRAINER_PUBKEY);
+        MetacognitiveGate.GateDecision memory dBad = prodGate.evaluateAndRegister(badHashProp, badSig, TRAINER_PUBKEY);
+        assert(!dBad.approved);
+        assert(dBad.status == ReasonCodes.REJECTED_FALSIFIED_METRICS);
+
+        // 2. Proposta válida com norma L2 3-4-5 = 5_000_000 e mandato dual-DAO é aprovada.
+        MetacognitiveGate.Proposal memory okProp = MetacognitiveGate.Proposal({
+            proposalId: keccak256("seam-valid"),
+            newModelId: MODEL_V1_ID,
+            newModelAddress: address(modelV1),
+            modelHashBefore: hashBefore,
+            modelHashAfter: hashAfter,
+            deltaNorm: 5_000_000,
+            recomputedDeltaNorm: 5_000_000,
+            budgetRatio: 500_000,
+            forgettingEstimate: 10_000,
+            targetScope: "lifelong_projector.encoder",
+            weightsBeforePacked: wb,
+            weightsAfterPacked: wa
+        });
+        uint64 expiresAt = uint64(block.timestamp + 1 days);
+        vm.prank(DAODAO_ADDR);
+        prodGate.approveMandateByDaoDao(okProp.proposalId, okProp.newModelId, okProp.modelHashAfter, expiresAt);
+        vm.prank(AGENTS_DAO_ADDR);
+        prodGate.approveMandateByAgentsDao(okProp.proposalId, okProp.newModelId, okProp.modelHashAfter, expiresAt);
+
+        bytes32 okDigest = prodGate.computeProposalDigest(okProp);
+        bytes memory okSig = abi.encodePacked(
+            keccak256(abi.encodePacked("R", okDigest, TRAINER_PUBKEY)),
+            keccak256(abi.encodePacked("S", okDigest, TRAINER_PUBKEY))
+        );
+        ed25519Verifier.registerValidSignature(okDigest, okSig, TRAINER_PUBKEY);
+        MetacognitiveGate.GateDecision memory dOk = prodGate.evaluateAndRegister(okProp, okSig, TRAINER_PUBKEY);
+        assert(dOk.approved);
+        assert(dOk.recomputedDeltaNorm == 5_000_000);
+        assert(prodRegistry.activeModelId() == MODEL_V1_ID);
     }
 }
