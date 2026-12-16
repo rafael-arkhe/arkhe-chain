@@ -39,7 +39,7 @@ jobs:
         run: python -m pip install --no-cache-dir "uv>=0.6,<1.0"
 
       - name: Sync unified uv workspace and build arkhe-native
-        run: uv sync --frozen
+        run: uv sync --frozen --extra cpsat
 
       - name: Check arkhe-native Rust lints
         run: |
@@ -55,6 +55,7 @@ jobs:
             cognition/arkhe-runtime/tests/test_gate_invariants.py \
             cognition/arkhe-runtime/tests/test_lifelong_attestation.py \
             python/packages/causal-topological-blockchain/tests \
+            python/packages/quadratic-agi/tests \
             -v
 
       - name: Verify arkhe-vectors CLI backed by arkhe-native
@@ -68,6 +69,7 @@ jobs:
             python/arkhe-native \
             python/arkhe-attestation \
             python/arkhe-validators \
+            python/packages/quadratic-agi \
             integrations/arkhe-python-runtime
 
       - name: Build arkhe-native release wheel
