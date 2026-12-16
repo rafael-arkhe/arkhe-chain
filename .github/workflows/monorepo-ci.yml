@@ -99,7 +99,7 @@ jobs:
           echo "rust_os=$(check_match '^(\.gitmodules|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|os$|os/|evidence/arkhe-wormgraph/)')" >> "$GITHUB_OUTPUT"
           echo "rust_isolated=$(check_match '^(apps/arkhe-shmup/backend/|integration/arkhe-kya/|integration/arkhe-ritual/|integrations/superapp-pilot/|verification/c2pa-sidecar/|verification/crates/arkhe-verify-core/|kernel/|governance/|evidence/|.github/workflows/monorepo-ci\.yml)')" >> "$GITHUB_OUTPUT"
           echo "lean_formal=$(check_match '^formal/lean-llm-agi/')" >> "$GITHUB_OUTPUT"
-          echo "python_runtime=$(check_match '^(cognition/arkhe-runtime/|cognition/arkhe-metacognition/|cognition/arkhe-metacognition-py/|scripts/|tools/)')" >> "$GITHUB_OUTPUT"
+          echo "python_runtime=$(check_match '^(cognition/arkhe-runtime/|cognition/arkhe-metacognition/|scripts/|tools/)')" >> "$GITHUB_OUTPUT"
 
   rust-core:
     name: Rust — Núcleo, Governança, Verificação, Evidência e Runtime
@@ -435,8 +435,6 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install maturin pytest numpy blake3
-          maturin build --release --manifest-path cognition/arkhe-metacognition-py/Cargo.toml --out /tmp/arkhe-wheels
-          python3 -m pip install /tmp/arkhe-wheels/arkhe_metacognition_py-*.whl -e cognition/arkhe-runtime
       - name: Executar testes Python
         run: |
           python3 -m unittest discover -s scripts/tests -v
