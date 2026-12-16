@@ -1774,3 +1774,263 @@ async fn billing_usage_postgres_single_scan_utc_truncation_and_concurrent_stripe
     assert_eq!(beta_body["total_units"], 1);
     assert_eq!(beta_body["stripe_units"], 1);
 }
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL with cloud billing RLS migrations applied"]
+async fn api_key_verify_single_rtt_concurrent_coalesced_flush_and_revocation() {
+    use arkhe_provenance_mcp::api_keys::{CreateApiKeyRequest, VerifyKeyError};
+    use arkhe_provenance_mcp::ApiKeyStore;
+    use sqlx::Row;
+
+    let _pg_guard = pg_test_lock().lock().await;
+    let url = std::env::var("DATABASE_URL")
+        .expect("DATABASE_URL must be set for ignored PostgreSQL tests");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(32)
+        .connect(&url)
+        .await
+        .expect("connect to postgres");
+
+    let suffix = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let tenant_a = format!("tenant-apikey-a-{suffix}");
+    let tenant_b = format!("tenant-apikey-b-{suffix}");
+
+    let writer_store = ApiKeyStore::new();
+    let key_a = writer_store
+        .create(
+            Some(&pool),
+            &tenant_a,
+            "seat-a",
+            &CreateApiKeyRequest {
+                name: "concurrent-key-a".into(),
+                seat: Some("seat-a".into()),
+                scopes: Some(vec!["verify:read".into(), "billing:read".into()]),
+                environment: Some("live".into()),
+                expires_in_days: Some(30),
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("create key_a");
+    let key_b = writer_store
+        .create(
+            Some(&pool),
+            &tenant_b,
+            "seat-b",
+            &CreateApiKeyRequest {
+                name: "rotate-key-b".into(),
+                seat: Some("seat-b".into()),
+                scopes: Some(vec!["verify:read".into()]),
+                environment: Some("test".into()),
+                expires_in_days: Some(30),
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("create key_b");
+
+    // Helper to read last_used_at under RLS for a given tenant + key_id.
+    async fn fetch_last_used(
+        pool: &sqlx::PgPool,
+        tenant_id: &str,
+        key_id: &str,
+    ) -> Option<chrono::DateTime<Utc>> {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let row = sqlx::query("SELECT last_used_at FROM api_keys WHERE id = $1")
+            .bind(key_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        row.get("last_used_at")
+    }
+
+    async fn fetch_api_keys_n_tup_upd(pool: &sqlx::PgPool) -> i64 {
+        let _ = sqlx::query("SELECT pg_stat_clear_snapshot()")
+            .execute(pool)
+            .await;
+        sqlx::query_scalar(
+            "SELECT COALESCE(n_tup_upd, 0)::bigint FROM pg_stat_user_tables WHERE relname = 'api_keys'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    // 1. Fresh pod instance (empty in-memory state) verifies WITHOUT x-arkhe-tenant
+    //    and performs ZERO synchronous UPDATE statements.
+    let fresh_store = Arc::new(ApiKeyStore::new());
+    let upd_before = fetch_api_keys_n_tup_upd(&pool).await;
+    let t_single = Utc::now();
+    let verified = fresh_store
+        .verify_secret(Some(&pool), None, &key_a.secret, t_single)
+        .await
+        .expect("fresh pod verify without tenant hint must succeed");
+    assert_eq!(verified.id, key_a.key.id);
+    assert_eq!(verified.tenant_id, tenant_a);
+    assert_eq!(verified.seat, "seat-a");
+    assert_eq!(verified.scopes, vec!["verify:read", "billing:read"]);
+
+    // Wrong tenant hint must be rejected even though secret_hash matches.
+    let wrong_hint = fresh_store
+        .verify_secret(Some(&pool), Some(&tenant_b), &key_a.secret, Utc::now())
+        .await;
+    assert_eq!(wrong_hint, Err(VerifyKeyError::Invalid));
+
+    // Confirm zero synchronous UPDATEs occurred.
+    assert_eq!(
+        fetch_last_used(&pool, &tenant_a, &key_a.key.id).await,
+        None,
+        "verify_secret must not synchronously UPDATE api_keys.last_used_at"
+    );
+    let upd_after_single = fetch_api_keys_n_tup_upd(&pool).await;
+    assert_eq!(
+        upd_after_single, upd_before,
+        "verify_secret must execute 0 UPDATE statements on api_keys"
+    );
+
+    // 2. 32 concurrent verify_secret calls for the same key acquire zero RowExclusiveLock
+    //    contention and coalesce into a single batched last_used_at update on flush.
+    let base_ts = t_single + chrono::Duration::seconds(5);
+    let mut handles = Vec::with_capacity(32);
+    for i in 0..32i64 {
+        let store = Arc::clone(&fresh_store);
+        let pool_clone = pool.clone();
+        let secret = key_a.secret.clone();
+        let hint = if i % 2 == 0 {
+            None
+        } else {
+            Some(tenant_a.clone())
+        };
+        let call_ts = base_ts + chrono::Duration::milliseconds(i * 10);
+        handles.push(tokio::spawn(async move {
+            store
+                .verify_secret(Some(&pool_clone), hint.as_deref(), &secret, call_ts)
+                .await
+        }));
+    }
+    for h in handles {
+        let res = h.await.expect("join concurrent verify task");
+        assert!(res.is_ok(), "concurrent verify_secret failed: {res:?}");
+    }
+
+    assert_eq!(
+        fresh_store.pending_last_used_count(),
+        1,
+        "32 concurrent verifications for one key must coalesce into 1 pending entry"
+    );
+    assert_eq!(
+        fetch_last_used(&pool, &tenant_a, &key_a.key.id).await,
+        None,
+        "last_used_at must remain NULL until background flush runs"
+    );
+    let upd_after_32 = fetch_api_keys_n_tup_upd(&pool).await;
+    assert_eq!(
+        upd_after_32, upd_before,
+        "32 concurrent verifications must perform 0 UPDATEs on api_keys"
+    );
+
+    // Flush once and verify exactly 1 coalesced row update with the latest timestamp.
+    let flushed = fresh_store
+        .flush_last_used_once(&pool)
+        .await
+        .expect("flush_last_used_once");
+    assert_eq!(flushed, 1);
+    assert_eq!(fresh_store.pending_last_used_count(), 0);
+    let expected_latest = base_ts + chrono::Duration::milliseconds(31 * 10);
+    let stored_ts = fetch_last_used(&pool, &tenant_a, &key_a.key.id)
+        .await
+        .expect("last_used_at populated after flush");
+    assert!(
+        (stored_ts - expected_latest).num_microseconds().unwrap().abs() <= 1_000,
+        "stored last_used_at ({stored_ts}) should match latest coalesced timestamp ({expected_latest})"
+    );
+
+    // Monotonicity: flushing an older timestamp must NOT regress last_used_at in PostgreSQL.
+    fresh_store.record_last_used(
+        &tenant_a,
+        &key_a.key.id,
+        expected_latest - chrono::Duration::seconds(120),
+    );
+    fresh_store
+        .flush_last_used_once(&pool)
+        .await
+        .expect("monotonic flush");
+    let after_older = fetch_last_used(&pool, &tenant_a, &key_a.key.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        after_older, stored_ts,
+        "GREATEST must preserve monotonic last_used_at"
+    );
+
+    // 3. Background loop drains dirty entries on shutdown_rx.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let drain_store = Arc::new(ApiKeyStore::new());
+    let handle = Arc::clone(&drain_store).spawn_last_used_flush_loop(
+        pool.clone(),
+        Duration::from_secs(60),
+        shutdown_rx,
+    );
+    let t_drain = Utc::now();
+    drain_store
+        .verify_secret(Some(&pool), None, &key_b.secret, t_drain)
+        .await
+        .expect("verify key_b on fresh store");
+    assert_eq!(drain_store.pending_last_used_count(), 1);
+    shutdown_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("flusher must exit promptly on shutdown")
+        .expect("flusher task must not panic");
+    assert_eq!(drain_store.pending_last_used_count(), 0);
+    assert!(
+        fetch_last_used(&pool, &tenant_b, &key_b.key.id)
+            .await
+            .is_some(),
+        "shutdown drain must persist pending last_used_at to PostgreSQL"
+    );
+
+    // 4. Immediate revocation & rotation visibility across fresh pods (zero cache staleness).
+    writer_store
+        .revoke(Some(&pool), &tenant_a, &key_a.key.id)
+        .await
+        .expect("revoke key_a");
+    let pod2 = ApiKeyStore::new();
+    assert_eq!(
+        pod2.verify_secret(Some(&pool), None, &key_a.secret, Utc::now())
+            .await,
+        Err(VerifyKeyError::Revoked),
+        "revoked key must fail immediately on every pod"
+    );
+
+    let rotated = writer_store
+        .rotate(Some(&pool), &tenant_b, &key_b.key.id, Some(60))
+        .await
+        .expect("rotate key_b");
+    let during_grace = rotated.grace_expires_at - chrono::Duration::seconds(10);
+    let after_grace = rotated.grace_expires_at + chrono::Duration::seconds(10);
+    assert!(
+        pod2.verify_secret(Some(&pool), None, &key_b.secret, during_grace)
+            .await
+            .is_ok(),
+        "rotating key must remain valid within grace window"
+    );
+    assert_eq!(
+        pod2.verify_secret(Some(&pool), None, &key_b.secret, after_grace)
+            .await,
+        Err(VerifyKeyError::Expired),
+        "rotating key must expire once grace window elapses"
+    );
+    assert!(
+        pod2.verify_secret(Some(&pool), None, &rotated.secret, Utc::now())
+            .await
+            .is_ok(),
+        "newly rotated key must verify immediately on fresh pod without tenant hint"
+    );
+}

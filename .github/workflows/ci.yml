@@ -884,6 +884,7 @@ jobs:
           SQL
           DATABASE_URL="$ARKHE_ADMIN_DATABASE_URL" ./target/debug/arkhe-sql-migrate --suite cloud-billing rls-audit
           DATABASE_URL="$CLOUD_BILLING_DATABASE_URL" python scripts/record_gate.py cloud-billing-consolidated-postgres -- cargo test --locked -p arkhe-provenance-mcp --test consolidated_billing -- --ignored --nocapture
+          DATABASE_URL="$CLOUD_BILLING_DATABASE_URL" python scripts/record_gate.py cloud-billing-auth-postgres -- cargo test --locked -p arkhe-provenance-mcp --lib -- --ignored --nocapture
           ARKHE_TEST_BILLING_DATABASE_URL="$CLOUD_BILLING_DATABASE_URL" python scripts/record_gate.py cloud-billing-lease-sync-postgres -- cargo test --locked -p arkhe-provenance-mcp --test lease_sync_and_pool -- --ignored --nocapture
       - name: Provision restricted AP2 role and run AP2 and rls-audit PostgreSQL tests
         if: matrix.suite == 'storage-sql'
