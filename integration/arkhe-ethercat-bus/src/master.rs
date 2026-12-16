@@ -491,7 +491,6 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
         }
         effective
     }
-
     /// Retorna o maior jitter medido no laço PDO em nanossegundos.
     pub fn max_jitter_ns(&self) -> u64 {
         self.max_jitter_ns
@@ -630,16 +629,12 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
         }
 
         let permitted = self.energized && self.barrier.is_energize_permitted();
-        let watchdog_stage = self.barrier.watchdog_stage();
-        let torque_scale = watchdog_stage.torque_scale();
-        let velocity_scale = watchdog_stage.velocity_scale();
 
-        // Monta os 33 quadros RxPDO no buffer pré-alocado aplicando o perfil do watchdog hierárquico.
+        // Monta os 33 quadros RxPDO no buffer pré-alocado.
         for i in 0..DOF_COUNT {
             let cmd = self.target_commands[i];
             let current_state = self.feedback[i].state;
-            let controlword = if permitted && watchdog_stage != WatchdogEscalationStage::DeEnergized
-            {
+            let controlword = if permitted {
                 current_state.next_controlword_toward_operational()
             } else if current_state == Cia402State::OperationEnabled {
                 self.safe_stop_mode.controlword()
@@ -648,35 +643,12 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
             };
 
             self.rx_pdo_frame[i] = if permitted && current_state == Cia402State::OperationEnabled {
-                match watchdog_stage {
-                    WatchdogEscalationStage::Nominal => RxPdo {
-                        controlword,
-                        target_position_rad: cmd.target_position_rad,
-                        target_velocity_rad_s: cmd.target_velocity_rad_s,
-                        target_torque_nm: cmd.target_torque_nm,
-                        mode_of_operation: cmd.mode as i8,
-                    },
-                    WatchdogEscalationStage::ActiveStop => RxPdo {
-                        controlword,
-                        target_position_rad: self.feedback[i].position_rad,
-                        target_velocity_rad_s: cmd.target_velocity_rad_s * velocity_scale,
-                        target_torque_nm: cmd.target_torque_nm * torque_scale,
-                        mode_of_operation: cmd.mode as i8,
-                    },
-                    WatchdogEscalationStage::GuidedFalling => RxPdo {
-                        controlword,
-                        target_position_rad: self.feedback[i].position_rad,
-                        target_velocity_rad_s: cmd.target_velocity_rad_s * velocity_scale,
-                        target_torque_nm: cmd.target_torque_nm * torque_scale,
-                        mode_of_operation: cmd.mode as i8,
-                    },
-                    WatchdogEscalationStage::DeEnergized => RxPdo {
-                        controlword: control_bits::CMD_DISABLE_VOLTAGE_STO,
-                        target_position_rad: self.feedback[i].position_rad,
-                        target_velocity_rad_s: 0.0,
-                        target_torque_nm: 0.0,
-                        mode_of_operation: cmd.mode as i8,
-                    },
+                RxPdo {
+                    controlword,
+                    target_position_rad: cmd.target_position_rad,
+                    target_velocity_rad_s: cmd.target_velocity_rad_s,
+                    target_torque_nm: cmd.target_torque_nm,
+                    mode_of_operation: cmd.mode as i8,
                 }
             } else {
                 RxPdo {

@@ -143,80 +143,112 @@ fn v01_and_v04_show_that_authorization_is_not_in_the_bundle() {
     assert_eq!(run(&v04).verdict, Verdict::Fail);
 }
 
-fn mldsa65_genesis_fixture(seed: [u8; 32]) -> Value {
+#[test]
+fn mldsa65_genesis_passes_and_rejects_tampered_signature_or_wrong_context() {
+    use arkhe_verify_primitives::Fips204Context;
     use fips204::ml_dsa_65;
-    use fips204::traits::{KeyGen as _, SerDes as _, Signer as _};
+    use fips204::traits::{KeyGen, SerDes, Signer};
 
-    let mut fixture = vector(V01);
-    let aid_text = fixture["envelope"]["aid"].as_str().unwrap().to_owned();
-    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&seed);
-    let sig = sk
-        .try_sign_with_seed(&[0u8; 32], &aid::signed_bytes(&aid_text), b"")
-        .expect("deterministic ML-DSA-65 signing");
+    let mut v01 = vector(V01);
+    let aid_text = v01["envelope"]["aid"].as_str().unwrap().to_string();
+    let msg = aid::signed_bytes(&aid_text);
 
+    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[0x42u8; 32]);
     let pk_hex = hex::encode(pk.into_bytes());
-    let sig_hex = hex::encode(sig);
 
-    fixture["envelope"]["signatures"][0]["algorithm"] = Value::String("ML-DSA-65".into());
-    fixture["envelope"]["signatures"][0]["public_key"] = Value::String(pk_hex.clone());
-    fixture["envelope"]["signatures"][0]["signature_bytes"] = Value::String(sig_hex);
+    let valid_sig = sk
+        .try_sign_with_seed(&[0u8; 32], &msg, Fips204Context::AidV1.as_bytes())
+        .expect("deterministic ML-DSA-65 sign under AidV1");
+    let valid_sig_hex = hex::encode(valid_sig);
 
-    fixture["trust_root"]["keys"][0]["algorithm"] = Value::String("ML-DSA-65".into());
-    fixture["trust_root"]["keys"][0]["public_key"] = Value::String(pk_hex);
+    v01["envelope"]["signatures"][0]["algorithm"] = Value::String("ML-DSA-65".into());
+    v01["envelope"]["signatures"][0]["public_key"] = Value::String(pk_hex.clone());
+    v01["envelope"]["signatures"][0]["signature_bytes"] = Value::String(valid_sig_hex);
 
-    fixture
-}
+    v01["trust_root"]["keys"][0]["algorithm"] = Value::String("ML-DSA-65".into());
+    v01["trust_root"]["keys"][0]["public_key"] = Value::String(pk_hex);
 
-#[test]
-fn mldsa65_valid_genesis_signature_passes() {
-    let fixture = mldsa65_genesis_fixture([0x42; 32]);
-    let result = run(&fixture);
-
-    assert_eq!(result.verdict, Verdict::Pass, "{:?}", result.reason);
-    assert_eq!(result.exit_code, 0);
-    assert_eq!(result.failure_stage, None);
-    assert_eq!(result.dimensions["model"], DimensionStatus::Pass);
-    assert_eq!(result.dimensions["history"], DimensionStatus::Pass);
-    assert_eq!(result.dimensions["continuity"], DimensionStatus::Pass);
-}
-
-#[test]
-fn mldsa65_tampered_signature_fails_at_signature_verification() {
-    let mut fixture = mldsa65_genesis_fixture([0x42; 32]);
-    let mut sig_bytes = hex::decode(
-        fixture["envelope"]["signatures"][0]["signature_bytes"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    sig_bytes[0] ^= 0x01;
-    fixture["envelope"]["signatures"][0]["signature_bytes"] = Value::String(hex::encode(sig_bytes));
-
-    let result = run(&fixture);
-    assert_eq!(result.verdict, Verdict::Fail, "{:?}", result.reason);
-    assert_eq!(result.exit_code, 1);
+    // 1. Valid deterministic ML-DSA-65 signature under Fips204Context::AidV1 must PASS.
+    let pass_result = run(&v01);
     assert_eq!(
-        result.failure_stage,
-        Some(FailureStage::SignatureVerification),
-        "{:?}",
-        result.reason
+        pass_result.verdict,
+        Verdict::Pass,
+        "valid ML-DSA-65 AID envelope must pass: {:?}",
+        pass_result.reason
     );
-}
+    assert_eq!(pass_result.exit_code, 0);
+    assert_eq!(pass_result.failure_stage, None);
+    assert_eq!(pass_result.dimensions["model"], DimensionStatus::Pass);
+    assert_eq!(pass_result.dimensions["history"], DimensionStatus::Pass);
+    assert_eq!(pass_result.dimensions["continuity"], DimensionStatus::Pass);
 
-#[test]
-fn mldsa65_mismatched_key_fails_at_signature_verification() {
-    let mut fixture = mldsa65_genesis_fixture([0x42; 32]);
-    let bad_pk_hex = hex::encode([0xffu8; fips204::ml_dsa_65::PK_LEN]);
-    fixture["envelope"]["signatures"][0]["public_key"] = Value::String(bad_pk_hex.clone());
-    fixture["trust_root"]["keys"][0]["public_key"] = Value::String(bad_pk_hex);
-
-    let result = run(&fixture);
-    assert_eq!(result.verdict, Verdict::Fail, "{:?}", result.reason);
-    assert_eq!(result.exit_code, 1);
+    // 2. Tampered ML-DSA-65 signature must FAIL at SignatureVerification.
+    let mut tampered_sig = valid_sig;
+    tampered_sig[0] ^= 0x01;
+    let mut tampered = v01.clone();
+    tampered["envelope"]["signatures"][0]["signature_bytes"] =
+        Value::String(hex::encode(tampered_sig));
+    let tampered_result = run(&tampered);
+    assert_eq!(tampered_result.verdict, Verdict::Fail);
+    assert_eq!(tampered_result.exit_code, 1);
     assert_eq!(
-        result.failure_stage,
+        tampered_result.failure_stage,
         Some(FailureStage::SignatureVerification),
         "{:?}",
-        result.reason
+        tampered_result.reason
+    );
+
+    // 3. Signature generated under a different registered context (AfirV2) must FAIL.
+    let wrong_ctx_sig = sk
+        .try_sign_with_seed(&[0u8; 32], &msg, Fips204Context::AfirV2.as_bytes())
+        .expect("deterministic ML-DSA-65 sign under AfirV2");
+    let mut wrong_ctx = v01.clone();
+    wrong_ctx["envelope"]["signatures"][0]["signature_bytes"] =
+        Value::String(hex::encode(wrong_ctx_sig));
+    let wrong_ctx_result = run(&wrong_ctx);
+    assert_eq!(wrong_ctx_result.verdict, Verdict::Fail);
+    assert_eq!(wrong_ctx_result.exit_code, 1);
+    assert_eq!(
+        wrong_ctx_result.failure_stage,
+        Some(FailureStage::SignatureVerification),
+        "{:?}",
+        wrong_ctx_result.reason
+    );
+
+    // 4. Signature generated under the forbidden empty FIPS 204 context (b"") must FAIL.
+    let empty_ctx_sig = sk
+        .try_sign_with_seed(&[0u8; 32], &msg, b"")
+        .expect("deterministic ML-DSA-65 sign under empty ctx");
+    let mut empty_ctx = v01.clone();
+    empty_ctx["envelope"]["signatures"][0]["signature_bytes"] =
+        Value::String(hex::encode(empty_ctx_sig));
+    let empty_ctx_result = run(&empty_ctx);
+    assert_eq!(empty_ctx_result.verdict, Verdict::Fail);
+    assert_eq!(empty_ctx_result.exit_code, 1);
+    assert_eq!(
+        empty_ctx_result.failure_stage,
+        Some(FailureStage::SignatureVerification),
+        "{:?}",
+        empty_ctx_result.reason
+    );
+
+    // 5. Mismatched / invalid ML-DSA-65 public key must FAIL at SignatureVerification.
+    let mut bad_pk = v01;
+    let bad_pk_hex = hex::encode([0xffu8; ml_dsa_65::PK_LEN]);
+    bad_pk["envelope"]["signatures"][0]["public_key"] = Value::String(bad_pk_hex.clone());
+    bad_pk["trust_root"]["keys"][0]["public_key"] = Value::String(bad_pk_hex);
+    let bad_pk_result = run(&bad_pk);
+    assert_eq!(
+        bad_pk_result.verdict,
+        Verdict::Fail,
+        "{:?}",
+        bad_pk_result.reason
+    );
+    assert_eq!(bad_pk_result.exit_code, 1);
+    assert_eq!(
+        bad_pk_result.failure_stage,
+        Some(FailureStage::SignatureVerification),
+        "{:?}",
+        bad_pk_result.reason
     );
 }

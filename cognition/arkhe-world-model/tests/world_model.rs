@@ -52,7 +52,7 @@ fn reference_simulate_is_deterministic_and_reports_baseline_uncertainty() {
 
 #[test]
 fn causal_intervention_severs_confounder_edges_deterministically() {
-    let sim = LinearScmBaselineSimulator;
+    let sim = LinearScmBaselineSimulator::new();
     let graph = CausalGraph {
         nodes: vec!["confounder".into(), "treatment".into(), "outcome".into()],
         edges: vec![
@@ -80,6 +80,7 @@ fn causal_intervention_severs_confounder_edges_deterministically() {
         initial_values_bps: BTreeMap::from([("confounder".into(), 10_000)]),
         interventions: vec![],
         target_variable: "outcome".into(),
+        intervention_metrics: None,
     };
     let (obs_out, obs_wer) = sim.simulate_causal(&obs).unwrap();
     assert_eq!(obs_out.node_values_bps["confounder"], 10_000);
@@ -96,6 +97,7 @@ fn causal_intervention_severs_confounder_edges_deterministically() {
             value_bps: 20_000,
         }],
         target_variable: "outcome".into(),
+        intervention_metrics: None,
     };
     let (do_out_1, do_wer_1) = sim.simulate_causal(&intervened).unwrap();
     let (do_out_2, do_wer_2) = sim.simulate_causal(&intervened).unwrap();
@@ -110,7 +112,7 @@ fn causal_intervention_severs_confounder_edges_deterministically() {
 
 #[test]
 fn invalid_and_cyclic_causal_scenarios_fail_closed() {
-    let sim = LinearScmBaselineSimulator;
+    let sim = LinearScmBaselineSimulator::new();
 
     let empty = CausalScenario {
         graph: CausalGraph {
@@ -120,6 +122,7 @@ fn invalid_and_cyclic_causal_scenarios_fail_closed() {
         initial_values_bps: BTreeMap::new(),
         interventions: vec![],
         target_variable: "x".into(),
+        intervention_metrics: None,
     };
     assert_eq!(
         sim.simulate_causal(&empty).unwrap_err(),
@@ -134,6 +137,7 @@ fn invalid_and_cyclic_causal_scenarios_fail_closed() {
         initial_values_bps: BTreeMap::new(),
         interventions: vec![],
         target_variable: "x".into(),
+        intervention_metrics: None,
     };
     assert_eq!(
         sim.simulate_causal(&duplicate_node).unwrap_err(),
@@ -152,6 +156,7 @@ fn invalid_and_cyclic_causal_scenarios_fail_closed() {
         initial_values_bps: BTreeMap::new(),
         interventions: vec![],
         target_variable: "x".into(),
+        intervention_metrics: None,
     };
     assert_eq!(
         sim.simulate_causal(&self_loop).unwrap_err(),
@@ -175,6 +180,7 @@ fn invalid_and_cyclic_causal_scenarios_fail_closed() {
             },
         ],
         target_variable: "x".into(),
+        intervention_metrics: None,
     };
     assert_eq!(
         sim.simulate_causal(&duplicate_iv).unwrap_err(),
@@ -189,6 +195,7 @@ fn invalid_and_cyclic_causal_scenarios_fail_closed() {
         initial_values_bps: BTreeMap::new(),
         interventions: vec![],
         target_variable: "missing".into(),
+        intervention_metrics: None,
     };
     assert_eq!(
         sim.simulate_causal(&unknown_target).unwrap_err(),
@@ -296,7 +303,7 @@ fn verify_interventions_anchors_evidence_enforces_invariants_and_fails_closed() 
 
 #[test]
 fn linear_scm_baseline_propagates_interventions_and_rejects_cycles() {
-    let sim = LinearScmBaselineSimulator;
+    let sim = LinearScmBaselineSimulator::new();
     assert_eq!(sim.capability_tier(), CapabilityTier::BaselineDeterministic);
 
     // Graph: rain -> wet -> slip; intervention do(wet = 10_000) severs rain -> wet.
@@ -321,6 +328,7 @@ fn linear_scm_baseline_propagates_interventions_and_rejects_cycles() {
         initial_values_bps: BTreeMap::from([("rain".into(), 10_000)]),
         interventions: vec![],
         target_variable: "slip".into(),
+        intervention_metrics: None,
     };
     let (obs_out, obs_wer) = sim.simulate_causal(&obs_scenario).unwrap();
     // rain = 10_000 -> wet = 8_000 -> slip = 4_000
@@ -341,6 +349,7 @@ fn linear_scm_baseline_propagates_interventions_and_rejects_cycles() {
             value_bps: 10_000,
         }],
         target_variable: "slip".into(),
+        intervention_metrics: None,
     };
     let (do_out, do_wer) = sim.simulate_causal(&do_scenario).unwrap();
     // do(wet = 10_000) -> slip = 5_000
@@ -368,6 +377,7 @@ fn linear_scm_baseline_propagates_interventions_and_rejects_cycles() {
         initial_values_bps: BTreeMap::new(),
         interventions: vec![],
         target_variable: "b".into(),
+        intervention_metrics: None,
     };
     assert_eq!(
         sim.simulate_causal(&cyclic).unwrap_err(),

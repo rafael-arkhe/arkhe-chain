@@ -63,6 +63,22 @@ unsafe impl GlobalAlloc for RtThreadCountingAllocator {
         unsafe { System.alloc(layout) }
     }
 
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let tracked = TRACKED_RT_TID.load(Ordering::Relaxed);
+        if tracked != 0 && (unsafe { libc::pthread_self() } as u64) == tracked {
+            RT_ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let tracked = TRACKED_RT_TID.load(Ordering::Relaxed);
+        if tracked != 0 && (unsafe { libc::pthread_self() } as u64) == tracked {
+            RT_ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         let tracked = TRACKED_RT_TID.load(Ordering::Relaxed);
         if tracked != 0 && (unsafe { libc::pthread_self() } as u64) == tracked {
@@ -749,6 +765,42 @@ fn rt_loop_performs_zero_heap_allocations_under_step_heartbeat_and_snapshot_load
                 assert!(telemetry.energized);
             }
             other => panic!("Heartbeat {seq} deveria retornar Telemetry, obtido {other:?}"),
+        }
+    }
+
+    // Rejeições de decodificação (hex inválido e tamanho de vetor inválido) ocorrem na thread IPC,
+    // nunca alocando na thread RT.
+    let mut bad_hex_req = AuthorizedStepRequest::from_proceed_token(
+        31,
+        ProceedToken::sign(&signing_key, [0xAA; 32], [0xBB; 32], 31, 0, 10_000),
+        safe_cmds,
+    );
+    bad_hex_req.signature_hex = "not-valid-hex!!".to_string();
+    match send_req(
+        &mut control,
+        &IpcRequest::StepAction {
+            request: Box::new(bad_hex_req),
+        },
+    ) {
+        IpcResponse::Error { code, .. } => assert_eq!(code, "unauthorized_step_action"),
+        other => panic!("StepAction com hex inválido deveria ser rejeitado, obtido {other:?}"),
+    }
+
+    let mut bad_len_req = AuthorizedStepRequest::from_proceed_token(
+        32,
+        ProceedToken::sign(&signing_key, [0xAA; 32], [0xBB; 32], 32, 0, 10_000),
+        safe_cmds,
+    );
+    bad_len_req.commands.pop();
+    match send_req(
+        &mut control,
+        &IpcRequest::StepAction {
+            request: Box::new(bad_len_req),
+        },
+    ) {
+        IpcResponse::Error { code, .. } => assert_eq!(code, "unauthorized_step_action"),
+        other => {
+            panic!("StepAction com commands.len() != 33 deveria ser rejeitado, obtido {other:?}")
         }
     }
 

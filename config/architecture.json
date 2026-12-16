@@ -511,7 +511,9 @@
         "arkhe-metacognition",
         "arkhe-world-model",
         "arkhe-learning",
-        "arkhe-cognition-sdk"
+        "arkhe-cognition-sdk",
+        "arkhe-safety-mcu",
+        "arkhe-safety-mcu-stm32h7-hal"
       ]
     },
     {

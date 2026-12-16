@@ -648,6 +648,7 @@ impl std::fmt::Debug for BarrierSupervisor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BarrierSupervisor")
             .field("has_active_grant", &self.active_grant.is_some())
+            .field("watchdog_stage", &self.watchdog_stage)
             .field("sto_confirmed", &self.fsoe_bridge.is_sto_confirmed())
             .field(
                 "quick_stop_confirmed",
@@ -770,6 +771,11 @@ impl BarrierSupervisor {
     /// Histórico limitado (até [`RECONCILIATION_RING_CAPACITY`]) de registros de reconciliação.
     pub fn reconciliation_log(&self) -> Vec<ReconciliationRecord> {
         self.reconciliation_ring.records()
+    }
+
+    /// Contagem em O(1) de preempções pendentes de reconciliação explícita de operador.
+    pub fn pending_reconciliations_count(&self) -> usize {
+        self.pending_reconciliations
     }
 
     /// Solicita concessão mediada junto à `arkhe-barrier` para energizar os 33 drives.

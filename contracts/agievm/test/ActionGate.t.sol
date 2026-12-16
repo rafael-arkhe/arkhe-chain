@@ -705,7 +705,7 @@ contract ActionGateTest is Test {
         assertTrue(res.receiptHash != bytes32(0));
     }
 
-    /// 9. Falsificador de desvio DCAP: ActionGate.executeHighValueAction(HighValueActionRequest) deve
+    /// 9. Falsificador de desvio DCAP: ActionGate.executeRequestV2(CAP_PROOF_ENVELOPE) deve
     ///    falhar fechado quando a atestacao TEE nao possui citacao DCAP verificada (sem consumir nonce nem chamar chat).
     function test_action_gate_high_value_rejects_unverified_dcap_quote() public {
         vm.warp(1_800_000_000);

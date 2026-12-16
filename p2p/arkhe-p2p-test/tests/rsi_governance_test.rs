@@ -11,7 +11,7 @@ use arkhe_core::{hash_blake3, Digest32};
 use arkhe_crypto::MlDsa65KeyPair;
 use arkhe_mobile_mmr::{SealedCheckpoint, StrongBoxKeyStore};
 use arkhe_openclaw::{
-    AgentReputationTracker, BftConsensusSimulator, BftRoundState, BftVote, SelfImprovementProposal,
+    AgentReputationTracker, BftRoundState, BftVote, L4GovernancePipeline, SelfImprovementProposal,
     ValidatorSet, DEFAULT_MIN_VALIDATOR_BOND, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
 };
 use arkhe_test::rollback::{RollbackError, RollbackSimulator, RollbackState};
@@ -308,23 +308,18 @@ fn test_openclaw_bft_enforces_rsi_admission_before_voting() {
             .expect("enroll bonded validator");
         tracker.get_mut(pubkey).unwrap().record_success();
     }
-    let mut bft = BftConsensusSimulator::with_reputation_tracker(
+    let human_sk = SigningKey::from_bytes(&[0x77u8; 32]);
+    let mut humans = HashMap::new();
+    humans.insert("guardian_0".to_string(), human_sk.verifying_key());
+    let mut bft = L4GovernancePipeline::new(
         validator_set.clone(),
         tracker,
+        policy.clone(),
         DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+        humans,
+        1,
     )
-    .expect("valid BFT simulator");
-
-    // Tampered bundle is rejected before proposal admission
-    let mut tampered = bundle.clone();
-    tampered.optimizer = "sgd".to_string();
-    assert!(verify_rsi_evidence_bundle_with_policy(
-        &tampered,
-        policy.policy_ceiling,
-        policy.max_grad_norm_fp,
-        &policy.trusted_pubkeys,
-    )
-    .is_err());
+    .expect("valid L4GovernancePipeline");
 
     // Authentic signed bundle verifies cleanly and binds proposal's eval_verdict_hash to accumulator
     let acc = verify_rsi_evidence_bundle_with_policy(
@@ -347,6 +342,14 @@ fn test_openclaw_bft_enforces_rsi_admission_before_voting() {
         1770000000,
         arkhe_openclaw::ProposalScope::ProtectedWeights,
     );
+
+    // Tampered bundle is rejected before proposal admission
+    let mut tampered = bundle.clone();
+    tampered.optimizer = "sgd".to_string();
+    assert!(bft.admit_proposal(&proposal, &tampered).is_err());
+
+    bft.admit_proposal(&proposal, &bundle)
+        .expect("authentic signed RSI bundle must be admitted");
 
     for (voter_id, signing_key) in &keys[0..14] {
         let vote = BftVote::new_signed(

@@ -695,13 +695,7 @@ impl EtherCatDaemonHandle {
         let rt_thread = thread::Builder::new()
             .name("arkhe-ethercat-rt".into())
             .spawn(move || {
-                #[cfg(target_os = "linux")]
-                {
-                    let tid = unsafe { libc::pthread_self() } as u64;
-                    rt_tid_slot.store(tid, Ordering::Release);
-                }
-                #[cfg(not(target_os = "linux"))]
-                let _ = &rt_tid_slot;
+                rt_tid_slot.store(current_os_thread_id(), Ordering::Release);
                 if realtime {
                     if let Err(err) = enable_realtime_scheduling() {
                         let _ = rt_ready_tx.send(Err(err));
@@ -910,6 +904,15 @@ fn peer_uid(_stream: &UnixStream) -> Option<u32> {
     None
 }
 
+#[cfg(unix)]
+fn current_os_thread_id() -> u64 {
+    unsafe { libc::pthread_self() as u64 }
+}
+
+#[cfg(not(unix))]
+fn current_os_thread_id() -> u64 {
+    0
+}
 #[allow(clippy::too_many_arguments)]
 fn run_rt_loop<T: DaemonTransportOps>(
     mut bridge: SafetyMcuEtherCatBridge<T>,
