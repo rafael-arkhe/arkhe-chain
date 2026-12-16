@@ -1187,17 +1187,6 @@ pub fn verify_solana_swap_confirmation_receipt(
     Ok(())
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let max_len = a.len().max(b.len());
-    let mut diff = a.len() ^ b.len();
-    for i in 0..max_len {
-        let ba = a.get(i).copied().unwrap_or(0);
-        let bb = b.get(i).copied().unwrap_or(0);
-        diff |= usize::from(ba ^ bb);
-    }
-    diff == 0
-}
-
 fn swap_err(status: StatusCode, locale: Locale, code: &'static str, key: &str) -> HttpApiError {
     HttpApiError::new(status, locale, code, key)
 }
@@ -1207,12 +1196,7 @@ fn authenticate(
     state: &SolanaSwapGatewayState,
     locale: Locale,
 ) -> Result<(), HttpApiError> {
-    let expected = format!("Bearer {}", state.token);
-    let provided = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+    if !crate::http_auth::verify_bearer_token(headers, &state.token) {
         return Err(swap_err(
             StatusCode::UNAUTHORIZED,
             locale,

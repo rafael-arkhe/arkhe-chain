@@ -270,6 +270,15 @@ def test_orchestrator_fail_closed_on_wormgraph_error_and_action_gate_rejection()
         def query_anchored_receipts(self, **kwargs):
             raise RuntimeError("postgres/evm worker lag")
 
+    class CountingSimulatedBody(SimulatedBody):
+        def __init__(self) -> None:
+            super().__init__()
+            self.apply_calls: list[str | None] = []
+
+        def apply(self, telemetry: dict, action: str) -> dict:
+            self.apply_calls.append(action)
+            return super().apply(telemetry, action)
+
     episodic_adapter = WormGraphEpisodicMemoryAdapter(FailingWormGraphClient())
     # ActionGate rejeita qualquer ação selecionada -> não deve fabricar receipt_hash (Seam S2).
     sim = LocalActionGateSimulator(
@@ -280,17 +289,10 @@ def test_orchestrator_fail_closed_on_wormgraph_error_and_action_gate_rejection()
         }
     )
     action_gate = ActionGateClient(executor=sim.execute)
-    apply_calls = 0
-
-    class _TrackingSimulatedBody(SimulatedBody):
-        def apply(self, telemetry: dict, action: str) -> dict:
-            nonlocal apply_calls
-            apply_calls += 1
-            return super().apply(telemetry, action)
-
+    body = CountingSimulatedBody()
     cycle = AgenticCognitiveCycle(
         identity="stage1-fail-closed",
-        body=_TrackingSimulatedBody(),
+        body=body,
         episodic_memory=episodic_adapter,
         action_gate_client=action_gate,
         htn_registry=_build_wormgraph_htn_registry(),
@@ -299,7 +301,6 @@ def test_orchestrator_fail_closed_on_wormgraph_error_and_action_gate_rejection()
     alpha_before = cycle.meta.alpha
     workspace_before = list(cycle.self_model.workspace)
     step_index_before = cycle.step_index
-
     step = cycle.step(NOMINAL_TELEMETRY, external_goal="ALIGNMENT")
     assert step["halted"] is False
     assert step["actuation_allowed"] is False
@@ -310,11 +311,96 @@ def test_orchestrator_fail_closed_on_wormgraph_error_and_action_gate_rejection()
     assert step["action_gate_receipt"]["approved"] is False
     assert step["action_gate_receipt"]["receipt_hash"] == ZERO_BYTES32_HEX
     assert len(sim.logs) == 0
-    assert apply_calls == 0
+    assert body.apply_calls == []
     assert np.array_equal(cycle.projector.W1, w1_before)
     assert cycle.meta.alpha == alpha_before
     assert list(cycle.self_model.workspace) == workspace_before
     assert cycle.step_index == step_index_before
+
+
+def test_action_gate_executes_before_ethercat_bridge_and_rolls_back_on_rejection(
+    monkeypatch,
+) -> None:
+    from arkhe_runtime.embodiment import EtherCatHumanoidBody
+
+    # 1. Approved action: _dispatch_action_gate executes strictly before _bridge.step_action
+    call_order: list[str] = []
+    sim_ok = LocalActionGateSimulator()
+
+    def _ordered_exec(proposal_hash: str, action: str, nonce: int, prompt: bytes):
+        call_order.append("action_gate")
+        return sim_ok.execute(proposal_hash, action, nonce, prompt)
+
+    body_ok = EtherCatHumanoidBody(allow_simulation_fallback=True)
+    orig_step_action = body_ok._bridge.step_action
+
+    def _spy_step_action(action: str) -> dict:
+        call_order.append("step_action")
+        return orig_step_action(action)
+
+    monkeypatch.setattr(body_ok._bridge, "step_action", _spy_step_action)
+    cycle_ok = AgenticCognitiveCycle(
+        identity="gate-order-ok",
+        body=body_ok,
+        action_gate_client=ActionGateClient(executor=_ordered_exec),
+    )
+    ok_res = cycle_ok.step(NOMINAL_TELEMETRY, external_goal="ALIGNMENT")
+    assert ok_res["halted"] is False
+    assert ok_res["actuation_allowed"] is True
+    assert call_order == ["action_gate", "step_action"]
+
+    # 2. Rejected action: zero _bridge.step_action calls and all mutable layers rolled back
+    bridge_calls: list[str] = []
+    body_rej = EtherCatHumanoidBody(allow_simulation_fallback=True)
+
+    def _fail_if_called(action: str) -> dict:
+        bridge_calls.append(action)
+        raise AssertionError("step_action must not be called when ActionGate rejects")
+
+    monkeypatch.setattr(body_rej._bridge, "step_action", _fail_if_called)
+    sim_rej = LocalActionGateSimulator(
+        veto_actions={
+            "MAINTAIN_STEADY_STATE",
+            "OPTIMIZE_CONGESTION",
+            "COLLECT_METRICS",
+        }
+    )
+    cycle_rej = AgenticCognitiveCycle(
+        identity="gate-order-rej",
+        body=body_rej,
+        action_gate_client=ActionGateClient(executor=sim_rej.execute),
+    )
+    # Prime previous_latent so decide(mutate=True) would mutate curiosity.fast.T if not rolled back
+    cycle_rej._previous_latent = np.zeros(cycle_rej.projector.state_dim, dtype=float)
+    cycle_rej._previous_action = "MAINTAIN_STEADY_STATE"
+
+    snapshot_before = cycle_rej._capture_all_layers()
+    rej_res = cycle_rej.step(
+        NOMINAL_TELEMETRY,
+        peers=[{"id": "p1", "load": 0.8, "action": "SHED_LIGHT_LOAD"}],
+        external_goal="ALIGNMENT",
+    )
+    assert bridge_calls == []
+    assert rej_res["halted"] is False
+    assert rej_res["actuation_allowed"] is False
+    assert rej_res["action_gate"] is not None
+    assert rej_res["action_gate"]["approved"] is False
+    assert rej_res["action_gate_receipt"] is not None
+    assert rej_res["action_gate_receipt"]["approved"] is False
+    assert cycle_rej._capture_all_layers() == snapshot_before
+
+    # 3. Rejected action when rollback fails -> latches halt fail-closed
+    def _broken_rollback(_cp_id: str):
+        raise RuntimeError("rollback storage unavailable")
+
+    monkeypatch.setattr(cycle_rej.rollback_manager, "rollback", _broken_rollback)
+    halt_res = cycle_rej.step(NOMINAL_TELEMETRY, external_goal="ALIGNMENT")
+    assert bridge_calls == []
+    assert halt_res["halted"] is True
+    assert halt_res["actuation_allowed"] is False
+    assert cycle_rej.halted is True
+    assert halt_res["action_gate_receipt"] is not None
+    assert halt_res["action_gate_receipt"]["approved"] is False
 
 
 def test_end_to_end_commit_anchor_htn_recall_and_external_verification() -> None:

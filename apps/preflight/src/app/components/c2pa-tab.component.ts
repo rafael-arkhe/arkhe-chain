@@ -3,13 +3,15 @@ import {MatIconModule} from '@angular/material/icon';
 import {C2PAAssertion, C2PAManifestDetail} from '../models/arkhe.types';
 import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
 import {C2paInspectionStore} from '../services/c2pa-inspection.store';
+import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
 
 @Component({
   selector: 'app-c2pa-tab',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule],
+  imports: [MatIconModule, C2paAlertBannerComponent],
   template: `
     <div class="space-y-4">
+      <app-c2pa-alert-banner />
       <!-- P0-1 Contract Highlight Banner -->
       <div class="bg-gradient-to-r from-indigo-950/40 to-slate-900 border border-indigo-500/30 rounded-2xl p-5">
         <div class="flex items-start justify-between gap-4">
@@ -389,6 +391,7 @@ export class C2paTabComponent {
 
   readonly assertionsExpandedA = signal<boolean>(true);
   readonly assertionsExpandedB = signal<boolean>(true);
+  readonly expandedAssertions = signal<Set<number>>(new Set());
 
   readonly statusA = computed<C2paVerifiedStatus>(
     () => this.c2paAVerified() ?? this.c2paStore.c2paAVerified(),

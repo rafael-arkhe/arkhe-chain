@@ -1227,17 +1227,13 @@ class _SqliteWalCheckpointBackend:
                 owner_id=self._owner_id,
                 fencing_epoch=new_epoch,
             )
-            if updated != 1:
-                ks_epoch = self.engage_kill_switch(
-                    operator,
-                    f"fencing_mismatch_during_recovery:rollback_id={rollback_id}:"
-                    f"target={target_checkpoint_id}:updated={updated}:{reason}",
-                )
-                raise KillSwitchEngagedError(
-                    f"Rollback recovery lost fencing ownership during compensation "
-                    f"(updated={updated}); persisted L2 kill switch engaged (epoch={ks_epoch})."
-                )
-            return "COMPENSATED"
+            if updated == 1:
+                return "COMPENSATED"
+            reason = (
+                f"fencing conflict while recording COMPENSATED recovery "
+                f"(updated={updated}, owner_id={self._owner_id}, "
+                f"fencing_epoch={new_epoch}): {reason}"
+            )
 
         # Unverified or split-brain live state -> engage persisted L2 kill switch fail-closed.
         split_reason = (
@@ -1586,7 +1582,7 @@ class RollbackManager:
 
     @property
     def kill_switch_engaged(self) -> bool:
-        """Read-only view of the persisted L2 kill switch status (fails closed on PREPARED leases)."""
+        """Read-only view of the persisted L2 kill switch status in broker_global_kill_switch."""
         return self._backend.kill_switch_engaged()
 
     @property
@@ -1858,7 +1854,8 @@ class RollbackManager:
                             )
                             raise KillSwitchEngagedError(
                                 f"Rollback to '{state_id}' lost fencing ownership during compensation "
-                                f"(updated={updated}); persisted L2 kill switch engaged (epoch={epoch})."
+                                f"(updated={updated}, reason={reason}); persisted L2 kill switch engaged "
+                                f"(epoch={epoch})."
                             )
                         if self._backend.is_persisted_kill_switch_engaged():
                             raise KillSwitchEngagedError(

@@ -780,7 +780,7 @@ def test_gate_fails_closed_while_prepared_rollback_lease_exists_until_reconciled
     assert ok_decision.action == "continue"
 
 
-def test_check_containment_and_decide_mutate_block_on_prepared_lease():
+def test_check_containment_and_decide_block_on_prepared_rollback_lease():
     import numpy as np
     from arkhe_runtime.metacognition.gate import check_containment
     from arkhe_runtime.orchestrator import AgenticCognitiveCycle
@@ -792,26 +792,54 @@ def test_check_containment_and_decide_mutate_block_on_prepared_lease():
         "memory_usage": 45.0,
     }
     cycle = AgenticCognitiveCycle()
-    cycle.step(telemetry)
-    fast_t_before = cycle.curiosity.fast.T.copy()
+    # Run one valid step so _previous_latent is populated and curiosity.learn() would run
+    ok_res = cycle.step(telemetry)
+    assert ok_res["halted"] is False
+    assert cycle.rollback_manager.has_prepared_lease is False
 
-    # Create an active PREPARED rollback lease
+    # Create an unreconciled PREPARED rollback lease
     cp_id = cycle.rollback_manager.current_state_id
     assert cp_id is not None
     layer_names = set(cycle.rollback_manager.handles[cp_id].layer_names)
     cycle.rollback_manager._backend.prepare_rollback(cp_id, layer_names)
+    assert cycle.rollback_manager.has_prepared_rollback is True
+    assert cycle.rollback_manager.has_prepared_lease is True
 
-    # check_containment() must report PREPARED lease fail-closed
+    # check_containment must fail closed with action="halt" and invoke on_halt
+    halted_reasons: list[str] = []
     containment = check_containment(
         halted=False,
         rollback_manager=cycle.rollback_manager,
+        on_halt=halted_reasons.append,
     )
     assert containment is not None
     assert containment.allowed is False
     assert containment.action == "halt"
     assert "prepared" in containment.reason.lower()
+    assert len(halted_reasons) == 1
 
-    # decide(mutate=True) must block and leave curiosity untouched
+    # check_containment must also fail closed when reading has_prepared_rollback raises
+    class BrokenRollbackManager:
+        kill_switch_engaged = False
+
+        @property
+        def has_prepared_rollback(self) -> bool:
+            raise RuntimeError("sqlite unavailable")
+
+    err_reasons: list[str] = []
+    err_containment = check_containment(
+        halted=False,
+        rollback_manager=BrokenRollbackManager(),  # type: ignore[arg-type]
+        on_halt=err_reasons.append,
+    )
+    assert err_containment is not None
+    assert err_containment.allowed is False
+    assert err_containment.action == "halt"
+    assert len(err_reasons) == 1
+
+    # decide(mutate=True) must raise RuntimeError, latch halt, and leave curiosity.fast.T unchanged
+    fast_t_before = cycle.curiosity.fast.T.copy()
     with pytest.raises(RuntimeError, match="PREPARED"):
         cycle.decide(telemetry, mutate=True)
+    assert cycle.halted is True
     assert np.array_equal(cycle.curiosity.fast.T, fast_t_before)
