@@ -34,10 +34,6 @@
 **/pkg
 
 !integrations/
-!integrations/mcp-server/
-!integrations/mcp-server/package.json
-!integrations/mcp-server/src/
-!integrations/mcp-server/src/**
 !ops/mcp/
 !ops/mcp/Dockerfile
 !integration/

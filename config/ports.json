@@ -43,14 +43,6 @@
       "required_binding": "127.0.0.1"
     },
     {
-      "port": 8787,
-      "service": "MCP operational health only",
-      "protocol": "HTTP",
-      "component": "integrations/mcp-server",
-      "authority": false,
-      "required_binding": "127.0.0.1"
-    },
-    {
       "port": 9090,
       "service": "Prometheus",
       "protocol": "HTTP",

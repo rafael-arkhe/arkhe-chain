@@ -48,7 +48,6 @@ groups = {
                 for p in sorted((ROOT / "apps/melodic-lab/tests").glob("*.test.ts"))
             ],
         ),
-        ("health-mcp", node + ["--test"], "integrations/mcp-server"),
         (
             "chladni",
             node
