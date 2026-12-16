@@ -3,16 +3,11 @@
 from __future__ import annotations
 
 import os
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-SIDECAR_DIR = Path(__file__).resolve().parent.parent
-if str(SIDECAR_DIR) not in sys.path:
-    sys.path.insert(0, str(SIDECAR_DIR))
-
-import sidecar  # noqa: E402
+from arkhe_rsi_jax import sidecar
 
 
 class TestJaxSidecar(unittest.TestCase):

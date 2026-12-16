@@ -5,20 +5,14 @@ from __future__ import annotations
 import copy
 import json
 import sys
-from pathlib import Path
 
 import pytest
+from arkhe_rsi_jax import arkhe_rsi_v3_1 as v31
+from arkhe_rsi_jax import arkhe_rsi_v3_3 as v33
+from arkhe_rsi_jax import rsi_evidence
 from jax import random
 
 pytestmark = pytest.mark.fast
-
-RSI_DIR = Path(__file__).resolve().parents[1]
-if str(RSI_DIR) not in sys.path:
-    sys.path.insert(0, str(RSI_DIR))
-
-import arkhe_rsi_v3_1 as v31  # noqa: E402
-import arkhe_rsi_v3_3 as v33  # noqa: E402
-import rsi_evidence  # noqa: E402
 
 TEST_NOSTR_PRIVKEY_HEX = "11" * 32
 TEST_NOSTR_PUBKEY_HEX = rsi_evidence.bip340_pubkey_from_seckey(TEST_NOSTR_PRIVKEY_HEX)
@@ -495,13 +489,13 @@ def test_prepare_nostr_event_header_digest_fallback_and_explicit(mod):
     assert c_explicit["bundle_header_digest"] == explicit_digest
 
 
-@pytest.mark.parametrize("script_name", ["arkhe_rsi_v3_1.py", "arkhe_rsi_v3_3.py"])
-def test_cli_nostr_and_evidence_out_roundtrip(script_name, tmp_path):
+@pytest.mark.parametrize("module_name", ["arkhe_rsi_v3_1", "arkhe_rsi_v3_3"])
+def test_cli_nostr_and_evidence_out_roundtrip(module_name, tmp_path):
     """CLI --nostr --evidence-out must complete without NameError and emit a valid v2 bundle."""
     import os
     import subprocess
 
-    evidence_path = tmp_path / f"{script_name}.json"
+    evidence_path = tmp_path / f"{module_name}.json"
     out_dir = tmp_path / "out"
     env = dict(os.environ)
     env["JAX_PLATFORMS"] = "cpu"
@@ -509,7 +503,8 @@ def test_cli_nostr_and_evidence_out_roundtrip(script_name, tmp_path):
     proc = subprocess.run(
         [
             sys.executable,
-            str(RSI_DIR / script_name),
+            "-m",
+            f"arkhe_rsi_jax.{module_name}",
             "--mode",
             "sharp",
             "--steps",
@@ -527,7 +522,6 @@ def test_cli_nostr_and_evidence_out_roundtrip(script_name, tmp_path):
             "--evidence-out",
             str(evidence_path),
         ],
-        cwd=str(RSI_DIR),
         env=env,
         capture_output=True,
         text=True,
@@ -535,7 +529,7 @@ def test_cli_nostr_and_evidence_out_roundtrip(script_name, tmp_path):
         timeout=120,
     )
     assert proc.returncode == 0, (
-        f"{script_name} failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        f"{module_name} failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
     bundle = rsi_evidence.load_and_validate_evidence_file(
         evidence_path,

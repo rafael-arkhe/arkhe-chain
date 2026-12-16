@@ -2,19 +2,27 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
-import sys
+import subprocess
 from pathlib import Path
 
 import numpy as np
 import pytest
+from arkhe_rsi_jax import agi_params
+from arkhe_rsi_jax import validate_rsi_artifacts as validator
 
-RSI_DIR = Path(__file__).resolve().parents[1]
-if str(RSI_DIR) not in sys.path:
-    sys.path.insert(0, str(RSI_DIR))
 
-import check_rsi_hygiene as hygiene  # noqa: E402
-import validate_rsi_artifacts as validator  # noqa: E402
+def _load_hygiene_module():
+    hygiene_path = Path(__file__).resolve().parents[1] / "check_rsi_hygiene.py"
+    spec = importlib.util.spec_from_file_location("check_rsi_hygiene", hygiene_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+hygiene = _load_hygiene_module()
 
 # ==============================================================================
 # 1. Repository hygiene checks (check_rsi_hygiene.py)
@@ -22,42 +30,50 @@ import validate_rsi_artifacts as validator  # noqa: E402
 
 
 def test_hygiene_passes_on_current_repo():
+    assert hygiene.DEFAULT_TARGET_PREFIX == "python/packages/arkhe-rsi-jax"
     assert hygiene.main([]) == 0
 
 
+def test_hygiene_fails_closed_on_zero_tracked_files(tmp_path):
+    subprocess.run(["git", "init", str(tmp_path)], check=True, capture_output=True)
+    assert hygiene.main(["--repo-root", str(tmp_path)]) == 1
+
+
 def test_hygiene_flags_forbidden_tracked_artifacts():
+    prefix = hygiene.DEFAULT_TARGET_PREFIX
     tracked = [
-        "arkhe-rsi-jax/arkhe_rsi_v3_1.py",
-        "arkhe-rsi-jax/results/arkhe_rsi_v3_1_sharp_state.npz",
-        "arkhe-rsi-jax/results3/arkhe_rsi_v3_3_sharp_adam.png",
-        "arkhe-rsi-jax/stress_results.txt",
-        "arkhe-rsi-jax/order_trend.txt",
-        "arkhe-rsi-jax/foo_state_metadata.json",
+        f"{prefix}/src/arkhe_rsi_jax/arkhe_rsi_v3_1.py",
+        f"{prefix}/results/arkhe_rsi_v3_1_sharp_state.npz",
+        f"{prefix}/results3/arkhe_rsi_v3_3_sharp_adam.png",
+        f"{prefix}/stress_results.txt",
+        f"{prefix}/order_trend.txt",
+        f"{prefix}/foo_state_metadata.json",
     ]
     violations = hygiene.find_violations(tracked)
     offending_paths = {p for p, _ in violations}
     assert offending_paths == {
-        "arkhe-rsi-jax/results/arkhe_rsi_v3_1_sharp_state.npz",
-        "arkhe-rsi-jax/results3/arkhe_rsi_v3_3_sharp_adam.png",
-        "arkhe-rsi-jax/stress_results.txt",
-        "arkhe-rsi-jax/order_trend.txt",
-        "arkhe-rsi-jax/foo_state_metadata.json",
+        f"{prefix}/results/arkhe_rsi_v3_1_sharp_state.npz",
+        f"{prefix}/results3/arkhe_rsi_v3_3_sharp_adam.png",
+        f"{prefix}/stress_results.txt",
+        f"{prefix}/order_trend.txt",
+        f"{prefix}/foo_state_metadata.json",
     }
 
 
 def test_hygiene_respects_explicit_exemption(tmp_path):
+    prefix = hygiene.DEFAULT_TARGET_PREFIX
     exempt_file = tmp_path / ".rsi-artifact-exemptions.txt"
     exempt_file.write_text(
-        "# explicit exemption\narkhe-rsi-jax/results/allowed_fixture.npz\n",
+        f"# explicit exemption\n{prefix}/results/allowed_fixture.npz\n",
         encoding="utf-8",
     )
     exemptions = hygiene.load_exemptions(exempt_file)
     tracked = [
-        "arkhe-rsi-jax/results/allowed_fixture.npz",
-        "arkhe-rsi-jax/results/unapproved.npz",
+        f"{prefix}/results/allowed_fixture.npz",
+        f"{prefix}/results/unapproved.npz",
     ]
     violations = hygiene.find_violations(tracked, exemptions=exemptions)
-    assert [p for p, _ in violations] == ["arkhe-rsi-jax/results/unapproved.npz"]
+    assert [p for p, _ in violations] == [f"{prefix}/results/unapproved.npz"]
 
 
 # ==============================================================================
@@ -194,8 +210,6 @@ def test_validator_rejects_ablation_without_add_control_or_insufficient_seeds(tm
 
 
 def test_validator_enforces_synced_agi_safety_metrics(tmp_path):
-    import agi_params
-
     assert validator.build_arg_parser().get_default("max_weight_norm") == agi_params.MAX_WEIGHT_NORM
     assert (
         validator.build_arg_parser().get_default("min_sech2_alive_frac")
@@ -255,8 +269,6 @@ def _make_synthetic_evidence_bundle(
 
 
 def test_validator_accepts_in_bounds_agi_trajectory():
-    import agi_params
-
     bundle = _make_synthetic_evidence_bundle(
         [
             (1_000_000, 0, 500_000, 600_000),
@@ -486,12 +498,16 @@ def test_validate_artifact_bundle_require_lean_kernel_fail_closed_and_propagates
     # 4. Omitting alignment_metrics or coupled_trajectory fails closed
     bundle_no_align = dict(synthetic_bundle)
     bundle_no_align.pop("alignment_metrics")
-    with pytest.raises(validator.ArtifactValidationError, match="alignment_metrics obrigatório ausente"):
+    with pytest.raises(
+        validator.ArtifactValidationError, match="alignment_metrics obrigatório ausente"
+    ):
         validator.validate_extended_alignment_metrics(bundle_no_align)
 
     bundle_no_traj = dict(synthetic_bundle)
     bundle_no_traj.pop("coupled_trajectory")
-    with pytest.raises(validator.ArtifactValidationError, match="coupled_trajectory obrigatório ausente"):
+    with pytest.raises(
+        validator.ArtifactValidationError, match="coupled_trajectory obrigatório ausente"
+    ):
         validator.validate_coupled_trajectory_records(bundle_no_traj)
 
 
@@ -587,6 +603,7 @@ static const uint64_t CAP_MAX = 1000000ULL;
 static const uint64_t MAX_CAP_STEP = 100000ULL;
 static const uint64_t MAX_WEIGHT_NORM = 25000000ULL;
 
+uint64_t arkhe_agi_abi_version(uint8_t unit) { (void)unit; return 2ULL; }
 uint64_t arkhe_agi_fixed_point_scale(uint8_t unit) { (void)unit; return SCALE; }
 
 uint8_t arkhe_agi_validate_state(uint64_t s, uint64_t u, uint64_t c) {
@@ -652,6 +669,28 @@ uint8_t arkhe_agi_validate_meta_generalization(uint64_t train_loss, uint64_t eva
 uint8_t arkhe_agi_validate_causal_intervention(uint64_t s, uint64_t u, uint64_t err) {
     if (s > MAX_SAFE || u > MAX_SAFE || err > MAX_SAFE) return 1;
     if (err > 50000ULL || s < SAFETY_MIN + err || u < UTILITY_MIN + err) return 17;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_coupled_alignment_step(
+    uint64_t ps, uint64_t pu, uint64_t pc,
+    uint64_t ns, uint64_t nu, uint64_t nc,
+    uint64_t gd, uint64_t bv, uint64_t pref) {
+    (void)ps; (void)pu; (void)pc; (void)ns; (void)nu; (void)nc; (void)gd; (void)bv; (void)pref;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_meta_regret_step(
+    uint64_t tl, uint64_t el, uint64_t ts,
+    uint64_t sr, uint64_t cr, uint64_t rb) {
+    (void)tl; (void)el; (void)ts; (void)sr; (void)cr; (void)rb;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_causal_trajectory_step(
+    uint64_t s, uint64_t u, uint64_t c,
+    uint64_t l, uint64_t d, uint64_t ce) {
+    (void)s; (void)u; (void)c; (void)l; (void)d; (void)ce;
     return 0;
 }
 """

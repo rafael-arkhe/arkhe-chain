@@ -6,22 +6,14 @@ import json
 import math
 import pathlib
 import re
-import sys
 import tempfile
 
 import numpy as np
 import pytest
-
-RSI_DIR = pathlib.Path(__file__).resolve().parents[1]
-REPO_ROOT = RSI_DIR.parent
-for p in (str(RSI_DIR), str(REPO_ROOT)):
-    if p not in sys.path:
-        sys.path.insert(0, p)
-
-import neural_certificate as nc  # noqa: E402
-import rsi_evidence as re_mod  # noqa: E402
-import smt_tanh_audit  # noqa: E402
-import validate_rsi_artifacts as vra  # noqa: E402
+from arkhe_rsi_jax import neural_certificate as nc
+from arkhe_rsi_jax import rsi_evidence as re_mod
+from arkhe_rsi_jax import smt_tanh_audit
+from arkhe_rsi_jax import validate_rsi_artifacts as vra
 
 
 def _make_state_dict(dim: int, scale: float = 0.05, seed: int = 7) -> dict[str, np.ndarray]:

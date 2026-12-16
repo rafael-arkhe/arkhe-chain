@@ -4,20 +4,13 @@ from __future__ import annotations
 
 import copy
 import os
-import sys
 from pathlib import Path
 
 import jax.numpy as jnp
 import pytest
+from arkhe_rsi_jax import arkhe_chain_bridge, dream_rsi_benchmark
 
 pytestmark = pytest.mark.fast
-
-RSI_DIR = Path(__file__).resolve().parents[1]
-if str(RSI_DIR) not in sys.path:
-    sys.path.insert(0, str(RSI_DIR))
-
-import arkhe_chain_bridge  # noqa: E402
-import dream_rsi_benchmark  # noqa: E402
 
 
 def _find_arkhe_chain_dir() -> Path | None:

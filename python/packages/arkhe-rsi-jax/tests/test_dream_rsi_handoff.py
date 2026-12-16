@@ -7,21 +7,13 @@ import json
 import re
 import subprocess
 import sys
-from pathlib import Path
 
 import blake3
 import jax.numpy as jnp
 import pytest
+from arkhe_rsi_jax import arkhe_chain_handoff, dream_rsi_eval, rsi_evidence
 
 pytestmark = pytest.mark.fast
-
-RSI_DIR = Path(__file__).resolve().parents[1]
-if str(RSI_DIR) not in sys.path:
-    sys.path.insert(0, str(RSI_DIR))
-
-import arkhe_chain_handoff  # noqa: E402
-import dream_rsi_eval  # noqa: E402
-import rsi_evidence  # noqa: E402
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 TEST_PRIVKEY_HEX = "33" * 32
@@ -263,7 +255,8 @@ def test_dream_rsi_cli_end_to_end_and_validate(tmp_path):
 
     cmd = [
         sys.executable,
-        str(RSI_DIR / "dream_rsi_eval.py"),
+        "-m",
+        "arkhe_rsi_jax.dream_rsi_eval",
         "--seed",
         "42",
         "--dim",
@@ -289,10 +282,9 @@ def test_dream_rsi_cli_end_to_end_and_validate(tmp_path):
     assert handoff_path.exists()
     assert report_path.exists()
 
-    # Validação via CLI oficial python -m rsi_evidence validate
+    # Validação via CLI oficial python -m arkhe_rsi_jax.rsi_evidence validate
     val_res = subprocess.run(
-        [sys.executable, "-m", "rsi_evidence", "validate", str(ev_path)],
-        cwd=str(RSI_DIR),
+        [sys.executable, "-m", "arkhe_rsi_jax.rsi_evidence", "validate", str(ev_path)],
         capture_output=True,
         text=True,
         check=True,
@@ -317,7 +309,8 @@ def test_dream_rsi_cli_deterministic_replay_with_privkey_and_created_at(tmp_path
         rp_path = tmp_path / f"rp_{idx}.json"
         cmd = [
             sys.executable,
-            str(RSI_DIR / "dream_rsi_eval.py"),
+            "-m",
+            "arkhe_rsi_jax.dream_rsi_eval",
             "--seed",
             "77",
             "--dim",

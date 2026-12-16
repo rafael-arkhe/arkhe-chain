@@ -5,25 +5,22 @@ from __future__ import annotations
 import copy
 import json
 import os
-import sys
 from pathlib import Path
 
 import pytest
+from arkhe_rsi_jax import rsi_evidence
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import rsi_evidence
+def _find_fixture_path() -> Path:
+    rel = Path("p2p") / "tests" / "fixtures" / "rsi_step_delta_v3_3_sharp.json"
+    for parent in Path(__file__).resolve().parents:
+        candidate = parent / rel
+        if candidate.is_file():
+            return candidate
+    return Path(__file__).resolve().parents[1] / rel
 
-FIXTURE_PATH = (
-    Path(__file__).resolve().parents[1]
-    / ".."
-    / ".."
-    / "arkhe-chain"
-    / "p2p"
-    / "tests"
-    / "fixtures"
-    / "rsi_step_delta_v3_3_sharp.json"
-)
+
+FIXTURE_PATH = _find_fixture_path()
 TRUSTED_PUBKEY_HEX = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 EPHEMERAL_PRIVKEY = os.urandom(32)
 

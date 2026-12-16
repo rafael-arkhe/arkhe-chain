@@ -7,21 +7,21 @@ from pathlib import Path
 
 import jax.numpy as jnp
 import pytest
-from arkhe_chain_bridge import (
+from arkhe_rsi_jax.arkhe_chain_bridge import (
     STYLUS_FIXED_SCALE,
     build_stylus_gate_proposal,
     export_stylus_proposal_json,
     recompute_stylus_l2_delta_fp,
     verify_stylus_proposal_with_rust,
 )
-from jax import random
-from rsi_core import (
+from arkhe_rsi_jax.rsi_core import (
     EWCConfig,
     ReplayBufferConfig,
     RSIState,
     compute_diagonal_fisher,
     run_training_loop,
 )
+from jax import random
 
 STYLUS_CRATE_DIR = (
     Path(__file__).resolve().parents[3]
