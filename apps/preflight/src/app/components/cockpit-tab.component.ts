@@ -366,7 +366,7 @@ import {SampleScenario} from '../services/sample-ledgers';
             <span>Total de Verificações</span>
             <mat-icon class="text-cyan-400 text-sm" aria-hidden="true" svgIcon="fact_check"></mat-icon>
           </div>
-          <div class="text-2xl font-bold text-white">{{ filteredChecksCount() }}</div>
+          <div class="text-2xl font-bold text-white" data-testid="cockpit-total-checks">{{ totalChecksCount() }}</div>
           <div class="flex items-center gap-2 mt-2 text-[11px] text-slate-400 font-mono">
             <span class="text-emerald-400">✓ {{ passCount() }} pass</span>
             <span class="text-rose-400">✗ {{ failCount() }} fail</span>
@@ -575,7 +575,7 @@ export class CockpitTabComponent {
   readonly scenarios = input.required<readonly SampleScenario[]>();
   readonly selectedScenarioId = input.required<string>();
   readonly appVersion = input.required<string>();
-  readonly filteredChecksCount = input.required<number>();
+  readonly totalChecksCount = input.required<number>();
   readonly passCount = input.required<number>();
   readonly failCount = input.required<number>();
   readonly warnCount = input.required<number>();

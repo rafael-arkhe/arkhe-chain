@@ -310,6 +310,10 @@ export class SolanaWeb3Service {
     }));
   }
 
+  clearWalletError(): void {
+    this.walletState.update(s => ({ ...s, error: null }));
+  }
+
   async refreshBalance(): Promise<void> {
     const pub = this.walletState().publicKey;
     if (!pub) return;
@@ -459,6 +463,9 @@ export class SolanaWeb3Service {
 
     const initialResult: SolanaTxInspection = {
       signature: cleanSig,
+      signatureValid: true,
+      signatureByteLength: null,
+      signatureError: null,
       cluster: this.selectedCluster(),
       found: false,
       fetching: true,
@@ -541,6 +548,9 @@ export class SolanaWeb3Service {
 
       const report: SolanaTxInspection = {
         signature: cleanSig,
+        signatureValid: true,
+        signatureByteLength: 64,
+        signatureError: null,
         cluster: this.selectedCluster(),
         found: true,
         fetching: false,

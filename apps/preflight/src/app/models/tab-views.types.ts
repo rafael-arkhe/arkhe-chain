@@ -10,6 +10,13 @@ export interface LocalJumbfNotice {
   status: C2PAVerifiedStatus;
 }
 
+export type ToastSeverity = 'success' | 'info' | 'warning' | 'error';
+
+export interface ToastNotification {
+  message: string;
+  severity: ToastSeverity;
+}
+
 export interface IntakeMessage {
   id: string;
   level: 'info' | 'warning' | 'error';

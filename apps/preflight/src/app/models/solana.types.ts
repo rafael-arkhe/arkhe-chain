@@ -82,6 +82,9 @@ export interface SolanaParsedInstruction {
 
 export interface SolanaTxInspection {
   signature: string;
+  signatureValid: boolean;
+  signatureByteLength: number | null;
+  signatureError: string | null;
   cluster: SolanaCluster;
   found: boolean;
   fetching: boolean;
