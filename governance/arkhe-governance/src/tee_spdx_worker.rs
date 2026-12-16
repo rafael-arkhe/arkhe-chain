@@ -267,6 +267,7 @@ impl ConfigfsTsmTdxQuoteProvider {
 /// when compiled with the `tdx-hardware` feature. Fails closed whenever
 /// hardware attestation is unavailable or returns an empty/invalid quote.
 #[derive(Debug, Clone)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct LinuxTdxQuoteProvider {
     tsm_report_dir: PathBuf,
     tdx_guest_device: PathBuf,
