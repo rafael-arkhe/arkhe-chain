@@ -83,9 +83,11 @@ contract DualFactorBn254TeeTest is Test {
     bytes32 private constant UNPINNED_MR_ENCLAVE = bytes32(uint256(0xcccc));
     bytes32 private constant TCB_UP_TO_DATE = keccak256("UpToDate");
     bytes32 private constant TCB_REVOKED = keccak256("Revoked");
+    bytes private constant DEFAULT_DCAP_QUOTE = hex"03000200000000000102030405060708";
 
     Groth16Verifier private zkVerifier;
     WavsSgxTeeVerifier private teeVerifier;
+    MockDcapQuoteVerifier private defaultDcapVerifier;
     ArkheValidityBridge private bridge;
 
     SafetyPlaneStub private safetyPlane;
@@ -109,6 +111,8 @@ contract DualFactorBn254TeeTest is Test {
         _configureDeterministicVk();
 
         teeVerifier = new WavsSgxTeeVerifier(address(this), 3600);
+        defaultDcapVerifier = new MockDcapQuoteVerifier(true, TCB_UP_TO_DATE);
+        teeVerifier.setDcapQuoteVerifier(address(defaultDcapVerifier), true);
         teeVerifier.setQuorumThreshold(2);
         teeVerifier.setPinnedMeasurement(PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, true);
         teeVerifier.setWavsSigner(wavs1, true);
@@ -230,8 +234,9 @@ contract DualFactorBn254TeeTest is Test {
     ) internal view returns (bytes memory) {
         bytes32 rdHead = keccak256(abi.encodePacked("ARKHE-TEE", digest));
         bytes memory reportData = abi.encodePacked(rdHead, bytes32(0));
-        return
-            _makeTeeAttestationCustom(digest, reportData, mrEnclave, mrSigner, fetchedAt, tcbStatusHash, pk1, pk2, "");
+        return _makeTeeAttestationCustom(
+            digest, reportData, mrEnclave, mrSigner, fetchedAt, tcbStatusHash, pk1, pk2, DEFAULT_DCAP_QUOTE
+        );
     }
 
     function _makeTeeAttestationCustom(
@@ -702,11 +707,11 @@ contract DualFactorBn254TeeTest is Test {
     /// 6. ActionGate e ArkheValidityBridge rejeitam reportData não vinculado ao digest,
     ///    status TCB não permitido e citações Intel DCAP ausentes/inválidas/revertentes.
     function test_action_gate_rejects_unbound_report_data_and_invalid_dcap_quote() public {
-        // Estado padrão: reportData vinculado ao digest por padrão; DCAP opcional até ser exigido.
+        // Estado padrão: reportData vinculado ao digest e DCAP obrigatório por padrão (fail-closed).
         assertTrue(teeVerifier.enforceKeccakReportData());
-        assertFalse(teeVerifier.requireDcapQuote());
+        assertTrue(teeVerifier.requireDcapQuote());
 
-        // Setters sob onlyGovernance rejeitam chamadores não autorizados e tcbStatusHash nulo.
+        // Setters sob onlyGovernance rejeitam chamadores não autorizados, tcbStatusHash nulo e address(0) obrigatório.
         vm.startPrank(agentSigner);
         vm.expectRevert(WavsSgxTeeVerifier.Unauthorized.selector);
         teeVerifier.setEnforceKeccakReportData(false);
@@ -718,6 +723,8 @@ contract DualFactorBn254TeeTest is Test {
 
         vm.expectRevert(WavsSgxTeeVerifier.InvalidTcbStatus.selector);
         teeVerifier.setAllowedTcbStatus(bytes32(0), true);
+        vm.expectRevert(WavsSgxTeeVerifier.ZeroAddress.selector);
+        teeVerifier.setDcapQuoteVerifier(address(0), true);
 
         bytes32 signerKey =
             keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(agentSigner)));
@@ -793,7 +800,15 @@ contract DualFactorBn254TeeTest is Test {
         );
         _settleBridgeWithTee(blockNum, stateRoot, disallowedTcbBridgeTee, true);
 
-        // 3. Verificação DCAP obrigatória: address(0) falha fechado.
+        // 3. Verificação DCAP obrigatória: verificador recém-implantado com address(0) falha fechado.
+        WavsSgxTeeVerifier unconfiguredDcapTee = new WavsSgxTeeVerifier(address(this), 3600);
+        unconfiguredDcapTee.setQuorumThreshold(2);
+        unconfiguredDcapTee.setPinnedMeasurement(PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, true);
+        unconfiguredDcapTee.setWavsSigner(wavs1, true);
+        unconfiguredDcapTee.setWavsSigner(wavs2, true);
+        assertTrue(unconfiguredDcapTee.requireDcapQuote());
+        assertEq(unconfiguredDcapTee.dcapQuoteVerifier(), address(0));
+
         bytes memory sampleQuote = hex"0102030405060708";
         bytes memory gateQuoteTee = _makeTeeAttestationCustom(
             msgHash,
@@ -818,12 +833,16 @@ contract DualFactorBn254TeeTest is Test {
             sampleQuote
         );
 
-        teeVerifier.setDcapQuoteVerifier(address(0), true);
+        gate.setDualFactorVerifiers(address(zkVerifier), address(unconfiguredDcapTee));
+        bridge.setTeeVerifier(address(unconfiguredDcapTee));
         ActionGate.GateResult memory zeroVerifierRes = _execHighValueActionWithTee(1, gateQuoteTee);
         assertFalse(zeroVerifierRes.approved);
         assertEq(zeroVerifierRes.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
 
         _settleBridgeWithTee(blockNum, stateRoot, bridgeQuoteTee, true);
+
+        gate.setDualFactorVerifiers(address(zkVerifier), address(teeVerifier));
+        bridge.setTeeVerifier(address(teeVerifier));
 
         // 4. Verificador DCAP configurado: rawDcapQuote vazio falha fechado.
         MockDcapQuoteVerifier mockDcap = new MockDcapQuoteVerifier(true, TCB_UP_TO_DATE);
@@ -831,15 +850,31 @@ contract DualFactorBn254TeeTest is Test {
 
         ActionGate.GateResult memory emptyQuoteRes = _execHighValueActionWithTee(
             1,
-            _makeTeeAttestation(
-                msgHash, PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, fetchedAt, TCB_UP_TO_DATE, WAVS_PK_1, WAVS_PK_2
+            _makeTeeAttestationCustom(
+                msgHash,
+                abi.encodePacked(keccak256(abi.encodePacked("ARKHE-TEE", msgHash)), bytes32(0)),
+                PINNED_MR_ENCLAVE,
+                PINNED_MR_SIGNER,
+                fetchedAt,
+                TCB_UP_TO_DATE,
+                WAVS_PK_1,
+                WAVS_PK_2,
+                ""
             )
         );
         assertFalse(emptyQuoteRes.approved);
         assertEq(emptyQuoteRes.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
 
-        bytes memory emptyQuoteBridgeTee = _makeTeeAttestation(
-            settlementDigest, PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, fetchedAt, TCB_UP_TO_DATE, WAVS_PK_1, WAVS_PK_2
+        bytes memory emptyQuoteBridgeTee = _makeTeeAttestationCustom(
+            settlementDigest,
+            abi.encodePacked(keccak256(abi.encodePacked("ARKHE-TEE", settlementDigest)), bytes32(0)),
+            PINNED_MR_ENCLAVE,
+            PINNED_MR_SIGNER,
+            fetchedAt,
+            TCB_UP_TO_DATE,
+            WAVS_PK_1,
+            WAVS_PK_2,
+            ""
         );
         _settleBridgeWithTee(blockNum, stateRoot, emptyQuoteBridgeTee, true);
 
@@ -888,7 +923,8 @@ contract DualFactorBn254TeeTest is Test {
         registry.registerProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, true);
         registry.setModelWithScheme(MODEL_ID_V2, address(mockModel), ReasonCodes.PROOF_SCHEME_BN254_GROTH16);
         WavsSgxTeeVerifier structTeeVerifier = new WavsSgxTeeVerifier(address(this), 3600);
-        structTeeVerifier.setPinnedMeasurement(PINNED_MR_ENCLAVE, true);
+        structTeeVerifier.setDcapQuoteVerifier(address(defaultDcapVerifier), true);
+        structTeeVerifier.setPinnedMeasurement(PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, true);
         structTeeVerifier.setAuthorizedAttestor(wavs1, true);
         gate.setProofSchemeRouter(router);
         gate.setTeeAttestationVerifier(structTeeVerifier);
@@ -949,9 +985,19 @@ contract DualFactorBn254TeeTest is Test {
             bytes32 reportData2 = structTeeVerifier.computeReportDataDigest(
                 ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgHash2, keccak256(proofEnvelope2)
             );
-            bytes32 attestDigest2 = structTeeVerifier.computeAttestationDigest(PINNED_MR_ENCLAVE, reportData2, t0);
+            bytes32 attestDigest2 = structTeeVerifier.computeCoAttestationDigestV2(
+                PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, reportData2, t0, TCB_UP_TO_DATE
+            );
             (uint8 tv2, bytes32 tr2, bytes32 ts2) = vm.sign(WAVS_PK_1, attestDigest2);
-            bytes memory teeStruct2 = abi.encode(PINNED_MR_ENCLAVE, reportData2, t0, abi.encodePacked(tr2, ts2, tv2));
+            bytes memory teeStruct2 = abi.encode(
+                PINNED_MR_ENCLAVE,
+                PINNED_MR_SIGNER,
+                reportData2,
+                t0,
+                TCB_UP_TO_DATE,
+                abi.encodePacked(tr2, ts2, tv2),
+                DEFAULT_DCAP_QUOTE
+            );
 
             req2.proofEnvelope = proofEnvelope2;
             req2.proofPublicInputs = proofInputs2;
@@ -1019,9 +1065,19 @@ contract DualFactorBn254TeeTest is Test {
             bytes32 reportData4 = structTeeVerifier.computeReportDataDigest(
                 ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgHash4, keccak256(proofEnvelope4)
             );
-            bytes32 attestDigest4 = structTeeVerifier.computeAttestationDigest(PINNED_MR_ENCLAVE, reportData4, t6);
+            bytes32 attestDigest4 = structTeeVerifier.computeCoAttestationDigestV2(
+                PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, reportData4, t6, TCB_UP_TO_DATE
+            );
             (uint8 tv4, bytes32 tr4, bytes32 ts4) = vm.sign(WAVS_PK_1, attestDigest4);
-            bytes memory teeStruct4 = abi.encode(PINNED_MR_ENCLAVE, reportData4, t6, abi.encodePacked(tr4, ts4, tv4));
+            bytes memory teeStruct4 = abi.encode(
+                PINNED_MR_ENCLAVE,
+                PINNED_MR_SIGNER,
+                reportData4,
+                t6,
+                TCB_UP_TO_DATE,
+                abi.encodePacked(tr4, ts4, tv4),
+                DEFAULT_DCAP_QUOTE
+            );
 
             req4.proofEnvelope = proofEnvelope4;
             req4.proofPublicInputs = proofInputs4;
@@ -1279,7 +1335,8 @@ contract DualFactorBn254TeeTest is Test {
         SeamFixture memory fx = _setupDcapSeamFixture();
         bytes memory sampleQuote = hex"03000200000000000102030405060708";
 
-        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        // 0 chamadas em todos os casos rejeitados + exatamente 2 chamadas nos casos válidos finais (hvOk + v2Ok).
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 2);
 
         // 1. dcapQuoteVerifier == address(0) falha fechado nos 3 consumidores.
         _assertAllThreeConsumersRejectTee(fx, TCB_UP_TO_DATE, sampleQuote);

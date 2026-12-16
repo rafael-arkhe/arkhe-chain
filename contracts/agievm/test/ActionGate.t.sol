@@ -835,7 +835,8 @@ contract ActionGateTest is Test {
             )
         });
 
-        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        // 0 chamadas nos 6 casos rejeitados + exatamente 1 chamada no caso válido final.
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
 
         // 1. Verificador DCAP = address(0) (padrão pós-deploy) falha fechado.
         ActionGate.GateResult memory resZero = gate.executeHighValueAction(hvReq);
