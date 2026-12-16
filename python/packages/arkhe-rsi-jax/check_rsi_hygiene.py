@@ -7,7 +7,10 @@ order_trend.txt) ou diretorios de saida (results/, results3/) nao sejam
 rastreados no Git sem isencao explicita.
 
 Uso:
-  python check_rsi_hygiene.py [--repo-root PATH] [--exemptions FILE]
+  python check_rsi_hygiene.py [--repo-root PATH] [--prefix PREFIX] [--exemptions FILE]
+
+Contrato fail-closed: se nenhum arquivo rastreado corresponder ao prefixo alvo,
+o verificador deve falhar com codigo de saida 1.
 """
 
 from __future__ import annotations
@@ -18,8 +21,8 @@ import sys
 from collections.abc import Iterable, Sequence
 from pathlib import Path, PurePosixPath
 
-DEFAULT_TARGET_PREFIX = "arkhe-rsi-jax"
-DEFAULT_EXEMPTIONS_REL = "arkhe-rsi-jax/.rsi-artifact-exemptions.txt"
+DEFAULT_TARGET_PREFIX = "python/packages/arkhe-rsi-jax"
+DEFAULT_EXEMPTIONS_REL = "python/packages/arkhe-rsi-jax/.rsi-artifact-exemptions.txt"
 
 FORBIDDEN_SUFFIXES = (".npz", ".png")
 FORBIDDEN_BASENAMES = frozenset({"stress_results.txt", "order_trend.txt"})
@@ -50,13 +53,19 @@ def list_tracked_files(repo_root: Path, prefix: str = DEFAULT_TARGET_PREFIX) -> 
     return [line.strip() for line in res.stdout.splitlines() if line.strip()]
 
 
-def classify_violation(rel_path: str, prefix: str = DEFAULT_TARGET_PREFIX) -> str | None:
-    """Retorna motivo da violacao se ``rel_path`` for um artefato proibido, ou None."""
+def classify_violation(
+    rel_path: str,
+    prefix: str = DEFAULT_TARGET_PREFIX,
+) -> str | None:
+    """Retorna motivo da violacao se ``rel_path`` sob o prefixo multi-segmento ``prefix`` for um artefato proibido, ou None."""
     posix = PurePosixPath(rel_path)
     parts = posix.parts
-    if not parts or parts[0] != prefix:
+    prefix_parts = PurePosixPath(prefix).parts
+    if not parts or not prefix_parts or len(parts) <= len(prefix_parts):
         return None
-    sub_parts = parts[1:]
+    if parts[: len(prefix_parts)] != prefix_parts:
+        return None
+    sub_parts = parts[len(prefix_parts) :]
     if not sub_parts:
         return None
 
@@ -67,7 +76,8 @@ def classify_violation(rel_path: str, prefix: str = DEFAULT_TARGET_PREFIX) -> st
         return f"artefato binario/imagem gerado nao permitido no Git ({posix.suffix})"
 
     if sub_parts[0] in FORBIDDEN_DIRS:
-        return f"arquivo dentro do diretorio de saida gerado '{prefix}/{sub_parts[0]}/'"
+        norm_prefix = PurePosixPath(prefix).as_posix()
+        return f"arquivo dentro do diretorio de saida gerado '{norm_prefix}/{sub_parts[0]}/'"
 
     if name in FORBIDDEN_BASENAMES:
         return f"relatorio de benchmark gerado nao permitido no Git ({name})"
@@ -103,8 +113,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--repo-root",
         type=Path,
-        default=Path(__file__).resolve().parents[1],
+        default=Path(__file__).resolve().parents[3],
         help="Diretorio raiz do repositorio Git (default: raiz do repo).",
+    )
+    parser.add_argument(
+        "--prefix",
+        type=str,
+        default=DEFAULT_TARGET_PREFIX,
+        help=f"Prefixo relativo no repositorio Git a inspecionar (default: {DEFAULT_TARGET_PREFIX}).",
     )
     parser.add_argument(
         "--exemptions",
@@ -118,6 +134,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     repo_root = args.repo_root.resolve()
+    prefix = PurePosixPath(args.prefix).as_posix()
     exemptions_path = (
         args.exemptions.resolve()
         if args.exemptions is not None
@@ -125,8 +142,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     exemptions = load_exemptions(exemptions_path)
-    tracked = list_tracked_files(repo_root, prefix=DEFAULT_TARGET_PREFIX)
-    violations = find_violations(tracked, exemptions=exemptions, prefix=DEFAULT_TARGET_PREFIX)
+    tracked = list_tracked_files(repo_root, prefix=prefix)
+    if not tracked:
+        print(
+            "::error::arkhe-rsi-jax hygiene FALHOU (fail-closed): "
+            f"0 arquivos rastreados sob '{prefix}' em '{repo_root}'.",
+            file=sys.stderr,
+        )
+        return 1
+
+    violations = find_violations(tracked, exemptions=exemptions, prefix=prefix)
 
     if violations:
         print(
@@ -137,7 +162,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"  - {path}: {reason}", file=sys.stderr)
         print(
             "Remova os arquivos com 'git rm' e publique artefatos verificados via CI "
-            "(.github/workflows/arkhe-rsi-jax-ci.yml).",
+            "(.github/workflows/python-monorepo-ci.yml).",
             file=sys.stderr,
         )
         return 1

@@ -518,6 +518,7 @@ fn summarize_preemption(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_rt_loop<T: DaemonTransportOps>(
     mut bridge: SafetyMcuEtherCatBridge<T>,
     cmd_rx: Receiver<ControlCommand>,

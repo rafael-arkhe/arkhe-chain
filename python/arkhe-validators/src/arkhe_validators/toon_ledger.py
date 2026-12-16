@@ -14,7 +14,7 @@ import json
 import os
 import time
 
-import governance_validators
+from . import governance_validators
 
 
 def sha256text(s: str) -> str:

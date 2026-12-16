@@ -645,6 +645,25 @@ impl BarrierSupervisor {
         }
     }
 
+    /// Retorna o estágio atual do watchdog hierárquico.
+    pub fn watchdog_stage(&self) -> WatchdogEscalationStage {
+        self.watchdog_stage
+    }
+
+    /// Atualiza o estágio do watchdog hierárquico (monotonicamente até reset explícito de heartbeat).
+    pub fn update_watchdog_stage(&mut self, stage: WatchdogEscalationStage) {
+        if stage > self.watchdog_stage {
+            self.watchdog_stage = stage;
+        }
+    }
+
+    /// Restaura o watchdog para `Nominal` quando um heartbeat válido é recebido antes de `DeEnergized`.
+    pub fn reset_watchdog_stage(&mut self) {
+        if self.watchdog_stage != WatchdogEscalationStage::DeEnergized {
+            self.watchdog_stage = WatchdogEscalationStage::Nominal;
+        }
+    }
+
     /// Valida o último quadro FSoE do Safety PLC via `SafetyLayer::verify` antes de liberar atuação.
     pub fn verify_fsoe_actuation(&self, now_us: u64) -> Result<SafetyAdmitReceipt, BarrierError> {
         let frame = self

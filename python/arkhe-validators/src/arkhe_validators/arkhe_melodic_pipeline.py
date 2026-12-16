@@ -38,7 +38,7 @@ import sqlite3
 import sys
 import time
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -150,7 +150,7 @@ class ContentCache:
     def set(self, key: str, value: dict):
         self.conn.execute(
             "INSERT OR REPLACE INTO cache (key, value, created_at) VALUES (?, ?, ?)",
-            (key, canonical(value), datetime.now(timezone.utc).isoformat()),
+            (key, canonical(value), datetime.now(UTC).isoformat()),
         )
         self.conn.commit()
 
@@ -932,7 +932,7 @@ def build_manifest(
     Inclui SHA-256 dos áudios.
     """
     return {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": datetime.now(UTC).isoformat(),
         "targets": targets,
         "config": {
             k: v
@@ -1034,7 +1034,7 @@ def main():
 
         # Correção v10: sem ciclo; hashes de custódia
         report = {
-            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "generated_at": datetime.now(UTC).isoformat(),
             "target_a": {
                 "title": args.title_a,
                 "artist": args.artist_a,

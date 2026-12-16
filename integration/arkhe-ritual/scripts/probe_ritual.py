@@ -3,7 +3,7 @@
 import argparse
 import json
 import urllib.request
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 
@@ -72,7 +72,7 @@ def main():
     altered = bytes([message[0] ^ 1]) + message[1:]
     invalid_accepted = verify(altered)
     report = {
-        "observed_at_utc": datetime.now(timezone.utc).isoformat(),
+        "observed_at_utc": datetime.now(UTC).isoformat(),
         "rpc": args.rpc,
         "chain_id": chain,
         "genesis_hash": genesis,

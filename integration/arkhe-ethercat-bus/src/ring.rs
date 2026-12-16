@@ -27,13 +27,13 @@ use thiserror::Error;
 /// Modo de transporte ativo no mestre EtherCAT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransportMode {
-    /// Hardware real via `ethercrab` sobre duas interfaces Ethernet Linux em anel redundante.
+    /// Hardware real via `ethercrab` sobre quatro interfaces Ethernet Linux em dois anéis redundantes.
     EtherCrabHardware,
-    /// Simulação determinística em memória (requer opt-in explícito `--simulate`).
+    /// Simulação determinística em memória (requer opt-in explícito `--simulate` + `dev-sim`).
     InMemorySimulation,
 }
 
-/// Erros de inicialização ou operação do transporte real `EtherCrabRedundantRing`.
+/// Erros de inicialização ou operação do transporte real EtherCrab.
 #[derive(Debug, Error)]
 pub enum EtherCrabTransportError {
     #[error("interface de rede inválida: {0}")]
@@ -283,7 +283,7 @@ impl EtherCrabHardwareConfig {
             state_transition: Duration::from_secs(5),
             pdu: Duration::from_micros(self.pdu_timeout_us),
             eeprom: Duration::from_millis(10),
-            wait_loop_delay: Duration::from_micros(50),
+            wait_loop_delay: Duration::from_micros(20),
             mailbox_echo: Duration::from_millis(100),
             mailbox_response: Duration::from_millis(1_000),
         }
@@ -1520,8 +1520,8 @@ impl RedundantRingTransport for InMemoryRedundantRing {
             };
         }
 
-        let spec = *self.actuator_map.spec(request.address.joint);
-        let drive = &mut self.drives[idx];
+        let spec = *self.actuator_map.spec(joint);
+        let drive = &mut self.drives[joint.index()];
         let key = (request.address.index, request.address.subindex);
 
         let result = match (&request.operation, key) {
