@@ -1,10 +1,18 @@
 //! SDK cliente compartilhado e contratos tipados para o `arkhe-runtime`.
 //!
-//! Centraliza os DTOs canônicos (`ProposedWork`, `WorkIntent`, `TelemetryInput`,
+//! Centraliza os DTOs canônicos (`ProposedWork`, `SimpleWorkRequest`,
+//! `CognitionHandoffEnvelope`, `WorkIntent`, `TelemetryInput`,
 //! `SignedHostTelemetryBundle`, `AgiPipelineReceiptBundle`, `WorkExecutionResponse`)
 //! e o cliente assíncrono `ArkheRuntimeClient` para `/v1/work`,
-//! `/v1/evidence/{digest}` e `/v1/objects/{kind}/{digest}`, evitando drift de
-//! contrato entre `arkhe-chain`, `arkhe-os` e `arkhe-solana`.
+//! `/v1/work/simple`, `/v1/cognition/handoff`, `/v1/evidence/{digest}` e
+//! `/v1/objects/{kind}/{digest}`, evitando drift de contrato entre `arkhe-chain`,
+//! `arkhe-os`, `arkhe-solana`, `quadratic-agi` e `arkhe`.
+//!
+//! # Isolamento de rede para token estático
+//!
+//! O uso de token Bearer estático compartilhado (`ARKHE_API_TOKEN`) exige
+//! isolamento em rede privada (VPC/mesh interno ou loopback) até a adoção
+//! futura de tokens delegados de curta duração ou mTLS ponta a ponta.
 
 #![deny(unsafe_code)]
 
@@ -219,6 +227,145 @@ pub struct WorkExecutionResponse {
     pub receipt_bundle: Option<AgiPipelineReceiptBundle>,
 }
 
+/// Payload simplificado aceito por `POST /v1/work/simple` no `arkhe-runtime`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SimpleWorkRequest {
+    pub prompt: String,
+    pub capability: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_anchor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<TelemetryInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_attestation: Option<SignedHostTelemetryBundle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_record: Option<WorkerExecutionRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_decision: Option<ReviewDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_review: Option<HumanReviewEvidence>,
+}
+
+impl SimpleWorkRequest {
+    /// Cria uma requisição simplificada de trabalho para `POST /v1/work/simple`.
+    #[must_use]
+    pub fn new(prompt: impl Into<String>, capability: impl Into<String>) -> Self {
+        Self {
+            prompt: prompt.into(),
+            capability: capability.into(),
+            requested_by: None,
+            trust_anchor: None,
+            telemetry: None,
+            telemetry_attestation: None,
+            worker_record: None,
+            review_decision: None,
+            human_review: None,
+        }
+    }
+
+    /// Define o ator (`requested_by`) validado contra `ARKHE_ALLOWED_ACTORS`.
+    #[must_use]
+    pub fn with_requested_by(mut self, actor: impl Into<String>) -> Self {
+        let trimmed = actor.into().trim().to_string();
+        self.requested_by = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    /// Define a âncora de confiança opcional da requisição.
+    #[must_use]
+    pub fn with_trust_anchor(mut self, trust_anchor: Option<String>) -> Self {
+        self.trust_anchor = trust_anchor
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
+    }
+
+    /// Define a telemetria opcional enviada ao motor cognitivo.
+    #[must_use]
+    pub fn with_telemetry(mut self, telemetry: TelemetryInput) -> Self {
+        self.telemetry = Some(telemetry);
+        self
+    }
+}
+
+/// Resposta tipada retornada por `POST /v1/work/simple` no `arkhe-runtime`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimpleWorkResponse {
+    pub record_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal_verdict: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_receipt_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<usize>,
+}
+
+/// Registro de execução cognitiva aceito por `POST /v1/cognition/handoff`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CognitionHandoffRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classification: Option<ClassificationBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<CognitiveOperation>,
+    pub module_id: String,
+    pub module_version: String,
+    pub input_digest: String,
+    pub output_digest: String,
+    pub evidence_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence_bps: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncertainty_note: Option<String>,
+    pub execution_id: String,
+}
+
+/// Envelope de handoff cognitivo aceito por `POST /v1/cognition/handoff`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CognitionHandoffEnvelope {
+    pub worker_record: CognitionHandoffRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_attestation: Option<SignedHostTelemetryBundle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_decision: Option<ReviewDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_review: Option<HumanReviewEvidence>,
+}
+
+/// Resposta tipada retornada por `POST /v1/cognition/handoff` no `arkhe-runtime`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CognitionHandoffResponse {
+    pub status: String,
+    pub record_hash: String,
+    pub worker_digest: String,
+    pub execution_id: String,
+    pub intent_digest: String,
+    #[serde(default)]
+    pub causal_envelopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal_verdict: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal_verdict_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_hash: Option<String>,
+}
+
 /// Erros retornados pelo `ArkheRuntimeClient`.
 #[derive(Debug, Error)]
 pub enum RuntimeClientError {
@@ -325,6 +472,60 @@ impl ArkheRuntimeClient {
             });
         }
         resp.json::<WorkExecutionResponse>()
+            .await
+            .map_err(|e| RuntimeClientError::InvalidResponse(e.to_string()))
+    }
+
+    /// Submete um `SimpleWorkRequest` ao adaptador de borda `POST /v1/work/simple`.
+    pub async fn submit_simple_work(
+        &self,
+        req: &SimpleWorkRequest,
+    ) -> Result<SimpleWorkResponse, RuntimeClientError> {
+        let url = format!("{}/v1/work/simple", self.base_url);
+        let resp = self
+            .apply_auth(self.http.post(&url).json(req))
+            .send()
+            .await
+            .map_err(|source| RuntimeClientError::Transport {
+                url: url.clone(),
+                source,
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(RuntimeClientError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        resp.json::<SimpleWorkResponse>()
+            .await
+            .map_err(|e| RuntimeClientError::InvalidResponse(e.to_string()))
+    }
+
+    /// Envia um `CognitionHandoffEnvelope` ao endpoint `POST /v1/cognition/handoff`.
+    pub async fn submit_cognition_handoff(
+        &self,
+        envelope: &CognitionHandoffEnvelope,
+    ) -> Result<CognitionHandoffResponse, RuntimeClientError> {
+        let url = format!("{}/v1/cognition/handoff", self.base_url);
+        let resp = self
+            .apply_auth(self.http.post(&url).json(envelope))
+            .send()
+            .await
+            .map_err(|source| RuntimeClientError::Transport {
+                url: url.clone(),
+                source,
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(RuntimeClientError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        resp.json::<CognitionHandoffResponse>()
             .await
             .map_err(|e| RuntimeClientError::InvalidResponse(e.to_string()))
     }
@@ -525,6 +726,109 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(obj_bytes, b"canonical:WorkIntent");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn client_calls_simple_work_and_cognition_handoff_with_static_bearer() {
+        let expected_hash = Digest32::blake3(b"test", b"simple-work").to_hex();
+        let expected_hash_simple = expected_hash.clone();
+        let expected_hash_handoff = expected_hash.clone();
+
+        let app = Router::new()
+            .route(
+                "/v1/work/simple",
+                post(
+                    move |headers: HeaderMap, Json(req): Json<SimpleWorkRequest>| {
+                        let hash = expected_hash_simple.clone();
+                        async move {
+                            assert_eq!(
+                                headers.get("authorization").and_then(|v| v.to_str().ok()),
+                                Some("Bearer static-edge-token")
+                            );
+                            assert_eq!(req.requested_by.as_deref(), Some("arkhe-cli-tui"));
+                            assert_eq!(req.prompt, "verificar postura do nó");
+                            Json(SimpleWorkResponse {
+                                record_hash: hash,
+                                intent_digest: Some("1".repeat(64)),
+                                worker_digest: Some("2".repeat(64)),
+                                formal_verdict: Some("OK".into()),
+                                execution_receipt_digest: Some("3".repeat(64)),
+                                output: Some("OK".into()),
+                                model_id: Some("arkhe-runtime".into()),
+                                cost: Some(0.0),
+                                input_tokens: Some(6),
+                                output_tokens: Some(0),
+                            })
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/v1/cognition/handoff",
+                post(
+                    move |headers: HeaderMap, Json(env): Json<CognitionHandoffEnvelope>| {
+                        let hash = expected_hash_handoff.clone();
+                        async move {
+                            assert_eq!(
+                                headers.get("authorization").and_then(|v| v.to_str().ok()),
+                                Some("Bearer static-edge-token")
+                            );
+                            assert_eq!(env.worker_record.module_id, "quadratic-agi");
+                            assert_eq!(env.worker_record.evidence_refs.len(), 2);
+                            Json(CognitionHandoffResponse {
+                                status: "admitted".into(),
+                                record_hash: hash.clone(),
+                                worker_digest: hash.clone(),
+                                execution_id: env.worker_record.execution_id,
+                                intent_digest: "4".repeat(64),
+                                causal_envelopes: vec![hash],
+                                formal_verdict: Some("OK".into()),
+                                formal_verdict_hash: None,
+                                authorization_hash: None,
+                            })
+                        }
+                    },
+                ),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client =
+            ArkheRuntimeClient::new(format!("http://{addr}"), Some("static-edge-token".into()))
+                .unwrap();
+
+        let simple_req = SimpleWorkRequest::new("verificar postura do nó", "simulate")
+            .with_requested_by("arkhe-cli-tui");
+        let simple_res = client.submit_simple_work(&simple_req).await.unwrap();
+        assert_eq!(simple_res.record_hash, expected_hash);
+        assert_eq!(simple_res.formal_verdict.as_deref(), Some("OK"));
+
+        let handoff_env = CognitionHandoffEnvelope {
+            worker_record: CognitionHandoffRecord {
+                classification: None,
+                operation: Some(CognitiveOperation::Analyze),
+                module_id: "quadratic-agi".into(),
+                module_version: "0.1.0".into(),
+                input_digest: "a".repeat(64),
+                output_digest: "b".repeat(64),
+                evidence_refs: vec!["c".repeat(64), "d".repeat(64)],
+                confidence_bps: Some(9500),
+                uncertainty_note: None,
+                execution_id: "exec-handoff-1".into(),
+            },
+            telemetry_attestation: None,
+            review_decision: None,
+            human_review: None,
+        };
+        let handoff_res = client.submit_cognition_handoff(&handoff_env).await.unwrap();
+        assert_eq!(handoff_res.status, "admitted");
+        assert_eq!(handoff_res.execution_id, "exec-handoff-1");
 
         server.abort();
     }
