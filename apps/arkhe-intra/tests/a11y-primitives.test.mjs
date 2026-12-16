@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -121,4 +121,80 @@ test('Arkhe-Intra adopts Radix UI Tabs in credenciais and Radix UI Dialog in She
   assert.ok(shell.includes("window.matchMedia('(max-width: 1000px)')"), 'Shell must gate mobile drawer on <=1000px media query');
   assert.ok(shell.includes('<Dialog.Content'), 'Shell must render mobile #primary-sidebar inside Dialog.Content');
   assert.ok(shell.includes('<aside id="primary-sidebar"'), 'Shell must keep static <aside> on desktop viewports');
+});
+
+function collectTsxFiles(dir) {
+  const results = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === 'node_modules' || entry.name === '.next') continue;
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectTsxFiles(fullPath));
+    } else if (entry.name.endsWith('.tsx')) {
+      results.push(fullPath);
+    }
+  }
+  return results;
+}
+
+function stripComments(source) {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:\\])\/\/.*$/gm, '$1');
+}
+
+test('PasswordField and SearchFilterField primitives are exported from ui.tsx and enforce WCAG 2.2 markup', () => {
+  const intraUi = readFileSync(join(root, 'components/ui.tsx'), 'utf8');
+  assert.match(intraUi, /export\s*\{\s*PasswordField\s*\}\s*from\s*'\.\/password-field'/);
+  assert.match(intraUi, /export\s+type\s*\{\s*PasswordFieldProps\s*\}\s*from\s*'\.\/password-field'/);
+  assert.match(intraUi, /export\s*\{\s*SearchFilterField\s*\}\s*from\s*'\.\/search-filter-field'/);
+  assert.match(intraUi, /export\s+type\s*\{\s*SearchFilterFieldProps\s*\}\s*from\s*'\.\/search-filter-field'/);
+
+  const passwordField = readFileSync(join(root, 'components/password-field.tsx'), 'utf8');
+  assert.ok(passwordField.includes('password-field-group'), 'PasswordField must render .password-field-group wrapper');
+  assert.ok(passwordField.includes('<label htmlFor={id}>{label}</label>'), 'PasswordField must render explicit sibling <label htmlFor={id}>');
+  assert.ok(passwordField.includes('<div className="password-field">'), 'PasswordField must render sibling .password-field container');
+  assert.ok(passwordField.includes('aria-pressed={visible}'), 'PasswordField toggle must expose aria-pressed');
+  assert.ok(passwordField.includes('<EyeOff size={iconSize} aria-hidden="true" />'), 'EyeOff icon must be aria-hidden');
+  assert.ok(passwordField.includes('<Eye size={iconSize} aria-hidden="true" />'), 'Eye icon must be aria-hidden');
+
+  const searchFilter = stripComments(readFileSync(join(root, 'components/search-filter-field.tsx'), 'utf8'));
+  assert.equal(searchFilter.includes('<label'), false, 'SearchFilterField must not wrap controls in <label>');
+  assert.ok(searchFilter.includes('<Search size={searchIconSize} aria-hidden="true" />'), 'Search icon must be aria-hidden');
+  assert.ok(searchFilter.includes('<X size={clearIconSize} aria-hidden="true" />'), 'Clear icon must be aria-hidden');
+  assert.ok(searchFilter.includes('aria-label={ariaLabel}'), 'SearchFilterField input must declare explicit aria-label');
+  assert.ok(searchFilter.includes('className="clear-filter"'), 'SearchFilterField must render .clear-filter button');
+  assert.ok(searchFilter.includes('inputRef.current?.focus()'), 'SearchFilterField must restore focus to input when cleared');
+
+  const credentialsCss = readFileSync(join(root, 'app/credentials.css'), 'utf8');
+  assert.ok(credentialsCss.includes('.password-field-group'), 'credentials.css must style .password-field-group spacing');
+});
+
+test('No <label> in apps/arkhe-intra/**/*.tsx nests <button> or <div> and all four views adopt shared primitives', () => {
+  const tsxFiles = collectTsxFiles(root);
+  assert.ok(tsxFiles.length > 0, 'Expected .tsx files in apps/arkhe-intra');
+
+  const violations = [];
+  for (const filePath of tsxFiles) {
+    const source = stripComments(readFileSync(filePath, 'utf8'));
+    const labels = source.match(/<label\b[\s\S]*?<\/label>/g) ?? [];
+    for (const labelBlock of labels) {
+      if (/<(?:button|div)\b/.test(labelBlock)) {
+        violations.push(`${filePath}: ${labelBlock.slice(0, 120).replace(/\s+/g, ' ')}`);
+      }
+    }
+  }
+  assert.deepEqual(violations, [], `Nested <button> or <div> inside <label> found:\n${violations.join('\n')}`);
+
+  const loginForm = readFileSync(join(root, 'app/login/login-form.tsx'), 'utf8');
+  assert.ok(loginForm.includes('<PasswordField'), 'login-form.tsx must use PasswordField');
+
+  const registroPage = readFileSync(join(root, 'app/registro/page.tsx'), 'utf8');
+  assert.ok(registroPage.includes('<PasswordField'), 'registro/page.tsx must use PasswordField');
+
+  const documentList = readFileSync(join(root, 'components/document-list.tsx'), 'utf8');
+  assert.ok(documentList.includes('<SearchFilterField'), 'document-list.tsx must use SearchFilterField');
+
+  const desenvolvimentoPage = readFileSync(join(root, 'app/desenvolvimento/page.tsx'), 'utf8');
+  assert.ok(desenvolvimentoPage.includes('<SearchFilterField'), 'desenvolvimento/page.tsx must use SearchFilterField');
 });
