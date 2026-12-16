@@ -2,6 +2,7 @@ import { Injectable, Signal, WritableSignal, computed, inject, signal } from '@a
 import { PipelineReport } from '../models/pipeline.model';
 import { AsyncStatusState } from '../shared/async-state-primitives';
 import { PipelineService } from './pipeline.service';
+import { reportPreimage } from './report-integrity';
 
 export interface SavedReportEntry {
   id: string;
@@ -44,24 +45,134 @@ export class ReportExportStore implements ReportExportStoreContract {
     return current?.report === this.pipeline.generatedReport() ? current.hash : '';
   });
 
-  async loadHistory(): Promise<void> {
-    return Promise.resolve();
+  private async exportReport(): Promise<PipelineReport> {
+    const report = this.pipeline.generatedReport();
+    const digest = await crypto.subtle.digest(
+      'SHA-256',
+      new TextEncoder().encode(reportPreimage(report)),
+    );
+    const hash = Array.from(new Uint8Array(digest), (byte) =>
+      byte.toString(16).padStart(2, '0'),
+    ).join('');
+    this.exported.set({ report, hash });
+    return { ...report, report_hash: hash };
   }
 
-  async saveReport(): Promise<void> {
-    return Promise.resolve();
-  }
-
-  async downloadSaved(id: string): Promise<void> {
-    void id;
-    return Promise.resolve();
+  private triggerDownload(payload: unknown): void {
+    const url = URL.createObjectURL(
+      new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }),
+    );
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = 'arkhe_report.json';
+    anchor.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   async copyJson(): Promise<void> {
-    return Promise.resolve();
+    try {
+      const payload = await this.exportReport();
+      await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
+      this.historyError.set(false);
+      this.copied.set(true);
+      setTimeout(() => this.copied.set(false), 2000);
+    } catch {
+      this.historyError.set(true);
+      const message = 'Não foi possível copiar. Use o download.';
+      this.status.set(message);
+      this.statusState.set({ tone: 'error', message });
+    }
   }
 
   async downloadJson(): Promise<void> {
-    return Promise.resolve();
+    try {
+      this.triggerDownload(await this.exportReport());
+      this.historyError.set(false);
+    } catch {
+      this.historyError.set(true);
+      const message = 'Não foi possível gerar a exportação.';
+      this.status.set(message);
+      this.statusState.set({ tone: 'error', message });
+    }
+  }
+
+  async loadHistory(): Promise<void> {
+    this.loadingHistory.set(true);
+    this.statusState.set({
+      tone: 'loading',
+      message: 'Carregando histórico de análises salvas…',
+    });
+    try {
+      const response = await fetch('/api/reports');
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const entries = (await response.json()) as SavedReportEntry[];
+      this.history.set(entries);
+      this.historyError.set(false);
+      const message = entries.length ? 'Histórico atualizado.' : 'Nenhuma análise salva.';
+      this.status.set(message);
+      this.statusState.set({
+        tone: entries.length ? 'success' : 'empty',
+        message,
+      });
+    } catch {
+      this.historyError.set(true);
+      const message = 'Histórico indisponível. Verifique o servidor.';
+      this.status.set(message);
+      this.statusState.set({
+        tone: 'error',
+        message,
+        retryable: true,
+      });
+    } finally {
+      this.loadingHistory.set(false);
+    }
+  }
+
+  async saveReport(): Promise<void> {
+    if (this.busy()) return;
+    this.busy.set(true);
+    this.statusState.set({
+      tone: 'loading',
+      message: 'Salvando análise no servidor…',
+    });
+    try {
+      const response = await fetch('/api/reports', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(await this.exportReport()),
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const saved = (await response.json()) as { id: string };
+      await this.loadHistory();
+      this.historyError.set(false);
+      const message = 'Análise salva. Protocolo: ' + saved.id;
+      this.status.set(message);
+      this.statusState.set({ tone: 'success', message });
+    } catch {
+      this.historyError.set(true);
+      const message = 'Não foi possível salvar a análise. Tente novamente.';
+      this.status.set(message);
+      this.statusState.set({
+        tone: 'error',
+        message,
+        retryable: true,
+      });
+    } finally {
+      this.busy.set(false);
+    }
+  }
+
+  async downloadSaved(id: string): Promise<void> {
+    try {
+      const response = await fetch('/api/reports/' + encodeURIComponent(id));
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      this.historyError.set(false);
+      this.triggerDownload(await response.json());
+    } catch {
+      this.historyError.set(true);
+      const message = 'Não foi possível recuperar a análise salva.';
+      this.status.set(message);
+      this.statusState.set({ tone: 'error', message });
+    }
   }
 }
