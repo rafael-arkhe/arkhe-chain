@@ -261,4 +261,38 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
         modelRegistry.registerAndPromote(MODEL_NAME, MODEL_V1, address(modelV1));
     }
+
+    /// 4. Seam MG-1: proposta com `deltaNorm` falsificado ou pesos incompatíveis é rejeitada
+    ///    com `REJECTED_FALSIFIED_METRICS` sem registrar nem promover no `ModelRegistry`.
+    function test_mg1_seam_rejects_falsified_packed_weights_without_promoting() public {
+        bytes32 modelV1Id = modelRegistry.computeModelId(MODEL_NAME, MODEL_V1);
+        bytes32 propId = keccak256("prop-seam-mg1-falsified");
+
+        MetacognitiveGate.Proposal memory p = MetacognitiveGate.Proposal({
+            proposalId: propId,
+            newModelId: modelV1Id,
+            newModelAddress: address(modelV1),
+            modelHashBefore: initialHash,
+            modelHashAfter: hashV1,
+            deltaNorm: 999_000,
+            recomputedDeltaNorm: 999_000,
+            budgetRatio: 200_000,
+            forgettingEstimate: 10_000,
+            targetScope: "lifelong_projector.encoder",
+            weightsBeforePacked: weightsV0,
+            weightsAfterPacked: weightsV1
+        });
+
+        _issueDualMandate(propId, modelV1Id, hashV1);
+        bytes memory sig = _sign(p);
+
+        MetacognitiveGate.GateDecision memory d =
+            gate.evaluateAndRegisterWithPromotion(p, sig, TRAINER_PUBKEY, MODEL_NAME, MODEL_V1);
+
+        assertFalse(d.approved);
+        assertEq(d.status, ReasonCodes.REJECTED_FALSIFIED_METRICS);
+        assertEq(modelRegistry.activeModelId(), bytes32(0));
+        assertEq(modelRegistry.resolve(modelV1Id), address(0));
+        assertEq(gate.activeModelHash(), initialHash);
+    }
 }

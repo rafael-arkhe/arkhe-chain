@@ -474,4 +474,115 @@ contract MetacognitiveGateTest {
         assert(dOverwrite.status == ReasonCodes.REJECTED_APPROVAL_REPLAY);
         assert(registry.resolve(MODEL_V1_ID) == address(modelV1));
     }
+
+    /// 7. Seam MG-1 com vetores i64 big-endian empacotados e CompactHash32:
+    ///    aceita transição válida (triângulo 3-4-5) e rejeita falsificação de delta,
+    ///    compromisso keccak256 incorreto e buffer malformado (não múltiplo de 8 bytes).
+    function test_mg1_seam_packed_i64_multi_element_acceptance_and_falsification_rejection() public {
+        int64[] memory beforeVec = new int64[](2);
+        beforeVec[0] = 0;
+        beforeVec[1] = 0;
+        bytes memory wb = l2Verifier.packVector(beforeVec);
+        bytes32 hashBefore = l2Verifier.computeWeightsHash(wb);
+
+        int64[] memory afterVec = new int64[](2);
+        afterVec[0] = 3_000_000;
+        afterVec[1] = 4_000_000;
+        bytes memory wa = l2Verifier.packVector(afterVec);
+        bytes32 hashAfter = l2Verifier.computeWeightsHash(wa);
+
+        // Cria gate dedicado inicializado no vetor 2D [0, 0]
+        ModelRegistry seamRegistry = new ModelRegistry();
+        MetacognitiveGate.GatePolicy memory pol = gate.policy();
+        string[] memory scopes = new string[](1);
+        scopes[0] = "lifelong_projector.encoder";
+        bytes[] memory signers = new bytes[](1);
+        signers[0] = TRAINER_PUBKEY;
+
+        MetacognitiveGate seamGate = new MetacognitiveGate(
+            ed25519Verifier, l2Verifier, seamRegistry, pol, scopes, signers, hashBefore, DAODAO_ADDR, AGENTS_DAO_ADDR
+        );
+        seamRegistry.setGateAdapter(address(seamGate));
+
+        // (a) Falsificação de deltaNorm (4_999_998 vs 5_000_000 real) -> REJECTED_FALSIFIED_METRICS
+        MetacognitiveGate.Proposal memory pFalsifiedDelta = MetacognitiveGate.Proposal({
+            proposalId: keccak256("seam-falsified-delta"),
+            newModelId: MODEL_V1_ID,
+            newModelAddress: address(modelV1),
+            modelHashBefore: hashBefore,
+            modelHashAfter: hashAfter,
+            deltaNorm: 4_999_998,
+            recomputedDeltaNorm: 4_999_998,
+            budgetRatio: 500_000,
+            forgettingEstimate: 10_000,
+            targetScope: "lifelong_projector.encoder",
+            weightsBeforePacked: wb,
+            weightsAfterPacked: wa
+        });
+        bytes32 digFalsified = seamGate.computeProposalDigest(pFalsifiedDelta);
+        bytes memory sigFalsified = abi.encodePacked(
+            keccak256(abi.encodePacked("R", digFalsified)), keccak256(abi.encodePacked("S", digFalsified))
+        );
+        ed25519Verifier.registerValidSignature(digFalsified, sigFalsified, TRAINER_PUBKEY);
+        MetacognitiveGate.GateDecision memory dFalsified =
+            seamGate.evaluateAndRegister(pFalsifiedDelta, sigFalsified, TRAINER_PUBKEY);
+        assert(!dFalsified.approved);
+        assert(dFalsified.status == ReasonCodes.REJECTED_FALSIFIED_METRICS);
+
+        // (b) Compromisso keccak256 legado em vez de CompactHash32 -> REJECTED_FALSIFIED_METRICS
+        MetacognitiveGate.Proposal memory pWrongHash = pFalsifiedDelta;
+        pWrongHash.proposalId = keccak256("seam-wrong-hash");
+        pWrongHash.modelHashAfter = keccak256(wa);
+        pWrongHash.deltaNorm = 5_000_000;
+        pWrongHash.recomputedDeltaNorm = 5_000_000;
+        bytes32 digWrongHash = seamGate.computeProposalDigest(pWrongHash);
+        bytes memory sigWrongHash = abi.encodePacked(
+            keccak256(abi.encodePacked("R", digWrongHash)), keccak256(abi.encodePacked("S", digWrongHash))
+        );
+        ed25519Verifier.registerValidSignature(digWrongHash, sigWrongHash, TRAINER_PUBKEY);
+        MetacognitiveGate.GateDecision memory dWrongHash =
+            seamGate.evaluateAndRegister(pWrongHash, sigWrongHash, TRAINER_PUBKEY);
+        assert(!dWrongHash.approved);
+        assert(dWrongHash.status == ReasonCodes.REJECTED_FALSIFIED_METRICS);
+
+        // (c) Buffer malformado (não múltiplo de 8 bytes) -> REJECTED_FALSIFIED_METRICS
+        MetacognitiveGate.Proposal memory pMalformed = pFalsifiedDelta;
+        pMalformed.proposalId = keccak256("seam-malformed-bytes");
+        pMalformed.weightsAfterPacked = hex"0102030405";
+        pMalformed.modelHashAfter = hashAfter;
+        pMalformed.deltaNorm = 5_000_000;
+        pMalformed.recomputedDeltaNorm = 5_000_000;
+        bytes32 digMalformed = seamGate.computeProposalDigest(pMalformed);
+        bytes memory sigMalformed = abi.encodePacked(
+            keccak256(abi.encodePacked("R", digMalformed)), keccak256(abi.encodePacked("S", digMalformed))
+        );
+        ed25519Verifier.registerValidSignature(digMalformed, sigMalformed, TRAINER_PUBKEY);
+        MetacognitiveGate.GateDecision memory dMalformed =
+            seamGate.evaluateAndRegister(pMalformed, sigMalformed, TRAINER_PUBKEY);
+        assert(!dMalformed.approved);
+        assert(dMalformed.status == ReasonCodes.REJECTED_FALSIFIED_METRICS);
+
+        // (d) Transição válida 2D [0, 0] -> [3_000_000, 4_000_000] com deltaNorm = 5_000_000 -> AUTHORIZED_FOR_INTEGRATION
+        MetacognitiveGate.Proposal memory pValid = pFalsifiedDelta;
+        pValid.proposalId = keccak256("seam-valid-2d");
+        pValid.modelHashAfter = hashAfter;
+        pValid.weightsAfterPacked = wa;
+        pValid.deltaNorm = 5_000_000;
+        pValid.recomputedDeltaNorm = 5_000_000;
+        uint64 expiresAt = uint64(block.timestamp + 1 days);
+        vm.prank(DAODAO_ADDR);
+        seamGate.approveMandateByDaoDao(pValid.proposalId, pValid.newModelId, pValid.modelHashAfter, expiresAt);
+        vm.prank(AGENTS_DAO_ADDR);
+        seamGate.approveMandateByAgentsDao(pValid.proposalId, pValid.newModelId, pValid.modelHashAfter, expiresAt);
+
+        bytes32 digValid = seamGate.computeProposalDigest(pValid);
+        bytes memory sigValid =
+            abi.encodePacked(keccak256(abi.encodePacked("R", digValid)), keccak256(abi.encodePacked("S", digValid)));
+        ed25519Verifier.registerValidSignature(digValid, sigValid, TRAINER_PUBKEY);
+        MetacognitiveGate.GateDecision memory dValid = seamGate.evaluateAndRegister(pValid, sigValid, TRAINER_PUBKEY);
+        assert(dValid.approved);
+        assert(dValid.status == ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
+        assert(seamGate.activeModelHash() == hashAfter);
+        assert(seamRegistry.resolve(MODEL_V1_ID) == address(modelV1));
+    }
 }
