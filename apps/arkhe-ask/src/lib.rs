@@ -15,9 +15,11 @@ pub mod providers;
 pub mod rls;
 pub mod telemetry;
 
+use arkhe_http_error::{resolve_locale, HttpApiError};
+use arkhe_l10n::Locale;
 use auth::{KeycloakAuth, Tenant};
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{middleware, Extension};
@@ -79,9 +81,11 @@ struct AskRequest {
 
 async fn ask(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Extension(Tenant(tenant)): Extension<Tenant>,
     Json(req): Json<AskRequest>,
 ) -> Response {
+    let locale = resolve_locale(&headers);
     match state.pipeline.ask(&tenant, &req.query).await {
         Ok(mut response) => {
             metrics::counter!("arkhe_gate_decisions_total","decision"=>"accepted").increment(1);
@@ -92,11 +96,14 @@ async fn ask(
                     Ok(r) => r,
                     Err(err) => {
                         tracing::error!(error = %err, "custody commit request rejected");
-                        return (
+                        return HttpApiError::new(
                             StatusCode::SERVICE_UNAVAILABLE,
-                            Json(json!({"error":"custody_commit_invalid","detail":err})),
+                            locale,
+                            "custody_commit_invalid",
+                            "http.error.ASK_CUSTODY_COMMIT_INVALID",
                         )
-                            .into_response();
+                        .with_field("detail", json!(err))
+                        .into_response();
                     }
                 };
                 match custody
@@ -109,11 +116,13 @@ async fn ask(
                     }
                     Err(err) => {
                         tracing::error!(error = %err, "arkhe-custody commit failed");
-                        return (
+                        return HttpApiError::new(
                             StatusCode::SERVICE_UNAVAILABLE,
-                            Json(json!({"error":"custody_service_unavailable"})),
+                            locale,
+                            "custody_service_unavailable",
+                            "http.error.ASK_CUSTODY_SERVICE_UNAVAILABLE",
                         )
-                            .into_response();
+                        .into_response();
                     }
                 }
             }
@@ -131,11 +140,13 @@ async fn ask(
                     }
                     Err(err) => {
                         tracing::error!(error = %err, "verified outbox persistence failed");
-                        return (
+                        return HttpApiError::new(
                             StatusCode::SERVICE_UNAVAILABLE,
-                            Json(json!({"error":"proof_journal_unavailable"})),
+                            locale,
+                            "proof_journal_unavailable",
+                            "http.error.ASK_PROOF_JOURNAL_UNAVAILABLE",
                         )
-                            .into_response();
+                        .into_response();
                     }
                 }
             }
@@ -145,70 +156,108 @@ async fn ask(
             if matches!(err, AskError::UnsupportedClaim(_)) {
                 metrics::counter!("arkhe_gate_decisions_total","decision"=>"refused").increment(1);
             }
-            err.into_response()
+            ask_error_to_http_error(err, locale).into_response()
         }
+    }
+}
+
+fn ask_error_to_http_error(err: AskError, locale: Locale) -> HttpApiError {
+    use AskError::*;
+    match err {
+        EmptyQuery => HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            locale,
+            "empty_query",
+            "http.error.ASK_EMPTY_QUERY",
+        ),
+        Unauthorized => HttpApiError::new(
+            StatusCode::UNAUTHORIZED,
+            locale,
+            "unauthorized",
+            "http.error.ASK_UNAUTHORIZED",
+        ),
+        Store(detail) => HttpApiError::new(
+            StatusCode::BAD_GATEWAY,
+            locale,
+            "store",
+            "http.error.ASK_STORE_ERROR",
+        )
+        .with_field("detail", json!(detail)),
+        Llm(detail) => HttpApiError::new(
+            StatusCode::BAD_GATEWAY,
+            locale,
+            "llm",
+            "http.error.ASK_LLM_ERROR",
+        )
+        .with_field("detail", json!(detail)),
+        UnsupportedClaim(pipeline::CitationError::EntityNotInEvidence { entity, chunk }) => {
+            HttpApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                locale,
+                "unsupported_claim",
+                "http.error.ASK_UNSUPPORTED_CLAIM",
+            )
+            .with_field("entity", json!(entity))
+            .with_field("chunk", json!(chunk))
+        }
+        UnsupportedClaim(pipeline::CitationError::InsufficientSupport { claim, score }) => {
+            HttpApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                locale,
+                "insufficient_support",
+                "http.error.ASK_INSUFFICIENT_SUPPORT",
+            )
+            .with_field("claim", json!(claim))
+            .with_field("score", json!(score))
+        }
+        UnsupportedClaim(pipeline::CitationError::UnknownEvidence(id)) => HttpApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            locale,
+            "unknown_evidence",
+            "http.error.ASK_UNKNOWN_EVIDENCE",
+        )
+        .with_field("evidence_id", json!(id)),
+        UnsupportedClaim(pipeline::CitationError::SemanticContradiction {
+            claim,
+            chunk,
+            verdict,
+            entailment_score,
+            contradiction_score,
+        }) => HttpApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            locale,
+            "semantic_contradiction",
+            "http.error.ASK_SEMANTIC_CONTRADICTION",
+        )
+        .with_field("claim", json!(claim))
+        .with_field("chunk", json!(chunk))
+        .with_field("verdict", json!(verdict.as_str()))
+        .with_field("entailment_score", json!(entailment_score))
+        .with_field("contradiction_score", json!(contradiction_score)),
     }
 }
 
 impl IntoResponse for AskError {
     fn into_response(self) -> Response {
-        use AskError::*;
-        let (status, body) = match self {
-            EmptyQuery => (StatusCode::BAD_REQUEST, json!({"error": "empty_query"})),
-            Unauthorized => (StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"})),
-            Store(detail) => (
-                StatusCode::BAD_GATEWAY,
-                json!({"error": "store", "detail": detail}),
-            ),
-            Llm(detail) => (
-                StatusCode::BAD_GATEWAY,
-                json!({"error": "llm", "detail": detail}),
-            ),
-            UnsupportedClaim(pipeline::CitationError::EntityNotInEvidence { entity, chunk }) => (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                json!({"error": "unsupported_claim", "entity": entity, "chunk": chunk}),
-            ),
-            UnsupportedClaim(pipeline::CitationError::InsufficientSupport { claim, score }) => (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                json!({"error": "insufficient_support", "claim": claim, "score": score}),
-            ),
-            UnsupportedClaim(pipeline::CitationError::UnknownEvidence(id)) => (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                json!({"error": "unknown_evidence", "evidence_id": id}),
-            ),
-            UnsupportedClaim(pipeline::CitationError::SemanticContradiction {
-                claim,
-                chunk,
-                verdict,
-                entailment_score,
-                contradiction_score,
-            }) => (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                json!({
-                    "error": "semantic_contradiction",
-                    "claim": claim,
-                    "chunk": chunk,
-                    "verdict": verdict.as_str(),
-                    "entailment_score": entailment_score,
-                    "contradiction_score": contradiction_score,
-                }),
-            ),
-        };
-        (status, Json(body)).into_response()
+        ask_error_to_http_error(self, Locale::default()).into_response()
     }
 }
 
 async fn get_receipt(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Extension(Tenant(tenant)): Extension<Tenant>,
     Path(receipt_id): Path<String>,
 ) -> Response {
+    let locale = resolve_locale(&headers);
     let Some(receipt_store) = &state.receipt_store else {
-        return (
+        return HttpApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": "custody_receipts_not_configured"})),
+            locale,
+            "custody_receipts_not_configured",
+            "http.error.ASK_CUSTODY_RECEIPTS_NOT_CONFIGURED",
         )
-            .into_response();
+        .into_response();
     };
     match receipt_store
         .get_receipt(&tenant, &receipt_id)
@@ -216,57 +265,71 @@ async fn get_receipt(
         .await
     {
         Ok(Some(receipt)) => (StatusCode::OK, Json(receipt)).into_response(),
-        Ok(None) => (
+        Ok(None) => HttpApiError::new(
             StatusCode::NOT_FOUND,
-            Json(json!({"error": "receipt_not_found"})),
+            locale,
+            "receipt_not_found",
+            "http.error.ASK_RECEIPT_NOT_FOUND",
         )
-            .into_response(),
+        .into_response(),
         Err(err) => {
             tracing::error!(error = %err, "custody receipt lookup failed");
-            (
+            HttpApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "custody_receipt_store_unavailable"})),
+                locale,
+                "custody_receipt_store_unavailable",
+                "http.error.ASK_CUSTODY_RECEIPT_STORE_UNAVAILABLE",
             )
-                .into_response()
+            .into_response()
         }
     }
 }
 
 async fn get_proof(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Extension(Tenant(tenant)): Extension<Tenant>,
     Path(receipt_id): Path<String>,
 ) -> Response {
+    let locale = resolve_locale(&headers);
     let Some(custody) = &state.custody else {
-        return (
+        return HttpApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": "custody_service_not_configured"})),
+            locale,
+            "custody_service_not_configured",
+            "http.error.ASK_CUSTODY_SERVICE_NOT_CONFIGURED",
         )
-            .into_response();
+        .into_response();
     };
     match custody.get_proof(&tenant, &receipt_id).await {
         Ok(Some(bundle)) => {
             if bundle.snapshot_checkpoint.tenant_id != tenant {
-                return (
+                return HttpApiError::new(
                     StatusCode::NOT_FOUND,
-                    Json(json!({"error": "proof_not_found"})),
+                    locale,
+                    "proof_not_found",
+                    "http.error.ASK_PROOF_NOT_FOUND",
                 )
-                    .into_response();
+                .into_response();
             }
             (StatusCode::OK, Json(bundle)).into_response()
         }
-        Ok(None) => (
+        Ok(None) => HttpApiError::new(
             StatusCode::NOT_FOUND,
-            Json(json!({"error": "proof_not_found"})),
+            locale,
+            "proof_not_found",
+            "http.error.ASK_PROOF_NOT_FOUND",
         )
-            .into_response(),
+        .into_response(),
         Err(err) => {
             tracing::error!(error = %err, "arkhe-custody proof lookup failed");
-            (
+            HttpApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": "custody_service_unavailable"})),
+                locale,
+                "custody_service_unavailable",
+                "http.error.ASK_CUSTODY_SERVICE_UNAVAILABLE",
             )
-                .into_response()
+            .into_response()
         }
     }
 }

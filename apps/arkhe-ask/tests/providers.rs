@@ -303,10 +303,23 @@ async fn full_pipeline_real_llm_rejects_hallucination() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-language")
+            .and_then(|v| v.to_str().ok()),
+        Some("pt-BR")
+    );
+    assert_eq!(
+        response.headers().get("vary").and_then(|v| v.to_str().ok()),
+        Some("Accept-Language")
+    );
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["error"], "unsupported_claim");
+    assert_eq!(body["code"], "unsupported_claim");
     assert_eq!(body["entity"], "Sydney");
+    assert!(body["error"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(body["message"], body["error"]);
     assert!(body.get("answer").is_none());
     assert!(body.get("claims").is_none());
 }

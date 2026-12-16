@@ -91,12 +91,22 @@ async fn only_verified_responses_are_journaled_and_storage_failure_withholds_ans
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-language")
+            .and_then(|v| v.to_str().ok()),
+        Some("pt-BR")
+    );
+    assert_eq!(
+        response.headers().get("vary").and_then(|v| v.to_str().ok()),
+        Some("Accept-Language")
+    );
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(
-        body,
-        serde_json::json!({"error":"proof_journal_unavailable"})
-    );
+    assert_eq!(body["code"], "proof_journal_unavailable");
+    assert!(body["error"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(body["message"], body["error"]);
 }
 
 fn event() -> VerifiedEvent {

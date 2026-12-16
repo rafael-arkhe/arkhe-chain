@@ -1279,6 +1279,8 @@ dependencies = [
  "arkhe-core",
  "arkhe-custody",
  "arkhe-health",
+ "arkhe-http-error",
+ "arkhe-l10n",
  "arkhe-observability",
  "arkhe-rag",
  "arkhe-runtime",

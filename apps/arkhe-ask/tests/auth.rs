@@ -163,9 +163,27 @@ async fn invalid_tokens_never_reach_the_pipeline() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "case {name}");
+        assert_eq!(
+            response
+                .headers()
+                .get("content-language")
+                .and_then(|v| v.to_str().ok()),
+            Some("pt-BR"),
+            "case {name}"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("vary")
+                .and_then(|v| v.to_str().ok()),
+            Some("Accept-Language"),
+            "case {name}"
+        );
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let json: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json, json!({"error":"unauthorized"}), "case {name}");
+        assert_eq!(json["code"], "unauthorized", "case {name}");
+        assert!(json["error"].as_str().is_some_and(|s| !s.is_empty()), "case {name}");
+        assert_eq!(json["message"], json["error"], "case {name}");
     }
 }
 

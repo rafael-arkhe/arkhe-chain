@@ -106,11 +106,125 @@ async fn hallucinated_entity_is_refused_with_nothing() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-language")
+            .and_then(|v| v.to_str().ok()),
+        Some("pt-BR")
+    );
+    assert_eq!(
+        response.headers().get("vary").and_then(|v| v.to_str().ok()),
+        Some("Accept-Language")
+    );
     let body = body_json(response).await;
-    assert_eq!(body["error"], "unsupported_claim");
+    assert_eq!(body["code"], "unsupported_claim");
     assert_eq!(body["entity"], "Sydney");
+    assert!(body["error"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(body["message"], body["error"]);
     assert!(body.get("claims").is_none(), "no claims may be returned");
     assert!(body.get("answer").is_none(), "no answer may be returned");
+}
+
+#[tokio::test]
+async fn http_error_contract_pt_br_default_and_en_us_negotiation() {
+    let app = router(
+        Box::new(store_with("Melbourne is the capital of Australia.")),
+        Box::new(HallucinatingProvider),
+    );
+
+    // POST /v1/ask 422 with Accept-Language: en-US preserves structured CitationError fields.
+    let req_en = Request::post("/v1/ask")
+        .header("content-type", "application/json")
+        .header("x-tenant-id", "demo-tenant")
+        .header("accept-language", "en-US")
+        .body(Body::from(
+            serde_json::json!({"query": "capital of Australia"}).to_string(),
+        ))
+        .unwrap();
+    let resp_en = app.clone().oneshot(req_en).await.unwrap();
+    assert_eq!(resp_en.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        resp_en
+            .headers()
+            .get("content-language")
+            .and_then(|v| v.to_str().ok()),
+        Some("en-US")
+    );
+    assert_eq!(
+        resp_en.headers().get("vary").and_then(|v| v.to_str().ok()),
+        Some("Accept-Language")
+    );
+    let body_en = body_json(resp_en).await;
+    assert_eq!(body_en["code"], "unsupported_claim");
+    assert_eq!(body_en["entity"], "Sydney");
+    assert_eq!(
+        body_en["message"],
+        "The claim is not supported by the retrieved evidence."
+    );
+
+    // GET /v1/ask/receipts/{id} 503 defaults to pt-BR and negotiates en-US.
+    let receipt_pt = app
+        .clone()
+        .oneshot(
+            Request::get("/v1/ask/receipts/rcpt-1")
+                .header("x-tenant-id", "demo-tenant")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt_pt.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        receipt_pt
+            .headers()
+            .get("content-language")
+            .and_then(|v| v.to_str().ok()),
+        Some("pt-BR")
+    );
+    assert_eq!(
+        receipt_pt
+            .headers()
+            .get("vary")
+            .and_then(|v| v.to_str().ok()),
+        Some("Accept-Language")
+    );
+    let receipt_pt_body = body_json(receipt_pt).await;
+    assert_eq!(receipt_pt_body["code"], "custody_receipts_not_configured");
+    assert_eq!(
+        receipt_pt_body["message"],
+        "O armazenamento de recibos de custódia não está configurado."
+    );
+
+    // GET /v1/proofs/{id} 503 negotiates en-US.
+    let proof_en = app
+        .oneshot(
+            Request::get("/v1/proofs/rcpt-1")
+                .header("x-tenant-id", "demo-tenant")
+                .header("accept-language", "en-US")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proof_en.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        proof_en
+            .headers()
+            .get("content-language")
+            .and_then(|v| v.to_str().ok()),
+        Some("en-US")
+    );
+    assert_eq!(
+        proof_en.headers().get("vary").and_then(|v| v.to_str().ok()),
+        Some("Accept-Language")
+    );
+    let proof_en_body = body_json(proof_en).await;
+    assert_eq!(proof_en_body["code"], "custody_service_not_configured");
+    assert_eq!(
+        proof_en_body["message"],
+        "Custody service is not configured."
+    );
 }
 
 #[tokio::test]

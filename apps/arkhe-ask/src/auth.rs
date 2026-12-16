@@ -87,14 +87,17 @@ pub async fn authenticate(
     mut request: Request,
     next: Next,
 ) -> Response {
+    let locale = arkhe_http_error::resolve_locale(request.headers());
     let unauthorized = || {
         use axum::response::IntoResponse;
-        (
+        arkhe_http_error::HttpApiError::new(
             axum::http::StatusCode::UNAUTHORIZED,
-            [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
-            axum::Json(serde_json::json!({"error": "unauthorized"})),
+            locale,
+            "unauthorized",
+            "http.error.ASK_UNAUTHORIZED",
         )
-            .into_response()
+        .with_header("www-authenticate", "Bearer")
+        .into_response()
     };
     let Some(raw) = request
         .headers()
