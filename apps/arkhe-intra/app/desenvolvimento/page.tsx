@@ -2,7 +2,7 @@
 import { Suspense, useEffect, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Download, Search, X } from 'lucide-react';
+import { Download, Search, StopCircle, X } from 'lucide-react';
 import { api, signLocally, signHexLocally } from '@/lib/client';
 import {
   developmentStateLabels as labels,
@@ -407,6 +407,21 @@ function DevelopmentWorkbench() {
                       </div>
                     )}
                     <div className="development-actions-row">
+                      {['generating', 'testing'].includes(activeRun.state) && (
+                        <button
+                          className="button secondary bench-halt-button"
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            void operation(async () => {
+                              await api('development/runs/' + effectiveSelected + '/halt', {});
+                            })
+                          }
+                        >
+                          <StopCircle size={15} aria-hidden="true" />
+                          Interromper execução
+                        </button>
+                      )}
                       {['passed', 'failed'].includes(activeRun.state) && (
                         <button
                           className="button secondary"

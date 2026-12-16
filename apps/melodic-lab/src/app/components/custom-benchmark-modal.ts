@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, OnDestroy, computed, inject, signal } from '@angular/core';
 import { NativeDialogRef } from '../shared/accessible-dialog';
 import { MatIconModule } from '@angular/material/icon';
 import { PipelineService } from '../services/pipeline.service';
@@ -8,22 +8,45 @@ import {
   AccessibleSelectOption,
   AccessibleTextInput,
 } from '../shared/accessible-form-controls';
+import { MAX_MIDI_NOTES, ParsedMidiTrack } from '../services/midi-parser';
 import {
-  computeSha256Hex,
-  MAX_MIDI_NOTES,
-  ParsedMidiFile,
-  ParsedMidiTrack,
-  parseMidiFile,
-} from '../services/midi-parser';
+  MediaIngestionService,
+  SUPPORTED_UPLOAD_EXTENSIONS,
+} from '../services/media-ingestion.service';
 
 export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
 
+export const MEDIA_UPLOAD_ACCEPT = [
+  ...SUPPORTED_UPLOAD_EXTENSIONS,
+  'audio/midi',
+  'audio/x-midi',
+  'audio/wav',
+  'audio/mpeg',
+  'audio/ogg',
+  'audio/flac',
+].join(',');
+
 interface LoadedMidiTarget {
+  kind: 'midi';
   fileName: string;
   sha256: string;
-  parsed: ParsedMidiFile;
+  bpm: number;
+  tracks: ParsedMidiTrack[];
   selectedTrackIndex: number;
+  durationSeconds: number;
 }
+
+interface LoadedAudioTarget {
+  kind: 'audio';
+  fileName: string;
+  sha256: string;
+  bpm: number;
+  notes: MelodicNote[];
+  durationSeconds: number;
+  voicedFrameRatio: number;
+}
+
+type LoadedMediaTarget = LoadedMidiTarget | LoadedAudioTarget;
 
 @Component({
   selector: 'app-custom-benchmark-modal',
@@ -40,7 +63,7 @@ interface LoadedMidiTarget {
           <div>
             <h3 [id]="titleId" class="text-base font-bold text-white">Comparador Melódico Personalizado</h3>
             <p class="text-xs text-slate-400 mt-0.5">
-              Importe arquivos MIDI (.mid) com durações reais ou digite notas manuais
+              Importe áudio (.wav, .mp3, .ogg, .flac), MIDI (.mid) ou digite notas manuais
             </p>
           </div>
         </div>
@@ -65,40 +88,72 @@ interface LoadedMidiTarget {
               <span class="w-2 h-2 rounded-full bg-amber-400"></span>
               <span class="text-xs text-amber-400 font-bold tracking-wider">ALVO A</span>
             </div>
-            @if (midiA(); as loadedA) {
+            @if (mediaA(); as loadedA) {
               <div
                 class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 font-mono text-[11px]"
-                [title]="'MIDI SHA-256: ' + loadedA.sha256"
+                [title]="(loadedA.kind === 'audio' ? 'ÁUDIO SHA-256: ' : 'MIDI SHA-256: ') + loadedA.sha256"
               >
                 <mat-icon class="text-xs" aria-hidden="true" svgIcon="verified"></mat-icon>
-                <span>MIDI SHA-256: {{ shortHash(loadedA.sha256) }}</span>
+                <span>{{ loadedA.kind === 'audio' ? 'ÁUDIO SHA-256:' : 'MIDI SHA-256:' }} {{ shortHash(loadedA.sha256) }}</span>
               </div>
             }
           </div>
 
-          <!-- Hidden File Input + Dropzone / Populated Bar -->
-          @if (midiA(); as loadedA) {
+          <!-- Hidden File Input + Dropzone / Processing / Populated Bar -->
+          @if (processingA(); as fileNameA) {
+            <div
+              role="status"
+              aria-live="polite"
+              data-testid="processing-target-a"
+              class="rounded-lg bg-slate-900 border border-amber-500/40 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2"
+            >
+              <div class="flex items-center gap-2 min-w-0 font-mono text-xs text-amber-200">
+                <mat-icon class="text-amber-400 text-base shrink-0 animate-pulse" aria-hidden="true" svgIcon="graphic_eq"></mat-icon>
+                <span class="truncate">Analisando {{ fileNameA }} localmente (Web Audio + YIN)…</span>
+              </div>
+              <button
+                type="button"
+                (click)="cancelIngestion('A')"
+                aria-label="Cancelar análise do Alvo A"
+                class="px-2.5 py-1 rounded border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-rose-200 text-[11px] font-mono transition cursor-pointer shrink-0"
+              >
+                Cancelar
+              </button>
+            </div>
+          } @else if (mediaA(); as loadedA) {
             <div class="rounded-lg bg-slate-900 border border-slate-700/80 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
               <div class="flex items-center gap-2 min-w-0 font-mono text-xs text-slate-200">
-                <mat-icon class="text-amber-400 text-base shrink-0" aria-hidden="true" svgIcon="audio_file"></mat-icon>
-                <span class="truncate">
-                  {{ loadedA.fileName }} &middot; {{ loadedA.parsed.bpm }} BPM &middot; {{ activeTrackA()?.notes?.length || 0 }} notas
-                  @if (activeTrackA()?.truncated) {
-                    <span class="text-amber-300">(limite {{ maxMidiNotes }})</span>
-                  }
-                </span>
+                <mat-icon
+                  class="text-amber-400 text-base shrink-0"
+                  aria-hidden="true"
+                  [svgIcon]="loadedA.kind === 'audio' ? 'graphic_eq' : 'audio_file'"
+                ></mat-icon>
+                @if (loadedA.kind === 'audio') {
+                  <span class="truncate">
+                    {{ loadedA.fileName }} &middot; {{ formatDuration(loadedA.durationSeconds) }} &middot; {{ loadedA.bpm }} BPM &middot; {{ loadedA.notes.length }} notas &middot; {{ formatVoicedPercent(loadedA.voicedFrameRatio) }}% voz
+                  </span>
+                } @else {
+                  <span class="truncate">
+                    {{ loadedA.fileName }} &middot; {{ loadedA.bpm }} BPM &middot; {{ activeTrackA()?.notes?.length || 0 }} notas
+                    @if (activeTrackA()?.truncated) {
+                      <span class="text-amber-300">(limite {{ maxMidiNotes }})</span>
+                    }
+                  </span>
+                }
               </div>
               <div class="flex items-center gap-2 shrink-0">
-                <app-accessible-select
-                  controlId="custom-track-a"
-                  label="Selecionar faixa MIDI do Alvo A"
-                  [labelSrOnly]="true"
-                  [compact]="true"
-                  accent="amber"
-                  [value]="'' + loadedA.selectedTrackIndex"
-                  [options]="trackOptionsA()"
-                  (valueChange)="onTrackChange('A', $event)"
-                />
+                @if (loadedA.kind === 'midi') {
+                  <app-accessible-select
+                    controlId="custom-track-a"
+                    label="Selecionar faixa MIDI do Alvo A"
+                    [labelSrOnly]="true"
+                    [compact]="true"
+                    accent="amber"
+                    [value]="'' + loadedA.selectedTrackIndex"
+                    [options]="trackOptionsA()"
+                    (valueChange)="onTrackChange('A', $event)"
+                  />
+                }
                 <label
                   for="custom-midi-a"
                   class="relative inline-flex items-center px-2 py-1 rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-mono cursor-pointer transition focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-amber-400 focus-within:ring-2 focus-within:ring-amber-400 focus-within:ring-offset-2 focus-within:ring-offset-slate-900"
@@ -106,7 +161,7 @@ interface LoadedMidiTarget {
                   <input
                     id="custom-midi-a"
                     type="file"
-                    accept=".mid,.midi,audio/midi,audio/x-midi"
+                    [attr.accept]="acceptFormats"
                     class="sr-only"
                     (change)="onFileSelected('A', $event)"
                   />
@@ -114,9 +169,9 @@ interface LoadedMidiTarget {
                 </label>
                 <button
                   type="button"
-                  (click)="clearMidi('A')"
-                  aria-label="Remover arquivo MIDI do Alvo A"
-                  title="Remover arquivo MIDI do Alvo A"
+                  (click)="clearMedia('A')"
+                  aria-label="Remover arquivo do Alvo A"
+                  title="Remover arquivo do Alvo A"
                   class="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
                 >
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="close"></mat-icon>
@@ -135,13 +190,13 @@ interface LoadedMidiTarget {
               <input
                 id="custom-midi-a"
                 type="file"
-                accept=".mid,.midi,audio/midi,audio/x-midi"
+                [attr.accept]="acceptFormats"
                 class="sr-only"
                 (change)="onFileSelected('A', $event)"
               />
               <mat-icon class="text-amber-400 text-lg shrink-0" aria-hidden="true" svgIcon="upload_file"></mat-icon>
               <span class="text-xs">
-                Arraste um arquivo <strong class="font-mono text-slate-100">.mid / .midi</strong> ou clique para selecionar &middot; máx. 2 MB
+                Arraste um arquivo <strong class="font-mono text-slate-100">.mid, .wav, .mp3, .ogg ou .flac</strong> ou clique para selecionar &middot; máx. 25 MB
               </span>
             </label>
           }
@@ -210,39 +265,71 @@ interface LoadedMidiTarget {
               <span class="w-2 h-2 rounded-full bg-rose-500"></span>
               <span class="text-xs text-rose-400 font-bold tracking-wider">ALVO B</span>
             </div>
-            @if (midiB(); as loadedB) {
+            @if (mediaB(); as loadedB) {
               <div
                 class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 font-mono text-[11px]"
-                [title]="'MIDI SHA-256: ' + loadedB.sha256"
+                [title]="(loadedB.kind === 'audio' ? 'ÁUDIO SHA-256: ' : 'MIDI SHA-256: ') + loadedB.sha256"
               >
                 <mat-icon class="text-xs" aria-hidden="true" svgIcon="verified"></mat-icon>
-                <span>MIDI SHA-256: {{ shortHash(loadedB.sha256) }}</span>
+                <span>{{ loadedB.kind === 'audio' ? 'ÁUDIO SHA-256:' : 'MIDI SHA-256:' }} {{ shortHash(loadedB.sha256) }}</span>
               </div>
             }
           </div>
 
-          @if (midiB(); as loadedB) {
+          @if (processingB(); as fileNameB) {
+            <div
+              role="status"
+              aria-live="polite"
+              data-testid="processing-target-b"
+              class="rounded-lg bg-slate-900 border border-rose-500/40 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2"
+            >
+              <div class="flex items-center gap-2 min-w-0 font-mono text-xs text-rose-200">
+                <mat-icon class="text-rose-400 text-base shrink-0 animate-pulse" aria-hidden="true" svgIcon="graphic_eq"></mat-icon>
+                <span class="truncate">Analisando {{ fileNameB }} localmente (Web Audio + YIN)…</span>
+              </div>
+              <button
+                type="button"
+                (click)="cancelIngestion('B')"
+                aria-label="Cancelar análise do Alvo B"
+                class="px-2.5 py-1 rounded border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-rose-200 text-[11px] font-mono transition cursor-pointer shrink-0"
+              >
+                Cancelar
+              </button>
+            </div>
+          } @else if (mediaB(); as loadedB) {
             <div class="rounded-lg bg-slate-900 border border-slate-700/80 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
               <div class="flex items-center gap-2 min-w-0 font-mono text-xs text-slate-200">
-                <mat-icon class="text-rose-400 text-base shrink-0" aria-hidden="true" svgIcon="audio_file"></mat-icon>
-                <span class="truncate">
-                  {{ loadedB.fileName }} &middot; {{ loadedB.parsed.bpm }} BPM &middot; {{ activeTrackB()?.notes?.length || 0 }} notas
-                  @if (activeTrackB()?.truncated) {
-                    <span class="text-amber-300">(limite {{ maxMidiNotes }})</span>
-                  }
-                </span>
+                <mat-icon
+                  class="text-rose-400 text-base shrink-0"
+                  aria-hidden="true"
+                  [svgIcon]="loadedB.kind === 'audio' ? 'graphic_eq' : 'audio_file'"
+                ></mat-icon>
+                @if (loadedB.kind === 'audio') {
+                  <span class="truncate">
+                    {{ loadedB.fileName }} &middot; {{ formatDuration(loadedB.durationSeconds) }} &middot; {{ loadedB.bpm }} BPM &middot; {{ loadedB.notes.length }} notas &middot; {{ formatVoicedPercent(loadedB.voicedFrameRatio) }}% voz
+                  </span>
+                } @else {
+                  <span class="truncate">
+                    {{ loadedB.fileName }} &middot; {{ loadedB.bpm }} BPM &middot; {{ activeTrackB()?.notes?.length || 0 }} notas
+                    @if (activeTrackB()?.truncated) {
+                      <span class="text-amber-300">(limite {{ maxMidiNotes }})</span>
+                    }
+                  </span>
+                }
               </div>
               <div class="flex items-center gap-2 shrink-0">
-                <app-accessible-select
-                  controlId="custom-track-b"
-                  label="Selecionar faixa MIDI do Alvo B"
-                  [labelSrOnly]="true"
-                  [compact]="true"
-                  accent="rose"
-                  [value]="'' + loadedB.selectedTrackIndex"
-                  [options]="trackOptionsB()"
-                  (valueChange)="onTrackChange('B', $event)"
-                />
+                @if (loadedB.kind === 'midi') {
+                  <app-accessible-select
+                    controlId="custom-track-b"
+                    label="Selecionar faixa MIDI do Alvo B"
+                    [labelSrOnly]="true"
+                    [compact]="true"
+                    accent="rose"
+                    [value]="'' + loadedB.selectedTrackIndex"
+                    [options]="trackOptionsB()"
+                    (valueChange)="onTrackChange('B', $event)"
+                  />
+                }
                 <label
                   for="custom-midi-b"
                   class="relative inline-flex items-center px-2 py-1 rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] font-mono cursor-pointer transition focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-rose-400 focus-within:ring-2 focus-within:ring-rose-400 focus-within:ring-offset-2 focus-within:ring-offset-slate-900"
@@ -250,7 +337,7 @@ interface LoadedMidiTarget {
                   <input
                     id="custom-midi-b"
                     type="file"
-                    accept=".mid,.midi,audio/midi,audio/x-midi"
+                    [attr.accept]="acceptFormats"
                     class="sr-only"
                     (change)="onFileSelected('B', $event)"
                   />
@@ -258,9 +345,9 @@ interface LoadedMidiTarget {
                 </label>
                 <button
                   type="button"
-                  (click)="clearMidi('B')"
-                  aria-label="Remover arquivo MIDI do Alvo B"
-                  title="Remover arquivo MIDI do Alvo B"
+                  (click)="clearMedia('B')"
+                  aria-label="Remover arquivo do Alvo B"
+                  title="Remover arquivo do Alvo B"
                   class="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
                 >
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="close"></mat-icon>
@@ -279,13 +366,13 @@ interface LoadedMidiTarget {
               <input
                 id="custom-midi-b"
                 type="file"
-                accept=".mid,.midi,audio/midi,audio/x-midi"
+                [attr.accept]="acceptFormats"
                 class="sr-only"
                 (change)="onFileSelected('B', $event)"
               />
               <mat-icon class="text-rose-400 text-lg shrink-0" aria-hidden="true" svgIcon="upload_file"></mat-icon>
               <span class="text-xs">
-                Arraste um arquivo <strong class="font-mono text-slate-100">.mid / .midi</strong> ou clique para selecionar &middot; máx. 2 MB
+                Arraste um arquivo <strong class="font-mono text-slate-100">.mid, .wav, .mp3, .ogg ou .flac</strong> ou clique para selecionar &middot; máx. 25 MB
               </span>
             </label>
           }
@@ -347,12 +434,13 @@ interface LoadedMidiTarget {
           </div>
         </section>
 
-        <!-- Slim Slate Info Strip: Local CLI Guidance -->
+        <!-- Slim Slate Info Strip: Local Browser Processing & Optional CLI Fallback -->
         <div class="rounded-lg bg-slate-950 border border-slate-800 px-3.5 py-2.5 flex items-start gap-2.5 text-slate-400">
-          <mat-icon class="text-slate-400 text-base shrink-0 mt-0.5" aria-hidden="true" svgIcon="terminal"></mat-icon>
+          <mat-icon class="text-slate-400 text-base shrink-0 mt-0.5" aria-hidden="true" svgIcon="graphic_eq"></mat-icon>
           <p class="text-xs leading-relaxed">
-            Para arquivos WAV ou MP3 completos, use o comando CLI
-            <code class="font-mono text-slate-200">arkhe_melodic_pipeline.py</code> na aba Relatório.
+            Áudio (.wav, .mp3, .ogg, .flac) e MIDI (.mid, .midi) são processados localmente no navegador
+            (limite de 25 MB e 120 s por faixa). Para faixas polifônicas mais longas, o CLI opcional
+            <code class="font-mono text-slate-200">arkhe_melodic_pipeline.py</code> continua disponível na aba Relatório.
             Metadados de presets anteriores são limpos automaticamente.
           </p>
         </div>
@@ -378,8 +466,9 @@ interface LoadedMidiTarget {
         </button>
         <button
           type="button"
+          [disabled]="isProcessing()"
           (click)="applyCustom()"
-          class="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs transition shadow-lg shadow-amber-500/20 inline-flex items-center gap-1.5 cursor-pointer"
+          class="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs transition shadow-lg shadow-amber-500/20 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
         >
           <mat-icon class="text-base" aria-hidden="true" svgIcon="play_arrow"></mat-icon>
           <span>Aplicar ao Pipeline e Executar S-W</span>
@@ -388,11 +477,13 @@ interface LoadedMidiTarget {
     </div>
   `,
 })
-export class CustomBenchmarkModal {
+export class CustomBenchmarkModal implements OnDestroy {
   readonly pipeline = inject(PipelineService);
+  readonly mediaIngestion = inject(MediaIngestionService);
   readonly dialogRef = inject(NativeDialogRef<void>);
   readonly titleId = CUSTOM_BENCHMARK_DIALOG_TITLE_ID;
   readonly maxMidiNotes = MAX_MIDI_NOTES;
+  readonly acceptFormats = MEDIA_UPLOAD_ACCEPT;
 
   readonly error = signal('');
 
@@ -404,8 +495,25 @@ export class CustomBenchmarkModal {
   readonly titleB = signal<string>('Melodia Personalizada B');
   readonly artistB = signal<string>('Compositor B');
 
-  readonly midiA = signal<LoadedMidiTarget | null>(null);
-  readonly midiB = signal<LoadedMidiTarget | null>(null);
+  readonly mediaA = signal<LoadedMediaTarget | null>(null);
+  readonly mediaB = signal<LoadedMediaTarget | null>(null);
+
+  readonly midiA = computed<LoadedMidiTarget | null>(() => {
+    const loaded = this.mediaA();
+    return loaded?.kind === 'midi' ? loaded : null;
+  });
+
+  readonly midiB = computed<LoadedMidiTarget | null>(() => {
+    const loaded = this.mediaB();
+    return loaded?.kind === 'midi' ? loaded : null;
+  });
+
+  readonly processingA = signal<string | null>(null);
+  readonly processingB = signal<string | null>(null);
+  readonly isProcessing = computed(() => this.processingA() !== null || this.processingB() !== null);
+
+  private abortControllerA: AbortController | null = null;
+  private abortControllerB: AbortController | null = null;
 
   readonly dragOverA = signal<boolean>(false);
   readonly dragOverB = signal<boolean>(false);
@@ -415,13 +523,13 @@ export class CustomBenchmarkModal {
   readonly activeTrackA = computed<ParsedMidiTrack | null>(() => {
     const loaded = this.midiA();
     if (!loaded) return null;
-    return loaded.parsed.tracks[loaded.selectedTrackIndex] ?? loaded.parsed.tracks[0] ?? null;
+    return loaded.tracks[loaded.selectedTrackIndex] ?? loaded.tracks[0] ?? null;
   });
 
   readonly activeTrackB = computed<ParsedMidiTrack | null>(() => {
     const loaded = this.midiB();
     if (!loaded) return null;
-    return loaded.parsed.tracks[loaded.selectedTrackIndex] ?? loaded.parsed.tracks[0] ?? null;
+    return loaded.tracks[loaded.selectedTrackIndex] ?? loaded.tracks[0] ?? null;
   });
 
   readonly trackOptionsA = computed<AccessibleSelectOption[]>(() =>
@@ -432,14 +540,29 @@ export class CustomBenchmarkModal {
     this.buildTrackOptions(this.midiB()),
   );
 
+  ngOnDestroy(): void {
+    this.abortControllerA?.abort();
+    this.abortControllerB?.abort();
+    this.abortControllerA = null;
+    this.abortControllerB = null;
+  }
+
   shortHash(hash: string): string {
     if (hash.length <= 12) return hash;
     return `${hash.slice(0, 4)}...${hash.slice(-4)}`;
   }
 
+  formatDuration(seconds: number): string {
+    return `${seconds.toFixed(1)} s`;
+  }
+
+  formatVoicedPercent(ratio: number): number {
+    return Math.round(Math.max(0, Math.min(1, ratio)) * 100);
+  }
+
   private buildTrackOptions(loaded: LoadedMidiTarget | null): AccessibleSelectOption[] {
     if (!loaded) return [];
-    return loaded.parsed.tracks.map((track, idx) => ({
+    return loaded.tracks.map((track, idx) => ({
       value: String(idx),
       label: `Faixa ${track.index}: ${track.name}`,
     }));
@@ -467,7 +590,7 @@ export class CustomBenchmarkModal {
     this.onDragLeave(side);
     const file = event.dataTransfer?.files?.[0];
     if (file) {
-      void this.handleMidiFile(side, file);
+      void this.handleMediaFile(side, file);
     }
   }
 
@@ -476,43 +599,107 @@ export class CustomBenchmarkModal {
     const file = input.files?.[0];
     input.value = '';
     if (file) {
-      void this.handleMidiFile(side, file);
+      void this.handleMediaFile(side, file);
+    }
+  }
+
+  cancelIngestion(side: 'A' | 'B'): void {
+    if (side === 'A') {
+      this.abortControllerA?.abort();
+      this.abortControllerA = null;
+      this.processingA.set(null);
+    } else {
+      this.abortControllerB?.abort();
+      this.abortControllerB = null;
+      this.processingB.set(null);
     }
   }
 
   async handleMidiFile(side: 'A' | 'B', file: File): Promise<void> {
+    return this.handleMediaFile(side, file);
+  }
+
+  async handleMediaFile(side: 'A' | 'B', file: File): Promise<void> {
     this.error.set('');
+
+    if (side === 'A') {
+      this.abortControllerA?.abort();
+    } else {
+      this.abortControllerB?.abort();
+    }
+
+    const controller = new AbortController();
+    if (side === 'A') {
+      this.abortControllerA = controller;
+      this.processingA.set(file.name);
+    } else {
+      this.abortControllerB = controller;
+      this.processingB.set(file.name);
+    }
+
     try {
-      const buffer = await file.arrayBuffer();
-      const parsed = parseMidiFile(buffer, file.name);
-      const sha256 = await computeSha256Hex(buffer);
+      const result = await this.mediaIngestion.ingestFile(file, { signal: controller.signal });
+      if (controller.signal.aborted) {
+        return;
+      }
 
-      const loaded: LoadedMidiTarget = {
-        fileName: file.name,
-        sha256,
-        parsed,
-        selectedTrackIndex: 0,
-      };
+      const loaded: LoadedMediaTarget =
+        result.kind === 'midi'
+          ? {
+              kind: 'midi',
+              fileName: result.fileName,
+              sha256: result.sha256,
+              bpm: result.bpm,
+              tracks: result.tracks,
+              selectedTrackIndex: result.selectedTrackIndex,
+              durationSeconds: result.durationSeconds,
+            }
+          : {
+              kind: 'audio',
+              fileName: result.fileName,
+              sha256: result.sha256,
+              bpm: result.bpm,
+              notes: result.notes,
+              durationSeconds: result.durationSeconds,
+              voicedFrameRatio: result.voicedFrameRatio,
+            };
 
-      const derivedTitle = file.name.replace(/\.(mid|midi)$/i, '').replace(/[_-]+/g, ' ').trim();
+      const derivedTitle = file.name
+        .replace(/\.(mid|midi|wav|mp3|ogg|flac)$/i, '')
+        .replace(/[_-]+/g, ' ')
+        .trim();
 
       if (side === 'A') {
-        this.midiA.set(loaded);
+        this.mediaA.set(loaded);
         if (derivedTitle && this.titleA() === 'Melodia Personalizada A') {
           this.titleA.set(derivedTitle);
         }
       } else {
-        this.midiB.set(loaded);
+        this.mediaB.set(loaded);
         if (derivedTitle && this.titleB() === 'Melodia Personalizada B') {
           this.titleB.set(derivedTitle);
         }
       }
     } catch (err) {
-      this.error.set(
-        err instanceof Error
-          ? err.message
-          : 'Não foi possível ler o arquivo MIDI selecionado.',
-      );
+      const isAbort =
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError');
+      if (!isAbort) {
+        this.error.set(
+          err instanceof Error
+            ? err.message
+            : 'Não foi possível processar o arquivo selecionado.',
+        );
+      }
+    } finally {
+      if (side === 'A' && this.abortControllerA === controller) {
+        this.abortControllerA = null;
+        this.processingA.set(null);
+      } else if (side === 'B' && this.abortControllerB === controller) {
+        this.abortControllerB = null;
+        this.processingB.set(null);
+      }
     }
   }
 
@@ -520,9 +707,9 @@ export class CustomBenchmarkModal {
     const idx = Number.parseInt(rawIndex, 10);
     if (!Number.isInteger(idx) || idx < 0) return;
 
-    const targetSignal = side === 'A' ? this.midiA : this.midiB;
+    const targetSignal = side === 'A' ? this.mediaA : this.mediaB;
     const current = targetSignal();
-    if (!current || idx >= current.parsed.tracks.length) return;
+    if (!current || current.kind !== 'midi' || idx >= current.tracks.length) return;
 
     targetSignal.set({
       ...current,
@@ -531,10 +718,15 @@ export class CustomBenchmarkModal {
   }
 
   clearMidi(side: 'A' | 'B'): void {
+    this.clearMedia(side);
+  }
+
+  clearMedia(side: 'A' | 'B'): void {
+    this.cancelIngestion(side);
     if (side === 'A') {
-      this.midiA.set(null);
+      this.mediaA.set(null);
     } else {
-      this.midiB.set(null);
+      this.mediaB.set(null);
     }
   }
 
@@ -588,12 +780,30 @@ export class CustomBenchmarkModal {
   }
 
   private resolveTarget(side: 'A' | 'B') {
-    const loaded = side === 'A' ? this.midiA() : this.midiB();
+    const loaded = side === 'A' ? this.mediaA() : this.mediaB();
     const track = side === 'A' ? this.activeTrackA() : this.activeTrackB();
     const title = (side === 'A' ? this.titleA() : this.titleB()) || `Personalizada ${side}`;
     const artist = (side === 'A' ? this.artistA() : this.artistB()) || `Autor ${side}`;
 
-    if (loaded && track) {
+    if (loaded?.kind === 'audio') {
+      if (loaded.notes.length < 2) {
+        throw new Error(`O áudio do Alvo ${side} precisa conter pelo menos 2 notas extraídas.`);
+      }
+      return this.pipeline.createCustomTarget({
+        id: side,
+        title,
+        artist,
+        notes: loaded.notes,
+        bpm: loaded.bpm,
+        inputMode: 'audio',
+        sha256: loaded.sha256,
+        fileName: loaded.fileName,
+        durationSeconds: loaded.durationSeconds,
+        source: 'browser_audio_yin',
+      });
+    }
+
+    if (loaded?.kind === 'midi' && track) {
       if (track.notes.length < 2) {
         throw new Error(`A faixa selecionada do Alvo ${side} precisa conter pelo menos 2 notas.`);
       }
@@ -602,8 +812,12 @@ export class CustomBenchmarkModal {
         title,
         artist,
         notes: track.notes,
-        bpm: loaded.parsed.bpm,
+        bpm: loaded.bpm,
+        inputMode: 'midi',
         midiSha256: loaded.sha256,
+        fileName: loaded.fileName,
+        durationSeconds: loaded.durationSeconds,
+        trackName: track.name,
         source: 'uploaded_midi',
       });
     }
@@ -615,12 +829,14 @@ export class CustomBenchmarkModal {
       artist,
       notes: manualNotes,
       bpm: 120,
+      inputMode: 'manual',
       midiSha256: '',
       source: 'provided_notes',
     });
   }
 
   applyCustom(): void {
+    if (this.isProcessing()) return;
     this.error.set('');
     try {
       const targetA = this.resolveTarget('A');

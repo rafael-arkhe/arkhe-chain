@@ -12,7 +12,7 @@ import { existsSync } from 'node:fs';
 import { readiness } from './store.mjs';
 import { events } from './store.mjs';
 import { askOllama } from './ollama.mjs';
-import { overview as developmentOverview, startRun, readRun, reviewChallenge, decideRun, rejectRun } from './development.mjs';
+import { overview as developmentOverview, startRun, readRun, reviewChallenge, decideRun, rejectRun, haltRun } from './development.mjs';
 import {previewStatus,previewChallenge,approvePreview} from './preview.mjs';
 import {nativeDraftStatus,registerNativeDraft,nativeDraftRecords} from './native-drafts.mjs';
 import { evaluationOverview, readEvaluation, createStudy, createCycle, replayBaseline, evaluationChallenge, decideEvaluation } from './evaluations.mjs';
@@ -130,6 +130,7 @@ async function dispatch(request, segments = []) {
       if (segments.length === 4 && segments[3] === 'challenge' && method === 'GET') return json(reviewChallenge(user, id));
       if (segments.length === 4 && segments[3] === 'approve' && method === 'POST') return json(decideRun(user, id, await body(request)));
       if (segments.length === 4 && segments[3] === 'reject' && method === 'POST') return json(rejectRun(user, id));
+      if (segments.length === 4 && segments[3] === 'halt' && method === 'POST') return json(await haltRun(user, id));
     }
     if (path === 'accounts' && method === 'GET') return json(accountOverview(user));
     if (segments[0] === 'accounts' && segments.length === 3 && method === 'POST') {
