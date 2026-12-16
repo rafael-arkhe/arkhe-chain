@@ -1,9 +1,8 @@
 use crate::gate::GovernanceExecutionPermit;
 use crate::proposal::{ProposalScope, ProposalVerdict, SelfImprovementProposal};
-use crate::reputation::{
-    AgentReputationTracker, ReputationSnapshotError, ReputationStateSnapshot,
-    DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
-};
+#[cfg(test)]
+use crate::reputation::DEFAULT_MIN_VALIDATOR_REPUTATION_BPS;
+use crate::reputation::{AgentReputationTracker, ReputationSnapshotError, ReputationStateSnapshot};
 use arkhe_ann_spec::{
     compute_bundle_header_digest, verify_rsi_evidence_bundle_with_policy, RsiEvidenceBundle,
     RsiEvidenceError, RsiVerificationPolicy, WindingAccumulatorState,
@@ -1237,6 +1236,7 @@ pub struct BftConsensusSimulator {
 impl BftConsensusSimulator {
     /// Initializes a fail-closed BFT consensus simulator with a validated `ValidatorSet`
     /// and the default minimum reputation eligibility threshold.
+    #[cfg(test)]
     pub fn new(validator_set: ValidatorSet) -> Result<Self, BftError> {
         Self::with_min_reputation(validator_set, DEFAULT_MIN_VALIDATOR_REPUTATION_BPS)
     }
@@ -1245,6 +1245,7 @@ impl BftConsensusSimulator {
     ///
     /// Starts with an empty `AgentReputationTracker`: unbonded or unenrolled validator keys are
     /// rejected until explicitly enrolled with bond and past probation.
+    #[cfg(test)]
     pub fn with_min_reputation(
         validator_set: ValidatorSet,
         min_reputation_bps: u32,
@@ -1258,7 +1259,17 @@ impl BftConsensusSimulator {
 
     /// Initializes a fail-closed BFT consensus simulator with an explicit bonded
     /// `AgentReputationTracker` and minimum `reputation_bps`.
+    #[cfg(test)]
     pub fn with_reputation_tracker(
+        validator_set: ValidatorSet,
+        reputation: AgentReputationTracker,
+        min_reputation_bps: u32,
+    ) -> Result<Self, BftError> {
+        Self::new_for_pipeline(validator_set, reputation, min_reputation_bps)
+    }
+
+    /// Construtor interno utilizado exclusivamente por [`crate::L4GovernancePipeline`].
+    pub(crate) fn new_for_pipeline(
         validator_set: ValidatorSet,
         reputation: AgentReputationTracker,
         min_reputation_bps: u32,
@@ -1280,6 +1291,7 @@ impl BftConsensusSimulator {
 
     /// Inicializa um simulador BFT fail-closed que exige admissão RSI verificada via
     /// [`verify_rsi_evidence_bundle_with_policy`] antes que qualquer voto BFT seja aceito.
+    #[cfg(test)]
     pub fn new_with_rsi_governance(
         validator_set: ValidatorSet,
         rsi_policy: RsiVerificationPolicy,

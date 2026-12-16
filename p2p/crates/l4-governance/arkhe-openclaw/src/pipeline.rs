@@ -98,16 +98,13 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
             human_signers.iter().map(|(id, vk)| (id.clone(), *vk)),
             human_quorum_threshold,
         )?;
-        let gate = GovernanceExecutionGate::with_replay_store(
+        let gate = GovernanceExecutionGate::new_for_pipeline(
             human_signers,
             human_quorum_threshold,
             replay_store,
         )?;
-        let mut bft = BftConsensusSimulator::with_reputation_tracker(
-            validator_set,
-            reputation,
-            min_reputation_bps,
-        )?;
+        let mut bft =
+            BftConsensusSimulator::new_for_pipeline(validator_set, reputation, min_reputation_bps)?;
         bft.configure_rsi_policy(rsi_policy.clone())?;
         Ok(Self {
             bft,

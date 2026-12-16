@@ -1600,62 +1600,59 @@ impl GovernanceEngine {
 
         if updated_attestations.len() >= self.human_registry.threshold()
             && record.bft_state == BftRoundState::FinalizedCommit
-        {
-            if self
+            && self
                 .pipeline
                 .quorum_certificate(&proposal_id, record.round)
                 .is_some()
-            {
-                let (sealed, permit) = self.pipeline.authorize_execution_with_envelope(
-                    &record.proposal.proposal_id,
-                    record.round,
-                    &record.admission_certificates,
-                    &updated_attestations,
-                    now,
-                )?;
+        {
+            let (sealed, permit) = self.pipeline.authorize_execution_with_envelope(
+                &record.proposal.proposal_id,
+                record.round,
+                &record.admission_certificates,
+                &updated_attestations,
+                now,
+            )?;
 
-                let cert_entry = self.append_ledger(
-                    AuditEventType::HumanQuorumCertified,
-                    runtime_id,
-                    json!({
-                        "proposal_id": proposal_id_hex,
-                        "new_weights_cid": record.proposal.new_weights_cid,
-                        "evidence_hash": record.evidence_hash,
-                        "envelope_hash": sealed.envelope_hash.to_hex(),
-                        "signers_count": updated_attestations.len(),
-                        "threshold": self.human_registry.threshold(),
-                    }),
-                    now,
-                )?;
+            let cert_entry = self.append_ledger(
+                AuditEventType::HumanQuorumCertified,
+                runtime_id,
+                json!({
+                    "proposal_id": proposal_id_hex,
+                    "new_weights_cid": record.proposal.new_weights_cid,
+                    "evidence_hash": record.evidence_hash,
+                    "envelope_hash": sealed.envelope_hash.to_hex(),
+                    "signers_count": updated_attestations.len(),
+                    "threshold": self.human_registry.threshold(),
+                }),
+                now,
+            )?;
 
-                let lease_id = self.next_lease_id(runtime_id, now);
-                let issued_lease = GateDecisionLease::new_signed(
-                    lease_id,
-                    runtime_id.to_string(),
-                    proposal_id_hex.to_string(),
-                    record.evidence_hash.clone(),
-                    GateDecision {
-                        allowed: true,
-                        action: GateAction::Continue,
-                        reason: "SignedGovernanceEnvelope verificado sob Invariante I-07."
-                            .to_string(),
-                        interrupt_signal: None,
-                        verdict: None,
-                        evidence_accumulator_hash: Some(record.evidence_hash.clone()),
-                        evaluator_receipt_hash: None,
-                        benchmark_suite_digest: None,
-                        error: None,
-                    },
-                    now,
-                    now + self.lease_ttl_secs,
-                    cert_entry.entry_hash,
-                    &self.signing_key,
-                )?;
+            let lease_id = self.next_lease_id(runtime_id, now);
+            let issued_lease = GateDecisionLease::new_signed(
+                lease_id,
+                runtime_id.to_string(),
+                proposal_id_hex.to_string(),
+                record.evidence_hash.clone(),
+                GateDecision {
+                    allowed: true,
+                    action: GateAction::Continue,
+                    reason: "SignedGovernanceEnvelope verificado sob Invariante I-07.".to_string(),
+                    interrupt_signal: None,
+                    verdict: None,
+                    evidence_accumulator_hash: Some(record.evidence_hash.clone()),
+                    evaluator_receipt_hash: None,
+                    benchmark_suite_digest: None,
+                    error: None,
+                },
+                now,
+                now + self.lease_ttl_secs,
+                cert_entry.entry_hash,
+                &self.signing_key,
+            )?;
 
-                envelope = Some(sealed);
-                execution_permit = Some(permit);
-                lease = Some(issued_lease);
-            }
+            envelope = Some(sealed);
+            execution_permit = Some(permit);
+            lease = Some(issued_lease);
         }
 
         let collected = updated_attestations.len();
@@ -1757,91 +1754,89 @@ impl GovernanceEngine {
 
         if updated_attestations.len() >= self.human_registry.threshold()
             && record.bft_state == BftRoundState::FinalizedCommit
-        {
-            if self
+            && self
                 .pipeline
                 .quorum_certificate(&record.proposal.proposal_id, record.round)
                 .is_some()
-            {
-                let (sealed, permit) = match self.pipeline.authorize_execution_with_envelope(
-                    &record.proposal.proposal_id,
-                    record.round,
-                    &record.admission_certificates,
-                    &updated_attestations,
-                    now,
-                ) {
-                    Ok(res) => res,
-                    Err(err) => {
-                        self.append_ledger(
-                            AuditEventType::HumanQuorumCertified,
-                            runtime_id,
-                            json!({
-                                "proposal_id": proposal_id_hex,
-                                "rejected_reason": err.to_string(),
-                            }),
-                            now,
-                        )?;
-                        return Err(err.into());
-                    }
-                };
+        {
+            let (sealed, permit) = match self.pipeline.authorize_execution_with_envelope(
+                &record.proposal.proposal_id,
+                record.round,
+                &record.admission_certificates,
+                &updated_attestations,
+                now,
+            ) {
+                Ok(res) => res,
+                Err(err) => {
+                    self.append_ledger(
+                        AuditEventType::HumanQuorumCertified,
+                        runtime_id,
+                        json!({
+                            "proposal_id": proposal_id_hex,
+                            "rejected_reason": err.to_string(),
+                        }),
+                        now,
+                    )?;
+                    return Err(err.into());
+                }
+            };
 
-                let cert_entry = self.append_ledger(
-                    AuditEventType::HumanQuorumCertified,
-                    runtime_id,
-                    json!({
-                        "proposal_id": proposal_id_hex,
-                        "new_weights_cid": record.proposal.new_weights_cid,
-                        "evidence_hash": record.evidence_hash,
-                        "envelope_hash": sealed.envelope_hash.to_hex(),
-                        "scope": format!("{:?}", record.proposal.scope),
-                        "signers_count": permit.verified_human_signers.len(),
-                        "threshold": self.human_registry.threshold(),
-                    }),
-                    now,
-                )?;
+            let cert_entry = self.append_ledger(
+                AuditEventType::HumanQuorumCertified,
+                runtime_id,
+                json!({
+                    "proposal_id": proposal_id_hex,
+                    "new_weights_cid": record.proposal.new_weights_cid,
+                    "evidence_hash": record.evidence_hash,
+                    "envelope_hash": sealed.envelope_hash.to_hex(),
+                    "scope": format!("{:?}", record.proposal.scope),
+                    "signers_count": permit.verified_human_signers.len(),
+                    "threshold": self.human_registry.threshold(),
+                }),
+                now,
+            )?;
 
-                let issued_cert = HumanQuorumCertificate::new_signed(
-                    self.validator_set.chain_id().to_string(),
-                    self.validator_set.epoch(),
-                    &record.proposal,
-                    record.evidence_hash.clone(),
-                    self.human_quorum_threshold,
-                    updated_attestations.clone(),
-                    now,
-                    cert_entry.entry_hash.clone(),
-                    &self.signing_key,
-                )?;
+            let issued_cert = HumanQuorumCertificate::new_signed(
+                self.validator_set.chain_id().to_string(),
+                self.validator_set.epoch(),
+                &record.proposal,
+                record.evidence_hash.clone(),
+                self.human_quorum_threshold,
+                updated_attestations.clone(),
+                now,
+                cert_entry.entry_hash.clone(),
+                &self.signing_key,
+            )?;
 
-                let lease_id = self.next_lease_id(runtime_id, now);
-                let issued_lease = GateDecisionLease::new_signed(
-                    lease_id,
-                    runtime_id.to_string(),
-                    proposal_id_hex.to_string(),
-                    record.evidence_hash.clone(),
-                    GateDecision {
-                        allowed: true,
-                        action: GateAction::Continue,
-                        reason:
-                            "SignedGovernanceEnvelope v2 verificado sob Invariante I-07 e registrado no diário WAL."
-                                .to_string(),
-                        interrupt_signal: None,
-                        verdict: None,
-                        evidence_accumulator_hash: Some(record.evidence_hash.clone()),
-                        evaluator_receipt_hash: None,
-                        benchmark_suite_digest: None,
-                        error: None,
-                    },
-                    now,
-                    now + self.lease_ttl_secs,
-                    cert_entry.entry_hash,
-                    &self.signing_key,
-                )?;
+            let lease_id = self.next_lease_id(runtime_id, now);
+            let issued_lease = GateDecisionLease::new_signed(
+                lease_id,
+                runtime_id.to_string(),
+                proposal_id_hex.to_string(),
+                record.evidence_hash.clone(),
+                GateDecision {
+                    allowed: true,
+                    action: GateAction::Continue,
+                    reason:
+                        "SignedGovernanceEnvelope v2 verificado sob Invariante I-07 e registrado no diário WAL."
+                            .to_string(),
+                    interrupt_signal: None,
+                    verdict: None,
+                    evidence_accumulator_hash: Some(record.evidence_hash.clone()),
+                    evaluator_receipt_hash: None,
+                    benchmark_suite_digest: None,
+                    error: None,
+                },
+                now,
+                now + self.lease_ttl_secs,
+                cert_entry.entry_hash,
+                &self.signing_key,
+            )?;
 
-                cert = Some(issued_cert);
-                execution_permit = Some(permit);
-                governance_envelope = Some(sealed);
-                lease = Some(issued_lease);
-            }
+            cert = Some(issued_cert);
+            execution_permit = Some(permit);
+            governance_envelope = Some(sealed);
+            lease = Some(issued_lease);
         }
 
         let collected = updated_attestations.len();
