@@ -343,6 +343,7 @@ fn parse_causal_scenario(task: &Value) -> Option<CausalScenario> {
         initial_values_bps,
         interventions,
         target_variable,
+        intervention_metrics: None,
     })
 }
 
@@ -394,7 +395,7 @@ fn solve(task: &Value, observations: &[Value]) -> Value {
             let Some(scenario) = parse_causal_scenario(task) else {
                 return json!({"abstain": true});
             };
-            let sim = LinearScmBaselineSimulator;
+            let sim = LinearScmBaselineSimulator::new();
             match sim.simulate_causal(&scenario) {
                 Ok((outcome, _)) => json!({
                     "answer": outcome.predicted_value_bps,
@@ -474,7 +475,7 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
             let scenario = parse_causal_scenario(case)
                 .ok_or_else(|| format!("invalid causal case {case_id}"))?;
             let expect_error = case["expect_error"].as_bool().unwrap_or(false);
-            let sim = LinearScmBaselineSimulator;
+            let sim = LinearScmBaselineSimulator::new();
             match sim.simulate_causal(&scenario) {
                 Ok((outcome, wer)) => {
                     let expected = case["expected_value_bps"].as_i64();
@@ -768,6 +769,7 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
                     .as_u64()
                     .and_then(|v| u32::try_from(v).ok())
                     .unwrap_or(0),
+                meta_generalization: None,
             };
             let raw_cases = case["cases"]
                 .as_array()
@@ -855,6 +857,7 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
                 &cfg,
                 &evaluator_pubkey,
                 &eval_reader,
+                None,
             )
             .map_err(|e| e.to_string())?;
 

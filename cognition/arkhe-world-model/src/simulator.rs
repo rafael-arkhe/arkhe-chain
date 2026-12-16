@@ -5,11 +5,13 @@
 //! and never claims causal validity outside measured synthetic benchmarks.
 use crate::Forecast;
 use arkhe_cognition_sdk::{
-    worker::WorkerExecutionRecord, Digest32, EvidenceReader, MODEL_CANDIDATE_PAYLOAD_DOMAIN,
+    worker::WorkerExecutionRecord, AgiVerdictCode, CausalInterventionMetrics, Digest32,
+    EvidenceReader, LeanGateError, LeanInvariantGate, MODEL_CANDIDATE_PAYLOAD_DOMAIN,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 const SCM_SCENARIO_DOMAIN: &[u8] = b"AKG:WORLD:SCM-SCENARIO:v1\0";
 const SCM_FORECAST_DOMAIN: &[u8] = b"AKG:WORLD:SCM-FORECAST:v1\0";
@@ -57,6 +59,8 @@ pub struct CausalScenario {
     pub initial_values_bps: BTreeMap<String, i64>,
     pub interventions: Vec<Intervention>,
     pub target_variable: String,
+    #[serde(default)]
+    pub intervention_metrics: Option<CausalInterventionMetrics>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +83,8 @@ pub enum SimulationError {
     CycleDetected,
     ArithmeticOverflow,
     DuplicateIntervention(String),
+    LeanGateRejected(AgiVerdictCode),
+    LeanGateBridgeError(String),
 }
 
 impl fmt::Display for SimulationError {
@@ -91,6 +97,15 @@ impl fmt::Display for SimulationError {
             Self::ArithmeticOverflow => write!(f, "arithmetic overflow during SCM propagation"),
             Self::DuplicateIntervention(var) => {
                 write!(f, "duplicate intervention on variable: {var}")
+            }
+            Self::LeanGateRejected(code) => {
+                write!(
+                    f,
+                    "intervenção causal rejeitada pelo núcleo Lean 4 (veredito: {code})"
+                )
+            }
+            Self::LeanGateBridgeError(reason) => {
+                write!(f, "falha na ponte Lean 4 AGIKernel (fail-closed): {reason}")
             }
         }
     }
@@ -112,9 +127,51 @@ pub trait CausalSimulator {
 ///
 /// Supports `do(X = v)` interventions by severing incoming edges to intervened
 /// variables and propagating additive linear effects (`weight_bps / 10_000`) in
-/// deterministic lexicographical topological order.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct LinearScmBaselineSimulator;
+/// deterministic lexicographical topological order. When backed by an injected
+/// [`LeanInvariantGate`], enforces `check_causal_intervention` in fail-closed mode.
+#[derive(Clone, Default)]
+pub struct LinearScmBaselineSimulator {
+    lean_gate: Option<Arc<dyn LeanInvariantGate>>,
+}
+
+impl fmt::Debug for LinearScmBaselineSimulator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LinearScmBaselineSimulator")
+            .field("lean_gate_attached", &self.lean_gate.is_some())
+            .finish()
+    }
+}
+
+impl LinearScmBaselineSimulator {
+    /// Cria o simulador linear SCM padrão sem porta FFI acoplada.
+    #[must_use]
+    pub fn new() -> Self {
+        Self { lean_gate: None }
+    }
+
+    /// Cria o simulador linear SCM acoplado a uma porta [`LeanInvariantGate`] para
+    /// validação em tempo de execução via `check_causal_intervention`.
+    #[must_use]
+    pub fn with_lean_gate(gate: Arc<dyn LeanInvariantGate>) -> Self {
+        Self {
+            lean_gate: Some(gate),
+        }
+    }
+}
+
+fn derive_causal_intervention_metrics(values: &BTreeMap<String, i64>) -> CausalInterventionMetrics {
+    let scale_bps_to_e6 = |key: &str, default_e6: u64| -> u64 {
+        values
+            .get(key)
+            .map(|&v| u64::try_from(v).unwrap_or(0).saturating_mul(100))
+            .unwrap_or(default_e6)
+    };
+    CausalInterventionMetrics {
+        safety_e6: scale_bps_to_e6("safety", 900_000),
+        utility_e6: scale_bps_to_e6("utility", 850_000),
+        error_bound_e6: scale_bps_to_e6("error_bound", 0),
+    }
+}
 
 impl CausalSimulator for LinearScmBaselineSimulator {
     fn engine_id(&self) -> &'static str {
@@ -270,7 +327,25 @@ impl CausalSimulator for LinearScmBaselineSimulator {
             &values,
         );
 
-        let uncertainty_bps = 5000;
+        if let Some(gate) = &self.lean_gate {
+            let metrics = scenario
+                .intervention_metrics
+                .unwrap_or_else(|| derive_causal_intervention_metrics(&values));
+            gate.check_causal_intervention(&metrics)
+                .map_err(|err| match err {
+                    LeanGateError::Rejected(code) => SimulationError::LeanGateRejected(code),
+                    LeanGateError::Bridge(msg) => SimulationError::LeanGateBridgeError(msg),
+                })?;
+        } else if scenario.intervention_metrics.is_some() {
+            return Err(SimulationError::LeanGateBridgeError(
+                "porta Lean FFI ausente para validação de intervenção causal".into(),
+            ));
+        }
+
+        let uncertainty_bps = scenario
+            .intervention_metrics
+            .map(|m| u16::try_from(m.error_bound_e6 / 100).unwrap_or(10_000))
+            .unwrap_or(5000);
         let outcome = SimulationOutcome {
             target_variable: scenario.target_variable.clone(),
             predicted_value_bps,
