@@ -1,0 +1,176 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.org/schemas/mcp-tools-manifest.schema.json",
+  "title": "Manifesto Federado de Ferramentas MCP do Ecossistema Arkhe",
+  "description": "Contrato JSON Schema compartilhado para descoberta, validação de payloads, escopo de autoridade e perfil criptográfico dos servidores MCP dos repositórios Arkhe, preservando a autonomia de transporte de cada servidor.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "canonical_pins", "servers"],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0.0"
+    },
+    "canonical_pins": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["arkhe-verify-primitives", "arkhe-verify-core", "arkhe-mmr"],
+      "properties": {
+        "arkhe-verify-primitives": {
+          "$ref": "#/$defs/gitPin"
+        },
+        "arkhe-verify-core": {
+          "$ref": "#/$defs/gitPin"
+        },
+        "arkhe-mmr": {
+          "$ref": "#/$defs/gitPin"
+        }
+      }
+    },
+    "servers": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/mcpServer"
+      }
+    }
+  },
+  "$defs": {
+    "gitPin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo", "rev"],
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^rafael-arkhe/[a-z0-9-]+$"
+        },
+        "rev": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        }
+      }
+    },
+    "mcpServer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "server_id",
+        "repo",
+        "binary",
+        "transport",
+        "authority_scope",
+        "algorithms",
+        "tools"
+      ],
+      "properties": {
+        "server_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^rafael-arkhe/[a-z0-9-]+$"
+        },
+        "binary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "transport": {
+          "type": "string",
+          "enum": [
+            "json-rpc-stdio-and-axum-http",
+            "node-ts-stdio",
+            "axum-http-mcp",
+            "rmcp-streamable-http",
+            "rust-stdio",
+            "python-stdio"
+          ]
+        },
+        "authority_scope": {
+          "type": "string",
+          "enum": [
+            "verification-only",
+            "read-only-status-and-evidence",
+            "provenance-and-settlement-read",
+            "research-and-governance-read"
+          ]
+        },
+        "algorithms": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "ML-DSA-65",
+              "Ed25519",
+              "AKG-MMR-v2",
+              "AKG-CBOR-v1",
+              "BLAKE3",
+              "SHA-256",
+              "COSE-Sign1-X509"
+            ]
+          }
+        },
+        "tools": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/mcpTool"
+          }
+        }
+      }
+    },
+    "mcpTool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "description", "input_schema", "output_schema"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 10
+        },
+        "algorithm_profile": {
+          "type": "string"
+        },
+        "grants_execution_authority": {
+          "type": "boolean",
+          "const": false
+        },
+        "input_schema": {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "object" },
+            "required": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "properties": {
+              "type": "object"
+            }
+          }
+        },
+        "output_schema": {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "object" },
+            "required": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "properties": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    }
+  }
+}
