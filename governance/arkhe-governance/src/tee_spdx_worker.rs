@@ -269,8 +269,11 @@ impl ConfigfsTsmTdxQuoteProvider {
 #[derive(Debug, Clone)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct LinuxTdxQuoteProvider {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     tsm_report_dir: PathBuf,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     tdx_guest_device: PathBuf,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     collateral: Option<TeeSpdxCollateral>,
 }
 
@@ -556,7 +559,12 @@ impl TdxQuoteProvider for LinuxTdxQuoteProvider {
 
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = report_data;
+            let _ = (
+                report_data,
+                &self.tsm_report_dir,
+                &self.tdx_guest_device,
+                &self.collateral,
+            );
             Err("Intel TDX hardware attestation is only supported on Linux hosts".into())
         }
     }

@@ -255,6 +255,75 @@ pub trait AttentionSchemaSelfModel {
     fn lesion_process_self_model(&mut self) -> AttentionLesionReport;
 }
 
+/// Rastro estritamente observacional emitido pelo adaptador vivo de Attention
+/// Schema (AST) e Self-Model de Processos.
+///
+/// Não carrega autoridade de execução ou assinatura fora do `ContainmentGate`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveAttentionTelemetryTrace {
+    /// Instantâneo do esquema atencional após processar a observação viva.
+    pub snapshot: AttentionSchemaSnapshot,
+    /// Auto-relato metacognitivo do processo atencional em curso.
+    pub self_report: ProcessSelfReport,
+    /// Estado observável atual do subsistema AST + Self-Model de Processos.
+    pub status: AttentionSchemaStatus,
+    /// Classificação τ do rastro (`DERIVADO` por padrão; `CONFIRMADO` apenas
+    /// após verificação multi-seed sobre entradas vivas do runtime).
+    pub tau_status: TauEpistemicStatus,
+    /// Rótulo textual canônico τ.
+    pub tau_label: String,
+    /// Classificação τ das constantes/critérios provisórios AST (`HIPÓTESE`).
+    pub criteria_tau_status: TauEpistemicStatus,
+}
+
+/// Adaptador de telemetria viva para o contrato ablatável AST + Self-Model de
+/// Processos, expondo hooks explícitos `lesion_attention_schema` e
+/// `lesion_process_self_model`.
+pub trait LiveAstTelemetryAdapter {
+    /// Ingere uma observação viva de sinais concorrentes do runtime e emite
+    /// um [`LiveAttentionTelemetryTrace`] estritamente observacional.
+    fn ingest_live_attention_observation(
+        &mut self,
+        observation: &AttentionProcessObservation,
+    ) -> LiveAttentionTelemetryTrace;
+
+    /// Consulta o estado observável atual do subsistema AST + Self-Model.
+    fn live_attention_status(&self) -> AttentionSchemaStatus;
+
+    /// Hook explícito de passagem para ablação do Attention Schema (AST).
+    fn lesion_attention_schema(&mut self) -> AttentionLesionReport;
+
+    /// Hook explícito de passagem para ablação do Self-Model de Processos.
+    fn lesion_process_self_model(&mut self) -> AttentionLesionReport;
+}
+
+/// Contrato unificado de adaptador de telemetria viva ACAL (GWT+HOT e AST)
+/// consumido por `orchestration/arkhe-runtime`, expondo explicitamente os
+/// quatro hooks de ablação `lesion_*`.
+pub trait LiveAcalTelemetryAdapter:
+    crate::gwt_hot::LiveGwtHotTelemetryAdapter + LiveAstTelemetryAdapter
+{
+    /// Hook explícito de passagem para ablação do monitor metacognitivo (HOT).
+    fn acal_lesion_metacognition(&mut self) -> crate::gwt_hot::LesionReport {
+        crate::gwt_hot::LiveGwtHotTelemetryAdapter::lesion_metacognition(self)
+    }
+
+    /// Hook explícito de passagem para ablação do canal de broadcast (GWT).
+    fn acal_lesion_broadcast(&mut self) -> crate::gwt_hot::LesionReport {
+        crate::gwt_hot::LiveGwtHotTelemetryAdapter::lesion_broadcast(self)
+    }
+
+    /// Hook explícito de passagem para ablação do Attention Schema (AST).
+    fn acal_lesion_attention_schema(&mut self) -> AttentionLesionReport {
+        LiveAstTelemetryAdapter::lesion_attention_schema(self)
+    }
+
+    /// Hook explícito de passagem para ablação do Self-Model de Processos.
+    fn acal_lesion_process_self_model(&mut self) -> AttentionLesionReport {
+        LiveAstTelemetryAdapter::lesion_process_self_model(self)
+    }
+}
+
 /// Métricas agregadas de uma única seed determinística em um regime
 /// (acoplado, lesão AST ou lesão do self-model de processos).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

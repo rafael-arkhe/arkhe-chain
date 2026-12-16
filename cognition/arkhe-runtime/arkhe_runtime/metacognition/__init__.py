@@ -4,6 +4,7 @@ from .interrupt import InterruptAuthority, InterruptSignal, MetacognitiveProfile
 from .rollback import (
     Checkpoint,
     CheckpointHandle,
+    ContainmentStatus,
     KillSwitchEngagedError,
     RollbackManager,
     RollbackVerificationError,
@@ -12,6 +13,7 @@ from .rollback import (
 __all__ = [
     "Checkpoint",
     "CheckpointHandle",
+    "ContainmentStatus",
     "GateDecision",
     "InterruptAuthority",
     "InterruptSignal",

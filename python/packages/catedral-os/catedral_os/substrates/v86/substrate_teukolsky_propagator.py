@@ -73,7 +73,12 @@ class TeukolskyEngine:
         return float(self._r_minus)
 
     def radial_function(
-        self, r: float, s: int = None, omega: float = None, ell: int = None
+        self,
+        r: float,
+        s: int = None,
+        omega: float = None,
+        ell: int = None,
+        l: int = None,  # noqa: E741
     ) -> complex:
         """
         Função radial da equação de Teukolsky (solução aproximada).
@@ -85,7 +90,7 @@ class TeukolskyEngine:
         if omega is None:
             omega = self.config.omega
         if ell is None:
-            ell = self.config.ell
+            ell = l if l is not None else self.config.ell
 
         eps = 2 * self.config.mass * omega
 

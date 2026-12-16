@@ -11,14 +11,14 @@
       "file_sha256": "45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1"
     },
     "AgiN1GateFacade": {
-      "abi_sha256": "34d27789f095290c1944cddc9e9457acc53fff4c47f5eac6d8ee90d51143d9b6",
+      "abi_sha256": "eaf903f4112d83febeaf7319a2afe5758c45dad1cc3731e5ed2d37a7603a6509",
       "file": "AgiN1GateFacade.json",
-      "file_sha256": "297f369f9f32179a9eb2b9cd8c3507f6d64f912c2fe735869529b97b133268b1"
+      "file_sha256": "9f739bbd80bd560c7901e3920eae88e39c061cc964154702494a722f44401b0f"
     },
     "Bls12381VerifierAdapter": {
-      "abi_sha256": "9d5be33cd6c18677efe59591800a93ae3bbbedfcdb000b4287acdd0e59f0d8d4",
+      "abi_sha256": "7e70f94f698e9d8d2a382e0b05bd416a4bde05df89cf915166e4133e0b92c73e",
       "file": "Bls12381VerifierAdapter.json",
-      "file_sha256": "7a17f9ae090b991c9fcf48a25c12a211141dbe38f44fd7e20652531a544a02db"
+      "file_sha256": "2fc35828b716760980f33c64f4ccc8de01602a07c101d30e184f15416c0596b8"
     },
     "Bn254Groth16Adapter": {
       "abi_sha256": "e937322e9c66dfd8a9dd1d86b80c933ca4d8a507aee1cbdf29ad8aa05a841c55",

@@ -41,8 +41,10 @@ TRANSITION_KEY_DOMAIN = b"arkhe:stylus-gate:transition:v1"
 # Seletores Solidity ABI stateless de `IStylusMetacognitiveGate`:
 # - verify(bytes32,bytes,bytes,bytes32) -> 0xc5f81822
 # - verifyTransitionInvariants(bytes32[3],address,bytes,uint64[4],uint64[5],uint64,bytes,bytes,bytes32,bytes) -> 0x246506f5
+# - verifyL2Delta(bytes32,bytes32,bytes,bytes) -> 0x0b6751ce
 VERIFY_SELECTOR = bytes.fromhex("c5f81822")
 VERIFY_TRANSITION_INVARIANTS_SELECTOR = bytes.fromhex("246506f5")
+VERIFY_L2_DELTA_SELECTOR = bytes.fromhex("0b6751ce")
 VERIFY_TRANSITION_INVARIANTS_SIGNATURE = (
     "verifyTransitionInvariants("
     "bytes32[3],address,bytes,uint64[4],uint64[5],uint64,bytes,bytes,bytes32,bytes)"
@@ -57,6 +59,7 @@ DEFAULT_STYLUS_POLICY_FP: tuple[int, int, int, int, int] = (
     10_000_000,
     1,
 )
+DEFAULT_POLICY_FP: tuple[int, int, int, int, int] = DEFAULT_STYLUS_POLICY_FP
 
 STATUS_CODE_NAMES: dict[int, str] = {
     0: "AUTHORIZED_FOR_INTEGRATION",
@@ -460,7 +463,7 @@ StylusTransport = Callable[[str, bytes, StylusTransitionPayload], StylusSubmissi
 
 
 class StylusGateClient:
-    """Cliente stateless de verificação pré-flight para `StylusMetacognitiveGate`."""
+    """Cliente stateless de verificação pré-flight para `StylusMetacognitiveGate` via `eth_call`."""
 
     def __init__(
         self,
@@ -481,20 +484,36 @@ class StylusGateClient:
         if self.transport is None and self.rpc_url is None:
             raise ValueError("Informe `transport` ou `rpc_url` para instanciar StylusGateClient")
 
-    def submit_transition(
+    def verify_transition_invariants(
         self,
         payload: StylusTransitionPayload,
         *,
+        policy_fp: Sequence[int] | None = None,
         current_cumulative_delta_fp: int = 0,
     ) -> StylusSubmissionResult:
         """Codifica calldata stateless `verifyTransitionInvariants` (`0x246506f5`) e invoca o coprocessador Stylus."""
+        effective_policy = self.policy_fp if policy_fp is None else policy_fp
         calldata = payload.encode_calldata(
-            policy_fp=self.policy_fp,
+            policy_fp=effective_policy,
             current_cumulative_delta_fp=current_cumulative_delta_fp,
         )
         if self.transport is not None:
             return self.transport(self.contract_address, calldata, payload)
         return self._eth_call_verify_invariants(calldata)
+
+    def submit_transition(
+        self,
+        payload: StylusTransitionPayload,
+        *,
+        policy_fp: Sequence[int] | None = None,
+        current_cumulative_delta_fp: int = 0,
+    ) -> StylusSubmissionResult:
+        """Alias compatível para `verify_transition_invariants` no coprocessador stateless."""
+        return self.verify_transition_invariants(
+            payload,
+            policy_fp=policy_fp,
+            current_cumulative_delta_fp=current_cumulative_delta_fp,
+        )
 
     def _eth_call_verify_invariants(self, calldata: bytes) -> StylusSubmissionResult:
         assert self.rpc_url is not None

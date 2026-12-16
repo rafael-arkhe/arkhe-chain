@@ -103,9 +103,8 @@ contract ProofSchemeMigrationTest is Test {
         _configureBn254VkFromVectors();
         bn254Adapter = new Bn254Groth16Adapter(address(groth16));
 
-        // 2. BLS12-381 Groth16 apontando para pré-compilados nativos EIP-2537 (0x0b, 0x0c, 0x0f).
-        blsAdapter = new Bls12381VerifierAdapter(address(this), BLS_IMAGE_ID, address(0), address(0), address(0));
-        _configureBls12381VkFromScheme();
+        // 2. BLS12-381 Groth16 imutável (SSTORE2) apontando para pré-compilados nativos EIP-2537 (0x0b, 0x0c, 0x0f).
+        blsAdapter = _deployBls12381AdapterFromScheme();
 
         // 3. PQ STARK FRI sobre corpo primo Stark251 (N=16, B=8, L=4, Q=4).
         pqAdapter = new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 16, 8, 4, 4);
@@ -192,7 +191,7 @@ contract ProofSchemeMigrationTest is Test {
         groth16.setVerifyingKey(alpha1, beta2, gamma2, delta2, ic);
     }
 
-    function _configureBls12381VkFromScheme() internal {
+    function _deployBls12381AdapterFromScheme() internal returns (Bls12381VerifierAdapter) {
         bytes memory alpha1 = blsSchemeJson.readBytes(".verifying_key.evm_eip2537.alpha1");
         bytes memory beta2 = blsSchemeJson.readBytes(".verifying_key.evm_eip2537.beta2");
         bytes memory gamma2 = blsSchemeJson.readBytes(".verifying_key.evm_eip2537.gamma2");
@@ -201,7 +200,7 @@ contract ProofSchemeMigrationTest is Test {
         ic[0] = blsSchemeJson.readBytes(".verifying_key.evm_eip2537.ic[0]");
         ic[1] = blsSchemeJson.readBytes(".verifying_key.evm_eip2537.ic[1]");
         ic[2] = blsSchemeJson.readBytes(".verifying_key.evm_eip2537.ic[2]");
-        blsAdapter.setVerifyingKey(alpha1, beta2, gamma2, delta2, ic);
+        return new Bls12381VerifierAdapter(BLS_IMAGE_ID, alpha1, beta2, gamma2, delta2, ic);
     }
 
     function _loadRealBn254Proof() internal view returns (bytes memory proofEnvelope, bytes32[] memory publicInputs) {
@@ -429,13 +428,12 @@ contract ProofSchemeMigrationTest is Test {
         assertFalse(okWrongImg);
         assertEq(rWrongImg, ReasonCodes.REJECTED_INVALID_PROOF);
 
-        // 5. Adaptador sem VK configurada deve falhar fechado.
-        Bls12381VerifierAdapter unconfigured =
-            new Bls12381VerifierAdapter(address(this), BLS_IMAGE_ID, address(0), address(0), address(0));
-        (bool okUnconf, bytes32 rUnconf) =
-            unconfigured.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, proofEnvelope, publicInputs);
-        assertFalse(okUnconf);
-        assertEq(rUnconf, ReasonCodes.REJECTED_INVALID_PROOF);
+        // 5. Implantação de adaptador com VK zerada/inválida deve reverter em modo fail-closed.
+        bytes[] memory emptyIc = new bytes[](0);
+        vm.expectRevert(Bls12381VerifierAdapter.InvalidVerifyingKey.selector);
+        new Bls12381VerifierAdapter(
+            BLS_IMAGE_ID, new bytes(128), new bytes(256), new bytes(256), new bytes(256), emptyIc
+        );
     }
 
     // -------------------------------------------------------------------------
