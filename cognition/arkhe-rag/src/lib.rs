@@ -32,7 +32,6 @@ pub struct CheckpointGroundingRequest<'a> {
     pub checkpoint: Option<&'a SignedSnapshotCheckpoint>,
     pub trust: &'a SnapshotCheckpointTrust,
 }
-
 #[derive(Debug, Clone)]
 pub struct Citation {
     pub source_ref: Digest32,

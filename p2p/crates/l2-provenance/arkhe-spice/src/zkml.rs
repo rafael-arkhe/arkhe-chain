@@ -1860,7 +1860,7 @@ mod tests {
         let srs = Halo2CeremonySrs::from_bytes(&fixture.srs_bytes, fixture.srs_digest)
             .expect("SRS de cerimônia válido");
         let registry = Halo2ModelRegistry::from_artifacts::<QuantizedLinearLayerCircuit>(
-            &[artifact.clone()],
+            std::slice::from_ref(&artifact),
             model_params,
         )
         .expect("registro de artefatos válido");

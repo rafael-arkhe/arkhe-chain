@@ -20,6 +20,8 @@ O motor AST (`parse5`), o glossário canônico (`ptbr-glossary.json`), o JSON Sc
 
 ## Comandos
 
+> **Pré-requisito:** `@arkhe/i18n-kit` é mantido como pacote npm isolado (`!packages/i18n-kit` em `pnpm-workspace.yaml`). Antes de executar qualquer comando abaixo ou os scripts raiz `i18n:*`, instale suas dependências com `npm ci --prefix packages/i18n-kit`.
+
 ### 1. Gerar artefatos HTML e bundles JSON (build determinístico)
 
 ```bash

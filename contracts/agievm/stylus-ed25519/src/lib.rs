@@ -1,8 +1,10 @@
 //! Verificador criptográfico Ed25519 isolado em Arbitrum Stylus para o AGIEVM Stage 2.
 //!
-//! Implementa a interface Solidity `ISignatureVerifier`:
-//! `verify(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey, bytes32 signatureScheme) -> (bool, bytes32)`
-//! bem como o auxiliar direto `verifyEd25519(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey) -> bool`.
+//! Implementa integralmente a interface Solidity `IEd25519Verifier` (`ISignatureVerifier`):
+//! - `verify(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey, bytes32 signatureScheme) -> (bool, bytes32)`
+//! - `verifyEd25519(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey) -> bool`
+//! - `verifyMessage(bytes calldata message, bytes calldata signature, bytes calldata pubkey) -> bool`
+//! - `supportedScheme() -> bytes32`
 //!
 //! Usa verificação estrita RFC 8032 (`VerifyingKey::verify_strict`) via `ed25519-dalek`
 //! para rejeitar assinaturas maleáveis, pontos de pequena ordem e codificações não canônicas.
@@ -16,7 +18,7 @@ extern crate alloc;
 use alloc::{vec, vec::Vec};
 use ed25519_dalek::{Signature, VerifyingKey};
 use stylus_sdk::abi::Bytes;
-use stylus_sdk::alloy_primitives::{fixed_bytes, B256};
+use stylus_sdk::alloy_primitives::{fixed_bytes, keccak256, B256};
 use stylus_sdk::prelude::*;
 
 /// `keccak256("APPROVED")` — idêntico a `ReasonCodes.APPROVED`.
@@ -70,7 +72,18 @@ pub fn verify_ed25519_core(
     }
 }
 
-/// Contrato Arbitrum Stylus que implementa `ISignatureVerifier` para Ed25519.
+/// Núcleo puro de verificação Ed25519 sobre `keccak256(message)` compatível com `IEd25519Verifier.verifyMessage`.
+pub fn verify_ed25519_message_core(message: &[u8], signature: &[u8], pubkey: &[u8]) -> bool {
+    let message_hash = keccak256(message);
+    verify_ed25519_core(message_hash, signature, pubkey, SCHEME_ED25519).0
+}
+
+/// Retorna a tag de esquema suportada (`SCHEME_ED25519`) compatível com `IEd25519Verifier.supportedScheme`.
+pub const fn supported_scheme_core() -> B256 {
+    SCHEME_ED25519
+}
+
+/// Contrato Arbitrum Stylus que implementa `IEd25519Verifier` (`ISignatureVerifier`) para Ed25519.
 #[storage]
 #[entrypoint]
 pub struct Ed25519Verifier;
@@ -102,6 +115,23 @@ impl Ed25519Verifier {
             SCHEME_ED25519,
         )
         .0
+    }
+
+    /// Calcula `keccak256(message)` via hostio nativo da VM Stylus e verifica a assinatura Ed25519 estrita.
+    pub fn verify_message(&self, message: Bytes, signature: Bytes, pubkey: Bytes) -> bool {
+        let message_hash = self.vm().native_keccak256(message.as_ref());
+        verify_ed25519_core(
+            message_hash,
+            signature.as_ref(),
+            pubkey.as_ref(),
+            SCHEME_ED25519,
+        )
+        .0
+    }
+
+    /// Retorna a tag de esquema suportada (`keccak256("ED25519")`), idêntica a `ReasonCodes.SCHEME_ED25519`.
+    pub fn supported_scheme(&self) -> B256 {
+        supported_scheme_core()
     }
 }
 
@@ -193,5 +223,23 @@ mod tests {
         let (valid, reason) = verify_ed25519_core(digest, &sig, &pk, SCHEME_ED25519);
         assert!(!valid);
         assert_eq!(reason, REASON_INVALID_SIGNATURE);
+    }
+
+    #[test]
+    fn verify_message_hashes_with_keccak256_and_verifies_ed25519() {
+        let sk = test_signing_key(0x77);
+        let pk = sk.verifying_key().to_bytes();
+        let message = b"arkhe-agievm-stage2-ed25519-message";
+        let digest = keccak256(message);
+        let sig = sk.sign(digest.as_slice()).to_bytes();
+
+        assert!(verify_ed25519_message_core(message, &sig, &pk));
+        assert!(!verify_ed25519_message_core(b"tampered-message", &sig, &pk));
+    }
+
+    #[test]
+    fn supported_scheme_matches_reason_codes_scheme_ed25519() {
+        assert_eq!(supported_scheme_core(), SCHEME_ED25519);
+        assert_eq!(supported_scheme_core(), keccak256(b"ED25519"));
     }
 }

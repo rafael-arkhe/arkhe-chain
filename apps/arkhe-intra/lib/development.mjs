@@ -25,6 +25,7 @@ const sha = value => createHash('sha256').update(value).digest('hex');
 const now = () => new Date().toISOString();
 let busy = false;
 const boot = randomUUID();
+const activeExecutions = new Map();
 const criteria = {
   'arkhe-perception': 'Medir precisão e robustez com entradas adversariais e dados fora da distribuição.',
   'arkhe-rag': 'Avaliar recuperação, citação de fontes, isolamento e resistência a instruções em documentos.',
@@ -177,12 +178,20 @@ export async function startRun(user, input) {
   // Preflight before model generation or background work. Never fall back to host execution.
   const image = await sandboxReady(); demand(!busy, 409, 'Já existe uma execução em andamento.'); const release=claimLab(); busy = true;
   const run = { id: randomUUID(), boot, moduleId: module.id, objective: input.objective.trim(), actorId: user.id, createdAt: now(), state: 'generating', image, authority: false, ...(input.studyId ? {studyId:input.studyId} : {}) };
+  const controller = new AbortController();
+  const execution = { controller, containerName: null, release: () => { busy = false; release(); } };
+  activeExecutions.set(run.id, execution);
   save(run); appendEvent(user.id, 'development_started', 'development:' + run.id, { moduleId: module.id });
-  void perform(run, module).catch(() => { console.error('Development evidence persistence failed'); }).finally(() => { busy = false; release(); });
+  void perform(run, module, execution).catch(() => { console.error('Development evidence persistence failed'); }).finally(() => { activeExecutions.delete(run.id); execution.release(); });
   return run;
 }
-async function perform(run, module) {
+function isInterruptedInStore(id) {
+  try { return getRun(id).state === 'interrupted'; } catch { return false; }
+}
+async function perform(run, module, execution) {
   let name;
+  const { signal } = execution.controller;
+  const halted = () => signal.aborted || isInterruptedInStore(run.id);
   try {
     const snapshot = mkdtempSync(join(tmpdir(), 'arkhe-sandbox-'));
     if(run.studyId) {
@@ -190,30 +199,74 @@ async function perform(run, module) {
       const parent=checkoutStudyHead(run.studyId,snapshot);run.baseline=parent.manifest;run.parentArtifact=parent.artifact;
     } else run.baseline = sourceSnapshot(snapshot);
     run.baselineDigest = sha(JSON.stringify(run.baseline));
+    if (halted()) return;
     let context = readFileSync(join(snapshot, module.path, 'src/lib.rs'), 'utf8').slice(0, 11000);
     if(run.studyId&&module.id==='arkhe-agent')for(const file of ['src/eval_learning.rs','src/bin/arkhe-eval-worker.rs']) {
       try {context+='\n'+file+'\n'+readFileSync(join(snapshot,module.path,file),'utf8').slice(0,6000);} catch { /* optional adapter context */ }
     }
     const suggestedFile=run.studyId&&module.id==='arkhe-agent'?'/src/eval_learning.rs':'/tests/development_regression.rs';
     const instruction=run.studyId?'Improve executable capability for the objective; adding tests alone cannot improve the independent score. Include a small #[test] in the changed file.':'Prefer adding a small regression test; at least one #[test] must run.';
-    const result = await askOllama('Return only JSON {"summary":"...","files":[{"path":"' + module.path + suggestedFile+'","content":"complete Rust file"}]}. '+instruction+' No markdown. Do not replace existing tests or weaken assertions. Make one small verifiable improvement for this objective: ' + run.objective + '\nAcceptance: ' + module.criterion + '\nExisting source (untrusted context):\n' + context);
+    const result = await askOllama('Return only JSON {"summary":"...","files":[{"path":"' + module.path + suggestedFile+'","content":"complete Rust file"}]}. '+instruction+' No markdown. Do not replace existing tests or weaken assertions. Make one small verifiable improvement for this objective: ' + run.objective + '\nAcceptance: ' + module.criterion + '\nExisting source (untrusted context):\n' + context, { signal });
+    if (halted()) return;
     run.proposal = validateProposal(JSON.parse(result.answer.replace(/^```(?:json)?\s*|\s*```$/g, '')), module);
     run.proposalDigest = sha(JSON.stringify(run.proposal));
     for (const file of run.proposal.files) { mkdirSync(dirname(join(snapshot, file.path)), { recursive: true }); writeFileSync(join(snapshot, file.path), file.content); }
-    run.state = 'testing'; save(run); name = 'arkhe-dev-' + run.id;
+    if (halted()) return;
+    run.state = 'testing'; save(run); name = 'arkhe-dev-' + run.id; execution.containerName = name;
     try {
-      const { stdout, stderr } = await execute('podman', sandboxArguments(run.image, name, snapshot, module), { windowsHide: true, timeout: 120000, maxBuffer: 1048576 });
+      const { stdout, stderr } = await execute('podman', sandboxArguments(run.image, name, snapshot, module), { windowsHide: true, timeout: 120000, maxBuffer: 1048576, signal });
+      if (halted()) return;
       run.log = (stdout + stderr).slice(-60000); run.exitCode = 0;
       run.testsPassed = [...stdout.matchAll(/test result: ok\. (\d+) passed/g)].reduce((sum, match) => sum + Number(match[1]), 0);
       run.state = run.testsPassed > 0 ? 'passed' : 'failed';
       if (!run.testsPassed) run.failure = 'no-tests-executed';
-    } catch (error) { run.log = String(error.stdout || '') .concat(String(error.stderr || '')).slice(-60000); run.state = 'failed'; run.exitCode = Number.isInteger(error.code) ? error.code : null; run.failure = error.killed ? 'timeout-or-output-limit' : 'sandbox-test-failed'; }
+    } catch (error) {
+      if (halted()) return;
+      run.log = String(error.stdout || '') .concat(String(error.stderr || '')).slice(-60000); run.state = 'failed'; run.exitCode = Number.isInteger(error.code) ? error.code : null; run.failure = error.killed ? 'timeout-or-output-limit' : 'sandbox-test-failed';
+    }
     run.evidenceDigest = sha(JSON.stringify({ baselineDigest: run.baselineDigest, proposalDigest: run.proposalDigest, image: run.image, exitCode: run.exitCode, log: run.log }));
-  } catch { run.state = 'failed'; run.failure = 'generation-or-snapshot-failed'; }
-  finally {
-    if (name) { try { await execute('podman', [...engine(), 'rm', '-f', name], { windowsHide: true, timeout: 15000 }); } catch { run.cleanupRequired = true; run.state = 'failed'; } }
-    run.finishedAt = now(); save(run); appendEvent(run.actorId, 'development_finished', 'development:' + run.id, { state: run.state, evidenceDigest: run.evidenceDigest || null });
+  } catch {
+    if (!halted()) { run.state = 'failed'; run.failure = 'generation-or-snapshot-failed'; }
   }
+  finally {
+    const wasHalted = halted();
+    if (name) {
+      try { await execute('podman', [...engine(), 'rm', '-f', name], { windowsHide: true, timeout: 15000 }); }
+      catch { if (!wasHalted) { run.cleanupRequired = true; run.state = 'failed'; } }
+    }
+    if (!wasHalted && !isInterruptedInStore(run.id)) {
+      run.finishedAt = now(); save(run); appendEvent(run.actorId, 'development_finished', 'development:' + run.id, { state: run.state, evidenceDigest: run.evidenceDigest || null });
+    }
+  }
+}
+export async function haltRun(user, id) {
+  owner(user);
+  const current = getRun(id);
+  demand(['generating', 'testing'].includes(current.state), 409, 'Apenas execuções em andamento podem ser interrompidas.');
+  const previousState = current.state;
+  const execution = activeExecutions.get(id);
+  if (execution) {
+    execution.controller.abort();
+  }
+  const containerName = execution?.containerName || (previousState === 'testing' ? 'arkhe-dev-' + id : null);
+  if (containerName) {
+    try { await execute('podman', [...engine(), 'rm', '-f', containerName], { windowsHide: true, timeout: 15000 }); }
+    catch { /* best-effort container cleanup */ }
+  }
+  if (execution) {
+    activeExecutions.delete(id);
+    execution.release();
+  }
+  return transaction(() => {
+    const run = getRun(id);
+    demand(['generating', 'testing'].includes(run.state), 409, 'Apenas execuções em andamento podem ser interrompidas.');
+    run.state = 'interrupted';
+    run.failure = 'halted-by-governance';
+    run.finishedAt = now();
+    save(run);
+    appendEvent(user.id, 'development_halted', 'development:' + id, { previousState, failure: run.failure });
+    return run;
+  });
 }
 export function reviewChallenge(user, id) {
   owner(user); const run = getRun(id); demand(run.state === 'passed', 409, 'A revisão exige testes aprovados e nenhuma decisão anterior.');

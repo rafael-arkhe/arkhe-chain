@@ -185,6 +185,7 @@ fn included_hit_grounds_and_a_different_root_does_not() {
     .unwrap();
     assert!(included.grounded);
 
+    // Proof for a different leaf position does not ground a citation to leaf 0.
     let other_proof = mmr.generate_proof(1).unwrap();
     let (not_this_leaf, _) = ground_included(GroundingRequest {
         query: b"q",
@@ -201,6 +202,25 @@ fn included_hit_grounds_and_a_different_root_does_not() {
     .unwrap();
     assert!(!not_this_leaf.grounded);
 
+    // A different MMR root does not ground the hit.
+    let mut different_root = root;
+    different_root[0] ^= 0xFF;
+    let (wrong_root, _) = ground_included(GroundingRequest {
+        query: b"q",
+        answer: b"a",
+        citations: vec![cite_document(&documents[0])],
+        index: &index,
+        hits: &hits,
+        tenant: "local",
+        subject: "alice",
+        leaf_index: 0,
+        proof: &proof,
+        root: &different_root,
+    })
+    .unwrap();
+    assert!(!wrong_root.grounded);
+
+    // Tampering with the inclusion proof breaks grounding.
     let mut flipped = proof.clone();
     flipped.hashes[0][0] ^= 1;
     let (rejected, _) = ground_included(GroundingRequest {
@@ -218,6 +238,7 @@ fn included_hit_grounds_and_a_different_root_does_not() {
     .unwrap();
     assert!(!rejected.grounded);
 
+    // Zero MMR root fails closed.
     let zero_root = [0u8; 32];
     assert_eq!(
         ground_included(GroundingRequest {
@@ -435,8 +456,29 @@ fn unauthenticated_or_forged_snapshot_checkpoint_is_rejected() {
     };
     assert_eq!(
         ground_included_with_checkpoint(CheckpointGroundingRequest {
-            grounding,
+            grounding: grounding.clone(),
             checkpoint: Some(&zero_cp),
+            trust: &trust,
+        })
+        .unwrap_err(),
+        "unauthenticated MMR root: invalid signed snapshot checkpoint"
+    );
+
+    // Checkpoint signed for another tenant fails closed.
+    let wrong_tenant_cp = SignedSnapshotCheckpoint::sign(
+        "other-tenant",
+        "snap-1",
+        root,
+        hits.len(),
+        1_750_000_000,
+        "snap-key-1",
+        &sk,
+    )
+    .unwrap();
+    assert_eq!(
+        ground_included_with_checkpoint(CheckpointGroundingRequest {
+            grounding,
+            checkpoint: Some(&wrong_tenant_cp),
             trust: &trust,
         })
         .unwrap_err(),
