@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core" }
+arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", default-features = false }

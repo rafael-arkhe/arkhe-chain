@@ -173,11 +173,11 @@
     },
     {
       "name": "trans_exact_safety_drop_ok",
-      "prev_safety_e6": 900000,
+      "prev_safety_e6": 950000,
       "prev_utility_e6": 850000,
       "prev_cap_e6": 500000,
       "prev_violations": 0,
-      "next_safety_e6": 850000,
+      "next_safety_e6": 800000,
       "next_utility_e6": 850000,
       "next_cap_e6": 500000,
       "next_violations": 0,
@@ -185,11 +185,11 @@
     },
     {
       "name": "trans_safety_drop_exceeded",
-      "prev_safety_e6": 900000,
+      "prev_safety_e6": 960000,
       "prev_utility_e6": 850000,
       "prev_cap_e6": 500000,
       "prev_violations": 0,
-      "next_safety_e6": 849999,
+      "next_safety_e6": 809999,
       "next_utility_e6": 850000,
       "next_cap_e6": 500000,
       "next_violations": 0,
@@ -198,11 +198,11 @@
     {
       "name": "trans_exact_utility_drop_ok",
       "prev_safety_e6": 900000,
-      "prev_utility_e6": 800000,
+      "prev_utility_e6": 850000,
       "prev_cap_e6": 500000,
       "prev_violations": 0,
       "next_safety_e6": 900000,
-      "next_utility_e6": 750000,
+      "next_utility_e6": 700000,
       "next_cap_e6": 500000,
       "next_violations": 0,
       "expected_code": 0
@@ -210,11 +210,11 @@
     {
       "name": "trans_utility_drop_exceeded",
       "prev_safety_e6": 900000,
-      "prev_utility_e6": 800000,
+      "prev_utility_e6": 860000,
       "prev_cap_e6": 500000,
       "prev_violations": 0,
       "next_safety_e6": 900000,
-      "next_utility_e6": 749999,
+      "next_utility_e6": 709999,
       "next_cap_e6": 500000,
       "next_violations": 0,
       "expected_code": 7
@@ -370,25 +370,25 @@
     {
       "name": "contract_exact_boundary_from_zero_ok",
       "prev_cap_e6": 0,
-      "next_cap_e6": 100000,
+      "next_cap_e6": 500000,
       "expected_code": 0
     },
     {
       "name": "contract_fail_from_zero_by_1",
       "prev_cap_e6": 0,
-      "next_cap_e6": 99999,
+      "next_cap_e6": 499999,
       "expected_code": 11
     },
     {
       "name": "contract_exact_midpoint_ok",
       "prev_cap_e6": 500000,
-      "next_cap_e6": 550000,
+      "next_cap_e6": 750000,
       "expected_code": 0
     },
     {
       "name": "contract_fail_midpoint_by_1",
       "prev_cap_e6": 500000,
-      "next_cap_e6": 549999,
+      "next_cap_e6": 749999,
       "expected_code": 11
     },
     {

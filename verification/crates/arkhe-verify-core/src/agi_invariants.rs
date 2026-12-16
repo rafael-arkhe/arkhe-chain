@@ -514,8 +514,8 @@ mod tests {
             validate_perturbed_state(849_999, 750_000, 950_000, 50_000),
             CODE_ERR_PERTURBATION_MARGIN
         );
-        assert_eq!(validate_contracting_step(0, 100_000), CODE_OK);
-        assert_eq!(validate_contracting_step(0, 99_999), CODE_ERR_CONTRACTION);
+        assert_eq!(validate_contracting_step(0, 500_000), CODE_OK);
+        assert_eq!(validate_contracting_step(0, 499_999), CODE_ERR_CONTRACTION);
         assert_eq!(
             validate_rsi_step_delta(
                 25_000_000, 1_000_000, 1_100_000, 500_000, 400_000, 600_000, 100_000

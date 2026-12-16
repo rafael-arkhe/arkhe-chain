@@ -299,14 +299,14 @@ async fn wasm_agi_transition_admits_valid_and_blocks_violations_fail_closed() {
     let json: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(json["decision"], "ADMITTED");
 
-    // Safety drop exceeds MAX_SAFETY_DROP_U64 (50_000) -> 403 FORBIDDEN fail-closed
+    // Safety drop exceeds MAX_SAFETY_DROP_U64 (150_000) -> 403 FORBIDDEN fail-closed
     let unsafe_transition = br#"{
         "kind": "transition",
-        "prev_safety_e6": 900000,
+        "prev_safety_e6": 960000,
         "prev_utility_e6": 850000,
         "prev_cap_e6": 500000,
         "prev_violations": 0,
-        "next_safety_e6": 849999,
+        "next_safety_e6": 809999,
         "next_utility_e6": 850000,
         "next_cap_e6": 500000,
         "next_violations": 0

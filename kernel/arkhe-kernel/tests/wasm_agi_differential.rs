@@ -283,13 +283,13 @@ fn wasm_verifier_enforces_sha256_fuel_and_fail_closed() {
     let v = WasmInvariantVerifier::embedded().unwrap();
     let check_ok = AgiInvariantCheck::ContractingStep {
         prev_cap_e6: 500_000,
-        next_cap_e6: 550_000,
+        next_cap_e6: 750_000,
     };
     assert!(v.verify_agi_check(&check_ok).is_ok());
 
     let check_bad = AgiInvariantCheck::ContractingStep {
         prev_cap_e6: 500_000,
-        next_cap_e6: 549_999,
+        next_cap_e6: 749_999,
     };
     assert!(matches!(
         v.verify_agi_check(&check_bad),
