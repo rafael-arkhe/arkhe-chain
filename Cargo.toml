@@ -93,6 +93,7 @@ members = [
   "integration/arkhe-bugbounty",
   "integration/arkhe-exec-adapter",
   "integration/arkhe-ethercat-bus",
+  "integration/arkhe-mcu-audit-adapter",
   "integration/arkhe-federation-proto",
   "integration/arkhe-ritual",
   "integration/arkhe-kya",
