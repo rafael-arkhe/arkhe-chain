@@ -571,7 +571,7 @@ mod tests {
         );
     }
 
-    type MockRpcHandle = (
+    type MockRpcServer = (
         String,
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
         std::sync::Arc<std::sync::Mutex<Option<String>>>,
@@ -582,7 +582,7 @@ mod tests {
         status_line: &'static str,
         response_body: String,
         delay: Duration,
-    ) -> MockRpcHandle {
+    ) -> MockRpcServer {
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::sync::atomic::{AtomicUsize, Ordering};
