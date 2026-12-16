@@ -9,7 +9,7 @@ pub mod api_keys;
 pub mod billing_api;
 pub mod cloud;
 pub mod consumer;
-pub mod http_error;
+pub use arkhe_http_l10n as http_error;
 pub mod meter_worker;
 pub mod supervisor;
 pub use api_keys::ApiKeyStore;
