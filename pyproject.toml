@@ -6,6 +6,7 @@ requires-python = ">=3.11,<3.14"
 license = { text = "Apache-2.0 OR MIT" }
 dependencies = [
     "arkhe-native",
+    "arkhe-ann-py",
     "arkhe-attestation[solidity]",
     "arkhe-validators",
     "arkhe-runtime",
@@ -43,6 +44,7 @@ dev = [
 [tool.uv.workspace]
 members = [
     "python/arkhe-native",
+    "p2p/crates/l4-governance/arkhe-ann-py",
     "python/arkhe-attestation",
     "python/arkhe-validators",
     "cognition/arkhe-runtime",
@@ -64,6 +66,7 @@ exclude = [
 
 [tool.uv.sources]
 arkhe-native = { workspace = true }
+arkhe-ann-py = { workspace = true }
 arkhe-attestation = { workspace = true }
 arkhe-validators = { workspace = true }
 arkhe-runtime = { workspace = true }
