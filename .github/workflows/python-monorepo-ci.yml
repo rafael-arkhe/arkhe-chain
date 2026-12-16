@@ -52,9 +52,9 @@ jobs:
             python/arkhe-native/tests \
             python/arkhe-attestation/tests \
             integrations/arkhe-python-runtime/tests \
-            cognition/arkhe-runtime/tests/test_gate_invariants.py \
-            cognition/arkhe-runtime/tests/test_lifelong_attestation.py \
+            cognition/arkhe-runtime/tests \
             python/packages/causal-topological-blockchain/tests \
+            --ignore=cognition/arkhe-runtime/tests/test_agi_n1_copilot.py \
             -v
 
       - name: Verify arkhe-vectors CLI backed by arkhe-native
