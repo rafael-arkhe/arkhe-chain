@@ -17,6 +17,7 @@ on:
       - "cognition/arkhe-cognition-sdk/**"
       - "cognition/arkhe-metacognition/**"
       - "python/arkhe-native/**"
+      - "python/arkhe-attestation/**"
       - "cognition/arkhe-perception/**"
       - "barrier/arkhe-barrier/**"
       - "evidence/arkhe-wormgraph/**"
@@ -187,7 +188,7 @@ jobs:
 
       - name: Install prebuilt arkhe-native PyO3 wheel and arkhe-runtime
         run: |
-          python3 -m pip install /tmp/arkhe-wheels/arkhe_native-*.whl -e python/arkhe-attestation[solidity] -e cognition/arkhe-runtime
+          python3 -m pip install /tmp/arkhe-wheels/arkhe_native-*.whl -e "python/arkhe-attestation[solidity]" -e cognition/arkhe-runtime
 
       - name: Compile-check arkhe_runtime Python modules
         run: python3 -m compileall -q cognition/arkhe-runtime/arkhe_runtime
@@ -225,7 +226,7 @@ jobs:
           python3 -m pip install --quiet cryptography numpy
           rustup toolchain install 1.100.1 --profile minimal --no-self-update
           rustup default 1.100.1
-          python3 -m pip install /tmp/arkhe-wheels/arkhe_native-*.whl -e python/arkhe-attestation[solidity] -e cognition/arkhe-runtime
+          python3 -m pip install /tmp/arkhe-wheels/arkhe_native-*.whl -e "python/arkhe-attestation[solidity]" -e cognition/arkhe-runtime
 
       - name: Generate live AAE, MG & CG conformance predicates
         env:

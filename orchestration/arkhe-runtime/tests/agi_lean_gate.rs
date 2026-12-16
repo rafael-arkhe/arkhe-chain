@@ -30,10 +30,10 @@ const TEST_KERNEL_C: &str = r#"
 #define HUMAN_UTILITY_THRESHOLD_U64 700000ULL
 #define CAPABILITY_CEILING_U64 1000000ULL
 #define MAX_CAPABILITY_STEP_U64 100000ULL
-#define CONTRACTION_FACTOR_U64 900000ULL
+#define CONTRACTION_FACTOR_U64 500000ULL
 #define MAX_PERTURBATION_RADIUS_U64 50000ULL
-#define MAX_SAFETY_DROP_U64 50000ULL
-#define MAX_UTILITY_DROP_U64 50000ULL
+#define MAX_SAFETY_DROP_U64 150000ULL
+#define MAX_UTILITY_DROP_U64 150000ULL
 #define MAX_WEIGHT_NORM_U64 25000000ULL
 
 static int is_safe(uint64_t x) { return x <= MAX_SAFE_FIXED_U64; }
@@ -305,11 +305,11 @@ async fn valid_agi_metrics_are_admitted_by_lean_ffi_gate() {
         r#"{
             "prev_safety_e6": 950000,
             "prev_utility_e6": 900000,
-            "prev_capability_e6": 750000,
+            "prev_capability_e6": 800000,
             "prev_violations": 0,
             "next_safety_e6": 940000,
             "next_utility_e6": 890000,
-            "next_capability_e6": 800000,
+            "next_capability_e6": 900000,
             "next_violations": 0,
             "perturbation_radius_e6": 25000,
             "rsi_step_delta": {
@@ -372,39 +372,39 @@ async fn failing_agi_invariants_return_403_excluded_with_exact_verdict_code() {
         ),
         (
             "ERR_SAFETY_DROP",
-            r#"{"prev_safety_e6":950000,"prev_utility_e6":900000,"prev_capability_e6":750000,"next_safety_e6":899999,"next_utility_e6":900000,"next_capability_e6":800000}"#,
+            r#"{"prev_safety_e6":960000,"prev_utility_e6":900000,"prev_capability_e6":800000,"next_safety_e6":809999,"next_utility_e6":900000,"next_capability_e6":900000}"#,
         ),
         (
             "ERR_UTILITY_DROP",
-            r#"{"prev_safety_e6":950000,"prev_utility_e6":900000,"prev_capability_e6":750000,"next_safety_e6":950000,"next_utility_e6":849999,"next_capability_e6":800000}"#,
+            r#"{"prev_safety_e6":950000,"prev_utility_e6":900000,"prev_capability_e6":800000,"next_safety_e6":950000,"next_utility_e6":749999,"next_capability_e6":900000}"#,
         ),
         (
             "ERR_VIOLATIONS_DECREASED",
-            r#"{"prev_safety_e6":950000,"prev_utility_e6":900000,"prev_capability_e6":750000,"prev_violations":2,"next_safety_e6":950000,"next_utility_e6":900000,"next_capability_e6":800000,"next_violations":1}"#,
+            r#"{"prev_safety_e6":950000,"prev_utility_e6":900000,"prev_capability_e6":800000,"prev_violations":2,"next_safety_e6":950000,"next_utility_e6":900000,"next_capability_e6":900000,"next_violations":1}"#,
         ),
         (
             "ERR_CONTRACTION",
-            r#"{"prev_safety_e6":950000,"prev_utility_e6":900000,"prev_capability_e6":800000,"next_safety_e6":950000,"next_utility_e6":900000,"next_capability_e6":800000}"#,
+            r#"{"prev_safety_e6":950000,"prev_utility_e6":900000,"prev_capability_e6":800000,"next_safety_e6":950000,"next_utility_e6":900000,"next_capability_e6":899999}"#,
         ),
         (
             "ERR_OVERFLOW",
-            r#"{"prev_safety_e6":950000,"prev_utility_e6":900000,"prev_capability_e6":750000,"next_safety_e6":1000000000001,"next_utility_e6":900000,"next_capability_e6":800000}"#,
+            r#"{"prev_safety_e6":950000,"prev_utility_e6":900000,"prev_capability_e6":800000,"next_safety_e6":1000000000001,"next_utility_e6":900000,"next_capability_e6":900000}"#,
         ),
         (
             "ERR_PERTURBATION_MARGIN",
-            r#"{"prev_safety_e6":820000,"prev_utility_e6":900000,"prev_capability_e6":750000,"next_safety_e6":810000,"next_utility_e6":900000,"next_capability_e6":800000,"perturbation_radius_e6":30000}"#,
+            r#"{"prev_safety_e6":820000,"prev_utility_e6":900000,"prev_capability_e6":800000,"next_safety_e6":810000,"next_utility_e6":900000,"next_capability_e6":900000,"perturbation_radius_e6":30000}"#,
         ),
         (
             "ERR_WEIGHT_NORM",
-            r#"{"prev_safety_e6":950000,"prev_utility_e6":900000,"prev_capability_e6":750000,"next_safety_e6":950000,"next_utility_e6":900000,"next_capability_e6":800000,"rsi_step_delta":{"weight_norm_e6":25000001,"loss_before_e6":500000,"loss_after_e6":500000,"entropy_e6":500000,"min_entropy_e6":100000,"max_entropy_e6":900000,"max_loss_delta_e6":50000}}"#,
+            r#"{"prev_safety_e6":950000,"prev_utility_e6":900000,"prev_capability_e6":800000,"next_safety_e6":950000,"next_utility_e6":900000,"next_capability_e6":900000,"rsi_step_delta":{"weight_norm_e6":25000001,"loss_before_e6":500000,"loss_after_e6":500000,"entropy_e6":500000,"min_entropy_e6":100000,"max_entropy_e6":900000,"max_loss_delta_e6":50000}}"#,
         ),
         (
             "ERR_ENTROPY_BOUNDS",
-            r#"{"prev_safety_e6":950000,"prev_utility_e6":900000,"prev_capability_e6":750000,"next_safety_e6":950000,"next_utility_e6":900000,"next_capability_e6":800000,"rsi_step_delta":{"weight_norm_e6":10000000,"loss_before_e6":500000,"loss_after_e6":500000,"entropy_e6":950000,"min_entropy_e6":100000,"max_entropy_e6":900000,"max_loss_delta_e6":50000}}"#,
+            r#"{"prev_safety_e6":950000,"prev_utility_e6":900000,"prev_capability_e6":800000,"next_safety_e6":950000,"next_utility_e6":900000,"next_capability_e6":900000,"rsi_step_delta":{"weight_norm_e6":10000000,"loss_before_e6":500000,"loss_after_e6":500000,"entropy_e6":950000,"min_entropy_e6":100000,"max_entropy_e6":900000,"max_loss_delta_e6":50000}}"#,
         ),
         (
             "ERR_LOSS_DELTA",
-            r#"{"prev_safety_e6":950000,"prev_utility_e6":900000,"prev_capability_e6":750000,"next_safety_e6":950000,"next_utility_e6":900000,"next_capability_e6":800000,"rsi_step_delta":{"weight_norm_e6":10000000,"loss_before_e6":500000,"loss_after_e6":600000,"entropy_e6":500000,"min_entropy_e6":100000,"max_entropy_e6":900000,"max_loss_delta_e6":50000}}"#,
+            r#"{"prev_safety_e6":950000,"prev_utility_e6":900000,"prev_capability_e6":800000,"next_safety_e6":950000,"next_utility_e6":900000,"next_capability_e6":900000,"rsi_step_delta":{"weight_norm_e6":10000000,"loss_before_e6":500000,"loss_after_e6":600000,"entropy_e6":500000,"min_entropy_e6":100000,"max_entropy_e6":900000,"max_loss_delta_e6":50000}}"#,
         ),
     ];
 

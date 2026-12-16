@@ -39,40 +39,154 @@ jobs:
         run: python -m pip install --no-cache-dir "uv>=0.6,<1.0"
 
       - name: Sync unified uv workspace and build arkhe-native
-        run: uv sync --frozen
+        run: uv sync --frozen --extra cpsat --extra rsi-jax
 
-      - name: Check arkhe-native Rust lints
+      - name: Check arkhe-native and arkhe-ann-py Rust lints
         run: |
           cargo check --locked -p arkhe-native
           cargo clippy --no-deps --locked -p arkhe-native -- -D warnings
+          cargo check --locked -p arkhe-ann-py
+          cargo clippy --no-deps --locked -p arkhe-ann-py -- -D warnings
+
+      - name: Build and install arkhe-ann-py release wheel
+        run: |
+          uv run --no-sync --with maturin maturin build --release \
+            --manifest-path p2p/crates/l4-governance/arkhe-ann-py/Cargo.toml \
+            --out dist/wheels
+          uv pip install --no-deps dist/wheels/arkhe_ann_py-*.whl
+          ls -lh dist/wheels/
+
+      - name: Run arkhe-ann-py and Rust/Python RSI verifier parity tests
+        env:
+          JAX_PLATFORMS: cpu
+        run: |
+          uv run --no-sync pytest p2p/crates/l4-governance/arkhe-ann-py/tests/test_arkhe_ann_py.py -v
+          ARKHE_REQUIRE_RUST_VERIFIER=1 uv run --no-sync pytest python/packages/arkhe-rsi-jax/tests/test_rsi_evidence_schema.py -v
 
       - name: Run unified Python & native integration test suites
         run: |
-          uv run pytest \
+          uv run --no-sync pytest \
             python/arkhe-native/tests \
             python/arkhe-attestation/tests \
+            python/arkhe-validators/tests \
             integrations/arkhe-python-runtime/tests \
             cognition/arkhe-runtime/tests \
             python/packages/causal-topological-blockchain/tests \
+            python/packages/quadratic-agi/tests \
             --ignore=cognition/arkhe-runtime/tests/test_agi_n1_copilot.py \
+            -v
+
+      - name: Run arkhe-rsi-jax hygiene and provenance test suite
+        run: |
+          uv run --frozen --extra rsi-jax pytest \
+            python/packages/arkhe-rsi-jax/tests/test_arkhe_rsi_jax.py \
             -v
 
       - name: Verify arkhe-vectors CLI backed by arkhe-native
         run: |
-          uv run arkhe-vectors --profile all --counts 1,3,4,5,7 --output /tmp/arkhe-vectors.json
+          uv run --no-sync arkhe-vectors --profile all --counts 1,3,4,5,7 --output /tmp/arkhe-vectors.json
           test -s /tmp/arkhe-vectors.json
 
       - name: Ruff lint check on unified Python workspace
         run: |
-          uv run ruff check \
+          uv run --no-sync ruff check \
             python/arkhe-native \
             python/arkhe-attestation \
             python/arkhe-validators \
-            integrations/arkhe-python-runtime
+            integrations/arkhe-python-runtime \
+            python/packages/quadratic-agi
 
       - name: Build arkhe-native release wheel
         run: |
-          uv run --with maturin maturin build --release \
+          uv run --no-sync --with maturin maturin build --release \
             --manifest-path python/arkhe-native/Cargo.toml \
             --out dist/wheels
           ls -lh dist/wheels/
+
+  rsi-jax-verification:
+    name: RSI JAX Verification (CPU, Wheel & Hygiene)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      JAX_PLATFORMS: cpu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust CI (1.100.1 + rust-cache + sccache)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+          enable-sccache: "true"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        run: python -m pip install --no-cache-dir "uv>=0.6,<1.0"
+
+      - name: Sync unified uv workspace with rsi-jax extra
+        run: uv sync --frozen --extra rsi-jax
+
+      - name: Check arkhe-rsi-jax artifact hygiene and agi_params parity
+        run: |
+          uv run --no-sync python python/packages/arkhe-rsi-jax/check_rsi_hygiene.py
+          python3 scripts/sync_agi_params.py --check
+
+      - name: Ruff lint check on arkhe-rsi-jax
+        run: uv run --no-sync ruff check python/packages/arkhe-rsi-jax
+
+      - name: Build arkhe-rsi-jax wheel and verify isolated import of all 18 modules
+        run: |
+          set -euo pipefail
+          rm -rf dist/rsi-jax-wheels /tmp/rsi-jax-wheel-venv
+          uv build --wheel python/arkhe-native --out-dir dist/rsi-jax-wheels
+          uv build --wheel python/arkhe-validators --out-dir dist/rsi-jax-wheels
+          uv build --wheel python/packages/arkhe-rsi-jax --out-dir dist/rsi-jax-wheels
+          uv venv /tmp/rsi-jax-wheel-venv
+          uv pip install --python /tmp/rsi-jax-wheel-venv/bin/python \
+            --find-links dist/rsi-jax-wheels \
+            "arkhe-rsi-jax[jax]"
+          (
+            cd /tmp
+            JAX_PLATFORMS=cpu /tmp/rsi-jax-wheel-venv/bin/python - <<'PY'
+          import importlib
+
+          modules = [
+              "agi_params",
+              "arkhe_chain_bridge",
+              "arkhe_chain_handoff",
+              "arkhe_rsi_v3_0",
+              "arkhe_rsi_v3_1",
+              "arkhe_rsi_v3_3",
+              "check_rsi_hygiene",
+              "dream_rsi_benchmark",
+              "dream_rsi_eval",
+              "interference_transformer",
+              "neural_certificate",
+              "rsi_core",
+              "rsi_evidence",
+              "rsi_numeric_guards",
+              "rsi_provenance",
+              "sidecar",
+              "smt_tanh_audit",
+              "validate_rsi_artifacts",
+          ]
+          for mod in modules:
+              importlib.import_module(mod)
+          print(f"ok: {len(modules)} módulos importados com sucesso a partir do wheel isolado.")
+          PY
+          )
+
+      - name: Run arkhe-rsi-jax pytest suite with Rust bridge verification
+        env:
+          ARKHE_REQUIRE_CHAIN_BRIDGE: "1"
+        run: |
+          uv run --no-sync pytest python/packages/arkhe-rsi-jax \
+            --ignore=python/packages/arkhe-rsi-jax/tests/test_ewc_replay_transition.py \
+            --ignore=python/packages/arkhe-rsi-jax/tests/test_rsi_ewc_stylus_bridge.py
