@@ -61,8 +61,43 @@ permissions:
   contents: read
 
 jobs:
+  build-arkhe-native-wheel:
+    name: Build arkhe-native PyO3 wheel (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Setup Rust CI (1.100.1 + rust-cache + sccache)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
+        with:
+          toolchain: "1.100.1"
+          enable-sccache: "true"
+
+      - name: Build arkhe-native PyO3 release wheel
+        run: |
+          python3 -m pip install --no-cache-dir maturin
+          maturin build --release --manifest-path python/arkhe-native/Cargo.toml --out /tmp/arkhe-wheels
+          ls -lh /tmp/arkhe-wheels/arkhe_native-*.whl
+
+      - name: Upload arkhe-native PyO3 wheel artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arkhe-native-wheel-${{ github.sha }}
+          path: /tmp/arkhe-wheels/arkhe_native-*.whl
+          if-no-files-found: error
+
   humanoid-conformance-unit:
     name: Fast PR & unit conformance checks (ubuntu-latest)
+    needs: [build-arkhe-native-wheel]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -144,6 +179,16 @@ jobs:
               )
           PY
 
+      - name: Download prebuilt arkhe-native PyO3 wheel
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: arkhe-native-wheel-${{ github.sha }}
+          path: /tmp/arkhe-wheels
+
+      - name: Install prebuilt arkhe-native PyO3 wheel and arkhe-runtime
+        run: |
+          python3 -m pip install /tmp/arkhe-wheels/arkhe_native-*.whl -e python/arkhe-attestation[solidity] -e cognition/arkhe-runtime
+
       - name: Compile-check arkhe_runtime Python modules
         run: python3 -m compileall -q cognition/arkhe-runtime/arkhe_runtime
 
@@ -153,7 +198,7 @@ jobs:
   sign-arkhe-chain-attestations:
     name: Keyless OIDC Sigstore attestation for AAE, MG & CG (arkhe-chain)
     if: github.event_name != 'pull_request'
-    needs: [humanoid-conformance-unit]
+    needs: [build-arkhe-native-wheel, humanoid-conformance-unit]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -169,11 +214,18 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Python dependencies and Rust toolchain
+      - name: Download prebuilt arkhe-native PyO3 wheel
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: arkhe-native-wheel-${{ github.sha }}
+          path: /tmp/arkhe-wheels
+
+      - name: Install Python dependencies, prebuilt arkhe-native wheel, and Rust toolchain
         run: |
           python3 -m pip install --quiet cryptography numpy
           rustup toolchain install 1.100.1 --profile minimal --no-self-update
           rustup default 1.100.1
+          python3 -m pip install /tmp/arkhe-wheels/arkhe_native-*.whl -e python/arkhe-attestation[solidity] -e cognition/arkhe-runtime
 
       - name: Generate live AAE, MG & CG conformance predicates
         env:
