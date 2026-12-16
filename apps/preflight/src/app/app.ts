@@ -15,6 +15,7 @@ import {
   C2paInspectState,
   C2paVerifiedStatus,
   ClopperPearsonResult,
+  IntakeMessage,
   LocalJumbfNotice,
   MmrEdgeVisual,
   MmrMountainResult,
@@ -662,7 +663,6 @@ export class App {
     this.audioBIsLocalUpload.set(false);
     this.audioAJumbfScan.set(null);
     this.audioBJumbfScan.set(null);
-    this.c2paStore.resetFromScenario(found.c2paAVerified, found.c2paBVerified);
     this.audioASeq++;
     this.audioBSeq++;
     this.audioARegistration = this.registerAudioBuffer('A', found.audioABytes, false);
@@ -916,8 +916,6 @@ export class App {
     const bytes = new Uint8Array(arrayBuffer);
 
     this.dropzoneError.set(null);
-    // Clear static demo C2PA state immediately so uploaded audio never shows fake trusted status
-    const c2paSeq = this.c2paStore.beginLocalUpload(target);
 
     if (target === 'A') {
       this.userUploadedA = true;
@@ -958,7 +956,7 @@ export class App {
         this.audioAIsLocalUpload.set(false);
         this.audioAJumbfScan.set(null);
         this.audioAName.set(scn.audioAName);
-        this.c2paStore.resetTargetFromScenario('A', scn.c2paAVerified);
+        this.c2paStore.resetTargetToDemo('A', scn.audioAName, scn.c2paAVerified);
         this.audioARegistration = this.registerAudioBuffer('A', bytes, false);
       } else {
         this.audioBSeq++;
@@ -967,7 +965,7 @@ export class App {
         this.audioBIsLocalUpload.set(false);
         this.audioBJumbfScan.set(null);
         this.audioBName.set(scn.audioBName);
-        this.c2paStore.resetTargetFromScenario('B', scn.c2paBVerified);
+        this.c2paStore.resetTargetToDemo('B', scn.audioBName, scn.c2paBVerified);
         this.audioBRegistration = this.registerAudioBuffer('B', bytes, false);
       }
       void this.executeVerification();
@@ -1330,7 +1328,7 @@ export class App {
   }
 
   dismissC2paBackendNotice() {
-    this.c2paStore.dismissBackendRemediation();
+    this.c2paStore.c2paBackendRemediation.set(null);
   }
 
   selectInspectorTarget(target: 'A' | 'B') {

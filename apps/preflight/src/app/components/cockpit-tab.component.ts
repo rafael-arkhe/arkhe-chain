@@ -8,7 +8,7 @@ import {
 } from '@arkhe/preflight-a11y';
 import {ArkheLedger, PreflightVerificationReport} from '../models/arkhe.types';
 import {C2paVerifiedStatus, IntakeMessage, LocalJumbfNotice} from '../models/tab-views.types';
-import {C2paProvenanceStore} from '../services/c2pa-provenance.store';
+import {C2paInspectionStore} from '../services/c2pa-inspection.store';
 import {SampleScenario} from '../services/sample-ledgers';
 
 @Component({
@@ -596,9 +596,7 @@ export class CockpitTabComponent {
   readonly audioAIsLocalUpload = input<boolean>(false);
   readonly audioBIsLocalUpload = input<boolean>(false);
 
-  readonly statusA = computed<C2paVerifiedStatus>(
-    () => this.c2paAVerified() ?? this.c2paStore.c2paAVerified(),
-  );
+  readonly statusA = computed<C2paVerifiedStatus>(() => this.c2paStore.c2paAVerified());
   readonly statusB = computed<C2paVerifiedStatus>(() => this.c2paStore.c2paBVerified());
 
   readonly trackATitle = computed(() => {
