@@ -53,12 +53,15 @@ def list_tracked_files(repo_root: Path, prefix: str = DEFAULT_TARGET_PREFIX) -> 
     return [line.strip() for line in res.stdout.splitlines() if line.strip()]
 
 
-def classify_violation(rel_path: str, prefix: str = DEFAULT_TARGET_PREFIX) -> str | None:
-    """Retorna motivo da violacao se ``rel_path`` for um artefato proibido, ou None."""
+def classify_violation(
+    rel_path: str,
+    prefix: str = DEFAULT_TARGET_PREFIX,
+) -> str | None:
+    """Retorna motivo da violacao se ``rel_path`` sob o prefixo multi-segmento ``prefix`` for um artefato proibido, ou None."""
     posix = PurePosixPath(rel_path)
     parts = posix.parts
     prefix_parts = PurePosixPath(prefix).parts
-    if not prefix_parts or len(parts) <= len(prefix_parts):
+    if not parts or not prefix_parts or len(parts) <= len(prefix_parts):
         return None
     if parts[: len(prefix_parts)] != prefix_parts:
         return None
@@ -142,11 +145,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     tracked = list_tracked_files(repo_root, prefix=prefix)
     if not tracked:
         print(
-            "::error::arkhe-rsi-jax hygiene FALHOU (fail-closed): nenhum arquivo rastreado "
-            f"encontrado sob '{prefix}' em '{repo_root}'.",
+            "::error::arkhe-rsi-jax hygiene FALHOU (fail-closed): "
+            f"0 arquivos rastreados sob '{prefix}' em '{repo_root}'.",
             file=sys.stderr,
         )
         return 1
+
     violations = find_violations(tracked, exemptions=exemptions, prefix=prefix)
 
     if violations:

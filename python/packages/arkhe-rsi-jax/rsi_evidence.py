@@ -2049,7 +2049,12 @@ def validate_evidence_bundle_rust(
         resolved_ceiling.max_entropy_fp,
     )
     try:
-        bundle_json = canonical_json_bytes(bundle).decode("utf-8")
+        rust_bundle = (
+            {k: v for k, v in bundle.items() if k not in OPTIONAL_BUNDLE_KEYS}
+            if isinstance(bundle, Mapping)
+            else bundle
+        )
+        bundle_json = canonical_json_bytes(rust_bundle).decode("utf-8")
     except (TypeError, ValueError) as exc:
         raise SchemaValidationError(f"Failed to serialize bundle JSON: {exc}") from exc
     pubkeys_list = sorted(normalized_pubkeys) if normalized_pubkeys is not None else None
@@ -2095,9 +2100,22 @@ def verify_gate_decision_lease(
             )
             return dict(lease)
         except Exception as exc:
+            err_msg = str(exc)
+            if "[InvalidSignature]" in err_msg:
+                reason = "invalid_lease_signature"
+            elif "[LeaseExpired]" in err_msg:
+                reason = "lease_expired"
+            elif "[GateDenied]" in err_msg:
+                reason = "authority_denied"
+            elif "[CheckpointMismatch]" in err_msg:
+                reason = "checkpoint_digest_mismatch"
+            elif "[InvalidDigest]" in err_msg:
+                reason = "invalid_sidecar_pubkey"
+            else:
+                reason = "invalid_lease"
             raise SchemaValidationError(
                 f"Rust GateDecisionLease verification failed: {exc}",
-                reason="invalid_lease",
+                reason=reason,
             ) from exc
 
     decision = lease.get("decision")

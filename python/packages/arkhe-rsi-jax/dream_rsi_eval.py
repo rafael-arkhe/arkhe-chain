@@ -680,7 +680,7 @@ def run_dream_rsi_evaluation(
     )
     evaluation_ref = arkhe_chain_handoff.compute_evidence_bundle_digest(
         evidence_bundle,
-        trusted_pubkeys={nostr_ev["pubkey"]},
+        trusted_pubkeys={evidence_bundle["nostr_event"]["pubkey"]},
     )
     worker_record = arkhe_chain_handoff.build_worker_execution_record(
         baseline_ref=baseline_ref,

@@ -35,6 +35,7 @@ py-modules = [
     "arkhe_rsi_v3_0",
     "arkhe_rsi_v3_1",
     "arkhe_rsi_v3_3",
+    "check_rsi_hygiene",
     "dream_rsi_benchmark",
     "dream_rsi_eval",
     "interference_transformer",
