@@ -2119,6 +2119,7 @@ dependencies = [
  "arkhe-ann-spec",
  "arkhe-crypto",
  "arkhe-p2p-core",
+ "arkhe-rsi-verifier",
  "ed25519-dalek 2.2.0",
  "rand 0.8.8",
  "serde",
@@ -2524,6 +2525,22 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "arkhe-rsi-verifier"
+version = "0.1.0"
+dependencies = [
+ "arkhe-ann-spec",
+ "arkhe-p2p-core",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "k256 0.14.0",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
