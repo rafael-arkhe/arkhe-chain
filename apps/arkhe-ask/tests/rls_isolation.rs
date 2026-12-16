@@ -43,8 +43,13 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
     let (journal, admin, schema) = support::fixture().await;
     let pool = journal.pool();
 
-    // 1. Verify RLS + FORCE RLS are active on chunks, ask_verified_outbox, and ask_custody_receipts.
-    for table in ["chunks", "ask_verified_outbox", "ask_custody_receipts"] {
+    // 1. Verify RLS + FORCE RLS are active on chunks, ask_verified_outbox, ask_custody_receipts, and ask_kafka_quarantine.
+    for table in [
+        "chunks",
+        "ask_verified_outbox",
+        "ask_custody_receipts",
+        "ask_kafka_quarantine",
+    ] {
         let (rls, force_rls): (bool, bool) = sqlx::query_as(
             "SELECT relrowsecurity, relforcerowsecurity \
              FROM pg_class c \
@@ -60,11 +65,12 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
         assert!(force_rls, "{table} must have FORCE ROW LEVEL SECURITY");
     }
 
-    // 2. Verify all three runtime roles enforce NOSUPERUSER NOBYPASSRLS NOINHERIT.
+    // 2. Verify all four runtime roles enforce NOSUPERUSER NOBYPASSRLS NOINHERIT.
     for role in [
         "arkhe_ask_app",
         "arkhe_ask_relay",
         "arkhe_ask_custody_worker",
+        "arkhe_ask_quarantine_worker",
     ] {
         let (rolsuper, rolbypassrls, rolinherit): (bool, bool, bool) = sqlx::query_as(
             "SELECT rolsuper, rolbypassrls, rolinherit FROM pg_roles WHERE rolname = $1",
@@ -354,10 +360,11 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
         key_id: Some("rls-test-key".into()),
         witness_signatures: Vec::new(),
         external_timestamp: None,
-        timestamp_proof: Some(TimestampProof {
-            tsa_token_der_hex: "3000".into(),
-            tsa_cert_chain_der_hex: Vec::new(),
-            gen_time_unix: 1_700_000_000,
+        timestamp_proof: Some(TimestampProof::Rfc3161CmsToken {
+            tsa_id: "rls-test-tsa@1".into(),
+            token_der_hex: "3000".into(),
+            gen_time: 1_700_000_000,
+            message_imprint_hex: "00".repeat(32),
         }),
     };
     let batch = CustodyBatchRecord {
@@ -371,16 +378,30 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
         ots_calendar_url: Some("https://calendar.example.invalid".into()),
         ots_bitcoin_block_height: None,
         ots_bitcoin_merkle_root_hex: None,
+        rekor_witness: None,
     };
+    let mut akg_mmr = arkhe_wormgraph::akg_mmr::Mmr::new();
+    let envelopes: Vec<_> = pending_receipts
+        .iter()
+        .map(|pending| {
+            let env = pending.event.envelope().unwrap();
+            akg_mmr.append(env.record_hash.0);
+            env
+        })
+        .collect();
     let updates: Vec<SealedReceiptUpdate> = pending_receipts
         .iter()
+        .zip(envelopes.into_iter())
         .enumerate()
-        .map(|(idx, pending)| SealedReceiptUpdate {
-            receipt_id: pending.receipt_id.clone(),
-            envelope: pending.event.envelope().unwrap(),
-            leaf_index: idx,
-            leaf_count: 2,
-            mmr_inclusion_steps: Vec::new(),
+        .map(|(idx, (pending, envelope))| {
+            let (_, mmr_inclusion_steps) = akg_mmr.root_and_proof(idx).unwrap();
+            SealedReceiptUpdate {
+                receipt_id: pending.receipt_id.clone(),
+                envelope,
+                leaf_index: idx,
+                leaf_count: 2,
+                mmr_inclusion_steps,
+            }
         })
         .collect();
     journal.commit_sealed_batch(&batch, &updates).await.unwrap();
@@ -440,6 +461,71 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
         );
         tx.rollback().await.unwrap();
     }
+
+    // 10. Kafka quarantine isolation: arkhe_ask_app cannot query or insert into
+    //     ask_kafka_quarantine directly and cannot invoke ask_quarantine_record/count
+    //     without SET LOCAL ROLE arkhe_ask_quarantine_worker.
+    let direct_quarantine_select: Result<(i64,), _> =
+        sqlx::query_as("SELECT COUNT(*) FROM ask_kafka_quarantine")
+            .fetch_one(pool)
+            .await;
+    assert!(
+        direct_quarantine_select.is_err(),
+        "arkhe_ask_app must not have direct SELECT privileges on ask_kafka_quarantine"
+    );
+
+    let direct_quarantine_insert = sqlx::query(
+        "INSERT INTO ask_kafka_quarantine (topic, partition, kafka_offset, error_reason, error_detail) \
+         VALUES ('forged-topic', 0, 1, 'forged', 'should fail')",
+    )
+    .execute(pool)
+    .await;
+    assert!(
+        direct_quarantine_insert.is_err(),
+        "arkhe_ask_app must not have direct INSERT privileges on ask_kafka_quarantine"
+    );
+
+    let unscoped_rpc_record = sqlx::query(
+        "SELECT ask_quarantine_record('forged-topic', 0, 1, NULL, NULL, '{}'::jsonb, 'forged', 'no role')",
+    )
+    .execute(pool)
+    .await;
+    assert!(
+        unscoped_rpc_record.is_err(),
+        "arkhe_ask_app must not execute ask_quarantine_record without SET LOCAL ROLE arkhe_ask_quarantine_worker"
+    );
+
+    let unscoped_rpc_count: Result<(i64,), _> = sqlx::query_as("SELECT ask_quarantine_count()")
+        .fetch_one(pool)
+        .await;
+    assert!(
+        unscoped_rpc_count.is_err(),
+        "arkhe_ask_app must not execute ask_quarantine_count without SET LOCAL ROLE arkhe_ask_quarantine_worker"
+    );
+
+    // Under SET LOCAL ROLE arkhe_ask_quarantine_worker, the audited SECURITY DEFINER RPCs
+    // succeed while direct table access to ask_kafka_quarantine remains denied.
+    assert_eq!(journal.quarantine_row_count().await.unwrap(), 0);
+    let mut qtx = journal.rls_pool().begin_quarantine_worker().await.unwrap();
+    sqlx::query(
+        "SELECT ask_quarantine_record('rls-test-topic', 0, 42, NULL, NULL, '{}'::jsonb, 'invalid_json', 'poison pill')",
+    )
+    .execute(qtx.conn())
+    .await
+    .expect("arkhe_ask_quarantine_worker must execute ask_quarantine_record");
+    qtx.commit().await.unwrap();
+    assert_eq!(journal.quarantine_row_count().await.unwrap(), 1);
+
+    let mut qtx = journal.rls_pool().begin_quarantine_worker().await.unwrap();
+    let worker_direct_select: Result<(i64,), _> =
+        sqlx::query_as("SELECT COUNT(*) FROM ask_kafka_quarantine")
+            .fetch_one(qtx.conn())
+            .await;
+    assert!(
+        worker_direct_select.is_err(),
+        "arkhe_ask_quarantine_worker must not have direct SELECT privileges on ask_kafka_quarantine"
+    );
+    qtx.rollback().await.unwrap();
 
     support::cleanup(&journal, admin, schema).await;
 }

@@ -331,6 +331,18 @@ async fn main() {
             .await
             .expect("outbox migrations and anchor replay verification");
         let worker_journal = Arc::new(http_journal.with_pool(worker_pool));
+        if auth_mode != "dev-header" {
+            http_journal
+                .rls_pool()
+                .reject_privileged_role()
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+            worker_journal
+                .rls_pool()
+                .reject_privileged_role()
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
         let http_journal = Arc::new(http_journal);
 
         let rekor_submitter: Option<Arc<dyn arkhe_chain::RekorSubmitter>> = if let Ok(rekor_url) =

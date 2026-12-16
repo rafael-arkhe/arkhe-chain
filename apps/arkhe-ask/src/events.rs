@@ -917,10 +917,11 @@ impl PgProofJournal {
         Ok(count.max(0) as u64)
     }
 
-    /// Count quarantined poison-pill rows currently stored in `ask_kafka_quarantine`.
+    /// Count quarantined poison-pill rows currently stored in `ask_kafka_quarantine`
+    /// via the audited `SECURITY DEFINER` RPC `ask_quarantine_count()`.
     pub async fn quarantine_row_count(&self) -> Result<u64, String> {
-        let mut tx = self.pool.begin_system().await?;
-        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM ask_kafka_quarantine")
+        let mut tx = self.pool.begin_quarantine_worker().await?;
+        let (count,): (i64,) = sqlx::query_as("SELECT ask_quarantine_count()")
             .fetch_one(tx.conn())
             .await
             .map_err(|e| e.to_string())?;
@@ -1370,25 +1371,19 @@ impl PgProofJournal {
         entry: QuarantineRecord<'_>,
     ) -> Result<bool, String> {
         let headers_json = serialize_kafka_headers(&entry.record.record.headers);
-        let mut tx = self.pool.begin_system().await?;
-        sqlx::query(
-            "INSERT INTO ask_kafka_quarantine( \
-                 topic, partition, kafka_offset, raw_key, raw_value, headers, \
-                 error_reason, error_detail \
-             ) VALUES($1, $2, $3, $4, $5, $6, $7, $8) \
-             ON CONFLICT (topic, partition, kafka_offset) DO NOTHING",
-        )
-        .bind(entry.topic)
-        .bind(entry.partition)
-        .bind(entry.record.offset)
-        .bind(entry.record.record.key.as_deref())
-        .bind(entry.record.record.value.as_deref())
-        .bind(headers_json)
-        .bind(entry.reason.as_str())
-        .bind(entry.detail)
-        .execute(tx.conn())
-        .await
-        .map_err(|e| e.to_string())?;
+        let mut tx = self.pool.begin_quarantine_worker().await?;
+        sqlx::query("SELECT ask_quarantine_record($1, $2, $3, $4, $5, $6, $7, $8)")
+            .bind(entry.topic)
+            .bind(entry.partition)
+            .bind(entry.record.offset)
+            .bind(entry.record.record.key.as_deref())
+            .bind(entry.record.record.value.as_deref())
+            .bind(headers_json)
+            .bind(entry.reason.as_str())
+            .bind(entry.detail)
+            .execute(tx.conn())
+            .await
+            .map_err(|e| e.to_string())?;
         let cursor_res = sqlx::query(
             "UPDATE ask_kafka_cursors SET next_offset = $2 \
              WHERE topic = $1 AND next_offset = $3",

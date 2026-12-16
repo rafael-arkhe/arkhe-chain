@@ -791,7 +791,7 @@ jobs:
           DATABASE_URL="$ARKHE_ASK_ADMIN_DATABASE_URL" ./target/debug/arkhe-sql-migrate --suite arkhe-ask rls-audit
           psql -X -v ON_ERROR_STOP=1 "$ARKHE_ASK_ADMIN_DATABASE_URL" <<'SQL'
           ALTER ROLE arkhe_ask_app LOGIN PASSWORD 'arkhe_ask_app_ci';
-          GRANT USAGE ON SCHEMA public TO arkhe_ask_app, arkhe_ask_relay, arkhe_ask_custody_worker;
+          GRANT USAGE ON SCHEMA public TO arkhe_ask_app, arkhe_ask_relay, arkhe_ask_custody_worker, arkhe_ask_quarantine_worker;
           SQL
           for topic in "$KAFKA_TEST_TOPIC" "$KAFKA_TRACE_TEST_TOPIC" "$KAFKA_CRASH_TEST_TOPIC"; do
             docker run --rm --network host apache/kafka:3.9.1 \
@@ -891,7 +891,7 @@ jobs:
           set -euo pipefail
           psql -X -v ON_ERROR_STOP=1 "$ARKHE_ADMIN_DATABASE_URL" <<'SQL'
           CREATE ROLE arkhe_ap2_role_ci LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE INHERIT PASSWORD 'arkhe_ap2_role_ci_pw';
-          GRANT arkhe_ap2_role TO arkhe_ap2_role_ci;
+          GRANT arkhe_ap2_nonce_app TO arkhe_ap2_role_ci;
           SQL
           DATABASE_URL="$ARKHE_ADMIN_DATABASE_URL" python scripts/record_gate.py rls-audit-deny-by-default -- cargo test --locked -p arkhe-sql-migrate --test rls_audit_deny_by_default -- --nocapture
           ARKHE_AP2_ROLE_TEST_DATABASE_URL="$AP2_ROLE_DATABASE_URL" python scripts/record_gate.py ap2-role-force-rls -- cargo test --locked -p arkhe-runtime --test hardening_gating_and_custody ap2_pg_nonce_store_survives_restart_rejects_replay_and_cleans_ttl -- --nocapture
