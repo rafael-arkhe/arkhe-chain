@@ -232,7 +232,7 @@ impl Envelope {
         let (expected_sig_len, pad_len) = match suite {
             SuiteId::MlDsa44 => (2420usize, 12usize),
             SuiteId::MlDsa65 => (3309usize, 19usize),
-            SuiteId::Ed25519 => return Err(Error::Profile),
+            SuiteId::Ed25519 | SuiteId::SlhDsaSha2_128s => return Err(Error::Profile),
         };
         if self.ed25519_signature.len() != 64 || self.mldsa_signature.len() != expected_sig_len {
             return Err(Error::SignatureLength);

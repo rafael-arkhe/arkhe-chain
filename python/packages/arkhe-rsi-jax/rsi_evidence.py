@@ -2053,11 +2053,11 @@ def validate_evidence_bundle_rust(
             AlignmentMetrics.from_mapping(bundle["alignment_metrics"])
         if "coupled_trajectory" in bundle:
             CoupledTrajectoryRecord.from_mapping(bundle["coupled_trajectory"])
-        rust_bundle: Any = {k: v for k, v in bundle.items() if k not in OPTIONAL_BUNDLE_KEYS}
+        bundle_for_rust: Any = {k: v for k, v in bundle.items() if k not in OPTIONAL_BUNDLE_KEYS}
     else:
-        rust_bundle = bundle
+        bundle_for_rust = bundle
     try:
-        bundle_json = canonical_json_bytes(rust_bundle).decode("utf-8")
+        bundle_json = canonical_json_bytes(bundle_for_rust).decode("utf-8")
     except (TypeError, ValueError) as exc:
         raise SchemaValidationError(f"Failed to serialize bundle JSON: {exc}") from exc
     pubkeys_list = sorted(normalized_pubkeys) if normalized_pubkeys is not None else None

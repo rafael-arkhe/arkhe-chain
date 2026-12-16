@@ -387,8 +387,21 @@ async fn ap2_pg_nonce_store_survives_restart_rejects_replay_and_cleans_ttl() {
             .execute(&admin_pool)
             .await
             .expect("apply 20261215000034_ap2_challenge_nonces_rls.sql");
+            sqlx::raw_sql(include_str!(
+                "../../../storage/sql/migrations/20261216000035_ap2_nonce_app_role.sql"
+            ))
+            .execute(&admin_pool)
+            .await
+            .expect("apply 20261216000035_ap2_nonce_app_role.sql");
 
-            // Provision a NOSUPERUSER NOBYPASSRLS login role inheriting `arkhe_ap2_role`.
+            // Admin/superuser connections must be rejected fail-closed by PgAp2NonceStore::verify_ready().
+            let admin_store = PgAp2NonceStore::from_pool(admin_pool.clone());
+            assert!(
+                admin_store.verify_ready().await.is_err(),
+                "PgAp2NonceStore::verify_ready() must reject SUPERUSER/BYPASSRLS connections"
+            );
+
+            // Provision a NOSUPERUSER NOBYPASSRLS login role inheriting `arkhe_ap2_nonce_app`.
             sqlx::raw_sql(
                 r#"
                 DO $$
@@ -399,12 +412,12 @@ async fn ap2_pg_nonce_store_survives_restart_rejects_replay_and_cleans_ttl() {
                       PASSWORD 'arkhe_ap2_test_pw';
                   END IF;
                 END $$;
-                GRANT arkhe_ap2_role TO arkhe_ap2_role_test_login;
+                GRANT arkhe_ap2_nonce_app TO arkhe_ap2_role_test_login;
                 "#,
             )
             .execute(&admin_pool)
             .await
-            .expect("provision restricted login role inheriting arkhe_ap2_role");
+            .expect("provision restricted login role inheriting arkhe_ap2_nonce_app");
 
             let mut parsed = url::Url::parse(&admin_url).expect("parse admin DATABASE_URL");
             parsed

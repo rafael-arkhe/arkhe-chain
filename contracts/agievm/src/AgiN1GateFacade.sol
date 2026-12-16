@@ -121,6 +121,8 @@ contract AgiN1GateFacade {
     mapping(bytes32 => bool) public allowedWriteActions;
     mapping(bytes32 => bool) public authorizedSigners;
     mapping(bytes32 => uint256) public lastNonce;
+    mapping(bytes32 => bool) private _sealedReceiptExists;
+    mapping(bytes32 => SealedReceipt) private _sealedReceipts;
     IWormGraphN1Anchor public wormGraphN1Anchor;
     bool private _anchoring;
 
@@ -243,6 +245,16 @@ contract AgiN1GateFacade {
         bytes calldata signature
     ) external returns (FacadeDecision memory decision) {
         return _evaluateProposalInternal(proposal, compliance, signature, true);
+    }
+
+    /// @notice Retorna verdadeiro se o `receiptHash` corresponder a um recibo aprovado e selado por esta fachada.
+    function isReceiptSealed(bytes32 receiptHash) external view returns (bool) {
+        return _sealedReceiptExists[receiptHash];
+    }
+
+    /// @notice Retorna o `SealedReceipt` persistido on-chain para um `receiptHash` aprovado por esta fachada.
+    function getSealedReceipt(bytes32 receiptHash) external view returns (SealedReceipt memory) {
+        return _sealedReceipts[receiptHash];
     }
 
     /// @notice Executa o pipeline fail-closed G1 -> G2 -> G3 -> G4 com conformidade M6 e, ao aprovar,
@@ -645,6 +657,11 @@ contract AgiN1GateFacade {
             regulatoryTrailHash: compliance.regulatoryTrailHash,
             pinnedModelId: pinnedModelId
         });
+
+        if (decisionCode == ReasonCodes.APPROVED && safetyApproved) {
+            _sealedReceiptExists[receiptHash] = true;
+            _sealedReceipts[receiptHash] = receipt;
+        }
 
         // O evento AgiN1ReceiptSealed depende do resultado da avaliação fail-closed G1 -> G2 -> G3 -> G4.
         // forge-lint: disable-next-line(reentrancy-events)
