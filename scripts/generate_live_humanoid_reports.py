@@ -11,17 +11,17 @@ Executa verificações reais contra o código em HEAD (sem confiar em snapshots 
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import json
 import math
 import os
-from pathlib import Path
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -30,8 +30,8 @@ sys.path.insert(0, str(REPO_ROOT / "cognition" / "arkhe-runtime"))
 
 import consolidate_humanoid_conformance as consolidator  # noqa: E402
 from arkhe_runtime.gate import (  # noqa: E402
-    MetacognitiveGate,
     REJECTED_AUTHORITY_VIOLATION,
+    MetacognitiveGate,
     SelfImprovementProposal,
     compute_weights_hash,
 )
@@ -681,7 +681,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     branch = args.branch or _detect_git_branch()
-    timestamp = args.timestamp or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    timestamp = args.timestamp or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
