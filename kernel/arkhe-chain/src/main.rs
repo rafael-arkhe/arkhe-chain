@@ -5,9 +5,10 @@ use std::process::ExitCode;
 use arkhe_chain::{
     format_genesis, format_status, genesis_fingerprint, genesis_peer_lines, next_status_line,
     parse_configured_peer, read_operator_files, read_peer_file, read_status, run_operator,
-    ChainError, OperatorRequest,
+    ChainError, OperatorRequest, RpcAuth, SettlementBridgeConfig,
 };
 
+#[derive(Debug)]
 enum CliError {
     Usage,
     Failed(String),
@@ -129,6 +130,11 @@ fn parse_args(
     let mut announce = None;
     let mut peer_file = false;
     let mut announced_genesis = None;
+    let mut bridge_address = None;
+    let mut verifier_address = None;
+    let mut settlement_rpc_url = None;
+    let mut settlement_rpc_auth_env = None;
+    let mut settlement_rpc_auth_header = None;
     let mut args = args.peekable();
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -149,6 +155,11 @@ fn parse_args(
             }
             "--announce" => announce = Some(PathBuf::from(need(&mut args)?)),
             "--inbox" => inbox = Some(PathBuf::from(need(&mut args)?)),
+            "--bridge-address" => bridge_address = Some(need(&mut args)?),
+            "--verifier-address" => verifier_address = Some(need(&mut args)?),
+            "--settlement-rpc-url" => settlement_rpc_url = Some(need(&mut args)?),
+            "--settlement-rpc-auth-env" => settlement_rpc_auth_env = Some(need(&mut args)?),
+            "--settlement-rpc-auth-header" => settlement_rpc_auth_header = Some(need(&mut args)?),
             "--peer-file" => {
                 peer_file = true;
                 let path = need(&mut args)?;
@@ -179,6 +190,11 @@ fn parse_args(
             return Err(failed(ChainError::Snapshot));
         }
     }
+    let any_bridge_flag = bridge_address.is_some()
+        || verifier_address.is_some()
+        || settlement_rpc_url.is_some()
+        || settlement_rpc_auth_env.is_some()
+        || settlement_rpc_auth_header.is_some();
     if status {
         let Some(data) = data.as_deref() else {
             return Err(CliError::Usage);
@@ -195,6 +211,7 @@ fn parse_args(
             || peer_file
             || show_genesis
             || inbox.is_some()
+            || any_bridge_flag
         {
             return Err(CliError::Usage);
         }
@@ -228,6 +245,7 @@ fn parse_args(
             || peer_file
             || show_genesis
             || inbox.is_some()
+            || any_bridge_flag
         {
             return Err(CliError::Usage);
         }
@@ -252,6 +270,7 @@ fn parse_args(
             || announce.is_some()
             || peer_file
             || inbox.is_some()
+            || any_bridge_flag
         {
             return Err(CliError::Usage);
         }
@@ -285,6 +304,26 @@ fn parse_args(
         PathBuf::from(genesis).as_path(),
     )
     .map_err(failed)?;
+    let settlement_bridge = match (bridge_address, verifier_address, settlement_rpc_url) {
+        (None, None, None) => {
+            if settlement_rpc_auth_env.is_some() || settlement_rpc_auth_header.is_some() {
+                return Err(CliError::Usage);
+            }
+            None
+        }
+        (Some(bridge_hex), Some(verifier_hex), Some(rpc_url)) => {
+            let bridge = parse_evm_address(&bridge_hex).map_err(failed)?;
+            let verifier = parse_evm_address(&verifier_hex).map_err(failed)?;
+            let auth = resolve_rpc_auth(
+                settlement_rpc_auth_env.as_deref(),
+                settlement_rpc_auth_header.as_deref(),
+            )?;
+            let cfg = SettlementBridgeConfig::new(bridge, verifier, rpc_url).with_auth(auth);
+            cfg.validate().map_err(failed)?;
+            Some(cfg)
+        }
+        _ => return Err(CliError::Usage),
+    };
     let txs = match txs {
         Some(path) => std::fs::read(path).map_err(|_| failed(ChainError::Snapshot))?,
         None => Vec::new(),
@@ -301,10 +340,52 @@ fn parse_args(
             txs,
             seal_at: time,
             announce,
-            settlement_bridge: None,
+            settlement_bridge,
         },
         inbox,
     ))
+}
+
+fn parse_evm_address(raw: &str) -> Result<[u8; 20], ChainError> {
+    let stripped = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))
+        .unwrap_or(raw.trim());
+    let decoded = hex::decode(stripped).map_err(|_| ChainError::Malformed)?;
+    if decoded.len() != 20 {
+        return Err(ChainError::Malformed);
+    }
+    let mut addr = [0u8; 20];
+    addr.copy_from_slice(&decoded);
+    if addr == [0u8; 20] {
+        return Err(ChainError::VerifierAbsent);
+    }
+    Ok(addr)
+}
+
+fn resolve_rpc_auth(
+    auth_env: Option<&str>,
+    auth_header: Option<&str>,
+) -> Result<Option<RpcAuth>, CliError> {
+    if auth_header.is_some() && auth_env.is_none() {
+        return Err(CliError::Usage);
+    }
+    let Some(env_name) = auth_env else {
+        return Ok(None);
+    };
+    let secret = std::env::var(env_name)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| failed(ChainError::RpcAuth))?;
+    let auth = match auth_header {
+        Some(header) => RpcAuth::ApiKey {
+            header: header.to_string(),
+            value: secret,
+        },
+        None => RpcAuth::Bearer(secret),
+    };
+    Ok(Some(auth))
 }
 
 fn failed(err: ChainError) -> CliError {
@@ -313,4 +394,123 @@ fn failed(err: ChainError) -> CliError {
 
 fn need(args: &mut std::iter::Peekable<impl Iterator<Item = String>>) -> Result<String, CliError> {
     args.next().ok_or(CliError::Usage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_args_wires_settlement_bridge_flags_and_auth_env() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_path = dir.path().join("validator.key");
+        let genesis_path = dir.path().join("genesis.txt");
+        let secret = [0x33u8; 32];
+        let pub_hex = hex::encode(arkhe_chain::public_key(&secret).expect("pubkey"));
+        std::fs::write(&key_path, hex::encode(secret)).expect("write key");
+        std::fs::write(
+            &genesis_path,
+            format!("validator v1 {pub_hex}\naccount genesis-alloc {pub_hex}\n"),
+        )
+        .expect("write genesis");
+
+        let env_name = "ARKHE_TEST_SETTLEMENT_RPC_TOKEN";
+        std::env::set_var(env_name, "env-token-123");
+
+        let args = vec![
+            "--data".to_string(),
+            dir.path().join("chain.snap").display().to_string(),
+            "--id".to_string(),
+            "v1".to_string(),
+            "--key".to_string(),
+            key_path.display().to_string(),
+            "--genesis".to_string(),
+            genesis_path.display().to_string(),
+            "--listen".to_string(),
+            "/ip4/127.0.0.1/tcp/0".to_string(),
+            "--bridge-address".to_string(),
+            format!("0x{}", hex::encode([0x11u8; 20])),
+            "--verifier-address".to_string(),
+            format!("0x{}", hex::encode([0x22u8; 20])),
+            "--settlement-rpc-url".to_string(),
+            "http://127.0.0.1:8545".to_string(),
+            "--settlement-rpc-auth-env".to_string(),
+            env_name.to_string(),
+            "--settlement-rpc-auth-header".to_string(),
+            "X-API-Key".to_string(),
+        ];
+
+        let (req, inbox) = parse_args(args.into_iter()).expect("parse_args");
+        std::env::remove_var(env_name);
+
+        assert!(inbox.is_none());
+        let cfg = req.settlement_bridge.expect("settlement_bridge configured");
+        assert_eq!(cfg.bridge_address, [0x11u8; 20]);
+        assert_eq!(cfg.verifier_address, [0x22u8; 20]);
+        assert_eq!(cfg.rpc_url, "http://127.0.0.1:8545");
+        assert_eq!(
+            cfg.auth,
+            Some(RpcAuth::ApiKey {
+                header: "X-API-Key".to_string(),
+                value: "env-token-123".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_args_rejects_partial_bridge_flags_and_zero_addresses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_path = dir.path().join("validator.key");
+        let genesis_path = dir.path().join("genesis.txt");
+        let secret = [0x33u8; 32];
+        let pub_hex = hex::encode(arkhe_chain::public_key(&secret).expect("pubkey"));
+        std::fs::write(&key_path, hex::encode(secret)).expect("write key");
+        std::fs::write(
+            &genesis_path,
+            format!("validator v1 {pub_hex}\naccount genesis-alloc {pub_hex}\n"),
+        )
+        .expect("write genesis");
+
+        let partial = vec![
+            "--data".to_string(),
+            dir.path().join("chain.snap").display().to_string(),
+            "--id".to_string(),
+            "v1".to_string(),
+            "--key".to_string(),
+            key_path.display().to_string(),
+            "--genesis".to_string(),
+            genesis_path.display().to_string(),
+            "--listen".to_string(),
+            "/ip4/127.0.0.1/tcp/0".to_string(),
+            "--bridge-address".to_string(),
+            format!("0x{}", hex::encode([0x11u8; 20])),
+        ];
+        assert!(matches!(
+            parse_args(partial.into_iter()),
+            Err(CliError::Usage)
+        ));
+
+        let zero_addr = vec![
+            "--data".to_string(),
+            dir.path().join("chain.snap").display().to_string(),
+            "--id".to_string(),
+            "v1".to_string(),
+            "--key".to_string(),
+            key_path.display().to_string(),
+            "--genesis".to_string(),
+            genesis_path.display().to_string(),
+            "--listen".to_string(),
+            "/ip4/127.0.0.1/tcp/0".to_string(),
+            "--bridge-address".to_string(),
+            format!("0x{}", hex::encode([0x00u8; 20])),
+            "--verifier-address".to_string(),
+            format!("0x{}", hex::encode([0x22u8; 20])),
+            "--settlement-rpc-url".to_string(),
+            "http://127.0.0.1:8545".to_string(),
+        ];
+        assert!(matches!(
+            parse_args(zero_addr.into_iter()),
+            Err(CliError::Failed(msg)) if msg.contains("VERIFIER_ABSENT")
+        ));
+    }
 }

@@ -700,6 +700,9 @@ pub async fn run_operator(request: OperatorRequest) -> Result<OperatorHandle, Ch
         accounts,
         grants,
     )?);
+    if let Some(bridge_config) = request.settlement_bridge {
+        node.set_settlement_bridge(Some(bridge_config))?;
+    }
     let mut fresh = FreshChain {
         path: request.data.clone(),
         created,
@@ -929,10 +932,7 @@ fn decode_fixed<const N: usize>(hex_text: &str) -> Result<[u8; N], ChainError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        EvmStaticCallGroth16Verifier, HttpSettlementRpc, ValidityBridge, GENESIS_ACCOUNT,
-        PHASE0_SELECTOR, SEAL_LEN,
-    };
+    use crate::{GENESIS_ACCOUNT, PHASE0_SELECTOR, SEAL_LEN};
     use arkhe_core::CanonicalEncode;
     use serde_json::{json, Value};
     use std::io::{Read, Write};
@@ -1146,19 +1146,9 @@ mod tests {
         bound.extend_from_slice(&PHASE0_SELECTOR);
         bound.extend(std::iter::repeat_n(0x33u8, SEAL_LEN - 4));
 
-        let bridge = ValidityBridge {
-            evm_bridge_address: Some(bridge_cfg.bridge_address),
-        };
-        let verifier =
-            EvmStaticCallGroth16Verifier::new(&bridge_cfg.rpc_url, bridge_cfg.verifier_address)
-                .with_timeout(bridge_cfg.timeout)
-                .with_auth(bridge_cfg.auth.clone());
-        let rpc = HttpSettlementRpc::new(bridge_cfg);
-        let mined = handle
-            .node()
-            .relay_settlement(&bound, &bridge, &verifier, &rpc)
-            .expect("relay_settlement via mock RPC");
-        assert_eq!(mined, expected_hash);
+        handle
+            .submit_proof_and_bridge_assets(&bound)
+            .expect("submit_proof_and_bridge_assets via configured operator RPC");
 
         let hold = handle
             .settlement_contingency()

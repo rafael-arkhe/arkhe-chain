@@ -453,16 +453,9 @@ fn valid_phase0_proof(number: u64, root: &[u8; 32], parent: &[u8; 32]) -> Vec<u8
 
 #[test]
 fn live_http_settlement_and_evm_verifier_mine_receipt() {
-    use arkhe_chain::{EvmStaticCallGroth16Verifier, HttpSettlementRpc, SettlementBridgeConfig};
+    use arkhe_chain::SettlementBridgeConfig;
     use serde_json::{json, Value};
     use std::time::Duration;
-
-    let node = common::node();
-    node.ingest(common::transfer(0, GENESIS_ACCOUNT, "bob", 7))
-        .unwrap();
-    node.propose_and_seal_block(TS).unwrap();
-    let header = node.header_at(1).unwrap();
-    let bound = valid_phase0_proof(header.block_number, &header.state_root, &header.parent_hash);
 
     let expected_tx_hash = [0xefu8; 32];
     let tx_hash_hex = format!("0x{}", hex::encode(expected_tx_hash));
@@ -503,18 +496,15 @@ fn live_http_settlement_and_evm_verifier_mine_receipt() {
         .with_poll_interval(Duration::from_millis(5))
         .with_max_poll_attempts(4);
 
-    let bridge = ValidityBridge {
-        evm_bridge_address: Some(config.bridge_address),
-    };
-    let verifier = EvmStaticCallGroth16Verifier::new(&config.rpc_url, config.verifier_address)
-        .with_timeout(config.timeout)
-        .with_auth(config.auth.clone());
-    let rpc = HttpSettlementRpc::new(config);
+    let node = common::node().with_settlement_bridge(config);
+    node.ingest(common::transfer(0, GENESIS_ACCOUNT, "bob", 7))
+        .unwrap();
+    node.propose_and_seal_block(TS).unwrap();
+    let header = node.header_at(1).unwrap();
+    let bound = valid_phase0_proof(header.block_number, &header.state_root, &header.parent_hash);
 
-    let mined = node
-        .relay_settlement(&bound, &bridge, &verifier, &rpc)
-        .expect("live relay_settlement must mine receipt");
-    assert_eq!(mined, expected_tx_hash);
+    node.submit_proof_and_bridge_assets(&bound)
+        .expect("submit_proof_and_bridge_assets must verify via EvmStaticCallGroth16Verifier and mine receipt via HttpSettlementRpc");
 
     let contingency = node
         .settlement_contingency()
@@ -553,7 +543,7 @@ fn live_http_settlement_and_evm_verifier_mine_receipt() {
 
 #[test]
 fn http_settlement_and_evm_verifier_map_errors_without_settling() {
-    use arkhe_chain::{EvmStaticCallGroth16Verifier, HttpSettlementRpc, SettlementBridgeConfig};
+    use arkhe_chain::SettlementBridgeConfig;
     use serde_json::json;
     use std::time::Duration;
 
@@ -563,9 +553,6 @@ fn http_settlement_and_evm_verifier_map_errors_without_settling() {
     node.propose_and_seal_block(TS).unwrap();
     let header = node.header_at(1).unwrap();
     let bound = valid_phase0_proof(header.block_number, &header.state_root, &header.parent_hash);
-    let bridge = ValidityBridge {
-        evm_bridge_address: Some([0x11; 20]),
-    };
 
     // 1. Reverted receipt -> ProofRejected
     let tx_hash_hex = format!("0x{}", hex::encode([0x55u8; 32]));
@@ -589,14 +576,9 @@ fn http_settlement_and_evm_verifier_map_errors_without_settling() {
     let cfg_revert = SettlementBridgeConfig::new([0x11; 20], [0x22; 20], &url_revert)
         .with_poll_interval(Duration::from_millis(5))
         .with_max_poll_attempts(2);
+    node.set_settlement_bridge(Some(cfg_revert)).unwrap();
     assert_eq!(
-        node.relay_settlement(
-            &bound,
-            &bridge,
-            &EvmStaticCallGroth16Verifier::new(&cfg_revert.rpc_url, cfg_revert.verifier_address),
-            &HttpSettlementRpc::new(cfg_revert),
-        )
-        .unwrap_err(),
+        node.submit_proof_and_bridge_assets(&bound).unwrap_err(),
         ChainError::ProofRejected
     );
     h_revert.join().unwrap();
@@ -607,15 +589,12 @@ fn http_settlement_and_evm_verifier_map_errors_without_settling() {
         r#"{"error":"unauthorized"}"#.to_string(),
         Duration::ZERO,
     )]);
-    let cfg_auth = SettlementBridgeConfig::new([0x11; 20], [0x22; 20], &url_auth);
+    node.set_settlement_bridge(Some(SettlementBridgeConfig::new(
+        [0x11; 20], [0x22; 20], &url_auth,
+    )))
+    .unwrap();
     assert_eq!(
-        node.relay_settlement(
-            &bound,
-            &bridge,
-            &EvmStaticCallGroth16Verifier::new(&cfg_auth.rpc_url, cfg_auth.verifier_address),
-            &HttpSettlementRpc::new(cfg_auth),
-        )
-        .unwrap_err(),
+        node.submit_proof_and_bridge_assets(&bound).unwrap_err(),
         ChainError::RpcAuth
     );
     h_auth.join().unwrap();
@@ -641,14 +620,9 @@ fn http_settlement_and_evm_verifier_map_errors_without_settling() {
     let cfg_timeout = SettlementBridgeConfig::new([0x11; 20], [0x22; 20], &url_timeout)
         .with_poll_interval(Duration::from_millis(5))
         .with_max_poll_attempts(1);
+    node.set_settlement_bridge(Some(cfg_timeout)).unwrap();
     assert_eq!(
-        node.relay_settlement(
-            &bound,
-            &bridge,
-            &EvmStaticCallGroth16Verifier::new(&cfg_timeout.rpc_url, cfg_timeout.verifier_address),
-            &HttpSettlementRpc::new(cfg_timeout),
-        )
-        .unwrap_err(),
+        node.submit_proof_and_bridge_assets(&bound).unwrap_err(),
         ChainError::RpcTimeout
     );
     h_timeout.join().unwrap();
@@ -667,15 +641,12 @@ fn http_settlement_and_evm_verifier_map_errors_without_settling() {
             Duration::ZERO,
         ),
     ]);
-    let cfg_zero = SettlementBridgeConfig::new([0x11; 20], [0x22; 20], &url_zero);
+    node.set_settlement_bridge(Some(SettlementBridgeConfig::new(
+        [0x11; 20], [0x22; 20], &url_zero,
+    )))
+    .unwrap();
     assert_eq!(
-        node.relay_settlement(
-            &bound,
-            &bridge,
-            &EvmStaticCallGroth16Verifier::new(&cfg_zero.rpc_url, cfg_zero.verifier_address),
-            &HttpSettlementRpc::new(cfg_zero),
-        )
-        .unwrap_err(),
+        node.submit_proof_and_bridge_assets(&bound).unwrap_err(),
         ChainError::RpcUnavailable
     );
     h_zero.join().unwrap();

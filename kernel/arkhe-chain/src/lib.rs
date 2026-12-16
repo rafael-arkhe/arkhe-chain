@@ -15,9 +15,10 @@
 //! `ingest_transaction` function.
 //!
 //! Balances move only through checked debits and credits. The MMR root is
-//! `arkhe_verify_core::rbb::mmr::Frontier`. Settlement asks
-//! `UndeployedVerifier`, which returns `VerifierAbsent`. It does not run a
-//! pairing.
+//! `arkhe_verify_core::rbb::mmr::Frontier`. Settlement verifies proofs via
+//! [`EvmStaticCallGroth16Verifier`] (`eth_call`) and submits settlement
+//! transactions via [`HttpSettlementRpc`] when [`SettlementBridgeConfig`] is
+//! configured, failing closed with `VerifierAbsent` otherwise.
 
 mod anchor;
 mod attest;
@@ -184,6 +185,7 @@ pub struct ArkheNode {
     genesis_hash: [u8; 32],
     inner: Mutex<Inner>,
     store: Mutex<Option<PathBuf>>,
+    settlement_bridge: Mutex<Option<SettlementBridgeConfig>>,
 }
 
 /// A validator id bound to an Ed25519 public key. This is not an ML-DSA key.
@@ -298,6 +300,7 @@ impl ArkheNode {
                 genesis_hash,
             }),
             store: Mutex::new(None),
+            settlement_bridge: Mutex::new(None),
         })
     }
 
@@ -1641,27 +1644,92 @@ impl ArkheNode {
         Ok(hash)
     }
 
-    /// Bind a Phase 0 journal to a sealed header, then ask `UndeployedVerifier`.
-    /// That verifier returns `VerifierAbsent`. A matching journal is not a
-    /// Groth16 proof, and this method does not return success.
+    /// Configura a ponte EVM de liquidação neste nó em estilo builder.
+    pub fn with_settlement_bridge(self, config: SettlementBridgeConfig) -> Self {
+        if let Ok(mut slot) = self.settlement_bridge.lock() {
+            *slot = Some(config);
+        }
+        self
+    }
+
+    /// Atualiza ou limpa a configuração da ponte EVM de liquidação neste nó.
+    pub fn set_settlement_bridge(
+        &self,
+        config: Option<SettlementBridgeConfig>,
+    ) -> Result<(), ChainError> {
+        let mut slot = self
+            .settlement_bridge
+            .lock()
+            .map_err(|_| ChainError::LockPoisoned)?;
+        *slot = config;
+        Ok(())
+    }
+
+    /// Retorna a configuração atual da ponte EVM de liquidação, se houver.
+    pub fn settlement_bridge(&self) -> Result<Option<SettlementBridgeConfig>, ChainError> {
+        Ok(self
+            .settlement_bridge
+            .lock()
+            .map_err(|_| ChainError::LockPoisoned)?
+            .clone())
+    }
+
+    fn record_unsettled_hold(&self, journal: &ProofJournal) -> Result<(), ChainError> {
+        let hold = hold_for_absent_verifier(journal)?;
+        let mut inner = self.lock()?;
+        let replace = inner
+            .contingency
+            .as_ref()
+            .map(|current| !current.settled)
+            .unwrap_or(true);
+        if replace {
+            inner.contingency = Some(hold);
+        }
+        Ok(())
+    }
+
+    /// Vincula um journal de Fase 0 a um cabeçalho selado, verifica a prova Groth16
+    /// via [`EvmStaticCallGroth16Verifier`] (`eth_call`) e submete a liquidação em
+    /// `ArkheValidityBridge.sol` via [`HttpSettlementRpc`].
+    ///
+    /// Falha fechado com [`ChainError::VerifierAbsent`] ou [`ChainError::RpcAbsent`]
+    /// quando a ponte não está configurada, registrando uma retenção
+    /// [`SettlementContingency`] não liquidada sem inventar recibo.
     pub fn submit_proof_and_bridge_assets(&self, proof: &[u8]) -> Result<(), ChainError> {
         let journal = read_journal(proof)?;
         let header = self.header_at(journal.target_block_number)?;
         if header.state_root != journal.claimed_root || header.parent_hash != journal.parent_hash {
             return Err(ChainError::ProofRejected);
         }
-        let selector: [u8; 4] = proof
-            .get(..4)
-            .and_then(|bytes| bytes.try_into().ok())
-            .ok_or(ChainError::ProofRejected)?;
-        let seal = proof
-            .get(proof.len().saturating_sub(SEAL_LEN)..)
-            .ok_or(ChainError::ProofRejected)?;
-        match UndeployedVerifier.verify(selector, seal, &btc_op_return(&header.state_root)) {
-            Err(ChainError::VerifierAbsent) => Err(ChainError::VerifierAbsent),
-            Ok(_) => Err(ChainError::ProofRejected),
-            Err(error) => Err(error),
+        let Some(config) = self.settlement_bridge()? else {
+            self.record_unsettled_hold(&journal)?;
+            return Err(ChainError::VerifierAbsent);
+        };
+        if let Err(error) = config.validate() {
+            if matches!(
+                error,
+                ChainError::VerifierAbsent
+                    | ChainError::RpcAbsent
+                    | ChainError::RpcAuth
+                    | ChainError::RpcTimeout
+                    | ChainError::RpcUnavailable
+            ) {
+                self.record_unsettled_hold(&journal)?;
+            }
+            return Err(error);
         }
+        let bridge = ValidityBridge {
+            evm_bridge_address: Some(config.bridge_address),
+        };
+        let mut block_input = [0u8; 32];
+        block_input[24..32].copy_from_slice(&journal.target_block_number.to_be_bytes());
+        let verifier = EvmStaticCallGroth16Verifier::new(&config.rpc_url, config.verifier_address)
+            .with_timeout(config.timeout)
+            .with_auth(config.auth.clone())
+            .with_second_public_input(block_input);
+        let rpc = HttpSettlementRpc::new(config);
+        self.relay_settlement(proof, &bridge, &verifier, &rpc)
+            .map(|_| ())
     }
 
     /// Record a settlement hold when the journal matches a sealed block and
@@ -1725,19 +1793,11 @@ impl ArkheNode {
                     error,
                     ChainError::VerifierAbsent
                         | ChainError::RpcAbsent
+                        | ChainError::RpcAuth
                         | ChainError::RpcTimeout
                         | ChainError::RpcUnavailable
                 ) {
-                    let hold = hold_for_absent_verifier(&journal)?;
-                    let mut inner = self.lock()?;
-                    let replace = inner
-                        .contingency
-                        .as_ref()
-                        .map(|current| !current.settled)
-                        .unwrap_or(true);
-                    if replace {
-                        inner.contingency = Some(hold);
-                    }
+                    self.record_unsettled_hold(&journal)?;
                 }
                 Err(error)
             }
