@@ -23,7 +23,7 @@ import sys
 import tempfile
 import time
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -137,7 +137,7 @@ class ContentCache:
     def set(self, key: str, value: dict):
         self.conn.execute(
             "INSERT OR REPLACE INTO cache (key, value, created_at) VALUES (?, ?, ?)",
-            (key, canonical(value), datetime.now(timezone.utc).isoformat()),
+            (key, canonical(value), datetime.now(UTC).isoformat()),
         )
         self.conn.commit()
 
@@ -1202,7 +1202,7 @@ def detect_versions() -> dict:
 
 def build_manifest(targets: list[dict], config: dict, versions: dict) -> dict:
     return {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": datetime.now(UTC).isoformat(),
         "targets": targets,
         "config": {
             k: v
@@ -1596,7 +1596,7 @@ def main():
             }
 
         report = {
-            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "generated_at": datetime.now(UTC).isoformat(),
             "identity_stage": identity,
             "target_a": target(
                 args.title_a,
