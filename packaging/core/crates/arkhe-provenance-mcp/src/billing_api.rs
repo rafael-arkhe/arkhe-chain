@@ -21,7 +21,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::meter_worker::{current_cycle_window, QuotaAlertRule};
-use crate::{AppState, BillingRead, ScopedCaller};
+use crate::{AppState, BillingManage, BillingRead, ScopedCaller};
 
 /// SQL statement executed at the start of every tenant-scoped billing transaction
 /// to satisfy `FORCE ROW LEVEL SECURITY` (`arkhe_assert_tenant()`) in `001_cloud_billing_rls.sql`.
@@ -1715,7 +1715,7 @@ pub struct CreateCheckoutSessionRequest {
 /// and return the hosted checkout URL.
 pub async fn create_checkout_session_http(
     State(state): State<AppState>,
-    caller: ScopedCaller<BillingRead>,
+    caller: ScopedCaller<BillingManage>,
     Json(req): Json<CreateCheckoutSessionRequest>,
 ) -> axum::response::Response {
     let tenant_id = caller.tenant_id();
@@ -1853,7 +1853,7 @@ pub struct CreatePortalSessionRequest {
 /// for the authenticated tenant's `stripe_customer_id`.
 pub async fn create_portal_session_http(
     State(state): State<AppState>,
-    caller: ScopedCaller<BillingRead>,
+    caller: ScopedCaller<BillingManage>,
     Json(req): Json<CreatePortalSessionRequest>,
 ) -> axum::response::Response {
     let tenant_id = caller.tenant_id();
@@ -2711,7 +2711,7 @@ pub async fn billing_get_alerts_http(
 /// `PUT /v1/billing/alerts`: validate and persist quota alert thresholds for the authenticated tenant.
 pub async fn billing_put_alerts_http(
     State(state): State<AppState>,
-    caller: ScopedCaller<BillingRead>,
+    caller: ScopedCaller<BillingManage>,
     headers: HeaderMap,
     Json(input): Json<QuotaAlertsPutInput>,
 ) -> axum::response::Response {
