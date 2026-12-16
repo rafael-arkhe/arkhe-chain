@@ -10,10 +10,11 @@ use arkhe_runtime::{
         PgBrokerDispatchEnqueue,
     },
     exec_dispatch::ExecAdapterCapabilityExecutor,
+    federation::{FederationConfig, FederationCoordinator},
     lean_bridge::ConstitutionalLeanVerifier,
     pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
     policy::{load_capability_gate_from_env, load_runtime_policy_from_env},
-    server::{build_router, LiveDispatchPipeline, LiveState},
+    server::{build_router, parse_allowed_actors, LiveDispatchPipeline, LiveState},
     Runtime,
 };
 use arkhe_verify_core::absence::ExpectationSpec;
@@ -106,6 +107,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if actor.trim().is_empty() {
         return Err("ARKHE_ACTOR is required".into());
     }
+    let allowed_actors =
+        parse_allowed_actors(env::var("ARKHE_ALLOWED_ACTORS").ok().as_deref(), &actor);
     let (policy_resolver, policy) =
         load_runtime_policy_from_env().map_err(std::io::Error::other)?;
     let capability_gate = load_capability_gate_from_env().map_err(std::io::Error::other)?;
@@ -215,19 +218,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(vk) = telemetry_verifying_key {
         gate = gate.with_telemetry_verifying_key(vk);
     }
+    let federation = FederationConfig::from_env(&tenant_id)
+        .map_err(std::io::Error::other)?
+        .map(|cfg| {
+            tracing::info!(
+                cognition_url = %cfg.cognition_url,
+                verifier_url = %cfg.verifier_url,
+                "federation gRPC mTLS coordinator enabled"
+            );
+            Arc::new(FederationCoordinator::new(cfg))
+        });
     let state = Arc::new(LiveState {
         runtime: Runtime { gate },
         store,
         policy,
         token,
         actor,
+        allowed_actors,
         retention: retention_policy,
         dispatch: Some(dispatch_pipeline),
         cognition_bridge: Some(cognition_bridge),
         formal_verifier: Some(formal_verifier),
         telemetry_verifying_key,
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
-        federation: None,
+        federation,
     });
     let app = build_router(state).merge(control_plane_routes);
 

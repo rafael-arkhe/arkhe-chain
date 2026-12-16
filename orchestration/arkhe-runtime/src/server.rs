@@ -404,6 +404,8 @@ pub struct LiveState {
     pub policy: PolicyBinding,
     pub token: String,
     pub actor: String,
+    /// Lista explícita de atores autorizados (`ARKHE_ALLOWED_ACTORS`, com fallback para `ARKHE_ACTOR`).
+    pub allowed_actors: Vec<String>,
     pub retention: RetentionPolicy,
     pub dispatch: Option<Arc<LiveDispatchPipeline>>,
     pub cognition_bridge: Option<PythonCognitionBridge>,
@@ -413,7 +415,40 @@ pub struct LiveState {
     pub federation: Option<Arc<FederationCoordinator>>,
 }
 
+/// Analisa `ARKHE_ALLOWED_ACTORS` (lista separada por vírgula) com fallback para `ARKHE_ACTOR`.
+#[must_use]
+pub fn parse_allowed_actors(raw_allowed: Option<&str>, fallback_actor: &str) -> Vec<String> {
+    let mut actors: Vec<String> = raw_allowed
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    actors.sort();
+    actors.dedup();
+    if actors.is_empty() {
+        let fallback = fallback_actor.trim();
+        if !fallback.is_empty() {
+            actors.push(fallback.to_string());
+        }
+    }
+    actors
+}
+
 impl LiveState {
+    /// Verifica se `requested_by` pertence à lista explícita de atores permitidos.
+    #[must_use]
+    pub fn is_actor_allowed(&self, requested_by: &str) -> bool {
+        if self.allowed_actors.is_empty() {
+            requested_by == self.actor
+        } else {
+            self.allowed_actors
+                .iter()
+                .any(|actor| actor == requested_by)
+        }
+    }
+
     fn require_sync_dispatch(
         &self,
         locale: Locale,
@@ -437,6 +472,10 @@ impl LiveState {
 
 type ApiError = HttpApiError;
 
+/// Autenticação via token Bearer estático (`ARKHE_API_TOKEN`).
+///
+/// Nota de segurança: o uso de token estático compartilhado exige isolamento em
+/// rede privada até a adoção futura de tokens delegados ou mTLS ponta a ponta.
 fn authenticate(headers: &HeaderMap, state: &LiveState, locale: Locale) -> Result<(), ApiError> {
     let expected = format!("Bearer {}", state.token);
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(&expected) {
@@ -558,30 +597,6 @@ async fn retention(
         "external_archive_configured": false,
         "operational_retention_evidence": "NOT_MEASURED"
     })))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProposedWork {
-    pub intent: WorkIntent,
-    #[serde(default)]
-    pub worker_record: Option<WorkerExecutionRecord>,
-    #[serde(default)]
-    pub telemetry: Option<TelemetryInput>,
-    #[serde(default)]
-    pub telemetry_attestation: Option<SignedHostTelemetryBundle>,
-    #[serde(default)]
-    pub review_decision: Option<ReviewDecision>,
-    #[serde(default)]
-    pub human_review: Option<HumanReviewEvidence>,
-    #[serde(default)]
-    pub required_channels: Vec<String>,
-    #[serde(default)]
-    pub payload: Option<Value>,
-    #[serde(default)]
-    pub closed_mandate_hex: Option<String>,
-    #[serde(default)]
-    pub authenticated_nonce_hex: Option<String>,
 }
 
 fn to_bridge_telemetry(input: arkhe_runtime_client::TelemetryInput) -> TelemetryInput {
@@ -912,7 +927,7 @@ async fn commit_proposed_work_inner(
     locale: Locale,
     work: ProposedWork,
 ) -> Result<Value, ApiError> {
-    if work.intent.requested_by != s.actor {
+    if !s.is_actor_allowed(&work.intent.requested_by) {
         return Err(HttpApiError::new(
             StatusCode::FORBIDDEN,
             locale,
@@ -1174,6 +1189,8 @@ pub struct SimpleWorkRequest {
     pub prompt: String,
     pub capability: String,
     #[serde(default)]
+    pub requested_by: Option<String>,
+    #[serde(default)]
     pub trust_anchor: Option<String>,
     #[serde(default)]
     pub telemetry: Option<TelemetryInput>,
@@ -1263,7 +1280,6 @@ pub fn build_proposed_work_from_simple(
     })
 }
 
-#[allow(dead_code)]
 async fn commit_simple(
     State(s): State<Arc<LiveState>>,
     headers: HeaderMap,
@@ -1273,8 +1289,15 @@ async fn commit_simple(
     authenticate(&headers, &s, locale)?;
     let now = current_unix_secs(locale)?;
     let input_tokens = (req.prompt.chars().count() / 4).max(1);
+    let actor = req
+        .requested_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(&s.actor)
+        .to_string();
 
-    let proposed = build_proposed_work_from_simple(req, &s.actor, now).map_err(|reason| {
+    let proposed = build_proposed_work_from_simple(req, &actor, now).map_err(|reason| {
         HttpApiError::new(
             StatusCode::BAD_REQUEST,
             locale,
@@ -1413,7 +1436,6 @@ pub fn validate_handoff_record(record: &WorkerExecutionRecord) -> Result<(), &'s
     Ok(())
 }
 
-#[allow(dead_code)]
 async fn cognition_handoff(
     State(s): State<Arc<LiveState>>,
     headers: HeaderMap,
@@ -1848,7 +1870,7 @@ async fn federated_work(
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
     authenticate(&headers, &s, locale)?;
-    if payload.requested_by != s.actor {
+    if !s.is_actor_allowed(&payload.requested_by) {
         return Err(HttpApiError::new(
             StatusCode::FORBIDDEN,
             locale,
@@ -2035,6 +2057,10 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
         get(object),
         get(retention),
     )
+    .merge(http_routes::edge_adapter_routes_raw(
+        post(commit_simple),
+        post(cognition_handoff),
+    ))
     .route("/work/dispatch/{operation_id}", get(dispatch_status))
     .route("/v1/work/dispatch/{operation_id}", get(dispatch_status))
     .route("/v1/federated/work", post(federated_work))
@@ -2450,6 +2476,7 @@ mod probe_tests {
             policy,
             token: "test-bearer-token".into(),
             actor: "agent-test".into(),
+            allowed_actors: vec!["agent-test".into()],
             retention: RetentionPolicy::default(),
             dispatch,
             cognition_bridge: None,
@@ -2673,5 +2700,193 @@ mod probe_tests {
                 serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
             assert_eq!(body["code"], "DISPATCH_UNAVAILABLE");
         }
+    }
+
+    #[test]
+    fn parse_allowed_actors_supports_csv_and_falls_back_to_actor() {
+        assert_eq!(
+            parse_allowed_actors(
+                Some("arkhe-cli-tui, arkhe-ai-mcp , arkhe-cli-tui"),
+                "primary"
+            ),
+            vec!["arkhe-ai-mcp".to_string(), "arkhe-cli-tui".to_string()]
+        );
+        assert_eq!(
+            parse_allowed_actors(Some("  ,  "), "primary-actor"),
+            vec!["primary-actor".to_string()]
+        );
+        assert_eq!(
+            parse_allowed_actors(None, "primary-actor"),
+            vec!["primary-actor".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn edge_routes_are_mounted_and_enforce_token_and_allowed_actors() {
+        let base_state = build_test_live_state(None, None);
+        let mut custom = (*base_state).allowed_actors.clone();
+        custom.push("arkhe-cli-tui".into());
+        custom.push("arkhe-ai-mcp".into());
+        let state = Arc::new(LiveState {
+            runtime: Runtime {
+                gate: {
+                    let (resolver, _) = {
+                        use arkhe_governance::policy_bundle::{
+                            sign_policy_bundle, PolicyPayload, TrustStore,
+                        };
+                        use arkhe_kernel::active_policy::ACTIVE_POLICY_SCHEMA;
+                        use ed25519_dalek::SigningKey;
+
+                        let signer = SigningKey::from_bytes(&[0x17; 32]);
+                        let mut trust_store = TrustStore::new();
+                        trust_store
+                            .insert("test-key-1", signer.verifying_key().to_bytes())
+                            .unwrap();
+                        let payload = PolicyPayload {
+                            policy_id: "test-policy-v1".into(),
+                            statements: json!({
+                                "schema": ACTIVE_POLICY_SCHEMA,
+                                "allowed_intents": ["Publish", "Simulate"],
+                                "review_required_intents": [],
+                                "allowed_worker_modules": ["arkhe-federated-canonical"],
+                                "allowed_worker_operations": ["Analyze"],
+                                "human_review_modules": [],
+                                "automatic_review_approved": true
+                            }),
+                        };
+                        let bundle = sign_policy_bundle(
+                            payload,
+                            1,
+                            1,
+                            "arkhe-governance",
+                            "test-key-1",
+                            0,
+                            i64::MAX / 2,
+                            &signer,
+                        );
+                        RuntimePolicyResolver::from_signed_bundle(bundle, trust_store, 1, None, 100)
+                            .unwrap()
+                    };
+                    arkhe_kernel::ContainmentGate::with_capability_gate(
+                        resolver,
+                        arkhe_kernel::CapabilityGate {
+                            capabilities: Vec::new(),
+                        },
+                        arkhe_kernel::kill_switch_model::EStopState::Nominal,
+                    )
+                },
+            },
+            store: base_state.store.clone(),
+            policy: base_state.policy.clone(),
+            token: base_state.token.clone(),
+            actor: base_state.actor.clone(),
+            allowed_actors: custom,
+            retention: base_state.retention,
+            dispatch: None,
+            cognition_bridge: None,
+            formal_verifier: None,
+            telemetry_verifying_key: None,
+            latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
+            federation: None,
+        });
+
+        let app = build_router(state);
+
+        // 1. /v1/work/simple sem token -> 401 AUTH_REQUIRED (prova que a rota está montada)
+        let unauth_simple = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/work/simple")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"prompt": "oi", "capability": "simulate"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_simple.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. /v1/cognition/handoff sem token -> 401 AUTH_REQUIRED (prova que a rota está montada)
+        let unauth_handoff = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/cognition/handoff")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "module_id": "quadratic-agi",
+                            "module_version": "0.1.0",
+                            "input_digest": "a".repeat(64),
+                            "output_digest": "b".repeat(64),
+                            "evidence_refs": ["c".repeat(64), "d".repeat(64)],
+                            "execution_id": "exec-1"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_handoff.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. /v1/work/simple com ator fora de ARKHE_ALLOWED_ACTORS -> 403 ACTOR_MISMATCH
+        let forbidden_actor = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/work/simple")
+                    .header("authorization", "Bearer test-bearer-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "prompt": "verificar postura",
+                            "capability": "simulate",
+                            "requested_by": "rogue-actor"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbidden_actor.status(), StatusCode::FORBIDDEN);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(forbidden_actor.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(body["code"], "ACTOR_MISMATCH");
+
+        // 4. /v1/work/simple com ator presente em ARKHE_ALLOWED_ACTORS passa pela checagem de ator
+        // (não retorna 401, 403 ACTOR_MISMATCH nem 404).
+        let allowed_actor = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/work/simple")
+                    .header("authorization", "Bearer test-bearer-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "prompt": "verificar postura",
+                            "capability": "simulate",
+                            "requested_by": "arkhe-cli-tui"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(allowed_actor.status(), StatusCode::UNAUTHORIZED);
+        assert_ne!(allowed_actor.status(), StatusCode::NOT_FOUND);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(allowed_actor.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_ne!(body["code"], "ACTOR_MISMATCH");
     }
 }
