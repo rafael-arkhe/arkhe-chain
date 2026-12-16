@@ -7,7 +7,10 @@ or treat its broadcast as consciousness.
 
 from __future__ import annotations
 
-from typing import Protocol, TypedDict, runtime_checkable
+import copy
+import hashlib
+import math
+from typing import Any, Protocol, TypedDict, runtime_checkable
 
 ACAL_IPC_SCHEMA_VERSION = "acal-ipc/v1"
 TAU_STATUS_VALUES = (
@@ -26,6 +29,12 @@ ACAL_LESION_MODES = (
     "attention_schema",
     "process_self_model",
 )
+
+# Fator provisório de atualização exponencial (EMA) do esquema atencional (τ: HIPÓTESE),
+# alinhado a `cognition/arkhe-metacognition/src/attention_schema.rs`.
+PROVISIONAL_SCHEMA_TRACKING_ALPHA = 0.75
+# Limiar de ruído derivado em simulação (τ: DERIVADO), alinhado a `gwt_hot.rs`.
+DERIVED_NOISE_THRESHOLD = 0.177479194022
 
 
 class AcalCompetingSignalPayload(TypedDict):
@@ -106,7 +115,40 @@ LIMITS = (
 )
 
 
+def _signal_id_for_item(item: dict, index: int) -> str:
+    explicit = item.get("signal_id")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    kind = str(item.get("kind", f"item-{index}"))
+    value = str(item.get("value", ""))
+    return hashlib.sha256(f"{kind}:{value}".encode()).hexdigest()
+
+
+def _salience_to_bps(raw_salience: Any) -> int:
+    try:
+        val = float(raw_salience)
+    except (TypeError, ValueError):
+        return 0
+    if not math.isfinite(val) or val <= 0.0:
+        return 0
+    if val <= 1.0:
+        return int(round(val * 10_000.0))
+    return int(round(min(val, 10_000.0)))
+
+
+def _clean_noise_level(raw_noise: Any) -> float:
+    try:
+        val = float(raw_noise)
+    except (TypeError, ValueError):
+        return 0.05
+    if not math.isfinite(val) or val < 0.0:
+        return DERIVED_NOISE_THRESHOLD + 1.0
+    return 0.0 if val == 0.0 else val
+
+
 class SelfModel:
+    """Modelo de processos atencionais (AST) e acoplamento GWT+HOT ablatável (ACAL)."""
+
     def __init__(self, identity: str = "arkhe-node"):
         self.identity = identity
         self.workspace: list[dict] = []
@@ -116,13 +158,381 @@ class SelfModel:
             "simulate a short action horizon",
             "veto irreversible actions outside critical saturation",
         )
+        # Estado ativo dos quatro subsistemas ablatáveis (ACAL)
+        self.attention_schema_active: bool = True
+        self.process_self_model_active: bool = True
+        self.broadcast_active: bool = True
+        self.metacognition_active: bool = True
+
+        # Dinâmica de processos (alinhada a `attention_schema.rs` e `gate.rs`)
+        self.step_index: int = 0
+        self.updates_processed: int = 0
+        self.tracked_focus_id: str | None = None
+        self.last_actual_focus_id: str | None = None
+        self.tracked_competitors: int = 0
+        self.estimated_focus_share_bps: float = 0.0
+        self.estimated_competition_bps: float = 0.0
+        self.focus_dwell_steps: int = 0
+        self.focus_transitions_tracked: int = 0
+        self.estimated_transition: str = "Idle"
+        self.last_process_confidence_bps: int | None = None
+
+        # Estado GWT+HOT
+        self.noise_threshold: float = DERIVED_NOISE_THRESHOLD
+        self.unregulated_noise_drift: float = 0.0
+        self.last_effective_noise: float = 0.0
+        self.monitored_events: int = 0
+        self.access_markers_emitted: int = 0
+
+        # Últimas estruturas observáveis para exportação IPC
+        self._last_observation: AcalProcessObservationPayload | None = None
+        self._last_broadcast_event: AcalBroadcastEventPayload | None = None
+
+    @property
+    def modeling_scope(self) -> str:
+        if self.attention_schema_active and self.process_self_model_active:
+            return "ProcessDynamics"
+        return "StaticParametersOnly"
 
     def broadcast(self, items: list[dict]) -> dict:
-        ranked = sorted(items, key=lambda item: item.get("salience", 0.0), reverse=True)
-        self.workspace = ranked[:4]
+        self.updates_processed += 1
+        current_step = self.step_index
+        self.step_index += 1
+
+        # 1. Fluxo de primeira ordem ("fazer"): independe de lesões em AST ou HOT.
+        scored_entries: list[tuple[dict, AcalCompetingSignalPayload, float]] = []
+        for idx, item in enumerate(items):
+            salience_bps = _salience_to_bps(item.get("salience", 0.0))
+            noise_level = _clean_noise_level(item.get("noise_level", 0.06))
+            noise_penalty = min(max(noise_level, 0.0), 0.5)
+            score = max(1.0, float(salience_bps) * (1.0 - noise_penalty))
+            signal_id = _signal_id_for_item(item, idx)
+            label = str(item.get("kind", f"signal-{idx}"))
+            sig: AcalCompetingSignalPayload = {
+                "signal_id": signal_id,
+                "label": label,
+                "salience_bps": salience_bps,
+                "noise_level": noise_level,
+            }
+            scored_entries.append((item, sig, score))
+
+        scored_entries.sort(
+            key=lambda entry: (-entry[2], entry[1]["signal_id"]),
+        )
+        self.workspace = [copy.deepcopy(entry[0]) for entry in scored_entries[:4]]
+
+        if scored_entries:
+            winner_sig = scored_entries[0][1]
+            winner_score = scored_entries[0][2]
+            runner_up_score = scored_entries[1][2] if len(scored_entries) > 1 else 0.0
+            total_score = sum(entry[2] for entry in scored_entries)
+
+            actual_focus_share_bps = int(
+                round(min(max((winner_score / max(total_score, 1.0)) * 10_000.0, 0.0), 10_000.0))
+            )
+            actual_competition_bps = int(
+                round(
+                    min(max((runner_up_score / max(winner_score, 1.0)) * 10_000.0, 0.0), 10_000.0)
+                )
+            )
+            if self.last_actual_focus_id is None:
+                actual_transition = "Acquire"
+            elif self.last_actual_focus_id != winner_sig["signal_id"]:
+                actual_transition = "Shift"
+            elif actual_competition_bps >= 7_500:
+                actual_transition = "Contested"
+            else:
+                actual_transition = "Maintain"
+            self.last_actual_focus_id = winner_sig["signal_id"]
+            attended_focus_id = winner_sig["signal_id"]
+            winner_salience_bps = winner_sig["salience_bps"]
+            winner_noise = winner_sig["noise_level"]
+            first_order_succeeded = True
+        else:
+            actual_focus_share_bps = 0
+            actual_competition_bps = 0
+            actual_transition = "Idle"
+            attended_focus_id = hashlib.sha256(b"empty-workspace").hexdigest()
+            winner_salience_bps = 0
+            winner_noise = 0.0
+            first_order_succeeded = False
+
+        observation: AcalProcessObservationPayload = {
+            "step_index": current_step,
+            "competing_signals": [entry[1] for entry in scored_entries],
+            "attended_focus_id": attended_focus_id,
+            "actual_focus_share_bps": actual_focus_share_bps,
+            "actual_competition_bps": actual_competition_bps,
+            "actual_transition": actual_transition,
+            "first_order_task_succeeded": first_order_succeeded,
+        }
+        self._last_observation = observation
+
+        # 2. Attention Schema (AST) + Self-Model de Processos ("saber").
+        alpha = PROVISIONAL_SCHEMA_TRACKING_ALPHA
+        if self.attention_schema_active:
+            previous_focus = self.tracked_focus_id
+            shifted = previous_focus is not None and previous_focus != attended_focus_id
+            self.tracked_focus_id = attended_focus_id
+            self.tracked_competitors = len(scored_entries)
+
+            if previous_focus is None:
+                self.estimated_focus_share_bps = float(actual_focus_share_bps)
+                self.estimated_competition_bps = float(actual_competition_bps)
+            else:
+                self.estimated_focus_share_bps = (
+                    alpha * float(actual_focus_share_bps)
+                    + (1.0 - alpha) * self.estimated_focus_share_bps
+                )
+                self.estimated_competition_bps = (
+                    alpha * float(actual_competition_bps)
+                    + (1.0 - alpha) * self.estimated_competition_bps
+                )
+
+            if self.process_self_model_active:
+                if previous_focus is None:
+                    self.focus_dwell_steps = 1
+                    self.estimated_transition = "Acquire"
+                elif shifted:
+                    self.focus_dwell_steps = 1
+                    self.focus_transitions_tracked += 1
+                    self.estimated_transition = "Shift"
+                elif actual_competition_bps >= 7_500:
+                    self.focus_dwell_steps += 1
+                    self.estimated_transition = "Contested"
+                else:
+                    self.focus_dwell_steps += 1
+                    self.estimated_transition = "Maintain"
+
+                clarity = min(max(self.estimated_focus_share_bps / 10_000.0, 0.0), 1.0)
+                relief = 1.0 - min(max(self.estimated_competition_bps / 10_000.0, 0.0), 1.0)
+                transition_penalty = (
+                    0.08
+                    if self.estimated_transition == "Shift"
+                    else 0.12
+                    if self.estimated_transition == "Contested"
+                    else 0.0
+                )
+                calibrated = min(
+                    max(0.50 * clarity + 0.50 * relief - transition_penalty, 0.05), 0.98
+                )
+                self.last_process_confidence_bps = int(round(calibrated * 10_000.0))
+            else:
+                self.estimated_transition = "Idle"
+                self.last_process_confidence_bps = None
+        else:
+            # Attention Schema lesionado: congela foco/alocação e suprime calibração.
+            self.estimated_transition = "Idle"
+            self.last_process_confidence_bps = None
+
+        # 3. Acoplamento GWT+HOT (propagação global -> monitor metacognitivo).
+        if self.broadcast_active:
+            self.monitored_events += 1
+            self.access_markers_emitted += 1
+            if self.metacognition_active:
+                self.unregulated_noise_drift = 0.0
+                effective_noise = winner_noise * 0.5
+                penalty_ratio = min(max(effective_noise / self.noise_threshold, 0.0), 1.0)
+                penalty_bps = int(round(penalty_ratio * 2_000.0))
+                calibrated_conf: int | None = max(0, winner_salience_bps - penalty_bps)
+            else:
+                self.unregulated_noise_drift += max(winner_noise, 0.05) * 2.0
+                effective_noise = winner_noise + self.unregulated_noise_drift
+                calibrated_conf = None
+            self.last_effective_noise = effective_noise
+        else:
+            effective_noise = self.last_effective_noise
+            calibrated_conf = None
+
+        self._last_broadcast_event = {
+            "broadcast_id": attended_focus_id,
+            "source_module": "arkhe-runtime-python",
+            "salience_bps": winner_salience_bps,
+            "noise_level": winner_noise,
+            "effective_noise": effective_noise,
+            "calibrated_confidence_bps": calibrated_conf,
+            "broadcast_active": self.broadcast_active,
+            "metacognition_active": self.metacognition_active,
+        }
+
+        self_report = self.metacognitive_self_report()
         return {
             "identity": self.identity,
             "capabilities": list(self.capabilities),
             "limits": list(LIMITS),
             "workspace": self.workspace,
+            "modeling_scope": self.modeling_scope,
+            "focus_dwell_steps": self.focus_dwell_steps,
+            "focus_transitions_tracked": self.focus_transitions_tracked,
+            "observation": copy.deepcopy(observation),
+            "self_report": self_report,
+            "acal_telemetry": self.export_acal_telemetry(tau_status="CONFIRMADO"),
         }
+
+    def metacognitive_self_report(self) -> AcalSelfReportPayload:
+        return {
+            "modeling_scope": self.modeling_scope,
+            "reported_focus_id": self.tracked_focus_id,
+            "reported_focus_share_bps": int(
+                round(min(max(self.estimated_focus_share_bps, 0.0), 10_000.0))
+            ),
+            "reported_competition_bps": int(
+                round(min(max(self.estimated_competition_bps, 0.0), 10_000.0))
+            ),
+            "reported_transition": self.estimated_transition,
+            "process_confidence_bps": self.last_process_confidence_bps,
+            "schema_active": self.attention_schema_active,
+            "process_model_active": self.process_self_model_active,
+            "reported_dwell_steps": self.focus_dwell_steps,
+        }
+
+    def export_acal_telemetry(self, *, tau_status: str = "CONFIRMADO") -> AcalTelemetryPayload:
+        if tau_status not in TAU_STATUS_VALUES:
+            raise ValueError(f"invalid tau_status: {tau_status!r}")
+        if self._last_observation is None or self._last_broadcast_event is None:
+            fallback_id = hashlib.sha256(b"uninitialized").hexdigest()
+            observation: AcalProcessObservationPayload = {
+                "step_index": self.step_index,
+                "competing_signals": [
+                    {
+                        "signal_id": fallback_id,
+                        "label": "idle",
+                        "salience_bps": 0,
+                        "noise_level": 0.0,
+                    }
+                ],
+                "attended_focus_id": fallback_id,
+                "actual_focus_share_bps": 0,
+                "actual_competition_bps": 0,
+                "actual_transition": "Idle",
+                "first_order_task_succeeded": False,
+            }
+            broadcast_event: AcalBroadcastEventPayload = {
+                "broadcast_id": fallback_id,
+                "source_module": "arkhe-runtime-python",
+                "salience_bps": 0,
+                "noise_level": 0.0,
+                "effective_noise": self.last_effective_noise,
+                "calibrated_confidence_bps": None,
+                "broadcast_active": self.broadcast_active,
+                "metacognition_active": self.metacognition_active,
+            }
+        else:
+            observation = copy.deepcopy(self._last_observation)
+            broadcast_event = copy.deepcopy(self._last_broadcast_event)
+
+        return {
+            "schema_version": ACAL_IPC_SCHEMA_VERSION,
+            "tau_status": tau_status,
+            "modeling_scope": self.modeling_scope,
+            "observation": observation,
+            "self_report": self.metacognitive_self_report(),
+            "broadcast_event": broadcast_event,
+            "focus_dwell_steps": self.focus_dwell_steps,
+            "focus_transitions_tracked": self.focus_transitions_tracked,
+        }
+
+    def lesion_metacognition(self) -> dict:
+        previous = self.metacognition_active
+        self.metacognition_active = False
+        return {
+            "target": "metacognition",
+            "applied": previous,
+            "previous_active": previous,
+            "active_now": False,
+            "effective_noise_after": self.last_effective_noise,
+            "monitored_events": self.monitored_events,
+        }
+
+    def lesion_broadcast(self) -> dict:
+        previous = self.broadcast_active
+        self.broadcast_active = False
+        return {
+            "target": "broadcast",
+            "applied": previous,
+            "previous_active": previous,
+            "active_now": False,
+            "effective_noise_after": self.last_effective_noise,
+            "monitored_events": self.monitored_events,
+        }
+
+    def lesion_attention_schema(self) -> dict:
+        previous = self.attention_schema_active
+        self.attention_schema_active = False
+        self.estimated_transition = "Idle"
+        self.last_process_confidence_bps = None
+        return {
+            "target": "attention_schema",
+            "applied": previous,
+            "previous_active": previous,
+            "active_now": False,
+            "updates_processed": self.updates_processed,
+            "transitions_tracked_before_lesion": self.focus_transitions_tracked,
+        }
+
+    def lesion_process_self_model(self) -> dict:
+        previous = self.process_self_model_active
+        self.process_self_model_active = False
+        self.estimated_transition = "Idle"
+        self.last_process_confidence_bps = None
+        return {
+            "target": "process_self_model",
+            "applied": previous,
+            "previous_active": previous,
+            "active_now": False,
+            "updates_processed": self.updates_processed,
+            "transitions_tracked_before_lesion": self.focus_transitions_tracked,
+        }
+
+    def capture_state(self) -> dict[str, Any]:
+        return {
+            "workspace": copy.deepcopy(self.workspace),
+            "attention_schema_active": self.attention_schema_active,
+            "process_self_model_active": self.process_self_model_active,
+            "broadcast_active": self.broadcast_active,
+            "metacognition_active": self.metacognition_active,
+            "step_index": int(self.step_index),
+            "updates_processed": int(self.updates_processed),
+            "tracked_focus_id": self.tracked_focus_id,
+            "last_actual_focus_id": self.last_actual_focus_id,
+            "tracked_competitors": int(self.tracked_competitors),
+            "estimated_focus_share_bps": float(self.estimated_focus_share_bps),
+            "estimated_competition_bps": float(self.estimated_competition_bps),
+            "focus_dwell_steps": int(self.focus_dwell_steps),
+            "focus_transitions_tracked": int(self.focus_transitions_tracked),
+            "estimated_transition": self.estimated_transition,
+            "last_process_confidence_bps": self.last_process_confidence_bps,
+            "noise_threshold": float(self.noise_threshold),
+            "unregulated_noise_drift": float(self.unregulated_noise_drift),
+            "last_effective_noise": float(self.last_effective_noise),
+            "monitored_events": int(self.monitored_events),
+            "access_markers_emitted": int(self.access_markers_emitted),
+            "last_observation": copy.deepcopy(self._last_observation),
+            "last_broadcast_event": copy.deepcopy(self._last_broadcast_event),
+        }
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        self.workspace = copy.deepcopy(state.get("workspace", []))
+        self.attention_schema_active = bool(state.get("attention_schema_active", True))
+        self.process_self_model_active = bool(state.get("process_self_model_active", True))
+        self.broadcast_active = bool(state.get("broadcast_active", True))
+        self.metacognition_active = bool(state.get("metacognition_active", True))
+        self.step_index = int(state.get("step_index", 0))
+        self.updates_processed = int(state.get("updates_processed", 0))
+        self.tracked_focus_id = state.get("tracked_focus_id")
+        self.last_actual_focus_id = state.get("last_actual_focus_id")
+        self.tracked_competitors = int(state.get("tracked_competitors", 0))
+        self.estimated_focus_share_bps = float(state.get("estimated_focus_share_bps", 0.0))
+        self.estimated_competition_bps = float(state.get("estimated_competition_bps", 0.0))
+        self.focus_dwell_steps = int(state.get("focus_dwell_steps", 0))
+        self.focus_transitions_tracked = int(state.get("focus_transitions_tracked", 0))
+        self.estimated_transition = str(state.get("estimated_transition", "Idle"))
+        raw_conf = state.get("last_process_confidence_bps")
+        self.last_process_confidence_bps = None if raw_conf is None else int(raw_conf)
+        self.noise_threshold = float(state.get("noise_threshold", DERIVED_NOISE_THRESHOLD))
+        self.unregulated_noise_drift = float(state.get("unregulated_noise_drift", 0.0))
+        self.last_effective_noise = float(state.get("last_effective_noise", 0.0))
+        self.monitored_events = int(state.get("monitored_events", 0))
+        self.access_markers_emitted = int(state.get("access_markers_emitted", 0))
+        self._last_observation = copy.deepcopy(state.get("last_observation"))
+        self._last_broadcast_event = copy.deepcopy(state.get("last_broadcast_event"))
