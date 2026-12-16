@@ -1,8 +1,8 @@
 import json
 import subprocess
+import tomllib
 from pathlib import Path
 
-import tomllib
 from cognition_dependencies import audit_cognition_graph
 
 
