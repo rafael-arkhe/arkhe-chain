@@ -182,6 +182,7 @@
   width: 100%;
   height: 10px;
   border-radius: 999px;
+  border: 1px solid #64748b;
   background: #e2e8f0;
   overflow: hidden;
   display: flex;
@@ -556,7 +557,7 @@
   width: 40px;
   height: 22px;
   border-radius: 999px;
-  background: #cbd5e1;
+  background: #64748b;
   border: 1px solid var(--arkhe-input-border, #64748b);
   position: relative;
   cursor: pointer;
