@@ -307,10 +307,21 @@ pub fn verify_oidc_jwt(
     Ok(claims)
 }
 
-/// Distributed-sync token revocation list keyed by `jti` or `nonce`.
+#[derive(Debug, Default)]
+struct RevocationEntries {
+    global: HashMap<String, i64>,
+    by_tenant: HashMap<String, HashMap<String, i64>>,
+}
+
+/// Distributed-sync token revocation list keyed by optional tenant scope and
+/// token identifier (`jti` or `nonce`).
+///
+/// Global entries created via [`Self::revoke`] apply across all tenants
+/// (reserved for verified operators). Tenant-scoped entries created via
+/// [`Self::revoke_for_tenant`] match only requests belonging to that tenant.
 #[derive(Debug, Default)]
 pub struct RevocationList {
-    entries: Mutex<HashMap<String, i64>>,
+    entries: Mutex<RevocationEntries>,
 }
 
 impl RevocationList {
@@ -318,30 +329,87 @@ impl RevocationList {
         Self::default()
     }
 
-    /// Revoke a token identifier (`jti` or `nonce`) until `expires_at` unix seconds.
+    fn is_entry_active(expires_at: i64, now_unix: i64) -> bool {
+        expires_at == 0 || now_unix < expires_at
+    }
+
+    /// Revoke a token identifier (`jti` or `nonce`) globally across all tenants
+    /// until `expires_at` unix seconds (operator-level revocation).
     pub fn revoke(&self, token_id: &str, expires_at: i64) -> anyhow::Result<()> {
         if !valid_key(token_id) {
             anyhow::bail!("invalid revocation token id");
         }
         let mut guard = self.entries.lock().expect("revocation lock");
-        guard.insert(token_id.to_string(), expires_at);
+        guard.global.insert(token_id.to_string(), expires_at);
         Ok(())
     }
 
-    /// Returns true if `token_id` is currently revoked at `now_unix`.
+    /// Revoke a token identifier (`jti` or `nonce`) scoped strictly to `tenant_id`
+    /// until `expires_at` unix seconds.
+    pub fn revoke_for_tenant(
+        &self,
+        tenant_id: &str,
+        token_id: &str,
+        expires_at: i64,
+    ) -> anyhow::Result<()> {
+        if !valid_key(tenant_id) {
+            anyhow::bail!("invalid revocation tenant id");
+        }
+        if !valid_key(token_id) {
+            anyhow::bail!("invalid revocation token id");
+        }
+        let mut guard = self.entries.lock().expect("revocation lock");
+        guard
+            .by_tenant
+            .entry(tenant_id.to_string())
+            .or_default()
+            .insert(token_id.to_string(), expires_at);
+        Ok(())
+    }
+
+    /// Returns true if `token_id` is currently revoked globally at `now_unix`.
     pub fn is_revoked(&self, token_id: &str, now_unix: i64) -> bool {
         let guard = self.entries.lock().expect("revocation lock");
         guard
+            .global
             .get(token_id)
-            .is_some_and(|exp| *exp == 0 || now_unix < *exp)
+            .is_some_and(|exp| Self::is_entry_active(*exp, now_unix))
     }
 
-    /// Prune expired revocation entries to bound memory.
+    /// Returns true if `token_id` is currently revoked at `now_unix` either
+    /// globally (operator revocation) or specifically for `tenant_id`.
+    pub fn is_revoked_for_tenant(&self, tenant_id: &str, token_id: &str, now_unix: i64) -> bool {
+        let guard = self.entries.lock().expect("revocation lock");
+        if guard
+            .global
+            .get(token_id)
+            .is_some_and(|exp| Self::is_entry_active(*exp, now_unix))
+        {
+            return true;
+        }
+        guard
+            .by_tenant
+            .get(tenant_id)
+            .and_then(|tenant_entries| tenant_entries.get(token_id))
+            .is_some_and(|exp| Self::is_entry_active(*exp, now_unix))
+    }
+
+    /// Prune expired revocation entries across global and tenant buckets to bound memory.
     pub fn prune_expired(&self, now_unix: i64) -> usize {
         let mut guard = self.entries.lock().expect("revocation lock");
-        let before = guard.len();
-        guard.retain(|_, exp| *exp == 0 || now_unix < *exp);
-        before - guard.len()
+        let before_global = guard.global.len();
+        guard
+            .global
+            .retain(|_, exp| Self::is_entry_active(*exp, now_unix));
+        let mut pruned = before_global - guard.global.len();
+
+        for tenant_entries in guard.by_tenant.values_mut() {
+            let before = tenant_entries.len();
+            tenant_entries.retain(|_, exp| Self::is_entry_active(*exp, now_unix));
+            pruned += before - tenant_entries.len();
+        }
+        guard.by_tenant.retain(|_, entries| !entries.is_empty());
+        pruned
     }
 }
 
@@ -611,5 +679,26 @@ mod tests {
         assert!(list.is_revoked("jti-1", 999));
         assert!(!list.is_revoked("jti-1", 1_000));
         assert_eq!(list.prune_expired(1_000), 1);
+    }
+
+    #[test]
+    fn revocation_list_isolates_tenants_and_applies_global_entries() {
+        let list = RevocationList::new();
+        list.revoke_for_tenant("tenant-a", "jti-shared", 1_000)
+            .unwrap();
+        assert!(list.is_revoked_for_tenant("tenant-a", "jti-shared", 999));
+        assert!(!list.is_revoked_for_tenant("tenant-b", "jti-shared", 999));
+        assert!(!list.is_revoked("jti-shared", 999));
+
+        // Global operator revocation applies across all tenants.
+        list.revoke("jti-global", 2_000).unwrap();
+        assert!(list.is_revoked_for_tenant("tenant-a", "jti-global", 999));
+        assert!(list.is_revoked_for_tenant("tenant-b", "jti-global", 999));
+
+        // Pruning removes expired tenant-scoped entries without touching active global ones.
+        assert_eq!(list.prune_expired(1_000), 1);
+        assert!(!list.is_revoked_for_tenant("tenant-a", "jti-shared", 999));
+        assert!(list.is_revoked_for_tenant("tenant-b", "jti-global", 1_500));
+        assert_eq!(list.prune_expired(2_000), 1);
     }
 }
