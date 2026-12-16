@@ -89,8 +89,6 @@ impl RingDomain {
     }
 }
 
-/// Prazo determinístico padrão de troca PDU por anel em microssegundos (400 µs).
-pub const DEFAULT_PDU_TIMEOUT_US: u64 = 400;
 /// Working Counter esperado para o anel superior (18 DOF * 3).
 pub const UPPER_RING_WKC: u16 = (UPPER_DOF_COUNT as u16) * WKC_PER_SLAVE;
 /// Working Counter esperado para o anel inferior (15 DOF * 3).
@@ -389,19 +387,30 @@ impl EtherCrabDualRingConfig {
         lower_primary: impl Into<String>,
         lower_secondary: impl Into<String>,
     ) -> Self {
+        let up_p = upper_primary.into();
+        let up_s = upper_secondary.into();
+        let lo_p = lower_primary.into();
+        let lo_s = lower_secondary.into();
+        let cfg = EtherCrabHardwareConfig::default_1khz_dual_group(up_p, up_s, lo_p, lo_s);
         Self {
-            upper: EtherCrabHardwareConfig::default_1khz(upper_primary, upper_secondary),
-            lower: EtherCrabHardwareConfig::default_1khz(lower_primary, lower_secondary),
+            upper: cfg.clone(),
+            lower: cfg,
         }
     }
 
     /// Valida que todas as quatro interfaces são não vazias e mutuamente distintas.
     pub fn validate(&self) -> Result<(), EtherCrabTransportError> {
         let ifaces = [
-            ("upper.primary", self.upper.primary_interface.trim()),
-            ("upper.secondary", self.upper.secondary_interface.trim()),
-            ("lower.primary", self.lower.primary_interface.trim()),
-            ("lower.secondary", self.lower.secondary_interface.trim()),
+            ("upper.primary", self.upper.upper_primary_interface.trim()),
+            (
+                "upper.secondary",
+                self.upper.upper_secondary_interface.trim(),
+            ),
+            ("lower.primary", self.lower.lower_primary_interface.trim()),
+            (
+                "lower.secondary",
+                self.lower.lower_secondary_interface.trim(),
+            ),
         ];
         for (label, name) in ifaces {
             if name.is_empty() {
@@ -497,6 +506,8 @@ impl DualRingCycleReport {
             health,
             bidirectional_active,
             dc_offset_ns,
+            upper: self.upper.upper,
+            lower: self.lower.lower,
         }
     }
 }
@@ -813,162 +824,6 @@ pub fn active_ethercrab_storage_allocations() -> usize {
     ACTIVE_ETHERCRAB_STORAGES.load(Ordering::Acquire)
 }
 
-fn noop_raw_waker() -> RawWaker {
-    fn no_op(_: *const ()) {}
-    fn clone(_: *const ()) -> RawWaker {
-        noop_raw_waker()
-    }
-    const VTABLE: RawWakerVTable = RawWakerVTable::new(clone, no_op, no_op, no_op);
-    RawWaker::new(std::ptr::null(), &VTABLE)
-}
-
-/// Executa polling determinístico de uma `Future` até completar ou expirar o prazo,
-/// sem `tokio::runtime::Runtime` e sem alocações no heap.
-fn poll_with_deadline<F: Future>(fut: F, deadline: Duration, spin: bool) -> Option<F::Output> {
-    let waker = unsafe { Waker::from_raw(noop_raw_waker()) };
-    let mut cx = Context::from_waker(&waker);
-    let mut fut = pin!(fut);
-    let start = Instant::now();
-
-    loop {
-        if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
-            return Some(out);
-        }
-        if start.elapsed() >= deadline {
-            return None;
-        }
-        if spin {
-            std::hint::spin_loop();
-        } else {
-            thread::sleep(Duration::from_micros(50));
-        }
-    }
-}
-
-/// Executa polling determinístico simultâneo de duas `Future`s (portas primária e secundária)
-/// com prazo rígido de PDU (padrão `400 µs`), sem `tokio` e sem alocações no heap.
-fn poll_pair_with_deadline<F1: Future, F2: Future>(
-    f1: F1,
-    f2: F2,
-    deadline: Duration,
-) -> (Option<F1::Output>, Option<F2::Output>) {
-    let waker = unsafe { Waker::from_raw(noop_raw_waker()) };
-    let mut cx = Context::from_waker(&waker);
-    let mut f1 = pin!(f1);
-    let mut f2 = pin!(f2);
-    let mut out1: Option<F1::Output> = None;
-    let mut out2: Option<F2::Output> = None;
-    let start = Instant::now();
-
-    loop {
-        if out1.is_none() {
-            if let Poll::Ready(val) = f1.as_mut().poll(&mut cx) {
-                out1 = Some(val);
-            }
-        }
-        if out2.is_none() {
-            if let Poll::Ready(val) = f2.as_mut().poll(&mut cx) {
-                out2 = Some(val);
-            }
-        }
-        if out1.is_some() && out2.is_some() {
-            return (out1, out2);
-        }
-        if start.elapsed() >= deadline {
-            return (out1, out2);
-        }
-        std::hint::spin_loop();
-    }
-}
-
-struct ThreadParkWaker(Thread);
-
-impl Wake for ThreadParkWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.unpark();
-    }
-}
-
-/// Guarda RAII para garantir liberação de `PduStorage`, `MainDevice` e thread TX/RX
-/// tanto em `Drop` normal quanto em qualquer caminho de erro durante `init_port`.
-struct OwnedEtherCrabPortResources {
-    storage_ptr: *mut PduStorage<ETHERCRAB_MAX_FRAMES, ETHERCRAB_MAX_PDU_DATA>,
-    maindevice_ptr: Option<*mut MainDevice<'static>>,
-    tx_rx_stop: Arc<AtomicBool>,
-    tx_rx_thread: Option<JoinHandle<()>>,
-}
-
-// SAFETY: Os ponteiros brutos `storage_ptr` e `maindevice_ptr` têm propriedade exclusiva
-// desta estrutura e seus tipos internos (`PduStorage` e `MainDevice`) são `Send`.
-unsafe impl Send for OwnedEtherCrabPortResources {}
-
-impl OwnedEtherCrabPortResources {
-    fn new_storage() -> Self {
-        let storage_ptr = Box::into_raw(Box::new(PduStorage::<
-            ETHERCRAB_MAX_FRAMES,
-            ETHERCRAB_MAX_PDU_DATA,
-        >::new()));
-        ACTIVE_ETHERCRAB_STORAGES.fetch_add(1, Ordering::AcqRel);
-        Self {
-            storage_ptr,
-            maindevice_ptr: None,
-            tx_rx_stop: Arc::new(AtomicBool::new(false)),
-            tx_rx_thread: None,
-        }
-    }
-
-    /// SAFETY: O ciclo de vida da referência estática é encerrado antes da desalocação
-    /// em `Drop`, que para e aguarda a thread TX/RX e libera `MainDevice` antes de `PduStorage`.
-    unsafe fn storage_static_ref(
-        &self,
-    ) -> &'static PduStorage<ETHERCRAB_MAX_FRAMES, ETHERCRAB_MAX_PDU_DATA> {
-        &*self.storage_ptr
-    }
-
-    fn set_maindevice(&mut self, maindevice: MainDevice<'static>) -> &'static MainDevice<'static> {
-        let ptr = Box::into_raw(Box::new(maindevice));
-        self.maindevice_ptr = Some(ptr);
-        // SAFETY: Válido enquanto `self` existir; liberado somente em `Drop` após
-        // encerrar a thread TX/RX e o `SubDeviceGroup`.
-        unsafe { &*ptr }
-    }
-
-    fn maindevice(&self) -> &'static MainDevice<'static> {
-        let ptr = self
-            .maindevice_ptr
-            .expect("MainDevice deve estar inicializado antes do uso");
-        // SAFETY: `self` mantém `maindevice_ptr` válido até `Drop`.
-        unsafe { &*ptr }
-    }
-}
-
-impl Drop for OwnedEtherCrabPortResources {
-    fn drop(&mut self) {
-        // 1. Sinaliza parada e aguarda a thread TX/RX encerrar e descartar `PduTx`/`PduRx`.
-        self.tx_rx_stop.store(true, Ordering::Release);
-        if let Some(handle) = self.tx_rx_thread.take() {
-            handle.thread().unpark();
-            let _ = handle.join();
-        }
-        // 2. Libera `MainDevice` e seu `PduLoop` antes de desalocar `PduStorage`.
-        if let Some(md_ptr) = self.maindevice_ptr.take() {
-            unsafe {
-                let md = Box::from_raw(md_ptr);
-                let _pdu_loop = md.release_all();
-            }
-        }
-        // 3. Desaloca o `PduStorage` e atualiza o contador de auditoria de memória.
-        unsafe {
-            drop(Box::from_raw(self.storage_ptr));
-        }
-        ACTIVE_ETHERCRAB_STORAGES.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 struct EtherCrabPort {
     interface: String,
     maindevice: &'static MainDevice<'static>,
@@ -1163,7 +1018,6 @@ impl EtherCrabGroupPair {
 /// gerenciando `upper_primary/upper_secondary` (18 DOF) e `lower_primary/lower_secondary` (15 DOF)
 /// sobre um único executor `tokio` de thread única com timeout explícito de 600 µs por porta.
 pub struct EtherCrabRedundantRing {
-    domain: RingDomain,
     config: EtherCrabHardwareConfig,
     runtime: tokio::runtime::Runtime,
     upper: EtherCrabGroupPair,
@@ -1246,7 +1100,6 @@ impl EtherCrabRedundantRing {
         )?;
 
         Ok(Self {
-            domain,
             config,
             runtime,
             upper: EtherCrabGroupPair {
@@ -1267,7 +1120,7 @@ impl EtherCrabRedundantRing {
     }
 
     fn init_port(
-        domain: RingDomain,
+        runtime: &tokio::runtime::Runtime,
         interface: &str,
         config: &EtherCrabHardwareConfig,
         expected_group: ActuatorGroup,
@@ -1290,23 +1143,9 @@ impl EtherCrabRedundantRing {
             }
         })?;
 
-        let stop_flag = Arc::clone(&resources.tx_rx_stop);
-        let thread_name = format!("arkhe-ec-io-{interface}");
-        let tx_rx_thread = thread::Builder::new()
-            .name(thread_name)
-            .spawn(move || {
-                let waker = Waker::from(Arc::new(ThreadParkWaker(thread::current())));
-                let mut cx = Context::from_waker(&waker);
-                let mut fut = pin!(tx_rx_future);
-                while !stop_flag.load(Ordering::Acquire) {
-                    if fut.as_mut().poll(&mut cx).is_ready() {
-                        break;
-                    }
-                    thread::park_timeout(Duration::from_micros(200));
-                }
-            })
-            .map_err(EtherCrabTransportError::RuntimeInit)?;
-        resources.tx_rx_thread = Some(tx_rx_thread);
+        let tx_rx_handle = runtime.spawn(async move {
+            let _ = tx_rx_future.await;
+        });
 
         let maindevice = MAIN_DEVICE_SLOTS[slot].get_or_init(|| {
             MainDevice::new(
@@ -1363,11 +1202,6 @@ impl EtherCrabRedundantRing {
         })
     }
 
-    /// Domínio físico atendido por este anel (`UpperBody` ou `LowerBody`).
-    pub fn domain(&self) -> RingDomain {
-        self.domain
-    }
-
     /// Configuração de hardware associada a este transporte.
     pub fn config(&self) -> &EtherCrabHardwareConfig {
         &self.config
@@ -1384,21 +1218,32 @@ impl EtherCrabRedundantRing {
         )
     }
 
-    /// Executa a troca síncrona PDO para o domínio deste anel usando o mapa de `station_alias`
-    /// validado em `PreOp -> SafeOp` e prazo determinístico de PDU (`pdu_timeout_us`, padrão `400 µs`).
-    pub fn exchange_domain_ring(
+    fn compute_measured_dc_offset_ns(&mut self, dc_system_time: Option<u64>) -> i64 {
+        let Some(current_dc) = dc_system_time else {
+            return 0;
+        };
+        let expected_period_ns = (self.config.cycle_period_us.saturating_mul(1_000)) as i64;
+        let offset = if let Some(prev_dc) = self.last_dc_system_time_ns {
+            let actual_delta = current_dc.wrapping_sub(prev_dc) as i64;
+            actual_delta.saturating_sub(expected_period_ns)
+        } else {
+            (current_dc as i64).saturating_sub(ethercat_now() as i64)
+        };
+        self.last_dc_system_time_ns = Some(current_dc);
+        offset
+    }
+}
+
+impl RedundantRingTransport for EtherCrabRedundantRing {
+    fn exchange_pdo_ring(
         &mut self,
         cycle_seq: u64,
-        tx_commands: &[RxPdo],
-        rx_feedback: &mut [TxPdo],
+        tx_commands: &[RxPdo; DOF_COUNT],
+        rx_feedback: &mut [TxPdo; DOF_COUNT],
     ) -> RingCycleReport {
-        let dof_count = self.domain.dof_count();
-        debug_assert_eq!(tx_commands.len(), dof_count);
-        debug_assert_eq!(rx_feedback.len(), dof_count);
-
-        // 1. Empacota os RxPDO do domínio no buffer pré-alocado sem alocações no heap.
-        for (local_idx, cmd) in tx_commands.iter().enumerate().take(dof_count) {
-            let start = local_idx * RX_PDO_BYTES;
+        // 1. Empacota todos os 33 RxPDO no buffer pré-alocado sem alocações no heap.
+        for (i, cmd) in tx_commands.iter().enumerate() {
+            let start = i * RX_PDO_BYTES;
             cmd.pack_to_slice_unchecked(&mut self.wire_rx_scratch[start..start + RX_PDO_BYTES]);
         }
 
@@ -1493,8 +1338,9 @@ impl EtherCrabRedundantRing {
         };
 
         let sdo_deadline = Duration::from_millis(50);
-        let result = poll_with_deadline(
-            async {
+        let result = self
+            .runtime
+            .block_on(tokio::time::timeout(sdo_deadline, async {
                 match &request.operation {
                     SdoOperation::Read => match (index, subindex) {
                         coe_index::ERROR_REGISTER => subdevice
@@ -1555,53 +1401,14 @@ impl EtherCrabRedundantRing {
                         SdoValue::Text(_) => Err(SdoError::ReadOnlyObject { index, subindex }),
                     },
                 }
-            },
-            sdo_deadline,
-            false,
-        )
-        .unwrap_or(Err(SdoError::SlaveUnreachable));
+            }))
+            .unwrap_or(Err(SdoError::SlaveUnreachable));
 
         SdoResponse {
             request_id: request.request_id,
             address: request.address,
             result,
         }
-    }
-
-    fn compute_measured_dc_offset_ns(&mut self, dc_system_time: Option<u64>) -> i64 {
-        let Some(current_dc) = dc_system_time else {
-            return 0;
-        };
-        let expected_period_ns = (self.config.cycle_period_us.saturating_mul(1_000)) as i64;
-        let offset = if let Some(prev_dc) = self.last_dc_system_time_ns {
-            let actual_delta = current_dc.wrapping_sub(prev_dc) as i64;
-            actual_delta.saturating_sub(expected_period_ns)
-        } else {
-            (current_dc as i64).saturating_sub(ethercat_now() as i64)
-        };
-        self.last_dc_system_time_ns = Some(current_dc);
-        offset
-    }
-}
-
-impl RedundantRingTransport for EtherCrabRedundantRing {
-    fn exchange_pdo_ring(
-        &mut self,
-        cycle_seq: u64,
-        tx_commands: &[RxPdo; DOF_COUNT],
-        rx_feedback: &mut [TxPdo; DOF_COUNT],
-    ) -> RingCycleReport {
-        let offset = self.domain.global_offset();
-        let len = self.domain.dof_count();
-        self.exchange_domain_ring(
-            cycle_seq,
-            &tx_commands[offset..offset + len],
-            &mut rx_feedback[offset..offset + len],
-        )
-    }
-
-    fn execute_sdo(&mut self, request: &SdoRequest) -> SdoResponse {
-        self.execute_domain_sdo(request)
     }
 
     fn ring_health(&self) -> RingHealth {
@@ -1618,7 +1425,6 @@ impl RedundantRingTransport for EtherCrabRedundantRing {
 #[derive(Debug, Clone)]
 struct VirtualCia402Drive {
     joint: JointId,
-    station_alias: u16,
     state: Cia402State,
     position_rad: f32,
     velocity_rad_s: f32,
@@ -1632,10 +1438,9 @@ struct VirtualCia402Drive {
 
 #[cfg(any(test, feature = "dev-sim"))]
 impl VirtualCia402Drive {
-    fn new(joint: JointId, station_alias: u16) -> Self {
+    fn new(joint: JointId) -> Self {
         Self {
             joint,
-            station_alias,
             state: Cia402State::SwitchOnDisabled,
             position_rad: 0.0,
             velocity_rad_s: 0.0,
@@ -1783,6 +1588,16 @@ impl InMemoryRedundantRing {
                 }
             }
         }
+    }
+
+    /// Injeta ruptura física de cabo em um domínio específico (`UpperBody` ou `LowerBody`).
+    pub fn inject_domain_cable_break(&mut self, domain: RingDomain, segment: usize) {
+        self.inject_group_cable_break(domain.actuator_group(), segment);
+    }
+
+    /// Restaura a integridade física de um segmento de cabo no domínio informado.
+    pub fn repair_domain_cable(&mut self, domain: RingDomain, segment: usize) {
+        self.repair_group_cable(domain.actuator_group(), segment);
     }
 
     /// Injeta ruptura física de cabo usando índice unificado (`0..=18` no grupo superior,
@@ -1972,32 +1787,12 @@ impl RedundantRingTransport for InMemoryRedundantRing {
         // 2. Executa os dois grupos independentes (18 DOF superior e 15 DOF inferior).
         let upper = self.exchange_group_ring(ActuatorGroup::UpperBody, cycle_seq, rx_feedback);
         let lower = self.exchange_group_ring(ActuatorGroup::LowerBody, cycle_seq, rx_feedback);
+        self.upper_health = upper.health;
+        self.lower_health = lower.health;
 
         let report = reconcile_dual_group_ring_cycle(cycle_seq, upper, lower);
         self.last_health = report.health;
         report
-    }
-
-    fn domain_health(&self, domain: RingDomain) -> RingHealth {
-        match domain {
-            RingDomain::UpperBody => self.upper_health,
-            RingDomain::LowerBody => self.lower_health,
-        }
-    }
-}
-
-#[cfg(any(test, feature = "dev-sim"))]
-impl RedundantRingTransport for InMemoryRedundantRing {
-    fn exchange_pdo_ring(
-        &mut self,
-        cycle_seq: u64,
-        tx_commands: &[RxPdo; DOF_COUNT],
-        rx_feedback: &mut [TxPdo; DOF_COUNT],
-    ) -> RingCycleReport {
-        let dual = self.exchange_dual_ring(cycle_seq, tx_commands, rx_feedback);
-        let agg = dual.aggregate();
-        self.last_health = agg.health;
-        agg
     }
 
     fn exchange_dual_ring_report(
@@ -2006,9 +1801,34 @@ impl RedundantRingTransport for InMemoryRedundantRing {
         tx_commands: &[RxPdo; DOF_COUNT],
         rx_feedback: &mut [TxPdo; DOF_COUNT],
     ) -> DualRingCycleReport {
-        let dual = self.exchange_dual_ring(cycle_seq, tx_commands, rx_feedback);
-        self.last_health = dual.aggregate().health;
-        dual
+        let aggregate = self.exchange_pdo_ring(cycle_seq, tx_commands, rx_feedback);
+        DualRingCycleReport {
+            cycle_seq,
+            upper: RingCycleReport {
+                cycle_seq,
+                primary_wkc: aggregate.upper.primary_wkc,
+                secondary_wkc: aggregate.upper.secondary_wkc,
+                reconciled_wkc: aggregate.upper.reconciled_wkc,
+                expected_wkc: aggregate.upper.expected_wkc,
+                health: aggregate.upper.health,
+                bidirectional_active: aggregate.upper.bidirectional_active,
+                dc_offset_ns: aggregate.upper.dc_offset_ns,
+                upper: aggregate.upper,
+                lower: aggregate.lower,
+            },
+            lower: RingCycleReport {
+                cycle_seq,
+                primary_wkc: aggregate.lower.primary_wkc,
+                secondary_wkc: aggregate.lower.secondary_wkc,
+                reconciled_wkc: aggregate.lower.reconciled_wkc,
+                expected_wkc: aggregate.lower.expected_wkc,
+                health: aggregate.lower.health,
+                bidirectional_active: aggregate.lower.bidirectional_active,
+                dc_offset_ns: aggregate.lower.dc_offset_ns,
+                upper: aggregate.upper,
+                lower: aggregate.lower,
+            },
+        }
     }
 
     fn execute_sdo(&mut self, request: &SdoRequest) -> SdoResponse {
