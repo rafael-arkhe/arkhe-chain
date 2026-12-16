@@ -342,9 +342,11 @@ async fn hil_cg1_cg3_cg6_two_phase_bridge_and_async_wormgraph_mmr_audit() {
                     .and_then(|v| v.as_str())
                     .unwrap_or("pre_dispatch");
                 let mut receipt = SignedSafetyReceipt {
+                    seq: 0,
+                    prev_hash_hex: "0".repeat(64),
                     phase: cmd.to_string(),
                     monotonic_ns: 1_000_000,
-                    joint_id: req
+                    subject: req
                         .get("action")
                         .or_else(|| req.get("outcome"))
                         .and_then(|v| v.as_str())
@@ -353,7 +355,10 @@ async fn hil_cg1_cg3_cg6_two_phase_bridge_and_async_wormgraph_mmr_audit() {
                     payload_nonce: 1,
                     applied_torque_nm: 0.0,
                     released_to_wbc: true,
-                    safety_state: arkhe_kernel::kill_switch_model::EStopState::Nominal,
+                    allowed: true,
+                    safety_state: arkhe_kernel::safety_client::to_protocol_estop_state(
+                        arkhe_kernel::kill_switch_model::EStopState::Nominal,
+                    ),
                     watchdog_stage: "NOMINAL".into(),
                     hardware_estop_active: false,
                     receipt_digest_hex: String::new(),

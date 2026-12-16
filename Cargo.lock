@@ -1624,6 +1624,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-barrier",
  "arkhe-core",
+ "arkhe-ethercat-types",
  "arkhe-governance",
  "arkhe-kernel",
  "arkhe-safety-core",
@@ -1633,7 +1634,6 @@ dependencies = [
  "clap",
  "ed25519-dalek 2.2.0",
  "ethercrab",
- "ethercrab-wire",
  "hex",
  "libc",
  "serde",
