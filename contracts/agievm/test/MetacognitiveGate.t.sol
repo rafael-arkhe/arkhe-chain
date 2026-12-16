@@ -455,17 +455,35 @@ contract MetacognitiveGateTest {
 
     /// 6. ModelRegistry restringe registro exclusivamente ao MetacognitiveGate e impede sobrescrita.
     function test_model_registry_only_gate_can_register_and_never_overwrites() public {
-        // Deployer não pode mais chamar setModel nem registerModel após setGateAdapter.
+        // Deployer não pode mais chamar setModel, registerModel, registerModelVersion nem registerModelVersionWithScheme após setGateAdapter.
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
         registry.setModel(MODEL_V1_ID, address(modelV1));
 
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
         registry.registerModel(MODEL_V1_ID, address(modelV1));
 
+        vm.expectRevert(ModelRegistry.Unauthorized.selector);
+        registry.registerModelVersion("arkhe-model", "1.0.0", address(modelV1));
+
+        vm.expectRevert(ModelRegistry.Unauthorized.selector);
+        registry.registerModelVersionWithScheme(
+            "arkhe-model", "1.0.0", address(modelV1), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+        );
+
         // Atacante também não pode registrar.
         vm.prank(address(0xBEEF));
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
         registry.registerModel(MODEL_V1_ID, address(modelV1));
+
+        vm.prank(address(0xBEEF));
+        vm.expectRevert(ModelRegistry.Unauthorized.selector);
+        registry.registerModelVersion("arkhe-model", "1.0.0", address(modelV1));
+
+        vm.prank(address(0xBEEF));
+        vm.expectRevert(ModelRegistry.Unauthorized.selector);
+        registry.registerModelVersionWithScheme(
+            "arkhe-model", "1.0.0", address(modelV1), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+        );
 
         // setGateAdapter não pode ser reconfigurado.
         vm.expectRevert(ModelRegistry.GateAdapterAlreadySet.selector);

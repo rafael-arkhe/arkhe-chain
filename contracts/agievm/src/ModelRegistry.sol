@@ -278,6 +278,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     /// @notice Vincula um `modelId` já registrado a um `proofSchemeId` ativo.
     function bindModelProofScheme(bytes32 modelId, bytes32 proofSchemeId) external onlyGovernance {
         if (_models[modelId] == address(0)) revert ModelNotRegistered(modelId);
+        if (_modelProofSchemes[modelId] != bytes32(0)) revert ModelProofSchemeAlreadyBound(modelId);
         if (proofSchemeId == bytes32(0)) revert InvalidProofScheme();
         (bool active,,) = evaluateProofScheme(proofSchemeId);
         if (!active) revert InvalidProofScheme();
@@ -432,7 +433,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     /// @notice Registra um modelo inicial no bootstrap (Stage 0), antes da vinculação do `gateAdapter`.
     function setModel(bytes32 modelId, address model) external {
         if (msg.sender != deployer || gateAdapter != address(0)) revert Unauthorized();
-        _registerAppendOnly(modelId, model, bytes32(0));
+        _registerAppendOnly(modelId, model, bytes32(0), true);
     }
 
     /// @notice Registra um modelo inicial no bootstrap vinculado imutavelmente a um `proofSchemeId` ativo.
@@ -441,12 +442,12 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         if (proofSchemeId == bytes32(0)) revert InvalidProofSchemeId();
         (bool active,,) = evaluateProofScheme(proofSchemeId);
         if (!active) revert ProofSchemeNotActive(proofSchemeId);
-        _registerAppendOnly(modelId, model, proofSchemeId);
+        _registerAppendOnly(modelId, model, proofSchemeId, true);
     }
 
     /// @notice Registra uma nova versão de modelo de forma append-only e avança `activeModelId`.
     function registerModel(bytes32 modelId, address model) external onlyGateAdapter {
-        _registerAppendOnly(modelId, model, bytes32(0));
+        _registerAppendOnly(modelId, model, bytes32(0), true);
     }
 
     /// @notice Registra uma nova versão de modelo append-only vinculada a um `proofSchemeId` ativo.
@@ -454,12 +455,12 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         if (proofSchemeId == bytes32(0)) revert InvalidProofSchemeId();
         (bool active,,) = evaluateProofScheme(proofSchemeId);
         if (!active) revert ProofSchemeNotActive(proofSchemeId);
-        _registerAppendOnly(modelId, model, proofSchemeId);
+        _registerAppendOnly(modelId, model, proofSchemeId, true);
     }
 
     /// @notice Alias de compatibilidade para `registerModel(bytes32,address)`.
     function registerVersion(bytes32 modelId, address model) external onlyGateAdapter {
-        _registerAppendOnly(modelId, model, bytes32(0));
+        _registerAppendOnly(modelId, model, bytes32(0), true);
     }
 
     /// @notice Registra e promove atomicamente uma versão exata `(modelName, modelVersion)` sob autoridade do `gateAdapter`.
@@ -497,23 +498,25 @@ contract ModelRegistry is IModelVersionPromotionTarget {
 
         record.promoted = true;
         _activeVersionByNameHash[keccak256(bytes(modelName))] = modelVersion;
+        bytes32 previous = activeModelId;
         activeModelId = modelId;
+        emit ActiveModelUpdated(previous, modelId, _models[modelId]);
         emit ModelVersionPromoted(modelId, modelName, modelVersion, _models[modelId]);
     }
 
-    /// @notice Registra uma versão exata `(modelName, modelVersion)` sob governança sem promovê-la.
+    /// @notice Registra uma versão exata `(modelName, modelVersion)` no bootstrap (antes do `gateAdapter`) sem promovê-la.
     function registerModelVersion(string calldata modelName, string calldata modelVersion, address modelAddress)
         external
-        onlyGovernance
         returns (bytes32 modelId)
     {
+        if (msg.sender != deployer || gateAdapter != address(0)) revert Unauthorized();
         if (bytes(modelName).length == 0) revert EmptyModelName();
         if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
         if (modelAddress == address(0)) revert ZeroModelAddress();
 
         modelId = computeModelId(modelName, modelVersion);
         if (_models[modelId] == address(0)) {
-            _registerAppendOnly(modelId, modelAddress, bytes32(0));
+            _registerAppendOnly(modelId, modelAddress, bytes32(0), false);
         }
 
         bytes32 nameHash = keccak256(bytes(modelName));
@@ -544,7 +547,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
 
         modelId = computeModelId(modelName, modelVersion);
         if (_models[modelId] == address(0)) {
-            _registerAppendOnly(modelId, modelAddress, proofSchemeId);
+            _registerAppendOnly(modelId, modelAddress, proofSchemeId, false);
         } else if (_modelProofSchemes[modelId] == bytes32(0)) {
             _modelProofSchemes[modelId] = proofSchemeId;
             emit ModelProofSchemeBound(modelId, proofSchemeId);
@@ -616,7 +619,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
 
         modelId = computeModelId(modelName, modelVersion);
         if (_models[modelId] == address(0)) {
-            _registerAppendOnly(modelId, modelAddress, bytes32(0));
+            _registerAppendOnly(modelId, modelAddress, bytes32(0), false);
         }
 
         bytes32 nameHash = keccak256(bytes(modelName));
@@ -641,11 +644,13 @@ contract ModelRegistry is IModelVersionPromotionTarget {
 
         record.promoted = true;
         _activeVersionByNameHash[nameHash] = modelVersion;
+        bytes32 previous = activeModelId;
         activeModelId = modelId;
+        emit ActiveModelUpdated(previous, modelId, _models[modelId]);
         emit ModelVersionPromoted(modelId, modelName, modelVersion, modelAddress);
     }
 
-    function _registerAppendOnly(bytes32 modelId, address model, bytes32 proofSchemeId) private {
+    function _registerAppendOnly(bytes32 modelId, address model, bytes32 proofSchemeId, bool activate) private {
         if (modelId == bytes32(0)) revert InvalidModelId();
         if (model == address(0)) revert ZeroModelAddress();
         if (_models[modelId] != address(0)) revert ModelAlreadyRegistered(modelId);
@@ -657,10 +662,12 @@ contract ModelRegistry is IModelVersionPromotionTarget {
             emit ModelProofSchemeBound(modelId, proofSchemeId);
         }
 
-        bytes32 previous = activeModelId;
-        activeModelId = modelId;
-
         emit ModelRegistered(modelId, model);
-        emit ActiveModelUpdated(previous, modelId, model);
+
+        if (activate) {
+            bytes32 previous = activeModelId;
+            activeModelId = modelId;
+            emit ActiveModelUpdated(previous, modelId, model);
+        }
     }
 }
