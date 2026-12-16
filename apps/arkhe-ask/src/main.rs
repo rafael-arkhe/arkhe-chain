@@ -560,4 +560,46 @@ mod tests {
         std::env::remove_var("ARKHE_CUSTODY_URL");
         std::env::remove_var("ARKHE_CUSTODY_TOKEN");
     }
+
+    #[test]
+    fn select_store_rejects_in_memory_under_keycloak() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev_db = std::env::var("DATABASE_URL").ok();
+        let prev_retriever = std::env::var("ARKHE_RETRIEVER").ok();
+
+        std::env::remove_var("DATABASE_URL");
+        std::env::remove_var("ARKHE_RETRIEVER");
+
+        let err_missing_db = select_store("keycloak", None)
+            .err()
+            .expect("keycloak mode must reject in-memory fallback when DATABASE_URL is absent");
+        assert!(
+            err_missing_db.contains("DATABASE_URL"),
+            "erro esperado mencionando DATABASE_URL, obtido: {err_missing_db}"
+        );
+
+        std::env::set_var("DATABASE_URL", "postgres://arkhe:arkhe@127.0.0.1:5432/arkhe");
+        let err_missing_embedder = select_store("keycloak", None)
+            .err()
+            .expect("keycloak mode must reject in-memory fallback when embedder is None");
+        assert!(
+            err_missing_embedder.contains("AZURE_OPENAI"),
+            "erro esperado mencionando AZURE_OPENAI, obtido: {err_missing_embedder}"
+        );
+
+        std::env::remove_var("DATABASE_URL");
+        assert!(
+            select_store("dev-header", None).is_ok(),
+            "dev-header mode must still allow local in-memory dev corpus"
+        );
+
+        match prev_db {
+            Some(v) => std::env::set_var("DATABASE_URL", v),
+            None => std::env::remove_var("DATABASE_URL"),
+        }
+        match prev_retriever {
+            Some(v) => std::env::set_var("ARKHE_RETRIEVER", v),
+            None => std::env::remove_var("ARKHE_RETRIEVER"),
+        }
+    }
 }

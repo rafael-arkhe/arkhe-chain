@@ -2650,4 +2650,71 @@ mod probe_tests {
             assert_eq!(body["code"], "DISPATCH_UNAVAILABLE");
         }
     }
+
+    #[tokio::test]
+    async fn federated_work_rejects_missing_executor_in_async_mode() {
+        let digest_hex = "11".repeat(32);
+        let sig_hex = "22".repeat(64);
+        let telemetry_attestation = arkhe_runtime_client::SignedHostTelemetryBundle {
+            payload: arkhe_runtime_client::HostTelemetryPayload {
+                intent_digest: Digest32([0x11; 32]),
+                prev_safety_e6: 1_000_000,
+                prev_utility_e6: 1_000_000,
+                prev_capability_e6: 1_000_000,
+                prev_violations: 0,
+                next_safety_e6: 1_000_000,
+                next_utility_e6: 1_000_000,
+                next_capability_e6: 1_000_000,
+                next_violations: 0,
+                perturbation_radius_e6: Some(0),
+                rsi_step_delta: None,
+                issued_at: 100,
+            },
+            signature_hex: sig_hex.clone(),
+        };
+        let payload = json!({
+            "protocol_version": "arkhe.federation.v1",
+            "requested_by": "agent-test",
+            "intent_type": "Publish",
+            "target_digest_hex": digest_hex,
+            "parameters_digest_hex": digest_hex,
+            "context_refs_hex": [],
+            "request_identity_hex": digest_hex,
+            "claimed_created_at": 100,
+            "prompt": "test federated async mode fail-closed",
+            "canonical_digest_hex": digest_hex,
+            "signer_public_key_hex": digest_hex,
+            "signature_hex": sig_hex,
+            "telemetry_attestation": telemetry_attestation
+        });
+
+        for federation in [Some(build_test_federation_coordinator()), None] {
+            let async_pipeline = Arc::new(LiveDispatchPipeline::async_daemon(
+                "tenant-test",
+                Arc::new(DummyAsyncQueue),
+            ));
+            let app = build_router(build_test_live_state(Some(async_pipeline), federation));
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/federated/work")
+                        .header("authorization", "Bearer test-bearer-token")
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(body["code"], "DISPATCH_EXECUTOR_UNAVAILABLE");
+            let msg = body["message"].as_str().unwrap_or_default();
+            assert!(
+                msg.contains("DualRollout") && msg.contains("fail-closed"),
+                "mensagem pt-BR esperada com DualRollout e fail-closed, obtido: {msg}"
+            );
+        }
+    }
 }
