@@ -14,6 +14,10 @@ inputs:
     description: Componentes adicionais da toolchain Rust (ex. rustfmt, clippy).
     required: false
     default: "rustfmt, clippy"
+  uv-sync-args:
+    description: Argumentos adicionais passados para `uv sync --frozen` (ex. `--extra rsi-jax`).
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -38,7 +42,14 @@ runs:
 
     - name: Sync unified uv workspace and build arkhe-native
       shell: bash
+      env:
+        UV_SYNC_ARGS: ${{ inputs.uv-sync-args }}
       run: |
         set -euo pipefail
-        uv sync --frozen
+        if [[ -n "${UV_SYNC_ARGS}" ]]; then
+          read -r -a sync_args <<< "${UV_SYNC_ARGS}"
+          uv sync --frozen "${sync_args[@]}"
+        else
+          uv sync --frozen
+        fi
         echo "UV_FROZEN=1" >> "${GITHUB_ENV}"
