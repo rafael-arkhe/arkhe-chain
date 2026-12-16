@@ -425,12 +425,35 @@ impl LiveState {
                     journal, executor, ..
                 },
             ) => Ok((journal.as_ref(), executor.as_ref())),
-            None | Some(LiveDispatchMode::AsyncDaemon { .. }) => Err(HttpApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                locale,
-                "DISPATCH_UNAVAILABLE",
-                "http.error.DISPATCH_UNAVAILABLE",
-            )),
+            None => {
+                tracing::warn!(
+                    service = "arkhe-runtime",
+                    dispatch_mode = "none",
+                    error_code = "DISPATCH_EXECUTOR_UNAVAILABLE",
+                    "fail-closed: executor de despacho síncrono indisponível (dispatch não configurado)"
+                );
+                Err(HttpApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    locale,
+                    "DISPATCH_EXECUTOR_UNAVAILABLE",
+                    "http.error.DISPATCH_EXECUTOR_UNAVAILABLE",
+                ))
+            }
+            Some(LiveDispatchMode::AsyncDaemon { tenant_id, .. }) => {
+                tracing::warn!(
+                    service = "arkhe-runtime",
+                    dispatch_mode = "async_daemon",
+                    tenant_id = %tenant_id,
+                    error_code = "DISPATCH_EXECUTOR_UNAVAILABLE",
+                    "fail-closed: executor de despacho síncrono indisponível em modo AsyncDaemon; habilite DualRollout ou configure federação assíncrona"
+                );
+                Err(HttpApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    locale,
+                    "DISPATCH_EXECUTOR_UNAVAILABLE",
+                    "http.error.DISPATCH_EXECUTOR_UNAVAILABLE",
+                ))
+            }
         }
     }
 }
@@ -2476,7 +2499,7 @@ mod probe_tests {
         assert_eq!(resp_none.status(), StatusCode::SERVICE_UNAVAILABLE);
         let body_none: Value =
             serde_json::from_slice(&to_bytes(resp_none.into_body(), 4096).await.unwrap()).unwrap();
-        assert_eq!(body_none["code"], "DISPATCH_UNAVAILABLE");
+        assert_eq!(body_none["code"], "DISPATCH_EXECUTOR_UNAVAILABLE");
         assert!(body_none["message"]
             .as_str()
             .unwrap_or_default()
@@ -2495,7 +2518,7 @@ mod probe_tests {
         assert_eq!(resp_async.status(), StatusCode::SERVICE_UNAVAILABLE);
         let body_async: Value =
             serde_json::from_slice(&to_bytes(resp_async.into_body(), 4096).await.unwrap()).unwrap();
-        assert_eq!(body_async["code"], "DISPATCH_UNAVAILABLE");
+        assert_eq!(body_async["code"], "DISPATCH_EXECUTOR_UNAVAILABLE");
         assert!(body_async["message"]
             .as_str()
             .unwrap_or_default()
@@ -2570,7 +2593,7 @@ mod probe_tests {
             assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
             let body: Value =
                 serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
-            assert_eq!(body["code"], "DISPATCH_UNAVAILABLE");
+            assert_eq!(body["code"], "DISPATCH_EXECUTOR_UNAVAILABLE");
         }
     }
 
@@ -2647,7 +2670,7 @@ mod probe_tests {
             assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
             let body: Value =
                 serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
-            assert_eq!(body["code"], "DISPATCH_UNAVAILABLE");
+            assert_eq!(body["code"], "DISPATCH_EXECUTOR_UNAVAILABLE");
         }
     }
 

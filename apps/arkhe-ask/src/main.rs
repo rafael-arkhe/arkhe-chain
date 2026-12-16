@@ -185,7 +185,7 @@ fn select_llm() -> (Box<dyn LlmProvider>, Option<Arc<dyn Embedder>>) {
 }
 
 fn select_store(
-    _auth_mode: &str,
+    auth_mode: &str,
     embedder: Option<Arc<dyn Embedder>>,
 ) -> Result<Box<dyn ChunkStore>, String> {
     let database_url = std::env::var("DATABASE_URL").unwrap_or_default();
@@ -233,13 +233,41 @@ fn select_store(
         }
         mode => panic!("unknown ARKHE_RETRIEVER: {mode}"),
     }
-    if database_url.is_empty() {
+    if database_url.trim().is_empty() {
+        if auth_mode != "dev-header" {
+            tracing::error!(
+                service = "arkhe-ask",
+                auth_mode = %auth_mode,
+                reason = "DATABASE_URL ausente",
+                "fail-closed: fallback para InMemoryStore bloqueado fora de ARKHE_AUTH_MODE=dev-header"
+            );
+            return Err(
+                "modo de produção (ARKHE_AUTH_MODE != dev-header) exige DATABASE_URL configurado; \
+                 fallback para InMemoryStore bloqueado em modo fail-closed \
+                 (defina ARKHE_AUTH_MODE=dev-header apenas para desenvolvimento local)"
+                    .into(),
+            );
+        }
         tracing::info!(store = "in-memory", "configured dev corpus store");
         return Ok(Box::new(InMemoryStore {
             chunks: dev_corpus(),
         }));
     }
     let Some(embedder) = embedder else {
+        if auth_mode != "dev-header" {
+            tracing::error!(
+                service = "arkhe-ask",
+                auth_mode = %auth_mode,
+                reason = "credenciais AZURE_OPENAI_* ausentes",
+                "fail-closed: fallback para InMemoryStore bloqueado sem embedder AZURE_OPENAI_* fora de ARKHE_AUTH_MODE=dev-header"
+            );
+            return Err(
+                "modo de produção (ARKHE_AUTH_MODE != dev-header) exige credenciais AZURE_OPENAI_* \
+                 para o armazenamento pgvector; fallback para InMemoryStore bloqueado em modo \
+                 fail-closed (defina ARKHE_AUTH_MODE=dev-header apenas para desenvolvimento local)"
+                    .into(),
+            );
+        }
         // No embedder means no way to index or search vectors: fail loudly
         // into the dev store rather than silently mis-answering.
         tracing::warn!(
@@ -262,9 +290,17 @@ async fn main() {
         .expect("telemetry initialization");
     let listen = std::env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:3000".into());
 
-    let (llm, embedder) = select_llm();
     let auth_mode = std::env::var("ARKHE_AUTH_MODE").unwrap_or_else(|_| "keycloak".into());
-    let store = select_store(&auth_mode, embedder).unwrap_or_else(|e| panic!("{e}"));
+    let (llm, embedder) = select_llm();
+    let store = select_store(&auth_mode, embedder).unwrap_or_else(|e| {
+        tracing::error!(
+            service = "arkhe-ask",
+            auth_mode = %auth_mode,
+            error = %e,
+            "fail-closed: inicialização abortada por configuração inválida de armazenamento"
+        );
+        panic!("configuração de armazenamento arkhe-ask (fail-closed): {e}");
+    });
     let auth = match auth_mode.as_str() {
         "keycloak" => {
             let auth = arkhe_ask::auth::KeycloakAuth::from_env()
