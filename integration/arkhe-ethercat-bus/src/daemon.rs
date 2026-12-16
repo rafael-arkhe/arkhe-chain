@@ -596,6 +596,7 @@ fn current_os_thread_id() -> u64 {
     0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_rt_loop<T: DaemonTransportOps>(
     mut bridge: SafetyMcuEtherCatBridge<T>,
     cmd_rx: Receiver<ControlCommand>,

@@ -24,78 +24,6 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use thiserror::Error;
 
-/// Domínio físico de cada anel redundante EtherCAT (SNU TOCABI / especificação canônica):
-/// - `UpperBody`: 18 DOF (tronco, pescoço e braços, station aliases `1..=18`)
-/// - `LowerBody`: 15 DOF (pelve e pernas, station aliases `19..=33`)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RingDomain {
-    UpperBody,
-    LowerBody,
-}
-
-impl RingDomain {
-    /// Número de juntas (escravos CiA 402) pertencentes a este anel.
-    pub const fn dof_count(self) -> usize {
-        match self {
-            Self::UpperBody => UPPER_DOF_COUNT,
-            Self::LowerBody => LOWER_DOF_COUNT,
-        }
-    }
-
-    /// Índice base global em `JointId::ALL` (`0` para superior, `18` para inferior).
-    pub const fn global_offset(self) -> usize {
-        match self {
-            Self::UpperBody => 0,
-            Self::LowerBody => UPPER_DOF_COUNT,
-        }
-    }
-
-    /// Working Counter esperado para este anel isolado (`dof_count * WKC_PER_SLAVE`).
-    pub const fn expected_wkc(self) -> u16 {
-        (self.dof_count() as u16) * WKC_PER_SLAVE
-    }
-
-    /// Grupo de atuadores correspondente.
-    pub const fn actuator_group(self) -> ActuatorGroup {
-        match self {
-            Self::UpperBody => ActuatorGroup::UpperBody,
-            Self::LowerBody => ActuatorGroup::LowerBody,
-        }
-    }
-
-    /// Faixa inclusiva de station aliases esperados no EEPROM para este domínio.
-    pub const fn expected_alias_range(self) -> (u16, u16) {
-        match self {
-            Self::UpperBody => (1, UPPER_DOF_COUNT as u16),
-            Self::LowerBody => ((UPPER_DOF_COUNT as u16) + 1, DOF_COUNT as u16),
-        }
-    }
-
-    /// Resolve o domínio a partir de uma junta.
-    pub const fn for_joint(joint: JointId) -> Self {
-        match joint.group() {
-            ActuatorGroup::UpperBody => Self::UpperBody,
-            ActuatorGroup::LowerBody => Self::LowerBody,
-        }
-    }
-
-    /// Nome simbólico estável para logs e threads RT.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::UpperBody => "upper",
-            Self::LowerBody => "lower",
-        }
-    }
-}
-
-/// Working Counter esperado para o anel superior (18 DOF * 3).
-pub const UPPER_RING_WKC: u16 = (UPPER_DOF_COUNT as u16) * WKC_PER_SLAVE;
-/// Working Counter esperado para o anel inferior (15 DOF * 3).
-pub const LOWER_RING_WKC: u16 = (LOWER_DOF_COUNT as u16) * WKC_PER_SLAVE;
-/// Número máximo de juntas em um único domínio de anel (`max(18, 15) = 18`).
-pub const MAX_DOMAIN_DOFS: usize = UPPER_DOF_COUNT;
-
 /// Modo de transporte ativo no mestre EtherCAT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransportMode {
@@ -122,74 +50,6 @@ pub enum EtherCrabTransportError {
     EtherCrabInit { interface: String, message: String },
     #[error("slots estáticos de PduStorage esgotados no processo (limite {capacity})")]
     StaticSlotExhausted { capacity: usize },
-    #[error("station alias inválido no domínio {domain:?}: {message}")]
-    InvalidStationAlias { domain: RingDomain, message: String },
-}
-
-/// Valida os `station_alias` lidos do EEPROM na transição `PreOp -> SafeOp` para um domínio
-/// (`UpperBody`: 18 DOF, aliases `1..=18`; `LowerBody`: 15 DOF, aliases `19..=33`).
-///
-/// Falha em modo fail-closed se houver alias zero, desconhecido, fora do domínio, duplicado
-/// ou contagem divergente de escravos.
-pub fn validate_domain_station_aliases(
-    domain: RingDomain,
-    discovered_aliases: &[u16],
-    actuator_map: &ActuatorMap,
-) -> Result<[Option<JointId>; MAX_DOMAIN_DOFS], EtherCrabTransportError> {
-    let expected_count = domain.dof_count();
-    if discovered_aliases.len() != expected_count {
-        return Err(EtherCrabTransportError::InvalidStationAlias {
-            domain,
-            message: format!(
-                "esperados {expected_count} escravos no domínio {domain:?}, encontrados {}",
-                discovered_aliases.len()
-            ),
-        });
-    }
-
-    let mut slot_to_joint = [None; MAX_DOMAIN_DOFS];
-    let mut seen = [false; DOF_COUNT];
-
-    for (slot, &alias) in discovered_aliases.iter().enumerate() {
-        if alias == 0 {
-            return Err(EtherCrabTransportError::InvalidStationAlias {
-                domain,
-                message: format!(
-                    "escravo na posição {slot} possui station_alias=0 (EEPROM não configurado)"
-                ),
-            });
-        }
-        let Some(spec) = actuator_map
-            .specs()
-            .iter()
-            .find(|spec| spec.station_alias == alias)
-        else {
-            return Err(EtherCrabTransportError::InvalidStationAlias {
-                domain,
-                message: format!("station_alias {alias} não cadastrado no ActuatorMap"),
-            });
-        };
-        if spec.group != domain.actuator_group() {
-            return Err(EtherCrabTransportError::InvalidStationAlias {
-                domain,
-                message: format!(
-                    "station_alias {alias} pertence a {:?}, incompatível com domínio {domain:?}",
-                    spec.group
-                ),
-            });
-        }
-        let idx = spec.id.index();
-        if seen[idx] {
-            return Err(EtherCrabTransportError::InvalidStationAlias {
-                domain,
-                message: format!("station_alias duplicado {alias} para junta {:?}", spec.id),
-            });
-        }
-        seen[idx] = true;
-        slot_to_joint[slot] = Some(spec.id);
-    }
-
-    Ok(slot_to_joint)
 }
 
 /// Contribuição esperada de Working Counter por escravo em um ciclo LRW (leitura + escrita).
@@ -438,120 +298,6 @@ impl EtherCrabHardwareConfig {
     }
 }
 
-/// Relatório consolidado de uma troca cíclica PDO nos dois anéis redundantes independentes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DualRingCycleReport {
-    pub cycle_seq: u64,
-    pub upper: RingCycleReport,
-    pub lower: RingCycleReport,
-}
-
-impl DualRingCycleReport {
-    /// Converte o relatório de anel duplo em um relatório agregado compatível de 33 DOF.
-    pub fn aggregate(&self) -> RingCycleReport {
-        let primary_wkc = self
-            .upper
-            .primary_wkc
-            .saturating_add(self.lower.primary_wkc);
-        let secondary_wkc = self
-            .upper
-            .secondary_wkc
-            .saturating_add(self.lower.secondary_wkc);
-        let reconciled_wkc = self
-            .upper
-            .reconciled_wkc
-            .saturating_add(self.lower.reconciled_wkc);
-        let expected_wkc = self
-            .upper
-            .expected_wkc
-            .saturating_add(self.lower.expected_wkc);
-        let health = match (self.upper.health, self.lower.health) {
-            (RingHealth::DoubleBreakFault { .. }, _) | (_, RingHealth::DoubleBreakFault { .. }) => {
-                RingHealth::DoubleBreakFault {
-                    reconciled_wkc,
-                    expected_wkc,
-                }
-            }
-            (RingHealth::Healthy, RingHealth::Healthy) => RingHealth::Healthy,
-            (
-                RingHealth::DegradedSingleBreak {
-                    break_after_slave, ..
-                },
-                _,
-            ) => RingHealth::DegradedSingleBreak {
-                break_after_slave,
-                primary_wkc,
-                secondary_wkc,
-            },
-            (
-                RingHealth::Healthy,
-                RingHealth::DegradedSingleBreak {
-                    break_after_slave, ..
-                },
-            ) => RingHealth::DegradedSingleBreak {
-                break_after_slave: break_after_slave.map(|idx| idx + UPPER_DOF_COUNT),
-                primary_wkc,
-                secondary_wkc,
-            },
-        };
-        let bidirectional_active =
-            self.upper.bidirectional_active || self.lower.bidirectional_active;
-        let dc_offset_ns =
-            if self.upper.dc_offset_ns.unsigned_abs() >= self.lower.dc_offset_ns.unsigned_abs() {
-                self.upper.dc_offset_ns
-            } else {
-                self.lower.dc_offset_ns
-            };
-        RingCycleReport {
-            cycle_seq: self.cycle_seq,
-            primary_wkc,
-            secondary_wkc,
-            reconciled_wkc,
-            expected_wkc,
-            health,
-            bidirectional_active,
-            dc_offset_ns,
-            upper: self.upper.upper,
-            lower: self.lower.lower,
-        }
-    }
-}
-
-/// Abstração de transporte para barramento de dois anéis redundantes independentes
-/// (`UpperBody` com 18 DOF e `LowerBody` com 15 DOF).
-pub trait DualRingTransport {
-    /// Executa uma troca síncrona PDO apenas no domínio informado (`UpperBody` ou `LowerBody`),
-    /// sem interferir no outro anel e sem alocações no heap.
-    fn exchange_domain_pdo(
-        &mut self,
-        domain: RingDomain,
-        cycle_seq: u64,
-        tx_commands: &[RxPdo],
-        rx_feedback: &mut [TxPdo],
-    ) -> RingCycleReport;
-
-    /// Executa a troca PDO nos dois anéis e retorna o relatório separado por domínio.
-    fn exchange_dual_ring(
-        &mut self,
-        cycle_seq: u64,
-        tx_commands: &[RxPdo; DOF_COUNT],
-        rx_feedback: &mut [TxPdo; DOF_COUNT],
-    ) -> DualRingCycleReport {
-        let (upper_tx, lower_tx) = tx_commands.split_at(UPPER_DOF_COUNT);
-        let (upper_rx, lower_rx) = rx_feedback.split_at_mut(UPPER_DOF_COUNT);
-        let upper = self.exchange_domain_pdo(RingDomain::UpperBody, cycle_seq, upper_tx, upper_rx);
-        let lower = self.exchange_domain_pdo(RingDomain::LowerBody, cycle_seq, lower_tx, lower_rx);
-        DualRingCycleReport {
-            cycle_seq,
-            upper,
-            lower,
-        }
-    }
-
-    /// Retorna o estado atual de saúde de um domínio específico.
-    fn domain_health(&self, domain: RingDomain) -> RingHealth;
-}
-
 /// Abstração de transporte para anel redundante EtherCAT (hardware `ethercrab` ou simulador).
 pub trait RedundantRingTransport {
     /// Executa uma troca síncrona de quadros PDO nas portas primária e secundária,
@@ -562,27 +308,6 @@ pub trait RedundantRingTransport {
         tx_commands: &[RxPdo; DOF_COUNT],
         rx_feedback: &mut [TxPdo; DOF_COUNT],
     ) -> RingCycleReport;
-
-    /// Executa a troca PDO retornando relatórios separados por domínio (`UpperBody` e `LowerBody`).
-    fn exchange_dual_ring_report(
-        &mut self,
-        cycle_seq: u64,
-        tx_commands: &[RxPdo; DOF_COUNT],
-        rx_feedback: &mut [TxPdo; DOF_COUNT],
-    ) -> DualRingCycleReport {
-        let aggregate = self.exchange_pdo_ring(cycle_seq, tx_commands, rx_feedback);
-        DualRingCycleReport {
-            cycle_seq,
-            upper: RingCycleReport {
-                expected_wkc: UPPER_RING_WKC,
-                ..aggregate
-            },
-            lower: RingCycleReport {
-                expected_wkc: LOWER_RING_WKC,
-                ..aggregate
-            },
-        }
-    }
 
     /// Executa uma transação assíncrona SDO fora do caminho crítico RT.
     fn execute_sdo(&mut self, request: &SdoRequest) -> SdoResponse;
@@ -1214,15 +939,32 @@ impl EtherCrabRedundantRing {
         )
     }
 
-    fn exchange_pdo_ring_inner(
+    fn compute_measured_dc_offset_ns(&mut self, dc_system_time: Option<u64>) -> i64 {
+        let Some(current_dc) = dc_system_time else {
+            return 0;
+        };
+        let expected_period_ns = (self.config.cycle_period_us.saturating_mul(1_000)) as i64;
+        let offset = if let Some(prev_dc) = self.last_dc_system_time_ns {
+            let actual_delta = current_dc.wrapping_sub(prev_dc) as i64;
+            actual_delta.saturating_sub(expected_period_ns)
+        } else {
+            (current_dc as i64).saturating_sub(ethercat_now() as i64)
+        };
+        self.last_dc_system_time_ns = Some(current_dc);
+        offset
+    }
+}
+
+impl RedundantRingTransport for EtherCrabRedundantRing {
+    fn exchange_pdo_ring(
         &mut self,
         cycle_seq: u64,
         tx_commands: &[RxPdo; DOF_COUNT],
         rx_feedback: &mut [TxPdo; DOF_COUNT],
     ) -> RingCycleReport {
-        // 1. Empacota os 33 RxPDO no buffer pré-alocado sem alocações no heap.
-        for (idx, cmd) in tx_commands.iter().enumerate() {
-            let start = idx * RX_PDO_BYTES;
+        // 1. Empacota todos os 33 RxPDO no buffer pré-alocado sem alocações no heap.
+        for (i, cmd) in tx_commands.iter().enumerate() {
+            let start = i * RX_PDO_BYTES;
             cmd.pack_to_slice_unchecked(&mut self.wire_rx_scratch[start..start + RX_PDO_BYTES]);
         }
 
@@ -1316,108 +1058,74 @@ impl EtherCrabRedundantRing {
             };
         };
 
-        let sdo_deadline = Duration::from_millis(50);
-        let result = self
-            .runtime
-            .block_on(tokio::time::timeout(sdo_deadline, async {
-                match &request.operation {
-                    SdoOperation::Read => match (index, subindex) {
-                        coe_index::ERROR_REGISTER => subdevice
-                            .sdo_read::<u8>(index, subindex)
-                            .await
-                            .map(|v| Some(SdoValue::U8(v)))
-                            .map_err(|_| SdoError::SlaveUnreachable),
-                        coe_index::STATUSWORD | coe_index::MAX_TORQUE => subdevice
-                            .sdo_read::<u16>(index, subindex)
-                            .await
-                            .map(|v| Some(SdoValue::U16(v)))
-                            .map_err(|_| SdoError::SlaveUnreachable),
-                        coe_index::MAX_PROFILE_VELOCITY => subdevice
-                            .sdo_read::<u32>(index, subindex)
-                            .await
-                            .map(|v| Some(SdoValue::U32(v)))
-                            .map_err(|_| SdoError::SlaveUnreachable),
-                        coe_index::SOFTWARE_POSITION_LIMIT_MIN
-                        | coe_index::SOFTWARE_POSITION_LIMIT_MAX
-                        | coe_index::DRIVE_TEMPERATURE_C => subdevice
-                            .sdo_read::<f32>(index, subindex)
-                            .await
-                            .map(|v| Some(SdoValue::F32(v)))
-                            .map_err(|_| SdoError::SlaveUnreachable),
-                        _ => Err(SdoError::ObjectNotFound { index, subindex }),
-                    },
-                    SdoOperation::Write(val) => match val {
-                        SdoValue::U8(v) => subdevice
-                            .sdo_write(index, subindex, *v)
-                            .await
-                            .map(|()| None)
-                            .map_err(|_| SdoError::SlaveUnreachable),
-                        SdoValue::I8(v) => subdevice
-                            .sdo_write(index, subindex, *v)
-                            .await
-                            .map(|()| None)
-                            .map_err(|_| SdoError::SlaveUnreachable),
-                        SdoValue::U16(v) => subdevice
-                            .sdo_write(index, subindex, *v)
-                            .await
-                            .map(|()| None)
-                            .map_err(|_| SdoError::SlaveUnreachable),
-                        SdoValue::U32(v) => subdevice
-                            .sdo_write(index, subindex, *v)
-                            .await
-                            .map(|()| None)
-                            .map_err(|_| SdoError::SlaveUnreachable),
-                        SdoValue::I32(v) => subdevice
-                            .sdo_write(index, subindex, *v)
-                            .await
-                            .map(|()| None)
-                            .map_err(|_| SdoError::SlaveUnreachable),
-                        SdoValue::F32(v) => subdevice
-                            .sdo_write(index, subindex, *v)
-                            .await
-                            .map(|()| None)
-                            .map_err(|_| SdoError::SlaveUnreachable),
-                        SdoValue::Text(_) => Err(SdoError::ReadOnlyObject { index, subindex }),
-                    },
-                }
-            }))
-            .unwrap_or(Err(SdoError::SlaveUnreachable));
+        let result = self.runtime.block_on(async {
+            match &request.operation {
+                SdoOperation::Read => match (index, subindex) {
+                    coe_index::ERROR_REGISTER => subdevice
+                        .sdo_read::<u8>(index, subindex)
+                        .await
+                        .map(|v| Some(SdoValue::U8(v)))
+                        .map_err(|_| SdoError::SlaveUnreachable),
+                    coe_index::STATUSWORD | coe_index::MAX_TORQUE => subdevice
+                        .sdo_read::<u16>(index, subindex)
+                        .await
+                        .map(|v| Some(SdoValue::U16(v)))
+                        .map_err(|_| SdoError::SlaveUnreachable),
+                    coe_index::MAX_PROFILE_VELOCITY => subdevice
+                        .sdo_read::<u32>(index, subindex)
+                        .await
+                        .map(|v| Some(SdoValue::U32(v)))
+                        .map_err(|_| SdoError::SlaveUnreachable),
+                    coe_index::SOFTWARE_POSITION_LIMIT_MIN
+                    | coe_index::SOFTWARE_POSITION_LIMIT_MAX
+                    | coe_index::DRIVE_TEMPERATURE_C => subdevice
+                        .sdo_read::<f32>(index, subindex)
+                        .await
+                        .map(|v| Some(SdoValue::F32(v)))
+                        .map_err(|_| SdoError::SlaveUnreachable),
+                    _ => Err(SdoError::ObjectNotFound { index, subindex }),
+                },
+                SdoOperation::Write(val) => match val {
+                    SdoValue::U8(v) => subdevice
+                        .sdo_write(index, subindex, *v)
+                        .await
+                        .map(|()| None)
+                        .map_err(|_| SdoError::SlaveUnreachable),
+                    SdoValue::I8(v) => subdevice
+                        .sdo_write(index, subindex, *v)
+                        .await
+                        .map(|()| None)
+                        .map_err(|_| SdoError::SlaveUnreachable),
+                    SdoValue::U16(v) => subdevice
+                        .sdo_write(index, subindex, *v)
+                        .await
+                        .map(|()| None)
+                        .map_err(|_| SdoError::SlaveUnreachable),
+                    SdoValue::U32(v) => subdevice
+                        .sdo_write(index, subindex, *v)
+                        .await
+                        .map(|()| None)
+                        .map_err(|_| SdoError::SlaveUnreachable),
+                    SdoValue::I32(v) => subdevice
+                        .sdo_write(index, subindex, *v)
+                        .await
+                        .map(|()| None)
+                        .map_err(|_| SdoError::SlaveUnreachable),
+                    SdoValue::F32(v) => subdevice
+                        .sdo_write(index, subindex, *v)
+                        .await
+                        .map(|()| None)
+                        .map_err(|_| SdoError::SlaveUnreachable),
+                    SdoValue::Text(_) => Err(SdoError::ReadOnlyObject { index, subindex }),
+                },
+            }
+        });
 
         SdoResponse {
             request_id: request.request_id,
             address: request.address,
             result,
         }
-    }
-
-    fn compute_measured_dc_offset_ns(&mut self, dc_system_time: Option<u64>) -> i64 {
-        let Some(current_dc) = dc_system_time else {
-            return 0;
-        };
-        let expected_period_ns = (self.config.cycle_period_us.saturating_mul(1_000)) as i64;
-        let offset = if let Some(prev_dc) = self.last_dc_system_time_ns {
-            let actual_delta = current_dc.wrapping_sub(prev_dc) as i64;
-            actual_delta.saturating_sub(expected_period_ns)
-        } else {
-            (current_dc as i64).saturating_sub(ethercat_now() as i64)
-        };
-        self.last_dc_system_time_ns = Some(current_dc);
-        offset
-    }
-}
-
-impl RedundantRingTransport for EtherCrabRedundantRing {
-    fn exchange_pdo_ring(
-        &mut self,
-        cycle_seq: u64,
-        tx_commands: &[RxPdo; DOF_COUNT],
-        rx_feedback: &mut [TxPdo; DOF_COUNT],
-    ) -> RingCycleReport {
-        self.exchange_pdo_ring_inner(cycle_seq, tx_commands, rx_feedback)
-    }
-
-    fn execute_sdo(&mut self, request: &SdoRequest) -> SdoResponse {
-        EtherCrabRedundantRing::execute_sdo(self, request)
     }
 
     fn ring_health(&self) -> RingHealth {
@@ -1528,8 +1236,6 @@ pub struct InMemoryRedundantRing {
     /// Buffers pré-alocados de serialização `ethercrab-wire` (zero alocação no laço RT).
     wire_rx_scratch: [u8; RX_PDO_BYTES * DOF_COUNT],
     wire_tx_scratch: [u8; TX_PDO_BYTES * DOF_COUNT],
-    upper_health: RingHealth,
-    lower_health: RingHealth,
     last_health: RingHealth,
     actuator_map: ActuatorMap,
 }
@@ -1559,8 +1265,6 @@ impl InMemoryRedundantRing {
             lower_cable_intact: [true; LOWER_DOF_COUNT + 1],
             wire_rx_scratch: [0u8; RX_PDO_BYTES * DOF_COUNT],
             wire_tx_scratch: [0u8; TX_PDO_BYTES * DOF_COUNT],
-            upper_health: RingHealth::Healthy,
-            lower_health: RingHealth::Healthy,
             last_health: RingHealth::Healthy,
             actuator_map,
         }
@@ -1627,85 +1331,6 @@ impl InMemoryRedundantRing {
     /// Injeta sobreaquecimento em um escravo específico para testes de proteção térmica.
     pub fn inject_drive_temperature(&mut self, joint: JointId, temperature_c: f32) {
         self.drives[joint.index()].temperature_c = temperature_c;
-    }
-
-    /// Injeta ruptura física de cabo em um domínio específico (`UpperBody` ou `LowerBody`).
-    pub fn inject_domain_cable_break(&mut self, domain: RingDomain, segment: usize) {
-        self.inject_group_cable_break(domain.actuator_group(), segment);
-    }
-
-    /// Restaura a integridade física de um segmento de cabo no domínio informado.
-    pub fn repair_domain_cable(&mut self, domain: RingDomain, segment: usize) {
-        self.repair_group_cable(domain.actuator_group(), segment);
-    }
-
-    /// Retorna a saúde observada do domínio informado no último ciclo PDO.
-    pub fn domain_health(&self, domain: RingDomain) -> RingHealth {
-        match domain {
-            RingDomain::UpperBody => self.upper_health,
-            RingDomain::LowerBody => self.lower_health,
-        }
-    }
-
-    /// Retorna se todos os escravos de um domínio específico permaneceram em AL `Operational`.
-    pub fn domain_drives_al_operational(&self, domain: RingDomain) -> bool {
-        let start = domain.global_offset();
-        let end = start + domain.dof_count();
-        self.drives[start..end]
-            .iter()
-            .all(|d| d.operational_al_state)
-    }
-
-    /// Executa a troca PDO nos dois anéis independentes retornando o relatório separado por domínio.
-    pub fn exchange_dual_ring(
-        &mut self,
-        cycle_seq: u64,
-        tx_commands: &[RxPdo; DOF_COUNT],
-        rx_feedback: &mut [TxPdo; DOF_COUNT],
-    ) -> DualRingCycleReport {
-        for (i, cmd) in tx_commands.iter().enumerate() {
-            let start = i * RX_PDO_BYTES;
-            cmd.pack_to_slice_unchecked(&mut self.wire_rx_scratch[start..start + RX_PDO_BYTES]);
-        }
-
-        let upper_group =
-            self.exchange_group_ring(ActuatorGroup::UpperBody, cycle_seq, rx_feedback);
-        let lower_group =
-            self.exchange_group_ring(ActuatorGroup::LowerBody, cycle_seq, rx_feedback);
-        self.upper_health = upper_group.health;
-        self.lower_health = lower_group.health;
-
-        let upper = RingCycleReport {
-            cycle_seq,
-            primary_wkc: upper_group.primary_wkc,
-            secondary_wkc: upper_group.secondary_wkc,
-            reconciled_wkc: upper_group.reconciled_wkc,
-            expected_wkc: upper_group.expected_wkc,
-            health: upper_group.health,
-            bidirectional_active: upper_group.bidirectional_active,
-            dc_offset_ns: upper_group.dc_offset_ns,
-            upper: upper_group,
-            lower: lower_group,
-        };
-        let lower = RingCycleReport {
-            cycle_seq,
-            primary_wkc: lower_group.primary_wkc,
-            secondary_wkc: lower_group.secondary_wkc,
-            reconciled_wkc: lower_group.reconciled_wkc,
-            expected_wkc: lower_group.expected_wkc,
-            health: lower_group.health,
-            bidirectional_active: lower_group.bidirectional_active,
-            dc_offset_ns: lower_group.dc_offset_ns,
-            upper: upper_group,
-            lower: lower_group,
-        };
-        let agg = reconcile_dual_group_ring_cycle(cycle_seq, upper_group, lower_group);
-        self.last_health = agg.health;
-        DualRingCycleReport {
-            cycle_seq,
-            upper,
-            lower,
-        }
     }
 
     /// Retorna se todos os 33 escravos permaneceram no estado AL `Operational`.
@@ -1865,21 +1490,10 @@ impl RedundantRingTransport for InMemoryRedundantRing {
         // 2. Executa os dois grupos independentes (18 DOF superior e 15 DOF inferior).
         let upper = self.exchange_group_ring(ActuatorGroup::UpperBody, cycle_seq, rx_feedback);
         let lower = self.exchange_group_ring(ActuatorGroup::LowerBody, cycle_seq, rx_feedback);
-        self.upper_health = upper.health;
-        self.lower_health = lower.health;
 
         let report = reconcile_dual_group_ring_cycle(cycle_seq, upper, lower);
         self.last_health = report.health;
         report
-    }
-
-    fn exchange_dual_ring_report(
-        &mut self,
-        cycle_seq: u64,
-        tx_commands: &[RxPdo; DOF_COUNT],
-        rx_feedback: &mut [TxPdo; DOF_COUNT],
-    ) -> DualRingCycleReport {
-        self.exchange_dual_ring(cycle_seq, tx_commands, rx_feedback)
     }
 
     fn execute_sdo(&mut self, request: &SdoRequest) -> SdoResponse {

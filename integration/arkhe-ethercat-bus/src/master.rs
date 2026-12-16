@@ -6,7 +6,9 @@ use crate::actuators::{
     ActuatorMap, JointCommand, JointFeedback, JointId, SafetyViolation, DOF_COUNT, LOWER_DOF_COUNT,
     UPPER_DOF_COUNT,
 };
-use crate::barrier::{BarrierError, BarrierSupervisor, ReconciliationRecord, SafeStopMode};
+use crate::barrier::{
+    BarrierError, BarrierSupervisor, ReconciliationRecord, SafeStopMode, WatchdogEscalationStage,
+};
 use crate::cia402::{control_bits, Cia402State, RxPdo, TxPdo};
 use crate::ring::{
     GroupRingCycleReport, RedundantRingTransport, RingCycleReport, RingFaultEvent, RingHealth,
@@ -381,6 +383,54 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
         self.last_ring_report
     }
 
+    /// Restaura o watchdog para `Nominal` ao receber heartbeat válido antes de `DeEnergized`.
+    pub fn reset_watchdog(&mut self) {
+        self.barrier.reset_watchdog_stage();
+    }
+
+    /// Avalia a escalada hierárquica do watchdog (`10 ms` -> `ActiveStop`,
+    /// `500 ms` -> `GuidedFalling`, `2000 ms` ou postura estável -> `DeEnergized`).
+    pub fn evaluate_watchdog_escalation(
+        &mut self,
+        elapsed_ms: u64,
+        stable_posture_confirmed: bool,
+    ) -> WatchdogEscalationStage {
+        let stage = WatchdogEscalationStage::from_elapsed_ms(elapsed_ms, stable_posture_confirmed);
+        self.apply_watchdog_stage(stage)
+    }
+
+    /// Avalia a escalada hierárquica do watchdog com limiares explícitos (em ms).
+    pub fn evaluate_watchdog_with_thresholds(
+        &mut self,
+        elapsed_ms: u64,
+        stable_posture_confirmed: bool,
+        active_stop_ms: u64,
+        guided_falling_ms: u64,
+        de_energized_ms: u64,
+    ) -> WatchdogEscalationStage {
+        let stage = WatchdogEscalationStage::from_elapsed_with_thresholds(
+            elapsed_ms,
+            stable_posture_confirmed,
+            active_stop_ms,
+            guided_falling_ms,
+            de_energized_ms,
+        );
+        self.apply_watchdog_stage(stage)
+    }
+
+    fn apply_watchdog_stage(&mut self, stage: WatchdogEscalationStage) -> WatchdogEscalationStage {
+        self.barrier.update_watchdog_stage(stage);
+        let effective = self.barrier.watchdog_stage();
+        if effective == WatchdogEscalationStage::DeEnergized && self.barrier.is_energize_permitted()
+        {
+            self.trigger_barrier_preemption(
+                "client-watchdog-timeout",
+                SafeStopMode::SafeTorqueOff,
+                "watchdog hierárquico atingiu DeEnergized (2000 ms ou postura estável); acionando STO",
+            );
+        }
+        effective
+    }
     /// Retorna o maior jitter medido no laço PDO em nanossegundos.
     pub fn max_jitter_ns(&self) -> u64 {
         self.max_jitter_ns
@@ -541,7 +591,7 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
             };
         }
 
-        // Troca simultânea nas portas primária e secundária com reconciliação WKC.
+        // Troca simultânea nos dois grupos redundantes (`UpperBody` 18 DOF + `LowerBody` 15 DOF).
         let report = self.transport.exchange_pdo_ring(
             self.cycle_seq,
             &self.rx_pdo_frame,

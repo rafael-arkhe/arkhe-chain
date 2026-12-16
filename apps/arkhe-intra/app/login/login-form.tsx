@@ -88,15 +88,15 @@ export function LoginForm({ surfaceOverrides }: { surfaceOverrides?: SurfaceUrlO
             E-mail
             <input name="email" disabled={busy} type="email" autoComplete="username" required placeholder="author@arkhe.local" maxLength={254} />
           </label>
-          <label htmlFor="login-password">
-            Senha
+          <div>
+            <label htmlFor="login-password">Senha</label>
             <div className="password-field">
               <input id="login-password" name="password" disabled={busy} type={showPassword ? 'text' : 'password'} autoComplete="current-password" required maxLength={256} />
               <button type="button" className="password-toggle" aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'} aria-pressed={showPassword} onClick={() => setShowPassword(show => !show)}>
-                {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
+                {showPassword ? <EyeOff size={18} aria-hidden="true" /> : <Eye size={18} aria-hidden="true" />}
               </button>
             </div>
-          </label>
+          </div>
           {error ? <Notice error>{error}</Notice> : null}
           <button className="button" disabled={busy}>{busy ? 'Entrando…' : 'Acessar ambiente'}<ArrowRight size={17} /></button>
         </form>

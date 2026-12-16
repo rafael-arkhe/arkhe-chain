@@ -1,3 +1,6 @@
+#[path = "support/agi_test_gate.rs"]
+mod agi_test_gate;
+
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     output_proof::{BudgetInput, BudgetOutput, BudgetProof, BudgetSpec, BUDGET_CHECKER},
@@ -14,33 +17,11 @@ use arkhe_verify_core::budget_pco;
 use async_trait::async_trait;
 
 fn test_agi_gate_binding() -> AgiGateBinding {
-    AgiGateBinding::embedded_wasm()
+    agi_test_gate::test_agi_gate_binding()
 }
 
 fn valid_agi_metrics() -> AgiAuthorizationMetrics {
-    let prev = arkhe_agi_lean_bridge::AgiStateMetrics {
-        safety_e6: 900_000,
-        utility_e6: 800_000,
-        capability_e6: 500_000,
-    };
-    let next = arkhe_agi_lean_bridge::AgiStateMetrics {
-        safety_e6: 910_000,
-        utility_e6: 810_000,
-        capability_e6: 550_000,
-    };
-    AgiAuthorizationMetrics {
-        transition: arkhe_agi_lean_bridge::AgiTransitionMetrics {
-            prev,
-            prev_violations: 0,
-            next,
-            next_violations: 0,
-        },
-        perturbed: Some(arkhe_agi_lean_bridge::AgiPerturbedStateMetrics {
-            state: next,
-            radius_e6: 10_000,
-        }),
-        rsi_step_delta: None,
-    }
+    agi_test_gate::valid_agi_metrics()
 }
 
 #[derive(Clone)]
@@ -319,7 +300,10 @@ async fn valid_human_review_and_budget_proof_are_both_required() {
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     )
     .with_agi_gate_binding(test_agi_gate_binding())
-    .with_attestation_verifying_key(signing_key.verifying_key());
+    .with_attestation_verifying_key(signing_key.verifying_key())
+    .with_safety_plane_client(std::sync::Arc::new(
+        agi_test_gate::NominalTestSafetyClient::new(),
+    ));
     assert!(matches!(
         gate.authorize_routed_admitted_with_attestation(
             &i,
@@ -427,8 +411,16 @@ async fn generated_certificate_roundtrips_and_authorizes_only_after_admission() 
             next_utility_e6: 900_000,
             next_capability_e6: 800_000,
             next_violations: 0,
-            perturbation_radius_e6: None,
-            rsi_step_delta: None,
+            perturbation_radius_e6: Some(50_000),
+            rsi_step_delta: Some(arkhe_kernel::HostRsiStepDeltaPayload {
+                weight_norm_e6: 100_000,
+                loss_before_e6: 500_000,
+                loss_after_e6: 480_000,
+                entropy_e6: 500_000,
+                min_entropy_e6: 100_000,
+                max_entropy_e6: 900_000,
+                max_loss_delta_e6: 50_000,
+            }),
             issued_at: intent.claimed_created_at,
         },
         &signing_key,
@@ -446,22 +438,33 @@ async fn generated_certificate_roundtrips_and_authorizes_only_after_admission() 
         arkhe_kernel::kill_switch_model::EStopState::Nominal,
     )
     .with_agi_gate_binding(test_agi_gate_binding())
-    .with_telemetry_verifying_key(signing_key.verifying_key());
-    let domain_evidence = arkhe_kernel::ConstitutionalDomainEvidence {
-        economic_separation: Some(arkhe_kernel::EconomicSeparationEvidence {
-            epistemic_proof_digest: store.proof.as_ref().unwrap().digest(),
-            economic_bond_digest: None,
-            substitutes_economic_bond_for_proof: false,
-            treats_epistemic_proof_as_economic_security: false,
-        }),
-        compensation_independence: Some(arkhe_kernel::CompensationIndependenceEvidence {
-            verifier_id: "budget-verifier".into(),
-            independence_attestation_digest: Digest32::blake3(b"TEST:BUDGET:COMP", b"v1"),
-            validity_depends_on_compensation: false,
-            auto_grants_economic_entitlement: false,
-        }),
-        ..Default::default()
-    };
+    .with_telemetry_verifying_key(signing_key.verifying_key())
+    .with_safety_plane_client(std::sync::Arc::new(
+        agi_test_gate::NominalTestSafetyClient::new(),
+    ));
+    let domain_evidence = arkhe_kernel::SignedDomainEvidenceBundle::sign(
+        arkhe_kernel::DomainEvidencePayload {
+            intent_digest: intent.digest(),
+            evidence: arkhe_kernel::ConstitutionalDomainEvidence {
+                economic_separation: Some(arkhe_kernel::EconomicSeparationEvidence {
+                    epistemic_proof_digest: store.proof.as_ref().unwrap().digest(),
+                    economic_bond_digest: None,
+                    substitutes_economic_bond_for_proof: false,
+                    treats_epistemic_proof_as_economic_security: false,
+                }),
+                compensation_independence: Some(arkhe_kernel::CompensationIndependenceEvidence {
+                    verifier_id: "budget-verifier".into(),
+                    independence_attestation_digest: Digest32::blake3(b"TEST:BUDGET:COMP", b"v1"),
+                    validity_depends_on_compensation: false,
+                    auto_grants_economic_entitlement: false,
+                }),
+                ..Default::default()
+            },
+            issued_at: intent.claimed_created_at,
+        },
+        &signing_key,
+    )
+    .unwrap();
     let first = gate
         .authorize_admitted_with_host_telemetry_domain_evidence_and_receipt(
             &intent,
