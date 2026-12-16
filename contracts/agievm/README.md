@@ -113,8 +113,8 @@ Os hashes abaixo correspondem aos 13 contratos exportados em `contracts/agievm/a
 | --- | --- | --- | --- |
 | `ActionGate` | `ActionGate.json` | `47e5e80608c5286274aeca4c387f64f0128587c774cfc1378665f84ea56a4843` | `36109499178d83e7a438ffc3282bacd23e1a819d5561284f4a560b73ebea6a17` |
 | `AegisPolicyRegistry` | `AegisPolicyRegistry.json` | `183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece` | `45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1` |
-| `AgiN1GateFacade` | `AgiN1GateFacade.json` | `34d27789f095290c1944cddc9e9457acc53fff4c47f5eac6d8ee90d51143d9b6` | `297f369f9f32179a9eb2b9cd8c3507f6d64f912c2fe735869529b97b133268b1` |
-| `Bls12381VerifierAdapter` | `Bls12381VerifierAdapter.json` | `7e70f94f698e9d8d2a382e0b05bd416a4bde05df89cf915166e4133e0b92c73e` | `2fc35828b716760980f33c64f4ccc8de01602a07c101d30e184f15416c0596b8` |
+| `AgiN1GateFacade` | `AgiN1GateFacade.json` | `eaf903f4112d83febeaf7319a2afe5758c45dad1cc3731e5ed2d37a7603a6509` | `9f739bbd80bd560c7901e3920eae88e39c061cc964154702494a722f44401b0f` |
+| `Bls12381VerifierAdapter` | `Bls12381VerifierAdapter.json` | `9d5be33cd6c18677efe59591800a93ae3bbbedfcdb000b4287acdd0e59f0d8d4` | `7a17f9ae090b991c9fcf48a25c12a211141dbe38f44fd7e20652531a544a02db` |
 | `Bn254Groth16Adapter` | `Bn254Groth16Adapter.json` | `e937322e9c66dfd8a9dd1d86b80c933ca4d8a507aee1cbdf29ad8aa05a841c55` | `1640ac86350a334a8ddd3a4c3054c4343e857a2d3b09376e2bc8ca3e30915b35` |
 | `IChatModel` | `IChatModel.json` | `e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b` | `8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b` |
 | `MetacognitiveGate` | `MetacognitiveGate.json` | `de3b7df1a2a892be9aba66ed97bc5d7f0364927fd0f2a31796beafaeb839b7de` | `2b29d8a5ed08443588f0c593404f3419fe094a329e1ca6167b91f164a4a62ec9` |

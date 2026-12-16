@@ -1105,6 +1105,8 @@ impl PyMetacognitiveGate {
             weights_after: wa,
             model_hash_before,
             target_scope,
+            goal_drift_e6: None,
+            preference_consistency: None,
         };
         Ok(PyGateDecision {
             inner: self.inner.evaluate_proposal(&proposal),

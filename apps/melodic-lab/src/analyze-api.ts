@@ -39,8 +39,8 @@ export interface ServerAnalysisJobResponse {
   };
   result?: {
     report: Record<string, unknown>;
-    notesA: Array<{ pitch: number; pitchName: string; onset: number; duration: number }>;
-    notesB: Array<{ pitch: number; pitchName: string; onset: number; duration: number }>;
+    notesA: { pitch: number; pitchName: string; onset: number; duration: number }[];
+    notesB: { pitch: number; pitchName: string; onset: number; duration: number }[];
   };
   error?: ServerJobError;
 }
@@ -641,8 +641,8 @@ export function analyzeApi(options: AnalyzeApiOptions = {}): express.Router {
         return;
       }
 
-      let notesA: Array<{ pitch: number; pitchName: string; onset: number; duration: number }> = [];
-      let notesB: Array<{ pitch: number; pitchName: string; onset: number; duration: number }> = [];
+      let notesA: { pitch: number; pitchName: string; onset: number; duration: number }[] = [];
+      let notesB: { pitch: number; pitchName: string; onset: number; duration: number }[] = [];
       try {
         const rawNotes = await readFile(cfg.notesOut, 'utf8');
         const parsedNotes = JSON.parse(rawNotes) as {
