@@ -2,7 +2,7 @@
 import Link from 'next/link';
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowRight, CheckCircle2, PlayCircle, Send, StopCircle } from 'lucide-react';
+import { ArrowRight, CheckCircle2, Send } from 'lucide-react';
 import { api } from '@/lib/client';
 import {
   developmentStateLabels,
@@ -12,7 +12,6 @@ import {
   type User,
 } from '@/lib/types';
 import { Digest, LiveStatus, LoadingCards, Notice, PageTitle } from '@/components/ui';
-import { useAnnounce } from '@/components/providers';
 import { BenchResult, boundaryTone } from '@/components/bench-result';
 import { groups, proposalError, runScreen, screens } from '@/lib/bench.mjs';
 
@@ -57,7 +56,6 @@ export default function Bench() {
   const [draft, setDraft] = useState(presets[0]);
   const [selectedId, setSelectedId] = useState('');
   const [pane, setPane] = useState('policy');
-  const [stopped, setStopped] = useState(false);
   const [error, setError] = useState('');
 
   const runs = overview.data?.runs ?? [];
@@ -105,7 +103,7 @@ export default function Bench() {
   const activeRun = detail.data ?? selectedSummary;
 
   const benchContext = activeRun ? { run: activeRun, preview: preview.data ?? null } : null;
-  const view = runScreen(pane, stopped, benchContext);
+  const view = runScreen(pane, benchContext);
   const count = draft.trim().length;
 
   function submitProposal() {
@@ -126,19 +124,7 @@ export default function Bench() {
 
   return (
     <>
-      <PageTitle eyebrow="BANCADA · GOVERNANÇA" title="Propor, testar e inspecionar limites">
-        {owner ? (
-          <button
-            className={'button ' + (stopped ? '' : 'secondary')}
-            type="button"
-            aria-pressed={stopped}
-            onClick={() => setStopped(value => !value)}
-          >
-            {stopped ? <PlayCircle size={16} aria-hidden="true" /> : <StopCircle size={16} aria-hidden="true" />}
-            {stopped ? 'Retomar decisão' : 'Parar decisão'}
-          </button>
-        ) : null}
-      </PageTitle>
+      <PageTitle eyebrow="BANCADA · GOVERNANÇA" title="Propor, testar e inspecionar limites" />
 
       {user.isPending ? (
         <LoadingCards />
@@ -318,7 +304,7 @@ export default function Bench() {
                     <h3>{group.title}</h3>
                     {group.ids.map(id => {
                       const item = screens.find(screen => screen.id === id);
-                      const line = runScreen(id, stopped, benchContext)?.line ?? '';
+                      const line = runScreen(id, benchContext)?.line ?? '';
                       return (
                         <button
                           key={id}
@@ -354,7 +340,7 @@ export default function Bench() {
                       {view.line}
                     </span>
                   </div>
-                  <BenchResult id={view.id} stopped={stopped} context={benchContext} />
+                  <BenchResult id={view.id} context={benchContext} />
                   <div className="bench-layer-footer">
                     <Link
                       className="button secondary"

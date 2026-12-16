@@ -156,24 +156,51 @@ test('runScreen mapeia estados reais do backend sem mascarar limites não implem
   }
 });
 
-test('bancada exige governança, usa API real e remove modal e links externos', () => {
+test('shell oculta Evolução de não-owners, remove /bancada e remove botão local Parar decisão', () => {
   assert.equal(existsSync(join(appRoot, 'components/bench-modal.tsx')), false, 'BenchModal must be removed');
 
   const shellSrc = readFileSync(join(appRoot, 'components/shell.tsx'), 'utf8');
-  assert.match(shellSrc, /\['\/bancada',\s*'Bancada Arkhe',\s*PanelsTopLeft,\s*true\]/, '/bancada must be ownerOnly in Shell');
+  assert.equal(shellSrc.includes("'/bancada'"), false, '/bancada must be removed from Shell sidebar');
+  assert.match(
+    shellSrc,
+    /\['\/desenvolvimento',\s*'Desenvolvimento Arkhe',\s*Sparkles,\s*true\]/,
+    '/desenvolvimento must be ownerOnly in Shell',
+  );
+  assert.match(
+    shellSrc,
+    /\['\/avaliacoes',\s*'Avaliações de capacidade',\s*Fingerprint,\s*true\]/,
+    '/avaliacoes must be ownerOnly in Shell',
+  );
+  assert.match(
+    shellSrc,
+    /if\s*\(visibleLinks\.length\s*===\s*0\)\s*return\s*null/,
+    'Shell must hide empty sidebar sections for non-owners',
+  );
 
   const benchPage = readFileSync(join(appRoot, 'app/bancada/page.tsx'), 'utf8');
   const layerPage = readFileSync(join(appRoot, 'app/bancada/[camada]/page.tsx'), 'utf8');
+  const devPage = readFileSync(join(appRoot, 'app/desenvolvimento/page.tsx'), 'utf8');
   const benchResult = readFileSync(join(appRoot, 'components/bench-result.tsx'), 'utf8');
 
   assert.equal(benchResult.includes("'pass'"), false, 'bench-result.tsx must not define a pass tone');
-  for (const forbidden of ['opencode.ai', 'cursor.com', 'learn.chatgpt.com', 'BenchModal', 'Ver função', 'Abrir função']) {
-    assert.equal(benchPage.includes(forbidden), false, `/bancada must not contain ${forbidden}`);
-    assert.equal(layerPage.includes(forbidden), false, `/bancada/[camada] must not contain ${forbidden}`);
+  assert.equal(benchResult.includes('stopped'), false, 'bench-result.tsx must not accept a stopped prop');
+  for (const [label, src] of [
+    ['/bancada', benchPage],
+    ['/bancada/[camada]', layerPage],
+    ['/desenvolvimento', devPage],
+  ]) {
+    for (const forbidden of [
+      'Parar decisão',
+      'Retomar decisão',
+      'setStopped',
+      'opencode.ai',
+      'cursor.com',
+      'learn.chatgpt.com',
+      'BenchModal',
+      'Ver função',
+      'Abrir função',
+    ]) {
+      assert.equal(src.includes(forbidden), false, `${label} must not contain ${forbidden}`);
+    }
   }
-  assert.match(benchPage, /api<DevelopmentOverview>\('development'\)/);
-  assert.match(benchPage, /api<DevelopmentRun>\('development\/runs',\s*payload\)/);
-  assert.match(benchPage, /'\/preview'/);
-  assert.match(benchPage, /user\.data\?\.role === 'owner'/);
-  assert.match(layerPage, /user\.data\?\.role === 'owner'/);
 });

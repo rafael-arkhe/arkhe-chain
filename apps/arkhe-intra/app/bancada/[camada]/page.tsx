@@ -1,6 +1,6 @@
 'use client';
 import Link from 'next/link';
-import { Suspense, useState } from 'react';
+import { Suspense } from 'react';
 import { useParams, useSearchParams } from 'next/navigation';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/client';
@@ -15,7 +15,6 @@ function BenchLayerContent() {
   const path = typeof params.camada === 'string' ? params.camada : '';
   const requestedRunId = searchParams.get('run') || '';
   const screen = screenByPath(path);
-  const [stopped, setStopped] = useState(false);
 
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const owner = user.data?.role === 'owner';
@@ -52,7 +51,7 @@ function BenchLayerContent() {
   if (!screen) return <Notice error>Esta camada não está na bancada.</Notice>;
 
   const benchContext = detail.data ? { run: detail.data, preview: preview.data ?? null } : null;
-  const view = runScreen(screen.id, stopped, benchContext);
+  const view = runScreen(screen.id, benchContext);
   const group = groupOf(screen.id);
   const index = screens.findIndex(item => item.id === screen.id);
   const previous = index > 0 ? screens[index - 1] : null;
@@ -82,19 +81,7 @@ function BenchLayerContent() {
             </span>
           ) : null}
         </div>
-        <BenchResult id={screen.id} stopped={stopped} context={benchContext} />
-        {screen.id === 'gate' ? (
-          <div className="bench-compose-bar">
-            <button
-              className={'button ' + (stopped ? '' : 'secondary')}
-              type="button"
-              aria-pressed={stopped}
-              onClick={() => setStopped(value => !value)}
-            >
-              {stopped ? 'Retomar decisão' : 'Parar decisão'}
-            </button>
-          </div>
-        ) : null}
+        <BenchResult id={screen.id} context={benchContext} />
       </section>
       <nav className="bench-step-nav" aria-label="Navegação entre camadas da bancada">
         {previous ? (
