@@ -82,8 +82,8 @@ jobs:
 
       - name: Cross-compile no_std SafetyPlane core and STM32H7 MCU firmware
         run: |
-          cargo check -p arkhe-safety-core --target thumbv7em-none-eabihf
-          cargo check -p arkhe-safety-mcu --target thumbv7em-none-eabihf
+          cargo check --locked -p arkhe-safety-core --target thumbv7em-none-eabihf
+          cargo check --locked -p arkhe-safety-mcu --target thumbv7em-none-eabihf
 
       - name: Verify canonical architecture specification, invariants manifest and OIDC policy registry exist
         run: |
@@ -94,17 +94,17 @@ jobs:
 
       - name: Test Rust AuthorizedActionExecutor release suite (AAE-1..AAE-6, p99 <= 100 us)
         run: |
-          cargo test --release -p arkhe-kernel --features sqlite-broker --test authorized_action_executor -- --nocapture
-          cargo test --release -p arkhe-kernel --features sqlite-broker,ethercat-dispatch --test ethercat_dispatch -- --nocapture
+          cargo test --locked --release -p arkhe-kernel --features sqlite-broker --test authorized_action_executor -- --nocapture
+          cargo test --locked --release -p arkhe-kernel --features sqlite-broker,ethercat-dispatch --test ethercat_dispatch -- --nocapture
 
       - name: Test Rust SafetyPlane Wave 1 blockers and no_std MCU core (CG-2..CG-7)
-        run: cargo test -p arkhe-safety-core -p arkhe-safety-mcu -p arkhe-gate -- --nocapture
+        run: cargo test --locked -p arkhe-safety-core -p arkhe-safety-mcu -p arkhe-gate -- --nocapture
 
       - name: Test Safety MCU HIL conformance suite (CG-1..CG-7, EtherCAT, WormGraph)
-        run: cargo test -p arkhe-ethercat-bus --test safety_mcu_hil_conformance -- --nocapture
+        run: cargo test --locked -p arkhe-ethercat-bus --test safety_mcu_hil_conformance -- --nocapture
 
       - name: Test Rust dual-tier perception & TensorRT backend contract (PC-1..PC-6)
-        run: cargo test -p arkhe-perception -- --nocapture
+        run: cargo test --locked -p arkhe-perception -- --nocapture
 
       - name: Generate live PerceptionCore audit report and verify HEAD freshness & PC-5 NOT_VERIFIED on CPU
         shell: bash
@@ -113,7 +113,7 @@ jobs:
         run: |
           set -euo pipefail
           CI_AUDIT_DIR="$(mktemp -d)"
-          cargo run -p arkhe-perception --bin perception_conformance_audit -- "$CI_AUDIT_DIR"
+          cargo run --locked -p arkhe-perception --bin perception_conformance_audit -- "$CI_AUDIT_DIR"
           python3 - "$CI_AUDIT_DIR/perception_conformance_report.json" "$GITHUB_SHA" <<'PY'
           import json
           import sys

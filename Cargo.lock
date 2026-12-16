@@ -1714,7 +1714,7 @@ name = "arkhe-governance"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
- "arkhe-tee 0.1.0",
+ "arkhe-tee 0.1.1",
  "arkhe-verify-core",
  "blake3",
  "duckdb",
@@ -1801,7 +1801,7 @@ dependencies = [
  "arkhe-crypto",
  "arkhe-p2p-core",
  "arkhe-spice",
- "arkhe-tee 0.1.0",
+ "arkhe-tee 0.1.1",
  "async-trait",
  "dcap-qvl",
  "parity-scale-codec",
@@ -2778,7 +2778,7 @@ name = "arkhe-spice"
 version = "0.1.0"
 dependencies = [
  "arkhe-p2p-core",
- "arkhe-tee 0.1.0",
+ "arkhe-tee 0.1.1",
  "async-trait",
  "blake3",
  "dcap-qvl",
@@ -2881,6 +2881,19 @@ dependencies = [
 [[package]]
 name = "arkhe-tee"
 version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc#19278761d4f84f319fc48601d936894675e31edc"
+dependencies = [
+ "blake3",
+ "hex",
+ "libc",
+ "serde",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "arkhe-tee"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "chrono",
@@ -2893,19 +2906,6 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 1.0.69",
  "tokio",
-]
-
-[[package]]
-name = "arkhe-tee"
-version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc#19278761d4f84f319fc48601d936894675e31edc"
-dependencies = [
- "blake3",
- "hex",
- "libc",
- "serde",
- "sha2 0.10.9",
- "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -3026,7 +3026,7 @@ dependencies = [
  "arkhe-core",
  "arkhe-mmr",
  "arkhe-spdx-eval",
- "arkhe-tee 0.1.0",
+ "arkhe-tee 0.1.1",
  "arkhe-verify-primitives",
  "blake3",
  "const-oid 0.9.6",
@@ -10913,7 +10913,7 @@ dependencies = [
  "arkhe-p2p-core",
  "arkhe-sp1-prover",
  "arkhe-spice",
- "arkhe-tee 0.1.0",
+ "arkhe-tee 0.1.1",
  "arkhe-telemetry",
  "arkhe-zkvm-prover",
  "async-trait",
@@ -12116,7 +12116,7 @@ dependencies = [
  "ark-serialize 0.5.0",
  "ark-snark",
  "arkhe-cw-secp256k1",
- "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc)",
+ "arkhe-tee 0.1.0",
  "blake3",
  "bn254-groth16-verifier",
  "cosmwasm-schema",
@@ -12133,7 +12133,7 @@ dependencies = [
  "rand_chacha 0.3.1",
  "serde_json",
  "sha2 0.10.9",
- "sha3",
+ "sha3 0.10.8",
  "thiserror 2.0.21",
  "winter-air",
  "winter-crypto",
@@ -18279,7 +18279,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1cdb247bc142438798edb04067ab72a22cf815f57abbd7b78a6fa986fc101db8"
 dependencies = [
  "blake3",
- "sha3",
+ "sha3 0.10.8",
  "winter-math",
  "winter-utils",
 ]

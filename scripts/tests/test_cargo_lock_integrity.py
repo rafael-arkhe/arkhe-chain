@@ -12,6 +12,7 @@ if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import check_cargo_manifests  # noqa: E402
+
 CARGO_LOCK = REPO_ROOT / "Cargo.lock"
 CARGO_TOML = REPO_ROOT / "Cargo.toml"
 COGNITION_CONFORMANCE = REPO_ROOT / "scripts" / "cognition_conformance.py"
