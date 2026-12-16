@@ -15,9 +15,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub use crate::proposal::ProposalScope;
 
-pub const HUMAN_QUORUM_DOMAIN: &str = "ARKHE:OPENCLAW:HUMAN_QUORUM_ATTESTATION:v2";
+pub const HUMAN_QUORUM_DOMAIN: &str = "ARKHE:OPENCLAW:HUMAN_QUORUM_ATTESTATION:v3";
 pub const HUMAN_QUORUM_REGISTRY_DOMAIN: &str = "ARKHE:OPENCLAW:HUMAN_QUORUM_REGISTRY:v1";
-pub const HUMAN_QUORUM_ATTESTATION_DOMAIN: &str = "ARKHE:OPENCLAW:HUMAN_QUORUM_ATTESTATION:v2";
+pub const HUMAN_QUORUM_ATTESTATION_DOMAIN: &str = "ARKHE:OPENCLAW:HUMAN_QUORUM_ATTESTATION:v3";
 pub const SIGNED_GOVERNANCE_ENVELOPE_DOMAIN: &str = "ARKHE:OPENCLAW:SIGNED_GOVERNANCE_ENVELOPE:v2";
 pub const SIGNED_GOVERNANCE_ENVELOPE_RECEIPT_DOMAIN: &str =
     "ARKHE:OPENCLAW:SIGNED_GOVERNANCE_ENVELOPE_RECEIPT:v2";
@@ -1013,6 +1013,26 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
         )
     }
 
+    pub(crate) fn verify_envelope_stateless_internal(
+        envelope: &SignedGovernanceEnvelope,
+        validator_set: &ValidatorSet,
+        human_registry: &HumanQuorumRegistry,
+        ctx: &GovernanceVerificationContext<'_>,
+        now: u64,
+        max_attestation_age_secs: u64,
+        max_future_skew_secs: u64,
+    ) -> Result<GovernanceExecutionPermit, GovernanceGateError> {
+        Self::verify_envelope_stateless_with_window(
+            envelope,
+            validator_set,
+            human_registry,
+            ctx,
+            now,
+            max_attestation_age_secs,
+            max_future_skew_secs,
+        )
+    }
+
     /// Pipeline único e compartilhado de verificação sem estado com controle explícito de
     /// idade máxima e tolerância de desvio futuro para atestados humanos.
     pub fn verify_envelope_stateless_with_window(
@@ -1583,6 +1603,28 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
             })?;
 
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn authorize_execution_with_envelope_internal(
+        &mut self,
+        proposal: &SelfImprovementProposal,
+        admission_certificates: &[RsiAdmissionCertificate],
+        quorum_cert: &QuorumCertificate,
+        validator_set: &ValidatorSet,
+        attestations: &[HumanQuorumAttestation],
+        ctx: &GovernanceVerificationContext<'_>,
+        now_unix: u64,
+    ) -> Result<(SignedGovernanceEnvelope, GovernanceExecutionPermit), GovernanceGateError> {
+        self.authorize_execution_with_envelope(
+            proposal,
+            admission_certificates,
+            quorum_cert,
+            validator_set,
+            attestations,
+            ctx,
+            now_unix,
+        )
     }
 
     /// Sela um `SignedGovernanceEnvelope` canônico, executa o pipeline compartilhado de

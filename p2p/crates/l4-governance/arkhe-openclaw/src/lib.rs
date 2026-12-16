@@ -1,15 +1,17 @@
 pub mod bft;
 pub mod gate;
+pub mod pipeline;
 pub mod proposal;
 pub mod reputation;
 
 pub use arkhe_ann_spec;
+pub use arkhe_consensus_core;
 pub use arkhe_core as arkhe_p2p_core;
 pub use arkhe_crypto;
 pub use arkhe_crypto::{GatewayTrustPolicy, GatewayTrustRoot};
 pub use bft::{
-    BftConsensusSimulator, BftError, BftRoundState, BftVote, EquivocationProof, QuorumCertificate,
-    ValidatorSet,
+    BftApprovalReceipt, BftConsensusSimulator, BftError, BftRoundState, BftVote, EquivocationProof,
+    QuorumCertificate, ValidatorSet,
 };
 pub use gate::{
     GovernanceExecutionGate, GovernanceExecutionPermit, GovernanceGateError,
@@ -19,6 +21,7 @@ pub use gate::{
     DEFAULT_MAX_ATTESTATION_AGE_SECS, SIGNED_GOVERNANCE_ENVELOPE_DOMAIN,
     SIGNED_GOVERNANCE_ENVELOPE_RECEIPT_DOMAIN, SIGNED_GOVERNANCE_ENVELOPE_VERSION,
 };
+pub use pipeline::{L4GovernancePipeline, L4PipelineError};
 pub use proposal::{ProposalVerdict, SelfImprovementProposal};
 pub use reputation::{
     compute_reputation_bps, AgentReputation, AgentReputationTracker, ReputationError,

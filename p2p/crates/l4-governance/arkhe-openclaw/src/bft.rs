@@ -1159,9 +1159,46 @@ impl BftConsensusSimulator {
             return Err(BftError::EmptyTrustedPubkeys);
         }
         let mut sim = Self::new(validator_set)?;
-        sim.rsi_policy = Some(rsi_policy);
-        sim.require_rsi_admission = true;
+        sim.configure_rsi_policy(rsi_policy)?;
         Ok(sim)
+    }
+
+    pub(crate) fn configure_rsi_policy(
+        &mut self,
+        rsi_policy: RsiVerificationPolicy,
+    ) -> Result<(), BftError> {
+        if rsi_policy.trusted_pubkeys.is_empty() {
+            return Err(BftError::EmptyTrustedPubkeys);
+        }
+        self.rsi_policy = Some(rsi_policy);
+        self.require_rsi_admission = true;
+        Ok(())
+    }
+
+    /// Rotaciona o `ValidatorSet` para `epoch + 1` excluindo validadores encarcerados ou
+    /// penalizados por equivocação, preservando intacto o `AgentReputationTracker` (cauções,
+    /// cortes por equivocação e prazos probatórios).
+    pub(crate) fn rotate_epoch(
+        &mut self,
+        byzantine_nodes: usize,
+    ) -> Result<&ValidatorSet, BftError> {
+        let mut excluded = self.jailed_validators.clone();
+        for (voter_id, pubkey) in self.validator_set.validators() {
+            if self
+                .reputation
+                .get(pubkey)
+                .is_some_and(|rep| rep.equivocation_slashes() > 0)
+            {
+                excluded.insert(voter_id.clone());
+            }
+        }
+        let next_set = self.validator_set.next_epoch(&excluded, byzantine_nodes)?;
+        self.validator_set = next_set;
+        self.votes.clear();
+        self.certificates.clear();
+        self.jailed_validators.clear();
+        self.equivocation_proofs.clear();
+        Ok(&self.validator_set)
     }
 
     /// Verifica e admite uma [`SelfImprovementProposal`] respaldada por um [`RsiEvidenceBundle`],
