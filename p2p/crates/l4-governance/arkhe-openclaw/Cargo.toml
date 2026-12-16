@@ -9,6 +9,7 @@ arkhe-ann-spec.workspace = true
 arkhe-consensus-core.workspace = true
 arkhe-core = { package = "arkhe-p2p-core", path = "../../common/arkhe-p2p-core" }
 arkhe-crypto.workspace = true
+arkhe-rsi-verifier.workspace = true
 ed25519-dalek.workspace = true
 serde.workspace = true
 serde_json.workspace = true

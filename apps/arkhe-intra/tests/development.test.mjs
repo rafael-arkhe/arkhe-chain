@@ -1,13 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, sign, createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { generateKeyPairSync, sign, createHash, scryptSync } from 'node:crypto';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-development-test-'));
 delete process.env.ARKHE_SANDBOX_IMAGE;
-const { catalog, overview, validateProposal, sourceSnapshot, sandboxArguments, startRun, reviewChallenge, decideRun, readRun, rejectRun } = await import('../lib/development.mjs');
-const { db, auditIntegrity } = await import('../lib/store.mjs');
+const devMod = await import('../lib/development.mjs');
+const { catalog, overview, validateProposal, sourceSnapshot, sandboxArguments, startRun, reviewChallenge, decideRun, readRun, rejectRun } = devMod;
+const { db, auditIntegrity, events } = await import('../lib/store.mjs');
+const { handle, origin } = await import('../lib/http.mjs');
+const { login } = await import('../lib/auth.mjs');
 const pair = generateKeyPairSync('ed25519');
 const owner = {id:'test-owner', role:'owner', publicKey:pair.publicKey.export({type:'spki',format:'pem'})};
 const module = catalog().find(row => row.id === 'arkhe-agent');
@@ -88,4 +91,115 @@ test('development decisions bind baseline, proposal and evidence; no implicit in
   assert.throws(() => decideRun(owner,run.id,{signature}));
   assert.throws(() => rejectRun(owner,run.id));
   assert.equal(auditIntegrity(),true);
+});
+
+test('haltRun and POST /api/development/runs/:id/halt enforce owner role, reject terminal runs, persist interrupted state and audit event', async () => {
+  assert.equal(typeof devMod.haltRun, 'function', 'development.mjs must export haltRun');
+  const { haltRun } = devMod;
+  overview(owner);
+
+  // Seed accounts for HTTP session authentication
+  const authorPair = generateKeyPairSync('ed25519');
+  const makeAccount = (id, role, email, password, pub) => {
+    const salt = 'salt-' + id;
+    return {
+      id,
+      name: id,
+      email,
+      role,
+      salt,
+      passwordHash: scryptSync(password, salt, 64).toString('hex'),
+      publicKey: pub,
+    };
+  };
+  writeFileSync(
+    join(process.env.ARKHE_INTRA_DATA_DIR, 'accounts.json'),
+    JSON.stringify([
+      makeAccount('test-owner', 'owner', 'owner@local.test', 'owner-pass-123', owner.publicKey),
+      makeAccount('test-author', 'author', 'author@local.test', 'author-pass-123', authorPair.publicKey.export({ type: 'spki', format: 'pem' })),
+    ]),
+  );
+
+  const ownerSession = login('owner@local.test', 'owner-pass-123');
+  const authorSession = login('author@local.test', 'author-pass-123');
+
+  const insertRun = (id, state) => {
+    const row = {
+      id,
+      moduleId: module.id,
+      objective: 'Testar interrupção persistida em sandbox.',
+      actorId: owner.id,
+      createdAt: new Date().toISOString(),
+      state,
+      authority: false,
+    };
+    db().prepare('INSERT OR REPLACE INTO development_runs(id,value) VALUES(?,?)').run(id, JSON.stringify(row));
+    return row;
+  };
+
+  const generatingId = '22222222-2222-4222-8222-222222222222';
+  const testingId = '33333333-3333-4333-8333-333333333333';
+  const passedId = '44444444-4444-4444-8444-444444444444';
+  const failedId = '55555555-5555-4555-8555-555555555555';
+  insertRun(generatingId, 'generating');
+  insertRun(testingId, 'testing');
+  insertRun(passedId, 'passed');
+  insertRun(failedId, 'failed');
+
+  // 1. Direct unit check: non-owner receives 403
+  await assert.rejects(() => haltRun({ id: 'test-author', role: 'author' }, generatingId), err => err.status === 403);
+
+  // 2. Direct unit check: terminal runs receive 409
+  await assert.rejects(() => haltRun(owner, passedId), err => err.status === 409);
+  await assert.rejects(() => haltRun(owner, failedId), err => err.status === 409);
+
+  // 3. Direct unit check: generating run transitions to interrupted with halted-by-governance
+  const haltedGenerating = await haltRun(owner, generatingId);
+  assert.equal(haltedGenerating.state, 'interrupted');
+  assert.equal(haltedGenerating.failure, 'halted-by-governance');
+  assert.equal(readRun(owner, generatingId).state, 'interrupted');
+  assert.equal(readRun(owner, generatingId).failure, 'halted-by-governance');
+
+  // Re-halting an already interrupted run must fail with 409
+  await assert.rejects(() => haltRun(owner, generatingId), err => err.status === 409);
+
+  // Halted run cannot be reviewed/approved for export
+  assert.throws(() => reviewChallenge(owner, generatingId), err => err.status === 409);
+
+  // 4. HTTP check: POST /api/development/runs/:id/halt
+  const postHalt = (token, id) =>
+    handle(
+      new Request(`${origin()}/api/development/runs/${id}/halt`, {
+        method: 'POST',
+        headers: {
+          origin: origin(),
+          cookie: `arkhe_session=${token}`,
+          'content-type': 'application/json',
+        },
+        body: '{}',
+      }),
+      ['development', 'runs', id, 'halt'],
+    );
+
+  // Non-owner via HTTP -> 403
+  const forbiddenRes = await postHalt(authorSession.token, testingId);
+  assert.equal(forbiddenRes.status, 403);
+
+  // Terminal run via HTTP -> 409
+  const conflictRes = await postHalt(ownerSession.token, passedId);
+  assert.equal(conflictRes.status, 409);
+
+  // Active testing run via HTTP -> 200 and persisted interrupted
+  const okRes = await postHalt(ownerSession.token, testingId);
+  assert.equal(okRes.status, 200);
+  const body = await okRes.json();
+  assert.equal(body.state, 'interrupted');
+  assert.equal(body.failure, 'halted-by-governance');
+  assert.equal(readRun(owner, testingId).state, 'interrupted');
+
+  // Audit trail records development_halted events and preserves integrity
+  const haltedEvents = events().filter(entry => entry.event.action === 'development_halted');
+  assert.ok(haltedEvents.some(entry => entry.event.documentId === `development:${generatingId}`));
+  assert.ok(haltedEvents.some(entry => entry.event.documentId === `development:${testingId}`));
+  assert.equal(auditIntegrity(), true);
 });

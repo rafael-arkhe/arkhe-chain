@@ -3,12 +3,18 @@ pub mod gate;
 pub mod pipeline;
 pub mod proposal;
 pub mod reputation;
+pub mod rsi;
 
 pub use arkhe_ann_spec;
 pub use arkhe_consensus_core;
 pub use arkhe_core as arkhe_p2p_core;
 pub use arkhe_crypto;
 pub use arkhe_crypto::{GatewayTrustPolicy, GatewayTrustRoot};
+pub use arkhe_rsi_verifier;
+pub use arkhe_rsi_verifier::{
+    CanonicalRsiVerifier, EnvelopeAttestation, RsiEvidenceVerifier, RsiVerifierError,
+    SignedRsiEvidenceEnvelope,
+};
 pub use bft::{
     BftApprovalReceipt, BftConsensusSimulator, BftError, BftRoundState, BftVote, EquivocationProof,
     QuorumCertificate, ValidatorSet,

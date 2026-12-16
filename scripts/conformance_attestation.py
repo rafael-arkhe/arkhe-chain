@@ -24,7 +24,7 @@ import os
 import platform
 import re
 import subprocess
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -69,14 +69,14 @@ ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
 def utc_now_iso() -> str:
     """Retorna o timestamp UTC atual no formato ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`)."""
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def parse_utc_iso(value: str) -> datetime:
     """Converte timestamp ISO-8601 UTC para `datetime` com fuso UTC."""
     if not isinstance(value, str) or not ISO_UTC_RE.match(value):
         raise ValueError(f"Timestamp UTC inválido (esperado YYYY-MM-DDTHH:MM:SSZ): {value!r}")
-    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
 
 
 def resolve_git_head_sha(repo_root: Path) -> str:
@@ -458,7 +458,7 @@ def verify_sigstore_conformance_bundle(
         )
 
     # 3. Verificação do log de transparência Rekor (`tlogEntries`) e janela do certificado
-    reference_now = now_utc or datetime.now(timezone.utc)
+    reference_now = now_utc or datetime.now(UTC)
     tlog_entries = vm.get("tlogEntries")
     if not isinstance(tlog_entries, list) or not tlog_entries:
         errors.append(
@@ -485,7 +485,7 @@ def verify_sigstore_conformance_bundle(
                 integrated_ts = int(raw_integrated)  # type: ignore[arg-type]
                 if integrated_ts <= 0:
                     raise ValueError("integratedTime deve ser positivo")
-                integrated_dt = datetime.fromtimestamp(integrated_ts, tz=timezone.utc)
+                integrated_dt = datetime.fromtimestamp(integrated_ts, tz=UTC)
             except (TypeError, ValueError, OSError) as exc:
                 errors.append(f"integratedTime inválido na entrada Rekor: {exc}")
             else:
@@ -634,7 +634,7 @@ def generate_test_fulcio_ca() -> tuple[ec.EllipticCurvePrivateKey, x509.Certific
     """Gera uma CA raiz Fulcio efêmera (ECDSA P-256) exclusivamente para testes unitários/integração."""
     ca_key = ec.generate_private_key(ec.SECP256R1())
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Arkhe Test Fulcio Root CA")])
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     ca_cert = (
         x509.CertificateBuilder()
         .subject_name(subject)
