@@ -347,3 +347,123 @@ fn gateway_settlement_contract_schema_auth_revert_and_verifier_parity() {
     let parsed: serde_json::Value = serde_json::from_str(&gw_body).expect("gateway json");
     assert_eq!(parsed, payload);
 }
+
+#[test]
+fn gateway_settlement_adapter_and_evm_verifier_mine_receipt() {
+    let node = common::node();
+    node.ingest(common::transfer(0, GENESIS_ACCOUNT, "bob", 7))
+        .unwrap();
+    node.propose_and_seal_block(TS).unwrap();
+    let header = node.header_at(1).unwrap();
+    let bound = proof(
+        &header.block_number.to_be_bytes(),
+        &header.state_root,
+        &header.parent_hash,
+    );
+    let bridge = ValidityBridge {
+        evm_bridge_address: Some([0x22u8; 20]),
+    };
+
+    // 1. Token vazio falha fechado com ChainError::GatewayAuth e mantém settled = false.
+    let abi_true = format!("0x{:0>64}", "1");
+    let (v_url_empty, _, v_handle_empty) = spawn_single_http_server(
+        "200 OK",
+        format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{abi_true}"}}"#),
+    );
+    let verifier_empty = EvmStaticCallGroth16Verifier::new(v_url_empty, [0x33u8; 20]);
+    let rpc_empty = GatewaySettlementRpc::new(GatewaySettlementConfig {
+        endpoint: "http://127.0.0.1:1/v1/settle".into(),
+        bearer_token: String::new(),
+    });
+    assert_eq!(
+        node.relay_settlement(&bound, &bridge, &verifier_empty, &rpc_empty)
+            .unwrap_err(),
+        ChainError::GatewayAuth
+    );
+    v_handle_empty.join().expect("join verifier empty");
+    let hold_after_empty = node
+        .settlement_contingency()
+        .unwrap()
+        .expect("contingency recorded on GatewayAuth");
+    assert!(!hold_after_empty.settled);
+    assert!(hold_after_empty.receipt.is_none());
+
+    // 2. Token rejeitado pelo gateway (HTTP 401) falha fechado com ChainError::GatewayAuth e settled = false.
+    let (v_url_unauth, _, v_handle_unauth) = spawn_single_http_server(
+        "200 OK",
+        format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{abi_true}"}}"#),
+    );
+    let (gw_url_unauth, _, gw_handle_unauth) =
+        spawn_single_http_server("401 Unauthorized", r#"{"error":"invalid token"}"#.into());
+    let verifier_unauth = EvmStaticCallGroth16Verifier::new(v_url_unauth, [0x33u8; 20]);
+    let rpc_unauth = GatewaySettlementRpc::new(GatewaySettlementConfig {
+        endpoint: gw_url_unauth,
+        bearer_token: "bad-token".into(),
+    });
+    assert_eq!(
+        node.relay_settlement(&bound, &bridge, &verifier_unauth, &rpc_unauth)
+            .unwrap_err(),
+        ChainError::GatewayAuth
+    );
+    v_handle_unauth.join().expect("join verifier unauth");
+    gw_handle_unauth.join().expect("join gw unauth");
+    let hold_after_unauth = node
+        .settlement_contingency()
+        .unwrap()
+        .expect("contingency still held");
+    assert!(!hold_after_unauth.settled);
+    assert!(hold_after_unauth.receipt.is_none());
+
+    // 3. Prova válida verificada via eth_call + gateway autenticado mina recibo e persiste settled = true.
+    let expected_tx = [0xefu8; 32];
+    let (v_url_ok, v_captured_ok, v_handle_ok) = spawn_single_http_server(
+        "200 OK",
+        format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{abi_true}"}}"#),
+    );
+    let (gw_url_ok, gw_captured_ok, gw_handle_ok) = spawn_single_http_server(
+        "200 OK",
+        format!(
+            r#"{{"status":"mined","tx_hash":"0x{}"}}"#,
+            hex::encode(expected_tx)
+        ),
+    );
+    let verifier_ok = EvmStaticCallGroth16Verifier::new(v_url_ok, [0x33u8; 20]);
+    let rpc_ok = GatewaySettlementRpc::new(GatewaySettlementConfig {
+        endpoint: gw_url_ok,
+        bearer_token: "prod-gateway-token".into(),
+    });
+    let mined = node
+        .relay_settlement(&bound, &bridge, &verifier_ok, &rpc_ok)
+        .expect("relay_settlement mines receipt via gateway");
+    assert_eq!(mined, expected_tx);
+    v_handle_ok.join().expect("join verifier ok");
+    gw_handle_ok.join().expect("join gw ok");
+
+    let (_, v_body) = v_captured_ok
+        .lock()
+        .expect("lock verifier captured")
+        .clone()
+        .expect("verifier eth_call captured");
+    let v_json: serde_json::Value = serde_json::from_str(&v_body).expect("eth_call json");
+    assert_eq!(v_json["method"], "eth_call");
+
+    let (gw_head, gw_body) = gw_captured_ok
+        .lock()
+        .expect("lock gw captured")
+        .clone()
+        .expect("gw request captured");
+    assert!(gw_head.contains("Authorization: Bearer prod-gateway-token\r\n"));
+    let gw_json: serde_json::Value = serde_json::from_str(&gw_body).expect("gw json");
+    assert_eq!(gw_json["block_number"], 1);
+    assert_eq!(
+        gw_json["state_root"],
+        format!("0x{}", hex::encode(header.state_root))
+    );
+
+    let settled = node
+        .settlement_contingency()
+        .unwrap()
+        .expect("settled contingency persisted");
+    assert!(settled.settled);
+    assert_eq!(settled.receipt, Some(expected_tx));
+}

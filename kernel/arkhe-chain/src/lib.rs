@@ -1725,6 +1725,7 @@ impl ArkheNode {
                         | ChainError::RpcAbsent
                         | ChainError::RpcTimeout
                         | ChainError::RpcUnavailable
+                        | ChainError::GatewayAuth
                 ) {
                     let hold = hold_for_absent_verifier(&journal)?;
                     let mut inner = self.lock()?;

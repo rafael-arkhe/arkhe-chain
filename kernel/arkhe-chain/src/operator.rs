@@ -907,3 +907,212 @@ fn decode_fixed<const N: usize>(hex_text: &str) -> Result<[u8; N], ChainError> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        EvmStaticCallGroth16Verifier, GatewaySettlementConfig, GatewaySettlementRpc,
+        ValidityBridge, GENESIS_ACCOUNT, PHASE0_SELECTOR,
+    };
+
+    fn spawn_mock_http(
+        status_line: &'static str,
+        response_body: String,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http");
+        let addr = listener.local_addr().expect("mock addr");
+        let captured = Arc::new(Mutex::new(None));
+        let captured_bg = Arc::clone(&captured);
+
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut expected_total = None;
+                loop {
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if expected_total.is_none() {
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                                    let content_len = headers
+                                        .lines()
+                                        .find_map(|line| {
+                                            let lower = line.to_ascii_lowercase();
+                                            lower
+                                                .strip_prefix("content-length:")
+                                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                        })
+                                        .unwrap_or(0);
+                                    expected_total = Some(pos + 4 + content_len);
+                                }
+                            }
+                            if let Some(total) = expected_total {
+                                if buf.len() >= total {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                    let body = String::from_utf8_lossy(&buf[pos + 4..]).to_string();
+                    *captured_bg.lock().expect("lock captured") = Some((head, body));
+                }
+                let http_resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                    response_body.len()
+                );
+                let _ = stream.write_all(http_resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        (format!("http://{addr}/v1/settle"), captured, handle)
+    }
+
+    #[test]
+    fn operator_relays_settlement_via_gateway_adapter() {
+        use arkhe_core::CanonicalEncode;
+        use arkhe_governance::{
+            event_policy::{resolve, EventPolicy, EventPolicySource, EventRule, RuleAction},
+            DevPolicyResolver,
+        };
+        use arkhe_kernel::ContainmentGate;
+
+        struct PolicySource(EventPolicy);
+        impl EventPolicySource for PolicySource {
+            fn load(&self, policy_id: &str) -> Result<EventPolicy, String> {
+                if policy_id == self.0.policy_id {
+                    Ok(self.0.clone())
+                } else {
+                    Err("policy not found".into())
+                }
+            }
+        }
+
+        let secret = [7u8; 32];
+        let pk = crate::public_key(&secret).expect("ed25519 pk");
+        let mldsa_seed = [0x66u8; 32];
+        let mut bare = Transaction {
+            nonce: 0,
+            sender: GENESIS_ACCOUNT.into(),
+            recipient: "bob".into(),
+            value: 5,
+            payload: Vec::new(),
+            signature_mldsa: Vec::new(),
+            sender_signature: [0u8; 64],
+        };
+        let mldsa_pk_bytes = crate::sign_mldsa(&mut bare, &mldsa_seed).expect("sign mldsa");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("chain.snap");
+        let bob_pk = crate::public_key(&[2u8; 32]).expect("bob pk");
+        let genesis = format!(
+            "validator val-1 {}\naccount {} {} {}\naccount bob {}\n",
+            encode_hex(&pk),
+            GENESIS_ACCOUNT,
+            encode_hex(&pk),
+            encode_hex(&mldsa_pk_bytes),
+            encode_hex(&bob_pk),
+        );
+        let (validators, accounts, grants) = parse_genesis_lines(&genesis).expect("parse genesis");
+        let node =
+            ArkheNode::open_with_grants(&data, "val-1", &secret, validators, accounts, grants)
+                .expect("open node");
+
+        let policy = EventPolicy {
+            policy_id: "chain-v1".into(),
+            version: 1,
+            rules: vec![EventRule {
+                rule_id: "transfer".into(),
+                event_type: "chain-transfer".into(),
+                action: RuleAction::Allow,
+            }],
+        };
+        let gate = ContainmentGate::new(DevPolicyResolver);
+        let verdict = gate
+            .decide_event(
+                bare.subject(),
+                "chain-transfer",
+                "chain-v1",
+                &resolve(&PolicySource(policy), "chain-v1", "chain-transfer"),
+            )
+            .expect("verdict");
+        let mut tx = Transaction {
+            payload: verdict.canonical_bytes(),
+            ..bare
+        };
+        crate::sign_sender(&mut tx, &secret).expect("sign sender");
+        node.ingest(tx).expect("ingest tx");
+        node.propose_and_seal_block(1_700_000_000)
+            .expect("seal block 1");
+        let header = node.header_at(1).expect("header 1");
+
+        let mut proof = Vec::with_capacity(336);
+        proof.extend_from_slice(&PHASE0_SELECTOR);
+        proof.extend_from_slice(&header.block_number.to_be_bytes());
+        proof.extend_from_slice(&header.state_root);
+        proof.extend_from_slice(&header.parent_hash);
+        proof.extend(std::iter::repeat_n(0x42u8, 260));
+
+        let expected_tx = [0xabu8; 32];
+        let abi_true = format!("0x{:0>64}", "1");
+        let (verifier_url, _, verifier_handle) = spawn_mock_http(
+            "200 OK",
+            format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{abi_true}"}}"#),
+        );
+        let (gateway_url, gw_captured, gateway_handle) = spawn_mock_http(
+            "200 OK",
+            format!(
+                r#"{{"status":"mined","tx_hash":"0x{}"}}"#,
+                hex::encode(expected_tx)
+            ),
+        );
+
+        let bridge = ValidityBridge {
+            evm_bridge_address: Some([0x11u8; 20]),
+        };
+        let verifier = EvmStaticCallGroth16Verifier::new(verifier_url, [0x22u8; 20]);
+        let rpc = GatewaySettlementRpc::new(GatewaySettlementConfig {
+            endpoint: gateway_url,
+            bearer_token: "op-gateway-token".into(),
+        });
+
+        let tx_hash = node
+            .relay_settlement(&proof, &bridge, &verifier, &rpc)
+            .expect("operator seam relays settlement");
+        assert_eq!(tx_hash, expected_tx);
+        verifier_handle.join().expect("join verifier");
+        gateway_handle.join().expect("join gateway");
+
+        let (gw_head, _) = gw_captured
+            .lock()
+            .expect("lock gw")
+            .clone()
+            .expect("captured gw");
+        assert!(gw_head.contains("Authorization: Bearer op-gateway-token\r\n"));
+
+        let hold = node
+            .settlement_contingency()
+            .expect("read contingency")
+            .expect("contingency exists");
+        assert!(hold.settled);
+        assert_eq!(hold.receipt, Some(expected_tx));
+    }
+}
