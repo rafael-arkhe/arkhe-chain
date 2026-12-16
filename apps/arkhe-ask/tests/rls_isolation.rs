@@ -420,10 +420,11 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
         key_id: Some("rls-test-key".into()),
         witness_signatures: Vec::new(),
         external_timestamp: None,
-        timestamp_proof: Some(TimestampProof {
-            tsa_token_der_hex: "3000".into(),
-            tsa_cert_chain_der_hex: Vec::new(),
-            gen_time_unix: 1_700_000_000,
+        timestamp_proof: Some(TimestampProof::Rfc3161CmsToken {
+            tsa_id: "rls-test-tsa@1".into(),
+            token_der_hex: "3000".into(),
+            gen_time: 1_700_000_000,
+            message_imprint_hex: "00".repeat(32),
         }),
     };
     let batch = CustodyBatchRecord {
@@ -437,7 +438,12 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
         ots_calendar_url: Some("https://calendar.example.invalid".into()),
         ots_bitcoin_block_height: None,
         ots_bitcoin_merkle_root_hex: None,
+        rekor_witness: None,
     };
+    let mut test_mmr = arkhe_wormgraph::akg_mmr::Mmr::new();
+    for pending in &pending_receipts {
+        test_mmr.append(pending.event.envelope().unwrap().record_hash.0);
+    }
     let updates: Vec<SealedReceiptUpdate> = pending_receipts
         .iter()
         .enumerate()
@@ -446,7 +452,7 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
             envelope: pending.event.envelope().unwrap(),
             leaf_index: idx,
             leaf_count: 2,
-            mmr_inclusion_steps: Vec::new(),
+            mmr_inclusion_steps: test_mmr.generate_proof(idx).unwrap(),
         })
         .collect();
     journal.commit_sealed_batch(&batch, &updates).await.unwrap();
