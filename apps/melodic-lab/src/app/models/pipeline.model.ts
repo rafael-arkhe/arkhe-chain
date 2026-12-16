@@ -175,6 +175,7 @@ export interface TargetMetadata {
     | 'acoustic guitar'
     | 'orchestral mix'
     | 'uploaded_midi'
+    | 'browser_audio_yin'
     | 'provided_notes'
     | string;
   notes: MelodicNote[];
@@ -188,6 +189,7 @@ export interface TargetMetadata {
   fileName?: string;
   durationSeconds?: number;
   trackName?: string;
+  voicedFrameRatio?: number;
   isCustom?: boolean;
 }
 

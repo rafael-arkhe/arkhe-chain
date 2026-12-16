@@ -209,7 +209,7 @@ def main(argv: list[str] | None = None) -> int:
             for item in drifts:
                 print(f"  - {item}", file=sys.stderr)
             print(
-                "Execute `python3 contracts/agi-n1/scripts/export_abis.py` para atualizar.",
+                "Execute `python3 contracts/agi-n1/scripts/export_abis.py` e atualize contracts/agi-n1/README.md.",
                 file=sys.stderr,
             )
             return 1

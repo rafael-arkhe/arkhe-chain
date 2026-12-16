@@ -41,6 +41,7 @@ use arkhe_kernel::{
     safety_client::{SignedSafetyReceipt, UnixSocketSafetyPlaneClient},
     ContainmentGate,
 };
+use arkhe_mcu_audit_adapter::{verify_anchored_audit, McuContainmentAuditSink};
 use arkhe_safety_core::{
     ContainmentEventKind, JointActuationCommand, SafetyLimits, SlidingNonceWindow, WatchdogStage,
     REJECTED_AUTHORITY_VIOLATION, REJECTED_HARDWARE_ESTOP,
@@ -50,7 +51,6 @@ use arkhe_safety_mcu::{
     Stm32h7MmioContactorGpio, Stm32h7MmioFlashSector, Stm32h7MmioTim2,
 };
 use arkhe_wormgraph::akg_mmr::verify_inclusion_proof;
-use arkhe_wormgraph::mcu_audit::{verify_anchored_audit, McuContainmentAuditSink};
 use ed25519_dalek::{Signer, SigningKey};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
@@ -371,6 +371,7 @@ async fn hil_cg1_cg3_cg6_two_phase_bridge_and_async_wormgraph_mmr_audit() {
                 receipt.signature_hex = hex::encode(sig.to_bytes());
                 let resp = serde_json::json!({
                     "ok": true,
+                    "allowed": true,
                     "code": "OK",
                     "safety_state": "NOMINAL",
                     "watchdog_level": "HEALTHY",
@@ -437,18 +438,30 @@ async fn hil_cg1_cg3_cg6_two_phase_bridge_and_async_wormgraph_mmr_audit() {
             prev: arkhe_kernel::agi_gate::AgiStateMetrics {
                 safety_e6: 950_000,
                 utility_e6: 900_000,
-                capability_e6: 700_000,
+                capability_e6: 800_000,
             },
             prev_violations: 0,
             next: arkhe_kernel::agi_gate::AgiStateMetrics {
                 safety_e6: 960_000,
                 utility_e6: 910_000,
-                capability_e6: 750_000,
+                capability_e6: 900_000,
             },
             next_violations: 0,
         },
-        perturbed: None,
-        rsi_step_delta: None,
+        perturbed: Some(arkhe_kernel::agi_gate::AgiPerturbedStateMetrics {
+            state: arkhe_kernel::agi_gate::AgiStateMetrics {
+                safety_e6: 960_000,
+                utility_e6: 910_000,
+                capability_e6: 900_000,
+            },
+            radius_e6: 10_000,
+        }),
+        rsi_step_delta: Some(arkhe_kernel::agi_gate::AgiRsiStepDeltaMetrics {
+            weight_norm_e6: 100_000,
+            loss_before_e6: 500_000,
+            loss_after_e6: 480_000,
+            entropy_e6: 500_000,
+        }),
     };
     let exec_res = can_bridge
         .dispatch_two_phase_with_metrics(
@@ -552,7 +565,7 @@ fn hil_cg6_audit_ring_overflow_fails_closed_to_de_energized_and_preserves_all_fa
         let _ = mcu.handle_can_fd_frame(&frame);
     }
 
-    assert_eq!(mcu.stage(), WatchdogStage::ActiveStop);
+    assert_eq!(mcu.stage(), WatchdogStage::DeEnergized);
     assert!(mcu.flash_preserved_count() >= 1);
     let oldest_in_flash = mcu
         .read_flash_preserved(0)
@@ -576,6 +589,7 @@ fn hil_authorized_step_request_enforces_proceed_token_and_pre_pdo_clamps() {
     let wrong_key = SigningKey::from_bytes(&[0x53; 32]);
     let master = EtherCatMaster::new(HilTestRing::new());
     let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
+    bridge.mcu_mut().physical_key_reset_estop();
 
     let extreme_cmds = [JointCommand {
         target_position_rad: 8.5,
@@ -638,9 +652,9 @@ fn hil_authorized_step_request_enforces_proceed_token_and_pre_pdo_clamps() {
 
 #[test]
 fn wire_format_parity_between_firmware_and_wormgraph_mcu_audit() {
+    use arkhe_mcu_audit_adapter::{McuAuditEnvelope, McuAuditStore};
     use arkhe_safety_core::ContainmentEventFrame;
     use arkhe_safety_mcu::{SignedContainmentEventFrame, MCU_EVENT_SIGNING_DOMAIN};
-    use arkhe_wormgraph::mcu_audit::{McuAuditEnvelope, McuAuditStore};
 
     let mcu_key = SigningKey::from_bytes(&[0x61; 32]);
     let mcu_vk = mcu_key.verifying_key();

@@ -140,7 +140,10 @@ def _bip340_sign(msg32: bytes, secret_key_bytes: bytes, aux_rand: bytes) -> tupl
     assert R is not None
     k = k0 if (R[1] % 2 == 0) else (_SECP256K1_N - k0)
     r_bytes = R[0].to_bytes(32, "big")
-    e = int.from_bytes(_tagged_hash("BIP0340/challenge", r_bytes + pk_bytes + msg32), "big") % _SECP256K1_N
+    e = (
+        int.from_bytes(_tagged_hash("BIP0340/challenge", r_bytes + pk_bytes + msg32), "big")
+        % _SECP256K1_N
+    )
     s = (k + e * d) % _SECP256K1_N
     sig_bytes = r_bytes + s.to_bytes(32, "big")
     return pk_bytes.hex(), sig_bytes.hex()
