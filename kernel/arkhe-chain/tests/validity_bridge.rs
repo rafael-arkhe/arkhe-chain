@@ -361,3 +361,329 @@ fn contract_evm_static_call_verifier_parity_and_auth_check() {
         ChainError::RpcAuth
     );
 }
+
+fn spawn_scripted_jsonrpc_server(
+    responses: Vec<(&'static str, String, std::time::Duration)>,
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock jsonrpc");
+    let addr = listener.local_addr().expect("local addr");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let requests_bg = Arc::clone(&requests);
+
+    let handle = std::thread::spawn(move || {
+        for (status_line, body, delay) in responses {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut expected_total = None;
+            loop {
+                match stream.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if expected_total.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let headers = String::from_utf8_lossy(&buf[..pos]);
+                                let content_len = headers
+                                    .lines()
+                                    .find_map(|line| {
+                                        line.to_ascii_lowercase()
+                                            .strip_prefix("content-length:")
+                                            .and_then(|v| v.trim().parse::<usize>().ok())
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(pos + 4 + content_len);
+                            }
+                        }
+                        if let Some(total) = expected_total {
+                            if buf.len() >= total {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&buf[..pos]).to_string();
+                let req_body = String::from_utf8_lossy(&buf[pos + 4..]).to_string();
+                requests_bg
+                    .lock()
+                    .expect("lock requests")
+                    .push((headers, req_body));
+            }
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            let http_resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(http_resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    (format!("http://{addr}"), requests, handle)
+}
+
+fn valid_phase0_proof(number: u64, root: &[u8; 32], parent: &[u8; 32]) -> Vec<u8> {
+    use arkhe_chain::{PHASE0_SELECTOR, SEAL_LEN};
+    let mut out = Vec::with_capacity(76 + SEAL_LEN);
+    out.extend_from_slice(&PHASE0_SELECTOR);
+    out.extend_from_slice(&number.to_be_bytes());
+    out.extend_from_slice(root);
+    out.extend_from_slice(parent);
+    out.extend_from_slice(&PHASE0_SELECTOR);
+    out.extend(std::iter::repeat_n(0x22u8, SEAL_LEN - 4));
+    out
+}
+
+#[test]
+fn live_http_settlement_and_evm_verifier_mine_receipt() {
+    use arkhe_chain::{EvmStaticCallGroth16Verifier, HttpSettlementRpc, SettlementBridgeConfig};
+    use serde_json::{json, Value};
+    use std::time::Duration;
+
+    let node = common::node();
+    node.ingest(common::transfer(0, GENESIS_ACCOUNT, "bob", 7))
+        .unwrap();
+    node.propose_and_seal_block(TS).unwrap();
+    let header = node.header_at(1).unwrap();
+    let bound = valid_phase0_proof(header.block_number, &header.state_root, &header.parent_hash);
+
+    let expected_tx_hash = [0xefu8; 32];
+    let tx_hash_hex = format!("0x{}", hex::encode(expected_tx_hash));
+    let (rpc_url, requests, handle) = spawn_scripted_jsonrpc_server(vec![
+        (
+            "200 OK",
+            json!({"jsonrpc": "2.0", "id": 1, "result": format!("0x{:0>64}", "1")}).to_string(),
+            Duration::ZERO,
+        ),
+        (
+            "200 OK",
+            json!({"jsonrpc": "2.0", "id": 1, "result": tx_hash_hex}).to_string(),
+            Duration::ZERO,
+        ),
+        (
+            "200 OK",
+            json!({"jsonrpc": "2.0", "id": 2, "result": null}).to_string(),
+            Duration::ZERO,
+        ),
+        (
+            "200 OK",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "result": {
+                    "status": "0x1",
+                    "transactionHash": tx_hash_hex
+                }
+            })
+            .to_string(),
+            Duration::ZERO,
+        ),
+    ]);
+
+    let config = SettlementBridgeConfig::new([0x11; 20], [0x22; 20], &rpc_url)
+        .with_bearer_token("live-settlement-token")
+        .with_timeout(Duration::from_secs(2))
+        .with_poll_interval(Duration::from_millis(5))
+        .with_max_poll_attempts(4);
+
+    let bridge = ValidityBridge {
+        evm_bridge_address: Some(config.bridge_address),
+    };
+    let verifier = EvmStaticCallGroth16Verifier::new(&config.rpc_url, config.verifier_address)
+        .with_timeout(config.timeout)
+        .with_auth(config.auth.clone());
+    let rpc = HttpSettlementRpc::new(config);
+
+    let mined = node
+        .relay_settlement(&bound, &bridge, &verifier, &rpc)
+        .expect("live relay_settlement must mine receipt");
+    assert_eq!(mined, expected_tx_hash);
+
+    let contingency = node
+        .settlement_contingency()
+        .unwrap()
+        .expect("contingency recorded");
+    assert!(contingency.settled);
+    assert_eq!(contingency.receipt, Some(expected_tx_hash));
+    assert_eq!(node.supply().unwrap(), GENESIS_SUPPLY);
+
+    handle.join().expect("join mock rpc");
+    let captured = requests.lock().expect("lock requests");
+    assert_eq!(captured.len(), 4);
+    let methods: Vec<String> = captured
+        .iter()
+        .map(|(headers, body)| {
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer live-settlement-token"),
+                "expected bearer auth header on request"
+            );
+            let parsed: Value = serde_json::from_str(body).expect("valid jsonrpc");
+            parsed["method"].as_str().unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(
+        methods,
+        vec![
+            "eth_call",
+            "eth_sendRawTransaction",
+            "eth_getTransactionReceipt",
+            "eth_getTransactionReceipt"
+        ]
+    );
+}
+
+#[test]
+fn http_settlement_and_evm_verifier_map_errors_without_settling() {
+    use arkhe_chain::{EvmStaticCallGroth16Verifier, HttpSettlementRpc, SettlementBridgeConfig};
+    use serde_json::json;
+    use std::time::Duration;
+
+    let node = common::node();
+    node.ingest(common::transfer(0, GENESIS_ACCOUNT, "bob", 7))
+        .unwrap();
+    node.propose_and_seal_block(TS).unwrap();
+    let header = node.header_at(1).unwrap();
+    let bound = valid_phase0_proof(header.block_number, &header.state_root, &header.parent_hash);
+    let bridge = ValidityBridge {
+        evm_bridge_address: Some([0x11; 20]),
+    };
+
+    // 1. Reverted receipt -> ProofRejected
+    let tx_hash_hex = format!("0x{}", hex::encode([0x55u8; 32]));
+    let (url_revert, _, h_revert) = spawn_scripted_jsonrpc_server(vec![
+        (
+            "200 OK",
+            json!({"jsonrpc": "2.0", "id": 1, "result": format!("0x{:0>64}", "1")}).to_string(),
+            Duration::ZERO,
+        ),
+        (
+            "200 OK",
+            json!({"jsonrpc": "2.0", "id": 1, "result": tx_hash_hex}).to_string(),
+            Duration::ZERO,
+        ),
+        (
+            "200 OK",
+            json!({"jsonrpc": "2.0", "id": 2, "result": {"status": "0x0", "transactionHash": tx_hash_hex}}).to_string(),
+            Duration::ZERO,
+        ),
+    ]);
+    let cfg_revert = SettlementBridgeConfig::new([0x11; 20], [0x22; 20], &url_revert)
+        .with_poll_interval(Duration::from_millis(5))
+        .with_max_poll_attempts(2);
+    assert_eq!(
+        node.relay_settlement(
+            &bound,
+            &bridge,
+            &EvmStaticCallGroth16Verifier::new(&cfg_revert.rpc_url, cfg_revert.verifier_address),
+            &HttpSettlementRpc::new(cfg_revert),
+        )
+        .unwrap_err(),
+        ChainError::ProofRejected
+    );
+    h_revert.join().unwrap();
+
+    // 2. HTTP 401 -> RpcAuth
+    let (url_auth, _, h_auth) = spawn_scripted_jsonrpc_server(vec![(
+        "401 Unauthorized",
+        r#"{"error":"unauthorized"}"#.to_string(),
+        Duration::ZERO,
+    )]);
+    let cfg_auth = SettlementBridgeConfig::new([0x11; 20], [0x22; 20], &url_auth);
+    assert_eq!(
+        node.relay_settlement(
+            &bound,
+            &bridge,
+            &EvmStaticCallGroth16Verifier::new(&cfg_auth.rpc_url, cfg_auth.verifier_address),
+            &HttpSettlementRpc::new(cfg_auth),
+        )
+        .unwrap_err(),
+        ChainError::RpcAuth
+    );
+    h_auth.join().unwrap();
+
+    // 3. Receipt poll exhaustion -> RpcTimeout
+    let (url_timeout, _, h_timeout) = spawn_scripted_jsonrpc_server(vec![
+        (
+            "200 OK",
+            json!({"jsonrpc": "2.0", "id": 1, "result": format!("0x{:0>64}", "1")}).to_string(),
+            Duration::ZERO,
+        ),
+        (
+            "200 OK",
+            json!({"jsonrpc": "2.0", "id": 1, "result": tx_hash_hex}).to_string(),
+            Duration::ZERO,
+        ),
+        (
+            "200 OK",
+            json!({"jsonrpc": "2.0", "id": 2, "result": null}).to_string(),
+            Duration::ZERO,
+        ),
+    ]);
+    let cfg_timeout = SettlementBridgeConfig::new([0x11; 20], [0x22; 20], &url_timeout)
+        .with_poll_interval(Duration::from_millis(5))
+        .with_max_poll_attempts(1);
+    assert_eq!(
+        node.relay_settlement(
+            &bound,
+            &bridge,
+            &EvmStaticCallGroth16Verifier::new(&cfg_timeout.rpc_url, cfg_timeout.verifier_address),
+            &HttpSettlementRpc::new(cfg_timeout),
+        )
+        .unwrap_err(),
+        ChainError::RpcTimeout
+    );
+    h_timeout.join().unwrap();
+
+    // 4. Zero tx hash -> RpcUnavailable
+    let zero_hash_hex = format!("0x{}", hex::encode([0u8; 32]));
+    let (url_zero, _, h_zero) = spawn_scripted_jsonrpc_server(vec![
+        (
+            "200 OK",
+            json!({"jsonrpc": "2.0", "id": 1, "result": format!("0x{:0>64}", "1")}).to_string(),
+            Duration::ZERO,
+        ),
+        (
+            "200 OK",
+            json!({"jsonrpc": "2.0", "id": 1, "result": zero_hash_hex}).to_string(),
+            Duration::ZERO,
+        ),
+    ]);
+    let cfg_zero = SettlementBridgeConfig::new([0x11; 20], [0x22; 20], &url_zero);
+    assert_eq!(
+        node.relay_settlement(
+            &bound,
+            &bridge,
+            &EvmStaticCallGroth16Verifier::new(&cfg_zero.rpc_url, cfg_zero.verifier_address),
+            &HttpSettlementRpc::new(cfg_zero),
+        )
+        .unwrap_err(),
+        ChainError::RpcUnavailable
+    );
+    h_zero.join().unwrap();
+
+    let hold = node
+        .settlement_contingency()
+        .unwrap()
+        .expect("unsettled hold");
+    assert!(!hold.settled);
+    assert!(hold.receipt.is_none());
+}

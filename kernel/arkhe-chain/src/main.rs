@@ -301,6 +301,7 @@ fn parse_args(
             txs,
             seal_at: time,
             announce,
+            settlement_bridge: None,
         },
         inbox,
     ))
