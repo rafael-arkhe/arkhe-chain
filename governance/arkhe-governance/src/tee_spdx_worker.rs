@@ -268,8 +268,11 @@ impl ConfigfsTsmTdxQuoteProvider {
 /// hardware attestation is unavailable or returns an empty/invalid quote.
 #[derive(Debug, Clone)]
 pub struct LinuxTdxQuoteProvider {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     tsm_report_dir: PathBuf,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     tdx_guest_device: PathBuf,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     collateral: Option<TeeSpdxCollateral>,
 }
 
