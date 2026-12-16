@@ -11,11 +11,13 @@ default = []
 dev-insecure-anchors = []
 # Feature opcional para ancoragem EVM on-chain em WormGraphCheckpointAnchor.sol.
 evm-anchor = ["dep:reqwest", "dep:sha3"]
+# Feature opcional para auditoria de frames assinados do MCU de segurança (CG-6).
+mcu-audit = ["dep:arkhe-safety-core", "dep:arkhe-safety-mcu"]
 
 [dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core" }
-arkhe-safety-core = { path = "../../kernel/arkhe-safety-core" }
-arkhe-safety-mcu = { path = "../../firmware/arkhe-safety-mcu" }
+arkhe-safety-core = { path = "../../kernel/arkhe-safety-core", optional = true }
+arkhe-safety-mcu = { path = "../../firmware/arkhe-safety-mcu", optional = true }
 arkhe-mmr.workspace = true
 blake3.workspace = true
 async-trait.workspace = true
