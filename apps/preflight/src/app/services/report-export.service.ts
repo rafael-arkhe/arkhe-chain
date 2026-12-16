@@ -3,38 +3,86 @@ import {PreflightVerificationReport} from '../models/arkhe.types';
 
 export type ReportExportFormat = 'json' | 'csv';
 
+const CSV_HEADERS = [
+  'timestamp',
+  'mode',
+  'trust_policy',
+  'overall_status',
+  'is_release_grade',
+  'content_hash',
+  'tx_signature',
+  'check_id',
+  'check_name',
+  'result',
+  'severity',
+  'category',
+  'detail',
+] as const;
+
+const FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
+const RFC4180_SPECIAL_RE = /[",\r\n]/;
+
 @Injectable({providedIn: 'root'})
 export class ReportExportService {
   escapeCsvCell(value: unknown): string {
-    void value;
-    throw new Error('ReportExportService.escapeCsvCell ainda não implementado.');
+    let text = value === null || value === undefined ? '' : String(value);
+    if (FORMULA_PREFIX_RE.test(text)) {
+      text = `'${text}`;
+    }
+    if (RFC4180_SPECIAL_RE.test(text)) {
+      return `"${text.replace(/"/g, '""')}"`;
+    }
+    return text;
   }
 
   serializeJson(report: PreflightVerificationReport): string {
-    void report;
-    throw new Error('ReportExportService.serializeJson ainda não implementado.');
+    return JSON.stringify(report, null, 2);
   }
 
   serializeCsv(report: PreflightVerificationReport): string {
-    void report;
-    throw new Error('ReportExportService.serializeCsv ainda não implementado.');
+    const lines: string[] = [CSV_HEADERS.join(',')];
+    for (const check of report.checks) {
+      const row = [
+        report.timestamp,
+        report.mode,
+        report.trustPolicy,
+        report.overallStatus,
+        report.isReleaseGrade,
+        report.contentHash ?? '',
+        report.txSignature ?? '',
+        check.id,
+        check.name,
+        check.result,
+        check.severity,
+        check.category ?? '',
+        check.detail,
+      ].map(cell => this.escapeCsvCell(cell));
+      lines.push(row.join(','));
+    }
+    return lines.join('\r\n');
   }
 
   createJsonBlob(report: PreflightVerificationReport): Blob {
-    void report;
-    throw new Error('ReportExportService.createJsonBlob ainda não implementado.');
+    return new Blob([this.serializeJson(report)], {
+      type: 'application/json;charset=utf-8',
+    });
   }
 
   createCsvBlob(report: PreflightVerificationReport): Blob {
-    void report;
-    throw new Error('ReportExportService.createCsvBlob ainda não implementado.');
+    return new Blob([this.serializeCsv(report)], {
+      type: 'text/csv;charset=utf-8',
+    });
   }
 
   buildFileName(format: ReportExportFormat, ledgerTitle: string, appVersion: string): string {
-    void format;
-    void ledgerTitle;
-    void appVersion;
-    throw new Error('ReportExportService.buildFileName ainda não implementado.');
+    const slug =
+      ledgerTitle
+        .slice(0, 20)
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '') || 'ledger';
+    const cleanVersion = appVersion.replace(/[^a-zA-Z0-9._-]/g, '');
+    return `arkhe_preflight_report_${slug}_v${cleanVersion}.${format}`;
   }
 
   downloadReport(
@@ -42,9 +90,14 @@ export class ReportExportService {
     format: ReportExportFormat,
     fileName: string,
   ): void {
-    void report;
-    void format;
-    void fileName;
-    throw new Error('ReportExportService.downloadReport ainda não implementado.');
+    const blob = format === 'json' ? this.createJsonBlob(report) : this.createCsvBlob(report);
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.setAttribute('href', url);
+    anchor.setAttribute('download', fileName);
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    URL.revokeObjectURL(url);
   }
 }

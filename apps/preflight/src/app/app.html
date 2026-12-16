@@ -117,7 +117,9 @@
                     [audioAIsLocalUpload]="audioAIsLocalUpload()" [audioBIsLocalUpload]="audioBIsLocalUpload()"
                     (intakeFilesSelected)="handleIntakeFiles($event)" (unsupportedIntakeFiles)="handleUnsupportedIntakeFiles($event)"
                     (downloadPythonScript)="downloadPythonScript()"
-                    (copyCli)="copyCliText()" (downloadLedger)="downloadLedgerJson()" (selectScenario)="selectScenario($event)"
+                    (copyCli)="copyCliText()" (downloadLedger)="downloadLedgerJson()"
+                    (exportReportJson)="exportVerificationReport('json')" (exportReportCsv)="exportVerificationReport('csv')"
+                    (selectScenario)="selectScenario($event)"
                     (toggleArtifactTrustPolicy)="toggleArtifactTrustPolicy()" (openAudioTab)="setTab('audio')"
                     (playAudio)="playAudio($event)" (tamperAudio)="tamperAudio($event)" (restoreAudio)="setAudioToMatchTarget($event)"
                     (landingFilesDropped)="handleLandingFiles($event)" (dismissDropzoneError)="dismissDropzoneError()"
@@ -130,6 +132,7 @@
                     [audioAComputedSha]="audioAComputedSha()" [audioBComputedSha]="audioBComputedSha()"
                     [audioASizeKb]="audioASizeKb()" [audioBSizeKb]="audioBSizeKb()"
                     [audioAWaveformPoints]="audioAWaveformPoints()" [audioBWaveformPoints]="audioBWaveformPoints()"
+                    [audioMetrics]="audioMetrics()"
                     (playAudio)="playAudio($event)" (downloadWav)="downloadWav($event)"
                     (audioFileSelected)="handleAudioFileUpload($event.target, $event.event)"
                     (audioFilesDropped)="handleAudioFilesDrop($event.target, $event.files)"
@@ -142,7 +145,8 @@
                     [selectedCheck]="selectedCheck()" [appVersion]="appVersion()" [releaseDate]="releaseDate()"
                     (matrixFilterChange)="matrixFilter.set($event)" (matrixSearchQueryChange)="matrixSearchQuery.set($event)"
                     (openCheck)="openCheckModal($event)" (closeCheck)="closeCheckModal()"
-                    (downloadPythonScript)="downloadPythonScript()" />
+                    (downloadPythonScript)="downloadPythonScript()"
+                    (exportReportJson)="exportVerificationReport('json')" (exportReportCsv)="exportVerificationReport('csv')" />
                 }
               }
             </div>
