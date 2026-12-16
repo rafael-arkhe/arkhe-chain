@@ -350,6 +350,8 @@ async fn postgres_concurrent_enqueue_and_work_status_e2e() {
         policy,
         token: "0123456789abcdef0123456789abcdef".into(),
         actor: "agent-prod".into(),
+        delegation_key: None,
+        allow_static_dev_token: true,
         retention: RetentionPolicy::default(),
         dispatch: Some(Arc::new(LiveDispatchPipeline::async_daemon(
             tenant.clone(),

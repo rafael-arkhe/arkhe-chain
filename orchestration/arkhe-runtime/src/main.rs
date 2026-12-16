@@ -10,6 +10,7 @@ use arkhe_runtime::{
         PgBrokerDispatchEnqueue,
     },
     exec_dispatch::ExecAdapterCapabilityExecutor,
+    federation::{FederationConfig, FederationCoordinator},
     lean_bridge::ConstitutionalLeanVerifier,
     pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
     policy::{load_capability_gate_from_env, load_runtime_policy_from_env},
@@ -215,19 +216,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(vk) = telemetry_verifying_key {
         gate = gate.with_telemetry_verifying_key(vk);
     }
+    let allow_static_dev_token = matches!(
+        env::var("ARKHE_ALLOW_STATIC_DEV_TOKEN")
+            .ok()
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1") | Some("true")
+    );
+    let delegation_key = env::var("ARKHE_RUNTIME_DELEGATION_KEY")
+        .ok()
+        .map(|v| v.trim().as_bytes().to_vec())
+        .filter(|b| !b.is_empty());
+    let federation = FederationConfig::from_env(&tenant_id)
+        .map_err(std::io::Error::other)?
+        .map(|cfg| Arc::new(FederationCoordinator::new(cfg)));
+    if federation.is_some() {
+        tracing::info!(
+            tenant = %tenant_id,
+            "mTLS gRPC federation coordinator initialized fail-closed from environment"
+        );
+    }
     let state = Arc::new(LiveState {
         runtime: Runtime { gate },
         store,
         policy,
         token,
         actor,
+        delegation_key,
+        allow_static_dev_token,
         retention: retention_policy,
         dispatch: Some(dispatch_pipeline),
         cognition_bridge: Some(cognition_bridge),
         formal_verifier: Some(formal_verifier),
         telemetry_verifying_key,
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
-        federation: None,
+        federation,
     });
     let app = build_router(state).merge(control_plane_routes);
 

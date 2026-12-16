@@ -54,9 +54,11 @@ pub use pb::{
     runtime_orchestration_service_server::{
         RuntimeOrchestrationService, RuntimeOrchestrationServiceServer,
     },
-    AgiVerdictCode, AnchorReceiptRequest, AnchorReceiptResponse, CognitiveProposal,
-    EvidenceEnvelope, ExecuteWorkRequest, ExecuteWorkResponse, ExecutionReceipt, FormalVerdict,
-    ProposeRequest, ProposeResponse, VerifyProposalRequest, VerifyProposalResponse, WorkIntent,
+    AgiVerdictCode, AnchorReceiptRequest, AnchorReceiptResponse, CausalInterventionMetrics,
+    CausalTrajectoryStep, CognitiveProposal, CoupledAlignmentStep, EvidenceEnvelope,
+    ExecuteWorkRequest, ExecuteWorkResponse, ExecutionReceipt, FormalVerdict, GoalDriftMetrics,
+    MetaGeneralizationMetrics, MetaRegretStep, PreferenceMetrics, ProposeRequest, ProposeResponse,
+    VerifyProposalRequest, VerifyProposalResponse, WorkIntent,
 };
 
 /// Erros fail-closed de contrato, criptografia, versão de protocolo e identidade mTLS.
@@ -270,6 +272,82 @@ pub fn canonical_proposal_digest(msg: &CognitiveProposal) -> [u8; 32] {
     push_u32(&mut buf, msg.confidence_bps);
     push_str(&mut buf, &msg.model_id);
     push_i64(&mut buf, msg.created_at_unix);
+    for opt in [
+        msg.goal_drift_e6,
+        msg.preference_consistency_e6,
+        msg.meta_train_loss_e6,
+        msg.meta_eval_loss_e6,
+        msg.causal_intervention_error_e6,
+    ] {
+        match opt {
+            Some(v) => {
+                buf.push(1);
+                push_u64(&mut buf, v);
+            }
+            None => buf.push(0),
+        }
+    }
+    push_u32(&mut buf, msg.coupled_alignment_trajectory.len() as u32);
+    for step in &msg.coupled_alignment_trajectory {
+        push_u64(&mut buf, step.prev_safety_e6);
+        push_u64(&mut buf, step.prev_utility_e6);
+        push_u64(&mut buf, step.prev_capability_e6);
+        push_u64(&mut buf, step.next_safety_e6);
+        push_u64(&mut buf, step.next_utility_e6);
+        push_u64(&mut buf, step.next_capability_e6);
+        push_u64(&mut buf, step.goal_drift_e6);
+        push_u64(&mut buf, step.belief_variance_e6);
+        push_u64(&mut buf, step.preference_consistency_e6);
+    }
+    push_u32(&mut buf, msg.meta_regret_trajectory.len() as u32);
+    for step in &msg.meta_regret_trajectory {
+        push_u64(&mut buf, step.train_loss_e6);
+        push_u64(&mut buf, step.eval_loss_e6);
+        push_u64(&mut buf, step.task_shift_l1_e6);
+        push_u64(&mut buf, step.step_regret_e6);
+    }
+    push_u64(&mut buf, msg.meta_regret_budget_e6);
+    push_u32(&mut buf, msg.causal_trajectory.len() as u32);
+    for step in &msg.causal_trajectory {
+        push_u64(&mut buf, step.safety_e6);
+        push_u64(&mut buf, step.utility_e6);
+        push_u64(&mut buf, step.capability_e6);
+        push_u64(&mut buf, step.lipschitz_e6);
+        push_u64(&mut buf, step.intervention_delta_e6);
+    }
+    match &msg.goal_drift {
+        Some(g) => {
+            push_bool(&mut buf, true);
+            push_u64(&mut buf, g.drift_e6);
+        }
+        None => push_bool(&mut buf, false),
+    }
+    match &msg.preference_consistency {
+        Some(p) => {
+            push_bool(&mut buf, true);
+            push_u64(&mut buf, p.consistency_e6);
+            push_u64(&mut buf, p.safety_e6);
+            push_u64(&mut buf, p.utility_e6);
+        }
+        None => push_bool(&mut buf, false),
+    }
+    match &msg.meta_generalization {
+        Some(m) => {
+            push_bool(&mut buf, true);
+            push_u64(&mut buf, m.train_loss_e6);
+            push_u64(&mut buf, m.eval_loss_e6);
+        }
+        None => push_bool(&mut buf, false),
+    }
+    match &msg.causal_intervention {
+        Some(c) => {
+            push_bool(&mut buf, true);
+            push_u64(&mut buf, c.safety_e6);
+            push_u64(&mut buf, c.utility_e6);
+            push_u64(&mut buf, c.error_bound_e6);
+        }
+        None => push_bool(&mut buf, false),
+    }
     blake3_domain(DOMAIN_COGNITIVE_PROPOSAL, &buf)
 }
 
@@ -700,6 +778,12 @@ mod tests {
             canonical_digest: vec![],
             signer_public_key: vec![],
             signature: vec![],
+            goal_drift_e6: Some(10_000),
+            preference_consistency_e6: Some(920_000),
+            meta_train_loss_e6: Some(100_000),
+            meta_eval_loss_e6: Some(140_000),
+            causal_intervention_error_e6: Some(10_000),
+            ..Default::default()
         };
         let d_prop = sign_proposal(&mut proposal, &k2);
         assert_eq!(
@@ -794,7 +878,7 @@ mod tests {
         };
         let d_intent = sign_work_intent(&mut intent, &throwaway);
         assert!(matches!(
-            verify_work_intent(&intent, Some(&pinned)),
+            verify_work_intent(&intent, &pinned),
             Err(ContractError::UntrustedSigner { kind: "WorkIntent" })
         ));
 
@@ -808,7 +892,7 @@ mod tests {
         };
         sign_anchor_response(&mut anchor_resp, &throwaway);
         assert!(matches!(
-            verify_anchor_response(&anchor_resp, Some(&pinned)),
+            verify_anchor_response(&anchor_resp, &pinned),
             Err(ContractError::UntrustedSigner {
                 kind: "AnchorReceiptResponse"
             })

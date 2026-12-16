@@ -418,6 +418,8 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         policy: policy_binding.clone(),
         token: token.clone(),
         actor: "local-operator".into(),
+        delegation_key: None,
+        allow_static_dev_token: true,
         retention: RetentionPolicy::default(),
         dispatch: Some(Arc::new(LiveDispatchPipeline::legacy_sync(
             Arc::new(journal),
