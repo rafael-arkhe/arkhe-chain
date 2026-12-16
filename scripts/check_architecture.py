@@ -657,11 +657,17 @@ def main():
             for token in mmr["forbid_local"]:
                 check(token not in text, "SQL redefined the MMR profile: " + token + " in " + name)
     scaffold = architecture["health_scaffold"]
-    scaffold_text = (ROOT / scaffold["file"]).read_text(encoding="utf-8")
-    for token in scaffold["requires"]:
-        check(token in scaffold_text, "health scaffold lost " + token)
-    for token in scaffold["forbids"]:
-        check(token not in scaffold_text, "health scaffold gained authorization: " + token)
+    if scaffold.get("removed"):
+        check(
+            not (ROOT / scaffold["file"]).exists(),
+            "removed health scaffold reappeared: " + scaffold["file"],
+        )
+    else:
+        scaffold_text = (ROOT / scaffold["file"]).read_text(encoding="utf-8")
+        for token in scaffold["requires"]:
+            check(token in scaffold_text, "health scaffold lost " + token)
+        for token in scaffold["forbids"]:
+            check(token not in scaffold_text, "health scaffold gained authorization: " + token)
     identity = architecture["work_identity"]
     check(
         identity["canonical_marker"] in (ROOT / identity["canonical"]).read_text(encoding="utf-8"),

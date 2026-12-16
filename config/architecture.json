@@ -94,7 +94,6 @@
   "node_packages": [
     "apps/preflight",
     "apps/melodic-lab",
-    "integrations/mcp-server",
     "integrations/verify-mcp",
     "integrations/near-agent-market",
     "apps/chladni-dashboard",
@@ -237,14 +236,6 @@
       "layer": "control-lab",
       "status": "test-harness",
       "authority": false
-    },
-    {
-      "id": "agi-mcp",
-      "path": "integrations/mcp-server",
-      "layer": "integration",
-      "status": "health-scaffold",
-      "authority": false,
-      "port": 8787
     },
     {
       "id": "verify-mcp",
@@ -783,14 +774,9 @@
   },
   "health_scaffold": {
     "file": "integrations/mcp-server/src/index.js",
-    "requires": [
-      "authority: \"none\"",
-      "createHealthServer"
-    ],
-    "forbids": [
-      "decide_event",
-      "AuthorizationDecision"
-    ]
+    "removed": true,
+    "requires": [],
+    "forbids": []
   },
   "work_identity": {
     "types": {
