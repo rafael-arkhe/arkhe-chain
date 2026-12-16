@@ -1,0 +1,44 @@
+name: Setup Arkhe Python Environment
+description: Configura Python 3.12, Rust com sccache, instala uv e sincroniza o workspace unificado com uv sync --frozen (incluindo arkhe-native).
+
+inputs:
+  python-version:
+    description: Versão do Python a ser configurada no runner.
+    required: false
+    default: "3.12"
+  rust-toolchain:
+    description: Versão da toolchain Rust a ser configurada via setup-rust-ci.
+    required: false
+    default: "1.100.1"
+  rust-components:
+    description: Componentes adicionais da toolchain Rust (ex. rustfmt, clippy).
+    required: false
+    default: "rustfmt, clippy"
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Rust CI (${{ inputs.rust-toolchain }} + rust-cache + sccache)
+      uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
+      with:
+        toolchain: ${{ inputs.rust-toolchain }}
+        components: ${{ inputs.rust-components }}
+        enable-sccache: "true"
+
+    - name: Setup Python (${{ inputs.python-version }})
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install uv
+      shell: bash
+      run: |
+        set -euo pipefail
+        python -m pip install --no-cache-dir "uv>=0.6,<1.0"
+
+    - name: Sync unified uv workspace and build arkhe-native
+      shell: bash
+      run: |
+        set -euo pipefail
+        uv sync --frozen
+        echo "UV_FROZEN=1" >> "${GITHUB_ENV}"
