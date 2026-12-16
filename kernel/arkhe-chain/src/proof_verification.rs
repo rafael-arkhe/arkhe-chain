@@ -571,16 +571,18 @@ mod tests {
         );
     }
 
-    fn spawn_mock_rpc(
-        status_line: &'static str,
-        response_body: String,
-        delay: Duration,
-    ) -> (
+    type MockRpcServer = (
         String,
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
         std::sync::Arc<std::sync::Mutex<Option<String>>>,
         std::thread::JoinHandle<()>,
-    ) {
+    );
+
+    fn spawn_mock_rpc(
+        status_line: &'static str,
+        response_body: String,
+        delay: Duration,
+    ) -> MockRpcServer {
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::sync::atomic::{AtomicUsize, Ordering};

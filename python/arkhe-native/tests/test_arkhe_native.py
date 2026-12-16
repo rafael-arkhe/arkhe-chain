@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 
 import arkhe_native
@@ -222,3 +223,7 @@ def test_metacognition_gate_mg1_to_mg7():
 
 def test_arkhe_validators_importable_without_sys_path_hacks():
     assert hasattr(agi_validators, "__name__")
+
+
+def test_arkhe_validators_omits_duplicate_melodic_pipeline():
+    assert importlib.util.find_spec("arkhe_validators.arkhe_melodic_pipeline") is None
