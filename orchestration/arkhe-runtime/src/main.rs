@@ -215,6 +215,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(vk) = telemetry_verifying_key {
         gate = gate.with_telemetry_verifying_key(vk);
     }
+    let federation = arkhe_runtime::federation::FederationConfig::from_env(&tenant_id)
+        .map_err(std::io::Error::other)?
+        .map(|cfg| Arc::new(arkhe_runtime::federation::FederationCoordinator::new(cfg)));
+    if federation.is_some() {
+        tracing::info!(
+            tenant_id = %tenant_id,
+            "mTLS gRPC federation coordinator enabled via FederationConfig::from_env"
+        );
+    }
     let state = Arc::new(LiveState {
         runtime: Runtime { gate },
         store,
@@ -227,8 +236,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         formal_verifier: Some(formal_verifier),
         telemetry_verifying_key,
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
-        federation: None,
+        federation,
     });
+    let grpc_state = Arc::clone(&state);
+    let grpc_tenant_id = tenant_id.clone();
     let app = build_router(state).merge(control_plane_routes);
 
     let app = match build_ap2_role_router_from_env(&api_token_for_mount)
@@ -308,6 +319,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8788".into()),
     )
     .await?;
+    let inbound_grpc_config = arkhe_runtime::grpc_server::InboundGrpcConfig::from_env()
+        .map_err(std::io::Error::other)?;
+    let (grpc_shutdown_tx, mut grpc_shutdown_rx) = tokio::sync::watch::channel(false);
+    let grpc_handle = if let Some(grpc_cfg) = inbound_grpc_config {
+        let listen = grpc_cfg.listen_addr;
+        let backend = Arc::new(arkhe_runtime::grpc_server::LiveStateGrpcBackend::new(
+            grpc_state,
+            grpc_tenant_id,
+        ));
+        tracing::info!(
+            listen = %listen,
+            service = "arkhe-runtime-grpc",
+            "Arkhe runtime inbound mTLS gRPC server listening"
+        );
+        Some(tokio::spawn(async move {
+            let shutdown = async move {
+                let _ = grpc_shutdown_rx.changed().await;
+            };
+            if let Err(err) =
+                arkhe_runtime::grpc_server::serve_inbound_mtls(grpc_cfg, backend, shutdown).await
+            {
+                tracing::error!(error = %err, "inbound mTLS gRPC server exited with error");
+            }
+        }))
+    } else {
+        None
+    };
+
     tracing::info!(
         listen = %listener.local_addr()?,
         service = "arkhe-runtime",
@@ -316,6 +355,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let serve_res = axum::serve(listener, app)
         .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
         .await;
+    let _ = grpc_shutdown_tx.send(true);
+    if let Some(handle) = grpc_handle {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+    }
     shutdown_mounted_gateways(
         #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
         mirror_worker,
