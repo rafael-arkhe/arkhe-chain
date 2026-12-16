@@ -548,7 +548,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ChainError> 
     // Own and clean up only the temporary path created by this call. An
     // existing path is refused, including a stale file or a symbolic link.
     let temporary = match tempfile::TempPath::try_from_path(&tmp) {
-        Ok(temp) => temp,
+        Ok(temporary) => temporary,
         Err(_) => {
             drop(file);
             let _ = std::fs::remove_file(&tmp);

@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { appendEvent, db, transaction } from './store.mjs';
 
-const ALLOWED_SCOPES = new Set(['verify:read', 'billing:read', 'keys:manage']);
+const ALLOWED_SCOPES = new Set(['verify:read', 'billing:read', 'billing:manage', 'keys:manage']);
 const DEFAULT_GRACE_SECONDS = 900;
 const MAX_GRACE_SECONDS = 86400;
 
