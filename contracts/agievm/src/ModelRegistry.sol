@@ -45,6 +45,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     error Uni7BridgeAlreadyBound();
     error ModelAlreadyRegistered(bytes32 modelId);
     error ModelNotRegistered(bytes32 modelId);
+    error ModelProofSchemeAlreadyBound(bytes32 modelId);
     error InvalidProofScheme();
     error InvalidProofSchemeId();
     error ProofSchemeAlreadyRegistered(bytes32 schemeId);
@@ -523,6 +524,45 @@ contract ModelRegistry is IModelVersionPromotionTarget {
             record.registered = true;
             _versionHistoryByNameHash[nameHash].push(modelVersion);
             emit ModelVersionRegistered(modelId, modelName, modelVersion, modelAddress);
+        }
+    }
+
+    /// @notice Registra uma versão exata `(modelName, modelVersion)` no bootstrap vinculada imutavelmente a um `proofSchemeId` ativo, sem promovê-la.
+    function registerModelVersionWithScheme(
+        string calldata modelName,
+        string calldata modelVersion,
+        address modelAddress,
+        bytes32 proofSchemeId
+    ) external returns (bytes32 modelId) {
+        if (msg.sender != deployer || gateAdapter != address(0)) revert Unauthorized();
+        if (bytes(modelName).length == 0) revert EmptyModelName();
+        if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
+        if (modelAddress == address(0)) revert ZeroModelAddress();
+        if (proofSchemeId == bytes32(0)) revert InvalidProofSchemeId();
+        (bool active,,) = evaluateProofScheme(proofSchemeId);
+        if (!active) revert ProofSchemeNotActive(proofSchemeId);
+
+        modelId = computeModelId(modelName, modelVersion);
+        if (_models[modelId] == address(0)) {
+            _registerAppendOnly(modelId, modelAddress, proofSchemeId);
+        } else if (_modelProofSchemes[modelId] == bytes32(0)) {
+            _modelProofSchemes[modelId] = proofSchemeId;
+            emit ModelProofSchemeBound(modelId, proofSchemeId);
+        } else if (_modelProofSchemes[modelId] != proofSchemeId) {
+            revert ModelProofSchemeAlreadyBound(modelId);
+        }
+
+        bytes32 nameHash = keccak256(bytes(modelName));
+        VersionRecord storage record = _versionRecords[modelId];
+        if (!record.registered) {
+            record.modelName = modelName;
+            record.modelVersion = modelVersion;
+            record.proofSchemeId = proofSchemeId;
+            record.registered = true;
+            _versionHistoryByNameHash[nameHash].push(modelVersion);
+            emit ModelVersionRegistered(modelId, modelName, modelVersion, _models[modelId]);
+        } else if (record.proofSchemeId == bytes32(0)) {
+            record.proofSchemeId = proofSchemeId;
         }
     }
 
