@@ -90,34 +90,34 @@ export interface PreflightCheckPill {
       <!-- SHA-256 Hash Chain Summary -->
       <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs font-mono">
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
-          <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">
-            {{ report().similarity.melodic.a.midi_sha256 ? 'SHA-256 DO MIDI ALVO A' : 'SHA-256 DO ÁUDIO ALVO A' }}
-          </span>
-          <span
-            class="break-all select-all"
-            [class]="report().similarity.melodic.a.midi_sha256 ? 'text-emerald-300' : 'text-slate-300'"
-          >
-            {{ report().similarity.melodic.a.midi_sha256 || report().target_a.sha256 || 'Não medido' }}
+          <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">SHA-256 DO ÁUDIO ALVO A</span>
+          <span class="text-slate-300 break-all select-all">
+            {{ report().target_a.sha256 || 'Não medido' }}
           </span>
         </div>
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
-          <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">
-            {{ report().similarity.melodic.b.midi_sha256 ? 'SHA-256 DO MIDI ALVO B' : 'SHA-256 DO ÁUDIO ALVO B' }}
-          </span>
-          <span
-            class="break-all select-all"
-            [class]="report().similarity.melodic.b.midi_sha256 ? 'text-emerald-300' : 'text-slate-300'"
-          >
-            {{ report().similarity.melodic.b.midi_sha256 || report().target_b.sha256 || 'Não medido' }}
+          <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">SHA-256 DO ÁUDIO ALVO B</span>
+          <span class="text-slate-300 break-all select-all">
+            {{ report().target_b.sha256 || 'Não medido' }}
           </span>
         </div>
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
           <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">SHA-256 DO MIDI ALVO A</span>
-          <span class="text-slate-300 break-all select-all">{{ report().similarity.melodic.a.midi_sha256 || 'Não medido' }}</span>
+          <span
+            class="break-all select-all"
+            [class]="report().similarity.melodic.a.midi_sha256 ? 'text-emerald-300' : 'text-slate-300'"
+          >
+            {{ report().similarity.melodic.a.midi_sha256 || 'Não medido' }}
+          </span>
         </div>
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
           <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">SHA-256 DO MIDI ALVO B</span>
-          <span class="text-slate-300 break-all select-all">{{ report().similarity.melodic.b.midi_sha256 || 'Não medido' }}</span>
+          <span
+            class="break-all select-all"
+            [class]="report().similarity.melodic.b.midi_sha256 ? 'text-emerald-300' : 'text-slate-300'"
+          >
+            {{ report().similarity.melodic.b.midi_sha256 || 'Não medido' }}
+          </span>
         </div>
         <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
           <span class="text-[color:var(--arkhe-dark-text-muted)] text-[10px] block">SHA-256 DO SCRIPT (arkhe_melodic_pipeline.py v11)</span>
@@ -224,9 +224,7 @@ export interface PreflightCheckPill {
               VERIFICAÇÃO EXTERNA NÃO EXECUTADA
             </span>
           </div>
-          <pre class="p-2.5 rounded-lg bg-slate-900 border border-slate-800/80 text-[11px] text-slate-200 overflow-x-auto select-all">python3 preflight_check.py arkhe_report.json \
-  --audio-a "data/{{ sanitizeForFilename(report().target_a.title) }}_{{ report().target_a.year }}.wav" \
-  --audio-b "data/{{ sanitizeForFilename(report().target_b.title) }}_{{ report().target_b.year }}.wav"</pre>
+          <pre class="p-2.5 rounded-lg bg-slate-900 border border-slate-800/80 text-[11px] text-slate-200 overflow-x-auto select-all">{{ cliPreflightCommand() }}</pre>
           <div class="text-[10px] text-slate-400 flex flex-wrap gap-x-3 gap-y-1 pt-1">
             <span class="text-slate-400">Hash do arquivo: não medido</span>
             <span class="text-slate-400">Hash do relatório: calculado na exportação</span>
@@ -301,8 +299,10 @@ export class ReportExportView {
   }
 
   readonly busy = signal(false);
-  readonly status = signal('');
-  readonly historyError = signal(false);
+  readonly loadingHistory = signal(false);
+  readonly statusState = signal<AsyncStatusState | null>(null);
+  readonly status = computed(() => this.statusState()?.message ?? '');
+  readonly historyError = computed(() => this.statusState()?.tone === 'error');
   private readonly exported = signal<{ report: PipelineReport; hash: string } | null>(null);
   exportHash(): string {
     const exported = this.exported();
@@ -353,7 +353,7 @@ export class ReportExportView {
     return {
       verified: externallyVerified,
       icon,
-      cardBorderClass: externallyVerified ? 'border-emerald-500/40' : 'border-slate-700/80',
+      cardBorderClass: externallyVerified ? 'border-emerald-500/40' : 'border-slate-800',
       titleClass: externallyVerified ? 'text-emerald-300' : 'text-slate-100',
       iconClass: externallyVerified ? 'text-emerald-400' : 'text-amber-400',
       badgeLabel: externallyVerified
@@ -396,12 +396,17 @@ export class ReportExportView {
   async copyJson(): Promise<void> {
     try {
       await navigator.clipboard.writeText(JSON.stringify(await this.exportReport(), null, 2));
-      this.historyError.set(false);
+      this.statusState.set({
+        tone: 'success',
+        message: 'JSON copiado para a área de transferência.',
+      });
       this.copied.set(true);
       setTimeout(() => this.copied.set(false), 2000);
     } catch {
-      this.historyError.set(true);
-      this.status.set('Não foi possível copiar. Use o download.');
+      this.statusState.set({
+        tone: 'error',
+        message: 'Não foi possível copiar. Use o download.',
+      });
     }
   }
 
@@ -417,10 +422,15 @@ export class ReportExportView {
   async downloadJson(): Promise<void> {
     try {
       this.download(await this.exportReport());
-      this.historyError.set(false);
+      this.statusState.set({
+        tone: 'success',
+        message: 'Exportação arkhe_report.json gerada.',
+      });
     } catch {
-      this.historyError.set(true);
-      this.status.set('Não foi possível gerar a exportação.');
+      this.statusState.set({
+        tone: 'error',
+        message: 'Não foi possível gerar a exportação.',
+      });
     }
   }
 
@@ -433,12 +443,27 @@ export class ReportExportView {
     try {
       const response = await fetch('/api/reports');
       if (!response.ok) throw new Error();
-      this.history.set(await response.json());
-      this.historyError.set(false);
-      this.status.set(this.history().length ? 'Histórico atualizado.' : 'Nenhuma análise salva.');
+      const entries = (await response.json()) as { id: string; title: string; generated_at: string }[];
+      this.history.set(entries);
+      if (entries.length > 0) {
+        this.statusState.set({
+          tone: 'success',
+          message: 'Histórico atualizado.',
+        });
+      } else {
+        this.statusState.set({
+          tone: 'empty',
+          message: 'Nenhuma análise salva.',
+        });
+      }
     } catch {
-      this.historyError.set(true);
-      this.status.set('Histórico indisponível. Verifique o servidor.');
+      this.statusState.set({
+        tone: 'error',
+        message: 'Histórico indisponível. Verifique o servidor.',
+        retryable: true,
+      });
+    } finally {
+      this.loadingHistory.set(false);
     }
   }
 
@@ -458,11 +483,15 @@ export class ReportExportView {
       if (!response.ok) throw new Error();
       const saved = (await response.json()) as { id: string };
       await this.loadHistory();
-      this.historyError.set(false);
-      this.status.set('Análise salva. Protocolo: ' + saved.id);
+      this.statusState.set({
+        tone: 'success',
+        message: 'Análise salva. Protocolo: ' + saved.id,
+      });
     } catch {
-      this.historyError.set(true);
-      this.status.set('Não foi possível salvar a análise. Tente novamente.');
+      this.statusState.set({
+        tone: 'error',
+        message: 'Não foi possível salvar a análise. Tente novamente.',
+      });
     } finally {
       this.busy.set(false);
     }
@@ -472,11 +501,16 @@ export class ReportExportView {
     try {
       const response = await fetch('/api/reports/' + encodeURIComponent(id));
       if (!response.ok) throw new Error();
-      this.historyError.set(false);
       this.download(await response.json());
+      this.statusState.set({
+        tone: 'success',
+        message: 'Análise salva recuperada.',
+      });
     } catch {
-      this.historyError.set(true);
-      this.status.set('Não foi possível recuperar a análise salva.');
+      this.statusState.set({
+        tone: 'error',
+        message: 'Não foi possível recuperar a análise salva.',
+      });
     }
   }
 }
