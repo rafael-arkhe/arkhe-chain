@@ -9,6 +9,7 @@ default-run = "arkhe-runtime"
 arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-attestation-daemon = { path = "../arkhe-attestation-daemon" }
 arkhe-runtime-client = { path = "../arkhe-runtime-client" }
+arkhe-http-error.workspace = true
 arkhe-l10n = { path = "../../kernel/arkhe-l10n" }
 arkhe-agi-lean-bridge.workspace = true
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }

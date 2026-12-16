@@ -64,6 +64,22 @@ impl HttpApiError {
         }
     }
 
+    pub fn with_message(
+        status: StatusCode,
+        locale: Locale,
+        code: &'static str,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            status,
+            locale,
+            code,
+            message: message.into(),
+            extra: Map::new(),
+            extra_headers: Vec::new(),
+        }
+    }
+
     pub fn with_decision(mut self, decision: &'static str) -> Self {
         self.extra
             .insert("decision".into(), Value::String(decision.to_string()));
@@ -98,5 +114,56 @@ impl IntoResponse for HttpApiError {
             resp.headers_mut().insert(name, value);
         }
         resp
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+
+    #[test]
+    fn resolve_locale_defaults_to_pt_br_and_negotiates_en_us() {
+        let empty = HeaderMap::new();
+        assert_eq!(resolve_locale(&empty), Locale::PtBr);
+
+        let mut en = HeaderMap::new();
+        en.insert("accept-language", HeaderValue::from_static("en-US"));
+        assert_eq!(resolve_locale(&en), Locale::EnUs);
+    }
+
+    #[tokio::test]
+    async fn into_response_emits_envelope_headers_and_extra_fields() {
+        let resp = HttpApiError::with_message(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Locale::PtBr,
+            "UNSUPPORTED_CLAIM",
+            "Afirmação sem suporte.",
+        )
+        .with_field("entity", Value::String("e1".into()))
+        .with_header("x-test", "ok")
+        .into_response();
+
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            resp.headers()
+                .get(CONTENT_LANGUAGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("pt-BR")
+        );
+        assert_eq!(
+            resp.headers().get(VARY).and_then(|v| v.to_str().ok()),
+            Some("Accept-Language")
+        );
+        assert_eq!(
+            resp.headers().get("x-test").and_then(|v| v.to_str().ok()),
+            Some("ok")
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["code"], "UNSUPPORTED_CLAIM");
+        assert_eq!(json["error"], "Afirmação sem suporte.");
+        assert_eq!(json["message"], "Afirmação sem suporte.");
+        assert_eq!(json["entity"], "e1");
     }
 }

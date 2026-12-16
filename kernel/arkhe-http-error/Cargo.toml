@@ -1,0 +1,15 @@
+[package]
+name = "arkhe-http-error"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Contrato compartilhado HttpApiError com negociação Accept-Language (pt-BR padrão) e cabeçalhos Content-Language e Vary"
+
+[dependencies]
+arkhe-l10n = { path = "../arkhe-l10n" }
+axum.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+http-body-util = "0.1"
+tokio = { workspace = true, features = ["macros", "rt"] }

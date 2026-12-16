@@ -37,7 +37,7 @@ pub mod federation;
 pub mod governed_executor;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_gateway;
-pub mod http_error;
+pub use arkhe_http_error as http_error;
 pub mod http_routes;
 pub mod key_custody;
 pub mod lean_bridge;
