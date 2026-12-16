@@ -4,4 +4,4 @@
 # Instalado via:
 #   python3 -m pip install --no-deps --require-hashes --no-index --find-links <wheelhouse> -r cognition/arkhe-runtime/requirements-agi-n1.lock
 agi-core==0.2.0 \
-    --hash=sha256:599d43bc13bc49101324a53f4b5f4d6d1cf5658d3eafd9c4267239bd37622725
+    --hash=sha256:c2bfc4814a9227efde9b383ea38dd6a05ae83c44ba98bc2351b74e31c1da9bd4
