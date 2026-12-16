@@ -265,7 +265,8 @@ pub struct SimulatedFsoePlcBridge {
 #[cfg(any(test, feature = "sim-test-only"))]
 impl SimulatedFsoePlcBridge {
     pub fn new(plc_auth_key: [u8; 32], now_us: u64) -> Self {
-        let mut joints = [DualChannelJointSample::nominal_qdd(0, 0.0, 0.0, 0.0, 0.0, now_us); DOF_COUNT];
+        let mut joints =
+            [DualChannelJointSample::nominal_qdd(0, 0.0, 0.0, 0.0, 0.0, now_us); DOF_COUNT];
         for (i, slot) in joints.iter_mut().enumerate() {
             *slot = if i < UPPER_DOF_COUNT {
                 DualChannelJointSample::nominal_qdd(i as u8, 8.0, 8.1, 0.05, 0.2, now_us)
@@ -463,10 +464,7 @@ impl std::fmt::Debug for EtherCatPreemptionDriver {
 
 impl EtherCatPreemptionDriver {
     /// Cria um driver de preempção acoplado à ponte FSoE do Safety PLC.
-    pub fn new(
-        fsoe_bridge: Arc<dyn FsoePlcBridge + Send + Sync>,
-        mode: SafeStopMode,
-    ) -> Self {
+    pub fn new(fsoe_bridge: Arc<dyn FsoePlcBridge + Send + Sync>, mode: SafeStopMode) -> Self {
         Self {
             sto_mode: matches!(mode, SafeStopMode::SafeTorqueOff),
             fsoe_bridge,
@@ -589,7 +587,9 @@ impl BarrierSupervisor {
             .map_err(|e| BarrierError::FsoeLinkFault(format!("{e:?}")))?;
         self.safety_layer
             .verify(&frame, now_us)
-            .map_err(|e: SafetyVerifyError| BarrierError::SafetyVerificationFailed(format!("{e:?}")))
+            .map_err(|e: SafetyVerifyError| {
+                BarrierError::SafetyVerificationFailed(format!("{e:?}"))
+            })
     }
 
     /// Referência compartilhada à ponte FSoE do Safety PLC.
@@ -681,7 +681,8 @@ impl BarrierSupervisor {
     ) -> Preemption {
         let target_id_str = target_id.into();
         let target = PreemptionTarget::Custom(target_id_str.clone());
-        let driver = EtherCatPreemptionDriver::with_fsoe_bridge(Arc::clone(&self.fsoe_bridge), mode);
+        let driver =
+            EtherCatPreemptionDriver::with_fsoe_bridge(Arc::clone(&self.fsoe_bridge), mode);
         let outcome = preempt_target(&target, PreemptionPhase::PostDispatch, &driver);
 
         // Revoga imediatamente a concessão ativa ao entrar em preempção.
@@ -752,7 +753,9 @@ mod tests {
 
         // Preemption MUST dispatch FSoE QuickStop (0x0002) and confirm ACK with PLC.
         let _ = supervisor.preempt_in_flight(1, "arm-0", SafeStopMode::QuickStop, "seam_test");
-        let ack = bridge.last_plc_ack().expect("PLC must record QuickStop ACK");
+        let ack = bridge
+            .last_plc_ack()
+            .expect("PLC must record QuickStop ACK");
         assert_eq!(ack.command, FsoeCommand::QuickStop);
         assert_eq!(ack.command.controlword(), 0x0002);
         assert!(ack.confirmed);

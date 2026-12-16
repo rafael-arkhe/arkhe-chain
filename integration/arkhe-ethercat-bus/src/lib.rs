@@ -17,13 +17,13 @@ pub use actuators::{
     ActuatorGroup, ActuatorMap, JointCommand, JointFeedback, JointId, JointLimits, JointSpec,
     SafetyViolation, DOF_COUNT, LOWER_DOF_COUNT, UPPER_DOF_COUNT,
 };
+#[cfg(any(test, feature = "sim-test-only"))]
+pub use barrier::SimulatedFsoePlcBridge;
 pub use barrier::{
     BarrierError, BarrierSupervisor, EtherCatPreemptionDriver, EtherCatPreemptionTransport,
     FailClosedDisconnectedTransport, FailClosedFsoePlcBridge, ReconciliationRecord,
     RedundantRingPreemptionTransport, SafeStopMode, MAX_RECONCILIATION_LOG_CAPACITY,
 };
-#[cfg(any(test, feature = "sim-test-only"))]
-pub use barrier::SimulatedFsoePlcBridge;
 pub use cia402::{Cia402State, OperationMode, RxPdo, TxPdo, RX_PDO_BYTES, TX_PDO_BYTES};
 pub use daemon::{DaemonConfig, DaemonError, EtherCatDaemonHandle, MAX_IPC_COMMANDS_PER_TICK};
 pub use ipc::{

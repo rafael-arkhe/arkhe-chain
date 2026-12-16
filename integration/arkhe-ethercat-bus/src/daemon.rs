@@ -163,7 +163,9 @@ impl RtReply {
                     requires_reconciliation,
                     all_drives_safe,
                     target_id: "ipc-client-preempt".to_string(),
-                    reason: preemption_cause.unwrap_or("preempção solicitada via IPC").to_string(),
+                    reason: preemption_cause
+                        .unwrap_or("preempção solicitada via IPC")
+                        .to_string(),
                 },
             },
             Self::Reconciled => IpcResponse::Reconciled,
@@ -194,6 +196,9 @@ fn safety_mcu_error_static_message(err: &SafetyMcuBusError) -> &'static str {
     }
 }
 
+/// Comandos internos enviados pela thread IPC para o laço RT de 1 kHz.
+/// `StepAction` permanece inline (sem `Box`) para evitar alocação/desalocação no heap na thread RT.
+#[allow(clippy::large_enum_variant)]
 enum ControlCommand {
     Authorize {
         payload: Box<AuthorizationRequest>,
@@ -684,10 +689,12 @@ fn run_rt_loop<T: DaemonTransportOps>(
                 ControlCommand::Heartbeat { reply } => {
                     client_link.mark_active();
                     let _ = bridge.record_client_heartbeat();
-                    let _ = reply.try_send(RtReply::Telemetry(bridge.master().rt_telemetry_state()));
+                    let _ =
+                        reply.try_send(RtReply::Telemetry(bridge.master().rt_telemetry_state()));
                 }
                 ControlCommand::GetSnapshot { reply } => {
-                    let _ = reply.try_send(RtReply::Telemetry(bridge.master().rt_telemetry_state()));
+                    let _ =
+                        reply.try_send(RtReply::Telemetry(bridge.master().rt_telemetry_state()));
                 }
                 ControlCommand::TriggerPreemption { cause, mode, reply } => {
                     let outcome = bridge.master_mut().trigger_barrier_preemption(
