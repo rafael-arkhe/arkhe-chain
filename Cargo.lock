@@ -2141,6 +2141,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-onchain-client"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "arkhe-openclaw"
 version = "0.1.0"
 dependencies = [
@@ -2591,6 +2604,7 @@ dependencies = [
  "arkhe-learning",
  "arkhe-metacognition",
  "arkhe-observability",
+ "arkhe-onchain-client",
  "arkhe-perception",
  "arkhe-rag",
  "arkhe-runtime-client",

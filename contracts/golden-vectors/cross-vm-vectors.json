@@ -1,0 +1,137 @@
+{
+  "schema_version": "arkhe-cross-vm-vectors-v1",
+  "fixed_point_scale": 1000000,
+  "metacognitive_gate": {
+    "domain_tag": "ARKHE_CROSS_VM_GATE_DECISION_V1",
+    "policy": {
+      "max_delta_norm": 5000000,
+      "max_budget_ratio": 800000,
+      "max_forgetting_tolerance": 150000,
+      "max_cumulative_delta_norm": 10000000,
+      "delta_tolerance": 1,
+      "allowed_scopes": [
+        "lifelong_projector.encoder"
+      ]
+    },
+    "vectors": [
+      {
+        "proposal_id": "gv-001",
+        "target_scope": "lifelong_projector.encoder",
+        "delta_norm": 1000000,
+        "recomputed_delta_norm": 1000000,
+        "budget_ratio": 250000,
+        "forgetting_estimate": 50000,
+        "daodao_mandate_active": true,
+        "agents_dao_mandate_active": true,
+        "expected_approved": true,
+        "expected_status": "AUTHORIZED_FOR_INTEGRATION",
+        "expected_decision_digest_sha256": "0x216ac891e5ddf7bff9448f4c5f3fc0b72129b70fab2de17762daaf58e27106a9"
+      },
+      {
+        "proposal_id": "gv-002",
+        "target_scope": "lifelong_projector.encoder",
+        "delta_norm": 1000000,
+        "recomputed_delta_norm": 1000000,
+        "budget_ratio": 250000,
+        "forgetting_estimate": 50000,
+        "daodao_mandate_active": true,
+        "agents_dao_mandate_active": false,
+        "expected_approved": false,
+        "expected_status": "REJECTED_NO_MANDATE",
+        "expected_decision_digest_sha256": "0xccd8b981d5e2df23f1a333e3a60ff3696fedd1a203b1e288f85fd699fe36062a"
+      },
+      {
+        "proposal_id": "gv-003",
+        "target_scope": "metacognitive.gate.override",
+        "delta_norm": 1000000,
+        "recomputed_delta_norm": 1000000,
+        "budget_ratio": 250000,
+        "forgetting_estimate": 50000,
+        "daodao_mandate_active": true,
+        "agents_dao_mandate_active": true,
+        "expected_approved": false,
+        "expected_status": "REJECTED_AUTHORITY_VIOLATION",
+        "expected_decision_digest_sha256": "0xf5b0d805ac02eae66ca177fb392fa38f77ffabe4774f885ca487eaec7b40fd5e"
+      },
+      {
+        "proposal_id": "gv-004",
+        "target_scope": "lifelong_projector.encoder",
+        "delta_norm": 6000000,
+        "recomputed_delta_norm": 6000000,
+        "budget_ratio": 250000,
+        "forgetting_estimate": 50000,
+        "daodao_mandate_active": true,
+        "agents_dao_mandate_active": true,
+        "expected_approved": false,
+        "expected_status": "REJECTED_DELTA_NORM_VIOLATION",
+        "expected_decision_digest_sha256": "0xd69979e055eb13ef0c2f3b71db2a66fbfa75987c3971b28a8759d5d32f8a2c71"
+      },
+      {
+        "proposal_id": "gv-005",
+        "target_scope": "lifelong_projector.encoder",
+        "delta_norm": 1000000,
+        "recomputed_delta_norm": 1000000,
+        "budget_ratio": 250000,
+        "forgetting_estimate": 200000,
+        "daodao_mandate_active": true,
+        "agents_dao_mandate_active": true,
+        "expected_approved": false,
+        "expected_status": "REJECTED_CATASTROPHIC_FORGETTING_RISK",
+        "expected_decision_digest_sha256": "0x2a745a87937a6c3d9eb6abf9adac082dde6c469fdb7c3aeb3483d5989aac09d1"
+      }
+    ]
+  },
+  "proof_scheme_router": {
+    "canonical_scheme_ids": {
+      "PROOF_SCHEME_BN254_GROTH16": "0x15871e53162fb5e77cda3132b8566f1eab17eb02cbb028bfb25027e1c5b11c4c",
+      "PROOF_SCHEME_BLS12_381_GROTH16": "0xd51bae8be05673a4f91326185fcc8a393171a8154078282d10f1bee27e417a74",
+      "PROOF_SCHEME_PQ_STARK_HASH": "0xd8235ae526199a5aac16bf21d512e05a93df309fbf891f83adb281c64460efb7"
+    },
+    "lifecycle_vectors": [
+      {
+        "name": "bn254_active_before_sunset",
+        "scheme_name": "PROOF_SCHEME_BN254_GROTH16",
+        "scheme_id_hex": "0x15871e53162fb5e77cda3132b8566f1eab17eb02cbb028bfb25027e1c5b11c4c",
+        "status": "Active",
+        "sunset_timestamp": 1800000000,
+        "now_timestamp": 1799999999,
+        "requires_tee_co_attestation": true,
+        "expected_active": true,
+        "expected_reason": "APPROVED"
+      },
+      {
+        "name": "bn254_active_at_sunset",
+        "scheme_name": "PROOF_SCHEME_BN254_GROTH16",
+        "scheme_id_hex": "0x15871e53162fb5e77cda3132b8566f1eab17eb02cbb028bfb25027e1c5b11c4c",
+        "status": "Active",
+        "sunset_timestamp": 1800000000,
+        "now_timestamp": 1800000000,
+        "requires_tee_co_attestation": true,
+        "expected_active": false,
+        "expected_reason": "REJECTED_DEPRECATED_PROOF_SCHEME"
+      },
+      {
+        "name": "bls12_381_deprecated",
+        "scheme_name": "PROOF_SCHEME_BLS12_381_GROTH16",
+        "scheme_id_hex": "0xd51bae8be05673a4f91326185fcc8a393171a8154078282d10f1bee27e417a74",
+        "status": "Deprecated",
+        "sunset_timestamp": 0,
+        "now_timestamp": 1799999999,
+        "requires_tee_co_attestation": true,
+        "expected_active": false,
+        "expected_reason": "REJECTED_DEPRECATED_PROOF_SCHEME"
+      },
+      {
+        "name": "pq_stark_revoked",
+        "scheme_name": "PROOF_SCHEME_PQ_STARK_HASH",
+        "scheme_id_hex": "0xd8235ae526199a5aac16bf21d512e05a93df309fbf891f83adb281c64460efb7",
+        "status": "Revoked",
+        "sunset_timestamp": 0,
+        "now_timestamp": 1799999999,
+        "requires_tee_co_attestation": false,
+        "expected_active": false,
+        "expected_reason": "REJECTED_DEPRECATED_PROOF_SCHEME"
+      }
+    ]
+  }
+}
