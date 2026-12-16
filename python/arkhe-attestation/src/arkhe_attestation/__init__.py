@@ -7,7 +7,7 @@ Centraliza:
 - Adaptador opcional Solidity ABI / Keccak-256 (`solidity`, via extra `[solidity]`).
 """
 
-from arkhe_native import _native
+from typing import Any
 
 from .bundle import (
     BUNDLE_VERSION,
@@ -26,6 +26,7 @@ from .contract import (
     Attestation,
     GateDecision,
     SignedAttestation,
+    _require_native,
     canonicalize_rfc0002_object,
     derive_ed25519_public_key,
     evaluate_rfc0002_conformance,
@@ -34,6 +35,16 @@ from .contract import (
 )
 from .evaluator import evaluate, evaluate_signed
 from .gate import AuthorizationRejected, SignedAttestationGate
+
+
+def __getattr__(name: str) -> Any:
+    if name == "_native":
+        return _require_native()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
 
 __all__ = [
     "_native",
