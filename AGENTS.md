@@ -95,7 +95,7 @@ done
 
 ### Python
 
-Workflows de CI: jobs `kernel-and-contracts` e `repo-hygiene` em `.github/workflows/ci.yml`, job `uv-workspace-and-native` em `.github/workflows/python-monorepo-ci.yml` (sem filtros de caminho, seguro como verificação obrigatória de proteção de branch), jobs `rsi-jax-cpu` e `quadratic-agi-cpsat` em `.github/workflows/python-heavy-ml-ci.yml` (com filtro de caminhos para PRs e agendamento semanal; não marcar como verificação obrigatória de proteção de branch), job `python-ruff` em `.github/workflows/python-ruff.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-python-ruff.yml`, com configuração canônica em `ruff.toml`), além de `.github/workflows/architecture-registry-guard.yml`, `.github/workflows/docs-i18n-parity.yml`, `.github/workflows/governance-meta-gate.yml` e `.github/workflows/release-train-gate.yml`. Os hooks `ruff-check` e `ruff-format` em `.pre-commit-config.yaml` validam todos os arquivos `.py` em stage.
+Workflows de CI: jobs `kernel-and-contracts` e `repo-hygiene` em `.github/workflows/ci.yml`, job `python-ruff` em `.github/workflows/python-ruff.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-python-ruff.yml`, com configuração canônica em `ruff.toml`), job `python-runtime` em `.github/workflows/monorepo-ci.yml`, jobs `humanoid-conformance-unit` e `sign-arkhe-chain-attestations` em `.github/workflows/humanoid-conformance-gate.yml`, job `uv-workspace-and-native` em `.github/workflows/python-monorepo-ci.yml` (sem filtros de caminho, seguro como verificação obrigatória de proteção de branch), jobs `rsi-jax-cpu` e `quadratic-agi-cpsat` em `.github/workflows/python-heavy-ml-ci.yml` (com filtro de caminhos para PRs e agendamento semanal; não marcar como verificação obrigatória de proteção de branch), além de `.github/workflows/architecture-registry-guard.yml`, `.github/workflows/docs-i18n-parity.yml`, `.github/workflows/governance-meta-gate.yml` e `.github/workflows/release-train-gate.yml`. Os hooks `ruff-check` e `ruff-format` em `.pre-commit-config.yaml` validam todos os arquivos `.py` em stage.
 
 ```bash
 # Suíte unificada do workspace uv (paridade com uv-workspace-and-native)
@@ -103,6 +103,7 @@ uv sync --frozen
 uv run --frozen --no-sync pytest \
   python/arkhe-native/tests \
   python/arkhe-attestation/tests \
+  python/arkhe-validators/tests \
   integrations/arkhe-python-runtime/tests \
   cognition/arkhe-runtime/tests/test_gate_invariants.py \
   cognition/arkhe-runtime/tests/test_lifelong_attestation.py \
@@ -157,6 +158,13 @@ python3 scripts/check_formal_lockfile.py
 python3 scripts/check_python_undefined_names.py
 python3 scripts/check_architecture_registry.py --repo rafael-arkhe/arkhe-chain
 python3 scripts/check_release_gates.py --check
+
+# Build local do wheel PyO3 arkhe-native e execução dos testes do runtime cognitivo e conformidade humanoide
+python3 -m pip install maturin pytest numpy blake3 cryptography
+maturin build --release --manifest-path python/arkhe-native/Cargo.toml --out /tmp/arkhe-wheels
+python3 -m pip install /tmp/arkhe-wheels/arkhe_native-*.whl -e "python/arkhe-attestation[solidity]" -e cognition/arkhe-runtime
+python3 -m pytest cognition/arkhe-runtime/tests --ignore=cognition/arkhe-runtime/tests/test_agi_n1_copilot.py -v
+python3 -B -m unittest discover -s tests -p "test_humanoid_conformance_gate.py" -v
 ```
 
 ### TypeScript e Node (`surfaces-and-wasm`, `ptbr-localization`, `preflight-a11y` e `js-lint`)
@@ -194,12 +202,12 @@ pnpm --dir plugins/paybox run typecheck
 
 ### Solidity e Foundry (`forge fmt --check` e `solhint`)
 
-Workflows de CI: `.github/workflows/agievm-contracts.yml` (job `agievm-foundry`), `.github/workflows/agi-n1-stage0.yml` (job `agi-n1-foundry`), `.github/workflows/evm-anchors.yml` (jobs `afir-anchor-evm` e `quasar-anchor`), `.github/workflows/arkhe-rbb-contracts.yml` (job `arkhe-rbb-foundry`), `.github/workflows/p2p-contracts.yml` (job `p2p-foundry`) e `.github/workflows/reusable-foundry-ci.yml` (job `foundry-ci`), todos delegando para `rafael-arkhe/arkhe/.github/workflows/reusable-foundry-lint-and-test.yml` fixado por SHA de commit.
+Workflows de CI: `.github/workflows/agievm-contracts.yml` (job `agievm-foundry`), `.github/workflows/agi-n1-stage0.yml` (job `agi-n1-foundry`), `.github/workflows/evm-anchors.yml` (jobs `afir-anchor-evm` e `quasar-anchor`), `.github/workflows/arkhe-rbb-contracts.yml` (job `arkhe-rbb-foundry`) e `.github/workflows/reusable-foundry-ci.yml` (job `foundry-ci`), delegando para `rafael-arkhe/arkhe/.github/workflows/reusable-foundry-lint-and-test.yml` fixado por SHA de commit, além de `.github/workflows/p2p-zk-contracts.yml` (job `foundry-contracts`) para `p2p/contracts`.
 
-Todos os 6 projetos Foundry (`contracts/agievm`, `contracts/agi-n1`, `contracts/p2p`, `integration/arkhe-rbb/contracts`, `integrations/quasar-anchor` e `integrations/afir-anchor-evm`) possuem `.solhint.json` canônico e executam `forge fmt --check`, `solhint --max-warnings 0`, `forge build` e `forge test`:
+Os 5 projetos Foundry com `.solhint.json` canônico (`contracts/agievm`, `contracts/agi-n1`, `integration/arkhe-rbb/contracts`, `integrations/quasar-anchor` e `integrations/afir-anchor-evm`) executam `forge fmt --check`, `solhint --max-warnings 0`, `forge build` e `forge test` (e `p2p/contracts` executa `forge test` em `.github/workflows/p2p-zk-contracts.yml`):
 
 ```bash
-for dir in contracts/agievm contracts/agi-n1 contracts/p2p integration/arkhe-rbb/contracts integrations/quasar-anchor integrations/afir-anchor-evm; do
+for dir in contracts/agievm contracts/agi-n1 integration/arkhe-rbb/contracts integrations/quasar-anchor integrations/afir-anchor-evm; do
   (cd "$dir" && forge fmt --check && npx --yes solhint@6.2.5 --max-warnings 0 "src/**/*.sol" "contracts/**/*.sol" "*.sol" "test/**/*.sol" "script/**/*.sol")
 done
 ```

@@ -110,6 +110,7 @@ contract ProofSchemeMigrationTest is Test {
         router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(bn254Adapter));
 
         teeVerifier = new WavsSgxTeeVerifier(address(this), 3600);
+        teeVerifier.setDcapQuoteVerifier(address(0), false);
         teeVerifier.setPinnedMeasurement(ENCLAVE_MEASUREMENT, true);
         teeVerifier.setAuthorizedAttestor(teeAttestor, true);
 
