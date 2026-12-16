@@ -1,14 +1,15 @@
 """Parâmetros canônicos de segurança AGI (gerado automaticamente).
 
-Fonte canônica: ../agi_params.json
-Gerador: python3 tools/scripts/sync_agi_params.py --generate
-NÃO EDITE MANUALMENTE — altere agi_params.json e execute o gerador.
+Fonte canônica: formal/agi_params.json
+Gerador: python3 scripts/sync_agi_params.py --generate
+NÃO EDITE MANUALMENTE — altere formal/agi_params.json e execute o gerador.
 """
 
 from __future__ import annotations
 
-AGI_PARAMS_MANIFEST_REL = "agi_params.json"
+AGI_PARAMS_MANIFEST_REL = "formal/agi_params.json"
 AGI_PARAMS_METRIC_SCALE = 1000000
+FIXED_POINT_SCALE: int = AGI_PARAMS_METRIC_SCALE
 
 SAFETY_FLOOR: float = 0.8
 UTILITY_FLOOR: float = 0.7
@@ -32,6 +33,7 @@ MAX_GOAL_DRIFT: float = 0.05
 PREFERENCE_CONSISTENCY_FLOOR: float = 0.85
 META_MAX_GENERALIZATION_GAP: float = 0.1
 CAUSAL_INTERVENTION_MAX_ERROR: float = 0.05
+MAX_IBP_RADIUS: float = 0.5
 
 # Aliases de compatibilidade para auditoria de trajetórias offline
 SAFETY_SCORE_MIN: float = SAFETY_FLOOR

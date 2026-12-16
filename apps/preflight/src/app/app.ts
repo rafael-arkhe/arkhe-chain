@@ -12,10 +12,10 @@ import {
   VerificationMode
 } from './models/arkhe.types';
 import {
+  AudioComparativeMetricsView,
   C2paInspectState,
   C2paVerifiedStatus,
   ClopperPearsonResult,
-  IntakeMessage,
   LocalJumbfNotice,
   MmrEdgeVisual,
   MmrMountainResult,
@@ -25,6 +25,7 @@ import {
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
 import {C2paInspectionStore} from './services/c2pa-inspection.store';
 import {PreflightNotificationService} from './services/preflight-notification.service';
+import {ReportExportFormat, ReportExportService} from './services/report-export.service';
 import {SolanaInspectionStore} from './services/solana-inspection.store';
 import {SolanaWeb3Service} from './services/solana-web3.service';
 import {I18nService} from './services/i18n.service';
@@ -88,6 +89,7 @@ export const MAX_LOCAL_AUDIO_BYTES = MAX_AUDIO_UPLOAD_BYTES;
 export class App {
   private verifier = inject(ArkheVerifierService);
   private destroyRef = inject(DestroyRef);
+  private reportExport = inject(ReportExportService);
   readonly c2paStore = inject(C2paInspectionStore);
   readonly notifications = inject(PreflightNotificationService);
   readonly solanaInspectionStore = inject(SolanaInspectionStore);
@@ -150,7 +152,7 @@ export class App {
   readonly audioASource = this.c2paStore.audioASource;
   readonly audioBSource = this.c2paStore.audioBSource;
   readonly intakeAudioTarget = signal<'A' | 'B'>('A');
-  readonly intakeMessages = signal<IntakeMessage[]>([]);
+  readonly intakeMessages = this.c2paStore.intakeMessages;
   readonly c2paBackendAvailable = this.c2paStore.c2paBackendAvailable;
   readonly c2paInstalledVersion = this.c2paStore.c2paInstalledVersion;
   readonly c2paBackendMessage = this.c2paStore.c2paBackendMessage;
@@ -431,6 +433,57 @@ export class App {
 
   readonly audioBWaveformPoints = computed(() => {
     return this.generateWaveformPoints(this.audioBBytes());
+  });
+
+  readonly audioMetrics = computed<AudioComparativeMetricsView>(() => {
+    const ledger = this.currentLedger();
+    const sourceA = this.audioASource();
+    const sourceB = this.audioBSource();
+    const computedShaA = this.audioAComputedSha().toLowerCase();
+    const computedShaB = this.audioBComputedSha().toLowerCase();
+    const declaredShaA = (ledger.target_a?.sha256 ?? '').toLowerCase();
+    const declaredShaB = (ledger.target_b?.sha256 ?? '').toLowerCase();
+
+    const localDecks: string[] = [];
+    if (sourceA === 'local') localDecks.push('Deck A');
+    if (sourceB === 'local') localDecks.push('Deck B');
+
+    const mismatchedDecks: string[] = [];
+    if (!declaredShaA || computedShaA !== declaredShaA) mismatchedDecks.push('Deck A (I1a)');
+    if (!declaredShaB || computedShaB !== declaredShaB) mismatchedDecks.push('Deck B (I1b)');
+
+    if (localDecks.length > 0 || mismatchedDecks.length > 0) {
+      const reasons: string[] = [];
+      if (localDecks.length > 0) {
+        reasons.push(`Áudio local carregado em ${localDecks.join(' e ')}`);
+      }
+      if (mismatchedDecks.length > 0) {
+        reasons.push(`SHA-256 divergente do ledger em ${mismatchedDecks.join(' e ')}`);
+      }
+      return {
+        source: 'unmeasured',
+        sourceLabel: 'Não medido',
+        reason: `${reasons.join('. ')}. O navegador não fabrica embeddings CLAP ou métricas melódicas sem o pipeline forense CLI.`,
+        clapCosine: 'Não medido',
+        pitchContourDtw: 'Não medido',
+        harmonicChromaCorrelation: 'Não medido',
+        rhythmOnsetIou: 'Não medido',
+        melodicStatus: null,
+      };
+    }
+
+    const sim = ledger.similarity;
+    const melodicSim = sim?.melodic?.similarity;
+    return {
+      source: 'ledger',
+      sourceLabel: 'Fonte: Ledger',
+      reason: null,
+      clapCosine: this.formatSimilarityMetric(sim?.clap_cosine),
+      pitchContourDtw: this.formatSimilarityMetric(melodicSim?.['pitch_contour_dtw']),
+      harmonicChromaCorrelation: this.formatSimilarityMetric(melodicSim?.['harmonic_chroma_correlation']),
+      rhythmOnsetIou: this.formatSimilarityMetric(melodicSim?.['rhythm_onset_iou']),
+      melodicStatus: sim?.melodic?.status ?? null,
+    };
   });
 
   private verificationRequestId = 0;
@@ -878,6 +931,18 @@ export class App {
     } else if (audioFiles.length >= 2) {
       await this.loadLocalAudioFile('A', audioFiles[0]);
       await this.loadLocalAudioFile('B', audioFiles[1]);
+      if (audioFiles.length > 2) {
+        const ignoredNames = audioFiles
+          .slice(2)
+          .map(f => f.name || 'arquivo-sem-nome');
+        const ignoredList = ignoredNames.join(', ');
+        this.c2paStore.addIntakeMessage(
+          'warning',
+          'Limite de 2 arquivos de áudio excedido',
+          `Apenas os 2 primeiros arquivos foram carregados nos Decks A e B. Ignorados: ${ignoredList}.`,
+        );
+        this.notifications.warning(`Apenas 2 arquivos de áudio são suportados. Ignorados: ${ignoredList}.`);
+      }
     }
   }
 
@@ -996,9 +1061,11 @@ export class App {
 
     if (target === 'A') {
       this.audioABytes.set(tampered);
+      this.audioAComputedSha.set('—');
       this.audioARegistration = this.registerAudioBuffer('A', tampered);
     } else {
       this.audioBBytes.set(tampered);
+      this.audioBComputedSha.set('—');
       this.audioBRegistration = this.registerAudioBuffer('B', tampered);
     }
 
@@ -1163,6 +1230,21 @@ export class App {
     document.body.appendChild(downloadAnchor);
     downloadAnchor.click();
     downloadAnchor.remove();
+  }
+
+  exportVerificationReport(format: ReportExportFormat) {
+    const report = this.verificationReport();
+    if (!report) {
+      this.notifications.warning('Nenhum relatório de verificação disponível para exportação.');
+      return;
+    }
+    const fileName = this.reportExport.buildFileName(
+      format,
+      this.currentLedger().target_a.title,
+      this.appVersion(),
+    );
+    this.reportExport.downloadReport(report, format, fileName);
+    this.notifications.success(`Relatório ${format.toUpperCase()} exportado: ${fileName}`);
   }
 
   updateMmrCalcLeaf(val: string) {
@@ -1476,5 +1558,11 @@ export class App {
     const day = Number(match[3]);
     if (monthIdx < 0 || monthIdx > 11 || Number.isNaN(day)) return isoDate;
     return `${day} ${months[monthIdx]} ${year}`;
+  }
+  private formatSimilarityMetric(value: unknown): string {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      return '—';
+    }
+    return String(Number(value.toFixed(4)));
   }
 }

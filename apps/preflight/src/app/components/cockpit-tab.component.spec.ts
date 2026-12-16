@@ -254,4 +254,46 @@ describe('CockpitTabComponent', () => {
     expect(selectInspectorSpy).toHaveBeenNthCalledWith(1, 'A');
     expect(selectInspectorSpy).toHaveBeenNthCalledWith(2, 'B');
   });
+
+  it('emits exportReportJson, exportReportCsv, and preserves downloadLedger from the status banner', () => {
+    const fixture = TestBed.createComponent(CockpitTabComponent);
+    fixture.componentRef.setInput('verificationReport', sampleReport);
+    fixture.componentRef.setInput('scenarios', scenarios);
+    fixture.componentRef.setInput('selectedScenarioId', scenarios[0].id);
+    fixture.componentRef.setInput('appVersion', '23');
+    fixture.componentRef.setInput('totalChecksCount', 15);
+    fixture.componentRef.setInput('passCount', 15);
+    fixture.componentRef.setInput('failCount', 0);
+    fixture.componentRef.setInput('warnCount', 0);
+    fixture.componentRef.setInput('currentLedger', scenarios[0].ledger);
+    fixture.componentRef.setInput('audioASizeKb', '128.0');
+    fixture.componentRef.setInput('audioBSizeKb', '128.0');
+    fixture.componentRef.setInput('audioAComputedSha', 'aaa');
+    fixture.componentRef.setInput('audioBComputedSha', 'bbb');
+    fixture.detectChanges();
+
+    const jsonSpy = vi.fn();
+    const csvSpy = vi.fn();
+    const ledgerSpy = vi.fn();
+    fixture.componentInstance.exportReportJson.subscribe(jsonSpy);
+    fixture.componentInstance.exportReportCsv.subscribe(csvSpy);
+    fixture.componentInstance.downloadLedger.subscribe(ledgerSpy);
+
+    const el = fixture.nativeElement as HTMLElement;
+    const reportJsonBtn = el.querySelector('[data-testid="cockpit-export-report-json-btn"]') as HTMLButtonElement;
+    const reportCsvBtn = el.querySelector('[data-testid="cockpit-export-report-csv-btn"]') as HTMLButtonElement;
+    const ledgerJsonBtn = el.querySelector('[data-testid="cockpit-download-ledger-btn"]') as HTMLButtonElement;
+
+    expect(reportJsonBtn).toBeTruthy();
+    expect(reportCsvBtn).toBeTruthy();
+    expect(ledgerJsonBtn).toBeTruthy();
+
+    reportJsonBtn.click();
+    reportCsvBtn.click();
+    ledgerJsonBtn.click();
+
+    expect(jsonSpy).toHaveBeenCalledTimes(1);
+    expect(csvSpy).toHaveBeenCalledTimes(1);
+    expect(ledgerSpy).toHaveBeenCalledTimes(1);
+  });
 });

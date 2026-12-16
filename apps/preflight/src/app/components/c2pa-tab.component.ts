@@ -462,18 +462,6 @@ export class C2paTabComponent {
     this.toggleTrust.emit(target);
   }
 
-  toggleAssertion(index: number): void {
-    this.expandedAssertions.update(prev => {
-      const next = new Set(prev);
-      if (next.has(index)) {
-        next.delete(index);
-      } else {
-        next.add(index);
-      }
-      return next;
-    });
-  }
-
   toggleAssertions(target: 'A' | 'B'): void {
     if (target === 'A') {
       this.assertionsExpandedA.update(v => !v);
