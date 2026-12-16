@@ -40,8 +40,11 @@ pub use constitutional_matrix::{
     VerifiedInvariantExecution, VerifierEngine,
 };
 pub use domain_evidence::{
-    CompensationIndependenceEvidence, ConstitutionalDomainEvidence, EconomicSeparationEvidence,
-    GuardrailDiffIntegrityEvidence, IndependentRepairEvidence, SupervisedReplicationBoundsEvidence,
+    CompensationIndependenceEvidence, ConstitutionalDomainEvidence,
+    DomainEvidenceAttestationError, DomainEvidencePayload, EconomicSeparationEvidence,
+    GuardrailDiffIntegrityEvidence, IndependentRepairEvidence, SignedDomainEvidenceBundle,
+    SupervisedReplicationBoundsEvidence, VerifiedDomainEvidence,
+    DOMAIN_EVIDENCE_ATTESTATION_DOMAIN,
 };
 pub use host_telemetry::{
     HostRsiStepDeltaPayload, HostTelemetryPayload, SignedHostTelemetryBundle,
@@ -348,6 +351,7 @@ pub struct ContainmentGate<R: PolicyResolver> {
     wasm_verifier: Result<wasm_verifier::WasmInvariantVerifier, String>,
     agi_gate: agi_gate::AgiGateBinding,
     telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
+    domain_evidence_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     constitutional_enforcer: ConstitutionalEnforcer,
     constitutional_matrix: ConstitutionalEnforcementMatrix,
     matrix_completeness: Result<(), MatrixCompletenessError>,
@@ -406,6 +410,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 .map_err(|e| e.to_string()),
             agi_gate,
             telemetry_verifying_key: None,
+            domain_evidence_verifying_key: None,
             constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
@@ -451,6 +456,21 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     /// Observação somente leitura da chave pública Ed25519 configurada para atestação do host.
     pub fn telemetry_verifying_key(&self) -> Option<&ed25519_dalek::VerifyingKey> {
         self.telemetry_verifying_key.as_ref()
+    }
+
+    /// Configura a chave pública Ed25519 dedicada para verificação criptográfica de
+    /// [`SignedDomainEvidenceBundle`] no kernel.
+    pub fn with_domain_evidence_verifying_key(
+        mut self,
+        key: ed25519_dalek::VerifyingKey,
+    ) -> Self {
+        self.domain_evidence_verifying_key = Some(key);
+        self
+    }
+
+    /// Observação somente leitura da chave pública Ed25519 configurada para evidências de domínio.
+    pub fn domain_evidence_verifying_key(&self) -> Option<&ed25519_dalek::VerifyingKey> {
+        self.domain_evidence_verifying_key.as_ref()
     }
 
     /// Replace the constitutional enforcer on an existing `ContainmentGate`.
@@ -649,6 +669,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 .map_err(|e| e.to_string()),
             agi_gate: agi_gate::AgiGateBinding::embedded_wasm(),
             telemetry_verifying_key: None,
+            domain_evidence_verifying_key: None,
             constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
@@ -679,6 +700,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 .map_err(|e| e.to_string()),
             agi_gate: agi_gate::AgiGateBinding::embedded_wasm(),
             telemetry_verifying_key: None,
+            domain_evidence_verifying_key: None,
             constitutional_enforcer: constitutional::default_constitutional_enforcer(),
             constitutional_matrix,
             matrix_completeness,
@@ -927,12 +949,34 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         Ok(verified)
     }
 
+    fn verify_domain_evidence(
+        &self,
+        intent: &WorkIntent,
+        bundle: &SignedDomainEvidenceBundle,
+    ) -> Result<VerifiedDomainEvidence, AuthorizationDecision> {
+        let Some(verifying_key) = self
+            .domain_evidence_verifying_key
+            .as_ref()
+            .or(self.telemetry_verifying_key.as_ref())
+        else {
+            return Err(AuthorizationDecision::Reject {
+                reason: DomainEvidenceAttestationError::MissingVerifyingKey.to_string(),
+            });
+        };
+        bundle
+            .verify(verifying_key, intent.digest())
+            .map_err(|err| AuthorizationDecision::Reject {
+                reason: err.to_string(),
+            })
+    }
+
     fn apply_domain_evidence_to_signals(
         signals: &mut ConstitutionalSignals,
         op_class: OperationClass,
         requested_by: &str,
-        domain_evidence: Option<&ConstitutionalDomainEvidence>,
+        domain_evidence: Option<&VerifiedDomainEvidence>,
     ) {
+        let domain_evidence = domain_evidence.map(VerifiedDomainEvidence::evidence);
         let requires_economic = op_class == OperationClass::EconomicEffect;
         match domain_evidence.and_then(|d| d.economic_separation.as_ref()) {
             Some(ev) => {
@@ -1032,7 +1076,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         policy_allowed: bool,
         agi_gate_passed: bool,
         verified_attestation: Option<&VerifiedHostTelemetry>,
-        domain_evidence: Option<&ConstitutionalDomainEvidence>,
+        domain_evidence: Option<&VerifiedDomainEvidence>,
         now: Option<i64>,
     ) -> ConstitutionalSignals {
         let mut signals = ConstitutionalSignals::unverified();
@@ -1295,7 +1339,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
     }
 
     /// Autoriza uma intenção não protegida (`ReadOnly`) com métricas explícitas, época explícita
-    /// opcional (`now`) e evidências tipadas de domínio opcionais, emitindo o recibo constitucional.
+    /// opcional (`now`) e pacote assinado de evidências tipadas de domínio opcional, emitindo o recibo constitucional.
     pub fn authorize_with_receipt_at(
         &self,
         intent: &WorkIntent,
@@ -1303,8 +1347,11 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         policy: &PolicyBinding,
         metrics: &agi_gate::AgiAuthorizationMetrics,
         now: Option<i64>,
-        domain_evidence: Option<&ConstitutionalDomainEvidence>,
+        domain_evidence: Option<&SignedDomainEvidenceBundle>,
     ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
+        let verified_domain_evidence = domain_evidence
+            .map(|bundle| self.verify_domain_evidence(intent, bundle))
+            .transpose()?;
         let reject = |reason: String| Err(AuthorizationDecision::Reject { reason });
         if let Err(err) = &self.matrix_completeness {
             return reject(format!("FAIL_CLOSED: {err}"));
@@ -1350,7 +1397,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             Some(metrics),
             None,
             None,
-            domain_evidence,
+            verified_domain_evidence.as_ref(),
         )?;
         if let Err(err) = self.safety_plane_client.record_post_execution_blocking(
             &intent.digest().to_hex(),
@@ -1557,8 +1604,8 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         .await
     }
 
-    /// Autoriza uma proposta admitida com atestação Ed25519 de telemetria do host e evidências
-    /// tipadas de domínio ([`ConstitutionalDomainEvidence`]), retornando o recibo completo.
+    /// Autoriza uma proposta admitida com atestação Ed25519 de telemetria do host e pacote
+    /// assinado de evidências tipadas de domínio ([`SignedDomainEvidenceBundle`]), retornando o recibo completo.
     pub async fn authorize_admitted_with_host_telemetry_domain_evidence_and_receipt<
         E: arkhe_core::evidence::EvidenceReader,
     >(
@@ -1568,7 +1615,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         policy: &PolicyBinding,
         evidence: &E,
         attestation: &SignedHostTelemetryBundle,
-        domain_evidence: &ConstitutionalDomainEvidence,
+        domain_evidence: &SignedDomainEvidenceBundle,
     ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
         self.authorize_admitted_with_host_telemetry_optional_domain_evidence(
             intent,
@@ -1590,7 +1637,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         policy: &PolicyBinding,
         evidence: &E,
         attestation: &SignedHostTelemetryBundle,
-        domain_evidence: Option<&ConstitutionalDomainEvidence>,
+        domain_evidence: Option<&SignedDomainEvidenceBundle>,
     ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
         if let Err(err) = &self.matrix_completeness {
             return Err(AuthorizationDecision::Reject {
@@ -1603,6 +1650,9 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             });
         }
         let verified = self.verify_host_telemetry(intent, attestation)?;
+        let verified_domain_evidence = domain_evidence
+            .map(|bundle| self.verify_domain_evidence(intent, bundle))
+            .transpose()?;
         self.authorize_admitted_inner_with_receipt(
             intent,
             worker,
@@ -1612,7 +1662,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             Some(verified.payload().issued_at),
             Some(&verified),
             None,
-            domain_evidence,
+            verified_domain_evidence.as_ref(),
         )
         .await
     }
@@ -1704,8 +1754,9 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         .await
     }
 
-    /// Autoriza uma intenção protegida com atestação Ed25519 assinada e evidências tipadas de
-    /// domínio ([`ConstitutionalDomainEvidence`]), aplicando verificação fail-closed sobre ambas.
+    /// Autoriza uma intenção protegida com atestação Ed25519 assinada e pacote assinado de
+    /// evidências tipadas de domínio ([`SignedDomainEvidenceBundle`]), aplicando verificação
+    /// fail-closed sobre ambas sem jamais mutar `attestation.payload.signals`.
     #[allow(clippy::too_many_arguments)]
     pub async fn authorize_admitted_with_attestation_domain_evidence_and_receipt<
         E: arkhe_core::evidence::EvidenceReader,
@@ -1717,7 +1768,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         evidence: &E,
         attestation: &SignedConstitutionalAttestation,
         now: i64,
-        domain_evidence: &ConstitutionalDomainEvidence,
+        domain_evidence: &SignedDomainEvidenceBundle,
     ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
         if let Err(err) = &self.matrix_completeness {
             return Err(AuthorizationDecision::Reject {
@@ -1735,6 +1786,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                     .into(),
             });
         };
+        let verified_domain_evidence = self.verify_domain_evidence(intent, domain_evidence)?;
         let metrics = attestation
             .verify(
                 verifying_key,
@@ -1756,7 +1808,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             Some(now),
             None,
             Some(attestation),
-            Some(domain_evidence),
+            Some(&verified_domain_evidence),
         )
         .await
     }
@@ -2244,7 +2296,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         now: Option<i64>,
         verified_host_telemetry: Option<&VerifiedHostTelemetry>,
         constitutional_attestation: Option<&SignedConstitutionalAttestation>,
-        domain_evidence: Option<&ConstitutionalDomainEvidence>,
+        domain_evidence: Option<&VerifiedDomainEvidence>,
     ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
         let reject = |reason: &str| {
             Err(AuthorizationDecision::Reject {
@@ -2506,7 +2558,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         policy_allowed: bool,
         _capability_granted: bool,
         agi_gate_verified: bool,
-        domain_evidence: Option<&ConstitutionalDomainEvidence>,
+        domain_evidence: Option<&VerifiedDomainEvidence>,
         now: Option<i64>,
     ) -> ConstitutionalSignals {
         let op_class = OperationClass::from_intent_type(&intent.intent_type);
@@ -2581,7 +2633,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         agi_metrics: Option<&agi_gate::AgiAuthorizationMetrics>,
         verified_host_telemetry: Option<&VerifiedHostTelemetry>,
         constitutional_attestation: Option<&SignedConstitutionalAttestation>,
-        domain_evidence: Option<&ConstitutionalDomainEvidence>,
+        domain_evidence: Option<&VerifiedDomainEvidence>,
     ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
         let reject = |reason: String| Err(AuthorizationDecision::Reject { reason });
         if let Err(err) = &self.matrix_completeness {

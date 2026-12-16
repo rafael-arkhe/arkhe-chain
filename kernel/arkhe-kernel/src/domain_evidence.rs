@@ -5,8 +5,22 @@
 //! por contratos determinísticos verificáveis (zero `unsafe`, zero ponto flutuante) com
 //! semântica estritamente fail-closed quando ausentes ou inválidos.
 
-use arkhe_core::{Digest32, VerificationOutcome};
+use arkhe_core::{canonical::encode_value, Digest32, VerificationOutcome};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Domínio canônico de separação da assinatura Ed25519 para evidências tipadas de domínio.
+pub const DOMAIN_EVIDENCE_ATTESTATION_DOMAIN: &[u8] = b"AKG:KERNEL:DOMAIN-EVIDENCE:v1\0";
+
+/// Erros determinísticos (fail-closed) na verificação de assinatura Ed25519 de evidências de domínio.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum DomainEvidenceAttestationError {
+    #[error("FAIL_CLOSED: chave pública Ed25519 de evidência de domínio não configurada no kernel")]
+    MissingVerifyingKey,
+    #[error("FAIL_CLOSED: pacote assinado de evidência de domínio inválido: {0}")]
+    Invalid(String),
+}
 
 /// Evidência tipada de separação epistêmico-econômica (`INV-ARKHE-11`, RFC-0003 / ADR-016).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,4 +171,121 @@ pub struct ConstitutionalDomainEvidence {
     pub guardrail_diff: Option<GuardrailDiffIntegrityEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replication_bounds: Option<SupervisedReplicationBoundsEvidence>,
+}
+
+/// Carga canônica de evidências tipadas de domínio vinculada criptograficamente ao `intent_digest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DomainEvidencePayload {
+    /// Resumo canônico da intenção (`WorkIntent::digest`) à qual as evidências se vinculam.
+    pub intent_digest: Digest32,
+    /// Evidências tipadas de domínio autenticadas pela autoridade verificadora.
+    pub evidence: ConstitutionalDomainEvidence,
+    /// Carimbo temporal de emissão da evidência (em segundos Unix, não negativo).
+    pub issued_at: i64,
+}
+
+impl DomainEvidencePayload {
+    /// Serialização canônica utilizada na assinatura Ed25519 com separação de domínio.
+    pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>, DomainEvidenceAttestationError> {
+        let value = serde_json::to_value(self).map_err(|err| {
+            DomainEvidenceAttestationError::Invalid(format!(
+                "falha ao serializar evidência de domínio: {err}"
+            ))
+        })?;
+        let mut msg = Vec::from(DOMAIN_EVIDENCE_ATTESTATION_DOMAIN);
+        msg.extend_from_slice(&encode_value(&value));
+        Ok(msg)
+    }
+}
+
+/// Evidência de domínio autenticada criptograficamente pelo kernel.
+///
+/// Só pode ser construída por [`SignedDomainEvidenceBundle::verify`], garantindo que a
+/// assinatura Ed25519, o vínculo `intent_digest` e `issued_at` foram validados em modo fail-closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedDomainEvidence {
+    payload: DomainEvidencePayload,
+}
+
+impl VerifiedDomainEvidence {
+    /// Retorna a carga canônica verificada.
+    #[must_use]
+    pub fn payload(&self) -> &DomainEvidencePayload {
+        &self.payload
+    }
+
+    /// Retorna as evidências tipadas de domínio autenticadas.
+    #[must_use]
+    pub fn evidence(&self) -> &ConstitutionalDomainEvidence {
+        &self.payload.evidence
+    }
+}
+
+/// Pacote de evidências tipadas de domínio assinado com Ed25519 e vinculado ao `intent.digest()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedDomainEvidenceBundle {
+    pub payload: DomainEvidencePayload,
+    /// Assinatura Ed25519 (64 bytes em hexadecimal) sobre `canonical_signing_bytes()`.
+    pub signature_hex: String,
+}
+
+impl SignedDomainEvidenceBundle {
+    /// Assina a carga canônica de evidências de domínio com a chave privada Ed25519.
+    pub fn sign(
+        payload: DomainEvidencePayload,
+        signing_key: &SigningKey,
+    ) -> Result<Self, DomainEvidenceAttestationError> {
+        let msg = payload.canonical_signing_bytes()?;
+        let signature = signing_key.sign(&msg);
+        Ok(Self {
+            payload,
+            signature_hex: hex::encode(signature.to_bytes()),
+        })
+    }
+
+    /// Verifica a assinatura Ed25519 e o vínculo com `expected_intent_digest`, retornando
+    /// [`VerifiedDomainEvidence`] somente quando a autenticação é integralmente válida.
+    pub fn verify(
+        &self,
+        verifying_key: &VerifyingKey,
+        expected_intent_digest: Digest32,
+    ) -> Result<VerifiedDomainEvidence, DomainEvidenceAttestationError> {
+        if self.payload.intent_digest == Digest32::ZERO {
+            return Err(DomainEvidenceAttestationError::Invalid(
+                "intent_digest não pode ser nulo".into(),
+            ));
+        }
+        if self.payload.intent_digest != expected_intent_digest {
+            return Err(DomainEvidenceAttestationError::Invalid(
+                "intent_digest da evidência de domínio diverge da intenção recebida".into(),
+            ));
+        }
+        if self.payload.issued_at < 0 {
+            return Err(DomainEvidenceAttestationError::Invalid(
+                "issued_at da evidência de domínio não pode ser negativo".into(),
+            ));
+        }
+        let sig_bytes = hex::decode(self.signature_hex.trim()).map_err(|_| {
+            DomainEvidenceAttestationError::Invalid(
+                "signature_hex inválido (hexadecimal esperado)".into(),
+            )
+        })?;
+        let sig_array: [u8; 64] = sig_bytes.try_into().map_err(|_| {
+            DomainEvidenceAttestationError::Invalid(
+                "assinatura Ed25519 deve ter exatamente 64 bytes".into(),
+            )
+        })?;
+        let signature = Signature::from_bytes(&sig_array);
+        let msg = self.payload.canonical_signing_bytes()?;
+        verifying_key.verify(&msg, &signature).map_err(|_| {
+            DomainEvidenceAttestationError::Invalid(
+                "assinatura Ed25519 inválida para o pacote de evidência de domínio".into(),
+            )
+        })?;
+        Ok(VerifiedDomainEvidence {
+            payload: self.payload.clone(),
+        })
+    }
 }
