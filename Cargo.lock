@@ -1161,7 +1161,7 @@ dependencies = [
 [[package]]
 name = "arkhe-agi-lean-bridge"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=d332245398f4e3ae7a594cfa8be7ec988ffe76a8#d332245398f4e3ae7a594cfa8be7ec988ffe76a8"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=37a2638c314a9b3fd75c7a930ce3b08aca9f1803#37a2638c314a9b3fd75c7a930ce3b08aca9f1803"
 dependencies = [
  "hex",
  "sha2 0.10.9",
@@ -1458,6 +1458,7 @@ dependencies = [
 name = "arkhe-cognition-bridge"
 version = "0.1.0"
 dependencies = [
+ "arkhe-agi-lean-bridge",
  "arkhe-cognition-sdk",
  "serde",
  "serde_json",
@@ -1470,6 +1471,7 @@ name = "arkhe-cognition-sdk"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "serde",
 ]
 
 [[package]]
@@ -1881,6 +1883,7 @@ version = "0.1.0"
 name = "arkhe-learning"
 version = "0.1.0"
 dependencies = [
+ "arkhe-cognition-bridge",
  "arkhe-cognition-sdk",
  "arkhe-world-model",
  "ed25519-dalek",
@@ -1956,6 +1959,7 @@ dependencies = [
 name = "arkhe-metacognition"
 version = "0.1.0"
 dependencies = [
+ "arkhe-cognition-bridge",
  "arkhe-cognition-sdk",
  "hex",
  "serde",
@@ -3138,6 +3142,7 @@ dependencies = [
 name = "arkhe-world-model"
 version = "0.1.0"
 dependencies = [
+ "arkhe-cognition-bridge",
  "arkhe-cognition-sdk",
  "serde",
  "serde_json",

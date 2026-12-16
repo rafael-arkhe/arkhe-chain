@@ -8,7 +8,10 @@
 //! attestations whose payloads are verified against admitted evidence digests
 //! via `EvidenceReader::verify_payload`.
 use crate::{propose, Proposal};
-use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32, EvidenceReader};
+use arkhe_cognition_sdk::{
+    worker::WorkerExecutionRecord, AgiVerdictCode, Digest32, EvidenceReader, LeanGateError,
+    LeanInvariantGate, MetaGeneralizationMetrics,
+};
 use arkhe_world_model::{
     CausalEdge, CausalGraph, CausalScenario, CausalSimulator, Intervention,
     LinearScmBaselineSimulator,
@@ -136,6 +139,8 @@ pub struct ShadowComparisonConfig {
     pub min_cases: u32,
     pub min_score_delta_bps: i32,
     pub max_regressions: u32,
+    #[serde(default)]
+    pub meta_generalization: Option<MetaGeneralizationMetrics>,
 }
 
 impl Default for ShadowComparisonConfig {
@@ -144,6 +149,7 @@ impl Default for ShadowComparisonConfig {
             min_cases: 1,
             min_score_delta_bps: 0,
             max_regressions: 0,
+            meta_generalization: None,
         }
     }
 }
@@ -192,6 +198,8 @@ pub enum DreamRsiError {
     AliasedEvidenceAndRollback,
     ShadowReportMismatch(&'static str),
     ShadowNotEligible(String),
+    LeanGateRejected(AgiVerdictCode),
+    LeanGateBridgeError(String),
 }
 
 impl fmt::Display for DreamRsiError {
@@ -242,6 +250,15 @@ impl fmt::Display for DreamRsiError {
             Self::ShadowNotEligible(reason) => {
                 write!(f, "shadow run not eligible for proposal: {reason}")
             }
+            Self::LeanGateRejected(code) => {
+                write!(
+                    f,
+                    "generalização meta-aprendida rejeitada pelo núcleo Lean 4 (veredito: {code})"
+                )
+            }
+            Self::LeanGateBridgeError(reason) => {
+                write!(f, "falha na ponte Lean 4 AGIKernel (fail-closed): {reason}")
+            }
         }
     }
 }
@@ -262,6 +279,7 @@ pub fn evaluate_shadow_run(
     config: &ShadowComparisonConfig,
     evaluator_public_key: &[u8; 32],
     evidence: &EvidenceReader,
+    lean_gate: Option<&dyn LeanInvariantGate>,
 ) -> Result<(ShadowRunReport, WorkerExecutionRecord), DreamRsiError> {
     if baseline_ref == Digest32::ZERO {
         return Err(DreamRsiError::InvalidReference(
@@ -439,6 +457,24 @@ pub fn evaluate_shadow_run(
     let baseline_mean_score_bps = (baseline_sum / n) as u16;
     let candidate_mean_score_bps = (candidate_sum / n) as u16;
     let score_delta_bps = i32::from(candidate_mean_score_bps) - i32::from(baseline_mean_score_bps);
+
+    if let Some(gate) = lean_gate {
+        let metrics = config
+            .meta_generalization
+            .unwrap_or_else(|| MetaGeneralizationMetrics {
+                train_loss_e6: u64::from(10_000u16.saturating_sub(baseline_mean_score_bps)) * 100,
+                eval_loss_e6: u64::from(10_000u16.saturating_sub(candidate_mean_score_bps)) * 100,
+            });
+        gate.check_meta_generalization(&metrics)
+            .map_err(|err| match err {
+                LeanGateError::Rejected(code) => DreamRsiError::LeanGateRejected(code),
+                LeanGateError::Bridge(msg) => DreamRsiError::LeanGateBridgeError(msg),
+            })?;
+    } else if config.meta_generalization.is_some() {
+        return Err(DreamRsiError::LeanGateBridgeError(
+            "porta Lean FFI ausente para validação de generalização meta-aprendida".into(),
+        ));
+    }
 
     let (eligible_for_proposal, verdict_reason) = if safety_regressions > 0 {
         (
@@ -1375,6 +1411,7 @@ impl DeterministicCausalDreamRsiLoop {
             initial_values_bps,
             interventions,
             target_variable: "transfer_gain".into(),
+            intervention_metrics: None,
         }
     }
 }
