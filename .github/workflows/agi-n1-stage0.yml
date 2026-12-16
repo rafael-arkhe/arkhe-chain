@@ -157,6 +157,20 @@ jobs:
           PINNED_BLOCK: ${{ inputs.pinned_block || vars.AGI_N1_M4_PINNED_BLOCK || '' }}
         run: |
           set -euo pipefail
+          if [ -z "${PINNED_BLOCK}" ]; then
+            eval "$(
+              python3 - <<'PY'
+          import json, shlex
+          from pathlib import Path
+          cfg = json.loads(Path("../agievm/m4-fork-config.json").read_text(encoding="utf-8"))
+          if cfg.get("chain_id") != 421614:
+              raise SystemExit("chain_id inválido em ../agievm/m4-fork-config.json")
+          print(f"DEFAULT_PINNED_BLOCK={shlex.quote(str(cfg.get('pinned_block', '')))}")
+          PY
+            )"
+            PINNED_BLOCK="${PINNED_BLOCK:-${DEFAULT_PINNED_BLOCK}}"
+          fi
+          export PINNED_BLOCK
           if [ -z "${RPC_URL}" ] || [ -z "${PINNED_BLOCK}" ]; then
             echo "::error::Falha fechada no teste fork M4: configure ARBITRUM_SEPOLIA_RPC_URL (RPC_URL) e AGI_N1_M4_PINNED_BLOCK (PINNED_BLOCK)."
             exit 1
@@ -167,6 +181,10 @@ jobs:
           fi
           if [[ ! "${PINNED_BLOCK}" =~ ^[1-9][0-9]*$ ]]; then
             echo "::error::Falha fechada no teste fork M4: PINNED_BLOCK deve ser um inteiro positivo."
+            exit 1
+          fi
+          if ! [[ "${PINNED_BLOCK}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Falha fechada no teste fork M4: PINNED_BLOCK deve ser inteiro positivo (recebido: '${PINNED_BLOCK}')."
             exit 1
           fi
           forge test -vv --match-path "**/fork/AgiN1Fork.t.sol"

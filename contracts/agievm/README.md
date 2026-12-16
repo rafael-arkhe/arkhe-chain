@@ -18,17 +18,18 @@ Subárvore Foundry isolada do **Stage 0** do `AGIEVM` em `rafael-arkhe/arkhe-cha
   - `src/ModelRegistry.sol`: registro imutável (sem proxy) com `resolve(bytes32)` e `setModel(bytes32,address)` restrito ao `deployer`.
   - `src/ActionGate.sol`: impõe a ordem estrita `SafetyPlane.evaluateAction` → verificação de assinatura (`ISignatureVerifier.verify`) → verificação monotônica de nonce → `ModelRegistry.resolve(modelId)` → `IChatModel.chat(bytes)`, garantindo que nenhuma rejeição (`REJECTED_*`) invoque `IChatModel.chat()`, e emite `ReceiptAnchored` (S3) com `chatSeed` e `modelId`.
   - `test/ActionGate.t.sol`: suíte `forge-std` (`Test`, `vm.sign`, `expectEmit`, `expectCall`) com os 8 testes unitários obrigatórios e 5 testes fuzz cobrindo maleabilidade high-s (`REJECTED_INVALID_SIGNATURE`), `v` inválido, precedência de veto M1 (`safety plane -> gate -> execution`), resolução imutável no `ModelRegistry` e ancoragem de recibos.
-- **Integração Arkhe–Juno (`PinnedSkillRegistry` + `ActionGate`):**
-  - `src/PinnedSkillRegistry.sol`: registro on-chain fail-closed de skills aprovados por governança (`governance` imutável e `onlyGovernance` para `pinSkill`, `revokeSkill`, `cancelEmergencyRevoke` e `setRelayer`), com revogação emergencial por `onlyRelayer` (`emergencyRevokeSkill`) sujeita a timelock obrigatório de 48 horas (`172800` segundos) e verificação canônica `verifySkill(bytes32 skillId, bytes32 skillHash)`.
-  - O `skill-registry` do Juno (`juno-1`, `codeId 5145`) é **permissionless** (sem permissão) e segue o modelo **primeiro publicador detém o nome** (*first-publisher owns the name*). Por essa razão de segurança, o `PinnedSkillRegistry` **não consulta o `skill-registry` do Juno em tempo de execução** — ele armazena exclusivamente pins e revogações aprovados por governança (ou revogações emergenciais do `relayer` após o timelock de 48 horas).
+- **Integração Arkhe–Juno (`AegisPolicyRegistry` + `ActionGate`):**
+  - `src/AegisPolicyRegistry.sol`: consolida o registro on-chain fail-closed de skills aprovados por governança (`governance` configurado por `setGovernance` e `onlyGovernance` para `pinSkill`, `revokeSkill`, `cancelEmergencyRevokeSkill` e `setRelayer`), com revogação emergencial por `onlyRelayer` (`emergencyRevokeSkill`) sujeita a timelock obrigatório de 48 horas (`172800` segundos) e verificação canônica `verifySkill(bytes32 skillId, bytes32 skillHash)`, validado em `test/PinnedSkillRegistry.t.sol`.
+  - O `skill-registry` do Juno (`juno-1`, `codeId 5145`) é **permissionless** (sem permissão) e segue o modelo **primeiro publicador detém o nome** (*first-publisher owns the name*). Por essa razão de segurança, o `AegisPolicyRegistry` **não consulta o `skill-registry` do Juno em tempo de execução** — ele armazena exclusivamente pins e revogações aprovados por governança (ou revogações emergenciais do `relayer` após o timelock de 48 horas).
   - Em `ActionGate`, `executeRequestV2` (com `CAP_SKILL_PIN`) vincula `skillId`/`skillHash` ao digest assinado e executa `verifySkill` em modo fail-closed antes de mutar `lastNonce` ou invocar `IChatModel.chat`:
     1. Skill ausente, registro não configurado, EOA sem código ou reversão → **`REJECTED_UNPINNED_SKILL`**.
     2. Skill revogado por governança ou revogação emergencial com timelock de 48 horas atingido → **`REJECTED_REVOKED_SKILL`**.
     3. Skill pinado com hash divergente → **`REJECTED_SKILL_HASH_MISMATCH`**.
 - **Exportação determinística de ABIs para `quadratic-agi`:**
-  - `scripts/export_abis.py`: gera arquivos JSON versionados em `contracts/agievm/abi/` (`IChatModel.json`, `ActionGate.json`, `SafetyPlane.json`, `AgiN1GateFacade.json`, `AegisPolicyRegistry.json`, `ModelRegistry.json`, `WavsSgxTeeVerifier.json` e `manifest.json`) a partir de `forge inspect`, além de sincronizar e validar a tabela de hashes ABI em `contracts/agievm/README.md`, evitando duplicação de código Solidity em `quadratic-agi` (`test_gate_path.py` e `verify_receipt.py`).
+  - `scripts/export_abis.py`: gera arquivos JSON versionados em `contracts/agievm/abi/` para os 13 contratos canônicos (`IChatModel.json`, `ActionGate.json`, `SafetyPlane.json`, `AgiN1GateFacade.json`, `AegisPolicyRegistry.json`, `ModelRegistry.json`, `WavsSgxTeeVerifier.json`, `Uni7BridgeReceiver.json`, `MetacognitiveGate.json`, `ProofSchemeRouter.json`, `Bn254Groth16Adapter.json`, `Bls12381VerifierAdapter.json`, `PqStarkVerifierAdapter.json` e `manifest.json`) a partir de `forge inspect`, além de sincronizar e validar a tabela de hashes ABI em `contracts/agievm/README.md` e o manifesto `contracts/agievm/m4-fork-config.json`, evitando duplicação de código Solidity em `quadratic-agi` (`test_gate_path.py` e `verify_receipt.py`).
 - **M4 (Harness fork em Arbitrum Sepolia):**
-  - `test/fork/ChatEvmFork.t.sol`: executa `vm.createSelectFork(RPC_URL, PINNED_BLOCK)` em modo fail-closed contra o contrato ChatEVM (`0x3165ad...`) na Arbitrum Sepolia (`chainId = 421614`) para validar compatibilidade direta de `IChatModel.replay()`, execução ponta a ponta do `ActionGate` com verificação de `ReceiptAnchored` + `replay()` e fachada `AgiN1GateFacade`, com job agendado noturno e `workflow_dispatch` em `.github/workflows/agievm-contracts.yml`.
+  - `m4-fork-config.json`: manifesto canônico da Arbitrum Sepolia (`chain_id = 421614`, `pinned_block = 338031689`, `chatevm_address = 0x3165Ad535cFde975687fcB1999a7b6F8E9b1C6D0`) consumido por padrão pelos workflows M4 (`.github/workflows/agievm-contracts.yml` e `.github/workflows/agi-n1-stage0.yml`).
+  - `test/fork/ChatEvmFork.t.sol`: executa `vm.createSelectFork(RPC_URL, PINNED_BLOCK)` em modo fail-closed contra o contrato ChatEVM (`0x3165Ad535cFde975687fcB1999a7b6F8E9b1C6D0`) na Arbitrum Sepolia (`chainId = 421614`) para validar compatibilidade direta de `IChatModel.replay()`, execução ponta a ponta do `ActionGate` com verificação de `ReceiptAnchored` + `replay()` e fachada `AgiN1GateFacade` com resolução no `ModelRegistry` e verificação de `IChatModel.replay()`, com job agendado noturno e `workflow_dispatch` em `.github/workflows/agievm-contracts.yml`.
 
 ## Inicialização de Submódulos, Compilação e Testes Locais
 
@@ -55,21 +56,21 @@ python3 contracts/agievm/scripts/export_abis.py --check
 
 ## Harness Fork M4 na Arbitrum Sepolia
 
-Para validar `IChatModel.replay()`, o fluxo ponta a ponta do `ActionGate` (`executeAction` → `ReceiptAnchored` → `IChatModel.replay()`) e a fachada `AgiN1GateFacade` contra o front door ChatEVM (`0x3165ad...`) em um bloco fixado na Arbitrum Sepolia:
+Para validar `IChatModel.replay()`, o fluxo ponta a ponta do `ActionGate` (`executeAction` → `ReceiptAnchored` → `IChatModel.replay()`) e a fachada `AgiN1GateFacade` (incluindo `ModelRegistry.resolve` + `IChatModel.replay()`) contra o front door ChatEVM (`0x3165Ad535cFde975687fcB1999a7b6F8E9b1C6D0`) usando o bloco canônico definido em `contracts/agievm/m4-fork-config.json`:
 
 ```bash
 cd contracts/agievm
 RPC_URL="https://sepolia-rollup.arbitrum.io/rpc" \
-PINNED_BLOCK=123456789 \
-CHATEVM_ADDRESS="0x3165ad..." \
+PINNED_BLOCK=338031689 \
+CHATEVM_ADDRESS="0x3165Ad535cFde975687fcB1999a7b6F8E9b1C6D0" \
 forge test -vv --match-path "test/fork/ChatEvmFork.t.sol"
 ```
 
 - **Execução fail-closed (sem `vm.skip`):** `_selectPinnedArbitrumSepoliaFork()` impõe verificações `require()` obrigatórias para `RPC_URL`, `PINNED_BLOCK > 0` e `CHATEVM_ADDRESS != address(0)`. Se qualquer variável estiver ausente ou inválida, os testes fork falham de forma explícita em vez de pular silenciosamente.
 - **Separação em CI:** em pull requests, o job `agievm-foundry` executa `forge test -vv --no-match-path "test/fork/*"` para isolar a suíte unitária/fuzz dos testes fork.
-- **Configuração no GitHub Actions (`agievm-m4-fork`):** o job `agievm-m4-fork` em `.github/workflows/agievm-contracts.yml` executa em `schedule` noturno e `workflow_dispatch` e exige:
+- **Configuração no GitHub Actions (`agievm-m4-fork` e `agi-n1-m4-fork`):** os jobs `agievm-m4-fork` (`.github/workflows/agievm-contracts.yml`) e `agi-n1-m4-fork` (`.github/workflows/agi-n1-stage0.yml`) executam em `schedule` noturno e `workflow_dispatch`, lendo por padrão `pinned_block` e `chatevm_address` de `contracts/agievm/m4-fork-config.json` quando os inputs e variáveis de repositório estão vazios, e exigem:
   - Secret de repositório: `ARBITRUM_SEPOLIA_RPC_URL` (mapeado para `RPC_URL`);
-  - Variáveis de repositório: `AGIEVM_M4_PINNED_BLOCK` (mapeada para `PINNED_BLOCK`) e `AGIEVM_M4_CHATEVM_ADDRESS` (mapeada para `CHATEVM_ADDRESS`), podendo ser sobrescritas pelos inputs `pinned_block` e `chatevm_address` em execuções manuais via `workflow_dispatch`.
+  - Sobrescritas opcionais via variáveis de repositório (`AGIEVM_M4_PINNED_BLOCK`, `AGIEVM_M4_CHATEVM_ADDRESS`, `AGI_N1_M4_PINNED_BLOCK`) ou inputs `pinned_block` e `chatevm_address` em execuções manuais via `workflow_dispatch`.
 
 ## Deploy Local no Anvil
 
@@ -105,7 +106,7 @@ O script `script/DeployLocal.s.sol` implanta os 8 contratos abaixo com o `Safety
 
 ## Hashes de ABI (`SHA-256`)
 
-Os hashes abaixo correspondem aos 7 contratos exportados em `contracts/agievm/abi/manifest.json` (`abi_sha256` calculado sobre `json.dumps(abi, separators=(",", ":"), sort_keys=True)` em UTF-8 e `file_sha256` sobre o arquivo JSON versionado). Esta tabela é mantida e validada automaticamente por `python3 contracts/agievm/scripts/export_abis.py`:
+Os hashes abaixo correspondem aos 13 contratos exportados em `contracts/agievm/abi/manifest.json` (`abi_sha256` calculado sobre `json.dumps(abi, separators=(",", ":"), sort_keys=True)` em UTF-8 e `file_sha256` sobre o arquivo JSON versionado). Esta tabela é mantida e validada automaticamente por `python3 contracts/agievm/scripts/export_abis.py`:
 
 <!-- BEGIN:AGIEVM_ABI_HASHES -->
 | Contrato / Interface | Arquivo ABI | `abi_sha256` | `file_sha256` |
