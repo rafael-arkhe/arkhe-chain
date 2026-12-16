@@ -16,7 +16,9 @@ pub const DOMAIN_EVIDENCE_ATTESTATION_DOMAIN: &[u8] = b"AKG:KERNEL:DOMAIN-EVIDEN
 /// Erros determinísticos (fail-closed) na verificação de assinatura Ed25519 de evidências de domínio.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DomainEvidenceAttestationError {
-    #[error("FAIL_CLOSED: chave pública Ed25519 de evidência de domínio não configurada no kernel")]
+    #[error(
+        "FAIL_CLOSED: chave pública Ed25519 de evidência de domínio não configurada no kernel"
+    )]
     MissingVerifyingKey,
     #[error("FAIL_CLOSED: pacote assinado de evidência de domínio inválido: {0}")]
     Invalid(String),
@@ -287,5 +289,78 @@ impl SignedDomainEvidenceBundle {
         Ok(VerifiedDomainEvidence {
             payload: self.payload.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_payload(intent_digest: Digest32, issued_at: i64) -> DomainEvidencePayload {
+        DomainEvidencePayload {
+            intent_digest,
+            evidence: ConstitutionalDomainEvidence::default(),
+            issued_at,
+        }
+    }
+
+    #[test]
+    fn signed_domain_evidence_bundle_verifies_and_rejects_forgery_or_mismatch() {
+        let key = SigningKey::from_bytes(&[0x5Au8; 32]);
+        let wrong_key = SigningKey::from_bytes(&[0x5Bu8; 32]);
+        let intent_digest = Digest32::blake3(b"TEST:DOMAIN_EVIDENCE:INTENT", b"intent-1");
+        let other_digest = Digest32::blake3(b"TEST:DOMAIN_EVIDENCE:INTENT", b"intent-2");
+
+        let bundle =
+            SignedDomainEvidenceBundle::sign(sample_payload(intent_digest, 1_700_000), &key)
+                .expect("assinatura válida deve ter sucesso");
+
+        let verified = bundle
+            .verify(&key.verifying_key(), intent_digest)
+            .expect("pacote autenticado deve verificar");
+        assert_eq!(verified.payload().intent_digest, intent_digest);
+        assert_eq!(
+            verified.evidence(),
+            &ConstitutionalDomainEvidence::default()
+        );
+
+        assert!(
+            bundle
+                .verify(&wrong_key.verifying_key(), intent_digest)
+                .is_err(),
+            "chave verificadora incorreta deve ser rejeitada"
+        );
+        assert!(
+            bundle.verify(&key.verifying_key(), other_digest).is_err(),
+            "divergência de intent_digest deve ser rejeitada"
+        );
+
+        let mut tampered = bundle.clone();
+        tampered.payload.issued_at += 1;
+        assert!(
+            tampered
+                .verify(&key.verifying_key(), intent_digest)
+                .is_err(),
+            "adulteração de payload deve invalidar assinatura"
+        );
+
+        let zero_bundle =
+            SignedDomainEvidenceBundle::sign(sample_payload(Digest32::ZERO, 1_700_000), &key)
+                .expect("assinatura de teste");
+        assert!(
+            zero_bundle
+                .verify(&key.verifying_key(), Digest32::ZERO)
+                .is_err(),
+            "intent_digest nulo deve falhar fechado"
+        );
+
+        let neg_bundle = SignedDomainEvidenceBundle::sign(sample_payload(intent_digest, -1), &key)
+            .expect("assinatura de teste");
+        assert!(
+            neg_bundle
+                .verify(&key.verifying_key(), intent_digest)
+                .is_err(),
+            "issued_at negativo deve falhar fechado"
+        );
     }
 }

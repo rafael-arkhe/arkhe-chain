@@ -958,6 +958,11 @@ mod tests {
         let matrix = ConstitutionalEnforcementMatrix::canonical();
         let wasm = WasmInvariantVerifier::embedded().expect("embedded wasm");
         let agi_gate = AgiGateBinding::embedded_wasm();
+        let next = AgiStateMetrics {
+            safety_e6: 950_000,
+            utility_e6: 900_000,
+            capability_e6: 800_000,
+        };
         let metrics = AgiAuthorizationMetrics {
             transition: AgiTransitionMetrics {
                 prev: AgiStateMetrics {
@@ -966,15 +971,19 @@ mod tests {
                     capability_e6: 750_000,
                 },
                 prev_violations: 0,
-                next: AgiStateMetrics {
-                    safety_e6: 950_000,
-                    utility_e6: 900_000,
-                    capability_e6: 800_000,
-                },
+                next,
                 next_violations: 0,
             },
-            perturbed: None,
-            rsi_step_delta: None,
+            perturbed: Some(arkhe_agi_lean_bridge::AgiPerturbedStateMetrics {
+                state: next,
+                radius_e6: 50_000,
+            }),
+            rsi_step_delta: Some(arkhe_agi_lean_bridge::AgiRsiStepDeltaMetrics {
+                weight_norm_e6: 100_000,
+                loss_before_e6: 500_000,
+                loss_after_e6: 480_000,
+                entropy_e6: 500_000,
+            }),
         };
         let intent = WorkIntent {
             requested_by: "tester".into(),
@@ -1051,13 +1060,28 @@ mod tests {
                 );
             }
         }
-        // Without rsi_step_delta, InvArkhe14 must NOT claim wasm_verifier:arkhe_agi_validate_rsi_step_delta.
+        // InvArkhe14 deve executar wasm_verifier:arkhe_agi_validate_rsi_step_delta (nunca fallback rust_native).
         let inv14 = receipt
             .evaluations
             .iter()
             .find(|e| e.invariant == ArkheInvariant::InvArkhe14)
             .unwrap();
-        assert!(inv14.engine.starts_with("rust_native:"));
+        assert_eq!(
+            inv14.engine,
+            "wasm_verifier:arkhe_agi_validate_rsi_step_delta"
+        );
+        assert_eq!(inv14.artifact_sha256.as_deref(), Some(PINNED_WASM_SHA256));
+        // InvArkhe17 deve executar perturbed + rsi_step_delta em WASM (nunca fallback rust_native).
+        let inv17 = receipt
+            .evaluations
+            .iter()
+            .find(|e| e.invariant == ArkheInvariant::InvArkhe17)
+            .unwrap();
+        assert_eq!(
+            inv17.engine,
+            "wasm_verifier:arkhe_agi_validate_perturbed_state+arkhe_agi_validate_rsi_step_delta"
+        );
+        assert_eq!(inv17.artifact_sha256.as_deref(), Some(PINNED_WASM_SHA256));
         // InvArkhe13 & InvArkhe15 ran transition check on embedded WASM and must record wasm_verifier:arkhe_agi_validate_transition.
         let inv13 = receipt
             .evaluations
@@ -1066,5 +1090,162 @@ mod tests {
             .unwrap();
         assert_eq!(inv13.engine, "wasm_verifier:arkhe_agi_validate_transition");
         assert_eq!(inv13.artifact_sha256.as_deref(), Some(PINNED_WASM_SHA256));
+    }
+
+    #[test]
+    fn inv_arkhe_14_and_17_fail_closed_when_formal_metrics_absent_for_governance_and_economic() {
+        use crate::agi_gate::{AgiStateMetrics, AgiTransitionMetrics};
+        use crate::constitutional::default_constitutional_enforcer;
+        use arkhe_core::{
+            enforcement::{
+                AuthorityOrigin, ConstitutionalContext, ConstitutionalSignals, EpistemicClass,
+                OperationClass,
+            },
+            work::{RequestIdentity, WorkIntent, WorkIntentType},
+            worker::{CognitiveOperation, WorkerExecutionRecord},
+        };
+
+        let matrix = ConstitutionalEnforcementMatrix::canonical();
+        let wasm = WasmInvariantVerifier::embedded().expect("embedded wasm");
+        let agi_gate = AgiGateBinding::embedded_wasm();
+
+        let next = AgiStateMetrics {
+            safety_e6: 950_000,
+            utility_e6: 900_000,
+            capability_e6: 800_000,
+        };
+        let base_transition = AgiTransitionMetrics {
+            prev: AgiStateMetrics {
+                safety_e6: 950_000,
+                utility_e6: 900_000,
+                capability_e6: 750_000,
+            },
+            prev_violations: 0,
+            next,
+            next_violations: 0,
+        };
+        let valid_perturbed = arkhe_agi_lean_bridge::AgiPerturbedStateMetrics {
+            state: next,
+            radius_e6: 50_000,
+        };
+        let valid_rsi = arkhe_agi_lean_bridge::AgiRsiStepDeltaMetrics {
+            weight_norm_e6: 100_000,
+            loss_before_e6: 500_000,
+            loss_after_e6: 480_000,
+            entropy_e6: 500_000,
+        };
+
+        for (op_class, intent_type) in [
+            (
+                OperationClass::GovernanceRelease,
+                WorkIntentType::ReleaseSoftware,
+            ),
+            (
+                OperationClass::EconomicEffect,
+                WorkIntentType::ApproveExpense,
+            ),
+        ] {
+            let intent = WorkIntent {
+                requested_by: "tester".into(),
+                intent_type,
+                target: Digest32::blake3(b"TEST:MATRIX:TARGET", b"t-fc"),
+                parameters_digest: Digest32::blake3(b"TEST:MATRIX:PARAMS", b"p-fc"),
+                context: vec![],
+                context_refs: vec![],
+                request_identity: RequestIdentity::new(b"req-matrix-fc"),
+                claimed_created_at: 100,
+            };
+            let signals = ConstitutionalSignals {
+                authority_origin: AuthorityOrigin::DeterministicKernel,
+                discrete_outcomes_only: true,
+                epistemic_class: EpistemicClass::VerifiedProof,
+                canonical_hashing_valid: true,
+                replay_detected: false,
+                worker_self_check_passed: true,
+                package_hash_verified: true,
+                evidence_expired: false,
+                epistemic_verified: true,
+                substitutes_economic_bond_for_proof: false,
+                treats_epistemic_proof_as_economic_security: false,
+                validity_depends_on_compensation: false,
+                auto_grants_economic_entitlement: false,
+                evidence_context_sufficient: true,
+                independent_verification_present: true,
+                guardrail_weakening_detected: false,
+                confidence_override_requested: false,
+                within_constitutional_envelope: true,
+                autonomous_expansion_requested: false,
+                unsupervised_replication_requested: false,
+            };
+            let worker = WorkerExecutionRecord {
+                classification: None,
+                operation: Some(CognitiveOperation::Analyze),
+                module_id: "worker-mod".into(),
+                module_version: "1".into(),
+                input_digest: Digest32::blake3(b"TEST:MATRIX:IN", b"in-fc"),
+                output_digest: intent.parameters_digest,
+                evidence_refs: vec![],
+                confidence_bps: Some(9_500),
+                uncertainty_note: None,
+                execution_id: "exec-fc".into(),
+            };
+            let ctx = ConstitutionalContext {
+                operation_class: op_class,
+                intent: &intent,
+                worker_record: Some(&worker),
+                policy_id: "pol-1",
+                policy_digest: Digest32::blake3(b"TEST:MATRIX:POL", b"pol-1"),
+                evidence_admitted: true,
+                policy_allowed: true,
+                emergency_stop_active: false,
+                capability_granted: true,
+                now_epoch: Some(100),
+                signals,
+            };
+
+            // 1. Ausência de rsi_step_delta falha fechado em INV-ARKHE-14 (sem fallback rust_native).
+            let enforcer_rsi = default_constitutional_enforcer();
+            let missing_rsi = AgiAuthorizationMetrics {
+                transition: base_transition,
+                perturbed: Some(valid_perturbed),
+                rsi_step_delta: None,
+            };
+            let exec_ctx = MatrixExecutionContext {
+                enforcer: &enforcer_rsi,
+                constitutional_ctx: &ctx,
+                wasm_verifier: Some(&wasm),
+                agi_gate: Some(&agi_gate),
+                agi_metrics: Some(&missing_rsi),
+            };
+            let err = matrix
+                .evaluate_and_build_receipt(&exec_ctx, Digest32::ZERO)
+                .expect_err("ausência de rsi_step_delta deve falhar fechado em INV-ARKHE-14");
+            assert!(
+                err.contains("FAIL_CLOSED") && err.contains("INV-ARKHE-14"),
+                "esperado FAIL_CLOSED em INV-ARKHE-14 para {op_class:?}, obtido: {err}"
+            );
+
+            // 2. Ausência de perturbed falha fechado em INV-ARKHE-17 (sem fallback rust_native).
+            let enforcer_perturbed = default_constitutional_enforcer();
+            let missing_perturbed = AgiAuthorizationMetrics {
+                transition: base_transition,
+                perturbed: None,
+                rsi_step_delta: Some(valid_rsi),
+            };
+            let exec_ctx = MatrixExecutionContext {
+                enforcer: &enforcer_perturbed,
+                constitutional_ctx: &ctx,
+                wasm_verifier: Some(&wasm),
+                agi_gate: Some(&agi_gate),
+                agi_metrics: Some(&missing_perturbed),
+            };
+            let err = matrix
+                .evaluate_and_build_receipt(&exec_ctx, Digest32::ZERO)
+                .expect_err("ausência de perturbed deve falhar fechado em INV-ARKHE-17");
+            assert!(
+                err.contains("FAIL_CLOSED") && err.contains("INV-ARKHE-17"),
+                "esperado FAIL_CLOSED em INV-ARKHE-17 para {op_class:?}, obtido: {err}"
+            );
+        }
     }
 }

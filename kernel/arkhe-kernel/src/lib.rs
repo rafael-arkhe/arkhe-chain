@@ -40,11 +40,10 @@ pub use constitutional_matrix::{
     VerifiedInvariantExecution, VerifierEngine,
 };
 pub use domain_evidence::{
-    CompensationIndependenceEvidence, ConstitutionalDomainEvidence,
-    DomainEvidenceAttestationError, DomainEvidencePayload, EconomicSeparationEvidence,
-    GuardrailDiffIntegrityEvidence, IndependentRepairEvidence, SignedDomainEvidenceBundle,
-    SupervisedReplicationBoundsEvidence, VerifiedDomainEvidence,
-    DOMAIN_EVIDENCE_ATTESTATION_DOMAIN,
+    CompensationIndependenceEvidence, ConstitutionalDomainEvidence, DomainEvidenceAttestationError,
+    DomainEvidencePayload, EconomicSeparationEvidence, GuardrailDiffIntegrityEvidence,
+    IndependentRepairEvidence, SignedDomainEvidenceBundle, SupervisedReplicationBoundsEvidence,
+    VerifiedDomainEvidence, DOMAIN_EVIDENCE_ATTESTATION_DOMAIN,
 };
 pub use host_telemetry::{
     HostRsiStepDeltaPayload, HostTelemetryPayload, SignedHostTelemetryBundle,
@@ -460,10 +459,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
 
     /// Configura a chave pública Ed25519 dedicada para verificação criptográfica de
     /// [`SignedDomainEvidenceBundle`] no kernel.
-    pub fn with_domain_evidence_verifying_key(
-        mut self,
-        key: ed25519_dalek::VerifyingKey,
-    ) -> Self {
+    pub fn with_domain_evidence_verifying_key(mut self, key: ed25519_dalek::VerifyingKey) -> Self {
         self.domain_evidence_verifying_key = Some(key);
         self
     }
@@ -3017,7 +3013,17 @@ mod agi_gate_containment_tests {
             "expected fail-closed rejection without explicit metrics, got {rejected_without_metrics:?}"
         );
 
-        let metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker).unwrap();
+        let mut metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker).unwrap();
+        metrics.perturbed = Some(arkhe_agi_lean_bridge::AgiPerturbedStateMetrics {
+            state: metrics.transition.next,
+            radius_e6: 50_000,
+        });
+        metrics.rsi_step_delta = Some(arkhe_agi_lean_bridge::AgiRsiStepDeltaMetrics {
+            weight_norm_e6: 100_000,
+            loss_before_e6: 500_000,
+            loss_after_e6: 480_000,
+            entropy_e6: 500_000,
+        });
         let allowed = gate.authorize_with_metrics(&intent, Some(&worker), &policy, &metrics);
         assert!(
             matches!(allowed, AuthorizationDecision::Allow { .. }),
