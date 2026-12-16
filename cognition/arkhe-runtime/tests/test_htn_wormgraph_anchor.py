@@ -280,13 +280,26 @@ def test_orchestrator_fail_closed_on_wormgraph_error_and_action_gate_rejection()
         }
     )
     action_gate = ActionGateClient(executor=sim.execute)
+    apply_calls = 0
+
+    class _TrackingSimulatedBody(SimulatedBody):
+        def apply(self, telemetry: dict, action: str) -> dict:
+            nonlocal apply_calls
+            apply_calls += 1
+            return super().apply(telemetry, action)
+
     cycle = AgenticCognitiveCycle(
         identity="stage1-fail-closed",
-        body=SimulatedBody(),
+        body=_TrackingSimulatedBody(),
         episodic_memory=episodic_adapter,
         action_gate_client=action_gate,
         htn_registry=_build_wormgraph_htn_registry(),
     )
+    w1_before = cycle.projector.W1.copy()
+    alpha_before = cycle.meta.alpha
+    workspace_before = list(cycle.self_model.workspace)
+    step_index_before = cycle.step_index
+
     step = cycle.step(NOMINAL_TELEMETRY, external_goal="ALIGNMENT")
     assert step["halted"] is False
     assert step["actuation_allowed"] is False
@@ -297,6 +310,11 @@ def test_orchestrator_fail_closed_on_wormgraph_error_and_action_gate_rejection()
     assert step["action_gate_receipt"]["approved"] is False
     assert step["action_gate_receipt"]["receipt_hash"] == ZERO_BYTES32_HEX
     assert len(sim.logs) == 0
+    assert apply_calls == 0
+    assert np.array_equal(cycle.projector.W1, w1_before)
+    assert cycle.meta.alpha == alpha_before
+    assert list(cycle.self_model.workspace) == workspace_before
+    assert cycle.step_index == step_index_before
 
 
 def test_end_to_end_commit_anchor_htn_recall_and_external_verification() -> None:

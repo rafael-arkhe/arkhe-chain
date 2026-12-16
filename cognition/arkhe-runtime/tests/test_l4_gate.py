@@ -778,3 +778,40 @@ def test_gate_fails_closed_while_prepared_rollback_lease_exists_until_reconciled
     ok_decision = gate.enforce(healthy_profile, trajectory={"step": 2}, objective="ok")
     assert ok_decision.allowed is True
     assert ok_decision.action == "continue"
+
+
+def test_check_containment_and_decide_mutate_block_on_prepared_lease():
+    import numpy as np
+    from arkhe_runtime.metacognition.gate import check_containment
+    from arkhe_runtime.orchestrator import AgenticCognitiveCycle
+
+    telemetry = {
+        "cpu_usage": 35.0,
+        "network_latency": 25.0,
+        "active_connections": 150.0,
+        "memory_usage": 45.0,
+    }
+    cycle = AgenticCognitiveCycle()
+    cycle.step(telemetry)
+    fast_t_before = cycle.curiosity.fast.T.copy()
+
+    # Create an active PREPARED rollback lease
+    cp_id = cycle.rollback_manager.current_state_id
+    assert cp_id is not None
+    layer_names = set(cycle.rollback_manager.handles[cp_id].layer_names)
+    cycle.rollback_manager._backend.prepare_rollback(cp_id, layer_names)
+
+    # check_containment() must report PREPARED lease fail-closed
+    containment = check_containment(
+        halted=False,
+        rollback_manager=cycle.rollback_manager,
+    )
+    assert containment is not None
+    assert containment.allowed is False
+    assert containment.action == "halt"
+    assert "prepared" in containment.reason.lower()
+
+    # decide(mutate=True) must block and leave curiosity untouched
+    with pytest.raises(RuntimeError, match="PREPARED"):
+        cycle.decide(telemetry, mutate=True)
+    assert np.array_equal(cycle.curiosity.fast.T, fast_t_before)

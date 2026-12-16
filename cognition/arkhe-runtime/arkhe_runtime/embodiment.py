@@ -85,6 +85,20 @@ class ObstacleMapSnapshot:
     captured_at_ns: int = 0
 
 
+class ActuationGateError(RuntimeError):
+    """Erro fail-closed quando atuação física é tentada sem um ActuationGrant válido."""
+
+
+@dataclass(frozen=True)
+class ActuationGrant:
+    """Token de capacidade de uso único emitido após aprovação do ActionGate."""
+
+    action: str
+    step_index: int
+    receipt_hash: str
+    approved: bool = True
+
+
 def decode_obstacle_map(modalities: dict | None) -> ObstacleMapSnapshot | None:
     """Decodifica um mapa de obstáculos estruturado publicado pelo tier de visão."""
     if not modalities:

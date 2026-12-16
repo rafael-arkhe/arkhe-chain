@@ -53,6 +53,21 @@ class KillSwitchEngagedError(RollbackVerificationError):
     """Raised when the persisted L2 kill switch is engaged (e.g. uncompensated split-brain)."""
 
 
+@dataclass(frozen=True)
+class ContainmentStatus:
+    """Atomic snapshot of L2 kill switch and PREPARED rollback lease containment state."""
+
+    kill_switch_engaged: bool
+    has_prepared_lease: bool
+    prepared_rollback_id: int | None = None
+    prepared_owner_id: str | None = None
+    prepared_fencing_epoch: int | None = None
+
+    @property
+    def blocked(self) -> bool:
+        return bool(self.kill_switch_engaged or self.has_prepared_lease)
+
+
 def _freeze_value(value: Any) -> Any:
     """Recursively freezes mappings and sequences into immutable containers."""
     if isinstance(value, Mapping):
