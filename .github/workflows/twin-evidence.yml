@@ -11,7 +11,7 @@ on:
           - arkhe-kernel
           - arkhe-wormgraph
           - arkhe-verify-core
-          - arkhe-verify-wasm
+          - arkhe-chain-verify-wasm
           - arkhe-twin
 
 concurrency:

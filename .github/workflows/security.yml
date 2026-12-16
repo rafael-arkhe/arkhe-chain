@@ -182,5 +182,5 @@ jobs:
             exit 1
           fi
       - name: Verify verifier-only WASM target builds without native prover dependencies
-        run: cargo check --locked -p arkhe-verify-wasm --target wasm32-unknown-unknown
+        run: cargo check --locked -p arkhe-chain-verify-wasm --target wasm32-unknown-unknown
 

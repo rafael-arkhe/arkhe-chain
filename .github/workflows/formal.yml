@@ -195,7 +195,7 @@ jobs:
       - name: Rebuild pure WASM invariant module and verify SHA-256 parity
         run: |
           set -euo pipefail
-          cargo build -p arkhe-verify-wasm --target wasm32-unknown-unknown --no-default-features --release --locked
+          cargo build -p arkhe-chain-verify-wasm --target wasm32-unknown-unknown --no-default-features --release --locked
           BUILT_SHA=$(sha256sum target/wasm32-unknown-unknown/release/arkhe_verify_wasm.wasm | awk '{print $1}')
           PINNED_SHA=$(python3 -c "import json; print(json.load(open('verification/artifacts/arkhe_verify_invariants.sha256.json'))['sha256'])")
           echo "Built SHA-256:  $BUILT_SHA"

@@ -75,6 +75,6 @@ jobs:
 
       - name: Verify federated conformance vectors (arkhe-verify-wasm + arkhe-core RFC-0002)
         run: |
-          cargo test -p arkhe-verify-wasm --test federated_conformance
+          cargo test -p arkhe-chain-verify-wasm --test federated_conformance
           cargo test -p arkhe-core --lib rfc0002
           cargo test -p arkhe-core --features legacy-empty-ctx-verify --lib rfc0002
