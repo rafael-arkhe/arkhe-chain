@@ -1,7 +1,7 @@
 'use client';
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Download, Search, X } from 'lucide-react';
+import { Download } from 'lucide-react';
 import { api, signLocally, signHexLocally } from '@/lib/client';
 import {
   developmentStateLabels as labels,
@@ -10,7 +10,7 @@ import {
   type DevelopmentRun as Run,
   type User,
 } from '@/lib/types';
-import { PageTitle, Notice, LoadingCards, Digest, LiveStatus } from '@/components/ui';
+import { PageTitle, Notice, LoadingCards, Digest, LiveStatus, SearchFilterField } from '@/components/ui';
 import { useAnnounce } from '@/components/providers';
 
 type NativeChallenge = {
@@ -491,25 +491,16 @@ export default function Development() {
                 ))}
               </div>
             </div>
-            <label className="filter catalog-search">
-              <Search size={17} />
-              <input
-                aria-label="Filtrar catálogo de módulos"
-                placeholder="Filtrar por crate, caminho ou critério…"
-                value={catalogFilter}
-                onChange={event => setCatalogFilter(event.target.value)}
-              />
-              {catalogFilter ? (
-                <button
-                  type="button"
-                  className="clear-filter"
-                  aria-label="Limpar filtro de módulos"
-                  onClick={() => setCatalogFilter('')}
-                >
-                  <X size={15} />
-                </button>
-              ) : null}
-            </label>
+            <SearchFilterField
+              className="catalog-search"
+              value={catalogFilter}
+              onChange={setCatalogFilter}
+              ariaLabel="Filtrar catálogo de módulos"
+              placeholder="Filtrar por crate, caminho ou critério…"
+              clearLabel="Limpar filtro de módulos"
+              searchIconSize={17}
+              clearIconSize={15}
+            />
             <div className="development-catalog">
               {filteredCatalog.map(row => (
                 <article key={row.id} data-boundary={row.boundary}>

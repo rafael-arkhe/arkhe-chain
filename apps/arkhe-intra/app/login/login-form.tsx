@@ -3,10 +3,10 @@ import Link from 'next/link';
 import { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useQueryClient } from '@tanstack/react-query';
-import { ShieldCheck, ArrowRight, Fingerprint, FileCheck2, Eye, EyeOff } from 'lucide-react';
+import { ShieldCheck, ArrowRight, Fingerprint, FileCheck2 } from 'lucide-react';
 import { resolveSurfaceUrls, type SurfaceUrlOverrides } from '@arkhe/ui';
 import { api } from '@/lib/client';
-import { Notice } from '@/components/ui';
+import { Notice, PasswordField } from '@/components/ui';
 
 function resolvePostLoginDestination(
   rawNext: string | null,
@@ -41,7 +41,7 @@ function resolvePostLoginDestination(
 
 export function LoginForm({ surfaceOverrides }: { surfaceOverrides?: SurfaceUrlOverrides }) {
   const router = useRouter(), client = useQueryClient();
-  const [error, setError] = useState(''), [busy, setBusy] = useState(false), [showPassword, setShowPassword] = useState(false);
+  const [error, setError] = useState(''), [busy, setBusy] = useState(false);
   return (
     <main className="login-layout">
       <section className="login-story">
@@ -88,15 +88,17 @@ export function LoginForm({ surfaceOverrides }: { surfaceOverrides?: SurfaceUrlO
             E-mail
             <input name="email" disabled={busy} type="email" autoComplete="username" required placeholder="author@arkhe.local" maxLength={254} />
           </label>
-          <label htmlFor="login-password">
-            Senha
-            <div className="password-field">
-              <input id="login-password" name="password" disabled={busy} type={showPassword ? 'text' : 'password'} autoComplete="current-password" required maxLength={256} />
-              <button type="button" className="password-toggle" aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'} aria-pressed={showPassword} onClick={() => setShowPassword(show => !show)}>
-                {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
-              </button>
-            </div>
-          </label>
+          <PasswordField
+            id="login-password"
+            label="Senha"
+            inputProps={{
+              name: 'password',
+              disabled: busy,
+              autoComplete: 'current-password',
+              required: true,
+              maxLength: 256,
+            }}
+          />
           {error ? <Notice error>{error}</Notice> : null}
           <button className="button" disabled={busy}>{busy ? 'Entrando…' : 'Acessar ambiente'}<ArrowRight size={17} /></button>
         </form>
