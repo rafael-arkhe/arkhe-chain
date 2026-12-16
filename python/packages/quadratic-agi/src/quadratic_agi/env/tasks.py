@@ -66,9 +66,7 @@ class TaskGenerator:
                 self._sol_cache[k] = sols
             return self._sol_cache[k]
 
-        return self._sample_bounded_pool(
-            k, timeout=timeout, max_solutions=max_solutions
-        )
+        return self._sample_bounded_pool(k, timeout=timeout, max_solutions=max_solutions)
 
     def _sample_bounded_pool(
         self,
@@ -91,9 +89,7 @@ class TaskGenerator:
                 verbose=False,
             )
             if not sols:
-                raise RuntimeError(
-                    f"Falha na amostragem CP-SAT limitada sob demanda para k={k}"
-                )
+                raise RuntimeError(f"Falha na amostragem CP-SAT limitada sob demanda para k={k}")
             self._bounded_pool[cache_key] = sols
             pool = sols
         return pool

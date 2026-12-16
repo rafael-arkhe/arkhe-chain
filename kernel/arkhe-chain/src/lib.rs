@@ -15,10 +15,12 @@
 //! `ingest_transaction` function.
 //!
 //! Balances move only through checked debits and credits. The MMR root is
-//! `arkhe_verify_core::rbb::mmr::Frontier`. Settlement verifies proofs via
-//! [`EvmStaticCallGroth16Verifier`] (`eth_call`) and submits settlement
-//! transactions via [`HttpSettlementRpc`] when [`SettlementBridgeConfig`] is
-//! configured, failing closed with `VerifierAbsent` otherwise.
+//! `arkhe_verify_core::rbb::mmr::Frontier`. A liquidação verifica provas Groth16
+//! via [`EvmStaticCallGroth16Verifier`] (`eth_call`) e encaminha transações via
+//! [`HttpSettlementRpc`] (quando [`SettlementBridgeConfig`] está configurado) ou
+//! ao `arkhe-anchor-gateway` por meio de [`GatewaySettlementRpc`] (quando
+//! [`SettlementConfig`] está configurado), falhando fechado com `VerifierAbsent`
+//! quando não configurada.
 
 mod anchor;
 mod attest;
@@ -121,10 +123,11 @@ pub use validity::{load_circuit, read_journal, ProofJournal, ValidityCircuit};
 #[cfg(any(test, feature = "test-stubs"))]
 pub use validity_bridge::AbsentRpc;
 pub use validity_bridge::{
-    proof_scheme_bn254_groth16_tee_v1, HttpSettlementRpc, RpcOutcome, SettleRequest,
-    SettlementBridgeConfig, SettlementRpc, SettlementTxSigner, ValidityBridge,
-    DEFAULT_SETTLEMENT_MAX_POLL_ATTEMPTS, DEFAULT_SETTLEMENT_POLL_INTERVAL,
-    DEFAULT_SETTLEMENT_TIMEOUT, SETTLEMENT_SIGNED_TX_ENV,
+    proof_scheme_bn254_groth16_tee_v1, GatewaySettlementConfig, GatewaySettlementRpc,
+    HttpSettlementRpc, RpcOutcome, SettleRequest, SettlementBridgeConfig, SettlementConfig,
+    SettlementRpc, SettlementTxSigner, ValidityBridge, DEFAULT_SETTLEMENT_MAX_POLL_ATTEMPTS,
+    DEFAULT_SETTLEMENT_POLL_INTERVAL, DEFAULT_SETTLEMENT_TIMEOUT, SETTLEMENT_GATEWAY_TOKEN_ENV,
+    SETTLEMENT_SIGNED_TX_ENV,
 };
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -154,6 +157,7 @@ struct Inner {
     emergency_halt: bool,
     last_replay: Option<ReplayRecord>,
     contingency: Option<SettlementContingency>,
+    settlement: Option<SettlementConfig>,
     sync_resume: Option<p2p::SyncResume>,
     forks: Vec<[u8; 32]>,
     fork_blocks: Vec<Vec<u8>>,
@@ -292,6 +296,7 @@ impl ArkheNode {
                 emergency_halt: false,
                 last_replay: None,
                 contingency: None,
+                settlement: None,
                 sync_resume: None,
                 forks: Vec::new(),
                 fork_blocks: Vec::new(),
@@ -1648,7 +1653,7 @@ impl ArkheNode {
         Ok(hash)
     }
 
-    /// Configura a ponte EVM de liquidação neste nó em estilo builder.
+    /// Configura a ponte EVM de liquidação direta (`HttpSettlementRpc`) neste nó em estilo builder.
     pub fn with_settlement_bridge(self, config: SettlementBridgeConfig) -> Self {
         if let Ok(mut slot) = self.settlement_bridge.lock() {
             *slot = Some(config);
@@ -1656,7 +1661,7 @@ impl ArkheNode {
         self
     }
 
-    /// Atualiza ou limpa a configuração da ponte EVM de liquidação neste nó.
+    /// Atualiza ou limpa a configuração da ponte EVM de liquidação direta (`HttpSettlementRpc`) neste nó.
     pub fn set_settlement_bridge(
         &self,
         config: Option<SettlementBridgeConfig>,
@@ -1669,13 +1674,20 @@ impl ArkheNode {
         Ok(())
     }
 
-    /// Retorna a configuração atual da ponte EVM de liquidação, se houver.
+    /// Retorna a configuração atual da ponte EVM de liquidação direta, se houver.
     pub fn settlement_bridge(&self) -> Result<Option<SettlementBridgeConfig>, ChainError> {
         Ok(self
             .settlement_bridge
             .lock()
             .map_err(|_| ChainError::LockPoisoned)?
             .clone())
+    }
+
+    /// Configura o pipeline de liquidação EVM (`EvmStaticCallGroth16Verifier` + `GatewaySettlementRpc`)
+    /// para este nó. Chaves de assinatura EVM e atestação TEE permanecem isoladas no `arkhe-anchor-gateway`.
+    pub fn configure_settlement(&self, config: SettlementConfig) -> Result<(), ChainError> {
+        self.lock()?.settlement = Some(config);
+        Ok(())
     }
 
     fn record_unsettled_hold(&self, journal: &ProofJournal) -> Result<(), ChainError> {
@@ -1694,46 +1706,73 @@ impl ArkheNode {
 
     /// Vincula um journal de Fase 0 a um cabeçalho selado, verifica a prova Groth16
     /// via [`EvmStaticCallGroth16Verifier`] (`eth_call`) e submete a liquidação em
-    /// `ArkheValidityBridge.sol` via [`HttpSettlementRpc`].
+    /// `ArkheValidityBridge.sol` via [`HttpSettlementRpc`] (quando configurado com
+    /// [`SettlementBridgeConfig`]) ou via [`GatewaySettlementRpc`] (quando configurado
+    /// com [`SettlementConfig`]).
     ///
     /// Falha fechado com [`ChainError::VerifierAbsent`] ou [`ChainError::RpcAbsent`]
     /// quando a ponte não está configurada, registrando uma retenção
     /// [`SettlementContingency`] não liquidada sem inventar recibo.
-    pub fn submit_proof_and_bridge_assets(&self, proof: &[u8]) -> Result<(), ChainError> {
-        let journal = read_journal(proof)?;
-        let header = self.header_at(journal.target_block_number)?;
-        if header.state_root != journal.claimed_root || header.parent_hash != journal.parent_hash {
-            return Err(ChainError::ProofRejected);
-        }
-        let Some(config) = self.settlement_bridge()? else {
-            self.record_unsettled_hold(&journal)?;
-            return Err(ChainError::VerifierAbsent);
-        };
-        if let Err(error) = config.validate() {
-            if matches!(
-                error,
-                ChainError::VerifierAbsent
-                    | ChainError::RpcAbsent
-                    | ChainError::RpcAuth
-                    | ChainError::RpcTimeout
-                    | ChainError::RpcUnavailable
-            ) {
-                self.record_unsettled_hold(&journal)?;
+    pub fn submit_proof_and_bridge_assets(&self, proof: &[u8]) -> Result<[u8; 32], ChainError> {
+        if let Some(config) = self.settlement_bridge()? {
+            let journal = read_journal(proof)?;
+            let header = self.header_at(journal.target_block_number)?;
+            if header.state_root != journal.claimed_root
+                || header.parent_hash != journal.parent_hash
+            {
+                return Err(ChainError::ProofRejected);
             }
-            return Err(error);
+            if let Err(error) = config.validate() {
+                if matches!(
+                    error,
+                    ChainError::VerifierAbsent
+                        | ChainError::RpcAbsent
+                        | ChainError::RpcAuth
+                        | ChainError::RpcTimeout
+                        | ChainError::RpcUnavailable
+                        | ChainError::GatewayAuth
+                ) {
+                    self.record_unsettled_hold(&journal)?;
+                }
+                return Err(error);
+            }
+            let bridge = ValidityBridge {
+                evm_bridge_address: Some(config.bridge_address),
+            };
+            let mut block_input = [0u8; 32];
+            block_input[24..32].copy_from_slice(&journal.target_block_number.to_be_bytes());
+            let verifier =
+                EvmStaticCallGroth16Verifier::new(&config.rpc_url, config.verifier_address)
+                    .with_timeout(config.timeout)
+                    .with_auth(config.auth.clone())
+                    .with_second_public_input(block_input);
+            let rpc = HttpSettlementRpc::new(config);
+            return self.relay_settlement(proof, &bridge, &verifier, &rpc);
         }
-        let bridge = ValidityBridge {
-            evm_bridge_address: Some(config.bridge_address),
-        };
-        let mut block_input = [0u8; 32];
-        block_input[24..32].copy_from_slice(&journal.target_block_number.to_be_bytes());
-        let verifier = EvmStaticCallGroth16Verifier::new(&config.rpc_url, config.verifier_address)
-            .with_timeout(config.timeout)
-            .with_auth(config.auth.clone())
-            .with_second_public_input(block_input);
-        let rpc = HttpSettlementRpc::new(config);
-        self.relay_settlement(proof, &bridge, &verifier, &rpc)
-            .map(|_| ())
+
+        let configured = self.lock()?.settlement.clone();
+        match configured {
+            Some(cfg) => {
+                let bridge = ValidityBridge {
+                    evm_bridge_address: Some(cfg.bridge_address),
+                };
+                let verifier =
+                    EvmStaticCallGroth16Verifier::new(cfg.verifier_rpc_url, cfg.verifier_address);
+                let rpc = GatewaySettlementRpc::new(cfg.gateway);
+                self.relay_settlement(proof, &bridge, &verifier, &rpc)
+            }
+            None => {
+                let bridge = ValidityBridge {
+                    evm_bridge_address: None,
+                };
+                let verifier = EvmStaticCallGroth16Verifier::new("", [0u8; 20]);
+                let rpc = GatewaySettlementRpc::new(GatewaySettlementConfig {
+                    endpoint: String::new(),
+                    bearer_token: String::new(),
+                });
+                self.relay_settlement(proof, &bridge, &verifier, &rpc)
+            }
+        }
     }
 
     /// Record a settlement hold when the journal matches a sealed block and
@@ -1746,7 +1785,7 @@ impl ArkheNode {
         match self.submit_proof_and_bridge_assets(proof) {
             Err(ChainError::VerifierAbsent) => {}
             Err(error) => return Err(error),
-            Ok(()) => return Err(ChainError::VerifierAbsent),
+            Ok(_) => return Err(ChainError::VerifierAbsent),
         }
         let hold = hold_for_absent_verifier(&journal)?;
         self.lock()?.contingency = Some(hold.clone());
@@ -1800,6 +1839,7 @@ impl ArkheNode {
                         | ChainError::RpcAuth
                         | ChainError::RpcTimeout
                         | ChainError::RpcUnavailable
+                        | ChainError::GatewayAuth
                 ) {
                     self.record_unsettled_hold(&journal)?;
                 }

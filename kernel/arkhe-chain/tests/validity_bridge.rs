@@ -1,8 +1,9 @@
 mod common;
 
 use arkhe_chain::{
-    check_shape, ChainError, Groth16Verifier, RejectingVerifier, RpcOutcome, SettleRequest,
-    SettlementRpc, ValidityBridge, GENESIS_ACCOUNT, GENESIS_SUPPLY,
+    check_shape, ChainError, EvmStaticCallGroth16Verifier, GatewaySettlementConfig,
+    GatewaySettlementRpc, Groth16Verifier, RejectingVerifier, RpcOutcome, SettleRequest,
+    SettlementRpc, ValidityBridge, GENESIS_ACCOUNT, GENESIS_SUPPLY, PHASE0_SELECTOR,
 };
 #[cfg(feature = "test-stubs")]
 use arkhe_chain::{AbsentRpc, UndeployedVerifier};
@@ -10,7 +11,6 @@ use arkhe_chain::{AbsentRpc, UndeployedVerifier};
 #[cfg(not(feature = "test-stubs"))]
 #[derive(Debug, Default, Clone, Copy)]
 struct UndeployedVerifier;
-
 #[cfg(not(feature = "test-stubs"))]
 impl Groth16Verifier for UndeployedVerifier {
     fn verify(
@@ -26,7 +26,6 @@ impl Groth16Verifier for UndeployedVerifier {
 #[cfg(not(feature = "test-stubs"))]
 #[derive(Debug, Default, Clone, Copy)]
 struct AbsentRpc;
-
 #[cfg(not(feature = "test-stubs"))]
 impl SettlementRpc for AbsentRpc {
     fn settle(&self, _request: &SettleRequest<'_>) -> Result<RpcOutcome, ChainError> {
@@ -391,14 +390,53 @@ fn contract_evm_static_call_verifier_parity_and_auth_check() {
 }
 
 type CapturedRequests = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+type CapturedHttpRequest = std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>;
+
+fn read_test_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    use std::io::Read;
+    use std::time::Duration;
+
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut expected_total = None;
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if expected_total.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(pos + 4 + content_len);
+                    }
+                }
+                if let Some(total) = expected_total {
+                    if buf.len() >= total {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    buf
+}
 
 fn spawn_scripted_jsonrpc_server(
     responses: Vec<(&'static str, String, std::time::Duration)>,
 ) -> (String, CapturedRequests, std::thread::JoinHandle<()>) {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock jsonrpc");
     let addr = listener.local_addr().expect("local addr");
@@ -410,38 +448,7 @@ fn spawn_scripted_jsonrpc_server(
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 4096];
-            let mut expected_total = None;
-            loop {
-                match stream.read(&mut tmp) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        buf.extend_from_slice(&tmp[..n]);
-                        if expected_total.is_none() {
-                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                                let headers = String::from_utf8_lossy(&buf[..pos]);
-                                let content_len = headers
-                                    .lines()
-                                    .find_map(|line| {
-                                        line.to_ascii_lowercase()
-                                            .strip_prefix("content-length:")
-                                            .and_then(|v| v.trim().parse::<usize>().ok())
-                                    })
-                                    .unwrap_or(0);
-                                expected_total = Some(pos + 4 + content_len);
-                            }
-                        }
-                        if let Some(total) = expected_total {
-                            if buf.len() >= total {
-                                break;
-                            }
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
+            let buf = read_test_http_request(&mut stream);
             if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                 let headers = String::from_utf8_lossy(&buf[..pos]).to_string();
                 let req_body = String::from_utf8_lossy(&buf[pos + 4..]).to_string();
@@ -465,8 +472,41 @@ fn spawn_scripted_jsonrpc_server(
     (format!("http://{addr}"), requests, handle)
 }
 
+fn spawn_single_http_server(
+    status_line: &'static str,
+    response_body: String,
+) -> (String, CapturedHttpRequest, std::thread::JoinHandle<()>) {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http server");
+    let addr = listener.local_addr().expect("mock local addr");
+    let captured = Arc::new(Mutex::new(None));
+    let captured_bg = Arc::clone(&captured);
+
+    let handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let buf = read_test_http_request(&mut stream);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                let body = String::from_utf8_lossy(&buf[pos + 4..]).to_string();
+                *captured_bg.lock().expect("lock captured") = Some((head, body));
+            }
+            let http_resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                response_body.len()
+            );
+            let _ = stream.write_all(http_resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    (format!("http://{addr}/v1/settle"), captured, handle)
+}
+
 fn valid_phase0_proof(number: u64, root: &[u8; 32], parent: &[u8; 32]) -> Vec<u8> {
-    use arkhe_chain::{PHASE0_SELECTOR, SEAL_LEN};
+    use arkhe_chain::SEAL_LEN;
     let mut out = Vec::with_capacity(76 + SEAL_LEN);
     out.extend_from_slice(&PHASE0_SELECTOR);
     out.extend_from_slice(&number.to_be_bytes());
@@ -529,8 +569,10 @@ fn live_http_settlement_and_evm_verifier_mine_receipt() {
     let header = node.header_at(1).unwrap();
     let bound = valid_phase0_proof(header.block_number, &header.state_root, &header.parent_hash);
 
-    node.submit_proof_and_bridge_assets(&bound)
+    let tx_hash = node
+        .submit_proof_and_bridge_assets(&bound)
         .expect("submit_proof_and_bridge_assets must verify via EvmStaticCallGroth16Verifier and mine receipt via HttpSettlementRpc");
+    assert_eq!(tx_hash, expected_tx_hash);
 
     let contingency = node
         .settlement_contingency()
@@ -683,4 +725,289 @@ fn http_settlement_and_evm_verifier_map_errors_without_settling() {
         .expect("unsettled hold");
     assert!(!hold.settled);
     assert!(hold.receipt.is_none());
+}
+
+#[test]
+fn gateway_settlement_contract_schema_auth_revert_and_verifier_parity() {
+    let bridge_addr = [0x22u8; 20];
+    let state_root = [0x44u8; 32];
+    let mut seal = vec![0x55u8; 260];
+    seal[..4].copy_from_slice(&PHASE0_SELECTOR);
+    let req = SettleRequest {
+        bridge: bridge_addr,
+        block_number: 42,
+        state_root,
+        seal: &seal,
+    };
+
+    // 1. Contrato JSON do payload (`bridge`, `block_number`, `state_root`, `seal`).
+    let payload = GatewaySettlementRpc::build_payload(&req);
+    assert_eq!(payload["bridge"], format!("0x{}", hex::encode(bridge_addr)));
+    assert_eq!(payload["block_number"], 42);
+    assert_eq!(
+        payload["state_root"],
+        format!("0x{}", hex::encode(state_root))
+    );
+    assert_eq!(payload["seal"], format!("0x{}", hex::encode(&seal)));
+
+    // 2. Rejeição local fail-closed de token Bearer vazio ou malformado antes da rede.
+    for bad_token in ["", "   ", "tok\r\nen", "tok\nen", "tok\0en", "tok en"] {
+        let rpc = GatewaySettlementRpc::new(GatewaySettlementConfig {
+            endpoint: "http://127.0.0.1:1/v1/settle".into(),
+            bearer_token: bad_token.into(),
+        });
+        assert_eq!(rpc.settle(&req), Err(ChainError::GatewayAuth));
+    }
+
+    // 3. HTTP 401 e HTTP 403 do gateway mapeiam para ChainError::GatewayAuth.
+    for status in ["401 Unauthorized", "403 Forbidden"] {
+        let (endpoint, captured, handle) =
+            spawn_single_http_server(status, r#"{"error":"unauthorized"}"#.into());
+        let rpc = GatewaySettlementRpc::new(GatewaySettlementConfig {
+            endpoint,
+            bearer_token: "gw-token-rejected".into(),
+        });
+        assert_eq!(rpc.settle(&req), Err(ChainError::GatewayAuth));
+        handle.join().expect("join auth server");
+        let (head, _) = captured
+            .lock()
+            .expect("lock captured")
+            .clone()
+            .expect("captured auth request");
+        assert!(head.contains("Authorization: Bearer gw-token-rejected\r\n"));
+    }
+
+    // 4. Reversão da bridge mapeia para RpcOutcome::Reverted(ChainError::ProofRejected).
+    let (revert_url, _, revert_handle) = spawn_single_http_server(
+        "200 OK",
+        r#"{"status":"reverted","revert_reason":"InvalidValidityProof"}"#.into(),
+    );
+    let revert_rpc = GatewaySettlementRpc::new(GatewaySettlementConfig {
+        endpoint: revert_url,
+        bearer_token: "gw-token-ok".into(),
+    });
+    assert_eq!(
+        revert_rpc.settle(&req),
+        Ok(RpcOutcome::Reverted(ChainError::ProofRejected))
+    );
+    revert_handle.join().expect("join revert server");
+
+    // 5. tx_hash zerado falha fechado com ChainError::RpcUnavailable.
+    let zero_hash = format!("0x{}", hex::encode([0u8; 32]));
+    let (zero_url, _, zero_handle) = spawn_single_http_server(
+        "200 OK",
+        format!(r#"{{"status":"mined","tx_hash":"{zero_hash}"}}"#),
+    );
+    let zero_rpc = GatewaySettlementRpc::new(GatewaySettlementConfig {
+        endpoint: zero_url,
+        bearer_token: "gw-token-ok".into(),
+    });
+    assert_eq!(zero_rpc.settle(&req), Err(ChainError::RpcUnavailable));
+    zero_handle.join().expect("join zero-hash server");
+
+    // 6. Paridade entre EvmStaticCallGroth16Verifier e GatewaySettlementRpc via ValidityBridge.
+    let expected_tx = [0x9au8; 32];
+    let abi_true = format!("0x{:0>64}", "1");
+    let (verifier_url, _, verifier_handle) = spawn_single_http_server(
+        "200 OK",
+        format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{abi_true}"}}"#),
+    );
+    let (gw_url, gw_captured, gw_handle) = spawn_single_http_server(
+        "200 OK",
+        format!(
+            r#"{{"status":"mined","tx_hash":"0x{}"}}"#,
+            hex::encode(expected_tx)
+        ),
+    );
+    let verifier = EvmStaticCallGroth16Verifier::new(verifier_url, [0x33u8; 20]);
+    let rpc = GatewaySettlementRpc::new(GatewaySettlementConfig {
+        endpoint: gw_url,
+        bearer_token: "gw-token-valid".into(),
+    });
+    let bridge = ValidityBridge {
+        evm_bridge_address: Some(bridge_addr),
+    };
+    let mined = bridge
+        .submit_validity_proof(42, &state_root, PHASE0_SELECTOR, &seal, &verifier, &rpc)
+        .expect("verified proof settles through gateway");
+    assert_eq!(mined, expected_tx);
+    verifier_handle.join().expect("join verifier server");
+    gw_handle.join().expect("join gateway server");
+    let (gw_head, gw_body) = gw_captured
+        .lock()
+        .expect("lock gw captured")
+        .clone()
+        .expect("captured gateway request");
+    assert!(gw_head.contains("Authorization: Bearer gw-token-valid\r\n"));
+    let parsed: serde_json::Value = serde_json::from_str(&gw_body).expect("gateway json");
+    assert_eq!(parsed, payload);
+}
+
+#[test]
+fn gateway_settlement_adapter_and_evm_verifier_mine_receipt() {
+    let node = common::node();
+    node.ingest(common::transfer(0, GENESIS_ACCOUNT, "bob", 7))
+        .unwrap();
+    node.propose_and_seal_block(TS).unwrap();
+    let header = node.header_at(1).unwrap();
+    let bound = proof(
+        &header.block_number.to_be_bytes(),
+        &header.state_root,
+        &header.parent_hash,
+    );
+    let bridge = ValidityBridge {
+        evm_bridge_address: Some([0x22u8; 20]),
+    };
+
+    // 1. Token vazio falha fechado com ChainError::GatewayAuth e mantém settled = false.
+    let abi_true = format!("0x{:0>64}", "1");
+    let (v_url_empty, _, v_handle_empty) = spawn_single_http_server(
+        "200 OK",
+        format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{abi_true}"}}"#),
+    );
+    let verifier_empty = EvmStaticCallGroth16Verifier::new(v_url_empty, [0x33u8; 20]);
+    let rpc_empty = GatewaySettlementRpc::new(GatewaySettlementConfig {
+        endpoint: "http://127.0.0.1:1/v1/settle".into(),
+        bearer_token: String::new(),
+    });
+    assert_eq!(
+        node.relay_settlement(&bound, &bridge, &verifier_empty, &rpc_empty)
+            .unwrap_err(),
+        ChainError::GatewayAuth
+    );
+    v_handle_empty.join().expect("join verifier empty");
+    let hold_after_empty = node
+        .settlement_contingency()
+        .unwrap()
+        .expect("contingency recorded on GatewayAuth");
+    assert!(!hold_after_empty.settled);
+    assert!(hold_after_empty.receipt.is_none());
+
+    // 2. Token rejeitado pelo gateway (HTTP 401) falha fechado com ChainError::GatewayAuth e settled = false.
+    let (v_url_unauth, _, v_handle_unauth) = spawn_single_http_server(
+        "200 OK",
+        format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{abi_true}"}}"#),
+    );
+    let (gw_url_unauth, _, gw_handle_unauth) =
+        spawn_single_http_server("401 Unauthorized", r#"{"error":"invalid token"}"#.into());
+    let verifier_unauth = EvmStaticCallGroth16Verifier::new(v_url_unauth, [0x33u8; 20]);
+    let rpc_unauth = GatewaySettlementRpc::new(GatewaySettlementConfig {
+        endpoint: gw_url_unauth,
+        bearer_token: "bad-token".into(),
+    });
+    assert_eq!(
+        node.relay_settlement(&bound, &bridge, &verifier_unauth, &rpc_unauth)
+            .unwrap_err(),
+        ChainError::GatewayAuth
+    );
+    v_handle_unauth.join().expect("join verifier unauth");
+    gw_handle_unauth.join().expect("join gw unauth");
+    let hold_after_unauth = node
+        .settlement_contingency()
+        .unwrap()
+        .expect("contingency still held");
+    assert!(!hold_after_unauth.settled);
+    assert!(hold_after_unauth.receipt.is_none());
+
+    // 3. Prova válida verificada via eth_call + gateway autenticado mina recibo e persiste settled = true.
+    let expected_tx = [0xefu8; 32];
+    let (v_url_ok, v_captured_ok, v_handle_ok) = spawn_single_http_server(
+        "200 OK",
+        format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{abi_true}"}}"#),
+    );
+    let (gw_url_ok, gw_captured_ok, gw_handle_ok) = spawn_single_http_server(
+        "200 OK",
+        format!(
+            r#"{{"status":"mined","tx_hash":"0x{}"}}"#,
+            hex::encode(expected_tx)
+        ),
+    );
+    let verifier_ok = EvmStaticCallGroth16Verifier::new(v_url_ok, [0x33u8; 20]);
+    let rpc_ok = GatewaySettlementRpc::new(GatewaySettlementConfig {
+        endpoint: gw_url_ok,
+        bearer_token: "prod-gateway-token".into(),
+    });
+    let mined = node
+        .relay_settlement(&bound, &bridge, &verifier_ok, &rpc_ok)
+        .expect("relay_settlement mines receipt via gateway");
+    assert_eq!(mined, expected_tx);
+    v_handle_ok.join().expect("join verifier ok");
+    gw_handle_ok.join().expect("join gw ok");
+
+    let (_, v_body) = v_captured_ok
+        .lock()
+        .expect("lock verifier captured")
+        .clone()
+        .expect("verifier eth_call captured");
+    let v_json: serde_json::Value = serde_json::from_str(&v_body).expect("eth_call json");
+    assert_eq!(v_json["method"], "eth_call");
+
+    let (gw_head, gw_body) = gw_captured_ok
+        .lock()
+        .expect("lock gw captured")
+        .clone()
+        .expect("gw request captured");
+    assert!(gw_head.contains("Authorization: Bearer prod-gateway-token\r\n"));
+    let gw_json: serde_json::Value = serde_json::from_str(&gw_body).expect("gw json");
+    assert_eq!(gw_json["block_number"], 1);
+    assert_eq!(
+        gw_json["state_root"],
+        format!("0x{}", hex::encode(header.state_root))
+    );
+
+    let settled = node
+        .settlement_contingency()
+        .unwrap()
+        .expect("settled contingency persisted");
+    assert!(settled.settled);
+    assert_eq!(settled.receipt, Some(expected_tx));
+
+    // 4. O consumidor `ArkheNode::submit_proof_and_bridge_assets` usa o pipeline configurado
+    // (EvmStaticCallGroth16Verifier + GatewaySettlementRpc) sem recorrer a stubs.
+    let node_configured = common::node();
+    node_configured
+        .ingest(common::transfer(0, GENESIS_ACCOUNT, "bob", 7))
+        .unwrap();
+    node_configured.propose_and_seal_block(TS).unwrap();
+    let header_cfg = node_configured.header_at(1).unwrap();
+    let bound_cfg = proof(
+        &header_cfg.block_number.to_be_bytes(),
+        &header_cfg.state_root,
+        &header_cfg.parent_hash,
+    );
+    let expected_tx_cfg = [0xcd; 32];
+    let (v_url_cfg, _, v_handle_cfg) = spawn_single_http_server(
+        "200 OK",
+        format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{abi_true}"}}"#),
+    );
+    let (gw_url_cfg, _, gw_handle_cfg) = spawn_single_http_server(
+        "200 OK",
+        format!(
+            r#"{{"status":"mined","tx_hash":"0x{}"}}"#,
+            hex::encode(expected_tx_cfg)
+        ),
+    );
+    node_configured
+        .configure_settlement(arkhe_chain::SettlementConfig {
+            bridge_address: [0x22u8; 20],
+            verifier_address: [0x33u8; 20],
+            verifier_rpc_url: v_url_cfg,
+            gateway: GatewaySettlementConfig {
+                endpoint: gw_url_cfg,
+                bearer_token: "prod-gateway-token".into(),
+            },
+        })
+        .unwrap();
+    let mined_via_consumer = node_configured
+        .submit_proof_and_bridge_assets(&bound_cfg)
+        .expect("submit_proof_and_bridge_assets delegates to verifier and gateway");
+    assert_eq!(mined_via_consumer, expected_tx_cfg);
+    v_handle_cfg.join().expect("join verifier cfg");
+    gw_handle_cfg.join().expect("join gw cfg");
+    let settled_cfg = node_configured
+        .settlement_contingency()
+        .unwrap()
+        .expect("settled contingency persisted via consumer");
+    assert!(settled_cfg.settled);
+    assert_eq!(settled_cfg.receipt, Some(expected_tx_cfg));
 }

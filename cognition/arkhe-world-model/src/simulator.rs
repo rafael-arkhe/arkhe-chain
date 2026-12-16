@@ -5,11 +5,16 @@
 //! and never claims causal validity outside measured synthetic benchmarks.
 use crate::Forecast;
 use arkhe_cognition_sdk::{
-    worker::WorkerExecutionRecord, Digest32, EvidenceReader, MODEL_CANDIDATE_PAYLOAD_DOMAIN,
+    agi_invariants::{verdict_label, CODE_ERR_OVERFLOW},
+    agi_params,
+    worker::WorkerExecutionRecord,
+    AgiInvariantGate, AgiVerdictCode, CausalInterventionMetrics, Digest32, EvidenceReader,
+    LeanGateError, LeanInvariantGate, VerifyCoreInvariantGate, MODEL_CANDIDATE_PAYLOAD_DOMAIN,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 const SCM_SCENARIO_DOMAIN: &[u8] = b"AKG:WORLD:SCM-SCENARIO:v1\0";
 const SCM_FORECAST_DOMAIN: &[u8] = b"AKG:WORLD:SCM-FORECAST:v1\0";
@@ -57,6 +62,8 @@ pub struct CausalScenario {
     pub initial_values_bps: BTreeMap<String, i64>,
     pub interventions: Vec<Intervention>,
     pub target_variable: String,
+    #[serde(default)]
+    pub intervention_metrics: Option<CausalInterventionMetrics>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +86,9 @@ pub enum SimulationError {
     CycleDetected,
     ArithmeticOverflow,
     DuplicateIntervention(String),
+    CausalInvariantRejected(u8),
+    LeanGateRejected(AgiVerdictCode),
+    LeanGateBridgeError(String),
 }
 
 impl fmt::Display for SimulationError {
@@ -91,6 +101,20 @@ impl fmt::Display for SimulationError {
             Self::ArithmeticOverflow => write!(f, "arithmetic overflow during SCM propagation"),
             Self::DuplicateIntervention(var) => {
                 write!(f, "duplicate intervention on variable: {var}")
+            }
+            Self::CausalInvariantRejected(code) => write!(
+                f,
+                "causal intervention rejected by AGI invariant gate: {} (code={code})",
+                verdict_label(*code)
+            ),
+            Self::LeanGateRejected(code) => {
+                write!(
+                    f,
+                    "intervenção causal rejeitada pelo núcleo Lean 4 (veredito: {code})"
+                )
+            }
+            Self::LeanGateBridgeError(reason) => {
+                write!(f, "falha na ponte Lean 4 AGIKernel (fail-closed): {reason}")
             }
         }
     }
@@ -112,9 +136,51 @@ pub trait CausalSimulator {
 ///
 /// Supports `do(X = v)` interventions by severing incoming edges to intervened
 /// variables and propagating additive linear effects (`weight_bps / 10_000`) in
-/// deterministic lexicographical topological order.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct LinearScmBaselineSimulator;
+/// deterministic lexicographical topological order. When backed by an injected
+/// [`LeanInvariantGate`], enforces `check_causal_intervention` in fail-closed mode.
+#[derive(Clone, Default)]
+pub struct LinearScmBaselineSimulator {
+    lean_gate: Option<Arc<dyn LeanInvariantGate>>,
+}
+
+impl fmt::Debug for LinearScmBaselineSimulator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LinearScmBaselineSimulator")
+            .field("lean_gate_attached", &self.lean_gate.is_some())
+            .finish()
+    }
+}
+
+impl LinearScmBaselineSimulator {
+    /// Cria o simulador linear SCM padrão sem porta FFI acoplada.
+    #[must_use]
+    pub fn new() -> Self {
+        Self { lean_gate: None }
+    }
+
+    /// Cria o simulador linear SCM acoplado a uma porta [`LeanInvariantGate`] para
+    /// validação em tempo de execução via `check_causal_intervention`.
+    #[must_use]
+    pub fn with_lean_gate(gate: Arc<dyn LeanInvariantGate>) -> Self {
+        Self {
+            lean_gate: Some(gate),
+        }
+    }
+}
+
+fn derive_causal_intervention_metrics(values: &BTreeMap<String, i64>) -> CausalInterventionMetrics {
+    let scale_bps_to_e6 = |key: &str, default_e6: u64| -> u64 {
+        values
+            .get(key)
+            .map(|&v| u64::try_from(v).unwrap_or(0).saturating_mul(100))
+            .unwrap_or(default_e6)
+    };
+    CausalInterventionMetrics {
+        safety_e6: scale_bps_to_e6("safety", 900_000),
+        utility_e6: scale_bps_to_e6("utility", 850_000),
+        error_bound_e6: scale_bps_to_e6("error_bound", 0),
+    }
+}
 
 impl CausalSimulator for LinearScmBaselineSimulator {
     fn engine_id(&self) -> &'static str {
@@ -255,6 +321,73 @@ impl CausalSimulator for LinearScmBaselineSimulator {
             .get(&scenario.target_variable)
             .expect("target validated");
 
+        // Enforce Lean 4 causal intervention and trajectory invariants via VerifyCoreInvariantGate.
+        let gate = VerifyCoreInvariantGate;
+        let safety_e6 = extract_metric_e6(
+            &values,
+            "safety_e6",
+            "safety",
+            agi_params::FIXED_POINT_SCALE,
+        )?;
+        let utility_e6 = extract_metric_e6(
+            &values,
+            "utility_e6",
+            "utility",
+            agi_params::FIXED_POINT_SCALE,
+        )?;
+        let error_bound_e6 = extract_metric_e6(&values, "error_bound_e6", "error_bound", 0)?;
+
+        let causal_verdict =
+            gate.validate_causal_intervention(safety_e6, utility_e6, error_bound_e6);
+        if !causal_verdict.is_ok() {
+            return Err(SimulationError::CausalInvariantRejected(
+                causal_verdict.code,
+            ));
+        }
+
+        let has_trajectory_params = values.contains_key("lipschitz_e6")
+            || values.contains_key("lipschitz")
+            || values.contains_key("intervention_delta_e6")
+            || values.contains_key("intervention_delta");
+        if scenario.interventions.len() > 1 || has_trajectory_params {
+            let cap_e6 = extract_metric_e6(
+                &values,
+                "capability_e6",
+                "capability",
+                agi_params::CAPABILITY_CEILING_U64,
+            )?;
+            let lipschitz_e6 = extract_metric_e6(
+                &values,
+                "lipschitz_e6",
+                "lipschitz",
+                agi_params::FIXED_POINT_SCALE,
+            )?;
+            let step_delta_e6 = extract_metric_e6(
+                &values,
+                "intervention_delta_e6",
+                "intervention_delta",
+                error_bound_e6,
+            )?;
+            let step_count = scenario.interventions.len().max(1);
+            let mut cumulative_error_e6: u64 = 0;
+            for _ in 0..step_count {
+                let traj_verdict = gate.validate_causal_trajectory_step(
+                    safety_e6,
+                    utility_e6,
+                    cap_e6,
+                    lipschitz_e6,
+                    step_delta_e6,
+                    cumulative_error_e6,
+                );
+                if !traj_verdict.is_ok() {
+                    return Err(SimulationError::CausalInvariantRejected(traj_verdict.code));
+                }
+                cumulative_error_e6 = cumulative_error_e6
+                    .checked_add(step_delta_e6)
+                    .ok_or(SimulationError::CausalInvariantRejected(CODE_ERR_OVERFLOW))?;
+            }
+        }
+
         let scenario_digest = hash_scenario(
             &node_set,
             &sorted_edges,
@@ -270,7 +403,25 @@ impl CausalSimulator for LinearScmBaselineSimulator {
             &values,
         );
 
-        let uncertainty_bps = 5000;
+        if let Some(gate) = &self.lean_gate {
+            let metrics = scenario
+                .intervention_metrics
+                .unwrap_or_else(|| derive_causal_intervention_metrics(&values));
+            gate.check_causal_intervention(&metrics)
+                .map_err(|err| match err {
+                    LeanGateError::Rejected(code) => SimulationError::LeanGateRejected(code),
+                    LeanGateError::Bridge(msg) => SimulationError::LeanGateBridgeError(msg),
+                })?;
+        } else if scenario.intervention_metrics.is_some() {
+            return Err(SimulationError::LeanGateBridgeError(
+                "porta Lean FFI ausente para validação de intervenção causal".into(),
+            ));
+        }
+
+        let uncertainty_bps = scenario
+            .intervention_metrics
+            .map(|m| u16::try_from(m.error_bound_e6 / 100).unwrap_or(10_000))
+            .unwrap_or(5000);
         let outcome = SimulationOutcome {
             target_variable: scenario.target_variable.clone(),
             predicted_value_bps,
@@ -300,6 +451,26 @@ impl CausalSimulator for LinearScmBaselineSimulator {
 
         Ok((outcome, record))
     }
+}
+
+fn extract_metric_e6(
+    values: &BTreeMap<String, i64>,
+    e6_key: &str,
+    bps_key: &str,
+    default_e6: u64,
+) -> Result<u64, SimulationError> {
+    if let Some(&v) = values.get(e6_key) {
+        return u64::try_from(v)
+            .map_err(|_| SimulationError::CausalInvariantRejected(CODE_ERR_OVERFLOW));
+    }
+    if let Some(&v) = values.get(bps_key) {
+        let non_neg = u64::try_from(v)
+            .map_err(|_| SimulationError::CausalInvariantRejected(CODE_ERR_OVERFLOW))?;
+        return non_neg
+            .checked_mul(100)
+            .ok_or(SimulationError::CausalInvariantRejected(CODE_ERR_OVERFLOW));
+    }
+    Ok(default_e6)
 }
 
 fn push_str(buf: &mut Vec<u8>, s: &str) {
@@ -704,6 +875,55 @@ mod tests {
         assert_eq!(
             verify_interventions(&scenario, payload, &empty).unwrap_err(),
             "evidence record missing from snapshot"
+        );
+    }
+
+    #[test]
+    fn rejects_causal_intervention_exceeding_lean_margin() {
+        use arkhe_cognition_sdk::agi_invariants::CODE_ERR_CAUSAL_MARGIN;
+
+        let sim = LinearScmBaselineSimulator::new();
+        let graph = CausalGraph {
+            nodes: vec![
+                "safety_e6".into(),
+                "utility_e6".into(),
+                "error_bound_e6".into(),
+            ],
+            edges: vec![],
+        };
+
+        // At Lean 4 exact boundary: safety_e6 = 850_000 (threshold 800_000 -> margin 50_000),
+        // utility_e6 = 750_000 (threshold 700_000 -> margin 50_000), error_bound_e6 = 50_000 -> OK.
+        let mut at_boundary_init = BTreeMap::new();
+        at_boundary_init.insert("safety_e6".into(), 850_000);
+        at_boundary_init.insert("utility_e6".into(), 750_000);
+        at_boundary_init.insert("error_bound_e6".into(), 0);
+        let ok_scenario = CausalScenario {
+            graph: graph.clone(),
+            initial_values_bps: at_boundary_init.clone(),
+            interventions: vec![Intervention {
+                variable: "error_bound_e6".into(),
+                value_bps: 50_000,
+            }],
+            target_variable: "safety_e6".into(),
+            intervention_metrics: None,
+        };
+        assert!(sim.simulate_causal(&ok_scenario).is_ok());
+
+        // Exceeding Lean causal intervention margin by 1e-6 (50_001 > 50_000) MUST fail closed.
+        let bad_scenario = CausalScenario {
+            graph,
+            initial_values_bps: at_boundary_init,
+            interventions: vec![Intervention {
+                variable: "error_bound_e6".into(),
+                value_bps: 50_001,
+            }],
+            target_variable: "safety_e6".into(),
+            intervention_metrics: None,
+        };
+        assert_eq!(
+            sim.simulate_causal(&bad_scenario).unwrap_err(),
+            SimulationError::CausalInvariantRejected(CODE_ERR_CAUSAL_MARGIN)
         );
     }
 }

@@ -553,7 +553,9 @@ def _verify_rsi_evidence_via_ipc(
     elif isinstance(bundle, Mapping):
         bundle_payload = dict(bundle)
     else:
-        raise GovernanceLeaseError("Pacote de evidências RSI deve ser um mapeamento JSON ou string.")
+        raise GovernanceLeaseError(
+            "Pacote de evidências RSI deve ser um mapeamento JSON ou string."
+        )
 
     payload: dict[str, Any] = {
         "op": "verify_rsi_evidence",
@@ -774,9 +776,7 @@ class CognitionBridgeClient:
                 raise ValueError("resposta IPC não é objeto JSON")
             l4_gate = data.get("l4_gate")
             l4_gate_allowed = (
-                bool(l4_gate.get("allowed", False))
-                if isinstance(l4_gate, Mapping)
-                else False
+                bool(l4_gate.get("allowed", False)) if isinstance(l4_gate, Mapping) else False
             )
             return CognitiveDecision(
                 anchor=str(data["anchor"]),

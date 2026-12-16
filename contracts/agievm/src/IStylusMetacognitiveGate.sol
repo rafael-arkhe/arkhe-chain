@@ -46,4 +46,17 @@ interface IStylusMetacognitiveGate {
             bytes32 modelHashAfter,
             bytes32 signingDigest
         );
+
+    /// @notice Verifica de forma stateless os compromissos `CompactHash32` e recomputa a norma L2 em ponto fixo
+    ///         (escala `1e6`) sobre vetores `i64` big-endian empacotados, compatível com `IL2NormVerifier.verifyL2Delta`.
+    /// @param model_hash_before Compromisso `CompactHash32` dos pesos anteriores.
+    /// @param model_hash_after Compromisso `CompactHash32` dos pesos posteriores.
+    /// @param weights_before_packed Pesos quantizados anteriores (`i64` big-endian empacotado).
+    /// @param weights_after_packed Pesos quantizados posteriores (`i64` big-endian empacotado).
+    function verifyL2Delta(
+        bytes32 model_hash_before,
+        bytes32 model_hash_after,
+        bytes calldata weights_before_packed,
+        bytes calldata weights_after_packed
+    ) external view returns (bool valid, uint256 recomputedDeltaNormFp);
 }

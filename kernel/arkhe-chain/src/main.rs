@@ -5,7 +5,8 @@ use std::process::ExitCode;
 use arkhe_chain::{
     format_genesis, format_status, genesis_fingerprint, genesis_peer_lines, next_status_line,
     parse_configured_peer, read_operator_files, read_peer_file, read_status, run_operator,
-    ChainError, OperatorRequest, RpcAuth, SettlementBridgeConfig,
+    ChainError, GatewaySettlementConfig, OperatorRequest, RpcAuth, SettlementBridgeConfig,
+    SettlementConfig, SETTLEMENT_GATEWAY_TOKEN_ENV,
 };
 
 #[derive(Debug)]
@@ -135,6 +136,8 @@ fn parse_args(
     let mut settlement_rpc_url = None;
     let mut settlement_rpc_auth_env = None;
     let mut settlement_rpc_auth_header = None;
+    let mut verifier_rpc_url = None;
+    let mut settlement_gateway_url = None;
     let mut args = args.peekable();
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -176,9 +179,15 @@ fn parse_args(
                 peers.extend(file.peers);
             }
             "--peer" => peers.push(parse_configured_peer(&need(&mut args)?).map_err(failed)?),
+            "--verifier-rpc-url" => verifier_rpc_url = Some(need(&mut args)?),
+            "--settlement-gateway-url" => settlement_gateway_url = Some(need(&mut args)?),
             _ => return Err(CliError::Usage),
         }
     }
+    let has_any_settlement = bridge_address.is_some()
+        || verifier_address.is_some()
+        || verifier_rpc_url.is_some()
+        || settlement_gateway_url.is_some();
     if status as u8 + show_peers as u8 + show_genesis as u8 > 1 {
         return Err(CliError::Usage);
     }
@@ -212,6 +221,7 @@ fn parse_args(
             || show_genesis
             || inbox.is_some()
             || any_bridge_flag
+            || has_any_settlement
         {
             return Err(CliError::Usage);
         }
@@ -246,6 +256,7 @@ fn parse_args(
             || show_genesis
             || inbox.is_some()
             || any_bridge_flag
+            || has_any_settlement
         {
             return Err(CliError::Usage);
         }
@@ -271,6 +282,7 @@ fn parse_args(
             || peer_file
             || inbox.is_some()
             || any_bridge_flag
+            || has_any_settlement
         {
             return Err(CliError::Usage);
         }
@@ -304,25 +316,65 @@ fn parse_args(
         PathBuf::from(genesis).as_path(),
     )
     .map_err(failed)?;
-    let settlement_bridge = match (bridge_address, verifier_address, settlement_rpc_url) {
-        (None, None, None) => {
-            if settlement_rpc_auth_env.is_some() || settlement_rpc_auth_header.is_some() {
-                return Err(CliError::Usage);
+    let wants_direct_rpc = settlement_rpc_url.is_some()
+        || settlement_rpc_auth_env.is_some()
+        || settlement_rpc_auth_header.is_some();
+    let wants_gateway = verifier_rpc_url.is_some() || settlement_gateway_url.is_some();
+    if wants_direct_rpc && wants_gateway {
+        return Err(CliError::Usage);
+    }
+    let (settlement, settlement_bridge) = if wants_direct_rpc {
+        match (bridge_address, verifier_address, settlement_rpc_url) {
+            (Some(bridge_hex), Some(verifier_hex), Some(rpc_url)) => {
+                let bridge = parse_evm_address(&bridge_hex).map_err(failed)?;
+                let verifier = parse_evm_address(&verifier_hex).map_err(failed)?;
+                let auth = resolve_rpc_auth(
+                    settlement_rpc_auth_env.as_deref(),
+                    settlement_rpc_auth_header.as_deref(),
+                )?;
+                let cfg = SettlementBridgeConfig::new(bridge, verifier, rpc_url).with_auth(auth);
+                cfg.validate().map_err(failed)?;
+                (None, Some(cfg))
             }
-            None
+            _ => return Err(CliError::Usage),
         }
-        (Some(bridge_hex), Some(verifier_hex), Some(rpc_url)) => {
-            let bridge = parse_evm_address(&bridge_hex).map_err(failed)?;
-            let verifier = parse_evm_address(&verifier_hex).map_err(failed)?;
-            let auth = resolve_rpc_auth(
-                settlement_rpc_auth_env.as_deref(),
-                settlement_rpc_auth_header.as_deref(),
-            )?;
-            let cfg = SettlementBridgeConfig::new(bridge, verifier, rpc_url).with_auth(auth);
-            cfg.validate().map_err(failed)?;
-            Some(cfg)
+    } else if wants_gateway {
+        match (
+            bridge_address,
+            verifier_address,
+            verifier_rpc_url,
+            settlement_gateway_url,
+        ) {
+            (
+                Some(bridge_hex),
+                Some(verifier_hex),
+                Some(verifier_rpc_url),
+                Some(settlement_gateway_url),
+            ) => {
+                let bridge_address = parse_evm_address(&bridge_hex).map_err(failed)?;
+                let verifier_address = parse_evm_address(&verifier_hex).map_err(failed)?;
+                let bearer_token = std::env::var(SETTLEMENT_GATEWAY_TOKEN_ENV)
+                    .or_else(|_| std::env::var("ARKHE_ANCHOR_GATEWAY_TOKEN"))
+                    .unwrap_or_default();
+                (
+                    Some(SettlementConfig {
+                        bridge_address,
+                        verifier_address,
+                        verifier_rpc_url,
+                        gateway: GatewaySettlementConfig {
+                            endpoint: settlement_gateway_url,
+                            bearer_token,
+                        },
+                    }),
+                    None,
+                )
+            }
+            _ => return Err(CliError::Usage),
         }
-        _ => return Err(CliError::Usage),
+    } else if bridge_address.is_some() || verifier_address.is_some() {
+        return Err(CliError::Usage);
+    } else {
+        (None, None)
     };
     let txs = match txs {
         Some(path) => std::fs::read(path).map_err(|_| failed(ChainError::Snapshot))?,
@@ -340,6 +392,7 @@ fn parse_args(
             txs,
             seal_at: time,
             announce,
+            settlement,
             settlement_bridge,
         },
         inbox,
@@ -352,12 +405,8 @@ fn parse_evm_address(raw: &str) -> Result<[u8; 20], ChainError> {
         .strip_prefix("0x")
         .or_else(|| raw.trim().strip_prefix("0X"))
         .unwrap_or(raw.trim());
-    let decoded = hex::decode(stripped).map_err(|_| ChainError::Malformed)?;
-    if decoded.len() != 20 {
-        return Err(ChainError::Malformed);
-    }
-    let mut addr = [0u8; 20];
-    addr.copy_from_slice(&decoded);
+    let decoded = hex::decode(stripped).map_err(|_| ChainError::AnchorAddress)?;
+    let addr: [u8; 20] = decoded.try_into().map_err(|_| ChainError::AnchorAddress)?;
     if addr == [0u8; 20] {
         return Err(ChainError::VerifierAbsent);
     }

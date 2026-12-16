@@ -1716,6 +1716,7 @@ async fn the_sealing_operator_takes_lists_from_the_inbox_and_seals_them() {
         txs: Vec::new(),
         seal_at: Some(1_700_000_000),
         announce: None,
+        settlement: None,
         settlement_bridge: None,
     })
     .await
@@ -1812,6 +1813,7 @@ async fn the_sealing_operator_takes_attestation_lists_from_the_inbox() {
         txs: Vec::new(),
         seal_at: Some(1_700_000_000),
         announce: None,
+        settlement: None,
         settlement_bridge: None,
     })
     .await

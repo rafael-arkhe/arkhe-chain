@@ -274,16 +274,14 @@ async fn kafka_replays_lost_ack_once_and_rehydrates_wormgraph() {
         .fetch_one(journal.pool())
         .await
         .unwrap();
-    let mut qtx = journal.rls_pool().begin_quarantine_worker().await.unwrap();
-    let quarantined: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT kafka_offset, error_reason FROM ask_kafka_quarantine \
-         WHERE topic=$1 ORDER BY kafka_offset ASC",
-    )
+    let quarantined: Vec<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT kafka_offset, error_reason FROM {schema}.ask_kafka_quarantine \
+         WHERE topic=$1 ORDER BY kafka_offset ASC"
+    )))
     .bind(&topic)
-    .fetch_all(qtx.conn())
+    .fetch_all(&admin)
     .await
     .unwrap();
-    qtx.commit().await.unwrap();
     let valid_after_env = valid_after_forged.envelope().unwrap();
     let valid_after_in_graph = restored
         .graph
