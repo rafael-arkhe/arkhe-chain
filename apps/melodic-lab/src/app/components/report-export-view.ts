@@ -4,7 +4,6 @@ import { ArkheScrollRegionDirective } from '@arkhe/preflight-a11y';
 import { reportPreimage } from '../services/report-integrity';
 import { PipelineReport } from '../models/pipeline.model';
 import { PipelineService } from '../services/pipeline.service';
-import { AsyncStatusBanner } from '../shared/async-state-primitives';
 import { MelodicLabIconName } from '../icons/melodic-lab-icons';
 
 export type PreflightCheckTone = 'pending' | 'warning' | 'verified';
@@ -18,7 +17,7 @@ export interface PreflightCheckPill {
 @Component({
   selector: 'app-report-export-view',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule, ArkheScrollRegionDirective, AsyncStatusBanner],
+  imports: [MatIconModule, ArkheScrollRegionDirective],
   template: `
     <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-5 space-y-5">
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3">
