@@ -169,7 +169,7 @@ def bundle(inputs, output, expected_context=None, job_results=None):
         "schema": 1,
         "status": "PASS",
         "context": expected_context,
-        "created_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "created_at_utc": datetime.datetime.now(datetime.UTC).isoformat(),
         "execution": "github-actions" if expected_context else "local",
         "signature": "not-generated-by-this-script",
         "gates": {},
