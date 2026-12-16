@@ -2,7 +2,7 @@ import {ChangeDetectionStrategy, Component, computed, inject, input, output, sig
 import {MatIconModule} from '@angular/material/icon';
 import {C2PAAssertion, C2PAManifestDetail} from '../models/arkhe.types';
 import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
-import {C2paProvenanceStore} from '../services/c2pa-provenance.store';
+import {C2paInspectionStore} from '../services/c2pa-inspection.store';
 import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
 
 @Component({
@@ -390,6 +390,7 @@ export class C2paTabComponent {
 
   readonly assertionsExpandedA = signal<boolean>(true);
   readonly assertionsExpandedB = signal<boolean>(true);
+  readonly expandedAssertions = signal<Set<number>>(new Set());
 
   readonly statusA = computed<C2paVerifiedStatus>(
     () => this.c2paAVerified() ?? this.c2paStore.c2paAVerified(),
