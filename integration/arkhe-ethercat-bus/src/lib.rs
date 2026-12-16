@@ -20,7 +20,7 @@ pub use actuators::{
 pub use barrier::{
     BarrierError, BarrierSupervisor, EtherCatPreemptionDriver, EtherCatPreemptionTransport,
     FailClosedDisconnectedTransport, FailClosedFsoePlcBridge, ReconciliationRecord,
-    RedundantRingPreemptionTransport, SafeStopMode,
+    RedundantRingPreemptionTransport, SafeStopMode, RECONCILIATION_RING_CAPACITY,
 };
 #[cfg(any(test, feature = "sim-test-only"))]
 pub use barrier::SimulatedFsoePlcBridge;
@@ -31,8 +31,8 @@ pub use ipc::{
     DEFAULT_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
 };
 pub use master::{
-    BusTelemetrySnapshot, EtherCatMaster, MasterError, NonBlockingBusMailbox,
-    EVIDENCE_RING_CAPACITY, MAX_JITTER_BUDGET_NS, NOMINAL_CYCLE_PERIOD_US,
+    BusTelemetrySnapshot, EtherCatMaster, MasterError, NonBlockingBusMailbox, RtTelemetryState,
+    TelemetrySeqlock, EVIDENCE_RING_CAPACITY, MAX_JITTER_BUDGET_NS, NOMINAL_CYCLE_PERIOD_US,
 };
 #[cfg(any(test, feature = "dev-sim"))]
 pub use ring::InMemoryRedundantRing;

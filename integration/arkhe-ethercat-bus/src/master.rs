@@ -19,7 +19,7 @@ use arkhe_barrier::preempt::Preemption;
 use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, MediatedGrant};
 use arkhe_safety_core::WatchdogStage;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use thiserror::Error;
@@ -42,6 +42,142 @@ pub enum MasterError {
     DoubleLinkLoss { reconciled: u16, expected: u16 },
     #[error("erro no canal SDO: {0}")]
     Sdo(#[from] SdoError),
+}
+
+/// Estado de telemetria de tamanho fixo (`Copy`) publicado pelo laço RT de 1 kHz
+/// sem qualquer alocação no heap.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RtTelemetryState {
+    pub cycle_seq: u64,
+    pub transport_mode: TransportMode,
+    pub energized: bool,
+    pub barrier_permitted: bool,
+    pub hardware_connected: bool,
+    pub watchdog_stage: WatchdogStage,
+    pub ring: RingCycleReport,
+    pub upper_ring: RingCycleReport,
+    pub lower_ring: RingCycleReport,
+    pub last_cycle_duration_ns: u64,
+    pub max_jitter_ns: u64,
+    pub joints: [JointFeedback; DOF_COUNT],
+    pub fault_events_recorded: usize,
+    pub pending_reconciliations: usize,
+}
+
+impl RtTelemetryState {
+    /// Materializa o snapshot serializável [`BusTelemetrySnapshot`] fora do laço RT.
+    pub fn into_snapshot(self, transport_kind: &str) -> BusTelemetrySnapshot {
+        BusTelemetrySnapshot {
+            cycle_seq: self.cycle_seq,
+            transport_mode: self.transport_mode,
+            upper_dof_count: UPPER_DOF_COUNT,
+            lower_dof_count: LOWER_DOF_COUNT,
+            energized: self.energized,
+            barrier_permitted: self.barrier_permitted,
+            transport_kind: transport_kind.to_string(),
+            hardware_connected: self.hardware_connected,
+            watchdog_stage: self.watchdog_stage.as_str().to_string(),
+            ring: self.ring,
+            upper_ring: self.upper_ring,
+            lower_ring: self.lower_ring,
+            last_cycle_duration_ns: self.last_cycle_duration_ns,
+            max_jitter_ns: self.max_jitter_ns,
+            joints: self.joints.to_vec(),
+            fault_events_recorded: self.fault_events_recorded,
+            pending_reconciliations: self.pending_reconciliations,
+        }
+    }
+}
+
+const TELEMETRY_STATE_WORDS: usize =
+    std::mem::size_of::<RtTelemetryState>().div_ceil(std::mem::size_of::<u64>());
+
+const _: () = assert!(
+    std::mem::align_of::<RtTelemetryState>() <= std::mem::align_of::<u64>(),
+    "RtTelemetryState alignment must fit in u64 words for TelemetrySeqlock"
+);
+
+#[inline]
+fn pack_rt_telemetry_words(state: RtTelemetryState) -> [u64; TELEMETRY_STATE_WORDS] {
+    let mut raw = [0u64; TELEMETRY_STATE_WORDS];
+    // SAFETY: `raw` tem alinhamento >= align_of::<RtTelemetryState>() (8 bytes) e
+    // tamanho >= size_of::<RtTelemetryState>() em bytes.
+    unsafe {
+        std::ptr::write(raw.as_mut_ptr().cast::<RtTelemetryState>(), state);
+    }
+    raw
+}
+
+#[inline]
+unsafe fn unpack_rt_telemetry_words(raw: &[u64; TELEMETRY_STATE_WORDS]) -> RtTelemetryState {
+    // SAFETY: O chamador garante que `raw` contém os bytes consistentes gravados por
+    // `pack_rt_telemetry_words` após validação de sequência par do seqlock com `fence(Acquire)`.
+    std::ptr::read(raw.as_ptr().cast::<RtTelemetryState>())
+}
+
+/// Publicador lock-free baseado em seqlock para [`RtTelemetryState`].
+///
+/// - Escritor único (thread RT de 1 kHz): incrementa `seq` para ímpar, aplica `fence(Release)`,
+///   grava todas as palavras em `AtomicU64` (`Relaxed`) e publica `seq` par com `Ordering::Release`.
+/// - Leitores concorrentes (threads IPC não-RT): leem `seq` par com `Ordering::Acquire`,
+///   copiam as palavras em `AtomicU64` (`Relaxed`), aplicam `fence(Acquire)` e validam
+///   `s1 == s2` antes de materializar [`RtTelemetryState`].
+pub struct TelemetrySeqlock {
+    seq: AtomicU64,
+    words: [AtomicU64; TELEMETRY_STATE_WORDS],
+}
+
+impl TelemetrySeqlock {
+    /// Cria um novo seqlock inicializado com o estado de telemetria fornecido.
+    pub fn new(initial: RtTelemetryState) -> Self {
+        let raw = pack_rt_telemetry_words(initial);
+        Self {
+            seq: AtomicU64::new(0),
+            words: core::array::from_fn(|i| AtomicU64::new(raw[i])),
+        }
+    }
+
+    /// Publica um novo [`RtTelemetryState`] em O(1) sem bloquear nem alocar (chamador único RT).
+    #[inline]
+    pub fn publish(&self, state: RtTelemetryState) {
+        let raw = pack_rt_telemetry_words(state);
+        let s = self.seq.load(Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        for (slot, word) in self.words.iter().zip(raw.iter()) {
+            slot.store(*word, Ordering::Relaxed);
+        }
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Lê um [`RtTelemetryState`] consistente sem bloquear o escritor RT nem alocar no heap.
+    #[inline]
+    pub fn read(&self) -> RtTelemetryState {
+        let mut raw = [0u64; TELEMETRY_STATE_WORDS];
+        loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            for (dst, slot) in raw.iter_mut().zip(self.words.iter()) {
+                *dst = slot.load(Ordering::Relaxed);
+            }
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                // SAFETY: `s1 == s2` e par após `fence(Acquire)` garante ausência de torn read.
+                return unsafe { unpack_rt_telemetry_words(&raw) };
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Retorna o contador atual de sequência do seqlock (sempre par quando estável).
+    #[inline]
+    pub fn sequence(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
 }
 
 /// Snapshot serializável da telemetria de 33 DOF publicado para o runtime cognitivo.
@@ -427,9 +563,19 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
         self.evidence_ring.iter_events()
     }
 
-    /// Retorna o log de reconciliações de preempção da barreira.
-    pub fn reconciliation_log(&self) -> &[ReconciliationRecord] {
+    /// Retorna o log limitado de reconciliações de preempção da barreira.
+    pub fn reconciliation_log(&self) -> Vec<ReconciliationRecord> {
         self.barrier.reconciliation_log()
+    }
+
+    /// Retorna em O(1) a contagem de preempções pendentes de reconciliação.
+    pub fn pending_reconciliations(&self) -> usize {
+        self.barrier.pending_reconciliations()
+    }
+
+    /// Identificador do tipo de transporte configurado neste mestre.
+    pub fn transport_kind(&self) -> &str {
+        &self.transport_kind
     }
 
     /// Conclui a reconciliação explícita de operador após inspeção dos 33 drives.
@@ -713,32 +859,30 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
         self.energized
     }
 
-    /// Produz um snapshot serializável da telemetria de 33 DOF para o runtime cognitivo.
-    pub fn telemetry_snapshot(&self) -> BusTelemetrySnapshot {
-        BusTelemetrySnapshot {
+    /// Produz o estado de telemetria de tamanho fixo (`Copy`) em O(1) e com zero alocações no heap.
+    #[inline]
+    pub fn rt_telemetry_state(&self) -> RtTelemetryState {
+        RtTelemetryState {
             cycle_seq: self.cycle_seq,
             transport_mode: self.transport.transport_mode(),
-            upper_dof_count: UPPER_DOF_COUNT,
-            lower_dof_count: LOWER_DOF_COUNT,
             energized: self.energized,
             barrier_permitted: self.barrier.is_energize_permitted(),
-            transport_kind: self.transport_kind.clone(),
             hardware_connected: self.hardware_connected,
-            watchdog_stage: self.watchdog_stage.as_str().to_string(),
+            watchdog_stage: self.watchdog_stage,
             ring: self.last_ring_report,
             upper_ring: self.last_upper_report,
             lower_ring: self.last_lower_report,
             last_cycle_duration_ns: self.last_cycle_duration_ns,
             max_jitter_ns: self.max_jitter_ns,
-            joints: self.feedback.to_vec(),
+            joints: self.feedback,
             fault_events_recorded: self.evidence_ring.total_recorded(),
-            pending_reconciliations: self
-                .barrier
-                .reconciliation_log()
-                .iter()
-                .filter(|r| r.requires_reconciliation)
-                .count(),
+            pending_reconciliations: self.barrier.pending_reconciliations(),
         }
+    }
+
+    /// Produz um snapshot serializável da telemetria de 33 DOF para o runtime cognitivo.
+    pub fn telemetry_snapshot(&self) -> BusTelemetrySnapshot {
+        self.rt_telemetry_state().into_snapshot(&self.transport_kind)
     }
 
     /// Envia imediatamente um quadro de parada segura (Quick Stop ou STO) nos 33 drives.
@@ -778,5 +922,133 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
         }
         self.last_ring_report = report;
         let _ = self.mailbox.try_publish_telemetry(&self.feedback);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actuators::ActuatorGroup;
+    use crate::ring::{EXPECTED_LOWER_WKC, EXPECTED_RING_WKC, EXPECTED_UPPER_WKC};
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+
+    fn sample_state_for_gen(g: u64) -> RtTelemetryState {
+        let mut joints = core::array::from_fn(|i| JointFeedback::initial(JointId::ALL[i]));
+        for (i, j) in joints.iter_mut().enumerate() {
+            j.position_rad = (g as f32) + (i as f32) * 0.01;
+            j.torque_nm = (g % 100) as f32;
+            j.error_code = (g % 65_535) as u16;
+        }
+        let upper = GroupRingCycleReport {
+            group: ActuatorGroup::UpperBody,
+            primary_wkc: EXPECTED_UPPER_WKC,
+            secondary_wkc: EXPECTED_UPPER_WKC,
+            reconciled_wkc: EXPECTED_UPPER_WKC,
+            expected_wkc: EXPECTED_UPPER_WKC,
+            health: RingHealth::Healthy,
+            bidirectional_active: false,
+            dc_offset_ns: g as i64,
+            timed_out_ports: 0,
+        };
+        let lower = GroupRingCycleReport {
+            group: ActuatorGroup::LowerBody,
+            primary_wkc: EXPECTED_LOWER_WKC,
+            secondary_wkc: EXPECTED_LOWER_WKC,
+            reconciled_wkc: EXPECTED_LOWER_WKC,
+            expected_wkc: EXPECTED_LOWER_WKC,
+            health: RingHealth::Healthy,
+            bidirectional_active: false,
+            dc_offset_ns: g as i64,
+            timed_out_ports: 0,
+        };
+        let ring = RingCycleReport {
+            cycle_seq: g,
+            primary_wkc: EXPECTED_RING_WKC,
+            secondary_wkc: EXPECTED_RING_WKC,
+            reconciled_wkc: EXPECTED_RING_WKC,
+            expected_wkc: EXPECTED_RING_WKC,
+            health: RingHealth::Healthy,
+            bidirectional_active: false,
+            dc_offset_ns: g as i64,
+            upper,
+            lower,
+        };
+        RtTelemetryState {
+            cycle_seq: g,
+            transport_mode: TransportMode::InMemorySimulation,
+            energized: (g & 1) == 0,
+            barrier_permitted: (g & 1) == 0,
+            hardware_connected: false,
+            watchdog_stage: match g % 4 {
+                0 => WatchdogStage::Nominal,
+                1 => WatchdogStage::ActiveStop,
+                2 => WatchdogStage::GuidedFalling,
+                _ => WatchdogStage::DeEnergized,
+            },
+            ring,
+            upper_ring: ring,
+            lower_ring: ring,
+            last_cycle_duration_ns: g * 10,
+            max_jitter_ns: g * 20,
+            joints,
+            fault_events_recorded: (g % 64) as usize,
+            pending_reconciliations: g as usize,
+        }
+    }
+
+    #[test]
+    fn telemetry_seqlock_concurrent_readers_never_observe_torn_frames() {
+        let seqlock = Arc::new(TelemetrySeqlock::new(sample_state_for_gen(0)));
+        let done = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+
+        for _ in 0..4 {
+            let sl = Arc::clone(&seqlock);
+            let done_flag = Arc::clone(&done);
+            readers.push(thread::spawn(move || {
+                let mut prev_seq = 0u64;
+                let mut reads = 0u64;
+                while !done_flag.load(Ordering::Acquire) || reads < 1_000 {
+                    let st = sl.read();
+                    let g = st.cycle_seq;
+                    assert!(g >= prev_seq, "sequência regrediu: {g} < {prev_seq}");
+                    prev_seq = g;
+                    assert_eq!(st.ring.cycle_seq, g);
+                    assert_eq!(st.last_cycle_duration_ns, g * 10);
+                    assert_eq!(st.max_jitter_ns, g * 20);
+                    assert_eq!(st.pending_reconciliations, g as usize);
+                    assert_eq!(st.fault_events_recorded, (g % 64) as usize);
+                    assert_eq!(st.energized, (g & 1) == 0);
+                    assert_eq!(st.barrier_permitted, (g & 1) == 0);
+                    let expected_stage = match g % 4 {
+                        0 => WatchdogStage::Nominal,
+                        1 => WatchdogStage::ActiveStop,
+                        2 => WatchdogStage::GuidedFalling,
+                        _ => WatchdogStage::DeEnergized,
+                    };
+                    assert_eq!(st.watchdog_stage, expected_stage);
+                    for (i, j) in st.joints.iter().enumerate() {
+                        assert_eq!(j.position_rad, (g as f32) + (i as f32) * 0.01);
+                        assert_eq!(j.error_code, (g % 65_535) as u16);
+                    }
+                    reads += 1;
+                }
+                reads
+            }));
+        }
+
+        const WRITES: u64 = 15_000;
+        for g in 1..=WRITES {
+            seqlock.publish(sample_state_for_gen(g));
+        }
+        done.store(true, Ordering::Release);
+
+        for h in readers {
+            let count = h.join().expect("reader thread não deve entrar em pânico");
+            assert!(count >= 1_000);
+        }
+        assert_eq!(seqlock.read().cycle_seq, WRITES);
+        assert_eq!(seqlock.sequence(), WRITES * 2);
     }
 }

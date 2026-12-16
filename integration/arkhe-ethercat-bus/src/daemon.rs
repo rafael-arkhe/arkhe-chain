@@ -5,12 +5,13 @@
 //! (`10 ms ActiveStop -> 500 ms GuidedFalling -> 2000 ms DeEnergized`) delegada ao
 //! [`SafetyMcuEtherCatBridge`].
 
+use crate::actuators::{JointCommand, DOF_COUNT};
 use crate::barrier::SafeStopMode;
 use crate::ipc::{
     AuthorizationRequest, AuthorizedStepRequest, IpcRequest, IpcResponse, PreemptionSummary,
     MAX_IPC_FRAME_BYTES,
 };
-use crate::master::{EtherCatMaster, NOMINAL_CYCLE_PERIOD_US};
+use crate::master::{EtherCatMaster, RtTelemetryState, NOMINAL_CYCLE_PERIOD_US};
 #[cfg(any(test, feature = "dev-sim"))]
 use crate::ring::InMemoryRedundantRing;
 use crate::ring::{
@@ -20,17 +21,435 @@ use crate::ring::{
 use crate::safety_mcu::SafetyMcuEtherCatBridge;
 use arkhe_barrier::preempt::Preemption;
 use arkhe_barrier::Channel;
+use arkhe_safety_mcu::{CanFdIntentFrame, McuCommandError};
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use std::cell::UnsafeCell;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
+
+/// Capacidade fixa de slots pré-alocados do pool IPC entre clientes e o laço RT de 1 kHz.
+pub const IPC_COMMAND_POOL_SLOTS: usize = 64;
+/// Limite máximo de comandos `StepAction` consumidos por tick de 1 ms no laço RT.
+pub const MAX_STEP_ACTIONS_PER_TICK: usize = 1;
+/// Limite máximo de slots de controle consumidos por tick de 1 ms no laço RT.
+pub const MAX_CONTROL_SLOTS_PER_TICK: usize = 8;
+
+const SLOT_FREE: u8 = 0;
+const SLOT_WRITING: u8 = 1;
+const SLOT_PENDING: u8 = 2;
+const SLOT_PROCESSING: u8 = 3;
+const SLOT_DONE: u8 = 4;
+const SLOT_ABANDONED: u8 = 5;
+const PREEMPTION_CAUSE_MAX_BYTES: usize = 128;
+
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+pub(crate) enum RtCommand {
+    None,
+    Authorize,
+    StepAction {
+        frame: CanFdIntentFrame,
+        commands: [JointCommand; DOF_COUNT],
+    },
+    Heartbeat,
+    TriggerPreemption {
+        mode: SafeStopMode,
+    },
+    AcknowledgeReconciliation,
+    #[cfg(feature = "dev-sim")]
+    InjectCableBreak {
+        segment: usize,
+    },
+    #[cfg(feature = "dev-sim")]
+    RepairCable {
+        segment: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(dead_code)]
+pub(crate) enum RtErrorCode {
+    AuthorizationDenied,
+    EnergizeDenied,
+    StepRejectedMcu(McuCommandError),
+    StepRejectedMaster,
+    #[cfg(feature = "dev-sim")]
+    FaultInjectionUnsupported,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+pub(crate) enum RtReply {
+    None,
+    Authorized(RtTelemetryState),
+    Telemetry(RtTelemetryState),
+    Preempted {
+        requires_reconciliation: bool,
+        all_drives_safe: bool,
+        uncertain: bool,
+    },
+    Reconciled,
+    Ok,
+    Error(RtErrorCode),
+}
+
+impl RtReply {
+    #[allow(dead_code)]
+    pub(crate) fn into_ipc_response(
+        self,
+        transport_kind: &str,
+        fallback_cause: &str,
+    ) -> IpcResponse {
+        match self {
+            Self::Authorized(state) => IpcResponse::Authorized {
+                telemetry: Box::new(state.into_snapshot(transport_kind)),
+            },
+            Self::Telemetry(state) => IpcResponse::Telemetry {
+                telemetry: Box::new(state.into_snapshot(transport_kind)),
+            },
+            Self::Preempted {
+                requires_reconciliation,
+                all_drives_safe,
+                uncertain,
+            } => IpcResponse::Preempted {
+                summary: PreemptionSummary {
+                    status: if uncertain {
+                        "PreemptedUncertain".to_string()
+                    } else {
+                        "Other".to_string()
+                    },
+                    requires_reconciliation,
+                    all_drives_safe,
+                    target_id: "ipc-client-preempt".to_string(),
+                    reason: fallback_cause.to_string(),
+                },
+            },
+            Self::Reconciled => IpcResponse::Reconciled,
+            Self::Ok => IpcResponse::Ok,
+            Self::Error(code) => match code {
+                RtErrorCode::AuthorizationDenied => IpcResponse::Error {
+                    code: "authorization_denied".into(),
+                    message: "autorização negada pela barreira".into(),
+                },
+                RtErrorCode::EnergizeDenied => IpcResponse::Error {
+                    code: "energize_denied".into(),
+                    message: "energização negada pela barreira".into(),
+                },
+                RtErrorCode::StepRejectedMcu(err) => IpcResponse::Error {
+                    code: "unauthorized_step_action".into(),
+                    message: format!("safety MCU rejected command: {err:?}"),
+                },
+                RtErrorCode::StepRejectedMaster => IpcResponse::Error {
+                    code: "unauthorized_step_action".into(),
+                    message: "passo rejeitado pelo mestre EtherCAT".into(),
+                },
+                #[cfg(feature = "dev-sim")]
+                RtErrorCode::FaultInjectionUnsupported => IpcResponse::Error {
+                    code: "fault_injection_unsupported".into(),
+                    message: "injeção ou reparo de cabo indisponível neste transporte".into(),
+                },
+            },
+            Self::None => IpcResponse::Error {
+                code: "rt_internal_error".into(),
+                message: "slot RT concluído sem resposta".into(),
+            },
+        }
+    }
+}
+
+struct CommandSlot {
+    state: AtomicU8,
+    command: UnsafeCell<RtCommand>,
+    reply: UnsafeCell<RtReply>,
+    auth_staging: UnsafeCell<Option<Box<AuthorizationRequest>>>,
+    cause_buf: UnsafeCell<[u8; PREEMPTION_CAUSE_MAX_BYTES]>,
+    cause_len: UnsafeCell<usize>,
+}
+
+impl CommandSlot {
+    fn new() -> Self {
+        Self {
+            state: AtomicU8::new(SLOT_FREE),
+            command: UnsafeCell::new(RtCommand::None),
+            reply: UnsafeCell::new(RtReply::None),
+            auth_staging: UnsafeCell::new(None),
+            cause_buf: UnsafeCell::new([0u8; PREEMPTION_CAUSE_MAX_BYTES]),
+            cause_len: UnsafeCell::new(0),
+        }
+    }
+}
+
+/// Pool IPC de 64 slots pré-alocados que elimina canais `mpsc` por requisição
+/// e garante zero alocações no heap na thread RT de 1 kHz.
+pub(crate) struct FixedIpcCommandPool {
+    slots: Box<[CommandSlot; IPC_COMMAND_POOL_SLOTS]>,
+    alloc_cursor: AtomicUsize,
+    total_enqueued: AtomicU64,
+    closed: AtomicBool,
+}
+
+// SAFETY: O acesso exclusivo aos campos `UnsafeCell` de cada `CommandSlot` é estritamente
+// sincronizado pela máquina de estados atômica `state` (`Acquire`/`Release`):
+// - Produtor IPC detém acesso exclusivo durante `SLOT_WRITING` e após `SLOT_DONE`.
+// - Consumidor único RT detém acesso exclusivo durante `SLOT_PROCESSING`.
+unsafe impl Send for FixedIpcCommandPool {}
+unsafe impl Sync for FixedIpcCommandPool {}
+
+#[allow(dead_code)]
+impl FixedIpcCommandPool {
+    pub(crate) fn new() -> Self {
+        let slots: Vec<CommandSlot> = (0..IPC_COMMAND_POOL_SLOTS)
+            .map(|_| CommandSlot::new())
+            .collect();
+        let boxed: Box<[CommandSlot; IPC_COMMAND_POOL_SLOTS]> = slots
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| panic!("capacidade fixa do pool IPC incompatível"));
+        Self {
+            slots: boxed,
+            alloc_cursor: AtomicUsize::new(0),
+            total_enqueued: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn total_enqueued(&self) -> u64 {
+        self.total_enqueued.load(Ordering::Acquire)
+    }
+
+    /// Reivindica um slot livre, publica o comando e aguarda a resposta `Copy` do laço RT.
+    pub(crate) fn submit_and_wait(
+        &self,
+        command: RtCommand,
+        auth_payload: Option<Box<AuthorizationRequest>>,
+        cause: Option<&str>,
+        timeout: Duration,
+    ) -> Result<RtReply, &'static str> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("daemon_unavailable");
+        }
+        let deadline = Instant::now() + timeout;
+        let slot_idx = self.claim_free_slot(deadline)?;
+        let slot = &self.slots[slot_idx];
+
+        // SAFETY: Este produtor detém propriedade exclusiva do slot no estado `SLOT_WRITING`.
+        unsafe {
+            *slot.command.get() = command;
+            *slot.reply.get() = RtReply::None;
+            *slot.auth_staging.get() = auth_payload;
+            if let Some(c) = cause {
+                let bytes = c.as_bytes();
+                let len = bytes.len().min(PREEMPTION_CAUSE_MAX_BYTES);
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    slot.cause_buf.get().cast::<u8>(),
+                    len,
+                );
+                *slot.cause_len.get() = len;
+            } else {
+                *slot.cause_len.get() = 0;
+            }
+        }
+
+        self.total_enqueued.fetch_add(1, Ordering::Relaxed);
+        slot.state.store(SLOT_PENDING, Ordering::Release);
+
+        let mut spins = 0u32;
+        loop {
+            let st = slot.state.load(Ordering::Acquire);
+            if st == SLOT_DONE {
+                // SAFETY: RT publicou `reply` com `Ordering::Release` antes de gravar `SLOT_DONE`.
+                let reply = unsafe { *slot.reply.get() };
+                unsafe {
+                    *slot.auth_staging.get() = None;
+                }
+                slot.state.store(SLOT_FREE, Ordering::Release);
+                return Ok(reply);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                if slot
+                    .state
+                    .compare_exchange(SLOT_PENDING, SLOT_FREE, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    unsafe {
+                        *slot.auth_staging.get() = None;
+                    }
+                }
+                return Err("daemon_unavailable");
+            }
+            if Instant::now() >= deadline {
+                // Tenta cancelar antes do RT processar; se já estiver em processamento, marca abandonado.
+                if slot
+                    .state
+                    .compare_exchange(SLOT_PENDING, SLOT_FREE, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    unsafe {
+                        *slot.auth_staging.get() = None;
+                    }
+                    return Err("rt_timeout");
+                }
+                if slot
+                    .state
+                    .compare_exchange(SLOT_DONE, SLOT_FREE, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let reply = unsafe { *slot.reply.get() };
+                    unsafe {
+                        *slot.auth_staging.get() = None;
+                    }
+                    return Ok(reply);
+                }
+                let prev = slot.state.swap(SLOT_ABANDONED, Ordering::AcqRel);
+                if prev == SLOT_DONE {
+                    let reply = unsafe { *slot.reply.get() };
+                    unsafe {
+                        *slot.auth_staging.get() = None;
+                    }
+                    slot.state.store(SLOT_FREE, Ordering::Release);
+                    return Ok(reply);
+                }
+                return Err("rt_timeout");
+            }
+            if spins < 64 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                thread::sleep(Duration::from_micros(100));
+            }
+        }
+    }
+
+    fn claim_free_slot(&self, deadline: Instant) -> Result<usize, &'static str> {
+        loop {
+            if self.closed.load(Ordering::Acquire) {
+                return Err("daemon_unavailable");
+            }
+            let start = self.alloc_cursor.fetch_add(1, Ordering::Relaxed) % IPC_COMMAND_POOL_SLOTS;
+            for offset in 0..IPC_COMMAND_POOL_SLOTS {
+                let idx = (start + offset) % IPC_COMMAND_POOL_SLOTS;
+                if self.slots[idx]
+                    .state
+                    .compare_exchange(
+                        SLOT_FREE,
+                        SLOT_WRITING,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    return Ok(idx);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err("rt_pool_full");
+            }
+            thread::sleep(Duration::from_micros(100));
+        }
+    }
+
+    /// Drena de forma limitada (até `max_slots` e até `max_step_actions` comandos `StepAction`)
+    /// os slots pendentes a partir de `scan_cursor`, com zero alocações no heap.
+    pub(crate) fn drain_bounded<F>(
+        &self,
+        scan_cursor: &mut usize,
+        max_slots: usize,
+        max_step_actions: usize,
+        mut handler: F,
+    ) -> usize
+    where
+        F: FnMut(RtCommand, Option<&AuthorizationRequest>, &str) -> RtReply,
+    {
+        let mut processed = 0usize;
+        let mut step_actions = 0usize;
+        let mut checked = 0usize;
+
+        while checked < IPC_COMMAND_POOL_SLOTS && processed < max_slots {
+            let idx = *scan_cursor % IPC_COMMAND_POOL_SLOTS;
+            *scan_cursor = (*scan_cursor + 1) % IPC_COMMAND_POOL_SLOTS;
+            checked += 1;
+
+            let slot = &self.slots[idx];
+            if slot.state.load(Ordering::Acquire) != SLOT_PENDING {
+                continue;
+            }
+
+            // Verifica se já atingimos o limite de StepAction neste tick antes de reivindicar o slot.
+            // SAFETY: Enquanto o estado é `SLOT_PENDING`, o campo `command` é imutável até o RT reivindicar.
+            let peek_cmd = unsafe { *slot.command.get() };
+            if matches!(peek_cmd, RtCommand::StepAction { .. }) && step_actions >= max_step_actions
+            {
+                continue;
+            }
+
+            if slot
+                .state
+                .compare_exchange(
+                    SLOT_PENDING,
+                    SLOT_PROCESSING,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_err()
+            {
+                continue;
+            }
+
+            // SAFETY: Consumidor único RT detém acesso exclusivo durante `SLOT_PROCESSING`.
+            let (cmd, auth_ref, cause_str) = unsafe {
+                let cmd = *slot.command.get();
+                let auth_ref = (*slot.auth_staging.get()).as_deref();
+                let len = (*slot.cause_len.get()).min(PREEMPTION_CAUSE_MAX_BYTES);
+                let cause_slice =
+                    std::slice::from_raw_parts(slot.cause_buf.get().cast::<u8>(), len);
+                let cause_str = std::str::from_utf8(cause_slice).unwrap_or("ipc-preempt");
+                (cmd, auth_ref, cause_str)
+            };
+
+            if matches!(cmd, RtCommand::StepAction { .. }) {
+                step_actions += 1;
+            }
+
+            let reply = handler(cmd, auth_ref, cause_str);
+
+            // SAFETY: Ainda em `SLOT_PROCESSING`; grava resposta antes de publicar `SLOT_DONE`.
+            unsafe {
+                *slot.reply.get() = reply;
+            }
+
+            if slot
+                .state
+                .compare_exchange(
+                    SLOT_PROCESSING,
+                    SLOT_DONE,
+                    Ordering::Release,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                // Cliente abandonou o slot por timeout durante o processamento.
+                slot.state.store(SLOT_FREE, Ordering::Release);
+            }
+
+            processed += 1;
+        }
+
+        processed
+    }
+}
 
 /// Erros de inicialização ou operação do `arkhe-ethercat-daemon`.
 #[derive(Debug, Error)]
@@ -896,4 +1315,114 @@ fn write_response(writer: &mut UnixStream, response: &IpcResponse) -> std::io::R
     bytes.push(b'\n');
     writer.write_all(&bytes)?;
     writer.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_safety_mcu::CanFdCommandKind;
+
+    #[test]
+    fn fixed_ipc_command_pool_reuses_slots_and_caps_step_actions_per_tick() {
+        let pool = Arc::new(FixedIpcCommandPool::new());
+        let frame = CanFdIntentFrame {
+            kind: CanFdCommandKind::Actuate33Dof,
+            sequence: 1,
+            intent_digest: [0x11; 32],
+            proceed_token: None,
+        };
+        let cmds = [JointCommand::default(); DOF_COUNT];
+
+        // Submete 3 StepActions concorrentes em threads separadas
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let p = Arc::clone(&pool);
+            handles.push(thread::spawn(move || {
+                p.submit_and_wait(
+                    RtCommand::StepAction {
+                        frame,
+                        commands: cmds,
+                    },
+                    None,
+                    None,
+                    Duration::from_secs(2),
+                )
+            }));
+        }
+
+        // Aguarda até os 3 comandos estarem enfileirados
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while pool.total_enqueued() < 3 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(pool.total_enqueued(), 3);
+
+        // Tick 1: deve consumir NO MÁXIMO 1 StepAction
+        let mut cursor = 0usize;
+        let drained_t1 = pool.drain_bounded(
+            &mut cursor,
+            MAX_CONTROL_SLOTS_PER_TICK,
+            MAX_STEP_ACTIONS_PER_TICK,
+            |cmd, _, _| {
+                assert!(matches!(cmd, RtCommand::StepAction { .. }));
+                RtReply::Ok
+            },
+        );
+        assert_eq!(drained_t1, 1);
+
+        // Tick 2 e Tick 3 consomem os 2 restantes (1 por tick)
+        let drained_t2 = pool.drain_bounded(
+            &mut cursor,
+            MAX_CONTROL_SLOTS_PER_TICK,
+            MAX_STEP_ACTIONS_PER_TICK,
+            |_, _, _| RtReply::Ok,
+        );
+        assert_eq!(drained_t2, 1);
+
+        let drained_t3 = pool.drain_bounded(
+            &mut cursor,
+            MAX_CONTROL_SLOTS_PER_TICK,
+            MAX_STEP_ACTIONS_PER_TICK,
+            |_, _, _| RtReply::Ok,
+        );
+        assert_eq!(drained_t3, 1);
+
+        for h in handles {
+            assert!(matches!(h.join().unwrap(), Ok(RtReply::Ok)));
+        }
+
+        // Verifica reutilização de slots além da capacidade de 64
+        let pool_bg = Arc::clone(&pool);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let rt_sim = thread::spawn(move || {
+            let mut c = 0usize;
+            while !stop_bg.load(Ordering::Acquire) {
+                let n = pool_bg.drain_bounded(
+                    &mut c,
+                    MAX_CONTROL_SLOTS_PER_TICK,
+                    MAX_STEP_ACTIONS_PER_TICK,
+                    |_, _, _| RtReply::Reconciled,
+                );
+                if n == 0 {
+                    thread::sleep(Duration::from_micros(50));
+                }
+            }
+        });
+
+        for _ in 0..(IPC_COMMAND_POOL_SLOTS * 2) {
+            let reply = pool
+                .submit_and_wait(
+                    RtCommand::AcknowledgeReconciliation,
+                    None,
+                    None,
+                    Duration::from_secs(2),
+                )
+                .expect("pool deve reutilizar os 64 slots indefinidamente");
+            assert!(matches!(reply, RtReply::Reconciled));
+        }
+
+        stop.store(true, Ordering::Release);
+        rt_sim.join().unwrap();
+    }
 }
