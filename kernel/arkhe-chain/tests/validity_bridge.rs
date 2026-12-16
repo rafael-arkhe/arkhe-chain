@@ -1,11 +1,35 @@
 mod common;
 
 use arkhe_chain::{
-    check_shape, AbsentRpc, ChainError, EvmStaticCallGroth16Verifier, GatewaySettlementConfig,
+    check_shape, ChainError, EvmStaticCallGroth16Verifier, GatewaySettlementConfig,
     GatewaySettlementRpc, Groth16Verifier, RejectingVerifier, RpcOutcome, SettleRequest,
-    SettlementRpc, UndeployedVerifier, ValidityBridge, GENESIS_ACCOUNT, GENESIS_SUPPLY,
-    PHASE0_SELECTOR,
+    SettlementRpc, ValidityBridge, GENESIS_ACCOUNT, GENESIS_SUPPLY, PHASE0_SELECTOR,
 };
+#[cfg(feature = "test-stubs")]
+use arkhe_chain::{AbsentRpc, UndeployedVerifier};
+
+#[cfg(not(feature = "test-stubs"))]
+struct UndeployedVerifier;
+#[cfg(not(feature = "test-stubs"))]
+impl Groth16Verifier for UndeployedVerifier {
+    fn verify(
+        &self,
+        _selector: [u8; 4],
+        _seal: &[u8],
+        _anchor: &[u8; 37],
+    ) -> Result<bool, ChainError> {
+        Err(ChainError::VerifierAbsent)
+    }
+}
+
+#[cfg(not(feature = "test-stubs"))]
+struct AbsentRpc;
+#[cfg(not(feature = "test-stubs"))]
+impl SettlementRpc for AbsentRpc {
+    fn settle(&self, _request: &SettleRequest<'_>) -> Result<RpcOutcome, ChainError> {
+        Err(ChainError::RpcAbsent)
+    }
+}
 
 const TS: u64 = 1_700_000_000;
 
@@ -162,14 +186,12 @@ fn proof(number: &[u8], root: &[u8; 32], parent: &[u8; 32]) -> Vec<u8> {
     out
 }
 
+type CapturedHttpRequest = std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>;
+
 fn spawn_single_http_server(
     status_line: &'static str,
     response_body: String,
-) -> (
-    String,
-    std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
-    std::thread::JoinHandle<()>,
-) {
+) -> (String, CapturedHttpRequest, std::thread::JoinHandle<()>) {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};

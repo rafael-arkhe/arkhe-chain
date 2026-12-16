@@ -934,14 +934,12 @@ mod tests {
     use super::*;
     use crate::{GatewaySettlementConfig, GENESIS_ACCOUNT, PHASE0_SELECTOR};
 
+    type CapturedHttpRequest = std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>;
+
     fn spawn_mock_http(
         status_line: &'static str,
         response_body: String,
-    ) -> (
-        String,
-        std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
-        std::thread::JoinHandle<()>,
-    ) {
+    ) -> (String, CapturedHttpRequest, std::thread::JoinHandle<()>) {
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::sync::{Arc, Mutex};

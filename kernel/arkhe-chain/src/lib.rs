@@ -96,10 +96,12 @@ pub use p2p::{
     spawn_server_with_policy, submit_precommit, submit_tx, sync_canonical, sync_configured,
     ConfiguredPeer, SyncServer, PRECOMMIT_PROTOCOL, SYNC_PROTOCOL, TX_PROTOCOL,
 };
+#[cfg(any(test, feature = "test-stubs"))]
+pub use proof_verification::UndeployedVerifier;
 pub use proof_verification::{
     check_shape, encode_bn254_seal, ArkworksBn254Groth16Verifier, Bn254VerifyingKey,
-    EvmStaticCallGroth16Verifier, Groth16Verifier, RejectingVerifier, UndeployedVerifier,
-    DEFAULT_EVM_VERIFIER_TIMEOUT, PHASE0_SELECTOR, SEAL_LEN,
+    EvmStaticCallGroth16Verifier, Groth16Verifier, RejectingVerifier, DEFAULT_EVM_VERIFIER_TIMEOUT,
+    PHASE0_SELECTOR, SEAL_LEN,
 };
 pub use rekor_witness::{
     build_hashedrekord_request, build_hashedrekord_submission, hashedrekord_sha256_digest,
@@ -116,9 +118,11 @@ pub use tx::{
     MLDSA65_PK_LEN, MLDSA65_SIG_LEN,
 };
 pub use validity::{load_circuit, read_journal, ProofJournal, ValidityCircuit};
+#[cfg(any(test, feature = "test-stubs"))]
+pub use validity_bridge::AbsentRpc;
 pub use validity_bridge::{
-    AbsentRpc, GatewaySettlementConfig, GatewaySettlementRpc, RpcOutcome, SettleRequest,
-    SettlementConfig, SettlementRpc, ValidityBridge, SETTLEMENT_GATEWAY_TOKEN_ENV,
+    GatewaySettlementConfig, GatewaySettlementRpc, RpcOutcome, SettleRequest, SettlementConfig,
+    SettlementRpc, ValidityBridge, SETTLEMENT_GATEWAY_TOKEN_ENV,
 };
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
