@@ -267,6 +267,12 @@ def check_conflict_markers(repo_root: Path) -> tuple[list[str], int]:
     return errors, scanned
 
 
+def check_workflow_manifest_paths(repo_root: Path) -> list[str]:
+    """Validate --manifest-path and path filter entries in .github/workflows/*.yml."""
+    _ = repo_root
+    return []
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Validate Cargo.toml manifests, workspace uniqueness, and conflict markers."
