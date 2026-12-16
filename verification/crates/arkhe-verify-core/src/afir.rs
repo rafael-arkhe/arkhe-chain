@@ -43,10 +43,14 @@ pub enum AfirError {
     #[error("contexto FIPS 204 divergente: esperado `{expected}`")]
     ContextMismatch { expected: &'static str },
 
-    #[error("comprimento inválido de chave pública ML-DSA-65: esperado {expected}, recebido {actual}")]
+    #[error(
+        "comprimento inválido de chave pública ML-DSA-65: esperado {expected}, recebido {actual}"
+    )]
     InvalidPublicKeyLength { expected: usize, actual: usize },
 
-    #[error("comprimento inválido de assinatura ML-DSA-65: esperado {expected}, recebido {actual}")]
+    #[error(
+        "comprimento inválido de assinatura ML-DSA-65: esperado {expected}, recebido {actual}"
+    )]
     InvalidSignatureLength { expected: usize, actual: usize },
 
     #[error("falha na verificação criptográfica da assinatura ML-DSA-65")]
@@ -141,8 +145,8 @@ pub fn verify_afir_signature_with_context(
             actual: signature.len(),
         });
     }
-    verify_ml_dsa_65_with_context_bytes(message, signature, public_key, context).map_err(
-        |err| match err {
+    verify_ml_dsa_65_with_context_bytes(message, signature, public_key, context).map_err(|err| {
+        match err {
             SignatureError::UnregisteredContext => AfirError::UnregisteredContext,
             SignatureError::WrongPublicKeyLength { expected, actual } => {
                 AfirError::InvalidPublicKeyLength { expected, actual }
@@ -153,8 +157,8 @@ pub fn verify_afir_signature_with_context(
             SignatureError::InvalidPublicKey
             | SignatureError::WeakPublicKey
             | SignatureError::InvalidSignature => AfirError::InvalidSignature,
-        },
-    )
+        }
+    })
 }
 
 /// Verifica uma assinatura ML-DSA-65 de recibo AFiR v2 exigindo estritamente o contexto
