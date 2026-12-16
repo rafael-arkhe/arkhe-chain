@@ -6,7 +6,8 @@ import {ReasonCodes} from "./ReasonCodes.sol";
 
 /// @title SignatureVerifierRouter
 /// @notice Roteador determinístico de verificadores de assinatura (Stage 3) atrás de ISignatureVerifier.
-/// @dev Despacha por tag de esquema para ECDSAVerifier (Stage 0), EIP1271Verifier (Stage 3) e P256Verifier (Stage 3).
+/// @dev Despacha por tag de esquema para ECDSAVerifier (Stage 0), EIP1271Verifier (Stage 3),
+///      P256Verifier (Stage 3) e verificador Ed25519 Stylus (Stage 2/3).
 contract SignatureVerifierRouter is ISignatureVerifier {
     error ZeroAddress();
 
@@ -43,6 +44,9 @@ contract SignatureVerifierRouter is ISignatureVerifier {
         }
         if (signatureScheme == ReasonCodes.SCHEME_P256_SECP256R1) {
             return address(p256Verifier);
+        }
+        if (signatureScheme == ReasonCodes.SCHEME_ED25519) {
+            return address(ed25519Verifier);
         }
         return address(0);
     }

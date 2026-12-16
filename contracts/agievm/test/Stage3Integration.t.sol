@@ -649,4 +649,33 @@ contract Stage3IntegrationTest {
         assert(!allowedVeto);
         assert(reasonVeto == ReasonCodes.SAFETY_VETO);
     }
+
+    /// 7. Roteamento Stage 3 para SCHEME_ED25519 via SignatureVerifierRouter e ActionGate.
+    function test_s3_router_dispatches_scheme_ed25519_and_executes_action() public {
+        assert(router.resolveVerifier(ReasonCodes.SCHEME_ED25519) == address(ed25519Verifier));
+
+        bytes memory ed25519Pubkey = hex"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+        bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 42, PROMPT);
+        bytes memory sig = abi.encodePacked(
+            keccak256(abi.encodePacked("R", digest, ed25519Pubkey)),
+            keccak256(abi.encodePacked("S", digest, ed25519Pubkey))
+        );
+
+        // Assinatura não registrada falha fechado com REJECTED_INVALID_SIGNATURE.
+        (bool badValid, bytes32 badReason) = router.verify(digest, sig, ed25519Pubkey, ReasonCodes.SCHEME_ED25519);
+        assert(!badValid);
+        assert(badReason == ReasonCodes.REJECTED_INVALID_SIGNATURE);
+
+        // Assinatura registrada aprova no roteador e gera recibo S3 ponta a ponta no ActionGate.
+        ed25519Verifier.registerValidSignature(digest, sig, ed25519Pubkey);
+        (bool okValid, bytes32 okReason) = router.verify(digest, sig, ed25519Pubkey, ReasonCodes.SCHEME_ED25519);
+        assert(okValid);
+        assert(okReason == ReasonCodes.APPROVED);
+
+        gate.setVerifier(ReasonCodes.SCHEME_ED25519, address(router));
+        vm.recordLogs();
+        ActionGate.GateResult memory res =
+            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 42, PROMPT, sig, ed25519Pubkey, ReasonCodes.SCHEME_ED25519);
+        _assertValidS3Receipt(res, PROPOSAL_HASH, MODEL_ID, 42, ReasonCodes.SCHEME_ED25519, vm.getRecordedLogs());
+    }
 }
