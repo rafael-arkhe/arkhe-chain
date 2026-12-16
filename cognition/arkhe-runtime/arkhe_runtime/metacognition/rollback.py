@@ -1319,143 +1319,17 @@ class _SqliteWalCheckpointBackend:
 
     def reconcile_prepared_rollback(
         self,
-        observed_live_digest: str | None,
+        live_state_capturer: Callable[[tuple[str, ...]], tuple[dict[str, Any], bool]] | None = None,
         *,
-        previous_observed_live_digest: str | None = None,
-        reason: str | None = None,
         operator: str = "arkhe-runtime:rollback-reconciler",
     ) -> str | None:
-        """Reconciles an orphaned PREPARED rollback row atomically.
-
-        Returns:
-            None if no PREPARED row exists, otherwise the resolved journal phase:
-            'COMMITTED', 'COMPENSATED', or 'HALTED_SPLIT_BRAIN'.
-        """
-        now = int(time.time())
-        now_ns = time.time_ns()
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE;")
-            try:
-                row = conn.execute(
-                    """
-                    SELECT rollback_id, target_checkpoint_id, target_digest, target_live_digest, previous_checkpoint_id
-                    FROM cognitive_rollback_journal
-                    WHERE phase = 'PREPARED'
-                    LIMIT 1
-                    """
-                ).fetchone()
-                if row is None:
-                    conn.execute("COMMIT;")
-                    return None
-
-                rollback_id, target_id, target_digest, target_live_digest, prev_id = row
-
-                ks_row = conn.execute(
-                    "SELECT engaged FROM broker_global_kill_switch WHERE id = 1"
-                ).fetchone()
-                ks_already_engaged = ks_row is None or ks_row[0] != 0
-                if ks_already_engaged:
-                    halt_reason = reason or "reconciliation_halted_kill_switch_already_engaged"
-                    conn.execute(
-                        """
-                        UPDATE cognitive_rollback_journal
-                        SET phase = 'HALTED_SPLIT_BRAIN',
-                            observed_live_digest = COALESCE(?, observed_live_digest),
-                            error_reason = ?,
-                            recorded_at = ?
-                        WHERE rollback_id = ? AND phase = 'PREPARED'
-                        """,
-                        (observed_live_digest, halt_reason, now, rollback_id),
-                    )
-                    conn.execute("COMMIT;")
-                    return "HALTED_SPLIT_BRAIN"
-
-                if isinstance(observed_live_digest, str) and hmac.compare_digest(
-                    observed_live_digest, target_live_digest
-                ):
-                    target_info = self._load_verified_checkpoint_row(conn, target_id)
-                    if (
-                        target_info is not None
-                        and hmac.compare_digest(target_info[1], target_digest)
-                        and hmac.compare_digest(target_info[2], target_live_digest)
-                    ):
-                        handle_token = target_info[0]
-                        conn.execute(
-                            """
-                            UPDATE cognitive_rollback_journal
-                            SET phase = 'COMMITTED',
-                                observed_live_digest = ?,
-                                error_reason = NULL,
-                                recorded_at = ?
-                            WHERE rollback_id = ? AND phase = 'PREPARED'
-                            """,
-                            (observed_live_digest, now, rollback_id),
-                        )
-                        conn.execute(
-                            """
-                            UPDATE cognitive_checkpoint_active
-                            SET active_checkpoint_id = ?, active_handle_token = ?, active_digest = ?, updated_at = ?
-                            WHERE id = 1
-                            """,
-                            (target_id, handle_token, target_digest, now),
-                        )
-                        conn.execute("COMMIT;")
-                        return "COMMITTED"
-
-                prev_candidate = (
-                    previous_observed_live_digest
-                    if previous_observed_live_digest is not None
-                    else observed_live_digest
-                )
-                if prev_id is not None and isinstance(prev_candidate, str):
-                    prev_info = self._load_verified_checkpoint_row(conn, prev_id)
-                    if prev_info is not None and hmac.compare_digest(prev_candidate, prev_info[2]):
-                        comp_reason = reason or "reconciled_to_previous_checkpoint"
-                        conn.execute(
-                            """
-                            UPDATE cognitive_rollback_journal
-                            SET phase = 'COMPENSATED',
-                                observed_live_digest = ?,
-                                error_reason = ?,
-                                recorded_at = ?
-                            WHERE rollback_id = ? AND phase = 'PREPARED'
-                            """,
-                            (prev_candidate, comp_reason, now, rollback_id),
-                        )
-                        conn.execute("COMMIT;")
-                        return "COMPENSATED"
-
-                mismatch_reason = reason or (
-                    f"reconciliation_digest_mismatch:{target_id}:observed={observed_live_digest!r}"
-                )
-                epoch = self._engage_kill_switch_in_tx(
-                    conn,
-                    operator,
-                    f"reconcile_split_brain:{target_id}:{mismatch_reason}",
-                    now_ns,
-                )
-                conn.execute(
-                    """
-                    UPDATE cognitive_rollback_journal
-                    SET phase = 'HALTED_SPLIT_BRAIN',
-                        observed_live_digest = COALESCE(?, observed_live_digest),
-                        error_reason = ?,
-                        recorded_at = ?
-                    WHERE rollback_id = ? AND phase = 'PREPARED'
-                    """,
-                    (
-                        observed_live_digest,
-                        f"kill_switch_epoch={epoch}: {mismatch_reason}",
-                        now,
-                        rollback_id,
-                    ),
-                )
-                conn.execute("COMMIT;")
-                return "HALTED_SPLIT_BRAIN"
-            except Exception:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK;")
-                raise
+        """Reconciles an orphaned PREPARED rollback row through the unified fenced recovery path."""
+        return self.recover_stale_lease(
+            live_state_capturer=live_state_capturer,
+            allow_own_unattached=True,
+            reject_live_other_owner=True,
+            operator=operator,
+        )
 
 
 class RollbackManager:
@@ -1701,54 +1575,8 @@ class RollbackManager:
         journal phase: 'COMMITTED', 'COMPENSATED', or 'HALTED_SPLIT_BRAIN'.
         """
         with self._lock:
-            prepared = self._backend.get_prepared_rollback()
-            if prepared is None:
-                return None
-
-            target_layer_names: tuple[str, ...] | None = prepared["target_layer_names"]
-            prev_layer_names: tuple[str, ...] | None = prepared["previous_layer_names"]
-
-            observed_live_digest: str | None = None
-            previous_observed_live_digest: str | None = None
-            capture_error: str | None = None
-
-            if target_layer_names is None:
-                capture_error = (
-                    f"Target checkpoint '{prepared['target_checkpoint_id']}' missing or failed "
-                    "integrity verification during reconciliation."
-                )
-            else:
-                try:
-                    registry_targets, _hook_targets = self._resolve_layer_handlers(
-                        target_layer_names
-                    )
-                    live_states, complete = self._capture_live_states(
-                        target_layer_names, registry_targets
-                    )
-                    if not complete:
-                        capture_error = "Live state capture incomplete during reconciliation."
-                    else:
-                        observed_live_digest = _compute_live_digest(live_states)
-                except Exception as exc:
-                    capture_error = f"Live state capture/digest failed during reconciliation: {exc}"
-
-            if prev_layer_names is not None and prev_layer_names != target_layer_names:
-                try:
-                    prev_registry_targets, _prev_hook_targets = self._resolve_layer_handlers(
-                        prev_layer_names
-                    )
-                    prev_live_states, prev_complete = self._capture_live_states(
-                        prev_layer_names, prev_registry_targets
-                    )
-                    if prev_complete:
-                        previous_observed_live_digest = _compute_live_digest(prev_live_states)
-                except Exception:
-                    previous_observed_live_digest = None
-
             return self._backend.reconcile_prepared_rollback(
-                observed_live_digest,
-                previous_observed_live_digest=previous_observed_live_digest,
-                reason=capture_error,
+                live_state_capturer=self._capture_live_states_for_recovery,
             )
 
     def rollback(self, state_id: str) -> CheckpointHandle:
