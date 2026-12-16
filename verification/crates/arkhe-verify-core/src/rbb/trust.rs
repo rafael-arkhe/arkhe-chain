@@ -70,7 +70,9 @@ pub fn verify_hybrid_with_policy(
             }
             verify_ml_dsa_65_with_context_bytes(digest, ml, &key.mldsa, ctx)
         }
-        SuiteId::MlDsa44 | SuiteId::Ed25519 => return Err(Error::Profile),
+        SuiteId::MlDsa44 | SuiteId::Ed25519 | SuiteId::SlhDsaSha2_128s => {
+            return Err(Error::Profile);
+        }
     };
 
     pqc_result.map_err(|err| match err {

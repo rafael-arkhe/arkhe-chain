@@ -1,3 +1,11 @@
+//! Fronteira arquitetural (`arkhe-chain/verification/crates/arkhe-verify-wasm`):
+//!
+//! Este crate encapsula `arkhe-verify-core` (e `arkhe-verify-primitives` sincronizado no
+//! HEAD canônico de `rafael-arkhe/arkhe`) para exportações determinísticas WASM e bindings
+//! JS/Node usados pelo `verify-mcp` e serviços do `arkhe-chain`. Ele é intencionalmente
+//! mantido separado de `rafael-arkhe/arkhe/safe-core-monorepo/crates/arkhe-verify-wasm`
+//! (verificador browser-side `.ovb`/C2PA/Merkle RFC 6962) nesta etapa.
+
 #[cfg(feature = "js-bindings")]
 use wasm_bindgen::prelude::*;
 
