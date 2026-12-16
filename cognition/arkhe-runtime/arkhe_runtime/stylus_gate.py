@@ -5,7 +5,7 @@ com o crate Rust `contracts/agievm/stylus-metacognitive-gate`, incluindo:
 - Quantização de pesos (`i64` big-endian empacotado) e recomputação L2 exata via `math.isqrt`;
 - Cálculo canônico de hashes de 32 bytes (SHA-512 truncado a 256 bits) com os mesmos domínios do contrato;
 - Assinatura Ed25519 (RFC 8032) sobre o digest canônico da proposta;
-- Codificação Solidity ABI de `submitTransition(bytes32[3],address,bytes,uint64[4],bytes,bytes,bytes32,bytes)`;
+- Codificação Solidity ABI de `verifyTransitionInvariants(bytes32[3],address,bytes,uint64[4],uint64[5],uint64,bytes,bytes,bytes32,bytes)`;
 - Exportação de JSON compatível com os testes unitários Rust do contrato Stylus.
 """
 
@@ -32,8 +32,23 @@ PROPOSAL_SIGNING_DOMAIN = b"arkhe:stylus-gate:proposal:v1"
 PROOF_HASH_DOMAIN = b"arkhe:stylus-gate:proof:v1"
 TRANSITION_KEY_DOMAIN = b"arkhe:stylus-gate:transition:v1"
 
-# Seletor Solidity ABI mantido para verificação Ed25519:
+# Seletores Solidity ABI do coprocessador stateless StylusMetacognitiveGate:
+# verifyTransitionInvariants(bytes32[3],address,bytes,uint64[4],uint64[5],uint64,bytes,bytes,bytes32,bytes)
+VERIFY_TRANSITION_INVARIANTS_SELECTOR = bytes.fromhex("246506f5")
+# verifyL2Delta(bytes32,bytes32,bytes,bytes)
+VERIFY_L2_DELTA_SELECTOR = bytes.fromhex("0b6751ce")
+# verify(bytes32,bytes,bytes,bytes32)
 VERIFY_SELECTOR = bytes.fromhex("c5f81822")
+
+# Política padrão de invariantes em ponto fixo (FIXED_SCALE = 1_000_000):
+# (max_delta_norm_fp, max_budget_ratio_fp, max_forgetting_tolerance_fp, max_cumulative_delta_norm_fp, delta_tolerance_fp)
+DEFAULT_POLICY_FP: tuple[int, int, int, int, int] = (
+    5_000_000,
+    800_000,
+    150_000,
+    10_000_000,
+    1,
+)
 
 STATUS_CODE_NAMES: dict[int, str] = {
     0: "AUTHORIZED_FOR_INTEGRATION",
@@ -184,6 +199,87 @@ def _abi_encode_bytes(data: bytes) -> bytes:
     return _abi_encode_uint256(len(data)) + _abi_pad32(data)
 
 
+def encode_verify_transition_invariants_calldata(
+    proposal_id: bytes,
+    model_id_after: bytes,
+    model_hash_before: bytes,
+    target_model_address: bytes,
+    target_scope: bytes,
+    declared_delta_norm_fp: int,
+    budget_ratio_fp: int,
+    forgetting_estimate_fp: int,
+    nonce: int,
+    policy_fp: Sequence[int],
+    current_cumulative_delta_fp: int,
+    weights_before_packed: bytes,
+    weights_after_packed: bytes,
+    signer_pubkey: bytes,
+    signature: bytes,
+) -> bytes:
+    """Codifica calldata Solidity ABI exata para `IStylusMetacognitiveGate.verifyTransitionInvariants(...)`."""
+    for name, val, expected in (
+        ("proposal_id", proposal_id, 32),
+        ("model_id_after", model_id_after, 32),
+        ("model_hash_before", model_hash_before, 32),
+        ("target_model_address", target_model_address, 20),
+        ("signer_pubkey", signer_pubkey, 32),
+        ("signature", signature, 64),
+    ):
+        if len(val) != expected:
+            raise ValueError(f"{name} deve ter {expected} bytes, recebido {len(val)}")
+
+    if len(policy_fp) != 5:
+        raise ValueError(
+            f"policy_fp deve conter exatamente 5 inteiros uint64, recebido {len(policy_fp)}"
+        )
+
+    # Layout do cabeçalho (19 palavras = 608 bytes):
+    # [0..2]   bytes32[3] idsAndPredecessor         (3 palavras)
+    # [3]      address targetModelAddress           (1 palavra)
+    # [4]      offset targetScope                   (1 palavra)
+    # [5..8]   uint64[4] metricsFp                  (4 palavras)
+    # [9..13]  uint64[5] policyFp                   (5 palavras)
+    # [14]     uint64 currentCumulativeDeltaFp      (1 palavra)
+    # [15]     offset weightsBeforePacked           (1 palavra)
+    # [16]     offset weightsAfterPacked            (1 palavra)
+    # [17]     bytes32 signerPubkey                 (1 palavra)
+    # [18]     offset signature                     (1 palavra)
+    head_size = 19 * 32
+
+    enc_scope = _abi_encode_bytes(target_scope)
+    enc_before = _abi_encode_bytes(weights_before_packed)
+    enc_after = _abi_encode_bytes(weights_after_packed)
+    enc_sig = _abi_encode_bytes(signature)
+
+    off_scope = head_size
+    off_before = off_scope + len(enc_scope)
+    off_after = off_before + len(enc_before)
+    off_sig = off_after + len(enc_after)
+
+    head = b"".join(
+        [
+            proposal_id,
+            model_id_after,
+            model_hash_before,
+            b"\x00" * 12 + target_model_address,
+            _abi_encode_uint256(off_scope),
+            _abi_encode_uint256(declared_delta_norm_fp),
+            _abi_encode_uint256(budget_ratio_fp),
+            _abi_encode_uint256(forgetting_estimate_fp),
+            _abi_encode_uint256(nonce),
+            *(_abi_encode_uint256(int(v)) for v in policy_fp),
+            _abi_encode_uint256(current_cumulative_delta_fp),
+            _abi_encode_uint256(off_before),
+            _abi_encode_uint256(off_after),
+            signer_pubkey,
+            _abi_encode_uint256(off_sig),
+        ]
+    )
+    return (
+        VERIFY_TRANSITION_INVARIANTS_SELECTOR + head + enc_scope + enc_before + enc_after + enc_sig
+    )
+
+
 def _load_ed25519_private_key(key: bytes | Ed25519PrivateKey) -> Ed25519PrivateKey:
     if isinstance(key, Ed25519PrivateKey):
         return key
@@ -211,6 +307,30 @@ class StylusTransitionPayload:
     signer_pubkey: bytes
     signature: bytes
     signing_digest: bytes
+
+    def encode_calldata(
+        self,
+        *,
+        policy_fp: Sequence[int] = DEFAULT_POLICY_FP,
+        current_cumulative_delta_fp: int = 0,
+    ) -> bytes:
+        return encode_verify_transition_invariants_calldata(
+            proposal_id=self.proposal_id,
+            model_id_after=self.model_id_after,
+            model_hash_before=self.model_hash_before,
+            target_model_address=self.target_model_address,
+            target_scope=self.target_scope.encode("utf-8"),
+            declared_delta_norm_fp=self.declared_delta_norm_fp,
+            budget_ratio_fp=self.budget_ratio_fp,
+            forgetting_estimate_fp=self.forgetting_estimate_fp,
+            nonce=self.nonce,
+            policy_fp=policy_fp,
+            current_cumulative_delta_fp=current_cumulative_delta_fp,
+            weights_before_packed=pack_i64_be(self.weights_before),
+            weights_after_packed=pack_i64_be(self.weights_after),
+            signer_pubkey=self.signer_pubkey,
+            signature=self.signature,
+        )
 
     def to_rust_test_dict(self) -> dict[str, Any]:
         """Serializa no formato JSON consumido por `tests/gate_invariants.rs` no crate Stylus."""
@@ -312,10 +432,14 @@ def build_signed_stylus_transition(
     )
 
 
-def decode_submit_transition_return(raw_return: bytes) -> tuple[bool, int, int, bytes, bytes]:
-    """Decodifica o retorno ABI `(bool, uint8, uint64, bytes32, bytes32)` de `submitTransition`."""
+def decode_verify_transition_invariants_return(
+    raw_return: bytes,
+) -> tuple[bool, int, int, bytes, bytes]:
+    """Decodifica o retorno ABI `(bool, uint8, uint64, bytes32, bytes32)` de `verifyTransitionInvariants`."""
     if len(raw_return) < 5 * 32:
-        raise ValueError(f"Retorno ABI de submitTransition truncado: {len(raw_return)} bytes")
+        raise ValueError(
+            f"Retorno ABI de verifyTransitionInvariants truncado: {len(raw_return)} bytes"
+        )
     approved = int.from_bytes(raw_return[0:32], "big") != 0
     status_code = int.from_bytes(raw_return[32:64], "big")
     recomputed_delta_fp = int.from_bytes(raw_return[64:96], "big")
@@ -328,7 +452,7 @@ StylusTransport = Callable[[str, bytes, StylusTransitionPayload], StylusSubmissi
 
 
 class StylusGateClient:
-    """Cliente de submissão de transições assinadas para `StylusMetacognitiveGate`."""
+    """Cliente stateless de verificação de invariantes para `StylusMetacognitiveGate` via `eth_call`."""
 
     def __init__(
         self,
@@ -336,23 +460,53 @@ class StylusGateClient:
         transport: StylusTransport | None = None,
         rpc_url: str | None = None,
         timeout_secs: float = 10.0,
+        policy_fp: Sequence[int] = DEFAULT_POLICY_FP,
     ):
         normalize_address(contract_address)
+        if len(policy_fp) != 5:
+            raise ValueError(
+                f"policy_fp deve conter exatamente 5 inteiros uint64, recebido {len(policy_fp)}"
+            )
         self.contract_address = contract_address
         self.transport = transport
         self.rpc_url = rpc_url
         self.timeout_secs = timeout_secs
+        self.policy_fp: tuple[int, int, int, int, int] = tuple(int(v) for v in policy_fp)  # type: ignore[assignment]
         if self.transport is None and self.rpc_url is None:
             raise ValueError("Informe `transport` ou `rpc_url` para instanciar StylusGateClient")
 
-    def submit_transition(self, payload: StylusTransitionPayload) -> StylusSubmissionResult:
-        """Codifica calldata Solidity ABI e submete a proposta assinada ao contrato Stylus."""
-        calldata = payload.encode_calldata()
+    def verify_transition_invariants(
+        self,
+        payload: StylusTransitionPayload,
+        *,
+        policy_fp: Sequence[int] | None = None,
+        current_cumulative_delta_fp: int = 0,
+    ) -> StylusSubmissionResult:
+        """Codifica calldata ABI de `verifyTransitionInvariants` e consulta o coprocessador Stylus."""
+        effective_policy = self.policy_fp if policy_fp is None else policy_fp
+        calldata = payload.encode_calldata(
+            policy_fp=effective_policy,
+            current_cumulative_delta_fp=current_cumulative_delta_fp,
+        )
         if self.transport is not None:
             return self.transport(self.contract_address, calldata, payload)
-        return self._eth_call_submit(calldata)
+        return self._eth_call_verify(calldata)
 
-    def _eth_call_submit(self, calldata: bytes) -> StylusSubmissionResult:
+    def submit_transition(
+        self,
+        payload: StylusTransitionPayload,
+        *,
+        policy_fp: Sequence[int] | None = None,
+        current_cumulative_delta_fp: int = 0,
+    ) -> StylusSubmissionResult:
+        """Alias compatível para `verify_transition_invariants` no coprocessador stateless."""
+        return self.verify_transition_invariants(
+            payload,
+            policy_fp=policy_fp,
+            current_cumulative_delta_fp=current_cumulative_delta_fp,
+        )
+
+    def _eth_call_verify(self, calldata: bytes) -> StylusSubmissionResult:
         assert self.rpc_url is not None
         rpc_body = json.dumps(
             {
@@ -375,7 +529,7 @@ class StylusGateClient:
         result_hex = str(parsed["result"])
         raw = bytes.fromhex(result_hex[2:] if result_hex.startswith("0x") else result_hex)
         approved, status_code, delta_fp, model_hash_after, proof_hash = (
-            decode_submit_transition_return(raw)
+            decode_verify_transition_invariants_return(raw)
         )
         return StylusSubmissionResult(
             approved=approved,
