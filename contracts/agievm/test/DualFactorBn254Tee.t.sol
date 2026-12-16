@@ -18,43 +18,8 @@ import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {MockDcapQuoteVerifier} from "./mocks/MockDcapQuoteVerifier.sol";
 import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
-
-/// @notice Simulador configurável de `IDcapQuoteVerifier` para testes Foundry fail-closed.
-contract MockDcapQuoteVerifier is IDcapQuoteVerifier {
-    bool public shouldRevert;
-    bool public nextValid;
-    bytes32 public nextTcbStatusHash;
-
-    constructor(bool valid_, bytes32 tcbStatusHash_) {
-        nextValid = valid_;
-        nextTcbStatusHash = tcbStatusHash_;
-    }
-
-    function setResult(bool valid_, bytes32 tcbStatusHash_, bool revert_) external {
-        nextValid = valid_;
-        nextTcbStatusHash = tcbStatusHash_;
-        shouldRevert = revert_;
-    }
-
-    function verifyQuote(
-        bytes calldata rawQuote,
-        bytes32 expectedReportDataHead,
-        bytes32 expectedMrEnclave,
-        bytes32 expectedMrSigner
-    ) external view override returns (bool valid, bytes32 tcbStatusHash) {
-        if (shouldRevert) {
-            revert("DCAP_VERIFIER_REVERT");
-        }
-        if (
-            rawQuote.length == 0 || expectedReportDataHead == bytes32(0) || expectedMrEnclave == bytes32(0)
-                || expectedMrSigner == bytes32(0)
-        ) {
-            return (false, bytes32(0));
-        }
-        return (nextValid, nextTcbStatusHash);
-    }
-}
 
 /// @title DualFactorBn254TeeTest
 /// @notice Suíte end-to-end Foundry validando:

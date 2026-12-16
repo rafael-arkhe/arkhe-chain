@@ -8,7 +8,7 @@ import {IP256StylusVerifier} from "../src/IP256StylusVerifier.sol";
 import {NativeDcapQuoteVerifier} from "../src/NativeDcapQuoteVerifier.sol";
 import {P256Verifier} from "../src/P256Verifier.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
-import {MockDcapQuoteVerifier} from "./DualFactorBn254Tee.t.sol";
+import {MockDcapQuoteVerifier} from "./mocks/MockDcapQuoteVerifier.sol";
 
 /// @notice Adaptador de teste que expõe `P256Verifier` sob a interface `IP256StylusVerifier`.
 contract StylusP256TestAdapter is IP256StylusVerifier {
