@@ -154,6 +154,36 @@ import {
           </div>
         </div>
 
+        <!-- Wallet Error Inline Alert Banner -->
+        @if (solanaWallet().error; as walletError) {
+          <div
+            role="alert"
+            data-testid="solana-wallet-error-banner"
+            class="mt-4 rounded-xl border border-rose-500/40 bg-rose-950/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div class="flex items-center gap-2.5 text-rose-200 min-w-0">
+              <mat-icon class="text-rose-400 text-[18px] shrink-0" aria-hidden="true" svgIcon="error"></mat-icon>
+              <span class="break-words">Erro na carteira: {{ walletError }}</span>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                data-testid="solana-wallet-retry-btn"
+                (click)="retryWalletBalance.emit()"
+                class="px-3 py-1 rounded-lg bg-rose-900/60 hover:bg-rose-800/70 border border-rose-500/40 text-rose-100 font-semibold text-xs transition-colors cursor-pointer">
+                Tentar Novamente
+              </button>
+              <button
+                type="button"
+                data-testid="solana-wallet-dismiss-error-btn"
+                aria-label="Dispensar erro da carteira"
+                (click)="dismissWalletError.emit()"
+                class="p-1 rounded-lg text-rose-300 hover:text-white hover:bg-rose-900/50 transition-colors flex items-center cursor-pointer">
+                <mat-icon class="text-base" aria-hidden="true" svgIcon="close"></mat-icon>
+              </button>
+            </div>
+          </div>
+        }
+
         <!-- Quick Explainer -->
         <div class="mt-3 flex items-center justify-between text-[11px] text-slate-400">
           <span>Para testar a ancoragem completa sem extensões, use a <strong>Carteira Efêmera Devnet</strong> integrada.</span>
@@ -321,7 +351,7 @@ import {
             </button>
             <button
               type="button"
-              (click)="prefillInspector.emit('4uQ2hXbZ7v9K1mN3pY5rT8wE6aC0jL2mC4vB6xZ8fD1g3hJ5kL7mN9pQ1rS3tU5vW7xY9zA1bC3dE5fG7hI9jK1m')"
+              (click)="prefillInspector.emit('qyNxwU2g7rN3dQFtu4GaPgztnyscXn5FQrxX5rb2VLcPZ23vgdNxXDpFA6m2dxNFZFUAXrLtH7oBphaY7YCBUkp')"
               class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 font-mono text-[11px] cursor-pointer">
               Válida Canônica
             </button>
@@ -364,7 +394,7 @@ import {
           [announcement]="inspectionStatusAnnouncement() ?? ''">
           @if (inspectedTx(); as tx) {
           <div class="space-y-4">
-            @if (!tx.fetching && (tx.error || !tx.found)) {
+            @if (!tx.fetching && (!tx.signatureValid || tx.error || !tx.found)) {
               <div
                 role="alert"
                 class="p-4 rounded-xl border border-rose-500/40 bg-rose-950/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
@@ -372,13 +402,15 @@ import {
                   <mat-icon class="text-rose-400 text-lg shrink-0" svgIcon="error"></mat-icon>
                   <div>
                     <div class="flex items-center gap-2">
-                      <span class="font-bold text-rose-300">Transação não confirmada no RPC</span>
+                      <span class="font-bold text-rose-300">
+                        {{ !tx.signatureValid ? 'Assinatura Solana inválida (Regra I4)' : 'Transação não confirmada no RPC' }}
+                      </span>
                       <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/30 text-rose-300">
-                        Não Encontrada
+                        {{ !tx.signatureValid ? 'Formato Inválido' : 'Não Encontrada' }}
                       </span>
                     </div>
                     <p class="text-rose-100/90 font-mono mt-1">
-                      {{ tx.error || 'Transação não encontrada no RPC selecionado.' }}
+                      {{ tx.signatureError || tx.error || 'Transação não encontrada no RPC selecionado.' }}
                     </p>
                   </div>
                 </div>
@@ -394,66 +426,131 @@ import {
             }
             <!-- 4-Check Verification Scoreboard -->
             <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-              <div class="bg-slate-950/70 p-3 rounded-xl border border-slate-800/80 space-y-1">
+              <div
+                data-testid="solana-rule-i4"
+                class="bg-slate-950/70 p-3 rounded-xl border space-y-1"
+                [class.border-slate-800/80]="tx.signatureValid"
+                [class.border-rose-500/40]="!tx.signatureValid">
                 <div class="flex items-center justify-between">
                   <span class="font-mono font-bold text-slate-400">Regra I4</span>
-                  <span class="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-emerald-950 text-emerald-300">PASS</span>
+                  <span
+                    data-testid="solana-rule-i4-badge"
+                    class="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold"
+                    [class.bg-emerald-950]="tx.signatureValid"
+                    [class.text-emerald-300]="tx.signatureValid"
+                    [class.bg-rose-950]="!tx.signatureValid"
+                    [class.text-rose-300]="!tx.signatureValid">
+                    {{ tx.signatureValid ? 'PASS' : 'FAIL' }}
+                  </span>
                 </div>
                 <div class="font-semibold text-slate-200">Formato Assinatura</div>
-                <div class="text-[11px] text-slate-400 font-mono">64 bytes decodificáveis</div>
+                <div
+                  class="text-[11px] font-mono"
+                  [class.text-slate-400]="tx.signatureValid"
+                  [class.text-rose-300]="!tx.signatureValid">
+                  {{ tx.signatureValid ? ((tx.signatureByteLength ?? 64) + ' bytes decodificáveis') : (tx.signatureError || 'Assinatura base58 inválida') }}
+                </div>
               </div>
 
-              <div class="bg-slate-950/70 p-3 rounded-xl border border-slate-800/80 space-y-1">
+              <div data-testid="solana-rule-i5" class="bg-slate-950/70 p-3 rounded-xl border border-slate-800/80 space-y-1">
                 <div class="flex items-center justify-between">
                   <span class="font-mono font-bold text-slate-400">Regra I5</span>
                   <span
+                    data-testid="solana-rule-i5-badge"
                     class="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold"
-                    [class.bg-emerald-950]="tx.found && !tx.err"
-                    [class.text-emerald-300]="tx.found && !tx.err"
-                    [class.bg-rose-950]="!tx.found || tx.err"
-                    [class.text-rose-300]="!tx.found || tx.err">
-                    {{ tx.found && !tx.err ? 'PASS' : 'FAIL' }}
+                    [class.bg-slate-800]="tx.fetching || !tx.signatureValid"
+                    [class.text-slate-300]="tx.fetching"
+                    [class.text-slate-400]="!tx.fetching && !tx.signatureValid"
+                    [class.bg-emerald-950]="!tx.fetching && tx.signatureValid && tx.found && !tx.err"
+                    [class.text-emerald-300]="!tx.fetching && tx.signatureValid && tx.found && !tx.err"
+                    [class.bg-rose-950]="!tx.fetching && tx.signatureValid && (!tx.found || !!tx.err)"
+                    [class.text-rose-300]="!tx.fetching && tx.signatureValid && (!tx.found || !!tx.err)">
+                    @if (tx.fetching) {
+                      CONSULTANDO
+                    } @else if (!tx.signatureValid) {
+                      PENDENTE
+                    } @else {
+                      {{ tx.found && !tx.err ? 'PASS' : 'FAIL' }}
+                    }
                   </span>
                 </div>
                 <div class="font-semibold text-slate-200">Validade On-Chain</div>
                 <div class="text-[11px] text-slate-400 font-mono">
-                  {{ tx.found ? 'Finalized sem erros' : 'Não encontrada no bloco' }}
+                  @if (tx.fetching) {
+                    Consultando RPC…
+                  } @else if (!tx.signatureValid) {
+                    Aguardando assinatura válida
+                  } @else {
+                    {{ tx.found && !tx.err ? 'Finalized sem erros' : (tx.found ? 'Erro na execução on-chain' : 'Não encontrada no bloco') }}
+                  }
                 </div>
               </div>
 
-              <div class="bg-slate-950/70 p-3 rounded-xl border border-slate-800/80 space-y-1">
+              <div data-testid="solana-rule-i6" class="bg-slate-950/70 p-3 rounded-xl border border-slate-800/80 space-y-1">
                 <div class="flex items-center justify-between">
                   <span class="font-mono font-bold text-slate-400">Regra I6</span>
                   <span
+                    data-testid="solana-rule-i6-badge"
                     class="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold"
-                    [class.bg-emerald-950]="tx.commitmentMatches"
-                    [class.text-emerald-300]="tx.commitmentMatches"
-                    [class.bg-rose-950]="!tx.commitmentMatches"
-                    [class.text-rose-300]="!tx.commitmentMatches">
-                    {{ tx.commitmentMatches ? 'PASS' : 'FAIL' }}
+                    [class.bg-slate-800]="tx.fetching || !tx.signatureValid"
+                    [class.text-slate-300]="tx.fetching"
+                    [class.text-slate-400]="!tx.fetching && !tx.signatureValid"
+                    [class.bg-emerald-950]="!tx.fetching && tx.signatureValid && tx.commitmentMatches"
+                    [class.text-emerald-300]="!tx.fetching && tx.signatureValid && tx.commitmentMatches"
+                    [class.bg-rose-950]="!tx.fetching && tx.signatureValid && !tx.commitmentMatches"
+                    [class.text-rose-300]="!tx.fetching && tx.signatureValid && !tx.commitmentMatches">
+                    @if (tx.fetching) {
+                      CONSULTANDO
+                    } @else if (!tx.signatureValid) {
+                      PENDENTE
+                    } @else {
+                      {{ tx.commitmentMatches ? 'PASS' : 'FAIL' }}
+                    }
                   </span>
                 </div>
                 <div class="font-semibold text-slate-200">Memo Commitment Binding</div>
                 <div class="text-[11px] text-slate-400 font-mono">
-                  {{ tx.commitmentMatches ? 'Corresponde à raiz' : 'Memo não corresponde' }}
+                  @if (tx.fetching) {
+                    Consultando RPC…
+                  } @else if (!tx.signatureValid) {
+                    Aguardando assinatura válida
+                  } @else {
+                    {{ tx.commitmentMatches ? 'Corresponde à raiz' : 'Memo não corresponde' }}
+                  }
                 </div>
               </div>
 
-              <div class="bg-slate-950/70 p-3 rounded-xl border border-slate-800/80 space-y-1">
+              <div data-testid="solana-rule-i7" class="bg-slate-950/70 p-3 rounded-xl border border-slate-800/80 space-y-1">
                 <div class="flex items-center justify-between">
                   <span class="font-mono font-bold text-slate-400">Regra I7</span>
                   <span
+                    data-testid="solana-rule-i7-badge"
                     class="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold"
-                    [class.bg-emerald-950]="tx.blockTimeCompliesWithGeneratedAt"
-                    [class.text-emerald-300]="tx.blockTimeCompliesWithGeneratedAt"
-                    [class.bg-rose-950]="!tx.blockTimeCompliesWithGeneratedAt"
-                    [class.text-rose-300]="!tx.blockTimeCompliesWithGeneratedAt">
-                    {{ tx.blockTimeCompliesWithGeneratedAt ? 'PASS' : 'FAIL' }}
+                    [class.bg-slate-800]="tx.fetching || !tx.signatureValid"
+                    [class.text-slate-300]="tx.fetching"
+                    [class.text-slate-400]="!tx.fetching && !tx.signatureValid"
+                    [class.bg-emerald-950]="!tx.fetching && tx.signatureValid && tx.blockTimeCompliesWithGeneratedAt"
+                    [class.text-emerald-300]="!tx.fetching && tx.signatureValid && tx.blockTimeCompliesWithGeneratedAt"
+                    [class.bg-rose-950]="!tx.fetching && tx.signatureValid && !tx.blockTimeCompliesWithGeneratedAt"
+                    [class.text-rose-300]="!tx.fetching && tx.signatureValid && !tx.blockTimeCompliesWithGeneratedAt">
+                    @if (tx.fetching) {
+                      CONSULTANDO
+                    } @else if (!tx.signatureValid) {
+                      PENDENTE
+                    } @else {
+                      {{ tx.blockTimeCompliesWithGeneratedAt ? 'PASS' : 'FAIL' }}
+                    }
                   </span>
                 </div>
                 <div class="font-semibold text-slate-200">Conformidade Temporal</div>
                 <div class="text-[11px] text-slate-400 font-mono">
-                  Drift: {{ tx.driftFormatted }}
+                  @if (tx.fetching) {
+                    Consultando RPC…
+                  } @else if (!tx.signatureValid) {
+                    Drift: —
+                  } @else {
+                    Drift: {{ tx.driftFormatted }}
+                  }
                 </div>
               </div>
             </div>
@@ -539,6 +636,8 @@ export class SolanaTabComponent {
   readonly disconnectWallet = output<void>();
   readonly connectWallet = output<void>();
   readonly generateEphemeralWallet = output<void>();
+  readonly retryWalletBalance = output<void>();
+  readonly dismissWalletError = output<void>();
   readonly anchorToSolana = output<void>();
   readonly prefillInspector = output<string>();
   readonly inspectSearchSignatureChange = output<string>();
@@ -557,12 +656,16 @@ export class SolanaTabComponent {
     if (!tx || tx.fetching) {
       return null;
     }
-    if (tx.error || !tx.found) {
-      return tx.error || 'Transação não encontrada no RPC selecionado.';
+    if (!tx.signatureValid) {
+      return `Inspeção interrompida: I4 FAIL (${tx.signatureError || 'Assinatura base58 inválida'}).`;
     }
+    if (tx.error || !tx.found) {
+      return `I4 PASS. ${tx.error || 'Transação não encontrada no RPC selecionado.'}`;
+    }
+    const i4 = tx.signatureValid ? 'PASS' : 'FAIL';
     const i5 = tx.found && !tx.err ? 'PASS' : 'FAIL';
     const i6 = tx.commitmentMatches ? 'PASS' : 'FAIL';
     const i7 = tx.blockTimeCompliesWithGeneratedAt ? 'PASS' : 'FAIL';
-    return `Inspeção concluída: I5 ${i5}, I6 ${i6}, I7 ${i7}.`;
+    return `Inspeção concluída: I4 ${i4}, I5 ${i5}, I6 ${i6}, I7 ${i7}.`;
   });
 }

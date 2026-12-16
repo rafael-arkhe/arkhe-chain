@@ -20,7 +20,9 @@ import {
   MmrEdgeVisual,
   MmrMountainResult,
   MmrNodeVisual,
-  MmrSvgVisual
+  MmrSvgVisual,
+  ToastNotification,
+  ToastSeverity
 } from './models/tab-views.types';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
 import {C2paInspectionStore} from './services/c2pa-inspection.store';
@@ -211,7 +213,8 @@ export class App {
   readonly verificationError = signal<string | null>(null);
   readonly isVerifying = signal<boolean>(false);
   readonly goldenVectors = signal<GoldenVectorResult[]>(this.verifier.runGoldenVectors());
-  readonly copyNotification = signal<string | null>(null);
+  readonly toastNotification = signal<ToastNotification | null>(null);
+  private toastTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Detail Modal / Inspector for Check
   readonly selectedCheck = signal<PreflightCheck | null>(null);
@@ -257,6 +260,11 @@ export class App {
       );
     }
     return list;
+  });
+
+  readonly totalChecksCount = computed(() => {
+    const r = this.verificationReport();
+    return r ? r.checks.length : 0;
   });
 
   readonly passCount = computed(() => {
@@ -485,6 +493,7 @@ export class App {
     });
     this.destroyRef.onDestroy(() => {
       this.clearJsonVerifyTimer();
+      this.clearToastTimer();
       this.verifier.releaseAudio(this.audioAId);
       this.verifier.releaseAudio(this.audioBId);
       this.audioAId = null;
@@ -635,7 +644,7 @@ export class App {
     this.currentLedger.set(cloned);
     this.rawJsonString.set(JSON.stringify(cloned, null, 2));
     this.executeVerification();
-    this.showToast(`Política do artefato alterada para: ${nextPolicy}`);
+    this.showToast(`Política do artefato alterada para: ${nextPolicy}`, 'info');
   }
 
   toggleOnline() {
@@ -733,7 +742,7 @@ export class App {
 
     const bytes = target === 'A' ? this.audioABytes() : this.audioBBytes();
     if (!bytes) {
-      this.showToast('Nenhum dado de áudio carregado.');
+      this.showToast('Nenhum dado de áudio carregado.', 'warning');
       return;
     }
 
@@ -741,7 +750,7 @@ export class App {
       if (typeof window === 'undefined') return;
       const AudioCtx = window.AudioContext || (window as unknown as {webkitAudioContext: typeof AudioContext}).webkitAudioContext;
       if (!AudioCtx) {
-        this.showToast('Web Audio API não suportada neste navegador.');
+        this.showToast('Web Audio API não suportada neste navegador.', 'error');
         return;
       }
 
@@ -786,7 +795,7 @@ export class App {
       source.start(0);
     } catch (e: unknown) {
       console.error('Playback error:', e);
-      this.showToast('Falha na reprodução do áudio WAV.');
+      this.showToast('Falha na reprodução do áudio WAV.', 'error');
       this.stopAudio();
     }
   }
@@ -824,7 +833,7 @@ export class App {
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
-    this.showToast(`Download iniciado: ${name}`);
+    this.showToast(`Download iniciado: ${name}`, 'info');
   }
 
   async handleAudioFileUpload(target: 'A' | 'B', event: Event) {
@@ -869,7 +878,7 @@ export class App {
 
   handleUnsupportedIntakeFiles(fileNames: string[]) {
     if (!fileNames.length) return;
-    this.showToast(`Formato não suportado ignorado: ${fileNames.join(', ')}. Use áudio ou JSON.`);
+    this.showToast(`Formato não suportado ignorado: ${fileNames.join(', ')}. Use áudio ou JSON.`, 'warning');
   }
 
   async importLedgerJsonFile(file: File): Promise<boolean> {
@@ -879,7 +888,7 @@ export class App {
       const {parsed, error} = this.verifier.parseJsonRejectingDuplicates(rawText);
       if (error) {
         this.jsonError.set(`Erro ao importar ${file.name}: ${error}`);
-        this.showToast(`Ledger JSON rejeitado (${file.name}): ${error}`);
+        this.showToast(`Ledger JSON rejeitado (${file.name}): ${error}`, 'error');
         return false;
       }
 
@@ -892,7 +901,7 @@ export class App {
       ) {
         const msg = 'Estrutura de Ledger Arkhe inválida (campos target_a e target_b obrigatórios).';
         this.jsonError.set(msg);
-        this.showToast(msg);
+        this.showToast(msg, 'error');
         return false;
       }
 
@@ -901,12 +910,12 @@ export class App {
       this.rawJsonString.set(JSON.stringify(ledger, null, 2));
       this.jsonError.set(null);
       void this.executeVerification();
-      this.showToast(`Ledger JSON importado: ${file.name}`);
+      this.showToast(`Ledger JSON importado: ${file.name}`, 'success');
       return true;
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : 'Falha ao ler arquivo JSON.';
       this.jsonError.set(msg);
-      this.showToast(`Falha ao importar JSON: ${msg}`);
+      this.showToast(`Falha ao importar JSON: ${msg}`, 'error');
       return false;
     }
   }
@@ -989,27 +998,27 @@ export class App {
     }
 
     void this.executeVerification();
-    this.showToast(`Áudio ${target} corrompido com bytes de injeção (dispara falha em I1${target.toLowerCase()}).`);
+    this.showToast(`Áudio ${target} corrompido com bytes de injeção (dispara falha em I1${target.toLowerCase()}).`, 'warning');
   }
 
   // --- C2PA State Manipulations (Demo Scenarios Only) ---
 
   toggleC2paIntegrity(target: 'A' | 'B') {
     if (!this.c2paStore.toggleDemoIntegrity(target)) {
-      this.showToast('Alternância manual de C2PA disponível apenas em cenários de demonstração.');
+      this.showToast('Alternância manual de C2PA disponível apenas em cenários de demonstração.', 'warning');
       return;
     }
     this.executeVerification();
-    this.showToast(`Integridade de C2PA ${target} alternada.`);
+    this.showToast(`Integridade de C2PA ${target} alternada.`, 'info');
   }
 
   toggleC2paTrust(target: 'A' | 'B') {
     if (!this.c2paStore.toggleDemoTrust(target)) {
-      this.showToast('Alternância manual de C2PA disponível apenas em cenários de demonstração.');
+      this.showToast('Alternância manual de C2PA disponível apenas em cenários de demonstração.', 'warning');
       return;
     }
     this.executeVerification();
-    this.showToast(`Status de confiança de C2PA ${target} alternado.`);
+    this.showToast(`Status de confiança de C2PA ${target} alternado.`, 'info');
   }
 
   // --- JSON Ledger Studio & Recalculation ---
@@ -1180,44 +1189,60 @@ export class App {
   switchSolanaCluster(c: SolanaCluster) {
     this.solanaService.setCluster(c);
     this.solanaRpcUrl.set(this.solanaService.getRpcUrl());
-    this.showToast(`Cluster alterado para ${SOLANA_CLUSTERS[c]?.name || c}`);
+    this.showToast(`Cluster alterado para ${SOLANA_CLUSTERS[c]?.name || c}`, 'info');
   }
 
   async connectPhantomOrSolflare() {
     try {
       await this.solanaService.connectInjectedWallet();
-      this.showToast('Carteira Web3 conectada com sucesso!');
+      this.showToast('Carteira Web3 conectada com sucesso!', 'success');
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : 'Erro ao conectar carteira';
-      this.showToast(msg);
+      this.showToast(msg, 'error');
     }
   }
 
   async generateEphemeralWallet() {
-    try { await this.solanaService.generateNewEphemeralWallet(); this.showToast('Carteira Ed25519 criada. Saldo consultado na rede.'); }
-    catch (error) { this.showToast(error instanceof Error ? error.message : 'Não foi possível criar a carteira.'); }
+    try {
+      await this.solanaService.generateNewEphemeralWallet();
+      this.showToast('Carteira Ed25519 criada. Saldo consultado na rede.', 'success');
+    } catch (error) {
+      this.showToast(error instanceof Error ? error.message : 'Não foi possível criar a carteira.', 'error');
+    }
   }
 
   disconnectSolanaWallet() {
     this.solanaService.disconnectWallet();
-    this.showToast('Carteira desconectada.');
+    this.showToast('Carteira desconectada.', 'info');
+  }
+
+  async refreshSolanaWalletBalance() {
+    await this.solanaService.refreshBalance();
+    const walletError = this.solanaWallet().error;
+    if (walletError) {
+      this.showToast(walletError, 'error');
+    }
+  }
+
+  dismissSolanaWalletError() {
+    this.solanaService.clearWalletError();
   }
 
   async requestSolAirdrop() {
     try {
-      this.showToast('Solicitando 1 SOL de airdrop na Devnet...');
+      this.showToast('Solicitando 1 SOL de airdrop na Devnet...', 'info');
       await this.solanaService.requestAirdrop();
-      this.showToast('Airdrop de 1 SOL creditado com sucesso!');
+      this.showToast('Airdrop de 1 SOL creditado com sucesso!', 'success');
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : 'Falha no airdrop';
-      this.showToast(msg);
+      this.showToast(msg, 'error');
     }
   }
 
   async executeAnchorToSolana() {
     const ledger = this.currentLedger();
     if (!ledger.anchor?.mmr_root) {
-      this.showToast('Erro: mmr_root ausente no ledger.');
+      this.showToast('Erro: mmr_root ausente no ledger.', 'error');
       return;
     }
 
@@ -1250,17 +1275,17 @@ export class App {
       await this.solanaService.inspectTransaction(res.signature, res.commitment, updated.generated_at);
 
       this.executeVerification();
-      this.showToast(`Ancoragem concluída! Assinatura: ${res.signature.slice(0, 12)}…`);
+      this.showToast(`Ancoragem concluída! Assinatura: ${res.signature.slice(0, 12)}…`, 'success');
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : 'Falha ao ancorar na Solana';
-      this.showToast(msg);
+      this.showToast(msg, 'error');
     }
   }
 
   async runInspectTransaction(sig?: string) {
     const targetSig = (sig || this.inspectSearchSignature() || this.currentLedger().anchor?.tx_signature || '').trim();
     if (!targetSig) {
-      this.showToast('Informe uma assinatura de transação válida.');
+      this.showToast('Informe uma assinatura de transação válida.', 'warning');
       return;
     }
     this.inspectSearchSignature.set(targetSig);
@@ -1461,10 +1486,19 @@ export class App {
     return `${day} ${months[monthIdx]} ${year}`;
   }
 
-  private showToast(msg: string) {
-    this.copyNotification.set(msg);
-    setTimeout(() => {
-      this.copyNotification.set(null);
+  private clearToastTimer() {
+    if (this.toastTimer !== null) {
+      clearTimeout(this.toastTimer);
+      this.toastTimer = null;
+    }
+  }
+
+  private showToast(message: string, severity: ToastSeverity = 'success') {
+    this.clearToastTimer();
+    this.toastNotification.set({message, severity});
+    this.toastTimer = setTimeout(() => {
+      this.toastNotification.set(null);
+      this.toastTimer = null;
     }, 3000);
   }
 }

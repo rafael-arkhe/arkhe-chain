@@ -325,7 +325,8 @@ export class SolanaWeb3Service {
         ...s,
         balanceLamports: lamports,
         balanceSol: lamports / 1000000000,
-        lastUpdated: new Date().toISOString()
+        lastUpdated: new Date().toISOString(),
+        error: null
       }));
     } catch (error) {
       this.walletState.update(state => ({ ...state, balanceLamports: 0, balanceSol: 0, error: error instanceof Error ? error.message : 'Saldo indisponível.' }));
@@ -459,12 +460,68 @@ export class SolanaWeb3Service {
 
   async inspectTransaction(signature: string, expectedCommitment?: string, generatedAtIso?: string): Promise<SolanaTxInspection> {
     const cleanSig = signature.trim();
+
+    let signatureValid = false;
+    let signatureByteLength: number | null = null;
+    let signatureError: string | null = null;
+
+    if (!cleanSig) {
+      signatureByteLength = 0;
+      signatureError = 'Assinatura vazia. Informe uma assinatura base58 de 64 bytes.';
+    } else {
+      try {
+        const decoded = base58Decode(cleanSig);
+        signatureByteLength = decoded.length;
+        if (decoded.length === 64) {
+          signatureValid = true;
+        } else {
+          signatureError = `Assinatura inválida: esperado 64 bytes, obtido ${decoded.length} byte(s).`;
+        }
+      } catch (err: unknown) {
+        signatureByteLength = null;
+        signatureError = err instanceof Error ? err.message : 'Assinatura base58 inválida.';
+      }
+    }
+
+    if (!signatureValid) {
+      const invalidReport: SolanaTxInspection = {
+        signature: cleanSig,
+        signatureValid: false,
+        signatureByteLength,
+        signatureError,
+        cluster: this.selectedCluster(),
+        found: false,
+        fetching: false,
+        error: signatureError,
+        slot: null,
+        blockTime: null,
+        blockTimeIso: null,
+        confirmationStatus: null,
+        feeLamports: null,
+        feeSol: null,
+        err: null,
+        extractedMemos: [],
+        matchedArkheMemo: null,
+        extractedCommitment: null,
+        expectedCommitment: expectedCommitment || null,
+        commitmentMatches: false,
+        blockTimeCompliesWithGeneratedAt: false,
+        driftSeconds: null,
+        driftFormatted: '—',
+        programLogs: [],
+        rawResult: null
+      };
+      this.inspectedTx.set(invalidReport);
+      this.isInspecting.set(false);
+      return invalidReport;
+    }
+
     this.isInspecting.set(true);
 
     const initialResult: SolanaTxInspection = {
       signature: cleanSig,
       signatureValid: true,
-      signatureByteLength: null,
+      signatureByteLength: 64,
       signatureError: null,
       cluster: this.selectedCluster(),
       found: false,
