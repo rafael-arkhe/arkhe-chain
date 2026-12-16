@@ -85,6 +85,15 @@ jobs:
             echo "ERROR: arkhe-kernel normal dependency tree must not enable risc0-zkvm prove or client features" >&2
             exit 1
           fi
+      - name: Verify arkhe-wormgraph dependency tree excludes safety MCU firmware crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORMGRAPH_TREE=$(cargo tree --locked -p arkhe-wormgraph --all-features)
+          if echo "$WORMGRAPH_TREE" | grep -E 'arkhe-safety-mcu(-stm32h7-hal)?'; then
+            echo "ERROR: arkhe-wormgraph --all-features dependency tree must not contain arkhe-safety-mcu or arkhe-safety-mcu-stm32h7-hal" >&2
+            exit 1
+          fi
       - run: python scripts/record_gate.py cargo-check -- cargo check --workspace --locked
       - name: Verify CosmWasm contracts compile for wasm32-unknown-unknown
         env:
