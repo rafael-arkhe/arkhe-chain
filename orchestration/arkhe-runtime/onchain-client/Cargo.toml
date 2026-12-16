@@ -1,0 +1,18 @@
+[package]
+name = "arkhe-onchain-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cliente on-chain AGIEVM (EVM/Anvil) e ancoragem MMR Solana (arkhe-verify) para arkhe-runtime"
+
+[dependencies]
+hex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

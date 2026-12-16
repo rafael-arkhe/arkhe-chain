@@ -24,7 +24,6 @@ import type { User } from '@/lib/types';
 import { CopyButton, Digest, Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
 import { useAnnounce } from '@/components/providers';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
-import { useAnnounce } from '@/components/providers';
 
 type RoleHistoryEntry = {
   role: 'owner' | 'author' | 'reviewer';

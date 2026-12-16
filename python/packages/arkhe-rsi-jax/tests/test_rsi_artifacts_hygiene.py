@@ -9,6 +9,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+pytestmark = pytest.mark.fast
+
 RSI_DIR = Path(__file__).resolve().parents[1]
 if str(RSI_DIR) not in sys.path:
     sys.path.insert(0, str(RSI_DIR))
@@ -23,6 +25,15 @@ import validate_rsi_artifacts as validator  # noqa: E402
 
 def test_hygiene_passes_on_current_repo():
     assert hygiene.main([]) == 0
+
+
+def test_hygiene_fails_closed_on_empty_prefix(capsys):
+    rc = hygiene.main(["--prefix", "nonexistent/arkhe-rsi-jax"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert (
+        "fail-closed" in captured.err.lower() or "nenhum arquivo rastreado" in captured.err.lower()
+    )
 
 
 def test_hygiene_flags_forbidden_tracked_artifacts():
@@ -598,6 +609,7 @@ static const uint64_t CAP_MAX = 1000000ULL;
 static const uint64_t MAX_CAP_STEP = 100000ULL;
 static const uint64_t MAX_WEIGHT_NORM = 25000000ULL;
 
+uint64_t arkhe_agi_abi_version(uint8_t unit) { (void)unit; return 2ULL; }
 uint64_t arkhe_agi_fixed_point_scale(uint8_t unit) { (void)unit; return SCALE; }
 
 uint8_t arkhe_agi_validate_state(uint64_t s, uint64_t u, uint64_t c) {
@@ -659,8 +671,6 @@ uint8_t arkhe_agi_validate_meta_generalization(uint64_t train_loss, uint64_t eva
     if (eval_loss > train_loss + 100000ULL) return 16;
     return 0;
 }
-
-uint64_t arkhe_agi_abi_version(uint8_t unit) { (void)unit; return 2ULL; }
 
 uint8_t arkhe_agi_validate_causal_intervention(uint64_t s, uint64_t u, uint64_t err) {
     if (s > MAX_SAFE || u > MAX_SAFE || err > MAX_SAFE) return 1;

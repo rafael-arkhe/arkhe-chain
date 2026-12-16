@@ -49,12 +49,14 @@ forge test -vv --no-match-path "**/fork/*"
 
 Calculados sobre o JSON canônico minificado do campo `abi` (`json.dumps(abi, separators=(",", ":"), sort_keys=True)` em UTF-8, `solc 0.8.28`, `evm_version = "cancun"`, `via_ir = true`). Os consumidores (incluindo o copiloto Python e o verificador independente em `rafael-arkhe/quadratic-agi`) devem referenciar exclusivamente os artefatos abaixo:
 
+<!-- BEGIN:AGI_N1_ABI_HASHES -->
 | Contrato | Arquivo ABI | `SHA-256` (JSON canônico minificado) |
 | --- | --- | --- |
-| `AgiN1GateFacade` (`contracts/agievm/src/AgiN1GateFacade.sol`) | `abi/AgiN1GateFacade.json` | `1530afa4bd08db14b564e12b9b3129e2589f9ba2cf27fc4fe6ff5f02b16cc6c3` |
-| `SafetyPlane` (`contracts/agievm/src/SafetyPlane.sol`) | `abi/SafetyPlane.json` | `4fa1277bfa0c6830505d86b6a29492a98f07f7d2779a43321dbe3475c5b4277d` |
-| `ModelRegistry` (`contracts/agievm/src/ModelRegistry.sol`) | `abi/ModelRegistry.json` | `8933df624925d737fcd2f19793d5b281a436a421e46f40654cc1ef67c95b996c` |
+| `AgiN1GateFacade` (`contracts/agievm/src/AgiN1GateFacade.sol`) | `abi/AgiN1GateFacade.json` | `34d27789f095290c1944cddc9e9457acc53fff4c47f5eac6d8ee90d51143d9b6` |
+| `SafetyPlane` (`contracts/agievm/src/SafetyPlane.sol`) | `abi/SafetyPlane.json` | `183b94c9e702f74c4b618747071f88aee439cb5115ce6062d8184d6562badde9` |
+| `ModelRegistry` (`contracts/agievm/src/ModelRegistry.sol`) | `abi/ModelRegistry.json` | `30a6be1e3bc65e8f9554839e48b873280a132326cde8d2f0cf8164b473bb5270` |
 | `N1EpisodeAnchor` (`contracts/agi-n1/N1EpisodeAnchor.sol`) | `abi/N1EpisodeAnchor.json` | `77d2b79fcc95420eb383efd43182632ae99258ef37618ca73524c3b9311cbe3d` |
+<!-- END:AGI_N1_ABI_HASHES -->
 
 ## Fora de Escopo deste PR
 

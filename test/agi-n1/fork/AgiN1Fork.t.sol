@@ -9,11 +9,17 @@ import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
 import {SafetyPlane} from "@agievm/SafetyPlane.sol";
 
+/// @notice Interface mínima do precompile ArbSys (0x64) da Arbitrum para ler o bloco L2.
+interface IArbSys {
+    function arbBlockNumber() external view returns (uint256);
+}
+
 /// @title AgiN1ForkTest
 /// @notice Validação fork M4 fail-closed do fluxo AGI-N1 contra bloco pinado na Arbitrum Sepolia (chainId 421614).
 /// @dev Nunca chama `vm.skip(true)`: falha explicitamente se `RPC_URL` ou `PINNED_BLOCK` estiver ausente ou inválido.
 contract AgiN1ForkTest is Test {
     uint256 private constant ARBITRUM_SEPOLIA_CHAIN_ID = 421614;
+    address private constant ARBSYS_ADDRESS = address(0x64);
 
     uint256 private constant SIGNER_PK = 0xA11CE;
     uint256 private constant GUARDIAN_PK = 0x5AFE01;
@@ -38,7 +44,12 @@ contract AgiN1ForkTest is Test {
         vm.createSelectFork(rpcUrl, pinnedBlock);
 
         assertEq(block.chainid, ARBITRUM_SEPOLIA_CHAIN_ID, "fork deve apontar para Arbitrum Sepolia (chainId 421614)");
-        assertEq(block.number, pinnedBlock, "numero do bloco fork deve corresponder a PINNED_BLOCK");
+        assertEq(
+            IArbSys(ARBSYS_ADDRESS).arbBlockNumber(),
+            pinnedBlock,
+            "numero do bloco L2 Arbitrum deve corresponder a PINNED_BLOCK"
+        );
+        assertGt(block.number, 0, "numero do bloco L1 no fork deve ser positivo");
 
         address signer = vm.addr(SIGNER_PK);
         address guardian = vm.addr(GUARDIAN_PK);

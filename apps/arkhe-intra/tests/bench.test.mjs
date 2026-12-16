@@ -131,6 +131,11 @@ test('runScreen mapeia estados reais do backend sem mascarar limites não implem
 
   assert.equal(runScreen('policy', { run: passedRun, preview: previewPending })?.line, 'Aprovada em sandbox');
   assert.equal(runScreen('gate', { run: passedRun, preview: previewPending })?.line, 'Aguardando governança');
+  const interruptedRun = { ...passedRun, state: 'interrupted', failure: 'halted-by-governance' };
+  const interruptedGate = runScreen('gate', { run: interruptedRun, preview: previewPending });
+  assert.equal(interruptedGate?.line, 'Reject · execução interrompida');
+  assert.equal(interruptedGate?.fields.find(([label]) => label === 'Decisão')?.[1], 'Reject');
+  assert.equal(interruptedGate?.fields.find(([label]) => label === 'Razão')?.[1], 'execução interrompida');
   assert.match(runScreen('evidence', { run: passedRun, preview: previewPending })?.line ?? '', /^Gravada · 7b12a0f47b12/);
   assert.equal(runScreen('receipt', { run: passedRun, preview: previewPending })?.line, 'Por emitir');
   assert.equal(runScreen('preview', { run: passedRun, preview: previewPending })?.line, 'Qualificação pendente · pedido pronto');
@@ -146,7 +151,7 @@ test('runScreen mapeia estados reais do backend sem mascarar limites não implem
   assert.equal(runScreen('eval', { run: approvedRun })?.line, 'not scored');
   assert.equal(runScreen('consensus', { run: approvedRun })?.line, 'Fio PENDING');
 
-  for (const state of ['generating', 'testing', 'passed', 'failed', 'approved', 'rejected']) {
+  for (const state of ['generating', 'testing', 'passed', 'failed', 'approved', 'rejected', 'interrupted']) {
     const run = { ...passedRun, state, failure: state === 'failed' ? 'sandbox-test-failed' : undefined };
     for (const screen of screens) {
       const result = runScreen(screen.id, { run, preview: { configured: false, state: 'NOT_CONFIGURED' } });
@@ -225,6 +230,14 @@ test('shell oculta Evolução de não-owners, remove /bancada e remove botão lo
   assert.ok(
     devPage.includes('Limites não implementados'),
     '/desenvolvimento must label the disclosure Limites não implementados',
+  );
+  assert.ok(
+    devPage.includes('Interromper execução'),
+    '/desenvolvimento must expose the persisted Interromper execução action',
+  );
+  assert.ok(
+    devPage.includes("development/runs/' + effectiveSelected + '/halt"),
+    '/desenvolvimento must wire Interromper execução to the backend halt endpoint',
   );
   assert.ok(
     devPage.includes('Rejeitar proposta'),
