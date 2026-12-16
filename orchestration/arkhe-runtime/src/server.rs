@@ -630,96 +630,6 @@ fn to_lean_telemetry_bundle(
     }
 }
 
-async fn execute_protected_via_canonical_pipeline(
-    s: &LiveState,
-    locale: Locale,
-    intent: &WorkIntent,
-    admitted_analysis: &WorkerExecutionRecord,
-    telemetry: TelemetryInput,
-    attestation: &SignedHostTelemetryBundle,
-    review_decision: Option<&arkhe_core::review::ReviewDecision>,
-    human_review: Option<&arkhe_core::review::HumanReviewEvidence>,
-) -> Result<Json<Value>, ApiError> {
-    let (journal, executor) = s.require_sync_dispatch(locale)?;
-    let now = current_unix_secs(locale)?;
-    let Some(bridge) = s.cognition_bridge.clone() else {
-        return Err(HttpApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "COGNITION_BRIDGE_UNAVAILABLE",
-            "http.error.COGNITION_BRIDGE_UNAVAILABLE",
-        ));
-    };
-    let Some(verifying_key) = s.telemetry_verifying_key.as_ref() else {
-        return Err(HttpApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "FORMAL_VERIFIER_UNAVAILABLE",
-            "http.error.FORMAL_VERIFIER_UNAVAILABLE",
-        ));
-    };
-    let formal_verifier = s.formal_verifier.as_deref();
-
-    let outcome = s
-        .runtime
-        .execute_governed_agi_pipeline(
-            s.store.as_ref(),
-            Some((journal, executor)),
-            Some(bridge),
-            formal_verifier,
-            intent,
-            Some(admitted_analysis),
-            Some(telemetry),
-            Some(attestation),
-            Some(verifying_key),
-            &s.policy,
-            review_decision,
-            human_review,
-            now,
-        )
-        .await
-        .map_err(|err| map_pipeline_error(err, locale))?;
-
-    if let Ok(mut guard) = s.latest_formal_state.lock() {
-        *guard = Some(outcome.committed_formal_state);
-    }
-
-    let mut response = json!({
-        "record_hash": outcome.work_authorization_hash.to_hex(),
-        "intent_digest": intent.digest().to_hex(),
-        "worker_digest": outcome.worker_record_digest.to_hex(),
-        "formal_verdict_hash": outcome.formal_verdict_hash.to_hex(),
-        "formal_verdict": outcome.formal_verdict.to_string(),
-    });
-    if let Some(obj) = response.as_object_mut() {
-        if let Some(c_hash) = outcome.cognitive_proposal_hash {
-            obj.insert(
-                "cognitive_proposal_hash".into(),
-                Value::String(c_hash.to_hex()),
-            );
-        }
-        if let Some(exec_hash) = outcome.execution_receipt_hash {
-            obj.insert(
-                "execution_receipt_digest".into(),
-                Value::String(exec_hash.to_hex()),
-            );
-        }
-        if let Some(exec_bytes) = outcome.execution_receipt_bytes {
-            obj.insert(
-                "execution_receipt_hex".into(),
-                Value::String(hex::encode(&exec_bytes)),
-            );
-        }
-        if let Some(bundle) = outcome.receipt_bundle {
-            obj.insert(
-                "receipt_bundle".into(),
-                serde_json::to_value(bundle).unwrap_or(Value::Null),
-            );
-        }
-    }
-    Ok(Json(response))
-}
-
 fn map_pipeline_error(err: GovernedPipelineError, locale: Locale) -> ApiError {
     match err {
         GovernedPipelineError::MissingWorkerOrTelemetry => HttpApiError::new(
@@ -965,7 +875,6 @@ async fn enqueue_fenced_dispatch_job(
     Ok(enqueued)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_local_federated_work<R, S>(
     runtime: &Runtime<R>,
@@ -1106,7 +1015,6 @@ where
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_cognition_handoff_layer5(
     dispatch: Option<&LiveDispatchPipeline>,
@@ -1714,7 +1622,7 @@ async fn cognition_handoff(
     State(s): State<Arc<LiveState>>,
     headers: HeaderMap,
     Json(input): Json<CognitionHandoffInput>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     let locale = resolve_locale(&headers);
     authenticate(&headers, &s, locale)?;
     let now = current_unix_secs(locale)?;
@@ -1728,6 +1636,19 @@ async fn cognition_handoff(
         ),
         CognitionHandoffInput::Record(rec) => (rec, None, None, None),
     };
+
+    if telemetry_attestation.is_some() && s.dispatch.is_none() {
+        tracing::warn!(
+            route = "/v1/cognition/handoff",
+            "pipeline de despacho indisponível; rejeitando handoff protegido em modo fail-closed"
+        );
+        return Err(HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "DISPATCH_UNAVAILABLE",
+            "http.error.DISPATCH_UNAVAILABLE",
+        ));
+    }
 
     let record = record_dto.try_into_record().map_err(|reason| {
         HttpApiError::new(
@@ -1777,6 +1698,8 @@ async fn cognition_handoff(
     let mut formal_verdict_hash: Option<Digest32> = None;
     let containment_status: String;
     let mut authorization_hash: Option<String> = None;
+    let mut response_status = StatusCode::OK;
+    let mut layer5_dispatch: Option<Value> = None;
 
     // 2. Quando a atestação assinada de telemetria está presente, executa verificação formal
     // e contenção, persistindo os envelopes causais vinculados no PgWormGraph.
@@ -1894,7 +1817,23 @@ async fn cognition_handoff(
                     })?;
                 causal_envelopes.push(authorization_ref.to_hex());
                 authorization_hash = Some(authorization_ref.to_hex());
-                containment_status = "authorized".to_string();
+                let (dispatch_status, dispatch_payload) = dispatch_cognition_handoff_layer5(
+                    s.dispatch.as_deref(),
+                    s.policy.policy_digest,
+                    &handoff_intent,
+                    authorization_ref,
+                    worker_digest,
+                    &record.execution_id,
+                    locale,
+                )
+                .await?;
+                response_status = dispatch_status;
+                containment_status = dispatch_payload
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("authorized")
+                    .to_string();
+                layer5_dispatch = Some(dispatch_payload);
             }
             AuthorizationDecision::Reject { reason } => {
                 let denial_hash = Digest32::blake3(
@@ -1999,8 +1938,13 @@ async fn cognition_handoff(
         if let Some(a) = authorization_hash {
             obj.insert("authorization_hash".into(), Value::String(a));
         }
+        if let Some(Value::Object(dispatch_fields)) = layer5_dispatch {
+            for (k, v) in dispatch_fields {
+                obj.insert(k, v);
+            }
+        }
     }
-    Ok(Json(response))
+    Ok((response_status, Json(response)))
 }
 
 async fn dispatch_status(
@@ -2141,7 +2085,7 @@ async fn federated_work(
     State(s): State<Arc<LiveState>>,
     headers: HeaderMap,
     Json(payload): Json<FederatedWorkPayload>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     let locale = resolve_locale(&headers);
     authenticate(&headers, &s, locale)?;
     if payload.requested_by != s.actor {
@@ -2154,7 +2098,8 @@ async fn federated_work(
     }
     let Some(coordinator) = &s.federation else {
         // Quando a federação gRPC remota não está configurada, encaminha a intenção
-        // federada pelo mesmo pipeline canônico local `Runtime::execute_governed_agi_pipeline`.
+        // federada pelo mesmo pipeline canônico local `commit_protected_via_canonical_pipeline`
+        // + `LiveDispatchPipeline::async_queue()`.
         let Some(attestation) = payload.telemetry_attestation.map(to_lean_telemetry_bundle) else {
             return Err(HttpApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -2163,6 +2108,7 @@ async fn federated_work(
                 "http.error.EVIDENCE_STORE_UNAVAILABLE",
             ));
         };
+        let now = current_unix_secs(locale)?;
         let target = digest(&payload.target_digest_hex, locale)?;
         let parameters_digest = digest(&payload.parameters_digest_hex, locale)?;
         let request_identity = RequestIdentity(digest(&payload.request_identity_hex, locale)?);
@@ -2203,17 +2149,33 @@ async fn federated_work(
             .unwrap_or_else(
                 || to_bridge_telemetry(arkhe_runtime_client::TelemetryInput::default()),
             );
-        return execute_protected_via_canonical_pipeline(
-            &s,
+        let work = ProposedWork {
+            intent,
+            worker_record: Some(admitted_analysis),
+            review_decision: None,
+            human_review: None,
+            telemetry: Some(telemetry),
+            telemetry_attestation: Some(attestation),
+            required_channels: vec!["Network".into()],
+            payload: None,
+            closed_mandate_hex: None,
+            authenticated_nonce_hex: None,
+        };
+        let (status, body) = dispatch_local_federated_work(
+            &s.runtime,
+            s.store.as_ref(),
+            s.dispatch.as_deref(),
+            s.cognition_bridge.clone(),
+            s.formal_verifier.as_deref(),
+            s.telemetry_verifying_key.as_ref(),
+            s.latest_formal_state.as_ref(),
+            &s.policy,
+            work,
+            now,
             locale,
-            &intent,
-            &admitted_analysis,
-            telemetry,
-            &attestation,
-            None,
-            None,
         )
-        .await;
+        .await?;
+        return Ok((status, Json(body)));
     };
     let decode_hex = |v: &str| {
         hex::decode(v).map_err(|_| {
@@ -2243,6 +2205,72 @@ async fn federated_work(
         signer_public_key: decode_hex(&payload.signer_public_key_hex)?,
         signature: decode_hex(&payload.signature_hex)?,
     };
+    let map_federation_err = |err: crate::federation::FederationError| {
+        use crate::federation::FederationError;
+        let status = match err {
+            FederationError::ProtocolVersionMismatch { .. }
+            | FederationError::ContractRejected { .. } => StatusCode::BAD_REQUEST,
+            FederationError::FormalVerdictRejected { .. }
+            | FederationError::ContainmentRejected(_) => StatusCode::FORBIDDEN,
+            FederationError::ServiceUnavailable { .. }
+            | FederationError::EvidenceCommitFailed(_)
+            | FederationError::ExecutionFailed(_)
+            | FederationError::ReceiptVerificationFailed(_) => StatusCode::SERVICE_UNAVAILABLE,
+        };
+        HttpApiError::new(
+            status,
+            locale,
+            err.error_code(),
+            "http.error.AUTHORIZATION_REJECTED",
+        )
+    };
+    let Some(dispatch_pipeline) = s.dispatch.as_deref() else {
+        tracing::warn!(
+            route = "/v1/federated/work",
+            "pipeline de despacho indisponível; rejeitando coordenação federada em modo fail-closed"
+        );
+        return Err(HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "DISPATCH_UNAVAILABLE",
+            "http.error.DISPATCH_UNAVAILABLE",
+        ));
+    };
+    if let Some((tenant_id, queue)) = dispatch_pipeline.async_queue() {
+        let outcome = coordinator
+            .enqueue_federated_work(
+                &s.runtime.gate,
+                s.store.as_ref(),
+                queue.as_ref(),
+                tenant_id,
+                &s.policy,
+                proto_intent,
+            )
+            .await
+            .map_err(map_federation_err)?;
+        let poll_url = format!("/v1/dispatch/{}", outcome.operation_id);
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "ENQUEUED",
+                "dispatch_mode": "async_daemon",
+                "latency_ms": outcome.latency_ms,
+                "intent_digest": hex::encode(outcome.intent_digest),
+                "proposal_digest": hex::encode(outcome.proposal_digest),
+                "verdict_digest": hex::encode(outcome.verdict_digest),
+                "evidence_digest": hex::encode(outcome.evidence_digest),
+                "poll_url": poll_url,
+                "dispatch": {
+                    "operation_id": outcome.operation_id,
+                    "state": outcome.state,
+                    "fence": outcome.fence,
+                    "authorization_ref": outcome.authorization_ref,
+                    "admission_digest": outcome.admission_digest,
+                    "poll_url": poll_url,
+                }
+            })),
+        ));
+    }
     let (_, executor) = s.require_sync_dispatch(locale)?;
     let outcome = coordinator
         .execute_federated_work(
@@ -2253,37 +2281,22 @@ async fn federated_work(
             proto_intent,
         )
         .await
-        .map_err(|err| {
-            use crate::federation::FederationError;
-            let status = match err {
-                FederationError::ProtocolVersionMismatch { .. }
-                | FederationError::ContractRejected { .. } => StatusCode::BAD_REQUEST,
-                FederationError::FormalVerdictRejected { .. }
-                | FederationError::ContainmentRejected(_) => StatusCode::FORBIDDEN,
-                FederationError::ServiceUnavailable { .. }
-                | FederationError::EvidenceCommitFailed(_)
-                | FederationError::ExecutionFailed(_)
-                | FederationError::ReceiptVerificationFailed(_) => StatusCode::SERVICE_UNAVAILABLE,
-            };
-            HttpApiError::new(
-                status,
-                locale,
-                err.error_code(),
-                "http.error.AUTHORIZATION_REJECTED",
-            )
-        })?;
+        .map_err(map_federation_err)?;
 
-    Ok(Json(json!({
-        "status": "EXECUTED",
-        "latency_ms": outcome.latency_ms,
-        "intent_digest": hex::encode(outcome.verified.intent_digest),
-        "proposal_digest": hex::encode(outcome.verified.proposal_digest),
-        "verdict_digest": hex::encode(outcome.verified.verdict_digest),
-        "evidence_digest": hex::encode(outcome.verified.evidence_digest),
-        "receipt_digest": hex::encode(outcome.verified.receipt_digest),
-        "evidence_anchor_digest": outcome.evidence_anchor_digest.map(hex::encode),
-        "bundle": outcome.bundle,
-    })))
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "status": "EXECUTED",
+            "latency_ms": outcome.latency_ms,
+            "intent_digest": hex::encode(outcome.verified.intent_digest),
+            "proposal_digest": hex::encode(outcome.verified.proposal_digest),
+            "verdict_digest": hex::encode(outcome.verified.verdict_digest),
+            "evidence_digest": hex::encode(outcome.verified.evidence_digest),
+            "receipt_digest": hex::encode(outcome.verified.receipt_digest),
+            "evidence_anchor_digest": outcome.evidence_anchor_digest.map(hex::encode),
+            "bundle": outcome.bundle,
+        })),
+    ))
 }
 
 pub fn build_router(state: Arc<LiveState>) -> Router {
@@ -2333,6 +2346,7 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
     )
     .route("/work/dispatch/{operation_id}", get(dispatch_status))
     .route("/v1/work/dispatch/{operation_id}", get(dispatch_status))
+    .route("/v1/dispatch/{operation_id}", get(dispatch_status))
     .route("/v1/federated/work", post(federated_work))
     .with_state(state)
     .merge(arkhe_health::axum::router(health_registry))
@@ -2823,78 +2837,6 @@ mod probe_tests {
     }
 
     #[tokio::test]
-    async fn canonical_pipeline_fails_closed_without_dispatch() {
-        use axum::response::IntoResponse;
-
-        let intent = WorkIntent {
-            requested_by: "agent-test".into(),
-            intent_type: WorkIntentType::Publish,
-            target: Digest32([0x11; 32]),
-            parameters_digest: Digest32([0x22; 32]),
-            context: Vec::new(),
-            context_refs: Vec::new(),
-            request_identity: RequestIdentity::new(b"canonical-fail-closed"),
-            claimed_created_at: 100,
-        };
-        let admitted_analysis = WorkerExecutionRecord {
-            classification: None,
-            operation: Some(CognitiveOperation::Analyze),
-            module_id: "arkhe-federated-canonical".into(),
-            module_version: "0.1.0".into(),
-            input_digest: intent.digest(),
-            output_digest: Digest32([0x44; 32]),
-            evidence_refs: Vec::new(),
-            confidence_bps: None,
-            uncertainty_note: None,
-            execution_id: "exec-fail-closed".into(),
-        };
-        let attestation = SignedHostTelemetryBundle {
-            payload: HostTelemetryPayload {
-                intent_digest: intent.digest(),
-                prev_safety_e6: 1_000_000,
-                prev_utility_e6: 1_000_000,
-                prev_capability_e6: 1_000_000,
-                prev_violations: 0,
-                next_safety_e6: 1_000_000,
-                next_utility_e6: 1_000_000,
-                next_capability_e6: 1_000_000,
-                next_violations: 0,
-                perturbation_radius_e6: Some(0),
-                rsi_step_delta: None,
-                issued_at: 100,
-            },
-            signature_hex: "00".repeat(64),
-        };
-
-        for dispatch in [
-            None,
-            Some(Arc::new(LiveDispatchPipeline::async_daemon(
-                "tenant-test",
-                Arc::new(DummyAsyncQueue),
-            ))),
-        ] {
-            let state = build_test_live_state(dispatch, None);
-            let err = execute_protected_via_canonical_pipeline(
-                &state,
-                Locale::PtBr,
-                &intent,
-                &admitted_analysis,
-                TelemetryInput::default(),
-                &attestation,
-                None,
-                None,
-            )
-            .await
-            .expect_err("canonical pipeline must fail closed without synchronous dispatch");
-            let resp = err.into_response();
-            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-            let body: Value =
-                serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
-            assert_eq!(body["code"], "DISPATCH_UNAVAILABLE");
-        }
-    }
-
-    #[tokio::test]
     async fn federated_work_fails_closed_without_dispatch_executor() {
         let digest_hex = "11".repeat(32);
         let sig_hex = "22".repeat(64);
@@ -2933,21 +2875,7 @@ mod probe_tests {
 
         let cases = vec![
             (None, Some(build_test_federation_coordinator())),
-            (
-                Some(Arc::new(LiveDispatchPipeline::async_daemon(
-                    "tenant-test",
-                    Arc::new(DummyAsyncQueue),
-                ))),
-                Some(build_test_federation_coordinator()),
-            ),
             (None, None),
-            (
-                Some(Arc::new(LiveDispatchPipeline::async_daemon(
-                    "tenant-test",
-                    Arc::new(DummyAsyncQueue),
-                ))),
-                None,
-            ),
         ];
 
         for (dispatch, federation) in cases {
