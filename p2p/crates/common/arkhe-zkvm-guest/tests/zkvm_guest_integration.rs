@@ -6,13 +6,12 @@ use arkhe_zkvm_guest::{
     GuestRequest, GuestValidatorSet, InferenceClaimInput, SettlementBatchInput, SettlementVoucher,
     SETTLEMENT_FIPS204_CONTEXT,
 };
+use arkhe_verify_primitives::pqc::{keygen_ml_dsa_65_from_seed, MlDsa65PrivateKey};
 use ed25519_dalek::{Signer as Ed25519Signer, SigningKey};
-use fips204::ml_dsa_65;
-use fips204::traits::{KeyGen, SerDes, Signer as MlDsaSigner};
 use std::collections::BTreeMap;
 
 fn make_mldsa65_voucher(
-    sk: &ml_dsa_65::PrivateKey,
+    sk: &MlDsa65PrivateKey,
     chain_id: u64,
     verifying_contract: [u8; 20],
     channel_id: [u8; 32],
@@ -28,7 +27,7 @@ fn make_mldsa65_voucher(
     );
     let settlement_digest = hash_blake3(&payload);
     let signature = sk
-        .try_sign(&payload, SETTLEMENT_FIPS204_CONTEXT)
+        .sign_deterministic(&payload, SETTLEMENT_FIPS204_CONTEXT)
         .expect("ML-DSA-65 signing must succeed")
         .to_vec();
 
@@ -45,8 +44,8 @@ fn make_mldsa65_voucher(
 
 #[test]
 fn test_guest_verifies_real_mldsa65_settlement_batch_and_rejects_forgeries() {
-    let (pk, sk) = ml_dsa_65::KG::try_keygen().expect("ML-DSA-65 keygen must succeed");
-    let pk_bytes = pk.into_bytes().to_vec();
+    let (pk, sk) = keygen_ml_dsa_65_from_seed(&[0x51u8; 32]);
+    let pk_bytes = pk.to_bytes().to_vec();
     let pk_hash = hash_blake3(&pk_bytes);
 
     let chain_id = 31337u64;
@@ -241,7 +240,7 @@ fn test_guest_verifies_real_openclaw_bft_quorum_certificate_and_rejects_attacks(
 
 #[test]
 fn test_guest_verifies_inference_claims_across_all_routes() {
-    let (pk, sk) = ml_dsa_65::KG::try_keygen().expect("ML-DSA-65 keygen must succeed");
+    let (pk, sk) = arkhe_verify_primitives::pqc::keygen_ml_dsa_65_from_seed(&[0x33u8; 32]);
     let chain_id = 31337u64;
     let contract = [0x77u8; 20];
     let root = hash_blake3(b"spice-inference-root");
@@ -249,7 +248,13 @@ fn test_guest_verifies_inference_claims_across_all_routes() {
     let proof_digest = hash_blake3(b"afir-receipt-body");
 
     let payload = afir_claim_payload(chain_id, &contract, &root, &cid_hash, &proof_digest);
-    let sig = sk.try_sign(&payload, &[]).unwrap().to_vec();
+    let sig = sk
+        .sign_deterministic(
+            &payload,
+            arkhe_verify_primitives::Fips204Context::AfirV2.as_bytes(),
+        )
+        .unwrap()
+        .to_vec();
 
     let afir = InferenceClaimInput {
         chain_id,
@@ -259,7 +264,7 @@ fn test_guest_verifies_inference_claims_across_all_routes() {
         provenance_route: GuestProvenanceRoute::AfirDefault,
         proof_digest,
         measurement_digest: [0u8; 32],
-        prover_pubkey: pk.into_bytes().to_vec(),
+        prover_pubkey: pk.to_bytes().to_vec(),
         signature_or_evidence: sig,
     };
     let afir_pv = verify_inference_claim(&afir).expect("valid AFiR claim must verify");

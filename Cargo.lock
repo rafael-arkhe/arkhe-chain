@@ -1465,7 +1465,6 @@ dependencies = [
  "blake3",
  "blst",
  "ed25519-dalek 2.2.0",
- "fips204",
  "futures",
  "hex",
  "libp2p-connection-limits 0.6.0",
@@ -1524,11 +1523,11 @@ name = "arkhe-core"
 version = "0.1.0"
 dependencies = [
  "arkhe-mmr",
+ "arkhe-verify-primitives",
  "async-trait",
  "blake3",
  "ciborium",
  "ed25519-dalek 2.2.0",
- "fips204",
  "hex",
  "rand 0.8.8",
  "serde",
@@ -1558,8 +1557,8 @@ name = "arkhe-crypto"
 version = "0.1.0"
 dependencies = [
  "arkhe-p2p-core",
+ "arkhe-verify-primitives",
  "ed25519-dalek 2.2.0",
- "fips204",
  "hex",
  "k256 0.14.0",
  "rand 0.8.8",
@@ -2424,9 +2423,10 @@ dependencies = [
 [[package]]
 name = "arkhe-pqc-core"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=934f8e423171fa5f884268a0bfdeed3be430bcae#934f8e423171fa5f884268a0bfdeed3be430bcae"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=7a397dd775181643c43058c597bbd9e9e6238e52#7a397dd775181643c43058c597bbd9e9e6238e52"
 dependencies = [
  "fips204",
+ "fips205",
 ]
 
 [[package]]
@@ -2457,7 +2457,6 @@ dependencies = [
  "chrono",
  "clap",
  "ed25519-dalek 2.2.0",
- "fips204",
  "futures-util",
  "hex",
  "reqwest 0.12.28",
@@ -3033,7 +3032,6 @@ dependencies = [
  "dcap-qvl",
  "der 0.7.10",
  "ed25519-dalek 2.2.0",
- "fips204",
  "getrandom 0.2.17",
  "hex",
  "num-bigint 0.4.8",
@@ -3060,7 +3058,7 @@ dependencies = [
 [[package]]
 name = "arkhe-verify-primitives"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=934f8e423171fa5f884268a0bfdeed3be430bcae#934f8e423171fa5f884268a0bfdeed3be430bcae"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=7a397dd775181643c43058c597bbd9e9e6238e52#7a397dd775181643c43058c597bbd9e9e6238e52"
 dependencies = [
  "arkhe-pqc-core",
  "blake3",
@@ -3077,9 +3075,9 @@ dependencies = [
  "arkhe-core",
  "arkhe-mmr",
  "arkhe-verify-core",
+ "arkhe-verify-primitives",
  "blake3",
  "ed25519-dalek 2.2.0",
- "fips204",
  "getrandom 0.2.17",
  "hex",
  "serde_json",
@@ -3139,10 +3137,10 @@ dependencies = [
 name = "arkhe-zkvm-guest"
 version = "0.1.0"
 dependencies = [
+ "arkhe-verify-primitives",
  "blake3",
  "ciborium",
  "ed25519-dalek 2.2.0",
- "fips204",
  "getrandom 0.2.17",
  "risc0-zkvm",
  "serde",
@@ -3156,10 +3154,10 @@ version = "0.1.0"
 dependencies = [
  "arkhe-crypto",
  "arkhe-hyperspace-sdk",
+ "arkhe-verify-primitives",
  "arkhe-zkvm-guest",
  "ciborium",
  "ed25519-dalek 2.2.0",
- "fips204",
  "hex",
  "reqwest 0.12.28",
  "risc0-binfmt",
@@ -7192,6 +7190,18 @@ name = "fips204"
 version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9fb5a367b9846933e271a3c2a992930743f82ae5e8cb7faa780715a80fa0b15"
+dependencies = [
+ "rand_core 0.6.4",
+ "sha2 0.10.9",
+ "sha3 0.10.8",
+ "zeroize",
+]
+
+[[package]]
+name = "fips205"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f5626bf5534df4ebdbd2536465d7eaa8a9dc2cdeb7e036e0ecf291dcc80ffb6"
 dependencies = [
  "rand_core 0.6.4",
  "sha2 0.10.9",
@@ -12133,7 +12143,7 @@ dependencies = [
  "rand_chacha 0.3.1",
  "serde_json",
  "sha2 0.10.9",
- "sha3",
+ "sha3 0.10.8",
  "thiserror 2.0.21",
  "winter-air",
  "winter-crypto",
@@ -18279,7 +18289,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1cdb247bc142438798edb04067ab72a22cf815f57abbd7b78a6fa986fc101db8"
 dependencies = [
  "blake3",
- "sha3",
+ "sha3 0.10.8",
  "winter-math",
  "winter-utils",
 ]

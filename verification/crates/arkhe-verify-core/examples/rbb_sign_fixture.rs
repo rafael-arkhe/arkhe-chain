@@ -3,12 +3,9 @@
 #[cfg(feature = "rbb-pqc")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use arkhe_verify_core::rbb::trust::{verify_hybrid, HybridKey};
-    use arkhe_verify_core::rbb::{keccak, Envelope, Header, MLDSA_CONTEXT, PROFILE_ID_MLDSA65};
+    use arkhe_verify_core::rbb::{keccak, Envelope, Header, MLDSA_CONTEXT, PROFILE_ML_DSA_65};
+    use arkhe_verify_primitives::pqc::keygen_ml_dsa_65_from_seed;
     use ed25519_dalek::{Signer as _, SigningKey};
-    use fips204::{
-        ml_dsa_65,
-        traits::{KeyGen, SerDes, Signer as _},
-    };
     use std::io::{self, Read};
     let mut input = Vec::new();
     io::stdin().take(32769).read_to_end(&mut input)?;
@@ -16,12 +13,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("header input exceeds fixture limit".into());
     }
     let mut header: Header = serde_json::from_slice(&input)?;
-    header.profile_id = PROFILE_ID_MLDSA65;
+    header.profile_id = PROFILE_ML_DSA_65;
     let ed = SigningKey::from_bytes(&[7; 32]);
-    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[7; 32]);
+    let (pk, sk) = keygen_ml_dsa_65_from_seed(&[7; 32]);
     let key = HybridKey {
         ed25519: ed.verifying_key().to_bytes(),
-        mldsa: pk.into_bytes().to_vec(),
+        mldsa: pk.to_bytes().to_vec(),
     };
     header.ed25519_key_id = keccak(&key.ed25519);
     header.mldsa_key_id = keccak(&key.mldsa);
@@ -30,7 +27,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         header,
         ed25519_signature: ed.sign(&digest).to_bytes().to_vec(),
         mldsa_signature: sk
-            .try_sign_with_seed(&[8; 32], &digest, MLDSA_CONTEXT)?
+            .sign_deterministic(&digest, MLDSA_CONTEXT)
+            .map_err(|e| format!("{e}"))?
             .to_vec(),
     };
     verify_hybrid(

@@ -7,9 +7,9 @@ use arkhe_provenance_mcp::{
     TenantRosters, RECEIPT_ENVELOPE_VERSION_V1, TENANT_ROSTERS_SCHEMA,
 };
 use arkhe_verify_primitives::blake3_bytes;
+use arkhe_verify_primitives::pqc::keygen_ml_dsa_65_from_seed;
 use arkhe_wormgraph::WormGraph;
 use ed25519_dalek::{Signer as _, SigningKey};
-use fips204::traits::{KeyGen, SerDes, Signer};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[tokio::test]
@@ -23,7 +23,7 @@ async fn verifies_ml_dsa_65_and_gates_ed25519_legacy_by_tenant_roster() {
     });
 
     // 1. ML-DSA-65 envelope succeeds with default policy and records into WormGraph.
-    let (pk65, sk65) = fips204::ml_dsa_65::KG::keygen_from_seed(&[0x65u8; 32]);
+    let (pk65, sk65) = keygen_ml_dsa_65_from_seed(&[0x65u8; 32]);
     let mut env65 = ReceiptEnvelope::new_ml_dsa_65(
         Fips204Context::ReceiptEnvelopeV1,
         payload_digest,
@@ -32,11 +32,11 @@ async fn verifies_ml_dsa_65_and_gates_ed25519_legacy_by_tenant_roster() {
     );
     let d65 = env65.canonical_digest();
     env65.signature = sk65
-        .try_sign_with_seed(&[0u8; 32], &d65, env65.context.as_bytes())
+        .sign_deterministic(&d65, env65.context.as_bytes())
         .expect("sign 65")
         .to_vec();
 
-    let recorded = verify_and_record_envelope(&env65, &pk65.into_bytes(), None, None, &wormgraph)
+    let recorded = verify_and_record_envelope(&env65, &pk65.to_bytes(), None, None, &wormgraph)
         .await
         .expect("ml-dsa-65 must pass and record");
     assert!(wormgraph.get(recorded).await.expect("read").is_some());
