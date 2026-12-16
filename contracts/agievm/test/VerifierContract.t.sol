@@ -6,6 +6,7 @@ import {Bls12381VerifierAdapter} from "../src/Bls12381VerifierAdapter.sol";
 import {IProofSchemeVerifier} from "../src/IProofSchemeVerifier.sol";
 import {PqStarkVerifierAdapter} from "../src/PqStarkVerifierAdapter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {Bls12381GoldenVectors} from "./mocks/Bls12381GoldenVectors.sol";
 
 /// @title VerifierContractTest
 /// @notice Suíte parametrizada de contrato `IProofSchemeVerifier` executada sobre os adaptadores
@@ -51,8 +52,20 @@ contract VerifierContractTest is Test {
     }
 
     function test_bls12381_adapter_contract_invariants() public {
-        Bls12381VerifierAdapter adapter =
-            new Bls12381VerifierAdapter(address(this), BLS_IMAGE_ID, address(0), address(0), address(0));
+        Bls12381GoldenVectors.GoldenVk memory v = Bls12381GoldenVectors.vk();
+        uint256[4][] memory icRaw = Bls12381GoldenVectors.icArray();
+        bytes[] memory icBytes = new bytes[](icRaw.length);
+        for (uint256 i = 0; i < icRaw.length; i++) {
+            icBytes[i] = abi.encodePacked(icRaw[i]);
+        }
+        Bls12381VerifierAdapter adapter = new Bls12381VerifierAdapter(
+            BLS_IMAGE_ID,
+            abi.encodePacked(v.alpha1),
+            abi.encodePacked(v.beta2),
+            abi.encodePacked(v.gamma2),
+            abi.encodePacked(v.delta2),
+            icBytes
+        );
         bytes32[] memory inputs = new bytes32[](2);
         inputs[0] = bytes32(uint256(11));
         inputs[1] = bytes32(uint256(22));

@@ -50,7 +50,13 @@
           <ng-template matTabContent>
             <div class="space-y-6 pt-6">
         <!-- Stages 1–5 Multi-stage Architecture -->
-        <app-pipeline-stepper />
+        @defer (on idle) {
+          <app-pipeline-stepper />
+        } @placeholder {
+          <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 text-xs font-mono text-slate-400">
+            Carregando etapas do pipeline forense…
+          </div>
+        }
 
         <!-- Web Audio Synthesizer Bar -->
         @defer (on idle) {

@@ -9,6 +9,29 @@ pub mod ncm_harness;
 pub mod retrieval;
 pub mod vq_tokenv;
 
+/// Requisição tipada para fundamentar um resultado recuperado sob uma raiz `AKG-MMR-v2`.
+#[derive(Clone)]
+pub struct GroundingRequest<'a> {
+    pub query: &'a [u8],
+    pub answer: &'a [u8],
+    pub citations: Vec<Citation>,
+    pub index: &'a retrieval::Bm25Index,
+    pub hits: &'a [retrieval::Hit],
+    pub tenant: &'a str,
+    pub subject: &'a str,
+    pub leaf_index: usize,
+    pub proof: &'a arkhe_verify_core::mmr::InclusionProof,
+    pub root: &'a [u8; 32],
+}
+
+/// Requisição tipada para fundamentar um resultado recuperado com verificação de
+/// [`SignedSnapshotCheckpoint`] contra [`SnapshotCheckpointTrust`].
+#[derive(Clone)]
+pub struct CheckpointGroundingRequest<'a> {
+    pub grounding: GroundingRequest<'a>,
+    pub checkpoint: Option<&'a SignedSnapshotCheckpoint>,
+    pub trust: &'a SnapshotCheckpointTrust,
+}
 #[derive(Debug, Clone)]
 pub struct Citation {
     pub source_ref: Digest32,
@@ -138,37 +161,36 @@ pub fn ground_retrieved(
 
 /// Grounds a retrieved hit only when that hit's text is included under the
 /// supplied `arkhe-mmr` root. The root is not a checkpoint and is not authenticated.
-// Preserved public signature used by retrieval-envelope tests without wrapping in a request struct.
-#[allow(clippy::too_many_arguments)]
 pub fn ground_included(
-    query: &[u8],
-    answer: &[u8],
-    citations: Vec<Citation>,
-    index: &retrieval::Bm25Index,
-    hits: &[retrieval::Hit],
-    tenant: &str,
-    subject: &str,
-    leaf_index: usize,
-    proof: &arkhe_verify_core::mmr::InclusionProof,
-    root: &[u8; 32],
+    req: GroundingRequest<'_>,
 ) -> Result<(RagResponse, WorkerExecutionRecord), &'static str> {
-    let (response, record) =
-        ground_retrieved(query, answer, citations, index, hits, tenant, subject)?;
+    let (response, record) = ground_retrieved(
+        req.query,
+        req.answer,
+        req.citations,
+        req.index,
+        req.hits,
+        req.tenant,
+        req.subject,
+    )?;
     if !response.grounded {
         return Ok((response, record));
     }
-    if root == &[0u8; 32] {
+    if req.root == &[0u8; 32] {
         return Err("unauthenticated MMR root");
     }
-    let leaf = hits
-        .get(leaf_index)
-        .and_then(|hit| index.document(&hit.id))
+    let leaf = req
+        .hits
+        .get(req.leaf_index)
+        .and_then(|hit| req.index.document(&hit.id))
         .ok_or("invalid MMR leaf position")?;
     let leaf_bytes = leaf.text.as_bytes();
-    let included = proof.total_leaves == hits.len() as u64
-        && proof.leaf_index == leaf_index as u64
-        && arkhe_verify_core::mmr::verify_inclusion_proof_bytes_checked(leaf_bytes, proof, root)
-            .is_ok();
+    let included = req.proof.total_leaves == req.hits.len() as u64
+        && req.proof.leaf_index == req.leaf_index as u64
+        && arkhe_verify_core::mmr::verify_inclusion_proof_bytes_checked(
+            leaf_bytes, req.proof, req.root,
+        )
+        .is_ok();
     let cited = response.citations.iter().all(|citation| {
         citation.chunk_digest == Digest32::blake3(b"AKG:RAG:CHUNK:v1\0", leaf_bytes)
             && citation.source_ref == Digest32::blake3(b"AKG:RAG:SOURCE:v1\0", leaf.id.as_bytes())
@@ -177,8 +199,8 @@ pub fn ground_included(
         return Ok((response, record));
     }
     Ok(response_pair(
-        query,
-        answer,
+        req.query,
+        req.answer,
         response.citations,
         false,
         Some("citation is not included under the supplied MMR root"),
@@ -187,40 +209,47 @@ pub fn ground_included(
 
 /// Fundamenta um resultado recuperado apenas quando a raiz `AKG-MMR-v2` fornecida é respaldada
 /// por um [`SignedSnapshotCheckpoint`] válido verificado contra `trust` antes de checar a inclusão MMR.
-#[allow(clippy::too_many_arguments)]
 pub fn ground_included_with_checkpoint(
-    query: &[u8],
-    answer: &[u8],
-    citations: Vec<Citation>,
-    index: &retrieval::Bm25Index,
-    hits: &[retrieval::Hit],
-    tenant: &str,
-    subject: &str,
-    leaf_index: usize,
-    proof: &arkhe_verify_core::mmr::InclusionProof,
-    root: &[u8; 32],
-    checkpoint: Option<&arkhe_verify_core::snapshot_checkpoint::SignedSnapshotCheckpoint>,
-    trust: &arkhe_verify_core::snapshot_checkpoint::SnapshotCheckpointTrust,
+    req: CheckpointGroundingRequest<'_>,
 ) -> Result<(RagResponse, WorkerExecutionRecord), &'static str> {
-    let checkpoint =
-        checkpoint.ok_or("unauthenticated MMR root: missing signed snapshot checkpoint")?;
+    let grounding = req.grounding;
+    let checkpoint = req
+        .checkpoint
+        .ok_or("unauthenticated MMR root: missing signed snapshot checkpoint")?;
     checkpoint
-        .verify(tenant, root, Some(hits.len()), trust)
+        .verify(
+            grounding.tenant,
+            grounding.root,
+            Some(grounding.hits.len()),
+            req.trust,
+        )
         .map_err(|_| "unauthenticated MMR root: invalid signed snapshot checkpoint")?;
-    let (response, record) =
-        ground_retrieved(query, answer, citations, index, hits, tenant, subject)?;
+    let (response, record) = ground_retrieved(
+        grounding.query,
+        grounding.answer,
+        grounding.citations,
+        grounding.index,
+        grounding.hits,
+        grounding.tenant,
+        grounding.subject,
+    )?;
     if !response.grounded {
         return Ok((response, record));
     }
-    let leaf = hits
-        .get(leaf_index)
-        .and_then(|hit| index.document(&hit.id))
+    let leaf = grounding
+        .hits
+        .get(grounding.leaf_index)
+        .and_then(|hit| grounding.index.document(&hit.id))
         .ok_or("invalid MMR leaf position")?;
     let leaf_bytes = leaf.text.as_bytes();
-    let included = proof.total_leaves == hits.len() as u64
-        && proof.leaf_index == leaf_index as u64
-        && arkhe_verify_core::mmr::verify_inclusion_proof_bytes_checked(leaf_bytes, proof, root)
-            .is_ok();
+    let included = grounding.proof.total_leaves == grounding.hits.len() as u64
+        && grounding.proof.leaf_index == grounding.leaf_index as u64
+        && arkhe_verify_core::mmr::verify_inclusion_proof_bytes_checked(
+            leaf_bytes,
+            grounding.proof,
+            grounding.root,
+        )
+        .is_ok();
     let cited = response.citations.iter().all(|citation| {
         citation.chunk_digest == Digest32::blake3(b"AKG:RAG:CHUNK:v1\0", leaf_bytes)
             && citation.source_ref == Digest32::blake3(b"AKG:RAG:SOURCE:v1\0", leaf.id.as_bytes())
@@ -229,8 +258,8 @@ pub fn ground_included_with_checkpoint(
         return Ok((response, record));
     }
     Ok(response_pair(
-        query,
-        answer,
+        grounding.query,
+        grounding.answer,
         response.citations,
         false,
         Some("citation is not included under the authenticated snapshot MMR root"),

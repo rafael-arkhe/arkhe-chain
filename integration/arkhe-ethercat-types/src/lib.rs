@@ -20,6 +20,7 @@ pub use barrier::{
     BarrierError, BarrierSupervisor, EtherCatPreemptionDriver, EtherCatPreemptionTransport,
     FailClosedDisconnectedTransport, FailClosedFsoePlcBridge, ReconciliationRecord,
     RedundantRingPreemptionTransport, SafeStopMode, WatchdogEscalationStage,
+    MAX_RECONCILIATION_LOG_CAPACITY,
 };
 pub use cia402::{Cia402State, OperationMode, RxPdo, TxPdo, RX_PDO_BYTES, TX_PDO_BYTES};
 pub use ipc::{
@@ -38,6 +39,7 @@ pub use sdo::{
     coe_index, SdoAddress, SdoChannel, SdoError, SdoOperation, SdoRequest, SdoResponse, SdoValue,
 };
 pub use telemetry::{
-    BusTelemetrySnapshot, NonBlockingBusMailbox, EVIDENCE_RING_CAPACITY, MAX_JITTER_BUDGET_NS,
+    encode_transport_kind, BusTelemetrySnapshot, NonBlockingBusMailbox, RtTelemetryState,
+    EVIDENCE_RING_CAPACITY, MAX_JITTER_BUDGET_NS, MAX_TRANSPORT_KIND_BYTES,
     NOMINAL_CYCLE_PERIOD_US,
 };

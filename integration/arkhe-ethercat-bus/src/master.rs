@@ -18,7 +18,8 @@ use crate::sdo::{SdoChannel, SdoError, SdoRequest, SdoResponse};
 use arkhe_barrier::preempt::Preemption;
 use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, MediatedGrant};
 pub use arkhe_ethercat_types::telemetry::{
-    BusTelemetrySnapshot, NonBlockingBusMailbox, EVIDENCE_RING_CAPACITY, MAX_JITTER_BUDGET_NS,
+    encode_transport_kind, BusTelemetrySnapshot, NonBlockingBusMailbox, RtTelemetryState,
+    EVIDENCE_RING_CAPACITY, MAX_JITTER_BUDGET_NS, MAX_TRANSPORT_KIND_BYTES,
     NOMINAL_CYCLE_PERIOD_US,
 };
 use arkhe_safety_core::WatchdogStage;
@@ -89,7 +90,8 @@ pub struct EtherCatMaster<T: RedundantRingTransport> {
     cycle_seq: u64,
     energized: bool,
     safe_stop_mode: SafeStopMode,
-    transport_kind: String,
+    transport_kind_bytes: [u8; MAX_TRANSPORT_KIND_BYTES],
+    transport_kind_len: u8,
     hardware_connected: bool,
     watchdog_stage: WatchdogStage,
     external_watchdog_managed: bool,
@@ -128,6 +130,7 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
         } else {
             hardware_connected
         };
+        let (transport_kind_bytes, transport_kind_len) = encode_transport_kind(&transport_kind);
         let initial_feedback = core::array::from_fn(|i| JointFeedback::initial(JointId::ALL[i]));
         Self {
             transport,
@@ -143,7 +146,8 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
             cycle_seq: 0,
             energized: false,
             safe_stop_mode: SafeStopMode::QuickStop,
-            transport_kind,
+            transport_kind_bytes,
+            transport_kind_len,
             hardware_connected,
             watchdog_stage: WatchdogStage::Nominal,
             external_watchdog_managed: false,
@@ -308,7 +312,6 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
         }
         effective
     }
-
     /// Retorna o maior jitter medido no laço PDO em nanossegundos.
     pub fn max_jitter_ns(&self) -> u64 {
         self.max_jitter_ns
@@ -437,16 +440,12 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
         }
 
         let permitted = self.energized && self.barrier.is_energize_permitted();
-        let watchdog_stage = self.barrier.watchdog_stage();
-        let torque_scale = watchdog_stage.torque_scale();
-        let velocity_scale = watchdog_stage.velocity_scale();
 
-        // Monta os 33 quadros RxPDO no buffer pré-alocado aplicando o perfil do watchdog hierárquico.
+        // Monta os 33 quadros RxPDO no buffer pré-alocado.
         for i in 0..DOF_COUNT {
             let cmd = self.target_commands[i];
             let current_state = self.feedback[i].state;
-            let controlword = if permitted && watchdog_stage != WatchdogEscalationStage::DeEnergized
-            {
+            let controlword = if permitted {
                 current_state.next_controlword_toward_operational()
             } else if current_state == Cia402State::OperationEnabled {
                 self.safe_stop_mode.controlword()
@@ -455,35 +454,12 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
             };
 
             self.rx_pdo_frame[i] = if permitted && current_state == Cia402State::OperationEnabled {
-                match watchdog_stage {
-                    WatchdogEscalationStage::Nominal => RxPdo {
-                        controlword,
-                        target_position_rad: cmd.target_position_rad,
-                        target_velocity_rad_s: cmd.target_velocity_rad_s,
-                        target_torque_nm: cmd.target_torque_nm,
-                        mode_of_operation: cmd.mode as i8,
-                    },
-                    WatchdogEscalationStage::ActiveStop => RxPdo {
-                        controlword,
-                        target_position_rad: self.feedback[i].position_rad,
-                        target_velocity_rad_s: cmd.target_velocity_rad_s * velocity_scale,
-                        target_torque_nm: cmd.target_torque_nm * torque_scale,
-                        mode_of_operation: cmd.mode as i8,
-                    },
-                    WatchdogEscalationStage::GuidedFalling => RxPdo {
-                        controlword,
-                        target_position_rad: self.feedback[i].position_rad,
-                        target_velocity_rad_s: cmd.target_velocity_rad_s * velocity_scale,
-                        target_torque_nm: cmd.target_torque_nm * torque_scale,
-                        mode_of_operation: cmd.mode as i8,
-                    },
-                    WatchdogEscalationStage::DeEnergized => RxPdo {
-                        controlword: control_bits::CMD_DISABLE_VOLTAGE_STO,
-                        target_position_rad: self.feedback[i].position_rad,
-                        target_velocity_rad_s: 0.0,
-                        target_torque_nm: 0.0,
-                        mode_of_operation: cmd.mode as i8,
-                    },
+                RxPdo {
+                    controlword,
+                    target_position_rad: cmd.target_position_rad,
+                    target_velocity_rad_s: cmd.target_velocity_rad_s,
+                    target_torque_nm: cmd.target_torque_nm,
+                    mode_of_operation: cmd.mode as i8,
                 }
             } else {
                 RxPdo {
@@ -617,32 +593,34 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
         self.energized
     }
 
-    /// Produz um snapshot serializável da telemetria de 33 DOF para o runtime cognitivo.
-    pub fn telemetry_snapshot(&self) -> BusTelemetrySnapshot {
-        BusTelemetrySnapshot {
+    /// Captura o estado de telemetria de 33 DOF em estrutura `Copy` sem alocações no heap
+    /// e com leitura O(1) de `pending_reconciliations`.
+    pub fn rt_telemetry_state(&self) -> RtTelemetryState {
+        RtTelemetryState {
             cycle_seq: self.cycle_seq,
             transport_mode: self.transport.transport_mode(),
             upper_dof_count: UPPER_DOF_COUNT,
             lower_dof_count: LOWER_DOF_COUNT,
             energized: self.energized,
             barrier_permitted: self.barrier.is_energize_permitted(),
-            transport_kind: self.transport_kind.clone(),
+            transport_kind_bytes: self.transport_kind_bytes,
+            transport_kind_len: self.transport_kind_len,
             hardware_connected: self.hardware_connected,
-            watchdog_stage: self.watchdog_stage.as_str().to_string(),
+            watchdog_stage: self.watchdog_stage,
             ring: self.last_ring_report,
             upper_ring: self.last_upper_report,
             lower_ring: self.last_lower_report,
             last_cycle_duration_ns: self.last_cycle_duration_ns,
             max_jitter_ns: self.max_jitter_ns,
-            joints: self.feedback.to_vec(),
+            joints: self.feedback,
             fault_events_recorded: self.evidence_ring.total_recorded(),
-            pending_reconciliations: self
-                .barrier
-                .reconciliation_log()
-                .iter()
-                .filter(|r| r.requires_reconciliation)
-                .count(),
+            pending_reconciliations: self.barrier.pending_reconciliations_count(),
         }
+    }
+
+    /// Produz um snapshot serializável da telemetria de 33 DOF para o runtime cognitivo.
+    pub fn telemetry_snapshot(&self) -> BusTelemetrySnapshot {
+        self.rt_telemetry_state().into_snapshot()
     }
 
     /// Envia imediatamente um quadro de parada segura (Quick Stop ou STO) nos 33 drives.

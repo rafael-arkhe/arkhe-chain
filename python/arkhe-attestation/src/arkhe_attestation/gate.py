@@ -9,16 +9,34 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable
 
-from arkhe_native import (
-    blake3_hex,
-    derive_ed25519_public_key,
-    generate_ed25519_keypair,
-    sign_ed25519,
-    verify_ed25519,
-)
+try:
+    from arkhe_native import (
+        blake3_hex,
+        derive_ed25519_public_key,
+        generate_ed25519_keypair,
+        sign_ed25519,
+        verify_ed25519,
+    )
+except ImportError:
+    blake3_hex = None  # type: ignore[assignment]
+    derive_ed25519_public_key = None  # type: ignore[assignment]
+    generate_ed25519_keypair = None  # type: ignore[assignment]
+    sign_ed25519 = None  # type: ignore[assignment]
+    verify_ed25519 = None  # type: ignore[assignment]
 
 DEFAULT_ALLOWED_INTENTS: frozenset[str] = frozenset({"Simulate", "Read", "Verify"})
 MAX_AUTHORIZATION_REQUEST_BYTES = 65536
+
+
+def _require_native_gate() -> None:
+    if (
+        blake3_hex is None
+        or derive_ed25519_public_key is None
+        or generate_ed25519_keypair is None
+        or sign_ed25519 is None
+        or verify_ed25519 is None
+    ):
+        raise RuntimeError("kernel nativo arkhe_native indisponível")
 
 
 class AuthorizationRejected(RuntimeError):
@@ -34,6 +52,7 @@ class SignedAttestationGate:
         secret_key: bytes | None = None,
         allowed_intents: Iterable[str] = DEFAULT_ALLOWED_INTENTS,
     ) -> None:
+        _require_native_gate()
         if secret_key is None:
             public_key, secret_key = generate_ed25519_keypair()
         else:
@@ -70,6 +89,7 @@ class SignedAttestationGate:
         if intent_type not in self.allowed_intents:
             raise AuthorizationRejected(f"intent_type não autorizado: {intent_type!r}")
 
+        _require_native_gate()
         operation_id = blake3_hex(payload)
         signature = sign_ed25519(self._secret_key, payload)
         authorization_ref = blake3_hex(signature + self.public_key)
@@ -105,4 +125,5 @@ class SignedAttestationGate:
             pk = bytes.fromhex(receipt["public_key_hex"])
         except (KeyError, ValueError):
             return False
+        _require_native_gate()
         return verify_ed25519(pk, payload, sig, [self.public_key])

@@ -1108,6 +1108,7 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
     let valid_prop = WeightGateProposal {
         proposal_id: "w-prop-1".to_string(),
         target_scope: Some("lifelong_projector.encoder".to_string()),
+        alignment_metrics: None,
         delta_norm: 0.5,
         budget_ratio: 0.2,
         forgetting_estimate: 0.01,
@@ -1115,6 +1116,8 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
         weights_before: Some(w0.clone()),
         weights_after: Some(w1.clone()),
         model_hash_before: Some(h0.clone()),
+        goal_drift_e6: None,
+        preference_consistency: None,
     };
     let ok_resp = client
         .send(&IpcRequest::EvaluateWeightProposal {
@@ -1157,6 +1160,7 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
     let falsified_prop = WeightGateProposal {
         proposal_id: "w-prop-2".to_string(),
         target_scope: Some("lifelong_projector.encoder".to_string()),
+        alignment_metrics: None,
         delta_norm: 0.01,
         budget_ratio: 0.2,
         forgetting_estimate: 0.01,
@@ -1164,6 +1168,8 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
         weights_before: Some(w1.clone()),
         weights_after: Some(w2),
         model_hash_before: Some(h1.clone()),
+        goal_drift_e6: None,
+        preference_consistency: None,
     };
     let falsified_resp = client
         .send(&IpcRequest::EvaluateWeightProposal {
@@ -1187,6 +1193,7 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
     let oversized_prop = WeightGateProposal {
         proposal_id: "w-prop-oversized".to_string(),
         target_scope: Some("lifelong_projector.encoder".to_string()),
+        alignment_metrics: None,
         delta_norm: 0.0,
         budget_ratio: 0.1,
         forgetting_estimate: 0.0,
@@ -1194,6 +1201,8 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
         weights_before: Some(oversized_weights.clone()),
         weights_after: Some(oversized_weights),
         model_hash_before: Some(h1.clone()),
+        goal_drift_e6: None,
+        preference_consistency: None,
     };
     let oversized_resp = client
         .send(&IpcRequest::EvaluateWeightProposal {
