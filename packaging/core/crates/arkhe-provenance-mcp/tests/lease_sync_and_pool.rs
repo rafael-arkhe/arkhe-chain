@@ -450,3 +450,280 @@ async fn slow_stripe_retries_hold_zero_pg_connections_and_do_not_starve_http_han
     assert_eq!(report.retries, 8);
     assert_eq!(report.failed, 0);
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL with cloud-billing migrations 001..008 (set ARKHE_TEST_BILLING_DATABASE_URL)"]
+async fn pg_api_key_cache_zero_rtt_warm_hits_async_flush_and_listen_notify_invalidation() {
+    let url = std::env::var("ARKHE_TEST_BILLING_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .expect("ARKHE_TEST_BILLING_DATABASE_URL or DATABASE_URL must be set");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(8)
+        .connect(url.trim())
+        .await
+        .expect("connect to PostgreSQL");
+
+    let suffix = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let tenant_id = format!("tenant-keycache-{suffix}");
+
+    let store_a = Arc::new(arkhe_provenance_mcp::ApiKeyStore::new());
+    let store_b = Arc::new(arkhe_provenance_mcp::ApiKeyStore::new());
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let listener_handle =
+        Arc::clone(&store_b).spawn_invalidation_listener(pool.clone(), shutdown_rx);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let created = store_a
+        .create(
+            Some(&pool),
+            &tenant_id,
+            "seat-cache",
+            &arkhe_provenance_mcp::api_keys::CreateApiKeyRequest {
+                name: "warm-cache-key".into(),
+                seat: Some("seat-cache".into()),
+                scopes: Some(vec!["verify:read".into()]),
+                environment: Some("test".into()),
+                expires_in_days: Some(30),
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("create API key in PostgreSQL");
+
+    let now = Utc::now();
+
+    // 1. Cold lookup via arkhe_lookup_api_key_by_hash works WITHOUT x-arkhe-tenant hint.
+    let cold_verified = store_a
+        .verify_secret(Some(&pool), None, &created.secret, now)
+        .await
+        .expect("cold verify without tenant hint");
+    assert_eq!(cold_verified.id, created.key.id);
+    assert_eq!(cold_verified.tenant_id, tenant_id);
+    assert_eq!(store_a.cached_entry_count(), 1);
+    assert_eq!(store_a.pending_last_used_count(), 1);
+
+    // 2. Async last_used_at contract: immediately after verify_secret, DB last_used_at MUST
+    //    still be NULL (this assertion fails if a synchronous UPDATE is reintroduced).
+    let listed_before_flush = store_a
+        .list(Some(&pool), &tenant_id)
+        .await
+        .expect("list keys before flush");
+    let before_row = listed_before_flush
+        .iter()
+        .find(|k| k.id == created.key.id)
+        .expect("created key listed");
+    assert!(
+        before_row.last_used_at.is_none(),
+        "verify_secret must NOT synchronously UPDATE last_used_at; found {:?}",
+        before_row.last_used_at
+    );
+
+    // 3. Deterministic 0-RTT warm hit proof: close a separate PgPool and pass it to
+    //    verify_secret; any PostgreSQL query would fail with PoolClosed, proving 0 RTTs.
+    let closed_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(url.trim())
+        .await
+        .expect("connect disposable pool");
+    closed_pool.close().await;
+    for i in 0..25 {
+        let warm = store_a
+            .verify_secret(
+                Some(&closed_pool),
+                None,
+                &created.secret,
+                now + chrono::Duration::milliseconds(i),
+            )
+            .await
+            .expect("warm hit must execute 0 PostgreSQL queries");
+        assert_eq!(warm, cold_verified);
+    }
+    assert_eq!(
+        store_a.pending_last_used_count(),
+        1,
+        "25 warm verifications for the same key must coalesce into 1 pending last_used_at update"
+    );
+
+    // 4. Async batch flush persists last_used_at under FORCE RLS.
+    let flushed = store_a
+        .flush_last_used_once(&pool)
+        .await
+        .expect("flush_last_used_once");
+    assert_eq!(flushed, 1);
+    assert_eq!(store_a.pending_last_used_count(), 0);
+
+    let listed_after_flush = store_a
+        .list(Some(&pool), &tenant_id)
+        .await
+        .expect("list keys after flush");
+    let after_row = listed_after_flush
+        .iter()
+        .find(|k| k.id == created.key.id)
+        .expect("created key listed after flush");
+    assert!(
+        after_row.last_used_at.is_some(),
+        "last_used_at must be persisted after async batch flush"
+    );
+
+    // 5. Multi-instance LISTEN/NOTIFY propagation on revoke:
+    //    Warm key on store_b, revoke on store_a, verify store_b evicts & rejects immediately.
+    let warm_b = store_b
+        .verify_secret(Some(&pool), None, &created.secret, Utc::now())
+        .await
+        .expect("warm key on store_b");
+    assert_eq!(warm_b.id, created.key.id);
+    assert_eq!(store_b.cached_entry_count(), 1);
+
+    store_a
+        .revoke(Some(&pool), &tenant_id, &created.key.id)
+        .await
+        .expect("revoke on store_a");
+    assert_eq!(store_a.cached_entry_count(), 0);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while store_b.cached_entry_count() > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        store_b.cached_entry_count(),
+        0,
+        "store_b listener must evict revoked key upon NOTIFY"
+    );
+    assert_eq!(
+        store_b
+            .verify_secret(Some(&pool), None, &created.secret, Utc::now())
+            .await,
+        Err(arkhe_provenance_mcp::api_keys::VerifyKeyError::Revoked)
+    );
+
+    // 6. Multi-instance LISTEN/NOTIFY propagation on rotate + disconnect clear simulation.
+    let created2 = store_a
+        .create(
+            Some(&pool),
+            &tenant_id,
+            "seat-cache",
+            &arkhe_provenance_mcp::api_keys::CreateApiKeyRequest {
+                name: "rotate-notify-key".into(),
+                seat: Some("seat-cache".into()),
+                scopes: Some(vec!["verify:read".into()]),
+                environment: Some("test".into()),
+                expires_in_days: Some(30),
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("create second API key");
+
+    store_b
+        .verify_secret(Some(&pool), None, &created2.secret, Utc::now())
+        .await
+        .expect("warm second key on store_b");
+    assert_eq!(store_b.cached_entry_count(), 1);
+
+    let rotated = store_a
+        .rotate(Some(&pool), &tenant_id, &created2.key.id, Some(60))
+        .await
+        .expect("rotate on store_a");
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+    while store_b.cached_entry_count() > 0 && tokio::time::Instant::now() < deadline2 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        store_b.cached_entry_count(),
+        0,
+        "store_b listener must evict rotated key upon NOTIFY"
+    );
+    assert_eq!(
+        store_b
+            .verify_secret(
+                Some(&pool),
+                None,
+                &created2.secret,
+                rotated.grace_expires_at + chrono::Duration::seconds(1),
+            )
+            .await,
+        Err(arkhe_provenance_mcp::api_keys::VerifyKeyError::Expired)
+    );
+
+    // Listener disconnect simulation clears cached entries immediately.
+    store_b
+        .verify_secret(Some(&pool), None, &rotated.secret, Utc::now())
+        .await
+        .expect("warm replacement key on store_b");
+    assert_eq!(store_b.cached_entry_count(), 1);
+    store_b.on_listener_disconnect();
+    assert_eq!(store_b.cached_entry_count(), 0);
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), listener_handle).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL with cloud-billing migrations 001..008 (set ARKHE_TEST_BILLING_DATABASE_URL)"]
+async fn pg_api_key_verify_benchmark_warm_cache_vs_cold_lookup() {
+    let url = std::env::var("ARKHE_TEST_BILLING_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .expect("ARKHE_TEST_BILLING_DATABASE_URL or DATABASE_URL must be set");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(url.trim())
+        .await
+        .expect("connect to PostgreSQL");
+
+    let suffix = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let tenant_id = format!("tenant-keybench-{suffix}");
+    let store = arkhe_provenance_mcp::ApiKeyStore::new();
+    let created = store
+        .create(
+            Some(&pool),
+            &tenant_id,
+            "seat-bench",
+            &arkhe_provenance_mcp::api_keys::CreateApiKeyRequest {
+                name: "bench-key".into(),
+                seat: Some("seat-bench".into()),
+                scopes: Some(vec!["verify:read".into()]),
+                environment: Some("test".into()),
+                expires_in_days: Some(30),
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("create benchmark key");
+
+    let now = Utc::now();
+    // Cold 1-RTT PostgreSQL lookups (cache cleared before each call).
+    let cold_iters = 50usize;
+    let cold_start = std::time::Instant::now();
+    for _ in 0..cold_iters {
+        store.clear_cache();
+        store
+            .verify_secret(Some(&pool), None, &created.secret, now)
+            .await
+            .expect("cold verify");
+    }
+    let cold_elapsed = cold_start.elapsed();
+    let cold_ops_per_sec = cold_iters as f64 / cold_elapsed.as_secs_f64();
+
+    // Warm 0-RTT in-memory cache hits.
+    let warm_iters = 5_000usize;
+    let warm_start = std::time::Instant::now();
+    for _ in 0..warm_iters {
+        store
+            .verify_secret(Some(&pool), None, &created.secret, now)
+            .await
+            .expect("warm verify");
+    }
+    let warm_elapsed = warm_start.elapsed();
+    let warm_ops_per_sec = warm_iters as f64 / warm_elapsed.as_secs_f64();
+    let speedup = warm_ops_per_sec / cold_ops_per_sec.max(1.0);
+
+    eprintln!(
+        "API key verify benchmark: cold_1rtt={cold_ops_per_sec:.0} ops/s ({cold_iters} in {cold_elapsed:?}), \
+         warm_cache={warm_ops_per_sec:.0} ops/s ({warm_iters} in {warm_elapsed:?}), speedup={speedup:.1}x"
+    );
+    assert!(
+        speedup >= 10.0,
+        "expected warm cached verify throughput >= 10x faster than cold PG lookup, got {speedup:.1}x"
+    );
+}

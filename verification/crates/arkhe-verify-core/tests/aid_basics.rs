@@ -219,7 +219,7 @@ fn mldsa65_genesis_passes_and_rejects_tampered_signature_or_wrong_context() {
     let empty_ctx_sig = sk
         .try_sign_with_seed(&[0u8; 32], &msg, b"")
         .expect("deterministic ML-DSA-65 sign under empty ctx");
-    let mut empty_ctx = v01;
+    let mut empty_ctx = v01.clone();
     empty_ctx["envelope"]["signatures"][0]["signature_bytes"] =
         Value::String(hex::encode(empty_ctx_sig));
     let empty_ctx_result = run(&empty_ctx);
@@ -230,5 +230,25 @@ fn mldsa65_genesis_passes_and_rejects_tampered_signature_or_wrong_context() {
         Some(FailureStage::SignatureVerification),
         "{:?}",
         empty_ctx_result.reason
+    );
+
+    // 5. Mismatched / invalid ML-DSA-65 public key must FAIL at SignatureVerification.
+    let mut bad_pk = v01;
+    let bad_pk_hex = hex::encode([0xffu8; ml_dsa_65::PK_LEN]);
+    bad_pk["envelope"]["signatures"][0]["public_key"] = Value::String(bad_pk_hex.clone());
+    bad_pk["trust_root"]["keys"][0]["public_key"] = Value::String(bad_pk_hex);
+    let bad_pk_result = run(&bad_pk);
+    assert_eq!(
+        bad_pk_result.verdict,
+        Verdict::Fail,
+        "{:?}",
+        bad_pk_result.reason
+    );
+    assert_eq!(bad_pk_result.exit_code, 1);
+    assert_eq!(
+        bad_pk_result.failure_stage,
+        Some(FailureStage::SignatureVerification),
+        "{:?}",
+        bad_pk_result.reason
     );
 }

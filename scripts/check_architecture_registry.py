@@ -2060,7 +2060,7 @@ def validate_solidity_boundaries(
                     f"Arquivo Solidity (.sol) proibido fora de caminho registrado em "
                     f"{repo_name}:{rel_file}; contratos Solidity canônicos devem residir em "
                     f"{canonical_source} (ex.: {canonical_source}:contracts/agievm ou "
-                    f"{canonical_source}:contracts/p2p)"
+                    f"{canonical_source}:p2p/contracts)"
                 )
 
     return errors

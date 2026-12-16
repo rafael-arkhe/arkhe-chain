@@ -2,7 +2,7 @@ import { Injectable } from '@angular/core';
 import { MelodicNote } from '../models/pipeline.model';
 import { AudioPitchAnalysisResult, extractMelodicNotesFromPcm } from './audio-pitch-tracker';
 import type { AudioPitchWorkerResponse } from './audio-pitch.worker';
-import { MidiTrackSummary, parseMidiFile } from './midi-parser';
+import { ParsedMidiTrack, parseMidiFile } from './midi-parser';
 
 export const MAX_UPLOAD_FILE_BYTES = 25 * 1024 * 1024; // 25 MB
 export const MAX_AUDIO_DURATION_SECONDS = 120; // 120 seconds
@@ -18,7 +18,7 @@ export interface IngestedMidiResult {
   fileName: string;
   sha256: string;
   bpm: number;
-  tracks: MidiTrackSummary[];
+  tracks: ParsedMidiTrack[];
   selectedTrackIndex: number;
   notes: MelodicNote[];
   durationSeconds: number;
@@ -111,20 +111,30 @@ export class MediaIngestionService {
     const sha256 = await this.computeSha256Hex(buffer);
 
     if (kind === 'midi') {
-      const parsed = parseMidiFile(buffer);
-      const selected = parsed.tracks[parsed.defaultTrackIndex];
+      const parsed = parseMidiFile(buffer, file.name);
+      const defaultTrackIndex = Math.max(
+        0,
+        parsed.tracks.findIndex((track) => track.notes.length >= 2),
+      );
+      const selected = parsed.tracks[defaultTrackIndex];
       if (!selected || selected.notes.length < 2) {
         throw new Error('O arquivo MIDI precisa conter ao menos 2 notas para o alinhamento Smith-Waterman.');
       }
+      const maxEndBeats = selected.notes.reduce(
+        (max, note) => Math.max(max, note.onset + note.duration),
+        0,
+      );
+      const durationSeconds =
+        parsed.bpm > 0 ? Math.round(((maxEndBeats * 60) / parsed.bpm) * 10) / 10 : 0;
       return {
         kind: 'midi',
         fileName: file.name,
         sha256,
         bpm: parsed.bpm,
         tracks: parsed.tracks,
-        selectedTrackIndex: parsed.defaultTrackIndex,
+        selectedTrackIndex: defaultTrackIndex,
         notes: selected.notes,
-        durationSeconds: selected.durationSeconds,
+        durationSeconds,
       };
     }
 
