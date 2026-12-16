@@ -7,18 +7,19 @@
       "rls_roles": [
         "arkhe_ask_app",
         "arkhe_ask_relay",
-        "arkhe_ask_custody_worker"
+        "arkhe_ask_custody_worker",
+        "arkhe_ask_quarantine_worker"
       ],
       "rls_tables": [
         "chunks",
         "ask_verified_outbox",
-        "ask_custody_receipts"
+        "ask_custody_receipts",
+        "ask_kafka_quarantine"
       ],
       "rls_exempt_tables": [
         "ask_proof_anchors",
         "ask_kafka_cursors",
-        "ask_custody_batches",
-        "ask_kafka_quarantine"
+        "ask_custody_batches"
       ],
       "append_only_roles": [],
       "migrations": {
@@ -30,7 +31,8 @@
         "20261201000006_custody_batches_and_receipts.sql": "4d46ca49c587cc1dfdb6f1e8b506db28b8ef02e92a2dc290a9e06060d35bab4d",
         "20261201000007_rls_and_roles.sql": "393ec29dfe8b39169739effa9fa8ad7d0f7990312cb7282075c52302aa1a1564",
         "20261201000008_async_outbox_leases_and_kafka_partitions.sql": "7fad45ed3093910387796dd2d94955c46529b86a55dbc430ca9c9283b57a11d2",
-        "20261201000009_outbox_leases_and_kafka_quarantine.sql": "57d8ecbdaf62702d2babfef0c5bd39e97ce9bdc290111b57f0275e239d279592"
+        "20261201000009_outbox_leases_and_kafka_quarantine.sql": "57d8ecbdaf62702d2babfef0c5bd39e97ce9bdc290111b57f0275e239d279592",
+        "20261215000010_ask_kafka_quarantine_rls.sql": "679a854e1dbc2383daa3d1c27c11cb271a0b26cda3f35558a0ddf03556689eaf"
       }
     },
     "arkhe-custody": {
@@ -76,6 +78,7 @@
         "20261201000005_billing_usage_rollups_and_quota_alerts.sql": "6cc114937b2021e30de19d3d2555d74f084b71fffd624cc2f96124434db4ff2d",
         "20261201000006_billing_meter_sync_leases.sql": "a20c1c9d0155417eca43cdbc286f89e8989f88cc96a1a8dfd271a18a6f807c74",
         "20261215000007_cloud_billing_role.sql": "d01bef706c30d039ca808b006eb4265709b90f2c335d138ff2b7853292d1bde8",
+        "20261215000008_api_key_lookup_by_hash.sql": "21a85735ff007f2f8f2260f4ea0e8183e89450462abdc6385968d2b173fde0d6",
         "20261216000008_revoked_tokens_tenant_pk.sql": "7c393db68b9908985d4ffbb29e4ce675a34021361ebafe2d8c476b901c77a300"
       }
     },

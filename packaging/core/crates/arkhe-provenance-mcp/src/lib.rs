@@ -666,9 +666,9 @@ pub fn judge_with_rosters_localized(
             None => {
                 verdict.components.insert("signer".into(), "FAIL".into());
                 verdict.overall = "FAIL".into();
-                verdict.notes.push(
-                    arkhe_l10n::t_for(locale, "verify.note.TENANT_REQUIRED").to_string(),
-                );
+                verdict
+                    .notes
+                    .push(arkhe_l10n::t_for(locale, "verify.note.TENANT_REQUIRED").to_string());
             }
         }
     }
@@ -2549,10 +2549,7 @@ mod tests {
             tm.contains("arkhe_auth_rejections_total{reason=\"revoked\"} 1"),
             "{tm}"
         );
-        assert!(
-            tm.contains("arkhe_meter_events_published_total 3"),
-            "{tm}"
-        );
+        assert!(tm.contains("arkhe_meter_events_published_total 3"), "{tm}");
         assert!(tm.contains("http_requests_total"), "{tm}");
         assert!(tm.contains("http_request_duration_seconds_bucket"), "{tm}");
         assert!(tm.contains("service=\"arkhe-verify\""), "{tm}");
@@ -2815,7 +2812,9 @@ mod tests {
         let listener_fc = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr_fc = listener_fc.local_addr().unwrap();
         tokio::spawn(async move {
-            axum::serve(listener_fc, router_with(state_fc)).await.unwrap();
+            axum::serve(listener_fc, router_with(state_fc))
+                .await
+                .unwrap();
         });
         let (status_fc, body_fc) = raw_http_request(
             addr_fc,
@@ -3697,9 +3696,8 @@ mod tests {
                 payload: &'a arkhe_platform::StripeUsagePayload,
             ) -> std::pin::Pin<
                 Box<
-                    dyn std::future::Future<
-                            Output = Result<String, billing_api::StripeApiError>,
-                        > + Send
+                    dyn std::future::Future<Output = Result<String, billing_api::StripeApiError>>
+                        + Send
                         + 'a,
                 >,
             > {
@@ -4841,6 +4839,163 @@ mod tests {
             .await;
             assert_eq!(st, 200, "GET {path}: {raw}");
         }
+    }
+
+    #[tokio::test]
+    async fn api_key_cache_bounds_eviction_ttl_and_coalescing_last_used() {
+        let store = ApiKeyStore::with_cache_config(std::time::Duration::from_millis(80), 2);
+        let k1 = store
+            .create(
+                None,
+                "tenant-a",
+                "seat-a",
+                &api_keys::CreateApiKeyRequest {
+                    name: "k1".into(),
+                    seat: Some("seat-a".into()),
+                    scopes: Some(vec!["verify:read".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: Some(30),
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        let k2 = store
+            .create(
+                None,
+                "tenant-a",
+                "seat-a",
+                &api_keys::CreateApiKeyRequest {
+                    name: "k2".into(),
+                    seat: Some("seat-a".into()),
+                    scopes: Some(vec!["verify:read".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: Some(30),
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        let k3 = store
+            .create(
+                None,
+                "tenant-b",
+                "seat-b",
+                &api_keys::CreateApiKeyRequest {
+                    name: "k3".into(),
+                    seat: Some("seat-b".into()),
+                    scopes: Some(vec!["verify:read".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: Some(30),
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let t0 = chrono::Utc::now();
+        // Negative lookups must NEVER be cached.
+        for i in 0..10 {
+            let bogus = format!("ark_test_invalid_{i:048x}");
+            assert_eq!(
+                store.verify_secret(None, None, &bogus, t0).await,
+                Err(api_keys::VerifyKeyError::Invalid)
+            );
+        }
+        assert_eq!(store.cached_entry_count(), 0);
+
+        // Positive lookup caches entry and queues coalesced last_used_at.
+        let v1 = store
+            .verify_secret(None, None, &k1.secret, t0)
+            .await
+            .unwrap();
+        assert_eq!(v1.id, k1.key.id);
+        assert_eq!(v1.tenant_id, "tenant-a");
+        assert_eq!(store.cached_entry_count(), 1);
+        assert_eq!(store.pending_last_used_count(), 1);
+
+        // Repeated warm hits return identical VerifiedApiKey and coalesce into 1 pending entry.
+        let v1_warm = store
+            .verify_secret(None, None, &k1.secret, t0 + chrono::Duration::seconds(1))
+            .await
+            .unwrap();
+        assert_eq!(v1_warm, v1);
+        assert_eq!(store.pending_last_used_count(), 1);
+
+        // Wrong tenant hint on warm hit fails closed without polluting cache.
+        assert_eq!(
+            store
+                .verify_secret(None, Some("tenant-other"), &k1.secret, t0)
+                .await,
+            Err(api_keys::VerifyKeyError::Invalid)
+        );
+
+        // Re-evaluates expires_at against `now` on warm cache hit.
+        assert_eq!(
+            store
+                .verify_secret(None, None, &k1.secret, t0 + chrono::Duration::days(31))
+                .await,
+            Err(api_keys::VerifyKeyError::Expired)
+        );
+
+        // Capacity cap of 2 evicts oldest entry when inserting k2 and k3.
+        store
+            .verify_secret(None, None, &k2.secret, t0)
+            .await
+            .unwrap();
+        assert_eq!(store.cached_entry_count(), 2);
+        store
+            .verify_secret(None, None, &k3.secret, t0)
+            .await
+            .unwrap();
+        assert_eq!(store.cached_entry_count(), 2);
+
+        // Revoke evicts locally immediately and subsequent verify returns Revoked.
+        store.revoke(None, "tenant-a", &k2.key.id).await.unwrap();
+        assert_eq!(
+            store.verify_secret(None, None, &k2.secret, t0).await,
+            Err(api_keys::VerifyKeyError::Revoked)
+        );
+
+        // Rotate evicts old key locally and re-evaluates grace_expires_at on subsequent hits.
+        let rot = store
+            .rotate(None, "tenant-b", &k3.key.id, Some(60))
+            .await
+            .unwrap();
+        assert!(store
+            .verify_secret(None, None, &k3.secret, t0)
+            .await
+            .is_ok());
+        assert_eq!(
+            store
+                .verify_secret(
+                    None,
+                    None,
+                    &k3.secret,
+                    rot.grace_expires_at + chrono::Duration::seconds(1),
+                )
+                .await,
+            Err(api_keys::VerifyKeyError::Expired)
+        );
+
+        // Listener disconnect simulation clears the entire local cache.
+        assert!(store.cached_entry_count() >= 1);
+        store.on_listener_disconnect();
+        assert_eq!(store.cached_entry_count(), 0);
+
+        // Short TTL expires cached entry naturally.
+        store
+            .verify_secret(None, None, &rot.secret, t0)
+            .await
+            .unwrap();
+        assert_eq!(store.cached_entry_count(), 1);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // Re-verifying after TTL succeeds via cold lookup and refreshes entry.
+        store
+            .verify_secret(None, None, &rot.secret, t0)
+            .await
+            .unwrap();
+        assert_eq!(store.cached_entry_count(), 1);
     }
 
     #[tokio::test]
