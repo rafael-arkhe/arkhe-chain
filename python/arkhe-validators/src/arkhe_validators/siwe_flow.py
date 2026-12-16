@@ -14,7 +14,7 @@ módulo REJEITA assinatura alheia e reuso de nonce.
 import secrets
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from urllib.parse import urlparse
 
 from eth_account import Account
@@ -39,7 +39,7 @@ def _parse_iso_utc(value: str) -> datetime | None:
         return None
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         return None
-    return parsed.astimezone(timezone.utc)
+    return parsed.astimezone(UTC)
 
 
 def _is_valid_uri(
@@ -192,7 +192,7 @@ class SiweSessionStore:
         if not _is_valid_uri(message.uri, expected_domain, expected_uri):
             return False
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         if message.expiration_time is not None:
             exp = _parse_iso_utc(message.expiration_time)
             if exp is None or exp <= now:

@@ -6,7 +6,7 @@ import hashlib
 import json
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 
@@ -32,7 +32,7 @@ def main():
         "commit": commit,
         "tree": tree,
         "command": command,
-        "started_utc": datetime.now(timezone.utc).isoformat(),
+        "started_utc": datetime.now(UTC).isoformat(),
         "platform": sys.platform,
         "python": sys.version,
         "rustc": subprocess.check_output(["rustc", "--version", "--verbose"], text=True),
@@ -48,7 +48,7 @@ def main():
     )
     manifest.update(
         {
-            "finished_utc": datetime.now(timezone.utc).isoformat(),
+            "finished_utc": datetime.now(UTC).isoformat(),
             "test_exit_code": result.returncode,
             "checkout_unchanged": unchanged,
             "log_sha256": hashlib.sha256(log_path.read_bytes()).hexdigest(),

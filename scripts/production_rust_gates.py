@@ -57,7 +57,7 @@ report = {
     "scope": "Root Cargo workspace, default features, local host. No production deployment or full security audit.",
     "source_identity_scope": "Root Cargo/lock/toolchain/config, this runner, and member Rust/manifests/JSON/SQL/YAML/TXT sources and fixtures; other root resources are not included.",
     "workspace_members": manifest["workspace"]["members"],
-    "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    "started_at": datetime.datetime.now(datetime.UTC).isoformat(),
     "versions": {
         name: subprocess.run([name, "--version"], capture_output=True, text=True).stdout.strip()
         for name in ["cargo", "rustc"]
@@ -105,5 +105,5 @@ for index, (name, command) in enumerate(commands, start=1):
     if result.returncode:
         print("\n".join(output.splitlines()[-35:]), flush=True)
         raise SystemExit(result.returncode)
-report["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+report["finished_at"] = datetime.datetime.now(datetime.UTC).isoformat()
 (OUT / "results.json").write_text(json.dumps(report, indent=2) + "\n")
