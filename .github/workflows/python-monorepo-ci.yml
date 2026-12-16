@@ -48,7 +48,7 @@ jobs:
 
       - name: Run unified Python & native integration test suites
         run: |
-          uv run pytest \
+          uv run --frozen --extra cpsat pytest \
             python/arkhe-native/tests \
             python/arkhe-attestation/tests \
             integrations/arkhe-python-runtime/tests \
@@ -60,12 +60,12 @@ jobs:
 
       - name: Verify arkhe-vectors CLI backed by arkhe-native
         run: |
-          uv run arkhe-vectors --profile all --counts 1,3,4,5,7 --output /tmp/arkhe-vectors.json
+          uv run --frozen --extra cpsat arkhe-vectors --profile all --counts 1,3,4,5,7 --output /tmp/arkhe-vectors.json
           test -s /tmp/arkhe-vectors.json
 
       - name: Ruff lint check on unified Python workspace
         run: |
-          uv run ruff check \
+          uv run --frozen --extra cpsat ruff check \
             python/arkhe-native \
             python/arkhe-attestation \
             python/arkhe-validators \
