@@ -1,15 +1,22 @@
+use arkhe_ann_spec::{RsiEvidenceBundle, RsiVerificationPolicy};
 use arkhe_mobile_mmr::{LocalMmr, SealedCheckpoint};
 use arkhe_mobile_verify::{OfflineBundleVerifier, OfflineTrustRoot, OfflineVerificationBundle};
 use arkhe_mobile_wer::{MobileAction, MobileWER, MOBILE_WER_VERSION};
 use arkhe_omninode_client::{CidV1, ContentAddressedFetcher, MockLibp2pFetcher};
 use arkhe_openclaw::{
-    BftConsensusSimulator, BftError, BftRoundState, BftVote, EquivocationProof, QuorumCertificate,
-    SelfImprovementProposal, ValidatorSet, DEFAULT_MIN_VALIDATOR_BOND, DEFAULT_PROBATION_EPOCHS,
-    MAX_REPUTATION_BPS,
+    AgentReputationTracker, BftError, BftRoundState, BftVote, EquivocationProof,
+    L4GovernancePipeline, L4PipelineError, ProposalScope, QuorumCertificate,
+    SelfImprovementProposal, ValidatorSet, DEFAULT_MIN_VALIDATOR_BOND,
+    DEFAULT_MIN_VALIDATOR_REPUTATION_BPS, DEFAULT_PROBATION_EPOCHS, MAX_REPUTATION_BPS,
 };
 use arkhe_test_utils::TestDeviceIdentity;
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use std::collections::HashMap;
 use std::time::Instant;
+
+const F5_RSI_FIXTURE: &str = include_str!("../../tests/fixtures/rsi_step_delta_v3_3_sharp.json");
+const F5_TRUSTED_PUBKEY_HEX: &str =
+    "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa";
 
 // =========================================================================
 // ROADMAP F1–F5 FALSIFIABLE CRITERIA TEST SUITE
@@ -217,30 +224,63 @@ fn make_f5_validator_swarm(
     (validator_set, keys)
 }
 
-fn enroll_f5_bonded_validators(bft: &mut BftConsensusSimulator, keys: &[(String, SigningKey)]) {
+fn make_f5_pipeline(vset: &ValidatorSet, keys: &[(String, SigningKey)]) -> L4GovernancePipeline {
+    let mut reputation = AgentReputationTracker::new();
     for (_, signing_key) in keys {
         let pubkey = signing_key.verifying_key().to_bytes();
-        let record = bft
-            .reputation_tracker_mut()
+        let record = reputation
             .enroll_validator(pubkey, DEFAULT_MIN_VALIDATOR_BOND, 0)
             .unwrap();
         record.record_successes(1);
     }
+    let rsi_policy =
+        RsiVerificationPolicy::with_training_defaults(vec![F5_TRUSTED_PUBKEY_HEX.to_string()]);
+    let human_sk = SigningKey::from_bytes(&[0x55; 32]);
+    let mut human_signers: HashMap<String, VerifyingKey> = HashMap::new();
+    human_signers.insert("f5-human-0".to_string(), human_sk.verifying_key());
+    L4GovernancePipeline::new(
+        vset.clone(),
+        reputation,
+        rsi_policy,
+        DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+        human_signers,
+        1,
+    )
+    .unwrap()
+}
+
+fn make_f5_admitted_proposal(
+    pipeline: &mut L4GovernancePipeline,
+    label: &str,
+) -> arkhe_core::Digest32 {
+    let bundle: RsiEvidenceBundle =
+        serde_json::from_str(F5_RSI_FIXTURE).expect("valid canonical RSI fixture");
+    let eval_verdict_hash = arkhe_core::Digest32::from_hex(&bundle.final_accumulator_hash)
+        .expect("valid final accumulator hash hex");
+    let proposal = SelfImprovementProposal::new(
+        "agent-f5".into(),
+        label.into(),
+        "bafk2-f5-weights".into(),
+        eval_verdict_hash,
+        1_770_000_000,
+        ProposalScope::Standard,
+    );
+    pipeline.admit_proposal(&proposal, &bundle).unwrap();
+    proposal.proposal_id
 }
 
 /// F5 Criterion: 20-node BFT network with 20% byzantine nodes reaches consensus.
 #[test]
 fn test_roadmap_f5_bft_consensus_with_20_percent_byzantine() {
     let (vset, keys) = make_f5_validator_swarm("arkhe-f5-mainnet", DEFAULT_PROBATION_EPOCHS, 20, 4);
-    let mut bft = BftConsensusSimulator::new(vset.clone()).unwrap();
-    enroll_f5_bonded_validators(&mut bft, &keys);
-    let proposal_hash = arkhe_core::hash_blake3(b"protocol_update_v1_0");
+    let mut pipeline = make_f5_pipeline(&vset, &keys);
+    let proposal_hash = make_f5_admitted_proposal(&mut pipeline, "protocol_update_v1_0");
 
     for (voter_id, signing_key) in &keys[0..14] {
         let vote =
             BftVote::new_signed(&vset, voter_id.clone(), proposal_hash, true, 1, signing_key)
                 .unwrap();
-        bft.cast_vote(vote).unwrap();
+        pipeline.cast_vote(vote).unwrap();
     }
 
     for (voter_id, signing_key) in &keys[14..18] {
@@ -253,10 +293,10 @@ fn test_roadmap_f5_bft_consensus_with_20_percent_byzantine() {
             signing_key,
         )
         .unwrap();
-        bft.cast_vote(vote).unwrap();
+        pipeline.cast_vote(vote).unwrap();
     }
 
-    let verdict = bft.evaluate_proposal(&proposal_hash, 1);
+    let verdict = pipeline.evaluate_proposal(&proposal_hash, 1);
     assert_eq!(
         verdict,
         BftRoundState::FinalizedCommit,
@@ -264,7 +304,7 @@ fn test_roadmap_f5_bft_consensus_with_20_percent_byzantine() {
     );
 
     // Offline peer verifies the sealed QuorumCertificate via canonical CBOR
-    let cert = bft
+    let cert = pipeline
         .quorum_certificate(&proposal_hash, 1)
         .expect("Roadmap F5 FALSIFIED: missing QuorumCertificate after finality");
     let cert_cbor = arkhe_core::to_canonical_cbor(cert).unwrap();
@@ -279,9 +319,8 @@ fn test_roadmap_f5_bft_consensus_with_20_percent_byzantine() {
 #[test]
 fn test_roadmap_f5_bft_adversarial_hardening() {
     let (vset, keys) = make_f5_validator_swarm("arkhe-f5-mainnet", DEFAULT_PROBATION_EPOCHS, 20, 4);
-    let mut bft = BftConsensusSimulator::new(vset.clone()).unwrap();
-    enroll_f5_bonded_validators(&mut bft, &keys);
-    let proposal_hash = arkhe_core::hash_blake3(b"adversarial_protocol_update");
+    let mut pipeline = make_f5_pipeline(&vset, &keys);
+    let proposal_hash = make_f5_admitted_proposal(&mut pipeline, "adversarial_protocol_update");
 
     // 1. Ballot stuffing: 14 identical signed votes from one validator count as 1 vote
     let (attacker_id, attacker_key) = &keys[14];
@@ -295,10 +334,10 @@ fn test_roadmap_f5_bft_adversarial_hardening() {
     )
     .unwrap();
     for _ in 0..14 {
-        bft.cast_vote(stuffed_vote.clone()).unwrap();
+        pipeline.cast_vote(stuffed_vote.clone()).unwrap();
     }
     assert_eq!(
-        bft.evaluate_proposal(&proposal_hash, 1),
+        pipeline.evaluate_proposal(&proposal_hash, 1),
         BftRoundState::InProgress,
         "Ballot stuffing must not finalize quorum"
     );
@@ -313,17 +352,21 @@ fn test_roadmap_f5_bft_adversarial_hardening() {
         approve: true,
         round: 1,
         signature: Vec::new(),
+        consensus_core_signature: Vec::new(),
     };
-    assert_eq!(bft.cast_vote(unsigned_vote), Err(BftError::UnsignedVote));
+    assert_eq!(
+        pipeline.cast_vote(unsigned_vote),
+        Err(L4PipelineError::Bft(BftError::UnsignedVote))
+    );
 
     let mut forged_vote =
         BftVote::new_signed(&vset, keys[0].0.clone(), proposal_hash, true, 1, &keys[0].1).unwrap();
     forged_vote.signature[0] ^= 0x01;
     assert_eq!(
-        bft.cast_vote(forged_vote),
-        Err(BftError::InvalidSignature {
+        pipeline.cast_vote(forged_vote),
+        Err(L4PipelineError::Bft(BftError::InvalidSignature {
             voter_id: keys[0].0.clone()
-        })
+        }))
     );
 
     let rogue_key = SigningKey::from_bytes(&[77u8; 32]);
@@ -337,8 +380,10 @@ fn test_roadmap_f5_bft_adversarial_hardening() {
     )
     .unwrap();
     assert_eq!(
-        bft.cast_vote(unregistered_vote),
-        Err(BftError::UnregisteredVoter("unregistered_peer".into()))
+        pipeline.cast_vote(unregistered_vote),
+        Err(L4PipelineError::Bft(BftError::UnregisteredVoter(
+            "unregistered_peer".into()
+        )))
     );
 
     // 3. Equivocation permanently jails the validator, produces a portable proof, and slashes reputation
@@ -352,15 +397,15 @@ fn test_roadmap_f5_bft_adversarial_hardening() {
     )
     .unwrap();
     assert_eq!(
-        bft.cast_vote(conflicting_vote),
-        Err(BftError::EquivocationDetected {
+        pipeline.cast_vote(conflicting_vote),
+        Err(L4PipelineError::Bft(BftError::EquivocationDetected {
             voter_id: attacker_id.clone(),
             proposal_id: proposal_hash,
             round: 1,
-        })
+        }))
     );
-    assert!(bft.is_jailed(attacker_id));
-    let rep = bft
+    assert!(pipeline.is_jailed(attacker_id));
+    let rep = pipeline
         .reputation_tracker()
         .get(&attacker_key.verifying_key().to_bytes())
         .expect("Equivocator should have a reputation record");
@@ -369,10 +414,11 @@ fn test_roadmap_f5_bft_adversarial_hardening() {
     assert!(rep.reputation_score() < 1.0);
 
     // Apply gossiped EquivocationProof to a second peer and verify cross-round/proposal jailing
-    let proof = bft.equivocation_proof(attacker_id).unwrap().clone();
+    let proof = pipeline.equivocation_proof(attacker_id).unwrap().clone();
     let proof_cbor = arkhe_core::to_canonical_cbor(&proof).unwrap();
     let decoded_proof: EquivocationProof = arkhe_core::from_canonical_cbor(&proof_cbor).unwrap();
-    let mut peer_b = BftConsensusSimulator::new(vset.clone()).unwrap();
+    let mut peer_b = make_f5_pipeline(&vset, &keys);
+    let _ = make_f5_admitted_proposal(&mut peer_b, "adversarial_protocol_update");
     peer_b.apply_equivocation_proof(decoded_proof).unwrap();
     assert!(peer_b.is_jailed(attacker_id));
     let next_round_attacker_vote = BftVote::new_signed(
@@ -386,9 +432,9 @@ fn test_roadmap_f5_bft_adversarial_hardening() {
     .unwrap();
     assert_eq!(
         peer_b.cast_vote(next_round_attacker_vote),
-        Err(BftError::ValidatorJailed {
+        Err(L4PipelineError::Bft(BftError::ValidatorJailed {
             voter_id: attacker_id.clone()
-        })
+        }))
     );
 
     // 4. Cross-round replay isolation & immutable sealed certificate
@@ -396,14 +442,14 @@ fn test_roadmap_f5_bft_adversarial_hardening() {
         let vote =
             BftVote::new_signed(&vset, voter_id.clone(), proposal_hash, true, 1, signing_key)
                 .unwrap();
-        bft.cast_vote(vote).unwrap();
+        pipeline.cast_vote(vote).unwrap();
     }
     assert_eq!(
-        bft.evaluate_proposal(&proposal_hash, 1),
+        pipeline.evaluate_proposal(&proposal_hash, 1),
         BftRoundState::FinalizedCommit
     );
     assert_eq!(
-        bft.evaluate_proposal(&proposal_hash, 2),
+        pipeline.evaluate_proposal(&proposal_hash, 2),
         BftRoundState::InProgress
     );
 
@@ -418,15 +464,15 @@ fn test_roadmap_f5_bft_adversarial_hardening() {
     )
     .unwrap();
     assert_eq!(
-        bft.cast_vote(late_conflict),
-        Err(BftError::EquivocationDetected {
+        pipeline.cast_vote(late_conflict),
+        Err(L4PipelineError::Bft(BftError::EquivocationDetected {
             voter_id: keys[0].0.clone(),
             proposal_id: proposal_hash,
             round: 1,
-        })
+        }))
     );
     assert_eq!(
-        bft.evaluate_proposal(&proposal_hash, 1),
+        pipeline.evaluate_proposal(&proposal_hash, 1),
         BftRoundState::FinalizedCommit
     );
 
@@ -443,11 +489,11 @@ fn test_roadmap_f5_bft_adversarial_hardening() {
     )
     .unwrap();
     assert_eq!(
-        bft.cast_vote(testnet_vote),
-        Err(BftError::ChainIdMismatch {
+        pipeline.cast_vote(testnet_vote),
+        Err(L4PipelineError::Bft(BftError::ChainIdMismatch {
             expected: "arkhe-f5-mainnet".into(),
             actual: "arkhe-f5-testnet".into(),
-        })
+        }))
     );
     let epoch2_vote = BftVote::new_signed(
         &next_epoch_vset,
@@ -459,11 +505,11 @@ fn test_roadmap_f5_bft_adversarial_hardening() {
     )
     .unwrap();
     assert_eq!(
-        bft.cast_vote(epoch2_vote),
-        Err(BftError::EpochMismatch {
+        pipeline.cast_vote(epoch2_vote),
+        Err(L4PipelineError::Bft(BftError::EpochMismatch {
             expected: 1,
             actual: 2,
-        })
+        }))
     );
 
     // 6. Fail-closed zero-node, unsafe Byzantine, and duplicate-key configurations

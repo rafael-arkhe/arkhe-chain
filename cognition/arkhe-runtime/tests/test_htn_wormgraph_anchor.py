@@ -298,6 +298,9 @@ def test_orchestrator_fail_closed_on_wormgraph_error_and_action_gate_rejection()
         htn_registry=_build_wormgraph_htn_registry(),
     )
     w1_before = cycle.projector.W1.copy()
+    alpha_before = cycle.meta.alpha
+    workspace_before = list(cycle.self_model.workspace)
+    step_index_before = cycle.step_index
     step = cycle.step(NOMINAL_TELEMETRY, external_goal="ALIGNMENT")
     assert step["halted"] is False
     assert step["actuation_allowed"] is False
@@ -310,7 +313,9 @@ def test_orchestrator_fail_closed_on_wormgraph_error_and_action_gate_rejection()
     assert len(sim.logs) == 0
     assert body.apply_calls == []
     assert np.array_equal(cycle.projector.W1, w1_before)
-    assert cycle.step_index == 0
+    assert cycle.meta.alpha == alpha_before
+    assert list(cycle.self_model.workspace) == workspace_before
+    assert cycle.step_index == step_index_before
 
 
 def test_action_gate_executes_before_ethercat_bridge_and_rolls_back_on_rejection(

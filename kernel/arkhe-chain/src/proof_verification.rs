@@ -41,9 +41,11 @@ pub trait Groth16Verifier {
 }
 
 /// No verifier contract is deployed.
+#[cfg(any(test, feature = "test-stubs"))]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct UndeployedVerifier;
 
+#[cfg(any(test, feature = "test-stubs"))]
 impl Groth16Verifier for UndeployedVerifier {
     fn verify(
         &self,

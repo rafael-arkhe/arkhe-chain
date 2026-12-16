@@ -10,14 +10,30 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from arkhe_native import MmrV2, blake3_hex
+try:
+    from arkhe_native import MmrV2, blake3_hex
+except ImportError:
+    MmrV2 = None  # type: ignore[assignment]
+    blake3_hex = None  # type: ignore[assignment]
 
 BUNDLE_VERSION = 1
 
 
+def _require_blake3():
+    if blake3_hex is None:
+        raise RuntimeError("kernel nativo arkhe_native indisponível (blake3_hex ausente)")
+    return blake3_hex
+
+
+def _require_mmr():
+    if MmrV2 is None:
+        raise RuntimeError("kernel nativo arkhe_native indisponível (MmrV2 ausente)")
+    return MmrV2
+
+
 def _hash_text(value: str | bytes) -> str:
     raw = value.encode("utf-8") if isinstance(value, str) else value
-    return blake3_hex(raw)
+    return _require_blake3()(raw)
 
 
 def build_wormgraph_node(
@@ -67,7 +83,7 @@ def canonical_agent_identity(nodes: Sequence[Mapping[str, Any]]) -> str:
 
 def compute_ovb_mmr_root(leaves: Sequence[bytes | str]) -> str:
     """Calcula a raiz AKG-MMR-v2 via `arkhe_native.MmrV2`."""
-    mmr = MmrV2()
+    mmr = _require_mmr()()
     for leaf in leaves:
         raw = leaf.encode("utf-8") if isinstance(leaf, str) else leaf
         mmr.append(raw)

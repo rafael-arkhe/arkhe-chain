@@ -7,10 +7,12 @@
 //! no filesystem. The caller supplies the bytes, the trust policy, and the
 //! instant it is verifying at.
 //!
-//! Scope of this build: the `model-only` profile, Ed25519 signatures, and the
-//! frozen vectors V06, V07a and V07b. `historical` and `full` parse and return
-//! `INCONCLUSIVE` rather than claim a verification they do not perform. See
-//! `docs/AID-CONFORMANCE.md` for the rules frozen here and the ones still open.
+//! Scope of this build: the `model-only` profile, Ed25519 and ML-DSA-65
+//! signatures (under registered `Fips204Context::AidV1`, `b"arkhe-aid-v1"`),
+//! and the frozen vectors V06, V07a and V07b. `historical` and `full` parse
+//! and return `INCONCLUSIVE` rather than claim a verification they do not
+//! perform. See `docs/AID-CONFORMANCE.md` for the rules frozen here and the
+//! ones still open.
 
 pub mod jcs;
 pub mod merkle;

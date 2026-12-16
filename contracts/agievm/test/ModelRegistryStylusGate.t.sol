@@ -82,6 +82,24 @@ contract MockStylusCoprocessor is IStylusMetacognitiveGate {
 
         return (true, STATUS_AUTHORIZED, recomputedDeltaNormFp, modelHashAfter, signingDigest);
     }
+
+    function verifyL2Delta(
+        bytes32 model_hash_before,
+        bytes32 model_hash_after,
+        bytes calldata weights_before_packed,
+        bytes calldata weights_after_packed
+    ) external pure override returns (bool valid, uint256 recomputedDeltaNormFp) {
+        if (
+            weights_before_packed.length == 0 || weights_after_packed.length == 0
+                || weights_before_packed.length % 8 != 0 || weights_before_packed.length != weights_after_packed.length
+        ) {
+            return (false, 0);
+        }
+        if (model_hash_before == bytes32(0) || model_hash_after == bytes32(0)) {
+            return (false, 0);
+        }
+        return (true, 0);
+    }
 }
 
 /// @title EvmHubCoordinatorMock
