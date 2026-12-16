@@ -1,13 +1,213 @@
-use arkhe_cognition_sdk::CanonicalEncode;
+use arkhe_cognition_sdk::{
+    CanonicalEncode, Digest32, EvidenceReader, HostAdmission, UntrustedModelCandidate,
+};
+use arkhe_world_model::simulator::{
+    verify_interventions, CausalInvariant, SimulationScenario, StateCondition, StateEffect,
+    StateIntervention, StateValue, WorldState,
+};
+use arkhe_world_model::{
+    simulate, CapabilityTier, CausalEdge, CausalGraph, CausalScenario, CausalSimulator,
+    Intervention, LinearScmBaselineSimulator, SimulationError,
+};
+use std::collections::BTreeMap;
+
+fn admit_candidate(payload: &[u8]) -> (Digest32, EvidenceReader) {
+    let mut host = HostAdmission::default();
+    let candidate = UntrustedModelCandidate {
+        model_id: "qwen3-pinned".into(),
+        model_revision: "rev-1".into(),
+        kind: "arkhe/model-intervention-candidate/v1".into(),
+        grammar_schema_digest: Digest32::blake3(b"AKG:WORLD:SCHEMA:v1\0", b"{}"),
+        payload_bytes: payload.to_vec(),
+        causal_parents: vec![],
+        policy_digest: None,
+    };
+    host.admit_model_candidate(&candidate, b"", b"").unwrap()
+}
+
+#[test]
+fn reference_simulate_is_deterministic_and_reports_baseline_uncertainty() {
+    let (f1, w1) = simulate(b"counterfactual-alpha");
+    let (f2, w2) = simulate(b"counterfactual-alpha");
+    let (f3, w3) = simulate(b"counterfactual-beta");
+
+    assert_eq!(f1.scenario_digest, f2.scenario_digest);
+    assert_eq!(f1.forecast_digest, f2.forecast_digest);
+    assert_eq!(f1.uncertainty_bps, 5000);
+    assert_eq!(w1.digest(), w2.digest());
+    assert_ne!(f1.scenario_digest, f1.forecast_digest);
+    assert_ne!(f1.forecast_digest, f3.forecast_digest);
+    assert_ne!(w1.digest(), w3.digest());
+    assert_eq!(w1.module_id, "arkhe-world-model");
+    assert_eq!(w1.confidence_bps, Some(5000));
+    assert_ne!(w1.digest(), Digest32::ZERO);
+    assert_eq!(w1.digest(), w1.object_digest());
+    assert!(w1
+        .uncertainty_note
+        .as_deref()
+        .unwrap_or("")
+        .contains("causal validity not demonstrated"));
+}
+
+#[test]
+fn linear_scm_rejects_empty_duplicate_unknown_and_duplicate_intervention() {
+    let sim = LinearScmBaselineSimulator;
+
+    let empty = CausalScenario {
+        graph: CausalGraph {
+            nodes: vec![],
+            edges: vec![],
+        },
+        initial_values_bps: BTreeMap::new(),
+        interventions: vec![],
+        target_variable: "x".into(),
+    };
+    assert_eq!(
+        sim.simulate_causal(&empty).unwrap_err(),
+        SimulationError::EmptyGraph
+    );
+
+    let duplicate_node = CausalScenario {
+        graph: CausalGraph {
+            nodes: vec!["x".into(), "x".into()],
+            edges: vec![],
+        },
+        initial_values_bps: BTreeMap::new(),
+        interventions: vec![],
+        target_variable: "x".into(),
+    };
+    assert_eq!(
+        sim.simulate_causal(&duplicate_node).unwrap_err(),
+        SimulationError::DuplicateNode("x".into())
+    );
+
+    let unknown_target = CausalScenario {
+        graph: CausalGraph {
+            nodes: vec!["x".into()],
+            edges: vec![],
+        },
+        initial_values_bps: BTreeMap::new(),
+        interventions: vec![],
+        target_variable: "missing".into(),
+    };
+    assert_eq!(
+        sim.simulate_causal(&unknown_target).unwrap_err(),
+        SimulationError::UnknownVariable("missing".into())
+    );
+
+    let dup_iv = CausalScenario {
+        graph: CausalGraph {
+            nodes: vec!["x".into()],
+            edges: vec![],
+        },
+        initial_values_bps: BTreeMap::new(),
+        interventions: vec![
+            Intervention {
+                variable: "x".into(),
+                value_bps: 1000,
+            },
+            Intervention {
+                variable: "x".into(),
+                value_bps: 2000,
+            },
+        ],
+        target_variable: "x".into(),
+    };
+    assert_eq!(
+        sim.simulate_causal(&dup_iv).unwrap_err(),
+        SimulationError::DuplicateIntervention("x".into())
+    );
+}
+
+#[test]
+fn verify_interventions_anchors_evidence_enforces_invariants_and_fails_closed() {
+    let payload = br#"{"plan":"drain-and-scale"}"#;
+    let (cand_ref, reader) = admit_candidate(payload);
+
+    let mut initial = WorldState::new();
+    initial.insert("active_conns".into(), StateValue::Int(10));
+    initial.insert("healthy_replicas".into(), StateValue::Int(3));
+    initial.insert("safety_gate_enabled".into(), StateValue::Bool(true));
+
+    let mut claimed = WorldState::new();
+    claimed.insert("active_conns".into(), StateValue::Int(0));
+    claimed.insert("healthy_replicas".into(), StateValue::Int(2));
+
+    let scenario = SimulationScenario {
+        scenario_id: "drain-node-1".into(),
+        candidate_evidence_ref: cand_ref,
+        initial_state: initial.clone(),
+        invariants: vec![
+            CausalInvariant::MinInt {
+                key: "healthy_replicas".into(),
+                min: 2,
+            },
+            CausalInvariant::Immutable {
+                key: "safety_gate_enabled".into(),
+            },
+        ],
+        interventions: vec![StateIntervention {
+            intervention_id: "step-1-drain".into(),
+            preconditions: vec![StateCondition::AtLeast {
+                key: "healthy_replicas".into(),
+                min: 3,
+            }],
+            effects: vec![
+                StateEffect::Set {
+                    key: "active_conns".into(),
+                    value: StateValue::Int(0),
+                },
+                StateEffect::AddInt {
+                    key: "healthy_replicas".into(),
+                    delta: -1,
+                },
+            ],
+            claimed_outcome: claimed,
+        }],
+    };
+
+    let (verdict, forecast, record) = verify_interventions(&scenario, payload, &reader).unwrap();
+    assert!(verdict.valid);
+    assert_eq!(verdict.steps_verified, 1);
+    assert_eq!(verdict.prediction_matches, 2);
+    assert_eq!(verdict.prediction_checks, 2);
+    assert_eq!(verdict.causal_score_bps, 10_000);
+    assert_eq!(verdict.uncertainty_bps, 0);
+    assert_eq!(forecast.uncertainty_bps, 0);
+    assert_eq!(record.evidence_refs, vec![cand_ref]);
+    assert_eq!(record.digest(), record.object_digest());
+
+    // Unanchored evidence fails closed.
+    let empty_reader = EvidenceReader::from_snapshot(vec![]).unwrap();
+    assert!(verify_interventions(&scenario, payload, &empty_reader).is_err());
+
+    // Unsatisfied precondition fails closed.
+    let mut bad_precond = scenario.clone();
+    bad_precond.interventions[0].preconditions = vec![StateCondition::AtLeast {
+        key: "healthy_replicas".into(),
+        min: 5,
+    }];
+    assert_eq!(
+        verify_interventions(&bad_precond, payload, &reader).unwrap_err(),
+        "intervention precondition not satisfied"
+    );
+
+    // Violating an immutable invariant fails closed.
+    let mut bad_invariant = scenario;
+    bad_invariant.interventions[0]
+        .effects
+        .push(StateEffect::Set {
+            key: "safety_gate_enabled".into(),
+            value: StateValue::Bool(false),
+        });
+    assert_eq!(
+        verify_interventions(&bad_invariant, payload, &reader).unwrap_err(),
+        "causal invariant violated: Immutable"
+    );
+}
 
 #[test]
 fn linear_scm_baseline_propagates_interventions_and_rejects_cycles() {
-    use arkhe_world_model::{
-        CapabilityTier, CausalEdge, CausalGraph, CausalScenario, CausalSimulator, Intervention,
-        LinearScmBaselineSimulator, SimulationError,
-    };
-    use std::collections::BTreeMap;
-
     let sim = LinearScmBaselineSimulator;
     assert_eq!(sim.capability_tier(), CapabilityTier::BaselineDeterministic);
 
