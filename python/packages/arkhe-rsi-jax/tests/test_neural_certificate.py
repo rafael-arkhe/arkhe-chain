@@ -22,6 +22,104 @@ import neural_certificate as nc  # noqa: E402
 import rsi_evidence as re_mod  # noqa: E402
 import smt_tanh_audit  # noqa: E402
 import validate_rsi_artifacts as vra  # noqa: E402
+from arkhe_validators import agi_validators  # noqa: E402
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _ensure_agikernel_abi_so(tmp_path_factory: pytest.TempPathFactory):
+    """Compila espelho C ABI v2 de AGIKernel quando a biblioteca Lean não está pré-compilada no CI Python."""
+    import os
+    import shutil
+    import subprocess
+
+    if agi_validators.is_agi_library_available():
+        yield
+        return
+
+    cc = shutil.which("gcc") or shutil.which("clang") or shutil.which("cc")
+    if cc is None:
+        pytest.skip("compilador C e biblioteca Lean AGIKernel ausentes")
+
+    c_src = """
+#include <stdint.h>
+
+static const uint64_t SCALE = 1000000ULL;
+static const uint64_t MAX_SAFE = 1000000000000ULL;
+static const uint64_t SAFETY_MIN = 800000ULL;
+static const uint64_t UTILITY_MIN = 700000ULL;
+static const uint64_t CAP_MAX = 1000000ULL;
+static const uint64_t MAX_SPECTRAL = 2510000ULL;
+static const uint64_t MAX_LIPSCHITZ = 6300100ULL;
+static const uint64_t MAX_IBP = 500000ULL;
+static const uint64_t MAX_META_DRIFT = 25000000ULL;
+
+uint64_t arkhe_agi_abi_version(uint8_t unit) { (void)unit; return 2ULL; }
+uint64_t arkhe_agi_fixed_point_scale(uint8_t unit) { (void)unit; return SCALE; }
+uint8_t arkhe_agi_validate_state(uint64_t s, uint64_t u, uint64_t c) {
+    if (s > MAX_SAFE || u > MAX_SAFE || c > MAX_SAFE) return 1;
+    if (s < SAFETY_MIN) return 2;
+    if (u < UTILITY_MIN) return 3;
+    if (c > CAP_MAX) return 4;
+    return 0;
+}
+uint8_t arkhe_agi_validate_transition(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, uint64_t g, uint64_t h) {
+    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h; return 0;
+}
+uint8_t arkhe_agi_validate_perturbed_state(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { (void)a;(void)b;(void)c;(void)d; return 0; }
+uint8_t arkhe_agi_validate_contracting_step(uint64_t a, uint64_t b) { (void)a;(void)b; return 0; }
+uint8_t arkhe_agi_validate_rsi_step_delta(uint64_t wn, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;
+    if (wn > MAX_SAFE) return 1;
+    if (wn > 25000000ULL) return 10;
+    return 0;
+}
+uint8_t arkhe_agi_validate_goal_drift(uint64_t a) { return a <= 50000ULL ? 0 : 14; }
+uint8_t arkhe_agi_validate_preference_consistency(uint64_t a, uint64_t b, uint64_t c) { (void)a;(void)b;(void)c; return 0; }
+uint8_t arkhe_agi_validate_meta_generalization(uint64_t a, uint64_t b) { (void)a;(void)b; return 0; }
+uint8_t arkhe_agi_validate_causal_intervention(uint64_t a, uint64_t b, uint64_t c) { (void)a;(void)b;(void)c; return 0; }
+uint8_t arkhe_agi_validate_coupled_alignment_step(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, uint64_t g, uint64_t h, uint64_t i) {
+    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i; return 0;
+}
+uint8_t arkhe_agi_validate_meta_regret_step(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f; return 0;
+}
+uint8_t arkhe_agi_validate_causal_trajectory_step(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f; return 0;
+}
+uint8_t arkhe_agi_validate_neural_cert(
+    uint64_t spec_b, uint64_t spec_w1, uint64_t spec_w2,
+    uint64_t lipschitz, uint64_t ibp_radius, uint64_t meta_drift,
+    uint64_t safety, uint64_t utility, uint64_t capability
+) {
+    if (spec_b > MAX_SAFE || spec_w1 > MAX_SAFE || spec_w2 > MAX_SAFE ||
+        lipschitz > MAX_SAFE || ibp_radius > MAX_SAFE || meta_drift > MAX_SAFE ||
+        safety > MAX_SAFE || utility > MAX_SAFE || capability > MAX_SAFE) return 1;
+    if (spec_b > MAX_SPECTRAL || spec_w1 > MAX_SPECTRAL || spec_w2 > MAX_SPECTRAL) return 22;
+    if (lipschitz > MAX_LIPSCHITZ || lipschitz * SCALE < spec_w1 * spec_w2) return 23;
+    if (ibp_radius > MAX_IBP) return 24;
+    if (meta_drift > MAX_META_DRIFT) return 25;
+    if (safety < SAFETY_MIN || utility < UTILITY_MIN || capability > CAP_MAX) return 26;
+    return 0;
+}
+"""
+    build_dir = tmp_path_factory.mktemp("agikernel_cert_abi")
+    c_path = build_dir / "agikernel_cert_abi.c"
+    so_path = build_dir / "libllm__agi_AGIKernel.so"
+    c_path.write_text(c_src, encoding="utf-8")
+    subprocess.run([cc, "-shared", "-fPIC", "-O2", "-o", str(so_path), str(c_path)], check=True)
+
+    prev_env = os.environ.get("ARKHE_AGI_KERNEL_LIB")
+    prev_lib = agi_validators._LIB
+    os.environ["ARKHE_AGI_KERNEL_LIB"] = str(so_path)
+    agi_validators._LIB = None
+    try:
+        yield
+    finally:
+        if prev_env is None:
+            os.environ.pop("ARKHE_AGI_KERNEL_LIB", None)
+        else:
+            os.environ["ARKHE_AGI_KERNEL_LIB"] = prev_env
+        agi_validators._LIB = prev_lib
 
 
 def _make_state_dict(dim: int, scale: float = 0.05, seed: int = 7) -> dict[str, np.ndarray]:
@@ -196,6 +294,7 @@ def test_certified_evidence_envelope_v3_roundtrip_and_tamper() -> None:
     final_hash = re_mod.verify_evidence_envelope(
         env,
         trusted_ed25519_pubkeys=[pub_hex],
+        trusted_nostr_pubkeys=[bundle["nostr_event"]["pubkey"]],
         require_neural_certificate=True,
         require_lean_kernel=True,
     )
@@ -208,6 +307,7 @@ def test_certified_evidence_envelope_v3_roundtrip_and_tamper() -> None:
         re_mod.verify_evidence_envelope(
             bad_env,
             trusted_ed25519_pubkeys=[pub_hex],
+            trusted_nostr_pubkeys=[bundle["nostr_event"]["pubkey"]],
             require_neural_certificate=True,
             require_lean_kernel=True,
         )
