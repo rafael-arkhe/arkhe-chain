@@ -32,5 +32,15 @@ jobs:
       - name: Ruff lint check
         run: ruff check .
 
+      - name: Ruff UP017 check (active Python 3.11+ trees)
+        run: |
+          ruff check --isolated --target-version py311 --select UP017 \
+            --exclude 'python/packages/catedral-os' \
+            --exclude '**/upstream/**' \
+            --exclude '**/*.snapshot.py' \
+            --exclude 'packaging/skills/claims-ledger-workspace' \
+            --exclude '*.ipynb' \
+            scripts python integration verification apps eval kernel packaging work
+
       - name: Ruff format check
         run: ruff format --check .
