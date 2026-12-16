@@ -1,4 +1,8 @@
-#![cfg(all(feature = "sqlite-broker", feature = "ethercat-dispatch"))]
+#![cfg(all(
+    feature = "sqlite-broker",
+    feature = "ethercat-dispatch",
+    feature = "test-utils"
+))]
 
 //! Testes de integração ponta a ponta conectando `AuthorizedActionExecutor`
 //! (`McuSafetyPlaneClient` + `MmapNonceJournal` + `Ed25519AuthorizationStore` + `EtherCatMailboxDispatcher`)

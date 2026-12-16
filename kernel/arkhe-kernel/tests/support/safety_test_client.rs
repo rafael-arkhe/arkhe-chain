@@ -1,8 +1,6 @@
 #![allow(dead_code)]
 
-use arkhe_safety_protocol::{
-    CanonicalSafetyReceipt, SafetyEStopState, GENESIS_RECEIPT_HASH_HEX,
-};
+use arkhe_safety_protocol::{CanonicalSafetyReceipt, SafetyEStopState, GENESIS_RECEIPT_HASH_HEX};
 use ed25519_dalek::SigningKey;
 use std::sync::Mutex;
 
@@ -131,7 +129,9 @@ impl arkhe_kernel::SafetyPlaneClient for NominalTestSafetyClient {
         &self,
         receipt: &arkhe_kernel::SignedSafetyReceipt,
     ) -> Result<(), arkhe_kernel::SafetyClientError> {
-        receipt.verify(&self.key.verifying_key()).map_err(Into::into)
+        receipt
+            .verify(&self.key.verifying_key())
+            .map_err(Into::into)
     }
 
     async fn pre_dispatch(
