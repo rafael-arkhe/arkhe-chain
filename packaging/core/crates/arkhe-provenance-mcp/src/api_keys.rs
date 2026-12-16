@@ -20,11 +20,20 @@ use sqlx::{PgPool, Row};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
 
 const DEFAULT_GRACE_SECONDS: i64 = 900;
 const MAX_GRACE_SECONDS: i64 = 86_400;
 const ALLOWED_SCOPES: &[&str] = &["verify:read", "billing:read", "keys:manage"];
+
+/// Default interval between background `last_used_at` flush passes.
+pub const DEFAULT_LAST_USED_FLUSH_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(30);
+
+/// Default maximum number of pending `(tenant_id, key_id)` entries kept in memory
+/// between background `last_used_at` flush passes.
+pub const DEFAULT_MAX_PENDING_LAST_USED: usize = 10_000;
 
 static KEY_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -253,15 +262,198 @@ pub enum ApiKeyError {
 
 /// Multi-tenant opaque API key store supporting PostgreSQL `FORCE ROW LEVEL SECURITY`
 /// (`SELECT set_config('app.tenant_id', $1, true)`) and in-memory fallback.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ApiKeyStore {
     records: Mutex<BTreeMap<String, ApiKeyRecord>>,
     prefix_tenants: Mutex<BTreeMap<String, Vec<String>>>,
+    pending_last_used: Mutex<BTreeMap<(String, String), DateTime<Utc>>>,
+    max_pending_last_used: usize,
+}
+
+impl Default for ApiKeyStore {
+    fn default() -> Self {
+        Self {
+            records: Mutex::new(BTreeMap::new()),
+            prefix_tenants: Mutex::new(BTreeMap::new()),
+            pending_last_used: Mutex::new(BTreeMap::new()),
+            max_pending_last_used: DEFAULT_MAX_PENDING_LAST_USED,
+        }
+    }
 }
 
 impl ApiKeyStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_max_pending_last_used(mut self, max_entries: usize) -> Self {
+        self.max_pending_last_used = max_entries;
+        self
+    }
+
+    pub fn pending_last_used_count(&self) -> usize {
+        self.pending_last_used
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// Record a dirty `(tenant_id, key_id) -> latest_seen_at` entry in the bounded
+    /// in-memory coalescing map. Existing keys are updated monotonically; when the
+    /// cap is reached, the entry with the oldest timestamp is evicted so memory
+    /// stays bounded under key-spray load.
+    pub fn record_last_used(&self, tenant_id: &str, key_id: &str, seen_at: DateTime<Utc>) {
+        if self.max_pending_last_used == 0 {
+            return;
+        }
+        let mut guard = self
+            .pending_last_used
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = (tenant_id.to_string(), key_id.to_string());
+        if let Some(existing) = guard.get_mut(&key) {
+            if seen_at > *existing {
+                *existing = seen_at;
+            }
+            return;
+        }
+        if guard.len() >= self.max_pending_last_used {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(key, seen_at);
+    }
+
+    /// Flush all dirty `last_used_at` timestamps grouped by `tenant_id`, running one
+    /// transaction per tenant under `SET LOCAL app.tenant_id` with a batched `unnest`
+    /// `UPDATE` that preserves monotonic timestamps.
+    pub async fn flush_last_used_once(&self, pool: &PgPool) -> Result<usize, ApiKeyError> {
+        let drained = {
+            let mut guard = self
+                .pending_last_used
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        if drained.is_empty() {
+            return Ok(0);
+        }
+
+        let mut by_tenant: BTreeMap<String, (Vec<String>, Vec<DateTime<Utc>>)> = BTreeMap::new();
+        for ((tenant_id, key_id), ts) in drained {
+            let entry = by_tenant.entry(tenant_id).or_default();
+            entry.0.push(key_id);
+            entry.1.push(ts);
+        }
+
+        let mut total_flushed: usize = 0;
+        let mut first_err: Option<ApiKeyError> = None;
+
+        for (tenant_id, (key_ids, timestamps)) in by_tenant {
+            let res: Result<u64, sqlx::Error> = async {
+                let mut tx = pool.begin().await?;
+                sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+                    .bind(&tenant_id)
+                    .execute(&mut *tx)
+                    .await?;
+                let done = sqlx::query(
+                    "UPDATE api_keys AS ak \
+                     SET last_used_at = GREATEST(COALESCE(ak.last_used_at, '-infinity'::timestamptz), v.ts) \
+                     FROM unnest($1::text[], $2::timestamptz[]) AS v(id, ts) \
+                     WHERE ak.id = v.id",
+                )
+                .bind(&key_ids)
+                .bind(&timestamps)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(done.rows_affected())
+            }
+            .await;
+
+            match res {
+                Ok(rows) => {
+                    total_flushed += rows as usize;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        tenant_id = %tenant_id,
+                        key_count = key_ids.len(),
+                        error = %err,
+                        "failed to flush API key last_used_at batch; re-queueing entries"
+                    );
+                    for (key_id, ts) in key_ids.into_iter().zip(timestamps.into_iter()) {
+                        self.record_last_used(&tenant_id, &key_id, ts);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(ApiKeyError::Database(err.to_string()));
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(total_flushed)
+    }
+
+    /// Spawn a background task that periodically flushes coalesced `last_used_at`
+    /// timestamps to PostgreSQL and drains remaining dirty entries when `shutdown`
+    /// receives `true`.
+    pub fn spawn_last_used_flush_loop(
+        self: Arc<Self>,
+        pool: PgPool,
+        interval: std::time::Duration,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Consume the immediate startup tick so the first flush happens after `interval`.
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        match self.flush_last_used_once(&pool).await {
+                            Ok(flushed) if flushed > 0 => {
+                                tracing::debug!(flushed, "flushed coalesced API key last_used_at batch");
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::warn!(error = ?err, "API key last_used_at flush pass failed");
+                            }
+                        }
+                    }
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+            // Final drain on graceful shutdown.
+            match self.flush_last_used_once(&pool).await {
+                Ok(flushed) if flushed > 0 => {
+                    tracing::info!(
+                        flushed,
+                        "drained pending API key last_used_at updates during graceful shutdown"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        error = ?err,
+                        "final API key last_used_at drain failed during shutdown"
+                    );
+                }
+            }
+        })
     }
 
     pub fn has_any_keys(&self) -> bool {
@@ -986,5 +1178,34 @@ pub async fn revoke_api_key_http(
         )
             .into_response(),
         Err(err) => map_api_key_error(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalescing_map_preserves_monotonic_timestamps_and_evicts_oldest_at_cap() {
+        let store = ApiKeyStore::new().with_max_pending_last_used(2);
+        let t1 = Utc::now();
+        let t2 = t1 + Duration::seconds(10);
+        let t3 = t1 + Duration::seconds(20);
+        let t0 = t1 - Duration::seconds(5);
+
+        store.record_last_used("tenant-a", "key-1", t2);
+        // Older timestamp for same key must not regress.
+        store.record_last_used("tenant-a", "key-1", t0);
+        store.record_last_used("tenant-a", "key-2", t1);
+        assert_eq!(store.pending_last_used_count(), 2);
+
+        // Inserting a third key above cap=2 must evict key-2 (oldest timestamp t1 < t2).
+        store.record_last_used("tenant-b", "key-3", t3);
+        assert_eq!(store.pending_last_used_count(), 2);
+
+        let guard = store.pending_last_used.lock().unwrap();
+        assert_eq!(guard.get(&("tenant-a".into(), "key-1".into())), Some(&t2));
+        assert_eq!(guard.get(&("tenant-a".into(), "key-2".into())), None);
+        assert_eq!(guard.get(&("tenant-b".into(), "key-3".into())), Some(&t3));
     }
 }

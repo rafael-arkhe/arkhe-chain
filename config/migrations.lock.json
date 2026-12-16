@@ -75,7 +75,8 @@
         "20261201000004_meter_sync_discovery.sql": "fbe49c87d61c63ad249d2b8c0348edce0f6b4ba321f17aad227fba880709dc3b",
         "20261201000005_billing_usage_rollups_and_quota_alerts.sql": "6cc114937b2021e30de19d3d2555d74f084b71fffd624cc2f96124434db4ff2d",
         "20261201000006_billing_meter_sync_leases.sql": "a20c1c9d0155417eca43cdbc286f89e8989f88cc96a1a8dfd271a18a6f807c74",
-        "20261215000007_cloud_billing_role.sql": "d01bef706c30d039ca808b006eb4265709b90f2c335d138ff2b7853292d1bde8"
+        "20261215000007_cloud_billing_role.sql": "d01bef706c30d039ca808b006eb4265709b90f2c335d138ff2b7853292d1bde8",
+        "20261215000008_api_key_lookup_security_definer.sql": "df1526084441bcf8c5a96f85633ded844cfae9fc551bc29073d7eb068e049957"
       }
     },
     "storage-sql": {
