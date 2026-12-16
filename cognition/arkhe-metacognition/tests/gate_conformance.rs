@@ -72,6 +72,8 @@ fn make_valid_proposal(
         weights_after: Some(WeightPayload::vector(after)),
         model_hash_before: Some(hash_before),
         target_scope: Some(target_scope.to_string()),
+        goal_drift_e6: None,
+        preference_consistency: None,
     }
 }
 
@@ -146,6 +148,8 @@ fn shared_json_conformance_vectors_match_python_bit_for_bit() {
                 weights_after: decode_weights(&p["weights_after"]),
                 model_hash_before: p["model_hash_before"].as_str().map(str::to_string),
                 target_scope: p["target_scope"].as_str().map(str::to_string),
+                goal_drift_e6: None,
+                preference_consistency: None,
             };
 
             let decision = gate.evaluate_proposal(&proposal);

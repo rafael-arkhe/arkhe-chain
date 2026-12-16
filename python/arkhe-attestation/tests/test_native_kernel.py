@@ -262,3 +262,27 @@ def test_hybrid_cbor_and_dict_roundtrip_preserves_fields_and_digest():
     ):
         assert field_name not in plain_dict["attestation"]
     assert SignedAttestation.from_dict(plain_dict) == plain_env
+
+
+def test_lazy_native_fail_closed_when_arkhe_native_unavailable(monkeypatch):
+    import arkhe_attestation
+    from arkhe_attestation import bundle as bundle_mod
+    from arkhe_attestation import contract as contract_mod
+    from arkhe_attestation import gate as gate_mod
+
+    monkeypatch.setattr(contract_mod, "_native", None)
+    monkeypatch.setattr(bundle_mod, "blake3_hex", None)
+    monkeypatch.setattr(bundle_mod, "MmrV2", None)
+    monkeypatch.setattr(gate_mod, "generate_ed25519_keypair", None)
+
+    with pytest.raises(RuntimeError, match="arkhe_native"):
+        arkhe_attestation.generate_ed25519_keypair()
+
+    with pytest.raises(RuntimeError, match="arkhe_native"):
+        _ = arkhe_attestation._native
+
+    with pytest.raises(RuntimeError, match="arkhe_native"):
+        bundle_mod.compute_ovb_mmr_root(["leaf"])
+
+    with pytest.raises(RuntimeError, match="arkhe_native"):
+        gate_mod.SignedAttestationGate()

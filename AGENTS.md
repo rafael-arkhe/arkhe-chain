@@ -95,9 +95,45 @@ done
 
 ### Python
 
-Workflows de CI: jobs `kernel-and-contracts` e `repo-hygiene` em `.github/workflows/ci.yml`, job `python-ruff` em `.github/workflows/python-ruff.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-python-ruff.yml`, com configuração canônica em `ruff.toml`), job `python-runtime` em `.github/workflows/monorepo-ci.yml`, jobs `humanoid-conformance-unit` e `sign-arkhe-chain-attestations` em `.github/workflows/humanoid-conformance-gate.yml`, job `uv-workspace-and-native` em `.github/workflows/python-monorepo-ci.yml`, além de `.github/workflows/architecture-registry-guard.yml`, `.github/workflows/docs-i18n-parity.yml`, `.github/workflows/governance-meta-gate.yml` e `.github/workflows/release-train-gate.yml`. Os hooks `ruff-check` e `ruff-format` em `.pre-commit-config.yaml` validam todos os arquivos `.py` em stage.
+Workflows de CI: jobs `kernel-and-contracts` e `repo-hygiene` em `.github/workflows/ci.yml`, job `python-ruff` em `.github/workflows/python-ruff.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-python-ruff.yml`, com configuração canônica em `ruff.toml`), job `python-runtime` em `.github/workflows/monorepo-ci.yml`, jobs `humanoid-conformance-unit` e `sign-arkhe-chain-attestations` em `.github/workflows/humanoid-conformance-gate.yml`, job `uv-workspace-and-native` em `.github/workflows/python-monorepo-ci.yml` (sem filtros de caminho, seguro como verificação obrigatória de proteção de branch), jobs `rsi-jax-cpu` e `quadratic-agi-cpsat` em `.github/workflows/python-heavy-ml-ci.yml` (com filtro de caminhos para PRs e agendamento semanal; não marcar como verificação obrigatória de proteção de branch), além de `.github/workflows/architecture-registry-guard.yml`, `.github/workflows/docs-i18n-parity.yml`, `.github/workflows/governance-meta-gate.yml` e `.github/workflows/release-train-gate.yml`. Os hooks `ruff-check` e `ruff-format` em `.pre-commit-config.yaml` validam todos os arquivos `.py` em stage.
 
 ```bash
+# Suíte unificada do workspace uv (paridade com uv-workspace-and-native)
+uv sync --frozen
+uv run --frozen --no-sync pytest \
+  python/arkhe-native/tests \
+  python/arkhe-attestation/tests \
+  python/arkhe-validators/tests \
+  integrations/arkhe-python-runtime/tests \
+  cognition/arkhe-runtime/tests/test_gate_invariants.py \
+  cognition/arkhe-runtime/tests/test_lifelong_attestation.py \
+  python/packages/causal-topological-blockchain/tests \
+  python/packages/catedral-os/tests \
+  python/packages/arkhe-rf/tests \
+  python/packages/quadratic-agi/tests \
+  python/packages/sophia-v5/tests \
+  python/packages/q-agi/tests \
+  python/packages/cross-verification/tests \
+  -m "not very_slow" \
+  --import-mode=importlib \
+  -v
+
+# Suítes pesadas opcionais (paridade com python-heavy-ml-ci.yml)
+uv sync --frozen --extra rsi-jax
+JAX_PLATFORMS=cpu uv run --frozen --no-sync pytest \
+  python/packages/arkhe-rsi-jax/tests \
+  python/packages/arkhe-rsi-jax/test_*.py \
+  --import-mode=importlib \
+  -v
+
+uv sync --frozen --extra cpsat
+uv run --frozen --no-sync pytest \
+  python/packages/quadratic-agi/tests \
+  python/packages/cross-verification/tests \
+  -m "not very_slow" \
+  --import-mode=importlib \
+  -v
+
 pip install ruff==0.17.6
 ruff check .
 ruff format --check .

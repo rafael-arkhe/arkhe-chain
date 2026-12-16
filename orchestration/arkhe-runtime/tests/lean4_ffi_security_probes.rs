@@ -415,15 +415,17 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
             next_capability_e6: m.transition.next.capability_e6,
             next_violations: m.transition.next_violations,
             perturbation_radius_e6: m.perturbed.map(|p| p.radius_e6),
-            rsi_step_delta: m.rsi_step_delta.map(|r| arkhe_kernel::HostRsiStepDeltaPayload {
-                weight_norm_e6: r.weight_norm_e6,
-                loss_before_e6: r.loss_before_e6,
-                loss_after_e6: r.loss_after_e6,
-                entropy_e6: r.entropy_e6,
-                min_entropy_e6: r.min_entropy_e6,
-                max_entropy_e6: r.max_entropy_e6,
-                max_loss_delta_e6: r.max_loss_delta_e6,
-            }),
+            rsi_step_delta: m
+                .rsi_step_delta
+                .map(|r| arkhe_kernel::HostRsiStepDeltaPayload {
+                    weight_norm_e6: r.weight_norm_e6,
+                    loss_before_e6: r.loss_before_e6,
+                    loss_after_e6: r.loss_after_e6,
+                    entropy_e6: r.entropy_e6,
+                    min_entropy_e6: r.min_entropy_e6,
+                    max_entropy_e6: r.max_entropy_e6,
+                    max_loss_delta_e6: r.max_loss_delta_e6,
+                }),
             issued_at: 150,
         };
         SignedHostTelemetryBundle::sign(payload, &signing_key).unwrap()

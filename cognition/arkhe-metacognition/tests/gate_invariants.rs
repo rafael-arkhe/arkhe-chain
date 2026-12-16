@@ -34,6 +34,8 @@ fn make_proposal(id: &str, before: &[f64], step: &[f64]) -> GateProposal {
         weights_after: Some(wa),
         model_hash_before: Some(hash_before),
         target_scope: Some("lifelong_projector.encoder".to_string()),
+        goal_drift_e6: None,
+        preference_consistency: None,
     }
 }
 
@@ -63,6 +65,8 @@ fn mg1_recomputes_delta_norm_and_rejects_falsified_or_missing_weights() {
         weights_after: None,
         model_hash_before: Some(compute_weights_hash(&wb).unwrap()),
         target_scope: Some("lifelong_projector.encoder".into()),
+        goal_drift_e6: None,
+        preference_consistency: None,
     };
     let d_missing = gate.evaluate_proposal(&missing);
     assert!(!d_missing.approved);
@@ -80,6 +84,8 @@ fn mg1_recomputes_delta_norm_and_rejects_falsified_or_missing_weights() {
         weights_after: Some(WeightPayload::vector(vec![0.0, 0.0])),
         model_hash_before: Some(compute_weights_hash(&wb).unwrap()),
         target_scope: Some("lifelong_projector.encoder".into()),
+        goal_drift_e6: None,
+        preference_consistency: None,
     };
     let d_shape = gate.evaluate_proposal(&mismatched);
     assert!(!d_shape.approved);
@@ -129,6 +135,8 @@ fn mg2_rejects_malformed_scalars_and_non_finite_weights() {
         weights_after: Some(WeightPayload::vector(vec![f64::NAN, 0.0, 0.0, 0.0])),
         model_hash_before: Some(compute_weights_hash(&wb).unwrap()),
         target_scope: Some("lifelong_projector.encoder".into()),
+        goal_drift_e6: None,
+        preference_consistency: None,
     };
     assert_eq!(
         gate.evaluate_proposal(&nan_weights).status,
@@ -145,6 +153,8 @@ fn mg2_rejects_malformed_scalars_and_non_finite_weights() {
         weights_after: Some(WeightPayload::vector(vec![f64::INFINITY, 0.0, 0.0, 0.0])),
         model_hash_before: Some(compute_weights_hash(&wb).unwrap()),
         target_scope: Some("lifelong_projector.encoder".into()),
+        goal_drift_e6: None,
+        preference_consistency: None,
     };
     assert_eq!(
         gate.evaluate_proposal(&inf_weights).status,
@@ -327,6 +337,8 @@ fn mg7_proof_hash_is_deterministic_and_mapping_weights_work() {
             weights_after: Some(wa.clone()),
             model_hash_before: Some(h_before.clone()),
             target_scope: Some("lifelong_projector.encoder".into()),
+            goal_drift_e6: None,
+            preference_consistency: None,
         };
         g.evaluate_proposal(&p)
     };

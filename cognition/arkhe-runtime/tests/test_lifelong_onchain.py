@@ -176,7 +176,10 @@ def test_abi_encoding_matches_foundry_cast_and_eth_abi():
     )
     assert abi_signature == EVALUATE_AND_REGISTER_SIGNATURE
     proposal_components = eval_fn["inputs"][0]["components"]
+    component_names = [c["name"] for c in proposal_components]
     assert len(proposal_components) == 12
+    assert "weightsBeforePacked" in component_names
+    assert "weightsAfterPacked" in component_names
     expected_selector = _keccak256(abi_signature.encode("utf-8"))[:4]
     assert expected_selector == bytes.fromhex("79d454c4")
 
@@ -192,6 +195,7 @@ def test_abi_encoding_matches_foundry_cast_and_eth_abi():
         ed25519_private_key=RFC8032_SEED,
         transport=lambda _t, _c: None,
     )
+
     proposal = adapter.build_proposal(
         proposal_id="prop-abi-parity-1",
         new_model_id="chatevm-stage2-v1",
@@ -205,6 +209,21 @@ def test_abi_encoding_matches_foundry_cast_and_eth_abi():
         weights_before_packed=weights_before_packed,
         weights_after_packed=weights_after_packed,
     )
+    proposal_without_weights = adapter.build_proposal(
+        proposal_id="prop-abi-parity-1",
+        new_model_id="chatevm-stage2-v1",
+        new_model_address=MODEL_V1_ADDRESS,
+        model_hash_before=hash_before,
+        model_hash_after=hash_after,
+        delta_norm=5.0,
+        budget_ratio=0.35,
+        forgetting_estimate=0.04,
+        target_scope="lifelong_projector.encoder",
+    )
+    assert proposal.compute_digest(421614, GATE_ADDRESS) != proposal_without_weights.compute_digest(
+        421614, GATE_ADDRESS
+    )
+
     submission = adapter.sign_proposal(proposal)
     assert submission.calldata[:4] == expected_selector
 
