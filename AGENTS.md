@@ -95,7 +95,35 @@ done
 
 ### Python
 
-Workflows de CI: jobs `kernel-and-contracts` e `repo-hygiene` em `.github/workflows/ci.yml`, job `python-ruff` em `.github/workflows/python-ruff.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-python-ruff.yml`, com configuração canônica em `ruff.toml`), além de `.github/workflows/architecture-registry-guard.yml`, `.github/workflows/docs-i18n-parity.yml`, `.github/workflows/governance-meta-gate.yml` e `.github/workflows/release-train-gate.yml`. Os hooks `ruff-check` e `ruff-format` em `.pre-commit-config.yaml` validam todos os arquivos `.py` em stage.
+Workflows de CI: jobs `kernel-and-contracts` e `repo-hygiene` em `.github/workflows/ci.yml`, jobs `uv-workspace-and-native` e `python-packages-matrix` em `.github/workflows/python-monorepo-ci.yml`, job `python-ruff` em `.github/workflows/python-ruff.yml` (fixado por SHA em `rafael-arkhe/arkhe/.github/workflows/reusable-python-ruff.yml`, com configuração canônica em `ruff.toml`), além de `.github/workflows/architecture-registry-guard.yml`, `.github/workflows/docs-i18n-parity.yml`, `.github/workflows/governance-meta-gate.yml` e `.github/workflows/release-train-gate.yml`. Os hooks `ruff-check` e `ruff-format` em `.pre-commit-config.yaml` validam todos os arquivos `.py` em stage.
+
+Para reproduzir localmente a matriz por pacote do workspace Python (`python-packages-matrix`) e a suíte nativa integrada (`uv-workspace-and-native`) em `.github/workflows/python-monorepo-ci.yml`:
+
+```bash
+# Perfil base (sem extras pesados: jax, jaxlib, torch ou ortools)
+uv sync --frozen
+uv run pytest python/packages/causal-topological-blockchain/tests -v
+uv run pytest python/packages/catedral-os/tests -v
+uv run pytest python/packages/arkhe-rf/tests -v
+uv run pytest python/packages/sophia-v5/tests -v
+uv run pytest python/packages/q-agi/tests -m "not very_slow" -v
+uv run pytest python/packages/cross-verification/tests -v
+
+# Perfil arkhe-rsi-jax (extra rsi-jax em CPU; PR exclui marcadores slow e main executa a suíte completa)
+uv sync --frozen --extra rsi-jax
+JAX_PLATFORMS=cpu uv run --no-sync pytest \
+  python/packages/arkhe-rsi-jax/tests \
+  python/packages/arkhe-rsi-jax/test_*.py \
+  -m "not slow" -v
+JAX_PLATFORMS=cpu uv run --no-sync pytest \
+  python/packages/arkhe-rsi-jax/tests \
+  python/packages/arkhe-rsi-jax/test_*.py \
+  -v
+
+# Perfil quadratic-agi (extra cpsat com ortools; exclui testes very_slow)
+uv sync --frozen --extra cpsat
+uv run --no-sync pytest python/packages/quadratic-agi/tests -m "not very_slow" -v
+```
 
 ```bash
 pip install ruff==0.17.6
