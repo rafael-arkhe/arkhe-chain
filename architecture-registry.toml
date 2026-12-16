@@ -173,6 +173,22 @@ license = "MIT OR Apache-2.0"
 layer = "evidence"
 description = "Implementação normativa no_std AKG-MMR-v2 com provas O(log N) e verificador WASM"
 
+[reserved_crates.arkhe-pqc-core]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-pqc-core"
+min_rev = "37a2638c314a9b3fd75c7a930ce3b08aca9f1803"
+license = "MIT OR Apache-2.0"
+layer = "verification"
+description = "Núcleo canônico de criptografia pós-quântica (FIPS 204 ML-DSA-44/65, FIPS 203 ML-KEM e FIPS 205 SLH-DSA-SHA2-128s) em Rust puro com ZeroizeOnDrop e contexto obrigatório (ADR-0001/ADR-0002)"
+
+[reserved_crates.arkhe-verify-primitives]
+owner_repo = "rafael-arkhe/arkhe"
+canonical_path = "safe-core-monorepo/crates/arkhe-verify-primitives"
+min_rev = "37a2638c314a9b3fd75c7a930ce3b08aca9f1803"
+license = "MIT OR Apache-2.0"
+layer = "verification"
+description = "Primitivas canônicas de verificação criptográfica, catálogo Fips204Context (14 variantes) e ReceiptEnvelope multi-suíte (ML-DSA-65 e SLH-DSA-SHA2-128s)"
+
 [domain_crates.arkhe-kernel-baremetal]
 owner_repo = "rafael-arkhe/arkhe"
 canonical_path = "kernel"
