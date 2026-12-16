@@ -2031,7 +2031,7 @@ def validate_evidence_bundle_rust(
             )
         normalized_pubkeys: set[str] | None = None
     else:
-        normalized_pubkeys = _validate_trusted_pubkeys(trusted_pubkeys)
+        normalized_pubkeys, _ = _validate_trusted_pubkeys(trusted_pubkeys)
     if _arkhe_ann_py is None:
         raise SchemaValidationError(
             "Native Rust verifier 'arkhe_ann_py' is not installed",
@@ -2048,8 +2048,16 @@ def validate_evidence_bundle_rust(
         resolved_ceiling.min_entropy_fp,
         resolved_ceiling.max_entropy_fp,
     )
+    if isinstance(bundle, Mapping):
+        if "alignment_metrics" in bundle:
+            AlignmentMetrics.from_mapping(bundle["alignment_metrics"])
+        if "coupled_trajectory" in bundle:
+            CoupledTrajectoryRecord.from_mapping(bundle["coupled_trajectory"])
+        bundle_for_rust: Any = {k: v for k, v in bundle.items() if k not in OPTIONAL_BUNDLE_KEYS}
+    else:
+        bundle_for_rust = bundle
     try:
-        bundle_json = canonical_json_bytes(bundle).decode("utf-8")
+        bundle_json = canonical_json_bytes(bundle_for_rust).decode("utf-8")
     except (TypeError, ValueError) as exc:
         raise SchemaValidationError(f"Failed to serialize bundle JSON: {exc}") from exc
     pubkeys_list = sorted(normalized_pubkeys) if normalized_pubkeys is not None else None
@@ -2291,7 +2299,7 @@ def validate_evidence_bundle(
             )
         normalized_pubkeys: set[str] | None = None
     else:
-        normalized_pubkeys = _validate_trusted_pubkeys(trusted_pubkeys)
+        normalized_pubkeys, _ = _validate_trusted_pubkeys(trusted_pubkeys)
 
     if not isinstance(bundle, Mapping):
         raise SchemaValidationError("Evidence bundle must be a JSON object")
