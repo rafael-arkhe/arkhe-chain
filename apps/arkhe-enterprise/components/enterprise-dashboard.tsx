@@ -272,8 +272,12 @@ export function EnterpriseDashboard() {
           <div className="ent-service">
             <span>Representação</span>
             <b>
-              {data.profile?.representation_basis?.kind === 'SelfDeclared'
-                ? 'Autodeclarada · poderes não verificados'
+              {data.profile?.representation_basis
+                ? `${data.profile.representation_basis.kind} · ${
+                    data.profile.representation_basis.powers_verified
+                      ? 'poderes verificados'
+                      : 'poderes não verificados'
+                  }`
                 : 'Não verificada'}
             </b>
           </div>
