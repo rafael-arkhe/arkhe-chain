@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 REPO = ROOT.parents[1]
 RUN = ROOT / (ROOT / "evidence/LATEST.txt").read_text().strip()
-STAMP = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+STAMP = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%S%fZ")
 OUT = ROOT / "review" / ("run-" + STAMP)
 OUT.mkdir()
 

@@ -31,7 +31,7 @@ import tempfile
 import threading
 import time
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -542,7 +542,7 @@ class KeylessOidcHumanoidConformanceTests(unittest.TestCase):
             _build_oidc_ledger_fixture(tmp_dir, generated_at_utc="2026-12-12T10:00:00Z")
 
             now_later = (
-                datetime(2026, 12, 12, 10, 0, 0, tzinfo=timezone.utc) + timedelta(hours=25)
+                datetime(2026, 12, 12, 10, 0, 0, tzinfo=UTC) + timedelta(hours=25)
             ).strftime("%Y-%m-%dT%H:%M:%SZ")
             result = consolidator.consolidate_reports(
                 tmp_dir,
