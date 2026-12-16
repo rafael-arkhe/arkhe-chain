@@ -334,7 +334,8 @@ pub struct SimulatedFsoePlcBridge {
 #[cfg(any(test, feature = "sim-test-only"))]
 impl SimulatedFsoePlcBridge {
     pub fn new(plc_auth_key: [u8; 32], now_us: u64) -> Self {
-        let mut joints = [DualChannelJointSample::nominal_qdd(0, 0.0, 0.0, 0.0, 0.0, now_us); DOF_COUNT];
+        let mut joints =
+            [DualChannelJointSample::nominal_qdd(0, 0.0, 0.0, 0.0, 0.0, now_us); DOF_COUNT];
         for (i, slot) in joints.iter_mut().enumerate() {
             *slot = if i < UPPER_DOF_COUNT {
                 DualChannelJointSample::nominal_qdd(i as u8, 8.0, 8.1, 0.05, 0.2, now_us)
@@ -532,10 +533,7 @@ impl std::fmt::Debug for EtherCatPreemptionDriver {
 
 impl EtherCatPreemptionDriver {
     /// Cria um driver de preempção acoplado à ponte FSoE do Safety PLC.
-    pub fn new(
-        fsoe_bridge: Arc<dyn FsoePlcBridge + Send + Sync>,
-        mode: SafeStopMode,
-    ) -> Self {
+    pub fn new(fsoe_bridge: Arc<dyn FsoePlcBridge + Send + Sync>, mode: SafeStopMode) -> Self {
         Self {
             sto_mode: matches!(mode, SafeStopMode::SafeTorqueOff),
             fsoe_bridge,
@@ -583,6 +581,9 @@ impl PreemptionDriver for EtherCatPreemptionDriver {
     }
 }
 
+/// Capacidade máxima fixa do log histórico de reconciliações de preempção (evita crescimento ilimitado).
+pub const MAX_RECONCILIATION_LOG_CAPACITY: usize = 64;
+
 /// Supervisor de barreira que governa a energização e a preempção dos 33 atuadores via FSoE/PLC.
 pub struct BarrierSupervisor {
     active_grant: Option<MediatedGrant>,
@@ -591,6 +592,7 @@ pub struct BarrierSupervisor {
     watchdog_stage: WatchdogEscalationStage,
     last_preemption: Option<Preemption>,
     reconciliation_log: Vec<ReconciliationRecord>,
+    pending_reconciliations: usize,
 }
 
 impl std::fmt::Debug for BarrierSupervisor {
@@ -598,8 +600,12 @@ impl std::fmt::Debug for BarrierSupervisor {
         f.debug_struct("BarrierSupervisor")
             .field("has_active_grant", &self.active_grant.is_some())
             .field("sto_confirmed", &self.fsoe_bridge.is_sto_confirmed())
-            .field("quick_stop_confirmed", &self.fsoe_bridge.is_quick_stop_confirmed())
+            .field(
+                "quick_stop_confirmed",
+                &self.fsoe_bridge.is_quick_stop_confirmed(),
+            )
             .field("reconciliation_count", &self.reconciliation_log.len())
+            .field("pending_reconciliations", &self.pending_reconciliations)
             .finish()
     }
 }
@@ -639,7 +645,8 @@ impl BarrierSupervisor {
             safety_layer,
             watchdog_stage: WatchdogEscalationStage::Nominal,
             last_preemption: None,
-            reconciliation_log: Vec::new(),
+            reconciliation_log: Vec::with_capacity(MAX_RECONCILIATION_LOG_CAPACITY),
+            pending_reconciliations: 0,
         }
     }
 
@@ -670,7 +677,9 @@ impl BarrierSupervisor {
             .map_err(|e| BarrierError::FsoeLinkFault(format!("{e:?}")))?;
         self.safety_layer
             .verify(&frame, now_us)
-            .map_err(|e: SafetyVerifyError| BarrierError::SafetyVerificationFailed(format!("{e:?}")))
+            .map_err(|e: SafetyVerifyError| {
+                BarrierError::SafetyVerificationFailed(format!("{e:?}"))
+            })
     }
 
     /// Referência compartilhada à ponte FSoE do Safety PLC.
@@ -696,9 +705,14 @@ impl BarrierSupervisor {
         self.last_preemption.as_ref()
     }
 
-    /// Histórico de registros de reconciliação gerados após preempções.
+    /// Histórico de registros de reconciliação gerados após preempções (capacidade limitada).
     pub fn reconciliation_log(&self) -> &[ReconciliationRecord] {
         &self.reconciliation_log
+    }
+
+    /// Contagem em O(1) de preempções pendentes de reconciliação explícita de operador.
+    pub fn pending_reconciliations_count(&self) -> usize {
+        self.pending_reconciliations
     }
 
     /// Solicita concessão mediada junto à `arkhe-barrier` para energizar os 33 drives.
@@ -758,7 +772,8 @@ impl BarrierSupervisor {
     ) -> Preemption {
         let target_id_str = target_id.into();
         let target = PreemptionTarget::Custom(target_id_str.clone());
-        let driver = EtherCatPreemptionDriver::with_fsoe_bridge(Arc::clone(&self.fsoe_bridge), mode);
+        let driver =
+            EtherCatPreemptionDriver::with_fsoe_bridge(Arc::clone(&self.fsoe_bridge), mode);
         let outcome = preempt_target(&target, PreemptionPhase::PostDispatch, &driver);
 
         // Revoga imediatamente a concessão ativa ao entrar em preempção.
@@ -775,12 +790,20 @@ impl BarrierSupervisor {
         hasher.update(cause.as_bytes());
         let evidence_digest = *hasher.finalize().as_bytes();
 
+        let requires_reconciliation = outcome.requires_reconciliation();
+        if requires_reconciliation {
+            self.pending_reconciliations = self.pending_reconciliations.saturating_add(1);
+        }
+
+        if self.reconciliation_log.len() >= MAX_RECONCILIATION_LOG_CAPACITY {
+            self.reconciliation_log.remove(0);
+        }
         self.reconciliation_log.push(ReconciliationRecord {
             cycle_seq,
             target_id: target_id_str,
             stop_mode: mode,
             reason: format!("{cause} | {outcome:?}"),
-            requires_reconciliation: outcome.requires_reconciliation(),
+            requires_reconciliation,
             affected_drives: DOF_COUNT,
             evidence_digest,
         });
@@ -794,6 +817,7 @@ impl BarrierSupervisor {
         let _ = self.fsoe_bridge.request_operator_reset();
         self.active_grant = None;
         self.watchdog_stage = WatchdogEscalationStage::Nominal;
+        self.pending_reconciliations = 0;
     }
 }
 
@@ -824,7 +848,9 @@ mod tests {
 
         // Preemption MUST dispatch FSoE QuickStop (0x0002) and confirm ACK with PLC.
         let _ = supervisor.preempt_in_flight(1, "arm-0", SafeStopMode::QuickStop, "seam_test");
-        let ack = bridge.last_plc_ack().expect("PLC must record QuickStop ACK");
+        let ack = bridge
+            .last_plc_ack()
+            .expect("PLC must record QuickStop ACK");
         assert_eq!(ack.command, FsoeCommand::QuickStop);
         assert_eq!(ack.command.controlword(), 0x0002);
         assert!(ack.confirmed);
