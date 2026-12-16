@@ -904,7 +904,10 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         let op_class = OperationClass::from_intent_type(&intent.intent_type);
         if matches!(
             op_class,
-            OperationClass::StateMutation | OperationClass::AutonomousExpansion
+            OperationClass::StateMutation
+                | OperationClass::AutonomousExpansion
+                | OperationClass::GovernanceRelease
+                | OperationClass::EconomicEffect
         ) {
             if verified.metrics().perturbed.is_none() {
                 return Err(AuthorizationDecision::Reject {
@@ -1085,7 +1088,10 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         signals.within_constitutional_envelope = agi_gate_passed
             && (!matches!(
                 op_class,
-                OperationClass::StateMutation | OperationClass::AutonomousExpansion
+                OperationClass::StateMutation
+                    | OperationClass::AutonomousExpansion
+                    | OperationClass::GovernanceRelease
+                    | OperationClass::EconomicEffect
             ) || (metrics.perturbed.is_some() && metrics.rsi_step_delta.is_some()));
 
         Self::apply_domain_evidence_to_signals(
@@ -2627,16 +2633,9 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 }
                 let op_class = OperationClass::from_intent_type(&intent.intent_type);
                 let signals = if let Some(att) = constitutional_attestation {
-                    let mut sigs = att.payload.signals.clone();
-                    if domain_evidence.is_some() {
-                        Self::apply_domain_evidence_to_signals(
-                            &mut sigs,
-                            op_class,
-                            &intent.requested_by,
-                            domain_evidence,
-                        );
-                    }
-                    sigs
+                    // `att.payload.signals` é autenticado por Ed25519 em
+                    // `SignedConstitutionalAttestation::verify` e nunca pode ser sobrescrito.
+                    att.payload.signals.clone()
                 } else if let Some(verified) = verified_host_telemetry {
                     self.derive_constitutional_signals(
                         intent,

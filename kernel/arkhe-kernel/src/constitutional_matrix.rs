@@ -458,10 +458,10 @@ impl ConstitutionalEnforcementMatrix {
                     outcome: enforcer_outcome,
                 },
                 VerifierEngine::WasmVerifier { export_symbol } => {
-                    self.execute_wasm_binding(inv, export_symbol, exec_ctx, enforcer_outcome)?
+                    self.execute_wasm_binding(inv, export_symbol, exec_ctx)?
                 }
                 VerifierEngine::Lean4Bridge { .. } => {
-                    self.execute_lean4_or_wasm_binding(inv, binding, exec_ctx, enforcer_outcome)?
+                    self.execute_lean4_or_wasm_binding(inv, binding, exec_ctx)?
                 }
             };
 
@@ -484,7 +484,6 @@ impl ConstitutionalEnforcementMatrix {
         inv: ArkheInvariant,
         export_symbol: &'static str,
         exec_ctx: &MatrixExecutionContext<'_>,
-        enforcer_outcome: VerificationOutcome,
     ) -> Result<VerifiedInvariantExecution, String> {
         let Some(verifier) = exec_ctx.wasm_verifier else {
             return Err(format!(
@@ -544,34 +543,27 @@ impl ConstitutionalEnforcementMatrix {
                 })
             }
             "arkhe_agi_validate_rsi_step_delta" => {
-                if let Some(rsi) = exec_ctx.agi_metrics.and_then(|m| m.rsi_step_delta) {
-                    let ceiling = arkhe_agi_lean_bridge::LeanPolicyCeiling::default();
-                    let eval =
-                        verifier.verify_agi_check_outcome(&AgiInvariantCheck::RsiStepDelta {
-                            weight_norm_e6: rsi.weight_norm_e6,
-                            loss_before_e6: rsi.loss_before_e6,
-                            loss_after_e6: rsi.loss_after_e6,
-                            entropy_e6: rsi.entropy_e6,
-                            min_entropy_e6: ceiling.min_entropy_e6,
-                            max_entropy_e6: ceiling.max_entropy_e6,
-                            max_loss_delta_e6: ceiling.max_loss_delta_e6,
-                        });
-                    Ok(VerifiedInvariantExecution {
-                        engine: format!("wasm_verifier:{export_symbol}"),
-                        artifact_sha256: Some(eval.artifact_sha256),
-                        outcome: eval.outcome,
-                    })
-                } else {
-                    // O símbolo WASM de step-delta RSI não foi executado neste pedido;
-                    // registra estritamente o verificador Rust nativo executado pelo enforcer.
-                    Ok(VerifiedInvariantExecution {
-                        engine:
-                            "rust_native:arkhe-kernel::constitutional::governance_gate_verifier"
-                                .to_string(),
-                        artifact_sha256: None,
-                        outcome: enforcer_outcome,
-                    })
-                }
+                let Some(rsi) = exec_ctx.agi_metrics.and_then(|m| m.rsi_step_delta) else {
+                    return Err(format!(
+                        "FAIL_CLOSED: invariante {} exige métricas rsi_step_delta para executar wasm_verifier:{export_symbol}",
+                        inv.id()
+                    ));
+                };
+                let ceiling = arkhe_agi_lean_bridge::LeanPolicyCeiling::default();
+                let eval = verifier.verify_agi_check_outcome(&AgiInvariantCheck::RsiStepDelta {
+                    weight_norm_e6: rsi.weight_norm_e6,
+                    loss_before_e6: rsi.loss_before_e6,
+                    loss_after_e6: rsi.loss_after_e6,
+                    entropy_e6: rsi.entropy_e6,
+                    min_entropy_e6: ceiling.min_entropy_e6,
+                    max_entropy_e6: ceiling.max_entropy_e6,
+                    max_loss_delta_e6: ceiling.max_loss_delta_e6,
+                });
+                Ok(VerifiedInvariantExecution {
+                    engine: format!("wasm_verifier:{export_symbol}"),
+                    artifact_sha256: Some(eval.artifact_sha256),
+                    outcome: eval.outcome,
+                })
             }
             other => Err(format!(
                 "FAIL_CLOSED: símbolo wasm_verifier desconhecido `{other}` para {}",
@@ -585,7 +577,6 @@ impl ConstitutionalEnforcementMatrix {
         inv: ArkheInvariant,
         binding: &InvariantBinding,
         exec_ctx: &MatrixExecutionContext<'_>,
-        enforcer_outcome: VerificationOutcome,
     ) -> Result<VerifiedInvariantExecution, String> {
         let Some(agi_gate) = exec_ctx.agi_gate else {
             return Err(format!(
@@ -639,68 +630,58 @@ impl ConstitutionalEnforcementMatrix {
                 })
             }
             ArkheInvariant::InvArkhe17 => {
-                let mut ran_perturbed = false;
-                let mut ran_rsi = false;
-                if let Some(p) = &metrics.perturbed {
-                    ran_perturbed = true;
-                    let outcome = agi_gate_result_to_outcome(gate.validate_perturbed_state(p));
-                    if outcome != VerificationOutcome::Pass {
-                        let engine = match backend_kind {
-                            AgiGateBackendKind::Lean4Native => binding.engine.descriptor(),
-                            AgiGateBackendKind::Wasm => {
-                                "wasm_verifier:arkhe_agi_validate_perturbed_state".to_string()
-                            }
-                        };
-                        return Ok(VerifiedInvariantExecution {
-                            engine,
-                            artifact_sha256: Some(sha),
-                            outcome,
-                        });
-                    }
-                }
-                if let Some(rsi) = &metrics.rsi_step_delta {
-                    ran_rsi = true;
-                    let outcome = agi_gate_result_to_outcome(gate.validate_rsi_step_delta(rsi));
-                    if outcome != VerificationOutcome::Pass {
-                        let engine = match backend_kind {
-                            AgiGateBackendKind::Lean4Native => binding.engine.descriptor(),
-                            AgiGateBackendKind::Wasm => {
-                                "wasm_verifier:arkhe_agi_validate_rsi_step_delta".to_string()
-                            }
-                        };
-                        return Ok(VerifiedInvariantExecution {
-                            engine,
-                            artifact_sha256: Some(sha),
-                            outcome,
-                        });
-                    }
-                }
-                if !ran_perturbed && !ran_rsi {
-                    // Nenhuma checagem formal de perturbação ou RSI step-delta foi executada;
-                    // registra estritamente o verificador Rust nativo executado pelo enforcer.
-                    return Ok(VerifiedInvariantExecution {
-                        engine:
-                            "rust_native:arkhe-kernel::constitutional::governance_gate_verifier"
-                                .to_string(),
-                        artifact_sha256: None,
-                        outcome: enforcer_outcome,
-                    });
-                }
-                let engine = match backend_kind {
-                    AgiGateBackendKind::Lean4Native => binding.engine.descriptor(),
-                    AgiGateBackendKind::Wasm => match (ran_perturbed, ran_rsi) {
-                        (true, true) => {
-                            "wasm_verifier:arkhe_agi_validate_perturbed_state+arkhe_agi_validate_rsi_step_delta"
-                                .to_string()
-                        }
-                        (true, false) => {
+                let Some(p) = &metrics.perturbed else {
+                    return Err(format!(
+                        "FAIL_CLOSED: invariante {} exige métricas perturbed para executar {}",
+                        inv.id(),
+                        binding.engine.descriptor()
+                    ));
+                };
+                let Some(rsi) = &metrics.rsi_step_delta else {
+                    return Err(format!(
+                        "FAIL_CLOSED: invariante {} exige métricas rsi_step_delta para executar {}",
+                        inv.id(),
+                        binding.engine.descriptor()
+                    ));
+                };
+
+                let perturbed_outcome =
+                    agi_gate_result_to_outcome(gate.validate_perturbed_state(p));
+                if perturbed_outcome != VerificationOutcome::Pass {
+                    let engine = match backend_kind {
+                        AgiGateBackendKind::Lean4Native => binding.engine.descriptor(),
+                        AgiGateBackendKind::Wasm => {
                             "wasm_verifier:arkhe_agi_validate_perturbed_state".to_string()
                         }
-                        (false, true) => {
+                    };
+                    return Ok(VerifiedInvariantExecution {
+                        engine,
+                        artifact_sha256: Some(sha),
+                        outcome: perturbed_outcome,
+                    });
+                }
+
+                let rsi_outcome = agi_gate_result_to_outcome(gate.validate_rsi_step_delta(rsi));
+                if rsi_outcome != VerificationOutcome::Pass {
+                    let engine = match backend_kind {
+                        AgiGateBackendKind::Lean4Native => binding.engine.descriptor(),
+                        AgiGateBackendKind::Wasm => {
                             "wasm_verifier:arkhe_agi_validate_rsi_step_delta".to_string()
                         }
-                        (false, false) => unreachable!(),
-                    },
+                    };
+                    return Ok(VerifiedInvariantExecution {
+                        engine,
+                        artifact_sha256: Some(sha),
+                        outcome: rsi_outcome,
+                    });
+                }
+
+                let engine = match backend_kind {
+                    AgiGateBackendKind::Lean4Native => binding.engine.descriptor(),
+                    AgiGateBackendKind::Wasm => {
+                        "wasm_verifier:arkhe_agi_validate_perturbed_state+arkhe_agi_validate_rsi_step_delta"
+                            .to_string()
+                    }
                 };
                 Ok(VerifiedInvariantExecution {
                     engine,
