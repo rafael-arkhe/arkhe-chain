@@ -32,7 +32,8 @@
         "20261201000007_rls_and_roles.sql": "393ec29dfe8b39169739effa9fa8ad7d0f7990312cb7282075c52302aa1a1564",
         "20261201000008_async_outbox_leases_and_kafka_partitions.sql": "7fad45ed3093910387796dd2d94955c46529b86a55dbc430ca9c9283b57a11d2",
         "20261201000009_outbox_leases_and_kafka_quarantine.sql": "57d8ecbdaf62702d2babfef0c5bd39e97ce9bdc290111b57f0275e239d279592",
-        "20261215000010_ask_kafka_quarantine_rls.sql": "679a854e1dbc2383daa3d1c27c11cb271a0b26cda3f35558a0ddf03556689eaf"
+        "20261215000010_ask_kafka_quarantine_rls.sql": "679a854e1dbc2383daa3d1c27c11cb271a0b26cda3f35558a0ddf03556689eaf",
+        "20261216000010_kafka_quarantine_security_definer.sql": "41b92d793cd9c7a743ad4591196c24cf96655a4067ba5c247b06e788c9ef8be7"
       }
     },
     "arkhe-custody": {
@@ -79,7 +80,8 @@
         "20261201000006_billing_meter_sync_leases.sql": "a20c1c9d0155417eca43cdbc286f89e8989f88cc96a1a8dfd271a18a6f807c74",
         "20261215000007_cloud_billing_role.sql": "d01bef706c30d039ca808b006eb4265709b90f2c335d138ff2b7853292d1bde8",
         "20261215000008_api_key_lookup_by_hash.sql": "21a85735ff007f2f8f2260f4ea0e8183e89450462abdc6385968d2b173fde0d6",
-        "20261216000008_revoked_tokens_tenant_pk.sql": "7c393db68b9908985d4ffbb29e4ce675a34021361ebafe2d8c476b901c77a300"
+        "20261216000008_revoke_public_definer_execute.sql": "c172f3660b699dba6cfe16534569177aa4a074162d80bb56f764f638e356f619",
+        "20261216000009_revoked_tokens_tenant_pk.sql": "7c393db68b9908985d4ffbb29e4ce675a34021361ebafe2d8c476b901c77a300"
       }
     },
     "storage-sql": {
@@ -91,7 +93,8 @@
         "arkhe_broker",
         "arkhe_broker_enqueue",
         "arkhe_broker_execute",
-        "arkhe_ap2_role"
+        "arkhe_ap2_role",
+        "arkhe_ap2_nonce_app"
       ],
       "rls_tables": [
         "usage_events",
@@ -184,7 +187,8 @@
         "20261213000031_broker_daemon_consumption.sql": "8ad36ec2648e51d3c8250955fa9df11f32a83ca330e1523fbced71141dbe6dbf",
         "20261213000032_mmr_checkpoint_evm_anchors.sql": "a2cef9fb7f312d9a1c16e665ce6b7f748e83ee22b327b16bd696a00aa6222bda",
         "20261214000033_broker_dispatch_partial_indexes.sql": "d2794b35b42b2a01b4613cd50f0437e2736a2240080536a5628fd4ea4bc6a26a",
-        "20261215000034_ap2_challenge_nonces_rls.sql": "27f01c8a587cf912f7b2d5a875dc0381486418057bd9c1107b32b31125a97a78"
+        "20261215000034_ap2_challenge_nonces_rls.sql": "27f01c8a587cf912f7b2d5a875dc0381486418057bd9c1107b32b31125a97a78",
+        "20261216000035_ap2_nonce_app_role.sql": "c891ca5987185018063910bd7fa91bac4f23492b387a261f3f777b6322e84ab8"
       }
     }
   }

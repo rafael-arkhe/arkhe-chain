@@ -104,5 +104,18 @@ test('API keys lifecycle: create, one-time reveal, prefix-only list, rotate, rev
   });
   assert.equal(rotateRevoked.status, 409);
 
+  // Create key with billing:manage scope
+  const billingManageKey = await request('credentials/api-keys', {
+    method: 'POST',
+    data: {
+      name: 'Faturamento Gerenciado',
+      seat: 'prod-core-01',
+      environment: 'live',
+      scopes: ['billing:manage'],
+    },
+  });
+  assert.equal(billingManageKey.status, 201);
+  assert.deepEqual(billingManageKey.data.key.scopes, ['billing:manage']);
+
   assert.equal(auditIntegrity(), true);
 });
