@@ -6,7 +6,6 @@ import { api, signLocally } from '@/lib/client';
 import { CopyButton, Empty, Notice } from './ui';
 import { useAnnounce } from './providers';
 import { SlideOverDialog } from './slide-over-dialog';
-import { useAnnounce } from './providers';
 
 type Account = {
   id: string;
