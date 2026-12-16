@@ -1,4 +1,6 @@
 import ast
+import sys
+import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
@@ -6,6 +8,10 @@ from pathlib import Path
 import tomllib
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+import check_cargo_manifests  # noqa: E402
 CARGO_LOCK = REPO_ROOT / "Cargo.lock"
 CARGO_TOML = REPO_ROOT / "Cargo.toml"
 COGNITION_CONFORMANCE = REPO_ROOT / "scripts" / "cognition_conformance.py"
@@ -359,6 +365,54 @@ class WorkspaceManifestAndConformanceTests(unittest.TestCase):
             1,
             "Python cognition runtime pytest suite should run exactly once",
         )
+
+
+class WorkflowManifestPathGuardTests(unittest.TestCase):
+    def test_repository_workflows_have_valid_manifest_and_filter_paths(self):
+        errors = check_cargo_manifests.check_workflow_manifest_paths(REPO_ROOT)
+        self.assertEqual(
+            errors,
+            [],
+            "Found nonexistent --manifest-path or paths filter entries in workflows:\n"
+            + "\n".join(errors),
+        )
+
+    def test_rejects_missing_manifest_path_in_workflow(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "broken.yml").write_text(
+                "name: broken\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: maturin build --release --manifest-path missing/crate/Cargo.toml\n",
+                encoding="utf-8",
+            )
+            errors = check_cargo_manifests.check_workflow_manifest_paths(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("missing/crate/Cargo.toml", errors[0])
+
+    def test_rejects_missing_filter_dir_in_workflow(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (root / "python" / "arkhe-native").mkdir(parents=True)
+            (wf_dir / "filters.yml").write_text(
+                "name: filters\n"
+                "on:\n"
+                "  pull_request:\n"
+                "    paths:\n"
+                '      - "python/arkhe-native/**"\n'
+                '      - "cognition/removed-crate/**"\n',
+                encoding="utf-8",
+            )
+            errors = check_cargo_manifests.check_workflow_manifest_paths(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("cognition/removed-crate/**", errors[0])
 
 
 if __name__ == "__main__":

@@ -267,10 +267,98 @@ def check_conflict_markers(repo_root: Path) -> tuple[list[str], int]:
     return errors, scanned
 
 
+_MANIFEST_PATH_RE = re.compile(r"""--manifest-path(?:=|\s+)(['"]?)([^\s'"\\]+)\1""")
+_YAML_PATHS_HEADER_RE = re.compile(r"^paths\s*:\s*(?:#.*)?$")
+
+
+def _strip_yaml_scalar(raw: str) -> str:
+    """Extract a single-line YAML list item scalar, stripping quotes and inline comments."""
+    val = raw.strip()
+    if not val:
+        return ""
+    if val[0] in ("'", '"'):
+        quote = val[0]
+        end_idx = val.find(quote, 1)
+        if end_idx != -1:
+            return val[1:end_idx]
+        return val.strip(quote)
+    if " #" in val:
+        val = val.split(" #", 1)[0].rstrip()
+    return val
+
+
 def check_workflow_manifest_paths(repo_root: Path) -> list[str]:
     """Validate --manifest-path and path filter entries in .github/workflows/*.yml."""
-    _ = repo_root
-    return []
+    workflows_dir = repo_root / ".github" / "workflows"
+    if not workflows_dir.is_dir():
+        return []
+
+    workflow_files = sorted(
+        p for p in workflows_dir.iterdir() if p.is_file() and p.suffix in {".yml", ".yaml"}
+    )
+    errors: list[str] = []
+
+    for workflow in workflow_files:
+        rel_wf = workflow.relative_to(repo_root).as_posix()
+        try:
+            text = workflow.read_text(encoding="utf-8")
+        except OSError as exc:
+            errors.append(f"{rel_wf}: failed to read workflow file: {exc}")
+            continue
+
+        lines = text.splitlines()
+        in_paths = False
+        paths_indent = 0
+
+        for lineno, line in enumerate(lines, start=1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+
+            for match in _MANIFEST_PATH_RE.finditer(line):
+                manifest_ref = match.group(2)
+                if "$" in manifest_ref:
+                    continue
+                target = repo_root / manifest_ref
+                if not target.is_file():
+                    errors.append(
+                        f"{rel_wf}:{lineno}: --manifest-path points to missing file "
+                        f"{manifest_ref!r}"
+                    )
+
+            indent = len(line) - len(line.lstrip())
+            if _YAML_PATHS_HEADER_RE.match(stripped):
+                in_paths = True
+                paths_indent = indent
+                continue
+
+            if in_paths:
+                if indent <= paths_indent and not stripped.startswith("-"):
+                    in_paths = False
+                    continue
+                if stripped.startswith("- "):
+                    entry = _strip_yaml_scalar(stripped[2:])
+                    if not entry or entry.startswith("!") or "$" in entry:
+                        continue
+                    if entry.endswith("/**"):
+                        base = entry[:-3].rstrip("/")
+                        if (
+                            base
+                            and not any(ch in base for ch in "*?[")
+                            and not (repo_root / base).exists()
+                        ):
+                            errors.append(
+                                f"{rel_wf}:{lineno}: paths filter references missing "
+                                f"directory {entry!r}"
+                            )
+                    elif not any(ch in entry for ch in "*?["):
+                        if not (repo_root / entry).exists():
+                            errors.append(
+                                f"{rel_wf}:{lineno}: paths filter references missing "
+                                f"path {entry!r}"
+                            )
+
+    return errors
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -288,7 +376,8 @@ def main(argv: list[str] | None = None) -> int:
 
     manifest_errors, manifest_count, workspace_count = check_manifests(repo_root)
     conflict_errors, scanned_files = check_conflict_markers(repo_root)
-    all_errors = manifest_errors + conflict_errors
+    workflow_errors = check_workflow_manifest_paths(repo_root)
+    all_errors = manifest_errors + conflict_errors + workflow_errors
 
     if all_errors:
         for err in all_errors:
@@ -303,8 +392,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"OK: validated {manifest_count} Cargo.toml manifest(s) across "
-        f"{workspace_count} workspace(s) and scanned {scanned_files} file(s) "
-        "for conflict markers."
+        f"{workspace_count} workspace(s), workflow manifest/path filters, "
+        f"and scanned {scanned_files} file(s) for conflict markers."
     )
     return 0
 
