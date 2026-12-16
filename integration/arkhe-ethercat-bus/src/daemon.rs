@@ -13,8 +13,6 @@ use crate::ipc::{
 use crate::master::{EtherCatMaster, NOMINAL_CYCLE_PERIOD_US};
 #[cfg(any(test, feature = "dev-sim"))]
 use crate::ring::InMemoryRedundantRing;
-#[cfg(feature = "dev-sim")]
-use crate::ring::RingDomain;
 use crate::ring::{
     EtherCrabHardwareConfig, EtherCrabRedundantRing, EtherCrabTransportError,
     RedundantRingTransport, DEFAULT_PDU_TIMEOUT_US,
@@ -53,16 +51,7 @@ pub enum DaemonError {
     },
     #[error("falha ao iniciar thread RT do daemon: {0}")]
     ThreadSpawn(std::io::Error),
-    #[error("falha ao configurar escalonamento SCHED_FIFO na thread '{thread}': {source}")]
-    RealtimeSchedulingFailed {
-        thread: String,
-        #[source]
-        source: std::io::Error,
-    },
 }
-
-/// Identificador canônico de transporte de hardware em anel duplo.
-pub const HARDWARE_TRANSPORT_KIND: &str = "ethercrab-dual-ring";
 
 /// Configuração operacional do `arkhe-ethercat-daemon`.
 #[derive(Debug, Clone)]
@@ -71,9 +60,6 @@ pub struct DaemonConfig {
     pub expected_peer_uid: Option<u32>,
     pub verifying_key: [u8; 32],
     pub watchdog_timeout_ms: u64,
-    pub watchdog_active_stop_ms: u64,
-    pub watchdog_guided_falling_ms: u64,
-    pub watchdog_de_energized_ms: u64,
     pub cycle_period_us: u64,
     pub pdu_timeout_us: u64,
     pub simulate: bool,
@@ -99,9 +85,6 @@ impl DaemonConfig {
             expected_peer_uid: None,
             verifying_key,
             watchdog_timeout_ms: 2_000,
-            watchdog_active_stop_ms: arkhe_safety_core::WATCHDOG_ACTIVE_STOP_MS,
-            watchdog_guided_falling_ms: arkhe_safety_core::WATCHDOG_GUIDED_FALLING_MS,
-            watchdog_de_energized_ms: arkhe_safety_core::WATCHDOG_DE_ENERGIZED_MS,
             cycle_period_us: NOMINAL_CYCLE_PERIOD_US,
             pdu_timeout_us: DEFAULT_PDU_TIMEOUT_US,
             simulate: false,
@@ -121,9 +104,6 @@ impl DaemonConfig {
             expected_peer_uid: None,
             verifying_key,
             watchdog_timeout_ms: 2_000,
-            watchdog_active_stop_ms: arkhe_safety_core::WATCHDOG_ACTIVE_STOP_MS,
-            watchdog_guided_falling_ms: arkhe_safety_core::WATCHDOG_GUIDED_FALLING_MS,
-            watchdog_de_energized_ms: arkhe_safety_core::WATCHDOG_DE_ENERGIZED_MS,
             cycle_period_us: NOMINAL_CYCLE_PERIOD_US,
             pdu_timeout_us: DEFAULT_PDU_TIMEOUT_US,
             simulate: true,
@@ -161,13 +141,11 @@ enum ControlCommand {
     },
     #[cfg(feature = "dev-sim")]
     InjectCableBreak {
-        domain: Option<RingDomain>,
         segment: usize,
         reply: SyncSender<IpcResponse>,
     },
     #[cfg(feature = "dev-sim")]
     RepairCable {
-        domain: Option<RingDomain>,
         segment: usize,
         reply: SyncSender<IpcResponse>,
     },
@@ -201,20 +179,12 @@ impl ClientLinkState {
 /// Trait interno de suporte a injeção de falha no anel simulado (`dev-sim` apenas).
 trait DaemonTransportOps: RedundantRingTransport + Send + 'static {
     #[cfg(feature = "dev-sim")]
-    fn try_inject_cable_break(
-        &mut self,
-        _domain: Option<RingDomain>,
-        _segment: usize,
-    ) -> Result<(), &'static str> {
+    fn try_inject_cable_break(&mut self, _segment: usize) -> Result<(), &'static str> {
         Err("injeção de falha de cabo indisponível em transporte de hardware real")
     }
 
     #[cfg(feature = "dev-sim")]
-    fn try_repair_cable(
-        &mut self,
-        _domain: Option<RingDomain>,
-        _segment: usize,
-    ) -> Result<(), &'static str> {
+    fn try_repair_cable(&mut self, _segment: usize) -> Result<(), &'static str> {
         Err("reparo simulado de cabo indisponível em transporte de hardware real")
     }
 }
@@ -224,28 +194,14 @@ impl DaemonTransportOps for EtherCrabRedundantRing {}
 #[cfg(any(test, feature = "dev-sim"))]
 impl DaemonTransportOps for InMemoryRedundantRing {
     #[cfg(feature = "dev-sim")]
-    fn try_inject_cable_break(
-        &mut self,
-        domain: Option<RingDomain>,
-        segment: usize,
-    ) -> Result<(), &'static str> {
-        match domain {
-            Some(d) => self.inject_domain_cable_break(d, segment),
-            None => self.inject_cable_break(segment),
-        }
+    fn try_inject_cable_break(&mut self, segment: usize) -> Result<(), &'static str> {
+        self.inject_cable_break(segment);
         Ok(())
     }
 
     #[cfg(feature = "dev-sim")]
-    fn try_repair_cable(
-        &mut self,
-        domain: Option<RingDomain>,
-        segment: usize,
-    ) -> Result<(), &'static str> {
-        match domain {
-            Some(d) => self.repair_domain_cable(d, segment),
-            None => self.repair_cable(segment),
-        }
+    fn try_repair_cable(&mut self, segment: usize) -> Result<(), &'static str> {
+        self.repair_cable(segment);
         Ok(())
     }
 }
@@ -254,8 +210,7 @@ impl DaemonTransportOps for InMemoryRedundantRing {
 pub struct EtherCatDaemonHandle {
     socket_path: PathBuf,
     shutdown: Arc<AtomicBool>,
-    rt_upper_thread: Option<JoinHandle<()>>,
-    rt_lower_thread: Option<JoinHandle<()>>,
+    rt_thread: Option<JoinHandle<()>>,
     ipc_thread: Option<JoinHandle<()>>,
 }
 
@@ -297,21 +252,6 @@ impl EtherCatDaemonHandle {
             );
             Self::spawn_with_master(config, master, governance_vk)
         }
-    }
-
-    /// Inicia o daemon com um transporte injetado e metadados explícitos (seam para testes).
-    #[cfg(any(test, feature = "dev-sim"))]
-    pub fn spawn_with_hardware_seam(
-        config: DaemonConfig,
-        ring: InMemoryRedundantRing,
-    ) -> Result<Self, DaemonError> {
-        if config.verifying_key == [0u8; 32] {
-            return Err(DaemonError::InvalidVerifyingKey);
-        }
-        let governance_vk = VerifyingKey::from_bytes(&config.verifying_key)
-            .map_err(|_| DaemonError::InvalidVerifyingKey)?;
-        let master = EtherCatMaster::with_transport_metadata(ring, HARDWARE_TRANSPORT_KIND, true);
-        Self::spawn_with_master(config, master, governance_vk)
     }
 
     fn spawn_with_master<T: DaemonTransportOps>(
@@ -365,8 +305,8 @@ impl EtherCatDaemonHandle {
         let cycle_period_ns = config.cycle_period_us.max(50).saturating_mul(1_000);
         let realtime = config.realtime;
 
-        let rt_upper_thread = thread::Builder::new()
-            .name("arkhe-ethercat-rt-upper".into())
+        let rt_thread = thread::Builder::new()
+            .name("arkhe-ethercat-rt".into())
             .spawn(move || {
                 if realtime {
                     if let Err(err) = enable_realtime_scheduling() {
@@ -389,12 +329,12 @@ impl EtherCatDaemonHandle {
         match rt_ready_rx.recv() {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
-                let _ = rt_upper_thread.join();
+                let _ = rt_thread.join();
                 let _ = std::fs::remove_file(&socket_path);
                 return Err(err);
             }
             Err(_) => {
-                let _ = rt_upper_thread.join();
+                let _ = rt_thread.join();
                 let _ = std::fs::remove_file(&socket_path);
                 return Err(DaemonError::ThreadSpawn(std::io::Error::other(
                     "thread RT encerrou antes do handshake de inicialização",
@@ -421,8 +361,7 @@ impl EtherCatDaemonHandle {
         Ok(Self {
             socket_path,
             shutdown,
-            rt_upper_thread: Some(rt_upper_thread),
-            rt_lower_thread: None,
+            rt_thread: Some(rt_thread),
             ipc_thread: Some(ipc_thread),
         })
     }
@@ -442,10 +381,7 @@ impl EtherCatDaemonHandle {
         if let Some(handle) = self.ipc_thread.take() {
             let _ = handle.join();
         }
-        if let Some(handle) = self.rt_upper_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.rt_lower_thread.take() {
+        if let Some(handle) = self.rt_thread.take() {
             let _ = handle.join();
         }
         let _ = std::fs::remove_file(&self.socket_path);
@@ -682,15 +618,11 @@ fn run_rt_loop<T: DaemonTransportOps>(
                     let _ = reply.try_send(IpcResponse::Reconciled);
                 }
                 #[cfg(feature = "dev-sim")]
-                Ok(ControlCommand::InjectCableBreak {
-                    domain,
-                    segment,
-                    reply,
-                }) => {
+                Ok(ControlCommand::InjectCableBreak { segment, reply }) => {
                     let resp = match bridge
                         .master_mut()
                         .transport_mut()
-                        .try_inject_cable_break(domain, segment)
+                        .try_inject_cable_break(segment)
                     {
                         Ok(()) => IpcResponse::Ok,
                         Err(msg) => IpcResponse::Error {
@@ -701,15 +633,11 @@ fn run_rt_loop<T: DaemonTransportOps>(
                     let _ = reply.try_send(resp);
                 }
                 #[cfg(feature = "dev-sim")]
-                Ok(ControlCommand::RepairCable {
-                    domain,
-                    segment,
-                    reply,
-                }) => {
+                Ok(ControlCommand::RepairCable { segment, reply }) => {
                     let resp = match bridge
                         .master_mut()
                         .transport_mut()
-                        .try_repair_cable(domain, segment)
+                        .try_repair_cable(segment)
                     {
                         Ok(()) => IpcResponse::Ok,
                         Err(msg) => IpcResponse::Error {
@@ -900,14 +828,12 @@ fn dispatch_request(cmd_tx: &SyncSender<ControlCommand>, req: IpcRequest) -> Ipc
             ControlCommand::AcknowledgeReconciliation { reply: reply_tx }
         }
         #[cfg(feature = "dev-sim")]
-        IpcRequest::InjectCableBreak { domain, segment } => ControlCommand::InjectCableBreak {
-            domain,
+        IpcRequest::InjectCableBreak { segment } => ControlCommand::InjectCableBreak {
             segment,
             reply: reply_tx,
         },
         #[cfg(feature = "dev-sim")]
-        IpcRequest::RepairCable { domain, segment } => ControlCommand::RepairCable {
-            domain,
+        IpcRequest::RepairCable { segment } => ControlCommand::RepairCable {
             segment,
             reply: reply_tx,
         },

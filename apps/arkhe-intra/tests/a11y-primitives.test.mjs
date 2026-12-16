@@ -122,3 +122,45 @@ test('Arkhe-Intra adopts Radix UI Tabs in credenciais and Radix UI Dialog in She
   assert.ok(shell.includes('<Dialog.Content'), 'Shell must render mobile #primary-sidebar inside Dialog.Content');
   assert.ok(shell.includes('<aside id="primary-sidebar"'), 'Shell must keep static <aside> on desktop viewports');
 });
+
+test('Auth and filter views do not nest <button> or <div> inside <label> and hide decorative icons', () => {
+  const targetFiles = [
+    'app/login/login-form.tsx',
+    'app/registro/page.tsx',
+    'components/document-list.tsx',
+    'app/desenvolvimento/page.tsx',
+  ];
+
+  for (const relPath of targetFiles) {
+    const source = readFileSync(join(root, relPath), 'utf8');
+    const labelBlocks = source.match(/<label\b[^>]*>[\s\S]*?<\/label>/g) ?? [];
+    for (const block of labelBlocks) {
+      assert.equal(
+        /<(?:button|div)\b/i.test(block),
+        false,
+        `${relPath} must not nest <button> or <div> inside <label>: ${block.slice(0, 120)}`,
+      );
+    }
+  }
+
+  const loginForm = readFileSync(join(root, 'app/login/login-form.tsx'), 'utf8');
+  assert.ok(loginForm.includes('<label htmlFor="login-password">Senha</label>'), 'login-form.tsx must render sibling password label');
+  assert.match(loginForm, /<EyeOff\b[^>]*aria-hidden="true"/, 'login-form.tsx must hide <EyeOff> from assistive technology');
+  assert.match(loginForm, /<Eye\b[^>]*aria-hidden="true"/, 'login-form.tsx must hide <Eye> from assistive technology');
+
+  const registro = readFileSync(join(root, 'app/registro/page.tsx'), 'utf8');
+  assert.ok(registro.includes('<label htmlFor="registration-password">Crie uma senha</label>'), 'registro/page.tsx must render sibling password label');
+  assert.match(registro, /<EyeOff\b[^>]*aria-hidden="true"/, 'registro/page.tsx must hide <EyeOff> from assistive technology');
+  assert.match(registro, /<Eye\b[^>]*aria-hidden="true"/, 'registro/page.tsx must hide <Eye> from assistive technology');
+
+  const documentList = readFileSync(join(root, 'components/document-list.tsx'), 'utf8');
+  assert.ok(documentList.includes('<div className="filter">'), 'document-list.tsx must wrap filter controls in <div className="filter">');
+  assert.match(documentList, /<Search\b[^>]*aria-hidden="true"/, 'document-list.tsx must hide <Search> from assistive technology');
+  assert.match(documentList, /<X\b[^>]*aria-hidden="true"/, 'document-list.tsx must hide <X> from assistive technology');
+
+  const desenvolvimento = readFileSync(join(root, 'app/desenvolvimento/page.tsx'), 'utf8');
+  assert.ok(desenvolvimento.includes('<div className="filter catalog-search">'), 'desenvolvimento/page.tsx must wrap catalog search in <div className="filter catalog-search">');
+  assert.match(desenvolvimento, /<Search\b[^>]*aria-hidden="true"/, 'desenvolvimento/page.tsx must hide <Search> from assistive technology');
+  assert.match(desenvolvimento, /<X\b[^>]*aria-hidden="true"/, 'desenvolvimento/page.tsx must hide <X> from assistive technology');
+});
+

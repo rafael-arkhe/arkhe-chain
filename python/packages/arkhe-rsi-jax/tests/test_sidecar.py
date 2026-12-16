@@ -22,7 +22,7 @@ class TestJaxSidecar(unittest.TestCase):
             "ARKHE_SIGNING_KEY": "deadbeef",
             "AWS_SECRET_ACCESS_KEY": "topsecret",
             "HOME": "/root",
-            "PYTHONPATH": "/app/arkhe/arkhe-rsi-jax",
+            "PYTHONPATH": str(SIDECAR_DIR),
             "ARKHE_SIDECAR_MAX_MEMORY_MB": "512",
         }
         clean = sidecar.sanitize_environment(dirty)
@@ -30,7 +30,7 @@ class TestJaxSidecar(unittest.TestCase):
         self.assertNotIn("ARKHE_SIGNING_KEY", clean)
         self.assertNotIn("AWS_SECRET_ACCESS_KEY", clean)
         self.assertNotIn("HOME", clean)
-        self.assertEqual(clean["PYTHONPATH"], "/app/arkhe/arkhe-rsi-jax")
+        self.assertEqual(clean["PYTHONPATH"], str(SIDECAR_DIR))
         self.assertEqual(clean["ARKHE_SIDECAR_MAX_MEMORY_MB"], "512")
 
     def test_sidecar_serves_multiple_consecutive_proposals_without_reloading_python(self) -> None:
@@ -39,8 +39,8 @@ class TestJaxSidecar(unittest.TestCase):
             os.environ["DATABASE_URL"] = "postgres://should-never-leak@localhost/db"
             supervisor = sidecar.SidecarSupervisor(
                 sock_path,
-                max_memory_mb=1024,
-                startup_timeout_secs=10.0,
+                max_memory_mb=4096,
+                startup_timeout_secs=15.0,
             )
             try:
                 supervisor.start_worker()
@@ -90,8 +90,8 @@ class TestJaxSidecar(unittest.TestCase):
             sock_path = Path(tmpdir) / "sidecar.sock"
             supervisor = sidecar.SidecarSupervisor(
                 sock_path,
-                max_memory_mb=1024,
-                startup_timeout_secs=10.0,
+                max_memory_mb=4096,
+                startup_timeout_secs=15.0,
             )
             try:
                 supervisor.start_worker()

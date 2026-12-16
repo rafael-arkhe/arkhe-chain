@@ -66,11 +66,11 @@ describe('Labeled form controls across Melodic Lab components', () => {
     expect(fixture.componentInstance.pipeline.tolerance()).toBe(2);
   });
 
-  it('binds unique labels and aria-valuetext to both sliders in CalibrationView', () => {
+  it('binds unique labels and aria-valuetext to both sliders and the benchmark select in CalibrationView', () => {
     const fixture = TestBed.createComponent(CalibrationView);
     fixture.detectChanges();
 
-    expectAllControlsLabeled(fixture.nativeElement, 2);
+    expectAllControlsLabeled(fixture.nativeElement, 3);
     const sliders = Array.from(
       fixture.nativeElement.querySelectorAll('input[type="range"]')
     ) as HTMLInputElement[];

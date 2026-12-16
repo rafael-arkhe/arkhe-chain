@@ -588,9 +588,9 @@ pub struct BarrierSupervisor {
     active_grant: Option<MediatedGrant>,
     fsoe_bridge: Arc<dyn FsoePlcBridge + Send + Sync>,
     safety_layer: SafetyLayer,
+    watchdog_stage: WatchdogEscalationStage,
     last_preemption: Option<Preemption>,
     reconciliation_log: Vec<ReconciliationRecord>,
-    watchdog_stage: WatchdogEscalationStage,
 }
 
 impl std::fmt::Debug for BarrierSupervisor {
@@ -637,29 +637,25 @@ impl BarrierSupervisor {
             active_grant: None,
             fsoe_bridge,
             safety_layer,
+            watchdog_stage: WatchdogEscalationStage::Nominal,
             last_preemption: None,
             reconciliation_log: Vec::new(),
-            watchdog_stage: WatchdogEscalationStage::Nominal,
         }
     }
 
     /// Retorna o estágio atual do watchdog hierárquico.
-    pub const fn watchdog_stage(&self) -> WatchdogEscalationStage {
+    pub fn watchdog_stage(&self) -> WatchdogEscalationStage {
         self.watchdog_stage
     }
 
-    /// Atualiza monotonicamente o estágio do watchdog hierárquico (fail-closed:
-    /// após atingir `DeEnergized`, permanece bloqueado até reconciliação explícita).
+    /// Atualiza o estágio do watchdog hierárquico (monotonicamente até reset explícito de heartbeat).
     pub fn update_watchdog_stage(&mut self, stage: WatchdogEscalationStage) {
-        if self.watchdog_stage == WatchdogEscalationStage::DeEnergized {
-            return;
-        }
         if stage > self.watchdog_stage {
             self.watchdog_stage = stage;
         }
     }
 
-    /// Restaura o watchdog para `Nominal` ao receber heartbeat válido antes de `DeEnergized`.
+    /// Restaura o watchdog para `Nominal` quando um heartbeat válido é recebido antes de `DeEnergized`.
     pub fn reset_watchdog_stage(&mut self) {
         if self.watchdog_stage != WatchdogEscalationStage::DeEnergized {
             self.watchdog_stage = WatchdogEscalationStage::Nominal;
