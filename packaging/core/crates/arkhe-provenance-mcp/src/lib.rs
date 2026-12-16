@@ -748,11 +748,12 @@ impl AuthenticatedCaller {
     ///
     /// For credentials carrying explicit `scopes` (API keys and `CallerToken`s),
     /// `required` must be present in `self.scopes`. For OIDC JWTs (`self.scopes`
-    /// empty), privileged `keys:manage` operations require an operator role while
-    /// standard scopes (`verify:read`, `billing:read`) remain permitted.
+    /// empty), privileged `keys:manage` and `billing:manage` operations require an
+    /// operator role while standard scopes (`verify:read`, `billing:read`) remain
+    /// permitted.
     pub fn has_scope(&self, required: &str) -> bool {
         if self.scopes.is_empty() {
-            if required == "keys:manage" {
+            if matches!(required, "keys:manage" | "billing:manage") {
                 self.is_operator()
             } else {
                 true
@@ -805,6 +806,14 @@ pub struct BillingRead;
 
 impl RequiredScope for BillingRead {
     const SCOPE: Option<&'static str> = Some("billing:read");
+}
+
+/// Marker type requiring the `billing:manage` scope.
+#[derive(Debug, Clone, Copy)]
+pub struct BillingManage;
+
+impl RequiredScope for BillingManage {
+    const SCOPE: Option<&'static str> = Some("billing:manage");
 }
 
 /// Marker type requiring the `keys:manage` scope.
@@ -4345,7 +4354,8 @@ mod tests {
         .await;
         assert_eq!(st, 201, "{raw}");
 
-        // 5. Billing routes enforce ScopedCaller<BillingRead>.
+        // 5. Read-only billing routes enforce ScopedCaller<BillingRead>, and mutating
+        // billing routes enforce ScopedCaller<BillingManage>.
         let checkout_body = serde_json::to_vec(&json!({
             "plan_tier": "pro",
             "success_url": "https://intra.arkhe.example/ok",
@@ -4391,7 +4401,8 @@ mod tests {
             );
         }
 
-        // Billing key with billing:read passes the extractor on /v1/billing/portal -> 200 OK.
+        // Billing key with billing:read passes the extractor on /v1/billing/portal -> 200 OK,
+        // but is rejected with 403 INSUFFICIENT_SCOPE on mutating checkout/portal endpoints.
         let (st, raw) = raw_http_request(
             addr,
             "GET",
@@ -4401,6 +4412,424 @@ mod tests {
         )
         .await;
         assert_eq!(st, 200, "{raw}");
+
+        for (method, path, body) in [
+            (
+                "POST",
+                "/v1/billing/checkout-sessions",
+                checkout_body.as_slice(),
+            ),
+            (
+                "POST",
+                "/v1/billing/portal-sessions",
+                portal_body.as_slice(),
+            ),
+        ] {
+            let (st, raw) = raw_http_request(
+                addr,
+                method,
+                path,
+                &[
+                    ("Authorization", &billing_bearer),
+                    ("traceparent", incoming_tp),
+                ],
+                body,
+            )
+            .await;
+            assert_eq!(st, 403, "{method} {path}: {raw}");
+            assert!(raw.contains("INSUFFICIENT_SCOPE"), "{method} {path}: {raw}");
+            assert!(
+                raw.to_ascii_lowercase().contains("traceparent:"),
+                "{method} {path} missing traceparent: {raw}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mutating_billing_endpoints_enforce_billing_manage_scope_and_operator_oidc() {
+        struct MockStripeClient;
+        impl billing_api::StripeApiClient for MockStripeClient {
+            fn create_customer<'a>(
+                &'a self,
+                tenant_id: &'a str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = anyhow::Result<billing_api::StripeCustomer>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                let id = format!("cus_{tenant_id}");
+                Box::pin(async move { Ok(billing_api::StripeCustomer { id }) })
+            }
+
+            fn create_checkout_session<'a>(
+                &'a self,
+                params: billing_api::CreateCheckoutParams,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = anyhow::Result<billing_api::StripeCheckoutSession>,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                Box::pin(async move {
+                    Ok(billing_api::StripeCheckoutSession {
+                        id: format!("cs_{}_{}", params.tenant_id, params.plan_tier),
+                        url: format!(
+                            "https://checkout.stripe.com/c/pay/{}_{}",
+                            params.tenant_id, params.plan_tier
+                        ),
+                    })
+                })
+            }
+
+            fn create_portal_session<'a>(
+                &'a self,
+                customer_id: &'a str,
+                _return_url: &'a str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = anyhow::Result<billing_api::StripePortalSession>,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                let id = format!("bps_{customer_id}");
+                let url = format!("https://billing.stripe.com/p/session/{customer_id}");
+                Box::pin(async move { Ok(billing_api::StripePortalSession { id, url }) })
+            }
+
+            fn send_meter_event<'a>(
+                &'a self,
+                payload: &'a arkhe_platform::StripeUsagePayload,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<String, billing_api::StripeApiError>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                let id = format!("mtr_{}", payload.identifier);
+                Box::pin(async move { Ok(id) })
+            }
+        }
+
+        let idp_seed = [0x61u8; 32];
+        let idp_sk = ed25519_dalek::SigningKey::from_bytes(&idp_seed);
+        let idp_pk_hex = hex::encode(idp_sk.verifying_key().to_bytes());
+        let oidc = arkhe_platform::OidcConfig {
+            schema: arkhe_platform::OIDC_CONFIG_SCHEMA.into(),
+            issuer: "https://idp.arkhe.example".into(),
+            audience: "arkhe-provenance-mcp".into(),
+            jwks: vec![arkhe_platform::JwkEd25519 {
+                kid: "idp-billing-manage".into(),
+                public_key_hex: idp_pk_hex,
+                active: true,
+            }],
+            clock_skew_seconds: 60,
+        };
+
+        let kms_seed = [0x62u8; 32];
+        let kms_sk = ed25519_dalek::SigningKey::from_bytes(&kms_seed);
+        let kms_pk_hex = hex::encode(kms_sk.verifying_key().to_bytes());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let keyring = arkhe_platform::KmsKeyRing {
+            schema: arkhe_platform::KMS_KEYRING_SCHEMA.into(),
+            custody_scope: "operator-auth-only".into(),
+            keys: vec![arkhe_platform::KmsKeyVersion {
+                kid: "kms-billing-manage".into(),
+                kms_key_arn: "arn:aws:kms:us-east-1:111122223333:key/billing-manage-1".into(),
+                public_key_hex: kms_pk_hex,
+                status: arkhe_platform::KmsKeyStatus::Active,
+                created_at: now - 60,
+                rotates_at: now + 43_200,
+                expires_at: now + 86_400,
+            }],
+        };
+
+        let api_keys = Arc::new(api_keys::ApiKeyStore::new());
+        let billing_read_key = api_keys
+            .create(
+                None,
+                "tenant-billing",
+                "seat-billing",
+                &api_keys::CreateApiKeyRequest {
+                    name: "billing-read-only".into(),
+                    seat: Some("seat-billing".into()),
+                    scopes: Some(vec!["billing:read".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: None,
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        let billing_manage_key = api_keys
+            .create(
+                None,
+                "tenant-billing",
+                "seat-billing",
+                &api_keys::CreateApiKeyRequest {
+                    name: "billing-manage".into(),
+                    seat: Some("seat-billing".into()),
+                    scopes: Some(vec!["billing:manage".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: None,
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        let keys_and_billing_read_key = api_keys
+            .create(
+                None,
+                "tenant-billing",
+                "seat-billing",
+                &api_keys::CreateApiKeyRequest {
+                    name: "keys-and-billing-read".into(),
+                    seat: Some("seat-billing".into()),
+                    scopes: Some(vec!["keys:manage".into(), "billing:read".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: None,
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let checkout_cfg = arkhe_platform::StripeCheckoutConfig {
+            secret_key: "sk_test_mock_only".into(),
+            api_base_url: "https://api.stripe.com".into(),
+            starter_price_id: "price_starter".into(),
+            pro_price_id: "price_pro".into(),
+            enterprise_price_id: "price_enterprise".into(),
+            allowed_redirect_origins: vec!["https://intra.arkhe.example".into()],
+        };
+        let state = AppState {
+            cloud: CloudState {
+                oidc: Some(oidc.clone()),
+                kms_keyring: Some(keyring),
+                caller_token_signing_seed: Some(OperatorSigningSeed::from_bytes(kms_seed)),
+                api_keys: Arc::clone(&api_keys),
+                billing_ledger: Some(Arc::new(arkhe_platform::BillingLedger::new())),
+                stripe_billing: Some(arkhe_platform::StripeBillingConfig {
+                    stripe_account_id: "acct_billing_manage".into(),
+                    meter_event_name: "arkhe_verify".into(),
+                    webhook_secret: "whsec_billing_manage".into(),
+                    currency: "brl".into(),
+                    unit_price_minor: 100,
+                    webhook_tolerance_seconds: 300,
+                    payment_links: BTreeMap::new(),
+                    customer_portal_url: Some("https://billing.stripe.com/p/static".into()),
+                }),
+                stripe_checkout: Some(checkout_cfg),
+                stripe_client: Some(Arc::new(MockStripeClient)),
+                metrics: Arc::new(MetricsRegistry::default()),
+                ..CloudState::default()
+            },
+            ..AppState::default()
+        };
+
+        let alerts_router = Router::new()
+            .route(
+                "/v1/billing/alerts",
+                get(billing_api::billing_get_alerts_http).put(billing_api::billing_put_alerts_http),
+            )
+            .layer(axum::middleware::from_fn(cloud::http_trace_middleware))
+            .with_state(state.clone());
+        let app = router_with(state).merge(alerts_router);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let billing_read_key_bearer = format!("Bearer {}", billing_read_key.secret);
+        let billing_manage_key_bearer = format!("Bearer {}", billing_manage_key.secret);
+        let keys_and_billing_read_bearer = format!("Bearer {}", keys_and_billing_read_key.secret);
+
+        let billing_read_token = arkhe_platform::sign_caller_token_with_scopes(
+            "seat-billing",
+            "svc-billing-read",
+            now - 10,
+            now + 600,
+            "nonce-billing-read-only",
+            &["billing:read".to_string()],
+            kms_seed,
+        )
+        .unwrap();
+        let billing_read_token_bearer = format!(
+            "Bearer {}",
+            arkhe_platform::encode_caller_token_bearer(&billing_read_token).unwrap()
+        );
+
+        let member_claims = arkhe_platform::OidcClaims {
+            iss: oidc.issuer.clone(),
+            aud: oidc.audience.clone(),
+            sub: "user-member".into(),
+            jti: "jti-member-1".into(),
+            iat: now - 10,
+            nbf: Some(now - 10),
+            exp: now + 600,
+            tenant: "tenant-billing".into(),
+            seat: "seat-billing".into(),
+            roles: vec!["member".into()],
+        };
+        let member_jwt_bearer = format!(
+            "Bearer {}",
+            arkhe_platform::sign_oidc_jwt("idp-billing-manage", &member_claims, idp_seed).unwrap()
+        );
+
+        let owner_claims = arkhe_platform::OidcClaims {
+            sub: "user-owner".into(),
+            jti: "jti-owner-1".into(),
+            roles: vec!["owner".into()],
+            ..member_claims.clone()
+        };
+        let owner_jwt_bearer = format!(
+            "Bearer {}",
+            arkhe_platform::sign_oidc_jwt("idp-billing-manage", &owner_claims, idp_seed).unwrap()
+        );
+
+        let incoming_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let checkout_body = serde_json::to_vec(&json!({
+            "plan_tier": "pro",
+            "success_url": "https://intra.arkhe.example/ok",
+            "cancel_url": "https://intra.arkhe.example/cancel"
+        }))
+        .unwrap();
+        let portal_body = serde_json::to_vec(&json!({
+            "return_url": "https://intra.arkhe.example/billing"
+        }))
+        .unwrap();
+        let alerts_body = serde_json::to_vec(&json!({
+            "thresholds": [
+                {
+                    "threshold_percent": 80,
+                    "enabled": true,
+                    "channel": "email",
+                    "destination": "financeiro@arkhe.example"
+                }
+            ]
+        }))
+        .unwrap();
+
+        // 1. Read-only billing:read API key, billing:read CallerToken, and non-operator
+        // OIDC JWT (`roles: ["member"]`) are rejected with HTTP 403 INSUFFICIENT_SCOPE
+        // on all three mutating billing endpoints.
+        for (label, cred) in [
+            ("billing:read API key", &billing_read_key_bearer),
+            ("billing:read CallerToken", &billing_read_token_bearer),
+            ("member OIDC JWT", &member_jwt_bearer),
+        ] {
+            for (method, path, body) in [
+                (
+                    "POST",
+                    "/v1/billing/checkout-sessions",
+                    checkout_body.as_slice(),
+                ),
+                (
+                    "POST",
+                    "/v1/billing/portal-sessions",
+                    portal_body.as_slice(),
+                ),
+                ("PUT", "/v1/billing/alerts", alerts_body.as_slice()),
+            ] {
+                let (st, raw) = raw_http_request(
+                    addr,
+                    method,
+                    path,
+                    &[("Authorization", cred), ("traceparent", incoming_tp)],
+                    body,
+                )
+                .await;
+                assert_eq!(st, 403, "{label} on {method} {path}: {raw}");
+                assert!(
+                    raw.contains("INSUFFICIENT_SCOPE"),
+                    "{label} on {method} {path}: {raw}"
+                );
+                assert!(
+                    raw.to_ascii_lowercase().contains("traceparent:"),
+                    "{label} on {method} {path} missing traceparent: {raw}"
+                );
+            }
+
+            // Read-only billing routes remain accessible for all three credentials.
+            for path in ["/v1/billing/portal", "/v1/billing/alerts"] {
+                let (st, raw) =
+                    raw_http_request(addr, "GET", path, &[("Authorization", cred)], b"").await;
+                assert_eq!(st, 200, "{label} on GET {path}: {raw}");
+            }
+        }
+
+        // 2. Scope attenuation: keys:manage + billing:read API key cannot mint a
+        // billing:manage API key without already holding billing:manage.
+        let mint_manage_body = serde_json::to_vec(&json!({
+            "name": "escalated-billing-manage",
+            "seat": "seat-billing",
+            "scopes": ["billing:manage"]
+        }))
+        .unwrap();
+        let (st, raw) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/auth/keys",
+            &[
+                ("Authorization", &keys_and_billing_read_bearer),
+                ("traceparent", incoming_tp),
+            ],
+            &mint_manage_body,
+        )
+        .await;
+        assert_eq!(st, 403, "scope attenuation failed: {raw}");
+        assert!(raw.contains("INSUFFICIENT_SCOPE"), "{raw}");
+
+        // 3. Owner OIDC JWT and billing:manage API key succeed on all three mutating
+        // billing endpoints (checkout creates the billing account, then portal & alerts succeed).
+        for (label, cred) in [
+            ("owner OIDC JWT", &owner_jwt_bearer),
+            ("billing:manage API key", &billing_manage_key_bearer),
+        ] {
+            let (st, raw) = raw_http_request(
+                addr,
+                "POST",
+                "/v1/billing/checkout-sessions",
+                &[("Authorization", cred)],
+                &checkout_body,
+            )
+            .await;
+            assert_eq!(st, 200, "{label} checkout failed: {raw}");
+            assert!(raw.contains("checkout.stripe.com"), "{label}: {raw}");
+
+            let (st, raw) = raw_http_request(
+                addr,
+                "POST",
+                "/v1/billing/portal-sessions",
+                &[("Authorization", cred)],
+                &portal_body,
+            )
+            .await;
+            assert_eq!(st, 200, "{label} portal session failed: {raw}");
+            assert!(raw.contains("billing.stripe.com"), "{label}: {raw}");
+
+            let (st, raw) = raw_http_request(
+                addr,
+                "PUT",
+                "/v1/billing/alerts",
+                &[("Authorization", cred)],
+                &alerts_body,
+            )
+            .await;
+            assert_eq!(st, 200, "{label} put alerts failed: {raw}");
+            assert!(raw.contains("financeiro@arkhe.example"), "{label}: {raw}");
+        }
     }
 
     #[tokio::test]
@@ -4755,7 +5184,7 @@ mod tests {
                     "{label} {method} {path}: {raw}"
                 );
                 assert!(
-                    raw.contains("interactive operator OIDC session"),
+                    raw.contains("missing required scope 'billing:manage'"),
                     "{label} {method} {path}: {raw}"
                 );
                 assert!(
@@ -4780,7 +5209,10 @@ mod tests {
         .await;
         assert_eq!(st_pt, 403, "{raw_pt}");
         assert!(raw_pt.contains("INSUFFICIENT_SCOPE"), "{raw_pt}");
-        assert!(raw_pt.contains("OIDC interativa de operador"), "{raw_pt}");
+        assert!(
+            raw_pt.contains("escopo obrigatório 'billing:manage'"),
+            "{raw_pt}"
+        );
         assert!(
             raw_pt.to_ascii_lowercase().contains("traceparent:"),
             "{raw_pt}"
@@ -4838,6 +5270,156 @@ mod tests {
             )
             .await;
             assert_eq!(st, 200, "GET {path}: {raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn api_key_http_requests_coalesce_last_used_and_defer_until_flush() {
+        let api_keys = Arc::new(ApiKeyStore::new());
+        let manage_key = api_keys
+            .create(
+                None,
+                "tenant-async-lu",
+                "seat-1",
+                &api_keys::CreateApiKeyRequest {
+                    name: "async-last-used-manager".into(),
+                    seat: Some("seat-1".into()),
+                    scopes: Some(vec!["keys:manage".into(), "verify:read".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: None,
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        let revoked_key = api_keys
+            .create(
+                None,
+                "tenant-async-lu",
+                "seat-1",
+                &api_keys::CreateApiKeyRequest {
+                    name: "revoked-key".into(),
+                    seat: Some("seat-1".into()),
+                    scopes: Some(vec!["keys:manage".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: None,
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        api_keys
+            .revoke(None, "tenant-async-lu", &revoked_key.key.id)
+            .await
+            .unwrap();
+
+        let state = AppState {
+            pool: None,
+            platform: None,
+            caller_auth: None,
+            tenant_rosters: None,
+            wormgraph: Arc::new(WormGraph::new()),
+            cloud: CloudState {
+                api_keys: Arc::clone(&api_keys),
+                ..CloudState::default()
+            },
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router_with(state)).await.unwrap();
+        });
+
+        let bearer = format!("Bearer {}", manage_key.secret);
+
+        // Send multiple authenticated HTTP requests before any flush occurs.
+        let mut last_body = String::new();
+        for _ in 0..3 {
+            let (st, raw) = raw_http_request(
+                addr,
+                "GET",
+                "/v1/auth/keys",
+                &[
+                    ("Authorization", &bearer),
+                    ("x-arkhe-tenant", "tenant-async-lu"),
+                ],
+                b"",
+            )
+            .await;
+            assert_eq!(st, 200, "{raw}");
+            last_body = raw;
+        }
+
+        // Regression check: last_used_at MUST remain null until flush_last_used runs.
+        // If synchronous per-request updates return, this assertion fails immediately.
+        let body_json: serde_json::Value =
+            serde_json::from_str(last_body.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let key_entry = body_json["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["id"] == manage_key.key.id)
+            .expect("manage_key present in list");
+        assert!(
+            key_entry["last_used_at"].is_null(),
+            "last_used_at must not be updated synchronously on HTTP auth hot path: {key_entry}"
+        );
+        assert_eq!(
+            api_keys.pending_last_used_len(),
+            1,
+            "multiple requests with the same key must coalesce into one pending entry"
+        );
+
+        // Flush coalesced updates and verify last_used_at is now visible via HTTP.
+        let flush_report = api_keys.flush_last_used(None).await;
+        assert_eq!(flush_report.flushed, 1);
+        assert_eq!(flush_report.tenants, 1);
+        assert_eq!(api_keys.pending_last_used_len(), 0);
+
+        let (st, raw) = raw_http_request(
+            addr,
+            "GET",
+            "/v1/auth/keys",
+            &[
+                ("Authorization", &bearer),
+                ("x-arkhe-tenant", "tenant-async-lu"),
+            ],
+            b"",
+        )
+        .await;
+        assert_eq!(st, 200, "{raw}");
+        let body_after: serde_json::Value =
+            serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let key_entry_after = body_after["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["id"] == manage_key.key.id)
+            .expect("manage_key present in list after flush");
+        assert!(
+            key_entry_after["last_used_at"].is_string(),
+            "last_used_at must be populated after flush: {key_entry_after}"
+        );
+
+        // Uniform HTTP 401 response preserved for revoked and unknown API keys.
+        for bad_bearer in [
+            format!("Bearer {}", revoked_key.secret),
+            "Bearer ark_test_000000000000000000000000000000000000000000000000".to_string(),
+        ] {
+            let (st, raw) = raw_http_request(
+                addr,
+                "GET",
+                "/v1/auth/keys",
+                &[
+                    ("Authorization", &bad_bearer),
+                    ("x-arkhe-tenant", "tenant-async-lu"),
+                ],
+                b"",
+            )
+            .await;
+            assert_eq!(st, 401, "{raw}");
+            assert!(raw.contains("CALLER_CREDENTIAL_INVALID"), "{raw}");
         }
     }
 

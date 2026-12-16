@@ -507,7 +507,7 @@ contract MetacognitiveGateTest {
     }
 
     /// 7. Seam test: MetacognitiveGate acoplado ao SolidityL2NormVerifier de produção aprova vetor int64 válido
-    ///    e rejeita compromisso keccak256 adulterado ou delta L2 falsificado.
+    ///    e rejeita compromisso keccak256 adulterado, delta L2 falsificado ou buffer malformado.
     function test_seam_metacognitive_gate_with_solidity_l2_norm_verifier() public {
         SolidityL2NormVerifier prodL2 = new SolidityL2NormVerifier();
         ModelRegistry prodRegistry = new ModelRegistry();
@@ -566,7 +566,40 @@ contract MetacognitiveGateTest {
         assert(!dBad.approved);
         assert(dBad.status == ReasonCodes.REJECTED_FALSIFIED_METRICS);
 
-        // 2. Proposta válida com norma L2 3-4-5 = 5_000_000 e mandato dual-DAO é aprovada.
+        // 2. Proposta com deltaNorm falsificado (4_999_998 vs 5_000_000 real) -> REJECTED_FALSIFIED_METRICS.
+        MetacognitiveGate.Proposal memory falsifiedProp = badHashProp;
+        falsifiedProp.proposalId = keccak256("seam-falsified-delta");
+        falsifiedProp.modelHashAfter = hashAfter;
+        falsifiedProp.deltaNorm = 4_999_998;
+        falsifiedProp.recomputedDeltaNorm = 4_999_998;
+        bytes32 falsifiedDigest = prodGate.computeProposalDigest(falsifiedProp);
+        bytes memory falsifiedSig = abi.encodePacked(
+            keccak256(abi.encodePacked("R", falsifiedDigest, TRAINER_PUBKEY)),
+            keccak256(abi.encodePacked("S", falsifiedDigest, TRAINER_PUBKEY))
+        );
+        ed25519Verifier.registerValidSignature(falsifiedDigest, falsifiedSig, TRAINER_PUBKEY);
+        MetacognitiveGate.GateDecision memory dFalsified =
+            prodGate.evaluateAndRegister(falsifiedProp, falsifiedSig, TRAINER_PUBKEY);
+        assert(!dFalsified.approved);
+        assert(dFalsified.status == ReasonCodes.REJECTED_FALSIFIED_METRICS);
+
+        // 3. Buffer malformado (não múltiplo de 8 bytes) -> REJECTED_FALSIFIED_METRICS.
+        MetacognitiveGate.Proposal memory malformedProp = badHashProp;
+        malformedProp.proposalId = keccak256("seam-malformed-bytes");
+        malformedProp.weightsAfterPacked = hex"0102030405";
+        malformedProp.modelHashAfter = keccak256(hex"0102030405");
+        bytes32 malformedDigest = prodGate.computeProposalDigest(malformedProp);
+        bytes memory malformedSig = abi.encodePacked(
+            keccak256(abi.encodePacked("R", malformedDigest, TRAINER_PUBKEY)),
+            keccak256(abi.encodePacked("S", malformedDigest, TRAINER_PUBKEY))
+        );
+        ed25519Verifier.registerValidSignature(malformedDigest, malformedSig, TRAINER_PUBKEY);
+        MetacognitiveGate.GateDecision memory dMalformed =
+            prodGate.evaluateAndRegister(malformedProp, malformedSig, TRAINER_PUBKEY);
+        assert(!dMalformed.approved);
+        assert(dMalformed.status == ReasonCodes.REJECTED_FALSIFIED_METRICS);
+
+        // 4. Proposta válida com norma L2 3-4-5 = 5_000_000 e mandato dual-DAO é aprovada.
         MetacognitiveGate.Proposal memory okProp = MetacognitiveGate.Proposal({
             proposalId: keccak256("seam-valid"),
             newModelId: MODEL_V1_ID,

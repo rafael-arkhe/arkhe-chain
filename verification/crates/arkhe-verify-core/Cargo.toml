@@ -9,7 +9,7 @@ arkhe-core = { path = "../../../kernel/arkhe-core", optional = true }
 arkhe-mmr = { workspace = true, optional = true }
 arkhe-spdx-eval = { path = "../arkhe-spdx-eval", optional = true }
 arkhe-tee = { workspace = true, optional = true }
-arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "934f8e423171fa5f884268a0bfdeed3be430bcae", features = ["ml-dsa-65"], optional = true }
+arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "598d2d0e07026c1dd8366a9ded7a108b904367fb", features = ["ml-dsa-65"], optional = true }
 blake3 = { workspace = true, optional = true }
 const-oid = { version = "0.9.6", optional = true }
 dcap-qvl = { version = "0.6.6", optional = true }
