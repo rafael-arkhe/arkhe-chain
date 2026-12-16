@@ -11,9 +11,9 @@
       "file_sha256": "45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1"
     },
     "AgiN1GateFacade": {
-      "abi_sha256": "895e4b3e10bb1c1733ab5c62b32e455506484d49488c06edb289b7ebc7ade29b",
+      "abi_sha256": "34d27789f095290c1944cddc9e9457acc53fff4c47f5eac6d8ee90d51143d9b6",
       "file": "AgiN1GateFacade.json",
-      "file_sha256": "5f123ba80f16c53594d0f92f5f097b517393cd0f38f39ac496f3ce354cd3f5c4"
+      "file_sha256": "297f369f9f32179a9eb2b9cd8c3507f6d64f912c2fe735869529b97b133268b1"
     },
     "Bls12381VerifierAdapter": {
       "abi_sha256": "9d5be33cd6c18677efe59591800a93ae3bbbedfcdb000b4287acdd0e59f0d8d4",
@@ -36,9 +36,9 @@
       "file_sha256": "2b29d8a5ed08443588f0c593404f3419fe094a329e1ca6167b91f164a4a62ec9"
     },
     "ModelRegistry": {
-      "abi_sha256": "8933df624925d737fcd2f19793d5b281a436a421e46f40654cc1ef67c95b996c",
+      "abi_sha256": "25c91be58440947d9924bd1fe260321a695960e325bd0446aae0524a578521e5",
       "file": "ModelRegistry.json",
-      "file_sha256": "65b448961665723368c50a3db1a7a2c36ed3592ee830f507c6f1d31567910b36"
+      "file_sha256": "de6e103c0aa46696dcc5694b90d9f3d35b98aa2319dded4831b9d742201ebe7a"
     },
     "PqStarkVerifierAdapter": {
       "abi_sha256": "db827f5b84f3158cf2f6532fa332d178157c2f551e079bcfba742d97ea0a58ea",
@@ -61,9 +61,9 @@
       "file_sha256": "7ad077b1602b66cce581c2d4c611af22993cd967259b69aa7466207f21503a7f"
     },
     "WavsSgxTeeVerifier": {
-      "abi_sha256": "f70106a69768726541028eef68a3264c03951a3ef2a9b3cd411723a3bfa47084",
+      "abi_sha256": "6f270cde316d3c48bade5c365f2ed538d9a9c6b73fe1e14b21126e453fc4cb92",
       "file": "WavsSgxTeeVerifier.json",
-      "file_sha256": "4331501632b4f75ee08ba4372a08de9e78941b03e454d4b5c571d743e334345f"
+      "file_sha256": "96d5c878dca91e904daa2ce5ae77188aa61a62d8077046c7a85c2d3cadf26bb4"
     }
   },
   "evm_version": "cancun",

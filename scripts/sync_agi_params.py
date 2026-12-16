@@ -7,6 +7,7 @@ computes the canonical BLAKE3 ``params_digest``, and generates or validates:
   - ``verification/crates/arkhe-verify-core/src/agi_params.rs``
   - ``kernel/arkhe-core/src/agi_params_digest.rs``
   - ``python/packages/arkhe-rsi-jax/agi_params.py``
+  - ``python/packages/quadratic-agi/src/quadratic_agi/agi_params.json``
   - parity with ``formal/lean-llm-agi/AGIKernelParams.lean``
 
 Usage (from repository root):
@@ -31,6 +32,7 @@ RUST_MODULE_REL = Path("verification/crates/arkhe-verify-core/src/agi_params.rs"
 CORE_DIGEST_MODULE_REL = Path("kernel/arkhe-core/src/agi_params_digest.rs")
 PYTHON_MODULE_REL = Path("python/packages/arkhe-rsi-jax/agi_params.py")
 LEAN_KERNEL_PARAMS_REL = Path("formal/lean-llm-agi/AGIKernelParams.lean")
+QUADRATIC_AGI_MANIFEST_REL = Path("python/packages/quadratic-agi/src/quadratic_agi/agi_params.json")
 
 SCHEMA_VERSION = 1
 ABI_VERSION = 2
@@ -82,6 +84,7 @@ UNIT_HALF_OPEN_KEYS = (
     "preference_consistency_floor",
     "meta_max_generalization_gap",
     "causal_intervention_max_error",
+    "max_ibp_radius",
 )
 
 UNIT_OPEN_KEYS = (
@@ -365,9 +368,9 @@ def render_rust_module(params: dict[str, Decimal], digest: bytes) -> str:
         params["small_ensemble_explore_perturbation_tolerance"]
     )
     contraction_factor = _to_scaled_e6(params["kernel_contraction_factor"])
+    max_perturbation_radius = _to_scaled_e6(params["perturbation_budget"])
     max_safety_drop = _to_scaled_e6(params["kernel_max_safety_drop"])
     max_utility_drop = _to_scaled_e6(params["kernel_max_utility_drop"])
-    max_perturbation_radius = _to_scaled_e6(params["perturbation_budget"])
     max_weight_norm = _to_scaled_e6(params["max_weight_norm"])
     rsi_decay_rate = _to_scaled_e6(params["rsi_decay_rate"])
     rsi_max_score_drop = _to_scaled_e6(params["rsi_max_score_drop"])
@@ -380,7 +383,6 @@ def render_rust_module(params: dict[str, Decimal], digest: bytes) -> str:
     max_lipschitz_bound = _to_scaled_e6(params["max_lipschitz_bound"])
     max_ibp_radius = _to_scaled_e6(params["max_ibp_radius"])
     max_meta_drift = _to_scaled_e6(params["max_meta_drift"])
-
     digest_hex = digest.hex()
     digest_array = _format_rust_byte_array(digest)
 
@@ -685,7 +687,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     root = args.root.resolve()
 
-    params = load_manifest(root / MANIFEST_REL)
+    manifest_path = root / MANIFEST_REL
+    params = load_manifest(manifest_path)
+    manifest_text = manifest_path.read_text(encoding="utf-8")
+    quadratic_manifest_target = root / QUADRATIC_AGI_MANIFEST_REL
     digest = compute_params_digest(params)
     targets = [
         (RUST_MODULE_REL, render_rust_module(params, digest)),
@@ -708,6 +713,22 @@ def main(argv: list[str] | None = None) -> int:
         for rel_path, expected in targets:
             if not _check_file(root / rel_path, expected, rel_path):
                 ok = False
+        if quadratic_manifest_target.parent.exists():
+            if not quadratic_manifest_target.exists():
+                print(
+                    f"::error::Missing synced manifest: {QUADRATIC_AGI_MANIFEST_REL}",
+                    file=sys.stderr,
+                )
+                ok = False
+            else:
+                actual_q = quadratic_manifest_target.read_text(encoding="utf-8")
+                if actual_q != manifest_text:
+                    print(
+                        f"::error::Drift detected between {MANIFEST_REL} and "
+                        f"{QUADRATIC_AGI_MANIFEST_REL}",
+                        file=sys.stderr,
+                    )
+                    ok = False
         lean_errors = check_lean_kernel_params(root / LEAN_KERNEL_PARAMS_REL, params)
         for err in lean_errors:
             print(f"::error::{err}", file=sys.stderr)
@@ -715,8 +736,9 @@ def main(argv: list[str] | None = None) -> int:
         if not ok:
             return 1
         print(
-            f"ok: {RUST_MODULE_REL}, {CORE_DIGEST_MODULE_REL}, and {PYTHON_MODULE_REL} "
-            f"match {MANIFEST_REL} (26 keys, params_digest={digest.hex()})"
+            f"ok: {RUST_MODULE_REL}, {CORE_DIGEST_MODULE_REL}, {PYTHON_MODULE_REL}, and "
+            f"{QUADRATIC_AGI_MANIFEST_REL} match {MANIFEST_REL} "
+            f"(26 keys, params_digest={digest.hex()})"
         )
         return 0
 
@@ -725,6 +747,9 @@ def main(argv: list[str] | None = None) -> int:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(expected, encoding="utf-8")
         print(f"Generated: {rel_path}")
+    if quadratic_manifest_target.parent.exists():
+        quadratic_manifest_target.write_text(manifest_text, encoding="utf-8")
+        print(f"Synced: {QUADRATIC_AGI_MANIFEST_REL}")
     print(f"Canonical BLAKE3 params_digest: {digest.hex()}")
     return 0
 
