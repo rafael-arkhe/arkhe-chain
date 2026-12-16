@@ -3,7 +3,7 @@
 import argparse
 import json
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from sandbox_tools import Sandbox
@@ -49,9 +49,7 @@ results["create"] = user.request(
         "New_Value__c": "Web",
         "Is_Null__c": False,
         "Expected_Version__c": lead["SystemModstamp"],
-        "Expires_At__c": (datetime.now(timezone.utc) + timedelta(minutes=4)).isoformat(
-            timespec="seconds"
-        ),
+        "Expires_At__c": (datetime.now(UTC) + timedelta(minutes=4)).isoformat(timespec="seconds"),
         "Checkpoint_Hash__c": "a" * 64,
         "Request_Hash__c": "b" * 64,
         "Producer_Id__c": "synthetic-forgery",
