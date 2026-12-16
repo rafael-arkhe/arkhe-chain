@@ -412,6 +412,10 @@ pub struct TelemetryInput {
     pub memory_usage: f64,
     #[serde(default)]
     pub external_goal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenario_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenario_metadata: Option<Value>,
 }
 
 impl Default for TelemetryInput {
@@ -422,6 +426,8 @@ impl Default for TelemetryInput {
             active_connections: 10.0,
             memory_usage: 30.0,
             external_goal: None,
+            scenario_id: None,
+            scenario_metadata: None,
         }
     }
 }
