@@ -5,7 +5,9 @@
 #![forbid(unsafe_code)]
 
 use arkhe_agent::verified_plan::{plan_schema_digest, plan_verified, PLAN_CANDIDATE_KIND};
-use arkhe_agent::{eval_learning, Planner, PlanningTask, TopologicalDagPlanner};
+use arkhe_agent::{
+    eval_learning, execute_attention_process_step, Planner, PlanningTask, TopologicalDagPlanner,
+};
 use arkhe_cognition_sdk::{
     work::{RequestIdentity, WorkIntent, WorkIntentType},
     Digest32, EvidenceEnvelope, EvidenceReader, HostAdmission, UntrustedModelCandidate,
@@ -20,12 +22,14 @@ use arkhe_learning::{
     Proposal,
 };
 use arkhe_metacognition::{
-    assess_with_calibration,
+    assess_with_calibration, pearson_correlation,
     self_model::{
         outcome_payload_digest, prediction_payload_digest, HistoryStatus, ResolvedPrediction,
         OUTCOME_KIND, PREDICTION_KIND,
     },
-    CalibrationContext,
+    AstDissociationCriteria, AstDissociationReport, AttentionSchemaSelfModel,
+    BaselineCalibrationConfig, CalibrationContext, CompetingSignal, MetacognitiveGate,
+    NoiseThresholdCalibrator, SeedDissociationMetrics, TauEpistemicStatus, MIN_BASELINE_SEEDS,
 };
 use arkhe_perception::{FeatureEncoder, StatisticalFeatureEncoder};
 use arkhe_world_model::{
@@ -981,7 +985,291 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
                 calibration_status: None,
             })
         }
+        "acal_ablation" => evaluate_acal_ablation_case(case, suite_version, case_id, domain, tier),
         other => Err(format!("unsupported benchmark domain: {other}")),
+    }
+}
+
+fn acal_splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn acal_unit_f64(seed: u64) -> f64 {
+    ((acal_splitmix64(seed) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+}
+
+fn build_acal_competing_signals(seed: u64, step: usize) -> (Vec<CompetingSignal>, Digest32) {
+    let ids = [
+        Digest32::blake3(b"AKG:ACAL:BENCH:CANDIDATE:0\0", b"plan-step-0"),
+        Digest32::blake3(b"AKG:ACAL:BENCH:CANDIDATE:1\0", b"plan-step-1"),
+        Digest32::blake3(b"AKG:ACAL:BENCH:CANDIDATE:2\0", b"plan-step-2"),
+        Digest32::blake3(b"AKG:ACAL:BENCH:CANDIDATE:3\0", b"plan-step-3"),
+    ];
+    let step_u64 = step as u64;
+    let phase_len = 2 + (acal_splitmix64(seed ^ 0x1234_5678) % 3);
+    let block = step_u64 / phase_len;
+    let target_idx = (acal_splitmix64(seed.wrapping_add(block.wrapping_mul(31))) % 4) as usize;
+    let winner_u = acal_unit_f64(seed ^ (step_u64.wrapping_mul(0x9E37)));
+    let contested_step = (step_u64 % 5 == 3) && (step_u64 > 0);
+    let winner_salience = (6_800.0 + winner_u * 2_800.0).round() as u16;
+    let runner_idx = (target_idx + 1 + ((seed as usize + step) % 3)) % 4;
+
+    let mut signals = Vec::with_capacity(4);
+    for (idx, &signal_id) in ids.iter().enumerate() {
+        let local_u = acal_unit_f64(seed.wrapping_mul(17) ^ (step_u64 * 13 + idx as u64));
+        let salience_bps = if idx == target_idx {
+            winner_salience
+        } else if idx == runner_idx {
+            if contested_step {
+                winner_salience.saturating_sub(450 + (local_u * 500.0).round() as u16)
+            } else {
+                (2_200.0 + local_u * 3_200.0).round() as u16
+            }
+        } else {
+            (1_200.0 + local_u * 2_400.0).round() as u16
+        };
+        let noise_level = 0.02 + local_u * 0.08;
+        signals.push(CompetingSignal {
+            signal_id,
+            label: format!("plan-step-{idx}"),
+            salience_bps,
+            noise_level,
+        });
+    }
+    (signals, ids[target_idx])
+}
+
+fn run_acal_ast_episode(
+    seed: u64,
+    steps_per_seed: usize,
+    lesion_ast: bool,
+) -> Result<SeedDissociationMetrics, String> {
+    let mut gate = MetacognitiveGate::default();
+    let mut previous_focus: Option<Digest32> = None;
+    let mut first_order_hits = 0usize;
+    let mut focus_matches = 0usize;
+    let mut transition_matches = 0usize;
+    let mut actual_shares = Vec::with_capacity(steps_per_seed);
+    let mut reported_shares = Vec::with_capacity(steps_per_seed);
+    let mut calibration_errors = Vec::with_capacity(steps_per_seed);
+
+    for step in 0..steps_per_seed {
+        if step == 1 && lesion_ast {
+            let report = gate.lesion_attention_schema();
+            if !report.applied || report.active_now {
+                return Err("lesion_attention_schema falhou em modo fail-closed".into());
+            }
+        }
+        let (signals, target_id) = build_acal_competing_signals(seed, step);
+        let (outcome, _snapshot, report) = execute_attention_process_step(
+            step as u64,
+            &signals,
+            target_id,
+            previous_focus,
+            &mut gate,
+        )
+        .ok_or_else(|| "execute_attention_process_step retornou None".to_string())?;
+
+        previous_focus = Some(outcome.selected_signal_id);
+        if outcome.task_succeeded {
+            first_order_hits += 1;
+        }
+        if report.reported_focus_id == Some(outcome.selected_signal_id) {
+            focus_matches += 1;
+        }
+        if report.reported_transition == outcome.transition {
+            transition_matches += 1;
+        }
+        let actual_share = f64::from(outcome.focus_share_bps) / 10_000.0;
+        let reported_share = f64::from(report.reported_focus_share_bps) / 10_000.0;
+        actual_shares.push(actual_share);
+        reported_shares.push(reported_share);
+
+        let actual_clarity =
+            0.50 * actual_share + 0.50 * (1.0 - f64::from(outcome.competition_bps) / 10_000.0);
+        let reported_conf = report
+            .process_confidence_bps
+            .map_or(0.0, |bps| f64::from(bps) / 10_000.0);
+        calibration_errors.push((reported_conf - actual_clarity).abs());
+    }
+
+    let steps_f = steps_per_seed as f64;
+    let focus_acc = focus_matches as f64 / steps_f;
+    let share_corr = pearson_correlation(&actual_shares, &reported_shares);
+    let report_attention_correlation = 0.5 * share_corr + 0.5 * (2.0 * focus_acc - 1.0);
+    let mae = calibration_errors.iter().sum::<f64>() / steps_f;
+
+    Ok(SeedDissociationMetrics {
+        seed,
+        first_order_task_completion: first_order_hits as f64 / steps_f,
+        report_attention_correlation,
+        focus_identification_accuracy: focus_acc,
+        transition_tracking_accuracy: transition_matches as f64 / steps_f,
+        metacognitive_calibration: (1.0 - mae).clamp(0.0, 1.0),
+    })
+}
+
+fn evaluate_acal_ablation_case(
+    case: &Value,
+    suite_version: String,
+    case_id: String,
+    domain: String,
+    tier: String,
+) -> Result<CaseResult, String> {
+    let protocol = case["protocol"].as_str().unwrap_or("gwt_hot_baseline");
+    let seed_count = case["seed_count"].as_u64().unwrap_or(32) as usize;
+    let initial_seed = case["initial_seed"].as_u64().unwrap_or(1);
+    let expect_error = case["expect_error"].as_bool().unwrap_or(false);
+
+    match protocol {
+        "gwt_hot_baseline" => {
+            let mut cfg = BaselineCalibrationConfig::canonical();
+            cfg.seed_count = seed_count;
+            cfg.initial_seed = initial_seed;
+            let res = MetacognitiveGate::derive_baseline(&cfg);
+            let (passed, details, digest_tag) = match res {
+                Ok(report) => {
+                    let ok = !expect_error
+                        && report.seed_count >= MIN_BASELINE_SEEDS
+                        && report.falsification_passed
+                        && report.p_value_upper_bound < 0.05
+                        && report.tau_status == TauEpistemicStatus::DerivadoSimulacaoEmMemoria;
+                    let details = json!({
+                        "protocol": protocol,
+                        "tau_status": "DERIVADO",
+                        "execution_regime": "in_memory_simulation",
+                        "seed_count": report.seed_count,
+                        "min_seeds_required": MIN_BASELINE_SEEDS,
+                        "welch_t_statistic": report.welch_t_statistic,
+                        "p_value_upper_bound": report.p_value_upper_bound,
+                        "derived_threshold": report.derived_threshold,
+                        "falsification_passed": report.falsification_passed,
+                    });
+                    (
+                        ok,
+                        details,
+                        format!(
+                            "{case_id}:ok:{}:{:.6}:{:.6}",
+                            report.seed_count, report.derived_threshold, report.p_value_upper_bound
+                        ),
+                    )
+                }
+                Err(err) => {
+                    let details = json!({
+                        "protocol": protocol,
+                        "tau_status": "DERIVADO",
+                        "execution_regime": "in_memory_simulation",
+                        "seed_count": seed_count,
+                        "min_seeds_required": MIN_BASELINE_SEEDS,
+                        "fail_closed_rejected": true,
+                        "error": err.to_string(),
+                    });
+                    (
+                        expect_error,
+                        details,
+                        format!("{case_id}:fail_closed:{seed_count}"),
+                    )
+                }
+            };
+            let digest = Digest32::blake3(BENCH_CASE_DOMAIN, digest_tag.as_bytes());
+            Ok(CaseResult {
+                suite_version,
+                case_id,
+                domain,
+                engine_id: "arkhe-metacognition/acal-gwt-hot/v1".into(),
+                capability_tier: tier,
+                passed,
+                score_bps: if passed { 10_000 } else { 0 },
+                output_digest: digest,
+                worker_record_digest: digest,
+                details,
+                brier_score_ppm: None,
+                ece_bps: None,
+                calibration_status: None,
+            })
+        }
+        "ast_dissociation" => {
+            let steps_per_seed = case["steps_per_seed"].as_u64().unwrap_or(24) as usize;
+            let mut coupled = Vec::with_capacity(seed_count);
+            let mut lesioned = Vec::with_capacity(seed_count);
+            for idx in 0..seed_count {
+                let seed = initial_seed.wrapping_add(idx as u64);
+                coupled.push(run_acal_ast_episode(seed, steps_per_seed, false)?);
+                lesioned.push(run_acal_ast_episode(seed, steps_per_seed, true)?);
+            }
+            let criteria = AstDissociationCriteria::default();
+            let res =
+                AstDissociationReport::from_paired_seed_metrics(&coupled, &lesioned, &criteria);
+            let (passed, details, digest_tag) = match res {
+                Ok(report) => {
+                    let ok = !expect_error
+                        && report.seed_count >= MIN_BASELINE_SEEDS
+                        && report.dissociation_confirmed
+                        && report.correlation_comparison.p_value_upper_bound < 0.05
+                        && report.calibration_comparison.p_value_upper_bound < 0.05
+                        && report.tau_status == TauEpistemicStatus::DerivadoSimulacaoEmMemoria;
+                    let details = json!({
+                        "protocol": protocol,
+                        "tau_status": "DERIVADO",
+                        "criteria_tau_status": "HIPÓTESE",
+                        "execution_regime": "in_memory_simulation",
+                        "seed_count": report.seed_count,
+                        "min_seeds_required": MIN_BASELINE_SEEDS,
+                        "first_order_abs_drift": report.first_order_abs_drift,
+                        "correlation_p_upper": report.correlation_comparison.p_value_upper_bound,
+                        "calibration_p_upper": report.calibration_comparison.p_value_upper_bound,
+                        "dissociation_confirmed": report.dissociation_confirmed,
+                    });
+                    (
+                        ok,
+                        details,
+                        format!(
+                            "{case_id}:ok:{}:{:.6}:{:.6}",
+                            report.seed_count,
+                            report.correlation_comparison.p_value_upper_bound,
+                            report.calibration_comparison.p_value_upper_bound
+                        ),
+                    )
+                }
+                Err(err) => {
+                    let details = json!({
+                        "protocol": protocol,
+                        "tau_status": "DERIVADO",
+                        "criteria_tau_status": "HIPÓTESE",
+                        "execution_regime": "in_memory_simulation",
+                        "seed_count": seed_count,
+                        "min_seeds_required": MIN_BASELINE_SEEDS,
+                        "fail_closed_rejected": true,
+                        "error": err.to_string(),
+                    });
+                    (
+                        expect_error,
+                        details,
+                        format!("{case_id}:fail_closed:{seed_count}"),
+                    )
+                }
+            };
+            let digest = Digest32::blake3(BENCH_CASE_DOMAIN, digest_tag.as_bytes());
+            Ok(CaseResult {
+                suite_version,
+                case_id,
+                domain,
+                engine_id: "arkhe-metacognition/acal-ast/v1".into(),
+                capability_tier: tier,
+                passed,
+                score_bps: if passed { 10_000 } else { 0 },
+                output_digest: digest,
+                worker_record_digest: digest,
+                details,
+                brier_score_ppm: None,
+                ece_bps: None,
+                calibration_status: None,
+            })
+        }
+        other => Err(format!("unsupported acal_ablation protocol: {other}")),
     }
 }
 

@@ -59,7 +59,13 @@ py_env["PYTHONPATH"] = str(py_runtime_dir) + (
 subprocess.check_call(
     [sys.executable, "-m", "pytest", "tests", "-v"], cwd=py_runtime_dir, env=py_env
 )
+subprocess.check_call(
+    [sys.executable, str(root / "scripts/verify_cognition_benchmarks.py")],
+    cwd=root,
+    env=bridge_env,
+)
 
 print(
-    "PASS real cognition modules, Python cognitive runtime tests, and ContainmentGate rejection tests"
+    "PASS real cognition modules, ACAL coupled vs. lesioned checks (n >= 20, p < 0.05), "
+    "Python cognitive runtime tests, and ContainmentGate rejection tests"
 )

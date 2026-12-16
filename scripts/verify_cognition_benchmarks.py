@@ -73,6 +73,10 @@ def verify_against_baseline(run_a: str, run_b: str, baseline: dict) -> list[str]
         )
 
     seen_ids = set()
+    valid_tau = {"CONFIRMADO", "REPORTADO", "DERIVADO", "HIPÓTESE", "NÃO ENCONTRADO"}
+    for forbidden_token in ("IIT Φ", "phenomenal consciousness", "moral status"):
+        if forbidden_token.lower() in run_a.lower():
+            errors.append(f"prohibited claim token found in benchmark output: {forbidden_token!r}")
     for case in cases:
         cid = case.get("case_id", "")
         if not cid or cid in seen_ids:
@@ -84,6 +88,15 @@ def verify_against_baseline(run_a: str, run_b: str, baseline: dict) -> list[str]
                 errors.append(f"case {cid}: invalid {field}: {val!r}")
         if not case.get("capability_tier"):
             errors.append(f"case {cid}: missing capability_tier")
+        if case.get("domain") == "acal_ablation":
+            details = case.get("details") or {}
+            tau = details.get("tau_status")
+            if tau not in valid_tau:
+                errors.append(f"case {cid}: missing or invalid tau_status: {tau!r}")
+            if details.get("execution_regime") == "in_memory_simulation" and tau != "DERIVADO":
+                errors.append(
+                    f"case {cid}: in_memory_simulation must be tagged DERIVADO, got {tau!r}"
+                )
 
     total_cases = int(summary.get("total_cases", 0))
     if total_cases != len(cases):
