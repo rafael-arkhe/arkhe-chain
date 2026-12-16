@@ -28,7 +28,12 @@ use tokio::task::JoinHandle;
 
 const DEFAULT_GRACE_SECONDS: i64 = 900;
 const MAX_GRACE_SECONDS: i64 = 86_400;
-const ALLOWED_SCOPES: &[&str] = &["verify:read", "billing:read", "keys:manage"];
+const ALLOWED_SCOPES: &[&str] = &[
+    "verify:read",
+    "billing:read",
+    "billing:manage",
+    "keys:manage",
+];
 
 /// Canal PostgreSQL `LISTEN/NOTIFY` usado para propagar invalidações de chaves de API entre pods.
 pub const API_KEY_INVALIDATION_CHANNEL: &str = "arkhe_api_key_invalidation";
