@@ -26,6 +26,7 @@ members = [
 
   # Governance & Policy
   "governance/arkhe-governance",
+  "governance/arkhe-rsi-verifier",
   "governance/arkhe-sdd-parser",
 
   # Work & Channels
@@ -199,6 +200,7 @@ arkhe-mobile-verify = { path = "p2p/crates/l3-evidence/arkhe-mobile-verify" }
 arkhe-openclaw = { path = "p2p/crates/l4-governance/arkhe-openclaw" }
 arkhe-governance-journal = { path = "p2p/crates/l4-governance/arkhe-governance-journal" }
 arkhe-ann-spec = { path = "p2p/crates/l4-governance/arkhe-ann-spec" }
+arkhe-rsi-verifier = { path = "governance/arkhe-rsi-verifier" }
 arkhe-tee = { path = "p2p/crates/common/arkhe-tee", default-features = false }
 arkhe-zkvm-prover = { path = "p2p/crates/common/arkhe-zkvm-prover", default-features = false }
 

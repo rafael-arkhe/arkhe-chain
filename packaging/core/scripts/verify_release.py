@@ -21,7 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -520,7 +520,7 @@ def export_gate0_report_and_m1_draft(
     if not re.fullmatch(r"[0-9a-f]{64}", norm_sha):
         raise RuntimeError(f"SHA-256 do arquivo .zip inválido: {archive_sha256!r}")
 
-    timestamp = executed_at_utc or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    timestamp = executed_at_utc or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     detected_os_arch = (
         os_arch or f"{platform.system()} {platform.release()} {platform.machine()}"
     ).strip()

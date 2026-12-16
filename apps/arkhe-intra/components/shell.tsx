@@ -18,7 +18,6 @@ import {
   Menu,
   X,
   KeyRound,
-  PanelsTopLeft,
   ReceiptText,
   Users,
 } from 'lucide-react';
@@ -27,7 +26,6 @@ import { api } from '@/lib/client';
 import { useUi } from '@/lib/ui-store';
 import type { User, Dashboard } from '@/lib/types';
 import { Badge, LiveStatus, Notice } from './ui';
-import { useAnnounce } from './providers';
 
 const sections = [
   {
@@ -47,9 +45,8 @@ const sections = [
   {
     label: 'Evolução',
     links: [
-      ['/desenvolvimento', 'Desenvolvimento Arkhe', Sparkles, false],
-      ['/bancada', 'Bancada Arkhe', PanelsTopLeft, true],
-      ['/avaliacoes', 'Avaliações de capacidade', Fingerprint, false],
+      ['/desenvolvimento', 'Desenvolvimento Arkhe', Sparkles, true],
+      ['/avaliacoes', 'Avaliações de capacidade', Fingerprint, true],
     ],
   },
 ] as const;
@@ -293,13 +290,16 @@ export function Shell({ children }: { children: React.ReactNode }) {
                   </Dialog.Close>
                 </div>
                 <nav aria-label="Navegação principal">
-                  {sections.map(section => (
-                    <div className="nav-group" key={section.label}>
-                      <p className="nav-section">{section.label}</p>
-                      <div className="nav-links">
-                        {section.links
-                          .filter(([, , , ownerOnly]) => !ownerOnly || user.data?.role === 'owner')
-                          .map(([href, label, Icon]) => {
+                  {sections.map(section => {
+                    const visibleLinks = section.links.filter(
+                      ([, , , ownerOnly]) => !ownerOnly || user.data?.role === 'owner',
+                    );
+                    if (visibleLinks.length === 0) return null;
+                    return (
+                      <div className="nav-group" key={section.label}>
+                        <p className="nav-section">{section.label}</p>
+                        <div className="nav-links">
+                          {visibleLinks.map(([href, label, Icon]) => {
                             const active =
                               href === '/' ? pathname === '/' : pathname.startsWith(href);
                             return (
@@ -316,9 +316,10 @@ export function Shell({ children }: { children: React.ReactNode }) {
                               </Link>
                             );
                           })}
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </nav>
                 <div className="sidebar-note">
                   <ShieldCheck size={25} />
@@ -335,13 +336,16 @@ export function Shell({ children }: { children: React.ReactNode }) {
           <aside id="primary-sidebar" className="sidebar" data-open={menuOpen}>
             <p className="eyebrow">ESPAÇO DE TRABALHO FIDUCIÁRIO</p>
             <nav aria-label="Navegação principal">
-              {sections.map(section => (
-                <div className="nav-group" key={section.label}>
-                  <p className="nav-section">{section.label}</p>
-                  <div className="nav-links">
-                    {section.links
-                      .filter(([, , , ownerOnly]) => !ownerOnly || user.data?.role === 'owner')
-                      .map(([href, label, Icon]) => {
+              {sections.map(section => {
+                const visibleLinks = section.links.filter(
+                  ([, , , ownerOnly]) => !ownerOnly || user.data?.role === 'owner',
+                );
+                if (visibleLinks.length === 0) return null;
+                return (
+                  <div className="nav-group" key={section.label}>
+                    <p className="nav-section">{section.label}</p>
+                    <div className="nav-links">
+                      {visibleLinks.map(([href, label, Icon]) => {
                         const active = href === '/' ? pathname === '/' : pathname.startsWith(href);
                         return (
                           <Link
@@ -357,9 +361,10 @@ export function Shell({ children }: { children: React.ReactNode }) {
                           </Link>
                         );
                       })}
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </nav>
             <div className="sidebar-note">
               <ShieldCheck size={25} />

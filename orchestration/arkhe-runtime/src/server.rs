@@ -438,8 +438,7 @@ impl LiveState {
 type ApiError = HttpApiError;
 
 fn authenticate(headers: &HeaderMap, state: &LiveState, locale: Locale) -> Result<(), ApiError> {
-    let expected = format!("Bearer {}", state.token);
-    if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(&expected) {
+    if !crate::http_auth::verify_bearer_token(headers, &state.token) {
         return Err(HttpApiError::new(
             StatusCode::UNAUTHORIZED,
             locale,
@@ -558,30 +557,6 @@ async fn retention(
         "external_archive_configured": false,
         "operational_retention_evidence": "NOT_MEASURED"
     })))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProposedWork {
-    pub intent: WorkIntent,
-    #[serde(default)]
-    pub worker_record: Option<WorkerExecutionRecord>,
-    #[serde(default)]
-    pub telemetry: Option<TelemetryInput>,
-    #[serde(default)]
-    pub telemetry_attestation: Option<SignedHostTelemetryBundle>,
-    #[serde(default)]
-    pub review_decision: Option<ReviewDecision>,
-    #[serde(default)]
-    pub human_review: Option<HumanReviewEvidence>,
-    #[serde(default)]
-    pub required_channels: Vec<String>,
-    #[serde(default)]
-    pub payload: Option<Value>,
-    #[serde(default)]
-    pub closed_mandate_hex: Option<String>,
-    #[serde(default)]
-    pub authenticated_nonce_hex: Option<String>,
 }
 
 fn to_bridge_telemetry(input: arkhe_runtime_client::TelemetryInput) -> TelemetryInput {
@@ -2673,5 +2648,65 @@ mod probe_tests {
                 serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
             assert_eq!(body["code"], "DISPATCH_UNAVAILABLE");
         }
+    }
+
+    #[tokio::test]
+    async fn authenticate_rejects_empty_whitespace_and_invalid_tokens() {
+        use axum::http::header::{HeaderValue, AUTHORIZATION};
+
+        let mut valid_headers = HeaderMap::new();
+        valid_headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer test-bearer-token"),
+        );
+        let state = build_test_live_state(None, None);
+        assert!(authenticate(&valid_headers, &state, Locale::PtBr).is_ok());
+
+        let mut invalid_headers = HeaderMap::new();
+        invalid_headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer wrong-token"),
+        );
+        let err = authenticate(&invalid_headers, &state, Locale::PtBr)
+            .expect_err("invalid bearer token must fail closed");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(err.code, "AUTH_REQUIRED");
+
+        for empty_token in ["", "   ", "\t\n"] {
+            let mut empty_state = build_test_live_state(None, None);
+            Arc::get_mut(&mut empty_state)
+                .expect("fresh Arc<LiveState> should be uniquely owned")
+                .token = empty_token.to_string();
+            let mut matching_empty_headers = HeaderMap::new();
+            if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {empty_token}")) {
+                matching_empty_headers.insert(AUTHORIZATION, hv);
+            }
+            let err = authenticate(&matching_empty_headers, &empty_state, Locale::PtBr)
+                .expect_err("empty or whitespace expected token must fail closed");
+            assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+            assert_eq!(err.code, "AUTH_REQUIRED");
+        }
+
+        // Router-level fail-closed check: empty configured token rejects `Authorization: Bearer `.
+        let mut empty_router_state = build_test_live_state(None, None);
+        Arc::get_mut(&mut empty_router_state)
+            .expect("fresh Arc<LiveState> should be uniquely owned")
+            .token = String::new();
+        let app = build_router(empty_router_state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/retention")
+                    .header("authorization", "Bearer ")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["code"], "AUTH_REQUIRED");
     }
 }
