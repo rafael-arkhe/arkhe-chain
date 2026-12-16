@@ -2,7 +2,7 @@
 pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
-import {ArkheValidityBridge} from "@root-contracts/ArkheValidityBridge.sol";
+import {ArkheValidityBridge, IProofSchemeVerifier} from "@root-contracts/ArkheValidityBridge.sol";
 import {Groth16Verifier} from "@root-contracts/Groth16Verifier.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
 import {IDcapQuoteVerifier} from "../src/IDcapQuoteVerifier.sol";
@@ -1087,5 +1087,272 @@ contract DualFactorBn254TeeTest is Test {
         assertFalse(revSkillRes.approved);
         assertEq(revSkillRes.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
         assertEq(gate.lastNonce(signerKey), 0);
+    }
+
+    function _makeCoAttestationV2ForVerifier(
+        WavsSgxTeeVerifier targetTee,
+        bytes32 proofSchemeId,
+        bytes32 actionDigest,
+        bytes32 proofDigest,
+        uint64 issuedAt,
+        bytes32 tcbStatusHash,
+        bytes memory rawDcapQuote
+    ) internal view returns (bytes memory) {
+        bytes32 reportDataDigest = targetTee.computeReportDataDigest(proofSchemeId, actionDigest, proofDigest);
+        bytes32 digest = keccak256(
+            abi.encode(
+                targetTee.TEE_CO_ATTESTATION_DOMAIN(),
+                block.chainid,
+                address(targetTee),
+                targetTee.measurementKey(PINNED_MR_ENCLAVE, PINNED_MR_SIGNER),
+                reportDataDigest,
+                issuedAt,
+                tcbStatusHash
+            )
+        );
+        (uint8 v1, bytes32 r1, bytes32 s1) = vm.sign(WAVS_PK_1, digest);
+        (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(WAVS_PK_2, digest);
+        bytes memory sigsPacked = abi.encodePacked(r1, s1, v1, r2, s2, v2);
+        return abi.encode(
+            PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, reportDataDigest, issuedAt, tcbStatusHash, sigsPacked, rawDcapQuote
+        );
+    }
+
+    struct SeamFixture {
+        WavsSgxTeeVerifier tee;
+        bytes32 signerKey;
+        uint64 nowTs;
+        bytes32 hvMsgHash;
+        bytes hvEnvelope;
+        bytes32[] hvInputs;
+        bytes hvSig;
+        ActionGate.ActionRequestV2 v2Req;
+        bytes32 v2MsgHash;
+        uint256 blockNum;
+        bytes32 stateRoot;
+        bytes32 bridgeDigest;
+        bytes brEnvelope;
+        bytes32[] brInputs;
+    }
+
+    function _setupDcapSeamFixture() internal returns (SeamFixture memory fx) {
+        Bn254Groth16Adapter bn254Adapter = new Bn254Groth16Adapter(address(zkVerifier));
+        ProofSchemeRouter router = new ProofSchemeRouter(address(this));
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(bn254Adapter));
+
+        registry.registerProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, true);
+        registry.setModelWithScheme(MODEL_ID_V2, address(mockModel), ReasonCodes.PROOF_SCHEME_BN254_GROTH16);
+
+        fx.tee = new WavsSgxTeeVerifier(address(this), 3600);
+        assertTrue(fx.tee.requireDcapQuote(), "WavsSgxTeeVerifier deve exigir DCAP por padrao");
+        vm.expectRevert(WavsSgxTeeVerifier.ZeroAddress.selector);
+        fx.tee.setDcapQuoteVerifier(address(0), true);
+
+        fx.tee.setQuorumThreshold(2);
+        fx.tee.setPinnedMeasurement(PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, true);
+        fx.tee.setWavsSigner(wavs1, true);
+        fx.tee.setWavsSigner(wavs2, true);
+
+        gate.setProofSchemeRouter(router);
+        gate.setTeeAttestationVerifier(fx.tee);
+
+        bridge.setProofSchemeRouter(IProofSchemeVerifier(address(router)));
+        bridge.setTeeVerifier(address(fx.tee));
+        bridge.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, ArkheValidityBridge.ProofSchemeStatus.ACTIVE, 0, true
+        );
+
+        bytes memory pubkey = abi.encodePacked(agentSigner);
+        fx.signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+        fx.nowTs = uint64(block.timestamp);
+
+        (fx.hvSig, fx.hvMsgHash) = _signAction(AGENT_PK, PROPOSAL_HASH, MODEL_ID_V2, 1, PROMPT);
+        (fx.hvEnvelope, fx.hvInputs) =
+            _makeBn254Envelope(uint256(fx.hvMsgHash) % BN254_R, uint256(MODEL_ID_V2) % BN254_R);
+
+        (fx.v2Req, fx.v2MsgHash) = _buildDualFactorRequestV2(
+            AGENT_PK,
+            PROPOSAL_HASH,
+            MODEL_ID_V2,
+            1,
+            PROMPT,
+            gate.CAP_PROOF_ENVELOPE(),
+            bytes32(0),
+            bytes32(0),
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16
+        );
+        (fx.v2Req.proofEnvelope, fx.v2Req.proofPublicInputs) =
+            _makeBn254Envelope(uint256(fx.v2MsgHash) % BN254_R, uint256(MODEL_ID_V2) % BN254_R);
+
+        fx.blockNum = 777;
+        fx.stateRoot = keccak256("state-root-dcap-seam-777");
+        fx.bridgeDigest = bridge.computeSettlementDigest(fx.blockNum, fx.stateRoot);
+        (fx.brEnvelope, fx.brInputs) = _makeBn254Envelope(uint256(fx.stateRoot) % BN254_R, fx.blockNum);
+    }
+
+    function _makeBn254Envelope(uint256 in0, uint256 in1)
+        internal
+        view
+        returns (bytes memory envelope, bytes32[] memory inputs)
+    {
+        (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) = _makeValidProof(in0, in1);
+        envelope = abi.encode(a, b, c);
+        inputs = new bytes32[](2);
+        inputs[0] = bytes32(in0);
+        inputs[1] = bytes32(in1);
+    }
+
+    function _buildHvRequest(SeamFixture memory fx, bytes memory teeAttestation)
+        internal
+        view
+        returns (ActionGate.HighValueActionRequest memory)
+    {
+        return ActionGate.HighValueActionRequest({
+            proposalHash: PROPOSAL_HASH,
+            modelId: MODEL_ID_V2,
+            nonce: 1,
+            prompt: PROMPT,
+            signature: fx.hvSig,
+            pubkey: abi.encodePacked(agentSigner),
+            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            proofSchemeId: ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            proofEnvelope: fx.hvEnvelope,
+            proofPublicInputs: fx.hvInputs,
+            teeAttestation: teeAttestation
+        });
+    }
+
+    function _assertAllThreeConsumersRejectTee(SeamFixture memory fx, bytes32 tcbStatusHash, bytes memory rawQuote)
+        internal
+    {
+        bytes memory hvTee = _makeCoAttestationV2ForVerifier(
+            fx.tee,
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            fx.hvMsgHash,
+            keccak256(fx.hvEnvelope),
+            fx.nowTs,
+            tcbStatusHash,
+            rawQuote
+        );
+        ActionGate.GateResult memory hvRes = gate.executeHighValueAction(_buildHvRequest(fx, hvTee));
+        assertFalse(hvRes.approved);
+        assertEq(hvRes.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+        assertEq(gate.lastNonce(fx.signerKey), 0);
+
+        fx.v2Req.teeAttestation = _makeCoAttestationV2ForVerifier(
+            fx.tee,
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            fx.v2MsgHash,
+            keccak256(fx.v2Req.proofEnvelope),
+            fx.nowTs,
+            tcbStatusHash,
+            rawQuote
+        );
+        ActionGate.GateResult memory v2Res = gate.executeRequestV2(fx.v2Req);
+        assertFalse(v2Res.approved);
+        assertEq(v2Res.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+        assertEq(gate.lastNonce(fx.signerKey), 0);
+
+        bytes memory brTee = _makeCoAttestationV2ForVerifier(
+            fx.tee,
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            fx.bridgeDigest,
+            keccak256(fx.brEnvelope),
+            fx.nowTs,
+            tcbStatusHash,
+            rawQuote
+        );
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ArkheValidityBridge.SettlementRejected.selector, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION
+            )
+        );
+        bridge.settleBlockWithCoAttestedProof(
+            fx.blockNum, fx.stateRoot, ReasonCodes.PROOF_SCHEME_BN254_GROTH16, fx.brEnvelope, fx.brInputs, brTee
+        );
+        assertEq(bridge.settledBlocks(fx.blockNum), bytes32(0));
+    }
+
+    /// 8. Falsificador de desvio DCAP: ActionGate.executeHighValueAction, ActionGate.executeRequestV2
+    ///    e ArkheValidityBridge.settleBlockWithCoAttestedProof rejeitam bypass DCAP em verifyTeeAttestation().
+    function test_execute_high_value_and_v2_reject_dcap_bypass_on_verify_tee_attestation() public {
+        SeamFixture memory fx = _setupDcapSeamFixture();
+        bytes memory sampleQuote = hex"03000200000000000102030405060708";
+
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+
+        // 1. dcapQuoteVerifier == address(0) falha fechado nos 3 consumidores.
+        _assertAllThreeConsumersRejectTee(fx, TCB_UP_TO_DATE, sampleQuote);
+
+        // 2. Configura MockDcapQuoteVerifier: rawDcapQuote vazio falha fechado nos 3 consumidores.
+        MockDcapQuoteVerifier mockDcap = new MockDcapQuoteVerifier(true, TCB_UP_TO_DATE);
+        fx.tee.setDcapQuoteVerifier(address(mockDcap), true);
+        _assertAllThreeConsumersRejectTee(fx, TCB_UP_TO_DATE, "");
+
+        // 3. Status TCB revogado falha fechado nos 3 consumidores.
+        _assertAllThreeConsumersRejectTee(fx, TCB_REVOKED, sampleQuote);
+
+        // 4. IDcapQuoteVerifier revertendo falha fechado nos 3 consumidores.
+        mockDcap.setResult(true, TCB_UP_TO_DATE, true);
+        _assertAllThreeConsumersRejectTee(fx, TCB_UP_TO_DATE, sampleQuote);
+
+        // 5. Citação DCAP válida com TCB permitido aprova os 3 consumidores.
+        mockDcap.setResult(true, TCB_UP_TO_DATE, false);
+
+        bytes memory hvTeeOk = _makeCoAttestationV2ForVerifier(
+            fx.tee,
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            fx.hvMsgHash,
+            keccak256(fx.hvEnvelope),
+            fx.nowTs,
+            TCB_UP_TO_DATE,
+            sampleQuote
+        );
+        ActionGate.GateResult memory hvOk = gate.executeHighValueAction(_buildHvRequest(fx, hvTeeOk));
+        assertTrue(hvOk.approved);
+        assertEq(hvOk.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(fx.signerKey), 1);
+
+        (ActionGate.ActionRequestV2 memory v2Req2, bytes32 v2MsgHash2) = _buildDualFactorRequestV2(
+            AGENT_PK,
+            PROPOSAL_HASH,
+            MODEL_ID_V2,
+            2,
+            PROMPT,
+            gate.CAP_PROOF_ENVELOPE(),
+            bytes32(0),
+            bytes32(0),
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16
+        );
+        (v2Req2.proofEnvelope, v2Req2.proofPublicInputs) =
+            _makeBn254Envelope(uint256(v2MsgHash2) % BN254_R, uint256(MODEL_ID_V2) % BN254_R);
+        v2Req2.teeAttestation = _makeCoAttestationV2ForVerifier(
+            fx.tee,
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            v2MsgHash2,
+            keccak256(v2Req2.proofEnvelope),
+            fx.nowTs,
+            TCB_UP_TO_DATE,
+            sampleQuote
+        );
+
+        ActionGate.GateResult memory v2Ok = gate.executeRequestV2(v2Req2);
+        assertTrue(v2Ok.approved);
+        assertEq(v2Ok.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(fx.signerKey), 2);
+
+        bytes memory brTeeOk = _makeCoAttestationV2ForVerifier(
+            fx.tee,
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            fx.bridgeDigest,
+            keccak256(fx.brEnvelope),
+            fx.nowTs,
+            TCB_UP_TO_DATE,
+            sampleQuote
+        );
+        bridge.settleBlockWithCoAttestedProof(
+            fx.blockNum, fx.stateRoot, ReasonCodes.PROOF_SCHEME_BN254_GROTH16, fx.brEnvelope, fx.brInputs, brTeeOk
+        );
+        assertEq(bridge.settledBlocks(fx.blockNum), fx.stateRoot);
     }
 }
