@@ -6,7 +6,7 @@
   "target": "wasm32-unknown-unknown",
   "profile": "release",
   "features": [],
-  "sha256": "5556b443d509fd22447a3659a9c199817b5901c45a4a2061a6a361bd3d7a776c",
+  "sha256": "e57eb7046cb554ca7709d7b52d12dccf2c9a57ba454866e2dc90ef61bddfb99a",
   "exports": [
     "arkhe_agi_abi_version",
     "arkhe_agi_fixed_point_scale",
@@ -19,6 +19,7 @@
     "arkhe_agi_validate_preference_consistency",
     "arkhe_agi_validate_meta_generalization",
     "arkhe_agi_validate_causal_intervention",
+    "arkhe_agi_validate_neural_cert",
     "arkhe_agi_validate_coupled_alignment_step",
     "arkhe_agi_validate_meta_regret_step",
     "arkhe_agi_validate_causal_trajectory_step",
@@ -26,8 +27,10 @@
     "arkhe_kill_switch_allows_actuation"
   ],
   "imports_allowed": [],
-  "params_source": "formal/agi_params.json",
+  "params_source": "formal/bundle.lock.json",
+  "bundle_version": "v2.0.0",
+  "bundle_sha256": "0969bc14c10b44ed0c7aec6de83234937c64371b85e50ececd8b78bc6a0d815e",
   "lean_oracle": "lean-llm-agi/AGIKernel.lean",
   "lean_oracle_repo": "rafael-arkhe/arkhe",
-  "lean_oracle_rev": "d332245398f4e3ae7a594cfa8be7ec988ffe76a8"
+  "lean_oracle_rev": "1926e163005888eb5c7a1f80a112ea81c7031960"
 }

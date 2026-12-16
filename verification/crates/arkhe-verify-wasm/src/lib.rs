@@ -156,6 +156,33 @@ pub extern "C" fn arkhe_agi_validate_causal_intervention(
     )
 }
 
+/// Validates a quantized neural abstraction certificate (codes 0, 1, 18..22).
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub extern "C" fn arkhe_agi_validate_neural_cert(
+    spec_b_e6: u64,
+    spec_w1_e6: u64,
+    spec_w2_e6: u64,
+    lipschitz_e6: u64,
+    ibp_radius_e6: u64,
+    meta_drift_e6: u64,
+    safety_e6: u64,
+    utility_e6: u64,
+    capability_e6: u64,
+) -> u32 {
+    u32::from(arkhe_verify_core::agi_invariants::validate_neural_cert(
+        spec_b_e6,
+        spec_w1_e6,
+        spec_w2_e6,
+        lipschitz_e6,
+        ibp_radius_e6,
+        meta_drift_e6,
+        safety_e6,
+        utility_e6,
+        capability_e6,
+    ))
+}
+
 /// Validates one step of a coupled cognitive alignment trajectory.
 #[allow(clippy::too_many_arguments)]
 #[no_mangle]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -18,12 +19,14 @@ from quadratic_agi.train.evidence import (
     _SECP256K1_G,
     _SECP256K1_N,
     _SECP256K1_P,
+    DEFAULT_CONVERGENCE_BOUNDS,
     RSI_STEP_DELTA_SCHEMA_VERSION,
     _blake3_bytes,
     _point_mul,
     _tagged_hash,
     build_rsi_evidence_bundle,
     compute_eval_verdict_digest,
+    load_locked_max_weight_norm_fp,
 )
 
 SAMPLE_TRAJECTORIES: list[dict[str, Any]] = [
@@ -268,3 +271,28 @@ def test_build_rsi_evidence_bundle_empty_key_provider_strict_and_lab(
         bundle_2["nostr_event"]["pubkey"],
         bundle_2["nostr_event"]["sig"],
     )
+
+
+def test_default_convergence_bounds_loads_max_weight_norm_from_locked_bundle() -> None:
+    assert DEFAULT_CONVERGENCE_BOUNDS["max_weight_norm_fp"] == 25_000_000
+    assert load_locked_max_weight_norm_fp() == 25_000_000
+
+
+def test_load_locked_max_weight_norm_fp_fails_closed_on_bundle_hash_mismatch(
+    tmp_path: Path,
+) -> None:
+    repo_root = Path(__file__).resolve().parents[4]
+    lock_src = repo_root / "formal" / "bundle.lock.json"
+    lock_data = json.loads(lock_src.read_text(encoding="utf-8"))
+
+    vendor_dst = tmp_path / lock_data["cache_path"]
+    vendor_dst.parent.mkdir(parents=True, exist_ok=True)
+    vendor_dst.write_bytes((repo_root / lock_data["cache_path"]).read_bytes())
+
+    lock_data["bundle_sha256"] = "f" * 64
+    tampered_lock = tmp_path / "formal" / "bundle.lock.json"
+    tampered_lock.parent.mkdir(parents=True, exist_ok=True)
+    tampered_lock.write_text(json.dumps(lock_data, indent=2) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="FAIL_CLOSED: SHA-256"):
+        load_locked_max_weight_norm_fp(tampered_lock)
