@@ -342,9 +342,11 @@ async fn hil_cg1_cg3_cg6_two_phase_bridge_and_async_wormgraph_mmr_audit() {
                     .and_then(|v| v.as_str())
                     .unwrap_or("pre_dispatch");
                 let mut receipt = SignedSafetyReceipt {
+                    seq: 1,
+                    prev_hash_hex: "0".repeat(64),
                     phase: cmd.to_string(),
                     monotonic_ns: 1_000_000,
-                    joint_id: req
+                    subject: req
                         .get("action")
                         .or_else(|| req.get("outcome"))
                         .and_then(|v| v.as_str())
@@ -353,7 +355,10 @@ async fn hil_cg1_cg3_cg6_two_phase_bridge_and_async_wormgraph_mmr_audit() {
                     payload_nonce: 1,
                     applied_torque_nm: 0.0,
                     released_to_wbc: true,
-                    safety_state: arkhe_kernel::kill_switch_model::EStopState::Nominal,
+                    allowed: true,
+                    safety_state: arkhe_kernel::safety_client::to_protocol_estop_state(
+                        arkhe_kernel::kill_switch_model::EStopState::Nominal,
+                    ),
                     watchdog_stage: "NOMINAL".into(),
                     hardware_estop_active: false,
                     receipt_digest_hex: String::new(),
@@ -629,4 +634,50 @@ fn hil_authorized_step_request_enforces_proceed_token_and_pre_pdo_clamps() {
         assert!(report.clamped_commands[i].velocity_radps <= limits[i].max_velocity_radps());
         assert!(report.clamped_commands[i].position_rad <= limits[i].max_position_rad());
     }
+}
+
+#[test]
+fn wire_format_parity_between_firmware_and_wormgraph_mcu_audit() {
+    use arkhe_safety_core::ContainmentEventFrame;
+    use arkhe_safety_mcu::{SignedContainmentEventFrame, MCU_EVENT_SIGNING_DOMAIN};
+    use arkhe_wormgraph::mcu_audit::{McuAuditEnvelope, McuAuditStore};
+
+    let mcu_key = SigningKey::from_bytes(&[0x61; 32]);
+    let mcu_vk = mcu_key.verifying_key();
+    let frame = ContainmentEventFrame {
+        seq: 101,
+        mcu_uptime_ms: 4_096,
+        kind: ContainmentEventKind::TwoPhasePostExecution,
+        stage: WatchdogStage::Nominal,
+        estop_tripped: false,
+        contactor_energized: true,
+        joint_index: 0xFF,
+        detail_code: 33,
+        clamped_torque_milli_nm: 15_000,
+        clamped_velocity_milli_radps: -500,
+        intent_digest: [0xCD; 32],
+    };
+
+    let mut expected_msg = [0u8; 92];
+    expected_msg[..20].copy_from_slice(b"AKG:MCU:CONTAIN:v1\0\0");
+    expected_msg[20..].copy_from_slice(&frame.to_bytes());
+
+    assert_eq!(MCU_EVENT_SIGNING_DOMAIN, b"AKG:MCU:CONTAIN:v1\0\0");
+    assert_eq!(
+        SignedContainmentEventFrame::signing_message(&frame),
+        expected_msg
+    );
+
+    let signed_by_firmware = SignedContainmentEventFrame::sign(frame, &mcu_key);
+    let mut store = McuAuditStore::new();
+    let anchored = store
+        .anchor_verified(
+            &mcu_vk,
+            McuAuditEnvelope {
+                signed_frame: signed_by_firmware,
+                authorization_receipt_digest: Some([0xEE; 32]),
+            },
+        )
+        .expect("firmware-signed frame must verify and anchor in arkhe-wormgraph::mcu_audit");
+    assert!(verify_anchored_audit(&mcu_vk, &anchored).is_ok());
 }

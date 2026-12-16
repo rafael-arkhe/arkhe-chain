@@ -1,6 +1,6 @@
 import {ChangeDetectionStrategy, Component, inject} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
-import {C2paProvenanceStore} from '../services/c2pa-provenance.store';
+import {C2paInspectionStore} from '../services/c2pa-inspection.store';
 
 @Component({
   selector: 'app-c2pa-alert-banner',
@@ -62,5 +62,5 @@ import {C2paProvenanceStore} from '../services/c2pa-provenance.store';
   `,
 })
 export class C2paAlertBannerComponent {
-  readonly store = inject(C2paProvenanceStore);
+  readonly store = inject(C2paInspectionStore);
 }

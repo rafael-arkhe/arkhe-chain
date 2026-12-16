@@ -36,7 +36,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -406,7 +406,7 @@ def consolidate_reports(
     head_sha: str | None = None,
     primary_repository: str = PRIMARY_REPOSITORY,
 ) -> dict[str, Any]:
-    now_dt = parse_utc_iso(generated_at_utc) if generated_at_utc else datetime.now(timezone.utc)
+    now_dt = parse_utc_iso(generated_at_utc) if generated_at_utc else datetime.now(UTC)
     timestamp = generated_at_utc or now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     policy_file = oidc_policy_path or (audits_dir / "oidc_policy.json")
