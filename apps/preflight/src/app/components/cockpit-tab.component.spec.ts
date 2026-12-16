@@ -2,6 +2,7 @@ import {LiveAnnouncer} from '@angular/cdk/a11y';
 import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
 import {providePreflightIcons} from '../icons/preflight-icons';
+import {C2paInspectionStore} from '../services/c2pa-inspection.store';
 import {C2paProvenanceStore} from '../services/c2pa-provenance.store';
 import {buildSampleScenarios} from '../services/sample-ledgers';
 import {PreflightVerificationReport} from '../models/arkhe.types';
@@ -139,6 +140,20 @@ describe('CockpitTabComponent', () => {
     (el.querySelector('[data-testid="cockpit-inspect-c2pa-B"]') as HTMLButtonElement).click();
     expect(inspectSpy).toHaveBeenNthCalledWith(1, 'A');
     expect(inspectSpy).toHaveBeenNthCalledWith(2, 'B');
+
+    // Report export controls emit JSON, CSV, and Print events
+    const exportJsonSpy = vi.fn();
+    const exportCsvSpy = vi.fn();
+    const printSpy = vi.fn();
+    fixture.componentInstance.exportReportJson.subscribe(exportJsonSpy);
+    fixture.componentInstance.exportReportCsv.subscribe(exportCsvSpy);
+    fixture.componentInstance.printReport.subscribe(printSpy);
+    (el.querySelector('[data-testid="cockpit-export-report-json"]') as HTMLButtonElement).click();
+    (el.querySelector('[data-testid="cockpit-export-report-csv"]') as HTMLButtonElement).click();
+    (el.querySelector('[data-testid="cockpit-print-report"]') as HTMLButtonElement).click();
+    expect(exportJsonSpy).toHaveBeenCalledTimes(1);
+    expect(exportCsvSpy).toHaveBeenCalledTimes(1);
+    expect(printSpy).toHaveBeenCalledTimes(1);
   });
 
   it('displays uploaded file names on playback buttons when localJumbfNotices are present', () => {

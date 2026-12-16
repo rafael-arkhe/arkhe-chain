@@ -71,4 +71,77 @@ describe('AudioTabComponent', () => {
     expect(restoreSpy).toHaveBeenNthCalledWith(1, 'A');
     expect(restoreSpy).toHaveBeenNthCalledWith(2, 'B');
   });
+
+  it('binds comparative metrics dynamically without hardcoded literals across ledger, browser_dsp, and unmeasured sources', () => {
+    const fixture = TestBed.createComponent(AudioTabComponent);
+    fixture.componentRef.setInput('currentlyPlaying', null);
+    fixture.componentRef.setInput('audioPlayProgress', 0);
+    fixture.componentRef.setInput('currentLedger', scenario.ledger);
+    fixture.componentRef.setInput('audioAComputedSha', scenario.ledger.target_a.sha256);
+    fixture.componentRef.setInput('audioBComputedSha', scenario.ledger.target_b.sha256);
+    fixture.componentRef.setInput('audioASizeKb', '128.0');
+    fixture.componentRef.setInput('audioBSizeKb', '128.0');
+    fixture.componentRef.setInput('audioAWaveformPoints', [10, 20, 30]);
+    fixture.componentRef.setInput('audioBWaveformPoints', [15, 25, 35]);
+    fixture.componentRef.setInput('audioMetrics', {
+      source: 'ledger',
+      badgeLabel: 'Métricas do Ledger',
+      methodNote: 'Valores declarados no ledger verificado.',
+      cards: [
+        {id: 'clap_cosine', label: 'Similaridade Cosseno CLAP', value: '0.8872', detail: 'Embedding neural', tone: 'cyan'},
+        {id: 'pitch_contour_dtw', label: 'Contorno Melódico (Pitch DTW)', value: '0.942', detail: 'Correlação F0', tone: 'amber'},
+        {id: 'harmonic_chroma_correlation', label: 'Correlação Harmônica (Chroma)', value: '0.891', detail: '12 classes', tone: 'purple'},
+        {id: 'rhythm_onset_iou', label: 'Sobreposição Rítmica (Onset IoU)', value: '0.835', detail: 'Ataques rítmicos', tone: 'emerald'},
+      ],
+      errorDetail: null,
+    });
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const panel = el.querySelector('[data-testid="audio-comparative-metrics-panel"]')!;
+    // Fail if any of the 4 legacy hardcoded literals return
+    expect(panel.textContent).not.toContain('0.042');
+    expect(panel.textContent).not.toContain('0.912');
+    expect(panel.textContent).not.toContain('0.884');
+    expect(panel.textContent).not.toContain('1.275');
+
+    expect(el.querySelector('[data-testid="audio-metrics-source-badge"]')?.textContent?.trim()).toBe('Métricas do Ledger');
+    expect(panel.textContent).toContain('0.8872');
+    expect(panel.textContent).toContain('0.942');
+    expect(panel.textContent).toContain('0.891');
+    expect(panel.textContent).toContain('0.835');
+
+    // Switch to browser_dsp
+    fixture.componentRef.setInput('audioMetrics', {
+      source: 'browser_dsp',
+      badgeLabel: 'DSP Local (Navegador)',
+      methodNote: 'Aproximação PCM local calculada no Web Worker (16 kHz mono) — não equivale a embeddings neurais CLAP de servidor.',
+      cards: [
+        {id: 'rms_energy_distance', label: 'Distância de Energia RMS', value: '0.0150', detail: 'PCM local', tone: 'neutral'},
+        {id: 'zero_crossing_delta', label: 'Delta de Cruzamento por Zero', value: '0.0080', detail: 'ZCR local', tone: 'cyan'},
+        {id: 'spectral_centroid_cosine', label: 'Cosseno do Centroide Espectral', value: '0.9812', detail: 'Janela Hann', tone: 'amber'},
+        {id: 'chroma_correlation', label: 'Correlação Croma (12 bins)', value: '0.9245', detail: 'Chroma PCM local', tone: 'purple'},
+      ],
+      errorDetail: null,
+    });
+    fixture.detectChanges();
+
+    expect(el.querySelector('[data-testid="audio-metrics-source-badge"]')?.textContent?.trim()).toBe('DSP Local (Navegador)');
+    expect(el.querySelector('[data-testid="audio-metrics-method-note"]')?.textContent).toContain('Aproximação PCM local');
+    expect(panel.textContent).toContain('0.0150');
+    expect(panel.textContent).toContain('0.9812');
+
+    // Switch to unmeasured error state
+    fixture.componentRef.setInput('audioMetrics', {
+      source: 'unmeasured',
+      badgeLabel: 'Não Medido',
+      methodNote: 'A análise DSP local PCM não pôde ser concluída.',
+      cards: [],
+      errorDetail: 'Falha ao decodificar áudio via Web Audio API: formato corrompido.',
+    });
+    fixture.detectChanges();
+
+    expect(el.querySelector('[data-testid="audio-metrics-source-badge"]')?.textContent?.trim()).toBe('Não Medido');
+    expect(el.querySelector('[data-testid="audio-metrics-unmeasured-error"]')?.textContent).toContain('formato corrompido');
+  });
 });
