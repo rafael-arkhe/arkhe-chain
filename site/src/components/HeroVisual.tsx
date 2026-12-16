@@ -1,7 +1,13 @@
 import { motion, useReducedMotion } from 'motion/react';
 
+export interface HeroVisualProps {
+  tipLabel?: string;
+  ingestLabel?: string;
+  pipelineLabel?: string;
+}
+
 /** Tip-extension visual — chain blocks, fail-closed admission point. */
-export function HeroVisual() {
+export function HeroVisual(_props: HeroVisualProps = {}) {
   const reduce = useReducedMotion();
 
   return (

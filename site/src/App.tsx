@@ -13,7 +13,56 @@ const HASHTREE =
 const RADICLE =
   'https://app.radicle.xyz/nodes/seed.radicle.garden/rad:zC1r1HgkAcmHm8fLCqaNugjny8i1';
 
-type GateStatus = 'verified' | 'logged' | 'partial' | 'pending' | 'open' | 'scaffold';
+export type GateStatus = 'verified' | 'logged' | 'partial' | 'pending' | 'open' | 'scaffold';
+
+export type SiteCatalogKey = keyof typeof siteCatalog & string;
+
+export const GATE_STATUS_LABEL_KEYS: Record<GateStatus, SiteCatalogKey> = {
+  verified: 'gates.status.verified',
+  logged: 'gates.status.logged',
+  partial: 'gates.status.partial',
+  pending: 'gates.status.pending',
+  open: 'gates.status.open',
+  scaffold: 'gates.status.scaffold',
+};
+
+export interface GateRowSpec {
+  id: string;
+  status: GateStatus;
+  labelKey: SiteCatalogKey;
+  detailKey: SiteCatalogKey;
+}
+
+export interface DocSpec {
+  href: string;
+  titleKey: SiteCatalogKey;
+}
+
+export const GATE_ROW_SPECS: readonly GateRowSpec[] = [
+  { id: 'A1', status: 'logged', labelKey: 'gates.a1.label', detailKey: 'gates.a1.detail' },
+  { id: 'A3', status: 'pending', labelKey: 'gates.a3.label', detailKey: 'gates.a3.detail' },
+  { id: 'A4', status: 'pending', labelKey: 'gates.a4.label', detailKey: 'gates.a4.detail' },
+  { id: 'C2', status: 'partial', labelKey: 'gates.c2.label', detailKey: 'gates.c2.detail' },
+  { id: 'C1', status: 'verified', labelKey: 'gates.c1.label', detailKey: 'gates.c1.detail' },
+  { id: 'F1', status: 'open', labelKey: 'gates.f1.label', detailKey: 'gates.f1.detail' },
+  { id: 'F2', status: 'open', labelKey: 'gates.f2.label', detailKey: 'gates.f2.detail' },
+  { id: 'F3', status: 'open', labelKey: 'gates.f3.label', detailKey: 'gates.f3.detail' },
+  { id: 'KMS', status: 'open', labelKey: 'gates.kms.label', detailKey: 'gates.kms.detail' },
+  {
+    id: 'Testnet',
+    status: 'scaffold',
+    labelKey: 'gates.testnet.label',
+    detailKey: 'gates.testnet.detail',
+  },
+];
+
+export const DOC_SPECS: readonly DocSpec[] = [
+  { href: `${GITHUB}/blob/main/docs/homologacao.md`, titleKey: 'docs.gates' },
+  { href: `${GITHUB}/blob/main/docs/admissao.md`, titleKey: 'docs.admission' },
+  { href: `${GITHUB}/blob/main/docs/consenso.md`, titleKey: 'docs.consensus' },
+  { href: `${GITHUB}/blob/main/docs/seguranca_chaves.md`, titleKey: 'docs.keys' },
+  { href: `${GITHUB}/blob/main/docs/testnet.md`, titleKey: 'docs.testnet' },
+];
 
 interface GateRow {
   id: string;
