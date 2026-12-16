@@ -115,12 +115,46 @@ pub async fn run(pool: &PgPool, suite: &ResolvedSuite) -> anyhow::Result<()> {
         missing_declared.join(", ")
     );
 
+    // Verify zero PUBLIC table grants in information_schema.role_table_grants
+    // across every public table (including RLS-exempt tables).
+    let public_grant_rows: Vec<(String, String)> = sqlx::query_as(
+        r#"
+        SELECT table_name::text, privilege_type::text
+        FROM information_schema.role_table_grants
+        WHERE table_schema = 'public'
+          AND grantee = 'PUBLIC'
+          AND table_name <> '_sqlx_migrations'
+        ORDER BY table_name, privilege_type
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    if !public_grant_rows.is_empty() {
+        let mut by_table: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (table, priv_type) in public_grant_rows {
+            by_table.entry(table).or_default().push(priv_type);
+        }
+        let details: Vec<String> = by_table
+            .into_iter()
+            .map(|(t, privs)| format!("{t} (PUBLIC grants: {})", privs.join(", ")))
+            .collect();
+        anyhow::bail!(
+            "suite '{}': information_schema.role_table_grants found forbidden PUBLIC table grants: {}",
+            suite.name,
+            details.join(", ")
+        );
+    }
+
     let mut audited_tables = 0usize;
     let mut violations: Vec<String> = Vec::new();
 
     for (name, relrowsecurity, relforcerowsecurity, has_policies, has_public_grants) in &table_rows
     {
         if exempt_set.contains(name.as_str()) {
+            if *has_public_grants {
+                violations.push(format!("{name} (exempt table grants privileges to PUBLIC)"));
+            }
             continue;
         }
         audited_tables += 1;
@@ -155,12 +189,74 @@ pub async fn run(pool: &PgPool, suite: &ResolvedSuite) -> anyhow::Result<()> {
         suite.name
     );
 
+    // Verify every non-extension SECURITY DEFINER function in schema `public`
+    // locks `search_path` (`pg_catalog` or `pg_catalog, public`) and revokes
+    // `EXECUTE` from `PUBLIC`.
+    let definer_rows: Vec<(String, Vec<String>, bool)> = sqlx::query_as(
+        r#"
+        SELECT
+            p.oid::regprocedure::text AS signature,
+            COALESCE(p.proconfig, ARRAY[]::text[]) AS proconfig,
+            has_function_privilege('public', p.oid, 'EXECUTE') AS has_public_execute
+        FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'public'
+          AND p.prosecdef = true
+          AND NOT EXISTS (
+              SELECT 1
+              FROM pg_depend d
+              WHERE d.classid = 'pg_proc'::regclass
+                AND d.objid = p.oid
+                AND d.deptype = 'e'
+          )
+        ORDER BY signature
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut definer_violations: Vec<String> = Vec::new();
+    for (signature, proconfig, has_public_execute) in &definer_rows {
+        let mut reasons = Vec::new();
+        if !has_locked_search_path(proconfig) {
+            reasons.push("missing locked search_path (expected pg_catalog or pg_catalog, public)");
+        }
+        if *has_public_execute {
+            reasons.push("grants EXECUTE to PUBLIC");
+        }
+        if !reasons.is_empty() {
+            definer_violations.push(format!("{signature} ({})", reasons.join("; ")));
+        }
+    }
+
+    anyhow::ensure!(
+        definer_violations.is_empty(),
+        "suite '{}': unsafe SECURITY DEFINER function(s) in pg_proc: {}",
+        suite.name,
+        definer_violations.join(", ")
+    );
+
     println!(
-        "PASS RLS audit for suite '{}' ({} roles verified, {} FORCE RLS tables audited, {} exempt)",
+        "PASS RLS audit for suite '{}' ({} roles verified, {} FORCE RLS tables audited, {} exempt, {} SECURITY DEFINER functions verified)",
         suite.name,
         suite.config.rls_roles.len(),
         audited_tables,
-        exempt_set.len()
+        exempt_set.len(),
+        definer_rows.len()
     );
     Ok(())
+}
+
+fn has_locked_search_path(proconfig: &[String]) -> bool {
+    proconfig.iter().any(|entry| {
+        let Some(raw) = entry.strip_prefix("search_path=") else {
+            return false;
+        };
+        let parts: Vec<&str> = raw
+            .split(',')
+            .map(|part| part.trim().trim_matches('"'))
+            .filter(|part| !part.is_empty())
+            .collect();
+        matches!(parts.as_slice(), ["pg_catalog"] | ["pg_catalog", "public"])
+    })
 }

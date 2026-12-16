@@ -9,8 +9,8 @@
 
 use arkhe_verify_primitives::verify_ml_dsa_65_with_context_bytes;
 pub use arkhe_verify_primitives::{
-    Fips204Context, SignatureError, SuiteId, SuitePolicy, ML_DSA_65_PUBLIC_KEY_LEN,
-    ML_DSA_65_SIGNATURE_LEN,
+    Fips204Context, SignatureError, SuiteId, SuitePolicy, FIPS204_CTX_AFIR_V2,
+    ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN,
 };
 use thiserror::Error;
 

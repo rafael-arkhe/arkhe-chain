@@ -8,17 +8,18 @@
 //! What this build verifies, and what it refuses to claim:
 //!
 //! * `model-only` is verified end to end: strict parse, schema, `aid`
-//!   recomputation, predecessor recomputation, authorization, Ed25519
-//!   signatures, the model manifest digest, the history root over the supplied
-//!   events, and the continuity link including the RFC 9162 consistency proof
-//!   for any pair of history sizes.
+//!   recomputation, predecessor recomputation, authorization, Ed25519 and
+//!   ML-DSA-65 signatures, the model manifest digest, the history root over the
+//!   supplied events, and the continuity link including the RFC 9162
+//!   consistency proof for any pair of history sizes.
 //! * `historical` and `full` are declared and return `INCONCLUSIVE`: RFC 3161
 //!   token verification and the training, runtime, capability and governance
 //!   evidence paths are not implemented, and a profile that cannot be verified
 //!   must not be reported as passing.
-//! * ML-DSA-65 signatures are verified through [`crate::pqc`] under the
-//!   registered FIPS 204 context [`crate::pqc::Fips204Context::AidV1`]
-//!   (`b"arkhe-aid-v1"`).
+//! * ML-DSA-65 signatures are verified fail-closed through [`crate::pqc`]
+//!   under the registered FIPS 204 domain context
+//!   [`crate::pqc::Fips204Context::AidV1`] (`b"arkhe-aid-v1"`); empty or
+//!   unregistered contexts are always rejected.
 
 use std::collections::{BTreeMap, BTreeSet};
 

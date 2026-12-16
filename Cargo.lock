@@ -1161,7 +1161,7 @@ dependencies = [
 [[package]]
 name = "arkhe-agi-lean-bridge"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=d332245398f4e3ae7a594cfa8be7ec988ffe76a8#d332245398f4e3ae7a594cfa8be7ec988ffe76a8"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=37a2638c314a9b3fd75c7a930ce3b08aca9f1803#37a2638c314a9b3fd75c7a930ce3b08aca9f1803"
 dependencies = [
  "hex",
  "sha2 0.10.9",
@@ -1423,7 +1423,7 @@ dependencies = [
  "arkhe-l10n",
  "arkhe-p2p-guard",
  "arkhe-verify-core",
- "arkhe-verify-primitives 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=934f8e423171fa5f884268a0bfdeed3be430bcae)",
+ "arkhe-verify-primitives",
  "async-trait",
  "base64 0.22.1",
  "blake3",
@@ -1458,6 +1458,7 @@ dependencies = [
 name = "arkhe-cognition-bridge"
 version = "0.1.0"
 dependencies = [
+ "arkhe-agi-lean-bridge",
  "arkhe-cognition-sdk",
  "serde",
  "serde_json",
@@ -1470,6 +1471,8 @@ name = "arkhe-cognition-sdk"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "arkhe-verify-core",
+ "serde",
 ]
 
 [[package]]
@@ -1807,6 +1810,7 @@ name = "arkhe-kernel"
 version = "0.1.0"
 dependencies = [
  "arkhe-agi-lean-bridge",
+ "arkhe-cognition-sdk",
  "arkhe-core",
  "arkhe-ethercat-bus",
  "arkhe-gate",
@@ -1882,6 +1886,7 @@ version = "0.1.0"
 name = "arkhe-learning"
 version = "0.1.0"
 dependencies = [
+ "arkhe-cognition-bridge",
  "arkhe-cognition-sdk",
  "arkhe-world-model",
  "ed25519-dalek",
@@ -1957,6 +1962,7 @@ dependencies = [
 name = "arkhe-metacognition"
 version = "0.1.0"
 dependencies = [
+ "arkhe-cognition-bridge",
  "arkhe-cognition-sdk",
  "hex",
  "serde",
@@ -2131,6 +2137,7 @@ name = "arkhe-openclaw"
 version = "0.1.0"
 dependencies = [
  "arkhe-ann-spec",
+ "arkhe-consensus-core",
  "arkhe-crypto",
  "arkhe-p2p-core",
  "arkhe-rsi-verifier",
@@ -2428,7 +2435,7 @@ dependencies = [
  "arkhe-auth-md",
  "arkhe-mmr",
  "arkhe-verify-core",
- "arkhe-verify-primitives 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=934f8e423171fa5f884268a0bfdeed3be430bcae)",
+ "arkhe-verify-primitives",
  "ed25519-dalek",
  "getrandom 0.2.17",
  "hex",
@@ -2439,15 +2446,7 @@ dependencies = [
 [[package]]
 name = "arkhe-pqc-core"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=10f7fbcfe00e87e05a0a19eed80c7b74874b3118#10f7fbcfe00e87e05a0a19eed80c7b74874b3118"
-dependencies = [
- "fips204",
-]
-
-[[package]]
-name = "arkhe-pqc-core"
-version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=934f8e423171fa5f884268a0bfdeed3be430bcae#934f8e423171fa5f884268a0bfdeed3be430bcae"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb#598d2d0e07026c1dd8366a9ded7a108b904367fb"
 dependencies = [
  "fips204",
 ]
@@ -2473,7 +2472,7 @@ dependencies = [
  "arkhe-platform",
  "arkhe-telemetry",
  "arkhe-verify-core",
- "arkhe-verify-primitives 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=934f8e423171fa5f884268a0bfdeed3be430bcae)",
+ "arkhe-verify-primitives",
  "arkhe-wormgraph",
  "axum 0.8.9",
  "blake3",
@@ -3079,7 +3078,7 @@ dependencies = [
  "arkhe-mmr",
  "arkhe-spdx-eval",
  "arkhe-tee 0.1.0",
- "arkhe-verify-primitives 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=10f7fbcfe00e87e05a0a19eed80c7b74874b3118)",
+ "arkhe-verify-primitives",
  "blake3",
  "const-oid 0.9.6",
  "dcap-qvl",
@@ -3112,21 +3111,9 @@ dependencies = [
 [[package]]
 name = "arkhe-verify-primitives"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=10f7fbcfe00e87e05a0a19eed80c7b74874b3118#10f7fbcfe00e87e05a0a19eed80c7b74874b3118"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb#598d2d0e07026c1dd8366a9ded7a108b904367fb"
 dependencies = [
- "arkhe-pqc-core 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=10f7fbcfe00e87e05a0a19eed80c7b74874b3118)",
- "blake3",
- "ed25519-dalek",
- "hex",
- "sha2 0.10.9",
-]
-
-[[package]]
-name = "arkhe-verify-primitives"
-version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=934f8e423171fa5f884268a0bfdeed3be430bcae#934f8e423171fa5f884268a0bfdeed3be430bcae"
-dependencies = [
- "arkhe-pqc-core 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=934f8e423171fa5f884268a0bfdeed3be430bcae)",
+ "arkhe-pqc-core",
  "blake3",
  "ed25519-dalek",
  "hex",
@@ -3170,6 +3157,7 @@ dependencies = [
 name = "arkhe-world-model"
 version = "0.1.0"
 dependencies = [
+ "arkhe-cognition-bridge",
  "arkhe-cognition-sdk",
  "serde",
  "serde_json",

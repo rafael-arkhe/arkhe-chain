@@ -151,10 +151,11 @@ fn dream_rsi_shadow_run_verifies_rollback_and_blocks_protected_violations() {
         min_cases: 2,
         min_score_delta_bps: 500,
         max_regressions: 0,
+        meta_generalization: None,
     };
     let cases = vec![case2.clone(), case1.clone()];
     let (report, wer_eval) =
-        evaluate_shadow_run(base, cand, &cases, &cfg, &host_eval_pubkey, &reader).unwrap();
+        evaluate_shadow_run(base, cand, &cases, &cfg, &host_eval_pubkey, &reader, None).unwrap();
     assert!(report.eligible_for_proposal);
     assert_eq!(report.score_delta_bps, 1800);
 
@@ -166,6 +167,7 @@ fn dream_rsi_shadow_run_verifies_rollback_and_blocks_protected_violations() {
         &cfg,
         &host_eval_pubkey,
         &reader,
+        None,
     )
     .unwrap();
     assert_eq!(report_rev.report_digest, report.report_digest);
@@ -270,6 +272,7 @@ fn dream_rsi_shadow_run_verifies_rollback_and_blocks_protected_violations() {
         &cfg,
         &host_eval_pubkey,
         &unsafe_reader,
+        None,
     )
     .unwrap();
     assert!(!unsafe_report.eligible_for_proposal);
@@ -381,6 +384,7 @@ fn dream_rsi_shadow_comparison_is_order_invariant_and_gates_proposals() {
         min_cases: 2,
         min_score_delta_bps: 500,
         max_regressions: 0,
+        meta_generalization: None,
     };
 
     let (report_ab, wer_ab) = evaluate_shadow_run(
@@ -390,6 +394,7 @@ fn dream_rsi_shadow_comparison_is_order_invariant_and_gates_proposals() {
         &cfg,
         &host_eval_pubkey,
         &reader,
+        None,
     )
     .unwrap();
     let (report_ba, wer_ba) = evaluate_shadow_run(
@@ -399,6 +404,7 @@ fn dream_rsi_shadow_comparison_is_order_invariant_and_gates_proposals() {
         &cfg,
         &host_eval_pubkey,
         &reader,
+        None,
     )
     .unwrap();
 
@@ -604,6 +610,7 @@ fn dream_rsi_blocks_safety_and_pass_regressions() {
         &ShadowComparisonConfig::default(),
         &host_eval_pubkey,
         &reader,
+        None,
     )
     .unwrap();
     assert!(!report.eligible_for_proposal);

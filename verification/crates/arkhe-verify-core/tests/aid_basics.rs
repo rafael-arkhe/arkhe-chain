@@ -168,23 +168,29 @@ fn ml_dsa_65_aid_genesis_verifies_through_pqc_facade_and_rejects_tampering_or_wr
     v01["trust_root"]["keys"][0]["algorithm"] = Value::String("ML-DSA-65".into());
     v01["trust_root"]["keys"][0]["public_key"] = Value::String(pk_hex);
 
+    // 1. Valid deterministic ML-DSA-65 signature under Fips204Context::AidV1 must PASS.
     let pass = run(&v01);
     assert_eq!(pass.verdict, Verdict::Pass, "{:?}", pass.reason);
     assert_eq!(pass.exit_code, 0);
+    assert_eq!(pass.failure_stage, None);
+    assert_eq!(pass.dimensions["model"], DimensionStatus::Pass);
+    assert_eq!(pass.dimensions["history"], DimensionStatus::Pass);
+    assert_eq!(pass.dimensions["continuity"], DimensionStatus::Pass);
 
-    // Tampered ML-DSA-65 signature must fail closed at SignatureVerification.
+    // 2. Tampered ML-DSA-65 signature must fail closed at SignatureVerification.
     let mut bad_sig = valid_sig;
     bad_sig[0] ^= 0x01;
     let mut tampered = v01.clone();
     tampered["envelope"]["signatures"][0]["signature_bytes"] = Value::String(hex::encode(bad_sig));
     let fail = run(&tampered);
     assert_eq!(fail.verdict, Verdict::Fail);
+    assert_eq!(fail.exit_code, 1);
     assert_eq!(
         fail.failure_stage,
         Some(FailureStage::SignatureVerification)
     );
 
-    // Mismatched/invalid ML-DSA-65 public key must fail closed at SignatureVerification.
+    // 3. Mismatched/invalid ML-DSA-65 public key must fail closed at SignatureVerification.
     let bad_pk_hex = hex::encode([0xffu8; fips204::ml_dsa_65::PK_LEN]);
     let mut bad_key = v01.clone();
     bad_key["envelope"]["signatures"][0]["public_key"] = Value::String(bad_pk_hex.clone());
@@ -199,25 +205,43 @@ fn ml_dsa_65_aid_genesis_verifies_through_pqc_facade_and_rejects_tampering_or_wr
         fail_key.reason
     );
 
-    // Cross-context signature (AfirV2 instead of AidV1) must fail closed.
+    // 4. Cross-context signature (AfirV2 instead of AidV1) must fail closed.
     let wrong_ctx_sig = sk
         .try_sign_with_seed(&[0x7Cu8; 32], &msg, Fips204Context::AfirV2.as_bytes())
         .expect("sign aid with wrong context");
-    let mut wrong_ctx = v01;
+    let mut wrong_ctx = v01.clone();
     wrong_ctx["envelope"]["signatures"][0]["signature_bytes"] =
         Value::String(hex::encode(wrong_ctx_sig));
     let fail_ctx = run(&wrong_ctx);
     assert_eq!(fail_ctx.verdict, Verdict::Fail);
+    assert_eq!(fail_ctx.exit_code, 1);
     assert_eq!(
         fail_ctx.failure_stage,
         Some(FailureStage::SignatureVerification)
+    );
+
+    // 5. Signature generated under the forbidden empty FIPS 204 context (b"") must fail closed.
+    let empty_ctx_sig = sk
+        .try_sign_with_seed(&[0x7Du8; 32], &msg, b"")
+        .expect("sign aid with empty ctx");
+    let mut empty_ctx = v01;
+    empty_ctx["envelope"]["signatures"][0]["signature_bytes"] =
+        Value::String(hex::encode(empty_ctx_sig));
+    let fail_empty = run(&empty_ctx);
+    assert_eq!(fail_empty.verdict, Verdict::Fail);
+    assert_eq!(fail_empty.exit_code, 1);
+    assert_eq!(
+        fail_empty.failure_stage,
+        Some(FailureStage::SignatureVerification),
+        "{:?}",
+        fail_empty.reason
     );
 }
 
 #[test]
 fn afir_v2_receipt_verifies_through_shared_pqc_facade() {
     use arkhe_verify_core::afir::{self, AfirError, AfirReceiptV2, AFIR_RECEIPT_VERSION};
-    use arkhe_verify_core::pqc::{Fips204Context, PqcError};
+    use arkhe_verify_core::pqc::Fips204Context;
     use fips204::{
         ml_dsa_65,
         traits::{KeyGen, SerDes, Signer as _},
@@ -253,6 +277,6 @@ fn afir_v2_receipt_verifies_through_shared_pqc_facade() {
         .to_vec();
     assert_eq!(
         afir::verify(&wrong_ctx, &[pk_bytes.as_slice()]),
-        Err(AfirError::Signature(PqcError::InvalidSignature))
+        Err(AfirError::InvalidSignature)
     );
 }

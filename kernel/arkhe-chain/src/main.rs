@@ -5,7 +5,8 @@ use std::process::ExitCode;
 use arkhe_chain::{
     format_genesis, format_status, genesis_fingerprint, genesis_peer_lines, next_status_line,
     parse_configured_peer, read_operator_files, read_peer_file, read_status, run_operator,
-    ChainError, OperatorRequest,
+    ChainError, GatewaySettlementConfig, OperatorRequest, SettlementConfig,
+    SETTLEMENT_GATEWAY_TOKEN_ENV,
 };
 
 enum CliError {
@@ -129,6 +130,10 @@ fn parse_args(
     let mut announce = None;
     let mut peer_file = false;
     let mut announced_genesis = None;
+    let mut bridge_address = None;
+    let mut verifier_address = None;
+    let mut verifier_rpc_url = None;
+    let mut settlement_gateway_url = None;
     let mut args = args.peekable();
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -165,9 +170,21 @@ fn parse_args(
                 peers.extend(file.peers);
             }
             "--peer" => peers.push(parse_configured_peer(&need(&mut args)?).map_err(failed)?),
+            "--bridge-address" => {
+                bridge_address = Some(parse_evm_address(&need(&mut args)?).map_err(failed)?);
+            }
+            "--verifier-address" => {
+                verifier_address = Some(parse_evm_address(&need(&mut args)?).map_err(failed)?);
+            }
+            "--verifier-rpc-url" => verifier_rpc_url = Some(need(&mut args)?),
+            "--settlement-gateway-url" => settlement_gateway_url = Some(need(&mut args)?),
             _ => return Err(CliError::Usage),
         }
     }
+    let has_any_settlement = bridge_address.is_some()
+        || verifier_address.is_some()
+        || verifier_rpc_url.is_some()
+        || settlement_gateway_url.is_some();
     if status as u8 + show_peers as u8 + show_genesis as u8 > 1 {
         return Err(CliError::Usage);
     }
@@ -195,6 +212,7 @@ fn parse_args(
             || peer_file
             || show_genesis
             || inbox.is_some()
+            || has_any_settlement
         {
             return Err(CliError::Usage);
         }
@@ -228,6 +246,7 @@ fn parse_args(
             || peer_file
             || show_genesis
             || inbox.is_some()
+            || has_any_settlement
         {
             return Err(CliError::Usage);
         }
@@ -252,6 +271,7 @@ fn parse_args(
             || announce.is_some()
             || peer_file
             || inbox.is_some()
+            || has_any_settlement
         {
             return Err(CliError::Usage);
         }
@@ -289,6 +309,34 @@ fn parse_args(
         Some(path) => std::fs::read(path).map_err(|_| failed(ChainError::Snapshot))?,
         None => Vec::new(),
     };
+    let settlement = match (
+        bridge_address,
+        verifier_address,
+        verifier_rpc_url,
+        settlement_gateway_url,
+    ) {
+        (None, None, None, None) => None,
+        (
+            Some(bridge_address),
+            Some(verifier_address),
+            Some(verifier_rpc_url),
+            Some(settlement_gateway_url),
+        ) => {
+            let bearer_token = std::env::var(SETTLEMENT_GATEWAY_TOKEN_ENV)
+                .or_else(|_| std::env::var("ARKHE_ANCHOR_GATEWAY_TOKEN"))
+                .unwrap_or_default();
+            Some(SettlementConfig {
+                bridge_address,
+                verifier_address,
+                verifier_rpc_url,
+                gateway: GatewaySettlementConfig {
+                    endpoint: settlement_gateway_url,
+                    bearer_token,
+                },
+            })
+        }
+        _ => return Err(CliError::Usage),
+    };
     Ok((
         OperatorRequest {
             data: PathBuf::from(data),
@@ -301,9 +349,19 @@ fn parse_args(
             txs,
             seal_at: time,
             announce,
+            settlement,
         },
         inbox,
     ))
+}
+
+fn parse_evm_address(text: &str) -> Result<[u8; 20], ChainError> {
+    let stripped = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    let bytes = hex::decode(stripped).map_err(|_| ChainError::AnchorAddress)?;
+    bytes.try_into().map_err(|_| ChainError::AnchorAddress)
 }
 
 fn failed(err: ChainError) -> CliError {
