@@ -3,7 +3,6 @@ import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
 import {providePreflightIcons} from '../icons/preflight-icons';
 import {C2paInspectionStore} from '../services/c2pa-inspection.store';
-import {C2paProvenanceStore} from '../services/c2pa-provenance.store';
 import {buildSampleScenarios} from '../services/sample-ledgers';
 import {PreflightVerificationReport} from '../models/arkhe.types';
 import {CockpitTabComponent} from './cockpit-tab.component';
@@ -44,7 +43,7 @@ describe('CockpitTabComponent', () => {
     fixture.componentRef.setInput('scenarios', scenarios);
     fixture.componentRef.setInput('selectedScenarioId', scenarios[0].id);
     fixture.componentRef.setInput('appVersion', '23');
-    fixture.componentRef.setInput('filteredChecksCount', 15);
+    fixture.componentRef.setInput('totalChecksCount', 15);
     fixture.componentRef.setInput('passCount', 15);
     fixture.componentRef.setInput('failCount', 0);
     fixture.componentRef.setInput('warnCount', 0);
@@ -65,6 +64,7 @@ describe('CockpitTabComponent', () => {
     const el = fixture.nativeElement as HTMLElement;
     expect(el.textContent).toContain('Aprovado para Release');
     expect(el.textContent).toContain('defesas criptográficas da v23');
+    expect(el.querySelector('[data-testid="cockpit-total-checks"]')?.textContent?.trim()).toBe('15');
 
     // Dropzone default Portuguese aria-label and border contrast
     const dropzone = el.querySelector('[data-testid="landing-intake-dropzone"]');
@@ -148,7 +148,7 @@ describe('CockpitTabComponent', () => {
     fixture.componentRef.setInput('scenarios', scenarios);
     fixture.componentRef.setInput('selectedScenarioId', scenarios[0].id);
     fixture.componentRef.setInput('appVersion', '23');
-    fixture.componentRef.setInput('filteredChecksCount', 15);
+    fixture.componentRef.setInput('totalChecksCount', 15);
     fixture.componentRef.setInput('passCount', 15);
     fixture.componentRef.setInput('failCount', 0);
     fixture.componentRef.setInput('warnCount', 0);
@@ -185,9 +185,10 @@ describe('CockpitTabComponent', () => {
     );
   });
 
-  it('renders dismissible dropzoneError and backend remediation banners from C2paProvenanceStore, dynamic audio labels, and C2PA inspector actions', () => {
-    const store = TestBed.inject(C2paProvenanceStore);
+  it('renders dismissible dropzoneError and backend remediation banners from C2paInspectionStore, dynamic audio labels, and C2PA inspector actions', () => {
+    const store = TestBed.inject(C2paInspectionStore);
     store.dropzoneError.set('Arquivo excede o limite de 25 MB (HTTP 413).');
+    store.c2paBackendAvailable.set(false);
     store.c2paBackendMessage.set('Verificador C2PA local indisponível.');
     store.c2paBackendRemediation.set('Execute pip install encypher-c2pa.');
 
@@ -200,7 +201,7 @@ describe('CockpitTabComponent', () => {
     fixture.componentRef.setInput('scenarios', scenarios);
     fixture.componentRef.setInput('selectedScenarioId', scenarios[0].id);
     fixture.componentRef.setInput('appVersion', '23');
-    fixture.componentRef.setInput('filteredChecksCount', 15);
+    fixture.componentRef.setInput('totalChecksCount', 15);
     fixture.componentRef.setInput('passCount', 15);
     fixture.componentRef.setInput('failCount', 0);
     fixture.componentRef.setInput('warnCount', 0);
@@ -233,23 +234,19 @@ describe('CockpitTabComponent', () => {
     expect(playABtn.textContent).toContain('Ouvir master_local.wav');
 
     // Dropzone error alert banner + dismiss
-    const dropzoneBanner = el.querySelector('[data-testid="c2pa-dropzone-error-banner"]');
+    const dropzoneBanner = el.querySelector('[data-testid="cockpit-dropzone-error"]');
     expect(dropzoneBanner).toBeTruthy();
     expect(dropzoneBanner?.getAttribute('role')).toBe('alert');
     expect(dropzoneBanner?.textContent).toContain('HTTP 413');
-    (el.querySelector('[data-testid="dismiss-dropzone-error-btn"]') as HTMLButtonElement).click();
+    (el.querySelector('[data-testid="cockpit-dismiss-dropzone-error-btn"]') as HTMLButtonElement).click();
     fixture.detectChanges();
     expect(store.dropzoneError()).toBeNull();
-    expect(el.querySelector('[data-testid="c2pa-dropzone-error-banner"]')).toBeNull();
+    expect(el.querySelector('[data-testid="cockpit-dropzone-error"]')).toBeNull();
 
-    // Backend remediation banner + dismiss
-    const backendBanner = el.querySelector('[data-testid="c2pa-backend-remediation-banner"]');
+    // Backend remediation banner
+    const backendBanner = el.querySelector('[data-testid="cockpit-c2pa-unavailable-banner"]');
     expect(backendBanner).toBeTruthy();
     expect(backendBanner?.textContent).toContain('pip install encypher-c2pa');
-    (el.querySelector('[data-testid="dismiss-remediation-btn"]') as HTMLButtonElement).click();
-    fixture.detectChanges();
-    expect(store.c2paBackendRemediation()).toBeNull();
-    expect(el.querySelector('[data-testid="c2pa-backend-remediation-banner"]')).toBeNull();
 
     // Jump to C2PA inspector buttons
     (el.querySelector('[data-testid="cockpit-inspect-c2pa-A"]') as HTMLButtonElement).click();
@@ -264,7 +261,7 @@ describe('CockpitTabComponent', () => {
     fixture.componentRef.setInput('scenarios', scenarios);
     fixture.componentRef.setInput('selectedScenarioId', scenarios[0].id);
     fixture.componentRef.setInput('appVersion', '23');
-    fixture.componentRef.setInput('filteredChecksCount', 15);
+    fixture.componentRef.setInput('totalChecksCount', 15);
     fixture.componentRef.setInput('passCount', 15);
     fixture.componentRef.setInput('failCount', 0);
     fixture.componentRef.setInput('warnCount', 0);

@@ -17,6 +17,7 @@ on:
       - "cognition/arkhe-cognition-sdk/**"
       - "cognition/arkhe-metacognition/**"
       - "python/arkhe-native/**"
+      - "python/arkhe-attestation/**"
       - "cognition/arkhe-perception/**"
       - "barrier/arkhe-barrier/**"
       - "evidence/arkhe-wormgraph/**"
@@ -147,7 +148,7 @@ jobs:
         run: |
           python3 -m pip install maturin numpy
           maturin build --release --manifest-path python/arkhe-native/Cargo.toml --out /tmp/arkhe-wheels
-          python3 -m pip install --no-deps /tmp/arkhe-wheels/arkhe_native-*.whl -e cognition/arkhe-runtime
+          python3 -m pip install /tmp/arkhe-wheels/arkhe_native-*.whl -e "python/arkhe-attestation[solidity]" -e cognition/arkhe-runtime
 
       - name: Compile-check arkhe_runtime Python modules
         run: python3 -m compileall -q cognition/arkhe-runtime/arkhe_runtime
@@ -180,7 +181,7 @@ jobs:
           rustup toolchain install 1.100.1 --profile minimal --no-self-update
           rustup default 1.100.1
           maturin build --release --manifest-path python/arkhe-native/Cargo.toml --out /tmp/arkhe-wheels
-          python3 -m pip install --no-deps /tmp/arkhe-wheels/arkhe_native-*.whl -e cognition/arkhe-runtime
+          python3 -m pip install /tmp/arkhe-wheels/arkhe_native-*.whl -e "python/arkhe-attestation[solidity]" -e cognition/arkhe-runtime
 
       - name: Generate live AAE, MG & CG conformance predicates
         env:

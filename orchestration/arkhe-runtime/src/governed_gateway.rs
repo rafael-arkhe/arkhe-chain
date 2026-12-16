@@ -1602,8 +1602,7 @@ fn authenticate(
     state: &GovernedGatewayState,
     locale: Locale,
 ) -> Result<(), HttpApiError> {
-    let expected = format!("Bearer {}", state.token);
-    if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(expected.as_str()) {
+    if !crate::http_auth::verify_bearer_token(headers, &state.token) {
         return Err(governed_error(
             StatusCode::UNAUTHORIZED,
             locale,
@@ -2411,8 +2410,7 @@ fn authenticate_operator(
     state: &GovernedGatewayState,
     locale: Locale,
 ) -> Result<AuthenticatedOperator, HttpApiError> {
-    let expected = format!("Bearer {}", state.operator_token);
-    if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(expected.as_str()) {
+    if !crate::http_auth::verify_bearer_token(headers, &state.operator_token) {
         return Err(governed_error(
             StatusCode::UNAUTHORIZED,
             locale,

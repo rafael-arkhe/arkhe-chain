@@ -98,12 +98,12 @@ jobs:
             fi
           }
 
-          echo "rust_core=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|kernel/|governance/|verification/|evidence/|cognition/|orchestration/|storage/|work/|barrier/|state/|probes/|config/architecture\.json)')" >> "$GITHUB_OUTPUT"
+          echo "rust_core=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|kernel/|governance/|p2p/crates/l4-governance/|verification/|evidence/|cognition/|orchestration/|storage/|work/|barrier/|state/|probes/|config/architecture\.json)')" >> "$GITHUB_OUTPUT"
           echo "rust_p2p=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|p2p/|integration/arkhe-p2p/)')" >> "$GITHUB_OUTPUT"
           echo "rust_os=$(check_match '^(\.gitmodules|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|os$|os/|evidence/arkhe-wormgraph/)')" >> "$GITHUB_OUTPUT"
           echo "rust_isolated=$(check_match '^(apps/arkhe-shmup/backend/|integration/arkhe-kya/|integration/arkhe-ritual/|integrations/superapp-pilot/|verification/c2pa-sidecar/|verification/crates/arkhe-verify-core/|kernel/|governance/|evidence/|.github/workflows/monorepo-ci\.yml)')" >> "$GITHUB_OUTPUT"
           echo "lean_formal=$(check_match '^formal/lean-llm-agi/')" >> "$GITHUB_OUTPUT"
-          echo "python_runtime=$(check_match '^(cognition/arkhe-runtime/|cognition/arkhe-metacognition/|python/arkhe-native/|scripts/|tools/)')" >> "$GITHUB_OUTPUT"
+          echo "python_runtime=$(check_match '^(cognition/arkhe-runtime/|cognition/arkhe-metacognition/|python/arkhe-native/|python/arkhe-attestation/|scripts/|tools/)')" >> "$GITHUB_OUTPUT"
 
   rust-core:
     name: Rust — Núcleo, Governança, Verificação, Evidência e Runtime
@@ -439,9 +439,9 @@ jobs:
       - name: Instalar dependências do arkhe-runtime e pytest
         run: |
           python3 -m pip install --upgrade pip
-          python3 -m pip install maturin pytest numpy blake3 cryptography
+          python3 -m pip install maturin pytest numpy blake3
           maturin build --release --manifest-path python/arkhe-native/Cargo.toml --out /tmp/arkhe-wheels
-          python3 -m pip install --no-deps /tmp/arkhe-wheels/arkhe_native-*.whl -e cognition/arkhe-runtime
+          python3 -m pip install /tmp/arkhe-wheels/arkhe_native-*.whl -e "python/arkhe-attestation[solidity]" -e cognition/arkhe-runtime
       - name: Executar testes Python
         run: |
           python3 -m unittest discover -s scripts/tests -v

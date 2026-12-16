@@ -11,6 +11,6 @@ stm32h7-mmio = []
 sim-test-only = []
 
 [dependencies]
-arkhe-safety-core = { path = "../../kernel/arkhe-safety-core" }
+arkhe-safety-core = { path = "../../kernel/arkhe-safety-core", features = ["ed25519"] }
 arkhe-safety-mcu-stm32h7-hal = { path = "../arkhe-safety-mcu-stm32h7-hal" }
 ed25519-dalek = { version = "2.2.0", default-features = false, features = ["fast"] }

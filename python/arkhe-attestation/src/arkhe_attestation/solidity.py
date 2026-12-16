@@ -26,7 +26,7 @@ FIXED_POINT_SCALE = 1_000_000
 METACOGNITIVE_GATE_DOMAIN_TAG = b"ARKHE_METACOGNITIVE_GATE_V1"
 EVALUATE_AND_REGISTER_SIGNATURE = (
     "evaluateAndRegister("
-    "(bytes32,bytes32,address,bytes32,bytes32,uint256,uint256,uint256,uint256,string),"
+    "(bytes32,bytes32,address,bytes32,bytes32,uint256,uint256,uint256,uint256,string,bytes,bytes),"
     "bytes,bytes)"
 )
 DEFAULT_MODEL_ADDRESS = "0x0000000000000000000000000000000000000001"
@@ -179,10 +179,14 @@ def compute_proposal_digest(
     budget_ratio: int,
     forgetting_estimate: int,
     target_scope: str,
+    weights_before_packed: bytes = b"",
+    weights_after_packed: bytes = b"",
 ) -> bytes:
-    """Reproduz exatamente `MetacognitiveGate.computeProposalDigest(Proposal)` em Solidity."""
+    """Reproduz exatamente `MetacognitiveGate.computeProposalDigest(Proposal)` (15 words) em Solidity."""
     domain_hash = keccak256(METACOGNITIVE_GATE_DOMAIN_TAG)
     scope_hash = keccak256(target_scope.encode("utf-8"))
+    weights_before_hash = keccak256(weights_before_packed)
+    weights_after_hash = keccak256(weights_after_packed)
     encoded = b"".join(
         [
             domain_hash,
@@ -198,6 +202,8 @@ def compute_proposal_digest(
             _abi_encode_uint256(int(budget_ratio)),
             _abi_encode_uint256(int(forgetting_estimate)),
             scope_hash,
+            weights_before_hash,
+            weights_after_hash,
         ]
     )
     return keccak256(encoded)
@@ -217,6 +223,8 @@ def encode_proposal_evaluate_calldata(
     target_scope: str,
     signature: bytes,
     pubkey: bytes,
+    weights_before_packed: bytes = b"",
+    weights_after_packed: bytes = b"",
 ) -> bytes:
     """Codifica calldata ABI completo de `MetacognitiveGate.evaluateAndRegister(Proposal,bytes,bytes)`."""
     if len(signature) != 64:
@@ -225,21 +233,36 @@ def encode_proposal_evaluate_calldata(
         raise ValueError(f"chave pública Ed25519 deve ter 32 bytes, recebido {len(pubkey)}")
 
     selector = keccak256(EVALUATE_AND_REGISTER_SIGNATURE.encode("utf-8"))[:4]
-    scope_bytes = target_scope.encode("utf-8")
-    proposal_encoded = b"".join(
-        [
-            _to_bytes32(proposal_id),
-            _to_bytes32(new_model_id),
-            _abi_encode_address(new_model_address),
-            _to_bytes32(model_hash_before),
-            _to_bytes32(model_hash_after),
-            _abi_encode_uint256(int(delta_norm)),
-            _abi_encode_uint256(int(recomputed_delta_norm)),
-            _abi_encode_uint256(int(budget_ratio)),
-            _abi_encode_uint256(int(forgetting_estimate)),
-            _abi_encode_uint256(320),
-        ]
-    ) + _abi_encode_dynamic_bytes(scope_bytes)
+    enc_scope = _abi_encode_dynamic_bytes(target_scope.encode("utf-8"))
+    enc_before = _abi_encode_dynamic_bytes(weights_before_packed)
+    enc_after = _abi_encode_dynamic_bytes(weights_after_packed)
+
+    head_size = 12 * 32
+    off_scope = head_size
+    off_before = off_scope + len(enc_scope)
+    off_after = off_before + len(enc_before)
+
+    proposal_encoded = (
+        b"".join(
+            [
+                _to_bytes32(proposal_id),
+                _to_bytes32(new_model_id),
+                _abi_encode_address(new_model_address),
+                _to_bytes32(model_hash_before),
+                _to_bytes32(model_hash_after),
+                _abi_encode_uint256(int(delta_norm)),
+                _abi_encode_uint256(int(recomputed_delta_norm)),
+                _abi_encode_uint256(int(budget_ratio)),
+                _abi_encode_uint256(int(forgetting_estimate)),
+                _abi_encode_uint256(off_scope),
+                _abi_encode_uint256(off_before),
+                _abi_encode_uint256(off_after),
+            ]
+        )
+        + enc_scope
+        + enc_before
+        + enc_after
+    )
     sig_encoded = _abi_encode_dynamic_bytes(signature)
     pk_encoded = _abi_encode_dynamic_bytes(pubkey)
 

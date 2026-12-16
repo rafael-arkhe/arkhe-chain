@@ -2,12 +2,15 @@ use crate::bft::{BftConsensusSimulator, BftError, BftRoundState, QuorumCertifica
 use crate::proposal::{ProposalVerdict, SelfImprovementProposal};
 use crate::reputation::{AgentReputationTracker, ReputationSnapshotError, ReputationStateSnapshot};
 use arkhe_ann_spec::{
-    compute_bundle_header_digest, verify_rsi_evidence_bundle_with_policy, RsiEvidenceBundle,
-    RsiEvidenceError, RsiVerificationPolicy,
+    compute_bundle_header_digest, RsiEvidenceBundle, RsiEvidenceError, RsiVerificationPolicy,
 };
 use arkhe_core::Digest32;
 use arkhe_crypto::{
     CryptoError, DistributedHybridSignature, GatewayTrustPolicy, RsiAdmissionCertificate,
+};
+use arkhe_rsi_verifier::{
+    CanonicalRsiVerifier, RsiEvidenceVerifier, RsiVerificationPolicy as VerifierPolicy,
+    RsiVerifierError,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -1157,12 +1160,29 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
         if ctx.rsi_policy.trusted_pubkeys.is_empty() {
             return Err(GovernanceGateError::EmptyTrustedTelemetryPubkeys);
         }
-        let verified_acc = verify_rsi_evidence_bundle_with_policy(
-            ctx.evidence_bundle,
-            ctx.rsi_policy.policy_ceiling,
-            ctx.rsi_policy.max_grad_norm_fp,
-            &ctx.rsi_policy.trusted_pubkeys,
-        )?;
+        let verifier = CanonicalRsiVerifier::new(VerifierPolicy::from_ann_spec_policy(
+            ctx.rsi_policy,
+            Vec::new(),
+        ));
+        let verified_acc =
+            verifier
+                .verify_bundle(ctx.evidence_bundle)
+                .map_err(|err| match err {
+                    RsiVerifierError::CanonicalEvidence(inner) => {
+                        GovernanceGateError::InvalidRsiEvidence(inner)
+                    }
+                    RsiVerifierError::EmptyTrustedNostrPubkeys => {
+                        GovernanceGateError::EmptyTrustedTelemetryPubkeys
+                    }
+                    RsiVerifierError::UnsupportedBundleSchemaVersion { expected, actual } => {
+                        GovernanceGateError::InvalidRsiEvidence(
+                            RsiEvidenceError::UnsupportedSchemaVersion { expected, actual },
+                        )
+                    }
+                    other => GovernanceGateError::InvalidRsiEvidence(
+                        RsiEvidenceError::UnsignedOrUnboundTelemetry(other.to_string()),
+                    ),
+                })?;
         let expected_eval_verdict_hash = verified_acc.accumulator_hash();
         if envelope.proposal.eval_verdict_hash != expected_eval_verdict_hash {
             return Err(GovernanceGateError::RsiEvidenceHashMismatch {
@@ -1309,6 +1329,7 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
         max_future_skew_secs: u64,
     ) -> Result<Vec<String>, GovernanceGateError> {
         let mut seen_signers: HashSet<String> = HashSet::new();
+        let mut seen_keys: HashMap<[u8; 32], String> = HashMap::new();
         let mut verified_signers: Vec<String> = Vec::new();
         for att in attestations {
             if att.chain_id != registry.chain_id() {
@@ -1330,6 +1351,14 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
                 return Err(GovernanceGateError::DuplicateHumanSigner(
                     att.signer_id.clone(),
                 ));
+            }
+            if let Some(existing_signer_id) =
+                seen_keys.insert(verifying_key.to_bytes(), att.signer_id.clone())
+            {
+                return Err(GovernanceGateError::DuplicateVerifyingKey {
+                    signer_id: att.signer_id.clone(),
+                    existing_signer_id,
+                });
             }
             if att.proposal_id != proposal.proposal_id {
                 return Err(GovernanceGateError::ProposalIdMismatch {

@@ -1,11 +1,10 @@
 import ast
 import sys
 import tempfile
+import tomllib
 import unittest
 from collections import Counter
 from pathlib import Path
-
-import tomllib
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT / "scripts") not in sys.path:

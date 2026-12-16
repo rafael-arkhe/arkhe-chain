@@ -477,4 +477,57 @@ test.describe('WCAG 2.2 accessibility primitives: tokens, focus rings, AppLaunch
     await expect(announcer).toContainText('Execução arkhe-agent: Sandbox aprovado.', { timeout: 12_000 });
     await expect(stopBtn).toBeFocused();
   });
+
+  test('PasswordField and SearchFilterField avoid nested <label> controls and preserve label and clear focus behavior', async ({ page }) => {
+    // /login: verify no nested button/div inside <label>, label click focuses #login-password, toggle works
+    await page.goto('/login');
+    await expect(page.locator('#login-password')).toBeVisible();
+    await expect(page.locator('label button')).toHaveCount(0);
+    await expect(page.locator('label div')).toHaveCount(0);
+
+    await page.locator('label[for="login-password"]').click();
+    await expect(page.locator('#login-password')).toBeFocused();
+
+    const showPasswordBtn = page.getByRole('button', { name: 'Mostrar senha' });
+    await expect(showPasswordBtn).toHaveAttribute('aria-pressed', 'false');
+    await showPasswordBtn.click();
+    await expect(page.locator('#login-password')).toHaveAttribute('type', 'text');
+    const hidePasswordBtn = page.getByRole('button', { name: 'Ocultar senha' });
+    await expect(hidePasswordBtn).toHaveAttribute('aria-pressed', 'true');
+    await hidePasswordBtn.click();
+    await expect(page.locator('#login-password')).toHaveAttribute('type', 'password');
+
+    // Authenticate as owner to verify /documentos, /juridico, and /desenvolvimento
+    await loginAs(page, 'owner');
+
+    for (const route of ['/documentos', '/juridico']) {
+      await page.goto(route);
+      const searchInput = page.getByRole('textbox', { name: 'Filtrar documentos' });
+      await expect(searchInput).toBeVisible();
+      await expect(page.locator('label button')).toHaveCount(0);
+      await expect(page.locator('label div')).toHaveCount(0);
+
+      await searchInput.fill('arkhe');
+      const clearBtn = page.locator('.library-tools .clear-filter');
+      await expect(clearBtn).toBeVisible();
+      await expect(clearBtn).toHaveAttribute('aria-label', 'Limpar busca');
+      await clearBtn.click();
+      await expect(searchInput).toHaveValue('');
+      await expect(searchInput).toBeFocused();
+    }
+
+    await page.goto('/desenvolvimento');
+    const catalogInput = page.getByRole('textbox', { name: 'Filtrar catálogo de módulos' });
+    await expect(catalogInput).toBeVisible();
+    await expect(page.locator('label button')).toHaveCount(0);
+    await expect(page.locator('label div')).toHaveCount(0);
+
+    await catalogInput.fill('arkhe-agent');
+    const clearCatalogBtn = page.locator('.catalog-search .clear-filter');
+    await expect(clearCatalogBtn).toBeVisible();
+    await expect(clearCatalogBtn).toHaveAttribute('aria-label', 'Limpar filtro de módulos');
+    await clearCatalogBtn.click();
+    await expect(catalogInput).toHaveValue('');
+    await expect(catalogInput).toBeFocused();
+  });
 });
