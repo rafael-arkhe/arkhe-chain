@@ -181,6 +181,11 @@ jobs:
           UNAUTHORIZED_IMAGE: ${{ inputs.unauthorized_probe_image || vars.ARKHE_STAGING_UNAUTHORIZED_PROBE_IMAGE }}
         run: |
           set -euo pipefail
+          SIGNED_IMAGE="${SIGNED_IMAGE:-$(printenv SIGNED_IMAGE || true)}"
+          if [[ -z "$SIGNED_IMAGE" ]]; then
+            echo "SIGNED_IMAGE must be set" >&2
+            exit 1
+          fi
           if [[ -z "$UNSIGNED_IMAGE" ]]; then
             echo "unsigned_probe_image input or ARKHE_STAGING_UNSIGNED_PROBE_IMAGE environment variable must be set" >&2
             exit 1

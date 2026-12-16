@@ -3,10 +3,20 @@ on:
   push:
     paths:
       - 'integration/arkhe-p2p/**'
+      - 'kernel/arkhe-core/**'
+      - 'p2p/crates/common/arkhe-crypto/**'
+      - 'p2p/crates/common/arkhe-p2p-core/**'
+      - 'p2p/crates/l4-governance/arkhe-ann-spec/**'
+      - 'p2p/crates/l4-governance/arkhe-openclaw/**'
       - '.github/workflows/arkhe-p2p-dependencies.yml'
   pull_request:
     paths:
       - 'integration/arkhe-p2p/**'
+      - 'kernel/arkhe-core/**'
+      - 'p2p/crates/common/arkhe-crypto/**'
+      - 'p2p/crates/common/arkhe-p2p-core/**'
+      - 'p2p/crates/l4-governance/arkhe-ann-spec/**'
+      - 'p2p/crates/l4-governance/arkhe-openclaw/**'
       - '.github/workflows/arkhe-p2p-dependencies.yml'
   workflow_dispatch:
 

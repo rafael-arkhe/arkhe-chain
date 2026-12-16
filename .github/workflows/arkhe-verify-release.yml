@@ -6,9 +6,18 @@ on:
       - "feat/native-control-lab-l1-l2-l3"
     paths:
       - "packaging/core/**"
+      - "evidence/arkhe-wormgraph/**"
       - "firmware/arkhe-safety-mcu/**"
+      - "firmware/arkhe-safety-mcu-stm32h7-hal/**"
+      - "kernel/arkhe-core/**"
+      - "kernel/arkhe-l10n/**"
       - "kernel/arkhe-safety-core/**"
+      - "orchestration/arkhe-telemetry/**"
       - "p2p/crates/common/arkhe-tee/**"
+      - "probes/arkhe-observability/**"
+      - "storage/sql/crates/arkhe-sql/**"
+      - "verification/crates/arkhe-spdx-eval/**"
+      - "verification/crates/arkhe-verify-core/**"
       - ".github/workflows/arkhe-verify-release.yml"
       - "LICENSE-APACHE"
       - "LICENSE-MIT"
@@ -219,9 +228,11 @@ jobs:
           mkdir -p packaging/core/dist
           printf '%s\n' "$OCI_DIGEST" > packaging/core/dist/docker-image-digest.txt
           printf '%s\n' "$OCI_REF" > packaging/core/dist/oci-image-ref.txt
-          echo "oci_image_name=$REPO" >> "$GITHUB_OUTPUT"
-          echo "oci_image_ref=$OCI_REF" >> "$GITHUB_OUTPUT"
-          echo "oci_image_digest=$OCI_DIGEST" >> "$GITHUB_OUTPUT"
+          {
+            echo "oci_image_name=$REPO"
+            echo "oci_image_ref=$OCI_REF"
+            echo "oci_image_digest=$OCI_DIGEST"
+          } >> "$GITHUB_OUTPUT"
           cat packaging/core/dist/oci-image-ref.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

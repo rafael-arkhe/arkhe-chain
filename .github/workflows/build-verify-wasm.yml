@@ -5,7 +5,21 @@ on:
     branches: ['main']
     paths:
       - 'verification/**'
+      - 'barrier/arkhe-barrier/**'
+      - 'evidence/arkhe-wormgraph/**'
+      - 'firmware/arkhe-safety-mcu/**'
+      - 'firmware/arkhe-safety-mcu-stm32h7-hal/**'
+      - 'governance/arkhe-governance/**'
+      - 'integration/arkhe-ethercat-bus/**'
       - 'integration/auth-md/**'
+      - 'kernel/arkhe-core/**'
+      - 'kernel/arkhe-gate/**'
+      - 'kernel/arkhe-kernel/**'
+      - 'kernel/arkhe-safety-core/**'
+      - 'kernel/arkhe-safety-protocol/**'
+      - 'kernel/arkhe-safety-transport/**'
+      - 'p2p/crates/common/arkhe-tee/**'
+      - 'storage/sql/crates/arkhe-sql/**'
       - '.github/workflows/build-verify-wasm.yml'
     tags:
       - 'v*'
@@ -14,7 +28,21 @@ on:
     branches: ['main']
     paths:
       - 'verification/**'
+      - 'barrier/arkhe-barrier/**'
+      - 'evidence/arkhe-wormgraph/**'
+      - 'firmware/arkhe-safety-mcu/**'
+      - 'firmware/arkhe-safety-mcu-stm32h7-hal/**'
+      - 'governance/arkhe-governance/**'
+      - 'integration/arkhe-ethercat-bus/**'
       - 'integration/auth-md/**'
+      - 'kernel/arkhe-core/**'
+      - 'kernel/arkhe-gate/**'
+      - 'kernel/arkhe-kernel/**'
+      - 'kernel/arkhe-safety-core/**'
+      - 'kernel/arkhe-safety-protocol/**'
+      - 'kernel/arkhe-safety-transport/**'
+      - 'p2p/crates/common/arkhe-tee/**'
+      - 'storage/sql/crates/arkhe-sql/**'
       - '.github/workflows/build-verify-wasm.yml'
   workflow_dispatch:
 

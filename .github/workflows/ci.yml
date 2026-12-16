@@ -440,9 +440,11 @@ jobs:
       - name: Explain signature eligibility
         if: always()
         run: |
-          echo 'Reports and SHA256SUMS are published separately from signatures.' >> "$GITHUB_STEP_SUMMARY"
-          echo 'OIDC attestation runs only for successful default-branch pushes or dispatches.' >> "$GITHUB_STEP_SUMMARY"
-          echo 'Private repositories must enable ARKHE_ATTESTATIONS_ENABLED=true and support GitHub attestations.' >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo 'Reports and SHA256SUMS are published separately from signatures.'
+            echo 'OIDC attestation runs only for successful default-branch pushes or dispatches.'
+            echo 'Private repositories must enable ARKHE_ATTESTATIONS_ENABLED=true and support GitHub attestations.'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   cognition-attestation:
     name: cognition-attestation

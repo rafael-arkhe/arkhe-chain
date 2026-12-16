@@ -95,7 +95,11 @@ jobs:
           rustc --version | tee kernel-evidence/toolchain.txt
           cargo --version | tee -a kernel-evidence/toolchain.txt
           # Arguments come exclusively from the fixed workflow matrix.
-          cargo test --locked -p arkhe-kernel --lib --tests $KERNEL_CARGO_ARGS -- --nocapture 2>&1 | tee kernel-evidence/tests.log
+          CARGO_ARGS=()
+          if [[ -n "$KERNEL_CARGO_ARGS" ]]; then
+            read -r -a CARGO_ARGS <<< "$KERNEL_CARGO_ARGS"
+          fi
+          cargo test --locked -p arkhe-kernel --lib --tests "${CARGO_ARGS[@]}" -- --nocapture 2>&1 | tee kernel-evidence/tests.log
       - name: Preserve kernel test evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
