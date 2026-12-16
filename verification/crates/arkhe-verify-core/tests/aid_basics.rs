@@ -184,6 +184,21 @@ fn ml_dsa_65_aid_genesis_verifies_through_pqc_facade_and_rejects_tampering_or_wr
         Some(FailureStage::SignatureVerification)
     );
 
+    // Mismatched/invalid ML-DSA-65 public key must fail closed at SignatureVerification.
+    let bad_pk_hex = hex::encode([0xffu8; fips204::ml_dsa_65::PK_LEN]);
+    let mut bad_key = v01.clone();
+    bad_key["envelope"]["signatures"][0]["public_key"] = Value::String(bad_pk_hex.clone());
+    bad_key["trust_root"]["keys"][0]["public_key"] = Value::String(bad_pk_hex);
+    let fail_key = run(&bad_key);
+    assert_eq!(fail_key.verdict, Verdict::Fail, "{:?}", fail_key.reason);
+    assert_eq!(fail_key.exit_code, 1);
+    assert_eq!(
+        fail_key.failure_stage,
+        Some(FailureStage::SignatureVerification),
+        "{:?}",
+        fail_key.reason
+    );
+
     // Cross-context signature (AfirV2 instead of AidV1) must fail closed.
     let wrong_ctx_sig = sk
         .try_sign_with_seed(&[0x7Cu8; 32], &msg, Fips204Context::AfirV2.as_bytes())

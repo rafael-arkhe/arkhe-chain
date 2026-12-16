@@ -3,9 +3,8 @@
 //!
 //! Strictly `#![no_std]` and zero-allocation.
 
-use arkhe_safety_core::{
-    ContainmentEventFrame, NonceReplayGuard, WatchdogStage, CONTAINMENT_EVENT_FRAME_BYTES,
-};
+use arkhe_safety_core::{NonceReplayGuard, WatchdogStage};
+pub use arkhe_safety_core::{SignedContainmentEventFrame, MCU_EVENT_SIGNING_DOMAIN};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 
 /// Maximum CAN FD payload length in bytes (ISO 11898-1:2015).
@@ -13,9 +12,6 @@ pub const CAN_FD_MAX_BYTES: usize = 64;
 
 /// Domain separation prefix for `arkhe-kernel` Ed25519 `Proceed` tokens.
 pub const PROCEED_TOKEN_DOMAIN: &[u8; 20] = b"AKG:PROCEED:CANFD:v1";
-
-/// Domain separation prefix for MCU hardware-signed containment telemetry frames.
-pub const MCU_EVENT_SIGNING_DOMAIN: &[u8; 20] = b"AKG:MCU:CONTAIN:v1\0\0";
 
 /// Domain separation prefix for MCU hardware-signed post-execution EtherCAT mailbox receipts.
 pub const RECEIPT_SIGNING_DOMAIN: &[u8; 20] = b"AKG:MCU:RECEIPT:v1\0\0";
@@ -167,35 +163,37 @@ impl EtherCatMailboxReceipt {
     }
 }
 
-/// Hardware-signed MCU containment event frame ready for asynchronous host draining
-/// into `evidence/arkhe-wormgraph` (`CG-6`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SignedContainmentEventFrame {
-    pub frame: ContainmentEventFrame,
-    pub mcu_signature: [u8; 64],
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_safety_core::{
+        ContainmentEventFrame, ContainmentEventKind, CONTAINMENT_EVENT_FRAME_BYTES,
+    };
 
-impl SignedContainmentEventFrame {
-    /// Canonical domain-separated message signed by the MCU Ed25519 key (92 bytes).
-    pub fn signing_message(frame: &ContainmentEventFrame) -> [u8; 20 + CONTAINMENT_EVENT_FRAME_BYTES] {
-        let mut msg = [0u8; 20 + CONTAINMENT_EVENT_FRAME_BYTES];
-        msg[0..20].copy_from_slice(MCU_EVENT_SIGNING_DOMAIN);
-        msg[20..].copy_from_slice(&frame.to_bytes());
-        msg
-    }
+    #[test]
+    fn reexported_signed_frame_matches_92_byte_wire_signing_message() {
+        let frame = ContainmentEventFrame {
+            seq: 7,
+            mcu_uptime_ms: 1_500,
+            kind: ContainmentEventKind::AuthorityViolation,
+            stage: WatchdogStage::Nominal,
+            estop_tripped: false,
+            contactor_energized: true,
+            joint_index: 0xFF,
+            detail_code: 0x0001,
+            clamped_torque_milli_nm: 0,
+            clamped_velocity_milli_radps: 0,
+            intent_digest: [0x33; 32],
+        };
+        let msg = SignedContainmentEventFrame::signing_message(&frame);
+        assert_eq!(msg.len(), 20 + CONTAINMENT_EVENT_FRAME_BYTES);
+        assert_eq!(msg.len(), 92);
+        assert_eq!(MCU_EVENT_SIGNING_DOMAIN, b"AKG:MCU:CONTAIN:v1\0\0");
+        assert_eq!(&msg[..20], MCU_EVENT_SIGNING_DOMAIN);
+        assert_eq!(&msg[20..], &frame.to_bytes());
 
-    pub fn sign(frame: ContainmentEventFrame, mcu_key: &SigningKey) -> Self {
-        let msg = Self::signing_message(&frame);
-        let sig = mcu_key.sign(&msg);
-        Self {
-            frame,
-            mcu_signature: sig.to_bytes(),
-        }
-    }
-
-    pub fn verify(&self, mcu_verifying_key: &VerifyingKey) -> bool {
-        let sig = Signature::from_bytes(&self.mcu_signature);
-        let msg = Self::signing_message(&self.frame);
-        mcu_verifying_key.verify(&msg, &sig).is_ok()
+        let mcu_key = SigningKey::from_bytes(&[0x5A; 32]);
+        let signed = SignedContainmentEventFrame::sign(frame, &mcu_key);
+        assert!(signed.verify(&mcu_key.verifying_key()));
     }
 }

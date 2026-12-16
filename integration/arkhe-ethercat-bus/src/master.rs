@@ -60,10 +60,6 @@ pub struct BusTelemetrySnapshot {
     /// Estágio atual do watchdog hierárquico (`NOMINAL`, `ACTIVE_STOP`, `GUIDED_FALLING`, `DE_ENERGIZED`).
     pub watchdog_stage: String,
     pub ring: RingCycleReport,
-    /// Relatório isolado do anel superior (`UpperBody`, 18 DOF, WKC 54).
-    pub upper_ring: RingCycleReport,
-    /// Relatório isolado do anel inferior (`LowerBody`, 15 DOF, WKC 45).
-    pub lower_ring: RingCycleReport,
     pub last_cycle_duration_ns: u64,
     pub max_jitter_ns: u64,
     pub joints: Vec<JointFeedback>,
@@ -190,8 +186,6 @@ pub struct EtherCatMaster<T: RedundantRingTransport> {
     watchdog_stage: WatchdogStage,
     external_watchdog_managed: bool,
     last_ring_report: RingCycleReport,
-    last_upper_report: RingCycleReport,
-    last_lower_report: RingCycleReport,
     last_cycle_duration_ns: u64,
     max_jitter_ns: u64,
     previous_ring_health: RingHealth,
@@ -255,26 +249,6 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
                 upper: GroupRingCycleReport::initial(crate::actuators::ActuatorGroup::UpperBody),
                 lower: GroupRingCycleReport::initial(crate::actuators::ActuatorGroup::LowerBody),
             },
-            last_upper_report: RingCycleReport {
-                cycle_seq: 0,
-                primary_wkc: 0,
-                secondary_wkc: 0,
-                reconciled_wkc: 0,
-                expected_wkc: UPPER_RING_WKC,
-                health: RingHealth::Healthy,
-                bidirectional_active: false,
-                dc_offset_ns: 0,
-            },
-            last_lower_report: RingCycleReport {
-                cycle_seq: 0,
-                primary_wkc: 0,
-                secondary_wkc: 0,
-                reconciled_wkc: 0,
-                expected_wkc: LOWER_RING_WKC,
-                health: RingHealth::Healthy,
-                bidirectional_active: false,
-                dc_offset_ns: 0,
-            },
             last_cycle_duration_ns: 0,
             max_jitter_ns: 0,
             previous_ring_health: RingHealth::Healthy,
@@ -335,21 +309,6 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
     /// Retorna o último relatório de ciclo do anel redundante.
     pub fn last_ring_report(&self) -> RingCycleReport {
         self.last_ring_report
-    }
-
-    /// Retorna o último relatório isolado do anel superior (`UpperBody`, 18 DOF).
-    pub fn last_upper_ring_report(&self) -> RingCycleReport {
-        self.last_upper_report
-    }
-
-    /// Retorna o último relatório isolado do anel inferior (`LowerBody`, 15 DOF).
-    pub fn last_lower_ring_report(&self) -> RingCycleReport {
-        self.last_lower_report
-    }
-
-    /// Retorna o estágio atual do watchdog hierárquico.
-    pub fn watchdog_stage(&self) -> WatchdogEscalationStage {
-        self.barrier.watchdog_stage()
     }
 
     /// Restaura o watchdog para `Nominal` ao receber heartbeat válido antes de `DeEnergized`.
@@ -588,15 +547,12 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
             };
         }
 
-        // Troca simultânea nos dois anéis redundantes independentes (`UpperBody` 18 DOF + `LowerBody` 15 DOF).
-        let dual_report = self.transport.exchange_dual_ring_report(
+        // Troca simultânea nos dois grupos redundantes (`UpperBody` 18 DOF + `LowerBody` 15 DOF).
+        let report = self.transport.exchange_pdo_ring(
             self.cycle_seq,
             &self.rx_pdo_frame,
             &mut self.tx_pdo_frame,
         );
-        self.last_upper_report = dual_report.upper;
-        self.last_lower_report = dual_report.lower;
-        let report = dual_report.aggregate();
 
         // Decodifica telemetria nos buffers pré-alocados e valida limites térmicos/torque.
         let mut thermal_or_torque_violation: Option<SafetyViolation> = None;
@@ -722,8 +678,6 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
             hardware_connected: self.hardware_connected,
             watchdog_stage: self.watchdog_stage.as_str().to_string(),
             ring: self.last_ring_report,
-            upper_ring: self.last_upper_report,
-            lower_ring: self.last_lower_report,
             last_cycle_duration_ns: self.last_cycle_duration_ns,
             max_jitter_ns: self.max_jitter_ns,
             joints: self.feedback.to_vec(),

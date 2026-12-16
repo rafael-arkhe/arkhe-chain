@@ -15,7 +15,7 @@ import hashlib
 import json
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -126,7 +126,7 @@ def promote_candidate(
         "provenance": {
             "promoted_by": reviewer,
             "approval_ref": approval_ref,
-            "promoted_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "promoted_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "source_probe_id": match.get("source_probe_id", ""),
             "operator": match.get("operator", ""),
             "frozen": True,

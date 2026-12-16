@@ -7,6 +7,7 @@ on:
       - "Cargo.lock"
       - "cognition/arkhe-cognition-sdk/**"
       - "cognition/arkhe-metacognition/**"
+      - "contracts/p2p/**"
       - "integration/arkhe-p2p/**"
       - "kernel/arkhe-agi-lean-bridge/**"
       - "kernel/arkhe-consensus-core/**"
@@ -46,6 +47,7 @@ on:
       - "Cargo.lock"
       - "cognition/arkhe-cognition-sdk/**"
       - "cognition/arkhe-metacognition/**"
+      - "contracts/p2p/**"
       - "integration/arkhe-p2p/**"
       - "kernel/arkhe-agi-lean-bridge/**"
       - "kernel/arkhe-consensus-core/**"
@@ -115,6 +117,14 @@ jobs:
 
       - name: Run tests (arkhe-p2p & arkhe-p2p-guard)
         run: cargo test --locked -p arkhe-p2p -p arkhe-p2p-guard
+
+  p2p-foundry:
+    name: Foundry (contracts/p2p)
+    uses: ./.github/workflows/reusable-foundry-ci.yml
+    with:
+      working_directory: contracts/p2p
+      forge_build_args: "--force"
+      forge_test_args: "-vv"
 
   foundry-contracts:
     name: Foundry Contracts & Golden SP1 Groth16 Gas Guard

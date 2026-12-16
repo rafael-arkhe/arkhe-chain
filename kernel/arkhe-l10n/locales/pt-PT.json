@@ -155,6 +155,7 @@
   "http.error.DISPATCH_BROKER_UNAVAILABLE": "Broker de despacho indisponível no momento.",
   "http.error.DISPATCH_CONFLICT": "Conflito de despacho detectado para esta operação.",
   "http.error.DISPATCH_ENQUEUE_FAILED": "Falha ao enfileirar o trabalho de despacho.",
+  "http.error.DISPATCH_EXECUTOR_UNAVAILABLE": "Executor de despacho síncrono indisponível em modo AsyncDaemon ou sem despacho configurado; execução bloqueada em modo fail-closed. Habilite DualRollout ou configure federação assíncrona.",
   "http.error.DISPATCH_EXTERNAL_UNCERTAIN": "O resultado do despacho externo é incerto e exige reconciliação.",
   "http.error.DISPATCH_KILL_SWITCH_ENGAGED": "Chave de parada global (kill switch) de despacho está ativada.",
   "http.error.DISPATCH_KILL_SWITCH_UPDATE_FAILED": "Não foi possível atualizar o estado do kill switch de despacho.",
