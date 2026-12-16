@@ -4,9 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Info, Search, ShieldAlert } from 'lucide-react';
 import { api, signLocally } from '@/lib/client';
 import { CopyButton, Empty, Notice } from './ui';
-import { useAnnounce } from './providers';
 import { SlideOverDialog } from './slide-over-dialog';
-import { useAnnounce } from './providers';
 
 type Account = {
   id: string;
@@ -51,7 +49,6 @@ function shortFingerprint(value: string) {
 
 export function AccountManagement({ onReinviteRoleChange }: AccountManagementProps) {
   const client = useQueryClient();
-  const announce = useAnnounce();
   const overview = useQuery({
     queryKey: ['accounts'],
     queryFn: () => api<{ accounts: Account[]; recoveryRequests: Recovery[] }>('accounts'),
