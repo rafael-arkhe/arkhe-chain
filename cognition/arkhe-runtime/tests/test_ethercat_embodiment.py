@@ -405,5 +405,76 @@ class EtherCatEmbodimentTests(unittest.TestCase):
             observer.close()
 
 
+class ActuationGrantTests(unittest.TestCase):
+    """Testes de contrato para atuação com token ActuationGrant em EtherCatHumanoidBody."""
+
+    def _make_gated_body(self, *, require_actuation_grant: bool = True) -> EtherCatHumanoidBody:
+        with mock.patch.object(embodiment, "_discover_bridge_library", return_value=None):
+            return EtherCatHumanoidBody(
+                allow_simulation_fallback=True,
+                require_actuation_grant=require_actuation_grant,
+            )
+
+    def test_missing_or_invalid_grant_raises_and_never_calls_bridge(self):
+        body = self._make_gated_body(require_actuation_grant=True)
+        with mock.patch.object(
+            body._bridge, "step_action", wraps=body._bridge.step_action
+        ) as step_spy:
+            with self.assertRaises(embodiment.ActuationGateError):
+                body.apply(NOMINAL, "SCALE_UP_RESOURCES")
+            with self.assertRaises(embodiment.ActuationGateError):
+                body.apply(
+                    NOMINAL,
+                    "SCALE_UP_RESOURCES",
+                    grant=embodiment.ActuationGrant(
+                        action="SCALE_UP_RESOURCES",
+                        step_index=1,
+                        receipt_hash="0x" + "ab" * 32,
+                        approved=False,
+                    ),
+                )
+            with self.assertRaises(embodiment.ActuationGateError):
+                body.apply(
+                    NOMINAL,
+                    "SCALE_UP_RESOURCES",
+                    grant=embodiment.ActuationGrant(
+                        action="SHED_LIGHT_LOAD",
+                        step_index=1,
+                        receipt_hash="0x" + "ab" * 32,
+                        approved=True,
+                    ),
+                )
+            with self.assertRaises(embodiment.ActuationGateError):
+                body.apply(
+                    NOMINAL,
+                    "SCALE_UP_RESOURCES",
+                    grant=embodiment.ActuationGrant(
+                        action="SCALE_UP_RESOURCES",
+                        step_index=1,
+                        receipt_hash="0x" + "00" * 32,
+                        approved=True,
+                    ),
+                )
+            self.assertEqual(step_spy.call_count, 0)
+
+    def test_valid_grant_dispatches_once_and_rejects_replay(self):
+        body = self._make_gated_body(require_actuation_grant=True)
+        grant = embodiment.ActuationGrant(
+            action="SCALE_UP_RESOURCES",
+            step_index=1,
+            receipt_hash="0x" + "cd" * 32,
+            approved=True,
+        )
+        with mock.patch.object(
+            body._bridge, "step_action", wraps=body._bridge.step_action
+        ) as step_spy:
+            result = body.apply(NOMINAL, "SCALE_UP_RESOURCES", grant=grant)
+            self.assertIn("ethercat_33dof", result)
+            self.assertEqual(step_spy.call_count, 1)
+            with self.assertRaises(embodiment.ActuationGateError):
+                body.apply(NOMINAL, "SCALE_UP_RESOURCES", grant=grant)
+            self.assertEqual(step_spy.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

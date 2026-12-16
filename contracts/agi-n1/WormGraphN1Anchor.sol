@@ -13,15 +13,18 @@ import {HumanDecisionRecord} from "@agi-n1/AgiN1Types.sol";
 /// @notice Camada de ancoragem episódica N1 sobre o `WormGraphReceiptAnchor` canônico da AGIEVM.
 /// @dev Compõe `WormGraphReceiptAnchor` sem duplicá-lo, garantindo que:
 ///      1) Apenas o `AgiN1GateFacade` autorizado (`onlyGate`) pode ancorar recibos N1 aprovados
-///         (`APPROVED` e `safetyApproved == true`) com `pinnedModelId != 0`, `consentScope` válido
-///         (respeitando `strictConsentRegistry`) e fora de `prohibitedPiiScopes`;
+///         (`APPROVED` e `safetyApproved == true`) e selados on-chain pelo `AgiN1GateFacade`, com
+///         `pinnedModelId != 0`, `consentScope` válido (respeitando `strictConsentRegistry`) e fora
+///         de `prohibitedPiiScopes`;
 ///      2) Episódios `HumanDecision` só podem ser registrados para recibos previamente ancorados
-///         e aprovados, mediante assinatura verificável de um atendente humano via `ISignatureVerifier`;
+///         e aprovados, com `consentScope` em conformidade e assinatura verificável via `ISignatureVerifier`;
 ///      3) O copiloto nunca possui autoridade sobre o efeito final.
 contract WormGraphN1Anchor is IWormGraphN1Anchor {
     error Unauthorized();
     error ZeroAddress();
     error ReceiptNotApproved();
+    error ReceiptNotSealedByGate(bytes32 receiptHash);
+    error ReceiptMetadataMismatch(bytes32 receiptHash);
     error InvalidReceiptMetadata();
     error ConsentScopeRevokedOrInactive(bytes32 consentScope);
     error ProhibitedPiiScope(bytes32 consentScope);
@@ -66,7 +69,7 @@ contract WormGraphN1Anchor is IWormGraphN1Anchor {
     );
 
     address public immutable admin;
-    address public immutable gateFacade;
+    AgiN1GateFacade public immutable gateFacade;
     WormGraphReceiptAnchor public immutable receiptAnchor;
     ISignatureVerifier public immutable signatureVerifier;
     ISafetyPlane public immutable safetyPlane;
@@ -76,7 +79,7 @@ contract WormGraphN1Anchor is IWormGraphN1Anchor {
     mapping(bytes32 => bool) public hasHumanDecision;
 
     modifier onlyGate() {
-        if (msg.sender != gateFacade) revert Unauthorized();
+        if (msg.sender != address(gateFacade)) revert Unauthorized();
         _;
     }
 
@@ -84,11 +87,11 @@ contract WormGraphN1Anchor is IWormGraphN1Anchor {
         WormGraphReceiptAnchor receiptAnchor_,
         ISignatureVerifier signatureVerifier_,
         ISafetyPlane safetyPlane_,
-        address gateFacade_
+        AgiN1GateFacade gateFacade_
     ) {
         if (
             address(receiptAnchor_) == address(0) || address(signatureVerifier_) == address(0)
-                || address(safetyPlane_) == address(0) || gateFacade_ == address(0)
+                || address(safetyPlane_) == address(0) || address(gateFacade_) == address(0)
         ) {
             revert ZeroAddress();
         }
@@ -100,8 +103,9 @@ contract WormGraphN1Anchor is IWormGraphN1Anchor {
     }
 
     /// @inheritdoc IWormGraphN1Anchor
-    /// @dev Restrito ao `AgiN1GateFacade` autorizado (`onlyGate`). Rejeita em modo fail-closed qualquer recibo
-    ///      vetado, sem versão fixada, com escopo proibido para PII ou com consentimento ausente/inativo.
+    /// @dev Restrito ao `AgiN1GateFacade` autorizado (`onlyGate`). Exige recibo selado on-chain no gate sem
+    ///      divergência de metadados e rejeita em modo fail-closed qualquer recibo vetado, sem versão fixada,
+    ///      com escopo proibido para PII ou com consentimento ausente/inativo.
     function anchorProposalReceipt(AgiN1GateFacade.SealedReceipt calldata receipt, bytes32 chatSeed)
         external
         override
@@ -111,26 +115,37 @@ contract WormGraphN1Anchor is IWormGraphN1Anchor {
         if (receipt.decisionCode != ReasonCodes.APPROVED || !receipt.safetyApproved) {
             revert ReceiptNotApproved();
         }
+        if (!gateFacade.isReceiptSealed(receipt.receiptHash)) {
+            revert ReceiptNotSealedByGate(receipt.receiptHash);
+        }
+
+        AgiN1GateFacade.SealedReceipt memory sealedReceipt = gateFacade.getSealedReceipt(receipt.receiptHash);
+        if (sealedReceipt.decisionCode != ReasonCodes.APPROVED || !sealedReceipt.safetyApproved) {
+            revert ReceiptNotApproved();
+        }
+        if (keccak256(abi.encode(receipt)) != keccak256(abi.encode(sealedReceipt))) {
+            revert ReceiptMetadataMismatch(receipt.receiptHash);
+        }
         if (
-            receipt.receiptHash == bytes32(0) || receipt.pinnedModelId == bytes32(0)
-                || bytes(receipt.modelVersion).length == 0 || receipt.piiCommitment == bytes32(0)
-                || receipt.regulatoryTrailHash == bytes32(0)
+            sealedReceipt.receiptHash == bytes32(0) || sealedReceipt.pinnedModelId == bytes32(0)
+                || bytes(sealedReceipt.modelVersion).length == 0 || sealedReceipt.piiCommitment == bytes32(0)
+                || sealedReceipt.regulatoryTrailHash == bytes32(0)
         ) {
             revert InvalidReceiptMetadata();
         }
-        _validateConsentScope(receipt.consentScope);
+        _validateConsentScope(sealedReceipt.consentScope);
 
         (sequence, parentHash, mmrRoot) =
-            receiptAnchor.anchorReceipt(receipt.receiptHash, receipt.pinnedModelId, chatSeed);
+            receiptAnchor.anchorReceipt(sealedReceipt.receiptHash, sealedReceipt.pinnedModelId, chatSeed);
 
-        _proposals[receipt.receiptHash] = N1AnchoredProposal({
-            receiptHash: receipt.receiptHash,
-            modelId: receipt.pinnedModelId,
-            modelVersion: receipt.modelVersion,
-            consentScope: receipt.consentScope,
-            piiCommitment: receipt.piiCommitment,
-            regulatoryTrailHash: receipt.regulatoryTrailHash,
-            contextHash: receipt.contextHash,
+        _proposals[sealedReceipt.receiptHash] = N1AnchoredProposal({
+            receiptHash: sealedReceipt.receiptHash,
+            modelId: sealedReceipt.pinnedModelId,
+            modelVersion: sealedReceipt.modelVersion,
+            consentScope: sealedReceipt.consentScope,
+            piiCommitment: sealedReceipt.piiCommitment,
+            regulatoryTrailHash: sealedReceipt.regulatoryTrailHash,
+            contextHash: sealedReceipt.contextHash,
             sequence: sequence,
             parentHash: parentHash,
             mmrRoot: mmrRoot,
@@ -139,11 +154,11 @@ contract WormGraphN1Anchor is IWormGraphN1Anchor {
 
         // forge-lint: disable-next-line(reentrancy-events)
         emit N1ProposalAnchored(
-            receipt.receiptHash,
-            receipt.pinnedModelId,
-            receipt.consentScope,
-            receipt.piiCommitment,
-            receipt.regulatoryTrailHash,
+            sealedReceipt.receiptHash,
+            sealedReceipt.pinnedModelId,
+            sealedReceipt.consentScope,
+            sealedReceipt.piiCommitment,
+            sealedReceipt.regulatoryTrailHash,
             sequence,
             mmrRoot
         );

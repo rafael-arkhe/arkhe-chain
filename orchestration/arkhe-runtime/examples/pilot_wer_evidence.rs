@@ -551,12 +551,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let bundle: PortableWer = load(&bundle)?;
             let trust: WerTrust = load(&trust)?;
             bundle.verify(&trust)?;
-            let model_attestation = if trust.tee_policy.is_some() && bundle.tee_attestation.is_some()
-            {
-                "VERIFIED_TEE_REMOTE_ATTESTATION"
-            } else {
-                "NOT_VERIFIED"
-            };
+            let model_attestation =
+                if trust.tee_policy.is_some() && bundle.tee_attestation.is_some() {
+                    "VERIFIED_TEE_REMOTE_ATTESTATION"
+                } else {
+                    "NOT_VERIFIED"
+                };
             let trusted_timestamp = if (trust.checkpoint.timestamp_authority.is_some()
                 && bundle.checkpoint.timestamp_proof.is_some())
                 || (trust.checkpoint.timestamp_trust.is_some()

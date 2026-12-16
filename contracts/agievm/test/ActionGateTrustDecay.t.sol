@@ -412,7 +412,7 @@ contract ActionGateTrustDecayTest is Test {
     }
 
     /// 8. Chamadores sem atestação on-chain falham fechado em todos os pontos de entrada de execução
-    ///    (`executeAction` 9-arg e ambas sobrecargas de `executeHighValueAction`).
+    ///    (`executeAction` 9-arg e `executeRequestV2` com `CAP_PROOF_ENVELOPE` e `CAP_DUAL_FACTOR_BN254_TEE`).
     function test_unattested_caller_fails_closed_across_all_execution_entry_points() public {
         gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
 
