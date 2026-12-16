@@ -592,6 +592,27 @@ async fn main() -> anyhow::Result<()> {
                     consumer.spawn_background_loop(shutdown_rx.clone()),
                 );
             }
+            let api_keys = std::sync::Arc::new(arkhe_provenance_mcp::ApiKeyStore::new());
+            let api_key_flush_secs: u64 =
+                std::env::var("ARKHE_API_KEY_LAST_USED_FLUSH_INTERVAL_SECS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|&s| s > 0)
+                    .unwrap_or(
+                        arkhe_provenance_mcp::api_keys::DEFAULT_LAST_USED_FLUSH_INTERVAL_SECS,
+                    );
+            tracing::info!(
+                flush_interval_secs = api_key_flush_secs,
+                "starting background api_keys last_used_at flusher"
+            );
+            supervisor.register(
+                "api_key_last_used_flusher",
+                std::sync::Arc::clone(&api_keys).spawn_last_used_flusher(
+                    pool.clone(),
+                    std::time::Duration::from_secs(api_key_flush_secs),
+                    shutdown_rx.clone(),
+                ),
+            );
             let listener = tokio::net::TcpListener::bind(&bind).await?;
             tracing::info!(%bind, postgres, seats, auth, rosters, "verification endpoint listening");
             axum::serve(
@@ -619,7 +640,7 @@ async fn main() -> anyhow::Result<()> {
                         quota_alerts,
                         billing_ledger,
                         enforce_billing_status,
-                        api_keys: std::sync::Arc::new(arkhe_provenance_mcp::ApiKeyStore::new()),
+                        api_keys,
                         metrics: std::sync::Arc::clone(&metrics),
                     },
                 }),
