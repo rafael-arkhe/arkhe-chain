@@ -6,7 +6,7 @@ use crate::libp2p::{multiaddr::Protocol, Multiaddr, PeerId};
 use crate::p2p::{attest_pass, listen_on, seal_timestamp, sync_pass, RemoteSeal};
 use crate::{
     codec, spawn_server_on, submit_tx, Account, ArkheNode, Attestation, ChainError, ConfiguredPeer,
-    Grant, Role, SyncServer, Transaction, Validator,
+    Grant, Role, SettlementConfig, SettlementContingency, SyncServer, Transaction, Validator,
 };
 
 /// Read the operator genesis. A validator line is `validator <id> <ed25519 hex>`.
@@ -306,6 +306,8 @@ pub struct OperatorRequest {
     /// here as one line. That line is a `--peer` value. This does not discover
     /// peers. A failed write stops the listener and returns `Snapshot`.
     pub announce: Option<std::path::PathBuf>,
+    /// Configuração opcional de liquidação EVM (`EvmStaticCallGroth16Verifier` + `GatewaySettlementRpc`).
+    pub settlement: Option<SettlementConfig>,
 }
 
 /// One file taken by [`OperatorHandle::take_inbox`]: its name and how many
@@ -333,6 +335,22 @@ impl OperatorHandle {
     /// `--peer` value. It does not discover anyone.
     pub fn listen_line(&self) -> Multiaddr {
         self.listen.clone().with(Protocol::P2p(self.peer_id))
+    }
+
+    /// Encaminha uma prova de validade selada através do pipeline configurado no nó
+    /// (`EvmStaticCallGroth16Verifier` + `GatewaySettlementRpc`).
+    pub fn submit_proof_and_bridge_assets(&self, proof: &[u8]) -> Result<[u8; 32], ChainError> {
+        self.node.submit_proof_and_bridge_assets(proof)
+    }
+
+    /// Retorna o estado atual de contingência/liquidação persistido no nó.
+    pub fn settlement_contingency(&self) -> Result<Option<SettlementContingency>, ChainError> {
+        self.node.settlement_contingency()
+    }
+
+    /// Retorna o cabeçalho selado na altura informada.
+    pub fn header_at(&self, height: u64) -> Result<crate::BlockHeader, ChainError> {
+        self.node.header_at(height)
     }
 
     /// Height, committed height, tip, mempool, forks, and the genesis hash of
@@ -682,6 +700,9 @@ pub async fn run_operator(request: OperatorRequest) -> Result<OperatorHandle, Ch
         accounts,
         grants,
     )?);
+    if let Some(settlement) = request.settlement {
+        node.configure_settlement(settlement)?;
+    }
     let mut fresh = FreshChain {
         path: request.data.clone(),
         created,
@@ -911,10 +932,7 @@ fn decode_fixed<const N: usize>(hex_text: &str) -> Result<[u8; N], ChainError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        EvmStaticCallGroth16Verifier, GatewaySettlementConfig, GatewaySettlementRpc,
-        ValidityBridge, GENESIS_ACCOUNT, PHASE0_SELECTOR,
-    };
+    use crate::{GatewaySettlementConfig, GENESIS_ACCOUNT, PHASE0_SELECTOR};
 
     fn spawn_mock_http(
         status_line: &'static str,
@@ -986,8 +1004,8 @@ mod tests {
         (format!("http://{addr}/v1/settle"), captured, handle)
     }
 
-    #[test]
-    fn operator_relays_settlement_via_gateway_adapter() {
+    #[tokio::test]
+    async fn operator_relays_settlement_via_gateway_adapter() {
         use arkhe_core::CanonicalEncode;
         use arkhe_governance::{
             event_policy::{resolve, EventPolicy, EventPolicySource, EventRule, RuleAction},
@@ -1031,10 +1049,6 @@ mod tests {
             encode_hex(&mldsa_pk_bytes),
             encode_hex(&bob_pk),
         );
-        let (validators, accounts, grants) = parse_genesis_lines(&genesis).expect("parse genesis");
-        let node =
-            ArkheNode::open_with_grants(&data, "val-1", &secret, validators, accounts, grants)
-                .expect("open node");
 
         let policy = EventPolicy {
             policy_id: "chain-v1".into(),
@@ -1059,17 +1073,7 @@ mod tests {
             ..bare
         };
         crate::sign_sender(&mut tx, &secret).expect("sign sender");
-        node.ingest(tx).expect("ingest tx");
-        node.propose_and_seal_block(1_700_000_000)
-            .expect("seal block 1");
-        let header = node.header_at(1).expect("header 1");
-
-        let mut proof = Vec::with_capacity(336);
-        proof.extend_from_slice(&PHASE0_SELECTOR);
-        proof.extend_from_slice(&header.block_number.to_be_bytes());
-        proof.extend_from_slice(&header.state_root);
-        proof.extend_from_slice(&header.parent_hash);
-        proof.extend(std::iter::repeat_n(0x42u8, 260));
+        let txs = encode_tx_list(&[tx]).expect("encode tx list");
 
         let expected_tx = [0xabu8; 32];
         let abi_true = format!("0x{:0>64}", "1");
@@ -1085,18 +1089,41 @@ mod tests {
             ),
         );
 
-        let bridge = ValidityBridge {
-            evm_bridge_address: Some([0x11u8; 20]),
-        };
-        let verifier = EvmStaticCallGroth16Verifier::new(verifier_url, [0x22u8; 20]);
-        let rpc = GatewaySettlementRpc::new(GatewaySettlementConfig {
-            endpoint: gateway_url,
-            bearer_token: "op-gateway-token".into(),
-        });
+        let handle = run_operator(OperatorRequest {
+            data,
+            id: "val-1".into(),
+            secret,
+            genesis,
+            listen: "/ip4/127.0.0.1/tcp/0".parse().expect("multiaddr"),
+            peers: Vec::new(),
+            once: true,
+            txs,
+            seal_at: Some(1_700_000_000),
+            announce: None,
+            settlement: Some(SettlementConfig {
+                bridge_address: [0x11u8; 20],
+                verifier_address: [0x22u8; 20],
+                verifier_rpc_url: verifier_url,
+                gateway: GatewaySettlementConfig {
+                    endpoint: gateway_url,
+                    bearer_token: "op-gateway-token".into(),
+                },
+            }),
+        })
+        .await
+        .expect("run operator with settlement config");
 
-        let tx_hash = node
-            .relay_settlement(&proof, &bridge, &verifier, &rpc)
-            .expect("operator seam relays settlement");
+        let header = handle.header_at(1).expect("header 1");
+        let mut proof = Vec::with_capacity(336);
+        proof.extend_from_slice(&PHASE0_SELECTOR);
+        proof.extend_from_slice(&header.block_number.to_be_bytes());
+        proof.extend_from_slice(&header.state_root);
+        proof.extend_from_slice(&header.parent_hash);
+        proof.extend(std::iter::repeat_n(0x42u8, 260));
+
+        let tx_hash = handle
+            .submit_proof_and_bridge_assets(&proof)
+            .expect("operator wires EvmStaticCallGroth16Verifier and GatewaySettlementRpc");
         assert_eq!(tx_hash, expected_tx);
         verifier_handle.join().expect("join verifier");
         gateway_handle.join().expect("join gateway");
@@ -1108,7 +1135,7 @@ mod tests {
             .expect("captured gw");
         assert!(gw_head.contains("Authorization: Bearer op-gateway-token\r\n"));
 
-        let hold = node
+        let hold = handle
             .settlement_contingency()
             .expect("read contingency")
             .expect("contingency exists");

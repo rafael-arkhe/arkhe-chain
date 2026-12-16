@@ -466,4 +466,53 @@ fn gateway_settlement_adapter_and_evm_verifier_mine_receipt() {
         .expect("settled contingency persisted");
     assert!(settled.settled);
     assert_eq!(settled.receipt, Some(expected_tx));
+
+    // 4. O consumidor `ArkheNode::submit_proof_and_bridge_assets` usa o pipeline configurado
+    // (EvmStaticCallGroth16Verifier + GatewaySettlementRpc) sem recorrer a stubs.
+    let node_configured = common::node();
+    node_configured
+        .ingest(common::transfer(0, GENESIS_ACCOUNT, "bob", 7))
+        .unwrap();
+    node_configured.propose_and_seal_block(TS).unwrap();
+    let header_cfg = node_configured.header_at(1).unwrap();
+    let bound_cfg = proof(
+        &header_cfg.block_number.to_be_bytes(),
+        &header_cfg.state_root,
+        &header_cfg.parent_hash,
+    );
+    let expected_tx_cfg = [0xcd; 32];
+    let (v_url_cfg, _, v_handle_cfg) = spawn_single_http_server(
+        "200 OK",
+        format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{abi_true}"}}"#),
+    );
+    let (gw_url_cfg, _, gw_handle_cfg) = spawn_single_http_server(
+        "200 OK",
+        format!(
+            r#"{{"status":"mined","tx_hash":"0x{}"}}"#,
+            hex::encode(expected_tx_cfg)
+        ),
+    );
+    node_configured
+        .configure_settlement(arkhe_chain::SettlementConfig {
+            bridge_address: [0x22u8; 20],
+            verifier_address: [0x33u8; 20],
+            verifier_rpc_url: v_url_cfg,
+            gateway: GatewaySettlementConfig {
+                endpoint: gw_url_cfg,
+                bearer_token: "prod-gateway-token".into(),
+            },
+        })
+        .unwrap();
+    let mined_via_consumer = node_configured
+        .submit_proof_and_bridge_assets(&bound_cfg)
+        .expect("submit_proof_and_bridge_assets delegates to verifier and gateway");
+    assert_eq!(mined_via_consumer, expected_tx_cfg);
+    v_handle_cfg.join().expect("join verifier cfg");
+    gw_handle_cfg.join().expect("join gw cfg");
+    let settled_cfg = node_configured
+        .settlement_contingency()
+        .unwrap()
+        .expect("settled contingency persisted via consumer");
+    assert!(settled_cfg.settled);
+    assert_eq!(settled_cfg.receipt, Some(expected_tx_cfg));
 }
