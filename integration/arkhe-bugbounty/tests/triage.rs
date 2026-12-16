@@ -472,8 +472,7 @@ mod postgres_live {
         executor(false)
             .execute_triage("r1", params(), RequestIdentity::new(b"request"))
             .await
-            .unwrap(),
-        formal_invariant_proof: None,
+            .unwrap()
     }
     #[tokio::test]
     async fn persistent_b0_fixture() {

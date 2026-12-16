@@ -23,8 +23,7 @@ fn intent() -> WorkIntent {
     }
 }
 fn worker(i: &WorkIntent) -> WorkerExecutionRecord {
-    arkhe_agent::plan(i, vec![]).1,
-    formal_invariant_proof: None,
+    arkhe_agent::plan(i, vec![]).1
 }
 fn policy() -> PolicyBinding {
     PolicyBinding {

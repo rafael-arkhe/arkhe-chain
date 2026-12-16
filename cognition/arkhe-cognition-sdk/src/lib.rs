@@ -753,4 +753,52 @@ mod tests {
             "invalid model candidate envelope"
         );
     }
+
+    #[test]
+    fn host_admission_rejects_missing_stale_abi_and_nonzero_invariant_proof() {
+        let valid_proof = invariant::FormalInvariantProofRef {
+            backend_id: invariant::InvariantBackendId::VerifyCore,
+            params_digest: invariant::COMPILED_AGI_PARAMS_DIGEST,
+            abi_version: invariant::COMPILED_AGI_ABI_VERSION,
+            verdict_code: 0,
+            check_kind: "check_state".into(),
+        };
+        let mut record = worker::WorkerExecutionRecord {
+            classification: None,
+            operation: None,
+            module_id: "arkhe-world-model".into(),
+            module_version: "0.1.0".into(),
+            input_digest: Digest32::blake3(b"AKG:TEST:IN:v1\0", b"in"),
+            output_digest: Digest32::blake3(b"AKG:TEST:OUT:v1\0", b"out"),
+            evidence_refs: vec![],
+            confidence_bps: Some(9_000),
+            uncertainty_note: None,
+            execution_id: "test:01".into(),
+            formal_invariant_proof: Some(valid_proof.clone()),
+        };
+
+        assert!(HostAdmission::verify_worker_invariant_proof(&record).is_ok());
+
+        // 1. Ausência de prova formal deve falhar fechado.
+        record.formal_invariant_proof = None;
+        assert!(HostAdmission::verify_worker_invariant_proof(&record).is_err());
+
+        // 2. params_digest obsoleto deve ser rejeitado.
+        let mut stale = valid_proof.clone();
+        stale.params_digest = Digest32::blake3(b"AKG:STALE:v1\0", b"stale");
+        record.formal_invariant_proof = Some(stale);
+        assert!(HostAdmission::verify_worker_invariant_proof(&record).is_err());
+
+        // 3. abi_version incorreta deve ser rejeitada.
+        let mut wrong_abi = valid_proof.clone();
+        wrong_abi.abi_version = invariant::COMPILED_AGI_ABI_VERSION + 1;
+        record.formal_invariant_proof = Some(wrong_abi);
+        assert!(HostAdmission::verify_worker_invariant_proof(&record).is_err());
+
+        // 4. verdict_code != 0 deve ser rejeitado.
+        let mut nonzero = valid_proof;
+        nonzero.verdict_code = 7;
+        record.formal_invariant_proof = Some(nonzero);
+        assert!(HostAdmission::verify_worker_invariant_proof(&record).is_err());
+    }
 }

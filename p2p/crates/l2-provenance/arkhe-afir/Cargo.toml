@@ -6,9 +6,14 @@ license.workspace = true
 
 [dependencies]
 arkhe-core = { package = "arkhe-p2p-core", path = "../../common/arkhe-p2p-core" }
+arkhe-kernel-core = { package = "arkhe-core", path = "../../../../kernel/arkhe-core" }
 arkhe-crypto.workspace = true
 blake3.workspace = true
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+arkhe-agi-invariant-plane = { workspace = true }
+arkhe-cognition-sdk = { path = "../../../../cognition/arkhe-cognition-sdk" }

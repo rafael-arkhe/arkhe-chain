@@ -1174,6 +1174,9 @@ dependencies = [
 name = "arkhe-afir"
 version = "0.1.0"
 dependencies = [
+ "arkhe-agi-invariant-plane",
+ "arkhe-cognition-sdk",
+ "arkhe-core",
  "arkhe-crypto",
  "arkhe-p2p-core",
  "blake3",
@@ -1187,6 +1190,7 @@ dependencies = [
 name = "arkhe-agent"
 version = "0.1.0"
 dependencies = [
+ "arkhe-agi-invariant-plane",
  "arkhe-cognition-sdk",
  "arkhe-learning",
  "arkhe-metacognition",
@@ -1904,6 +1908,7 @@ version = "0.1.0"
 name = "arkhe-learning"
 version = "0.1.0"
 dependencies = [
+ "arkhe-agi-invariant-plane",
  "arkhe-cognition-sdk",
  "arkhe-world-model",
  "ed25519-dalek 2.2.0",
@@ -1969,6 +1974,7 @@ dependencies = [
 name = "arkhe-metacognition"
 version = "0.1.0"
 dependencies = [
+ "arkhe-agi-invariant-plane",
  "arkhe-cognition-sdk",
  "hex",
  "serde",
@@ -2250,6 +2256,7 @@ dependencies = [
 name = "arkhe-perception"
 version = "0.1.0"
 dependencies = [
+ "arkhe-agi-invariant-plane",
  "arkhe-cognition-sdk",
  "arkhe-perception-posix",
  "llguidance",
@@ -2502,6 +2509,7 @@ dependencies = [
 name = "arkhe-rag"
 version = "0.1.0"
 dependencies = [
+ "arkhe-agi-invariant-plane",
  "arkhe-cognition-sdk",
  "arkhe-governance",
  "arkhe-verify-core",
@@ -3118,6 +3126,7 @@ dependencies = [
 name = "arkhe-world-model"
 version = "0.1.0"
 dependencies = [
+ "arkhe-agi-invariant-plane",
  "arkhe-cognition-sdk",
  "serde",
  "serde_json",
