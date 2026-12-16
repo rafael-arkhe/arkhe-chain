@@ -487,7 +487,10 @@ mod tests {
         assert!(matches!(
             err_stale,
             SafetyMcuBusError::McuRejected(McuCommandError::DualChannelTorqueRejected(
-                SafetyLayerViolation::ToctouStaleSample { joint_index: 18, .. }
+                SafetyLayerViolation::ToctouStaleSample {
+                    joint_index: 18,
+                    ..
+                }
             ))
         ));
         assert!(!bridge.mcu().is_contactor_energized());

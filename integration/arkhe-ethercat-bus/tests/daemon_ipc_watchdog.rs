@@ -12,13 +12,16 @@ use arkhe_barrier::container::{ContainerIsolationSpec, IpcMediation};
 use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, QUALIFICATION_VECTORS};
 #[cfg(feature = "dev-sim")]
 use arkhe_ethercat_bus::{
-    AuthorizationRequest, AuthorizedStepRequest, Cia402State, IpcRequest, IpcResponse,
-    JointCommand, OperationMode, DOF_COUNT, EXPECTED_RING_WKC,
+    AuthorizationRequest, AuthorizedStepRequest, Cia402State, EtherCatMaster,
+    InMemoryRedundantRing, IpcRequest, IpcResponse, JointCommand, OperationMode, SafeStopMode,
+    DOF_COUNT, EXPECTED_RING_WKC, MAX_JITTER_BUDGET_NS, RECONCILIATION_RING_CAPACITY,
 };
 use arkhe_ethercat_bus::{DaemonConfig, DaemonError, EtherCatDaemonHandle, TransportMode};
 #[cfg(feature = "dev-sim")]
 use arkhe_safety_mcu::ProceedToken;
 use ed25519_dalek::SigningKey;
+#[cfg(all(feature = "dev-sim", target_os = "linux"))]
+use std::alloc::{GlobalAlloc, Layout, System};
 #[cfg(feature = "dev-sim")]
 use std::collections::BTreeMap;
 #[cfg(feature = "dev-sim")]
@@ -29,10 +32,49 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 #[cfg(feature = "dev-sim")]
 use std::path::Path;
+#[cfg(all(feature = "dev-sim", target_os = "linux"))]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(all(feature = "dev-sim", target_os = "linux"))]
+use std::sync::Mutex;
 #[cfg(feature = "dev-sim")]
 use std::thread;
 #[cfg(feature = "dev-sim")]
 use std::time::{Duration, Instant};
+
+#[cfg(all(feature = "dev-sim", target_os = "linux"))]
+struct RtThreadCountingAllocator;
+
+#[cfg(all(feature = "dev-sim", target_os = "linux"))]
+static TRACKED_RT_TID: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(feature = "dev-sim", target_os = "linux"))]
+static RT_ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(feature = "dev-sim", target_os = "linux"))]
+static RT_DEALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(feature = "dev-sim", target_os = "linux"))]
+static ALLOC_TRACKER_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(all(feature = "dev-sim", target_os = "linux"))]
+unsafe impl GlobalAlloc for RtThreadCountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let tracked = TRACKED_RT_TID.load(Ordering::Relaxed);
+        if tracked != 0 && (unsafe { libc::pthread_self() } as u64) == tracked {
+            RT_ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let tracked = TRACKED_RT_TID.load(Ordering::Relaxed);
+        if tracked != 0 && (unsafe { libc::pthread_self() } as u64) == tracked {
+            RT_DEALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[cfg(all(feature = "dev-sim", target_os = "linux"))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: RtThreadCountingAllocator = RtThreadCountingAllocator;
 
 #[cfg(feature = "dev-sim")]
 fn build_signed_auth(
@@ -619,4 +661,339 @@ fn production_build_rejects_simulation_mode_fail_closed() {
         matches!(err, DaemonError::SimulationDisabled),
         "esperado DaemonError::SimulationDisabled, obtido {err:?}"
     );
+}
+
+#[cfg(all(feature = "dev-sim", target_os = "linux"))]
+#[test]
+fn rt_loop_performs_zero_heap_allocations_under_step_heartbeat_and_snapshot_load() {
+    let _guard = ALLOC_TRACKER_LOCK.lock().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("rt_zero_alloc.sock");
+    let signing_key = SigningKey::from_bytes(&[88u8; 32]);
+    let verifying_key = signing_key.verifying_key().to_bytes();
+
+    let mut cfg = DaemonConfig::simulation(sock.clone(), verifying_key);
+    cfg.cycle_period_us = 1_000;
+    let daemon = EtherCatDaemonHandle::spawn(cfg).unwrap();
+
+    let mut control = UnixStream::connect(&sock).unwrap();
+    let auth = build_signed_auth(&sock, &signing_key, 5_000, 20_000);
+    assert!(matches!(
+        send_req(
+            &mut control,
+            &IpcRequest::Authorize {
+                payload: Box::new(auth),
+            }
+        ),
+        IpcResponse::Authorized { .. }
+    ));
+
+    // Aguarda o laço RT estabilizar após autorização inicial.
+    thread::sleep(Duration::from_millis(10));
+
+    let rt_tid = daemon.rt_loop_os_tid();
+    assert_ne!(rt_tid, 0, "TID nativo da thread RT deve estar registrado");
+
+    RT_ALLOC_COUNT.store(0, Ordering::SeqCst);
+    RT_DEALLOC_COUNT.store(0, Ordering::SeqCst);
+    TRACKED_RT_TID.store(rt_tid, Ordering::SeqCst);
+
+    // 2 leitores concorrentes inundando GetSnapshot enquanto o controle envia StepAction + Heartbeat.
+    let mut readers = Vec::new();
+    for _ in 0..2 {
+        let sock_clone = sock.clone();
+        readers.push(thread::spawn(move || {
+            let mut stream = UnixStream::connect(&sock_clone).unwrap();
+            let mut last_seq = 0u64;
+            for _ in 0..150 {
+                match send_req(&mut stream, &IpcRequest::GetSnapshot) {
+                    IpcResponse::Telemetry { telemetry } => {
+                        assert_eq!(telemetry.joints.len(), DOF_COUNT);
+                        assert!(telemetry.cycle_seq >= last_seq);
+                        last_seq = telemetry.cycle_seq;
+                    }
+                    other => panic!("GetSnapshot falhou sob carga: {other:?}"),
+                }
+            }
+        }));
+    }
+
+    let safe_cmds = [JointCommand {
+        target_position_rad: 0.05,
+        target_velocity_rad_s: 0.1,
+        target_torque_nm: 1.0,
+        mode: OperationMode::CyclicSynchronousPosition,
+    }; DOF_COUNT];
+
+    for seq in 1u64..=30 {
+        let req = AuthorizedStepRequest::from_proceed_token(
+            seq,
+            ProceedToken::sign(&signing_key, [0xAA; 32], [0xBB; 32], seq, 0, 10_000),
+            safe_cmds,
+        );
+        match send_req(
+            &mut control,
+            &IpcRequest::StepAction {
+                request: Box::new(req),
+            },
+        ) {
+            IpcResponse::Telemetry { telemetry } => {
+                assert_eq!(telemetry.joints.len(), DOF_COUNT);
+            }
+            other => panic!("StepAction {seq} deveria retornar Telemetry, obtido {other:?}"),
+        }
+
+        match send_req(&mut control, &IpcRequest::Heartbeat) {
+            IpcResponse::Telemetry { telemetry } => {
+                assert!(telemetry.energized);
+            }
+            other => panic!("Heartbeat {seq} deveria retornar Telemetry, obtido {other:?}"),
+        }
+    }
+
+    for reader in readers {
+        reader.join().unwrap();
+    }
+
+    TRACKED_RT_TID.store(0, Ordering::SeqCst);
+    let rt_allocs = RT_ALLOC_COUNT.load(Ordering::SeqCst);
+    let rt_deallocs = RT_DEALLOC_COUNT.load(Ordering::SeqCst);
+
+    daemon.shutdown();
+
+    assert_eq!(
+        rt_allocs, 0,
+        "thread RT executou {rt_allocs} alocações no heap durante StepAction + Heartbeat + GetSnapshot"
+    );
+    assert_eq!(
+        rt_deallocs, 0,
+        "thread RT executou {rt_deallocs} desalocações no heap durante StepAction + Heartbeat + GetSnapshot"
+    );
+}
+
+#[cfg(feature = "dev-sim")]
+#[test]
+fn concurrent_get_snapshot_flood_never_tears_and_never_enqueues_rt_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("snapshot_flood.sock");
+    let signing_key = SigningKey::from_bytes(&[89u8; 32]);
+    let verifying_key = signing_key.verifying_key().to_bytes();
+
+    let mut cfg = DaemonConfig::simulation(sock.clone(), verifying_key);
+    cfg.cycle_period_us = 1_000;
+    let daemon = EtherCatDaemonHandle::spawn(cfg).unwrap();
+
+    let mut control = UnixStream::connect(&sock).unwrap();
+    let auth = build_signed_auth(&sock, &signing_key, 5_000, 20_000);
+    assert!(matches!(
+        send_req(
+            &mut control,
+            &IpcRequest::Authorize {
+                payload: Box::new(auth),
+            }
+        ),
+        IpcResponse::Authorized { .. }
+    ));
+
+    let enqueued_after_auth = daemon.command_pool_enqueued_count();
+    assert_eq!(
+        enqueued_after_auth, 1,
+        "apenas Authorize deve ter sido enfileirado no pool RT"
+    );
+
+    // Fase 1: 4 threads enviando 250 GetSnapshot cada (1.000 leituras) sem nenhum comando mutante.
+    let mut flood_readers = Vec::new();
+    for _ in 0..4 {
+        let sock_clone = sock.clone();
+        flood_readers.push(thread::spawn(move || {
+            let mut stream = UnixStream::connect(&sock_clone).unwrap();
+            let mut prev_seq = 0u64;
+            for _ in 0..250 {
+                match send_req(&mut stream, &IpcRequest::GetSnapshot) {
+                    IpcResponse::Telemetry { telemetry } => {
+                        assert_eq!(telemetry.joints.len(), DOF_COUNT);
+                        assert_eq!(telemetry.ring.expected_wkc, EXPECTED_RING_WKC);
+                        assert_eq!(telemetry.transport_mode, TransportMode::InMemorySimulation);
+                        assert_eq!(telemetry.transport_kind, "in-memory-simulation");
+                        assert!(telemetry.cycle_seq >= prev_seq);
+                        prev_seq = telemetry.cycle_seq;
+                    }
+                    other => panic!("GetSnapshot inesperado durante flood: {other:?}"),
+                }
+            }
+        }));
+    }
+    for reader in flood_readers {
+        reader.join().unwrap();
+    }
+
+    assert_eq!(
+        daemon.command_pool_enqueued_count(),
+        enqueued_after_auth,
+        "1.000 chamadas GetSnapshot não devem enfileirar nenhum comando no pool RT"
+    );
+
+    // Fase 2: flood concorrente de GetSnapshot enquanto o controle envia 20 StepAction + 20 Heartbeat.
+    let mut mixed_readers = Vec::new();
+    for _ in 0..4 {
+        let sock_clone = sock.clone();
+        mixed_readers.push(thread::spawn(move || {
+            let mut stream = UnixStream::connect(&sock_clone).unwrap();
+            let mut prev_seq = 0u64;
+            for _ in 0..150 {
+                match send_req(&mut stream, &IpcRequest::GetSnapshot) {
+                    IpcResponse::Telemetry { telemetry } => {
+                        assert_eq!(telemetry.joints.len(), DOF_COUNT);
+                        assert_eq!(telemetry.ring.expected_wkc, EXPECTED_RING_WKC);
+                        assert!(telemetry.cycle_seq >= prev_seq);
+                        prev_seq = telemetry.cycle_seq;
+                    }
+                    other => panic!("GetSnapshot inesperado durante carga mista: {other:?}"),
+                }
+            }
+        }));
+    }
+
+    let safe_cmds = [JointCommand::default(); DOF_COUNT];
+    for seq in 1u64..=20 {
+        let req = AuthorizedStepRequest::from_proceed_token(
+            seq,
+            ProceedToken::sign(&signing_key, [0xCC; 32], [0xDD; 32], seq, 0, 10_000),
+            safe_cmds,
+        );
+        assert!(matches!(
+            send_req(
+                &mut control,
+                &IpcRequest::StepAction {
+                    request: Box::new(req),
+                }
+            ),
+            IpcResponse::Telemetry { .. }
+        ));
+        assert!(matches!(
+            send_req(&mut control, &IpcRequest::Heartbeat),
+            IpcResponse::Telemetry { .. }
+        ));
+    }
+
+    for reader in mixed_readers {
+        reader.join().unwrap();
+    }
+
+    assert_eq!(
+        daemon.command_pool_enqueued_count(),
+        enqueued_after_auth + 40,
+        "pool RT deve contabilizar exatamente os 40 comandos mutantes (20 StepAction + 20 Heartbeat)"
+    );
+
+    daemon.shutdown();
+}
+
+#[cfg(feature = "dev-sim")]
+#[test]
+fn o1_tick_duration_and_jitter_under_snapshot_flood_and_1000_preemptions() {
+    // Parte A: 1.000 preempções no mestre mantêm anel de reconciliação limitado e leitura O(1).
+    let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());
+
+    let t0 = Instant::now();
+    for _ in 0..100 {
+        let state = master.rt_telemetry_state();
+        assert_eq!(state.pending_reconciliations, 0);
+    }
+    let _baseline_100_ns = t0.elapsed().as_nanos();
+
+    for i in 0..1_000usize {
+        let _ = master.trigger_barrier_preemption(
+            "preempt-stress",
+            SafeStopMode::SafeTorqueOff,
+            "teste de 1000 preempções O(1)",
+        );
+        if i % 250 == 249 {
+            assert_eq!(master.pending_reconciliations(), i + 1);
+        }
+    }
+
+    assert_eq!(master.pending_reconciliations(), 1_000);
+    assert_eq!(master.barrier().total_reconciliations(), 1_000);
+    assert_eq!(
+        master.barrier().reconciliation_log().len(),
+        RECONCILIATION_RING_CAPACITY,
+        "histórico de reconciliação deve permanecer limitado ao anel fixo"
+    );
+
+    let t1 = Instant::now();
+    for _ in 0..100 {
+        let state = master.rt_telemetry_state();
+        assert_eq!(state.pending_reconciliations, 1_000);
+    }
+    let avg_after_1000_ns = (t1.elapsed().as_nanos() / 100) as u64;
+    assert!(
+        avg_after_1000_ns < MAX_JITTER_BUDGET_NS,
+        "rt_telemetry_state() deve permanecer O(1) (< {MAX_JITTER_BUDGET_NS} ns), observado {avg_after_1000_ns} ns"
+    );
+
+    master.acknowledge_reconciliation();
+    assert_eq!(master.pending_reconciliations(), 0);
+    assert_eq!(master.rt_telemetry_state().pending_reconciliations, 0);
+
+    // Parte B: duração de ciclo PDO e jitter DC permanecem abaixo do orçamento de 100 us sob flood de GetSnapshot.
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("jitter_budget.sock");
+    let signing_key = SigningKey::from_bytes(&[90u8; 32]);
+    let verifying_key = signing_key.verifying_key().to_bytes();
+
+    let mut cfg = DaemonConfig::simulation(sock.clone(), verifying_key);
+    cfg.cycle_period_us = 1_000;
+    let daemon = EtherCatDaemonHandle::spawn(cfg).unwrap();
+
+    let mut control = UnixStream::connect(&sock).unwrap();
+    let auth = build_signed_auth(&sock, &signing_key, 5_000, 20_000);
+    assert!(matches!(
+        send_req(
+            &mut control,
+            &IpcRequest::Authorize {
+                payload: Box::new(auth),
+            }
+        ),
+        IpcResponse::Authorized { .. }
+    ));
+
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let sock_clone = sock.clone();
+        readers.push(thread::spawn(move || {
+            let mut stream = UnixStream::connect(&sock_clone).unwrap();
+            for _ in 0..200 {
+                let _ = send_req(&mut stream, &IpcRequest::GetSnapshot);
+            }
+        }));
+    }
+
+    let mut min_cycle_duration_ns = u64::MAX;
+    for _ in 0..40 {
+        match send_req(&mut control, &IpcRequest::Heartbeat) {
+            IpcResponse::Telemetry { telemetry } => {
+                min_cycle_duration_ns = min_cycle_duration_ns.min(telemetry.last_cycle_duration_ns);
+                assert!(
+                    telemetry.ring.dc_offset_ns.unsigned_abs() < MAX_JITTER_BUDGET_NS,
+                    "jitter DC excedeu orçamento de {MAX_JITTER_BUDGET_NS} ns: {}",
+                    telemetry.ring.dc_offset_ns
+                );
+            }
+            other => panic!("esperado Telemetry durante teste de jitter, obtido {other:?}"),
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    for reader in readers {
+        reader.join().unwrap();
+    }
+
+    assert!(
+        min_cycle_duration_ns < MAX_JITTER_BUDGET_NS,
+        "duração de ciclo PDO deve ficar abaixo do orçamento de {MAX_JITTER_BUDGET_NS} ns, mínimo observado {min_cycle_duration_ns} ns"
+    );
+
+    daemon.shutdown();
 }

@@ -882,7 +882,8 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
 
     /// Produz um snapshot serializável da telemetria de 33 DOF para o runtime cognitivo.
     pub fn telemetry_snapshot(&self) -> BusTelemetrySnapshot {
-        self.rt_telemetry_state().into_snapshot(&self.transport_kind)
+        self.rt_telemetry_state()
+            .into_snapshot(&self.transport_kind)
     }
 
     /// Envia imediatamente um quadro de parada segura (Quick Stop ou STO) nos 33 drives.

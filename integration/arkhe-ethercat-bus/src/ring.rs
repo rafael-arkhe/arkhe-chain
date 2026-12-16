@@ -140,7 +140,10 @@ pub fn validate_domain_station_aliases(
     if aliases.len() != expected_len {
         return Err(EtherCrabTransportError::InvalidStationAlias {
             domain,
-            reason: format!("esperados {expected_len} aliases, recebidos {}", aliases.len()),
+            reason: format!(
+                "esperados {expected_len} aliases, recebidos {}",
+                aliases.len()
+            ),
         });
     }
     let (min_alias, max_alias) = domain.expected_alias_range();
@@ -1920,8 +1923,10 @@ impl InMemoryRedundantRing {
             let start = i * RX_PDO_BYTES;
             cmd.pack_to_slice_unchecked(&mut self.wire_rx_scratch[start..start + RX_PDO_BYTES]);
         }
-        let upper_group = self.exchange_group_ring(ActuatorGroup::UpperBody, cycle_seq, rx_feedback);
-        let lower_group = self.exchange_group_ring(ActuatorGroup::LowerBody, cycle_seq, rx_feedback);
+        let upper_group =
+            self.exchange_group_ring(ActuatorGroup::UpperBody, cycle_seq, rx_feedback);
+        let lower_group =
+            self.exchange_group_ring(ActuatorGroup::LowerBody, cycle_seq, rx_feedback);
         self.upper_health = upper_group.health;
         self.lower_health = lower_group.health;
         let upper = RingCycleReport {

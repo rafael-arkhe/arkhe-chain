@@ -49,6 +49,8 @@ const SLOT_DONE: u8 = 4;
 const SLOT_ABANDONED: u8 = 5;
 const PREEMPTION_CAUSE_MAX_BYTES: usize = 128;
 
+// Intencionalmente `Copy` e inline em slots pré-alocados do pool IPC (sem `Box`/heap no laço RT).
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum RtCommand {
     None,
@@ -339,12 +341,7 @@ impl FixedIpcCommandPool {
                 let idx = (start + offset) % IPC_COMMAND_POOL_SLOTS;
                 if self.slots[idx]
                     .state
-                    .compare_exchange(
-                        SLOT_FREE,
-                        SLOT_WRITING,
-                        Ordering::AcqRel,
-                        Ordering::Relaxed,
-                    )
+                    .compare_exchange(SLOT_FREE, SLOT_WRITING, Ordering::AcqRel, Ordering::Relaxed)
                     .is_ok()
                 {
                     return Ok(idx);
@@ -675,7 +672,6 @@ impl EtherCatDaemonHandle {
         master: EtherCatMaster<T>,
         governance_vk: VerifyingKey,
     ) -> Result<Self, DaemonError> {
-
         let socket_path = config.socket_path.clone();
         if let Some(parent) = socket_path.parent() {
             if !parent.as_os_str().is_empty() {
