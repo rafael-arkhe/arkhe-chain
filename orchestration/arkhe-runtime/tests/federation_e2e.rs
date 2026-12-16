@@ -460,6 +460,223 @@ async fn e2e_five_layers_mtls_and_verify_core_receipt() {
 }
 
 #[tokio::test]
+async fn federation_coordinator_enqueues_fenced_job_in_async_daemon_mode() {
+    use arkhe_kernel::{
+        kill_switch_model::EStopState,
+        safety_client::{
+            PreDispatchActuatorCommand, PreDispatchClampResult, SafetyClientError,
+            SafetyPlaneClient, SafetyPlaneStatus, SignedSafetyReceipt,
+        },
+        CapabilityChecker,
+    };
+    use arkhe_runtime::control_plane::{
+        BrokerDispatchEnqueue, DispatchStatusView, EnqueuedDispatch, FencedDispatchJob,
+    };
+
+    struct TestNominalSafetyPlane {
+        signing_key: SigningKey,
+    }
+
+    impl TestNominalSafetyPlane {
+        fn new() -> Self {
+            Self {
+                signing_key: SigningKey::from_bytes(&[0x71; 32]),
+            }
+        }
+
+        fn seal(&self, phase: &str, subject: &str) -> SignedSafetyReceipt {
+            SignedSafetyReceipt::seal(
+                &self.signing_key,
+                1,
+                "0".repeat(64).as_str(),
+                phase,
+                1_000,
+                subject,
+                1,
+                0.0,
+                true,
+                true,
+                arkhe_kernel::to_protocol_estop_state(EStopState::Nominal),
+                "NOMINAL",
+                false,
+            )
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CapabilityChecker for TestNominalSafetyPlane {
+        async fn check_capability(
+            &self,
+            _principal: &str,
+            action: &str,
+            _scope: &str,
+            _now: u64,
+        ) -> arkhe_gate::Decision {
+            arkhe_gate::Decision::Allow {
+                action: action.to_string(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SafetyPlaneClient for TestNominalSafetyPlane {
+        async fn fetch_status(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
+            Ok(SafetyPlaneStatus {
+                ok: true,
+                code: "OK".into(),
+                safety_state: EStopState::Nominal,
+                watchdog_level: "HEALTHY".into(),
+                watchdog_stage: Some("NOMINAL".into()),
+                hardware_estop_active: false,
+                sto_latched: false,
+                quick_stop_latched: false,
+                audit_healthy: true,
+                onchain_heartbeat_fresh: true,
+                audit_events: 1,
+                external_heartbeat_fresh: true,
+                external_heartbeat_ttl_remaining_secs: Some(30),
+            })
+        }
+
+        async fn check_pre_dispatch_clamp(
+            &self,
+            cmd: &PreDispatchActuatorCommand,
+        ) -> Result<PreDispatchClampResult, SafetyClientError> {
+            Ok(PreDispatchClampResult {
+                ok: true,
+                code: "OK".into(),
+                safety_state: EStopState::Nominal,
+                watchdog_level: "HEALTHY".into(),
+                watchdog_stage: Some("NOMINAL".into()),
+                hardware_estop_active: false,
+                applied_torque_nm: cmd.torque_nm,
+                released_to_wbc: true,
+                pre_token_clamp_applied: false,
+                receipt: Some(self.seal("pre_dispatch", &cmd.joint_id)),
+            })
+        }
+
+        fn verify_signed_receipt(
+            &self,
+            _receipt: &SignedSafetyReceipt,
+        ) -> Result<(), SafetyClientError> {
+            Ok(())
+        }
+
+        async fn pre_dispatch(
+            &self,
+            intent_digest: &str,
+            action: &str,
+            _principal: &str,
+        ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+            Ok(self.seal("pre_dispatch", &format!("{action}:{intent_digest}")))
+        }
+
+        async fn record_post_execution(
+            &self,
+            intent_digest: &str,
+            authorization_ref: &str,
+            _outcome: &str,
+        ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+            Ok(self.seal(
+                "post_execution",
+                &format!("{intent_digest}:{authorization_ref}"),
+            ))
+        }
+
+        fn pre_dispatch_blocking(
+            &self,
+            intent_digest: &str,
+            action: &str,
+            _principal: &str,
+        ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+            Ok(self.seal("pre_dispatch", &format!("{action}:{intent_digest}")))
+        }
+
+        fn record_post_execution_blocking(
+            &self,
+            intent_digest: &str,
+            authorization_ref: &str,
+            _outcome: &str,
+        ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+            Ok(self.seal(
+                "post_execution",
+                &format!("{intent_digest}:{authorization_ref}"),
+            ))
+        }
+    }
+
+    #[derive(Default)]
+    struct SpyBrokerQueue {
+        jobs: Mutex<Vec<FencedDispatchJob>>,
+    }
+
+    #[async_trait::async_trait]
+    impl BrokerDispatchEnqueue for SpyBrokerQueue {
+        async fn enqueue(&self, job: &FencedDispatchJob) -> Result<EnqueuedDispatch, String> {
+            self.jobs.lock().unwrap().push(job.clone());
+            Ok(EnqueuedDispatch {
+                operation_id: job.operation_id.to_hex(),
+                state: "ENQUEUED".into(),
+                fence: 1,
+                authorization_ref: job.authorization_ref.to_hex(),
+                admission_digest: job.admission_digest.to_hex(),
+            })
+        }
+
+        async fn status(
+            &self,
+            _requested_by: &str,
+            _operation_id: Digest32,
+        ) -> Result<Option<DispatchStatusView>, String> {
+            Ok(None)
+        }
+    }
+
+    let (cfg, gateway_key, _, _, _, _) = spawn_mesh(false, false).await;
+    let coordinator = FederationCoordinator::new(cfg);
+    let intent = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let target_hex = hex::encode(&intent.target_digest);
+    let capability_gate = arkhe_kernel::CapabilityGate {
+        capabilities: vec![arkhe_gate::Capability {
+            principal: intent.requested_by.clone(),
+            action: intent.intent_type.clone(),
+            scope: target_hex,
+            expires_at: u64::MAX / 2,
+        }],
+    };
+    let gate = ContainmentGate::with_capability_gate(
+        AllowAllPolicy,
+        capability_gate,
+        EStopState::Nominal,
+    )
+    .with_safety_plane_client(Arc::new(TestNominalSafetyPlane::new()));
+    let store = InMemoryEvidenceStore::default();
+    let queue = SpyBrokerQueue::default();
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-async-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x66; 32]),
+    };
+
+    let outcome = coordinator
+        .enqueue_federated_work(&gate, &store, &queue, "tenant-e2e", &policy, intent)
+        .await
+        .expect("5-layer mTLS async enqueue must succeed");
+
+    assert_eq!(outcome.state, "ENQUEUED");
+    assert_eq!(outcome.fence, 1);
+    assert_eq!(store.kinds(), vec!["work-authorization"]);
+
+    let jobs = queue.jobs.lock().unwrap();
+    assert_eq!(jobs.len(), 1, "must enqueue exactly one FencedDispatchJob");
+    assert_eq!(jobs[0].tenant_id, "tenant-e2e");
+    assert_eq!(jobs[0].operation_id.to_hex(), outcome.operation_id);
+    assert_eq!(jobs[0].policy_digest, policy.policy_digest);
+    assert_eq!(jobs[0].admission_digest.to_hex(), outcome.admission_digest);
+}
+
+#[tokio::test]
 async fn cognition_service_crash_blocks_execution_deterministically() {
     let (mut cfg, gateway_key, _, _, _, _) = spawn_mesh(false, false).await;
     // Bind and immediately drop a listener to guarantee a closed port (simulated crash).

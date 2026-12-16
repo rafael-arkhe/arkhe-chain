@@ -40,7 +40,11 @@ sha2.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 
+[features]
+dev-inmemory = []
+
 [dev-dependencies]
+arkhe-ask = { path = ".", features = ["dev-inmemory"] }
 ed25519-dalek.workspace = true
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }
 tracing-opentelemetry.workspace = true

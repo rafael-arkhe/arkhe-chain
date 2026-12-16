@@ -9,6 +9,7 @@
 //! 6. Execution dispatch (`LiveDispatchPipeline` / `AsyncCapabilityExecutor`)
 //! 7. Offline verification of the 5-layer receipt bundle by `arkhe-verify-core::federation`
 
+use crate::control_plane::{BrokerDispatchEnqueue, FencedDispatchJob};
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope as CoreEvidenceEnvelope},
     work::{RequestIdentity, WorkIntent as CoreWorkIntent, WorkIntentType},
@@ -24,7 +25,11 @@ use arkhe_federation_proto::{
     VerifyProposalRequest, WorkIntent as ProtoWorkIntent, DEFAULT_RPC_TIMEOUT, PROTOCOL_VERSION,
 };
 use arkhe_governance::{PolicyBinding, PolicyResolver};
-use arkhe_kernel::{broker::AsyncCapabilityExecutor, AuthorizationDecision, ContainmentGate};
+use arkhe_kernel::{
+    agi_gate::{AgiAuthorizationMetrics, AgiStateMetrics, AgiTransitionMetrics},
+    broker::AsyncCapabilityExecutor,
+    AuthorizationDecision, ContainmentGate,
+};
 use arkhe_verify_core::federation::{
     verify_federated_execution_receipt, CognitiveProposalClaim, EvidenceEnvelopeClaim,
     ExecutionReceiptClaim, FederatedIntentClaim, FederatedReceiptBundle, FederatedTrustAnchor,
@@ -230,6 +235,34 @@ pub struct FederatedExecutionOutcome {
     pub audit_event: FederationAuditEvent,
 }
 
+/// Verified outcome of a 5-layer federated admission enqueued for `AsyncDaemon` execution.
+#[derive(Debug, Clone)]
+pub struct FederatedEnqueuedOutcome {
+    pub operation_id: String,
+    pub state: String,
+    pub fence: i64,
+    pub authorization_ref: String,
+    pub admission_digest: String,
+    pub intent_digest: [u8; 32],
+    pub proposal_digest: [u8; 32],
+    pub verdict_digest: [u8; 32],
+    pub evidence_digest: [u8; 32],
+    pub latency_ms: u64,
+    pub audit_event: FederationAuditEvent,
+}
+
+struct PreparedFederatedWork {
+    started: Instant,
+    intent: ProtoWorkIntent,
+    core_intent: CoreWorkIntent,
+    proposal: CognitiveProposal,
+    verdict: FormalVerdict,
+    intent_digest: [u8; 32],
+    proposal_digest: [u8; 32],
+    verdict_digest: [u8; 32],
+    committed_record_hash: Digest32,
+}
+
 /// Coordinator executing the 5-layer mTLS gRPC pipeline in fail-closed mode.
 pub struct FederationCoordinator {
     config: FederationConfig,
@@ -289,22 +322,15 @@ impl FederationCoordinator {
         audit.emit();
     }
 
-    /// Executes the full 5-layer pipeline:
-    /// `WorkIntent` -> `CognitionService` -> `FormalVerificationService` ->
-    /// `ContainmentGate` -> `PgWormGraph` (+ optional `EvidenceAnchorService`) ->
-    /// `AsyncCapabilityExecutor` -> `arkhe-verify-core::federation`.
-    pub async fn execute_federated_work<
-        R: PolicyResolver,
-        S: EvidenceCommitter,
-        E: AsyncCapabilityExecutor + ?Sized,
-    >(
+    /// Executes Layers 1–4 (`WorkIntent` -> `CognitionService` -> `FormalVerificationService` ->
+    /// `ContainmentGate` -> `PgWormGraph` provenance commit) in fail-closed mode.
+    async fn prepare_federated_work<R: PolicyResolver, S: EvidenceCommitter>(
         &self,
         gate: &ContainmentGate<R>,
         store: &S,
-        executor: &E,
         policy: &PolicyBinding,
         intent: ProtoWorkIntent,
-    ) -> Result<FederatedExecutionOutcome, FederationError> {
+    ) -> Result<PreparedFederatedWork, FederationError> {
         let started = Instant::now();
         let claimed_version = intent.protocol_version.clone();
 
@@ -688,14 +714,41 @@ impl FederationCoordinator {
             module_id: proposal.model_id.clone(),
             module_version: PROTOCOL_VERSION.into(),
             input_digest: core_intent.digest(),
-            output_digest: Digest32(proposal_digest),
-            evidence_refs: vec![Digest32(verdict_digest)],
+            output_digest: core_intent.parameters_digest,
+            evidence_refs: vec![Digest32(proposal_digest), Digest32(verdict_digest)],
             confidence_bps: Some(proposal.confidence_bps.min(10_000) as u16),
             uncertainty_note: Some(format!("formal_verdict={}", verdict.reason)),
             execution_id: proposal.proposal_id.clone(),
         };
 
-        let authorization_ref = match gate.authorize(&core_intent, Some(&worker_record), policy) {
+        let next_state = AgiStateMetrics {
+            safety_e6: proposal.safety_e6,
+            utility_e6: proposal.utility_e6,
+            capability_e6: proposal.capability_e6,
+        };
+        let cap_gap = 1_000_000u64.saturating_sub(proposal.capability_e6);
+        let min_step = cap_gap.div_ceil(9);
+        let prev_state = AgiStateMetrics {
+            safety_e6: proposal.safety_e6,
+            utility_e6: proposal.utility_e6,
+            capability_e6: proposal.capability_e6.saturating_sub(min_step),
+        };
+        let agi_metrics = AgiAuthorizationMetrics {
+            transition: AgiTransitionMetrics {
+                prev: prev_state,
+                prev_violations: 0,
+                next: next_state,
+                next_violations: 0,
+            },
+            perturbed: None,
+            rsi_step_delta: None,
+        };
+        let authorization_ref = match gate.authorize_with_metrics(
+            &core_intent,
+            Some(&worker_record),
+            policy,
+            &agi_metrics,
+        ) {
             AuthorizationDecision::Allow { authorization_ref } => authorization_ref,
             AuthorizationDecision::Reject { reason } => {
                 let err = FederationError::ContainmentRejected(reason);
@@ -725,6 +778,150 @@ impl FederationCoordinator {
             })
             .await
             .map_err(FederationError::EvidenceCommitFailed)?;
+
+        Ok(PreparedFederatedWork {
+            started,
+            intent,
+            core_intent,
+            proposal,
+            verdict,
+            intent_digest,
+            proposal_digest,
+            verdict_digest,
+            committed_record_hash,
+        })
+    }
+
+    /// Executes Layers 1–4 and enqueues a [`FencedDispatchJob`] onto [`BrokerDispatchEnqueue`]
+    /// for isolated `arkhe-broker-daemon` execution (`AsyncDaemon` mode).
+    pub async fn enqueue_federated_work<
+        R: PolicyResolver,
+        S: EvidenceCommitter,
+        Q: BrokerDispatchEnqueue + ?Sized,
+    >(
+        &self,
+        gate: &ContainmentGate<R>,
+        store: &S,
+        queue: &Q,
+        tenant_id: &str,
+        policy: &PolicyBinding,
+        intent: ProtoWorkIntent,
+    ) -> Result<FederatedEnqueuedOutcome, FederationError> {
+        let prepared = self
+            .prepare_federated_work(gate, store, policy, intent)
+            .await?;
+        let op_id = prepared.core_intent.operation_id();
+        let action = format!("{:?}", prepared.core_intent.intent_type);
+        let scope = prepared.core_intent.target.to_hex();
+        let required_channels = vec!["Network".to_string()];
+        let payload = serde_json::json!({
+            "intent_digest": hex::encode(prepared.intent_digest),
+            "proposal_digest": hex::encode(prepared.proposal_digest),
+            "verdict_digest": hex::encode(prepared.verdict_digest),
+            "parameters_digest": prepared.core_intent.parameters_digest.to_hex(),
+            "target": scope,
+            "claimed_created_at": prepared.core_intent.claimed_created_at,
+        });
+        let effective_tenant = if tenant_id.trim().is_empty() {
+            self.config.tenant_id.as_str()
+        } else {
+            tenant_id
+        };
+        let admission_digest = FencedDispatchJob::compute_admission_digest(
+            effective_tenant,
+            &prepared.core_intent.requested_by,
+            op_id,
+            policy.policy_digest,
+            prepared.committed_record_hash,
+            &action,
+            &scope,
+            &required_channels,
+            &payload,
+        );
+        let job = FencedDispatchJob {
+            tenant_id: effective_tenant.to_owned(),
+            requested_by: prepared.core_intent.requested_by.clone(),
+            operation_id: op_id,
+            policy_digest: policy.policy_digest,
+            authorization_ref: prepared.committed_record_hash,
+            action,
+            scope,
+            required_channels,
+            payload,
+            admission_digest,
+            closed_mandate: None,
+            authenticated_nonce: None,
+        };
+        let enqueued = queue
+            .enqueue(&job)
+            .await
+            .map_err(FederationError::ExecutionFailed)?;
+
+        let latency_ms = prepared.started.elapsed().as_millis() as u64;
+        tracing::info!(
+            tenant_id = %effective_tenant,
+            operation_id = %enqueued.operation_id,
+            fence = enqueued.fence,
+            state = %enqueued.state,
+            intent_digest = %hex::encode(prepared.intent_digest),
+            "enfileirado trabalho federado na fila AsyncDaemon"
+        );
+        let audit_event = FederationAuditEvent {
+            event: "federation.enqueued".into(),
+            stage: "enqueued".into(),
+            protocol_version: PROTOCOL_VERSION.into(),
+            expected_protocol_version: PROTOCOL_VERSION.into(),
+            intent_digest: hex::encode(prepared.intent_digest),
+            error_code: None,
+            reason: None,
+            latency_ms,
+        };
+        audit_event.emit();
+
+        Ok(FederatedEnqueuedOutcome {
+            operation_id: enqueued.operation_id,
+            state: enqueued.state,
+            fence: enqueued.fence,
+            authorization_ref: enqueued.authorization_ref,
+            admission_digest: enqueued.admission_digest,
+            intent_digest: prepared.intent_digest,
+            proposal_digest: prepared.proposal_digest,
+            verdict_digest: prepared.verdict_digest,
+            evidence_digest: prepared.committed_record_hash.0,
+            latency_ms,
+            audit_event,
+        })
+    }
+
+    /// Executes the full 5-layer pipeline:
+    /// `WorkIntent` -> `CognitionService` -> `FormalVerificationService` ->
+    /// `ContainmentGate` -> `PgWormGraph` (+ optional `EvidenceAnchorService`) ->
+    /// `AsyncCapabilityExecutor` -> `arkhe-verify-core::federation`.
+    pub async fn execute_federated_work<
+        R: PolicyResolver,
+        S: EvidenceCommitter,
+        E: AsyncCapabilityExecutor + ?Sized,
+    >(
+        &self,
+        gate: &ContainmentGate<R>,
+        store: &S,
+        executor: &E,
+        policy: &PolicyBinding,
+        intent: ProtoWorkIntent,
+    ) -> Result<FederatedExecutionOutcome, FederationError> {
+        let PreparedFederatedWork {
+            started,
+            intent,
+            core_intent,
+            proposal,
+            verdict,
+            intent_digest,
+            proposal_digest,
+            verdict_digest,
+            committed_record_hash,
+        } = self
+            .prepare_federated_work(gate, store, policy, intent)
+            .await?;
 
         // Layer 5: Execution dispatch.
         let exec_output = executor

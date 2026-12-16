@@ -18,6 +18,7 @@ use arkhe_safety_core::{DualChannelJointSample, UPPER_DOF_COUNT};
 use arkhe_safety_core::{
     FsoeAck, FsoeBridgeError, FsoeCommand, FsoePlcBridge, FsoeSafetyFrame, HardwareEStopState,
     SafetyAdmitReceipt, SafetyLayer, SafetyLimits, SafetyVerifyError, SbcBrakeState,
+    WATCHDOG_ACTIVE_STOP_MS, WATCHDOG_DE_ENERGIZED_MS, WATCHDOG_GUIDED_FALLING_MS,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
@@ -587,6 +588,7 @@ pub struct BarrierSupervisor {
     active_grant: Option<MediatedGrant>,
     fsoe_bridge: Arc<dyn FsoePlcBridge + Send + Sync>,
     safety_layer: SafetyLayer,
+    watchdog_stage: WatchdogEscalationStage,
     last_preemption: Option<Preemption>,
     reconciliation_log: Vec<ReconciliationRecord>,
 }
@@ -635,6 +637,7 @@ impl BarrierSupervisor {
             active_grant: None,
             fsoe_bridge,
             safety_layer,
+            watchdog_stage: WatchdogEscalationStage::Nominal,
             last_preemption: None,
             reconciliation_log: Vec::new(),
         }
