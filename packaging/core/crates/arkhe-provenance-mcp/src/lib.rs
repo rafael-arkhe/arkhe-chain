@@ -4332,4 +4332,154 @@ mod tests {
         .await;
         assert_eq!(st, 200, "{raw}");
     }
+
+    #[tokio::test]
+    async fn api_key_http_requests_coalesce_last_used_and_defer_until_flush() {
+        let api_keys = Arc::new(ApiKeyStore::new());
+        let manage_key = api_keys
+            .create(
+                None,
+                "tenant-async-lu",
+                "seat-1",
+                &api_keys::CreateApiKeyRequest {
+                    name: "async-last-used-manager".into(),
+                    seat: Some("seat-1".into()),
+                    scopes: Some(vec!["keys:manage".into(), "verify:read".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: None,
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        let revoked_key = api_keys
+            .create(
+                None,
+                "tenant-async-lu",
+                "seat-1",
+                &api_keys::CreateApiKeyRequest {
+                    name: "revoked-key".into(),
+                    seat: Some("seat-1".into()),
+                    scopes: Some(vec!["keys:manage".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: None,
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        api_keys
+            .revoke(None, "tenant-async-lu", &revoked_key.key.id)
+            .await
+            .unwrap();
+
+        let state = AppState {
+            pool: None,
+            platform: None,
+            caller_auth: None,
+            tenant_rosters: None,
+            wormgraph: Arc::new(WormGraph::new()),
+            cloud: CloudState {
+                api_keys: Arc::clone(&api_keys),
+                ..CloudState::default()
+            },
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router_with(state)).await.unwrap();
+        });
+
+        let bearer = format!("Bearer {}", manage_key.secret);
+
+        // Send multiple authenticated HTTP requests before any flush occurs.
+        let mut last_body = String::new();
+        for _ in 0..3 {
+            let (st, raw) = raw_http_request(
+                addr,
+                "GET",
+                "/v1/auth/keys",
+                &[
+                    ("Authorization", &bearer),
+                    ("x-arkhe-tenant", "tenant-async-lu"),
+                ],
+                b"",
+            )
+            .await;
+            assert_eq!(st, 200, "{raw}");
+            last_body = raw;
+        }
+
+        // Regression check: last_used_at MUST remain null until flush_last_used runs.
+        // If synchronous per-request updates return, this assertion fails immediately.
+        let body_json: serde_json::Value =
+            serde_json::from_str(last_body.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let key_entry = body_json["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["id"] == manage_key.key.id)
+            .expect("manage_key present in list");
+        assert!(
+            key_entry["last_used_at"].is_null(),
+            "last_used_at must not be updated synchronously on HTTP auth hot path: {key_entry}"
+        );
+        assert_eq!(
+            api_keys.pending_last_used_len(),
+            1,
+            "multiple requests with the same key must coalesce into one pending entry"
+        );
+
+        // Flush coalesced updates and verify last_used_at is now visible via HTTP.
+        let flush_report = api_keys.flush_last_used(None).await;
+        assert_eq!(flush_report.flushed, 1);
+        assert_eq!(flush_report.tenants, 1);
+        assert_eq!(api_keys.pending_last_used_len(), 0);
+
+        let (st, raw) = raw_http_request(
+            addr,
+            "GET",
+            "/v1/auth/keys",
+            &[
+                ("Authorization", &bearer),
+                ("x-arkhe-tenant", "tenant-async-lu"),
+            ],
+            b"",
+        )
+        .await;
+        assert_eq!(st, 200, "{raw}");
+        let body_after: serde_json::Value =
+            serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let key_entry_after = body_after["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["id"] == manage_key.key.id)
+            .expect("manage_key present in list after flush");
+        assert!(
+            key_entry_after["last_used_at"].is_string(),
+            "last_used_at must be populated after flush: {key_entry_after}"
+        );
+
+        // Uniform HTTP 401 response preserved for revoked and unknown API keys.
+        for bad_bearer in [
+            format!("Bearer {}", revoked_key.secret),
+            "Bearer ark_test_000000000000000000000000000000000000000000000000".to_string(),
+        ] {
+            let (st, raw) = raw_http_request(
+                addr,
+                "GET",
+                "/v1/auth/keys",
+                &[
+                    ("Authorization", &bad_bearer),
+                    ("x-arkhe-tenant", "tenant-async-lu"),
+                ],
+                b"",
+            )
+            .await;
+            assert_eq!(st, 401, "{raw}");
+            assert!(raw.contains("CALLER_CREDENTIAL_INVALID"), "{raw}");
+        }
+    }
 }

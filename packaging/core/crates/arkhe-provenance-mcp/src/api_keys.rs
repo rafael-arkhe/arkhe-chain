@@ -484,7 +484,10 @@ impl ApiKeyStore {
 
         let mut by_tenant: BTreeMap<String, Vec<(String, DateTime<Utc>)>> = BTreeMap::new();
         for ((tenant_id, key_id), seen_at) in drained {
-            by_tenant.entry(tenant_id).or_default().push((key_id, seen_at));
+            by_tenant
+                .entry(tenant_id)
+                .or_default()
+                .push((key_id, seen_at));
         }
 
         let mut report = FlushLastUsedReport::default();
@@ -1259,5 +1262,302 @@ pub async fn revoke_api_key_http(
         )
             .into_response(),
         Err(err) => map_api_key_error(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::supervisor::WorkerSupervisor;
+    use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn verify_secret_coalesces_last_used_without_sync_updates_and_flushes_latest() {
+        let store = ApiKeyStore::new();
+        let created = store
+            .create(
+                None,
+                "tenant-coalesce",
+                "seat-1",
+                &CreateApiKeyRequest {
+                    name: "coalesce-key".into(),
+                    seat: Some("seat-1".into()),
+                    scopes: Some(vec!["verify:read".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: None,
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let t1 = Utc::now();
+        let t2 = t1 + Duration::seconds(15);
+        let t_older = t1 + Duration::seconds(5);
+
+        let v1 = store
+            .verify_secret(None, Some("tenant-coalesce"), &created.secret, t1)
+            .await
+            .unwrap();
+        assert_eq!(v1.id, created.key.id);
+
+        // Must NOT update last_used_at synchronously during verify_secret.
+        let listed_before = store.list(None, "tenant-coalesce").await.unwrap();
+        assert_eq!(listed_before.len(), 1);
+        assert_eq!(
+            listed_before[0].last_used_at, None,
+            "verify_secret must defer last_used_at persistence instead of updating synchronously"
+        );
+        assert_eq!(store.pending_last_used_len(), 1);
+
+        // Repeated calls coalesce to a single entry and preserve the monotonic maximum timestamp.
+        store
+            .verify_secret(None, Some("tenant-coalesce"), &created.secret, t2)
+            .await
+            .unwrap();
+        store
+            .verify_secret(None, Some("tenant-coalesce"), &created.secret, t_older)
+            .await
+            .unwrap();
+        assert_eq!(store.pending_last_used_len(), 1);
+
+        let report = store.flush_last_used(None).await;
+        assert_eq!(
+            report,
+            FlushLastUsedReport {
+                flushed: 1,
+                tenants: 1,
+                failed_tenants: 0,
+            }
+        );
+        assert_eq!(store.pending_last_used_len(), 0);
+
+        let listed_after = store.list(None, "tenant-coalesce").await.unwrap();
+        assert_eq!(listed_after[0].last_used_at, Some(t2));
+    }
+
+    #[test]
+    fn coalescing_buffer_enforces_capacity_bound_without_blocking() {
+        let store = ApiKeyStore::new().with_max_pending_last_used(2);
+        let t0 = Utc::now();
+        let t1 = t0 + Duration::seconds(10);
+
+        store.record_last_used("tenant-a", "key-1", t0);
+        store.record_last_used("tenant-a", "key-2", t0);
+        // Updating an already-queued key must succeed even when at capacity.
+        store.record_last_used("tenant-a", "key-1", t1);
+        assert_eq!(store.pending_last_used_len(), 2);
+        assert_eq!(store.dropped_last_used_updates(), 0);
+
+        // A new key beyond capacity is dropped rather than growing unbounded.
+        store.record_last_used("tenant-b", "key-3", t1);
+        assert_eq!(store.pending_last_used_len(), 2);
+        assert_eq!(store.dropped_last_used_updates(), 1);
+    }
+
+    #[tokio::test]
+    async fn background_flusher_drains_coalesced_updates_on_supervisor_shutdown() {
+        let store = Arc::new(ApiKeyStore::new());
+        let created = store
+            .create(
+                None,
+                "tenant-drain",
+                "seat-1",
+                &CreateApiKeyRequest {
+                    name: "shutdown-drain-key".into(),
+                    seat: Some("seat-1".into()),
+                    scopes: Some(vec!["verify:read".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: None,
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut supervisor = WorkerSupervisor::new(StdDuration::from_secs(2));
+        supervisor.register(
+            "api_key_last_used_flusher",
+            Arc::clone(&store).spawn_last_used_flusher(
+                None,
+                StdDuration::from_secs(60),
+                supervisor.shutdown_receiver(),
+            ),
+        );
+
+        let seen = Utc::now();
+        store
+            .verify_secret(None, Some("tenant-drain"), &created.secret, seen)
+            .await
+            .unwrap();
+        assert_eq!(store.pending_last_used_len(), 1);
+        assert_eq!(
+            store.list(None, "tenant-drain").await.unwrap()[0].last_used_at,
+            None
+        );
+
+        let report = supervisor.shutdown().await;
+        assert_eq!(report.completed, 1);
+        assert_eq!(report.panicked, 0);
+        assert_eq!(report.aborted, 0);
+        assert_eq!(store.pending_last_used_len(), 0);
+        assert_eq!(
+            store.list(None, "tenant-drain").await.unwrap()[0].last_used_at,
+            Some(seen)
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_tenant_probing_respects_concurrency_cap_cancels_remaining_and_preserves_outcomes(
+    ) {
+        let tenants: Vec<String> = (0..12).map(|i| format!("tenant-{i}")).collect();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_observed = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let active_c = Arc::clone(&active);
+        let max_c = Arc::clone(&max_observed);
+        let completed_c = Arc::clone(&completed);
+
+        let start = tokio::time::Instant::now();
+        let matched = probe_tenants_concurrently(tenants.clone(), 4, move |tenant_id| {
+            let active = Arc::clone(&active_c);
+            let max_observed = Arc::clone(&max_c);
+            let completed = Arc::clone(&completed_c);
+            async move {
+                let in_flight = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_observed.fetch_max(in_flight, Ordering::SeqCst);
+
+                let delay_ms = if tenant_id == "tenant-2" { 25 } else { 120 };
+                tokio::time::sleep(StdDuration::from_millis(delay_ms)).await;
+
+                active.fetch_sub(1, Ordering::SeqCst);
+                completed.fetch_add(1, Ordering::SeqCst);
+
+                if tenant_id == "tenant-2" {
+                    Some(Ok(VerifiedApiKey {
+                        id: "key-hit".into(),
+                        tenant_id,
+                        seat: "seat-2".into(),
+                        scopes: vec!["verify:read".into()],
+                    }))
+                } else {
+                    None
+                }
+            }
+        })
+        .await
+        .expect("tenant-2 should match");
+
+        let elapsed = start.elapsed();
+        assert_eq!(matched.tenant_id, "tenant-2");
+        assert_eq!(matched.id, "key-hit");
+        let peak = max_observed.load(Ordering::SeqCst);
+        assert!(
+            (2..=4).contains(&peak),
+            "expected bounded concurrent probing in 2..=4, observed peak={peak}"
+        );
+        assert!(
+            completed.load(Ordering::SeqCst) < tenants.len(),
+            "remaining probes must be cancelled once a match is found"
+        );
+        assert!(
+            elapsed < StdDuration::from_millis(300),
+            "concurrent probing with early cancellation should not wait for all 12 probes (elapsed={elapsed:?})"
+        );
+
+        // Verify error variants are preserved identically through concurrent probing.
+        for expected_err in [
+            VerifyKeyError::Revoked,
+            VerifyKeyError::Expired,
+            VerifyKeyError::Invalid,
+        ] {
+            let err = probe_tenants_concurrently(
+                vec!["t-a".into(), "t-b".into(), "t-c".into()],
+                4,
+                move |tenant_id| async move {
+                    if tenant_id == "t-b" {
+                        Some(Err(expected_err))
+                    } else {
+                        None
+                    }
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, expected_err);
+        }
+    }
+
+    #[tokio::test]
+    async fn in_memory_prefix_collision_resolves_exact_tenant_without_hint() {
+        let store = ApiKeyStore::new();
+        let shared_prefix = "ark_test_abcd";
+        let secret_a = format!("{shared_prefix}00000000000000000000000000000000000000000001");
+        let secret_b = format!("{shared_prefix}00000000000000000000000000000000000000000002");
+        let now = Utc::now();
+
+        {
+            let mut guard = store.records.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(
+                "key_a".into(),
+                ApiKeyRecord {
+                    id: "key_a".into(),
+                    tenant_id: "tenant-alpha".into(),
+                    seat: "seat-a".into(),
+                    display_name: "alpha".into(),
+                    key_prefix: shared_prefix.into(),
+                    secret_hash: sha256_hex(&secret_a),
+                    scopes: vec!["verify:read".into()],
+                    status: "active".into(),
+                    created_at: now,
+                    expires_at: None,
+                    grace_expires_at: None,
+                    revoked_at: None,
+                    last_used_at: None,
+                    rotated_to_key_id: None,
+                },
+            );
+            guard.insert(
+                "key_b".into(),
+                ApiKeyRecord {
+                    id: "key_b".into(),
+                    tenant_id: "tenant-beta".into(),
+                    seat: "seat-b".into(),
+                    display_name: "beta".into(),
+                    key_prefix: shared_prefix.into(),
+                    secret_hash: sha256_hex(&secret_b),
+                    scopes: vec!["verify:read".into()],
+                    status: "active".into(),
+                    created_at: now,
+                    expires_at: None,
+                    grace_expires_at: None,
+                    revoked_at: None,
+                    last_used_at: None,
+                    rotated_to_key_id: None,
+                },
+            );
+        }
+        store.index_prefix(shared_prefix, "tenant-alpha");
+        store.index_prefix(shared_prefix, "tenant-beta");
+
+        let hit_b = store
+            .verify_secret(None, None, &secret_b, now)
+            .await
+            .unwrap();
+        assert_eq!(hit_b.tenant_id, "tenant-beta");
+        assert_eq!(hit_b.id, "key_b");
+
+        let hit_a = store
+            .verify_secret(None, None, &secret_a, now)
+            .await
+            .unwrap();
+        assert_eq!(hit_a.tenant_id, "tenant-alpha");
+        assert_eq!(hit_a.id, "key_a");
+
+        assert_eq!(store.pending_last_used_len(), 2);
+        let report = store.flush_last_used(None).await;
+        assert_eq!(report.flushed, 2);
+        assert_eq!(report.tenants, 2);
     }
 }
