@@ -6,7 +6,7 @@ use ark_ec::{AffineRepr, CurveGroup};
 use ark_ff::{BigInteger, Field, PrimeField};
 use serde_json::{json, Value};
 
-use crate::ethereum::keccak256;
+use crate::ethereum::{keccak256, RpcAuth};
 use crate::ChainError;
 
 pub const PHASE0_SELECTOR: [u8; 4] = [0x73, 0xc4, 0x57, 0xba];
@@ -243,6 +243,7 @@ pub struct EvmStaticCallGroth16Verifier {
     verifier_address: [u8; 20],
     timeout: Duration,
     second_public_input: [u8; 32],
+    auth: Option<RpcAuth>,
 }
 
 impl EvmStaticCallGroth16Verifier {
@@ -253,6 +254,7 @@ impl EvmStaticCallGroth16Verifier {
             verifier_address,
             timeout: DEFAULT_EVM_VERIFIER_TIMEOUT,
             second_public_input: [0u8; 32],
+            auth: None,
         }
     }
 
@@ -265,6 +267,12 @@ impl EvmStaticCallGroth16Verifier {
     /// Configura o segundo escalar público (`input[1]`) enviado para `verifyProof`.
     pub fn with_second_public_input(mut self, input1: [u8; 32]) -> Self {
         self.second_public_input = input1;
+        self
+    }
+
+    /// Configura autenticação HTTP opcional (`Bearer` ou `ApiKey`) para o endpoint JSON-RPC.
+    pub fn with_auth(mut self, auth: Option<RpcAuth>) -> Self {
+        self.auth = auth;
         self
     }
 
@@ -320,8 +328,12 @@ impl EvmStaticCallGroth16Verifier {
     }
 
     fn execute_eth_call(&self, calldata: &[u8]) -> Result<bool, ChainError> {
+        if let Some(auth) = &self.auth {
+            auth.validate()?;
+        }
         let rpc_url = self.rpc_url.clone();
         let timeout = self.timeout;
+        let auth = self.auth.clone();
         let to_hex = format!("0x{}", hex::encode(self.verifier_address));
         let data_hex = format!("0x{}", hex::encode(calldata));
         let payload = json!({
@@ -347,12 +359,17 @@ impl EvmStaticCallGroth16Verifier {
                     .timeout(timeout)
                     .build()
                     .map_err(|_| ChainError::RpcUnavailable)?;
-                let response = client
-                    .post(&rpc_url)
-                    .json(&payload)
-                    .send()
-                    .await
-                    .map_err(|_| ChainError::RpcUnavailable)?;
+                let mut req = client.post(&rpc_url).json(&payload);
+                if let Some(auth) = &auth {
+                    req = auth.apply_reqwest(req)?;
+                }
+                let response = req.send().await.map_err(|_| ChainError::RpcUnavailable)?;
+                if matches!(
+                    response.status(),
+                    reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+                ) {
+                    return Err(ChainError::RpcAuth);
+                }
                 if !response.status().is_success() {
                     return Err(ChainError::RpcUnavailable);
                 }

@@ -160,3 +160,204 @@ fn proof(number: &[u8], root: &[u8; 32], parent: &[u8; 32]) -> Vec<u8> {
     out.extend(std::iter::repeat_n(0x11, 260));
     out
 }
+
+#[test]
+fn contract_settle_block_with_proof_abi_encoding() {
+    use arkhe_chain::{
+        keccak256, proof_scheme_bn254_groth16_tee_v1, HttpSettlementRpc, PHASE0_SELECTOR, SEAL_LEN,
+    };
+
+    let expected_selector = &keccak256(
+        b"settleBlockWithProof(uint256,bytes32,bytes32,uint256[2],uint256[2][2],uint256[2],uint256[2],bytes)",
+    )[..4];
+    assert_eq!(
+        HttpSettlementRpc::settle_block_with_proof_selector(),
+        expected_selector
+    );
+
+    let mut seal = vec![0xabu8; SEAL_LEN];
+    seal[..4].copy_from_slice(&PHASE0_SELECTOR);
+    let state_root = [0x44u8; 32];
+    let scheme_id = proof_scheme_bn254_groth16_tee_v1();
+    let tee_att = b"sgx-quote-v1";
+
+    let calldata = HttpSettlementRpc::encode_settle_block_with_proof_calldata(
+        42,
+        &state_root,
+        &scheme_id,
+        &seal,
+        tee_att,
+    )
+    .expect("valid settleBlockWithProof calldata");
+
+    // 4-byte selector + 14 head words (448B) + 32B length + 32B padded tail = 516 bytes.
+    assert_eq!(calldata.len(), 4 + 14 * 32 + 32 + 32);
+    assert_eq!(&calldata[0..4], expected_selector);
+    // Word 0: blockNumber = 42
+    assert_eq!(calldata[4 + 31], 42);
+    // Word 1: stateRoot
+    assert_eq!(&calldata[4 + 32..4 + 64], &state_root);
+    // Word 2: proofSchemeId
+    assert_eq!(&calldata[4 + 64..4 + 96], &scheme_id);
+    // Words 3..11: seal[4..260]
+    assert_eq!(&calldata[4 + 96..4 + 352], &seal[4..SEAL_LEN]);
+    // Word 12: input[1] == blockNumber (42)
+    assert_eq!(calldata[4 + 384 + 31], 42);
+    // Word 13: dynamic offset == 448 (0x1c0)
+    assert_eq!(
+        u16::from_be_bytes([calldata[4 + 416 + 30], calldata[4 + 416 + 31]]),
+        0x01c0
+    );
+    // Tail length == tee_att.len()
+    assert_eq!(calldata[4 + 448 + 31] as usize, tee_att.len());
+    // Tail payload + zero padding
+    assert_eq!(&calldata[4 + 480..4 + 480 + tee_att.len()], tee_att);
+    assert!(calldata[4 + 480 + tee_att.len()..].iter().all(|&b| b == 0));
+
+    // Rejects invalid block number, zero state root, and bad seal length.
+    assert_eq!(
+        HttpSettlementRpc::encode_settle_block_with_proof_calldata(
+            0,
+            &state_root,
+            &scheme_id,
+            &seal,
+            tee_att
+        )
+        .unwrap_err(),
+        ChainError::ProofRejected
+    );
+    assert_eq!(
+        HttpSettlementRpc::encode_settle_block_with_proof_calldata(
+            42, &[0u8; 32], &scheme_id, &seal, tee_att
+        )
+        .unwrap_err(),
+        ChainError::ProofRejected
+    );
+    assert_eq!(
+        HttpSettlementRpc::encode_settle_block_with_proof_calldata(
+            42,
+            &state_root,
+            &scheme_id,
+            &seal[..10],
+            tee_att
+        )
+        .unwrap_err(),
+        ChainError::InvalidSealLength {
+            expected: SEAL_LEN,
+            got: 10
+        }
+    );
+}
+
+#[test]
+fn contract_receipt_parsing_and_revert_mapping() {
+    use arkhe_chain::{HttpSettlementRpc, SettlementBridgeConfig};
+    use serde_json::json;
+
+    let tx_hash = [0xcd; 32];
+    let tx_hash_hex = format!("0x{}", hex::encode(tx_hash));
+    let zero_hash_hex = format!("0x{}", hex::encode([0u8; 32]));
+
+    // Pending receipt -> Ok(None)
+    assert_eq!(
+        HttpSettlementRpc::parse_receipt_outcome(&json!(null), tx_hash).unwrap(),
+        None
+    );
+
+    // Mined receipt (status 0x1) -> Mined { tx_hash }
+    let mined = json!({
+        "status": "0x1",
+        "transactionHash": tx_hash_hex
+    });
+    assert_eq!(
+        HttpSettlementRpc::parse_receipt_outcome(&mined, tx_hash).unwrap(),
+        Some(RpcOutcome::Mined { tx_hash })
+    );
+
+    // Reverted receipt (status 0x0) -> Reverted(ProofRejected)
+    let reverted = json!({
+        "status": "0x0",
+        "transactionHash": tx_hash_hex
+    });
+    assert_eq!(
+        HttpSettlementRpc::parse_receipt_outcome(&reverted, tx_hash).unwrap(),
+        Some(RpcOutcome::Reverted(ChainError::ProofRejected))
+    );
+
+    // Zero transaction hash -> RpcUnavailable
+    let zero_receipt = json!({
+        "status": "0x1",
+        "transactionHash": zero_hash_hex
+    });
+    assert_eq!(
+        HttpSettlementRpc::parse_receipt_outcome(&zero_receipt, tx_hash).unwrap_err(),
+        ChainError::RpcUnavailable
+    );
+    assert_eq!(
+        HttpSettlementRpc::parse_tx_hash_hex(&zero_hash_hex).unwrap_err(),
+        ChainError::RpcUnavailable
+    );
+
+    // JSON-RPC revert error -> Reverted(ProofRejected)
+    let revert_err = json!({
+        "code": 3,
+        "message": "execution reverted: InvalidValidityProof",
+        "data": "0xdeadbeef"
+    });
+    assert_eq!(
+        HttpSettlementRpc::map_jsonrpc_error(&revert_err).unwrap(),
+        RpcOutcome::Reverted(ChainError::ProofRejected)
+    );
+
+    // Zero bridge/verifier addresses fail closed before any network call.
+    assert_eq!(
+        SettlementBridgeConfig::new([0u8; 20], [0x22; 20], "http://127.0.0.1:8545")
+            .validate()
+            .unwrap_err(),
+        ChainError::VerifierAbsent
+    );
+    assert_eq!(
+        SettlementBridgeConfig::new([0x11; 20], [0u8; 20], "http://127.0.0.1:8545")
+            .validate()
+            .unwrap_err(),
+        ChainError::VerifierAbsent
+    );
+    assert_eq!(
+        SettlementBridgeConfig::new([0x11; 20], [0x22; 20], "")
+            .validate()
+            .unwrap_err(),
+        ChainError::RpcAbsent
+    );
+}
+
+#[test]
+fn contract_evm_static_call_verifier_parity_and_auth_check() {
+    use arkhe_chain::{
+        btc_op_return, EvmStaticCallGroth16Verifier, RpcAuth, PHASE0_SELECTOR, SEAL_LEN,
+    };
+
+    let mut seal = vec![0xabu8; SEAL_LEN];
+    seal[..4].copy_from_slice(&PHASE0_SELECTOR);
+    let state_root = [0x55u8; 32];
+    let anchor = btc_op_return(&state_root);
+    let mut input1 = [0u8; 32];
+    input1[31] = 1;
+
+    let calldata =
+        EvmStaticCallGroth16Verifier::encode_verify_proof_calldata(&seal, &anchor, input1)
+            .expect("valid verifyProof calldata");
+    assert_eq!(calldata.len(), 4 + 256 + 32 + 32);
+    assert_eq!(&calldata[4..260], &seal[4..SEAL_LEN]);
+    assert_eq!(&calldata[260..292], &state_root);
+    assert_eq!(&calldata[292..324], &input1);
+
+    // Invalid auth header fails closed with RpcAuth before any network call.
+    let bad_auth = EvmStaticCallGroth16Verifier::new("http://127.0.0.1:1", [0x22; 20])
+        .with_auth(Some(RpcAuth::Bearer("bad\r\ntoken".to_string())));
+    assert_eq!(
+        bad_auth
+            .verify(PHASE0_SELECTOR, &seal, &anchor)
+            .unwrap_err(),
+        ChainError::RpcAuth
+    );
+}

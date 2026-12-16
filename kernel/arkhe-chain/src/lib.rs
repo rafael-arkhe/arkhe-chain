@@ -115,7 +115,12 @@ pub use tx::{
     MLDSA65_PK_LEN, MLDSA65_SIG_LEN,
 };
 pub use validity::{load_circuit, read_journal, ProofJournal, ValidityCircuit};
-pub use validity_bridge::{AbsentRpc, RpcOutcome, SettleRequest, SettlementRpc, ValidityBridge};
+pub use validity_bridge::{
+    proof_scheme_bn254_groth16_tee_v1, AbsentRpc, HttpSettlementRpc, RpcOutcome, SettleRequest,
+    SettlementBridgeConfig, SettlementRpc, SettlementTxSigner, ValidityBridge,
+    DEFAULT_SETTLEMENT_MAX_POLL_ATTEMPTS, DEFAULT_SETTLEMENT_POLL_INTERVAL,
+    DEFAULT_SETTLEMENT_TIMEOUT, SETTLEMENT_SIGNED_TX_ENV,
+};
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
