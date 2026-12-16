@@ -458,17 +458,51 @@ contract Stage3IntegrationTest {
         assert(!stubVeto.active && stubVeto.vetoHash == bytes32(0));
     }
 
-    /// 4. Roteador rejeita esquemas não suportados (ED25519 e desconhecidos) sem invocar chat().
+    /// 4. Roteador rejeita esquemas desconhecidos sem invocar chat().
     function test_router_rejects_unsupported_schemes() public {
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
 
-        ActionGate.GateResult memory res = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, hex"deadbeef", hex"1234", ReasonCodes.SCHEME_ED25519
-        );
+        bytes32 unknownScheme = keccak256("UNKNOWN_SCHEME");
+        ActionGate.GateResult memory res =
+            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, hex"deadbeef", hex"1234", unknownScheme);
 
         assert(!res.approved);
         assert(res.reasonCode == ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
         assert(res.receiptHash == bytes32(0));
+    }
+
+    /// 4b. Roteador despacha ReasonCodes.SCHEME_ED25519 para o verificador Stylus Ed25519 configurado.
+    function test_router_routes_ed25519_to_stylus_verifier() public {
+        assert(router.resolveVerifier(ReasonCodes.SCHEME_ED25519) == address(ed25519Verifier));
+
+        bytes memory pubkey = hex"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+        bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes memory sig = abi.encodePacked(
+            keccak256(abi.encodePacked("ED25519_R", digest, pubkey)),
+            keccak256(abi.encodePacked("ED25519_S", digest, pubkey))
+        );
+        ed25519Verifier.registerValidSignature(digest, sig, pubkey);
+
+        // Verificação direta via SignatureVerifierRouter.verify (assinatura válida).
+        (bool valid, bytes32 reason) = router.verify(digest, sig, pubkey, ReasonCodes.SCHEME_ED25519);
+        assert(valid);
+        assert(reason == ReasonCodes.APPROVED);
+
+        // Assinatura Ed25519 adulterada falha fechado com REJECTED_INVALID_SIGNATURE.
+        bytes memory badSig = bytes.concat(sig);
+        badSig[0] = bytes1(uint8(badSig[0]) ^ 0x01);
+        (bool badValid, bytes32 badReason) = router.verify(digest, badSig, pubkey, ReasonCodes.SCHEME_ED25519);
+        assert(!badValid);
+        assert(badReason == ReasonCodes.REJECTED_INVALID_SIGNATURE);
+
+        // Esquema desconhecido falha fechado com REJECTED_UNSUPPORTED_SIGNATURE_SCHEME.
+        (bool unknownValid, bytes32 unknownReason) = router.verify(digest, sig, pubkey, keccak256("UNKNOWN_SCHEME"));
+        assert(!unknownValid);
+        assert(unknownReason == ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
+
+        // Construtor rejeita endereço zero para ed25519Verifier_.
+        vm.expectRevert(SignatureVerifierRouter.ZeroAddress.selector);
+        new SignatureVerifierRouter(ecdsaVerifier, eip1271Verifier, p256Verifier, ISignatureVerifier(address(0)));
     }
 
     /// 5.1 Heartbeat ausente com enforcement ativo -> REJECTED_INDETERMINATE sem chat() ou avanço de nonce.
