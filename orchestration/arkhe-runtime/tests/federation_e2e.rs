@@ -645,12 +645,9 @@ async fn federation_coordinator_enqueues_fenced_job_in_async_daemon_mode() {
             expires_at: u64::MAX / 2,
         }],
     };
-    let gate = ContainmentGate::with_capability_gate(
-        AllowAllPolicy,
-        capability_gate,
-        EStopState::Nominal,
-    )
-    .with_safety_plane_client(Arc::new(TestNominalSafetyPlane::new()));
+    let gate =
+        ContainmentGate::with_capability_gate(AllowAllPolicy, capability_gate, EStopState::Nominal)
+            .with_safety_plane_client(Arc::new(TestNominalSafetyPlane::new()));
     let store = InMemoryEvidenceStore::default();
     let queue = SpyBrokerQueue::default();
     let policy = PolicyBinding {

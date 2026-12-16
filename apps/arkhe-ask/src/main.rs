@@ -13,6 +13,7 @@ use arkhe_ask::pipeline::{ChunkStore, Embedder, LlmProvider, StoredChunk};
 use arkhe_ask::providers::azure::AzureOpenAiProvider;
 use arkhe_ask::providers::invariant::SnapshotCheckpointTrust;
 use arkhe_ask::providers::pgvector::PgVectorStore;
+#[cfg(any(test, feature = "dev-inmemory"))]
 use arkhe_ask::providers::{EchoProvider, InMemoryStore};
 use arkhe_chain::{
     ChainError, FileRekorWitnessStore, HttpRekorSubmitter, RekorEntrySigner, RekorInclusionWitness,
@@ -162,6 +163,7 @@ fn load_snapshot_trust() -> Result<Option<SnapshotCheckpointTrust>, String> {
     Ok(Some(SnapshotCheckpointTrust::single_key("default", pk)))
 }
 
+#[cfg(any(test, feature = "dev-inmemory"))]
 fn dev_corpus() -> Vec<StoredChunk> {
     vec![StoredChunk {
         tenant_id: "tenant-a".into(),
@@ -170,13 +172,16 @@ fn dev_corpus() -> Vec<StoredChunk> {
     }]
 }
 
-fn select_llm(auth_mode: &str) -> Result<(Box<dyn LlmProvider>, Option<Arc<dyn Embedder>>), String> {
+type SelectedLlm = (Box<dyn LlmProvider>, Option<Arc<dyn Embedder>>);
+
+fn select_llm(auth_mode: &str) -> Result<SelectedLlm, String> {
     match AzureOpenAiProvider::from_env() {
         Ok(provider) => {
             tracing::info!(provider = "azure-openai", "configured LLM provider");
             let embedder: Arc<dyn Embedder> = Arc::new(provider.clone());
             Ok((Box::new(provider), Some(embedder)))
         }
+        #[cfg(any(test, feature = "dev-inmemory"))]
         Err(reason) if auth_mode == "dev-header" => {
             tracing::warn!(
                 auth_mode,
@@ -185,6 +190,19 @@ fn select_llm(auth_mode: &str) -> Result<(Box<dyn LlmProvider>, Option<Arc<dyn E
                 "fallback para provedor echo de desenvolvimento (ARKHE_AUTH_MODE=dev-header)"
             );
             Ok((Box::new(EchoProvider), None))
+        }
+        #[cfg(not(any(test, feature = "dev-inmemory")))]
+        Err(reason) if auth_mode == "dev-header" => {
+            tracing::error!(
+                auth_mode,
+                %reason,
+                "EchoProvider desabilitado em build de produção sem a feature 'dev-inmemory'"
+            );
+            Err(format!(
+                "EchoProvider não está compilado em builds de produção ({reason}); configure \
+                 AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_DEPLOYMENT e AZURE_OPENAI_API_KEY ou compile \
+                 com '--features dev-inmemory' apenas para desenvolvimento local"
+            ))
         }
         Err(reason) => {
             tracing::error!(
@@ -262,10 +280,25 @@ fn select_store(
                  desenvolvimento local"
             ));
         }
-        tracing::info!(store = "in-memory", "configured dev corpus store");
-        return Ok(Box::new(InMemoryStore {
-            chunks: dev_corpus(),
-        }));
+        #[cfg(any(test, feature = "dev-inmemory"))]
+        {
+            tracing::info!(store = "in-memory", "configured dev corpus store");
+            return Ok(Box::new(InMemoryStore {
+                chunks: dev_corpus(),
+            }));
+        }
+        #[cfg(not(any(test, feature = "dev-inmemory")))]
+        {
+            tracing::error!(
+                auth_mode,
+                "InMemoryStore desabilitado em build de produção sem a feature 'dev-inmemory'"
+            );
+            return Err(
+                "InMemoryStore não está compilado em builds de produção; configure DATABASE_URL \
+                 ou compile com '--features dev-inmemory' apenas para desenvolvimento local"
+                    .into(),
+            );
+        }
     }
     let Some(embedder) = embedder else {
         if auth_mode != "dev-header" {
@@ -279,15 +312,30 @@ fn select_store(
                  apenas para desenvolvimento local"
             ));
         }
-        // No embedder means no way to index or search vectors: fail loudly
-        // into the dev store rather than silently mis-answering.
-        tracing::warn!(
-            store = "in-memory",
-            "DATABASE_URL is set but no AZURE_OPENAI_* embedder; falling back to in-memory (pgvector needs embeddings)"
-        );
-        return Ok(Box::new(InMemoryStore {
-            chunks: dev_corpus(),
-        }));
+        #[cfg(any(test, feature = "dev-inmemory"))]
+        {
+            // No embedder means no way to index or search vectors: fail loudly
+            // into the dev store rather than silently mis-answering.
+            tracing::warn!(
+                store = "in-memory",
+                "DATABASE_URL is set but no AZURE_OPENAI_* embedder; falling back to in-memory (pgvector needs embeddings)"
+            );
+            return Ok(Box::new(InMemoryStore {
+                chunks: dev_corpus(),
+            }));
+        }
+        #[cfg(not(any(test, feature = "dev-inmemory")))]
+        {
+            tracing::error!(
+                auth_mode,
+                "DATABASE_URL definido sem embedder AZURE_OPENAI_* e InMemoryStore desabilitado em produção"
+            );
+            return Err(
+                "DATABASE_URL exige embedder AZURE_OPENAI_* em builds de produção \
+                 (InMemoryStore requer '--features dev-inmemory' apenas em desenvolvimento local)"
+                    .into(),
+            );
+        }
     };
     tracing::info!(store = "pgvector", "configured pgvector store");
     Ok(Box::new(PgVectorStore::lazy(database_url, embedder)))
@@ -302,8 +350,8 @@ async fn main() {
     let listen = std::env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:3000".into());
 
     let auth_mode = std::env::var("ARKHE_AUTH_MODE").unwrap_or_else(|_| "keycloak".into());
-    let (llm, embedder) = select_llm(&auth_mode)
-        .unwrap_or_else(|e| panic!("configuração de provedor LLM: {e}"));
+    let (llm, embedder) =
+        select_llm(&auth_mode).unwrap_or_else(|e| panic!("configuração de provedor LLM: {e}"));
     let store = select_store(&auth_mode, embedder)
         .unwrap_or_else(|e| panic!("configuração de armazenamento vetorial: {e}"));
     let auth = match auth_mode.as_str() {

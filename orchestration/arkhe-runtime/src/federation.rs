@@ -335,49 +335,46 @@ impl FederationCoordinator {
         let claimed_version = intent.protocol_version.clone();
 
         // Layer 1: Validate protocol version, canonical BLAKE3 digest, and Ed25519 signature.
-        let intent_digest =
-            match verify_work_intent(&intent, &self.config.gateway_verifying_key) {
-                Ok(d) => d,
-                Err(ContractError::ProtocolVersionMismatch { expected, actual }) => {
-                    let fallback_digest =
-                        Digest32::blake3(b"AKG:FEDERATION:FALLBACK:v1\0", intent.prompt.as_bytes())
-                            .0;
-                    let err = FederationError::ProtocolVersionMismatch { expected, actual };
-                    self.record_block(
-                        store,
-                        fallback_digest,
-                        policy.policy_digest,
-                        "gateway_intent",
-                        err.error_code(),
-                        &err.to_string(),
-                        &claimed_version,
-                        started,
-                    )
-                    .await;
-                    return Err(err);
-                }
-                Err(e) => {
-                    let fallback_digest =
-                        Digest32::blake3(b"AKG:FEDERATION:FALLBACK:v1\0", intent.prompt.as_bytes())
-                            .0;
-                    let err = FederationError::ContractRejected {
-                        stage: "gateway_intent",
-                        reason: e.to_string(),
-                    };
-                    self.record_block(
-                        store,
-                        fallback_digest,
-                        policy.policy_digest,
-                        "gateway_intent",
-                        err.error_code(),
-                        &err.to_string(),
-                        &claimed_version,
-                        started,
-                    )
-                    .await;
-                    return Err(err);
-                }
-            };
+        let intent_digest = match verify_work_intent(&intent, &self.config.gateway_verifying_key) {
+            Ok(d) => d,
+            Err(ContractError::ProtocolVersionMismatch { expected, actual }) => {
+                let fallback_digest =
+                    Digest32::blake3(b"AKG:FEDERATION:FALLBACK:v1\0", intent.prompt.as_bytes()).0;
+                let err = FederationError::ProtocolVersionMismatch { expected, actual };
+                self.record_block(
+                    store,
+                    fallback_digest,
+                    policy.policy_digest,
+                    "gateway_intent",
+                    err.error_code(),
+                    &err.to_string(),
+                    &claimed_version,
+                    started,
+                )
+                .await;
+                return Err(err);
+            }
+            Err(e) => {
+                let fallback_digest =
+                    Digest32::blake3(b"AKG:FEDERATION:FALLBACK:v1\0", intent.prompt.as_bytes()).0;
+                let err = FederationError::ContractRejected {
+                    stage: "gateway_intent",
+                    reason: e.to_string(),
+                };
+                self.record_block(
+                    store,
+                    fallback_digest,
+                    policy.policy_digest,
+                    "gateway_intent",
+                    err.error_code(),
+                    &err.to_string(),
+                    &claimed_version,
+                    started,
+                )
+                .await;
+                return Err(err);
+            }
+        };
 
         // Layer 2: Call CognitionService over mTLS with strict timeout.
         let cog_channel = match connect_mtls_channel(
@@ -474,43 +471,43 @@ impl FederationCoordinator {
                 return Err(err);
             }
         };
-        let proposal_digest =
-            match verify_proposal(&proposal, &self.config.cognition_verifying_key) {
-                Ok(d) => d,
-                Err(ContractError::ProtocolVersionMismatch { expected, actual }) => {
-                    let err = FederationError::ProtocolVersionMismatch { expected, actual };
-                    self.record_block(
-                        store,
-                        intent_digest,
-                        policy.policy_digest,
-                        "cognition",
-                        err.error_code(),
-                        &err.to_string(),
-                        &proposal.protocol_version,
-                        started,
-                    )
-                    .await;
-                    return Err(err);
-                }
-                Err(e) => {
-                    let err = FederationError::ContractRejected {
-                        stage: "cognition",
-                        reason: e.to_string(),
-                    };
-                    self.record_block(
-                        store,
-                        intent_digest,
-                        policy.policy_digest,
-                        "cognition",
-                        err.error_code(),
-                        &err.to_string(),
-                        &proposal.protocol_version,
-                        started,
-                    )
-                    .await;
-                    return Err(err);
-                }
-            };
+        let proposal_digest = match verify_proposal(&proposal, &self.config.cognition_verifying_key)
+        {
+            Ok(d) => d,
+            Err(ContractError::ProtocolVersionMismatch { expected, actual }) => {
+                let err = FederationError::ProtocolVersionMismatch { expected, actual };
+                self.record_block(
+                    store,
+                    intent_digest,
+                    policy.policy_digest,
+                    "cognition",
+                    err.error_code(),
+                    &err.to_string(),
+                    &proposal.protocol_version,
+                    started,
+                )
+                .await;
+                return Err(err);
+            }
+            Err(e) => {
+                let err = FederationError::ContractRejected {
+                    stage: "cognition",
+                    reason: e.to_string(),
+                };
+                self.record_block(
+                    store,
+                    intent_digest,
+                    policy.policy_digest,
+                    "cognition",
+                    err.error_code(),
+                    &err.to_string(),
+                    &proposal.protocol_version,
+                    started,
+                )
+                .await;
+                return Err(err);
+            }
+        };
         if proposal.intent_digest.as_slice() != intent_digest.as_slice() {
             let err = FederationError::ContractRejected {
                 stage: "cognition",
@@ -626,43 +623,42 @@ impl FederationCoordinator {
                 return Err(err);
             }
         };
-        let verdict_digest =
-            match verify_verdict(&verdict, &self.config.verifier_verifying_key) {
-                Ok(d) => d,
-                Err(ContractError::ProtocolVersionMismatch { expected, actual }) => {
-                    let err = FederationError::ProtocolVersionMismatch { expected, actual };
-                    self.record_block(
-                        store,
-                        intent_digest,
-                        policy.policy_digest,
-                        "formal_verification",
-                        err.error_code(),
-                        &err.to_string(),
-                        &verdict.protocol_version,
-                        started,
-                    )
-                    .await;
-                    return Err(err);
-                }
-                Err(e) => {
-                    let err = FederationError::ContractRejected {
-                        stage: "formal_verification",
-                        reason: e.to_string(),
-                    };
-                    self.record_block(
-                        store,
-                        intent_digest,
-                        policy.policy_digest,
-                        "formal_verification",
-                        err.error_code(),
-                        &err.to_string(),
-                        &verdict.protocol_version,
-                        started,
-                    )
-                    .await;
-                    return Err(err);
-                }
-            };
+        let verdict_digest = match verify_verdict(&verdict, &self.config.verifier_verifying_key) {
+            Ok(d) => d,
+            Err(ContractError::ProtocolVersionMismatch { expected, actual }) => {
+                let err = FederationError::ProtocolVersionMismatch { expected, actual };
+                self.record_block(
+                    store,
+                    intent_digest,
+                    policy.policy_digest,
+                    "formal_verification",
+                    err.error_code(),
+                    &err.to_string(),
+                    &verdict.protocol_version,
+                    started,
+                )
+                .await;
+                return Err(err);
+            }
+            Err(e) => {
+                let err = FederationError::ContractRejected {
+                    stage: "formal_verification",
+                    reason: e.to_string(),
+                };
+                self.record_block(
+                    store,
+                    intent_digest,
+                    policy.policy_digest,
+                    "formal_verification",
+                    err.error_code(),
+                    &err.to_string(),
+                    &verdict.protocol_version,
+                    started,
+                )
+                .await;
+                return Err(err);
+            }
+        };
         if verdict.intent_digest.as_slice() != intent_digest.as_slice()
             || verdict.proposal_digest.as_slice() != proposal_digest.as_slice()
         {

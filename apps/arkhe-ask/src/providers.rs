@@ -9,16 +9,21 @@ pub mod azure;
 pub mod invariant;
 pub mod pgvector;
 
+#[cfg(any(test, feature = "dev-inmemory"))]
 use crate::pipeline::{ChunkStore, GeneratedAnswer, LlmProvider, StoredChunk};
+#[cfg(any(test, feature = "dev-inmemory"))]
 use arkhe_rag::ncm_harness::ClaimData;
+#[cfg(any(test, feature = "dev-inmemory"))]
 use async_trait::async_trait;
 
 /// In-memory corpus; `retrieve` ignores the query (no embeddings yet) and
 /// returns the first `k` chunks.
+#[cfg(any(test, feature = "dev-inmemory"))]
 pub struct InMemoryStore {
     pub chunks: Vec<StoredChunk>,
 }
 
+#[cfg(any(test, feature = "dev-inmemory"))]
 #[async_trait]
 impl ChunkStore for InMemoryStore {
     async fn retrieve(
@@ -45,8 +50,10 @@ impl ChunkStore for InMemoryStore {
 /// construction, so tests against it exercise the plumbing, not the
 /// verification. Verification itself is exercised by injecting a
 /// hallucinating provider (see `tests/ask_e2e.rs`).
+#[cfg(any(test, feature = "dev-inmemory"))]
 pub struct EchoProvider;
 
+#[cfg(any(test, feature = "dev-inmemory"))]
 #[async_trait]
 impl LlmProvider for EchoProvider {
     async fn answer(

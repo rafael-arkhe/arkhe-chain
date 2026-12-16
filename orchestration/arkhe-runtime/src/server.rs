@@ -2959,14 +2959,16 @@ mod probe_tests {
         fn verify_state(
             &self,
             _state: &AgiStateMetrics,
-        ) -> Result<crate::lean_bridge::AgiVerdictCode, crate::lean_bridge::AgiBridgeError> {
+        ) -> Result<crate::lean_bridge::AgiVerdictCode, crate::lean_bridge::AgiBridgeError>
+        {
             Ok(crate::lean_bridge::AgiVerdictCode::Ok)
         }
 
         fn verify_authorization(
             &self,
             _metrics: &arkhe_kernel::AgiAuthorizationMetrics,
-        ) -> Result<crate::lean_bridge::AgiVerdictCode, crate::lean_bridge::AgiBridgeError> {
+        ) -> Result<crate::lean_bridge::AgiVerdictCode, crate::lean_bridge::AgiBridgeError>
+        {
             Ok(crate::lean_bridge::AgiVerdictCode::Ok)
         }
     }
@@ -2994,7 +2996,9 @@ mod probe_tests {
                 0.0,
                 true,
                 true,
-                arkhe_kernel::to_protocol_estop_state(arkhe_kernel::kill_switch_model::EStopState::Nominal),
+                arkhe_kernel::to_protocol_estop_state(
+                    arkhe_kernel::kill_switch_model::EStopState::Nominal,
+                ),
                 "NOMINAL",
                 false,
             )
