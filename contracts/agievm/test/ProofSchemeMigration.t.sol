@@ -15,7 +15,7 @@ import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
-import {MockDcapQuoteVerifier} from "./DualFactorBn254Tee.t.sol";
+import {MockDcapQuoteVerifier} from "./mocks/MockDcapQuoteVerifier.sol";
 import {Groth16Verifier} from "@root-contracts/Groth16Verifier.sol";
 import {
     ArkheValidityBridge,

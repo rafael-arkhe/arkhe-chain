@@ -5,7 +5,7 @@ import {Test} from "forge-std/Test.sol";
 import {AutomataDcapQuoteVerifierAdapter} from "../src/AutomataDcapQuoteVerifierAdapter.sol";
 import {IAutomataDcapAttestation} from "../src/IAutomataDcapAttestation.sol";
 import {IDcapQuoteVerifier} from "../src/IDcapQuoteVerifier.sol";
-import {MockDcapQuoteVerifier} from "./DualFactorBn254Tee.t.sol";
+import {MockDcapQuoteVerifier} from "./mocks/MockDcapQuoteVerifier.sol";
 
 /// @notice Stub local de `IAutomataDcapAttestation` para vetores dourados Intel SGX/TDX no contrato de teste.
 contract MockAutomataDcapAttestation is IAutomataDcapAttestation {
