@@ -112,7 +112,7 @@ Os hashes abaixo correspondem aos 7 contratos exportados em `contracts/agievm/ab
 | --- | --- | --- | --- |
 | `ActionGate` | `ActionGate.json` | `94beb9d42fe6ea64942db6ae2d47c9c580cfc472d0d5f0909b816b862faf775a` | `248c3337a37c5c0553b02a6695596ec8c53207a79f07cd87eb7cc31940bcfa1c` |
 | `AegisPolicyRegistry` | `AegisPolicyRegistry.json` | `183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece` | `45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1` |
-| `AgiN1GateFacade` | `AgiN1GateFacade.json` | `895e4b3e10bb1c1733ab5c62b32e455506484d49488c06edb289b7ebc7ade29b` | `5f123ba80f16c53594d0f92f5f097b517393cd0f38f39ac496f3ce354cd3f5c4` |
+| `AgiN1GateFacade` | `AgiN1GateFacade.json` | `34d27789f095290c1944cddc9e9457acc53fff4c47f5eac6d8ee90d51143d9b6` | `297f369f9f32179a9eb2b9cd8c3507f6d64f912c2fe735869529b97b133268b1` |
 | `Bls12381VerifierAdapter` | `Bls12381VerifierAdapter.json` | `9d5be33cd6c18677efe59591800a93ae3bbbedfcdb000b4287acdd0e59f0d8d4` | `7a17f9ae090b991c9fcf48a25c12a211141dbe38f44fd7e20652531a544a02db` |
 | `Bn254Groth16Adapter` | `Bn254Groth16Adapter.json` | `e937322e9c66dfd8a9dd1d86b80c933ca4d8a507aee1cbdf29ad8aa05a841c55` | `1640ac86350a334a8ddd3a4c3054c4343e857a2d3b09376e2bc8ca3e30915b35` |
 | `IChatModel` | `IChatModel.json` | `e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b` | `8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b` |
