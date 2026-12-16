@@ -5,11 +5,15 @@ use crate::reputation::{
     DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
 };
 use arkhe_ann_spec::{
-    compute_bundle_header_digest, verify_rsi_evidence_bundle_with_policy, RsiEvidenceBundle,
-    RsiEvidenceError, RsiVerificationPolicy, WindingAccumulatorState,
+    compute_bundle_header_digest, RsiEvidenceBundle, RsiEvidenceError, RsiVerificationPolicy,
+    WindingAccumulatorState,
 };
 use arkhe_core::Digest32;
 use arkhe_crypto::{DistributedHybridSignature, MlDsa65KeyPair, MlDsa65PublicKey};
+use arkhe_rsi_verifier::{
+    CanonicalRsiVerifier, RsiEvidenceVerifier, RsiVerificationPolicy as VerifierPolicy,
+    RsiVerifierError, SignedRsiEvidenceEnvelope,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -142,6 +146,8 @@ pub enum BftError {
     },
     #[error("Evidência RSI inválida: {0}")]
     InvalidRsiEvidence(#[from] RsiEvidenceError),
+    #[error("Verificação de envelope/política RSI rejeitada: {0}")]
+    RsiVerification(RsiVerifierError),
     #[error("A proposta {0} não foi admitida com evidência RSI verificada antes da votação BFT")]
     ProposalNotAdmitted(Digest32),
     #[error("A proposta {proposal_id} na rodada {round} não atingiu FinalizedCommit")]
@@ -1100,9 +1106,20 @@ pub struct BftConsensusSimulator {
     equivocation_proofs: HashMap<String, EquivocationProof>,
     reputation: AgentReputationTracker,
     min_reputation_bps: u32,
-    rsi_policy: Option<RsiVerificationPolicy>,
+    rsi_verifier: Option<Box<dyn RsiEvidenceVerifier>>,
     require_rsi_admission: bool,
     admitted_proposals: HashMap<Digest32, AdmittedProposalRecord>,
+}
+
+fn map_rsi_verifier_error(err: RsiVerifierError) -> BftError {
+    match err {
+        RsiVerifierError::CanonicalEvidence(inner) => BftError::InvalidRsiEvidence(inner),
+        RsiVerifierError::EmptyTrustedNostrPubkeys => BftError::EmptyTrustedPubkeys,
+        RsiVerifierError::EvalVerdictHashMismatch { expected, actual } => {
+            BftError::EvalVerdictHashMismatch { expected, actual }
+        }
+        other => BftError::RsiVerification(other),
+    }
 }
 
 impl BftConsensusSimulator {
@@ -1143,14 +1160,14 @@ impl BftConsensusSimulator {
             equivocation_proofs: HashMap::new(),
             reputation,
             min_reputation_bps,
-            rsi_policy: None,
+            rsi_verifier: None,
             require_rsi_admission: false,
             admitted_proposals: HashMap::new(),
         })
     }
 
     /// Inicializa um simulador BFT fail-closed que exige admissão RSI verificada via
-    /// [`verify_rsi_evidence_bundle_with_policy`] antes que qualquer voto BFT seja aceito.
+    /// [`CanonicalRsiVerifier`] (`arkhe-rsi-verifier`) antes que qualquer voto BFT seja aceito.
     pub fn new_with_rsi_governance(
         validator_set: ValidatorSet,
         rsi_policy: RsiVerificationPolicy,
@@ -1158,47 +1175,90 @@ impl BftConsensusSimulator {
         if rsi_policy.trusted_pubkeys.is_empty() {
             return Err(BftError::EmptyTrustedPubkeys);
         }
+        let verifier_policy = VerifierPolicy::from_ann_spec_policy(&rsi_policy, Vec::new());
+        Self::new_with_rsi_verifier(validator_set, CanonicalRsiVerifier::new(verifier_policy))
+    }
+
+    /// Inicializa um simulador BFT fail-closed com [`CanonicalRsiVerifier`] configurado com
+    /// raízes Ed25519, chaves Nostr BIP-340, `ConvergenceBounds` e `max_grad_norm_fp`.
+    pub fn new_with_canonical_rsi_verifier(
+        validator_set: ValidatorSet,
+        policy: VerifierPolicy,
+    ) -> Result<Self, BftError> {
+        if policy.nostr_pubkeys.is_empty() {
+            return Err(BftError::EmptyTrustedPubkeys);
+        }
+        Self::new_with_rsi_verifier(validator_set, CanonicalRsiVerifier::new(policy))
+    }
+
+    /// Inicializa um simulador BFT fail-closed injetando uma implementação customizada ou canônica
+    /// do trait [`RsiEvidenceVerifier`].
+    pub fn new_with_rsi_verifier(
+        validator_set: ValidatorSet,
+        verifier: impl RsiEvidenceVerifier + 'static,
+    ) -> Result<Self, BftError> {
         let mut sim = Self::new(validator_set)?;
-        sim.rsi_policy = Some(rsi_policy);
+        sim.rsi_verifier = Some(Box::new(verifier));
         sim.require_rsi_admission = true;
         Ok(sim)
     }
 
     /// Verifica e admite uma [`SelfImprovementProposal`] respaldada por um [`RsiEvidenceBundle`],
-    /// falhando fechado em caso de política ausente, identificador divergente, evidência RSI
-    /// inválida ou vínculo `eval_verdict_hash` inconsistente com o acumulador final.
+    /// delegando para o trait [`RsiEvidenceVerifier`] e falhando fechado em caso de verificador
+    /// ausente, identificador divergente, evidência RSI inválida ou vínculo `eval_verdict_hash`
+    /// inconsistente com `acc.accumulator_hash()`.
     pub fn admit_proposal(
         &mut self,
         proposal: &SelfImprovementProposal,
         evidence_bundle: &RsiEvidenceBundle,
     ) -> Result<WindingAccumulatorState, BftError> {
-        let policy = self
-            .rsi_policy
-            .as_ref()
+        let verifier = self
+            .rsi_verifier
+            .as_deref()
             .ok_or(BftError::GovernanceNotConfigured)?;
-        if policy.trusted_pubkeys.is_empty() {
-            return Err(BftError::EmptyTrustedPubkeys);
-        }
         if !proposal.verify_id() {
             return Err(BftError::ProposalIdMismatch);
         }
 
-        let acc = verify_rsi_evidence_bundle_with_policy(
-            evidence_bundle,
-            policy.policy_ceiling,
-            policy.max_grad_norm_fp,
-            &policy.trusted_pubkeys,
-        )?;
-
+        let acc = proposal
+            .verify_rsi_bundle(verifier, evidence_bundle)
+            .map_err(map_rsi_verifier_error)?;
         let final_accumulator_hash = acc.accumulator_hash();
-        if proposal.eval_verdict_hash != final_accumulator_hash {
-            return Err(BftError::EvalVerdictHashMismatch {
-                expected: final_accumulator_hash,
-                actual: proposal.eval_verdict_hash,
-            });
-        }
 
         let rsi_evidence_digest = compute_bundle_header_digest(evidence_bundle)?;
+        self.admitted_proposals.insert(
+            proposal.proposal_id,
+            AdmittedProposalRecord {
+                proposal: proposal.clone(),
+                scope: proposal.scope,
+                rsi_evidence_digest,
+                final_accumulator_hash,
+            },
+        );
+        Ok(acc)
+    }
+
+    /// Verifica e admite uma [`SelfImprovementProposal`] respaldada por um
+    /// [`SignedRsiEvidenceEnvelope`] assinado com Ed25519 via [`RsiEvidenceVerifier`].
+    pub fn admit_signed_proposal(
+        &mut self,
+        proposal: &SelfImprovementProposal,
+        envelope: &SignedRsiEvidenceEnvelope,
+    ) -> Result<WindingAccumulatorState, BftError> {
+        let verifier = self
+            .rsi_verifier
+            .as_deref()
+            .ok_or(BftError::GovernanceNotConfigured)?;
+        if !proposal.verify_id() {
+            return Err(BftError::ProposalIdMismatch);
+        }
+
+        let acc = proposal
+            .verify_rsi_evidence(verifier, envelope)
+            .map_err(map_rsi_verifier_error)?;
+        let final_accumulator_hash = acc.accumulator_hash();
+
+        let rsi_evidence_digest = compute_bundle_header_digest(&envelope.bundle)?;
         self.admitted_proposals.insert(
             proposal.proposal_id,
             AdmittedProposalRecord {
