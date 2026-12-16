@@ -106,10 +106,9 @@ class SSVEPProcessor:
         C_bb = b.T @ b + 1e-6 * np.eye(b.shape[1])
         C_ab = a.T @ b
         # C_aa^-1 C_ab C_bb^-1 C_ab^T
-        M = np.linalg.solve(C_aa, C_ab)
-        M = np.linalg.solve(C_bb, M.T)
-        M = M.T
-        M = C_ab @ M
+        M1 = np.linalg.solve(C_aa, C_ab)
+        M2 = np.linalg.solve(C_bb, C_ab.T)
+        M = M1 @ M2
         eigvals = np.linalg.eigvals(M)
         # Correlação canônica no [0,1]
         return float(np.sqrt(np.clip(np.max(np.real(eigvals)), 0.0, 1.0)))
