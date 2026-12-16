@@ -7,13 +7,13 @@ license.workspace = true
 [features]
 default = []
 compat-l4 = ["dep:ciborium", "dep:hex"]
-rfc0002-attestation = ["dep:ed25519-dalek", "dep:fips204", "dep:hex", "dep:rand"]
+rfc0002-attestation = ["dep:arkhe-verify-primitives", "dep:ed25519-dalek", "dep:hex", "dep:rand"]
 # Modo de auditoria opt-in para registros RFC-0002 pré-migração assinados sob `&[]`.
 # Sunset: 2027-06-30 (ticket: ARKHE-FIPS204-LEGACY-SUNSET).
-legacy-fips204-context-audit = []
+legacy-fips204-context-audit = ["arkhe-verify-primitives?/legacy-empty-ctx-verify"]
 # Janela controlada de verificação dual para assinaturas RFC-0002 legadas com contexto vazio (&[]).
 # Remoção planejada após 2027-06-30T00:00:00Z. Nunca expõe assinatura com contexto vazio.
-legacy-empty-ctx-verify = []
+legacy-empty-ctx-verify = ["arkhe-verify-primitives?/legacy-empty-ctx-verify"]
 
 [dependencies]
 arkhe-mmr.workspace = true
@@ -24,6 +24,6 @@ thiserror.workspace = true
 async-trait.workspace = true
 ciborium = { workspace = true, optional = true }
 ed25519-dalek = { workspace = true, optional = true }
-fips204 = { workspace = true, optional = true }
+arkhe-verify-primitives = { workspace = true, features = ["sign-pqc"], optional = true }
 hex = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }

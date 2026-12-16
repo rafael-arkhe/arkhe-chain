@@ -15,7 +15,7 @@ arkhe-p2p-guard = { path = "../arkhe-p2p-guard", features = ["libp2p"] }
 arkhe-consensus-core = { path = "../arkhe-consensus-core" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
-arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "934f8e423171fa5f884268a0bfdeed3be430bcae", features = ["ml-dsa-65"] }
+arkhe-verify-primitives = { workspace = true, features = ["sign-pqc"] }
 ark-bn254 = { version = "0.5", default-features = false, features = ["curve"] }
 ark-ec = { version = "0.5", default-features = false }
 ark-ff = { version = "0.5", default-features = false }
@@ -37,7 +37,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tempfile = "3"
-fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-65"] }
 base64 = "0.22"
 hex = "0.4"
 sha2.workspace = true

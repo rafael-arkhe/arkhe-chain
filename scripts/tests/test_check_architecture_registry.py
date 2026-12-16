@@ -343,6 +343,79 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 [],
             )
 
+    def test_direct_fips204_dep_outside_arkhe_pqc_core_fails(self) -> None:
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+        self.assertIn("arkhe-pqc-core", registry["reserved_crates"])
+        self.assertIn("arkhe-verify-primitives", registry["reserved_crates"])
+
+        # 1. Dependência direta fips204 fora de arkhe-pqc-core deve falhar fechado.
+        forbidden_manifests = [
+            (
+                "consumer-crate",
+                "crates/consumer-crate",
+                {
+                    "package": {"name": "consumer-crate", "version": "0.1.0"},
+                    "dependencies": {"fips204": "=0.4.6"},
+                },
+            )
+        ]
+        errors = check_architecture_registry.validate_pqc_consolidation(
+            "rafael-arkhe/arkhe-chain", registry, forbidden_manifests
+        )
+        self.assertTrue(
+            any("Dependência PQC direta proibida 'fips204'" in err for err in errors),
+            msg=errors,
+        )
+
+        # 2. Dependência direta fips204 no proprietário canônico arkhe-pqc-core é permitida.
+        canonical_pqc_manifests = [
+            (
+                "arkhe-pqc-core",
+                "safe-core-monorepo/crates/arkhe-pqc-core",
+                {
+                    "package": {"name": "arkhe-pqc-core", "version": "0.1.0"},
+                    "dependencies": {"fips204": "=0.4.6", "fips203": "=0.4.3", "fips205": "=0.4.1"},
+                },
+            )
+        ]
+        self.assertEqual(
+            check_architecture_registry.validate_pqc_consolidation(
+                "rafael-arkhe/arkhe", registry, canonical_pqc_manifests
+            ),
+            [],
+        )
+
+        # 3. Bloco [patch] com www.github.com e pino obsoleto em arkhe-verify-primitives falham fechado.
+        stale_and_patch = [
+            (
+                None,
+                ".",
+                {
+                    "workspace": {
+                        "dependencies": {
+                            "arkhe-verify-primitives": {
+                                "git": "https://github.com/rafael-arkhe/arkhe",
+                                "rev": "0000000000000000000000000000000000000000",
+                            }
+                        }
+                    },
+                    "patch": {
+                        "https://github.com/rafael-arkhe/arkhe": {
+                            "arkhe-verify-primitives": {
+                                "git": "https://www.github.com/rafael-arkhe/arkhe",
+                                "rev": "7a397dd775181643c43058c597bbd9e9e6238e52",
+                            }
+                        }
+                    },
+                },
+            )
+        ]
+        stale_errors = check_architecture_registry.validate_pqc_consolidation(
+            "rafael-arkhe/quadratic-agi", registry, stale_and_patch
+        )
+        self.assertTrue(any("Pino Git obsoleto" in err for err in stale_errors), msg=stale_errors)
+        self.assertTrue(any("www.github.com" in err for err in stale_errors), msg=stale_errors)
+
 
 if __name__ == "__main__":
     unittest.main()

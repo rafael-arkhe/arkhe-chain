@@ -13,8 +13,8 @@ js-bindings = [
     "arkhe-verify-core/full",
     "dep:arkhe-auth-md",
     "dep:arkhe-mmr",
+    "dep:arkhe-verify-primitives",
     "dep:ed25519-dalek",
-    "dep:fips204",
     "dep:hex",
     "dep:serde_json",
     "dep:wasm-bindgen",
@@ -25,7 +25,7 @@ js-bindings = [
 arkhe-auth-md = { path = "../../../integration/auth-md", default-features = false, optional = true }
 arkhe-mmr = { workspace = true, optional = true }
 ed25519-dalek = { version = "2.2.0", optional = true }
-fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-65"], optional = true }
+arkhe-verify-primitives = { workspace = true, optional = true }
 arkhe-verify-core = { path = "../arkhe-verify-core", default-features = false }
 hex = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }

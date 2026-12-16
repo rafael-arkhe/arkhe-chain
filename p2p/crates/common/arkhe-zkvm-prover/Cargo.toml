@@ -35,5 +35,5 @@ risc0-zkvm = { version = "3.1.0", default-features = false, features = ["prove",
 arkhe-crypto.workspace = true
 arkhe-hyperspace-sdk.workspace = true
 ed25519-dalek.workspace = true
-fips204 = "=0.4.6"
+arkhe-verify-primitives.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
