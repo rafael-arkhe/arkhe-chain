@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -138,40 +139,121 @@ def verify_against_baseline(run_a: str, run_b: str, baseline: dict) -> list[str]
             f"calibration: ECE regression {max_ece} > max {cal_req['max_expected_calibration_error_bps']}"
         )
 
-    acal_bounds = baseline.get("acal_bounds")
-    if isinstance(acal_bounds, dict):
-        min_seeds = int(acal_bounds.get("min_seed_count", 20))
-        max_p = float(acal_bounds.get("max_p_value_upper_bound", 0.05))
-        allowed_tau = set(
-            acal_bounds.get(
-                "allowed_tau_labels",
-                ["CONFIRMADO", "REPORTADO", "DERIVADO", "HIPÓTESE", "NÃO ENCONTRADO"],
-            )
-        )
+    acal_req = baseline.get("acal_bounds")
+    if acal_req is not None or "acal_ablation" in baseline.get("domains", {}):
+        acal_req = acal_req or {
+            "min_seed_count": 20,
+            "max_p_value_upper_bound": 0.05,
+            "min_negative_control_cases": 1,
+            "allowed_tau_labels": ["DERIVADO", "HIPÓTESE"],
+            "required_tau_labels": ["DERIVADO", "HIPÓTESE"],
+        }
+        min_seeds = int(acal_req.get("min_seed_count", 20))
+        max_p_val = float(acal_req.get("max_p_value_upper_bound", 0.05))
+        min_neg_ctrl = int(acal_req.get("min_negative_control_cases", 1))
+        allowed_tau_labels = set(acal_req.get("allowed_tau_labels", ["DERIVADO", "HIPÓTESE"]))
+        required_tau_labels = set(acal_req.get("required_tau_labels", []))
+        allowed_tau_statuses = {"DerivadoSimulacaoEmMemoria", "Hipotese"}
+
         acal_cases = [c for c in cases if c.get("domain") == "acal_ablation"]
-        if not acal_cases:
-            errors.append("acal_ablation: no cases found in benchmark output")
+        seen_tau_labels: set[str] = set()
+        neg_ctrl_count = 0
+
+        summary_blob = json.dumps(summary, ensure_ascii=False)
+        if "confirmado" in summary_blob.lower():
+            errors.append("acal_ablation: summary contains prohibited CONFIRMADO claim")
+        if "Φ" in summary_blob or "integrated information" in summary_blob.lower():
+            errors.append("acal_ablation: summary contains prohibited IIT Φ reference")
+
         for case in acal_cases:
             cid = case.get("case_id", "<unknown>")
-            details = case.get("details") or {}
-            seed_count = int(details.get("seed_count", 0))
-            if seed_count < min_seeds:
-                errors.append(f"acal_ablation {cid}: seed_count {seed_count} < min {min_seeds}")
-            p_val = details.get("p_value_upper_bound")
-            if p_val is None or float(p_val) >= max_p:
-                errors.append(f"acal_ablation {cid}: p_value_upper_bound {p_val} >= max {max_p}")
+            details = case.get("details")
+            if not isinstance(details, dict):
+                errors.append(f"acal_ablation {cid}: missing details object")
+                continue
+
+            case_blob = json.dumps(case, ensure_ascii=False)
+            if "confirmado" in case_blob.lower():
+                errors.append(f"acal_ablation {cid}: prohibited CONFIRMADO claim detected")
+            if "Φ" in case_blob or "integrated information" in case_blob.lower():
+                errors.append(f"acal_ablation {cid}: prohibited IIT Φ reference detected")
+
+            seed_count = details.get("seed_count")
+            if (
+                not isinstance(seed_count, int)
+                or isinstance(seed_count, bool)
+                or seed_count < min_seeds
+            ):
+                errors.append(f"acal_ablation {cid}: seed_count {seed_count!r} < min {min_seeds}")
+
+            lesion_target = details.get("lesion_target")
+            if not isinstance(lesion_target, str) or not lesion_target:
+                errors.append(f"acal_ablation {cid}: missing lesion_target")
+
             tau_status = details.get("tau_status")
-            if tau_status not in allowed_tau:
-                errors.append(f"acal_ablation {cid}: invalid tau_status {tau_status!r}")
-            criteria_tau = details.get("criteria_tau_status")
-            if criteria_tau is not None and criteria_tau not in allowed_tau:
+            if tau_status not in allowed_tau_statuses:
                 errors.append(
-                    f"acal_ablation {cid}: invalid criteria_tau_status {criteria_tau!r}"
+                    f"acal_ablation {cid}: invalid tau_status {tau_status!r} "
+                    f"(allowed: {sorted(allowed_tau_statuses)})"
                 )
-            serialized = json.dumps(details, ensure_ascii=False).lower()
-            for forbidden in ("iit", "phi_iit", "phenomenal consciousness", "subjective experience"):
-                if forbidden in serialized:
-                    errors.append(f"acal_ablation {cid}: forbidden claim token {forbidden!r}")
+
+            tau_label = details.get("tau_label")
+            if tau_label not in allowed_tau_labels:
+                errors.append(
+                    f"acal_ablation {cid}: invalid tau_label {tau_label!r} "
+                    f"(allowed: {sorted(allowed_tau_labels)})"
+                )
+            else:
+                seen_tau_labels.add(tau_label)
+
+            criteria_tau_label = details.get("criteria_tau_label")
+            if criteria_tau_label not in allowed_tau_labels:
+                errors.append(
+                    f"acal_ablation {cid}: invalid criteria_tau_label {criteria_tau_label!r} "
+                    f"(allowed: {sorted(allowed_tau_labels)})"
+                )
+            else:
+                seen_tau_labels.add(criteria_tau_label)
+
+            expect_fail_closed = bool(details.get("expect_fail_closed", False))
+            fail_closed_triggered = bool(details.get("fail_closed_triggered", False))
+            if expect_fail_closed:
+                neg_ctrl_count += 1
+                if not fail_closed_triggered:
+                    errors.append(
+                        f"acal_ablation {cid}: negative control did not trigger fail-closed rejection"
+                    )
+            else:
+                if fail_closed_triggered:
+                    errors.append(
+                        f"acal_ablation {cid}: unexpected fail-closed rejection on positive ablation case"
+                    )
+                welch_t = details.get("welch_t_statistic")
+                if (
+                    not isinstance(welch_t, (int, float))
+                    or isinstance(welch_t, bool)
+                    or not math.isfinite(welch_t)
+                    or welch_t <= 0.0
+                ):
+                    errors.append(f"acal_ablation {cid}: invalid welch_t_statistic {welch_t!r}")
+                p_upper = details.get("p_value_upper_bound")
+                if (
+                    not isinstance(p_upper, (int, float))
+                    or isinstance(p_upper, bool)
+                    or not math.isfinite(p_upper)
+                    or p_upper >= max_p_val
+                ):
+                    errors.append(
+                        f"acal_ablation {cid}: p_value_upper_bound {p_upper!r} >= max {max_p_val}"
+                    )
+
+        if neg_ctrl_count < min_neg_ctrl:
+            errors.append(
+                f"acal_ablation: negative control case count {neg_ctrl_count} < min {min_neg_ctrl}"
+            )
+        missing_tau = required_tau_labels - seen_tau_labels
+        if missing_tau:
+            errors.append(f"acal_ablation: missing required tau labels {sorted(missing_tau)}")
 
     return errors
 

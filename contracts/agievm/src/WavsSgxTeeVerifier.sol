@@ -50,6 +50,17 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
 
     uint256 internal constant SECP256K1_HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
 
+    /// @notice Payload codificado via `abi.encode(TeeCoAttestationPayload)` para verificação DCAP em `verifyTeeAttestation`.
+    struct TeeCoAttestationPayload {
+        bytes32 mrEnclave;
+        bytes32 mrSigner;
+        bytes32 reportDataDigest;
+        uint64 issuedAt;
+        bytes32 tcbStatusHash;
+        bytes signaturesPacked;
+        bytes rawDcapQuote;
+    }
+
     /// @notice Payload codificado via `abi.encode(TeeAttestationPayload)` para verificação DCAP com quórum.
     struct TeeAttestationPayload {
         bytes32 digest;
@@ -85,6 +96,8 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
         maxAttestationAgeSecs = maxAttestationAgeSecs_ == 0 ? 3600 : maxAttestationAgeSecs_;
         enforceKeccakReportData = true;
         emit EnforceKeccakReportDataUpdated(true);
+        requireDcapQuote = true;
+        emit DcapQuoteVerifierUpdated(address(0), true);
         allowedTcbStatuses[keccak256("UpToDate")] = true;
         emit AllowedTcbStatusUpdated(keccak256("UpToDate"), true);
     }
@@ -169,6 +182,7 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
 
     /// @notice Configura o verificador on-chain de citações Intel DCAP e se a verificação da citação é obrigatória.
     function setDcapQuoteVerifier(address verifier, bool required) external onlyGovernance {
+        if (required && verifier == address(0)) revert ZeroAddress();
         dcapQuoteVerifier = verifier;
         requireDcapQuote = required;
         emit DcapQuoteVerifierUpdated(verifier, required);
@@ -235,6 +249,27 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
         );
     }
 
+    /// @notice Calcula o digest assinado pelo quórum WAVS/SGX para `TeeCoAttestationPayload` com citação Intel DCAP.
+    function computeCoAttestationDigest(
+        bytes32 mrEnclave,
+        bytes32 mrSigner,
+        bytes32 reportDataDigest,
+        uint64 issuedAt,
+        bytes32 tcbStatusHash
+    ) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                TEE_CO_ATTESTATION_DOMAIN,
+                block.chainid,
+                address(this),
+                measurementKey(mrEnclave, mrSigner),
+                reportDataDigest,
+                issuedAt,
+                tcbStatusHash
+            )
+        );
+    }
+
     /// @notice Calcula o digest canônico DCAP assinado pelo quórum WAVS/SGX em `verifyAttestation`.
     function computeSigningDigest(
         bytes32 digest,
@@ -272,9 +307,10 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
     }
 
     /// @inheritdoc ITeeAttestationVerifier
-    /// @dev `teeAttestation` é codificado como:
-    ///      `abi.encode(bytes32 measurement, bytes32 reportDataDigest, uint64 issuedAt, bytes signature)`
-    ///      (ou múltiplos blocos de 65 bytes concatenados em `signature` quando `quorumThreshold > 1`).
+    /// @dev Aceita `abi.encode(TeeCoAttestationPayload)` (com `rawDcapQuote` e `tcbStatusHash`, obrigatório quando
+    ///      `requireDcapQuote == true`) ou o formato legado de 4 campos
+    ///      `abi.encode(bytes32 measurement, bytes32 reportDataDigest, uint64 issuedAt, bytes signaturesPacked)`
+    ///      (apenas quando `requireDcapQuote == false`).
     function verifyTeeAttestation(
         bytes32 proofSchemeId,
         bytes32 actionDigest,
@@ -288,18 +324,53 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
             return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
 
+        bytes32 expectedReportData = computeReportDataDigest(proofSchemeId, actionDigest, proofDigest);
+
+        if (_isCoAttestationPayload(teeAttestation)) {
+            TeeCoAttestationPayload memory payload = abi.decode(teeAttestation, (TeeCoAttestationPayload));
+            if (!pinnedMeasurements[measurementKey(payload.mrEnclave, payload.mrSigner)]) {
+                return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+            }
+            if (payload.reportDataDigest != expectedReportData) {
+                return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+            }
+            if (payload.issuedAt == 0 || payload.issuedAt > block.timestamp) {
+                return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+            }
+            if (block.timestamp - payload.issuedAt > maxAttestationAgeSecs) {
+                return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+            }
+            if (!allowedTcbStatuses[payload.tcbStatusHash]) {
+                return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+            }
+            if (!_verifyDcapQuote(payload.rawDcapQuote, payload.reportDataDigest, payload.mrEnclave, payload.mrSigner))
+            {
+                return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+            }
+
+            bytes32 coDigest = computeCoAttestationDigest(
+                payload.mrEnclave, payload.mrSigner, payload.reportDataDigest, payload.issuedAt, payload.tcbStatusHash
+            );
+            if (!_verifyPackedQuorum(coDigest, payload.signaturesPacked)) {
+                return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+            }
+            return (true, ReasonCodes.APPROVED);
+        }
+
+        // Formato legado de 4 campos não carrega citação DCAP: falha fechado sempre que `requireDcapQuote == true`.
+        if (!_verifyDcapQuote("", expectedReportData, bytes32(0), bytes32(0))) {
+            return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+        }
+
         (bytes32 measurement, bytes32 reportDataDigest, uint64 issuedAt, bytes memory signaturesPacked) =
             abi.decode(teeAttestation, (bytes32, bytes32, uint64, bytes));
 
         if (!pinnedMeasurements[measurement]) {
             return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
-
-        bytes32 expectedReportData = computeReportDataDigest(proofSchemeId, actionDigest, proofDigest);
         if (reportDataDigest != expectedReportData) {
             return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
-
         if (issuedAt == 0 || issuedAt > block.timestamp) {
             return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
@@ -307,34 +378,8 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
             return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
 
-        if (signaturesPacked.length == 0 || signaturesPacked.length % 65 != 0) {
-            return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
-        }
-
-        uint256 sigCount = signaturesPacked.length / 65;
-        if (sigCount < quorumThreshold) {
-            return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
-        }
-
         bytes32 digest = computeAttestationDigest(measurement, reportDataDigest, issuedAt);
-        address[] memory seen = new address[](sigCount);
-        uint256 validSigners = 0;
-
-        for (uint256 i = 0; i < sigCount; i++) {
-            address recovered = _recoverPackedSignature(digest, signaturesPacked, i * 65);
-            if (recovered == address(0) || !authorizedAttestors[recovered]) {
-                return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
-            }
-            for (uint256 j = 0; j < validSigners; j++) {
-                if (seen[j] == recovered) {
-                    return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
-                }
-            }
-            seen[validSigners] = recovered;
-            validSigners++;
-        }
-
-        if (validSigners < quorumThreshold) {
+        if (!_verifyPackedQuorum(digest, signaturesPacked)) {
             return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         }
 
@@ -373,26 +418,13 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
         if (!allowedTcbStatuses[payload.tcbStatusHash]) {
             return false;
         }
-        if (requireDcapQuote) {
-            if (
-                dcapQuoteVerifier == address(0) || dcapQuoteVerifier.code.length == 0
-                    || payload.rawDcapQuote.length == 0
-            ) {
-                return false;
-            }
+        {
             bytes32 reportDataHead;
             bytes memory rd = payload.reportData;
             assembly {
                 reportDataHead := mload(add(rd, 0x20))
             }
-            try IDcapQuoteVerifier(dcapQuoteVerifier)
-                .verifyQuote(payload.rawDcapQuote, reportDataHead, payload.mrEnclave, payload.mrSigner) returns (
-                bool quoteValid, bytes32 quoteTcbStatusHash
-            ) {
-                if (!quoteValid || !allowedTcbStatuses[quoteTcbStatusHash]) {
-                    return false;
-                }
-            } catch {
+            if (!_verifyDcapQuote(payload.rawDcapQuote, reportDataHead, payload.mrEnclave, payload.mrSigner)) {
                 return false;
             }
         }
@@ -418,6 +450,75 @@ contract WavsSgxTeeVerifier is ITeeAttestationVerifier {
                 return false;
             }
             address recovered = _recoverPackedSignature(signingDigest, sig, 0);
+            if (recovered == address(0) || !authorizedAttestors[recovered]) {
+                return false;
+            }
+            for (uint256 j = 0; j < validSigners; j++) {
+                if (seen[j] == recovered) {
+                    return false;
+                }
+            }
+            seen[validSigners] = recovered;
+            validSigners++;
+        }
+
+        return validSigners >= quorumThreshold;
+    }
+
+    /// @dev Helper interno compartilhado entre `verifyTeeAttestation()` e `verifyAttestation()` para impor
+    ///      verificação de citação Intel DCAP e `allowedTcbStatuses` em modo fail-closed.
+    function _verifyDcapQuote(bytes memory rawDcapQuote, bytes32 reportDataHead, bytes32 mrEnclave, bytes32 mrSigner)
+        internal
+        view
+        returns (bool)
+    {
+        if (!requireDcapQuote) {
+            return true;
+        }
+        if (
+            dcapQuoteVerifier == address(0) || dcapQuoteVerifier.code.length == 0 || rawDcapQuote.length == 0
+                || reportDataHead == bytes32(0) || mrEnclave == bytes32(0) || mrSigner == bytes32(0)
+        ) {
+            return false;
+        }
+        try IDcapQuoteVerifier(dcapQuoteVerifier)
+            .verifyQuote(rawDcapQuote, reportDataHead, mrEnclave, mrSigner) returns (
+            bool quoteValid, bytes32 quoteTcbStatusHash
+        ) {
+            return quoteValid && allowedTcbStatuses[quoteTcbStatusHash];
+        } catch {
+            return false;
+        }
+    }
+
+    function _isCoAttestationPayload(bytes calldata data) internal pure returns (bool) {
+        if (data.length < 320) {
+            return false;
+        }
+        uint256 headOffset;
+        uint256 sigsOffset;
+        uint256 quoteOffset;
+        assembly {
+            headOffset := calldataload(data.offset)
+            sigsOffset := calldataload(add(data.offset, 0xc0))
+            quoteOffset := calldataload(add(data.offset, 0xe0))
+        }
+        return headOffset == 0x20 && sigsOffset == 0xe0 && quoteOffset >= 0x100 && quoteOffset < data.length;
+    }
+
+    function _verifyPackedQuorum(bytes32 digest, bytes memory signaturesPacked) internal view returns (bool) {
+        if (signaturesPacked.length == 0 || signaturesPacked.length % 65 != 0) {
+            return false;
+        }
+        uint256 sigCount = signaturesPacked.length / 65;
+        if (sigCount < quorumThreshold) {
+            return false;
+        }
+        address[] memory seen = new address[](sigCount);
+        uint256 validSigners = 0;
+
+        for (uint256 i = 0; i < sigCount; i++) {
+            address recovered = _recoverPackedSignature(digest, signaturesPacked, i * 65);
             if (recovered == address(0) || !authorizedAttestors[recovered]) {
                 return false;
             }

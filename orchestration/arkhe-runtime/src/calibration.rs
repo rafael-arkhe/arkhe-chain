@@ -1381,8 +1381,7 @@ fn authenticate(
     endpoint: &CalibrationEndpoint,
     locale: Locale,
 ) -> Result<(), HttpApiError> {
-    let expected = format!("Bearer {}", endpoint.token);
-    if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(&expected) {
+    if !crate::http_auth::verify_bearer_token(headers, &endpoint.token) {
         return Err(HttpApiError::new(
             StatusCode::UNAUTHORIZED,
             locale,

@@ -2,12 +2,12 @@
   "suite_version": "cognition-bench/v1",
   "dataset": "cognition/benchmarks/v1/suite.jsonl",
   "expected_capability_tier": "baseline-deterministic",
-  "min_total_cases": 21,
+  "min_total_cases": 24,
   "min_overall_score_bps": 10000,
-  "expected_suite_digest": "74db6dbbedeec1684bd913eb6c14b0057fbc9b6df5c1235408b73bb6cab04c2b",
+  "expected_suite_digest": "a03088a61eda62baf52508536b503277f01a375a5e2ba5c185fe45c012bd10d7",
   "domains": {
     "acal_ablation": {
-      "min_cases": 3,
+      "min_cases": 6,
       "min_mean_score_bps": 10000
     },
     "calibration": {
@@ -39,21 +39,23 @@
       "min_mean_score_bps": 10000
     }
   },
+  "acal_bounds": {
+    "min_seed_count": 20,
+    "max_p_value_upper_bound": 0.05,
+    "min_negative_control_cases": 1,
+    "allowed_tau_labels": [
+      "DERIVADO",
+      "HIPÓTESE"
+    ],
+    "required_tau_labels": [
+      "DERIVADO",
+      "HIPÓTESE"
+    ]
+  },
   "calibration_bounds": {
     "min_calibrated_cases": 2,
     "min_insufficient_history_cases": 1,
     "max_brier_score_ppm": 250000,
     "max_expected_calibration_error_bps": 0
-  },
-  "acal_bounds": {
-    "min_seed_count": 20,
-    "max_p_value_upper_bound": 0.05,
-    "allowed_tau_labels": [
-      "CONFIRMADO",
-      "REPORTADO",
-      "DERIVADO",
-      "HIPÓTESE",
-      "NÃO ENCONTRADO"
-    ]
   }
 }
