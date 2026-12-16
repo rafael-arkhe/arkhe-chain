@@ -25,11 +25,7 @@ from arkhe_runtime.lifelong import (
 )
 
 METACOGNITIVE_GATE_ABI_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "contracts"
-    / "agievm"
-    / "abi"
-    / "MetacognitiveGate.json"
+    Path(__file__).resolve().parents[3] / "contracts" / "agievm" / "abi" / "MetacognitiveGate.json"
 )
 
 RFC8032_SEED = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")

@@ -237,7 +237,9 @@ def encode_verify_transition_invariants_calldata(
         if len(val) != expected:
             raise ValueError(f"{name} deve ter {expected} bytes, recebido {len(val)}")
     if len(policy_fp) != 5:
-        raise ValueError(f"policy_fp deve conter exatamente 5 elementos uint64, recebido {len(policy_fp)}")
+        raise ValueError(
+            f"policy_fp deve conter exatamente 5 elementos uint64, recebido {len(policy_fp)}"
+        )
 
     # Head layout (19 words = 608 bytes):
     # [0..2]   bytes32[3] ids_and_predecessor     (3 words)
@@ -281,7 +283,9 @@ def encode_verify_transition_invariants_calldata(
             _abi_encode_uint256(off_sig),
         ]
     )
-    return VERIFY_TRANSITION_INVARIANTS_SELECTOR + head + enc_scope + enc_before + enc_after + enc_sig
+    return (
+        VERIFY_TRANSITION_INVARIANTS_SELECTOR + head + enc_scope + enc_before + enc_after + enc_sig
+    )
 
 
 def _load_ed25519_private_key(key: bytes | Ed25519PrivateKey) -> Ed25519PrivateKey:

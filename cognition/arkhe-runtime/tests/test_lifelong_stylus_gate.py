@@ -97,9 +97,7 @@ def test_lifelong_projector_submits_signed_ewc_and_replay_transitions_to_stylus_
         assert res["applied"] is True
         assert res["status"] == "AUTHORIZED_FOR_INTEGRATION"
         assert res["stylus_status_code"] == 0
-        assert res["stylus_calldata"].startswith(
-            "0x" + VERIFY_TRANSITION_INVARIANTS_SELECTOR.hex()
-        )
+        assert res["stylus_calldata"].startswith("0x" + VERIFY_TRANSITION_INVARIANTS_SELECTOR.hex())
         assert res["stylus_tx_hash"] == "0x" + "ab" * 32
 
     assert len(captured) == len(samples)

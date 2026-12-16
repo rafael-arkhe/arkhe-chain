@@ -208,7 +208,9 @@ def pack_evm_weights_i64_be(
 def compute_evm_weights_keccak256(weights_packed: bytes) -> bytes:
     """Calcula o compromisso `keccak256(weights_packed)` exigido por `SolidityL2NormVerifier.sol`."""
     if not weights_packed or (len(weights_packed) % 8) != 0:
-        raise ValueError("weights_packed deve ser não vazio e múltiplo de 8 bytes (int64 big-endian)")
+        raise ValueError(
+            "weights_packed deve ser não vazio e múltiplo de 8 bytes (int64 big-endian)"
+        )
     return _keccak256(weights_packed)
 
 
@@ -670,9 +672,7 @@ class LifelongProjector:
         self.b_r = 0.0
         self.W_x = rng.normal(0.0, 0.1, (state_dim, 4))
         self.b_x = np.zeros(4)
-        effective_profile = (
-            gate_profile if gate_profile is not None else GateProfile.PRODUCTION
-        )
+        effective_profile = gate_profile if gate_profile is not None else GateProfile.PRODUCTION
         resolved_trusted_pubkeys = trusted_evaluator_pubkeys
         if (
             evaluator_key_registry is None
