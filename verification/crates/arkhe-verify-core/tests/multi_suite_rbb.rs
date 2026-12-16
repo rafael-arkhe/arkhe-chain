@@ -2,6 +2,7 @@
 //! Cross-suite golden vector and downgrade rejection tests for `arkhe-verify-core`
 //! RBB checkpoints (`profile_id == 1` ML-DSA-44 and `profile_id == 2` ML-DSA-65).
 
+use arkhe_pqc_core::{keygen_ml_dsa_44_from_seed, keygen_ml_dsa_65_from_seed};
 use arkhe_verify_core::rbb::{
     trust::{verify_hybrid_with_policy, HybridKey},
     Envelope, Error, Header, MLDSA_CONTEXT, PROFILE_ML_DSA_44, PROFILE_ML_DSA_65,
@@ -11,7 +12,6 @@ use arkhe_verify_primitives::{
     ReceiptEnvelope, SuiteId, SuitePolicy, RECEIPT_ENVELOPE_VERSION_V1,
 };
 use ed25519_dalek::{Signer as _, SigningKey};
-use fips204::traits::{KeyGen, SerDes, Signer};
 
 fn sample_header(profile_id: u16, ed_pk: &[u8; 32], ml_pk: &[u8]) -> Header {
     Header {
@@ -51,14 +51,14 @@ fn rbb_dispatches_profile_1_mldsa44_and_profile_2_mldsa65_and_blocks_downgrade()
     let ed_pk = ed_sk.verifying_key().to_bytes();
 
     // Profile 1: legacy ML-DSA-44
-    let (pk44, sk44) = fips204::ml_dsa_44::KG::keygen_from_seed(&[0x44u8; 32]);
-    let pk44_bytes = pk44.into_bytes().to_vec();
+    let (pk44, sk44) = keygen_ml_dsa_44_from_seed(&[0x44u8; 32]);
+    let pk44_bytes = pk44.to_bytes().to_vec();
     let h44 = sample_header(PROFILE_ML_DSA_44, &ed_pk, &pk44_bytes);
     assert_eq!(h44.suite_id(), Ok(SuiteId::MlDsa44));
     let id44 = h44.checkpoint_id().expect("id44");
     let ed_sig44 = ed_sk.sign(&id44).to_bytes().to_vec();
     let ml_sig44 = sk44
-        .try_sign_with_seed(&[0u8; 32], &id44, MLDSA_CONTEXT)
+        .sign_deterministic(&id44, MLDSA_CONTEXT)
         .expect("sign44")
         .to_vec();
     let env44 = Envelope {
@@ -100,14 +100,14 @@ fn rbb_dispatches_profile_1_mldsa44_and_profile_2_mldsa65_and_blocks_downgrade()
     );
 
     // Profile 2: ML-DSA-65 (production default)
-    let (pk65, sk65) = fips204::ml_dsa_65::KG::keygen_from_seed(&[0x65u8; 32]);
-    let pk65_bytes = pk65.into_bytes().to_vec();
+    let (pk65, sk65) = keygen_ml_dsa_65_from_seed(&[0x65u8; 32]);
+    let pk65_bytes = pk65.to_bytes().to_vec();
     let h65 = sample_header(PROFILE_ML_DSA_65, &ed_pk, &pk65_bytes);
     assert_eq!(h65.suite_id(), Ok(SuiteId::MlDsa65));
     let id65 = h65.checkpoint_id().expect("id65");
     let ed_sig65 = ed_sk.sign(&id65).to_bytes().to_vec();
     let ml_sig65 = sk65
-        .try_sign_with_seed(&[0u8; 32], &id65, MLDSA_CONTEXT)
+        .sign_deterministic(&id65, MLDSA_CONTEXT)
         .expect("sign65")
         .to_vec();
     let env65 = Envelope {
@@ -150,7 +150,7 @@ fn rbb_dispatches_profile_1_mldsa44_and_profile_2_mldsa65_and_blocks_downgrade()
     );
     let d65 = receipt65.canonical_digest();
     receipt65.signature = sk65
-        .try_sign_with_seed(&[0u8; 32], &d65, receipt65.context.as_bytes())
+        .sign_deterministic(&d65, receipt65.context.as_bytes())
         .expect("sign receipt65")
         .to_vec();
     assert_eq!(
@@ -171,6 +171,40 @@ fn rbb_dispatches_profile_1_mldsa44_and_profile_2_mldsa65_and_blocks_downgrade()
         verify_receipt_envelope(&downgrade44, &key44.mldsa, &SuitePolicy::mldsa65_only()),
         Err(EnvelopeError::DisallowedSuite {
             suite: SuiteId::MlDsa44
+        })
+    );
+}
+
+#[cfg(feature = "slh-dsa")]
+#[test]
+fn receipt_envelope_verifies_slh_dsa_sha2_128s_and_enforces_suite_policy() {
+    let seed = [0x5Au8; arkhe_pqc_core::SLH_DSA_SHA2_128S_SEED_LEN];
+    let (pk, sk) = arkhe_pqc_core::keygen_slh_dsa_sha2_128s_from_seed(&seed)
+        .expect("keygen slh-dsa-sha2-128s");
+    let payload_digest = blake3_bytes(b"arkhe-chain-slh-dsa-sha2-128s-receipt-v1");
+    let mut envelope = ReceiptEnvelope {
+        version: RECEIPT_ENVELOPE_VERSION_V1,
+        suite: SuiteId::SlhDsaSha2_128s,
+        context: Fips204Context::ReceiptEnvelopeV1,
+        payload_digest,
+        mmr_proof: None,
+        signature: Vec::new(),
+    };
+    let digest = envelope.canonical_digest();
+    envelope.signature = sk
+        .sign_deterministic(&digest, envelope.context.as_bytes())
+        .expect("sign slh-dsa-sha2-128s")
+        .to_vec();
+
+    let policy = SuitePolicy::from_allowed(&[SuiteId::MlDsa65, SuiteId::SlhDsaSha2_128s]);
+    assert_eq!(
+        verify_receipt_envelope(&envelope, &pk.to_bytes(), &policy),
+        Ok(digest)
+    );
+    assert_eq!(
+        verify_receipt_envelope(&envelope, &pk.to_bytes(), &SuitePolicy::mldsa65_only()),
+        Err(EnvelopeError::DisallowedSuite {
+            suite: SuiteId::SlhDsaSha2_128s
         })
     );
 }

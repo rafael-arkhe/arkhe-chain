@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 default = []
 compat-l4 = ["dep:ciborium", "dep:hex"]
-rfc0002-attestation = ["dep:ed25519-dalek", "dep:fips204", "dep:hex", "dep:rand"]
+rfc0002-attestation = ["dep:ed25519-dalek", "dep:arkhe-pqc-core", "dep:hex", "dep:rand"]
 # Modo de auditoria opt-in para registros RFC-0002 pré-migração assinados sob `&[]`.
 # Sunset: 2027-06-30 (ticket: ARKHE-FIPS204-LEGACY-SUNSET).
 legacy-fips204-context-audit = []
@@ -23,7 +23,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
 ciborium = { workspace = true, optional = true }
+arkhe-pqc-core = { workspace = true, features = ["sign"], optional = true }
 ed25519-dalek = { workspace = true, optional = true }
-fips204 = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }

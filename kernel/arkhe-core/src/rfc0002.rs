@@ -7,9 +7,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use arkhe_pqc_core::{
+    generate_ml_dsa_65_keypair, verify_ml_dsa_65, MlDsa65PrivateKey, ML_DSA_65_PK_LEN,
+    ML_DSA_65_SIG_LEN, ML_DSA_65_SK_LEN,
+};
 use ed25519_dalek::{Signature as Ed25519Signature, Signer as _, SigningKey, VerifyingKey};
-use fips204::ml_dsa_65;
-use fips204::traits::{SerDes as _, Signer as _, Verifier as _};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 
@@ -32,9 +34,9 @@ pub const DOMAIN_ATTESTATION_SIG: &[u8] = b"AKG:ATTEST-SIG:v1\0";
 pub const FIPS204_CTX_RFC0002_V1: &[u8] = b"arkhe-rfc0002-v1";
 
 /// Tamanhos exatos de chave e assinatura FIPS 204 ML-DSA-65.
-pub const MLDSA65_PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
-pub const MLDSA65_SECRET_KEY_LEN: usize = ml_dsa_65::SK_LEN;
-pub const MLDSA65_SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
+pub const MLDSA65_PUBLIC_KEY_LEN: usize = ML_DSA_65_PK_LEN;
+pub const MLDSA65_SECRET_KEY_LEN: usize = ML_DSA_65_SK_LEN;
+pub const MLDSA65_SIGNATURE_LEN: usize = ML_DSA_65_SIG_LEN;
 
 /// Tamanhos exatos de chave e assinatura Ed25519.
 pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
@@ -174,9 +176,9 @@ pub fn verify_ed25519_pinned(
 
 /// Gera um par de chaves FIPS 204 ML-DSA-65 como `(public_key_bytes, secret_key_bytes)`.
 pub fn generate_mldsa65_keypair() -> Result<(Vec<u8>, Vec<u8>), EvidenceError> {
-    let (pk, sk) =
-        ml_dsa_65::try_keygen().map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
-    Ok((pk.into_bytes().to_vec(), sk.into_bytes().to_vec()))
+    let (pk, sk) = generate_ml_dsa_65_keypair()
+        .map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
+    Ok((pk.to_bytes().to_vec(), sk.to_bytes().to_vec()))
 }
 
 /// Código de diagnóstico estruturado emitido quando o modo de auditoria legada
@@ -238,17 +240,16 @@ pub struct VerificationOutcome {
 /// Assina `message` com uma chave secreta FIPS 204 ML-DSA-65 de 4032 bytes
 /// utilizando o contexto registrado [`FIPS204_CTX_RFC0002_V1`] (`b"arkhe-rfc0002-v1"`).
 pub fn sign_mldsa65(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, EvidenceError> {
-    let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] =
-        secret_key
-            .try_into()
-            .map_err(|_| EvidenceError::InvalidKeyLength {
-                expected: MLDSA65_SECRET_KEY_LEN,
-                got: secret_key.len(),
-            })?;
-    let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr)
+    if secret_key.len() != MLDSA65_SECRET_KEY_LEN {
+        return Err(EvidenceError::InvalidKeyLength {
+            expected: MLDSA65_SECRET_KEY_LEN,
+            got: secret_key.len(),
+        });
+    }
+    let sk = MlDsa65PrivateKey::from_bytes(secret_key)
         .map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
     let sig = sk
-        .try_sign(message, FIPS204_CTX_RFC0002_V1)
+        .sign(message, FIPS204_CTX_RFC0002_V1)
         .map_err(|e| EvidenceError::InvalidCryptoMaterial(e.to_string()))?;
     Ok(sig.to_vec())
 }
@@ -279,44 +280,10 @@ pub fn verify_mldsa65_with_policy(
             warning: None,
         };
     }
-    let Ok(pk_arr): Result<[u8; MLDSA65_PUBLIC_KEY_LEN], _> = public_key.try_into() else {
-        return VerificationOutcome {
-            verified: false,
-            warning: None,
-        };
-    };
-    let Ok(sig_arr): Result<[u8; MLDSA65_SIGNATURE_LEN], _> = signature.try_into() else {
-        return VerificationOutcome {
-            verified: false,
-            warning: None,
-        };
-    };
-    let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) else {
-        return VerificationOutcome {
-            verified: false,
-            warning: None,
-        };
-    };
-    if pk.verify(message, &sig_arr, FIPS204_CTX_RFC0002_V1) {
+    if verify_ml_dsa_65(public_key, message, signature, FIPS204_CTX_RFC0002_V1).is_ok() {
         return VerificationOutcome {
             verified: true,
             warning: None,
-        };
-    }
-    #[cfg(feature = "legacy-fips204-context-audit")]
-    if policy == ContextPolicy::LegacyAudit && pk.verify(message, &sig_arr, &[]) {
-        return VerificationOutcome {
-            verified: true,
-            warning: Some(LegacyContextWarning {
-                code: RFC0002_LEGACY_EMPTY_CONTEXT_USED,
-                legacy_context_hex: "",
-                expected_context: "arkhe-rfc0002-v1",
-                sunset_date: LEGACY_AUDIT_SUNSET_DATE,
-                removal_ticket: LEGACY_AUDIT_REMOVAL_TICKET,
-                message: format!(
-                    "RFC-0002 ML-DSA-65 signature verified using deprecated empty FIPS 204 context (&[]) instead of `arkhe-rfc0002-v1`; sunset {LEGACY_AUDIT_SUNSET_DATE} ({LEGACY_AUDIT_REMOVAL_TICKET})"
-                ),
-            }),
         };
     }
     VerificationOutcome {
@@ -333,44 +300,14 @@ pub fn verify_mldsa65(
     signature: &[u8],
     trusted_keys: &[Vec<u8>],
 ) -> bool {
-    let strict_ok = verify_mldsa65_with_policy(
+    verify_mldsa65_with_policy(
         public_key,
         message,
         signature,
         trusted_keys,
         ContextPolicy::Strict,
     )
-    .verified;
-    #[cfg(feature = "legacy-empty-ctx-verify")]
-    if !strict_ok {
-        if public_key.len() != MLDSA65_PUBLIC_KEY_LEN || signature.len() != MLDSA65_SIGNATURE_LEN {
-            return false;
-        }
-        if trusted_keys.is_empty()
-            || !trusted_keys
-                .iter()
-                .any(|k| constant_time_eq(k.as_slice(), public_key))
-        {
-            return false;
-        }
-        if let (Ok(pk_arr), Ok(sig_arr)) = (
-            <[u8; MLDSA65_PUBLIC_KEY_LEN]>::try_from(public_key),
-            <[u8; MLDSA65_SIGNATURE_LEN]>::try_from(signature),
-        ) {
-            if let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) {
-                if pk.verify(message, &sig_arr, &[]) {
-                    let hits = LEGACY_EMPTY_CTX_VERIFY_HITS
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                        + 1;
-                    eprintln!(
-                        "[DEPRECATION] arkhe-core::rfc0002: verificação legada com contexto FIPS 204 vazio aceita (hits={hits}, sunset={LEGACY_EMPTY_CTX_SUNSET_UTC})"
-                    );
-                    return true;
-                }
-            }
-        }
-    }
-    strict_ok
+    .verified
 }
 
 /// Verifica estritamente uma assinatura FIPS 204 ML-DSA-65 contra um trust root não vazio (`trusted_keys`).
@@ -1475,29 +1412,24 @@ mod tests {
     fn mldsa65_strict_rejects_empty_context_and_wrong_context() {
         let (pk, sk) = generate_mldsa65_keypair().unwrap();
         let msg = b"rfc0002-strict-context-test";
-        let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] = sk.as_slice().try_into().unwrap();
-        let sk_obj = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).unwrap();
+        let sk_obj = MlDsa65PrivateKey::from_bytes(&sk).unwrap();
 
-        let legacy_sig = sk_obj.try_sign(msg, &[]).unwrap();
+        assert!(matches!(
+            sk_obj.sign(msg, &[]),
+            Err(arkhe_pqc_core::PqcError::EmptyContext)
+        ));
+
+        let wrong_ctx_sig = sk_obj.sign(msg, b"arkhe-afir-v2").unwrap();
         assert!(
             !verify_mldsa65_with_policy(
                 &pk,
                 msg,
-                &legacy_sig,
+                &wrong_ctx_sig,
                 std::slice::from_ref(&pk),
                 ContextPolicy::Strict,
             )
             .verified
         );
-        #[cfg(not(feature = "legacy-empty-ctx-verify"))]
-        assert!(!verify_mldsa65(
-            &pk,
-            msg,
-            &legacy_sig,
-            std::slice::from_ref(&pk)
-        ));
-
-        let wrong_ctx_sig = sk_obj.try_sign(msg, b"arkhe-afir-v2").unwrap();
         assert!(!verify_mldsa65(
             &pk,
             msg,
@@ -1506,56 +1438,16 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "legacy-fips204-context-audit")]
     #[test]
-    fn mldsa65_legacy_audit_verifies_empty_context_with_warning() {
-        let (pk, sk) = generate_mldsa65_keypair().unwrap();
-        let msg = b"rfc0002-legacy-audit-test";
-        let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] = sk.as_slice().try_into().unwrap();
-        let sk_obj = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).unwrap();
-        let legacy_sig = sk_obj.try_sign(msg, &[]).unwrap();
-
-        let strict = verify_mldsa65_with_policy(
-            &pk,
-            msg,
-            &legacy_sig,
-            std::slice::from_ref(&pk),
-            ContextPolicy::Strict,
-        );
-        assert!(!strict.verified);
-        assert!(strict.warning.is_none());
-
-        let audit = verify_mldsa65_with_policy(
-            &pk,
-            msg,
-            &legacy_sig,
-            std::slice::from_ref(&pk),
-            ContextPolicy::LegacyAudit,
-        );
-        assert!(audit.verified);
-        let warn = audit.warning.expect("legacy audit warning");
-        assert_eq!(warn.code, RFC0002_LEGACY_EMPTY_CONTEXT_USED);
-        assert_eq!(warn.expected_context, "arkhe-rfc0002-v1");
-        assert_eq!(warn.sunset_date, LEGACY_AUDIT_SUNSET_DATE);
-    }
-
-    #[test]
-    fn mldsa65_uses_named_rfc0002_context_and_gates_legacy_empty_context() {
+    fn mldsa65_uses_named_rfc0002_context_and_rejects_empty_context() {
         let (pk, sk) = generate_mldsa65_keypair().expect("keygen");
-        let trusted = vec![pk.clone()];
         let msg = b"arkhe-rfc0002-named-context-test";
+        let sig = sign_mldsa65(&sk, msg).expect("sign");
 
         assert!(verify_mldsa65(&pk, msg, &sig, std::slice::from_ref(&pk)));
-
-        // Assinatura produzida com contexto vazio (&[]) deve ser rejeitada (fail-closed).
-        let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] = sk.as_slice().try_into().unwrap();
-        let raw_sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).unwrap();
-        let empty_ctx_sig = raw_sk.try_sign(msg, &[]).unwrap();
-        assert!(!verify_mldsa65(
-            &pk,
-            msg,
-            &empty_ctx_sig,
-            std::slice::from_ref(&pk)
+        assert!(matches!(
+            verify_ml_dsa_65(&pk, msg, &sig, &[]),
+            Err(arkhe_pqc_core::PqcError::EmptyContext)
         ));
     }
 }

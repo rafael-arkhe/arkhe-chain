@@ -1647,6 +1647,152 @@ def validate_repository(
     # 15. Validar existência de caminhos canônicos registrados e alcançabilidade de min_rev na branch main.
     errors.extend(validate_canonical_paths_and_main_reachability(repo_root, repo_name, registry))
 
+    # 16. Validar consolidação PQC fail-closed (proibir fips204/fips203/fips205 fora de arkhe-pqc-core e alinhar pinos).
+    errors.extend(
+        validate_pqc_consolidation(
+            repo_name,
+            registry,
+            parsed_manifests=parsed_manifests,
+            known_repo_roots=known_repo_roots,
+            ancestry_checker=ancestry_checker,
+        )
+    )
+
+    return errors
+
+
+FORBIDDEN_DIRECT_PQC_CRATES = ("fips204", "fips203", "fips205")
+PQC_CONSOLIDATED_CRATES = ("arkhe-pqc-core", "arkhe-verify-primitives")
+
+
+def _iter_cargo_dep_tables(data: dict) -> list[tuple[str, dict]]:
+    tables: list[tuple[str, dict]] = []
+    for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+        sec = data.get(section)
+        if isinstance(sec, dict):
+            tables.append((section, sec))
+    ws = data.get("workspace")
+    if isinstance(ws, dict) and isinstance(ws.get("dependencies"), dict):
+        tables.append(("workspace.dependencies", ws["dependencies"]))
+    target = data.get("target")
+    if isinstance(target, dict):
+        for cfg, cfg_table in target.items():
+            if not isinstance(cfg_table, dict):
+                continue
+            for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                sec = cfg_table.get(section)
+                if isinstance(sec, dict):
+                    tables.append((f"target.{cfg}.{section}", sec))
+    patch = data.get("patch")
+    if isinstance(patch, dict):
+        for patch_source, patch_table in patch.items():
+            if isinstance(patch_table, dict):
+                tables.append((f"patch.{patch_source}", patch_table))
+    return tables
+
+
+def validate_pqc_consolidation(
+    repo_name: str,
+    registry: dict,
+    parsed_manifests: list[tuple[str | None, str, dict]],
+    known_repo_roots: dict[str, Path] | None = None,
+    ancestry_checker=None,
+) -> list[str]:
+    """Falha fechado se houver fips204/fips203/fips205 fora de arkhe-pqc-core ou pinos PQC atrasados."""
+    errors: list[str] = []
+    reserved = registry.get("reserved_crates", {})
+    pqc_core_spec = reserved.get("arkhe-pqc-core", {})
+    allowed_owner = pqc_core_spec.get("owner_repo", "rafael-arkhe/arkhe")
+    allowed_path = pqc_core_spec.get("canonical_path", "safe-core-monorepo/crates/arkhe-pqc-core")
+
+    min_revs: dict[str, str] = {}
+    for crate in PQC_CONSOLIDATED_CRATES:
+        spec = reserved.get(crate)
+        if isinstance(spec, dict) and isinstance(spec.get("min_rev"), str):
+            min_revs[crate] = spec["min_rev"].strip()
+
+    seen_pqc_revs: dict[str, set[str]] = defaultdict(set)
+
+    for _crate_name, rel_dir, data in parsed_manifests:
+        manifest_label = "Cargo.toml" if rel_dir == "." else f"{rel_dir}/Cargo.toml"
+        is_canonical_pqc_core = repo_name == allowed_owner and rel_dir == allowed_path
+
+        for section_name, dep_table in _iter_cargo_dep_tables(data):
+            for dep_key, dep_val in dep_table.items():
+                pkg_name = dep_key
+                git_url = ""
+                rev = ""
+                if isinstance(dep_val, dict):
+                    if isinstance(dep_val.get("package"), str) and dep_val["package"].strip():
+                        pkg_name = dep_val["package"].strip()
+                    if isinstance(dep_val.get("git"), str):
+                        git_url = dep_val["git"].strip()
+                    if isinstance(dep_val.get("rev"), str):
+                        rev = dep_val["rev"].strip()
+
+                if pkg_name in FORBIDDEN_DIRECT_PQC_CRATES and not is_canonical_pqc_core:
+                    errors.append(
+                        f"Dependência direta proibida de {pkg_name!r} fora de arkhe-pqc-core em "
+                        f"{repo_name}:{manifest_label} ([{section_name}]); "
+                        f"consuma exclusivamente arkhe-pqc-core ({allowed_owner}:{allowed_path})"
+                    )
+
+                if section_name.startswith("patch.") and "www.github.com" in git_url.lower():
+                    errors.append(
+                        f"Seção [{section_name}] com host transitório proibido 'www.github.com' em "
+                        f"{repo_name}:{manifest_label} ({dep_key})"
+                    )
+
+                if pkg_name in min_revs and git_url and "rafael-arkhe/arkhe" in git_url:
+                    expected_min = min_revs[pkg_name]
+                    if not rev or not GIT_REV_RE.match(rev):
+                        errors.append(
+                            f"Pino git inválido para {pkg_name!r} em {repo_name}:{manifest_label} "
+                            f"([{section_name}]): rev={rev!r}; mínimo exigido: {expected_min}"
+                        )
+                        continue
+                    seen_pqc_revs[pkg_name].add(rev)
+                    if rev != expected_min:
+                        is_newer_or_equal = False
+                        if callable(ancestry_checker):
+                            try:
+                                is_newer_or_equal = bool(
+                                    ancestry_checker(allowed_owner, expected_min, rev)
+                                )
+                            except Exception:
+                                is_newer_or_equal = False
+                        elif known_repo_roots and allowed_owner in known_repo_roots:
+                            try:
+                                proc = subprocess.run(
+                                    [
+                                        "git",
+                                        "-C",
+                                        str(known_repo_roots[allowed_owner]),
+                                        "merge-base",
+                                        "--is-ancestor",
+                                        expected_min,
+                                        rev,
+                                    ],
+                                    capture_output=True,
+                                    check=False,
+                                )
+                                is_newer_or_equal = proc.returncode == 0
+                            except Exception:
+                                is_newer_or_equal = False
+                        if not is_newer_or_equal:
+                            errors.append(
+                                f"Pino git atrasado para {pkg_name!r} em {repo_name}:{manifest_label} "
+                                f"([{section_name}]): rev={rev}, mínimo exigido={expected_min}"
+                            )
+
+    if len(seen_pqc_revs) == 2:
+        all_revs = set().union(*seen_pqc_revs.values())
+        if len(all_revs) > 1:
+            errors.append(
+                f"Pinos git desalinhados entre arkhe-pqc-core e arkhe-verify-primitives em "
+                f"{repo_name}: { {k: sorted(v) for k, v in seen_pqc_revs.items()} }"
+            )
+
     return errors
 
 

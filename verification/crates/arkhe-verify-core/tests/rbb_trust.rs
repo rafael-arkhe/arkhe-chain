@@ -1,22 +1,19 @@
 #![cfg(feature = "rbb-pqc")]
+use arkhe_pqc_core::{keygen_ml_dsa_65_from_seed, MlDsa65PrivateKey};
 use arkhe_verify_core::rbb::trust::*;
 use arkhe_verify_core::rbb::{
     keccak, mmr, Envelope, Error, Header, MLDSA_CONTEXT, PROFILE_ID_LEGACY_MLDSA44,
     PROFILE_ID_MLDSA65,
 };
 use ed25519_dalek::{Signer as _, SigningKey};
-use fips204::{
-    ml_dsa_65,
-    traits::{KeyGen, SerDes, Signer as _},
-};
 
-fn material(seed: u8) -> (HybridKey, SigningKey, ml_dsa_65::PrivateKey) {
+fn material(seed: u8) -> (HybridKey, SigningKey, MlDsa65PrivateKey) {
     let ed = SigningKey::from_bytes(&[seed; 32]);
-    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[seed; 32]);
+    let (pk, sk) = keygen_ml_dsa_65_from_seed(&[seed; 32]);
     (
         HybridKey {
             ed25519: ed.verifying_key().to_bytes(),
-            mldsa: pk.into_bytes().to_vec(),
+            mldsa: pk.to_bytes().to_vec(),
         },
         ed,
         sk,
@@ -26,9 +23,7 @@ fn signatures(seed: u8, digest: &[u8; 32], context: &[u8]) -> (Vec<u8>, Vec<u8>)
     let (_, ed, ml) = material(seed);
     (
         ed.sign(digest).to_bytes().to_vec(),
-        ml.try_sign_with_seed(&[seed.wrapping_add(1); 32], digest, context)
-            .unwrap()
-            .to_vec(),
+        ml.sign_deterministic(digest, context).unwrap().to_vec(),
     )
 }
 fn votes(a: &Assessment, e: &Envelope) -> Vec<Vote> {

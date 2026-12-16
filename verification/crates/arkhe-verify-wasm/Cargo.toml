@@ -14,7 +14,7 @@ js-bindings = [
     "dep:arkhe-auth-md",
     "dep:arkhe-mmr",
     "dep:ed25519-dalek",
-    "dep:fips204",
+    "dep:arkhe-pqc-core",
     "dep:hex",
     "dep:serde_json",
     "dep:wasm-bindgen",
@@ -25,7 +25,7 @@ js-bindings = [
 arkhe-auth-md = { path = "../../../integration/auth-md", default-features = false, optional = true }
 arkhe-mmr = { workspace = true, optional = true }
 ed25519-dalek = { version = "2.2.0", optional = true }
-fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-65"], optional = true }
+arkhe-pqc-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "37a2638c314a9b3fd75c7a930ce3b08aca9f1803", default-features = false, features = ["verify-only", "ml-dsa-65"], optional = true }
 arkhe-verify-core = { path = "../arkhe-verify-core", default-features = false }
 hex = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }

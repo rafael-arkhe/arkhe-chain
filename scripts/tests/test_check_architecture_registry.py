@@ -343,6 +343,76 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 [],
             )
 
+    def test_direct_fips204_dep_outside_arkhe_pqc_core_fails(self) -> None:
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+        for forbidden_crate in ("fips204", "fips203", "fips205"):
+            with self.subTest(crate=forbidden_crate):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    crate_dir = root / "crates/sample-consumer"
+                    crate_dir.mkdir(parents=True)
+                    (crate_dir / "Cargo.toml").write_text(
+                        '[package]\nname = "sample-consumer"\nversion = "0.1.0"\n\n'
+                        f'[dependencies]\n{forbidden_crate} = "=0.4.6"\n',
+                        encoding="utf-8",
+                    )
+                    parsed, parse_errors = check_architecture_registry.scan_cargo_manifests_strict(
+                        root
+                    )
+                    self.assertEqual(parse_errors, [])
+                    errors = check_architecture_registry.validate_pqc_consolidation(
+                        "rafael-arkhe/arkhe-chain",
+                        registry,
+                        parsed_manifests=parsed,
+                    )
+                    self.assertTrue(
+                        any(forbidden_crate in err for err in errors),
+                        msg=f"Esperado erro fail-closed para {forbidden_crate}, obtido: {errors}",
+                    )
+
+        # arkhe-pqc-core em rafael-arkhe/arkhe tem permissão exclusiva.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pqc_dir = root / "safe-core-monorepo/crates/arkhe-pqc-core"
+            pqc_dir.mkdir(parents=True)
+            (pqc_dir / "Cargo.toml").write_text(
+                '[package]\nname = "arkhe-pqc-core"\nversion = "0.1.0"\n\n'
+                '[dependencies]\nfips204 = "=0.4.6"\nfips203 = "0.4"\nfips205 = "0.4"\n',
+                encoding="utf-8",
+            )
+            parsed, parse_errors = check_architecture_registry.scan_cargo_manifests_strict(root)
+            self.assertEqual(parse_errors, [])
+            errors = check_architecture_registry.validate_pqc_consolidation(
+                "rafael-arkhe/arkhe",
+                registry,
+                parsed_manifests=parsed,
+            )
+            self.assertEqual(errors, [])
+
+    def test_stale_pqc_pin_and_www_github_patch_fail_closed(self) -> None:
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = []\n\n'
+                '[workspace.dependencies]\n'
+                'arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", '
+                'rev = "934f8e423171fa5f884268a0bfdeed3be430bcae" }\n\n'
+                '[patch."https://github.com/rafael-arkhe/arkhe"]\n'
+                'arkhe-pqc-core = { git = "https://www.github.com/rafael-arkhe/arkhe", '
+                'rev = "37a2638c314a9b3fd75c7a930ce3b08aca9f1803" }\n',
+                encoding="utf-8",
+            )
+            parsed, parse_errors = check_architecture_registry.scan_cargo_manifests_strict(root)
+            self.assertEqual(parse_errors, [])
+            errors = check_architecture_registry.validate_pqc_consolidation(
+                "rafael-arkhe/quadratic-agi",
+                registry,
+                parsed_manifests=parsed,
+            )
+            self.assertTrue(any("Pino git atrasado" in err for err in errors), msg=errors)
+            self.assertTrue(any("www.github.com" in err for err in errors), msg=errors)
+
 
 if __name__ == "__main__":
     unittest.main()

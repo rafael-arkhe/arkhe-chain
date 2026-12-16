@@ -8,10 +8,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use arkhe_core::canonical::{decode_canonical, Cbor, DecodeError};
 use arkhe_core::Digest32;
+use arkhe_pqc_core::{
+    keygen_ml_dsa_65_from_seed, verify_ml_dsa_65, MlDsa65PrivateKey, ML_DSA_65_PK_LEN,
+    ML_DSA_65_SIG_LEN, ML_DSA_65_SK_LEN,
+};
 pub use arkhe_verify_primitives::FIPS204_CTX_RFC0002_V1;
 use ed25519_dalek::{Signature as Ed25519Signature, Signer as _, SigningKey, VerifyingKey};
-use fips204::ml_dsa_65;
-use fips204::traits::{KeyGen as _, SerDes as _, Signer as _, Verifier as _};
 use serde::{Deserialize, Serialize};
 
 /// Separadores de domínio normativos do Apêndice B.1 da RFC-0002.
@@ -27,9 +29,9 @@ pub const DOMAIN_ATTESTATION: &[u8] = b"AKG:ATTEST:v1\0";
 pub const DOMAIN_ATTESTATION_SIG: &[u8] = b"AKG:ATTEST-SIG:v1\0";
 
 /// Tamanhos exatos de chaves e assinaturas FIPS 204 ML-DSA-65.
-pub const MLDSA65_PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
-pub const MLDSA65_SECRET_KEY_LEN: usize = ml_dsa_65::SK_LEN;
-pub const MLDSA65_SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
+pub const MLDSA65_PUBLIC_KEY_LEN: usize = ML_DSA_65_PK_LEN;
+pub const MLDSA65_SECRET_KEY_LEN: usize = ML_DSA_65_SK_LEN;
+pub const MLDSA65_SIGNATURE_LEN: usize = ML_DSA_65_SIG_LEN;
 
 /// Tamanhos exatos de chaves e assinaturas Ed25519.
 pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
@@ -216,8 +218,8 @@ pub fn verify_ed25519_pinned(
 /// Gera um par de chaves FIPS 204 ML-DSA-65 como `(public_key_bytes, secret_key_bytes)`.
 pub fn generate_mldsa65_keypair() -> Result<(Vec<u8>, Vec<u8>), AttestationError> {
     let seed = fill_random_32()?;
-    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&seed);
-    Ok((pk.into_bytes().to_vec(), sk.into_bytes().to_vec()))
+    let (pk, sk) = keygen_ml_dsa_65_from_seed(&seed);
+    Ok((pk.to_bytes().to_vec(), sk.to_bytes().to_vec()))
 }
 
 /// Código de diagnóstico estruturado emitido quando o modo de auditoria legada
@@ -266,18 +268,16 @@ pub struct VerificationOutcome {
 /// Assina `message` com uma chave secreta FIPS 204 ML-DSA-65 de 4032 bytes
 /// utilizando o contexto registrado [`FIPS204_CTX_RFC0002_V1`] (`b"arkhe-rfc0002-v1"`).
 pub fn sign_mldsa65(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, AttestationError> {
-    let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] =
-        secret_key
-            .try_into()
-            .map_err(|_| AttestationError::InvalidKeyLength {
-                expected: MLDSA65_SECRET_KEY_LEN,
-                got: secret_key.len(),
-            })?;
-    let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr)
+    if secret_key.len() != MLDSA65_SECRET_KEY_LEN {
+        return Err(AttestationError::InvalidKeyLength {
+            expected: MLDSA65_SECRET_KEY_LEN,
+            got: secret_key.len(),
+        });
+    }
+    let sk = MlDsa65PrivateKey::from_bytes(secret_key)
         .map_err(|e| AttestationError::InvalidCryptoMaterial(e.to_string()))?;
-    let rnd = fill_random_32()?;
     let sig = sk
-        .try_sign_with_seed(&rnd, message, FIPS204_CTX_RFC0002_V1)
+        .sign_deterministic(message, FIPS204_CTX_RFC0002_V1)
         .map_err(|e| AttestationError::InvalidCryptoMaterial(e.to_string()))?;
     Ok(sig.to_vec())
 }
@@ -308,44 +308,10 @@ pub fn verify_mldsa65_with_policy(
             warning: None,
         };
     }
-    let Ok(pk_arr): Result<[u8; MLDSA65_PUBLIC_KEY_LEN], _> = public_key.try_into() else {
-        return VerificationOutcome {
-            verified: false,
-            warning: None,
-        };
-    };
-    let Ok(sig_arr): Result<[u8; MLDSA65_SIGNATURE_LEN], _> = signature.try_into() else {
-        return VerificationOutcome {
-            verified: false,
-            warning: None,
-        };
-    };
-    let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) else {
-        return VerificationOutcome {
-            verified: false,
-            warning: None,
-        };
-    };
-    if pk.verify(message, &sig_arr, FIPS204_CTX_RFC0002_V1) {
+    if verify_ml_dsa_65(public_key, message, signature, FIPS204_CTX_RFC0002_V1).is_ok() {
         return VerificationOutcome {
             verified: true,
             warning: None,
-        };
-    }
-    #[cfg(feature = "legacy-fips204-context-audit")]
-    if policy == ContextPolicy::LegacyAudit && pk.verify(message, &sig_arr, &[]) {
-        return VerificationOutcome {
-            verified: true,
-            warning: Some(LegacyContextWarning {
-                code: RFC0002_LEGACY_EMPTY_CONTEXT_USED,
-                legacy_context_hex: "",
-                expected_context: "arkhe-rfc0002-v1",
-                sunset_date: LEGACY_AUDIT_SUNSET_DATE,
-                removal_ticket: LEGACY_AUDIT_REMOVAL_TICKET,
-                message: format!(
-                    "RFC-0002 ML-DSA-65 signature verified using deprecated empty FIPS 204 context (&[]) instead of `arkhe-rfc0002-v1`; sunset {LEGACY_AUDIT_SUNSET_DATE} ({LEGACY_AUDIT_REMOVAL_TICKET})"
-                ),
-            }),
         };
     }
     VerificationOutcome {
@@ -1336,20 +1302,23 @@ mod tests {
 
         assert!(verify_mldsa65(&pk, msg, &sig, std::slice::from_ref(&pk)));
 
-        let sk_arr: [u8; MLDSA65_SECRET_KEY_LEN] = sk.as_slice().try_into().unwrap();
-        let raw_sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr).unwrap();
-        let empty_ctx_sig = raw_sk.try_sign_with_seed(&[0u8; 32], msg, &[]).unwrap();
+        let raw_sk = MlDsa65PrivateKey::from_bytes(&sk).unwrap();
+        assert!(matches!(
+            raw_sk.sign_deterministic(msg, &[]),
+            Err(arkhe_pqc_core::PqcError::EmptyContext)
+        ));
+        let wrong_ctx_sig = raw_sk.sign_deterministic(msg, b"arkhe-afir-v2").unwrap();
         assert!(!verify_mldsa65(
             &pk,
             msg,
-            &empty_ctx_sig,
+            &wrong_ctx_sig,
             std::slice::from_ref(&pk)
         ));
 
-        let pk_arr: [u8; MLDSA65_PUBLIC_KEY_LEN] = pk.as_slice().try_into().unwrap();
-        let raw_pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr).unwrap();
-        let sig_arr: [u8; MLDSA65_SIGNATURE_LEN] = sig.as_slice().try_into().unwrap();
-        assert!(raw_pk.verify(msg, &sig_arr, b"arkhe-rfc0002-v1"));
-        assert!(!raw_pk.verify(msg, &sig_arr, &[]));
+        assert!(verify_ml_dsa_65(&pk, msg, &sig, b"arkhe-rfc0002-v1").is_ok());
+        assert!(matches!(
+            verify_ml_dsa_65(&pk, msg, &sig, &[]),
+            Err(arkhe_pqc_core::PqcError::EmptyContext)
+        ));
     }
 }

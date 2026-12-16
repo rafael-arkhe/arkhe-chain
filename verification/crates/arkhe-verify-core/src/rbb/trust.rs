@@ -64,13 +64,24 @@ pub fn verify_hybrid_with_policy(
     })?;
 
     let pqc_result = match suite {
+        SuiteId::MlDsa44 => {
+            if ml.len() != arkhe_pqc_core::ML_DSA_44_SIG_LEN
+                || key.mldsa.len() != arkhe_pqc_core::ML_DSA_44_PK_LEN
+            {
+                return Err(Error::SignatureLength);
+            }
+            return arkhe_pqc_core::verify_ml_dsa_44(&key.mldsa, digest, ml, ctx)
+                .map_err(|_| Error::Signature);
+        }
         SuiteId::MlDsa65 => {
             if ml.len() != ML_DSA_65_SIGNATURE_LEN || key.mldsa.len() != ML_DSA_65_PUBLIC_KEY_LEN {
                 return Err(Error::SignatureLength);
             }
             verify_ml_dsa_65_with_context_bytes(digest, ml, &key.mldsa, ctx)
         }
-        SuiteId::MlDsa44 | SuiteId::Ed25519 => return Err(Error::Profile),
+        SuiteId::Ed25519 | SuiteId::SlhDsaSha2_128s => {
+            return Err(Error::Profile);
+        }
     };
 
     pqc_result.map_err(|err| match err {
