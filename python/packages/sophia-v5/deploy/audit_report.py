@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 
@@ -29,7 +29,7 @@ def audit_report(ledger: Path, output: Path) -> dict:
     ledger_ok, ledger_count = orch.bridge.verify()
 
     report = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.now(UTC).isoformat(),
         "temporal_chain": {
             "verified": ledger_ok,
             "blocks": ledger_count,
