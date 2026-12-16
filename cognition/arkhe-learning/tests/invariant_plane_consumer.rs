@@ -176,12 +176,21 @@ fn evaluate_shadow_run_emits_proof_and_blocks_on_verifier_rejection() {
     let key = SigningKey::from_bytes(&[42u8; 32]);
     let pk = key.verifying_key().to_bytes();
     let (baseline_ref, candidate_ref, cases, reader) = build_valid_shadow_setup(&key);
-    let mut config = ShadowComparisonConfig::default();
-    config.min_cases = 1;
+    let config = ShadowComparisonConfig {
+        min_cases: 1,
+        ..Default::default()
+    };
 
-    let (report, record) =
-        evaluate_shadow_run(baseline_ref, candidate_ref, &cases, &config, &pk, &reader)
-            .expect("shadow run válido deve emitir prova formal");
+    let (report, record) = evaluate_shadow_run(
+        baseline_ref,
+        candidate_ref,
+        &cases,
+        &config,
+        &pk,
+        &reader,
+        None,
+    )
+    .expect("shadow run válido deve emitir prova formal");
     assert!(report.eligible_for_proposal);
     let proof = record
         .formal_invariant_proof
@@ -221,10 +230,20 @@ fn propose_with_shadow_evidence_rejects_stale_abi_and_nonzero_proofs() {
     let key = SigningKey::from_bytes(&[7u8; 32]);
     let pk = key.verifying_key().to_bytes();
     let (baseline_ref, candidate_ref, cases, reader) = build_valid_shadow_setup(&key);
-    let mut config = ShadowComparisonConfig::default();
-    config.min_cases = 1;
-    let (base_report, _record) =
-        evaluate_shadow_run(baseline_ref, candidate_ref, &cases, &config, &pk, &reader).unwrap();
+    let config = ShadowComparisonConfig {
+        min_cases: 1,
+        ..Default::default()
+    };
+    let (base_report, _record) = evaluate_shadow_run(
+        baseline_ref,
+        candidate_ref,
+        &cases,
+        &config,
+        &pk,
+        &reader,
+        None,
+    )
+    .unwrap();
     assert!(base_report.eligible_for_proposal);
 
     let test_tampered = |report: ShadowRunReport| {

@@ -94,7 +94,10 @@ impl AgiInvariantVerifier for VerifyCoreBackend {
         ABI_VERSION
     }
 
-    fn check_state(&self, input: &AgiStateInput) -> Result<FormalInvariantProofRef, InvariantError> {
+    fn check_state(
+        &self,
+        input: &AgiStateInput,
+    ) -> Result<FormalInvariantProofRef, InvariantError> {
         let code =
             agi_invariants::validate_state(input.safety_e6, input.utility_e6, input.capability_e6);
         self.finish("validate_state", code)
@@ -313,6 +316,11 @@ impl LeanFfiBackend {
             V::CoupledAlignmentViolated => agi_invariants::CODE_ERR_COUPLED_ALIGNMENT,
             V::MetaRegretBoundExceeded => agi_invariants::CODE_ERR_META_REGRET,
             V::CausalTrajectoryDiverged => agi_invariants::CODE_ERR_CAUSAL_TRAJECTORY,
+            V::SpectralNormExceeded => 22,
+            V::LipschitzBoundExceeded => 23,
+            V::IbpRadiusExceeded => 24,
+            V::MetaDriftExceeded => 25,
+            V::CertificateEnvelopeInvalid => 26,
             V::Unknown(code) => code,
         }
     }
@@ -346,7 +354,10 @@ impl AgiInvariantVerifier for LeanFfiBackend {
         self.validator.abi_version()
     }
 
-    fn check_state(&self, input: &AgiStateInput) -> Result<FormalInvariantProofRef, InvariantError> {
+    fn check_state(
+        &self,
+        input: &AgiStateInput,
+    ) -> Result<FormalInvariantProofRef, InvariantError> {
         let v = self
             .validator
             .validate_state(&arkhe_agi_lean_bridge::AgiStateMetrics {
@@ -628,7 +639,10 @@ where
         self.primary.abi_version()
     }
 
-    fn check_state(&self, input: &AgiStateInput) -> Result<FormalInvariantProofRef, InvariantError> {
+    fn check_state(
+        &self,
+        input: &AgiStateInput,
+    ) -> Result<FormalInvariantProofRef, InvariantError> {
         self.reconcile(
             "validate_state",
             self.primary.check_state(input),
@@ -665,7 +679,8 @@ where
     ) -> Result<FormalInvariantProofRef, InvariantError> {
         self.reconcile(
             "validate_contracting_step",
-            self.primary.check_contracting_step(prev_cap_e6, next_cap_e6),
+            self.primary
+                .check_contracting_step(prev_cap_e6, next_cap_e6),
             self.secondary
                 .check_contracting_step(prev_cap_e6, next_cap_e6),
         )

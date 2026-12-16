@@ -121,6 +121,8 @@ fn make_proposal(id: &str, before: &[f64], step: &[f64]) -> GateProposal {
         weights_after: Some(wa),
         model_hash_before: Some(compute_weights_hash(&wb).unwrap()),
         target_scope: Some("lifelong_projector.encoder".into()),
+        goal_drift_e6: None,
+        preference_consistency: None,
     }
 }
 

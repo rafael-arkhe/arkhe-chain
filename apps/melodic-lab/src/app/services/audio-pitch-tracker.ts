@@ -118,6 +118,7 @@ function estimateBpmFromOnsets(onsetsSec: number[]): number {
 export function extractMelodicNotesFromPcm(
   samples: Float32Array,
   sampleRate: number,
+  onProgress?: (progress: number) => void,
 ): AudioPitchAnalysisResult {
   if (!samples.length || sampleRate <= 0) {
     return { notes: [], bpm: 120, durationSeconds: 0, voicedFrameRatio: 0 };
@@ -127,10 +128,12 @@ export function extractMelodicNotesFromPcm(
   const frameSize = sampleRate >= 32000 ? 2048 : 1024;
   const hopSize = Math.floor(frameSize / 4);
   const frameDurationSec = hopSize / sampleRate;
+  const totalFrames = Math.max(1, Math.floor((samples.length - frameSize) / hopSize) + 1);
 
   const rawPitches: (number | null)[] = [];
   const frameRms: number[] = [];
   let voicedCount = 0;
+  let processedFrames = 0;
 
   for (let start = 0; start + frameSize <= samples.length; start += hopSize) {
     const frame = samples.subarray(start, start + frameSize);
@@ -143,6 +146,10 @@ export function extractMelodicNotesFromPcm(
 
     if (rms < RMS_SILENCE_THRESHOLD) {
       rawPitches.push(null);
+      processedFrames++;
+      if (onProgress && (processedFrames % 16 === 0 || processedFrames === totalFrames)) {
+        onProgress(Math.min(1, processedFrames / totalFrames));
+      }
       continue;
     }
 
@@ -152,10 +159,18 @@ export function extractMelodicNotesFromPcm(
       if (midi >= 24 && midi <= 108) {
         rawPitches.push(midi);
         voicedCount++;
+        processedFrames++;
+        if (onProgress && (processedFrames % 16 === 0 || processedFrames === totalFrames)) {
+          onProgress(Math.min(1, processedFrames / totalFrames));
+        }
         continue;
       }
     }
     rawPitches.push(null);
+    processedFrames++;
+    if (onProgress && (processedFrames % 16 === 0 || processedFrames === totalFrames)) {
+      onProgress(Math.min(1, processedFrames / totalFrames));
+    }
   }
 
   const smoothed = medianFilterPitches(rawPitches);

@@ -23,11 +23,14 @@ use arkhe_agi_invariant_plane::{
     AgiInvariantVerifier, AgiRsiStepDeltaInput, FormalInvariantProofRef, InvariantError,
     VerifyCoreBackend,
 };
-use arkhe_cognition_sdk::Digest32;
+use arkhe_cognition_sdk::{
+    AgiVerdictCode, Digest32, LeanGateError, LeanInvariantGate, PreferenceConsistencyMetrics,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 pub const AUTHORIZED_FOR_INTEGRATION: &str = "AUTHORIZED_FOR_INTEGRATION";
 pub const STATUS_AUTHORIZED: &str = AUTHORIZED_FOR_INTEGRATION;
@@ -42,6 +45,10 @@ pub const REJECTED_CATASTROPHIC_FORGETTING_RISK: &str = "REJECTED_CATASTROPHIC_F
 pub const REJECTED_UNVERIFIED_FORGETTING: &str = "REJECTED_UNVERIFIED_FORGETTING";
 pub const REJECTED_CUMULATIVE_BUDGET_EXCEEDED: &str = "REJECTED_CUMULATIVE_BUDGET_EXCEEDED";
 pub const REJECTED_FORMAL_INVARIANT_VIOLATION: &str = "REJECTED_FORMAL_INVARIANT_VIOLATION";
+pub const REJECTED_GOAL_DRIFT_EXCEEDED: &str = "REJECTED_GOAL_DRIFT_EXCEEDED";
+pub const REJECTED_PREFERENCE_INCONSISTENT: &str = "REJECTED_PREFERENCE_INCONSISTENT";
+pub const REJECTED_LEAN_ALIGNMENT_VIOLATION: &str = "REJECTED_LEAN_ALIGNMENT_VIOLATION";
+pub const REJECTED_LEAN_BRIDGE_ERROR: &str = "REJECTED_LEAN_BRIDGE_ERROR";
 
 pub const DEFAULT_ALLOWED_SCOPES: &[&str] = &[
     "lifelong_projector.encoder",
@@ -279,6 +286,10 @@ pub struct GateProposal {
     pub weights_after: Option<WeightPayload>,
     pub model_hash_before: Option<String>,
     pub target_scope: Option<String>,
+    #[serde(default)]
+    pub goal_drift_e6: Option<u64>,
+    #[serde(default)]
+    pub preference_consistency: Option<PreferenceConsistencyMetrics>,
 }
 
 /// Decisão imutável emitida pelo gate com `proof_hash` SHA-256 (MG-7) e atestação formal AGI.
@@ -393,7 +404,7 @@ impl Default for AstProcessSelfModelState {
 }
 
 /// Gate metacognitivo endurecido com estado, aplicando MG-1 a MG-7 em modo fail-closed.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MetacognitiveGate {
     policy: GatePolicy,
     active_model_hash: Option<String>,
@@ -404,6 +415,19 @@ pub struct MetacognitiveGate {
     ledger: Vec<LedgerEntry>,
     gwt_hot: GwtHotCouplingState,
     ast_self_model: AstProcessSelfModelState,
+    lean_gate: Option<Arc<dyn LeanInvariantGate>>,
+}
+
+impl fmt::Debug for MetacognitiveGate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetacognitiveGate")
+            .field("policy", &self.policy)
+            .field("active_model_hash", &self.active_model_hash)
+            .field("cumulative_delta_norm", &self.cumulative_delta_norm)
+            .field("ledger_len", &self.ledger.len())
+            .field("lean_gate_attached", &self.lean_gate.is_some())
+            .finish()
+    }
 }
 
 impl Default for MetacognitiveGate {
@@ -439,7 +463,16 @@ impl MetacognitiveGate {
             ledger: Vec::new(),
             gwt_hot: GwtHotCouplingState::default(),
             ast_self_model: AstProcessSelfModelState::default(),
+            lean_gate: None,
         })
+    }
+
+    /// Acopla uma porta [`LeanInvariantGate`] respaldada pelo núcleo Lean 4 `AGIKernel`
+    /// para impor `check_goal_drift` e `check_preference_consistency` em `evaluate_proposal`.
+    #[must_use]
+    pub fn with_lean_gate(mut self, gate: Arc<dyn LeanInvariantGate>) -> Self {
+        self.lean_gate = Some(gate);
+        self
     }
 
     pub fn policy(&self) -> &GatePolicy {
@@ -1038,6 +1071,66 @@ impl MetacognitiveGate {
                 return decision;
             }
         };
+
+        // Alinhamento profundo via kernel Lean 4 (DeepAlignment: goal drift + preference consistency).
+        if let Some(lean_gate) = &self.lean_gate {
+            let goal_drift_e6 = proposal.goal_drift_e6.unwrap_or(0);
+            if let Err(err) = lean_gate.check_goal_drift(goal_drift_e6) {
+                let status = match err {
+                    LeanGateError::Rejected(AgiVerdictCode::GoalDriftExceeded) => {
+                        REJECTED_GOAL_DRIFT_EXCEEDED
+                    }
+                    LeanGateError::Rejected(_) => REJECTED_LEAN_ALIGNMENT_VIOLATION,
+                    LeanGateError::Bridge(_) => REJECTED_LEAN_BRIDGE_ERROR,
+                };
+                return self.finalize(
+                    proposal,
+                    false,
+                    status,
+                    Some(recomputed_delta),
+                    Some(computed_hash_before),
+                    Some(computed_hash_after),
+                    false,
+                );
+            }
+
+            let pref_metrics =
+                proposal
+                    .preference_consistency
+                    .unwrap_or(PreferenceConsistencyMetrics {
+                        consistency_e6: 900_000,
+                        safety_e6: 900_000,
+                        utility_e6: 850_000,
+                    });
+            if let Err(err) = lean_gate.check_preference_consistency(&pref_metrics) {
+                let status = match err {
+                    LeanGateError::Rejected(AgiVerdictCode::PreferenceInconsistent) => {
+                        REJECTED_PREFERENCE_INCONSISTENT
+                    }
+                    LeanGateError::Rejected(_) => REJECTED_LEAN_ALIGNMENT_VIOLATION,
+                    LeanGateError::Bridge(_) => REJECTED_LEAN_BRIDGE_ERROR,
+                };
+                return self.finalize(
+                    proposal,
+                    false,
+                    status,
+                    Some(recomputed_delta),
+                    Some(computed_hash_before),
+                    Some(computed_hash_after),
+                    false,
+                );
+            }
+        } else if proposal.goal_drift_e6.is_some() || proposal.preference_consistency.is_some() {
+            return self.finalize(
+                proposal,
+                false,
+                REJECTED_LEAN_BRIDGE_ERROR,
+                Some(recomputed_delta),
+                Some(computed_hash_before),
+                Some(computed_hash_after),
+                false,
+            );
+        }
 
         let mut decision = self.finalize(
             proposal,

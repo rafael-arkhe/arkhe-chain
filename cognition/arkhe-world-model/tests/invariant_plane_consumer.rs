@@ -132,6 +132,7 @@ fn valid_scenario() -> CausalScenario {
             value_bps: 20_000,
         }],
         target_variable: "y".into(),
+        intervention_metrics: None,
     }
 }
 

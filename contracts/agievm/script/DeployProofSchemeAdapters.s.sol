@@ -12,7 +12,6 @@ import {ReasonCodes} from "../src/ReasonCodes.sol";
 ///         com chaves de verificação imutáveis fixadas (fail-closed contra chaves zeradas ou inválidas).
 contract DeployProofSchemeAdapters is Script {
     struct Bls12381VkConfig {
-        address governance;
         bytes32 pinnedImageId;
         bytes alpha1;
         bytes beta2;
@@ -36,9 +35,9 @@ contract DeployProofSchemeAdapters is Script {
     {
         vm.startBroadcast();
 
-        blsAdapter =
-            new Bls12381VerifierAdapter(blsVk.governance, blsVk.pinnedImageId, address(0), address(0), address(0));
-        blsAdapter.setVerifyingKey(blsVk.alpha1, blsVk.beta2, blsVk.gamma2, blsVk.delta2, blsVk.ic);
+        blsAdapter = new Bls12381VerifierAdapter(
+            blsVk.pinnedImageId, blsVk.alpha1, blsVk.beta2, blsVk.gamma2, blsVk.delta2, blsVk.ic
+        );
         pqAdapter = new PqStarkVerifierAdapter(
             pqCfg.governance,
             pqCfg.pinnedImageId,

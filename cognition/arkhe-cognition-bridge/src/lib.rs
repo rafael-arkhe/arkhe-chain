@@ -6,6 +6,16 @@
 //! authorization authority until validated by `ContainmentGate`.
 #![forbid(unsafe_code)]
 
+pub mod invariant_gate;
+pub use arkhe_agi_lean_bridge::{
+    default_library_path, AgiBridgeError, AgiCausalInterventionMetrics,
+    AgiMetaGeneralizationMetrics, AgiNeuralCertificateMetrics, AgiPerturbedStateMetrics,
+    AgiPreferenceConsistencyMetrics, AgiRsiStepDeltaBounds, AgiRsiStepDeltaMetrics,
+    AgiStateMetrics, AgiTransitionMetrics, AgiVerdictCode, ABI_VERSION, FIXED_POINT_SCALE,
+    MAX_SAFE_FIXED,
+};
+pub use invariant_gate::{AgiInvariantGate, GateError, LeanFfiInvariantGate};
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;

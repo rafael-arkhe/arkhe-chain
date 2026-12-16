@@ -12,13 +12,15 @@ use arkhe_barrier::container::{ContainerIsolationSpec, IpcMediation};
 use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, QUALIFICATION_VECTORS};
 #[cfg(feature = "dev-sim")]
 use arkhe_ethercat_bus::{
-    AuthorizationRequest, AuthorizedStepRequest, Cia402State, IpcRequest, IpcResponse,
-    JointCommand, OperationMode, DOF_COUNT, EXPECTED_RING_WKC,
+    AuthorizationRequest, AuthorizedStepRequest, Cia402State, EtherCatMaster,
+    InMemoryRedundantRing, IpcRequest, IpcResponse, JointCommand, OperationMode, SafeStopMode,
+    DOF_COUNT, EXPECTED_RING_WKC, MAX_IPC_COMMANDS_PER_TICK, MAX_RECONCILIATION_LOG_CAPACITY,
 };
 use arkhe_ethercat_bus::{DaemonConfig, DaemonError, EtherCatDaemonHandle, TransportMode};
 #[cfg(feature = "dev-sim")]
 use arkhe_safety_mcu::ProceedToken;
 use ed25519_dalek::SigningKey;
+use std::alloc::{GlobalAlloc, Layout, System};
 #[cfg(feature = "dev-sim")]
 use std::collections::BTreeMap;
 #[cfg(feature = "dev-sim")]
@@ -29,10 +31,99 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 #[cfg(feature = "dev-sim")]
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(feature = "dev-sim")]
+use std::sync::{Arc, Barrier, Mutex, MutexGuard};
 #[cfg(feature = "dev-sim")]
 use std::thread;
 #[cfg(feature = "dev-sim")]
 use std::time::{Duration, Instant};
+
+struct CountingRtAllocator;
+
+static RT_ALLOC_TRACKING: AtomicBool = AtomicBool::new(false);
+static RT_TRACKED_TID: AtomicU64 = AtomicU64::new(0);
+static RT_ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "dev-sim")]
+static RT_ALLOC_LOCK: Mutex<()> = Mutex::new(());
+
+#[inline]
+fn current_thread_raw_id() -> u64 {
+    #[cfg(unix)]
+    {
+        unsafe { libc::pthread_self() as u64 }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+#[inline]
+fn record_rt_allocation_if_tracked() {
+    if RT_ALLOC_TRACKING.load(Ordering::Acquire) {
+        let tid = current_thread_raw_id();
+        if tid != 0 && tid == RT_TRACKED_TID.load(Ordering::Relaxed) {
+            RT_ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+unsafe impl GlobalAlloc for CountingRtAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        record_rt_allocation_if_tracked();
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        record_rt_allocation_if_tracked();
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        record_rt_allocation_if_tracked();
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL_ALLOCATOR: CountingRtAllocator = CountingRtAllocator;
+
+#[cfg(feature = "dev-sim")]
+struct RtAllocGuard {
+    _lock: MutexGuard<'static, ()>,
+}
+
+#[cfg(feature = "dev-sim")]
+impl RtAllocGuard {
+    fn for_thread(tid: u64) -> Self {
+        assert_ne!(
+            tid, 0,
+            "ID de thread RT válido é obrigatório para auditoria de alocação"
+        );
+        let lock = RT_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        RT_ALLOC_COUNT.store(0, Ordering::SeqCst);
+        RT_TRACKED_TID.store(tid, Ordering::SeqCst);
+        RT_ALLOC_TRACKING.store(true, Ordering::Release);
+        Self { _lock: lock }
+    }
+
+    fn allocations(&self) -> usize {
+        RT_ALLOC_COUNT.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(feature = "dev-sim")]
+impl Drop for RtAllocGuard {
+    fn drop(&mut self) {
+        RT_ALLOC_TRACKING.store(false, Ordering::SeqCst);
+        RT_TRACKED_TID.store(0, Ordering::SeqCst);
+    }
+}
 
 #[cfg(feature = "dev-sim")]
 fn build_signed_auth(
@@ -618,5 +709,296 @@ fn production_build_rejects_simulation_mode_fail_closed() {
     assert!(
         matches!(err, DaemonError::SimulationDisabled),
         "esperado DaemonError::SimulationDisabled, obtido {err:?}"
+    );
+}
+
+#[cfg(feature = "dev-sim")]
+#[test]
+fn rt_loop_performs_zero_heap_allocations_for_step_heartbeat_and_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("zero_alloc_rt.sock");
+    let signing_key = SigningKey::from_bytes(&[88u8; 32]);
+    let wrong_key = SigningKey::from_bytes(&[89u8; 32]);
+    let verifying_key = signing_key.verifying_key().to_bytes();
+
+    let mut cfg = DaemonConfig::simulation(sock.clone(), verifying_key);
+    cfg.cycle_period_us = 1_000;
+    let daemon = EtherCatDaemonHandle::spawn(cfg).unwrap();
+
+    let mut client = UnixStream::connect(&sock).unwrap();
+    let auth = build_signed_auth(&sock, &signing_key, 5_000, 20_000);
+    assert!(matches!(
+        send_req(
+            &mut client,
+            &IpcRequest::Authorize {
+                payload: Box::new(auth),
+            }
+        ),
+        IpcResponse::Authorized { .. }
+    ));
+
+    // Inicia auditoria de alocações exclusivamente na thread do laço RT.
+    let guard = RtAllocGuard::for_thread(daemon.rt_thread_id());
+
+    let nominal_cmds = [JointCommand {
+        target_position_rad: 0.1,
+        target_velocity_rad_s: 0.5,
+        target_torque_nm: 5.0,
+        mode: OperationMode::CyclicSynchronousTorque,
+    }; DOF_COUNT];
+
+    for seq in 1..=10u64 {
+        let step_req = AuthorizedStepRequest::from_proceed_token(
+            seq,
+            ProceedToken::sign(&signing_key, [0xAA; 32], [0xBB; 32], seq, 0, 10_000),
+            nominal_cmds,
+        );
+        match send_req(
+            &mut client,
+            &IpcRequest::StepAction {
+                request: Box::new(step_req),
+            },
+        ) {
+            IpcResponse::Telemetry { telemetry } => {
+                assert!(telemetry.energized);
+                assert_eq!(telemetry.watchdog_stage, "NOMINAL");
+            }
+            other => panic!("StepAction #{seq} válido falhou: {other:?}"),
+        }
+
+        match send_req(&mut client, &IpcRequest::Heartbeat) {
+            IpcResponse::Telemetry { telemetry } => {
+                assert!(telemetry.energized);
+            }
+            other => panic!("Heartbeat #{seq} falhou: {other:?}"),
+        }
+
+        match send_req(&mut client, &IpcRequest::GetSnapshot) {
+            IpcResponse::Telemetry { telemetry } => {
+                assert_eq!(telemetry.joints.len(), DOF_COUNT);
+            }
+            other => panic!("GetSnapshot #{seq} falhou: {other:?}"),
+        }
+    }
+    let after_nominal = guard.allocations();
+
+    // Rejeições de decodificação (hex inválido e tamanho de vetor inválido) ocorrem na thread IPC,
+    // nunca alocando na thread RT.
+    let mut bad_hex_req = AuthorizedStepRequest::from_proceed_token(
+        11,
+        ProceedToken::sign(&signing_key, [0xAA; 32], [0xBB; 32], 11, 0, 10_000),
+        nominal_cmds,
+    );
+    bad_hex_req.signature_hex = "not-valid-hex!!".to_string();
+    match send_req(
+        &mut client,
+        &IpcRequest::StepAction {
+            request: Box::new(bad_hex_req),
+        },
+    ) {
+        IpcResponse::Error { code, .. } => assert_eq!(code, "unauthorized_step_action"),
+        other => panic!("StepAction com hex inválido deveria ser rejeitado, obtido {other:?}"),
+    }
+
+    let mut bad_len_req = AuthorizedStepRequest::from_proceed_token(
+        12,
+        ProceedToken::sign(&signing_key, [0xAA; 32], [0xBB; 32], 12, 0, 10_000),
+        nominal_cmds,
+    );
+    bad_len_req.commands.pop();
+    match send_req(
+        &mut client,
+        &IpcRequest::StepAction {
+            request: Box::new(bad_len_req),
+        },
+    ) {
+        IpcResponse::Error { code, .. } => assert_eq!(code, "unauthorized_step_action"),
+        other => {
+            panic!("StepAction com commands.len() != 33 deveria ser rejeitado, obtido {other:?}")
+        }
+    }
+    let after_ipc_reject = guard.allocations();
+
+    let rt_allocs = guard.allocations();
+    drop(guard);
+
+    assert_eq!(
+        rt_allocs, 0,
+        "laço RT deve executar 0 alocações no heap durante StepAction, Heartbeat, GetSnapshot e rejeições de decodificação IPC (after_nominal={after_nominal}, after_ipc_reject={after_ipc_reject}, total={rt_allocs})"
+    );
+
+    // Rejeição de assinatura no SafetyMcu continua fail-closed (dispara veto de segurança).
+    let wrong_sig_req = AuthorizedStepRequest::from_proceed_token(
+        13,
+        ProceedToken::sign(&wrong_key, [0xAA; 32], [0xBB; 32], 13, 0, 10_000),
+        nominal_cmds,
+    );
+    match send_req(
+        &mut client,
+        &IpcRequest::StepAction {
+            request: Box::new(wrong_sig_req),
+        },
+    ) {
+        IpcResponse::Error { code, .. } => assert_eq!(code, "unauthorized_step_action"),
+        other => panic!("StepAction com chave errada deveria ser rejeitado, obtido {other:?}"),
+    }
+
+    daemon.shutdown();
+}
+
+#[cfg(feature = "dev-sim")]
+#[test]
+fn rt_loop_bounds_ipc_draining_under_64_command_burst() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("burst_64_ipc.sock");
+    let signing_key = SigningKey::from_bytes(&[90u8; 32]);
+    let verifying_key = signing_key.verifying_key().to_bytes();
+
+    let mut cfg = DaemonConfig::simulation(sock.clone(), verifying_key);
+    cfg.cycle_period_us = 1_000;
+    let daemon = EtherCatDaemonHandle::spawn(cfg).unwrap();
+
+    let mut auth_client = UnixStream::connect(&sock).unwrap();
+    let auth = build_signed_auth(&sock, &signing_key, 5_000, 20_000);
+    assert!(matches!(
+        send_req(
+            &mut auth_client,
+            &IpcRequest::Authorize {
+                payload: Box::new(auth),
+            }
+        ),
+        IpcResponse::Authorized { .. }
+    ));
+
+    // Dispara rajada concorrente de 64 comandos IPC (mix de GetSnapshot e Heartbeat)
+    // sincronizados por barreira para pressionar o canal limitado de 64 slots.
+    const BURST_THREADS: usize = 64;
+    let start_barrier = Arc::new(Barrier::new(BURST_THREADS));
+    let mut handles = Vec::with_capacity(BURST_THREADS);
+
+    for idx in 0..BURST_THREADS {
+        let sock_path = sock.clone();
+        let barrier = Arc::clone(&start_barrier);
+        handles.push(thread::spawn(move || {
+            let mut stream = UnixStream::connect(&sock_path).unwrap();
+            barrier.wait();
+            let req = if idx % 2 == 0 {
+                IpcRequest::GetSnapshot
+            } else {
+                IpcRequest::Heartbeat
+            };
+            match send_req(&mut stream, &req) {
+                IpcResponse::Telemetry { telemetry } => {
+                    (telemetry.cycle_seq, telemetry.last_cycle_duration_ns)
+                }
+                other => panic!("comando #{idx} da rajada falhou: {other:?}"),
+            }
+        }));
+    }
+
+    let mut per_tick_counts: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut durations_ns: Vec<u64> = Vec::with_capacity(BURST_THREADS);
+    for handle in handles {
+        let (cycle_seq, duration_ns) = handle.join().unwrap();
+        *per_tick_counts.entry(cycle_seq).or_insert(0) += 1;
+        durations_ns.push(duration_ns);
+    }
+
+    // Nenhum tick individual do laço RT pode drenar mais do que MAX_IPC_COMMANDS_PER_TICK comandos.
+    let max_drained_in_single_tick = per_tick_counts.values().copied().max().unwrap_or(0);
+    assert!(
+        max_drained_in_single_tick <= MAX_IPC_COMMANDS_PER_TICK,
+        "drenagem por tick excedeu MAX_IPC_COMMANDS_PER_TICK ({MAX_IPC_COMMANDS_PER_TICK}): máximo observado={max_drained_in_single_tick}, distribuição={per_tick_counts:?}"
+    );
+    assert!(
+        per_tick_counts.len() >= BURST_THREADS / MAX_IPC_COMMANDS_PER_TICK,
+        "rajada de {BURST_THREADS} comandos deve se distribuir em pelo menos {} ticks (observado: {})",
+        BURST_THREADS / MAX_IPC_COMMANDS_PER_TICK,
+        per_tick_counts.len()
+    );
+
+    // Verifica que a duração p99 do tick permanece limitada sob a rajada de 64 comandos.
+    durations_ns.sort_unstable();
+    let p99_idx = ((durations_ns.len() * 99) / 100).min(durations_ns.len() - 1);
+    let p99_ns = durations_ns[p99_idx];
+    assert!(
+        p99_ns < 5_000_000,
+        "duração p99 do ciclo RT excedeu orçamento sob rajada de 64 comandos: p99={p99_ns} ns"
+    );
+
+    // Verifica também o limite de no máximo 1 StepAction por tick.
+    let cmds = [JointCommand {
+        target_position_rad: 0.05,
+        target_velocity_rad_s: 0.2,
+        target_torque_nm: 2.0,
+        mode: OperationMode::CyclicSynchronousTorque,
+    }; DOF_COUNT];
+    let mut prev_step_seq = None;
+    for seq in 1..=4u64 {
+        let step_req = AuthorizedStepRequest::from_proceed_token(
+            seq,
+            ProceedToken::sign(&signing_key, [0xAA; 32], [0xBB; 32], seq, 0, 10_000),
+            cmds,
+        );
+        match send_req(
+            &mut auth_client,
+            &IpcRequest::StepAction {
+                request: Box::new(step_req),
+            },
+        ) {
+            IpcResponse::Telemetry { telemetry } => {
+                if let Some(prev) = prev_step_seq {
+                    assert!(
+                        telemetry.cycle_seq > prev,
+                        "dois StepActions não devem ser executados no mesmo tick RT (anterior={prev}, atual={})",
+                        telemetry.cycle_seq
+                    );
+                }
+                prev_step_seq = Some(telemetry.cycle_seq);
+            }
+            other => panic!("StepAction #{seq} pós-rajada falhou: {other:?}"),
+        }
+    }
+
+    daemon.shutdown();
+}
+
+#[cfg(feature = "dev-sim")]
+#[test]
+fn reconciliation_counter_is_o1_after_1000_preemptions_and_resets_on_ack() {
+    let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());
+
+    for idx in 0..1_000usize {
+        master.trigger_barrier_preemption(
+            format!("preempt-target-{idx}"),
+            SafeStopMode::SafeTorqueOff,
+            "teste de carga de reconciliação",
+        );
+    }
+
+    assert_eq!(
+        master.reconciliation_log().len(),
+        MAX_RECONCILIATION_LOG_CAPACITY,
+        "reconciliation_log deve permanecer limitado a MAX_RECONCILIATION_LOG_CAPACITY"
+    );
+
+    // Leitura do estado RT em O(1) deve reportar 1.000 reconciliações pendentes com 0 alocações.
+    let guard = RtAllocGuard::for_thread(current_thread_raw_id());
+    let rt_state = master.rt_telemetry_state();
+    let rt_allocs = guard.allocations();
+    drop(guard);
+
+    assert_eq!(rt_allocs, 0, "rt_telemetry_state deve realizar 0 alocações");
+    assert_eq!(rt_state.pending_reconciliations, 1_000);
+
+    let snapshot = master.telemetry_snapshot();
+    assert_eq!(snapshot.pending_reconciliations, 1_000);
+
+    master.acknowledge_reconciliation();
+    assert_eq!(master.rt_telemetry_state().pending_reconciliations, 0);
+    assert_eq!(master.telemetry_snapshot().pending_reconciliations, 0);
+    assert_eq!(
+        master.reconciliation_log().len(),
+        MAX_RECONCILIATION_LOG_CAPACITY
     );
 }
