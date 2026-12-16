@@ -8,17 +8,16 @@
 use crate::actuators::{JointCommand, DOF_COUNT};
 use crate::barrier::SafeStopMode;
 use crate::ipc::{
-    AuthorizationRequest, AuthorizedStepRequest, IpcRequest, IpcResponse, PreemptionSummary,
-    MAX_IPC_FRAME_BYTES,
+    AuthorizationRequest, IpcRequest, IpcResponse, PreemptionSummary, MAX_IPC_FRAME_BYTES,
 };
-use crate::master::{EtherCatMaster, RtTelemetryState, NOMINAL_CYCLE_PERIOD_US};
+use crate::master::{EtherCatMaster, RtTelemetryState, TelemetrySeqlock, NOMINAL_CYCLE_PERIOD_US};
 #[cfg(any(test, feature = "dev-sim"))]
 use crate::ring::InMemoryRedundantRing;
 use crate::ring::{
     EtherCrabHardwareConfig, EtherCrabRedundantRing, EtherCrabTransportError,
     RedundantRingTransport, DEFAULT_PDU_TIMEOUT_US,
 };
-use crate::safety_mcu::SafetyMcuEtherCatBridge;
+use crate::safety_mcu::{SafetyMcuBusError, SafetyMcuEtherCatBridge};
 use arkhe_barrier::preempt::Preemption;
 use arkhe_barrier::Channel;
 use arkhe_safety_mcu::{CanFdIntentFrame, McuCommandError};
@@ -29,7 +28,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -51,7 +50,6 @@ const SLOT_ABANDONED: u8 = 5;
 const PREEMPTION_CAUSE_MAX_BYTES: usize = 128;
 
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
 pub(crate) enum RtCommand {
     None,
     Authorize,
@@ -75,7 +73,6 @@ pub(crate) enum RtCommand {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[allow(dead_code)]
 pub(crate) enum RtErrorCode {
     AuthorizationDenied,
     EnergizeDenied,
@@ -86,7 +83,6 @@ pub(crate) enum RtErrorCode {
 }
 
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
 pub(crate) enum RtReply {
     None,
     Authorized(RtTelemetryState),
@@ -97,12 +93,12 @@ pub(crate) enum RtReply {
         uncertain: bool,
     },
     Reconciled,
+    #[cfg(feature = "dev-sim")]
     Ok,
     Error(RtErrorCode),
 }
 
 impl RtReply {
-    #[allow(dead_code)]
     pub(crate) fn into_ipc_response(
         self,
         transport_kind: &str,
@@ -133,6 +129,7 @@ impl RtReply {
                 },
             },
             Self::Reconciled => IpcResponse::Reconciled,
+            #[cfg(feature = "dev-sim")]
             Self::Ok => IpcResponse::Ok,
             Self::Error(code) => match code {
                 RtErrorCode::AuthorizationDenied => IpcResponse::Error {
@@ -203,7 +200,6 @@ pub(crate) struct FixedIpcCommandPool {
 unsafe impl Send for FixedIpcCommandPool {}
 unsafe impl Sync for FixedIpcCommandPool {}
 
-#[allow(dead_code)]
 impl FixedIpcCommandPool {
     pub(crate) fn new() -> Self {
         let slots: Vec<CommandSlot> = (0..IPC_COMMAND_POOL_SLOTS)
@@ -553,41 +549,6 @@ impl DaemonConfig {
     }
 }
 
-enum ControlCommand {
-    Authorize {
-        payload: Box<AuthorizationRequest>,
-        reply: SyncSender<IpcResponse>,
-    },
-    StepAction {
-        request: Box<AuthorizedStepRequest>,
-        reply: SyncSender<IpcResponse>,
-    },
-    Heartbeat {
-        reply: SyncSender<IpcResponse>,
-    },
-    GetSnapshot {
-        reply: SyncSender<IpcResponse>,
-    },
-    TriggerPreemption {
-        cause: String,
-        mode: SafeStopMode,
-        reply: SyncSender<IpcResponse>,
-    },
-    AcknowledgeReconciliation {
-        reply: SyncSender<IpcResponse>,
-    },
-    #[cfg(feature = "dev-sim")]
-    InjectCableBreak {
-        segment: usize,
-        reply: SyncSender<IpcResponse>,
-    },
-    #[cfg(feature = "dev-sim")]
-    RepairCable {
-        segment: usize,
-        reply: SyncSender<IpcResponse>,
-    },
-}
-
 struct ClientLinkState {
     client_active: AtomicBool,
     client_disconnected: AtomicBool,
@@ -647,6 +608,9 @@ impl DaemonTransportOps for InMemoryRedundantRing {
 pub struct EtherCatDaemonHandle {
     socket_path: PathBuf,
     shutdown: Arc<AtomicBool>,
+    command_pool: Arc<FixedIpcCommandPool>,
+    telemetry: Arc<TelemetrySeqlock>,
+    rt_os_tid: Arc<AtomicU64>,
     rt_thread: Option<JoinHandle<()>>,
     ipc_thread: Option<JoinHandle<()>>,
 }
@@ -745,15 +709,22 @@ impl EtherCatDaemonHandle {
 
         let mcu_seed = *blake3::hash(b"AKG:ETHERCAT:DAEMON:SAFETY_MCU_KEY:v1").as_bytes();
         let mcu_signing_key = SigningKey::from_bytes(&mcu_seed);
+        let transport_kind: Arc<str> = Arc::from(master.transport_kind());
+        let initial_telemetry = master.rt_telemetry_state();
         let bridge = SafetyMcuEtherCatBridge::new(master, mcu_signing_key, governance_vk);
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let client_link = Arc::new(ClientLinkState::new());
-        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<ControlCommand>(64);
+        let command_pool = Arc::new(FixedIpcCommandPool::new());
+        let telemetry = Arc::new(TelemetrySeqlock::new(initial_telemetry));
+        let rt_os_tid = Arc::new(AtomicU64::new(0));
         let (rt_ready_tx, rt_ready_rx) = mpsc::sync_channel::<Result<(), DaemonError>>(1);
 
         let rt_shutdown = Arc::clone(&shutdown);
         let rt_client_link = Arc::clone(&client_link);
+        let rt_command_pool = Arc::clone(&command_pool);
+        let rt_telemetry = Arc::clone(&telemetry);
+        let rt_tid_slot = Arc::clone(&rt_os_tid);
         let verifying_key = config.verifying_key;
         let cycle_period_ns = config.cycle_period_us.max(50).saturating_mul(1_000);
         let realtime = config.realtime;
@@ -761,6 +732,13 @@ impl EtherCatDaemonHandle {
         let rt_thread = thread::Builder::new()
             .name("arkhe-ethercat-rt".into())
             .spawn(move || {
+                #[cfg(target_os = "linux")]
+                {
+                    let tid = unsafe { libc::pthread_self() } as u64;
+                    rt_tid_slot.store(tid, Ordering::Release);
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = &rt_tid_slot;
                 if realtime {
                     if let Err(err) = enable_realtime_scheduling() {
                         let _ = rt_ready_tx.send(Err(err));
@@ -770,7 +748,8 @@ impl EtherCatDaemonHandle {
                 let _ = rt_ready_tx.send(Ok(()));
                 run_rt_loop(
                     bridge,
-                    cmd_rx,
+                    rt_command_pool,
+                    rt_telemetry,
                     rt_client_link,
                     rt_shutdown,
                     verifying_key,
@@ -797,13 +776,17 @@ impl EtherCatDaemonHandle {
 
         let ipc_shutdown = Arc::clone(&shutdown);
         let ipc_client_link = Arc::clone(&client_link);
+        let ipc_command_pool = Arc::clone(&command_pool);
+        let ipc_telemetry = Arc::clone(&telemetry);
         let expected_peer_uid = config.expected_peer_uid;
         let ipc_thread = thread::Builder::new()
             .name("arkhe-ethercat-ipc".into())
             .spawn(move || {
                 run_ipc_accept_loop(
                     listener,
-                    cmd_tx,
+                    ipc_command_pool,
+                    ipc_telemetry,
+                    transport_kind,
                     ipc_client_link,
                     ipc_shutdown,
                     expected_peer_uid,
@@ -814,6 +797,9 @@ impl EtherCatDaemonHandle {
         Ok(Self {
             socket_path,
             shutdown,
+            command_pool,
+            telemetry,
+            rt_os_tid,
             rt_thread: Some(rt_thread),
             ipc_thread: Some(ipc_thread),
         })
@@ -824,6 +810,21 @@ impl EtherCatDaemonHandle {
         &self.socket_path
     }
 
+    /// Identificador nativo (`pthread_t`) da thread do laço RT de 1 kHz (usado em validação de zero-alloc).
+    pub fn rt_loop_os_tid(&self) -> u64 {
+        self.rt_os_tid.load(Ordering::Acquire)
+    }
+
+    /// Total de comandos mutantes enfileirados no pool fixo IPC -> RT desde o início do daemon.
+    pub fn command_pool_enqueued_count(&self) -> u64 {
+        self.command_pool.total_enqueued()
+    }
+
+    /// Referência compartilhada ao seqlock lock-free de telemetria publicado pelo laço RT.
+    pub fn telemetry_seqlock(&self) -> Arc<TelemetrySeqlock> {
+        Arc::clone(&self.telemetry)
+    }
+
     /// Encerra o daemon de forma ordenada, garantindo parada segura dos drives e remoção do socket.
     pub fn shutdown(mut self) {
         self.stop_inner();
@@ -831,6 +832,7 @@ impl EtherCatDaemonHandle {
 
     fn stop_inner(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        self.command_pool.close();
         if let Some(handle) = self.ipc_thread.take() {
             let _ = handle.join();
         }
@@ -945,36 +947,11 @@ fn peer_uid(_stream: &UnixStream) -> Option<u32> {
     None
 }
 
-fn summarize_preemption(
-    outcome: &Preemption,
-    all_drives_safe: bool,
-    fallback_target: &str,
-) -> PreemptionSummary {
-    let (status, target_id, reason) = match outcome {
-        Preemption::PreemptedUncertain { target_id, reason } => (
-            "PreemptedUncertain".to_string(),
-            target_id.clone(),
-            reason.clone(),
-        ),
-        other => (
-            "Other".to_string(),
-            fallback_target.to_string(),
-            format!("{other:?}"),
-        ),
-    };
-    PreemptionSummary {
-        status,
-        requires_reconciliation: outcome.requires_reconciliation(),
-        all_drives_safe,
-        target_id,
-        reason,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_rt_loop<T: DaemonTransportOps>(
     mut bridge: SafetyMcuEtherCatBridge<T>,
-    cmd_rx: Receiver<ControlCommand>,
+    command_pool: Arc<FixedIpcCommandPool>,
+    telemetry: Arc<TelemetrySeqlock>,
     client_link: Arc<ClientLinkState>,
     shutdown: Arc<AtomicBool>,
     verifying_key: [u8; 32],
@@ -987,15 +964,25 @@ fn run_rt_loop<T: DaemonTransportOps>(
     #[cfg(not(target_os = "linux"))]
     let mut next_deadline = std::time::Instant::now() + cycle_period;
 
+    let mut scan_cursor = 0usize;
+    telemetry.publish(bridge.master().rt_telemetry_state());
+
     while !shutdown.load(Ordering::Acquire) {
         let mut cycle_executed_this_tick = false;
 
-        // 1. Drena comandos de controle sem bloquear o laço RT.
-        loop {
-            match cmd_rx.try_recv() {
-                Ok(ControlCommand::Authorize { payload, reply }) => {
+        // 1. Drena comandos mutantes do pool fixo sem bloquear e com orçamento limitado por tick
+        //    (no máximo 1 `StepAction` e `MAX_CONTROL_SLOTS_PER_TICK` slots por ciclo de 1 ms).
+        command_pool.drain_bounded(
+            &mut scan_cursor,
+            MAX_CONTROL_SLOTS_PER_TICK,
+            MAX_STEP_ACTIONS_PER_TICK,
+            |cmd, auth_ref, cause_str| match cmd {
+                RtCommand::Authorize => {
                     client_link.mark_active();
-                    let resp = match bridge.master_mut().authorize_with_barrier(
+                    let Some(payload) = auth_ref else {
+                        return RtReply::Error(RtErrorCode::AuthorizationDenied);
+                    };
+                    match bridge.master_mut().authorize_with_barrier(
                         &payload.effect_id,
                         Channel::LocalIpc,
                         Some(&payload.binding),
@@ -1009,101 +996,69 @@ fn run_rt_loop<T: DaemonTransportOps>(
                             Ok(()) => {
                                 bridge.reset_after_operator_reconciliation();
                                 let _ = bridge.record_client_heartbeat();
-                                IpcResponse::Authorized {
-                                    telemetry: Box::new(bridge.master().telemetry_snapshot()),
-                                }
+                                RtReply::Authorized(bridge.master().rt_telemetry_state())
                             }
-                            Err(err) => IpcResponse::Error {
-                                code: "energize_denied".into(),
-                                message: err.to_string(),
-                            },
+                            Err(_) => RtReply::Error(RtErrorCode::EnergizeDenied),
                         },
-                        Err(err) => IpcResponse::Error {
-                            code: "authorization_denied".into(),
-                            message: err.to_string(),
-                        },
-                    };
-                    let _ = reply.try_send(resp);
+                        Err(_) => RtReply::Error(RtErrorCode::AuthorizationDenied),
+                    }
                 }
-                Ok(ControlCommand::StepAction { request, reply }) => {
+                RtCommand::StepAction { frame, commands } => {
                     client_link.mark_active();
-                    let resp = match bridge.execute_authorized_step(&request) {
+                    match bridge.execute_decoded_step(&frame, &commands) {
                         Ok(_) => {
                             cycle_executed_this_tick = true;
-                            IpcResponse::Telemetry {
-                                telemetry: Box::new(bridge.master().telemetry_snapshot()),
-                            }
+                            RtReply::Telemetry(bridge.master().rt_telemetry_state())
                         }
-                        Err(err) => IpcResponse::Error {
-                            code: "unauthorized_step_action".into(),
-                            message: err.to_string(),
-                        },
-                    };
-                    let _ = reply.try_send(resp);
+                        Err(SafetyMcuBusError::McuRejected(err)) => {
+                            RtReply::Error(RtErrorCode::StepRejectedMcu(err))
+                        }
+                        Err(_) => RtReply::Error(RtErrorCode::StepRejectedMaster),
+                    }
                 }
-                Ok(ControlCommand::Heartbeat { reply }) => {
+                RtCommand::Heartbeat => {
                     client_link.mark_active();
                     let _ = bridge.record_client_heartbeat();
-                    let _ = reply.try_send(IpcResponse::Telemetry {
-                        telemetry: Box::new(bridge.master().telemetry_snapshot()),
-                    });
+                    RtReply::Telemetry(bridge.master().rt_telemetry_state())
                 }
-                Ok(ControlCommand::GetSnapshot { reply }) => {
-                    let _ = reply.try_send(IpcResponse::Telemetry {
-                        telemetry: Box::new(bridge.master().telemetry_snapshot()),
-                    });
-                }
-                Ok(ControlCommand::TriggerPreemption { cause, mode, reply }) => {
+                RtCommand::TriggerPreemption { mode } => {
                     let outcome = bridge.master_mut().trigger_barrier_preemption(
                         "ipc-client-preempt",
                         mode,
-                        &cause,
+                        cause_str,
                     );
-                    let summary = summarize_preemption(
-                        &outcome,
-                        bridge.master().all_drives_safe(),
-                        "ipc-client-preempt",
-                    );
-                    let _ = reply.try_send(IpcResponse::Preempted { summary });
+                    RtReply::Preempted {
+                        requires_reconciliation: outcome.requires_reconciliation(),
+                        all_drives_safe: bridge.master().all_drives_safe(),
+                        uncertain: matches!(outcome, Preemption::PreemptedUncertain { .. }),
+                    }
                 }
-                Ok(ControlCommand::AcknowledgeReconciliation { reply }) => {
+                RtCommand::AcknowledgeReconciliation => {
                     bridge.master_mut().acknowledge_reconciliation();
                     bridge.reset_after_operator_reconciliation();
-                    let _ = reply.try_send(IpcResponse::Reconciled);
+                    RtReply::Reconciled
                 }
                 #[cfg(feature = "dev-sim")]
-                Ok(ControlCommand::InjectCableBreak { segment, reply }) => {
-                    let resp = match bridge
-                        .master_mut()
-                        .transport_mut()
-                        .try_inject_cable_break(segment)
-                    {
-                        Ok(()) => IpcResponse::Ok,
-                        Err(msg) => IpcResponse::Error {
-                            code: "fault_injection_unsupported".into(),
-                            message: msg.into(),
-                        },
-                    };
-                    let _ = reply.try_send(resp);
-                }
+                RtCommand::InjectCableBreak { segment } => match bridge
+                    .master_mut()
+                    .transport_mut()
+                    .try_inject_cable_break(segment)
+                {
+                    Ok(()) => RtReply::Ok,
+                    Err(_) => RtReply::Error(RtErrorCode::FaultInjectionUnsupported),
+                },
                 #[cfg(feature = "dev-sim")]
-                Ok(ControlCommand::RepairCable { segment, reply }) => {
-                    let resp = match bridge
-                        .master_mut()
-                        .transport_mut()
-                        .try_repair_cable(segment)
-                    {
-                        Ok(()) => IpcResponse::Ok,
-                        Err(msg) => IpcResponse::Error {
-                            code: "fault_injection_unsupported".into(),
-                            message: msg.into(),
-                        },
-                    };
-                    let _ = reply.try_send(resp);
-                }
-                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
-            }
-        }
+                RtCommand::RepairCable { segment } => match bridge
+                    .master_mut()
+                    .transport_mut()
+                    .try_repair_cable(segment)
+                {
+                    Ok(()) => RtReply::Ok,
+                    Err(_) => RtReply::Error(RtErrorCode::FaultInjectionUnsupported),
+                },
+                RtCommand::None => RtReply::None,
+            },
+        );
 
         // 2. Ciclo PDO + supervisão hierárquica de watchdog (10 ms ActiveStop / 500 ms GuidedFalling / 2000 ms DeEnergized)
         //    delegada ao SafetyMcuEtherCatBridge sem saltos diretos para SafeTorqueOff.
@@ -1117,6 +1072,9 @@ fn run_rt_loop<T: DaemonTransportOps>(
                 let _ = bridge.master_mut().run_pdo_cycle();
             }
         }
+
+        // 2b. Publica telemetria fixa no seqlock lock-free ao final de cada ciclo PDO de 1 kHz.
+        telemetry.publish(bridge.master().rt_telemetry_state());
 
         // 3. Espera determinística absoluta via clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME).
         #[cfg(target_os = "linux")]
@@ -1149,11 +1107,15 @@ fn run_rt_loop<T: DaemonTransportOps>(
             "encerramento do daemon EtherCAT",
         );
     }
+    telemetry.publish(bridge.master().rt_telemetry_state());
+    command_pool.close();
 }
 
 fn run_ipc_accept_loop(
     listener: UnixListener,
-    cmd_tx: SyncSender<ControlCommand>,
+    command_pool: Arc<FixedIpcCommandPool>,
+    telemetry: Arc<TelemetrySeqlock>,
+    transport_kind: Arc<str>,
     client_link: Arc<ClientLinkState>,
     shutdown: Arc<AtomicBool>,
     expected_peer_uid: Option<u32>,
@@ -1166,12 +1128,14 @@ fn run_ipc_accept_loop(
                         continue;
                     }
                 }
-                let tx = cmd_tx.clone();
+                let pool = Arc::clone(&command_pool);
+                let telem = Arc::clone(&telemetry);
+                let kind = Arc::clone(&transport_kind);
                 let link = Arc::clone(&client_link);
                 let sd = Arc::clone(&shutdown);
                 let _ = thread::Builder::new()
                     .name("arkhe-ethercat-client".into())
-                    .spawn(move || handle_ipc_client(stream, tx, link, sd));
+                    .spawn(move || handle_ipc_client(stream, pool, telem, kind, link, sd));
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(5));
@@ -1185,7 +1149,9 @@ fn run_ipc_accept_loop(
 
 fn handle_ipc_client(
     stream: UnixStream,
-    cmd_tx: SyncSender<ControlCommand>,
+    command_pool: Arc<FixedIpcCommandPool>,
+    telemetry: Arc<TelemetrySeqlock>,
+    transport_kind: Arc<str>,
     client_link: Arc<ClientLinkState>,
     shutdown: Arc<AtomicBool>,
 ) {
@@ -1232,7 +1198,7 @@ fn handle_ipc_client(
                         ) {
                             client_authorized_or_stepped = true;
                         }
-                        dispatch_request(&cmd_tx, req)
+                        dispatch_request(&command_pool, &telemetry, &transport_kind, req)
                     }
                     Err(err) => IpcResponse::Error {
                         code: "invalid_request".into(),
@@ -1260,48 +1226,115 @@ fn handle_ipc_client(
     }
 }
 
-fn dispatch_request(cmd_tx: &SyncSender<ControlCommand>, req: IpcRequest) -> IpcResponse {
-    let (reply_tx, reply_rx) = mpsc::sync_channel::<IpcResponse>(1);
-    let cmd = match req {
-        IpcRequest::Authorize { payload } => ControlCommand::Authorize {
-            payload,
-            reply: reply_tx,
-        },
-        IpcRequest::StepAction { request } => ControlCommand::StepAction {
-            request,
-            reply: reply_tx,
-        },
-        IpcRequest::Heartbeat => ControlCommand::Heartbeat { reply: reply_tx },
-        IpcRequest::GetSnapshot => ControlCommand::GetSnapshot { reply: reply_tx },
-        IpcRequest::TriggerPreemption { cause, mode } => ControlCommand::TriggerPreemption {
-            cause,
-            mode: mode.unwrap_or(SafeStopMode::QuickStop),
-            reply: reply_tx,
-        },
-        IpcRequest::AcknowledgeReconciliation => {
-            ControlCommand::AcknowledgeReconciliation { reply: reply_tx }
-        }
-        #[cfg(feature = "dev-sim")]
-        IpcRequest::InjectCableBreak { segment } => ControlCommand::InjectCableBreak {
-            segment,
-            reply: reply_tx,
-        },
-        #[cfg(feature = "dev-sim")]
-        IpcRequest::RepairCable { segment } => ControlCommand::RepairCable {
-            segment,
-            reply: reply_tx,
-        },
-    };
+fn dispatch_request(
+    command_pool: &FixedIpcCommandPool,
+    telemetry: &TelemetrySeqlock,
+    transport_kind: &str,
+    req: IpcRequest,
+) -> IpcResponse {
+    const RT_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
-    if cmd_tx.send(cmd).is_err() {
-        return IpcResponse::Error {
+    match req {
+        IpcRequest::GetSnapshot => {
+            // Servido diretamente pelo seqlock lock-free sem consumir ciclos da thread RT.
+            let state = telemetry.read();
+            IpcResponse::Telemetry {
+                telemetry: Box::new(state.into_snapshot(transport_kind)),
+            }
+        }
+        IpcRequest::Authorize { payload } => submit_to_rt_pool(
+            command_pool,
+            transport_kind,
+            RtCommand::Authorize,
+            Some(payload),
+            None,
+            RT_REPLY_TIMEOUT,
+        ),
+        IpcRequest::StepAction { request } => {
+            let (frame, commands) = match request.into_mcu_frame_and_commands() {
+                Ok(decoded) => decoded,
+                Err(message) => {
+                    return IpcResponse::Error {
+                        code: "unauthorized_step_action".into(),
+                        message,
+                    };
+                }
+            };
+            submit_to_rt_pool(
+                command_pool,
+                transport_kind,
+                RtCommand::StepAction { frame, commands },
+                None,
+                None,
+                RT_REPLY_TIMEOUT,
+            )
+        }
+        IpcRequest::Heartbeat => submit_to_rt_pool(
+            command_pool,
+            transport_kind,
+            RtCommand::Heartbeat,
+            None,
+            None,
+            RT_REPLY_TIMEOUT,
+        ),
+        IpcRequest::TriggerPreemption { cause, mode } => submit_to_rt_pool(
+            command_pool,
+            transport_kind,
+            RtCommand::TriggerPreemption {
+                mode: mode.unwrap_or(SafeStopMode::QuickStop),
+            },
+            None,
+            Some(&cause),
+            RT_REPLY_TIMEOUT,
+        ),
+        IpcRequest::AcknowledgeReconciliation => submit_to_rt_pool(
+            command_pool,
+            transport_kind,
+            RtCommand::AcknowledgeReconciliation,
+            None,
+            None,
+            RT_REPLY_TIMEOUT,
+        ),
+        #[cfg(feature = "dev-sim")]
+        IpcRequest::InjectCableBreak { segment } => submit_to_rt_pool(
+            command_pool,
+            transport_kind,
+            RtCommand::InjectCableBreak { segment },
+            None,
+            None,
+            RT_REPLY_TIMEOUT,
+        ),
+        #[cfg(feature = "dev-sim")]
+        IpcRequest::RepairCable { segment } => submit_to_rt_pool(
+            command_pool,
+            transport_kind,
+            RtCommand::RepairCable { segment },
+            None,
+            None,
+            RT_REPLY_TIMEOUT,
+        ),
+    }
+}
+
+fn submit_to_rt_pool(
+    command_pool: &FixedIpcCommandPool,
+    transport_kind: &str,
+    command: RtCommand,
+    auth_payload: Option<Box<AuthorizationRequest>>,
+    cause: Option<&str>,
+    timeout: Duration,
+) -> IpcResponse {
+    let fallback_cause = cause.unwrap_or("ipc-preempt");
+    match command_pool.submit_and_wait(command, auth_payload, cause, timeout) {
+        Ok(reply) => reply.into_ipc_response(transport_kind, fallback_cause),
+        Err("daemon_unavailable") => IpcResponse::Error {
             code: "daemon_unavailable".into(),
             message: "laço RT do daemon encerrado".into(),
-        };
-    }
-
-    match reply_rx.recv_timeout(Duration::from_secs(2)) {
-        Ok(resp) => resp,
+        },
+        Err("rt_pool_full") => IpcResponse::Error {
+            code: "rt_pool_full".into(),
+            message: "pool fixo de comandos RT saturado".into(),
+        },
         Err(_) => IpcResponse::Error {
             code: "rt_timeout".into(),
             message: "tempo esgotado aguardando resposta do laço RT".into(),
