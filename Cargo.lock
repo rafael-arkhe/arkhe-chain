@@ -3119,7 +3119,6 @@ dependencies = [
  "arkhe-core",
  "arkhe-mmr",
  "arkhe-safety-core",
- "arkhe-safety-mcu",
  "arkhe-sql",
  "arkhe-verify-core",
  "async-trait",

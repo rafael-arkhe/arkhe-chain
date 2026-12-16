@@ -3,8 +3,8 @@
 //!
 //! Strictly `#![no_std]` and zero-allocation.
 
-pub use arkhe_safety_core::{SignedContainmentEventFrame, MCU_EVENT_SIGNING_DOMAIN};
 use arkhe_safety_core::{NonceReplayGuard, WatchdogStage};
+pub use arkhe_safety_core::{SignedContainmentEventFrame, MCU_EVENT_SIGNING_DOMAIN};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 
 /// Maximum CAN FD payload length in bytes (ISO 11898-1:2015).
