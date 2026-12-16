@@ -2133,6 +2133,7 @@ name = "arkhe-openclaw"
 version = "0.1.0"
 dependencies = [
  "arkhe-ann-spec",
+ "arkhe-consensus-core",
  "arkhe-crypto",
  "arkhe-p2p-core",
  "arkhe-rsi-verifier",
