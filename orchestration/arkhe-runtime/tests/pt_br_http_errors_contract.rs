@@ -224,7 +224,7 @@ fn ap2_role_connector_returns_pt_br_errors() {
 
 #[test]
 fn dispatch_executor_unavailable_error_is_localized_in_pt_br() {
-    let msg = arkhe_l10n::translate(
+    let msg = arkhe_l10n::t_for(
         arkhe_l10n::Locale::PtBr,
         "http.error.DISPATCH_EXECUTOR_UNAVAILABLE",
     );
@@ -232,7 +232,7 @@ fn dispatch_executor_unavailable_error_is_localized_in_pt_br() {
         msg.contains("DualRollout") && msg.contains("fail-closed"),
         "mensagem pt-BR esperada com DualRollout e fail-closed, obtido: {msg}"
     );
-    let msg_en = arkhe_l10n::translate(
+    let msg_en = arkhe_l10n::t_for(
         arkhe_l10n::Locale::EnUs,
         "http.error.DISPATCH_EXECUTOR_UNAVAILABLE",
     );

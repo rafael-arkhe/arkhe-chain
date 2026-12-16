@@ -614,7 +614,10 @@ mod tests {
             "erro esperado mencionando DATABASE_URL, obtido: {err_missing_db}"
         );
 
-        std::env::set_var("DATABASE_URL", "postgres://arkhe:arkhe@127.0.0.1:5432/arkhe");
+        std::env::set_var(
+            "DATABASE_URL",
+            "postgres://arkhe:arkhe@127.0.0.1:5432/arkhe",
+        );
         let err_missing_embedder = select_store("keycloak", None)
             .err()
             .expect("keycloak mode must reject in-memory fallback when embedder is None");
@@ -628,6 +631,42 @@ mod tests {
             select_store("dev-header", None).is_ok(),
             "dev-header mode must still allow local in-memory dev corpus"
         );
+
+        match prev_db {
+            Some(v) => std::env::set_var("DATABASE_URL", v),
+            None => std::env::remove_var("DATABASE_URL"),
+        }
+        match prev_retriever {
+            Some(v) => std::env::set_var("ARKHE_RETRIEVER", v),
+            None => std::env::remove_var("ARKHE_RETRIEVER"),
+        }
+    }
+
+    #[test]
+    fn in_memory_store_unreachable_under_keycloak_startup() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev_db = std::env::var("DATABASE_URL").ok();
+        let prev_retriever = std::env::var("ARKHE_RETRIEVER").ok();
+        std::env::remove_var("ARKHE_RETRIEVER");
+
+        for db_value in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("postgres://arkhe:arkhe@127.0.0.1:5432/arkhe"),
+        ] {
+            match db_value {
+                Some(v) => std::env::set_var("DATABASE_URL", v),
+                None => std::env::remove_var("DATABASE_URL"),
+            }
+            let err = select_store("keycloak", None)
+                .err()
+                .expect("InMemoryStore must be unreachable when auth_mode == \"keycloak\"");
+            assert!(
+                err.contains("fail-closed") && err.contains("InMemoryStore"),
+                "mensagem pt-BR fail-closed esperada, obtido: {err}"
+            );
+        }
 
         match prev_db {
             Some(v) => std::env::set_var("DATABASE_URL", v),
