@@ -3,57 +3,11 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {IEd25519Verifier} from "@agievm/IEd25519Verifier.sol";
-import {IL2NormVerifier, IModelVersionPromoter, MetacognitiveGate} from "@agievm/MetacognitiveGate.sol";
+import {IModelVersionPromoter, MetacognitiveGate} from "@agievm/MetacognitiveGate.sol";
 import {MockChatModel} from "@agievm/MockChatModel.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
-
-contract MockL2NormVerifierAgiN1 is IL2NormVerifier {
-    function packScalar(int256 value) public pure returns (bytes memory) {
-        int256[] memory arr = new int256[](1);
-        arr[0] = value;
-        return abi.encode(arr);
-    }
-
-    function verifyL2Delta(
-        bytes32 modelHashBefore,
-        bytes32 modelHashAfter,
-        bytes calldata weightsBeforePacked,
-        bytes calldata weightsAfterPacked
-    ) external pure override returns (bool valid, uint256 recomputedDeltaNormFp) {
-        if (weightsBeforePacked.length == 0 || weightsAfterPacked.length == 0) {
-            return (false, 0);
-        }
-        if (keccak256(weightsBeforePacked) != modelHashBefore || keccak256(weightsAfterPacked) != modelHashAfter) {
-            return (false, 0);
-        }
-
-        int256[] memory wb = abi.decode(weightsBeforePacked, (int256[]));
-        int256[] memory wa = abi.decode(weightsAfterPacked, (int256[]));
-        if (wb.length == 0 || wb.length != wa.length) {
-            return (false, 0);
-        }
-
-        uint256 sumSq = 0;
-        for (uint256 i = 0; i < wb.length; i++) {
-            int256 diff = wa[i] - wb[i];
-            uint256 absDiff = diff >= 0 ? uint256(diff) : uint256(-diff);
-            sumSq += absDiff * absDiff;
-        }
-        return (true, _sqrt(sumSq));
-    }
-
-    function _sqrt(uint256 x) private pure returns (uint256) {
-        if (x == 0) return 0;
-        uint256 z = (x + 1) / 2;
-        uint256 y = x;
-        while (z < y) {
-            y = z;
-            z = (x / z + z) / 2;
-        }
-        return y;
-    }
-}
+import {MockL2NormVerifier} from "@agievm-test/MockL2NormVerifier.sol";
 
 contract MockEd25519AgiN1 is IEd25519Verifier {
     mapping(bytes32 => bytes32) private _validSignatures;
@@ -112,7 +66,7 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
     string private constant MODEL_V2 = "2.0.0";
 
     MockEd25519AgiN1 private verifier;
-    MockL2NormVerifierAgiN1 private l2Verifier;
+    MockL2NormVerifier private l2Verifier;
     ModelRegistry private modelRegistry;
     MetacognitiveGate private gate;
     MockChatModel private modelV1;
@@ -121,13 +75,13 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
     function setUp() public {
         vm.warp(1_765_600_000);
         verifier = new MockEd25519AgiN1();
-        l2Verifier = new MockL2NormVerifierAgiN1();
+        l2Verifier = new MockL2NormVerifier();
         weightsV0 = l2Verifier.packScalar(0);
         weightsV1 = l2Verifier.packScalar(1_000_000);
         weightsV2 = l2Verifier.packScalar(1_000_000);
-        initialHash = keccak256(weightsV0);
-        hashV1 = keccak256(weightsV1);
-        hashV2 = keccak256(weightsV2);
+        initialHash = l2Verifier.computeWeightsHash(weightsV0);
+        hashV1 = l2Verifier.computeWeightsHash(weightsV1);
+        hashV2 = l2Verifier.computeWeightsHash(weightsV2);
         modelRegistry = new ModelRegistry();
         modelV1 = new MockChatModel("n1-v1", bytes("reply-v1"), keccak256("salt-1"));
         modelV2 = new MockChatModel("n1-v2", bytes("reply-v2"), keccak256("salt-2"));
