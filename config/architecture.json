@@ -53,6 +53,7 @@
     "integration/arkhe-ollama",
     "integration/arkhe-bugbounty",
     "integration/arkhe-exec-adapter",
+    "integration/arkhe-ethercat-types",
     "integration/arkhe-ethercat-bus",
     "integration/arkhe-federation-proto",
     "integrations/arkhe-python-runtime/bridge",
@@ -369,6 +370,13 @@
       "path": "apps/arkhe-ask",
       "layer": "application",
       "status": "local-service",
+      "authority": false
+    },
+    {
+      "id": "arkhe-ethercat-types",
+      "path": "integration/arkhe-ethercat-types",
+      "layer": "integration",
+      "status": "active-contract",
       "authority": false
     },
     {

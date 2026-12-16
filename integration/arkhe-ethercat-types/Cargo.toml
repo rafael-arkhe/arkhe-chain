@@ -1,0 +1,21 @@
+[package]
+name = "arkhe-ethercat-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Contratos leves EtherCAT CiA 402 (33 DOF), preempção FSoE via arkhe-barrier, caixa postal sem bloqueio e protocolo IPC sem dependências de ethercrab ou tokio."
+
+[features]
+default = ["sim-test-only"]
+sim-test-only = []
+dev-sim = ["dep:ed25519-dalek"]
+
+[dependencies]
+arkhe-barrier = { path = "../../barrier/arkhe-barrier" }
+arkhe-safety-core = { path = "../../kernel/arkhe-safety-core" }
+arkhe-safety-mcu = { path = "../../firmware/arkhe-safety-mcu" }
+blake3.workspace = true
+ed25519-dalek = { workspace = true, optional = true }
+hex.workspace = true
+serde.workspace = true
+thiserror.workspace = true
