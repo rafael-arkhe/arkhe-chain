@@ -20,7 +20,7 @@ pub mod fixed_point;
 
 use alloc::vec;
 use alloc::vec::Vec;
-use alloy_primitives::{Address, FixedBytes};
+use alloy_primitives::{Address, FixedBytes, U256};
 use stylus_sdk::abi::Bytes;
 use stylus_sdk::prelude::*;
 
@@ -244,6 +244,47 @@ pub fn evaluate_stateless_transition(
     )
 }
 
+/// Verifica de forma pura e sem estado os compromissos `CompactHash32` e recomputa a norma L2
+/// em ponto fixo (`FIXED_SCALE = 1_000_000`) sobre vetores `i64` big-endian empacotados.
+///
+/// Falha fechado retornando `(false, U256::ZERO)` quando qualquer buffer está vazio, desalinhado
+/// a 8 bytes, tem comprimento divergente, falha na verificação de compromisso ou sofre overflow.
+pub fn evaluate_l2_delta(
+    model_hash_before: FixedBytes<32>,
+    model_hash_after: FixedBytes<32>,
+    weights_before_raw: &[u8],
+    weights_after_raw: &[u8],
+) -> (bool, U256) {
+    if weights_before_raw.is_empty()
+        || weights_after_raw.is_empty()
+        || !weights_before_raw.len().is_multiple_of(8)
+        || !weights_after_raw.len().is_multiple_of(8)
+        || weights_before_raw.len() != weights_after_raw.len()
+        || model_hash_before.is_zero()
+        || model_hash_after.is_zero()
+    {
+        return (false, U256::ZERO);
+    }
+
+    let Some(computed_before) = compute_weights_hash_fp_packed(weights_before_raw) else {
+        return (false, U256::ZERO);
+    };
+    let Some(computed_after) = compute_weights_hash_fp_packed(weights_after_raw) else {
+        return (false, U256::ZERO);
+    };
+    if computed_before != model_hash_before.0 || computed_after != model_hash_after.0 {
+        return (false, U256::ZERO);
+    }
+
+    let Some(recomputed_delta_fp) =
+        recompute_l2_delta_fp_packed(weights_before_raw, weights_after_raw)
+    else {
+        return (false, U256::ZERO);
+    };
+
+    (true, U256::from(recomputed_delta_fp))
+}
+
 #[public]
 impl StylusMetacognitiveGate {
     /// Interface compatível com `ISignatureVerifier.verify(...)` do `ActionGate.sol` para o esquema `ED25519`.
@@ -301,6 +342,22 @@ impl StylusMetacognitiveGate {
             &weights_after_packed.0,
             signer_pubkey,
             &signature.0,
+        )
+    }
+
+    /// Implementação stateless de produção de `IL2NormVerifier.verifyL2Delta` para `MetacognitiveGate.sol`.
+    pub fn verify_l2_delta(
+        &self,
+        model_hash_before: FixedBytes<32>,
+        model_hash_after: FixedBytes<32>,
+        weights_before_packed: Bytes,
+        weights_after_packed: Bytes,
+    ) -> (bool, U256) {
+        evaluate_l2_delta(
+            model_hash_before,
+            model_hash_after,
+            &weights_before_packed.0,
+            &weights_after_packed.0,
         )
     }
 }
