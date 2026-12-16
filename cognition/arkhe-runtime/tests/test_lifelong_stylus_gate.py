@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 import numpy as np
+from arkhe_runtime import stylus_gate as stylus_gate_module
 from arkhe_runtime.lifelong import LifelongProjector
 from arkhe_runtime.stylus_gate import (
-    SUBMIT_TRANSITION_SELECTOR,
+    DEFAULT_STYLUS_POLICY_FP,
+    VERIFY_SELECTOR,
+    VERIFY_TRANSITION_INVARIANTS_SELECTOR,
+    VERIFY_TRANSITION_INVARIANTS_SIGNATURE,
     StylusGateClient,
     StylusSubmissionResult,
     StylusTransitionPayload,
+    pack_i64_be,
     recompute_l2_delta_fp,
 )
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -24,6 +30,18 @@ STYLUS_CRATE_DIR = (
 
 
 def test_lifelong_projector_submits_signed_ewc_and_replay_transitions_to_stylus_abi():
+    # Garante que seletores stateful removidos não reaparecem em stylus_gate.py.
+    for removed_symbol in (
+        "SUBMIT_TRANSITION_SELECTOR",
+        "INITIALIZE_SELECTOR",
+        "GET_STATE_SELECTOR",
+        "GET_LEDGER_ENTRY_SELECTOR",
+        "encode_submit_transition_calldata",
+    ):
+        assert not hasattr(stylus_gate_module, removed_symbol)
+    assert VERIFY_SELECTOR == bytes.fromhex("c5f81822")
+    assert VERIFY_TRANSITION_INVARIANTS_SELECTOR == bytes.fromhex("246506f5")
+
     signing_key = Ed25519PrivateKey.from_private_bytes(bytes([0x42] * 32))
     captured: list[tuple[str, bytes, StylusTransitionPayload]] = []
 
@@ -31,7 +49,9 @@ def test_lifelong_projector_submits_signed_ewc_and_replay_transitions_to_stylus_
         contract_addr: str, calldata: bytes, payload: StylusTransitionPayload
     ) -> StylusSubmissionResult:
         captured.append((contract_addr, calldata, payload))
-        assert calldata[:4] == SUBMIT_TRANSITION_SELECTOR
+        assert calldata[:4] == VERIFY_TRANSITION_INVARIANTS_SELECTOR
+        assert calldata[:4] == bytes.fromhex("246506f5")
+        assert calldata[:4] != bytes.fromhex("bbf75c1b")
         # Verifica paridade de L2 em ponto fixo
         recomputed = recompute_l2_delta_fp(payload.weights_before, payload.weights_after)
         assert recomputed == payload.declared_delta_norm_fp
@@ -77,7 +97,9 @@ def test_lifelong_projector_submits_signed_ewc_and_replay_transitions_to_stylus_
         assert res["applied"] is True
         assert res["status"] == "AUTHORIZED_FOR_INTEGRATION"
         assert res["stylus_status_code"] == 0
-        assert res["stylus_calldata"].startswith("0x" + SUBMIT_TRANSITION_SELECTOR.hex())
+        assert res["stylus_calldata"].startswith(
+            "0x" + VERIFY_TRANSITION_INVARIANTS_SELECTOR.hex()
+        )
         assert res["stylus_tx_hash"] == "0x" + "ab" * 32
 
     assert len(captured) == len(samples)
@@ -94,6 +116,43 @@ def test_lifelong_projector_submits_signed_ewc_and_replay_transitions_to_stylus_
     )
     assert post_res["applied"] is True
     assert projector.last_stylus_payload is not None
+
+    # Validação cruzada byte-a-byte contra Foundry `cast` (se instalado).
+    cast_bin = shutil.which("cast") or os.path.expanduser("~/.local/bin/cast")
+    if os.path.isfile(cast_bin):
+        last_payload = projector.last_stylus_payload
+        encoded_calldata = last_payload.encode_calldata()
+        ids_arg = (
+            f"[0x{last_payload.proposal_id.hex()},"
+            f"0x{last_payload.model_id_after.hex()},"
+            f"0x{last_payload.model_hash_before.hex()}]"
+        )
+        metrics_arg = (
+            f"[{last_payload.declared_delta_norm_fp},"
+            f"{last_payload.budget_ratio_fp},"
+            f"{last_payload.forgetting_estimate_fp},"
+            f"{last_payload.nonce}]"
+        )
+        policy_arg = "[" + ",".join(str(v) for v in DEFAULT_STYLUS_POLICY_FP) + "]"
+        out = subprocess.check_output(
+            [
+                cast_bin,
+                "calldata",
+                VERIFY_TRANSITION_INVARIANTS_SIGNATURE,
+                ids_arg,
+                "0x" + last_payload.target_model_address.hex(),
+                "0x" + last_payload.target_scope.encode("utf-8").hex(),
+                metrics_arg,
+                policy_arg,
+                "0",
+                "0x" + pack_i64_be(last_payload.weights_before).hex(),
+                "0x" + pack_i64_be(last_payload.weights_after).hex(),
+                "0x" + last_payload.signer_pubkey.hex(),
+                "0x" + last_payload.signature.hex(),
+            ],
+            text=True,
+        ).strip()
+        assert out.lower() == ("0x" + encoded_calldata.hex()).lower()
 
     # Validação cruzada real contra o motor de ponto fixo Rust do crate Stylus
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tmp:
