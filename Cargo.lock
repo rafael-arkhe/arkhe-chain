@@ -2441,7 +2441,7 @@ dependencies = [
 [[package]]
 name = "arkhe-pqc-core"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=934f8e423171fa5f884268a0bfdeed3be430bcae#934f8e423171fa5f884268a0bfdeed3be430bcae"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb#598d2d0e07026c1dd8366a9ded7a108b904367fb"
 dependencies = [
  "fips204",
 ]
@@ -3096,7 +3096,7 @@ dependencies = [
 [[package]]
 name = "arkhe-verify-primitives"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=934f8e423171fa5f884268a0bfdeed3be430bcae#934f8e423171fa5f884268a0bfdeed3be430bcae"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb#598d2d0e07026c1dd8366a9ded7a108b904367fb"
 dependencies = [
  "arkhe-pqc-core",
  "blake3",
