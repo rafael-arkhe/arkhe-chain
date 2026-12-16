@@ -599,6 +599,7 @@ impl std::fmt::Debug for BarrierSupervisor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BarrierSupervisor")
             .field("has_active_grant", &self.active_grant.is_some())
+            .field("watchdog_stage", &self.watchdog_stage)
             .field("sto_confirmed", &self.fsoe_bridge.is_sto_confirmed())
             .field(
                 "quick_stop_confirmed",

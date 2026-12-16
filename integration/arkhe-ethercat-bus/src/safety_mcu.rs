@@ -416,6 +416,7 @@ mod tests {
         let gov_key = SigningKey::from_bytes(&[0x52; 32]);
         let master = EtherCatMaster::new(InMemoryRedundantRing::new());
         let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
+        bridge.mcu_mut().physical_key_reset_estop();
 
         let intent_digest = [0x99; 32];
         let token = ProceedToken::sign(&gov_key, intent_digest, [0x77; 32], 1, 0, 10_000);
