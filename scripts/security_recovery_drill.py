@@ -5,7 +5,7 @@ import json
 import secrets
 import sqlite3
 import tempfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 
@@ -34,7 +34,7 @@ def main():
         for connection in [source, backup, restored]:
             connection.close()
         report = {
-            "at": datetime.now(timezone.utc).isoformat(),
+            "at": datetime.now(UTC).isoformat(),
             "scope": "synthetic-only; not production backup or credential rotation",
             "sqliteBackupRestore": "PASS",
             "integrityCheck": "PASS",

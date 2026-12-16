@@ -11,7 +11,7 @@ Executa verificações reais contra o código em HEAD (sem confiar em snapshots 
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import json
 import math
 import os
@@ -681,7 +681,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     branch = args.branch or _detect_git_branch()
-    timestamp = args.timestamp or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    timestamp = args.timestamp or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
 

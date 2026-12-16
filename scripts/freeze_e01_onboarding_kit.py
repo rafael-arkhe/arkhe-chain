@@ -84,7 +84,7 @@ assert json.loads(launcher.stdout)["status"] == "PASS"
 checks.append(
     dict(label="participant CMD launcher", exit_code=0, result=json.loads(launcher.stdout))
 )
-stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
+stamp = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H%M%SZ")
 out = root / "docs/evidence" / (stamp + "-e01-onboarding-kit")
 out.mkdir()
 cohort = {
