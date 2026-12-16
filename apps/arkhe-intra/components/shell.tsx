@@ -290,24 +290,18 @@ export function Shell({ children }: { children: React.ReactNode }) {
                   </Dialog.Close>
                 </div>
                 <nav aria-label="Navegação principal">
-                  {sections
-                    .map(section => ({
-                      ...section,
-                      visibleLinks: section.links.filter(
-                        ([, , , ownerOnly]) => !ownerOnly || user.data?.role === 'owner',
-                      ),
-                    }))
-                    .filter(section => section.visibleLinks.length > 0)
-                    .map(section => (
+                  {sections.map(section => {
+                    const visibleLinks = section.links.filter(
+                      ([, , , ownerOnly]) => !ownerOnly || user.data?.role === 'owner',
+                    );
+                    if (visibleLinks.length === 0) return null;
+                    return (
                       <div className="nav-group" key={section.label}>
                         <p className="nav-section">{section.label}</p>
                         <div className="nav-links">
-                          {section.visibleLinks.map(([href, label, Icon]) => {
+                          {visibleLinks.map(([href, label, Icon]) => {
                             const active =
-                              href === '/'
-                                ? pathname === '/'
-                                : pathname.startsWith(href) ||
-                                  (href === '/desenvolvimento' && pathname.startsWith('/bancada'));
+                              href === '/' ? pathname === '/' : pathname.startsWith(href);
                             return (
                               <Link
                                 key={href}
@@ -324,7 +318,8 @@ export function Shell({ children }: { children: React.ReactNode }) {
                           })}
                         </div>
                       </div>
-                    ))}
+                    );
+                  })}
                 </nav>
                 <div className="sidebar-note">
                   <ShieldCheck size={25} />
@@ -341,24 +336,17 @@ export function Shell({ children }: { children: React.ReactNode }) {
           <aside id="primary-sidebar" className="sidebar" data-open={menuOpen}>
             <p className="eyebrow">ESPAÇO DE TRABALHO FIDUCIÁRIO</p>
             <nav aria-label="Navegação principal">
-              {sections
-                .map(section => ({
-                  ...section,
-                  visibleLinks: section.links.filter(
-                    ([, , , ownerOnly]) => !ownerOnly || user.data?.role === 'owner',
-                  ),
-                }))
-                .filter(section => section.visibleLinks.length > 0)
-                .map(section => (
+              {sections.map(section => {
+                const visibleLinks = section.links.filter(
+                  ([, , , ownerOnly]) => !ownerOnly || user.data?.role === 'owner',
+                );
+                if (visibleLinks.length === 0) return null;
+                return (
                   <div className="nav-group" key={section.label}>
                     <p className="nav-section">{section.label}</p>
                     <div className="nav-links">
-                      {section.visibleLinks.map(([href, label, Icon]) => {
-                        const active =
-                          href === '/'
-                            ? pathname === '/'
-                            : pathname.startsWith(href) ||
-                              (href === '/desenvolvimento' && pathname.startsWith('/bancada'));
+                      {visibleLinks.map(([href, label, Icon]) => {
+                        const active = href === '/' ? pathname === '/' : pathname.startsWith(href);
                         return (
                           <Link
                             key={href}
@@ -375,7 +363,8 @@ export function Shell({ children }: { children: React.ReactNode }) {
                       })}
                     </div>
                   </div>
-                ))}
+                );
+              })}
             </nav>
             <div className="sidebar-note">
               <ShieldCheck size={25} />

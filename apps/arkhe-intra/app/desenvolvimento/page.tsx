@@ -1,9 +1,8 @@
 'use client';
-import Link from 'next/link';
 import { Suspense, useEffect, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Download, Layers, Search, X } from 'lucide-react';
+import { Download, Search, StopCircle, X } from 'lucide-react';
 import { api, signLocally, signHexLocally } from '@/lib/client';
 import {
   developmentStateLabels as labels,
@@ -13,6 +12,13 @@ import {
   type User,
 } from '@/lib/types';
 import { PageTitle, Notice, LoadingCards, Digest, LiveStatus } from '@/components/ui';
+import { BenchResult, boundaryTone } from '@/components/bench-result';
+import {
+  implementedLayers,
+  resolveImplementedLayerId,
+  runScreen,
+  unimplementedLayers,
+} from '@/lib/bench.mjs';
 
 type NativeChallenge = {
   signing_payload_hex: string;
@@ -27,11 +33,21 @@ const boundaryLabel: Record<string, string> = {
   'implemented-baseline': 'Baseline existente · evolução pendente',
 };
 
-function DevelopmentContent() {
+function buildDevelopmentUrl(runId: string, layerId: string): string {
+  const params = new URLSearchParams();
+  if (runId) params.set('run', runId);
+  if (layerId) params.set('layer', layerId);
+  const query = params.toString();
+  return query ? `/desenvolvimento?${query}` : '/desenvolvimento';
+}
+
+function DevelopmentWorkbench() {
   const client = useQueryClient();
   const router = useRouter();
   const searchParams = useSearchParams();
-  const requestedRunId = searchParams.get('run') || '';
+  const urlRun = searchParams.get('run') || '';
+  const urlLayer = searchParams.get('layer') || '';
+
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const owner = user.data?.role === 'owner';
   const overview = useQuery({
@@ -43,37 +59,57 @@ function DevelopmentContent() {
 
   const [moduleId, setModule] = useState('arkhe-agent');
   const [objective, setObjective] = useState('');
-  const [selected, setSelected] = useState(requestedRunId);
+  const [selected, setSelected] = useState(urlRun);
+  const [activeLayer, setActiveLayer] = useState(() => resolveImplementedLayerId(urlLayer));
   const [error, setError] = useState('');
-
-  useEffect(() => {
-    if (requestedRunId) {
-      setSelected(requestedRunId);
-    }
-  }, [requestedRunId]);
-
-  function selectRun(runId: string) {
-    setSelected(runId);
-    if (runId) {
-      router.replace(`/desenvolvimento?run=${encodeURIComponent(runId)}`, { scroll: false });
-    }
-  }
   const [busy, setBusy] = useState(false);
   const [governancePem, setGovernancePem] = useState('');
   const [reviewerPem, setReviewerPem] = useState('');
   const [catalogFilter, setCatalogFilter] = useState('');
-  const [boundaryFilter, setBoundaryFilter] = useState<'all' | 'reference' | 'implemented-baseline' | 'skeleton'>('all');
+  const [boundaryFilter, setBoundaryFilter] = useState<
+    'all' | 'reference' | 'implemented-baseline' | 'skeleton'
+  >('all');
+
+  useEffect(() => {
+    if (urlRun && urlRun !== selected) {
+      setSelected(urlRun);
+    }
+  }, [urlRun, selected]);
+
+  useEffect(() => {
+    if (urlLayer) {
+      setActiveLayer(resolveImplementedLayerId(urlLayer));
+    }
+  }, [urlLayer]);
+
+  const runs = overview.data?.runs ?? [];
+  const effectiveSelected =
+    selected || (runs.length > 0 ? runs[0].id : '');
+
+  function selectRun(runId: string) {
+    setSelected(runId);
+    setGovernancePem('');
+    setReviewerPem('');
+    setNativeChallenge(null);
+    router.replace(buildDevelopmentUrl(runId, urlLayer ? activeLayer : ''), { scroll: false });
+  }
+
+  function selectLayer(layerId: string) {
+    const resolved = resolveImplementedLayerId(layerId);
+    setActiveLayer(resolved);
+    router.replace(buildDevelopmentUrl(effectiveSelected, resolved), { scroll: false });
+  }
 
   const detail = useQuery({
-    queryKey: ['development-run', selected],
-    queryFn: () => api<Run>('development/runs/' + selected),
-    enabled: owner && Boolean(selected),
+    queryKey: ['development-run', effectiveSelected],
+    queryFn: () => api<Run>('development/runs/' + effectiveSelected),
+    enabled: owner && Boolean(effectiveSelected),
     refetchInterval: 5000,
   });
   const preview = useQuery({
-    queryKey: ['native-preview', selected],
-    queryFn: () => api<Preview>('development/runs/' + selected + '/preview'),
-    enabled: owner && Boolean(selected),
+    queryKey: ['native-preview', effectiveSelected],
+    queryFn: () => api<Preview>('development/runs/' + effectiveSelected + '/preview'),
+    enabled: owner && Boolean(effectiveSelected),
     refetchInterval: 5000,
   });
   const [nativeChallenge, setNativeChallenge] = useState<NativeChallenge | null>(null);
@@ -89,6 +125,11 @@ function DevelopmentContent() {
         .toLocaleLowerCase('pt-BR')
         .includes(catalogFilter.toLocaleLowerCase('pt-BR')),
   );
+
+  const selectedSummary = runs.find(row => row.id === effectiveSelected) ?? null;
+  const activeRun = detail.data ?? selectedSummary;
+  const benchContext = activeRun ? { run: activeRun, preview: preview.data ?? null } : null;
+  const selectedLayerView = runScreen(activeLayer, benchContext);
 
   async function operation(task: () => Promise<void>) {
     setBusy(true);
@@ -121,13 +162,15 @@ function DevelopmentContent() {
   }
 
   const trimmedLength = objective.trim().length;
+  const unimplementedNames = unimplementedLayers.map(layer => layer.title).join(', ');
 
   return (
     <>
       <PageTitle eyebrow="EVOLUÇÃO VERIFICÁVEL" title="Bancada de desenvolvimento" />
       <p className="page-description">
         Arkhe gera uma proposta para um módulo e executa testes sem rede em uma sandbox. A
-        governança revisa a evidência e assina a exportação para incorporação.
+        governança revisa a evidência, inspeciona as camadas ativas e assina a exportação para
+        incorporação no mesmo espaço.
       </p>
       <Notice>
         Capacidade AGI ainda não demonstrada. Testes aprovados comprovam somente os casos
@@ -222,24 +265,19 @@ function DevelopmentContent() {
 
             <section className="panel development-panel">
               <h2>Execuções e evidências</h2>
-              {!overview.data?.runs.length ? (
+              {!runs.length ? (
                 <p>
                   Nenhuma execução registrada. Comece por uma melhoria pequena com teste
                   reproduzível.
                 </p>
               ) : (
-                overview.data.runs.map(run => (
+                runs.map(run => (
                   <button
                     type="button"
                     key={run.id}
                     className="development-run"
-                    aria-pressed={selected === run.id}
-                    onClick={() => {
-                      selectRun(run.id);
-                      setGovernancePem('');
-                      setReviewerPem('');
-                      setNativeChallenge(null);
-                    }}
+                    aria-pressed={effectiveSelected === run.id}
+                    onClick={() => selectRun(run.id)}
                   >
                     <div className="development-run-head">
                       <strong>{run.moduleId}</strong>
@@ -257,10 +295,10 @@ function DevelopmentContent() {
           <LiveStatus
             visuallyHidden
             message={
-              detail.data
-                ? `${detail.data.moduleId} · ${labels[detail.data.state] || detail.data.state}. ${
-                    detail.data.proposal?.summary ||
-                    detail.data.failure ||
+              activeRun
+                ? `${activeRun.moduleId} · ${labels[activeRun.state] || activeRun.state}. ${
+                    activeRun.proposal?.summary ||
+                    activeRun.failure ||
                     'Aguardando resultado do trabalhador local.'
                   }`
                 : ''
@@ -269,7 +307,7 @@ function DevelopmentContent() {
           <LiveStatus
             visuallyHidden
             message={
-              selected && !preview.error
+              effectiveSelected && !preview.error
                 ? `Preview nativo protegido: ${preview.data?.state || 'Consultando'} · tentativas: ${
                     preview.data?.attempts || 0
                   }${
@@ -281,120 +319,220 @@ function DevelopmentContent() {
             }
           />
 
-          {detail.data && (
-            <section className="panel development-panel">
-              <h2>
-                {detail.data.moduleId} · {labels[detail.data.state] || detail.data.state}
-              </h2>
-              <p>
-                {detail.data.proposal?.summary ||
-                  detail.data.failure ||
-                  'Aguardando resultado do trabalhador local.'}
-              </p>
-              {detail.data.proposal?.files.map(file => (
-                <details key={file.path}>
-                  <summary>{file.path}</summary>
-                  <pre>{file.content}</pre>
-                </details>
-              ))}
-              <details>
-                <summary>Saída dos testes</summary>
-                <pre>{detail.data.log || 'Nenhuma saída de teste disponível.'}</pre>
-              </details>
-              <div className="development-digests">
-                <div>
-                  <small>Proposta SHA256</small>
-                  {detail.data.proposalDigest ? (
-                    <Digest value={detail.data.proposalDigest} />
-                  ) : (
-                    <span>pendente</span>
-                  )}
-                </div>
-                <div>
-                  <small>Evidência SHA256</small>
-                  {detail.data.evidenceDigest ? (
-                    <Digest value={detail.data.evidenceDigest} />
-                  ) : (
-                    <span>pendente</span>
-                  )}
-                </div>
+          <section
+            className="panel development-panel"
+            aria-label="Inspeção da execução e camadas ativas"
+          >
+            <div className="development-workbench-grid">
+              <div className="development-proposal-col">
+                {activeRun ? (
+                  <>
+                    <div className="development-proposal-head">
+                      <h2>
+                        {activeRun.moduleId} · {labels[activeRun.state] || activeRun.state}
+                      </h2>
+                      <code className="development-run-id">ID: {activeRun.id}</code>
+                    </div>
+                    <p>
+                      {activeRun.proposal?.summary ||
+                        activeRun.failure ||
+                        activeRun.objective ||
+                        'Aguardando resultado do trabalhador local.'}
+                    </p>
+                    <div className="development-digests">
+                      <div>
+                        <small>Proposta SHA256</small>
+                        {activeRun.proposalDigest ? (
+                          <Digest value={activeRun.proposalDigest} />
+                        ) : (
+                          <span>pendente</span>
+                        )}
+                      </div>
+                      <div>
+                        <small>Evidência SHA256</small>
+                        {activeRun.evidenceDigest ? (
+                          <Digest value={activeRun.evidenceDigest} />
+                        ) : (
+                          <span>pendente</span>
+                        )}
+                      </div>
+                    </div>
+                    {activeRun.proposal?.files.map(file => (
+                      <details key={file.path}>
+                        <summary>{file.path}</summary>
+                        <pre>{file.content}</pre>
+                      </details>
+                    ))}
+                    <details>
+                      <summary>Saída dos testes</summary>
+                      <pre>{activeRun.log || 'Nenhuma saída de teste disponível.'}</pre>
+                    </details>
+                    {activeRun.state === 'passed' && (
+                      <div className="development-signing-box">
+                        <label htmlFor="development-key">
+                          Chave privada de governança (uso local)
+                        </label>
+                        <input
+                          key={effectiveSelected}
+                          id="development-key"
+                          type="file"
+                          accept=".pem"
+                          onChange={event => {
+                            const file = event.target.files?.[0];
+                            if (file && file.size <= 2048) void file.text().then(setGovernancePem);
+                            else {
+                              setGovernancePem('');
+                              setError('Selecione uma chave PEM de até 2 KiB.');
+                            }
+                          }}
+                        />
+                        <button
+                          className="button"
+                          type="button"
+                          disabled={busy || !governancePem}
+                          onClick={() =>
+                            void operation(async () => {
+                              const challenge = await api<{ statement: string }>(
+                                'development/runs/' + effectiveSelected + '/challenge',
+                              );
+                              await api('development/runs/' + effectiveSelected + '/approve', {
+                                signature: await signLocally(governancePem, challenge.statement),
+                              });
+                              setGovernancePem('');
+                            })
+                          }
+                        >
+                          Assinar aprovação de exportação
+                        </button>
+                      </div>
+                    )}
+                    <div className="development-actions-row">
+                      {['generating', 'testing'].includes(activeRun.state) && (
+                        <button
+                          className="button secondary bench-halt-button"
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            void operation(async () => {
+                              await api('development/runs/' + effectiveSelected + '/halt', {});
+                            })
+                          }
+                        >
+                          <StopCircle size={15} aria-hidden="true" />
+                          Interromper execução
+                        </button>
+                      )}
+                      {['passed', 'failed'].includes(activeRun.state) && (
+                        <button
+                          className="button secondary"
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            void operation(async () => {
+                              await api('development/runs/' + effectiveSelected + '/reject', {});
+                            })
+                          }
+                        >
+                          Rejeitar proposta
+                        </button>
+                      )}
+                      <a
+                        className="button secondary"
+                        href={'/api/development/runs/' + effectiveSelected}
+                        download={'arkhe-development-' + effectiveSelected + '.json'}
+                      >
+                        <Download size={15} aria-hidden="true" />
+                        Exportar evidências
+                      </a>
+                    </div>
+                  </>
+                ) : (
+                  <div className="development-empty-run">
+                    <h2>Nenhuma execução selecionada</h2>
+                    <p>
+                      Selecione uma execução em <strong>Execuções e evidências</strong> ou envie uma
+                      nova proposta para inspecionar diffs, hashes SHA-256, controles de assinatura e
+                      as oito camadas ativas.
+                    </p>
+                  </div>
+                )}
               </div>
-              <a
-                className="button secondary"
-                href={'/api/development/runs/' + selected}
-                download={'arkhe-development-' + selected + '.json'}
-              >
-                <Download size={15} />
-                Exportar evidências
-              </a>
-              <Link
-                className="button secondary"
-                href={`/bancada?run=${encodeURIComponent(selected)}`}
-              >
-                <Layers size={15} aria-hidden="true" />
-                Inspecionar camadas
-              </Link>
-              {detail.data.state === 'passed' && (
-                <div>
-                  <label htmlFor="development-key">
-                    Chave privada de governança (uso local)
-                  </label>
-                  <input
-                    key={selected}
-                    id="development-key"
-                    type="file"
-                    accept=".pem"
-                    onChange={event => {
-                      const file = event.target.files?.[0];
-                      if (file && file.size <= 2048) void file.text().then(setGovernancePem);
-                      else {
-                        setGovernancePem('');
-                        setError('Selecione uma chave PEM de até 2 KiB.');
-                      }
-                    }}
-                  />
-                  <button
-                    className="button"
-                    type="button"
-                    disabled={busy || !governancePem}
-                    onClick={() =>
-                      void operation(async () => {
-                        const challenge = await api<{ statement: string }>(
-                          'development/runs/' + selected + '/challenge',
-                        );
-                        await api('development/runs/' + selected + '/approve', {
-                          signature: await signLocally(governancePem, challenge.statement),
-                        });
-                        setGovernancePem('');
-                      })
-                    }
-                  >
-                    Assinar aprovação de exportação
-                  </button>
-                </div>
-              )}
-              {['passed', 'failed'].includes(detail.data.state) && (
-                <button
-                  className="button secondary"
-                  type="button"
-                  disabled={busy}
-                  onClick={() =>
-                    void operation(async () => {
-                      await api('development/runs/' + selected + '/reject', {});
-                    })
-                  }
-                >
-                  Rejeitar proposta
-                </button>
-              )}
-            </section>
-          )}
 
-          <div className={selected ? 'panel development-panel' : undefined}>
-            {selected ? <h2>Preview nativo protegido</h2> : null}
-            {selected && preview.error ? <Notice error>{preview.error.message}</Notice> : null}
+              <div className="development-inspector-col" aria-label="Camadas ativas">
+                <div className="development-inspector-head">
+                  <h3>Camadas ativas ({implementedLayers.length})</h3>
+                  <span className="pill">{activeRun ? 'Sincronizado' : 'Sem execução'}</span>
+                </div>
+                <div className="development-layer-list" role="group" aria-label="Camadas ativas">
+                  {implementedLayers.map((layer, index) => {
+                    const line = runScreen(layer.id, benchContext)?.line ?? layer.line;
+                    const tone = boundaryTone(line);
+                    return (
+                      <button
+                        key={layer.id}
+                        type="button"
+                        className="development-layer-row"
+                        aria-pressed={activeLayer === layer.id}
+                        onClick={() => selectLayer(layer.id)}
+                      >
+                        <span className="development-layer-name">
+                          {index + 1}. {layer.title}
+                        </span>
+                        <span className="bench-status" data-tone={tone}>
+                          {line}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {selectedLayerView ? (
+                  <div className="development-layer-detail" aria-label={`Limite: ${selectedLayerView.title}`}>
+                    <div className="bench-layer-status">
+                      <strong>Limite: {selectedLayerView.title}</strong>
+                      <span
+                        className="bench-status"
+                        data-tone={boundaryTone(selectedLayerView.line)}
+                        role="status"
+                      >
+                        {selectedLayerView.line}
+                      </span>
+                    </div>
+                    <BenchResult id={selectedLayerView.id} context={benchContext} />
+                  </div>
+                ) : null}
+
+                <details className="development-unimplemented-disclosure">
+                  <summary>
+                    Limites não implementados ({unimplementedLayers.length}) · {unimplementedNames}
+                  </summary>
+                  <p className="development-unimplemented-note">
+                    Camadas reservadas sem backend ativo neste ambiente local. Exibidas somente para
+                    leitura.
+                  </p>
+                  <ul className="development-unimplemented-list">
+                    {unimplementedLayers.map(layer => (
+                      <li key={layer.id} className="development-unimplemented-item">
+                        <div className="development-unimplemented-head">
+                          <strong>{layer.title}</strong>
+                          <span className="bench-status" data-tone="unavailable">
+                            Não implementado · {layer.line}
+                          </span>
+                        </div>
+                        <p>{layer.summary}</p>
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              </div>
+            </div>
+          </section>
+
+          <div className={effectiveSelected ? 'panel development-panel' : undefined}>
+            {effectiveSelected ? <h2>Preview nativo protegido</h2> : null}
+            {effectiveSelected && preview.error ? <Notice error>{preview.error.message}</Notice> : null}
             <div>
-              {selected && !preview.error ? (
+              {effectiveSelected && !preview.error ? (
                 <>
                   <p>
                     Estado: {preview.data?.state || 'Consultando'} · tentativas:{' '}
@@ -408,86 +546,86 @@ function DevelopmentContent() {
                 </>
               ) : null}
             </div>
-            {selected && !preview.error ? (
+            {effectiveSelected && !preview.error ? (
               <>
-                  {preview.data?.result?.reason && <Notice>{preview.data.result.reason}</Notice>}
-                  {!preview.data?.configured ? (
-                    <p>Configure o supervisor e suas identidades para preparar um preview nativo.</p>
-                  ) : (
-                    preview.data.requestAvailable && (
-                      <button
-                        className="button secondary"
-                        type="button"
-                        disabled={busy}
-                        onClick={() =>
-                          void operation(async () =>
-                            setNativeChallenge(
-                              await api<NativeChallenge>(
-                                'development/runs/' + selected + '/preview-challenge',
-                              ),
+                {preview.data?.result?.reason && <Notice>{preview.data.result.reason}</Notice>}
+                {!preview.data?.configured ? (
+                  <p>Configure o supervisor e suas identidades para preparar um preview nativo.</p>
+                ) : (
+                  preview.data.requestAvailable && (
+                    <button
+                      className="button secondary"
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        void operation(async () =>
+                          setNativeChallenge(
+                            await api<NativeChallenge>(
+                              'development/runs/' + effectiveSelected + '/preview-challenge',
                             ),
-                          )
-                        }
-                      >
-                        Revisar pedido nativo
-                      </button>
-                    )
-                  )}
-                  {nativeChallenge && (
-                    <>
-                      <p>
-                        Módulo: {nativeChallenge.spec.module}
-                        <br />
-                        Imagem: {nativeChallenge.spec.image}
-                        <br />
-                        Artefato:{' '}
-                        {nativeChallenge.spec.artifact_digest
-                          .map(b => b.toString(16).padStart(2, '0'))
-                          .join('')}
-                        <br />
-                        Validade: {new Date(nativeChallenge.expires_at * 1000).toLocaleString()}
-                      </p>
-                      <label htmlFor="native-preview-key">
-                        Chave do revisor (assinatura no navegador)
-                      </label>
-                      <input
-                        id="native-preview-key"
-                        type="file"
-                        accept=".pem"
-                        onChange={event => {
-                          const file = event.target.files?.[0];
-                          if (file && file.size <= 2048) void file.text().then(setReviewerPem);
-                          else setReviewerPem('');
-                        }}
-                      />
-                      <button
-                        className="button"
-                        type="button"
-                        disabled={busy || !reviewerPem}
-                        onClick={() =>
-                          void operation(async () => {
-                            await api('development/runs/' + selected + '/preview-approve', {
-                              signature: await signHexLocally(
-                                reviewerPem,
-                                nativeChallenge.signing_payload_hex,
-                              ),
-                            });
-                            setReviewerPem('');
-                            setNativeChallenge(null);
-                          })
-                        }
-                      >
-                        Assinar e enfileirar preview
-                      </button>
-                    </>
-                  )}
-                  <p>
-                    A execução exige qualificação assinada do runtime. Resultado incerto exige
-                    reconciliação e não é repetido automaticamente.
-                  </p>
-                </>
-              ) : null}
-            </div>
+                          ),
+                        )
+                      }
+                    >
+                      Revisar pedido nativo
+                    </button>
+                  )
+                )}
+                {nativeChallenge && (
+                  <>
+                    <p>
+                      Módulo: {nativeChallenge.spec.module}
+                      <br />
+                      Imagem: {nativeChallenge.spec.image}
+                      <br />
+                      Artefato:{' '}
+                      {nativeChallenge.spec.artifact_digest
+                        .map(b => b.toString(16).padStart(2, '0'))
+                        .join('')}
+                      <br />
+                      Validade: {new Date(nativeChallenge.expires_at * 1000).toLocaleString()}
+                    </p>
+                    <label htmlFor="native-preview-key">
+                      Chave do revisor (assinatura no navegador)
+                    </label>
+                    <input
+                      id="native-preview-key"
+                      type="file"
+                      accept=".pem"
+                      onChange={event => {
+                        const file = event.target.files?.[0];
+                        if (file && file.size <= 2048) void file.text().then(setReviewerPem);
+                        else setReviewerPem('');
+                      }}
+                    />
+                    <button
+                      className="button"
+                      type="button"
+                      disabled={busy || !reviewerPem}
+                      onClick={() =>
+                        void operation(async () => {
+                          await api('development/runs/' + effectiveSelected + '/preview-approve', {
+                            signature: await signHexLocally(
+                              reviewerPem,
+                              nativeChallenge.signing_payload_hex,
+                            ),
+                          });
+                          setReviewerPem('');
+                          setNativeChallenge(null);
+                        })
+                      }
+                    >
+                      Assinar e enfileirar preview
+                    </button>
+                  </>
+                )}
+                <p>
+                  A execução exige qualificação assinada do runtime. Resultado incerto exige
+                  reconciliação e não é repetido automaticamente.
+                </p>
+              </>
+            ) : null}
+          </div>
 
           <section className="panel development-panel">
             <div className="catalog-toolbar">
@@ -515,8 +653,8 @@ function DevelopmentContent() {
                 ))}
               </div>
             </div>
-            <label className="filter catalog-search">
-              <Search size={17} />
+            <div className="filter catalog-search">
+              <Search size={17} aria-hidden="true" />
               <input
                 aria-label="Filtrar catálogo de módulos"
                 placeholder="Filtrar por crate, caminho ou critério…"
@@ -530,10 +668,10 @@ function DevelopmentContent() {
                   aria-label="Limpar filtro de módulos"
                   onClick={() => setCatalogFilter('')}
                 >
-                  <X size={15} />
+                  <X size={15} aria-hidden="true" />
                 </button>
               ) : null}
-            </label>
+            </div>
             <div className="development-catalog">
               {filteredCatalog.map(row => (
                 <article key={row.id} data-boundary={row.boundary}>
@@ -558,7 +696,7 @@ function DevelopmentContent() {
 export default function Development() {
   return (
     <Suspense fallback={<LoadingCards />}>
-      <DevelopmentContent />
+      <DevelopmentWorkbench />
     </Suspense>
   );
 }

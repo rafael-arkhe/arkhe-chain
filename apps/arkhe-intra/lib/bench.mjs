@@ -22,26 +22,22 @@ export const limits = [
 export const layers = [
   { id: 'client', title: 'Cliente', line: 'Sem snapshot · não assina', body: 'O pin unpinned não traz pesos. O cliente não assina, não escreve evidência e não solta efeito.' },
   { id: 'policy', title: 'Política', line: 'Deny · perfil de desenvolvimento', body: 'A política de desenvolvimento recusa a transição protegida. O modelo não altera este veredito.' },
-  { id: 'gate', title: 'Gate', line: '', body: '' },
+  { id: 'gate', title: 'Gate', line: 'Reject · regra em falta', body: 'O gate rejeita enquanto a razão não for RuleAllowed.' },
   { id: 'preempt', title: 'Preempção', line: 'NotImplemented', body: 'preempt devolve NotImplemented. Nenhum processo recebe sinal.' },
-  { id: 'receipt', title: 'Recibo', line: 'Por emitir', body: 'O recibo aparece depois do commit da evidência. Este ecrã não emite o recibo e não lança processo.' },
+  { id: 'receipt', title: 'Recibo', line: 'Por emitir', body: 'O recibo aparece depois do commit da evidência. Esta tela não emite o recibo e não lança processo.' },
   { id: 'effect', title: 'Efeito', line: 'Held · Unmediated', body: 'Todos os canais devolvem Held, motivo Unmediated. A barreira não está ligada.' },
   { id: 'resume', title: 'Retoma', line: 'Unavailable · NotImplemented', body: 'Atomic e journal não retomam. Retoma não é evidência nem consenso.' },
-  { id: 'formal', title: 'Formal', line: 'TLC por correr', body: 'admit, resume e decide estão escritos. O TLC não correu e nenhum teorema foi aceite.' },
+  { id: 'formal', title: 'Formal', line: 'TLC por correr', body: 'admit, resume e decide estão escritos. O TLC não correu e nenhum teorema foi aceito.' },
   { id: 'eval', title: 'Avaliação', line: 'not scored', body: 'A tarefa none não está congelada e human_hours é nulo. O verificador recusa pontuar.' },
   { id: 'preview', title: 'Preview', line: 'Qualificação em falta', body: 'O Podman só corre com qualificação assinada. Este caminho não solta o efeito.' },
 ];
 
-/** @param {boolean} stopped */
-export function gateLine(stopped) {
-  return stopped ? 'Reject · paragem de emergência' : 'Reject · regra em falta';
+export function gateLine() {
+  return 'Reject · regra em falta';
 }
 
-/** @param {boolean} stopped */
-export function gateBody(stopped) {
-  return stopped
-    ? 'O bool de paragem está ligado. A próxima decisão rejeita. Nenhum processo recebe sinal.'
-    : 'O gate rejeita enquanto a razão não for RuleAllowed.';
+export function gateBody() {
+  return 'O gate rejeita enquanto a razão não for RuleAllowed.';
 }
 
 /** @param {string} text */
@@ -51,59 +47,85 @@ export function proposalError(text) {
   return '';
 }
 
-/** @param {Pane} pane @param {boolean} stopped */
-export function layerLine(pane, stopped) {
-  if (pane === 'gate') return gateLine(stopped);
+/** @param {Pane} pane */
+export function layerLine(pane) {
+  if (pane === 'gate') return gateLine();
   return layers.find(layer => layer.id === pane)?.line ?? '';
 }
 
-/** @param {Pane} pane @param {boolean} stopped */
-export function layerBody(pane, stopped) {
-  if (pane === 'gate') return gateBody(stopped);
+/** @param {Pane} pane */
+export function layerBody(pane) {
+  if (pane === 'gate') return gateBody();
   return layers.find(layer => layer.id === pane)?.body ?? '';
 }
 
-/** @param {Pane} pane @param {boolean} stopped */
-export function paneBody(pane, stopped) {
-  return layerBody(pane, stopped);
+/** @param {Pane} pane */
+export function paneBody(pane) {
+  return layerBody(pane);
 }
 
 export const groups = [
   { id: 'proposta', title: 'Proposta', ids: ['intent', 'client'] },
   { id: 'decisao', title: 'Decisão', ids: ['policy', 'gate'] },
-  { id: 'registo', title: 'Registo', ids: ['evidence', 'receipt'] },
+  { id: 'registo', title: 'Registro', ids: ['evidence', 'receipt'] },
   { id: 'efeito', title: 'Efeito', ids: ['effect', 'preempt', 'preview'] },
   { id: 'fora', title: 'Fora deste caminho', ids: ['resume', 'formal', 'eval', 'consensus'] },
 ];
 
 export const screens = [
-  { id: 'intent', path: 'intent', fn: 'registarIntent', title: 'WorkIntent', line: 'Por registar', summary: 'A bancada não constrói WorkIntent nem WorkerExecutionRecord.' },
+  { id: 'intent', path: 'intent', fn: 'registrarIntent', title: 'WorkIntent', line: 'Por registrar', summary: 'A bancada não constrói WorkIntent nem WorkerExecutionRecord.' },
+  { id: 'client', path: 'cliente', fn: 'lerCliente', title: 'Cliente', line: 'Sem snapshot · não assina', summary: 'O pin unpinned não traz pesos. O cliente não assina, não escreve evidência e não solta efeito.' },
   { id: 'policy', path: 'politica', fn: 'recusarPolitica', title: 'Política', line: 'Deny · perfil de desenvolvimento', summary: 'O veredito de desenvolvimento recusa a transição protegida. O modelo não o altera.' },
-  { id: 'gate', path: 'gate', fn: 'decidir', title: 'Gate', line: '', summary: 'A decisão local rejeita. O bool de paragem não envia sinal.' },
-  { id: 'evidence', path: 'evidencia', fn: 'commitProposto', title: 'Evidência', line: 'Por gravar', summary: 'Este ecrã não grava WormGraph nem abre transação.' },
+  { id: 'gate', path: 'gate', fn: 'decidir', title: 'Gate', line: 'Reject · regra em falta', summary: 'A decisão local rejeita enquanto a razão não for RuleAllowed.' },
+  { id: 'evidence', path: 'evidencia', fn: 'commitProposto', title: 'Evidência', line: 'Por gravar', summary: 'Esta tela não grava WormGraph nem abre transação.' },
   { id: 'receipt', path: 'recibo', fn: 'emitirRecibo', title: 'Recibo', line: 'Por emitir', summary: 'O recibo real aparece depois do commit. Aqui ele não é emitido e não lança processo.' },
   { id: 'effect', path: 'efeito', fn: 'admit', title: 'Efeito', line: 'Held · Unmediated', summary: 'admit segura os quatro canais. A barreira não está ligada.' },
+  { id: 'preview', path: 'preview', fn: 'qualificarPreview', title: 'Preview', line: 'Qualificação em falta', summary: 'O Podman só corre com qualificação assinada. Este caminho não solta o efeito.' },
   { id: 'preempt', path: 'preempcao', fn: 'preempt', title: 'Preempção', line: 'NotImplemented', summary: 'preempt devolve NotImplemented. Nenhum processo recebe sinal.' },
   { id: 'resume', path: 'retoma', fn: 'resume', title: 'Retoma', line: 'Unavailable · NotImplemented', summary: 'Atomic e journal não retomam. Retoma não é evidência nem consenso.' },
-  { id: 'client', path: 'cliente', fn: 'lerCliente', title: 'Cliente', line: 'Sem snapshot · não assina', summary: 'O pin unpinned não traz pesos. O cliente não assina, não escreve evidência e não solta efeito.' },
-  { id: 'formal', path: 'formal', fn: 'lerFormal', title: 'Formal', line: 'TLC por correr', summary: 'admit, resume e decide estão escritos. O TLC não correu e nenhum teorema foi aceite.' },
+  { id: 'formal', path: 'formal', fn: 'lerFormal', title: 'Formal', line: 'TLC por correr', summary: 'admit, resume e decide estão escritos. O TLC não correu e nenhum teorema foi aceito.' },
   { id: 'eval', path: 'avaliacao', fn: 'recusarNota', title: 'Avaliação', line: 'not scored', summary: 'A tarefa none não está congelada e human_hours é nulo. O verificador recusa pontuar.' },
-  { id: 'preview', path: 'preview', fn: 'qualificarPreview', title: 'Preview', line: 'Qualificação em falta', summary: 'O Podman só corre com qualificação assinada. Este caminho não solta o efeito.' },
   { id: 'consensus', path: 'consenso', fn: 'lerConsenso', title: 'Consenso', line: 'Fio PENDING', summary: 'O fio de consenso está pendente. Consenso não é durabilidade e não é o gate.' },
 ];
 
-/** @param {string} id @param {boolean} stopped */
-function screenFields(id, stopped) {
+export const implementedLayerIds = [
+  'intent',
+  'client',
+  'policy',
+  'gate',
+  'evidence',
+  'receipt',
+  'effect',
+  'preview',
+];
+
+export const unimplementedLayerIds = [
+  'preempt',
+  'resume',
+  'formal',
+  'eval',
+  'consensus',
+];
+
+const implementedLayerSet = new Set(implementedLayerIds);
+const unimplementedLayerSet = new Set(unimplementedLayerIds);
+
+export const implementedLayers = screens.filter(screen => implementedLayerSet.has(screen.id));
+
+export const unimplementedLayers = screens.filter(screen => unimplementedLayerSet.has(screen.id));
+
+/** @param {string} id */
+function screenFields(id) {
   if (id === 'intent') return [['Registrado', 'não'], ['WER', 'não']];
   if (id === 'policy') return [['Veredito', 'Deny']];
-  if (id === 'gate') return [['Decisão', 'Reject'], ['Razão', stopped ? 'paragem de emergência' : 'regra em falta'], ['Sinal', 'não']];
+  if (id === 'gate') return [['Decisão', 'Reject'], ['Razão', 'regra em falta'], ['Sinal', 'não']];
   if (id === 'evidence') return [['Commit', 'não']];
   if (id === 'receipt') return [['Emitido', 'não'], ['Lança processo', 'não']];
   if (id === 'effect') return [['Ligada', 'não'], ...channels.map(([name, release, reason]) => [name, `${release} · ${reason}`])];
   if (id === 'preempt') return [['Estado', 'NotImplemented'], ['Sinal', 'não']];
   if (id === 'resume') return [...stores.map(([name, release, reason]) => [name, `${release} · ${reason}`]), ['É evidência', 'não'], ['É consenso', 'não']];
   if (id === 'client') return [['Pin', 'unpinned'], ['Assina', 'não'], ['Escreve evidência', 'não'], ['Solta efeito', 'não']];
-  if (id === 'formal') return [['TLC', 'por correr'], ['Teorema aceite', 'não']];
+  if (id === 'formal') return [['TLC', 'por correr'], ['Teorema aceito', 'não']];
   if (id === 'eval') return [['Nota', 'not scored'], ['Congelada', 'não'], ['human_hours', 'nulo']];
   if (id === 'preview') return [['Qualificado', 'não'], ['Solta efeito', 'não']];
   if (id === 'consensus') return [['Fio', 'PENDING'], ['É durabilidade', 'não'], ['É o gate', 'não']];
@@ -120,7 +142,31 @@ export function screenByPath(path) {
   return screens.find(screen => screen.path === path) ?? null;
 }
 
-export const unimplementedLayers = new Set(['preempt', 'resume', 'formal', 'eval', 'consensus']);
+/** @param {string | null | undefined} value */
+export function resolveImplementedLayerId(value) {
+  if (!value) return 'gate';
+  const normalized = String(value).trim().toLowerCase();
+  const byId = implementedLayers.find(layer => layer.id === normalized);
+  if (byId) return byId.id;
+  const byPath = implementedLayers.find(layer => layer.path === normalized);
+  if (byPath) return byPath.id;
+  return 'gate';
+}
+
+/**
+ * @param {{ camada?: string | null, run?: string | null, layer?: string | null }} [input]
+ */
+export function buildBancadaRedirectUrl(input = {}) {
+  const params = new URLSearchParams();
+  const run = typeof input.run === 'string' ? input.run.trim() : '';
+  const camada = typeof input.camada === 'string' ? input.camada.trim() : '';
+  const layer = typeof input.layer === 'string' ? input.layer.trim() : '';
+  if (run) params.set('run', run);
+  if (camada) params.set('layer', camada);
+  else if (layer) params.set('layer', layer);
+  const query = params.toString();
+  return query ? `/desenvolvimento?${query}` : '/desenvolvimento';
+}
 
 const runStateLabel = {
   generating: 'Gerando proposta',
@@ -134,13 +180,12 @@ const runStateLabel = {
 
 /**
  * @param {string} id
- * @param {boolean} stopped
  * @param {{ run?: Record<string, any> | null, preview?: Record<string, any> | null } | null} [context]
  */
-function liveScreenOverride(id, stopped, context) {
+function liveScreenOverride(id, context) {
   const run = context?.run ?? null;
   const preview = context?.preview ?? null;
-  if (!run || unimplementedLayers.has(id)) return null;
+  if (!run || unimplementedLayerSet.has(id)) return null;
 
   const state = typeof run.state === 'string' ? run.state : '';
   const stateText = runStateLabel[state] || state || 'desconhecido';
@@ -407,16 +452,15 @@ function liveScreenOverride(id, stopped, context) {
 
 /**
  * @param {string} id
- * @param {boolean} [stopped]
  * @param {{ run?: Record<string, any> | null, preview?: Record<string, any> | null } | null} [context]
  */
-export function runScreen(id, stopped = false, context = null) {
+export function runScreen(id, context = null) {
   const screen = screens.find(item => item.id === id);
   if (!screen) return null;
-  const override = liveScreenOverride(id, stopped, context);
+  const override = liveScreenOverride(id, context);
   if (override) {
     return { ...screen, ...override, releasesEffect: false };
   }
-  const line = id === 'gate' ? gateLine(stopped) : screen.line;
-  return { ...screen, line, fields: screenFields(id, stopped), releasesEffect: false };
+  const line = id === 'gate' ? gateLine() : screen.line;
+  return { ...screen, line, fields: screenFields(id), releasesEffect: false };
 }

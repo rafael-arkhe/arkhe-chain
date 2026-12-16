@@ -30,7 +30,7 @@ function cookieDomainAttr() {
   const domain = process.env.ARKHE_SESSION_COOKIE_DOMAIN?.trim();
   return domain ? `; Domain=${domain}` : '';
 }
-function cookie(request) { return /(?:^|;\s*)arkhe_session=([a-f0-9]{64})(?:;|$)/.exec(request.headers.get('cookie') || '')?.[1]; }
+export function cookie(request) { return /(?:^|;\s*)arkhe_session=([a-f0-9]{64})(?:;|$)/.exec(request.headers.get('cookie') || '')?.[1]; }
 function json(value, status = 200, headers = {}) { return Response.json(value, { status, headers: { 'Cache-Control': 'no-store', ...headers } }); }
 async function body(request) {
   demand(request.headers.get('content-type')?.split(';')[0] === 'application/json', 415, 'Envie JSON.');
