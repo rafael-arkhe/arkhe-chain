@@ -2,7 +2,7 @@
 
 import unittest
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from deliver_write import deliver
 
@@ -52,7 +52,7 @@ class DeliveryTests(unittest.TestCase):
             "New_Value__c": "Web",
             "Is_Null__c": False,
             "Expected_Version__c": self.org.lead["SystemModstamp"],
-            "Expires_At__c": (datetime.now(timezone.utc) + timedelta(minutes=3)).isoformat(),
+            "Expires_At__c": (datetime.now(UTC) + timedelta(minutes=3)).isoformat(),
             "Checkpoint_Hash__c": "a" * 64,
             "Request_Hash__c": "b" * 64,
             "Producer_Id__c": "producer",
