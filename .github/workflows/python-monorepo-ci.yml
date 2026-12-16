@@ -68,10 +68,17 @@ jobs:
           uv run --no-sync pytest \
             python/arkhe-native/tests \
             python/arkhe-attestation/tests \
+            python/arkhe-validators/tests \
             integrations/arkhe-python-runtime/tests \
             cognition/arkhe-runtime/tests/test_gate_invariants.py \
             cognition/arkhe-runtime/tests/test_lifelong_attestation.py \
             python/packages/causal-topological-blockchain/tests \
+            -v
+
+      - name: Run arkhe-rsi-jax hygiene and provenance test suite
+        run: |
+          uv run --frozen --extra rsi-jax pytest \
+            python/packages/arkhe-rsi-jax/tests/test_arkhe_rsi_jax.py \
             -v
 
       - name: Verify arkhe-vectors CLI backed by arkhe-native
