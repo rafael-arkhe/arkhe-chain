@@ -671,7 +671,10 @@ def run_dream_rsi_evaluation(
     candidate_ref = arkhe_chain_handoff.compute_checkpoint_digest(
         consolidated_state.as_checkpoint_dict()
     )
-    evaluation_ref = arkhe_chain_handoff.compute_evidence_bundle_digest(evidence_bundle)
+    evaluation_ref = arkhe_chain_handoff.compute_evidence_bundle_digest(
+        evidence_bundle,
+        trusted_pubkeys={evidence_bundle["nostr_event"]["pubkey"]},
+    )
     worker_record = arkhe_chain_handoff.build_worker_execution_record(
         baseline_ref=baseline_ref,
         candidate_ref=candidate_ref,

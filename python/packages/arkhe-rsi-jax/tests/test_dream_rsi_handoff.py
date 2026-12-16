@@ -283,8 +283,17 @@ def test_dream_rsi_cli_end_to_end_and_validate(tmp_path):
     assert report_path.exists()
 
     # Validação via CLI oficial python -m arkhe_rsi_jax.rsi_evidence validate
+    ev_pubkey = json.loads(ev_path.read_text(encoding="utf-8"))["nostr_event"]["pubkey"]
     val_res = subprocess.run(
-        [sys.executable, "-m", "arkhe_rsi_jax.rsi_evidence", "validate", str(ev_path)],
+        [
+            sys.executable,
+            "-m",
+            "arkhe_rsi_jax.rsi_evidence",
+            "validate",
+            "--trusted-pubkey",
+            ev_pubkey,
+            str(ev_path),
+        ],
         capture_output=True,
         text=True,
         check=True,

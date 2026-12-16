@@ -19,7 +19,6 @@ def _find_fixture_path() -> Path:
             return candidate
     return Path(__file__).resolve().parents[1] / rel
 
-
 FIXTURE_PATH = _find_fixture_path()
 TRUSTED_PUBKEY_HEX = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 EPHEMERAL_PRIVKEY = os.urandom(32)

@@ -80,12 +80,15 @@ def list_tracked_files(repo_root: Path, prefix: str = DEFAULT_TARGET_PREFIX) -> 
     return [line.strip() for line in res.stdout.splitlines() if line.strip()]
 
 
-def classify_violation(rel_path: str, prefix: str = DEFAULT_TARGET_PREFIX) -> str | None:
-    """Retorna motivo da violacao se ``rel_path`` for um artefato proibido, ou None."""
+def classify_violation(
+    rel_path: str,
+    prefix: str = DEFAULT_TARGET_PREFIX,
+) -> str | None:
+    """Retorna motivo da violacao se ``rel_path`` sob o prefixo multi-segmento ``prefix`` for um artefato proibido, ou None."""
     posix = PurePosixPath(rel_path)
     prefix_parts = PurePosixPath(prefix).parts
     parts = posix.parts
-    if not prefix_parts or len(parts) <= len(prefix_parts):
+    if not parts or not prefix_parts or len(parts) <= len(prefix_parts):
         return None
     if parts[: len(prefix_parts)] != prefix_parts:
         return None
@@ -178,8 +181,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     tracked = list_tracked_files(repo_root, prefix=target_prefix)
     if not tracked:
         print(
-            f"::error::arkhe-rsi-jax hygiene FALHOU: 0 arquivos rastreados sob '{target_prefix}' "
-            f"em '{repo_root}'. Verifique o prefixo do pacote ou o indice Git.",
+            "::error::arkhe-rsi-jax hygiene FALHOU (fail-closed): "
+            f"0 arquivos rastreados sob '{target_prefix}' em '{repo_root}'. "
+            "Verifique o prefixo do pacote ou o indice Git.",
             file=sys.stderr,
         )
         return 1

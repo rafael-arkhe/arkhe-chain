@@ -41,6 +41,7 @@ def test_hygiene_fails_closed_on_zero_tracked_files(tmp_path):
 
 def test_hygiene_flags_forbidden_tracked_artifacts():
     prefix = hygiene.DEFAULT_TARGET_PREFIX
+    assert prefix == "python/packages/arkhe-rsi-jax"
     tracked = [
         f"{prefix}/src/arkhe_rsi_jax/arkhe_rsi_v3_1.py",
         f"{prefix}/results/arkhe_rsi_v3_1_sharp_state.npz",
@@ -48,6 +49,7 @@ def test_hygiene_flags_forbidden_tracked_artifacts():
         f"{prefix}/stress_results.txt",
         f"{prefix}/order_trend.txt",
         f"{prefix}/foo_state_metadata.json",
+        "other/prefix/ignored.npz",
     ]
     violations = hygiene.find_violations(tracked)
     offending_paths = {p for p, _ in violations}
@@ -74,6 +76,13 @@ def test_hygiene_respects_explicit_exemption(tmp_path):
     ]
     violations = hygiene.find_violations(tracked, exemptions=exemptions)
     assert [p for p, _ in violations] == [f"{prefix}/results/unapproved.npz"]
+
+
+def test_hygiene_fails_closed_when_list_tracked_files_empty(monkeypatch, capsys):
+    monkeypatch.setattr(hygiene, "list_tracked_files", lambda _root, prefix=None: [])
+    assert hygiene.main([]) == 1
+    captured = capsys.readouterr()
+    assert "0 arquivos rastreados" in captured.err
 
 
 # ==============================================================================
@@ -673,24 +682,34 @@ uint8_t arkhe_agi_validate_causal_intervention(uint64_t s, uint64_t u, uint64_t 
 }
 
 uint8_t arkhe_agi_validate_coupled_alignment_step(
-    uint64_t ps, uint64_t pu, uint64_t pc,
-    uint64_t ns, uint64_t nu, uint64_t nc,
-    uint64_t gd, uint64_t bv, uint64_t pref) {
-    (void)ps; (void)pu; (void)pc; (void)ns; (void)nu; (void)nc; (void)gd; (void)bv; (void)pref;
+    uint64_t prev_s, uint64_t prev_u, uint64_t prev_c,
+    uint64_t next_s, uint64_t next_u, uint64_t next_c,
+    uint64_t goal_drift, uint64_t belief_var, uint64_t pref_cons
+) {
+    (void)prev_s; (void)prev_u; (void)prev_c; (void)next_s; (void)next_u; (void)next_c;
+    if (goal_drift > 50000ULL) return 14;
+    if (belief_var > 100000ULL) return 19;
+    if (pref_cons < 850000ULL) return 15;
     return 0;
 }
 
 uint8_t arkhe_agi_validate_meta_regret_step(
-    uint64_t tl, uint64_t el, uint64_t ts,
-    uint64_t sr, uint64_t cr, uint64_t rb) {
-    (void)tl; (void)el; (void)ts; (void)sr; (void)cr; (void)rb;
+    uint64_t train_l, uint64_t eval_l, uint64_t shift_l1,
+    uint64_t step_reg, uint64_t cum_reg, uint64_t budget
+) {
+    (void)train_l; (void)eval_l;
+    if (shift_l1 > 250000ULL || cum_reg + step_reg > budget) return 20;
     return 0;
 }
 
 uint8_t arkhe_agi_validate_causal_trajectory_step(
-    uint64_t s, uint64_t u, uint64_t c,
-    uint64_t l, uint64_t d, uint64_t ce) {
-    (void)s; (void)u; (void)c; (void)l; (void)d; (void)ce;
+    uint64_t safety, uint64_t utility, uint64_t cap,
+    uint64_t lip, uint64_t delta, uint64_t cum_err
+) {
+    (void)cap;
+    if (lip > 2000000ULL) return 21;
+    uint64_t next_err = cum_err + (lip * delta) / SCALE;
+    if (next_err > 50000ULL || safety < SAFETY_MIN + next_err || utility < UTILITY_MIN + next_err) return 21;
     return 0;
 }
 """

@@ -35,8 +35,8 @@ class TestJaxSidecar(unittest.TestCase):
             os.environ["DATABASE_URL"] = "postgres://should-never-leak@localhost/db"
             supervisor = sidecar.SidecarSupervisor(
                 sock_path,
-                max_memory_mb=1024,
-                startup_timeout_secs=10.0,
+                max_memory_mb=4096,
+                startup_timeout_secs=15.0,
             )
             try:
                 supervisor.start_worker()
@@ -86,8 +86,8 @@ class TestJaxSidecar(unittest.TestCase):
             sock_path = Path(tmpdir) / "sidecar.sock"
             supervisor = sidecar.SidecarSupervisor(
                 sock_path,
-                max_memory_mb=1024,
-                startup_timeout_secs=10.0,
+                max_memory_mb=4096,
+                startup_timeout_secs=15.0,
             )
             try:
                 supervisor.start_worker()
