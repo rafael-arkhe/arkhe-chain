@@ -86,9 +86,7 @@ impl Drop for EvidentialDaemonGuard {
 }
 
 fn current_uid(dir: &Path) -> u32 {
-    std::fs::metadata(dir)
-        .expect("metadata do tempdir")
-        .uid()
+    std::fs::metadata(dir).expect("metadata do tempdir").uid()
 }
 
 fn current_pid() -> i32 {
@@ -97,7 +95,7 @@ fn current_pid() -> i32 {
 
 async fn wait_for_socket(socket: &Path) {
     for _ in 0..80 {
-        if socket.exists() {
+        if tokio::net::UnixStream::connect(socket).await.is_ok() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -144,13 +142,9 @@ async fn so_peercred_rejects_unauthorized_uid_and_pid_out_of_process() {
             & 0o777;
         assert_eq!(mode, 0o600, "socket evidencial deve ter permissão 0o600");
 
-        let resp = send_evidential_ipc_command_pinned(
-            &ev_sock,
-            &EvidentialIpcCommand::Health,
-            &[],
-        )
-        .await
-        .expect("daemon deve responder JSON fail-closed para UID não autorizado");
+        let resp = send_evidential_ipc_command_pinned(&ev_sock, &EvidentialIpcCommand::Health, &[])
+            .await
+            .expect("daemon deve responder JSON fail-closed para UID não autorizado");
         assert!(!resp.ok, "UID não autorizado jamais deve ser aceito");
         let err = resp.error.unwrap_or_default();
         assert!(
@@ -184,13 +178,9 @@ async fn so_peercred_rejects_unauthorized_uid_and_pid_out_of_process() {
         );
         wait_for_socket(&ev_sock).await;
 
-        let resp = send_evidential_ipc_command_pinned(
-            &ev_sock,
-            &EvidentialIpcCommand::Health,
-            &[],
-        )
-        .await
-        .expect("daemon deve responder JSON fail-closed para PID não autorizado");
+        let resp = send_evidential_ipc_command_pinned(&ev_sock, &EvidentialIpcCommand::Health, &[])
+            .await
+            .expect("daemon deve responder JSON fail-closed para PID não autorizado");
         assert!(!resp.ok, "PID não autorizado jamais deve ser aceito");
         let err = resp.error.unwrap_or_default();
         assert!(
@@ -223,14 +213,13 @@ async fn so_peercred_rejects_unauthorized_uid_and_pid_out_of_process() {
         );
         wait_for_socket(&ev_sock).await;
 
-        let resp = send_evidential_ipc_command_pinned(
-            &ev_sock,
-            &EvidentialIpcCommand::Health,
-            &[],
-        )
-        .await
-        .expect("par autorizado deve receber resposta Health");
-        assert!(resp.ok, "Health deve retornar ok=true para UID/PID autorizados");
+        let resp = send_evidential_ipc_command_pinned(&ev_sock, &EvidentialIpcCommand::Health, &[])
+            .await
+            .expect("par autorizado deve receber resposta Health");
+        assert!(
+            resp.ok,
+            "Health deve retornar ok=true para UID/PID autorizados"
+        );
         daemon.stop();
     }
 }
@@ -262,13 +251,10 @@ async fn pinned_mldsa65_key_enforcement_and_tamper_rejection_out_of_process() {
     );
     wait_for_socket(&ev_sock).await;
 
-    let pk_resp = send_evidential_ipc_command_pinned(
-        &ev_sock,
-        &EvidentialIpcCommand::GetPublicKey,
-        &[],
-    )
-    .await
-    .expect("GetPublicKey deve responder");
+    let pk_resp =
+        send_evidential_ipc_command_pinned(&ev_sock, &EvidentialIpcCommand::GetPublicKey, &[])
+            .await
+            .expect("GetPublicKey deve responder");
     assert!(pk_resp.ok);
     let pinned_pk = hex::decode(
         pk_resp
@@ -389,13 +375,10 @@ async fn anchor_before_wal_rollback_and_restart_durability_out_of_process() {
     );
     wait_for_socket(&ev_sock).await;
 
-    let pk_resp = send_evidential_ipc_command_pinned(
-        &ev_sock,
-        &EvidentialIpcCommand::GetPublicKey,
-        &[],
-    )
-    .await
-    .expect("GetPublicKey");
+    let pk_resp =
+        send_evidential_ipc_command_pinned(&ev_sock, &EvidentialIpcCommand::GetPublicKey, &[])
+            .await
+            .expect("GetPublicKey");
     let pinned_pk = hex::decode(pk_resp.mldsa65_public_key_hex.expect("pk")).expect("hex");
 
     let rolled_back_env = WormGraph::build_canonical_envelope(
@@ -467,13 +450,10 @@ async fn anchor_before_wal_rollback_and_restart_durability_out_of_process() {
     );
     wait_for_socket(&ev_sock).await;
 
-    let pk_after_restart = send_evidential_ipc_command_pinned(
-        &ev_sock,
-        &EvidentialIpcCommand::GetPublicKey,
-        &[],
-    )
-    .await
-    .expect("GetPublicKey após reinício");
+    let pk_after_restart =
+        send_evidential_ipc_command_pinned(&ev_sock, &EvidentialIpcCommand::GetPublicKey, &[])
+            .await
+            .expect("GetPublicKey após reinício");
     assert_eq!(
         hex::decode(pk_after_restart.mldsa65_public_key_hex.expect("pk")).expect("hex"),
         pinned_pk,
