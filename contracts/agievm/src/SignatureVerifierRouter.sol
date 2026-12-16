@@ -6,7 +6,8 @@ import {ReasonCodes} from "./ReasonCodes.sol";
 
 /// @title SignatureVerifierRouter
 /// @notice Roteador determinístico de verificadores de assinatura (Stage 3) atrás de ISignatureVerifier.
-/// @dev Despacha por tag de esquema para ECDSAVerifier (Stage 0), EIP1271Verifier (Stage 3), P256Verifier (Stage 3) e Ed25519Verifier (Stylus).
+/// @dev Despacha por tag de esquema para ECDSAVerifier (Stage 0), EIP1271Verifier (Stage 3),
+///      P256Verifier (Stage 3) e verificador Ed25519 Stylus (Stage 2/3).
 contract SignatureVerifierRouter is ISignatureVerifier {
     error ZeroAddress();
 

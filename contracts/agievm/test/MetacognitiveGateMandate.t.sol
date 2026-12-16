@@ -5,9 +5,9 @@ import {Test} from "forge-std/Test.sol";
 import {IEd25519Verifier} from "../src/IEd25519Verifier.sol";
 import {IModelVersionPromoter, MetacognitiveGate} from "../src/MetacognitiveGate.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
-import {MockL2NormVerifier} from "./MockL2NormVerifier.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {SolidityL2NormVerifier} from "../src/SolidityL2NormVerifier.sol";
 
 contract MockEd25519ForMandateTest is IEd25519Verifier {
     mapping(bytes32 => bytes32) private _validSignatures;
@@ -42,6 +42,19 @@ contract MockEd25519ForMandateTest is IEd25519Verifier {
             return (true, ReasonCodes.APPROVED);
         }
         return (false, ReasonCodes.REJECTED_INVALID_SIGNATURE);
+    }
+
+    function verifyMessage(bytes calldata message, bytes calldata signature, bytes calldata pubkey)
+        external
+        view
+        override
+        returns (bool)
+    {
+        return verifyEd25519(keccak256(message), signature, pubkey);
+    }
+
+    function supportedScheme() external pure override returns (bytes32) {
+        return ReasonCodes.SCHEME_ED25519;
     }
 }
 
@@ -81,7 +94,7 @@ contract MetacognitiveGateMandateTest is Test {
     string private constant MODEL_V1 = "1.0.0";
 
     MockEd25519ForMandateTest private verifier;
-    MockL2NormVerifier private l2Verifier;
+    SolidityL2NormVerifier private l2Verifier;
     ModelRegistry private registry;
     MetacognitiveGate private gate;
     MockChatModel private modelV1;
@@ -89,13 +102,13 @@ contract MetacognitiveGateMandateTest is Test {
     function setUp() public {
         vm.warp(1_765_600_000);
         verifier = new MockEd25519ForMandateTest();
-        l2Verifier = new MockL2NormVerifier();
+        l2Verifier = new SolidityL2NormVerifier();
         weightsV0 = l2Verifier.packScalar(0);
         weightsV1 = l2Verifier.packScalar(1_000_000);
         weightsV2 = l2Verifier.packScalar(2_000_000);
-        initialHash = l2Verifier.computeWeightsHash(weightsV0);
-        hashV1 = l2Verifier.computeWeightsHash(weightsV1);
-        hashV2 = l2Verifier.computeWeightsHash(weightsV2);
+        initialHash = keccak256(weightsV0);
+        hashV1 = keccak256(weightsV1);
+        hashV2 = keccak256(weightsV2);
         registry = new ModelRegistry();
         modelV1 = new MockChatModel("pilot-v1", bytes("reply-v1"), keccak256("salt-v1"));
 

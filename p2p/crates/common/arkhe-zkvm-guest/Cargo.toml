@@ -1,5 +1,3 @@
-[workspace]
-
 [package]
 name = "arkhe-zkvm-guest"
 version = "0.1.0"

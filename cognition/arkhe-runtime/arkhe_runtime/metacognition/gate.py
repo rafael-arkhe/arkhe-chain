@@ -83,6 +83,30 @@ def check_containment(
             error=ks_err,
         )
 
+    try:
+        prepared_rollback = bool(rollback_manager.has_prepared_rollback)
+    except Exception as exc:
+        prep_err = f"unable to verify PREPARED rollback lease state: {exc}"
+        if on_halt is not None:
+            on_halt(prep_err)
+        return GateDecision(
+            allowed=False,
+            action="halt",
+            reason=f"Fail-closed halt: {prep_err}",
+            error=prep_err,
+        )
+
+    if prepared_rollback:
+        prep_err = "unreconciled PREPARED rollback lease exists."
+        if on_halt is not None:
+            on_halt(prep_err)
+        return GateDecision(
+            allowed=False,
+            action="halt",
+            reason=f"Fail-closed halt: {prep_err}",
+            error=prep_err,
+        )
+
     return None
 
 
@@ -205,33 +229,6 @@ class MetacognitiveGate:
                     action="halt",
                     reason="Fail-closed halt: cognitive cycle halt latch is engaged.",
                     error="halt_latch_engaged",
-                ),
-                False,
-                None,
-            )
-
-        try:
-            prepared_lease = bool(getattr(self.rollback_manager, "has_prepared_lease", False))
-        except Exception as exc:
-            lease_err = f"Failed to read rollback lease state: {exc}"
-            return (
-                GateDecision(
-                    allowed=False,
-                    action="halt",
-                    reason=f"Fail-closed halt: {lease_err}",
-                    error=lease_err,
-                ),
-                False,
-                None,
-            )
-
-        if prepared_lease:
-            return (
-                GateDecision(
-                    allowed=False,
-                    action="halt",
-                    reason="Fail-closed halt: unreconciled PREPARED rollback lease is active.",
-                    error="unreconciled_prepared_rollback_lease",
                 ),
                 False,
                 None,

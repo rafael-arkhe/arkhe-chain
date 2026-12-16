@@ -2,15 +2,16 @@ import {ChangeDetectionStrategy, Component, computed, inject, input, output, sig
 import {MatIconModule} from '@angular/material/icon';
 import {C2PAAssertion, C2PAManifestDetail} from '../models/arkhe.types';
 import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
-import {C2paProvenanceStore} from '../services/c2pa-provenance.store';
+import {C2paInspectionStore} from '../services/c2pa-inspection.store';
 import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
 
 @Component({
   selector: 'app-c2pa-tab',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule],
+  imports: [MatIconModule, C2paAlertBannerComponent],
   template: `
     <div class="space-y-4">
+      <app-c2pa-alert-banner />
       <!-- P0-1 Contract Highlight Banner -->
       <div class="bg-gradient-to-r from-indigo-950/40 to-slate-900 border border-indigo-500/30 rounded-2xl p-5">
         <div class="flex items-start justify-between gap-4">
@@ -331,7 +332,7 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
               <button
                 type="button"
                 [attr.data-testid]="'c2pa-open-drawer-' + card.target"
-                (click)="c2paStore.openInspector(card.target)"
+                (click)="c2paStore.selectInspectorTarget(card.target)"
                 class="w-full py-2 px-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                 [class.bg-cyan-500/20]="card.target === 'A'"
                 [class.hover:bg-cyan-500/30]="card.target === 'A'"
@@ -390,6 +391,7 @@ export class C2paTabComponent {
 
   readonly assertionsExpandedA = signal<boolean>(true);
   readonly assertionsExpandedB = signal<boolean>(true);
+  readonly expandedAssertions = signal<Set<number>>(new Set());
 
   readonly statusA = computed<C2paVerifiedStatus>(
     () => this.c2paAVerified() ?? this.c2paStore.c2paAVerified(),
@@ -454,16 +456,10 @@ export class C2paTabComponent {
     this.toggleIntegrity.emit(target);
   }
 
-  toggleAssertion(index: number): void {
-    this.expandedAssertions.update(prev => {
-      const next = new Set(prev);
-      if (next.has(index)) {
-        next.delete(index);
-      } else {
-        next.add(index);
-      }
-      return next;
-    });
+  onToggleTrust(target: 'A' | 'B'): void {
+    const source = target === 'A' ? this.audioASource() : this.audioBSource();
+    if (source === 'local') return;
+    this.toggleTrust.emit(target);
   }
 
   toggleAssertions(target: 'A' | 'B'): void {

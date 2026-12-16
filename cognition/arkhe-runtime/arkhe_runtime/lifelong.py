@@ -21,8 +21,9 @@ from __future__ import annotations
 
 import json
 import math
+import struct
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 from urllib import request as urllib_request
@@ -50,9 +51,6 @@ from arkhe_runtime.stylus_gate import (
     StylusSubmissionResult,
     StylusTransitionPayload,
     build_signed_stylus_transition,
-    compute_weights_hash_fp,
-    flatten_quantized_weights,
-    pack_i64_be,
 )
 
 _ENCODER = ("W1", "b1", "W2", "b2")
@@ -63,6 +61,7 @@ EVALUATE_AND_REGISTER_SIGNATURE = (
     "(bytes32,bytes32,address,bytes32,bytes32,uint256,uint256,uint256,uint256,string,bytes,bytes),"
     "bytes,bytes)"
 )
+EVALUATE_AND_REGISTER_SELECTOR = bytes.fromhex("79d454c4")
 
 
 def _keccak256(data: bytes) -> bytes:
@@ -173,6 +172,63 @@ def quantize_fixed_point(value: float, scale: int = FIXED_POINT_SCALE) -> int:
     return int(round(fval * scale))
 
 
+def pack_evm_weights_i64_be(
+    weights: Mapping[str, Any] | Sequence[float] | np.ndarray,
+    scale: int = FIXED_POINT_SCALE,
+) -> bytes:
+    """Empacota pesos quantizados em `int64` big-endian (8 bytes/elemento) para `SolidityL2NormVerifier.sol`.
+
+    Guardrail de fronteira de hash:
+    - Para o hub EVM (`MetacognitiveGate.sol` + `SolidityL2NormVerifier.sol`), use
+      `compute_evm_weights_keccak256(pack_evm_weights_i64_be(weights))`.
+    - Para o coprocessador Stylus (`stylus-metacognitive-gate`), use `compute_weights_hash_fp`
+      em `stylus_gate.py` (`CompactHash32`). Nunca misture os dois compromissos.
+    """
+    values: list[int] = []
+    if isinstance(weights, Mapping):
+        for key in sorted(weights.keys()):
+            arr = np.asarray(weights[key], dtype=float).ravel()
+            for item in arr:
+                val = float(item)
+                if not math.isfinite(val):
+                    raise ValueError(f"peso não finito não pode ser quantizado: {item!r}")
+                values.append(int(round(val * scale)))
+    else:
+        arr = np.asarray(weights, dtype=float).ravel()
+        for item in arr:
+            val = float(item)
+            if not math.isfinite(val):
+                raise ValueError(f"peso não finito não pode ser quantizado: {item!r}")
+            values.append(int(round(val * scale)))
+    if not values:
+        raise ValueError("vetor de pesos quantizados não pode ser vazio")
+    return struct.pack(f">{len(values)}q", *values)
+
+
+def compute_evm_weights_keccak256(weights_packed: bytes) -> bytes:
+    """Calcula o compromisso `keccak256(weights_packed)` exigido por `SolidityL2NormVerifier.sol`."""
+    if not weights_packed or (len(weights_packed) % 8) != 0:
+        raise ValueError(
+            "weights_packed deve ser não vazio e múltiplo de 8 bytes (int64 big-endian)"
+        )
+    return _keccak256(weights_packed)
+
+
+def recompute_evm_l2_delta_fp(weights_before_packed: bytes, weights_after_packed: bytes) -> int:
+    """Recomputa a norma L2 inteira em ponto fixo idêntica a `SolidityL2NormVerifier.verifyL2Delta`."""
+    if (
+        not weights_before_packed
+        or len(weights_before_packed) != len(weights_after_packed)
+        or (len(weights_before_packed) % 8) != 0
+    ):
+        raise ValueError("buffers de pesos devem ser não vazios, iguais e múltiplos de 8 bytes")
+    count = len(weights_before_packed) // 8
+    before_vals = struct.unpack(f">{count}q", weights_before_packed)
+    after_vals = struct.unpack(f">{count}q", weights_after_packed)
+    sum_sq = sum((a - b) ** 2 for b, a in zip(before_vals, after_vals, strict=True))
+    return math.isqrt(sum_sq)
+
+
 def _normalize_address(addr: str) -> bytes:
     if not isinstance(addr, str):
         raise ValueError("address must be a hex string")
@@ -220,7 +276,7 @@ def _abi_encode_dynamic_bytes(payload: bytes) -> bytes:
 
 @dataclass(frozen=True)
 class OnChainGateProposal:
-    """Proposta em ponto fixo correspondente à struct `MetacognitiveGate.Proposal` (12 campos) em Solidity."""
+    """Fixed-point proposal payload matching the 12-field `MetacognitiveGate.Proposal` in Solidity."""
 
     proposal_id: bytes
     new_model_id: bytes
@@ -238,7 +294,7 @@ class OnChainGateProposal:
     replay_count: int = 0
 
     def compute_digest(self, chain_id: int, gate_address: str) -> bytes:
-        """Calcula exatamente o digest keccak256 de `MetacognitiveGate.computeProposalDigest(Proposal)` (15 palavras)."""
+        """Compute exact 15-word `MetacognitiveGate.computeProposalDigest(Proposal)` keccak256 digest."""
         domain_tag = _keccak256(METACOGNITIVE_GATE_DOMAIN_TAG)
         scope_hash = _keccak256(self.target_scope.encode("utf-8"))
         weights_before_hash = _keccak256(self.weights_before_packed)
@@ -265,15 +321,16 @@ class OnChainGateProposal:
         return _keccak256(encoded)
 
     def abi_encode_tuple(self) -> bytes:
-        """Codifica em ABI a tupla Solidity `Proposal` (12 campos: 9 palavras estáticas + 3 dinâmicas)."""
-        scope_encoded = _abi_encode_dynamic_bytes(self.target_scope.encode("utf-8"))
-        weights_before_encoded = _abi_encode_dynamic_bytes(self.weights_before_packed)
-        weights_after_encoded = _abi_encode_dynamic_bytes(self.weights_after_packed)
+        """ABI-encode the 12-field Solidity `Proposal` struct tuple."""
+        enc_scope = _abi_encode_dynamic_bytes(self.target_scope.encode("utf-8"))
+        enc_before = _abi_encode_dynamic_bytes(self.weights_before_packed)
+        enc_after = _abi_encode_dynamic_bytes(self.weights_after_packed)
 
-        # 12 campos: 9 palavras estáticas + 3 offsets dinâmicos (12 * 32 = 384 bytes)
-        offset_scope = 384
-        offset_weights_before = offset_scope + len(scope_encoded)
-        offset_weights_after = offset_weights_before + len(weights_before_encoded)
+        # 12 fields: 9 static words + 3 dynamic offsets (12 * 32 = 384)
+        head_size = 12 * 32
+        off_scope = head_size
+        off_before = off_scope + len(enc_scope)
+        off_after = off_before + len(enc_before)
 
         head = b"".join(
             [
@@ -286,12 +343,12 @@ class OnChainGateProposal:
                 _abi_word_uint(self.recomputed_delta_norm),
                 _abi_word_uint(self.budget_ratio),
                 _abi_word_uint(self.forgetting_estimate),
-                _abi_word_uint(offset_scope),
-                _abi_word_uint(offset_weights_before),
-                _abi_word_uint(offset_weights_after),
+                _abi_word_uint(off_scope),
+                _abi_word_uint(off_before),
+                _abi_word_uint(off_after),
             ]
         )
-        return head + scope_encoded + weights_before_encoded + weights_after_encoded
+        return head + enc_scope + enc_before + enc_after
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -305,8 +362,8 @@ class OnChainGateProposal:
             "budget_ratio": self.budget_ratio,
             "forgetting_estimate": self.forgetting_estimate,
             "target_scope": self.target_scope,
-            "weights_before_packed": "0x" + self.weights_before_packed.hex(),
-            "weights_after_packed": "0x" + self.weights_after_packed.hex(),
+            "weights_before_packed_hex": "0x" + self.weights_before_packed.hex(),
+            "weights_after_packed_hex": "0x" + self.weights_after_packed.hex(),
             "fixed_point_scale": FIXED_POINT_SCALE,
             "ewc_lambda": self.ewc_lambda,
             "replay_count": self.replay_count,
@@ -405,8 +462,8 @@ class MetacognitiveGateSubmissionAdapter:
         proposal_id: str | bytes,
         new_model_id: str | bytes,
         new_model_address: str,
-        model_hash_before: str | bytes,
-        model_hash_after: str | bytes,
+        model_hash_before: str | bytes | None = None,
+        model_hash_after: str | bytes | None = None,
         delta_norm: float,
         budget_ratio: float,
         forgetting_estimate: float,
@@ -417,13 +474,23 @@ class MetacognitiveGateSubmissionAdapter:
         ewc_lambda: float = 0.0,
         replay_count: int = 0,
     ) -> OnChainGateProposal:
+        resolved_before = (
+            compute_evm_weights_keccak256(weights_before_packed)
+            if model_hash_before is None
+            else _bytes32_from_str_or_hex(model_hash_before)
+        )
+        resolved_after = (
+            compute_evm_weights_keccak256(weights_after_packed)
+            if model_hash_after is None
+            else _bytes32_from_str_or_hex(model_hash_after)
+        )
         recomputed = delta_norm if recomputed_delta_norm is None else recomputed_delta_norm
         return OnChainGateProposal(
             proposal_id=_bytes32_from_str_or_hex(proposal_id),
             new_model_id=_bytes32_from_str_or_hex(new_model_id),
             new_model_address=new_model_address,
-            model_hash_before=_bytes32_from_str_or_hex(model_hash_before),
-            model_hash_after=_bytes32_from_str_or_hex(model_hash_after),
+            model_hash_before=resolved_before,
+            model_hash_after=resolved_after,
             delta_norm=quantize_fixed_point(delta_norm),
             recomputed_delta_norm=quantize_fixed_point(recomputed),
             budget_ratio=quantize_fixed_point(budget_ratio),
@@ -504,8 +571,8 @@ class MetacognitiveGateSubmissionAdapter:
         proposal_id: str | bytes,
         new_model_id: str | bytes,
         new_model_address: str,
-        model_hash_before: str | bytes,
-        model_hash_after: str | bytes,
+        model_hash_before: str | bytes | None = None,
+        model_hash_after: str | bytes | None = None,
         delta_norm: float,
         budget_ratio: float,
         forgetting_estimate: float,
@@ -924,8 +991,8 @@ class LifelongProjector:
         update_encoder: bool = True,
         adapter: MetacognitiveGateSubmissionAdapter | None = None,
     ) -> dict[str, Any]:
-        """Executa o passo EWC/replay localmente e submete a transição aprovada com pesos i64 empacotados ao `MetacognitiveGate.sol`."""
-        weights_before_snapshot = self._encoder_weights()
+        """Run EWC/replay step locally and submit approved transition to `MetacognitiveGate.sol`."""
+        weights_before = self._encoder_weights()
         local_result = self.propose_and_apply(
             raw,
             proposal_id,
@@ -937,24 +1004,20 @@ class LifelongProjector:
         if not local_result["applied"] or active_adapter is None:
             local_result["onchain"] = None
             return local_result
-        model_hash_after = local_result["model_hash_after"]
-        if not model_hash_after:
-            local_result["onchain"] = None
-            return local_result
-        weights_after_snapshot = self._encoder_weights()
-        q_before = flatten_quantized_weights(weights_before_snapshot)
-        q_after = flatten_quantized_weights(weights_after_snapshot)
-        weights_before_packed = pack_i64_be(q_before)
-        weights_after_packed = pack_i64_be(q_after)
-        compact_hash_before = compute_weights_hash_fp(q_before)
-        compact_hash_after = compute_weights_hash_fp(q_after)
+        weights_after = self._encoder_weights()
+        weights_before_packed = pack_evm_weights_i64_be(weights_before)
+        weights_after_packed = pack_evm_weights_i64_be(weights_after)
+        evm_hash_before = compute_evm_weights_keccak256(weights_before_packed)
+        evm_hash_after = compute_evm_weights_keccak256(weights_after_packed)
+        recomputed_delta_fp = recompute_evm_l2_delta_fp(weights_before_packed, weights_after_packed)
         local_result["onchain"] = active_adapter.submit_transition(
             proposal_id=proposal_id,
             new_model_id=new_model_id,
             new_model_address=new_model_address,
-            model_hash_before=compact_hash_before,
-            model_hash_after=compact_hash_after,
-            delta_norm=local_result["delta_norm"],
+            model_hash_before=evm_hash_before,
+            model_hash_after=evm_hash_after,
+            delta_norm=recomputed_delta_fp / FIXED_POINT_SCALE,
+            recomputed_delta_norm=recomputed_delta_fp / FIXED_POINT_SCALE,
             budget_ratio=local_result["budget_ratio"],
             forgetting_estimate=local_result["forgetting_estimate"],
             target_scope="lifelong_projector.encoder",

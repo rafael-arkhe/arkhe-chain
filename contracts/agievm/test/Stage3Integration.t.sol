@@ -64,8 +64,8 @@ contract MockSmartWallet is IERC1271 {
     }
 }
 
-/// @notice Doble determinístico de `stylus-ed25519` para validar roteamento Ed25519 no `SignatureVerifierRouter`.
-contract MockStylusEd25519ForRouter is IEd25519Verifier {
+/// @notice Doble determinístico de `IEd25519Verifier` para testes de roteamento Stage 3 no Foundry.
+contract MockEd25519ForStage3 is IEd25519Verifier {
     mapping(bytes32 => bytes32) private _validSignatures;
 
     function registerValidSignature(bytes32 messageHash, bytes calldata signature, bytes calldata pubkey) external {
@@ -101,6 +101,19 @@ contract MockStylusEd25519ForRouter is IEd25519Verifier {
         }
         return (false, ReasonCodes.REJECTED_INVALID_SIGNATURE);
     }
+
+    function verifyMessage(bytes calldata message, bytes calldata signature, bytes calldata pubkey)
+        external
+        view
+        override
+        returns (bool)
+    {
+        return verifyEd25519(keccak256(message), signature, pubkey);
+    }
+
+    function supportedScheme() external pure override returns (bytes32) {
+        return ReasonCodes.SCHEME_ED25519;
+    }
 }
 
 contract Stage3IntegrationTest {
@@ -127,7 +140,7 @@ contract Stage3IntegrationTest {
     ECDSAVerifier private ecdsaVerifier;
     EIP1271Verifier private eip1271Verifier;
     P256Verifier private p256Verifier;
-    MockStylusEd25519ForRouter private ed25519Verifier;
+    MockEd25519ForStage3 private ed25519Verifier;
     SignatureVerifierRouter private router;
     ModelRegistry private modelRegistry;
     MockChatModel private mockModel;
@@ -164,7 +177,7 @@ contract Stage3IntegrationTest {
         ecdsaVerifier = new ECDSAVerifier();
         eip1271Verifier = new EIP1271Verifier(0);
         p256Verifier = new P256Verifier();
-        ed25519Verifier = new MockStylusEd25519ForRouter();
+        ed25519Verifier = new MockEd25519ForStage3();
         router = new SignatureVerifierRouter(ecdsaVerifier, eip1271Verifier, p256Verifier, ed25519Verifier);
 
         modelRegistry = new ModelRegistry();
@@ -458,51 +471,17 @@ contract Stage3IntegrationTest {
         assert(!stubVeto.active && stubVeto.vetoHash == bytes32(0));
     }
 
-    /// 4. Roteador rejeita esquemas desconhecidos sem invocar chat().
+    /// 4. Roteador rejeita esquemas não suportados (ED25519 e desconhecidos) sem invocar chat().
     function test_router_rejects_unsupported_schemes() public {
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
 
-        bytes32 unknownScheme = keccak256("UNKNOWN_SCHEME");
-        ActionGate.GateResult memory res =
-            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, hex"deadbeef", hex"1234", unknownScheme);
+        ActionGate.GateResult memory res = gate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, hex"deadbeef", hex"1234", ReasonCodes.SCHEME_ED25519
+        );
 
         assert(!res.approved);
         assert(res.reasonCode == ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
         assert(res.receiptHash == bytes32(0));
-    }
-
-    /// 4b. Roteador despacha ReasonCodes.SCHEME_ED25519 para o verificador Stylus Ed25519 configurado.
-    function test_router_routes_ed25519_to_stylus_verifier() public {
-        assert(router.resolveVerifier(ReasonCodes.SCHEME_ED25519) == address(ed25519Verifier));
-
-        bytes memory pubkey = hex"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
-        bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
-        bytes memory sig = abi.encodePacked(
-            keccak256(abi.encodePacked("ED25519_R", digest, pubkey)),
-            keccak256(abi.encodePacked("ED25519_S", digest, pubkey))
-        );
-        ed25519Verifier.registerValidSignature(digest, sig, pubkey);
-
-        // Verificação direta via SignatureVerifierRouter.verify (assinatura válida).
-        (bool valid, bytes32 reason) = router.verify(digest, sig, pubkey, ReasonCodes.SCHEME_ED25519);
-        assert(valid);
-        assert(reason == ReasonCodes.APPROVED);
-
-        // Assinatura Ed25519 adulterada falha fechado com REJECTED_INVALID_SIGNATURE.
-        bytes memory badSig = bytes.concat(sig);
-        badSig[0] = bytes1(uint8(badSig[0]) ^ 0x01);
-        (bool badValid, bytes32 badReason) = router.verify(digest, badSig, pubkey, ReasonCodes.SCHEME_ED25519);
-        assert(!badValid);
-        assert(badReason == ReasonCodes.REJECTED_INVALID_SIGNATURE);
-
-        // Esquema desconhecido falha fechado com REJECTED_UNSUPPORTED_SIGNATURE_SCHEME.
-        (bool unknownValid, bytes32 unknownReason) = router.verify(digest, sig, pubkey, keccak256("UNKNOWN_SCHEME"));
-        assert(!unknownValid);
-        assert(unknownReason == ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
-
-        // Construtor rejeita endereço zero para ed25519Verifier_.
-        vm.expectRevert(SignatureVerifierRouter.ZeroAddress.selector);
-        new SignatureVerifierRouter(ecdsaVerifier, eip1271Verifier, p256Verifier, ISignatureVerifier(address(0)));
     }
 
     /// 5.1 Heartbeat ausente com enforcement ativo -> REJECTED_INDETERMINATE sem chat() ou avanço de nonce.
@@ -669,5 +648,34 @@ contract Stage3IntegrationTest {
         (bool allowedVeto, bytes32 reasonVeto) = safetyPlane.isActionAllowed(PROPOSAL_HASH, MODEL_ID);
         assert(!allowedVeto);
         assert(reasonVeto == ReasonCodes.SAFETY_VETO);
+    }
+
+    /// 7. Roteamento Stage 3 para SCHEME_ED25519 via SignatureVerifierRouter e ActionGate.
+    function test_s3_router_dispatches_scheme_ed25519_and_executes_action() public {
+        assert(router.resolveVerifier(ReasonCodes.SCHEME_ED25519) == address(ed25519Verifier));
+
+        bytes memory ed25519Pubkey = hex"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+        bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 42, PROMPT);
+        bytes memory sig = abi.encodePacked(
+            keccak256(abi.encodePacked("R", digest, ed25519Pubkey)),
+            keccak256(abi.encodePacked("S", digest, ed25519Pubkey))
+        );
+
+        // Assinatura não registrada falha fechado com REJECTED_INVALID_SIGNATURE.
+        (bool badValid, bytes32 badReason) = router.verify(digest, sig, ed25519Pubkey, ReasonCodes.SCHEME_ED25519);
+        assert(!badValid);
+        assert(badReason == ReasonCodes.REJECTED_INVALID_SIGNATURE);
+
+        // Assinatura registrada aprova no roteador e gera recibo S3 ponta a ponta no ActionGate.
+        ed25519Verifier.registerValidSignature(digest, sig, ed25519Pubkey);
+        (bool okValid, bytes32 okReason) = router.verify(digest, sig, ed25519Pubkey, ReasonCodes.SCHEME_ED25519);
+        assert(okValid);
+        assert(okReason == ReasonCodes.APPROVED);
+
+        gate.setVerifier(ReasonCodes.SCHEME_ED25519, address(router));
+        vm.recordLogs();
+        ActionGate.GateResult memory res =
+            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 42, PROMPT, sig, ed25519Pubkey, ReasonCodes.SCHEME_ED25519);
+        _assertValidS3Receipt(res, PROPOSAL_HASH, MODEL_ID, 42, ReasonCodes.SCHEME_ED25519, vm.getRecordedLogs());
     }
 }

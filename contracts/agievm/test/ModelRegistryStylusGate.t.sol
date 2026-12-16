@@ -218,12 +218,28 @@ contract ModelRegistryStylusGateTest {
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
         registry.registerModel(MODEL_ID_V2, address(modelV2));
 
-        // Mesmo o deployer original não pode chamar registerModel nem setModel após setGateAdapter.
+        // Mesmo o deployer original não pode chamar registerModel, setModel, registerModelVersion nem registerModelVersionWithScheme após setGateAdapter.
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
         registry.registerModel(MODEL_ID_V2, address(modelV2));
 
         vm.expectRevert(ModelRegistry.Unauthorized.selector);
         registry.setModel(MODEL_ID_V2, address(modelV2));
+
+        bytes32 schemeId = registry.PROOF_SCHEME_BN254_GROTH16_TEE_V1();
+
+        vm.expectRevert(ModelRegistry.Unauthorized.selector);
+        registry.registerModelVersion("arkhe-stylus", "2.0.0", address(modelV2));
+
+        vm.expectRevert(ModelRegistry.Unauthorized.selector);
+        registry.registerModelVersionWithScheme("arkhe-stylus", "2.0.0", address(modelV2), schemeId);
+
+        vm.prank(address(coprocessor));
+        vm.expectRevert(ModelRegistry.Unauthorized.selector);
+        registry.registerModelVersion("arkhe-stylus", "2.0.0", address(modelV2));
+
+        vm.prank(address(coprocessor));
+        vm.expectRevert(ModelRegistry.Unauthorized.selector);
+        registry.registerModelVersionWithScheme("arkhe-stylus", "2.0.0", address(modelV2), schemeId);
 
         // Vinculação do gate é única e não pode ser reescrita.
         vm.expectRevert(ModelRegistry.GateAdapterAlreadySet.selector);

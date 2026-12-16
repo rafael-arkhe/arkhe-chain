@@ -7,7 +7,7 @@ import {IModelVersionPromoter, MetacognitiveGate} from "@agievm/MetacognitiveGat
 import {MockChatModel} from "@agievm/MockChatModel.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
-import {MockL2NormVerifier} from "@agievm-test/MockL2NormVerifier.sol";
+import {SolidityL2NormVerifier} from "@agievm/SolidityL2NormVerifier.sol";
 
 contract MockEd25519AgiN1 is IEd25519Verifier {
     mapping(bytes32 => bytes32) private _validSignatures;
@@ -43,6 +43,19 @@ contract MockEd25519AgiN1 is IEd25519Verifier {
         }
         return (false, ReasonCodes.REJECTED_INVALID_SIGNATURE);
     }
+
+    function verifyMessage(bytes calldata message, bytes calldata signature, bytes calldata pubkey)
+        external
+        view
+        override
+        returns (bool)
+    {
+        return verifyEd25519(keccak256(message), signature, pubkey);
+    }
+
+    function supportedScheme() external pure override returns (bytes32) {
+        return ReasonCodes.SCHEME_ED25519;
+    }
 }
 
 /// @title ModelVersionRegistryMandatePromoteTest
@@ -66,7 +79,7 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
     string private constant MODEL_V2 = "2.0.0";
 
     MockEd25519AgiN1 private verifier;
-    MockL2NormVerifier private l2Verifier;
+    SolidityL2NormVerifier private l2Verifier;
     ModelRegistry private modelRegistry;
     MetacognitiveGate private gate;
     MockChatModel private modelV1;
@@ -75,13 +88,13 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
     function setUp() public {
         vm.warp(1_765_600_000);
         verifier = new MockEd25519AgiN1();
-        l2Verifier = new MockL2NormVerifier();
+        l2Verifier = new SolidityL2NormVerifier();
         weightsV0 = l2Verifier.packScalar(0);
         weightsV1 = l2Verifier.packScalar(1_000_000);
         weightsV2 = l2Verifier.packScalar(1_000_000);
-        initialHash = l2Verifier.computeWeightsHash(weightsV0);
-        hashV1 = l2Verifier.computeWeightsHash(weightsV1);
-        hashV2 = l2Verifier.computeWeightsHash(weightsV2);
+        initialHash = keccak256(weightsV0);
+        hashV1 = keccak256(weightsV1);
+        hashV2 = keccak256(weightsV2);
         modelRegistry = new ModelRegistry();
         modelV1 = new MockChatModel("n1-v1", bytes("reply-v1"), keccak256("salt-1"));
         modelV2 = new MockChatModel("n1-v2", bytes("reply-v2"), keccak256("salt-2"));
@@ -248,5 +261,72 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
         assertEq(modelRegistry.activeModelId(), bytes32(0));
         assertEq(modelRegistry.resolve(modelV1Id), address(0));
         assertEq(gate.activeModelHash(), initialHash);
+    }
+
+    /// 5. Seam test: promoção atômica no `ModelRegistry` usando `SolidityL2NormVerifier` de produção.
+    function test_seam_promote_with_solidity_l2_norm_verifier() public {
+        SolidityL2NormVerifier prodL2 = new SolidityL2NormVerifier();
+        ModelRegistry prodRegistry = new ModelRegistry();
+
+        bytes memory wb = prodL2.packScalar(0);
+        bytes memory wa = prodL2.packScalar(1_000_000);
+        bytes32 hBefore = keccak256(wb);
+        bytes32 hAfter = keccak256(wa);
+
+        MetacognitiveGate.GatePolicy memory policy = MetacognitiveGate.GatePolicy({
+            maxDeltaNorm: 5_000_000,
+            maxBudgetRatio: 800_000,
+            maxForgettingTolerance: 150_000,
+            maxCumulativeDeltaNorm: 10_000_000,
+            deltaTolerance: 1
+        });
+        string[] memory scopes = new string[](1);
+        scopes[0] = "lifelong_projector.encoder";
+        bytes[] memory signers = new bytes[](1);
+        signers[0] = TRAINER_PUBKEY;
+
+        MetacognitiveGate prodGate = new MetacognitiveGate(
+            verifier, prodL2, prodRegistry, policy, scopes, signers, hBefore, DAODAO_ADDR, AGENTS_DAO_ADDR
+        );
+        vm.prank(DAODAO_ADDR);
+        prodGate.setModelVersionRegistry(IModelVersionPromoter(address(prodRegistry)));
+        vm.prank(AGENTS_DAO_ADDR);
+        prodGate.setModelVersionRegistry(IModelVersionPromoter(address(prodRegistry)));
+        prodRegistry.setGateAdapter(address(prodGate));
+
+        bytes32 modelId = prodRegistry.computeModelId(MODEL_NAME, MODEL_V1);
+        bytes32 propId = keccak256("prop-seam-solidity-l2");
+
+        MetacognitiveGate.Proposal memory p = MetacognitiveGate.Proposal({
+            proposalId: propId,
+            newModelId: modelId,
+            newModelAddress: address(modelV1),
+            modelHashBefore: hBefore,
+            modelHashAfter: hAfter,
+            deltaNorm: 1_000_000,
+            recomputedDeltaNorm: 1_000_000,
+            budgetRatio: 200_000,
+            forgettingEstimate: 10_000,
+            targetScope: "lifelong_projector.encoder",
+            weightsBeforePacked: wb,
+            weightsAfterPacked: wa
+        });
+
+        uint64 expiresAt = uint64(block.timestamp + 1 days);
+        vm.prank(DAODAO_ADDR);
+        prodGate.approveMandateByDaoDao(propId, modelId, hAfter, expiresAt);
+        vm.prank(AGENTS_DAO_ADDR);
+        prodGate.approveMandateByAgentsDao(propId, modelId, hAfter, expiresAt);
+
+        bytes32 digest = prodGate.computeProposalDigest(p);
+        bytes memory sig =
+            abi.encodePacked(keccak256(abi.encodePacked("R", digest)), keccak256(abi.encodePacked("S", digest)));
+        verifier.registerValidSignature(digest, sig, TRAINER_PUBKEY);
+
+        MetacognitiveGate.GateDecision memory d =
+            prodGate.evaluateAndRegisterWithPromotion(p, sig, TRAINER_PUBKEY, MODEL_NAME, MODEL_V1);
+        assertTrue(d.approved);
+        assertEq(d.recomputedDeltaNorm, 1_000_000);
+        assertEq(prodRegistry.activeVersion(MODEL_NAME), MODEL_V1);
     }
 }

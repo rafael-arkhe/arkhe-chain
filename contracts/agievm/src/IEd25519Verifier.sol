@@ -10,4 +10,11 @@ interface IEd25519Verifier is ISignatureVerifier {
         external
         view
         returns (bool);
+
+    function verifyMessage(bytes calldata message, bytes calldata signature, bytes calldata pubkey)
+        external
+        view
+        returns (bool);
+
+    function supportedScheme() external view returns (bytes32);
 }
