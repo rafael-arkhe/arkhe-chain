@@ -894,7 +894,7 @@ def prepare_nostr_event(
     er_val = float(effective_rank(rho))
     lr_val = float(eigenvalue_ratio(rho)) if include_lambda_ratio else None
 
-    now_dt = datetime.datetime.now(datetime.timezone.utc)
+    now_dt = datetime.datetime.now(datetime.UTC)
     ts_iso = now_dt.isoformat().replace("+00:00", "Z")
     ts_unix = int(now_dt.timestamp()) if created_at is None else int(created_at)
     header_digest = bundle_header_digest or rsi_evidence.ZERO_DIGEST_HEX
