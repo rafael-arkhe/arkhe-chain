@@ -1,7 +1,8 @@
-# Scope: standalone arkhe-p2p experiment, not the root workspace or E02 freeze.
+# Scope: arkhe-p2p member of the root workspace, not the E02 freeze.
 # Validated with cargo-deny 0.20.2. Check all resolved targets and dev deps.
 # Run `check --warn unmaintained`: maintenance notices stay visible without
-# suppressing them. All security advisories retain their default error level.
+# suppressing them. All security advisories retain their default error level
+# unless explicitly triaged below.
 [graph]
 all-features = true
 
@@ -9,7 +10,14 @@ all-features = true
 db-urls = ["https://github.com/RustSec/advisory-db"]
 unmaintained = "all"
 yanked = "deny"
-ignore = []
+ignore = [
+    # Group A (inalcançável no toolchain estável fixado em CI, igual a .cargo/audit.toml):
+    # `curve25519-dalek 4.1.3` só ativa o backend AVX-512 em compilação nightly.
+    { id = "RUSTSEC-2026-0620", reason = "Inalcançável em Rust stable (1.100.1); backend AVX-512 só é ativado em nightly (alinhado com .cargo/audit.toml)." },
+    # `fips204 = "=0.4.6"` está fixado no workspace raiz para compatibilidade ML-DSA-65;
+    # não há entrada conhecida que dispare o overflow e não permite forjar assinaturas sob chaves honestas.
+    { id = "RUSTSEC-2026-0682", reason = "fips204 =0.4.6 fixado no workspace raiz; sem entrada conhecida que dispare o overflow nem impacto em assinaturas sob chaves honestas." },
+]
 
 [licenses]
 confidence-threshold = 0.93
@@ -28,10 +36,15 @@ exceptions = []
 
 [bans]
 multiple-versions = "warn"
-wildcards = "deny"
+# Dependências internas do workspace raiz (path/git sem `publish = false`) acionam
+# o diagnóstico de wildcard em cargo-deny 0.20.2; manter como aviso visível.
+wildcards = "warn"
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+allow-git = [
+    "https://github.com/rafael-arkhe/arkhe",
+]
