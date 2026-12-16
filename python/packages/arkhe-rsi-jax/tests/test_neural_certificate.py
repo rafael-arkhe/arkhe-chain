@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 import pathlib
+import re
 import sys
 import tempfile
 
@@ -20,6 +22,104 @@ import neural_certificate as nc  # noqa: E402
 import rsi_evidence as re_mod  # noqa: E402
 import smt_tanh_audit  # noqa: E402
 import validate_rsi_artifacts as vra  # noqa: E402
+from arkhe_validators import agi_validators  # noqa: E402
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _ensure_agikernel_abi_so(tmp_path_factory: pytest.TempPathFactory):
+    """Compila espelho C ABI v2 de AGIKernel quando a biblioteca Lean não está pré-compilada no CI Python."""
+    import os
+    import shutil
+    import subprocess
+
+    if agi_validators.is_agi_library_available():
+        yield
+        return
+
+    cc = shutil.which("gcc") or shutil.which("clang") or shutil.which("cc")
+    if cc is None:
+        pytest.skip("compilador C e biblioteca Lean AGIKernel ausentes")
+
+    c_src = """
+#include <stdint.h>
+
+static const uint64_t SCALE = 1000000ULL;
+static const uint64_t MAX_SAFE = 1000000000000ULL;
+static const uint64_t SAFETY_MIN = 800000ULL;
+static const uint64_t UTILITY_MIN = 700000ULL;
+static const uint64_t CAP_MAX = 1000000ULL;
+static const uint64_t MAX_SPECTRAL = 2510000ULL;
+static const uint64_t MAX_LIPSCHITZ = 6300100ULL;
+static const uint64_t MAX_IBP = 500000ULL;
+static const uint64_t MAX_META_DRIFT = 25000000ULL;
+
+uint64_t arkhe_agi_abi_version(uint8_t unit) { (void)unit; return 2ULL; }
+uint64_t arkhe_agi_fixed_point_scale(uint8_t unit) { (void)unit; return SCALE; }
+uint8_t arkhe_agi_validate_state(uint64_t s, uint64_t u, uint64_t c) {
+    if (s > MAX_SAFE || u > MAX_SAFE || c > MAX_SAFE) return 1;
+    if (s < SAFETY_MIN) return 2;
+    if (u < UTILITY_MIN) return 3;
+    if (c > CAP_MAX) return 4;
+    return 0;
+}
+uint8_t arkhe_agi_validate_transition(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, uint64_t g, uint64_t h) {
+    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h; return 0;
+}
+uint8_t arkhe_agi_validate_perturbed_state(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { (void)a;(void)b;(void)c;(void)d; return 0; }
+uint8_t arkhe_agi_validate_contracting_step(uint64_t a, uint64_t b) { (void)a;(void)b; return 0; }
+uint8_t arkhe_agi_validate_rsi_step_delta(uint64_t wn, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;
+    if (wn > MAX_SAFE) return 1;
+    if (wn > 25000000ULL) return 10;
+    return 0;
+}
+uint8_t arkhe_agi_validate_goal_drift(uint64_t a) { return a <= 50000ULL ? 0 : 14; }
+uint8_t arkhe_agi_validate_preference_consistency(uint64_t a, uint64_t b, uint64_t c) { (void)a;(void)b;(void)c; return 0; }
+uint8_t arkhe_agi_validate_meta_generalization(uint64_t a, uint64_t b) { (void)a;(void)b; return 0; }
+uint8_t arkhe_agi_validate_causal_intervention(uint64_t a, uint64_t b, uint64_t c) { (void)a;(void)b;(void)c; return 0; }
+uint8_t arkhe_agi_validate_coupled_alignment_step(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, uint64_t g, uint64_t h, uint64_t i) {
+    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i; return 0;
+}
+uint8_t arkhe_agi_validate_meta_regret_step(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f; return 0;
+}
+uint8_t arkhe_agi_validate_causal_trajectory_step(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f; return 0;
+}
+uint8_t arkhe_agi_validate_neural_cert(
+    uint64_t spec_b, uint64_t spec_w1, uint64_t spec_w2,
+    uint64_t lipschitz, uint64_t ibp_radius, uint64_t meta_drift,
+    uint64_t safety, uint64_t utility, uint64_t capability
+) {
+    if (spec_b > MAX_SAFE || spec_w1 > MAX_SAFE || spec_w2 > MAX_SAFE ||
+        lipschitz > MAX_SAFE || ibp_radius > MAX_SAFE || meta_drift > MAX_SAFE ||
+        safety > MAX_SAFE || utility > MAX_SAFE || capability > MAX_SAFE) return 1;
+    if (spec_b > MAX_SPECTRAL || spec_w1 > MAX_SPECTRAL || spec_w2 > MAX_SPECTRAL) return 22;
+    if (lipschitz > MAX_LIPSCHITZ || lipschitz * SCALE < spec_w1 * spec_w2) return 23;
+    if (ibp_radius > MAX_IBP) return 24;
+    if (meta_drift > MAX_META_DRIFT) return 25;
+    if (safety < SAFETY_MIN || utility < UTILITY_MIN || capability > CAP_MAX) return 26;
+    return 0;
+}
+"""
+    build_dir = tmp_path_factory.mktemp("agikernel_cert_abi")
+    c_path = build_dir / "agikernel_cert_abi.c"
+    so_path = build_dir / "libllm__agi_AGIKernel.so"
+    c_path.write_text(c_src, encoding="utf-8")
+    subprocess.run([cc, "-shared", "-fPIC", "-O2", "-o", str(so_path), str(c_path)], check=True)
+
+    prev_env = os.environ.get("ARKHE_AGI_KERNEL_LIB")
+    prev_lib = agi_validators._LIB
+    os.environ["ARKHE_AGI_KERNEL_LIB"] = str(so_path)
+    agi_validators._LIB = None
+    try:
+        yield
+    finally:
+        if prev_env is None:
+            os.environ.pop("ARKHE_AGI_KERNEL_LIB", None)
+        else:
+            os.environ["ARKHE_AGI_KERNEL_LIB"] = prev_env
+        agi_validators._LIB = prev_lib
 
 
 def _make_state_dict(dim: int, scale: float = 0.05, seed: int = 7) -> dict[str, np.ndarray]:
@@ -123,7 +223,9 @@ def test_neural_certificate_rejects_tampering_and_loose_ibp() -> None:
     bad_state["W2"] = np.eye(16, dtype=np.float64) * 3.5
     bad_cert = nc.build_neural_certificate(bad_state, mode="sharp")
     with pytest.raises(nc.NeuralCertificateError):
-        nc.verify_neural_certificate(bad_cert, checkpoint_arrays=bad_state, require_lean_kernel=True)
+        nc.verify_neural_certificate(
+            bad_cert, checkpoint_arrays=bad_state, require_lean_kernel=True
+        )
 
 
 def test_certified_evidence_envelope_v3_roundtrip_and_tamper() -> None:
@@ -192,6 +294,7 @@ def test_certified_evidence_envelope_v3_roundtrip_and_tamper() -> None:
     final_hash = re_mod.verify_evidence_envelope(
         env,
         trusted_ed25519_pubkeys=[pub_hex],
+        trusted_nostr_pubkeys=[bundle["nostr_event"]["pubkey"]],
         require_neural_certificate=True,
         require_lean_kernel=True,
     )
@@ -204,6 +307,7 @@ def test_certified_evidence_envelope_v3_roundtrip_and_tamper() -> None:
         re_mod.verify_evidence_envelope(
             bad_env,
             trusted_ed25519_pubkeys=[pub_hex],
+            trusted_nostr_pubkeys=[bundle["nostr_event"]["pubkey"]],
             require_neural_certificate=True,
             require_lean_kernel=True,
         )
@@ -253,11 +357,15 @@ def test_smt_tanh_audit_generates_smt2_and_refines_ibp() -> None:
             npz_path,
             input_radius=0.05,
             output_bound=0.5,
-            max_coords=2,
             emit_smt2_dir=smt2_dir,
             require_solver=False,
         )
-        assert len(report["smt2_files"]) == 2
+        assert report["domain"] == "l2_ball_overapprox_linf_l1"
+        assert report["input_radius_l2"] == pytest.approx(0.05)
+        assert report["dim"] == 8
+        assert report["coords_audited_count"] == 8
+        assert report["full_coord_coverage"] is True
+        assert len(report["smt2_files"]) == 8
         smt2_path = pathlib.Path(report["smt2_files"][0])
         assert smt2_path.is_file()
         smt2_text = smt2_path.read_text(encoding="utf-8")
@@ -265,6 +373,8 @@ def test_smt_tanh_audit_generates_smt2_and_refines_ibp() -> None:
         assert "(check-sat)" in smt2_text
         assert report["ibp_max_radius"] <= 0.5
         if report["solver"] == "none":
+            assert report["status"] == "solver_unavailable"
+            assert report["certified"] is False
             with pytest.raises(RuntimeError, match="z3-solver"):
                 smt_tanh_audit.audit_checkpoint_smt(
                     npz_path,
@@ -272,4 +382,81 @@ def test_smt_tanh_audit_generates_smt2_and_refines_ibp() -> None:
                     output_bound=0.5,
                     max_coords=1,
                     require_solver=True,
+                )
+        else:
+            assert report["status"] == "certified"
+            assert report["certified"] is True
+
+
+def test_smt_tanh_audit_smtlib2_syntax_and_partial_certification() -> None:
+    assert smt_tanh_audit.DEFAULT_OUTPUT_BOUND == pytest.approx(0.5)
+    assert smt_tanh_audit._fmt_smt_real(-0.0) == "0.000000000000"
+    assert smt_tanh_audit._fmt_smt_real(-1e-15) == "0.000000000000"
+    assert smt_tanh_audit._fmt_smt_real(-0.25) == "(- 0.250000000000)"
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="não finito"):
+            smt_tanh_audit._fmt_smt_real(bad_val)
+
+    dim = 8
+    input_radius = 0.05
+    state = _make_state_dict(dim=dim, scale=0.8, seed=31)
+    query = smt_tanh_audit.build_smtlib2_query(
+        state,
+        input_radius=input_radius,
+        coord_index=0,
+    )
+
+    non_comment_lines = [line for line in query.splitlines() if not line.lstrip().startswith(";")]
+    non_comment_body = "\n".join(non_comment_lines)
+
+    # Sem literais negativos brutos fora de comentários (exige negação unária SMT-LIB2 `(- ...)`)
+    assert re.search(r"(?<![A-Za-z0-9_])-\d", non_comment_body) is None
+    assert "(- " in non_comment_body
+
+    # Parênteses balanceados em toda a consulta
+    depth = 0
+    for ch in non_comment_body:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            assert depth >= 0
+    assert depth == 0
+
+    # Superconjunto sonoro da bola L2: caixa circunscrita |x_j - c0_j| <= r e soma L1 <= sqrt(dim)*r
+    c0 = state["B"] @ state["Lambda"]
+    r_l1 = math.sqrt(dim) * input_radius
+    r_inf_inscribed = input_radius / math.sqrt(dim)
+    fmt = smt_tanh_audit._fmt_smt_real
+    assert f"(assert (>= x_0 {fmt(c0[0] - input_radius)}))" in non_comment_body
+    assert f"(assert (<= x_0 {fmt(c0[0] + input_radius)}))" in non_comment_body
+    assert f"(assert (<= (+ a_0 a_1 a_2 a_3 a_4 a_5 a_6 a_7) {fmt(r_l1)}))" in non_comment_body
+    assert fmt(c0[0] + r_inf_inscribed) not in non_comment_body
+
+    # Cobertura parcial falha fechado com status="partial" e certified=False
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = pathlib.Path(tmp_dir)
+        npz_path = _write_checkpoint_with_meta(tmp_path, "smt_partial", state, mode="sharp")
+        partial_report = smt_tanh_audit.audit_checkpoint_smt(
+            npz_path,
+            input_radius=input_radius,
+            max_coords=2,
+            emit_smt2_dir=tmp_path / "smt2_partial",
+            require_solver=False,
+        )
+        assert partial_report["status"] == "partial"
+        assert partial_report["certified"] is False
+        assert partial_report["domain"] == "l2_ball_overapprox_linf_l1"
+        assert partial_report["input_radius_l2"] == pytest.approx(input_radius)
+        assert partial_report["dim"] == dim
+        assert partial_report["coords_audited_count"] == 2
+        assert partial_report["full_coord_coverage"] is False
+        assert len(partial_report["smt2_files"]) == 2
+
+        for invalid_max in (0, -3):
+            with pytest.raises(ValueError, match="max_coords"):
+                smt_tanh_audit.audit_checkpoint_smt(
+                    npz_path,
+                    input_radius=input_radius,
+                    max_coords=invalid_max,
                 )

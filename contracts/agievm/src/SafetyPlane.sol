@@ -114,9 +114,9 @@ contract SafetyPlane is ISafetyPlane {
     address public heartbeatRelayer;
 
     // Governança de conformidade M6 (LGPD, consent_scope, guarda de PII e Decreto 13.135/2026).
-    bool public strictConsentRegistry;
+    bool public override strictConsentRegistry;
     mapping(bytes32 => ConsentScopePolicy) private _consentScopes;
-    mapping(bytes32 => bool) public prohibitedPiiScopes;
+    mapping(bytes32 => bool) public override prohibitedPiiScopes;
 
     constructor(AegisPolicyRegistry policyRegistry_) {
         if (address(policyRegistry_) == address(0)) revert ZeroAddress();

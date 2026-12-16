@@ -666,9 +666,9 @@ pub fn judge_with_rosters_localized(
             None => {
                 verdict.components.insert("signer".into(), "FAIL".into());
                 verdict.overall = "FAIL".into();
-                verdict.notes.push(
-                    arkhe_l10n::t_for(locale, "verify.note.TENANT_REQUIRED").to_string(),
-                );
+                verdict
+                    .notes
+                    .push(arkhe_l10n::t_for(locale, "verify.note.TENANT_REQUIRED").to_string());
             }
         }
     }
@@ -839,6 +839,78 @@ pub(crate) fn insufficient_scope_error(
     };
     http_error::HttpApiError::with_message(StatusCode::FORBIDDEN, locale, "INSUFFICIENT_SCOPE", msg)
         .with_header("traceparent", traceparent)
+}
+
+/// Builds a localized HTTP 403 `INSUFFICIENT_SCOPE` error response with `traceparent`
+/// when a route requires an interactive operator OIDC session.
+pub(crate) fn operator_oidc_required_error(
+    locale: arkhe_l10n::Locale,
+    traceparent: &str,
+) -> http_error::HttpApiError {
+    let msg = match locale {
+        arkhe_l10n::Locale::EnUs => "This operation requires an interactive operator OIDC session.",
+        arkhe_l10n::Locale::PtBr | arkhe_l10n::Locale::PtPt => {
+            "Esta operação requer uma sessão OIDC interativa de operador."
+        }
+    };
+    http_error::HttpApiError::with_message(StatusCode::FORBIDDEN, locale, "INSUFFICIENT_SCOPE", msg)
+        .with_header("traceparent", traceparent)
+}
+
+/// Typed Axum extractor that authenticates the caller and requires an
+/// interactive OIDC JWT (`caller.scopes.is_empty()`) carrying an operator-level
+/// role (`operator`, `admin`, or `owner`) before handler business logic executes.
+#[derive(Debug, Clone)]
+pub struct OperatorOnly {
+    pub caller: AuthenticatedCaller,
+}
+
+impl OperatorOnly {
+    pub fn tenant_id(&self) -> String {
+        self.caller.tenant_id()
+    }
+
+    pub fn is_operator(&self) -> bool {
+        self.caller.is_operator()
+    }
+}
+
+impl axum::extract::FromRequestParts<AppState> for OperatorOnly {
+    type Rejection = http_error::HttpApiError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let locale = http_error::resolve_locale(&parts.headers);
+        let traceparent = arkhe_telemetry::current_traceparent()
+            .unwrap_or_else(|| cloud::resolve_traceparent(&parts.headers));
+
+        let caller = match authenticate_request(state, &parts.headers).await {
+            Ok(Some(caller)) => caller,
+            Ok(None) => {
+                state
+                    .cloud
+                    .metrics
+                    .auth_rejected_missing
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(http_error::HttpApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    locale,
+                    "AUTH_REQUIRED",
+                    "verify.error.AUTH_REQUIRED",
+                )
+                .with_header("traceparent", &traceparent));
+            }
+            Err(err) => return Err(err.with_header("traceparent", &traceparent)),
+        };
+
+        if !caller.scopes.is_empty() || !caller.is_operator() {
+            return Err(operator_oidc_required_error(locale, &traceparent));
+        }
+
+        Ok(Self { caller })
+    }
 }
 
 /// Typed Axum extractor that authenticates the caller and enforces `S::SCOPE`
@@ -2477,10 +2549,7 @@ mod tests {
             tm.contains("arkhe_auth_rejections_total{reason=\"revoked\"} 1"),
             "{tm}"
         );
-        assert!(
-            tm.contains("arkhe_meter_events_published_total 3"),
-            "{tm}"
-        );
+        assert!(tm.contains("arkhe_meter_events_published_total 3"), "{tm}");
         assert!(tm.contains("http_requests_total"), "{tm}");
         assert!(tm.contains("http_request_duration_seconds_bucket"), "{tm}");
         assert!(tm.contains("service=\"arkhe-verify\""), "{tm}");
@@ -2743,7 +2812,9 @@ mod tests {
         let listener_fc = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr_fc = listener_fc.local_addr().unwrap();
         tokio::spawn(async move {
-            axum::serve(listener_fc, router_with(state_fc)).await.unwrap();
+            axum::serve(listener_fc, router_with(state_fc))
+                .await
+                .unwrap();
         });
         let (status_fc, body_fc) = raw_http_request(
             addr_fc,
@@ -3625,9 +3696,8 @@ mod tests {
                 payload: &'a arkhe_platform::StripeUsagePayload,
             ) -> std::pin::Pin<
                 Box<
-                    dyn std::future::Future<
-                            Output = Result<String, billing_api::StripeApiError>,
-                        > + Send
+                    dyn std::future::Future<Output = Result<String, billing_api::StripeApiError>>
+                        + Send
                         + 'a,
                 >,
             > {
@@ -4331,5 +4401,600 @@ mod tests {
         )
         .await;
         assert_eq!(st, 200, "{raw}");
+    }
+
+    #[tokio::test]
+    async fn billing_mutations_require_operator_oidc_session_only() {
+        struct MockStripeClient;
+        impl StripeApiClient for MockStripeClient {
+            fn create_customer<'a>(
+                &'a self,
+                tenant_id: &'a str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = anyhow::Result<billing_api::StripeCustomer>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                let id = format!("cus_{tenant_id}");
+                Box::pin(async move { Ok(billing_api::StripeCustomer { id }) })
+            }
+
+            fn create_checkout_session<'a>(
+                &'a self,
+                params: billing_api::CreateCheckoutParams,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = anyhow::Result<billing_api::StripeCheckoutSession>,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                Box::pin(async move {
+                    Ok(billing_api::StripeCheckoutSession {
+                        id: format!("cs_{}_{}", params.tenant_id, params.plan_tier),
+                        url: format!(
+                            "https://checkout.stripe.com/c/pay/cs_{}_{}",
+                            params.tenant_id, params.plan_tier
+                        ),
+                    })
+                })
+            }
+
+            fn create_portal_session<'a>(
+                &'a self,
+                customer_id: &'a str,
+                _return_url: &'a str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = anyhow::Result<billing_api::StripePortalSession>,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                let id = format!("bps_{customer_id}");
+                let url = format!("https://billing.stripe.com/p/session/{customer_id}");
+                Box::pin(async move { Ok(billing_api::StripePortalSession { id, url }) })
+            }
+
+            fn send_meter_event<'a>(
+                &'a self,
+                payload: &'a arkhe_platform::StripeUsagePayload,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<String, billing_api::StripeApiError>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                let id = format!("mtr_{}", payload.identifier);
+                Box::pin(async move { Ok(id) })
+            }
+        }
+
+        let idp_seed = [0x73u8; 32];
+        let idp_pub = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&idp_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let oidc = arkhe_platform::OidcConfig {
+            schema: arkhe_platform::OIDC_CONFIG_SCHEMA.into(),
+            issuer: "https://idp.arkhe.example".into(),
+            audience: "arkhe-cloud".into(),
+            clock_skew_seconds: 60,
+            jwks: vec![arkhe_platform::JwkEd25519 {
+                kid: "idp-billing-mut".into(),
+                public_key_hex: idp_pub,
+                active: true,
+            }],
+        };
+
+        let kms_seed = [0x74u8; 32];
+        let kms_pub = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&kms_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let keyring = arkhe_platform::KmsKeyRing {
+            schema: arkhe_platform::KMS_KEYRING_SCHEMA.into(),
+            custody_scope: "operator-auth-only".into(),
+            keys: vec![arkhe_platform::KmsKeyVersion {
+                kid: "kms-billing-mut-1".into(),
+                kms_key_arn: "arn:aws:kms:us-east-1:111122223333:key/billing-mut-1".into(),
+                public_key_hex: kms_pub,
+                status: arkhe_platform::KmsKeyStatus::Active,
+                created_at: now - 60,
+                rotates_at: now + 43_200,
+                expires_at: now + 86_400,
+            }],
+        };
+
+        let api_keys = Arc::new(ApiKeyStore::new());
+        let billing_key = api_keys
+            .create(
+                None,
+                "tenant-a",
+                "seat-a",
+                &api_keys::CreateApiKeyRequest {
+                    name: "billing-read-key".into(),
+                    seat: Some("seat-a".into()),
+                    scopes: Some(vec!["billing:read".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: None,
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        let keys_manage_key = api_keys
+            .create(
+                None,
+                "tenant-a",
+                "seat-a",
+                &api_keys::CreateApiKeyRequest {
+                    name: "keys-manage-key".into(),
+                    seat: Some("seat-a".into()),
+                    scopes: Some(vec!["keys:manage".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: None,
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        let billing_and_keys_key = api_keys
+            .create(
+                None,
+                "tenant-a",
+                "seat-a",
+                &api_keys::CreateApiKeyRequest {
+                    name: "billing-and-keys-key".into(),
+                    seat: Some("seat-a".into()),
+                    scopes: Some(vec!["billing:read".into(), "keys:manage".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: None,
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let billing_token = arkhe_platform::sign_caller_token_with_scopes(
+            "seat-a",
+            "billing-agent",
+            now - 10,
+            now + 600,
+            "nonce-billing-mut-1",
+            &["billing:read".to_string()],
+            kms_seed,
+        )
+        .unwrap();
+        let full_caller_token = arkhe_platform::sign_caller_token_with_scopes(
+            "seat-a",
+            "full-agent",
+            now - 10,
+            now + 600,
+            "nonce-billing-mut-2",
+            &["verify:read".to_string(), "billing:read".to_string()],
+            kms_seed,
+        )
+        .unwrap();
+
+        let make_oidc = |sub: &str, jti: &str, roles: Vec<&str>| -> String {
+            let claims = arkhe_platform::OidcClaims {
+                iss: oidc.issuer.clone(),
+                aud: oidc.audience.clone(),
+                sub: sub.into(),
+                jti: jti.into(),
+                iat: now - 10,
+                nbf: Some(now - 10),
+                exp: now + 600,
+                tenant: "tenant-a".into(),
+                seat: "seat-a".into(),
+                roles: roles.into_iter().map(str::to_string).collect(),
+            };
+            format!(
+                "Bearer {}",
+                arkhe_platform::sign_oidc_jwt("idp-billing-mut", &claims, idp_seed).unwrap()
+            )
+        };
+
+        let billing_key_bearer = format!("Bearer {}", billing_key.secret);
+        let keys_manage_bearer = format!("Bearer {}", keys_manage_key.secret);
+        let billing_and_keys_bearer = format!("Bearer {}", billing_and_keys_key.secret);
+        let billing_token_bearer = format!(
+            "Bearer {}",
+            arkhe_platform::encode_caller_token_bearer(&billing_token).unwrap()
+        );
+        let full_token_bearer = format!(
+            "Bearer {}",
+            arkhe_platform::encode_caller_token_bearer(&full_caller_token).unwrap()
+        );
+        let viewer_oidc = make_oidc("user-viewer", "jti-bm-viewer", vec!["viewer"]);
+        let roleless_oidc = make_oidc("user-roleless", "jti-bm-roleless", vec![]);
+        let owner_oidc = make_oidc("user-owner", "jti-bm-owner", vec!["owner"]);
+        let admin_oidc = make_oidc("user-admin", "jti-bm-admin", vec!["admin"]);
+        let operator_oidc = make_oidc("user-operator", "jti-bm-operator", vec!["operator"]);
+
+        let checkout_cfg = arkhe_platform::StripeCheckoutConfig {
+            api_base_url: "https://api.stripe.com".into(),
+            secret_key: "sk_test_mock".into(),
+            allowed_redirect_origins: vec!["https://intra.arkhe.example".into()],
+            starter_price_id: "price_starter".into(),
+            pro_price_id: "price_pro".into(),
+            enterprise_price_id: "price_enterprise".into(),
+        };
+        let ledger = Arc::new(arkhe_platform::BillingLedger::new());
+        let state = AppState {
+            pool: None,
+            platform: None,
+            caller_auth: None,
+            tenant_rosters: None,
+            wormgraph: Arc::new(arkhe_wormgraph::WormGraph::new()),
+            cloud: CloudState {
+                oidc: Some(oidc),
+                kms_keyring: Some(keyring),
+                api_keys,
+                stripe_billing: Some(arkhe_platform::StripeBillingConfig {
+                    stripe_account_id: "acct_mut_test".into(),
+                    meter_event_name: "arkhe_verify".into(),
+                    webhook_secret: "whsec_mut_test".into(),
+                    currency: "brl".into(),
+                    unit_price_minor: 100,
+                    webhook_tolerance_seconds: 300,
+                    payment_links: BTreeMap::new(),
+                    customer_portal_url: Some("https://billing.stripe.com/p/test".into()),
+                }),
+                stripe_checkout: Some(checkout_cfg),
+                stripe_client: Some(Arc::new(MockStripeClient)),
+                billing_ledger: Some(ledger),
+                metrics: Arc::new(MetricsRegistry::default()),
+                ..CloudState::default()
+            },
+        };
+
+        let app = router_with(state.clone()).merge(
+            axum::Router::new()
+                .route(
+                    "/v1/billing/alerts",
+                    axum::routing::get(billing_api::billing_get_alerts_http)
+                        .put(billing_api::billing_put_alerts_http),
+                )
+                .with_state(state),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let incoming_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let checkout_body = serde_json::to_vec(&json!({
+            "plan_tier": "pro",
+            "success_url": "https://intra.arkhe.example/ok",
+            "cancel_url": "https://intra.arkhe.example/cancel"
+        }))
+        .unwrap();
+        let portal_body = serde_json::to_vec(&json!({
+            "return_url": "https://intra.arkhe.example/billing"
+        }))
+        .unwrap();
+        let alerts_body = serde_json::to_vec(&json!({
+            "thresholds": [
+                {
+                    "threshold_percent": 80,
+                    "enabled": true,
+                    "channel": "email",
+                    "destination": "billing@acme.example"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let mutating_routes = [
+            (
+                "POST",
+                "/v1/billing/checkout-sessions",
+                checkout_body.as_slice(),
+            ),
+            (
+                "POST",
+                "/v1/billing/portal-sessions",
+                portal_body.as_slice(),
+            ),
+            ("PUT", "/v1/billing/alerts", alerts_body.as_slice()),
+        ];
+
+        // 1. Unauthenticated requests receive 401 AUTH_REQUIRED with traceparent.
+        for (method, path, body) in mutating_routes {
+            let (st, raw) =
+                raw_http_request(addr, method, path, &[("traceparent", incoming_tp)], body).await;
+            assert_eq!(st, 401, "{method} {path}: {raw}");
+            assert!(raw.contains("AUTH_REQUIRED"), "{method} {path}: {raw}");
+            assert!(
+                raw.to_ascii_lowercase().contains("traceparent:"),
+                "{method} {path} missing traceparent: {raw}"
+            );
+        }
+
+        // 2. API keys (billing:read, keys:manage, both), CallerTokens, and non-operator OIDC JWTs
+        //    all receive HTTP 403 INSUFFICIENT_SCOPE with traceparent preserved.
+        for (label, cred) in [
+            ("billing_read_api_key", billing_key_bearer.as_str()),
+            ("keys_manage_api_key", keys_manage_bearer.as_str()),
+            ("billing_and_keys_api_key", billing_and_keys_bearer.as_str()),
+            ("billing_caller_token", billing_token_bearer.as_str()),
+            ("full_caller_token", full_token_bearer.as_str()),
+            ("viewer_oidc", viewer_oidc.as_str()),
+            ("roleless_oidc", roleless_oidc.as_str()),
+        ] {
+            for (method, path, body) in mutating_routes {
+                let (st, raw) = raw_http_request(
+                    addr,
+                    method,
+                    path,
+                    &[
+                        ("Authorization", cred),
+                        ("traceparent", incoming_tp),
+                        ("Accept-Language", "en-US"),
+                    ],
+                    body,
+                )
+                .await;
+                assert_eq!(st, 403, "{label} {method} {path}: {raw}");
+                assert!(
+                    raw.contains("INSUFFICIENT_SCOPE"),
+                    "{label} {method} {path}: {raw}"
+                );
+                assert!(
+                    raw.contains("interactive operator OIDC session"),
+                    "{label} {method} {path}: {raw}"
+                );
+                assert!(
+                    raw.to_ascii_lowercase().contains("traceparent:"),
+                    "{label} {method} {path} missing traceparent: {raw}"
+                );
+            }
+        }
+
+        // Verify pt-BR localization on 403 rejection.
+        let (st_pt, raw_pt) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/billing/portal-sessions",
+            &[
+                ("Authorization", &billing_key_bearer),
+                ("traceparent", incoming_tp),
+                ("Accept-Language", "pt-BR"),
+            ],
+            &portal_body,
+        )
+        .await;
+        assert_eq!(st_pt, 403, "{raw_pt}");
+        assert!(raw_pt.contains("INSUFFICIENT_SCOPE"), "{raw_pt}");
+        assert!(raw_pt.contains("OIDC interativa de operador"), "{raw_pt}");
+        assert!(
+            raw_pt.to_ascii_lowercase().contains("traceparent:"),
+            "{raw_pt}"
+        );
+
+        // 3. OIDC JWTs with owner, admin, and operator roles succeed on all mutating endpoints.
+        for (role_label, cred) in [
+            ("owner", owner_oidc.as_str()),
+            ("admin", admin_oidc.as_str()),
+            ("operator", operator_oidc.as_str()),
+        ] {
+            let (sc, tc) = raw_http_request(
+                addr,
+                "POST",
+                "/v1/billing/checkout-sessions",
+                &[("Authorization", cred)],
+                &checkout_body,
+            )
+            .await;
+            assert_eq!(sc, 200, "{role_label} checkout: {tc}");
+
+            let (sp, tp) = raw_http_request(
+                addr,
+                "POST",
+                "/v1/billing/portal-sessions",
+                &[("Authorization", cred)],
+                &portal_body,
+            )
+            .await;
+            assert_eq!(sp, 200, "{role_label} portal: {tp}");
+
+            let (sa, ta) = raw_http_request(
+                addr,
+                "PUT",
+                "/v1/billing/alerts",
+                &[("Authorization", cred)],
+                &alerts_body,
+            )
+            .await;
+            assert_eq!(sa, 200, "{role_label} alerts: {ta}");
+        }
+
+        // 4. Read-only billing endpoints remain accessible to billing:read API keys.
+        for path in [
+            "/v1/billing/account",
+            "/v1/billing/alerts",
+            "/v1/billing/portal",
+        ] {
+            let (st, raw) = raw_http_request(
+                addr,
+                "GET",
+                path,
+                &[("Authorization", &billing_key_bearer)],
+                b"",
+            )
+            .await;
+            assert_eq!(st, 200, "GET {path}: {raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn api_key_cache_bounds_eviction_ttl_and_coalescing_last_used() {
+        let store = ApiKeyStore::with_cache_config(std::time::Duration::from_millis(80), 2);
+        let k1 = store
+            .create(
+                None,
+                "tenant-a",
+                "seat-a",
+                &api_keys::CreateApiKeyRequest {
+                    name: "k1".into(),
+                    seat: Some("seat-a".into()),
+                    scopes: Some(vec!["verify:read".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: Some(30),
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        let k2 = store
+            .create(
+                None,
+                "tenant-a",
+                "seat-a",
+                &api_keys::CreateApiKeyRequest {
+                    name: "k2".into(),
+                    seat: Some("seat-a".into()),
+                    scopes: Some(vec!["verify:read".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: Some(30),
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        let k3 = store
+            .create(
+                None,
+                "tenant-b",
+                "seat-b",
+                &api_keys::CreateApiKeyRequest {
+                    name: "k3".into(),
+                    seat: Some("seat-b".into()),
+                    scopes: Some(vec!["verify:read".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: Some(30),
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let t0 = chrono::Utc::now();
+        // Negative lookups must NEVER be cached.
+        for i in 0..10 {
+            let bogus = format!("ark_test_invalid_{i:048x}");
+            assert_eq!(
+                store.verify_secret(None, None, &bogus, t0).await,
+                Err(api_keys::VerifyKeyError::Invalid)
+            );
+        }
+        assert_eq!(store.cached_entry_count(), 0);
+
+        // Positive lookup caches entry and queues coalesced last_used_at.
+        let v1 = store
+            .verify_secret(None, None, &k1.secret, t0)
+            .await
+            .unwrap();
+        assert_eq!(v1.id, k1.key.id);
+        assert_eq!(v1.tenant_id, "tenant-a");
+        assert_eq!(store.cached_entry_count(), 1);
+        assert_eq!(store.pending_last_used_count(), 1);
+
+        // Repeated warm hits return identical VerifiedApiKey and coalesce into 1 pending entry.
+        let v1_warm = store
+            .verify_secret(None, None, &k1.secret, t0 + chrono::Duration::seconds(1))
+            .await
+            .unwrap();
+        assert_eq!(v1_warm, v1);
+        assert_eq!(store.pending_last_used_count(), 1);
+
+        // Wrong tenant hint on warm hit fails closed without polluting cache.
+        assert_eq!(
+            store
+                .verify_secret(None, Some("tenant-other"), &k1.secret, t0)
+                .await,
+            Err(api_keys::VerifyKeyError::Invalid)
+        );
+
+        // Re-evaluates expires_at against `now` on warm cache hit.
+        assert_eq!(
+            store
+                .verify_secret(None, None, &k1.secret, t0 + chrono::Duration::days(31))
+                .await,
+            Err(api_keys::VerifyKeyError::Expired)
+        );
+
+        // Capacity cap of 2 evicts oldest entry when inserting k2 and k3.
+        store
+            .verify_secret(None, None, &k2.secret, t0)
+            .await
+            .unwrap();
+        assert_eq!(store.cached_entry_count(), 2);
+        store
+            .verify_secret(None, None, &k3.secret, t0)
+            .await
+            .unwrap();
+        assert_eq!(store.cached_entry_count(), 2);
+
+        // Revoke evicts locally immediately and subsequent verify returns Revoked.
+        store.revoke(None, "tenant-a", &k2.key.id).await.unwrap();
+        assert_eq!(
+            store.verify_secret(None, None, &k2.secret, t0).await,
+            Err(api_keys::VerifyKeyError::Revoked)
+        );
+
+        // Rotate evicts old key locally and re-evaluates grace_expires_at on subsequent hits.
+        let rot = store
+            .rotate(None, "tenant-b", &k3.key.id, Some(60))
+            .await
+            .unwrap();
+        assert!(store
+            .verify_secret(None, None, &k3.secret, t0)
+            .await
+            .is_ok());
+        assert_eq!(
+            store
+                .verify_secret(
+                    None,
+                    None,
+                    &k3.secret,
+                    rot.grace_expires_at + chrono::Duration::seconds(1),
+                )
+                .await,
+            Err(api_keys::VerifyKeyError::Expired)
+        );
+
+        // Listener disconnect simulation clears the entire local cache.
+        assert!(store.cached_entry_count() >= 1);
+        store.on_listener_disconnect();
+        assert_eq!(store.cached_entry_count(), 0);
+
+        // Short TTL expires cached entry naturally.
+        store
+            .verify_secret(None, None, &rot.secret, t0)
+            .await
+            .unwrap();
+        assert_eq!(store.cached_entry_count(), 1);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // Re-verifying after TTL succeeds via cold lookup and refreshes entry.
+        store
+            .verify_secret(None, None, &rot.secret, t0)
+            .await
+            .unwrap();
+        assert_eq!(store.cached_entry_count(), 1);
     }
 }

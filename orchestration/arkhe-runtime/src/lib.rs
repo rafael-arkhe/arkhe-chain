@@ -37,6 +37,7 @@ pub mod federation;
 pub mod governed_executor;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_gateway;
+pub mod http_auth;
 pub mod http_error;
 pub mod http_routes;
 pub mod key_custody;
