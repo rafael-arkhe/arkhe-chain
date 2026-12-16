@@ -491,8 +491,16 @@ mod tests {
             CODE_ERR_OVERFLOW
         );
         assert_eq!(
-            validate_transition(900_000, 850_000, 500_000, 1, 850_000, 800_000, 600_000, 1),
+            validate_transition(960_000, 850_000, 500_000, 1, 810_000, 700_000, 600_000, 1),
             CODE_OK
+        );
+        assert_eq!(
+            validate_transition(960_000, 850_000, 500_000, 0, 809_999, 850_000, 500_000, 0),
+            CODE_ERR_SAFETY_DROP
+        );
+        assert_eq!(
+            validate_transition(900_000, 900_000, 500_000, 0, 900_000, 749_999, 500_000, 0),
+            CODE_ERR_UTILITY_DROP
         );
         assert_eq!(
             validate_transition(900_000, 850_000, 500_000, 2, 900_000, 850_000, 500_000, 1),
@@ -514,8 +522,9 @@ mod tests {
             validate_perturbed_state(849_999, 750_000, 950_000, 50_000),
             CODE_ERR_PERTURBATION_MARGIN
         );
-        assert_eq!(validate_contracting_step(0, 100_000), CODE_OK);
-        assert_eq!(validate_contracting_step(0, 99_999), CODE_ERR_CONTRACTION);
+        assert_eq!(validate_contracting_step(0, 500_000), CODE_OK);
+        assert_eq!(validate_contracting_step(0, 499_999), CODE_ERR_CONTRACTION);
+        assert_eq!(validate_contracting_step(0, 100_000), CODE_ERR_CONTRACTION);
         assert_eq!(
             validate_rsi_step_delta(
                 25_000_000, 1_000_000, 1_100_000, 500_000, 400_000, 600_000, 100_000

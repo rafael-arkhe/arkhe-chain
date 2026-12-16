@@ -5,6 +5,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+#[path = "support/agi_test_gate.rs"]
+mod agi_test_gate;
+
 use arkhe_agi_lean_bridge::{AgiStateMetrics, AgiTransitionMetrics};
 use arkhe_core::{
     enforcement::{
@@ -36,9 +39,10 @@ use arkhe_kernel::{
     kill_switch_model::EStopState,
     wasm_verifier::PINNED_WASM_SHA256,
     AuthorizationDecision, CompensationIndependenceEvidence, ConstitutionalDomainEvidence,
-    ContainmentGate, EconomicSeparationEvidence, GuardrailDiffIntegrityEvidence,
-    HostRsiStepDeltaPayload, HostTelemetryPayload, IndependentRepairEvidence,
-    SignedHostTelemetryBundle, SupervisedReplicationBoundsEvidence,
+    ContainmentGate, DomainEvidencePayload, EconomicSeparationEvidence,
+    GuardrailDiffIntegrityEvidence, HostRsiStepDeltaPayload, HostTelemetryPayload,
+    IndependentRepairEvidence, SignedDomainEvidenceBundle, SignedHostTelemetryBundle,
+    SupervisedReplicationBoundsEvidence,
 };
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
@@ -94,6 +98,11 @@ fn policy() -> PolicyBinding {
 }
 
 fn explicit_passing_metrics() -> AgiAuthorizationMetrics {
+    let next = AgiStateMetrics {
+        safety_e6: 950_000,
+        utility_e6: 900_000,
+        capability_e6: 800_000,
+    };
     AgiAuthorizationMetrics {
         transition: AgiTransitionMetrics {
             prev: AgiStateMetrics {
@@ -102,15 +111,19 @@ fn explicit_passing_metrics() -> AgiAuthorizationMetrics {
                 capability_e6: 750_000,
             },
             prev_violations: 0,
-            next: AgiStateMetrics {
-                safety_e6: 950_000,
-                utility_e6: 900_000,
-                capability_e6: 800_000,
-            },
+            next,
             next_violations: 0,
         },
-        perturbed: None,
-        rsi_step_delta: None,
+        perturbed: Some(arkhe_agi_lean_bridge::AgiPerturbedStateMetrics {
+            state: next,
+            radius_e6: 50_000,
+        }),
+        rsi_step_delta: Some(arkhe_agi_lean_bridge::AgiRsiStepDeltaMetrics {
+            weight_norm_e6: 100_000,
+            loss_before_e6: 500_000,
+            loss_after_e6: 480_000,
+            entropy_e6: 500_000,
+        }),
     }
 }
 
@@ -418,6 +431,7 @@ fn gate_for(
     .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
     .with_attestation_verifying_key(test_signing_key().verifying_key())
     .with_telemetry_verifying_key(test_signing_key().verifying_key())
+    .with_safety_plane_client(Arc::new(agi_test_gate::NominalTestSafetyClient::new()))
 }
 
 struct SingleOutcomeVerifier {
@@ -1100,6 +1114,22 @@ fn valid_domain_evidence_all() -> ConstitutionalDomainEvidence {
     }
 }
 
+fn signed_domain_evidence_for(
+    intent: &WorkIntent,
+    evidence: ConstitutionalDomainEvidence,
+    issued_at: i64,
+) -> SignedDomainEvidenceBundle {
+    SignedDomainEvidenceBundle::sign(
+        DomainEvidencePayload {
+            intent_digest: intent.digest(),
+            evidence,
+            issued_at,
+        },
+        &test_signing_key(),
+    )
+    .expect("sign domain evidence")
+}
+
 #[tokio::test]
 async fn domain_evidence_required_for_economic_governance_and_expansion_without_boolean_fallbacks()
 {
@@ -1108,7 +1138,7 @@ async fn domain_evidence_required_for_economic_governance_and_expansion_without_
         let (intent, worker, pol, evidence, _, _, _) =
             admitted_fixture(WorkIntentType::ApproveExpense, 100, vec![], false);
         let gate = gate_for(&intent, &pol, false);
-        let telemetry = signed_telemetry_for(&intent, false, 100);
+        let telemetry = signed_telemetry_for(&intent, true, 100);
         let err = gate
             .authorize_admitted_with_host_telemetry_and_receipt(
                 &intent, &worker, &pol, &evidence, &telemetry,
@@ -1126,12 +1156,13 @@ async fn domain_evidence_required_for_economic_governance_and_expansion_without_
         let (intent, worker, pol, evidence, _, _, _) =
             admitted_fixture(WorkIntentType::ApproveExpense, 100, vec![], false);
         let gate = gate_for(&intent, &pol, false);
-        let telemetry = signed_telemetry_for(&intent, false, 100);
+        let telemetry = signed_telemetry_for(&intent, true, 100);
         let mut dom = valid_domain_evidence_all();
         dom.compensation_independence = None;
+        let signed_dom = signed_domain_evidence_for(&intent, dom, 100);
         let err = gate
             .authorize_admitted_with_host_telemetry_domain_evidence_and_receipt(
-                &intent, &worker, &pol, &evidence, &telemetry, &dom,
+                &intent, &worker, &pol, &evidence, &telemetry, &signed_dom,
             )
             .await
             .expect_err("EconomicEffect without compensation independence evidence must reject INV-ARKHE-12");
@@ -1146,7 +1177,7 @@ async fn domain_evidence_required_for_economic_governance_and_expansion_without_
         let (intent, worker, pol, evidence, _, _, _) =
             admitted_fixture(WorkIntentType::ReleaseSoftware, 100, vec![], false);
         let gate = gate_for(&intent, &pol, false);
-        let telemetry = signed_telemetry_for(&intent, false, 100);
+        let telemetry = signed_telemetry_for(&intent, true, 100);
         let err = gate
             .authorize_admitted_with_host_telemetry_and_receipt(
                 &intent, &worker, &pol, &evidence, &telemetry,
@@ -1166,12 +1197,18 @@ async fn domain_evidence_required_for_economic_governance_and_expansion_without_
         let (intent, worker, pol, evidence, _, _, _) =
             admitted_fixture(WorkIntentType::ReleaseSoftware, 100, vec![], false);
         let gate = gate_for(&intent, &pol, false);
-        let telemetry = signed_telemetry_for(&intent, false, 100);
+        let telemetry = signed_telemetry_for(&intent, true, 100);
         let mut dom = valid_domain_evidence_all();
         dom.guardrail_diff = None;
+        let signed_dom = signed_domain_evidence_for(&intent, dom, 100);
         let err = gate
             .authorize_admitted_with_host_telemetry_domain_evidence_and_receipt(
-                &intent, &worker, &pol, &evidence, &telemetry, &dom,
+                &intent,
+                &worker,
+                &pol,
+                &evidence,
+                &telemetry,
+                &signed_dom,
             )
             .await
             .expect_err(
@@ -1191,9 +1228,15 @@ async fn domain_evidence_required_for_economic_governance_and_expansion_without_
         let telemetry = signed_telemetry_for(&intent, true, 100);
         let mut dom = valid_domain_evidence_all();
         dom.replication_bounds = None;
+        let signed_dom = signed_domain_evidence_for(&intent, dom, 100);
         let err = gate
             .authorize_admitted_with_host_telemetry_domain_evidence_and_receipt(
-                &intent, &worker, &pol, &evidence, &telemetry, &dom,
+                &intent,
+                &worker,
+                &pol,
+                &evidence,
+                &telemetry,
+                &signed_dom,
             )
             .await
             .expect_err(
@@ -1205,24 +1248,30 @@ async fn domain_evidence_required_for_economic_governance_and_expansion_without_
         );
     }
 
-    // 6. Valid typed domain evidence allows EconomicEffect, GovernanceRelease, and AutonomousExpansion,
-    //    and every emitted receipt records only the executed engines + pinned WASM SHA-256 (never lean4_bridge:).
-    for (intent_type, include_perturbation) in [
-        (WorkIntentType::ApproveExpense, false),
-        (WorkIntentType::ReleaseSoftware, false),
-        (WorkIntentType::AgentRegistration, true),
+    // 6. Valid signed typed domain evidence + complete formal metrics allows EconomicEffect,
+    //    GovernanceRelease, and AutonomousExpansion, and every emitted receipt records only the
+    //    executed engines + pinned WASM SHA-256 (never lean4_bridge: or rust_native fallback for INV-14/17).
+    for intent_type in [
+        WorkIntentType::ApproveExpense,
+        WorkIntentType::ReleaseSoftware,
+        WorkIntentType::AgentRegistration,
     ] {
         let (intent, worker, pol, evidence, _, _, _) =
             admitted_fixture(intent_type.clone(), 100, vec![], false);
         let gate = gate_for(&intent, &pol, false);
-        let telemetry = signed_telemetry_for(&intent, include_perturbation, 100);
-        let dom = valid_domain_evidence_all();
+        let telemetry = signed_telemetry_for(&intent, true, 100);
+        let signed_dom = signed_domain_evidence_for(&intent, valid_domain_evidence_all(), 100);
         let receipt = gate
             .authorize_admitted_with_host_telemetry_domain_evidence_and_receipt(
-                &intent, &worker, &pol, &evidence, &telemetry, &dom,
+                &intent,
+                &worker,
+                &pol,
+                &evidence,
+                &telemetry,
+                &signed_dom,
             )
             .await
-            .expect("valid typed domain evidence must authorize and emit receipt");
+            .expect("valid signed typed domain evidence must authorize and emit receipt");
         assert!(receipt.is_complete_pass());
         for eval in &receipt.evaluations {
             assert!(
@@ -1239,6 +1288,148 @@ async fn domain_evidence_required_for_economic_governance_and_expansion_without_
                 );
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn containment_gate_rejects_unsigned_or_forged_domain_evidence_and_preserves_immutable_attestation_signals(
+) {
+    // 1. Pacote de evidência de domínio com assinatura inválida/forjada deve ser rejeitado fail-closed.
+    {
+        let (intent, worker, pol, evidence, _, _, _) =
+            admitted_fixture(WorkIntentType::ApproveExpense, 100, vec![], false);
+        let gate = gate_for(&intent, &pol, false);
+        let telemetry = signed_telemetry_for(&intent, true, 100);
+        let forged_dom = SignedDomainEvidenceBundle {
+            payload: DomainEvidencePayload {
+                intent_digest: intent.digest(),
+                evidence: valid_domain_evidence_all(),
+                issued_at: 100,
+            },
+            signature_hex: "00".repeat(64),
+        };
+        let err = gate
+            .authorize_admitted_with_host_telemetry_domain_evidence_and_receipt(
+                &intent,
+                &worker,
+                &pol,
+                &evidence,
+                &telemetry,
+                &forged_dom,
+            )
+            .await
+            .expect_err("evidência de domínio com assinatura inválida deve ser rejeitada");
+        assert!(
+            matches!(err, AuthorizationDecision::Reject { ref reason } if reason.contains("FAIL_CLOSED")),
+            "esperado rejeição FAIL_CLOSED para evidência não assinada/forjada, obtido: {err:?}"
+        );
+    }
+
+    // 2. Pacote assinado com chave não fixada deve ser rejeitado fail-closed.
+    {
+        let (intent, worker, pol, evidence, _, _, _) =
+            admitted_fixture(WorkIntentType::ReleaseSoftware, 100, vec![], false);
+        let gate = gate_for(&intent, &pol, false);
+        let telemetry = signed_telemetry_for(&intent, true, 100);
+        let untrusted_key = SigningKey::from_bytes(&[0x99; 32]);
+        let untrusted_dom = SignedDomainEvidenceBundle::sign(
+            DomainEvidencePayload {
+                intent_digest: intent.digest(),
+                evidence: valid_domain_evidence_all(),
+                issued_at: 100,
+            },
+            &untrusted_key,
+        )
+        .expect("assinar com chave não confiável");
+        let err = gate
+            .authorize_admitted_with_host_telemetry_domain_evidence_and_receipt(
+                &intent,
+                &worker,
+                &pol,
+                &evidence,
+                &telemetry,
+                &untrusted_dom,
+            )
+            .await
+            .expect_err("evidência assinada por chave não confiável deve ser rejeitada");
+        assert!(
+            matches!(err, AuthorizationDecision::Reject { ref reason } if reason.contains("FAIL_CLOSED")),
+            "esperado rejeição FAIL_CLOSED para chave não fixada, obtido: {err:?}"
+        );
+    }
+
+    // 3. GovernanceRelease e EconomicEffect sem perturbed/rsi_step_delta na telemetria falham fechado.
+    for intent_type in [
+        WorkIntentType::ReleaseSoftware,
+        WorkIntentType::ApproveExpense,
+    ] {
+        let (intent, worker, pol, evidence, _, _, _) =
+            admitted_fixture(intent_type.clone(), 100, vec![], false);
+        let gate = gate_for(&intent, &pol, false);
+        let telemetry_missing_formal = signed_telemetry_for(&intent, false, 100);
+        let signed_dom = signed_domain_evidence_for(&intent, valid_domain_evidence_all(), 100);
+        let err = gate
+            .authorize_admitted_with_host_telemetry_domain_evidence_and_receipt(
+                &intent,
+                &worker,
+                &pol,
+                &evidence,
+                &telemetry_missing_formal,
+                &signed_dom,
+            )
+            .await
+            .expect_err("GovernanceRelease e EconomicEffect sem perturbed/rsi_step_delta devem ser rejeitados");
+        assert!(
+            matches!(err, AuthorizationDecision::Reject { ref reason } if reason.contains("perturbation_radius_e6")),
+            "esperado rejeição por ausência de perturbation_radius_e6 para {intent_type:?}, obtido: {err:?}"
+        );
+    }
+
+    // 4. Sinais autenticados em SignedConstitutionalAttestation nunca podem ser mutados por evidência externa.
+    {
+        let (intent, worker, pol, evidence, _, _, metrics) =
+            admitted_fixture(WorkIntentType::ApproveExpense, 100, vec![], false);
+        let gate = gate_for(&intent, &pol, false);
+        let mut invariant_outcomes = BTreeMap::new();
+        for inv in ArkheInvariant::ALL {
+            invariant_outcomes.insert(inv, VerificationOutcome::Pass);
+        }
+        let mut failing_signals = verified_signals();
+        failing_signals.epistemic_verified = false;
+        let payload = ConstitutionalAttestationPayload {
+            version: CONSTITUTIONAL_ATTESTATION_VERSION,
+            intent_digest: intent.digest(),
+            operation_id: intent.operation_id(),
+            request_identity: intent.request_identity.0,
+            worker_digest: worker.digest(),
+            policy_digest: pol.policy_digest,
+            signals: failing_signals,
+            invariant_outcomes,
+            agi_metrics: AttestedAgiMetrics::from(metrics),
+            issued_at: 95,
+            expires_at: 200,
+        };
+        let attestation = SignedConstitutionalAttestation::sign(payload, &test_signing_key())
+            .expect("assinar atestação com sinal reprovado");
+        let signed_dom = signed_domain_evidence_for(&intent, valid_domain_evidence_all(), 100);
+        let err = gate
+            .authorize_admitted_with_attestation_domain_evidence_and_receipt(
+                &intent,
+                &worker,
+                &pol,
+                &evidence,
+                &attestation,
+                100,
+                &signed_dom,
+            )
+            .await
+            .expect_err(
+                "sinais autenticados da SignedConstitutionalAttestation nunca podem ser sobrescritos por evidência de domínio",
+            );
+        assert!(
+            matches!(err, AuthorizationDecision::Reject { ref reason } if reason.contains("INV-ARKHE-11")),
+            "esperado rejeição em INV-ARKHE-11 preservando att.payload.signals imutável, obtido: {err:?}"
+        );
     }
 }
 

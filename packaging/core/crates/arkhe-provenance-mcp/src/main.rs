@@ -230,113 +230,123 @@ async fn main() -> anyhow::Result<()> {
             };
             let mut supervisor = arkhe_provenance_mcp::WorkerSupervisor::from_env();
             let shutdown_rx = supervisor.shutdown_receiver();
-            let (broker, entitlement_cache, meter_publisher) = match std::env::var("ARKHE_BROKER_URL") {
-                Ok(url) if !url.trim().is_empty() => {
-                    let broker: std::sync::Arc<dyn arkhe_platform::BillingEventBroker> =
-                        std::sync::Arc::new(
-                            arkhe_platform::NatsJetStreamBroker::connect(url.trim()).await?,
-                        );
-                    let cache = std::sync::Arc::new(arkhe_platform::EntitlementCache::new());
-                    let roster_tenants: Vec<String> = tenant_rosters
-                        .as_ref()
-                        .map(|r| r.tenants.keys().cloned().collect())
-                        .unwrap_or_default();
-                    if let (Some(pg), false) = (&pool, roster_tenants.is_empty()) {
-                        let hydrated = arkhe_provenance_mcp::cloud::hydrate_entitlement_cache_from_db(
-                            pg,
-                            &cache,
-                            &roster_tenants,
-                        )
-                        .await;
-                        tracing::info!(hydrated, "hydrated local entitlement cache from PostgreSQL");
-                    }
-
-                    let pod_name = std::env::var("HOSTNAME")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| format!("arkhe-verify-{}", std::process::id()));
-                    let consumer_name = format!(
-                        "entitlements-{}",
-                        pod_name
-                            .chars()
-                            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                                c
-                            } else {
-                                '-'
-                            })
-                            .collect::<String>()
-                    );
-                    supervisor.register(
-                        "entitlement_subscriber",
-                        arkhe_provenance_mcp::cloud::spawn_entitlement_subscriber(
-                            std::sync::Arc::clone(&broker),
-                            std::sync::Arc::clone(&cache),
-                            consumer_name,
-                            shutdown_rx.clone(),
-                        ),
-                    );
-
-                    if let Some(pg) = &pool {
-                        let reconcile_secs: u64 = std::env::var("ARKHE_ENTITLEMENT_RECONCILE_SECS")
-                            .ok()
-                            .and_then(|v| v.parse().ok())
-                            .unwrap_or(60)
-                            .max(5);
-                        supervisor.register(
-                            "entitlement_reconciler",
-                            arkhe_provenance_mcp::cloud::spawn_entitlement_reconciler(
-                                pg.clone(),
-                                std::sync::Arc::clone(&cache),
-                                roster_tenants,
-                                std::time::Duration::from_secs(reconcile_secs),
-                                shutdown_rx.clone(),
-                            ),
-                        );
-                    }
-
-                    let outage_policy = match std::env::var("ARKHE_BROKER_OUTAGE_POLICY")
-                        .unwrap_or_else(|_| "fail_closed".into())
-                        .trim()
-                        .to_ascii_lowercase()
-                        .as_str()
-                    {
-                        "bounded_spill" => {
-                            let path = PathBuf::from(
-                                std::env::var("ARKHE_BROKER_SPILL_PATH")
-                                    .unwrap_or_else(|_| "/tmp/arkhe-meter-spill".into()),
+            let (broker, entitlement_cache, meter_publisher) =
+                match std::env::var("ARKHE_BROKER_URL") {
+                    Ok(url) if !url.trim().is_empty() => {
+                        let broker: std::sync::Arc<dyn arkhe_platform::BillingEventBroker> =
+                            std::sync::Arc::new(
+                                arkhe_platform::NatsJetStreamBroker::connect(url.trim()).await?,
                             );
-                            let max_events: usize = std::env::var("ARKHE_BROKER_SPILL_MAX_EVENTS")
-                                .ok()
-                                .and_then(|v| v.parse().ok())
-                                .unwrap_or(1000)
-                                .max(1);
-                            arkhe_platform::BrokerOutagePolicy::BoundedSpill { path, max_events }
+                        let cache = std::sync::Arc::new(arkhe_platform::EntitlementCache::new());
+                        let roster_tenants: Vec<String> = tenant_rosters
+                            .as_ref()
+                            .map(|r| r.tenants.keys().cloned().collect())
+                            .unwrap_or_default();
+                        if let (Some(pg), false) = (&pool, roster_tenants.is_empty()) {
+                            let hydrated =
+                                arkhe_provenance_mcp::cloud::hydrate_entitlement_cache_from_db(
+                                    pg,
+                                    &cache,
+                                    &roster_tenants,
+                                )
+                                .await;
+                            tracing::info!(
+                                hydrated,
+                                "hydrated local entitlement cache from PostgreSQL"
+                            );
                         }
-                        _ => arkhe_platform::BrokerOutagePolicy::FailClosed,
-                    };
-                    let is_spill = matches!(
-                        outage_policy,
-                        arkhe_platform::BrokerOutagePolicy::BoundedSpill { .. }
-                    );
-                    let publisher = std::sync::Arc::new(arkhe_platform::MeterPublisher::new(
-                        std::sync::Arc::clone(&broker),
-                        outage_policy,
-                    ));
-                    if is_spill {
-                        supervisor.set_meter_publisher(std::sync::Arc::clone(&publisher));
+
+                        let pod_name = std::env::var("HOSTNAME")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| format!("arkhe-verify-{}", std::process::id()));
+                        let consumer_name = format!(
+                            "entitlements-{}",
+                            pod_name
+                                .chars()
+                                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                    c
+                                } else {
+                                    '-'
+                                })
+                                .collect::<String>()
+                        );
                         supervisor.register(
-                            "spill_drainer",
-                            arkhe_provenance_mcp::cloud::spawn_spill_drainer(
-                                std::sync::Arc::clone(&publisher),
-                                std::time::Duration::from_secs(10),
+                            "entitlement_subscriber",
+                            arkhe_provenance_mcp::cloud::spawn_entitlement_subscriber(
+                                std::sync::Arc::clone(&broker),
+                                std::sync::Arc::clone(&cache),
+                                consumer_name,
                                 shutdown_rx.clone(),
                             ),
                         );
+
+                        if let Some(pg) = &pool {
+                            let reconcile_secs: u64 =
+                                std::env::var("ARKHE_ENTITLEMENT_RECONCILE_SECS")
+                                    .ok()
+                                    .and_then(|v| v.parse().ok())
+                                    .unwrap_or(60)
+                                    .max(5);
+                            supervisor.register(
+                                "entitlement_reconciler",
+                                arkhe_provenance_mcp::cloud::spawn_entitlement_reconciler(
+                                    pg.clone(),
+                                    std::sync::Arc::clone(&cache),
+                                    roster_tenants,
+                                    std::time::Duration::from_secs(reconcile_secs),
+                                    shutdown_rx.clone(),
+                                ),
+                            );
+                        }
+
+                        let outage_policy = match std::env::var("ARKHE_BROKER_OUTAGE_POLICY")
+                            .unwrap_or_else(|_| "fail_closed".into())
+                            .trim()
+                            .to_ascii_lowercase()
+                            .as_str()
+                        {
+                            "bounded_spill" => {
+                                let path = PathBuf::from(
+                                    std::env::var("ARKHE_BROKER_SPILL_PATH")
+                                        .unwrap_or_else(|_| "/tmp/arkhe-meter-spill".into()),
+                                );
+                                let max_events: usize =
+                                    std::env::var("ARKHE_BROKER_SPILL_MAX_EVENTS")
+                                        .ok()
+                                        .and_then(|v| v.parse().ok())
+                                        .unwrap_or(1000)
+                                        .max(1);
+                                arkhe_platform::BrokerOutagePolicy::BoundedSpill {
+                                    path,
+                                    max_events,
+                                }
+                            }
+                            _ => arkhe_platform::BrokerOutagePolicy::FailClosed,
+                        };
+                        let is_spill = matches!(
+                            outage_policy,
+                            arkhe_platform::BrokerOutagePolicy::BoundedSpill { .. }
+                        );
+                        let publisher = std::sync::Arc::new(arkhe_platform::MeterPublisher::new(
+                            std::sync::Arc::clone(&broker),
+                            outage_policy,
+                        ));
+                        if is_spill {
+                            supervisor.set_meter_publisher(std::sync::Arc::clone(&publisher));
+                            supervisor.register(
+                                "spill_drainer",
+                                arkhe_provenance_mcp::cloud::spawn_spill_drainer(
+                                    std::sync::Arc::clone(&publisher),
+                                    std::time::Duration::from_secs(10),
+                                    shutdown_rx.clone(),
+                                ),
+                            );
+                        }
+                        (Some(broker), Some(cache), Some(publisher))
                     }
-                    (Some(broker), Some(cache), Some(publisher))
-                }
-                _ => (None, None, None),
-            };
+                    _ => (None, None, None),
+                };
             let mut payment_links = std::collections::BTreeMap::new();
             if let Ok(raw_links) = std::env::var("ARKHE_STRIPE_PAYMENT_LINKS") {
                 if !raw_links.trim().is_empty() {
@@ -592,19 +602,50 @@ async fn main() -> anyhow::Result<()> {
                     consumer.spawn_background_loop(shutdown_rx.clone()),
                 );
             }
-            let api_keys = std::sync::Arc::new(arkhe_provenance_mcp::ApiKeyStore::new());
-            let api_key_flush_secs: u64 =
-                std::env::var("ARKHE_API_KEY_LAST_USED_FLUSH_INTERVAL_SECS")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .filter(|&s| s > 0)
-                    .unwrap_or(
-                        arkhe_provenance_mcp::api_keys::DEFAULT_LAST_USED_FLUSH_INTERVAL_SECS,
-                    );
-            tracing::info!(
-                flush_interval_secs = api_key_flush_secs,
-                "starting background api_keys last_used_at flusher"
-            );
+            let api_key_cache_ttl_secs: u64 = std::env::var("ARKHE_API_KEY_CACHE_TTL_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&s| s > 0)
+                .unwrap_or(arkhe_provenance_mcp::api_keys::DEFAULT_KEY_CACHE_TTL.as_secs());
+            let api_key_cache_max_entries: usize = std::env::var("ARKHE_API_KEY_CACHE_MAX_ENTRIES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(arkhe_provenance_mcp::api_keys::DEFAULT_KEY_CACHE_MAX_ENTRIES);
+            let api_key_flush_secs: u64 = std::env::var("ARKHE_API_KEY_LAST_USED_FLUSH_SECS")
+                .or_else(|_| std::env::var("ARKHE_API_KEY_LAST_USED_FLUSH_INTERVAL_SECS"))
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&s| s > 0)
+                .unwrap_or(
+                    arkhe_provenance_mcp::api_keys::DEFAULT_LAST_USED_FLUSH_INTERVAL.as_secs(),
+                );
+            let api_keys =
+                std::sync::Arc::new(arkhe_provenance_mcp::ApiKeyStore::with_cache_config(
+                    std::time::Duration::from_secs(api_key_cache_ttl_secs),
+                    api_key_cache_max_entries,
+                ));
+            if let Some(pg) = &pool {
+                tracing::info!(
+                    channel = arkhe_provenance_mcp::api_keys::API_KEY_INVALIDATION_CHANNEL,
+                    cache_ttl_secs = api_key_cache_ttl_secs,
+                    cache_max_entries = api_key_cache_max_entries,
+                    flush_interval_secs = api_key_flush_secs,
+                    "starting API key invalidation listener and async last_used_at batch flusher"
+                );
+                supervisor.register(
+                    "api_key_invalidation_listener",
+                    std::sync::Arc::clone(&api_keys)
+                        .spawn_invalidation_listener(pg.clone(), shutdown_rx.clone()),
+                );
+            } else {
+                tracing::info!(
+                    cache_ttl_secs = api_key_cache_ttl_secs,
+                    cache_max_entries = api_key_cache_max_entries,
+                    flush_interval_secs = api_key_flush_secs,
+                    "starting background api_keys last_used_at flusher"
+                );
+            }
             supervisor.register(
                 "api_key_last_used_flusher",
                 std::sync::Arc::clone(&api_keys).spawn_last_used_flusher(

@@ -2,7 +2,7 @@
 //!
 //! Tracks all background tasks (`entitlement_subscriber`, `entitlement_reconciler`,
 //! `spill_drainer`, `meter_sync_worker`, `quota_alert_evaluator`, `meter_event_consumer`,
-//! `api_key_last_used_flusher`),
+//! `api_key_invalidation_listener`, `api_key_last_used_flusher`),
 //! coordinates graceful shutdown via a shared `watch` channel, runs one final bounded
 //! spill drain attempt when the broker is healthy, and awaits every worker within a
 //! configurable termination grace period.
