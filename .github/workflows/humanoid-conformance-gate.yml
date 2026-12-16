@@ -29,6 +29,7 @@ on:
       - "kernel/arkhe-safety-core/**"
       - "firmware/arkhe-safety-mcu/**"
       - "integration/arkhe-ethercat-bus/**"
+      - "integration/arkhe-mcu-audit-adapter/**"
       - "storage/sql/crates/arkhe-sql/**"
       - "verification/crates/arkhe-spdx-eval/**"
       - "verification/crates/arkhe-verify-core/**"
@@ -108,7 +109,9 @@ jobs:
         run: cargo test -p arkhe-safety-core -p arkhe-safety-mcu -p arkhe-gate -- --nocapture
 
       - name: Test Safety MCU HIL conformance suite (CG-1..CG-7, EtherCAT, WormGraph)
-        run: cargo test -p arkhe-ethercat-bus --test safety_mcu_hil_conformance -- --nocapture
+        run: |
+          cargo test -p arkhe-mcu-audit-adapter -- --nocapture
+          cargo test -p arkhe-ethercat-bus --test safety_mcu_hil_conformance -- --nocapture
 
       - name: Test Rust dual-tier perception & TensorRT backend contract (PC-1..PC-6)
         run: cargo test -p arkhe-perception -- --nocapture

@@ -1,0 +1,12 @@
+[package]
+name = "arkhe-mcu-audit-adapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Adaptador operacional assíncrono para ancoragem de frames de contenção da MCU de segurança no WormGraph (AKG-MMR-v2)."
+
+[dependencies]
+arkhe-safety-core = { path = "../../kernel/arkhe-safety-core", features = ["ed25519"] }
+arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph" }
+ed25519-dalek.workspace = true
+tokio.workspace = true

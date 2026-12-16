@@ -1630,6 +1630,7 @@ dependencies = [
  "arkhe-core",
  "arkhe-governance",
  "arkhe-kernel",
+ "arkhe-mcu-audit-adapter",
  "arkhe-safety-core",
  "arkhe-safety-mcu",
  "arkhe-wormgraph",
@@ -1966,6 +1967,16 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "arkhe-mcu-audit-adapter"
+version = "0.1.0"
+dependencies = [
+ "arkhe-safety-core",
+ "arkhe-wormgraph",
+ "ed25519-dalek 2.2.0",
+ "tokio",
 ]
 
 [[package]]
@@ -3177,7 +3188,6 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-mmr",
- "arkhe-safety-core",
  "arkhe-sql",
  "arkhe-verify-core",
  "async-trait",
