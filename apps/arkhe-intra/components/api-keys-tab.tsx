@@ -30,6 +30,7 @@ type RevealBanner = {
 const AVAILABLE_SCOPES = [
   { id: 'verify:read', label: 'verify:read' },
   { id: 'billing:read', label: 'billing:read' },
+  { id: 'billing:manage', label: 'billing:manage' },
   { id: 'keys:manage', label: 'keys:manage' },
 ] as const;
 

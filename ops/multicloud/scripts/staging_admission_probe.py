@@ -16,7 +16,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 DIGEST_RE = re.compile(r"^[^@\s]+@sha256:[a-f0-9]{64}$")
 WEBHOOK_NAME_DEFAULT = "policy.sigstore.dev"
@@ -154,7 +154,7 @@ def run_admission_probes(
     report = {
         "schema": 1,
         "profile": "arkhe-k8s-staging-admission-probe@1",
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "timestamp_utc": datetime.now(UTC).isoformat(),
         "namespace": namespace,
         "webhook_check": webhook_check,
         "probes": results,
