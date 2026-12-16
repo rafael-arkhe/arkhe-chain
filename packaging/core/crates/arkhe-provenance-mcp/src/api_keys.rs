@@ -385,7 +385,7 @@ impl ApiKeyStore {
                         error = %err,
                         "failed to flush API key last_used_at batch; re-queueing entries"
                     );
-                    for (key_id, ts) in key_ids.into_iter().zip(timestamps.into_iter()) {
+                    for (key_id, ts) in key_ids.into_iter().zip(timestamps) {
                         self.record_last_used(&tenant_id, &key_id, ts);
                     }
                     if first_err.is_none() {
