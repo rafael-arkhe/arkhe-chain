@@ -50,10 +50,10 @@ jobs:
 
       - name: Build and install arkhe-ann-py release wheel
         run: |
-          uv run --no-sync --with maturin maturin build --release \
+          uv run --no-sync --with maturin maturin build --release --locked \
             --manifest-path p2p/crates/l4-governance/arkhe-ann-py/Cargo.toml \
             --out dist/wheels
-          uv pip install --no-deps dist/wheels/arkhe_ann_py-*.whl
+          uv pip install --no-deps --force-reinstall dist/wheels/arkhe_ann_py-*.whl
           ls -lh dist/wheels/
 
       - name: Run arkhe-ann-py and Rust/Python RSI verifier parity tests
@@ -98,7 +98,7 @@ jobs:
 
       - name: Build arkhe-native release wheel
         run: |
-          uv run --no-sync --with maturin maturin build --release \
+          uv run --no-sync --with maturin maturin build --release --locked \
             --manifest-path python/arkhe-native/Cargo.toml \
             --out dist/wheels
           ls -lh dist/wheels/
