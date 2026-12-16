@@ -97,7 +97,7 @@ contract AgiN1GovernanceComplianceTest is Test {
         gate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
 
         baseAnchor = new WormGraphReceiptAnchor(address(0));
-        n1Anchor = new WormGraphN1Anchor(baseAnchor, verifier, safetyPlane, address(gate));
+        n1Anchor = new WormGraphN1Anchor(baseAnchor, verifier, safetyPlane, gate);
         baseAnchor.setActionGate(address(n1Anchor));
         gate.setWormGraphN1Anchor(n1Anchor);
     }
@@ -331,7 +331,7 @@ contract AgiN1GovernanceComplianceTest is Test {
     function test_only_gate_can_anchor_proposal_receipt() public {
         // Construtor rejeita gateFacade == address(0).
         vm.expectRevert(WormGraphN1Anchor.ZeroAddress.selector);
-        new WormGraphN1Anchor(baseAnchor, verifier, safetyPlane, address(0));
+        new WormGraphN1Anchor(baseAnchor, verifier, safetyPlane, AgiN1GateFacade(address(0)));
 
         // Vínculo administrativo único no AgiN1GateFacade: rejeita reconfiguração e chamador não-admin.
         vm.expectRevert(AgiN1GateFacade.WormGraphN1AnchorAlreadySet.selector);
@@ -392,54 +392,108 @@ contract AgiN1GovernanceComplianceTest is Test {
         assertFalse(n1Anchor.getAnchoredProposal(forged.receiptHash).anchored);
     }
 
-    /// 9. Bloqueia consentScope == bytes32(0) sob strictConsentRegistry e prohibitedPiiScopes na ancoragem e em HumanDecision,
-    ///    além de garantir reversão atômica quando a ancoragem falha.
-    function test_zero_consent_scope_and_prohibited_pii_scope_blocked_on_anchor_and_human_decision() public {
-        // 9.1. Ancoragem bloqueia consentScope == bytes32(0) quando strictConsentRegistry está ativo.
-        AgiN1GateFacade.SealedReceipt memory zeroScopeReceipt = AgiN1GateFacade.SealedReceipt({
-            proposalHash: keccak256("zero-scope-proposal"),
+    /// 9. Recibo forjado fora do gate, recibo rejeitado e metadados adulterados são bloqueados fail-closed.
+    function test_forged_receipt_without_gate_is_rejected_by_wormgraph_n1_anchor() public {
+        bytes32 forgedHash = keccak256("forged-receipt-without-gate");
+        AgiN1GateFacade.SealedReceipt memory forged = AgiN1GateFacade.SealedReceipt({
+            proposalHash: keccak256("forged-proposal"),
             modelId: modelV1Id,
             modelName: MODEL_NAME,
             modelVersion: MODEL_V1,
             policyId: POLICY_ID,
             policyVersion: POLICY_VERSION,
             contextHash: CONTEXT_HASH,
-            evidenceCoverage: 9500,
+            evidenceCoverage: 9200,
             riskScore: 1000,
             safetyApproved: true,
             safetyReasonCode: ReasonCodes.APPROVED,
             safetyVetoHash: bytes32(0),
             decisionCode: ReasonCodes.APPROVED,
-            receiptHash: keccak256("zero-scope-receipt"),
-            consentScope: bytes32(0),
+            receiptHash: forgedHash,
+            consentScope: CONSENT_SCOPE_ACTIVE,
             piiCommitment: PII_COMMITMENT,
             regulatoryTrailHash: DECREE_13135_TRAIL,
             pinnedModelId: modelV1Id
         });
 
+        // Mesmo invocando como gateFacade, recibo não selado on-chain reverte com ReceiptNotSealedByGate.
+        assertFalse(gate.isReceiptSealed(forgedHash));
         vm.prank(address(gate));
-        vm.expectRevert(abi.encodeWithSelector(WormGraphN1Anchor.ConsentScopeRevokedOrInactive.selector, bytes32(0)));
-        n1Anchor.anchorProposalReceipt(zeroScopeReceipt, keccak256("chat-seed-zero-scope"));
-        assertEq(baseAnchor.sequence(), 0);
+        vm.expectRevert(abi.encodeWithSelector(WormGraphN1Anchor.ReceiptNotSealedByGate.selector, forgedHash));
+        n1Anchor.anchorProposalReceipt(forged, keccak256("chat-seed-forged"));
+        assertFalse(n1Anchor.getAnchoredProposal(forgedHash).anchored);
 
-        // 9.2. Ancoragem bloqueia escopo presente em prohibitedPiiScopes mesmo registrado como ativo.
-        AgiN1GateFacade.SealedReceipt memory prohibitedReceipt = zeroScopeReceipt;
-        prohibitedReceipt.proposalHash = keccak256("prohibited-scope-proposal");
-        prohibitedReceipt.receiptHash = keccak256("prohibited-scope-receipt");
-        prohibitedReceipt.consentScope = CONSENT_SCOPE_PROHIBITED;
+        bytes memory forgedHumanSig = _signHumanDecision(forgedHash, HUMAN_DECISION_APPROVED, FINAL_ACTION_HASH, 12_000);
+        vm.expectRevert(abi.encodeWithSelector(WormGraphN1Anchor.ProposalNotAnchored.selector, forgedHash));
+        n1Anchor.recordHumanDecision(
+            forgedHash, attendant, HUMAN_DECISION_APPROVED, FINAL_ACTION_HASH, 12_000, forgedHumanSig
+        );
 
+        // Recibo rejeitado pelo gate nunca entra em isReceiptSealed.
+        AgiN1GateFacade.Proposal memory pRejected = _baseProposal(keccak256("m6-prop-rejected-not-sealed"));
+        AgiN1GateFacade.ComplianceContext memory ctxRejected = _validCompliance();
+        ctxRejected.consentScope = CONSENT_SCOPE_PROHIBITED;
+        AgiN1GateFacade.FacadeDecision memory dRejected =
+            gate.evaluateProposalWithCompliance(pRejected, ctxRejected, _signProposal(pRejected));
+        assertFalse(dRejected.approved);
+        assertFalse(gate.isReceiptSealed(dRejected.receipt.receiptHash));
+
+        // Recibo aprovado pelo gate mas com metadados adulterados em calldata reverte com ReceiptMetadataMismatch.
+        AgiN1GateFacade.Proposal memory pValid = _baseProposal(keccak256("m6-prop-tampered-calldata"));
+        AgiN1GateFacade.FacadeDecision memory dValid =
+            gate.evaluateProposalWithCompliance(pValid, _validCompliance(), _signProposal(pValid));
+        assertTrue(dValid.approved);
+        assertTrue(gate.isReceiptSealed(dValid.receipt.receiptHash));
+
+        AgiN1GateFacade.SealedReceipt memory tampered = dValid.receipt;
+        tampered.piiCommitment = keccak256("tampered-pii-commitment");
         vm.prank(address(gate));
-        vm.expectRevert(abi.encodeWithSelector(WormGraphN1Anchor.ProhibitedPiiScope.selector, CONSENT_SCOPE_PROHIBITED));
-        n1Anchor.anchorProposalReceipt(prohibitedReceipt, keccak256("chat-seed-prohibited-scope"));
-        assertEq(baseAnchor.sequence(), 0);
+        vm.expectRevert(
+            abi.encodeWithSelector(WormGraphN1Anchor.ReceiptMetadataMismatch.selector, dValid.receipt.receiptHash)
+        );
+        n1Anchor.anchorProposalReceipt(tampered, keccak256("chat-seed-tampered"));
+        assertFalse(n1Anchor.getAnchoredProposal(dValid.receipt.receiptHash).anchored);
+    }
 
-        // 9.3. recordHumanDecision bloqueia consentScope == bytes32(0) quando strictConsentRegistry é ativado posteriormente.
+    /// 10. Bloqueia consentScope == bytes32(0) sob strictConsentRegistry e prohibitedPiiScopes na ancoragem e em HumanDecision,
+    ///     além de garantir reversão atômica quando a ancoragem falha.
+    function test_zero_consent_scope_and_prohibited_pii_scope_blocked_on_anchor_and_human_decision() public {
+        // 10.1. Ancoragem bloqueia consentScope == bytes32(0) quando strictConsentRegistry é ativado após selagem.
         safetyPlane.setStrictConsentRegistry(false);
-        AgiN1GateFacade.Proposal memory pZero = _baseProposal(keccak256("m6-prop-zero-consent-non-strict"));
+        AgiN1GateFacade.Proposal memory pZeroAnchor = _baseProposal(keccak256("m6-prop-zero-scope-anchor"));
         AgiN1GateFacade.ComplianceContext memory ctxZero = _validCompliance();
         ctxZero.consentScope = bytes32(0);
         ctxZero.piiExposed = false;
+        AgiN1GateFacade.FacadeDecision memory dZeroAnchor =
+            gate.evaluateProposalWithCompliance(pZeroAnchor, ctxZero, _signProposal(pZeroAnchor));
+        assertTrue(dZeroAnchor.approved);
+        assertEq(dZeroAnchor.receipt.consentScope, bytes32(0));
 
+        safetyPlane.setStrictConsentRegistry(true);
+        vm.prank(address(gate));
+        vm.expectRevert(abi.encodeWithSelector(WormGraphN1Anchor.ConsentScopeRevokedOrInactive.selector, bytes32(0)));
+        n1Anchor.anchorProposalReceipt(dZeroAnchor.receipt, keccak256("chat-seed-zero-anchor"));
+        assertEq(baseAnchor.sequence(), 0);
+        assertFalse(n1Anchor.getAnchoredProposal(dZeroAnchor.receipt.receiptHash).anchored);
+
+        // 10.2. Ancoragem bloqueia escopo marcado em prohibitedPiiScopes mesmo registrado como ativo.
+        AgiN1GateFacade.Proposal memory pProhibAnchor = _baseProposal(keccak256("m6-prop-prohibited-anchor"));
+        AgiN1GateFacade.FacadeDecision memory dProhibAnchor =
+            gate.evaluateProposalWithCompliance(pProhibAnchor, _validCompliance(), _signProposal(pProhibAnchor));
+        assertTrue(dProhibAnchor.approved);
+
+        safetyPlane.setProhibitedPiiScope(CONSENT_SCOPE_ACTIVE, true);
+        assertTrue(safetyPlane.isConsentScopeActive(CONSENT_SCOPE_ACTIVE));
+        vm.prank(address(gate));
+        vm.expectRevert(abi.encodeWithSelector(WormGraphN1Anchor.ProhibitedPiiScope.selector, CONSENT_SCOPE_ACTIVE));
+        n1Anchor.anchorProposalReceipt(dProhibAnchor.receipt, keccak256("chat-seed-prohibited-anchor"));
+        assertEq(baseAnchor.sequence(), 0);
+        assertFalse(n1Anchor.getAnchoredProposal(dProhibAnchor.receipt.receiptHash).anchored);
+        safetyPlane.setProhibitedPiiScope(CONSENT_SCOPE_ACTIVE, false);
+
+        // 10.3. recordHumanDecision bloqueia consentScope == bytes32(0) quando strictConsentRegistry é ativado posteriormente.
+        safetyPlane.setStrictConsentRegistry(false);
+        AgiN1GateFacade.Proposal memory pZero = _baseProposal(keccak256("m6-prop-zero-consent-non-strict"));
         (AgiN1GateFacade.FacadeDecision memory dZero, uint64 seqZero,,) =
             gate.evaluateAndAnchorWithCompliance(pZero, ctxZero, _signProposal(pZero), keccak256("chat-seed-zero-ok"));
         assertTrue(dZero.approved);
@@ -454,7 +508,7 @@ contract AgiN1GovernanceComplianceTest is Test {
         );
         assertFalse(n1Anchor.hasHumanDecision(dZero.receipt.receiptHash));
 
-        // 9.4. recordHumanDecision bloqueia escopo adicionado a prohibitedPiiScopes após a ancoragem.
+        // 10.4. recordHumanDecision bloqueia escopo adicionado a prohibitedPiiScopes após a ancoragem.
         AgiN1GateFacade.Proposal memory pActive = _baseProposal(keccak256("m6-prop-later-prohibited"));
         AgiN1GateFacade.ComplianceContext memory ctxActive = _validCompliance();
         (AgiN1GateFacade.FacadeDecision memory dActive, uint64 seqActive,,) = gate.evaluateAndAnchorWithCompliance(
@@ -472,14 +526,14 @@ contract AgiN1GovernanceComplianceTest is Test {
         );
         assertFalse(n1Anchor.hasHumanDecision(dActive.receipt.receiptHash));
 
-        // 9.5. Falha na ancoragem durante evaluateAndAnchorWithCompliance reverte atomicamente nonce e MMR.
+        // 10.5. Falha na ancoragem durante evaluateAndAnchorWithCompliance reverte atomicamente nonce, selo e MMR.
         safetyPlane.setProhibitedPiiScope(CONSENT_SCOPE_ACTIVE, false);
         WormGraphReceiptAnchor unlinkedBaseAnchor = new WormGraphReceiptAnchor(address(0));
         AgiN1GateFacade atomicGate =
             new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, POLICY_ID, POLICY_VERSION, 5000, 8000, 1);
         atomicGate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
         WormGraphN1Anchor unlinkedN1Anchor =
-            new WormGraphN1Anchor(unlinkedBaseAnchor, verifier, safetyPlane, address(atomicGate));
+            new WormGraphN1Anchor(unlinkedBaseAnchor, verifier, safetyPlane, atomicGate);
         atomicGate.setWormGraphN1Anchor(unlinkedN1Anchor);
         // Propositalmente não vinculamos unlinkedBaseAnchor.setActionGate(address(unlinkedN1Anchor)), forçando reversão.
 
