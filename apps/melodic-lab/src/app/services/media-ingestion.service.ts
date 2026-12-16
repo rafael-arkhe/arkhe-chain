@@ -143,7 +143,10 @@ export class MediaIngestionService {
     if (kind === 'midi') {
       emit('decoding', 0.5, 'Analisando faixas MIDI…');
       const parsed = parseMidiFile(buffer, file.name);
-      const selectedTrackIndex = 0;
+      const selectedTrackIndex = Math.max(
+        0,
+        parsed.tracks.findIndex((track) => track.notes.length >= 2),
+      );
       const selected = parsed.tracks[selectedTrackIndex];
       if (!selected || selected.notes.length < 2) {
         throw new Error('O arquivo MIDI precisa conter ao menos 2 notas para o alinhamento Smith-Waterman.');

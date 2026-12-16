@@ -184,7 +184,10 @@ fn select_llm() -> (Box<dyn LlmProvider>, Option<Arc<dyn Embedder>>) {
     }
 }
 
-fn select_store(embedder: Option<Arc<dyn Embedder>>) -> Box<dyn ChunkStore> {
+fn select_store(
+    auth_mode: &str,
+    embedder: Option<Arc<dyn Embedder>>,
+) -> Result<Box<dyn ChunkStore>, String> {
     let database_url = std::env::var("DATABASE_URL").unwrap_or_default();
     match std::env::var("ARKHE_RETRIEVER")
         .as_deref()
@@ -226,29 +229,57 @@ fn select_store(embedder: Option<Arc<dyn Embedder>>) -> Box<dyn ChunkStore> {
                 store = "hybrid-invariants",
                 "configured BM25 + pgvector + RRF + overlap retriever"
             );
-            return Box::new(store);
+            return Ok(Box::new(store));
         }
         mode => panic!("unknown ARKHE_RETRIEVER: {mode}"),
     }
-    if database_url.is_empty() {
+    if database_url.trim().is_empty() {
+        if auth_mode != "dev-header" {
+            tracing::error!(
+                service = "arkhe-ask",
+                auth_mode = %auth_mode,
+                reason = "DATABASE_URL ausente",
+                "fail-closed: fallback para InMemoryStore bloqueado fora de ARKHE_AUTH_MODE=dev-header"
+            );
+            return Err(
+                "modo de produção (ARKHE_AUTH_MODE != dev-header) exige DATABASE_URL configurado; \
+                 fallback para InMemoryStore bloqueado em modo fail-closed \
+                 (defina ARKHE_AUTH_MODE=dev-header apenas para desenvolvimento local)"
+                    .into(),
+            );
+        }
         tracing::info!(store = "in-memory", "configured dev corpus store");
-        return Box::new(InMemoryStore {
+        return Ok(Box::new(InMemoryStore {
             chunks: dev_corpus(),
-        });
+        }));
     }
     let Some(embedder) = embedder else {
+        if auth_mode != "dev-header" {
+            tracing::error!(
+                service = "arkhe-ask",
+                auth_mode = %auth_mode,
+                reason = "credenciais AZURE_OPENAI_* ausentes",
+                "fail-closed: fallback para InMemoryStore bloqueado sem embedder AZURE_OPENAI_* fora de ARKHE_AUTH_MODE=dev-header"
+            );
+            return Err(
+                "modo de produção (ARKHE_AUTH_MODE != dev-header) exige credenciais AZURE_OPENAI_* \
+                 para o armazenamento pgvector; fallback para InMemoryStore bloqueado em modo \
+                 fail-closed (defina ARKHE_AUTH_MODE=dev-header apenas para desenvolvimento local)"
+                    .into(),
+            );
+        }
         // No embedder means no way to index or search vectors: fail loudly
         // into the dev store rather than silently mis-answering.
         tracing::warn!(
             store = "in-memory",
             "DATABASE_URL is set but no AZURE_OPENAI_* embedder; falling back to in-memory (pgvector needs embeddings)"
         );
-        return Box::new(InMemoryStore {
+        return Ok(Box::new(InMemoryStore {
             chunks: dev_corpus(),
-        });
+        }));
     };
     tracing::info!(store = "pgvector", "configured pgvector store");
-    Box::new(PgVectorStore::lazy(database_url, embedder))
+    Ok(Box::new(PgVectorStore::lazy(database_url, embedder)))
 }
 
 #[tokio::main]
@@ -259,9 +290,17 @@ async fn main() {
         .expect("telemetry initialization");
     let listen = std::env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:3000".into());
 
-    let (llm, embedder) = select_llm();
-    let store = select_store(embedder);
     let auth_mode = std::env::var("ARKHE_AUTH_MODE").unwrap_or_else(|_| "keycloak".into());
+    let (llm, embedder) = select_llm();
+    let store = select_store(&auth_mode, embedder).unwrap_or_else(|e| {
+        tracing::error!(
+            service = "arkhe-ask",
+            auth_mode = %auth_mode,
+            error = %e,
+            "fail-closed: inicialização abortada por configuração inválida de armazenamento"
+        );
+        panic!("configuração de armazenamento arkhe-ask (fail-closed): {e}");
+    });
     let auth = match auth_mode.as_str() {
         "keycloak" => {
             let auth = arkhe_ask::auth::KeycloakAuth::from_env()
@@ -556,5 +595,86 @@ mod tests {
         assert!(prod_ok.is_some());
         std::env::remove_var("ARKHE_CUSTODY_URL");
         std::env::remove_var("ARKHE_CUSTODY_TOKEN");
+    }
+
+    #[test]
+    fn select_store_rejects_in_memory_under_keycloak() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev_db = std::env::var("DATABASE_URL").ok();
+        let prev_retriever = std::env::var("ARKHE_RETRIEVER").ok();
+
+        std::env::remove_var("DATABASE_URL");
+        std::env::remove_var("ARKHE_RETRIEVER");
+
+        let err_missing_db = select_store("keycloak", None)
+            .err()
+            .expect("keycloak mode must reject in-memory fallback when DATABASE_URL is absent");
+        assert!(
+            err_missing_db.contains("DATABASE_URL"),
+            "erro esperado mencionando DATABASE_URL, obtido: {err_missing_db}"
+        );
+
+        std::env::set_var(
+            "DATABASE_URL",
+            "postgres://arkhe:arkhe@127.0.0.1:5432/arkhe",
+        );
+        let err_missing_embedder = select_store("keycloak", None)
+            .err()
+            .expect("keycloak mode must reject in-memory fallback when embedder is None");
+        assert!(
+            err_missing_embedder.contains("AZURE_OPENAI"),
+            "erro esperado mencionando AZURE_OPENAI, obtido: {err_missing_embedder}"
+        );
+
+        std::env::remove_var("DATABASE_URL");
+        assert!(
+            select_store("dev-header", None).is_ok(),
+            "dev-header mode must still allow local in-memory dev corpus"
+        );
+
+        match prev_db {
+            Some(v) => std::env::set_var("DATABASE_URL", v),
+            None => std::env::remove_var("DATABASE_URL"),
+        }
+        match prev_retriever {
+            Some(v) => std::env::set_var("ARKHE_RETRIEVER", v),
+            None => std::env::remove_var("ARKHE_RETRIEVER"),
+        }
+    }
+
+    #[test]
+    fn in_memory_store_unreachable_under_keycloak_startup() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev_db = std::env::var("DATABASE_URL").ok();
+        let prev_retriever = std::env::var("ARKHE_RETRIEVER").ok();
+        std::env::remove_var("ARKHE_RETRIEVER");
+
+        for db_value in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("postgres://arkhe:arkhe@127.0.0.1:5432/arkhe"),
+        ] {
+            match db_value {
+                Some(v) => std::env::set_var("DATABASE_URL", v),
+                None => std::env::remove_var("DATABASE_URL"),
+            }
+            let err = select_store("keycloak", None)
+                .err()
+                .expect("InMemoryStore must be unreachable when auth_mode == \"keycloak\"");
+            assert!(
+                err.contains("fail-closed") && err.contains("InMemoryStore"),
+                "mensagem pt-BR fail-closed esperada, obtido: {err}"
+            );
+        }
+
+        match prev_db {
+            Some(v) => std::env::set_var("DATABASE_URL", v),
+            None => std::env::remove_var("DATABASE_URL"),
+        }
+        match prev_retriever {
+            Some(v) => std::env::set_var("ARKHE_RETRIEVER", v),
+            None => std::env::remove_var("ARKHE_RETRIEVER"),
+        }
     }
 }

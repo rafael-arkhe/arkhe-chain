@@ -19,7 +19,6 @@ import { AccessibleSelectOption } from '../shared/accessible-form-controls';
 import { MediaIntakeCard } from './media-intake-card';
 
 export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
-
 @Component({
   selector: 'app-custom-benchmark-modal',
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -87,10 +86,10 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
 
         <!-- Slim Slate Info Strip: Local Processing & CLI Guidance -->
         <div class="rounded-lg bg-slate-950 border border-slate-800 px-3.5 py-2.5 flex items-start gap-2.5 text-slate-400">
-          <mat-icon class="text-slate-400 text-base shrink-0 mt-0.5" aria-hidden="true" svgIcon="terminal"></mat-icon>
+          <mat-icon class="text-slate-400 text-base shrink-0 mt-0.5" aria-hidden="true" svgIcon="graphic_eq"></mat-icon>
           <p class="text-xs leading-relaxed">
-            Áudio e MIDI são processados 100% localmente no navegador (SHA-256 + YIN). Para separação vocal com Demucs e embeddings CLAP em mixagens densas, use
-            <code class="font-mono text-slate-200">arkhe_melodic_pipeline.py</code> na aba Relatório.
+            Áudio (.wav, .mp3, .ogg, .flac) e MIDI (.mid, .midi) são processados 100% localmente no navegador (SHA-256 + YIN, limite de 25 MB e 120 s). Para separação vocal com Demucs e embeddings CLAP em mixagens densas, use
+            <code class="font-mono text-slate-200">arkhe_melodic_pipeline.py</code> na aba Relatório. Metadados de presets anteriores são limpos automaticamente.
           </p>
         </div>
 
@@ -192,6 +191,10 @@ export class CustomBenchmarkModal {
     }));
   }
 
+  async handleMidiFile(side: 'A' | 'B', file: File): Promise<void> {
+    return this.handleMediaFile(side, file);
+  }
+
   async handleMediaFile(side: 'A' | 'B', file: File): Promise<void> {
     this.error.set('');
     const card = side === 'A' ? this.cardA() : this.cardB();
@@ -203,6 +206,10 @@ export class CustomBenchmarkModal {
   onTrackChange(side: 'A' | 'B', rawIndex: string): void {
     const card = side === 'A' ? this.cardA() : this.cardB();
     card?.onMidiTrackChange(rawIndex);
+  }
+
+  clearMidi(side: 'A' | 'B'): void {
+    this.clearMedia(side);
   }
 
   clearMedia(side: 'A' | 'B'): void {
@@ -275,6 +282,7 @@ export class CustomBenchmarkModal {
         notes: loaded.notes,
         bpm: loaded.bpm,
         inputMode: 'audio',
+        source: 'browser_audio_yin',
         sha256: loaded.sha256,
         fileName: loaded.fileName,
         durationSeconds: loaded.durationSeconds,
@@ -294,6 +302,7 @@ export class CustomBenchmarkModal {
         notes: track.notes,
         bpm: loaded.bpm,
         inputMode: 'midi',
+        source: 'uploaded_midi',
         midiSha256: loaded.sha256,
         fileName: loaded.fileName,
         durationSeconds: loaded.durationSeconds,
@@ -309,10 +318,13 @@ export class CustomBenchmarkModal {
       notes: manualNotes,
       bpm: 120,
       inputMode: 'manual',
+      source: 'provided_notes',
+      midiSha256: '',
     });
   }
 
   applyCustom(): void {
+    if (this.isBusy()) return;
     this.error.set('');
     try {
       const targetA = this.resolveTarget('A');

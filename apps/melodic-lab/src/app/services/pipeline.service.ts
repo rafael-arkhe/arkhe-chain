@@ -120,13 +120,12 @@ export class PipelineService {
         : input.source === 'uploaded_midi'
           ? 'midi'
           : 'manual');
-
     const sourceLabel =
       resolvedMode === 'audio'
         ? 'browser_audio_yin'
         : resolvedMode === 'midi'
           ? 'uploaded_midi'
-          : 'provided_notes';
+          : (input.source ?? 'provided_notes');
 
     return {
       id: input.id,
@@ -162,7 +161,7 @@ export class PipelineService {
       source: sourceLabel,
       notes: input.notes,
       bpm: input.bpm && input.bpm > 0 ? Math.round(input.bpm) : 120,
-      originalKey: 'Sessão personalizada',
+      originalKey: '',
       youtubeMusicUrl: undefined,
       youtubeVideoId: undefined,
       hookTimestamp: undefined,
@@ -508,10 +507,10 @@ export class PipelineService {
     const isCustom = this.isCustomSession();
 
     const resolveSource = (target: TargetMetadata): string => {
-      if (target.inputMode === 'audio' || target.source === 'browser_audio_yin') {
+      if (target.source === 'browser_audio_yin' || target.inputMode === 'audio') {
         return 'browser_audio_yin';
       }
-      if (target.inputMode === 'midi' || target.source === 'uploaded_midi') {
+      if (target.source === 'uploaded_midi' || target.inputMode === 'midi') {
         return 'uploaded_midi';
       }
       return 'provided_notes';
@@ -521,33 +520,30 @@ export class PipelineService {
     const sourceB = resolveSource(b);
     const midiShaA = sourceA === 'uploaded_midi' ? a.midiSha256 : '';
     const midiShaB = sourceB === 'uploaded_midi' ? b.midiSha256 : '';
-    const hasUpload =
-      sourceA === 'browser_audio_yin' ||
-      sourceB === 'browser_audio_yin' ||
-      sourceA === 'uploaded_midi' ||
-      sourceB === 'uploaded_midi';
-
-    const timestamp = new Date().toISOString();
-
+    const audioShaA = isCustom && sourceA === 'browser_audio_yin' ? a.sha256 || '' : '';
+    const audioShaB = isCustom && sourceB === 'browser_audio_yin' ? b.sha256 || '' : '';
+    const hasAudio = sourceA === 'browser_audio_yin' || sourceB === 'browser_audio_yin';
+    const hasUploadedMidi = sourceA === 'uploaded_midi' || sourceB === 'uploaded_midi';
+    const hasUpload = hasAudio || hasUploadedMidi;
     const identityStatus = isCustom
       ? hasUpload
         ? 'not_run_custom_upload'
         : 'not_run_custom_notes'
       : 'not_run_preset_metadata';
 
-    const melodicStatus = isCustom
-      ? hasUpload
-        ? 'client_local_extraction_alignment'
-        : 'custom_notes_alignment'
-      : 'provided_notes_alignment';
+    const timestamp = new Date().toISOString();
 
-    const melodicWarning = isCustom
-      ? hasUpload
-        ? 'Extração melódica executada localmente no navegador; identidade externa, separação de voz (Demucs) e embeddings CLAP não executados nesta sessão.'
-        : 'Análise das notas manuais personalizadas; identidade externa, áudio, MIDI, separação e embeddings não medidos nesta execução.'
+    const melodicStatus = hasAudio
+      ? 'client_local_extraction_alignment'
+      : hasUploadedMidi
+        ? 'uploaded_midi_alignment'
+        : 'provided_notes_alignment';
+
+    const melodicWarning = hasUpload
+      ? 'Extração melódica executada localmente no navegador; identidade externa, separação de voz (Demucs) e embeddings CLAP não executados nesta sessão.'
       : 'Análise das notas fornecidas; identidade, áudio, MIDI, separação e embeddings não medidos nesta execução.';
 
-    const formatTarget = (target: TargetMetadata): PipelineReport['target_a'] => ({
+    const formatTarget = (target: TargetMetadata, audioSha: string): PipelineReport['target_a'] => ({
       title: target.title,
       artist: target.artist,
       year: isCustom ? null : target.year,
@@ -558,7 +554,7 @@ export class PipelineService {
       deezer: isCustom ? null : target.deezer,
       acoustid_gate: false,
       acrcloud: null,
-      sha256: isCustom ? target.sha256 || '' : '',
+      sha256: audioSha,
     });
 
     const report: PipelineReport = {
@@ -566,8 +562,8 @@ export class PipelineService {
       identity_stage: {
         status: identityStatus,
       },
-      target_a: formatTarget(a),
-      target_b: formatTarget(b),
+      target_a: formatTarget(a, audioShaA),
+      target_b: formatTarget(b, audioShaB),
       similarity: {
         clap_cosine: null,
         clap_available: false,

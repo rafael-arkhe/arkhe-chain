@@ -11,15 +11,19 @@ import { CaseHero } from './case-hero';
 import { AudioPlayerBar } from './audio-player-bar';
 import { PipelineStepper } from './pipeline-stepper';
 import { PipelineService } from '../services/pipeline.service';
-import { MediaIngestionService } from '../services/media-ingestion.service';
+import {
+  MAX_AUDIO_DURATION_SECONDS,
+  MAX_UPLOAD_FILE_BYTES,
+  MediaIngestionService,
+} from '../services/media-ingestion.service';
 
 @Injectable()
-class TestableAudioIngestionService extends MediaIngestionService {
+class TestableMediaIngestionService extends MediaIngestionService {
   mockAudioBuffer: AudioBuffer | null = null;
 
   protected override async decodeAudio(): Promise<AudioBuffer> {
     if (!this.mockAudioBuffer) {
-      throw new Error('No mock audio buffer configured');
+      throw new Error('Mock AudioBuffer não configurado.');
     }
     return this.mockAudioBuffer;
   }
@@ -45,10 +49,18 @@ function synthesizeSineAudioBuffer(
     }
     cursor += count + Math.floor(0.04 * sampleRate);
   }
+  return makeFakeAudioBuffer(samples, sampleRate);
+}
+
+function makeFakeAudioBuffer(
+  samples: Float32Array,
+  sampleRate: number,
+  durationOverride?: number,
+): AudioBuffer {
   return {
     sampleRate,
     length: samples.length,
-    duration: samples.length / sampleRate,
+    duration: durationOverride ?? samples.length / sampleRate,
     numberOfChannels: 1,
     getChannelData: () => samples,
     copyFromChannel: () => undefined,
@@ -136,7 +148,7 @@ describe('Custom melody input and MIDI upload', () => {
       providers: [
         provideMelodicLabIcons(),
         { provide: NativeDialogRef, useValue: { close: closeSpy } },
-        { provide: MediaIngestionService, useClass: TestableAudioIngestionService },
+        { provide: MediaIngestionService, useClass: TestableMediaIngestionService },
       ],
     }).compileComponents();
   });
@@ -172,7 +184,6 @@ describe('Custom melody input and MIDI upload', () => {
 
     const heading = el.querySelector(`#${CUSTOM_BENCHMARK_DIALOG_TITLE_ID}`);
     expect(heading?.textContent).toContain('Comparador Melódico Personalizado');
-
     // Verify both Target A and Target B render via MediaIntakeCard side by side in max-w-[860px] dialog
     expect(el.querySelectorAll('app-media-intake-card').length).toBe(2);
     expect(el.innerHTML).toContain('max-w-[860px]');
@@ -191,6 +202,13 @@ describe('Custom melody input and MIDI upload', () => {
       expect(input.id).toBeTruthy();
       const label = el.querySelector<HTMLLabelElement>(`label[for="${input.id}"]`);
       expect(label?.textContent?.trim().length).toBeGreaterThan(0);
+    }
+
+    const fileInputA = el.querySelector<HTMLInputElement>('#custom-midi-a');
+    const fileInputB = el.querySelector<HTMLInputElement>('#custom-midi-b');
+    for (const ext of ['.mid', '.midi', '.wav', '.mp3', '.ogg', '.flac']) {
+      expect(fileInputA?.accept).toContain(ext);
+      expect(fileInputB?.accept).toContain(ext);
     }
   });
 
@@ -251,7 +269,7 @@ describe('Custom melody input and MIDI upload', () => {
   });
 
   it('ingests .wav audio via MediaIntakeCard, renders SVG waveform preview, and populates PipelineService, CaseHero, and buildReport with browser_audio_yin and verified sha256', async () => {
-    const ingestion = TestBed.inject(MediaIngestionService) as TestableAudioIngestionService;
+    const ingestion = TestBed.inject(MediaIngestionService) as TestableMediaIngestionService;
     ingestion.mockAudioBuffer = synthesizeSineAudioBuffer([
       { freq: 440.0, durationSec: 0.25 },
       { freq: 523.25, durationSec: 0.35 },
@@ -305,19 +323,119 @@ describe('Custom melody input and MIDI upload', () => {
     expect(heroText).toContain('ÁUDIO LOCAL (YIN)');
     expect(heroText).toContain('browser_audio_yin');
     expect(heroText).toContain('ÁUDIO SHA-256');
+    expect(heroText).toContain(targetA.sha256.slice(0, 8));
+    expect(heroText).not.toContain('1972');
+    expect(heroText).not.toContain('BRBMG7200042');
   });
 
-  it('displays an accessible role="alert" error without closing modal for corrupted MIDI files', async () => {
+  it('aborts in-flight audio ingestion via AbortSignal when cancel is clicked and disables submit while processing', async () => {
+    const ingestion = TestBed.inject(MediaIngestionService) as TestableMediaIngestionService;
+    let capturedSignal: AbortSignal | undefined;
+
+    vi.spyOn(ingestion, 'ingestFile').mockImplementation(
+      (_file, options) =>
+        new Promise((_resolve, reject) => {
+          capturedSignal = options?.signal;
+          options?.signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('Análise cancelada pelo usuário.', 'AbortError')),
+            { once: true },
+          );
+        }),
+    );
+
     const fixture = TestBed.createComponent(CustomBenchmarkModal);
     const component = fixture.componentInstance;
     fixture.detectChanges();
+    const el = fixture.nativeElement as HTMLElement;
 
+    const wavFile = createFileFromBytes(new Uint8Array([1, 2, 3, 4]), 'long_analysis.wav', 'audio/wav');
+    const pending = component.handleMediaFile('A', wavFile);
+    fixture.detectChanges();
+
+    expect(el.querySelector('[data-testid="ingestion-progress-panel"]')).toBeTruthy();
+
+    const submitBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find((btn) =>
+      btn.textContent?.includes('Aplicar ao Pipeline e Executar S-W'),
+    );
+    expect(submitBtn?.disabled).toBe(true);
+
+    const cancelBtn = el.querySelector<HTMLButtonElement>('[data-testid="cancel-ingestion-btn"]');
+    expect(cancelBtn).toBeTruthy();
+    cancelBtn?.click();
+
+    await pending;
+    fixture.detectChanges();
+
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(component.isBusy()).toBe(false);
+    expect(component.mediaA()).toBeNull();
+    expect(component.error()).toBe('');
+    expect(el.querySelector('[role="alert"]')).toBeNull();
+    expect(el.querySelector('label[for="custom-midi-a"]')).toBeTruthy();
+    expect(submitBtn?.disabled).toBe(false);
+    expect(closeSpy).not.toHaveBeenCalled();
+  });
+
+  it('keeps previous valid targets intact and displays role="alert" for invalid formats, oversized files, >120s audio, unvoiced audio, and corrupt MIDI', async () => {
+    const ingestion = TestBed.inject(MediaIngestionService) as TestableMediaIngestionService;
+    const fixture = TestBed.createComponent(CustomBenchmarkModal);
+    const component = fixture.componentInstance;
+    fixture.detectChanges();
+    const el = fixture.nativeElement as HTMLElement;
+
+    // Seed Target A with a valid MIDI file
+    const validMidi = buildSampleMidi(120, [
+      { name: 'Vocal', notes: [[0, 60, 480], [0, 64, 480]] },
+    ]);
+    await component.handleMediaFile('A', createFileFromBytes(validMidi, 'valid_a.mid'));
+    const previousA = component.mediaA();
+    expect(previousA?.kind).toBe('midi');
+
+    // 1. Unsupported format
+    const txtFile = createFileFromBytes(new Uint8Array(asciiBytes('hello')), 'notes.txt', 'text/plain');
+    await component.handleMediaFile('A', txtFile);
+    fixture.detectChanges();
+    expect(el.querySelector('[role="alert"]')?.textContent).toMatch(/Formatos aceitos.*25 MB/i);
+    expect(component.mediaA()).toBe(previousA);
+
+    // 2. Oversized file (> 25 MB)
+    const oversized = {
+      name: 'huge.wav',
+      size: MAX_UPLOAD_FILE_BYTES + 1,
+      arrayBuffer: async () => new ArrayBuffer(0),
+    } as unknown as File;
+    await component.handleMediaFile('A', oversized);
+    fixture.detectChanges();
+    expect(el.querySelector('[role="alert"]')?.textContent).toMatch(/25 MB/i);
+    expect(component.mediaA()).toBe(previousA);
+
+    // 3. Audio exceeding 120 seconds
+    ingestion.mockAudioBuffer = makeFakeAudioBuffer(
+      new Float32Array(1024),
+      22050,
+      MAX_AUDIO_DURATION_SECONDS + 10,
+    );
+    const longWav = createFileFromBytes(new Uint8Array([1, 2, 3, 4]), 'long_track.wav', 'audio/wav');
+    await component.handleMediaFile('A', longWav);
+    fixture.detectChanges();
+    expect(el.querySelector('[role="alert"]')?.textContent).toMatch(/120 segundos/i);
+    expect(component.mediaA()).toBe(previousA);
+
+    // 4. Unvoiced / silent audio
+    ingestion.mockAudioBuffer = makeFakeAudioBuffer(new Float32Array(22050), 22050, 1.0);
+    const silentWav = createFileFromBytes(new Uint8Array([1, 2, 3, 4]), 'silent.wav', 'audio/wav');
+    await component.handleMediaFile('A', silentWav);
+    fixture.detectChanges();
+    expect(el.querySelector('[role="alert"]')?.textContent).toMatch(/2 notas melódicas/i);
+    expect(component.mediaA()).toBe(previousA);
+
+    // 5. Corrupted MIDI
     const corruptFile = createFileFromBytes(new Uint8Array(asciiBytes('INVALID_MIDI_BYTES')), 'corrupt.mid');
     await component.handleMediaFile('B', corruptFile);
     fixture.detectChanges();
-
-    const alertEl = (fixture.nativeElement as HTMLElement).querySelector('[role="alert"]');
-    expect(alertEl?.textContent).toContain('MThd');
+    const alerts = Array.from(el.querySelectorAll('[role="alert"]')).map((node) => node.textContent ?? '');
+    expect(alerts.some((text) => text.includes('MThd'))).toBe(true);
     expect(closeSpy).not.toHaveBeenCalled();
   });
 

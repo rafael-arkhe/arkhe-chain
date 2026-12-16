@@ -1,3 +1,6 @@
+import { session } from '../../../lib/auth.mjs';
+import { allowedOrigins, cookie } from '../../../lib/http.mjs';
+
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
@@ -28,9 +31,8 @@ function gatewayConfig(): { baseUrl: string; token: string } | null {
 
 function validateOrigin(request: Request): boolean {
   const origin = request.headers.get('origin');
-  if (!origin) return true;
-  const expected = process.env.ARKHE_INTRA_ORIGIN || 'http://127.0.0.1:3003';
-  return origin === expected;
+  if (!origin) return false;
+  return allowedOrigins().has(origin.replace(/\/+$/, ''));
 }
 
 const SAFE_ID = /^[A-Za-z0-9._-]{1,128}$/;
@@ -38,6 +40,9 @@ const SAFE_ID = /^[A-Za-z0-9._-]{1,128}$/;
 export async function POST(request: Request) {
   if (!validateOrigin(request)) {
     return json({ error: 'Origem inválida.' }, 403);
+  }
+  if (!session(cookie(request))) {
+    return json({ error: 'Entre com sua conta para continuar.' }, 401);
   }
   if (request.headers.get('content-type')?.split(';')[0] !== 'application/json') {
     return json({ error: 'Envie JSON.' }, 415);

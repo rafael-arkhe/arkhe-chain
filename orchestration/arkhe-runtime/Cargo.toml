@@ -34,6 +34,7 @@ arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+subtle.workspace = true
 axum.workspace = true
 hex.workspace = true
 thiserror.workspace = true

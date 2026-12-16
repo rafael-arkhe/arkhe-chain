@@ -143,6 +143,7 @@ interface KeyFunctionChip {
           }
         }
       </div>
+    </div>
   `,
 })
 export class ScriptViewerModal {

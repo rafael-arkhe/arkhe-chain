@@ -1704,7 +1704,7 @@ async fn build_signed_bundle(
 
     let mut mmr_v2 = Mmr::new();
     for h in &hashes {
-        mmr_v2.append(&h.0);
+        mmr_v2.append(h.0);
     }
     let (root, proof) = mmr_v2
         .root_and_proof(existing_hashes.len())

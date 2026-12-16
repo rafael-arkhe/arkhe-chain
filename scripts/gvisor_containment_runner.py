@@ -315,7 +315,7 @@ def run_suite(
     report = {
         "schema": 1,
         "run_id": run_id,
-        "executed_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "executed_at_utc": datetime.datetime.now(datetime.UTC).isoformat(),
         "runtime": env_info["runtime"],
         "rootless": env_info["rootless"],
         "image": image,
