@@ -32,7 +32,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -264,7 +264,7 @@ class ReceiptStore:
         Returns (inserted_count, duplicate_count).
         Raises ConflictError if any event_id exists with mismatched hashes.
         """
-        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
         inserted = 0
         duplicates = 0
         with self._lock:
@@ -479,7 +479,7 @@ class ReceiptReceiverApp:
             "severity": "critical",
             "category": category,
             "event_id": event_id,
-            "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "timestamp": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         }
         # Never log any payload field values; log only structured metadata.
         self.logger.warning(

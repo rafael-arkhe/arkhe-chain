@@ -23,7 +23,7 @@ Alvos (FCC DA 23-338):
 
 import sys  # noqa: E402
 import time  # noqa: E402
-from datetime import datetime, timezone  # noqa: E402
+from datetime import UTC, datetime  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 # Resolve a raiz do monorepo independentemente de onde o notebook roda.
@@ -127,7 +127,7 @@ def hunt_target(sdr, target, duration):
             candidate = {
                 "target": target["name"],
                 "freq_hz": target["freq"],
-                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "timestamp": datetime.now(UTC).isoformat(),
                 "snr_db": feat["snr_db"],
                 "slope_khz_per_s": state.slope_khz_per_s,
                 "r_squared": state.r_squared,
