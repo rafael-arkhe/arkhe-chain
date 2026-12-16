@@ -64,69 +64,6 @@ export const DOC_SPECS: readonly DocSpec[] = [
   { href: `${GITHUB}/blob/main/docs/testnet.md`, titleKey: 'docs.testnet' },
 ];
 
-interface GateRow {
-  id: string;
-  status: GateStatus;
-  label: string;
-  detail: string;
-}
-
-const GATE_ROWS: GateRow[] = [
-  {
-    id: 'A1',
-    status: 'logged',
-    label: i18n.t('gates.a1.label'),
-    detail: i18n.t('gates.a1.detail'),
-  },
-  {
-    id: 'A3',
-    status: 'pending',
-    label: i18n.t('gates.a3.label'),
-    detail: i18n.t('gates.a3.detail'),
-  },
-  {
-    id: 'A4',
-    status: 'pending',
-    label: i18n.t('gates.a4.label'),
-    detail: i18n.t('gates.a4.detail'),
-  },
-  {
-    id: 'C2',
-    status: 'partial',
-    label: i18n.t('gates.c2.label'),
-    detail: i18n.t('gates.c2.detail'),
-  },
-  {
-    id: 'C1',
-    status: 'verified',
-    label: i18n.t('gates.c1.label'),
-    detail: i18n.t('gates.c1.detail'),
-  },
-  { id: 'F1', status: 'open', label: i18n.t('gates.f1.label'), detail: i18n.t('gates.f1.detail') },
-  { id: 'F2', status: 'open', label: i18n.t('gates.f2.label'), detail: i18n.t('gates.f2.detail') },
-  { id: 'F3', status: 'open', label: i18n.t('gates.f3.label'), detail: i18n.t('gates.f3.detail') },
-  {
-    id: 'KMS',
-    status: 'open',
-    label: i18n.t('gates.kms.label'),
-    detail: i18n.t('gates.kms.detail'),
-  },
-  {
-    id: 'Testnet',
-    status: 'scaffold',
-    label: i18n.t('gates.testnet.label'),
-    detail: i18n.t('gates.testnet.detail'),
-  },
-];
-
-const DOCS = [
-  { href: `${GITHUB}/blob/main/docs/homologacao.md`, title: i18n.t('docs.gates') },
-  { href: `${GITHUB}/blob/main/docs/admissao.md`, title: i18n.t('docs.admission') },
-  { href: `${GITHUB}/blob/main/docs/consenso.md`, title: i18n.t('docs.consensus') },
-  { href: `${GITHUB}/blob/main/docs/seguranca_chaves.md`, title: i18n.t('docs.keys') },
-  { href: `${GITHUB}/blob/main/docs/testnet.md`, title: i18n.t('docs.testnet') },
-];
-
 function mapBadgeStatus(status: GateStatus): 'verified' | 'partial' | 'pending' {
   if (status === 'verified' || status === 'logged') return 'verified';
   if (status === 'partial') return 'partial';
@@ -140,6 +77,19 @@ function SiteContent() {
     i18n.syncDocumentLang();
   }, []);
 
+  const gateRows = GATE_ROW_SPECS.map((spec) => ({
+    id: spec.id,
+    status: spec.status,
+    statusLabel: t(GATE_STATUS_LABEL_KEYS[spec.status]),
+    label: t(spec.labelKey),
+    detail: t(spec.detailKey),
+  }));
+
+  const docs = DOC_SPECS.map((spec) => ({
+    href: spec.href,
+    title: t(spec.titleKey),
+  }));
+
   return (
     <div className="min-h-dvh bg-surface text-fg">
       <header className="relative min-h-[100dvh] overflow-hidden">
@@ -148,7 +98,11 @@ function SiteContent() {
           aria-hidden
         />
         <div className="absolute inset-0 opacity-90 max-lg:opacity-40">
-          <HeroVisual />
+          <HeroVisual
+            tipLabel={t('hero.visual.tip')}
+            ingestLabel={t('hero.visual.ingest')}
+            pipelineLabel={t('hero.visual.pipeline')}
+          />
         </div>
 
         <div className="relative z-10 flex items-center justify-between px-5 pt-6">
@@ -170,21 +124,16 @@ function SiteContent() {
           <h1 className="text-[clamp(2.1rem,5vw,3.25rem)] font-semibold leading-[1.08] tracking-tight text-fg">
             {t('hero.title')}
           </h1>
-          <p className="mt-5 max-w-md text-base leading-relaxed text-fg-muted">
-            {t('hero.body.prefix')}
-            <span className="font-mono text-fg">ArkheNode::ingest</span>
-            {t('hero.body.middle')}
-            <span className="font-mono text-fg">DecisionVerdict</span>
-            {t('hero.body.domain')}
-            <span className="font-mono text-fg">AKG:VERDICT:v1</span>
-            {t('hero.body.suffix')}
-          </p>
+          <p className="mt-5 max-w-md text-base leading-relaxed text-fg-muted">{t('hero.body')}</p>
           <div className="mt-8 flex flex-wrap gap-3">
+            <a href="#gates-heading" className={buttonVariants({ variant: 'primary' })}>
+              {t('hero.cta.status')}
+            </a>
             <a
               href={GITHUB}
               target="_blank"
               rel="noopener noreferrer"
-              className={buttonVariants({ variant: 'primary' })}
+              className={buttonVariants({ variant: 'secondary' })}
             >
               {t('hero.cta.github')}
             </a>
@@ -205,6 +154,26 @@ function SiteContent() {
               {t('hero.cta.hashtree')}
             </a>
           </div>
+
+          <details className="group mt-6 max-w-md rounded-lg border border-border-strong bg-surface/80 backdrop-blur-sm">
+            <summary className="cursor-pointer list-none px-4 py-2.5 text-xs font-medium text-fg-muted transition-colors hover:text-fg [&::-webkit-details-marker]:hidden">
+              <span className="flex items-center justify-between gap-2">
+                <span>{t('hero.technical.summary')}</span>
+                <span
+                  aria-hidden
+                  className="font-mono text-[10px] transition-transform group-open:rotate-180"
+                >
+                  ▾
+                </span>
+              </span>
+            </summary>
+            <div className="border-t border-border-strong px-4 py-3 text-xs leading-relaxed text-fg-muted">
+              <p>{t('hero.technical.body')}</p>
+              <p className="mt-2 font-mono text-fg">
+                ArkheNode::ingest · DecisionVerdict · AKG:VERDICT:v1
+              </p>
+            </div>
+          </details>
         </div>
       </header>
 
@@ -214,21 +183,52 @@ function SiteContent() {
             {t('gates.heading')}
           </h2>
           <p className="mt-3 max-w-xl text-sm leading-relaxed text-fg-muted">
-            {t('gates.summary.prefix')}
-            <a
-              className="font-mono text-brand underline underline-offset-2 hover:text-fg"
-              href={`${GITHUB}/blob/main/docs/gate-2026-11-15-a1-tree.log`}
-            >
-              gate-2026-11-15-a1-tree.log
-            </a>
-            {t('gates.summary.middle')}
-            <span className="font-mono text-fg">076c9459</span>
-            {t('gates.summary.suffix')}
-            <strong className="font-normal text-fg">{t('gates.summary.not')}</strong>
-            {t('gates.summary.end')}
+            {t('gates.summary')}
           </p>
-          <div className="mt-10 grid gap-3">
-            {GATE_ROWS.map((row) => (
+
+          <details className="group mt-6 rounded-lg border border-border-strong bg-surface">
+            <summary className="cursor-pointer list-none px-4 py-3 text-sm font-medium text-fg transition-colors hover:text-brand [&::-webkit-details-marker]:hidden">
+              <span className="flex items-center justify-between gap-2">
+                <span>{t('details.toggle')}</span>
+                <span
+                  aria-hidden
+                  className="font-mono text-xs text-fg-muted transition-transform group-open:rotate-180"
+                >
+                  ▾
+                </span>
+              </span>
+            </summary>
+            <dl className="grid gap-3 border-t border-border-strong px-4 py-4 font-mono text-xs sm:grid-cols-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <dt className="text-fg-muted">{t('gates.technical.logLabel')}</dt>
+                <dd>
+                  <a
+                    className="text-brand underline underline-offset-2 hover:text-fg"
+                    href={`${GITHUB}/blob/main/docs/gate-2026-11-15-a1-tree.log`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    gate-2026-11-15-a1-tree.log
+                  </a>
+                </dd>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <dt className="text-fg-muted">{t('gates.technical.commitLabel')}</dt>
+                <dd className="text-fg">076c9459</dd>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <dt className="text-fg-muted">{t('gates.technical.suiteLabel')}</dt>
+                <dd className="text-fg">{t('gates.technical.suiteValue')}</dd>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <dt className="text-fg-muted">{t('gates.technical.policyLabel')}</dt>
+                <dd className="text-fg">{t('gates.technical.policyValue')}</dd>
+              </div>
+            </dl>
+          </details>
+
+          <div className="mt-8 grid gap-3">
+            {gateRows.map((row) => (
               <Card key={row.id}>
                 <CardContent className="flex flex-wrap items-center justify-between gap-3 py-3">
                   <div className="min-w-0 flex-1">
@@ -238,7 +238,7 @@ function SiteContent() {
                     </div>
                     <p className="mt-1 text-xs text-fg-muted">{row.detail}</p>
                   </div>
-                  <Badge status={mapBadgeStatus(row.status)}>{row.status}</Badge>
+                  <Badge status={mapBadgeStatus(row.status)}>{row.statusLabel}</Badge>
                 </CardContent>
               </Card>
             ))}
@@ -307,25 +307,28 @@ function SiteContent() {
           </h2>
           <ul className="mt-6 list-none space-y-3 text-sm leading-relaxed text-fg-muted">
             <li>{t('limits.item1')}</li>
-            <li>
-              {t('limits.item2.prefix')}
-              <span className="font-mono text-fg">Fork</span>
-              {t('limits.item2.suffix')}
-            </li>
-            <li>
-              {t('limits.item3.prefix')}
-              <span className="font-mono text-fg">AKG:CHAIN:PRECOMMIT:v4</span>
-              {t('limits.item3.middle')}
-              <span className="font-mono text-fg">CanonicalVote</span>
-              {t('limits.item3.suffix')}
-            </li>
-            <li>
-              <span className="font-mono text-fg">broadcast</span>
-              {t('limits.item4.and')}
-              <span className="font-mono text-fg">settled</span>
-              {t('limits.item4.suffix')}
-            </li>
+            <li>{t('limits.item2')}</li>
+            <li>{t('limits.item3')}</li>
+            <li>{t('limits.item4')}</li>
           </ul>
+          <details className="group mt-6 rounded-lg border border-border-strong bg-surface">
+            <summary className="cursor-pointer list-none px-4 py-3 text-sm font-medium text-fg transition-colors hover:text-brand [&::-webkit-details-marker]:hidden">
+              <span className="flex items-center justify-between gap-2">
+                <span>{t('limits.technical.summary')}</span>
+                <span
+                  aria-hidden
+                  className="font-mono text-xs text-fg-muted transition-transform group-open:rotate-180"
+                >
+                  ▾
+                </span>
+              </span>
+            </summary>
+            <ul className="space-y-2 border-t border-border-strong px-4 py-4 font-mono text-xs leading-relaxed text-fg-muted">
+              <li>{t('limits.technical.reorg')}</li>
+              <li>{t('limits.technical.consensus')}</li>
+              <li>{t('limits.technical.flags')}</li>
+            </ul>
+          </details>
         </section>
 
         <section
@@ -336,7 +339,7 @@ function SiteContent() {
             {t('docs.heading')}
           </h2>
           <ul className="mt-6 flex flex-wrap gap-x-6 gap-y-2 text-sm">
-            {DOCS.map((d) => (
+            {docs.map((d) => (
               <li key={d.href}>
                 <a
                   href={d.href}
