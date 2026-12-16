@@ -15,9 +15,10 @@
 //! `ingest_transaction` function.
 //!
 //! Balances move only through checked debits and credits. The MMR root is
-//! `arkhe_verify_core::rbb::mmr::Frontier`. Settlement asks
-//! `UndeployedVerifier`, which returns `VerifierAbsent`. It does not run a
-//! pairing.
+//! `arkhe_verify_core::rbb::mmr::Frontier`. A liquidação verifica provas Groth16
+//! via [`EvmStaticCallGroth16Verifier`] e encaminha transações autenticadas ao
+//! `arkhe-anchor-gateway` por meio de [`GatewaySettlementRpc`], falhando fechado
+//! quando não configurada.
 
 mod anchor;
 mod attest;
@@ -95,10 +96,12 @@ pub use p2p::{
     spawn_server_with_policy, submit_precommit, submit_tx, sync_canonical, sync_configured,
     ConfiguredPeer, SyncServer, PRECOMMIT_PROTOCOL, SYNC_PROTOCOL, TX_PROTOCOL,
 };
+#[cfg(any(test, feature = "test-stubs"))]
+pub use proof_verification::UndeployedVerifier;
 pub use proof_verification::{
     check_shape, encode_bn254_seal, ArkworksBn254Groth16Verifier, Bn254VerifyingKey,
-    EvmStaticCallGroth16Verifier, Groth16Verifier, RejectingVerifier, UndeployedVerifier,
-    DEFAULT_EVM_VERIFIER_TIMEOUT, PHASE0_SELECTOR, SEAL_LEN,
+    EvmStaticCallGroth16Verifier, Groth16Verifier, RejectingVerifier, DEFAULT_EVM_VERIFIER_TIMEOUT,
+    PHASE0_SELECTOR, SEAL_LEN,
 };
 pub use rekor_witness::{
     build_hashedrekord_request, build_hashedrekord_submission, hashedrekord_sha256_digest,
@@ -115,7 +118,12 @@ pub use tx::{
     MLDSA65_PK_LEN, MLDSA65_SIG_LEN,
 };
 pub use validity::{load_circuit, read_journal, ProofJournal, ValidityCircuit};
-pub use validity_bridge::{AbsentRpc, RpcOutcome, SettleRequest, SettlementRpc, ValidityBridge};
+#[cfg(any(test, feature = "test-stubs"))]
+pub use validity_bridge::AbsentRpc;
+pub use validity_bridge::{
+    GatewaySettlementConfig, GatewaySettlementRpc, RpcOutcome, SettleRequest, SettlementConfig,
+    SettlementRpc, ValidityBridge, SETTLEMENT_GATEWAY_TOKEN_ENV,
+};
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -144,6 +152,7 @@ struct Inner {
     emergency_halt: bool,
     last_replay: Option<ReplayRecord>,
     contingency: Option<SettlementContingency>,
+    settlement: Option<SettlementConfig>,
     sync_resume: Option<p2p::SyncResume>,
     forks: Vec<[u8; 32]>,
     fork_blocks: Vec<Vec<u8>>,
@@ -281,6 +290,7 @@ impl ArkheNode {
                 emergency_halt: false,
                 last_replay: None,
                 contingency: None,
+                settlement: None,
                 sync_resume: None,
                 forks: Vec::new(),
                 fork_blocks: Vec::new(),
@@ -1636,26 +1646,40 @@ impl ArkheNode {
         Ok(hash)
     }
 
-    /// Bind a Phase 0 journal to a sealed header, then ask `UndeployedVerifier`.
-    /// That verifier returns `VerifierAbsent`. A matching journal is not a
-    /// Groth16 proof, and this method does not return success.
-    pub fn submit_proof_and_bridge_assets(&self, proof: &[u8]) -> Result<(), ChainError> {
-        let journal = read_journal(proof)?;
-        let header = self.header_at(journal.target_block_number)?;
-        if header.state_root != journal.claimed_root || header.parent_hash != journal.parent_hash {
-            return Err(ChainError::ProofRejected);
-        }
-        let selector: [u8; 4] = proof
-            .get(..4)
-            .and_then(|bytes| bytes.try_into().ok())
-            .ok_or(ChainError::ProofRejected)?;
-        let seal = proof
-            .get(proof.len().saturating_sub(SEAL_LEN)..)
-            .ok_or(ChainError::ProofRejected)?;
-        match UndeployedVerifier.verify(selector, seal, &btc_op_return(&header.state_root)) {
-            Err(ChainError::VerifierAbsent) => Err(ChainError::VerifierAbsent),
-            Ok(_) => Err(ChainError::ProofRejected),
-            Err(error) => Err(error),
+    /// Configura o pipeline de liquidação EVM (`EvmStaticCallGroth16Verifier` + `GatewaySettlementRpc`)
+    /// para este nó. Chaves de assinatura EVM e atestação TEE permanecem isoladas no `arkhe-anchor-gateway`.
+    pub fn configure_settlement(&self, config: SettlementConfig) -> Result<(), ChainError> {
+        self.lock()?.settlement = Some(config);
+        Ok(())
+    }
+
+    /// Vincula o journal de fase 0 a um cabeçalho selado, verifica a prova Groth16 via
+    /// [`EvmStaticCallGroth16Verifier`] e delega a liquidação através de [`Self::relay_settlement`]
+    /// usando [`GatewaySettlementRpc`]. Falha fechado com [`ChainError::VerifierAbsent`]
+    /// quando o pipeline de liquidação não está configurado no nó.
+    pub fn submit_proof_and_bridge_assets(&self, proof: &[u8]) -> Result<[u8; 32], ChainError> {
+        let configured = self.lock()?.settlement.clone();
+        match configured {
+            Some(cfg) => {
+                let bridge = ValidityBridge {
+                    evm_bridge_address: Some(cfg.bridge_address),
+                };
+                let verifier =
+                    EvmStaticCallGroth16Verifier::new(cfg.verifier_rpc_url, cfg.verifier_address);
+                let rpc = GatewaySettlementRpc::new(cfg.gateway);
+                self.relay_settlement(proof, &bridge, &verifier, &rpc)
+            }
+            None => {
+                let bridge = ValidityBridge {
+                    evm_bridge_address: None,
+                };
+                let verifier = EvmStaticCallGroth16Verifier::new("", [0u8; 20]);
+                let rpc = GatewaySettlementRpc::new(GatewaySettlementConfig {
+                    endpoint: String::new(),
+                    bearer_token: String::new(),
+                });
+                self.relay_settlement(proof, &bridge, &verifier, &rpc)
+            }
         }
     }
 
@@ -1669,7 +1693,7 @@ impl ArkheNode {
         match self.submit_proof_and_bridge_assets(proof) {
             Err(ChainError::VerifierAbsent) => {}
             Err(error) => return Err(error),
-            Ok(()) => return Err(ChainError::VerifierAbsent),
+            Ok(_) => return Err(ChainError::VerifierAbsent),
         }
         let hold = hold_for_absent_verifier(&journal)?;
         self.lock()?.contingency = Some(hold.clone());
@@ -1722,6 +1746,7 @@ impl ArkheNode {
                         | ChainError::RpcAbsent
                         | ChainError::RpcTimeout
                         | ChainError::RpcUnavailable
+                        | ChainError::GatewayAuth
                 ) {
                     let hold = hold_for_absent_verifier(&journal)?;
                     let mut inner = self.lock()?;

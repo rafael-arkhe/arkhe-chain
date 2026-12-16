@@ -119,7 +119,6 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
             "unlisted table {schema}.{table} must not grant privileges to PUBLIC"
         );
     }
-
     // 2. Verify all four runtime roles enforce NOSUPERUSER NOBYPASSRLS NOINHERIT.
     for role in [
         "arkhe_ask_app",
@@ -513,14 +512,16 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
         tx.rollback().await.unwrap();
     }
 
-    // 10. ask_kafka_quarantine enforces FORCE RLS and worker isolation:
-    //     direct SELECT/INSERT under arkhe_ask_app (with or without app.tenant_id)
-    //     must be denied, while SET LOCAL ROLE arkhe_ask_quarantine_worker can
-    //     persist poison-pill rows and advance ask_kafka_cursors atomically
-    //     without reading tenant or custody tables.
-    let direct_quarantine_select: Result<Vec<(i64,)>, _> =
+    // 10. Kafka quarantine isolation: ask_kafka_quarantine enforces FORCE RLS
+    //     default-deny; arkhe_ask_app (with or without app.tenant_id) cannot
+    //     query or insert directly and cannot invoke ask_quarantine_record/count
+    //     without SET LOCAL ROLE arkhe_ask_quarantine_worker. Under the worker
+    //     role, only the audited SECURITY DEFINER RPCs and cursor advance succeed,
+    //     while direct table access to ask_kafka_quarantine and tenant/custody
+    //     tables remains denied.
+    let direct_quarantine_select: Result<(i64,), _> =
         sqlx::query_as("SELECT COUNT(*) FROM ask_kafka_quarantine")
-            .fetch_all(pool)
+            .fetch_one(pool)
             .await;
     assert!(
         direct_quarantine_select.is_err(),
@@ -550,6 +551,24 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
     );
     tenant_tx.rollback().await.unwrap();
 
+    let unscoped_rpc_record = sqlx::query(
+        "SELECT ask_quarantine_record('forged-topic', 0, 1, NULL, NULL, '{}'::jsonb, 'forged', 'no role')",
+    )
+    .execute(pool)
+    .await;
+    assert!(
+        unscoped_rpc_record.is_err(),
+        "arkhe_ask_app must not execute ask_quarantine_record without SET LOCAL ROLE arkhe_ask_quarantine_worker"
+    );
+
+    let unscoped_rpc_count: Result<(i64,), _> = sqlx::query_as("SELECT ask_quarantine_count()")
+        .fetch_one(pool)
+        .await;
+    assert!(
+        unscoped_rpc_count.is_err(),
+        "arkhe_ask_app must not execute ask_quarantine_count without SET LOCAL ROLE arkhe_ask_quarantine_worker"
+    );
+
     assert_eq!(journal.quarantine_row_count().await.unwrap(), 0);
 
     let mut sys_tx = journal.rls_pool().begin_system().await.unwrap();
@@ -562,17 +581,17 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
     .unwrap();
     sys_tx.commit().await.unwrap();
 
+    // Under SET LOCAL ROLE arkhe_ask_quarantine_worker, the audited SECURITY DEFINER RPCs
+    // and atomic cursor advance succeed while direct table access remains denied.
     let mut qtx = journal.rls_pool().begin_quarantine_worker().await.unwrap();
     sqlx::query(
-        "INSERT INTO ask_kafka_quarantine \
-         (topic, partition, kafka_offset, raw_key, raw_value, error_reason, error_detail) \
-         VALUES ('rls-quarantine-topic', 0, 0, $1, $2, 'invalid_json', 'malformed payload')",
+        "SELECT ask_quarantine_record('rls-quarantine-topic', 0, 0, $1, $2, '{}'::jsonb, 'invalid_json', 'malformed payload')",
     )
     .bind(b"k".as_slice())
     .bind(b"{bad".as_slice())
     .execute(qtx.conn())
     .await
-    .unwrap();
+    .expect("arkhe_ask_quarantine_worker must execute ask_quarantine_record");
     let cursor_update = sqlx::query(
         "UPDATE ask_kafka_cursors SET next_offset = 1 \
          WHERE topic = 'rls-quarantine-topic' AND next_offset = 0",
@@ -582,10 +601,10 @@ async fn rls_enforces_cross_tenant_isolation_and_relay_least_privilege() {
     .unwrap();
     assert_eq!(cursor_update.rows_affected(), 1);
     qtx.commit().await.unwrap();
-
     assert_eq!(journal.quarantine_row_count().await.unwrap(), 1);
 
     for forbidden_table in [
+        "ask_kafka_quarantine",
         "chunks",
         "ask_verified_outbox",
         "ask_custody_receipts",

@@ -78,7 +78,7 @@ describe('AccessibleModalShell and modals', () => {
     fixture.detectChanges();
 
     const heading = fixture.nativeElement.querySelector(`#${CUSTOM_BENCHMARK_DIALOG_TITLE_ID}`);
-    expect(heading?.textContent).toContain('Análise Forense por Upload (Servidor + ACRCloud)');
+    expect(heading?.textContent).toContain('Comparador Melódico Personalizado');
 
     const closeBtn = fixture.nativeElement.querySelector('button[aria-label]') as HTMLButtonElement | null;
     expect(closeBtn?.getAttribute('aria-label')).toContain('Fechar');
