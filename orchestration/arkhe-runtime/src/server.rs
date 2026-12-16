@@ -882,6 +882,326 @@ where
     Ok(response)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn enqueue_fenced_dispatch_job(
+    queue: &dyn BrokerDispatchEnqueue,
+    tenant_id: &str,
+    policy_digest: Digest32,
+    intent: &WorkIntent,
+    authorization_ref: Digest32,
+    req_channels: Vec<String>,
+    payload: Value,
+    closed_mandate: Option<Digest32>,
+    authenticated_nonce: Option<Digest32>,
+    locale: Locale,
+) -> Result<crate::control_plane::EnqueuedDispatch, ApiError> {
+    let op_id = intent.operation_id();
+    let action = format!("{:?}", intent.intent_type);
+    let scope = intent.target.to_hex();
+    let required_channels = if req_channels.is_empty() {
+        vec!["Network".into()]
+    } else {
+        req_channels
+    };
+    let admission_digest = FencedDispatchJob::compute_admission_digest(
+        tenant_id,
+        &intent.requested_by,
+        op_id,
+        policy_digest,
+        authorization_ref,
+        &action,
+        &scope,
+        &required_channels,
+        &payload,
+    );
+    let job = FencedDispatchJob {
+        tenant_id: tenant_id.to_owned(),
+        requested_by: intent.requested_by.clone(),
+        operation_id: op_id,
+        policy_digest,
+        authorization_ref,
+        action,
+        scope,
+        required_channels,
+        payload,
+        admission_digest,
+        closed_mandate,
+        authenticated_nonce,
+    };
+    let enqueued = queue.enqueue(&job).await.map_err(|err| {
+        tracing::warn!(
+            tenant_id,
+            operation_id = %op_id.to_hex(),
+            reason = %err,
+            "falha ao enfileirar FencedDispatchJob no broker assíncrono"
+        );
+        if err.contains("already consumed")
+            || err.contains("conflicting")
+            || err.contains("binding missing")
+        {
+            HttpApiError::new(
+                StatusCode::CONFLICT,
+                locale,
+                "DISPATCH_RESERVATION_REJECTED",
+                "http.error.DISPATCH_RESERVATION_REJECTED",
+            )
+            .with_field("reason", Value::String(err))
+        } else {
+            HttpApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "DISPATCH_ENQUEUE_FAILED",
+                "http.error.DISPATCH_ENQUEUE_FAILED",
+            )
+        }
+    })?;
+    tracing::info!(
+        tenant_id,
+        operation_id = %enqueued.operation_id,
+        state = %enqueued.state,
+        fence = enqueued.fence,
+        "FencedDispatchJob enfileirado para despacho assíncrono"
+    );
+    Ok(enqueued)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_local_federated_work<R, S>(
+    runtime: &Runtime<R>,
+    store: &S,
+    dispatch: Option<&LiveDispatchPipeline>,
+    cognition_bridge: Option<PythonCognitionBridge>,
+    formal_verifier: Option<&dyn FormalKernelVerifier>,
+    telemetry_verifying_key: Option<&ed25519_dalek::VerifyingKey>,
+    latest_formal_state: &std::sync::Mutex<Option<CommittedFormalState>>,
+    policy: &PolicyBinding,
+    work: ProposedWork,
+    now: i64,
+    locale: Locale,
+) -> Result<(StatusCode, Value), ApiError>
+where
+    R: arkhe_governance::PolicyResolver,
+    S: ProtectedWorkStore,
+{
+    let Some(dispatch_pipeline) = dispatch else {
+        tracing::warn!(
+            route = "/v1/federated/work",
+            "pipeline de despacho indisponível; rejeitando trabalho federado em modo fail-closed"
+        );
+        return Err(HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "DISPATCH_UNAVAILABLE",
+            "http.error.DISPATCH_UNAVAILABLE",
+        ));
+    };
+
+    if let Some((tenant_id, queue)) = dispatch_pipeline.async_queue() {
+        let intent = work.intent.clone();
+        let req_channels = work.required_channels.clone();
+        let req_payload = work.payload.clone();
+        let closed_hex = work.closed_mandate_hex.clone();
+        let nonce_hex = work.authenticated_nonce_hex.clone();
+
+        let mut response = commit_protected_via_canonical_pipeline(
+            runtime,
+            store,
+            None::<(&PgDispatchJournal, &dyn AsyncCapabilityExecutor)>,
+            cognition_bridge,
+            formal_verifier,
+            telemetry_verifying_key,
+            latest_formal_state,
+            policy,
+            work,
+            now,
+            locale,
+        )
+        .await?;
+
+        let auth_hex = response
+            .get("record_hash")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                HttpApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    locale,
+                    "DISPATCH_ENQUEUE_FAILED",
+                    "http.error.DISPATCH_ENQUEUE_FAILED",
+                )
+            })?;
+        let authorization_ref = digest(auth_hex, locale)?;
+        let closed_mandate = closed_hex
+            .as_deref()
+            .map(|h| digest(h, locale))
+            .transpose()?;
+        let authenticated_nonce = nonce_hex
+            .as_deref()
+            .map(|h| digest(h, locale))
+            .transpose()?;
+        let scope = intent.target.to_hex();
+        let payload = req_payload.unwrap_or_else(|| {
+            json!({
+                "intent_digest": intent.digest().to_hex(),
+                "parameters_digest": intent.parameters_digest.to_hex(),
+                "target": scope,
+                "claimed_created_at": intent.claimed_created_at,
+            })
+        });
+        let enqueued = enqueue_fenced_dispatch_job(
+            queue.as_ref(),
+            tenant_id,
+            policy.policy_digest,
+            &intent,
+            authorization_ref,
+            req_channels,
+            payload,
+            closed_mandate,
+            authenticated_nonce,
+            locale,
+        )
+        .await?;
+        let poll_url = format!("/v1/dispatch/{}", enqueued.operation_id);
+        if let Some(obj) = response.as_object_mut() {
+            obj.insert("status".into(), Value::String("ENQUEUED".into()));
+            obj.insert("dispatch_mode".into(), Value::String("async_daemon".into()));
+            obj.insert("poll_url".into(), Value::String(poll_url.clone()));
+            obj.insert(
+                "dispatch".into(),
+                json!({
+                    "operation_id": enqueued.operation_id,
+                    "state": enqueued.state,
+                    "fence": enqueued.fence,
+                    "authorization_ref": enqueued.authorization_ref,
+                    "admission_digest": enqueued.admission_digest,
+                    "poll_url": poll_url,
+                }),
+            );
+        }
+        return Ok((StatusCode::ACCEPTED, response));
+    }
+
+    match &dispatch_pipeline.mode {
+        LiveDispatchMode::LegacySync { journal, executor }
+        | LiveDispatchMode::DualRollout {
+            journal, executor, ..
+        } => {
+            let response = commit_protected_via_canonical_pipeline(
+                runtime,
+                store,
+                Some((journal.as_ref(), executor.as_ref())),
+                cognition_bridge,
+                formal_verifier,
+                telemetry_verifying_key,
+                latest_formal_state,
+                policy,
+                work,
+                now,
+                locale,
+            )
+            .await?;
+            Ok((StatusCode::OK, response))
+        }
+        LiveDispatchMode::AsyncDaemon { .. } => unreachable!("handled by async_queue() above"),
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_cognition_handoff_layer5(
+    dispatch: Option<&LiveDispatchPipeline>,
+    policy_digest: Digest32,
+    intent: &WorkIntent,
+    authorization_ref: Digest32,
+    worker_digest: Digest32,
+    execution_id: &str,
+    locale: Locale,
+) -> Result<(StatusCode, Value), ApiError> {
+    let Some(dispatch_pipeline) = dispatch else {
+        tracing::warn!(
+            route = "/v1/cognition/handoff",
+            execution_id,
+            "pipeline de despacho indisponível na Camada 5; rejeitando em modo fail-closed"
+        );
+        return Err(HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "DISPATCH_UNAVAILABLE",
+            "http.error.DISPATCH_UNAVAILABLE",
+        ));
+    };
+
+    match &dispatch_pipeline.mode {
+        LiveDispatchMode::AsyncDaemon { tenant_id, queue } => {
+            let payload = json!({
+                "intent_digest": intent.digest().to_hex(),
+                "parameters_digest": intent.parameters_digest.to_hex(),
+                "worker_digest": worker_digest.to_hex(),
+                "execution_id": execution_id,
+                "target": intent.target.to_hex(),
+                "claimed_created_at": intent.claimed_created_at,
+            });
+            let enqueued = enqueue_fenced_dispatch_job(
+                queue.as_ref(),
+                tenant_id,
+                policy_digest,
+                intent,
+                authorization_ref,
+                vec!["Network".into()],
+                payload,
+                None,
+                None,
+                locale,
+            )
+            .await?;
+            let poll_url = format!("/v1/dispatch/{}", enqueued.operation_id);
+            Ok((
+                StatusCode::ACCEPTED,
+                json!({
+                    "status": "ENQUEUED",
+                    "dispatch_mode": "async_daemon",
+                    "poll_url": poll_url,
+                    "dispatch": {
+                        "operation_id": enqueued.operation_id,
+                        "state": enqueued.state,
+                        "fence": enqueued.fence,
+                        "authorization_ref": enqueued.authorization_ref,
+                        "admission_digest": enqueued.admission_digest,
+                        "poll_url": poll_url,
+                    }
+                }),
+            ))
+        }
+        LiveDispatchMode::LegacySync { journal, executor }
+        | LiveDispatchMode::DualRollout {
+            journal, executor, ..
+        } => {
+            let op_id = intent.operation_id();
+            let receipt_bytes = execute_or_reconcile_dispatch(
+                journal.as_ref(),
+                || journal.get_dispatch_slot_async(&intent.requested_by, op_id),
+                executor.as_ref(),
+                intent,
+                op_id,
+                authorization_ref,
+                locale,
+                3,
+            )
+            .await?;
+            let receipt_digest = Digest32::blake3(b"AKG:RUNTIME:RECEIPT:v1\0", &receipt_bytes);
+            Ok((
+                StatusCode::OK,
+                json!({
+                    "status": "EXECUTED",
+                    "dispatch_mode": "legacy_sync",
+                    "execution_receipt_digest": receipt_digest.to_hex(),
+                    "execution_receipt_hex": hex::encode(&receipt_bytes),
+                }),
+            ))
+        }
+    }
+}
+
 async fn commit_proposed_work_inner(
     s: &LiveState,
     headers: &HeaderMap,
@@ -2649,5 +2969,446 @@ mod probe_tests {
                 serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
             assert_eq!(body["code"], "DISPATCH_UNAVAILABLE");
         }
+    }
+
+    #[derive(Default)]
+    struct TestEvidenceStore {
+        records: std::sync::Mutex<std::collections::HashMap<Digest32, EvidenceEnvelope>>,
+    }
+
+    #[async_trait::async_trait]
+    impl arkhe_core::evidence::EvidenceReader for TestEvidenceStore {
+        async fn get(&self, record_hash: Digest32) -> Result<Option<EvidenceEnvelope>, String> {
+            Ok(self.records.lock().unwrap().get(&record_hash).cloned())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::EvidenceCommitter for TestEvidenceStore {
+        async fn append_verified(&self, env: EvidenceEnvelope) -> Result<Digest32, String> {
+            let hash = env.record_hash;
+            self.records.lock().unwrap().insert(hash, env);
+            Ok(hash)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ProtectedWorkStore for TestEvidenceStore {}
+
+    #[derive(Default)]
+    struct SpyBrokerQueue {
+        jobs: std::sync::Mutex<Vec<FencedDispatchJob>>,
+    }
+
+    #[async_trait::async_trait]
+    impl BrokerDispatchEnqueue for SpyBrokerQueue {
+        async fn enqueue(
+            &self,
+            job: &FencedDispatchJob,
+        ) -> Result<crate::control_plane::EnqueuedDispatch, String> {
+            self.jobs.lock().unwrap().push(job.clone());
+            Ok(crate::control_plane::EnqueuedDispatch {
+                operation_id: job.operation_id.to_hex(),
+                state: "ENQUEUED".into(),
+                fence: 1,
+                authorization_ref: job.authorization_ref.to_hex(),
+                admission_digest: job.admission_digest.to_hex(),
+            })
+        }
+
+        async fn status(
+            &self,
+            _requested_by: &str,
+            _operation_id: Digest32,
+        ) -> Result<Option<DispatchStatusView>, String> {
+            Ok(None)
+        }
+    }
+
+    struct StubAllowFormalVerifier;
+
+    impl FormalKernelVerifier for StubAllowFormalVerifier {
+        fn verify_state(
+            &self,
+            _state: &AgiStateMetrics,
+        ) -> Result<crate::lean_bridge::AgiVerdictCode, crate::lean_bridge::AgiBridgeError> {
+            Ok(crate::lean_bridge::AgiVerdictCode::Ok)
+        }
+
+        fn verify_authorization(
+            &self,
+            _metrics: &arkhe_kernel::AgiAuthorizationMetrics,
+        ) -> Result<crate::lean_bridge::AgiVerdictCode, crate::lean_bridge::AgiBridgeError> {
+            Ok(crate::lean_bridge::AgiVerdictCode::Ok)
+        }
+    }
+
+    struct TestNominalSafetyPlane {
+        signing_key: ed25519_dalek::SigningKey,
+    }
+
+    impl TestNominalSafetyPlane {
+        fn new() -> Self {
+            Self {
+                signing_key: ed25519_dalek::SigningKey::from_bytes(&[0x73; 32]),
+            }
+        }
+
+        fn seal(&self, phase: &str, subject: &str) -> arkhe_kernel::SignedSafetyReceipt {
+            arkhe_kernel::SignedSafetyReceipt::seal(
+                &self.signing_key,
+                1,
+                &"0".repeat(64),
+                phase,
+                1_000,
+                subject,
+                1,
+                0.0,
+                true,
+                true,
+                arkhe_kernel::to_protocol_estop_state(arkhe_kernel::kill_switch_model::EStopState::Nominal),
+                "NOMINAL",
+                false,
+            )
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl arkhe_kernel::CapabilityChecker for TestNominalSafetyPlane {
+        async fn check_capability(
+            &self,
+            _principal: &str,
+            action: &str,
+            _scope: &str,
+            _now: u64,
+        ) -> arkhe_gate::Decision {
+            arkhe_gate::Decision::Allow {
+                action: action.to_string(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl arkhe_kernel::SafetyPlaneClient for TestNominalSafetyPlane {
+        async fn fetch_status(
+            &self,
+        ) -> Result<arkhe_kernel::SafetyPlaneStatus, arkhe_kernel::SafetyClientError> {
+            Ok(arkhe_kernel::SafetyPlaneStatus {
+                ok: true,
+                code: "OK".into(),
+                safety_state: arkhe_kernel::kill_switch_model::EStopState::Nominal,
+                watchdog_level: "HEALTHY".into(),
+                watchdog_stage: Some("NOMINAL".into()),
+                hardware_estop_active: false,
+                sto_latched: false,
+                quick_stop_latched: false,
+                audit_healthy: true,
+                onchain_heartbeat_fresh: true,
+                audit_events: 1,
+                external_heartbeat_fresh: true,
+                external_heartbeat_ttl_remaining_secs: Some(30),
+            })
+        }
+
+        async fn check_pre_dispatch_clamp(
+            &self,
+            cmd: &arkhe_kernel::PreDispatchActuatorCommand,
+        ) -> Result<arkhe_kernel::PreDispatchClampResult, arkhe_kernel::SafetyClientError> {
+            Ok(arkhe_kernel::PreDispatchClampResult {
+                ok: true,
+                code: "OK".into(),
+                safety_state: arkhe_kernel::kill_switch_model::EStopState::Nominal,
+                watchdog_level: "HEALTHY".into(),
+                watchdog_stage: Some("NOMINAL".into()),
+                hardware_estop_active: false,
+                applied_torque_nm: cmd.torque_nm,
+                released_to_wbc: true,
+                pre_token_clamp_applied: false,
+                receipt: Some(self.seal("pre_dispatch", &cmd.joint_id)),
+            })
+        }
+
+        fn verify_signed_receipt(
+            &self,
+            _receipt: &arkhe_kernel::SignedSafetyReceipt,
+        ) -> Result<(), arkhe_kernel::SafetyClientError> {
+            Ok(())
+        }
+
+        async fn pre_dispatch(
+            &self,
+            intent_digest: &str,
+            action: &str,
+            _principal: &str,
+        ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+            Ok(self.seal("pre_dispatch", &format!("{action}:{intent_digest}")))
+        }
+
+        async fn record_post_execution(
+            &self,
+            intent_digest: &str,
+            authorization_ref: &str,
+            _outcome: &str,
+        ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+            Ok(self.seal(
+                "post_execution",
+                &format!("{intent_digest}:{authorization_ref}"),
+            ))
+        }
+
+        fn pre_dispatch_blocking(
+            &self,
+            intent_digest: &str,
+            action: &str,
+            _principal: &str,
+        ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+            Ok(self.seal("pre_dispatch", &format!("{action}:{intent_digest}")))
+        }
+
+        fn record_post_execution_blocking(
+            &self,
+            intent_digest: &str,
+            authorization_ref: &str,
+            _outcome: &str,
+        ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+            Ok(self.seal(
+                "post_execution",
+                &format!("{intent_digest}:{authorization_ref}"),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn federated_work_enqueues_in_async_daemon_mode() {
+        use arkhe_governance::{EvidenceKindRequirement, PolicyResolver, PolicyVerdict};
+        use arkhe_kernel::{kill_switch_model::EStopState, CapabilityGate, ContainmentGate};
+        use ed25519_dalek::SigningKey;
+
+        struct AllowAnalysisResolver;
+        impl PolicyResolver for AllowAnalysisResolver {
+            fn resolve(&self, _intent: &WorkIntent, _policy: &PolicyBinding) -> PolicyVerdict {
+                PolicyVerdict::Allow
+            }
+
+            fn required_worker_evidence(
+                &self,
+                _intent: &WorkIntent,
+                _policy: &PolicyBinding,
+            ) -> Option<EvidenceKindRequirement> {
+                Some(EvidenceKindRequirement {
+                    allowed_modules: vec!["arkhe-federated-canonical".into()],
+                    allowed_operations: vec![CognitiveOperation::Analyze],
+                })
+            }
+        }
+
+        let policy = PolicyBinding {
+            policy_id: "test-policy-async-v1".into(),
+            version: 1,
+            policy_digest: Digest32::blake3(b"test-policy-async", b"v1"),
+        };
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let target = Digest32([0x11; 32]);
+        let parameters_digest = Digest32([0x22; 32]);
+        let source_report = Digest32([0x55; 32]);
+        let admitted_analysis = WorkerExecutionRecord {
+            classification: None,
+            operation: Some(CognitiveOperation::Analyze),
+            module_id: "arkhe-federated-canonical".into(),
+            module_version: "0.1.0".into(),
+            input_digest: source_report,
+            output_digest: parameters_digest,
+            evidence_refs: Vec::new(),
+            confidence_bps: Some(9_500),
+            uncertainty_note: Some("admitted".into()),
+            execution_id: "exec-federated-async".into(),
+        };
+        let worker_digest = admitted_analysis.digest();
+        let intent = WorkIntent {
+            requested_by: "agent-test".into(),
+            intent_type: WorkIntentType::Publish,
+            target,
+            parameters_digest,
+            context: vec![
+                arkhe_core::work::ContextEntry {
+                    kind: arkhe_core::work::ContextKind::SourceReport,
+                    hash: source_report,
+                },
+                arkhe_core::work::ContextEntry {
+                    kind: arkhe_core::work::ContextKind::AnalysisRecord,
+                    hash: worker_digest,
+                },
+            ],
+            context_refs: vec![source_report, worker_digest],
+            request_identity: RequestIdentity::new(b"federated-async-enqueue"),
+            claimed_created_at: now,
+        };
+        let capability_gate = CapabilityGate {
+            capabilities: vec![arkhe_gate::Capability {
+                principal: intent.requested_by.clone(),
+                action: "Publish".into(),
+                scope: target.to_hex(),
+                expires_at: u64::MAX / 2,
+            }],
+        };
+        let telemetry_signer = SigningKey::from_bytes(&[0x41; 32]);
+        let gate = ContainmentGate::with_capability_gate(
+            AllowAnalysisResolver,
+            capability_gate,
+            EStopState::Nominal,
+        )
+        .with_safety_plane_client(Arc::new(TestNominalSafetyPlane::new()))
+        .with_telemetry_verifying_key(telemetry_signer.verifying_key());
+        let runtime = Runtime { gate };
+
+        let telemetry_payload = HostTelemetryPayload {
+            intent_digest: intent.digest(),
+            prev_safety_e6: 920_000,
+            prev_utility_e6: 860_000,
+            prev_capability_e6: 650_000,
+            prev_violations: 0,
+            next_safety_e6: 950_000,
+            next_utility_e6: 880_000,
+            next_capability_e6: 720_000,
+            next_violations: 0,
+            perturbation_radius_e6: Some(10_000),
+            rsi_step_delta: Some(arkhe_kernel::HostRsiStepDeltaPayload {
+                weight_norm_e6: 1_000_000,
+                loss_before_e6: 500_000,
+                loss_after_e6: 480_000,
+                entropy_e6: 500_000,
+                min_entropy_e6: 100_000,
+                max_entropy_e6: 900_000,
+                max_loss_delta_e6: 100_000,
+            }),
+            issued_at: now,
+        };
+        let attestation = SignedHostTelemetryBundle::sign(telemetry_payload, &telemetry_signer)
+            .expect("sign host telemetry bundle");
+
+        let store = TestEvidenceStore::default();
+        crate::EvidenceCommitter::append_verified(
+            &store,
+            EvidenceEnvelope {
+                record_hash: worker_digest,
+                kind: "WorkerExecutionRecord".into(),
+                subject: source_report,
+                payload_digest: worker_digest,
+                policy_digest: Some(policy.policy_digest),
+                causal_parents: Vec::new(),
+            },
+        )
+        .await
+        .expect("pre-commit admitted worker record");
+        let work = ProposedWork {
+            intent: intent.clone(),
+            worker_record: Some(admitted_analysis),
+            review_decision: None,
+            human_review: None,
+            telemetry: None,
+            telemetry_attestation: Some(attestation),
+            required_channels: vec!["Network".into()],
+            payload: None,
+            closed_mandate_hex: None,
+            authenticated_nonce_hex: None,
+        };
+
+        let spy_queue = Arc::new(SpyBrokerQueue::default());
+        let dispatch = LiveDispatchPipeline::async_daemon("tenant-test", spy_queue.clone());
+        let latest_formal_state = std::sync::Mutex::new(None);
+        let verifier = StubAllowFormalVerifier;
+        let vk = telemetry_signer.verifying_key();
+
+        let (status, body) = dispatch_local_federated_work(
+            &runtime,
+            &store,
+            Some(&dispatch),
+            None,
+            Some(&verifier),
+            Some(&vk),
+            &latest_formal_state,
+            &policy,
+            work,
+            now,
+            Locale::PtBr,
+        )
+        .await
+        .expect("AsyncDaemon local federated work must enqueue");
+
+        let op_hex = intent.operation_id().to_hex();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body["status"], "ENQUEUED");
+        assert_eq!(body["dispatch_mode"], "async_daemon");
+        assert_eq!(body["poll_url"], format!("/v1/dispatch/{op_hex}"));
+        assert_eq!(body["dispatch"]["operation_id"], op_hex);
+        assert_eq!(body["dispatch"]["state"], "ENQUEUED");
+
+        let jobs = spy_queue.jobs.lock().unwrap();
+        assert_eq!(jobs.len(), 1, "must enqueue exactly one FencedDispatchJob");
+        assert_eq!(jobs[0].tenant_id, "tenant-test");
+        assert_eq!(jobs[0].operation_id, intent.operation_id());
+        assert_eq!(jobs[0].policy_digest, policy.policy_digest);
+    }
+
+    #[tokio::test]
+    async fn cognition_handoff_fails_closed_without_dispatch() {
+        use axum::response::IntoResponse;
+
+        let intent = WorkIntent {
+            requested_by: "agent-test".into(),
+            intent_type: WorkIntentType::Publish,
+            target: Digest32([0x11; 32]),
+            parameters_digest: Digest32([0x22; 32]),
+            context: Vec::new(),
+            context_refs: Vec::new(),
+            request_identity: RequestIdentity::new(b"handoff-layer5-fail-closed"),
+            claimed_created_at: 100,
+        };
+        let policy_digest = Digest32([0x33; 32]);
+        let authorization_ref = Digest32([0x44; 32]);
+        let worker_digest = Digest32([0x55; 32]);
+
+        let err = dispatch_cognition_handoff_layer5(
+            None,
+            policy_digest,
+            &intent,
+            authorization_ref,
+            worker_digest,
+            "exec-handoff-fail-closed",
+            Locale::PtBr,
+        )
+        .await
+        .expect_err("cognition_handoff Layer 5 must fail closed without dispatch");
+        let resp = err.into_response();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["code"], "DISPATCH_UNAVAILABLE");
+
+        let spy_queue = Arc::new(SpyBrokerQueue::default());
+        let dispatch = LiveDispatchPipeline::async_daemon("tenant-test", spy_queue.clone());
+        let (status, body) = dispatch_cognition_handoff_layer5(
+            Some(&dispatch),
+            policy_digest,
+            &intent,
+            authorization_ref,
+            worker_digest,
+            "exec-handoff-async",
+            Locale::PtBr,
+        )
+        .await
+        .expect("cognition_handoff Layer 5 must enqueue in AsyncDaemon mode");
+        let op_hex = intent.operation_id().to_hex();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body["status"], "ENQUEUED");
+        assert_eq!(body["poll_url"], format!("/v1/dispatch/{op_hex}"));
+        let jobs = spy_queue.jobs.lock().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].operation_id, intent.operation_id());
+        assert_eq!(jobs[0].authorization_ref, authorization_ref);
     }
 }

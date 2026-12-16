@@ -170,21 +170,41 @@ fn dev_corpus() -> Vec<StoredChunk> {
     }]
 }
 
-fn select_llm() -> (Box<dyn LlmProvider>, Option<Arc<dyn Embedder>>) {
+fn select_llm(auth_mode: &str) -> Result<(Box<dyn LlmProvider>, Option<Arc<dyn Embedder>>), String> {
     match AzureOpenAiProvider::from_env() {
         Ok(provider) => {
             tracing::info!(provider = "azure-openai", "configured LLM provider");
             let embedder: Arc<dyn Embedder> = Arc::new(provider.clone());
-            (Box::new(provider), Some(embedder))
+            Ok((Box::new(provider), Some(embedder)))
+        }
+        Err(reason) if auth_mode == "dev-header" => {
+            tracing::warn!(
+                auth_mode,
+                provider = "grounded-echo",
+                %reason,
+                "fallback para provedor echo de desenvolvimento (ARKHE_AUTH_MODE=dev-header)"
+            );
+            Ok((Box::new(EchoProvider), None))
         }
         Err(reason) => {
-            tracing::warn!(provider = "grounded-echo", %reason, "falling back to grounded echo provider");
-            (Box::new(EchoProvider), None)
+            tracing::error!(
+                auth_mode,
+                %reason,
+                "provedor Azure OpenAI obrigatório fora de ARKHE_AUTH_MODE=dev-header"
+            );
+            Err(format!(
+                "modo de autenticação '{auth_mode}' exige configuração válida de AZURE_OPENAI_ENDPOINT, \
+                 AZURE_OPENAI_DEPLOYMENT e AZURE_OPENAI_API_KEY ({reason}); defina \
+                 ARKHE_AUTH_MODE=dev-header apenas para desenvolvimento local"
+            ))
         }
     }
 }
 
-fn select_store(embedder: Option<Arc<dyn Embedder>>) -> Box<dyn ChunkStore> {
+fn select_store(
+    auth_mode: &str,
+    embedder: Option<Arc<dyn Embedder>>,
+) -> Result<Box<dyn ChunkStore>, String> {
     let database_url = std::env::var("DATABASE_URL").unwrap_or_default();
     match std::env::var("ARKHE_RETRIEVER")
         .as_deref()
@@ -226,29 +246,51 @@ fn select_store(embedder: Option<Arc<dyn Embedder>>) -> Box<dyn ChunkStore> {
                 store = "hybrid-invariants",
                 "configured BM25 + pgvector + RRF + overlap retriever"
             );
-            return Box::new(store);
+            return Ok(Box::new(store));
         }
-        mode => panic!("unknown ARKHE_RETRIEVER: {mode}"),
+        mode => return Err(format!("valor desconhecido para ARKHE_RETRIEVER: {mode}")),
     }
-    if database_url.is_empty() {
+    if database_url.trim().is_empty() {
+        if auth_mode != "dev-header" {
+            tracing::error!(
+                auth_mode,
+                "DATABASE_URL ausente fora de ARKHE_AUTH_MODE=dev-header; encerrando em modo fail-closed"
+            );
+            return Err(format!(
+                "modo de autenticação '{auth_mode}' exige DATABASE_URL configurado para \
+                 armazenamento durável pgvector; defina ARKHE_AUTH_MODE=dev-header apenas para \
+                 desenvolvimento local"
+            ));
+        }
         tracing::info!(store = "in-memory", "configured dev corpus store");
-        return Box::new(InMemoryStore {
+        return Ok(Box::new(InMemoryStore {
             chunks: dev_corpus(),
-        });
+        }));
     }
     let Some(embedder) = embedder else {
+        if auth_mode != "dev-header" {
+            tracing::error!(
+                auth_mode,
+                "embedder AZURE_OPENAI_* ausente com DATABASE_URL fora de ARKHE_AUTH_MODE=dev-header"
+            );
+            return Err(format!(
+                "modo de autenticação '{auth_mode}' exige embedder AZURE_OPENAI_* configurado \
+                 junto com DATABASE_URL para indexação pgvector; defina ARKHE_AUTH_MODE=dev-header \
+                 apenas para desenvolvimento local"
+            ));
+        }
         // No embedder means no way to index or search vectors: fail loudly
         // into the dev store rather than silently mis-answering.
         tracing::warn!(
             store = "in-memory",
             "DATABASE_URL is set but no AZURE_OPENAI_* embedder; falling back to in-memory (pgvector needs embeddings)"
         );
-        return Box::new(InMemoryStore {
+        return Ok(Box::new(InMemoryStore {
             chunks: dev_corpus(),
-        });
+        }));
     };
     tracing::info!(store = "pgvector", "configured pgvector store");
-    Box::new(PgVectorStore::lazy(database_url, embedder))
+    Ok(Box::new(PgVectorStore::lazy(database_url, embedder)))
 }
 
 #[tokio::main]
@@ -259,9 +301,11 @@ async fn main() {
         .expect("telemetry initialization");
     let listen = std::env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:3000".into());
 
-    let (llm, embedder) = select_llm();
-    let store = select_store(embedder);
     let auth_mode = std::env::var("ARKHE_AUTH_MODE").unwrap_or_else(|_| "keycloak".into());
+    let (llm, embedder) = select_llm(&auth_mode)
+        .unwrap_or_else(|e| panic!("configuração de provedor LLM: {e}"));
+    let store = select_store(&auth_mode, embedder)
+        .unwrap_or_else(|e| panic!("configuração de armazenamento vetorial: {e}"));
     let auth = match auth_mode.as_str() {
         "keycloak" => {
             let auth = arkhe_ask::auth::KeycloakAuth::from_env()
@@ -556,5 +600,40 @@ mod tests {
         assert!(prod_ok.is_some());
         std::env::remove_var("ARKHE_CUSTODY_URL");
         std::env::remove_var("ARKHE_CUSTODY_TOKEN");
+    }
+
+    #[test]
+    fn select_store_fails_closed_under_keycloak_mode() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        std::env::remove_var("DATABASE_URL");
+        std::env::remove_var("ARKHE_RETRIEVER");
+        std::env::remove_var("AZURE_OPENAI_ENDPOINT");
+        std::env::remove_var("AZURE_OPENAI_DEPLOYMENT");
+        std::env::remove_var("AZURE_OPENAI_API_KEY");
+
+        let store_err = select_store("keycloak", None)
+            .err()
+            .expect("keycloak mode must fail closed when DATABASE_URL is unset");
+        assert!(
+            store_err.contains("DATABASE_URL"),
+            "unexpected error: {store_err}"
+        );
+
+        let llm_err = select_llm("keycloak")
+            .err()
+            .expect("keycloak mode must fail closed when AZURE_OPENAI_* is unset");
+        assert!(
+            llm_err.contains("AZURE_OPENAI_ENDPOINT"),
+            "unexpected error: {llm_err}"
+        );
+
+        assert!(
+            select_store("dev-header", None).is_ok(),
+            "dev-header mode allows in-memory fallback in test builds"
+        );
+        assert!(
+            select_llm("dev-header").is_ok(),
+            "dev-header mode allows echo fallback in test builds"
+        );
     }
 }
