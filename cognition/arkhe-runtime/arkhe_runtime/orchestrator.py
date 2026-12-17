@@ -103,6 +103,7 @@ def _dispatch_action_gate(
     telemetry: dict[str, Any],
     step_index: int,
     causal_parents: tuple[str, ...] = (),
+    strict_onchain_finality: bool = True,
 ) -> tuple[
     bool,
     ActionGatePayload,
@@ -115,6 +116,7 @@ def _dispatch_action_gate(
     Retorna `(approved, action_gate_payload, action_gate_receipt_dict, result, actuation_grant)`,
     em que `action_gate_payload` segue o contrato `ActionGatePayload` (incluindo `metadata`).
     """
+    del strict_onchain_finality
     sig = inspect.signature(client.execute_action)
     params = sig.parameters
     accepts_anchor_state = "anchor_state" in params or "causal_parents" in params
@@ -1110,6 +1112,7 @@ class AgenticCognitiveCycle:
                     telemetry=telemetry,
                     step_index=self.step_index,
                     causal_parents=causal_parents,
+                    strict_onchain_finality=self.strict_onchain_finality,
                 )
             if not actuation_allowed:
                 try:

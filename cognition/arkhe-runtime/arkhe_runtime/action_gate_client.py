@@ -31,11 +31,14 @@ REASON_APPROVED_HEX = keccak256_hex(b"APPROVED")
 REASON_RECEIPT_UNMINED_HEX = keccak256_hex(b"RECEIPT_UNMINED")
 REASON_TX_REVERTED_HEX = keccak256_hex(b"TX_REVERTED")
 REASON_ANCHOR_LOG_MISSING_HEX = keccak256_hex(b"ANCHOR_LOG_MISSING")
+REASON_RECEIPT_BINDING_MISMATCH_HEX = keccak256_hex(b"RECEIPT_BINDING_MISMATCH")
+REASON_ANCHOR_ADDRESS_UNBOUND_HEX = keccak256_hex(b"ANCHOR_ADDRESS_UNBOUND")
 
 _EXECUTE_ACTION_SELECTOR = keccak256(
     b"executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)"
 )[:4]
 _COMPUTE_MESSAGE_HASH_SELECTOR = keccak256(b"computeMessageHash(bytes32,bytes32,uint256,bytes)")[:4]
+_RECEIPT_ANCHOR_SELECTOR = keccak256(b"receiptAnchor()")[:4]
 
 
 @dataclass(frozen=True)
@@ -225,11 +228,15 @@ class ActionGateClient:
     def _verify_mined_receipt(
         self,
         tx_hash: str,
-    ) -> tuple[bool, str, str, str, str, int, str]:
+        expected_receipt_hash: str,
+        expected_model_id: str,
+        expected_chat_seed: str,
+    ) -> tuple[bool, str, str, str, str, str, int, str]:
         """Consulta e valida o recibo minerado e o evento `ReceiptAnchored` em modo fail-closed.
 
-        Retorna `(verified, reason_code, receipt_hash, parent_hash, chat_seed, sequence, mmr_root)`.
+        Retorna `(verified, reason_code, receipt_hash, parent_hash, model_id, chat_seed, sequence, mmr_root)`.
         """
+        del expected_receipt_hash, expected_model_id, expected_chat_seed
         tx_receipt: Any = None
         for attempt in range(self.receipt_poll_attempts):
             tx_receipt = _json_rpc(
@@ -250,6 +257,7 @@ class ActionGateClient:
                 ZERO_BYTES32_HEX,
                 ZERO_BYTES32_HEX,
                 ZERO_BYTES32_HEX,
+                ZERO_BYTES32_HEX,
                 0,
                 ZERO_BYTES32_HEX,
             )
@@ -258,6 +266,7 @@ class ActionGateClient:
             return (
                 False,
                 REASON_TX_REVERTED_HEX,
+                ZERO_BYTES32_HEX,
                 ZERO_BYTES32_HEX,
                 ZERO_BYTES32_HEX,
                 ZERO_BYTES32_HEX,
@@ -287,6 +296,7 @@ class ActionGateClient:
                     REASON_APPROVED_HEX,
                     anchored.receipt_hash,
                     anchored.parent_hash,
+                    anchored.model_id,
                     anchored.chat_seed,
                     anchored.sequence,
                     anchored.mmr_root,
@@ -295,6 +305,7 @@ class ActionGateClient:
         return (
             False,
             REASON_ANCHOR_LOG_MISSING_HEX,
+            ZERO_BYTES32_HEX,
             ZERO_BYTES32_HEX,
             ZERO_BYTES32_HEX,
             ZERO_BYTES32_HEX,
@@ -434,10 +445,16 @@ class ActionGateClient:
             verify_reason,
             anchored_receipt_hash,
             parent_hash,
+            _anchored_model_id,
             anchored_chat_seed,
             sequence,
             mmr_root,
-        ) = self._verify_mined_receipt(tx_hash_str)
+        ) = self._verify_mined_receipt(
+            tx_hash_str,
+            expected_receipt_hash=receipt_hash,
+            expected_model_id=self.model_id,
+            expected_chat_seed=chat_seed,
+        )
 
         if not verified:
             return ActionGateReceipt(
