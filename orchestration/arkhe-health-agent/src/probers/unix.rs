@@ -1,6 +1,6 @@
 use crate::{
     config::ProbeScope,
-    probers::{ProbeOutcome, Prober},
+    probers::{validate_required_components, ProbeOutcome, Prober},
 };
 use async_trait::async_trait;
 use std::time::Duration;
@@ -12,6 +12,7 @@ pub struct UnixProber {
     path: String,
     payload: Option<String>,
     expected_response_contains: Option<String>,
+    required_components: Vec<String>,
 }
 
 impl UnixProber {
@@ -22,6 +23,7 @@ impl UnixProber {
         path: String,
         payload: Option<String>,
         expected_response_contains: Option<String>,
+        required_components: Vec<String>,
     ) -> Self {
         Self {
             name,
@@ -30,6 +32,7 @@ impl UnixProber {
             path,
             payload,
             expected_response_contains,
+            required_components,
         }
     }
 }
@@ -99,6 +102,11 @@ impl Prober for UnixProber {
                                 ));
                             }
                         }
+                        if let Err(err) =
+                            validate_required_components(&line, &self.required_components)
+                        {
+                            return ProbeOutcome::fail(err);
+                        }
                         return ProbeOutcome::ok(format!(
                             "socket Unix {} respondeu ao ping",
                             self.path
@@ -111,6 +119,12 @@ impl Prober for UnixProber {
                         ));
                     }
                 }
+            }
+
+            if !self.required_components.is_empty() {
+                return ProbeOutcome::fail(
+                    "sonda Unix IPC requer 'payload' para validar required_components",
+                );
             }
 
             ProbeOutcome::ok(format!("socket Unix {} aceitou conexao", self.path))

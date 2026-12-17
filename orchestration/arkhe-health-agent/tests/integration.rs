@@ -147,6 +147,7 @@ async fn http_tcp_and_heartbeat_probes_transition_to_503_when_stale() {
                     expected_status_min: 200,
                     expected_status_max: 299,
                     expected_body_contains: Some("OK".into()),
+                    required_components: vec![],
                 },
             },
             ProbeSpec {
@@ -256,6 +257,7 @@ async fn unix_socket_ping_probe_detects_ipc_daemon_availability() {
                 path: sock_path.display().to_string(),
                 payload: Some(r#"{"command":"status"}"#.into()),
                 expected_response_contains: Some(r#""ok":true"#.into()),
+                required_components: vec![],
             },
         }],
     };
@@ -504,6 +506,7 @@ async fn unix_ipc_and_http_service_manifests_return_503_when_targets_fail() {
                 path: missing_sock.to_string_lossy().into_owned(),
                 payload: Some(r#"{"command":"health"}"#.into()),
                 expected_response_contains: Some(r#""ready":true"#.into()),
+                required_components: vec![],
             },
         }],
     };
@@ -517,11 +520,199 @@ async fn unix_ipc_and_http_service_manifests_return_503_when_targets_fail() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 503);
-    let body: HealthResponse = resp.json().await.unwrap();
+    let body: HealthResponse = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
     assert_eq!(body.service, "arkhe-jules-safety-sidecar");
     assert_eq!(body.status, "not_ready");
 
     let _ = shutdown_tx.send(true);
     let _ = runner_handle.await;
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn probe_fails_when_required_component_missing_from_readyz_json() {
+    use std::sync::RwLock;
+
+    let body_state = Arc::new(RwLock::new(
+        serde_json::json!({
+            "service": "arkhe-ai-mcp",
+            "status": "ready",
+            "ready": true,
+            "components": {
+                "json_rpc": "ready"
+            }
+        })
+        .to_string(),
+    ));
+    let state_for_route = Arc::clone(&body_state);
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_app = Router::new().route(
+        "/readyz",
+        get(move || {
+            let state = Arc::clone(&state_for_route);
+            async move { state.read().unwrap().clone() }
+        }),
+    );
+    let upstream_handle = tokio::spawn(async move {
+        let _ = axum::serve(upstream_listener, upstream_app).await;
+    });
+
+    let manifest = format!(
+        r#"
+service = "arkhe-os-stack"
+listen = "127.0.0.1:0"
+probe_interval_ms = 120
+shutdown_grace_ms = 0
+
+[[probes]]
+name = "arkhe-mcp-readiness"
+type = "http"
+scope = "readiness"
+url = "http://{upstream_addr}/readyz"
+expected_status_min = 200
+expected_status_max = 299
+required_components = ["mcp_auth_token"]
+timeout_ms = 1000
+"#
+    );
+    let cfg = AgentConfig::parse_toml(&manifest).expect("manifesto TOML válido");
+    cfg.validate().expect("configuração válida");
+
+    let (base_url, shutdown_tx, runner_handle, server_handle) = spawn_agent_http(cfg).await;
+    let client = reqwest::Client::new();
+
+    // 1. Mesmo com HTTP 200 e ready=true, ausência de `mcp_auth_token` falha a sonda (HTTP 503).
+    let res = client
+        .get(format!("{base_url}/readyz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 503);
+    let resp_body: HealthResponse = serde_json::from_str(&res.text().await.unwrap()).unwrap();
+    assert_eq!(resp_body.status, "not_ready");
+    assert!(!resp_body.checks[0].ok);
+    assert!(resp_body.checks[0].detail.contains("mcp_auth_token"));
+
+    // 2. Componente presente mas `unavailable` também deve falhar (HTTP 503).
+    *body_state.write().unwrap() = serde_json::json!({
+        "service": "arkhe-ai-mcp",
+        "status": "ready",
+        "ready": true,
+        "components": {
+            "json_rpc": "ready",
+            "mcp_auth_token": "unavailable"
+        }
+    })
+    .to_string();
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    let res = client
+        .get(format!("{base_url}/readyz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 503);
+
+    // 3. Quando `mcp_auth_token` está `ready`, o agente reporta HTTP 200.
+    *body_state.write().unwrap() = serde_json::json!({
+        "service": "arkhe-ai-mcp",
+        "status": "ready",
+        "ready": true,
+        "components": {
+            "json_rpc": "ready",
+            "mcp_auth_token": "ready"
+        }
+    })
+    .to_string();
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    let res = client
+        .get(format!("{base_url}/readyz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let ok_body: HealthResponse = serde_json::from_str(&res.text().await.unwrap()).unwrap();
+    assert_eq!(ok_body.status, "ok");
+    assert!(ok_body.checks[0].ok);
+
+    let _ = shutdown_tx.send(true);
+    let _ = runner_handle.await;
+    server_handle.abort();
+    upstream_handle.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_ipc_probe_fails_when_required_component_missing_or_unavailable() {
+    use std::sync::RwLock;
+    use tokio::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("sidecar.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let resp_state = Arc::new(RwLock::new(
+        r#"{"service":"arkhe-jules-safety-sidecar","alive":true,"ready":true,"status":"ready","components":{"classifier":"ready"}}"#.to_string(),
+    ));
+    let state_for_ipc = Arc::clone(&resp_state);
+    let ipc_handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let state = Arc::clone(&state_for_ipc);
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.is_ok() {
+                    let payload = format!("{}\n", state.read().unwrap());
+                    let _ = write_half.write_all(payload.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let cfg = AgentConfig {
+        service: "arkhe-jules-safety-sidecar".into(),
+        listen: "127.0.0.1:0".into(),
+        probe_interval_ms: 120,
+        shutdown_grace_ms: 0,
+        probes: vec![ProbeSpec {
+            name: "safety-sidecar-ipc-health".into(),
+            scope: ProbeScope::Readiness,
+            timeout_ms: 1000,
+            target: ProbeTarget::Unix {
+                path: sock_path.display().to_string(),
+                payload: Some(r#"{"command":"health"}"#.into()),
+                expected_response_contains: Some(r#""ready":true"#.into()),
+                required_components: vec!["safety_epoch_lease".into()],
+            },
+        }],
+    };
+    cfg.validate().unwrap();
+
+    let (base_url, shutdown_tx, runner_handle, server_handle) = spawn_agent_http(cfg).await;
+    let client = reqwest::Client::new();
+
+    // Ausência de safety_epoch_lease -> 503.
+    let res = client
+        .get(format!("{base_url}/readyz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 503);
+
+    // Quando safety_epoch_lease está ready -> 200.
+    *resp_state.write().unwrap() =
+        r#"{"service":"arkhe-jules-safety-sidecar","alive":true,"ready":true,"status":"ready","components":{"classifier":"ready","safety_epoch_lease":"ready"}}"#.to_string();
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    let res = client
+        .get(format!("{base_url}/readyz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+
+    let _ = shutdown_tx.send(true);
+    let _ = runner_handle.await;
+    server_handle.abort();
+    ipc_handle.abort();
 }

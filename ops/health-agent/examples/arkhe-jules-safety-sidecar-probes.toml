@@ -13,4 +13,5 @@ scope = "both"
 path = "/run/arkhe/safety-sidecar.sock"
 payload = '{"command":"health"}'
 expected_response_contains = '"ready":true'
+required_components = ["safety_epoch_lease"]
 timeout_ms = 1000

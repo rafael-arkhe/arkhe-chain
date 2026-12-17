@@ -111,6 +111,8 @@ pub enum ProbeTarget {
         expected_status_max: u16,
         #[serde(default)]
         expected_body_contains: Option<String>,
+        #[serde(default)]
+        required_components: Vec<String>,
     },
     Tcp {
         address: String,
@@ -121,6 +123,8 @@ pub enum ProbeTarget {
         payload: Option<String>,
         #[serde(default)]
         expected_response_contains: Option<String>,
+        #[serde(default)]
+        required_components: Vec<String>,
     },
     Postgres {
         /// String de conexao direta (preferir `dsn_env` em producao).
@@ -195,6 +199,7 @@ impl AgentConfig {
                     url,
                     expected_status_min,
                     expected_status_max,
+                    required_components,
                     ..
                 } => {
                     if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -209,6 +214,7 @@ impl AgentConfig {
                             probe.name
                         ));
                     }
+                    validate_required_component_names(&probe.name, required_components)?;
                 }
                 ProbeTarget::Tcp { address } => {
                     if address.trim().is_empty() || !address.contains(':') {
@@ -218,10 +224,24 @@ impl AgentConfig {
                         ));
                     }
                 }
-                ProbeTarget::Unix { path, .. } => {
+                ProbeTarget::Unix {
+                    path,
+                    payload,
+                    required_components,
+                    ..
+                } => {
                     if path.trim().is_empty() {
                         return Err(format!("sonda Unix '{}' requer campo 'path'", probe.name));
                     }
+                    if !required_components.is_empty()
+                        && payload.as_deref().unwrap_or("").trim().is_empty()
+                    {
+                        return Err(format!(
+                            "sonda Unix '{}' com 'required_components' requer campo 'payload'",
+                            probe.name
+                        ));
+                    }
+                    validate_required_component_names(&probe.name, required_components)?;
                 }
                 ProbeTarget::Postgres {
                     dsn,
@@ -261,6 +281,20 @@ impl AgentConfig {
     pub fn probe_interval(&self) -> Duration {
         Duration::from_millis(self.probe_interval_ms)
     }
+}
+
+fn validate_required_component_names(
+    probe_name: &str,
+    required_components: &[String],
+) -> Result<(), String> {
+    for component in required_components {
+        if component.trim().is_empty() || component.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "sonda '{probe_name}' possui componente obrigatório inválido em required_components: '{component}'"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Garante que a sonda PostgreSQL execute apenas consultas SELECT simples e somente leitura.

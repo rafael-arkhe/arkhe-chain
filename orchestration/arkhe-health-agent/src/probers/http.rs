@@ -1,6 +1,6 @@
 use crate::{
     config::ProbeScope,
-    probers::{ProbeOutcome, Prober},
+    probers::{validate_required_components, ProbeOutcome, Prober},
 };
 use async_trait::async_trait;
 use reqwest::{Client, Method};
@@ -15,6 +15,7 @@ pub struct HttpProber {
     expected_status_min: u16,
     expected_status_max: u16,
     expected_body_contains: Option<String>,
+    required_components: Vec<String>,
     client: Client,
 }
 
@@ -29,6 +30,7 @@ impl HttpProber {
         expected_status_min: u16,
         expected_status_max: u16,
         expected_body_contains: Option<String>,
+        required_components: Vec<String>,
     ) -> Result<Self, String> {
         let method = Method::from_bytes(method.trim().as_bytes())
             .map_err(|e| format!("metodo HTTP invalido '{method}': {e}"))?;
@@ -46,6 +48,7 @@ impl HttpProber {
             expected_status_min,
             expected_status_max,
             expected_body_contains,
+            required_components,
             client,
         })
     }
@@ -86,18 +89,22 @@ impl Prober for HttpProber {
                 self.expected_status_min, self.expected_status_max
             ));
         }
-        if let Some(needle) = &self.expected_body_contains {
-            match resp.text().await {
-                Ok(body) => {
-                    if !body.contains(needle) {
-                        return ProbeOutcome::fail(format!(
-                            "corpo HTTP nao contem trecho esperado '{needle}'"
-                        ));
-                    }
-                }
+        if self.expected_body_contains.is_some() || !self.required_components.is_empty() {
+            let body = match resp.text().await {
+                Ok(body) => body,
                 Err(err) => {
                     return ProbeOutcome::fail(format!("falha ao ler corpo HTTP: {err}"));
                 }
+            };
+            if let Some(needle) = &self.expected_body_contains {
+                if !body.contains(needle) {
+                    return ProbeOutcome::fail(format!(
+                        "corpo HTTP nao contem trecho esperado '{needle}'"
+                    ));
+                }
+            }
+            if let Err(err) = validate_required_components(&body, &self.required_components) {
+                return ProbeOutcome::fail(err);
             }
         }
         ProbeOutcome::ok(format!("HTTP {status}"))

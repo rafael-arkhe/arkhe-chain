@@ -56,6 +56,52 @@ pub trait Prober: Send + Sync {
     async fn check(&self) -> ProbeOutcome;
 }
 
+/// Valida que o payload JSON de `/readyz` ou IPC Unix reporta `ready == true`
+/// e inclui cada componente declarado em `required_components` com estado `"ready"`.
+pub fn validate_required_components(
+    body: &str,
+    required_components: &[String],
+) -> Result<(), String> {
+    if required_components.is_empty() {
+        return Ok(());
+    }
+    let payload: serde_json::Value = serde_json::from_str(body.trim())
+        .map_err(|e| format!("resposta de prontidão não é JSON válido: {e}"))?;
+
+    if payload.get("ready").and_then(|v| v.as_bool()) != Some(true) {
+        return Err("resposta de prontidão não reporta 'ready: true'".into());
+    }
+
+    let components = payload
+        .get("components")
+        .and_then(|v| v.as_object())
+        .or_else(|| {
+            payload
+                .get("health")
+                .and_then(|h| h.get("components"))
+                .and_then(|v| v.as_object())
+        })
+        .ok_or_else(|| "resposta de prontidão não contém mapa 'components'".to_string())?;
+
+    for required in required_components {
+        match components.get(required).and_then(|v| v.as_str()) {
+            Some("ready") => {}
+            Some(other) => {
+                return Err(format!(
+                    "componente obrigatório '{required}' indisponível na resposta de prontidão (estado='{other}')"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "componente obrigatório '{required}' ausente na resposta de prontidão"
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Constroi todas as sondas configuradas a partir do manifesto declarativo.
 pub fn build_probers(specs: &[ProbeSpec]) -> Result<Vec<Arc<dyn Prober>>, String> {
     let mut out: Vec<Arc<dyn Prober>> = Vec::with_capacity(specs.len());
@@ -68,6 +114,7 @@ pub fn build_probers(specs: &[ProbeSpec]) -> Result<Vec<Arc<dyn Prober>>, String
                 expected_status_min,
                 expected_status_max,
                 expected_body_contains,
+                required_components,
             } => Arc::new(http::HttpProber::new(
                 spec.name.clone(),
                 spec.scope,
@@ -77,6 +124,7 @@ pub fn build_probers(specs: &[ProbeSpec]) -> Result<Vec<Arc<dyn Prober>>, String
                 *expected_status_min,
                 *expected_status_max,
                 expected_body_contains.clone(),
+                required_components.clone(),
             )?),
             ProbeTarget::Tcp { address } => Arc::new(tcp::TcpProber::new(
                 spec.name.clone(),
@@ -88,6 +136,7 @@ pub fn build_probers(specs: &[ProbeSpec]) -> Result<Vec<Arc<dyn Prober>>, String
                 path,
                 payload,
                 expected_response_contains,
+                required_components,
             } => Arc::new(unix::UnixProber::new(
                 spec.name.clone(),
                 spec.scope,
@@ -95,6 +144,7 @@ pub fn build_probers(specs: &[ProbeSpec]) -> Result<Vec<Arc<dyn Prober>>, String
                 path.clone(),
                 payload.clone(),
                 expected_response_contains.clone(),
+                required_components.clone(),
             )),
             ProbeTarget::Postgres {
                 dsn,
