@@ -753,6 +753,9 @@ contract ActionGateTest is Test {
         AlwaysValidProofVerifier proofVerifier = new AlwaysValidProofVerifier();
         ProofSchemeRouter router = new ProofSchemeRouter(address(this));
         router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(proofVerifier));
+        router.setSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 0, true
+        );
 
         registry.setProofSchemePolicy(
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true

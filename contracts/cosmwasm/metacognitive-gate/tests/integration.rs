@@ -265,7 +265,10 @@ fn rejects_out_of_domain_forged_replayed_and_expired_snapshots() {
         env.clone(),
         info.clone(),
         ExecuteMsg::SyncEvmSnapshot {
-            signatures: vec![sign_by(&keys[0], &unauthorized), sign_by(&rogue_key, &unauthorized)],
+            signatures: vec![
+                sign_by(&keys[0], &unauthorized),
+                sign_by(&rogue_key, &unauthorized),
+            ],
             snapshot: unauthorized,
         },
     )
@@ -386,6 +389,17 @@ fn rejects_out_of_domain_forged_replayed_and_expired_snapshots() {
     assert_eq!(err, ContractError::UnexpectedFunds {});
 }
 
+fn weights_hash_hex(weights: &[i64]) -> String {
+    let digest = metacognitive_gate::contract::compute_weights_hash_fp(weights)
+        .expect("vetor de pesos não vazio deve produzir digest");
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 #[test]
 fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
     use metacognitive_gate::contract::{
@@ -409,6 +423,18 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
     let agents_dao = deps.api.addr_make("agentsdao");
     let relayer = deps.api.addr_make("relayer");
 
+    let h0 = weights_hash_hex(&[0]);
+    let h_mg1_before = weights_hash_hex(&[0, 0]);
+    let h_mg1_after = weights_hash_hex(&[2_000_000, 0]);
+    let h_stale_before = weights_hash_hex(&[999_999]);
+    let h_stale_after = weights_hash_hex(&[1_999_999]);
+    let h_delta_over = weights_hash_hex(&[5_000_001]);
+    let h_forget = weights_hash_hex(&[1_000_000]);
+    let h1 = weights_hash_hex(&[4_000_000]);
+    let h_budget_over = weights_hash_hex(&[8_500_000]);
+    let h2 = weights_hash_hex(&[8_000_000]);
+    let h3 = weights_hash_hex(&[11_000_000]);
+
     // Rejeita instanciação com escopo proibido (MG-6) ou autoridades DAO idênticas.
     let bad_policy = GatePolicyMsg {
         max_delta_norm: 5 * FIXED_POINT_SCALE,
@@ -429,7 +455,7 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
             quorum_threshold: 2,
             initial_model_id: "arkhe-core@1.0.0".to_string(),
             initial_model_address: INITIAL_MODEL_ADDR.to_string(),
-            initial_model_hash: "h0".to_string(),
+            initial_model_hash: h0.clone(),
             gate_policy: Some(bad_policy),
             dao_dao_authority: Some(daodao.to_string()),
             agents_dao_authority: Some(agents_dao.to_string()),
@@ -438,6 +464,64 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
     )
     .unwrap_err();
     assert!(matches!(err, ContractError::ForbiddenScope { .. }));
+
+    // Rejeita instanciação com limiares de política MG-6 inválidos.
+    let invalid_policies = [
+        GatePolicyMsg {
+            max_delta_norm: 0,
+            max_budget_ratio: 800_000,
+            max_forgetting_tolerance: 150_000,
+            max_cumulative_delta_norm: 10 * FIXED_POINT_SCALE,
+            delta_tolerance: 1,
+            allowed_scopes: vec!["lifelong_projector.encoder".to_string()],
+        },
+        GatePolicyMsg {
+            max_delta_norm: 5 * FIXED_POINT_SCALE,
+            max_budget_ratio: 800_000,
+            max_forgetting_tolerance: 150_000,
+            max_cumulative_delta_norm: 4 * FIXED_POINT_SCALE,
+            delta_tolerance: 1,
+            allowed_scopes: vec!["lifelong_projector.encoder".to_string()],
+        },
+        GatePolicyMsg {
+            max_delta_norm: 5 * FIXED_POINT_SCALE,
+            max_budget_ratio: FIXED_POINT_SCALE + 1,
+            max_forgetting_tolerance: 150_000,
+            max_cumulative_delta_norm: 10 * FIXED_POINT_SCALE,
+            delta_tolerance: 1,
+            allowed_scopes: vec!["lifelong_projector.encoder".to_string()],
+        },
+        GatePolicyMsg {
+            max_delta_norm: 5 * FIXED_POINT_SCALE,
+            max_budget_ratio: 800_000,
+            max_forgetting_tolerance: FIXED_POINT_SCALE + 1,
+            max_cumulative_delta_norm: 10 * FIXED_POINT_SCALE,
+            delta_tolerance: 1,
+            allowed_scopes: vec!["lifelong_projector.encoder".to_string()],
+        },
+    ];
+    for invalid_policy in invalid_policies {
+        let err = instantiate(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            InstantiateMsg {
+                evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+                evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+                validator_pubkeys: pubkeys_from(&keys),
+                quorum_threshold: 2,
+                initial_model_id: "arkhe-core@1.0.0".to_string(),
+                initial_model_address: INITIAL_MODEL_ADDR.to_string(),
+                initial_model_hash: h0.clone(),
+                gate_policy: Some(invalid_policy),
+                dao_dao_authority: Some(daodao.to_string()),
+                agents_dao_authority: Some(agents_dao.to_string()),
+                enforce_uni7_pilot: true,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContractError::InvalidPolicy { .. }));
+    }
 
     let valid_policy = GatePolicyMsg {
         max_delta_norm: 5 * FIXED_POINT_SCALE,
@@ -458,7 +542,7 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
             quorum_threshold: 2,
             initial_model_id: "arkhe-core@1.0.0".to_string(),
             initial_model_address: INITIAL_MODEL_ADDR.to_string(),
-            initial_model_hash: "h0".to_string(),
+            initial_model_hash: h0.clone(),
             gate_policy: Some(valid_policy),
             dao_dao_authority: Some(daodao.to_string()),
             agents_dao_authority: Some(agents_dao.to_string()),
@@ -500,8 +584,8 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
             proposal: make_prop(
                 "p-wrong-chain",
                 "m1",
-                "h0",
-                "h1",
+                &h0,
+                &h_forget,
                 vec![0],
                 vec![1_000_000],
                 1_000_000,
@@ -522,8 +606,8 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
             proposal: make_prop(
                 "p-mg1",
                 "m1",
-                "h0",
-                "h1",
+                &h_mg1_before,
+                &h_mg1_after,
                 vec![0, 0],
                 vec![2_000_000, 0],
                 1_000_000,
@@ -543,8 +627,8 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
     let mut p_scope = make_prop(
         "p-mg6",
         "m1",
-        "h0",
-        "h1",
+        &h0,
+        &h_forget,
         vec![0],
         vec![1_000_000],
         1_000_000,
@@ -562,7 +646,7 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
     let dec: GateDecisionMsg = from_json(res.data.unwrap()).unwrap();
     assert_eq!(dec.status, REJECTED_AUTHORITY_VIOLATION);
 
-    // MG-4: predecessor obsoleto.
+    // MG-4: predecessor obsoleto (vetores consistentes com seus hashes, porém divergentes de active_model_hash).
     let res = execute(
         deps.as_mut(),
         env.clone(),
@@ -571,10 +655,10 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
             proposal: make_prop(
                 "p-mg4",
                 "m1",
-                "h-stale",
-                "h1",
-                vec![0],
-                vec![1_000_000],
+                &h_stale_before,
+                &h_stale_after,
+                vec![999_999],
+                vec![1_999_999],
                 1_000_000,
                 100_000,
                 10_000,
@@ -594,8 +678,8 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
             proposal: make_prop(
                 "p-mg3-delta",
                 "m1",
-                "h0",
-                "h1",
+                &h0,
+                &h_delta_over,
                 vec![0],
                 vec![5_000_001],
                 5_000_001,
@@ -616,8 +700,8 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
             proposal: make_prop(
                 "p-mg3-forget",
                 "m1",
-                "h0",
-                "h1",
+                &h0,
+                &h_forget,
                 vec![0],
                 vec![1_000_000],
                 1_000_000,
@@ -639,7 +723,7 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
         ExecuteMsg::ApproveMandateByDaoDao {
             proposal_id: "p-ok-1".to_string(),
             new_model_id: "m1".to_string(),
-            model_hash_after: "h1".to_string(),
+            model_hash_after: h1.clone(),
             expires_at: exp,
         },
     )
@@ -648,8 +732,8 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
     let p1 = make_prop(
         "p-ok-1",
         "m1",
-        "h0",
-        "h1",
+        &h0,
+        &h1,
         vec![0],
         vec![4_000_000],
         4_000_000,
@@ -677,7 +761,7 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
         ExecuteMsg::ApproveMandateByAgentsDao {
             proposal_id: "p-ok-1".to_string(),
             new_model_id: "m1".to_string(),
-            model_hash_after: "h1".to_string(),
+            model_hash_after: h1.clone(),
             expires_at: exp,
         },
     )
@@ -707,8 +791,8 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
             proposal: make_prop(
                 "p-recomp-budget",
                 "m2",
-                "h1",
-                "h2",
+                &h1,
+                &h_budget_over,
                 vec![4_000_000],
                 vec![8_500_000],
                 4_500_000,
@@ -731,7 +815,7 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
             ExecuteMsg::ApproveMandateByDaoDao {
                 proposal_id: pid.to_string(),
                 new_model_id: mid.clone(),
-                model_hash_after: "h1".to_string(),
+                model_hash_after: h1.clone(),
                 expires_at: exp,
             },
         )
@@ -743,7 +827,7 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
             ExecuteMsg::ApproveMandateByAgentsDao {
                 proposal_id: pid.to_string(),
                 new_model_id: mid,
-                model_hash_after: "h1".to_string(),
+                model_hash_after: h1.clone(),
                 expires_at: exp,
             },
         )
@@ -757,8 +841,8 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
             proposal: make_prop(
                 "p-zero-1",
                 "m-p-zero-1",
-                "h1",
-                "h1",
+                &h1,
+                &h1,
                 vec![4_000_000],
                 vec![4_000_000],
                 0,
@@ -779,8 +863,8 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
             proposal: make_prop(
                 "p-zero-2",
                 "m-p-zero-2",
-                "h1",
-                "h1",
+                &h1,
+                &h1,
                 vec![4_000_000],
                 vec![4_000_000],
                 0,
@@ -802,7 +886,7 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
         ExecuteMsg::ApproveMandateByDaoDao {
             proposal_id: "p-ok-2".to_string(),
             new_model_id: "m2".to_string(),
-            model_hash_after: "h2".to_string(),
+            model_hash_after: h2.clone(),
             expires_at: exp,
         },
     )
@@ -814,7 +898,7 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
         ExecuteMsg::ApproveMandateByAgentsDao {
             proposal_id: "p-ok-2".to_string(),
             new_model_id: "m2".to_string(),
-            model_hash_after: "h2".to_string(),
+            model_hash_after: h2.clone(),
             expires_at: exp,
         },
     )
@@ -827,8 +911,8 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
             proposal: make_prop(
                 "p-ok-2",
                 "m2",
-                "h1",
-                "h2",
+                &h1,
+                &h2,
                 vec![4_000_000],
                 vec![8_000_000],
                 4_000_000,
@@ -849,8 +933,8 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
             proposal: make_prop(
                 "p-cum-over",
                 "m3",
-                "h2",
-                "h3",
+                &h2,
+                &h3,
                 vec![8_000_000],
                 vec![11_000_000],
                 3_000_000,
@@ -866,17 +950,198 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
     // Consulta estado e ledger append-only.
     let gate_state: GateStateResponse =
         from_json(query(deps.as_ref(), env.clone(), QueryMsg::GetGateState {}).unwrap()).unwrap();
-    assert_eq!(gate_state.active_model_hash, "h2");
+    assert_eq!(gate_state.active_model_hash, h2);
     assert_eq!(gate_state.cumulative_delta_norm, 8_000_000);
     assert_eq!(gate_state.bridge_nonce, 3);
     assert!(gate_state.gate_ledger_length >= 10);
 
     let entry0: GateLedgerEntryResponse = from_json(
-        query(deps.as_ref(), env, QueryMsg::GetGateLedgerEntry { sequence: 0 }).unwrap(),
+        query(
+            deps.as_ref(),
+            env,
+            QueryMsg::GetGateLedgerEntry { sequence: 0 },
+        )
+        .unwrap(),
     )
     .unwrap();
+    assert_eq!(entry0.entry.unwrap().status, REJECTED_FALSIFIED_METRICS);
+}
+
+#[test]
+fn rejects_synthetic_weights_mismatched_from_model_hashes() {
+    use metacognitive_gate::contract::{
+        compute_weights_hash_fp, AUTHORIZED_FOR_INTEGRATION, REJECTED_FALSIFIED_METRICS,
+    };
+    use metacognitive_gate::msg::{
+        GateDecisionMsg, GatePolicyMsg, GateProposalMsg, FIXED_POINT_SCALE,
+    };
+
+    assert_eq!(compute_weights_hash_fp(&[]), None);
+    // Paridade bit a bit com `compute_weights_hash_fp_packed` de `stylus-metacognitive-gate` (CompactHash32 / SHA-512 truncado).
     assert_eq!(
-        entry0.entry.unwrap().status,
-        REJECTED_FALSIFIED_METRICS
+        weights_hash_hex(&[0, -1_500_000, 3_000_000, 4_000_000]),
+        "f70a9c1f179045c966f368586349e9345d15dde00e83461fcaba2eb6652f0f3e"
     );
+
+    let mut deps = mock_dependencies();
+    let mut env = mock_env();
+    env.block.chain_id = "uni-7".to_string();
+    env.block.time = Timestamp::from_seconds(1_800_000_000);
+
+    let keys = validator_keys();
+    let daodao = deps.api.addr_make("daodao");
+    let agents_dao = deps.api.addr_make("agentsdao");
+    let relayer = deps.api.addr_make("relayer");
+
+    let weights_before = vec![0i64, 0i64];
+    let weights_real_after_over_cap = vec![10_000_000i64, 0i64];
+    let weights_synthetic_after = vec![1_000_000i64, 0i64];
+    let weights_valid_after = vec![3_000_000i64, 4_000_000i64];
+
+    let hash_before = weights_hash_hex(&weights_before);
+    let hash_real_after_over_cap = weights_hash_hex(&weights_real_after_over_cap);
+    let hash_valid_after = weights_hash_hex(&weights_valid_after);
+
+    let policy = GatePolicyMsg {
+        max_delta_norm: 5 * FIXED_POINT_SCALE,
+        max_budget_ratio: 800_000,
+        max_forgetting_tolerance: 150_000,
+        max_cumulative_delta_norm: 10 * FIXED_POINT_SCALE,
+        delta_tolerance: 1,
+        allowed_scopes: vec!["lifelong_projector.encoder".to_string()],
+    };
+    instantiate(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        InstantiateMsg {
+            evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+            evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+            validator_pubkeys: pubkeys_from(&keys),
+            quorum_threshold: 2,
+            initial_model_id: "arkhe-core@1.0.0".to_string(),
+            initial_model_address: INITIAL_MODEL_ADDR.to_string(),
+            initial_model_hash: hash_before.clone(),
+            gate_policy: Some(policy),
+            dao_dao_authority: Some(daodao.to_string()),
+            agents_dao_authority: Some(agents_dao.to_string()),
+            enforce_uni7_pilot: true,
+        },
+    )
+    .unwrap();
+
+    let exp = env.block.time.seconds() + 3600;
+    for (pid, mid, ha) in [
+        (
+            "p-synth-after",
+            "m-synth-1",
+            hash_real_after_over_cap.as_str(),
+        ),
+        ("p-synth-before", "m-synth-2", hash_valid_after.as_str()),
+        ("p-valid-0x-upper", "m-valid-1", hash_valid_after.as_str()),
+    ] {
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&daodao, &[]),
+            ExecuteMsg::ApproveMandateByDaoDao {
+                proposal_id: pid.to_string(),
+                new_model_id: mid.to_string(),
+                model_hash_after: ha.to_string(),
+                expires_at: exp,
+            },
+        )
+        .unwrap();
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&agents_dao, &[]),
+            ExecuteMsg::ApproveMandateByAgentsDao {
+                proposal_id: pid.to_string(),
+                new_model_id: mid.to_string(),
+                model_hash_after: ha.to_string(),
+                expires_at: exp,
+            },
+        )
+        .unwrap();
+    }
+
+    // 1. Proponente envia vetores sintéticos de delta baixo tentando promover `hash_real_after_over_cap`.
+    let res = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: GateProposalMsg {
+                proposal_id: "p-synth-after".to_string(),
+                new_model_id: "m-synth-1".to_string(),
+                new_model_address: NEXT_MODEL_ADDR.to_string(),
+                model_hash_before: hash_before.clone(),
+                model_hash_after: hash_real_after_over_cap,
+                delta_norm: 1_000_000,
+                budget_ratio: 100_000,
+                forgetting_estimate: 10_000,
+                target_scope: "lifelong_projector.encoder".to_string(),
+                weights_before_fp: weights_before.clone(),
+                weights_after_fp: weights_synthetic_after,
+            },
+        },
+    )
+    .unwrap();
+    let dec: GateDecisionMsg = from_json(res.data.unwrap()).unwrap();
+    assert!(!dec.approved);
+    assert_eq!(dec.status, REJECTED_FALSIFIED_METRICS);
+
+    // 2. Proponente adultera `weights_before_fp` divergindo de `model_hash_before`.
+    let res = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: GateProposalMsg {
+                proposal_id: "p-synth-before".to_string(),
+                new_model_id: "m-synth-2".to_string(),
+                new_model_address: NEXT_MODEL_ADDR.to_string(),
+                model_hash_before: hash_before.clone(),
+                model_hash_after: hash_valid_after.clone(),
+                delta_norm: 5_000_000,
+                budget_ratio: 500_000,
+                forgetting_estimate: 10_000,
+                target_scope: "lifelong_projector.encoder".to_string(),
+                weights_before_fp: vec![1, 0],
+                weights_after_fp: weights_valid_after.clone(),
+            },
+        },
+    )
+    .unwrap();
+    let dec: GateDecisionMsg = from_json(res.data.unwrap()).unwrap();
+    assert!(!dec.approved);
+    assert_eq!(dec.status, REJECTED_FALSIFIED_METRICS);
+
+    // 3. Hashes com prefixo `0x` e caixa hexadecimal maiúscula correspondentes aos pesos reais são aceitos.
+    let res = execute(
+        deps.as_mut(),
+        env,
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: GateProposalMsg {
+                proposal_id: "p-valid-0x-upper".to_string(),
+                new_model_id: "m-valid-1".to_string(),
+                new_model_address: NEXT_MODEL_ADDR.to_string(),
+                model_hash_before: format!("0x{}", hash_before.to_ascii_uppercase()),
+                model_hash_after: format!("0X{}", hash_valid_after.to_ascii_uppercase()),
+                delta_norm: 5_000_000,
+                budget_ratio: 500_000,
+                forgetting_estimate: 10_000,
+                target_scope: "lifelong_projector.encoder".to_string(),
+                weights_before_fp: weights_before,
+                weights_after_fp: weights_valid_after,
+            },
+        },
+    )
+    .unwrap();
+    let dec: GateDecisionMsg = from_json(res.data.unwrap()).unwrap();
+    assert!(dec.approved);
+    assert_eq!(dec.status, AUTHORIZED_FOR_INTEGRATION);
+    assert_eq!(dec.recomputed_delta_norm, Some(5_000_000));
 }
