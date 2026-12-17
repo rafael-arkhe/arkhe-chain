@@ -524,6 +524,9 @@ contract ProofSchemeMigrationTest is Test {
 
     function test_pq_stark_rejects_full_domain_forged_final_poly_via_router() public {
         router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
+        router.setSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 0, true
+        );
         registry.setProofSchemePolicy(
             ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true
         );

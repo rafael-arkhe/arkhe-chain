@@ -715,8 +715,7 @@ contract AgiN1GateFacadeTest is Test {
             assertEq(dVeto.receipt.decisionCode, ReasonCodes.SAFETY_VETO);
             assertEq(dVeto.receipt.safetyVetoHash, vetoHash);
             assertEq(
-                dVeto.receipt.receiptHash,
-                bytes32(0x3ae10c5317e6ab75ea3d3a27082c4ac81e7df1d52d2b57fb3f591f521f024d05)
+                dVeto.receipt.receiptHash, bytes32(0x3ae10c5317e6ab75ea3d3a27082c4ac81e7df1d52d2b57fb3f591f521f024d05)
             );
         }
 
@@ -730,8 +729,7 @@ contract AgiN1GateFacadeTest is Test {
             assertFalse(dBadSig.approved);
             assertEq(dBadSig.receipt.decisionCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
             assertEq(
-                dBadSig.receipt.receiptHash,
-                bytes32(0xfbeaaf373b4775de300d4b1a726ca392b611b5d1915fe589978d2f32ee0af764)
+                dBadSig.receipt.receiptHash, bytes32(0xfbeaaf373b4775de300d4b1a726ca392b611b5d1915fe589978d2f32ee0af764)
             );
         }
 
@@ -745,8 +743,7 @@ contract AgiN1GateFacadeTest is Test {
             assertFalse(dIndet.approved);
             assertEq(dIndet.receipt.decisionCode, ReasonCodes.REJECTED_INDETERMINATE);
             assertEq(
-                dIndet.receipt.receiptHash,
-                bytes32(0x35e4579e8bff5087f82d23fde35ea8effbd0ea8730422c2abb62ce53c9d96978)
+                dIndet.receipt.receiptHash, bytes32(0x35e4579e8bff5087f82d23fde35ea8effbd0ea8730422c2abb62ce53c9d96978)
             );
         }
     }
