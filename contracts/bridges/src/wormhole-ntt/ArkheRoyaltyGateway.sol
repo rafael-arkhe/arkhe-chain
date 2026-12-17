@@ -200,8 +200,18 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         mode = NttMode(uint8(rawMode));
     }
 
-    constructor(address admin, address token, address manager, address wormholeCore, NttMode initialMode) {
-        if (admin == address(0) || token == address(0) || manager == address(0) || wormholeCore == address(0)) {
+    constructor(
+        address admin,
+        address token,
+        address manager,
+        address wormholeCore,
+        address transceiver,
+        NttMode initialMode
+    ) {
+        if (
+            admin == address(0) || token == address(0) || manager == address(0) || wormholeCore == address(0)
+                || transceiver == address(0)
+        ) {
             revert ZeroAddress();
         }
 
@@ -212,6 +222,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         royaltyToken = IERC20(token);
         nttManager = INttManager(manager);
         wormhole = IWormholeCore(wormholeCore);
+        wormholeTransceiver = IWormholeTransceiver(transceiver);
         nttMode = initialMode;
 
         allowedChains[SOLANA_WORMHOLE_CHAIN_ID] = true;
@@ -252,7 +263,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         royaltyToken.safeTransferFrom(msg.sender, address(this), amount);
         royaltyToken.forceApprove(address(nttManager), amount);
 
-        bytes memory transceiverInstructions = abi.encode("ARKHE_WORMHOLE_NTT_V1", workId, provenanceHash, clientNonce);
+        bytes memory transceiverInstructions =
+            encodeNttPayload(workId, provenanceHash, amount, recipient, nttMode, clientNonce);
 
         nttSequence = nttManager.transfer{value: msg.value}(
             amount,
@@ -303,36 +315,40 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
 
         if (consumedVaas[vm.hash]) revert VaaAlreadyConsumed(vm.hash);
 
-        (bytes32 payloadWorkId, bytes32 payloadProvenanceHash, uint256 amount, address recipient) =
-            abi.decode(vm.payload, (bytes32, bytes32, uint256, address));
+        (bytes32 payloadWorkId, bytes32 payloadProvenanceHash, uint256 amount, bytes32 recipientBytes,,) =
+            decodeNttPayload(vm.payload);
 
         if (payloadWorkId != expectedWorkId || payloadProvenanceHash != expectedProvenanceHash) {
             revert ProvenanceBindingMismatch(expectedWorkId, expectedProvenanceHash);
         }
         if (amount == 0) revert ZeroAmount();
-        if (recipient == address(0)) revert ZeroAddress();
-
-        if (nttMode == NttMode.LOCKING) {
-            uint256 gatewayBalance = royaltyToken.balanceOf(address(this));
-            if (gatewayBalance < amount) {
-                revert InsufficientGatewayBalance(amount, gatewayBalance);
-            }
+        if (recipientBytes == bytes32(0) || uint256(recipientBytes) >> 160 != 0) {
+            revert InvalidRecipient();
         }
+        address recipient = address(uint160(uint256(recipientBytes)));
 
         consumedVaas[vm.hash] = true;
         vaaHash = vm.hash;
 
         uint256 recipientBalanceBefore = royaltyToken.balanceOf(recipient);
 
-        if (nttMode == NttMode.LOCKING) {
-            royaltyToken.safeTransfer(recipient, amount);
-        } else {
-            nttManager.completeInboundTransfer(vaaHash, recipient, amount);
-        }
+        wormholeTransceiver.receiveMessage(encodedVm);
 
         uint256 recipientBalanceAfter = royaltyToken.balanceOf(recipient);
         uint256 delivered =
             recipientBalanceAfter >= recipientBalanceBefore ? recipientBalanceAfter - recipientBalanceBefore : 0;
+
+        if (delivered < amount) {
+            try nttManager.completeInboundQueuedTransfer(vaaHash) {
+                recipientBalanceAfter = royaltyToken.balanceOf(recipient);
+                delivered = recipientBalanceAfter >= recipientBalanceBefore
+                    ? recipientBalanceAfter - recipientBalanceBefore
+                    : 0;
+            } catch {
+                // Transfer was not queued; preserve original delivered delta for fail-closed check below.
+            }
+        }
+
         if (delivered < amount) {
             revert TokenDeliveryFailed(recipient, amount, delivered);
         }
@@ -402,6 +418,13 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         NttMode previous = nttMode;
         nttMode = newMode;
         emit NttModeUpdated(previous, newMode);
+    }
+
+    function setWormholeTransceiver(address newTransceiver) external onlyRole(GOVERNANCE_ROLE) {
+        if (newTransceiver == address(0)) revert ZeroAddress();
+        address previous = address(wormholeTransceiver);
+        wormholeTransceiver = IWormholeTransceiver(newTransceiver);
+        emit WormholeTransceiverUpdated(previous, newTransceiver);
     }
 
     function pause() external onlyRole(PAUSER_ROLE) {

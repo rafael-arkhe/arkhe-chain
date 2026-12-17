@@ -103,12 +103,7 @@ contract WormholeNttGatewayTest is Test {
         uint256 amount = 1_000_000_000;
         bytes32 creatorBytes32 = bytes32(uint256(uint160(creator)));
         bytes memory payload = gateway.encodeNttPayload(
-            WORK_ID,
-            PROVENANCE_HASH,
-            amount,
-            creatorBytes32,
-            WormholeArkheRoyaltyGateway.NttMode.LOCKING,
-            CLIENT_NONCE
+            WORK_ID, PROVENANCE_HASH, amount, creatorBytes32, WormholeArkheRoyaltyGateway.NttMode.LOCKING, CLIENT_NONCE
         );
         bytes memory encodedVm = wormhole.encodeMockVm(SOLANA_CHAIN_ID, TRUSTED_EMITTER, 7, payload, true);
 
@@ -192,12 +187,7 @@ contract WormholeNttGatewayTest is Test {
         uint256 amount = 2_500_000_000;
         bytes32 creatorBytes32 = bytes32(uint256(uint160(creator)));
         bytes memory payload = gateway.encodeNttPayload(
-            WORK_ID,
-            PROVENANCE_HASH,
-            amount,
-            creatorBytes32,
-            WormholeArkheRoyaltyGateway.NttMode.BURNING,
-            CLIENT_NONCE
+            WORK_ID, PROVENANCE_HASH, amount, creatorBytes32, WormholeArkheRoyaltyGateway.NttMode.BURNING, CLIENT_NONCE
         );
 
         // Reverts when nttManager inbound delivery fails
@@ -265,7 +255,7 @@ contract WormholeNttGatewayTest is Test {
         assertEq(clientNonce, CLIENT_NONCE);
 
         // Legacy JSON payload must be rejected fail-closed
-        bytes memory jsonPayload = bytes('{"work_id":"arkhe:work:ntt-001","amount_minor_units":5000000000}');
+        bytes memory jsonPayload = bytes("{\"work_id\":\"arkhe:work:ntt-001\",\"amount_minor_units\":5000000000}");
         vm.expectRevert(
             abi.encodeWithSelector(
                 WormholeArkheRoyaltyGateway.InvalidNttPayload.selector, "invalid ARKHE_NTT_PAYLOAD_V1 length"

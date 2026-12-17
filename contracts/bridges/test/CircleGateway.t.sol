@@ -234,14 +234,7 @@ contract CircleGatewayTest is Test {
         // Untrusted remote gateway sender
         bytes32 untrustedSender = bytes32(uint256(uint160(address(0x9999999999999999999999999999999999999999))));
         bytes memory untrustedMsg = _buildCctpV2Message(
-            SOLANA_DOMAIN,
-            OTHER_256BIT_NONCE,
-            creator,
-            amount,
-            untrustedSender,
-            WORK_ID,
-            PROVENANCE_HASH,
-            SPLITS_HASH
+            SOLANA_DOMAIN, OTHER_256BIT_NONCE, creator, amount, untrustedSender, WORK_ID, PROVENANCE_HASH, SPLITS_HASH
         );
         vm.prank(relayer);
         vm.expectRevert(
@@ -302,7 +295,8 @@ contract CircleGatewayTest is Test {
         );
 
         assertEq(
-            receiptId, gateway.computeReceiptId(WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, HIGH_256BIT_NONCE, sourceTxHash)
+            receiptId,
+            gateway.computeReceiptId(WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, HIGH_256BIT_NONCE, sourceTxHash)
         );
 
         vm.prank(relayer);
