@@ -19,35 +19,16 @@ use arkhe_kernel::{
 use async_trait::async_trait;
 use std::collections::HashMap;
 
+#[path = "support/agi_test_gate.rs"]
+mod agi_test_gate;
+
 fn test_agi_gate_binding() -> AgiGateBinding {
-    AgiGateBinding::embedded_wasm()
+    agi_test_gate::test_agi_gate_binding()
 }
 
 #[allow(dead_code)]
 fn valid_agi_metrics() -> AgiAuthorizationMetrics {
-    let prev = arkhe_agi_lean_bridge::AgiStateMetrics {
-        safety_e6: 900_000,
-        utility_e6: 800_000,
-        capability_e6: 500_000,
-    };
-    let next = arkhe_agi_lean_bridge::AgiStateMetrics {
-        safety_e6: 910_000,
-        utility_e6: 810_000,
-        capability_e6: 550_000,
-    };
-    AgiAuthorizationMetrics {
-        transition: arkhe_agi_lean_bridge::AgiTransitionMetrics {
-            prev,
-            prev_violations: 0,
-            next,
-            next_violations: 0,
-        },
-        perturbed: Some(arkhe_agi_lean_bridge::AgiPerturbedStateMetrics {
-            state: next,
-            radius_e6: 10_000,
-        }),
-        rsi_step_delta: None,
-    }
+    agi_test_gate::valid_agi_metrics()
 }
 
 struct AllowPolicy {
@@ -338,11 +319,11 @@ fn authorize_rejects_missing_expired_wrong_scope_and_allows_valid_capability() {
             intent_digest: intent.digest(),
             prev_safety_e6: 920_000,
             prev_utility_e6: 880_000,
-            prev_capability_e6: 750_000,
+            prev_capability_e6: 840_000,
             prev_violations: 0,
             next_safety_e6: 950_000,
             next_utility_e6: 900_000,
-            next_capability_e6: 800_000,
+            next_capability_e6: 920_000,
             next_violations: 0,
             perturbation_radius_e6: None,
             rsi_step_delta: None,
@@ -367,11 +348,11 @@ async fn authorize_admitted_enforces_capability_gate_fail_closed() {
             intent_digest: intent.digest(),
             prev_safety_e6: 920_000,
             prev_utility_e6: 880_000,
-            prev_capability_e6: 750_000,
+            prev_capability_e6: 840_000,
             prev_violations: 0,
             next_safety_e6: 950_000,
             next_utility_e6: 900_000,
-            next_capability_e6: 800_000,
+            next_capability_e6: 920_000,
             next_violations: 0,
             perturbation_radius_e6: Some(10_000),
             rsi_step_delta: Some(arkhe_kernel::HostRsiStepDeltaPayload {
@@ -447,11 +428,11 @@ async fn authorize_routed_admitted_enforces_capability_gate_with_explicit_now() 
             intent_digest: intent.digest(),
             prev_safety_e6: 920_000,
             prev_utility_e6: 880_000,
-            prev_capability_e6: 750_000,
+            prev_capability_e6: 840_000,
             prev_violations: 0,
             next_safety_e6: 950_000,
             next_utility_e6: 900_000,
-            next_capability_e6: 800_000,
+            next_capability_e6: 920_000,
             next_violations: 0,
             perturbation_radius_e6: Some(10_000),
             rsi_step_delta: Some(arkhe_kernel::HostRsiStepDeltaPayload {

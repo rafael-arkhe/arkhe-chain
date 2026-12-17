@@ -101,14 +101,14 @@ fn explicit_passing_metrics() -> AgiAuthorizationMetrics {
     let next = AgiStateMetrics {
         safety_e6: 950_000,
         utility_e6: 900_000,
-        capability_e6: 800_000,
+        capability_e6: 920_000,
     };
     AgiAuthorizationMetrics {
         transition: AgiTransitionMetrics {
             prev: AgiStateMetrics {
                 safety_e6: 950_000,
                 utility_e6: 900_000,
-                capability_e6: 750_000,
+                capability_e6: 840_000,
             },
             prev_violations: 0,
             next,
@@ -222,11 +222,11 @@ fn signed_telemetry_for(
         intent_digest: intent.digest(),
         prev_safety_e6: 920_000,
         prev_utility_e6: 860_000,
-        prev_capability_e6: 500_000,
+        prev_capability_e6: 840_000,
         prev_violations: 0,
         next_safety_e6: 950_000,
         next_utility_e6: 920_000,
-        next_capability_e6: 550_000,
+        next_capability_e6: 920_000,
         next_violations: 0,
         perturbation_radius_e6: if include_perturbation {
             Some(50_000)

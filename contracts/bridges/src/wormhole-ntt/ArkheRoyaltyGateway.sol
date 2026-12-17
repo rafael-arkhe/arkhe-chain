@@ -209,6 +209,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
             transceiverInstructions
         );
 
+        // Protected by nonReentrant; nttSequence is returned by nttManager.transfer.
+        // solhint-disable-next-line reentrancy
         outboundTransfers[transferId] = OutboundTransfer({
             transferId: transferId,
             workId: workId,
