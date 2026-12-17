@@ -75,6 +75,8 @@ pub mod pipeline_receipt;
 ))]
 pub mod policy;
 #[cfg(feature = "full")]
+pub mod pqc;
+#[cfg(feature = "full")]
 pub mod provenance_broker;
 #[cfg(any(feature = "full", feature = "kernel-verifier"))]
 pub mod rbb;
