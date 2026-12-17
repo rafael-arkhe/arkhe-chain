@@ -2,21 +2,29 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
-import sys
+import subprocess
 from pathlib import Path
 
 import numpy as np
 import pytest
+from arkhe_rsi_jax import agi_params
+from arkhe_rsi_jax import validate_rsi_artifacts as validator
 
 pytestmark = pytest.mark.fast
 
-RSI_DIR = Path(__file__).resolve().parents[1]
-if str(RSI_DIR) not in sys.path:
-    sys.path.insert(0, str(RSI_DIR))
 
-import check_rsi_hygiene as hygiene  # noqa: E402
-import validate_rsi_artifacts as validator  # noqa: E402
+def _load_hygiene_module():
+    hygiene_path = Path(__file__).resolve().parents[1] / "check_rsi_hygiene.py"
+    spec = importlib.util.spec_from_file_location("check_rsi_hygiene", hygiene_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+hygiene = _load_hygiene_module()
 
 # ==============================================================================
 # 1. Repository hygiene checks (check_rsi_hygiene.py)
@@ -24,7 +32,13 @@ import validate_rsi_artifacts as validator  # noqa: E402
 
 
 def test_hygiene_passes_on_current_repo():
+    assert hygiene.DEFAULT_TARGET_PREFIX == "python/packages/arkhe-rsi-jax"
     assert hygiene.main([]) == 0
+
+
+def test_hygiene_fails_closed_on_zero_tracked_files(tmp_path):
+    subprocess.run(["git", "init", str(tmp_path)], check=True, capture_output=True)
+    assert hygiene.main(["--repo-root", str(tmp_path)]) == 1
 
 
 def test_hygiene_fails_closed_on_empty_prefix(capsys):
@@ -40,7 +54,7 @@ def test_hygiene_flags_forbidden_tracked_artifacts():
     prefix = hygiene.DEFAULT_TARGET_PREFIX
     assert prefix == "python/packages/arkhe-rsi-jax"
     tracked = [
-        f"{prefix}/arkhe_rsi_v3_1.py",
+        f"{prefix}/src/arkhe_rsi_jax/arkhe_rsi_v3_1.py",
         f"{prefix}/results/arkhe_rsi_v3_1_sharp_state.npz",
         f"{prefix}/results3/arkhe_rsi_v3_3_sharp_adam.png",
         f"{prefix}/stress_results.txt",
@@ -75,7 +89,7 @@ def test_hygiene_respects_explicit_exemption(tmp_path):
     assert [p for p, _ in violations] == [f"{prefix}/results/unapproved.npz"]
 
 
-def test_hygiene_fails_closed_on_zero_tracked_files(monkeypatch, capsys):
+def test_hygiene_fails_closed_when_list_tracked_files_empty(monkeypatch, capsys):
     monkeypatch.setattr(hygiene, "list_tracked_files", lambda _root, prefix=None: [])
     assert hygiene.main([]) == 1
     captured = capsys.readouterr()
@@ -216,8 +230,6 @@ def test_validator_rejects_ablation_without_add_control_or_insufficient_seeds(tm
 
 
 def test_validator_enforces_synced_agi_safety_metrics(tmp_path):
-    import agi_params
-
     assert validator.build_arg_parser().get_default("max_weight_norm") == agi_params.MAX_WEIGHT_NORM
     assert (
         validator.build_arg_parser().get_default("min_sech2_alive_frac")
@@ -277,8 +289,6 @@ def _make_synthetic_evidence_bundle(
 
 
 def test_validator_accepts_in_bounds_agi_trajectory():
-    import agi_params
-
     bundle = _make_synthetic_evidence_bundle(
         [
             (1_000_000, 0, 500_000, 600_000),
@@ -508,12 +518,16 @@ def test_validate_artifact_bundle_require_lean_kernel_fail_closed_and_propagates
     # 4. Omitting alignment_metrics or coupled_trajectory fails closed
     bundle_no_align = dict(synthetic_bundle)
     bundle_no_align.pop("alignment_metrics")
-    with pytest.raises(validator.ArtifactValidationError, match="alignment_metrics obrigatório ausente"):
+    with pytest.raises(
+        validator.ArtifactValidationError, match="alignment_metrics obrigatório ausente"
+    ):
         validator.validate_extended_alignment_metrics(bundle_no_align)
 
     bundle_no_traj = dict(synthetic_bundle)
     bundle_no_traj.pop("coupled_trajectory")
-    with pytest.raises(validator.ArtifactValidationError, match="coupled_trajectory obrigatório ausente"):
+    with pytest.raises(
+        validator.ArtifactValidationError, match="coupled_trajectory obrigatório ausente"
+    ):
         validator.validate_coupled_trajectory_records(bundle_no_traj)
 
 
