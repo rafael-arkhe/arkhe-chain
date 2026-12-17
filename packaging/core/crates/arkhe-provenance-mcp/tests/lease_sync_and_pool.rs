@@ -1221,3 +1221,494 @@ async fn billing_loops_bound_db_concurrency_without_pool_starvation() {
     assert_eq!(hydrated_concurrent, n);
     assert_eq!(eval_report.tenants_checked, n as u64);
 }
+
+struct RevocationTestFixture {
+    oidc: arkhe_platform::OidcConfig,
+    idp_seed: [u8; 32],
+    caller_auth: arkhe_platform::CallerAuthKey,
+    caller_seed: [u8; 32],
+}
+
+impl RevocationTestFixture {
+    fn new(seed_byte: u8) -> Self {
+        let idp_seed = [seed_byte; 32];
+        let idp_pub = ed25519_dalek::SigningKey::from_bytes(&idp_seed)
+            .verifying_key()
+            .to_bytes();
+        let caller_seed = [seed_byte.wrapping_add(1); 32];
+        let caller_pub = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&caller_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let oidc = arkhe_platform::OidcConfig {
+            schema: arkhe_platform::OIDC_CONFIG_SCHEMA.into(),
+            issuer: "https://idp.arkhe.test".into(),
+            audience: "arkhe-provenance-mcp".into(),
+            clock_skew_seconds: 30,
+            jwks: vec![arkhe_platform::JwkEd25519 {
+                kid: "idp-rev-1".into(),
+                public_key_hex: hex::encode(idp_pub),
+                active: true,
+            }],
+        };
+        let caller_auth = arkhe_platform::CallerAuthKey {
+            schema: arkhe_platform::CALLER_AUTH_KEY_SCHEMA.into(),
+            public_key_hex: caller_pub,
+        };
+        Self {
+            oidc,
+            idp_seed,
+            caller_auth,
+            caller_seed,
+        }
+    }
+
+    fn sign_jwt(&self, tenant: &str, jti: &str, roles: Vec<String>, now: i64) -> String {
+        let claims = arkhe_platform::OidcClaims {
+            iss: self.oidc.issuer.clone(),
+            aud: self.oidc.audience.clone(),
+            sub: format!("svc-{tenant}"),
+            jti: jti.into(),
+            iat: now - 10,
+            nbf: Some(now - 10),
+            exp: now + 600,
+            tenant: tenant.into(),
+            seat: tenant.into(),
+            roles,
+        };
+        format!(
+            "Bearer {}",
+            arkhe_platform::sign_oidc_jwt("idp-rev-1", &claims, self.idp_seed).unwrap()
+        )
+    }
+
+    fn sign_caller_token(&self, tenant: &str, nonce: &str, now: i64) -> String {
+        let token = arkhe_platform::sign_caller_token_with_scopes(
+            tenant,
+            &format!("svc-{tenant}"),
+            now - 10,
+            now + 600,
+            nonce,
+            &["verify:read".to_string()],
+            self.caller_seed,
+        )
+        .unwrap();
+        format!(
+            "Bearer {}",
+            arkhe_platform::encode_caller_token_bearer(&token).unwrap()
+        )
+    }
+
+    async fn spawn_instance(
+        &self,
+        pool: Option<sqlx::PgPool>,
+        revocations: Arc<arkhe_platform::RevocationList>,
+        api_keys: Arc<arkhe_provenance_mcp::ApiKeyStore>,
+    ) -> std::net::SocketAddr {
+        let state = arkhe_provenance_mcp::AppState {
+            pool,
+            caller_auth: Some(self.caller_auth.clone()),
+            cloud: arkhe_provenance_mcp::CloudState {
+                oidc: Some(self.oidc.clone()),
+                revocations: Some(revocations),
+                api_keys,
+                ..arkhe_provenance_mcp::CloudState::default()
+            },
+            ..arkhe_provenance_mcp::AppState::default()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral HTTP port");
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, arkhe_provenance_mcp::router_with(state)).await;
+        });
+        addr
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL with cloud-billing migrations 001..010 (set ARKHE_TEST_BILLING_DATABASE_URL)"]
+async fn revoked_token_persists_across_restart_and_syncs_across_replicas() {
+    let url = std::env::var("ARKHE_TEST_BILLING_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .expect("ARKHE_TEST_BILLING_DATABASE_URL or DATABASE_URL must be set");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(6)
+        .connect(url.trim())
+        .await
+        .expect("connect to PostgreSQL");
+
+    let suffix = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let tenant_id = format!("tenant-revsync-{suffix}");
+    let fixture = RevocationTestFixture::new(0x41);
+    let now = Utc::now().timestamp();
+
+    let api_keys = Arc::new(arkhe_provenance_mcp::ApiKeyStore::new());
+    let km_key = api_keys
+        .create(
+            Some(&pool),
+            &tenant_id,
+            &tenant_id,
+            &arkhe_provenance_mcp::api_keys::CreateApiKeyRequest {
+                name: "rev-sync-keys-manage".into(),
+                seat: Some(tenant_id.clone()),
+                scopes: Some(vec!["keys:manage".into(), "verify:read".into()]),
+                environment: Some("test".into()),
+                expires_in_days: Some(30),
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("create keys:manage API key");
+    let km_bearer = format!("Bearer {}", km_key.secret);
+
+    let jti = format!("jti-sync-{suffix}");
+    let nonce = format!("nonce-sync-{suffix}");
+    let jwt_bearer = fixture.sign_jwt(&tenant_id, &jti, vec!["verifier".into()], now);
+    let ct_bearer = fixture.sign_caller_token(&tenant_id, &nonce, now);
+
+    // Instance A (receives POST /v1/auth/revoke) and Instance B (listens via LISTEN/NOTIFY).
+    let rev_a = Arc::new(arkhe_platform::RevocationList::new());
+    let rev_b = Arc::new(arkhe_platform::RevocationList::new());
+    arkhe_provenance_mcp::hydrate_revocations_from_db(&pool, &rev_a)
+        .await
+        .expect("hydrate instance A");
+    arkhe_provenance_mcp::hydrate_revocations_from_db(&pool, &rev_b)
+        .await
+        .expect("hydrate instance B");
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let listener_b = arkhe_provenance_mcp::spawn_revocation_listener(
+        pool.clone(),
+        Arc::clone(&rev_b),
+        shutdown_rx,
+    );
+    // Give PgListener a brief moment to complete LISTEN before revoking on A.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let addr_a = fixture
+        .spawn_instance(
+            Some(pool.clone()),
+            Arc::clone(&rev_a),
+            Arc::clone(&api_keys),
+        )
+        .await;
+    // Instance B has pool=None on AppState to prove hot-path auth uses zero DB round-trips.
+    let addr_b = fixture
+        .spawn_instance(None, Arc::clone(&rev_b), Arc::clone(&api_keys))
+        .await;
+
+    let client = reqwest::Client::new();
+
+    // Before revocation, both JWT and CallerToken pass authentication on instance B (non-401).
+    for bearer in [&jwt_bearer, &ct_bearer] {
+        let resp = client
+            .post(format!("http://{addr_b}/v1/verify"))
+            .header("Authorization", bearer)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .expect("verify before revoke");
+        assert_ne!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "token must not be rejected before revocation"
+        );
+    }
+
+    // Revoke both OIDC JWT jti and CallerToken nonce on instance A.
+    for token_id in [&jti, &nonce] {
+        let resp = client
+            .post(format!("http://{addr_a}/v1/auth/revoke"))
+            .header("Authorization", &km_bearer)
+            .json(&serde_json::json!({
+                "token_id": token_id,
+                "expires_at": now + 600,
+            }))
+            .send()
+            .await
+            .expect("POST /v1/auth/revoke");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    }
+
+    // Instance B must reject both tokens with 401 TOKEN_REVOKED within 1 second via NOTIFY.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while (!rev_b.is_revoked_for_tenant(&tenant_id, &jti, now)
+        || !rev_b.is_revoked_for_tenant(&tenant_id, &nonce, now))
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for bearer in [&jwt_bearer, &ct_bearer] {
+        let resp = client
+            .post(format!("http://{addr_b}/v1/verify"))
+            .header("Authorization", bearer)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .expect("verify on instance B after NOTIFY");
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let body = resp.text().await.unwrap();
+        assert!(
+            body.contains("TOKEN_REVOKED"),
+            "expected TOKEN_REVOKED, got: {body}"
+        );
+    }
+
+    // Fresh restarted Instance C hydrated from PostgreSQL must reject both tokens immediately.
+    let rev_c = Arc::new(arkhe_platform::RevocationList::new());
+    let hydrated_c = arkhe_provenance_mcp::hydrate_revocations_from_db(&pool, &rev_c)
+        .await
+        .expect("hydrate fresh instance C");
+    assert!(hydrated_c >= 2);
+    let addr_c = fixture
+        .spawn_instance(None, Arc::clone(&rev_c), Arc::clone(&api_keys))
+        .await;
+    for bearer in [&jwt_bearer, &ct_bearer] {
+        let resp = client
+            .post(format!("http://{addr_c}/v1/verify"))
+            .header("Authorization", bearer)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .expect("verify on restarted instance C");
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let body = resp.text().await.unwrap();
+        assert!(
+            body.contains("TOKEN_REVOKED"),
+            "expected TOKEN_REVOKED, got: {body}"
+        );
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), listener_b).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL with cloud-billing migrations 001..010 (set ARKHE_TEST_BILLING_DATABASE_URL)"]
+async fn revocation_listener_rehydrates_after_disconnect() {
+    use std::str::FromStr;
+
+    let url = std::env::var("ARKHE_TEST_BILLING_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .expect("ARKHE_TEST_BILLING_DATABASE_URL or DATABASE_URL must be set");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(url.trim())
+        .await
+        .expect("connect to PostgreSQL");
+
+    let suffix = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let tenant_id = format!("tenant-revreconn-{suffix}");
+    let listener_app_name = format!("arkhe-rev-disc-{suffix}");
+    let listener_opts = sqlx::postgres::PgConnectOptions::from_str(url.trim())
+        .expect("parse PG URL")
+        .application_name(&listener_app_name);
+    let listener_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(listener_opts)
+        .await
+        .expect("connect listener pool");
+
+    let fixture = RevocationTestFixture::new(0x52);
+    let now = Utc::now().timestamp();
+    let api_keys = Arc::new(arkhe_provenance_mcp::ApiKeyStore::new());
+    let km_key = api_keys
+        .create(
+            Some(&pool),
+            &tenant_id,
+            &tenant_id,
+            &arkhe_provenance_mcp::api_keys::CreateApiKeyRequest {
+                name: "rev-reconn-keys-manage".into(),
+                seat: Some(tenant_id.clone()),
+                scopes: Some(vec!["keys:manage".into(), "verify:read".into()]),
+                environment: Some("test".into()),
+                expires_in_days: Some(30),
+                expires_at: None,
+            },
+        )
+        .await
+        .expect("create keys:manage API key");
+    let km_bearer = format!("Bearer {}", km_key.secret);
+
+    let rev_a = Arc::new(arkhe_platform::RevocationList::new());
+    let rev_b = Arc::new(arkhe_platform::RevocationList::new());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let listener_handle = arkhe_provenance_mcp::spawn_revocation_listener(
+        listener_pool.clone(),
+        Arc::clone(&rev_b),
+        shutdown_rx,
+    );
+
+    // Wait until the listener backend appears in pg_stat_activity.
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut listener_pids: Vec<i32> = Vec::new();
+    while tokio::time::Instant::now() < wait_deadline {
+        let rows: Vec<(i32,)> = sqlx::query_as(
+            "SELECT pid FROM pg_stat_activity \
+             WHERE application_name = $1 AND pid <> pg_backend_pid()",
+        )
+        .bind(&listener_app_name)
+        .fetch_all(&pool)
+        .await
+        .expect("query listener pid");
+        if !rows.is_empty() {
+            listener_pids = rows.into_iter().map(|(pid,)| pid).collect();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        !listener_pids.is_empty(),
+        "expected revocation PgListener backend in pg_stat_activity"
+    );
+
+    let addr_a = fixture
+        .spawn_instance(
+            Some(pool.clone()),
+            Arc::clone(&rev_a),
+            Arc::clone(&api_keys),
+        )
+        .await;
+    let addr_b = fixture
+        .spawn_instance(None, Arc::clone(&rev_b), Arc::clone(&api_keys))
+        .await;
+
+    // Force-terminate the listener's PostgreSQL backend connection to simulate a disconnect,
+    // then immediately revoke a token on peer instance A while the listener is disconnected.
+    for pid in listener_pids {
+        let _: (bool,) = sqlx::query_as("SELECT pg_terminate_backend($1)")
+            .bind(pid)
+            .fetch_one(&pool)
+            .await
+            .expect("terminate listener backend");
+    }
+
+    let jti = format!("jti-after-disc-{suffix}");
+    let jwt_bearer = fixture.sign_jwt(&tenant_id, &jti, vec!["verifier".into()], now);
+    let client = reqwest::Client::new();
+    let revoke_resp = client
+        .post(format!("http://{addr_a}/v1/auth/revoke"))
+        .header("Authorization", &km_bearer)
+        .json(&serde_json::json!({
+            "token_id": jti,
+            "expires_at": now + 600,
+        }))
+        .send()
+        .await
+        .expect("POST /v1/auth/revoke during listener disconnect");
+    assert_eq!(revoke_resp.status(), reqwest::StatusCode::OK);
+
+    // Instance B's listener must reconnect, re-hydrate from PostgreSQL, and reject the token.
+    let reconn_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !rev_b.is_revoked_for_tenant(&tenant_id, &jti, now)
+        && tokio::time::Instant::now() < reconn_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        rev_b.is_revoked_for_tenant(&tenant_id, &jti, now),
+        "reconnected listener must re-hydrate missed revocations from PostgreSQL"
+    );
+
+    let resp = client
+        .post(format!("http://{addr_b}/v1/verify"))
+        .header("Authorization", &jwt_bearer)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .expect("verify on reconnected instance B");
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("TOKEN_REVOKED"),
+        "expected TOKEN_REVOKED, got: {body}"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), listener_handle).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL with cloud-billing migrations 001..010 (set ARKHE_TEST_BILLING_DATABASE_URL)"]
+async fn operator_global_revocation_persists_across_restart() {
+    let url = std::env::var("ARKHE_TEST_BILLING_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .expect("ARKHE_TEST_BILLING_DATABASE_URL or DATABASE_URL must be set");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(url.trim())
+        .await
+        .expect("connect to PostgreSQL");
+
+    let suffix = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let op_tenant = format!("tenant-op-{suffix}");
+    let tenant_x = format!("tenant-x-{suffix}");
+    let tenant_y = format!("tenant-y-{suffix}");
+    let fixture = RevocationTestFixture::new(0x63);
+    let now = Utc::now().timestamp();
+
+    let api_keys = Arc::new(arkhe_provenance_mcp::ApiKeyStore::new());
+    let op_jwt = fixture.sign_jwt(
+        &op_tenant,
+        &format!("jti-op-caller-{suffix}"),
+        vec!["operator".into()],
+        now,
+    );
+    let global_jti = format!("jti-global-perm-{suffix}");
+    let jwt_x = fixture.sign_jwt(&tenant_x, &global_jti, vec!["verifier".into()], now);
+    let jwt_y = fixture.sign_jwt(&tenant_y, &global_jti, vec!["verifier".into()], now);
+
+    // Instance A revokes globally with permanent expiry (expires_at = 0).
+    let rev_a = Arc::new(arkhe_platform::RevocationList::new());
+    let addr_a = fixture
+        .spawn_instance(
+            Some(pool.clone()),
+            Arc::clone(&rev_a),
+            Arc::clone(&api_keys),
+        )
+        .await;
+    let client = reqwest::Client::new();
+    let revoke_resp = client
+        .post(format!("http://{addr_a}/v1/auth/revoke"))
+        .header("Authorization", &op_jwt)
+        .json(&serde_json::json!({
+            "token_id": global_jti,
+            "expires_at": 0,
+        }))
+        .send()
+        .await
+        .expect("operator global revoke");
+    assert_eq!(revoke_resp.status(), reqwest::StatusCode::OK);
+
+    // Restarted Instance C hydrates from PostgreSQL and rejects the token for ANY tenant.
+    let rev_c = Arc::new(arkhe_platform::RevocationList::new());
+    arkhe_provenance_mcp::hydrate_revocations_from_db(&pool, &rev_c)
+        .await
+        .expect("hydrate restarted instance C");
+    assert!(rev_c.is_revoked(&global_jti, now + 10_000_000));
+    // Permanent entries must survive prune_expired.
+    rev_c.prune_expired(now + 10_000_000);
+    assert!(rev_c.is_revoked(&global_jti, now + 10_000_000));
+
+    let addr_c = fixture
+        .spawn_instance(None, Arc::clone(&rev_c), Arc::clone(&api_keys))
+        .await;
+    for bearer in [&jwt_x, &jwt_y] {
+        let resp = client
+            .post(format!("http://{addr_c}/v1/verify"))
+            .header("Authorization", bearer)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .expect("verify on restarted instance C");
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let body = resp.text().await.unwrap();
+        assert!(
+            body.contains("TOKEN_REVOKED"),
+            "expected TOKEN_REVOKED, got: {body}"
+        );
+    }
+}

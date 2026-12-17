@@ -8,7 +8,10 @@ description = "Gateway federado de E-stop e relayer de heartbeat on-chain sobre 
 [dependencies]
 arkhe-federation-proto = { path = "../../integration/arkhe-federation-proto" }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
+arkhe-observability = { path = "../../probes/arkhe-observability", default-features = false }
 arkhe-safety-daemon = { path = "../arkhe-safety-daemon" }
+arkhe-safety-transport.workspace = true
+arkhe-telemetry.workspace = true
 tonic = { version = "0.12", features = ["transport", "tls"] }
 async-trait.workspace = true
 base64.workspace = true
@@ -25,7 +28,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "signal", "macros", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
-tracing-subscriber.workspace = true
 
 [dev-dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core" }

@@ -20,9 +20,12 @@ use arkhe_safety_daemon::{
     watchdog::{MockMonotonicClock, WatchdogThresholds},
 };
 use arkhe_safety_gateway::{
-    admin_socket::{send_admin_command, serve_admin_socket, AdminEndpoint, GatewayAdminCommand},
+    admin_socket::{
+        send_admin_command, serve_admin_socket, AdminEndpoint, GatewayAdminCommand,
+        DEFAULT_ADMIN_DRAIN_TIMEOUT, DEFAULT_ADMIN_READ_TIMEOUT,
+    },
     daemon_client::SafetyDaemonClient,
-    jules_bridge::{serve_jules_bridge, JulesBridge},
+    jules_bridge::{serve_jules_bridge, JulesBridge, DEFAULT_BRIDGE_DRAIN_TIMEOUT},
     jules_wire::{
         read_frame, write_frame, ContentHash, Did, RequestIdentity, SafetyClearance,
         SidecarEvalRequest, SidecarEvalResponse, Timestamp, WorkIntent, WorkIntentType,
@@ -205,13 +208,12 @@ async fn federated_gateway_enforces_nominal_estop_and_fail_closed_crash_behavior
     let uid = current_uid();
     let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
     let daemon_key = SigningKey::from_bytes(&[0x61u8; 32]);
-    let (daemon_journal, _daemon_writer) =
-        arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
-            dir.join("daemon-audit.ndjson"),
-            daemon_key.clone(),
-            arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
-        )
-        .unwrap();
+    let (daemon_journal, _daemon_writer) = arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+        dir.join("daemon-audit.ndjson"),
+        daemon_key.clone(),
+        arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .unwrap();
     let engine = Arc::new(
         SafetyPlaneEngine::new(
             SafetyPlaneConfig {
@@ -250,12 +252,26 @@ async fn federated_gateway_enforces_nominal_estop_and_fail_closed_crash_behavior
         "gateway-1",
         ContentHash::hash(b"gateway-model"),
     ));
-    let gateway_handle = serve_jules_bridge(&gateway_sock, bridge).await.unwrap();
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let gateway_handle = serve_jules_bridge(
+        &gateway_sock,
+        bridge,
+        shutdown_rx.clone(),
+        DEFAULT_BRIDGE_DRAIN_TIMEOUT,
+    )
+    .await
+    .unwrap();
 
     let admin_ep = Arc::new(AdminEndpoint::new(daemon_client.clone(), vec![uid]));
-    let admin_handle = serve_admin_socket(&admin_sock, admin_ep.clone())
-        .await
-        .unwrap();
+    let admin_handle = serve_admin_socket(
+        &admin_sock,
+        admin_ep.clone(),
+        shutdown_rx,
+        DEFAULT_ADMIN_READ_TIMEOUT,
+        DEFAULT_ADMIN_DRAIN_TIMEOUT,
+    )
+    .await
+    .unwrap();
 
     // 1. Nominal: daemon nominal + sidecar aprova -> Cleared.
     let req = sample_jules_request("fix bug in parser");
@@ -355,13 +371,12 @@ async fn relayer_syncs_heartbeat_and_triggers_global_estop_on_ttl_expiry() {
     let clock = Arc::new(MockMonotonicClock::new(10_000_000_000));
     let daemon_key = SigningKey::from_bytes(&[0x62u8; 32]);
     let daemon_vk = daemon_key.verifying_key();
-    let (daemon_journal, _daemon_writer) =
-        arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
-            dir.join("daemon-relayer-audit.ndjson"),
-            daemon_key.clone(),
-            arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
-        )
-        .unwrap();
+    let (daemon_journal, _daemon_writer) = arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+        dir.join("daemon-relayer-audit.ndjson"),
+        daemon_key.clone(),
+        arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .unwrap();
     let engine = Arc::new(
         SafetyPlaneEngine::new(
             SafetyPlaneConfig {
@@ -399,9 +414,25 @@ async fn relayer_syncs_heartbeat_and_triggers_global_estop_on_ttl_expiry() {
         "gateway-relayer",
         ContentHash::hash(b"gateway-model"),
     ));
-    let gateway_handle = serve_jules_bridge(&gateway_sock, bridge).await.unwrap();
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let gateway_handle = serve_jules_bridge(
+        &gateway_sock,
+        bridge,
+        shutdown_rx.clone(),
+        DEFAULT_BRIDGE_DRAIN_TIMEOUT,
+    )
+    .await
+    .unwrap();
     let admin_ep = Arc::new(AdminEndpoint::new(daemon_client.clone(), vec![uid]));
-    let admin_handle = serve_admin_socket(&admin_sock, admin_ep).await.unwrap();
+    let admin_handle = serve_admin_socket(
+        &admin_sock,
+        admin_ep,
+        shutdown_rx,
+        DEFAULT_ADMIN_READ_TIMEOUT,
+        DEFAULT_ADMIN_DRAIN_TIMEOUT,
+    )
+    .await
+    .unwrap();
 
     let supervisor = Arc::new(MockXClockSupervisor {
         state: Mutex::new(Ok(HeartbeatStateResponse {
@@ -759,5 +790,148 @@ async fn coherence_drop_triggers_network_quarantine_across_peers() {
     peer1_handle.abort();
     peer2_handle.abort();
     daemon_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gateway_rejects_startup_without_signing_key() {
+    let dir = unique_dir("missing-key");
+    let bin = env!("CARGO_BIN_EXE_arkhe-safety-gateway");
+    let output = std::process::Command::new(bin)
+        .env_remove("ARKHE_SAFETY_GATEWAY_SIGNING_KEY_HEX")
+        .env_remove("ARKHE_SAFETY_GATEWAY_SIGNING_KEY_FILE")
+        .arg("--daemon-socket")
+        .arg(dir.join("daemon.sock"))
+        .arg("--gateway-socket")
+        .arg(dir.join("gateway.sock"))
+        .arg("--sidecar-socket")
+        .arg(dir.join("sidecar.sock"))
+        .arg("--admin-socket")
+        .arg(dir.join("admin.sock"))
+        .output()
+        .expect("run arkhe-safety-gateway without signing key");
+    assert!(
+        !output.status.success(),
+        "arkhe-safety-gateway must fail closed when no Ed25519 signing key is configured"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn gateway_drains_inflight_estop_and_times_out_stalled_admin_peer() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let dir = unique_dir("drain-timeout");
+    let mock_daemon_sock = dir.join("slow-daemon.sock");
+    let admin_sock = dir.join("admin.sock");
+    let uid = current_uid();
+
+    // Mock daemon that signals when it receives a TriggerEStop request and delays its reply.
+    let inflight_started = Arc::new(tokio::sync::Notify::new());
+    let inflight_started_bg = Arc::clone(&inflight_started);
+    let release_reply = Arc::new(tokio::sync::Notify::new());
+    let release_reply_bg = Arc::clone(&release_reply);
+    let mock_listener = UnixListener::bind(&mock_daemon_sock).unwrap();
+    let mock_daemon_handle = tokio::spawn(async move {
+        if let Ok((stream, _)) = mock_listener.accept().await {
+            let (reader, mut writer) = stream.into_split();
+            let mut line = String::new();
+            let mut br = BufReader::new(reader);
+            let _ = br.read_line(&mut line).await;
+            inflight_started_bg.notify_one();
+            release_reply_bg.notified().await;
+            let reply = arkhe_safety_daemon::ipc::SafetyIpcResponse {
+                ok: true,
+                allowed: true,
+                code: "OK_ESTOP_TRIGGERED".into(),
+                safety_state: EStopState::ActiveStop,
+                watchdog_level: arkhe_safety_daemon::watchdog::WatchdogLevel::ActiveStopEscalated,
+                watchdog_stage: Some("Stage1ActiveStop".into()),
+                hardware_estop_active: true,
+                sto_latched: true,
+                quick_stop_latched: false,
+                audit_healthy: true,
+                clamps_active: true,
+                onchain_heartbeat_fresh: true,
+                onchain_heartbeat_ttl_remaining_ms: None,
+                pinned_cpu: None,
+                peer_uid: None,
+                audit_events: 1,
+                external_heartbeat_fresh: false,
+                external_heartbeat_ttl_remaining_secs: None,
+                command_evaluation: None,
+                active_stop_telemetry: None,
+                capability_decision: None,
+                receipt: None,
+                error: None,
+            };
+            let mut bytes = serde_json::to_vec(&reply).unwrap();
+            bytes.push(b'\n');
+            let _ = writer.write_all(&bytes).await;
+            let _ = writer.flush().await;
+        }
+    });
+
+    let daemon_client = SafetyDaemonClient::new(&mock_daemon_sock, Duration::from_secs(3));
+    let admin_ep = Arc::new(AdminEndpoint::new(daemon_client, vec![uid]));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let admin_handle = serve_admin_socket(
+        &admin_sock,
+        admin_ep,
+        shutdown_rx,
+        Duration::from_millis(120),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+
+    // 1. Stalled admin peer sends nothing -> server closes connection after read_timeout.
+    let mut stalled_peer = UnixStream::connect(&admin_sock).await.unwrap();
+    let mut buf = [0u8; 16];
+    let read_res = tokio::time::timeout(Duration::from_secs(1), stalled_peer.read(&mut buf))
+        .await
+        .expect("stalled admin peer must be closed on read timeout, not hang forever")
+        .expect("read from stalled peer");
+    assert_eq!(
+        read_res, 0,
+        "stalled admin peer must observe EOF when read timeout expires"
+    );
+
+    // 2. Start an in-flight TriggerEStop, trigger shutdown while it is in progress, then release
+    //    the mock daemon reply -> request completes and server drains cleanly without abort().
+    let admin_sock_req = admin_sock.clone();
+    let estop_task = tokio::spawn(async move {
+        send_admin_command(
+            &admin_sock_req,
+            &GatewayAdminCommand::TriggerEStop {
+                reason: "drain_test_estop".into(),
+            },
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), inflight_started.notified())
+        .await
+        .expect("TriggerEStop request should reach mock daemon");
+
+    // Signal graceful shutdown while TriggerEStop is still in-flight.
+    let _ = shutdown_tx.send(true);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    release_reply.notify_one();
+
+    let estop_resp = tokio::time::timeout(Duration::from_secs(2), estop_task)
+        .await
+        .expect("in-flight TriggerEStop must complete during drain")
+        .expect("estop task join")
+        .expect("TriggerEStop must return valid response during graceful drain");
+    assert!(estop_resp.estop_active);
+    assert_eq!(estop_resp.code, "OK_ESTOP_TRIGGERED");
+
+    tokio::time::timeout(Duration::from_secs(2), admin_handle)
+        .await
+        .expect("serve_admin_socket must exit cleanly after draining")
+        .expect("admin_handle join");
+
+    let _ = mock_daemon_handle.await;
     let _ = std::fs::remove_dir_all(&dir);
 }

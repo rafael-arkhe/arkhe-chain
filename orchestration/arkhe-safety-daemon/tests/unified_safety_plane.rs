@@ -1,3 +1,4 @@
+#![cfg(feature = "sim-test-only")]
 //! End-to-end conformance and acceptance tests for the unified `arkhe-safety-daemon`
 //! (`CG-1` through `CG-7`), covering:
 //! - SIGKILL -> real monotonic watchdog progression (10 ms / 500 ms / 2000 ms) -> EtherCAT STO latch

@@ -436,21 +436,28 @@ impl EvidentialDaemonEngine {
     }
 }
 
+pub const DEFAULT_IPC_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub const DEFAULT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Inicia o servidor de socket Unix restrito (`0o600`) com autenticação `SO_PEERCRED`.
 pub async fn serve_unix_socket(
     socket_path: &Path,
     engine: Arc<EvidentialDaemonEngine>,
     mut shutdown_rx: watch::Receiver<bool>,
+    read_timeout: std::time::Duration,
+    drain_timeout: std::time::Duration,
 ) -> Result<tokio::task::JoinHandle<()>, EvidentialError> {
     let listener = bind_restricted_unix_listener(socket_path)
         .map_err(|e| EvidentialError::Io(e.to_string()))?;
     let sock_cleanup = socket_path.to_path_buf();
 
     let handle = tokio::spawn(async move {
+        let mut tasks = tokio::task::JoinSet::new();
         loop {
+            while tasks.try_join_next().is_some() {}
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
@@ -458,8 +465,9 @@ pub async fn serve_unix_socket(
                     match accepted {
                         Ok((stream, _)) => {
                             let eng = Arc::clone(&engine);
-                            tokio::spawn(async move {
-                                handle_connection(stream, eng).await;
+                            let conn_shutdown = shutdown_rx.clone();
+                            tasks.spawn(async move {
+                                handle_connection(stream, eng, read_timeout, conn_shutdown).await;
                             });
                         }
                         Err(e) => {
@@ -469,13 +477,25 @@ pub async fn serve_unix_socket(
                 }
             }
         }
+        drop(listener);
+        let _ = tokio::time::timeout(drain_timeout, async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
         let _ = std::fs::remove_file(&sock_cleanup);
     });
 
     Ok(handle)
 }
 
-async fn handle_connection(stream: UnixStream, engine: Arc<EvidentialDaemonEngine>) {
+async fn handle_connection(
+    stream: UnixStream,
+    engine: Arc<EvidentialDaemonEngine>,
+    read_timeout: std::time::Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
     let peer_creds = match read_peer_credentials(&stream) {
         Ok(c) => EvidentialPeerCredentials {
             uid: c.uid,
@@ -505,7 +525,23 @@ async fn handle_connection(stream: UnixStream, engine: Arc<EvidentialDaemonEngin
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
 
-    while let Ok(Some(line)) = lines.next_line().await {
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let next_line = tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = tokio::time::timeout(read_timeout, lines.next_line()) => res,
+        };
+        let line = match next_line {
+            Ok(Ok(Some(line))) => line,
+            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
+        };
         if line.trim().is_empty() {
             continue;
         }

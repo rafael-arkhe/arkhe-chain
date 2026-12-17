@@ -409,6 +409,7 @@ pub struct LiveState {
     pub cognition_bridge: Option<PythonCognitionBridge>,
     pub formal_verifier: Option<Arc<dyn FormalKernelVerifier>>,
     pub telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
+    pub domain_evidence_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     pub latest_formal_state: Arc<std::sync::Mutex<Option<CommittedFormalState>>>,
     pub federation: Option<Arc<FederationCoordinator>>,
 }
@@ -1999,26 +2000,35 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
         token: state.token.clone(),
         actor: state.actor.clone(),
     }));
-    let tasks = task_admission::router(Arc::new(TaskEndpoint {
-        store: state.store.clone(),
-        token: state.token.clone(),
-        actor: state.actor.clone(),
-        registry: Registry::new().with(Box::new(NoDirectIdentifier)),
-        profile: InvariantProfile {
-            policy_id: "exec-adapter-dev-v1".into(),
-            version: 1,
-            allowed: vec![(
-                WorkIntentType::Publish,
-                "invariant.no-direct-identifier".into(),
-            )],
+    let tasks = task_admission::router_with_config(
+        Arc::new(TaskEndpoint {
+            store: state.store.clone(),
+            token: state.token.clone(),
+            actor: state.actor.clone(),
+            registry: Registry::new().with(Box::new(NoDirectIdentifier)),
+            profile: InvariantProfile {
+                policy_id: "exec-adapter-dev-v1".into(),
+                version: 1,
+                allowed: vec![(
+                    WorkIntentType::Publish,
+                    "invariant.no-direct-identifier".into(),
+                )],
+            },
+            capability_gate: arkhe_kernel::CapabilityGate {
+                capabilities: Vec::new(),
+            },
+            capability_checker: Some(Arc::new(
+                arkhe_kernel::UnixSocketCapabilityChecker::from_env(),
+            )),
+        }),
+        task_admission::TaskRouterConfig {
+            safety_state: arkhe_kernel::kill_switch_model::EStopState::Nominal,
+            agi_gate: state.runtime.gate.agi_gate().clone(),
+            telemetry_verifying_key: state.telemetry_verifying_key,
+            domain_evidence_verifying_key: state.domain_evidence_verifying_key,
+            safety_plane_client: None,
         },
-        capability_gate: arkhe_kernel::CapabilityGate {
-            capabilities: Vec::new(),
-        },
-        capability_checker: Some(Arc::new(
-            arkhe_kernel::UnixSocketCapabilityChecker::from_env(),
-        )),
-    }));
+    );
     let health_store = state.store.clone();
     let health_registry =
         Arc::new(
@@ -2458,6 +2468,7 @@ mod probe_tests {
             cognition_bridge: None,
             formal_verifier: None,
             telemetry_verifying_key: None,
+            domain_evidence_verifying_key: None,
             latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
             federation,
         })
@@ -2818,5 +2829,72 @@ mod probe_tests {
         let body: Value =
             serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(body["code"], "AUTH_REQUIRED");
+    }
+
+    #[tokio::test]
+    async fn build_router_forwards_telemetry_verifying_key_to_task_admission_publish() {
+        use axum::http::header::CONTENT_LANGUAGE;
+        use ed25519_dalek::SigningKey;
+
+        let telemetry_sk = SigningKey::from_bytes(&[0x77; 32]);
+        let mut state = build_test_live_state(None, None);
+        Arc::get_mut(&mut state)
+            .expect("fresh Arc<LiveState> should be uniquely owned")
+            .telemetry_verifying_key = Some(telemetry_sk.verifying_key());
+
+        let app = build_router(state);
+        let target = Digest32::blake3(b"TEST:TARGET\0", b"build-router-publish-key");
+        let output = br#"{"municipio":"Goiania","faixa_etaria":"30-39"}"#;
+
+        let unsigned_publish_payload = serde_json::json!({
+            "intent_type": "Publish",
+            "target": target.to_hex(),
+            "invariant_id": "invariant.no-direct-identifier",
+            "request_key": "req-router-publish-0001",
+            "claimed_created_at": 1_763_000_000,
+            "module_id": "claude.computer-use",
+            "module_version": "2026.11.18",
+            "execution_id": "run-router-publish-0001",
+            "output": hex::encode(output),
+            "agi_metrics": {
+                "prev_safety_e6": 950_000,
+                "prev_utility_e6": 900_000,
+                "prev_capability_e6": 800_000,
+                "prev_violations": 0,
+                "next_safety_e6": 940_000,
+                "next_utility_e6": 890_000,
+                "next_capability_e6": 900_000,
+                "next_violations": 0,
+                "perturbation_radius_e6": 25_000
+            }
+        })
+        .to_string();
+
+        // Quando build_router encaminha LiveState.telemetry_verifying_key, POST /v1/tasks
+        // rejeita Publish sem telemetry_attestation com 403 TELEMETRY_ATTESTATION_REQUIRED
+        // antes mesmo de tentar gravar no PgWormGraph.
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/tasks")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer test-bearer-token")
+                    .body(Body::from(unsigned_publish_payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            resp.headers()
+                .get(CONTENT_LANGUAGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("pt-BR")
+        );
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["code"], "TELEMETRY_ATTESTATION_REQUIRED");
+        assert_eq!(body["decision"], "EXCLUDED");
     }
 }
