@@ -1,9 +1,13 @@
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
 import { CaseHero } from '../components/case-hero';
+import { IntervalAlignmentView } from '../components/interval-alignment-view';
+import { MelodicContourD3 } from '../components/melodic-contour-d3';
 import { PipelineStepper } from '../components/pipeline-stepper';
 import { ReportExportView } from '../components/report-export-view';
+import { ScriptViewerModal } from '../components/script-viewer-modal';
 import { provideMelodicLabIcons } from '../icons/melodic-lab-icons';
+import { NativeDialogRef } from '../shared/accessible-dialog';
 import { PipelineService } from './pipeline.service';
 
 describe('Clean custom session isolation across PipelineService and workbench views', () => {
@@ -180,5 +184,97 @@ describe('Clean custom session isolation across PipelineService and workbench vi
     expect(reportText).not.toContain('_1978.wav');
     expect(reportText).toContain('--audio-a "data/demo_vocal_a.wav"');
     expect(reportText).toContain('--audio-b "data/riff_b.wav"');
+  });
+
+  it('hides preset motif commentary and renders custom titles without HTML entities in alignment, contour, and script modal views', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response('def extract_skyline():\n    return []\n', {
+        status: 200,
+        headers: { 'Content-Type': 'text/plain' },
+      }),
+    );
+
+    await TestBed.configureTestingModule({
+      imports: [IntervalAlignmentView, MelodicContourD3, ScriptViewerModal],
+      providers: [
+        provideMelodicLabIcons(),
+        { provide: NativeDialogRef, useValue: { close: vi.fn() } },
+      ],
+    }).compileComponents();
+
+    const pipeline = TestBed.inject(PipelineService);
+    pipeline.applyCustomTargets(
+      pipeline.createCustomTarget({
+        id: 'A',
+        title: 'Demo Vocal A',
+        artist: 'Compositor A',
+        notes: [
+          { pitch: 60, pitchName: 'C4', onset: 0, duration: 0.5 },
+          { pitch: 62, pitchName: 'D4', onset: 0.5, duration: 0.5 },
+          { pitch: 67, pitchName: 'G4', onset: 1.0, duration: 0.5 },
+          { pitch: 64, pitchName: 'E4', onset: 1.5, duration: 0.5 },
+          { pitch: 66, pitchName: 'F#4', onset: 2.0, duration: 0.5 },
+        ],
+        inputMode: 'manual',
+      }),
+      pipeline.createCustomTarget({
+        id: 'B',
+        title: 'Riff B',
+        artist: 'Compositor B',
+        notes: [
+          { pitch: 60, pitchName: 'C4', onset: 0, duration: 0.5 },
+          { pitch: 62, pitchName: 'D4', onset: 0.5, duration: 0.5 },
+          { pitch: 59, pitchName: 'B3', onset: 1.5, duration: 0.5 },
+          { pitch: 61, pitchName: 'C#4', onset: 2.0, duration: 0.5 },
+        ],
+        inputMode: 'manual',
+      }),
+    );
+
+    // Confirm the fixture actually produces at least one alignment gap
+    expect(
+      pipeline.similarityResult().alignmentSteps.some((s) => s.valA === null || s.valB === null),
+    ).toBe(true);
+
+    // 1. IntervalAlignmentView: omits blank key example and renders Unicode — on gap cards
+    const alignmentFixture = TestBed.createComponent(IntervalAlignmentView);
+    alignmentFixture.detectChanges();
+    const alignmentText = (alignmentFixture.nativeElement as HTMLElement).textContent ?? '';
+    expect(alignmentText).not.toContain('(ex.:');
+    expect(alignmentText).toContain('—');
+    expect(alignmentText).not.toContain('&mdash;');
+
+    // 2. MelodicContourD3: omits null years, renders Unicode — in tooltips, hides preset commentary
+    const contourFixture = TestBed.createComponent(MelodicContourD3);
+    contourFixture.detectChanges();
+    const contourEl = contourFixture.nativeElement as HTMLElement;
+    const contourText = contourEl.textContent ?? '';
+    expect(contourText).toContain('(Compositor A)');
+    expect(contourText).toContain('(Compositor B)');
+    expect(contourText).not.toContain(', )');
+    expect(contourText).not.toContain('Descida Inicial do Gancho');
+    expect(contourText).not.toContain('Jorge Ben');
+    expect(contourText).not.toContain('Rod Stewart');
+    expect(contourText).not.toContain('Motivo A');
+    expect(contourText).not.toContain('Decisão Conformal');
+
+    contourFixture.componentInstance.hoveredData.set({ beat: 1.0, pitchA: 67, pitchB: null });
+    contourFixture.detectChanges();
+    const tooltipTextBNull = contourEl.textContent ?? '';
+    expect(tooltipTextBNull).toContain('—');
+    expect(tooltipTextBNull).not.toContain('&mdash;');
+
+    contourFixture.componentInstance.hoveredData.set({ beat: 1.0, pitchA: null, pitchB: 61 });
+    contourFixture.detectChanges();
+    const tooltipTextANull = contourEl.textContent ?? '';
+    expect(tooltipTextANull).toContain('—');
+    expect(tooltipTextANull).not.toContain('&mdash;');
+
+    // 3. ScriptViewerModal: shows custom pair title instead of stale preset name
+    const scriptFixture = TestBed.createComponent(ScriptViewerModal);
+    scriptFixture.detectChanges();
+    const scriptText = (scriptFixture.nativeElement as HTMLElement).textContent ?? '';
+    expect(scriptText).toContain('Caso Ativo: Demo Vocal A × Riff B');
+    expect(scriptText).not.toContain('Jorge Ben × Rod Stewart');
   });
 });
