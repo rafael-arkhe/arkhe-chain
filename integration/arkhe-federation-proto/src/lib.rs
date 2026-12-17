@@ -724,10 +724,7 @@ pub fn canonical_correlated_audit_digest(msg: &CorrelatedAuditRecord) -> [u8; 32
 }
 
 /// Assina um [`CorrelatedAuditRecord`] com Ed25519 sobre o digest canônico BLAKE3.
-pub fn sign_correlated_audit_record(
-    msg: &mut CorrelatedAuditRecord,
-    key: &SigningKey,
-) -> [u8; 32] {
+pub fn sign_correlated_audit_record(msg: &mut CorrelatedAuditRecord, key: &SigningKey) -> [u8; 32] {
     let digest = canonical_correlated_audit_digest(msg);
     let preimage = signing_preimage(DOMAIN_CORRELATED_AUDIT, &digest);
     let sig = key.sign(&preimage);
@@ -972,6 +969,11 @@ mod tests {
             canonical_digest: vec![],
             signer_public_key: vec![],
             signature: vec![],
+            goal_drift_e6: Some(10_000),
+            preference_consistency_e6: Some(920_000),
+            meta_train_loss_e6: Some(100_000),
+            meta_eval_loss_e6: Some(140_000),
+            causal_intervention_error_e6: Some(10_000),
             ..Default::default()
         };
         let d_prop = sign_proposal(&mut proposal, &k2);
@@ -1108,7 +1110,10 @@ mod tests {
             signature: vec![],
         };
         let d_att = sign_attestation(&mut att, &k_hub);
-        assert_eq!(verify_attestation(&att, &k_hub.verifying_key()).unwrap(), d_att);
+        assert_eq!(
+            verify_attestation(&att, &k_hub.verifying_key()).unwrap(),
+            d_att
+        );
         assert!(matches!(
             verify_attestation(&att, &k_other.verifying_key()),
             Err(ContractError::UntrustedSigner { .. })
@@ -1129,7 +1134,10 @@ mod tests {
             signature: vec![],
         };
         let d_rep = sign_coherence_report(&mut report, &k_hub);
-        assert_eq!(verify_coherence_report(&report, &k_hub.verifying_key()).unwrap(), d_rep);
+        assert_eq!(
+            verify_coherence_report(&report, &k_hub.verifying_key()).unwrap(),
+            d_rep
+        );
 
         let mut order = NetworkQuarantineOrder {
             protocol_version: PROTOCOL_VERSION.into(),
@@ -1147,9 +1155,11 @@ mod tests {
             signature: vec![],
         };
         let d_ord = sign_quarantine_order(&mut order, &k_hub);
-        let (verified_ord, signer) =
-            verify_quarantine_order_any_trusted(&order, &[k_other.verifying_key(), k_hub.verifying_key()])
-                .unwrap();
+        let (verified_ord, signer) = verify_quarantine_order_any_trusted(
+            &order,
+            &[k_other.verifying_key(), k_hub.verifying_key()],
+        )
+        .unwrap();
         assert_eq!(verified_ord, d_ord);
         assert_eq!(signer, k_hub.verifying_key());
 

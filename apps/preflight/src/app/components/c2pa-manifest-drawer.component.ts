@@ -10,7 +10,7 @@ import {
 } from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
 import {C2PAAssertion} from '../models/arkhe.types';
-import {C2paProvenanceStore} from '../services/c2pa-provenance.store';
+import {C2paInspectionStore} from '../services/c2pa-inspection.store';
 
 let nextDrawerTitleId = 0;
 
@@ -95,7 +95,7 @@ let nextDrawerTitleId = 0;
 
         <!-- Drawer Scrollable Content -->
         <div class="p-5 flex-1 overflow-y-auto space-y-4">
-          @if (store.activeInspectorState() === 'inspecting') {
+          @if (store.activeInspectState() === 'inspecting') {
             <div
               data-testid="c2pa-drawer-inspecting"
               class="rounded-xl bg-slate-900/70 border border-cyan-500/30 p-4 flex items-center gap-3 text-xs text-cyan-200">
@@ -283,11 +283,11 @@ export class C2paManifestDrawerComponent implements OnDestroy {
   private readonly platformId = inject(PLATFORM_ID);
   private readonly previouslyFocusedElement: HTMLElement | null;
 
-  readonly store = inject(C2paProvenanceStore);
+  readonly store = inject(C2paInspectionStore);
   readonly titleId = `c2pa-manifest-drawer-title-${++nextDrawerTitleId}`;
 
-  readonly status = this.store.activeInspectorStatus;
-  readonly manifest = this.store.activeInspectorManifest;
+  readonly status = this.store.activeVerifiedStatus;
+  readonly manifest = this.store.activeManifestDetail;
 
   readonly isCryptographicallyTrusted = computed(() => {
     const st = this.status();
