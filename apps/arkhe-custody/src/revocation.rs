@@ -7,8 +7,9 @@
 
 use crate::CustodyError;
 use arkhe_verify_core::rfc3161::{
-    embed_crls_in_cms_token, extract_cms_certificates_der, extract_crl_distribution_points,
-    extract_rfc3161_cms_tst_info,
+    build_ocsp_request_der, embed_crls_in_cms_token, extract_cms_certificates_der,
+    extract_crl_distribution_points, extract_ocsp_urls, extract_rfc3161_cms_tst_info,
+    find_issuer_cert_der,
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -126,15 +127,49 @@ impl RevocationFetcher for HttpRevocationFetcher {
         all_candidates.extend(self.trust_anchors_der.iter().cloned());
 
         let mut cdp_urls = BTreeSet::new();
+        let mut ocsp_requests = BTreeSet::new();
         for cert_der in &certs {
             for url in extract_crl_distribution_points(cert_der) {
                 if url.starts_with("http://") || url.starts_with("https://") {
                     cdp_urls.insert(url);
                 }
             }
+            let cert_ocsp_urls: Vec<String> = extract_ocsp_urls(cert_der)
+                .into_iter()
+                .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+                .collect();
+            if !cert_ocsp_urls.is_empty() {
+                let issuer_der =
+                    find_issuer_cert_der(cert_der, &all_candidates).ok_or_else(|| {
+                        CustodyError::Revocation(
+                            "missing issuer certificate for TSA certificate with AIA OCSP URL"
+                                .into(),
+                        )
+                    })?;
+                let ocsp_req_der = build_ocsp_request_der(cert_der, issuer_der).map_err(|e| {
+                    CustodyError::Revocation(format!("failed to build OCSPRequest DER: {e}"))
+                })?;
+                for url in cert_ocsp_urls {
+                    ocsp_requests.insert((url, ocsp_req_der.clone()));
+                }
+            }
+        }
+
+        enum RevocationFetchItem {
+            Crl {
+                idx: usize,
+                der_b64: String,
+                url: String,
+            },
+            Ocsp {
+                idx: usize,
+                der_b64: String,
+                url: String,
+            },
         }
 
         let ordered_urls: Vec<String> = cdp_urls.into_iter().collect();
+        let ordered_ocsp_requests: Vec<(String, Vec<u8>)> = ocsp_requests.into_iter().collect();
         let semaphore = Arc::new(Semaphore::new(self.max_concurrency.max(1)));
         let mut join_set = JoinSet::new();
 
@@ -143,7 +178,7 @@ impl RevocationFetcher for HttpRevocationFetcher {
             let sem = Arc::clone(&semaphore);
             join_set.spawn(async move {
                 let _permit = sem.acquire_owned().await.map_err(|_| {
-                    CustodyError::Revocation("CRL fetch concurrency semaphore closed".into())
+                    CustodyError::Revocation("revocation fetch concurrency semaphore closed".into())
                 })?;
                 let resp =
                     client.get(&url).send().await.map_err(|e| {
@@ -159,15 +194,62 @@ impl RevocationFetcher for HttpRevocationFetcher {
                     CustodyError::Revocation(format!("CRL body read {url} failed: {e}"))
                 })?;
                 let der = normalize_crl_der(&bytes)?;
-                Ok::<_, CustodyError>((idx, STANDARD.encode(&der), url))
+                Ok::<_, CustodyError>(RevocationFetchItem::Crl {
+                    idx,
+                    der_b64: STANDARD.encode(&der),
+                    url,
+                })
             });
         }
 
-        let mut ordered_results: Vec<Option<(String, String)>> = vec![None; ordered_urls.len()];
+        for (idx, (url, req_der)) in ordered_ocsp_requests.iter().cloned().enumerate() {
+            let client = self.client.clone();
+            let sem = Arc::clone(&semaphore);
+            join_set.spawn(async move {
+                let _permit = sem.acquire_owned().await.map_err(|_| {
+                    CustodyError::Revocation("revocation fetch concurrency semaphore closed".into())
+                })?;
+                let resp = client
+                    .post(&url)
+                    .header(reqwest::header::CONTENT_TYPE, "application/ocsp-request")
+                    .body(req_der)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        CustodyError::Revocation(format!("OCSP POST {url} failed: {e}"))
+                    })?;
+                if !resp.status().is_success() {
+                    return Err(CustodyError::Revocation(format!(
+                        "OCSP POST {url} returned HTTP {}",
+                        resp.status()
+                    )));
+                }
+                let bytes = resp.bytes().await.map_err(|e| {
+                    CustodyError::Revocation(format!("OCSP body read {url} failed: {e}"))
+                })?;
+                if bytes.first() != Some(&0x30) {
+                    return Err(CustodyError::Revocation(format!(
+                        "OCSP POST {url} returned non-DER response body"
+                    )));
+                }
+                Ok::<_, CustodyError>(RevocationFetchItem::Ocsp {
+                    idx,
+                    der_b64: STANDARD.encode(&bytes),
+                    url,
+                })
+            });
+        }
+
+        let mut ordered_crl_results: Vec<Option<(String, String)>> = vec![None; ordered_urls.len()];
+        let mut ordered_ocsp_results: Vec<Option<(String, String)>> =
+            vec![None; ordered_ocsp_requests.len()];
         while let Some(joined) = join_set.join_next().await {
             match joined {
-                Ok(Ok((idx, crl_b64, url))) => {
-                    ordered_results[idx] = Some((crl_b64, url));
+                Ok(Ok(RevocationFetchItem::Crl { idx, der_b64, url })) => {
+                    ordered_crl_results[idx] = Some((der_b64, url));
+                }
+                Ok(Ok(RevocationFetchItem::Ocsp { idx, der_b64, url })) => {
+                    ordered_ocsp_results[idx] = Some((der_b64, url));
                 }
                 Ok(Err(err)) => {
                     join_set.abort_all();
@@ -176,28 +258,35 @@ impl RevocationFetcher for HttpRevocationFetcher {
                 Err(join_err) => {
                     join_set.abort_all();
                     return Err(CustodyError::Revocation(format!(
-                        "CRL fetch task failed: {join_err}"
+                        "revocation fetch task failed: {join_err}"
                     )));
                 }
             }
         }
 
         let mut crls_der_b64 = Vec::with_capacity(ordered_urls.len());
-        let mut source_urls = Vec::with_capacity(ordered_urls.len());
-        for item in ordered_results.into_iter().flatten() {
-            crls_der_b64.push(item.0);
-            source_urls.push(item.1);
+        let mut ocsp_responses_der_b64 = Vec::with_capacity(ordered_ocsp_requests.len());
+        let mut source_url_set = BTreeSet::new();
+        for (crl_b64, url) in ordered_crl_results.into_iter().flatten() {
+            crls_der_b64.push(crl_b64);
+            source_url_set.insert(url);
         }
+        for (ocsp_b64, url) in ordered_ocsp_results.into_iter().flatten() {
+            ocsp_responses_der_b64.push(ocsp_b64);
+            source_url_set.insert(url);
+        }
+        let source_urls: Vec<String> = source_url_set.into_iter().collect();
 
-        if self.require_collateral && crls_der_b64.is_empty() {
+        if self.require_collateral && crls_der_b64.is_empty() && ocsp_responses_der_b64.is_empty() {
             return Err(CustodyError::Revocation(
-                "no valid DER CRL captured from TSA certificate CDP URLs".into(),
+                "no valid DER CRL or OCSP response captured from TSA certificate CDP/AIA URLs"
+                    .into(),
             ));
         }
 
         Ok(RevocationCollateral {
             crls_der_b64,
-            ocsp_responses_der_b64: Vec::new(),
+            ocsp_responses_der_b64,
             captured_at_unix: chrono::Utc::now().timestamp(),
             source_urls,
         })
@@ -261,13 +350,16 @@ pub fn embed_revocation_collateral_into_token(
 mod tests {
     use super::*;
     use arkhe_verify_core::rfc3161::{
-        build_p256_crl_der, build_p256_tsa_chain_with_cdp_from_seeds,
-        build_rfc3161_cms_token_from_seed,
+        build_p256_crl_der, build_p256_ocsp_response_der,
+        build_p256_tsa_chain_with_cdp_and_ocsp_from_seeds,
+        build_p256_tsa_chain_with_cdp_from_seeds, build_rfc3161_cms_token_from_seed,
+        verify_cms_ocsp_responses_offline, OcspTestCertStatus,
     };
+    use axum::body::Bytes;
     use axum::extract::Path;
-    use axum::http::{header, StatusCode};
+    use axum::http::{header, HeaderMap, StatusCode};
     use axum::response::IntoResponse;
-    use axum::routing::get;
+    use axum::routing::{get, post};
     use axum::Router;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -492,6 +584,211 @@ mod tests {
             .fetch_for_cms_token(&token_der)
             .await
             .expect_err("single failed CDP download must fail closed");
+        assert!(
+            matches!(err, CustodyError::Revocation(_)),
+            "expected CustodyError::Revocation, got: {err:?}"
+        );
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn fetches_ocsp_only_chain_collateral_and_verifies_offline() {
+        let root_seed = [0x71u8; 32];
+        let leaf_seed = [0x72u8; 32];
+        let not_before = 1_760_000_000u64;
+        let not_after = 1_800_000_000u64;
+        let gen_time = 1_770_000_000u64;
+
+        let ocsp_resp_holder: Arc<std::sync::Mutex<Vec<u8>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ocsp_resp_srv = Arc::clone(&ocsp_resp_holder);
+        let router = Router::new().route(
+            "/ocsp",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let holder = Arc::clone(&ocsp_resp_srv);
+                async move {
+                    assert_eq!(
+                        headers
+                            .get(header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok()),
+                        Some("application/ocsp-request")
+                    );
+                    assert_eq!(body.first(), Some(&0x30));
+                    let resp_bytes = holder.lock().unwrap().clone();
+                    (
+                        [(header::CONTENT_TYPE, "application/ocsp-response")],
+                        resp_bytes,
+                    )
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ocsp_url = format!("http://127.0.0.1:{}/ocsp", addr.port());
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let (root_cert_der, leaf_cert_der) = build_p256_tsa_chain_with_cdp_and_ocsp_from_seeds(
+            &root_seed,
+            &leaf_seed,
+            not_before,
+            not_after,
+            None,
+            Some(&ocsp_url),
+        )
+        .unwrap();
+        let expected_ocsp_der = build_p256_ocsp_response_der(
+            &leaf_cert_der,
+            &root_cert_der,
+            &root_seed,
+            None,
+            OcspTestCertStatus::Good,
+            gen_time,
+            gen_time - 60,
+            Some(gen_time + 3_600),
+        )
+        .unwrap();
+        *ocsp_resp_holder.lock().unwrap() = expected_ocsp_der.clone();
+
+        // Only embed leaf cert in CMS token and supply root via trust anchors to test issuer resolution.
+        let token_der = build_rfc3161_cms_token_from_seed(
+            &[0x91u8; 32],
+            101,
+            gen_time,
+            &leaf_seed,
+            std::slice::from_ref(&leaf_cert_der),
+        )
+        .unwrap();
+
+        let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true)
+            .unwrap()
+            .with_trust_anchors(vec![root_cert_der.clone()]);
+        let collateral = fetcher.fetch_for_cms_token(&token_der).await.unwrap();
+        assert!(collateral.crls_der_b64.is_empty());
+        assert_eq!(
+            collateral.ocsp_responses_der_b64,
+            vec![STANDARD.encode(&expected_ocsp_der)]
+        );
+        assert_eq!(collateral.source_urls, vec![ocsp_url]);
+
+        let decoded_ocsp = collateral.decode_ocsp_responses().unwrap();
+        verify_cms_ocsp_responses_offline(&token_der, &[root_cert_der], &decoded_ocsp, gen_time)
+            .expect("captured OCSP response must verify offline");
+
+        // Without trust anchors and without issuer in CMS certs, AIA OCSP URL must fail closed.
+        let fetcher_no_issuer = HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap();
+        let err = fetcher_no_issuer
+            .fetch_for_cms_token(&token_der)
+            .await
+            .expect_err("missing issuer for AIA OCSP URL must fail closed");
+        assert!(
+            matches!(err, CustodyError::Revocation(_)),
+            "expected CustodyError::Revocation, got: {err:?}"
+        );
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn fails_closed_on_ocsp_responder_http_error() {
+        let root_seed = [0x73u8; 32];
+        let leaf_seed = [0x74u8; 32];
+        let not_before = 1_760_000_000u64;
+        let not_after = 1_800_000_000u64;
+        let gen_time = 1_770_000_000u64;
+
+        let router = Router::new().route(
+            "/ocsp",
+            post(|| async { (StatusCode::BAD_GATEWAY, "ocsp responder error").into_response() }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ocsp_url = format!("http://127.0.0.1:{}/ocsp", addr.port());
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let (root_cert_der, leaf_cert_der) = build_p256_tsa_chain_with_cdp_and_ocsp_from_seeds(
+            &root_seed,
+            &leaf_seed,
+            not_before,
+            not_after,
+            None,
+            Some(&ocsp_url),
+        )
+        .unwrap();
+        let token_der = build_rfc3161_cms_token_from_seed(
+            &[0x92u8; 32],
+            102,
+            gen_time,
+            &leaf_seed,
+            &[leaf_cert_der, root_cert_der],
+        )
+        .unwrap();
+
+        let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap();
+        let err = fetcher
+            .fetch_for_cms_token(&token_der)
+            .await
+            .expect_err("OCSP responder HTTP error must fail closed");
+        assert!(
+            matches!(err, CustodyError::Revocation(_)),
+            "expected CustodyError::Revocation, got: {err:?}"
+        );
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn fails_closed_on_malformed_non_der_ocsp_response_body() {
+        let root_seed = [0x75u8; 32];
+        let leaf_seed = [0x76u8; 32];
+        let not_before = 1_760_000_000u64;
+        let not_after = 1_800_000_000u64;
+        let gen_time = 1_770_000_000u64;
+
+        let router = Router::new().route(
+            "/ocsp",
+            post(|| async {
+                (
+                    [(header::CONTENT_TYPE, "application/ocsp-response")],
+                    b"not-a-der-sequence".to_vec(),
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ocsp_url = format!("http://127.0.0.1:{}/ocsp", addr.port());
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let (root_cert_der, leaf_cert_der) = build_p256_tsa_chain_with_cdp_and_ocsp_from_seeds(
+            &root_seed,
+            &leaf_seed,
+            not_before,
+            not_after,
+            None,
+            Some(&ocsp_url),
+        )
+        .unwrap();
+        let token_der = build_rfc3161_cms_token_from_seed(
+            &[0x93u8; 32],
+            103,
+            gen_time,
+            &leaf_seed,
+            &[leaf_cert_der, root_cert_der],
+        )
+        .unwrap();
+
+        let fetcher = HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap();
+        let err = fetcher
+            .fetch_for_cms_token(&token_der)
+            .await
+            .expect_err("non-DER OCSP response body must fail closed");
         assert!(
             matches!(err, CustodyError::Revocation(_)),
             "expected CustodyError::Revocation, got: {err:?}"

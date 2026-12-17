@@ -499,7 +499,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         onlyGateAdapter
         returns (bytes32 modelId)
     {
-        modelId = _recordAndPromoteVersion(modelName, modelVersion, modelAddress, false);
+        modelId = _recordAndPromoteVersion(modelName, modelVersion, modelAddress, requirePinBeforePromote);
     }
 
     /// @inheritdoc IModelVersionPromotionTarget
@@ -547,6 +547,8 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         modelId = computeModelId(modelName, modelVersion);
         if (_models[modelId] == address(0)) {
             _registerAppendOnly(modelId, modelAddress, bytes32(0), false);
+        } else if (_models[modelId] != modelAddress) {
+            revert ModelAddressMismatch(modelId, _models[modelId], modelAddress);
         }
 
         bytes32 nameHash = keccak256(bytes(modelName));
@@ -556,7 +558,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
             record.modelVersion = modelVersion;
             record.registered = true;
             _versionHistoryByNameHash[nameHash].push(modelVersion);
-            emit ModelVersionRegistered(modelId, modelName, modelVersion, modelAddress);
+            emit ModelVersionRegistered(modelId, modelName, modelVersion, _models[modelId]);
         }
     }
 
@@ -578,6 +580,8 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         modelId = computeModelId(modelName, modelVersion);
         if (_models[modelId] == address(0)) {
             _registerAppendOnly(modelId, modelAddress, proofSchemeId, false);
+        } else if (_models[modelId] != modelAddress) {
+            revert ModelAddressMismatch(modelId, _models[modelId], modelAddress);
         } else if (_modelProofSchemes[modelId] == bytes32(0)) {
             _modelProofSchemes[modelId] = proofSchemeId;
             emit ModelProofSchemeBound(modelId, proofSchemeId);
@@ -661,6 +665,8 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         modelId = computeModelId(modelName, modelVersion);
         if (_models[modelId] == address(0)) {
             _registerAppendOnly(modelId, modelAddress, bytes32(0), false);
+        } else if (_models[modelId] != modelAddress) {
+            revert ModelAddressMismatch(modelId, _models[modelId], modelAddress);
         }
 
         bytes32 nameHash = keccak256(bytes(modelName));
@@ -671,7 +677,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
             record.proofSchemeId = _modelProofSchemes[modelId];
             record.registered = true;
             _versionHistoryByNameHash[nameHash].push(modelVersion);
-            emit ModelVersionRegistered(modelId, modelName, modelVersion, modelAddress);
+            emit ModelVersionRegistered(modelId, modelName, modelVersion, _models[modelId]);
         }
 
         if (pinVersion) {
@@ -682,7 +688,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
             }
             record.pinned = true;
             _pinnedVersionByNameHash[nameHash] = modelVersion;
-            emit ModelVersionPinned(modelId, modelName, modelVersion, modelAddress);
+            emit ModelVersionPinned(modelId, modelName, modelVersion, _models[modelId]);
         }
 
         if (requirePinBeforePromote && !record.pinned) {
@@ -694,7 +700,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         bytes32 previous = activeModelId;
         activeModelId = modelId;
         emit ActiveModelUpdated(previous, modelId, _models[modelId]);
-        emit ModelVersionPromoted(modelId, modelName, modelVersion, modelAddress);
+        emit ModelVersionPromoted(modelId, modelName, modelVersion, _models[modelId]);
     }
 
     function _registerAppendOnly(bytes32 modelId, address model, bytes32 proofSchemeId, bool activate) private {

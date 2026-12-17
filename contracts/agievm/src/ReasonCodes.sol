@@ -68,6 +68,15 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_INVALID_ZK_PROOF = keccak256("REJECTED_INVALID_ZK_PROOF");
     bytes32 internal constant REJECTED_INVALID_PROOF = keccak256("REJECTED_INVALID_PROOF");
 
+    // Códigos canônicos do portão de identidade OpenAC+ G0 (Fase 0).
+    bytes32 internal constant REJECTED_MISSING_IDENTITY_PROOF = keccak256("REJECTED_MISSING_IDENTITY_PROOF");
+    bytes32 internal constant REJECTED_INVALID_IDENTITY_PROOF = keccak256("REJECTED_INVALID_IDENTITY_PROOF");
+    bytes32 internal constant REJECTED_IDENTITY_NULLIFIER_REPLAY = keccak256("REJECTED_IDENTITY_NULLIFIER_REPLAY");
+    bytes32 internal constant REJECTED_IDENTITY_EXPIRED = keccak256("REJECTED_IDENTITY_EXPIRED");
+    bytes32 internal constant REJECTED_IDENTITY_REVOKED = keccak256("REJECTED_IDENTITY_REVOKED");
+    bytes32 internal constant REJECTED_UNAUTHORIZED_ISSUER = keccak256("REJECTED_UNAUTHORIZED_ISSUER");
+    bytes32 internal constant REJECTED_IDENTITY_POLICY_MISMATCH = keccak256("REJECTED_IDENTITY_POLICY_MISMATCH");
+
     // Códigos canônicos da integração BitLLM Fase 0 (validação de recibos de inferência na camada G4).
     bytes32 internal constant REJECTED_INVALID_INFERENCE_RECEIPT = keccak256("REJECTED_INVALID_INFERENCE_RECEIPT");
     bytes32 internal constant REJECTED_MODEL_WEIGHTS_MISMATCH = keccak256("REJECTED_MODEL_WEIGHTS_MISMATCH");

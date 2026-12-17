@@ -723,13 +723,8 @@ mod tests {
             tcb_status,
         );
         let sig: Signature = signing_key.sign_prehash(&hash).unwrap();
-        let sig = sig.normalize_s().unwrap_or(sig);
-        let pubkey_hex = hex::encode(
-            signing_key
-                .verifying_key()
-                .to_encoded_point(true)
-                .as_bytes(),
-        );
+        let sig = sig.normalize_s();
+        let pubkey_hex = hex::encode(signing_key.verifying_key().to_sec1_point(true).as_bytes());
         WavsSignatureMsg {
             signer_pubkey_hex: pubkey_hex,
             signature: Binary::from(sig.to_bytes().to_vec()),
@@ -752,8 +747,8 @@ mod tests {
 
         let sk1 = SigningKey::from_bytes((&[0x11u8; 32]).into()).unwrap();
         let sk2 = SigningKey::from_bytes((&[0x22u8; 32]).into()).unwrap();
-        let pk1_hex = hex::encode(sk1.verifying_key().to_encoded_point(true).as_bytes());
-        let pk2_hex = hex::encode(sk2.verifying_key().to_encoded_point(true).as_bytes());
+        let pk1_hex = hex::encode(sk1.verifying_key().to_sec1_point(true).as_bytes());
+        let pk2_hex = hex::encode(sk2.verifying_key().to_sec1_point(true).as_bytes());
 
         let pinned_measurement = "aa".repeat(64);
         let unpinned_measurement = "bb".repeat(64);
@@ -1329,7 +1324,7 @@ mod tests {
         env.block.time = Timestamp::from_seconds(1_797_156_960);
 
         let sk1 = SigningKey::from_bytes((&[0x11u8; 32]).into()).unwrap();
-        let pk1_hex = hex::encode(sk1.verifying_key().to_encoded_point(true).as_bytes());
+        let pk1_hex = hex::encode(sk1.verifying_key().to_sec1_point(true).as_bytes());
         let pinned_measurement = "aa".repeat(64);
         let policy = TeePolicy {
             quorum_threshold: 1,
@@ -1371,7 +1366,7 @@ mod tests {
         let gov = app.api().addr_make("governance");
 
         let sk1 = SigningKey::from_bytes((&[0x11u8; 32]).into()).unwrap();
-        let pk1_hex = hex::encode(sk1.verifying_key().to_encoded_point(true).as_bytes());
+        let pk1_hex = hex::encode(sk1.verifying_key().to_sec1_point(true).as_bytes());
         let contract_addr = app
             .instantiate_contract(
                 code_id,
@@ -1638,7 +1633,7 @@ mod tests {
         env.block.time = Timestamp::from_seconds(1_797_156_960);
 
         let sk1 = SigningKey::from_bytes((&[0x11u8; 32]).into()).unwrap();
-        let pk1_hex = hex::encode(sk1.verifying_key().to_encoded_point(true).as_bytes());
+        let pk1_hex = hex::encode(sk1.verifying_key().to_sec1_point(true).as_bytes());
         let pinned_measurement = "aa".repeat(64);
 
         let policy = TeePolicy {
