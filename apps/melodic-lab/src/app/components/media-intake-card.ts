@@ -2,6 +2,8 @@ import {
   ChangeDetectionStrategy,
   Component,
   DestroyRef,
+  Injector,
+  afterNextRender,
   computed,
   inject,
   input,
@@ -10,6 +12,7 @@ import {
   signal,
 } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
+import { ArkheStatusRegionComponent } from '@arkhe/preflight-a11y';
 import {
   AccessibleSelect,
   AccessibleSelectOption,
@@ -48,12 +51,20 @@ const STAGE_ORDER: readonly MediaIngestionStage[] = ['hashing', 'decoding', 'tra
 @Component({
   selector: 'app-media-intake-card',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule, AccessibleTextInput, AccessibleSelect],
+  imports: [MatIconModule, AccessibleTextInput, AccessibleSelect, ArkheStatusRegionComponent],
   template: `
     <section
       class="rounded-xl bg-slate-950/80 border p-4 space-y-3 flex flex-col justify-between h-full"
       [class]="accent() === 'amber' ? 'border-amber-500/40' : 'border-rose-500/40'"
     >
+      <arkhe-status-region
+        [visuallyHidden]="true"
+        [useLiveAnnouncer]="false"
+        data-testid="media-intake-status-live"
+      >
+        {{ statusAnnouncement() }}
+      </arkhe-status-region>
+
       <div class="space-y-3">
         <!-- Card Header -->
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -103,7 +114,7 @@ const STAGE_ORDER: readonly MediaIngestionStage[] = ['hashing', 'decoding', 'tra
               <button
                 type="button"
                 data-testid="cancel-ingestion-btn"
-                (click)="cancelIngestion()"
+                (click)="cancelIngestion(true)"
                 class="px-2 py-1 rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-mono transition cursor-pointer shrink-0"
               >
                 Cancelar
@@ -122,7 +133,7 @@ const STAGE_ORDER: readonly MediaIngestionStage[] = ['hashing', 'decoding', 'tra
                         ? accent() === 'amber'
                           ? 'bg-amber-500/15 border-amber-500/40 text-amber-200'
                           : 'bg-rose-500/15 border-rose-500/40 text-rose-200'
-                        : 'bg-slate-950 border-slate-800 text-slate-500'
+                        : 'bg-slate-950 border-slate-800 text-slate-400'
                   "
                 >
                   {{ step.label }}
@@ -138,7 +149,7 @@ const STAGE_ORDER: readonly MediaIngestionStage[] = ['hashing', 'decoding', 'tra
               aria-valuemax="100"
               [attr.aria-valuenow]="progressPercent()"
               [attr.aria-label]="'Progresso da análise do Alvo ' + side()"
-              class="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden"
+              class="w-full h-1.5 rounded-full bg-slate-800 border border-slate-500 overflow-hidden"
             >
               <div
                 class="h-full rounded-full transition-all duration-150"
@@ -229,7 +240,7 @@ const STAGE_ORDER: readonly MediaIngestionStage[] = ['hashing', 'decoding', 'tra
                     [attr.width]="bar.width"
                     [attr.height]="bar.height"
                     rx="1"
-                    [attr.fill]="accent() === 'amber' ? 'rgba(251, 191, 36, 0.45)' : 'rgba(251, 113, 133, 0.45)'"
+                    [attr.fill]="accent() === 'amber' ? 'rgba(251, 191, 36, 0.65)' : 'rgba(251, 113, 133, 0.65)'"
                   />
                 }
                 @for (marker of noteMarkers(); track $index) {
@@ -276,7 +287,6 @@ const STAGE_ORDER: readonly MediaIngestionStage[] = ['hashing', 'decoding', 'tra
             @if (isLowVoicing()) {
               <div
                 data-testid="low-voicing-fallback"
-                role="status"
                 class="rounded-lg bg-amber-950/40 border border-amber-500/40 p-2.5 space-y-2 text-[11px] text-amber-100"
               >
                 <div class="flex items-start gap-2">
@@ -372,7 +382,7 @@ const STAGE_ORDER: readonly MediaIngestionStage[] = ['hashing', 'decoding', 'tra
             (dragover)="onDragOver($event)"
             (dragleave)="onDragLeave()"
             (drop)="onDrop($event)"
-            class="relative rounded-lg bg-slate-900/80 border border-dashed px-4 py-3.5 flex items-center justify-center gap-2.5 cursor-pointer transition text-center focus-within:outline-2 focus-within:outline-offset-2 focus-within:ring-2 focus-within:ring-offset-2 focus-within:ring-offset-slate-950"
+            class="arkhe-file-upload-dropzone relative rounded-lg bg-slate-900/80 px-4 py-3.5 flex items-center justify-center gap-2.5 cursor-pointer transition text-center focus-within:outline-2 focus-within:outline-offset-2 focus-within:ring-2 focus-within:ring-offset-2 focus-within:ring-offset-slate-950"
             [class]="dropzoneClasses()"
           >
             <input
@@ -466,6 +476,7 @@ const STAGE_ORDER: readonly MediaIngestionStage[] = ['hashing', 'decoding', 'tra
 export class MediaIntakeCard {
   private readonly ingestion = inject(MediaIngestionService);
   private readonly destroyRef = inject(DestroyRef);
+  private readonly injector = inject(Injector);
 
   readonly side = input.required<'A' | 'B'>();
   readonly accent = input<'amber' | 'rose'>('amber');
@@ -494,8 +505,10 @@ export class MediaIntakeCard {
   readonly progress = signal<MediaIngestionProgress | null>(null);
   readonly cardError = signal<string>('');
   readonly cliCopied = signal<boolean>(false);
+  readonly statusAnnouncement = signal<string>('');
 
   private activeController: AbortController | null = null;
+  private lastAnnouncedStage: MediaIngestionStage | null = null;
 
   constructor() {
     this.destroyRef.onDestroy(() => {
@@ -642,12 +655,12 @@ export class MediaIntakeCard {
       : 'focus-within:outline-rose-400 focus-within:ring-rose-400';
     if (this.dragOver()) {
       return isAmber
-        ? `${focusClasses} border-amber-400 bg-amber-500/10 text-amber-200`
-        : `${focusClasses} border-rose-400 bg-rose-500/10 text-rose-200`;
+        ? `${focusClasses} arkhe-file-upload-dragging border-amber-400 bg-amber-500/10 text-amber-200`
+        : `${focusClasses} arkhe-file-upload-dragging border-rose-400 bg-rose-500/10 text-rose-200`;
     }
     return isAmber
-      ? `${focusClasses} border-slate-700 hover:border-amber-500/60 text-slate-300`
-      : `${focusClasses} border-slate-700 hover:border-rose-500/60 text-slate-300`;
+      ? `${focusClasses} hover:border-amber-500/60 text-slate-300`
+      : `${focusClasses} hover:border-rose-500/60 text-slate-300`;
   });
 
   shortHash(hash: string): string {
@@ -691,11 +704,14 @@ export class MediaIntakeCard {
     this.activeController = controller;
     this.isIngesting.set(true);
     this.ingestingChange.emit(true);
+    const initialLabel = 'Iniciando verificação local…';
     this.progress.set({
       stage: 'hashing',
       progress: 0.05,
-      label: 'Iniciando verificação local…',
+      label: initialLabel,
     });
+    this.lastAnnouncedStage = 'hashing';
+    this.announceStatus(`Alvo ${this.side()}: ${initialLabel}`);
 
     try {
       const result = await this.ingestion.ingestFile(file, {
@@ -703,6 +719,10 @@ export class MediaIntakeCard {
         onProgress: (update) => {
           if (this.activeController === controller) {
             this.progress.set(update);
+            if (update.stage !== this.lastAnnouncedStage) {
+              this.lastAnnouncedStage = update.stage;
+              this.announceStatus(`Alvo ${this.side()}: ${update.label}`);
+            }
           }
         },
       });
@@ -719,6 +739,22 @@ export class MediaIntakeCard {
       if (derivedTitle && (!this.title().trim() || this.title() === this.defaultTitle())) {
         this.title.set(derivedTitle);
       }
+      if (result.kind === 'audio') {
+        if (this.isLowVoicing()) {
+          this.announceStatus(
+            `Alvo ${this.side()}: áudio ${result.fileName} analisado com baixa confiança vocal (${this.voicedPercent()}%). Edite as notas manualmente ou use o CLI com separação Demucs.`,
+          );
+        } else {
+          this.announceStatus(
+            `Alvo ${this.side()}: áudio ${result.fileName} analisado com ${result.notes.length} notas extraídas.`,
+          );
+        }
+      } else {
+        const noteCount = this.activeMidiTrack()?.notes.length ?? result.notes.length;
+        this.announceStatus(
+          `Alvo ${this.side()}: arquivo MIDI ${result.fileName} carregado com ${noteCount} notas.`,
+        );
+      }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         return;
@@ -732,6 +768,7 @@ export class MediaIntakeCard {
     } finally {
       if (this.activeController === controller) {
         this.activeController = null;
+        this.lastAnnouncedStage = null;
         this.isIngesting.set(false);
         this.progress.set(null);
         this.ingestingChange.emit(false);
@@ -739,14 +776,19 @@ export class MediaIntakeCard {
     }
   }
 
-  cancelIngestion(): void {
+  cancelIngestion(restoreFocus = false): void {
     if (this.activeController) {
       const controller = this.activeController;
       this.activeController = null;
+      this.lastAnnouncedStage = null;
       controller.abort();
       this.isIngesting.set(false);
       this.progress.set(null);
       this.ingestingChange.emit(false);
+      this.announceStatus(`Análise do Alvo ${this.side()} cancelada.`);
+      if (restoreFocus) {
+        this.focusElementAfterRender(this.fileInputId());
+      }
     }
   }
 
@@ -770,12 +812,13 @@ export class MediaIntakeCard {
     this.media.set(null);
     this.cardError.set('');
     this.cliCopied.set(false);
+    this.announceStatus(`Arquivo do Alvo ${this.side()} removido.`);
+    this.focusElementAfterRender(this.fileInputId());
   }
 
   openManualEditor(): void {
     this.showManual.set(true);
-    const notesEl = document.getElementById(this.notesInputId());
-    notesEl?.focus();
+    this.focusElementAfterRender(this.notesInputId());
   }
 
   buildCliCommand(): string {
@@ -792,8 +835,38 @@ export class MediaIntakeCard {
         await navigator.clipboard.writeText(cmd);
       }
       this.cliCopied.set(true);
+      this.announceStatus(
+        `Comando CLI do Alvo ${this.side()} copiado para a área de transferência.`,
+        true,
+      );
     } catch {
       this.cliCopied.set(false);
     }
+  }
+
+  private announceStatus(message: string, forceRepeat = false): void {
+    if (forceRepeat && this.statusAnnouncement() === message) {
+      this.statusAnnouncement.set('');
+      afterNextRender(
+        () => {
+          this.statusAnnouncement.set(message);
+        },
+        { injector: this.injector },
+      );
+      return;
+    }
+    this.statusAnnouncement.set(message);
+  }
+
+  private focusElementAfterRender(elementId: string): void {
+    afterNextRender(
+      () => {
+        const target = document.getElementById(elementId);
+        if (target instanceof HTMLElement && !target.hasAttribute('disabled')) {
+          target.focus();
+        }
+      },
+      { injector: this.injector },
+    );
   }
 }
