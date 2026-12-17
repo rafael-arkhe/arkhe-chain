@@ -101,8 +101,13 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
       }
 
       <!-- Intake Messages (from C2paInspectionStore) -->
-      @if (c2paStore.intakeMessages().length > 0) {
-        <div data-testid="cockpit-intake-messages" class="space-y-2">
+      <div
+        role="status"
+        aria-live="polite"
+        aria-atomic="false"
+        data-testid="cockpit-intake-messages"
+        class="space-y-2">
+        @if (c2paStore.intakeMessages().length > 0) {
           @for (msg of c2paStore.intakeMessages(); track msg.id) {
             <div
               class="rounded-xl border px-4 py-2.5 flex items-start justify-between gap-3 text-xs"
@@ -113,20 +118,35 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
               [class.border-cyan-500/40]="msg.level === 'info'"
               [class.bg-cyan-950/25]="msg.level === 'info'">
               <div class="min-w-0 space-y-0.5">
-                <div class="font-semibold text-slate-100">{{ msg.title }}</div>
+                <div class="font-semibold text-slate-100 flex flex-wrap items-center gap-1.5">
+                  <span
+                    class="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded border shrink-0"
+                    [class.bg-rose-900/60]="msg.level === 'error'"
+                    [class.text-rose-200]="msg.level === 'error'"
+                    [class.border-rose-500/40]="msg.level === 'error'"
+                    [class.bg-amber-900/60]="msg.level === 'warning'"
+                    [class.text-amber-200]="msg.level === 'warning'"
+                    [class.border-amber-500/40]="msg.level === 'warning'"
+                    [class.bg-cyan-900/60]="msg.level === 'info'"
+                    [class.text-cyan-200]="msg.level === 'info'"
+                    [class.border-cyan-500/40]="msg.level === 'info'">
+                    {{ intakeSeverityLabel(msg.level) }}
+                  </span>
+                  <span>{{ msg.title }}</span>
+                </div>
                 <p class="text-slate-300 break-words">{{ msg.detail }}</p>
               </div>
               <button
                 type="button"
-                aria-label="Dispensar aviso"
+                [attr.aria-label]="'Dispensar aviso: ' + msg.title"
                 (click)="c2paStore.dismissIntakeMessage(msg.id)"
                 class="w-6 h-6 rounded-md flex items-center justify-center text-slate-300 hover:text-white hover:bg-slate-800/70 transition-colors shrink-0 cursor-pointer">
                 <mat-icon class="text-sm" aria-hidden="true" svgIcon="close"></mat-icon>
               </button>
             </div>
           }
-        </div>
-      }
+        }
+      </div>
 
       <!-- JUMBF Structural Notice Bar(s) for Locally Uploaded Audio -->
       <arkhe-status-region
@@ -276,7 +296,7 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
                 <button
                   type="button"
                   data-testid="cockpit-export-report-json-btn"
-                  aria-label="Exportar relatório de verificação em JSON"
+                  aria-label="Relatório JSON: exportar verificação"
                   (click)="exportReportJson.emit()"
                   class="px-3.5 py-2 rounded-xl bg-cyan-950/60 hover:bg-cyan-900/60 border border-cyan-700/60 text-cyan-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer">
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="data_object"></mat-icon>
@@ -285,7 +305,7 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
                 <button
                   type="button"
                   data-testid="cockpit-export-report-csv-btn"
-                  aria-label="Exportar relatório de verificação em CSV"
+                  aria-label="Relatório CSV: exportar verificação"
                   (click)="exportReportCsv.emit()"
                   class="px-3.5 py-2 rounded-xl bg-indigo-950/60 hover:bg-indigo-900/60 border border-indigo-700/60 text-indigo-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer">
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="description"></mat-icon>

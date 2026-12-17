@@ -284,20 +284,21 @@ import {AudioComparativeMetricsView} from '../models/tab-views.types';
           </div>
         </div>
 
-        @if (audioMetrics().source === 'unmeasured') {
-          <div
-            role="status"
-            data-testid="audio-metrics-unmeasured-banner"
-            class="rounded-xl border border-amber-500/40 bg-amber-950/30 px-4 py-3 flex items-start gap-3 text-xs">
-            <mat-icon class="text-amber-400 text-[18px] shrink-0 mt-0.5" aria-hidden="true" svgIcon="warning"></mat-icon>
-            <div class="space-y-0.5 min-w-0">
-              <div class="font-semibold text-amber-200">Métricas comparativas não medidas para o áudio atual</div>
-              <p class="text-slate-200 leading-relaxed">
-                {{ audioMetrics().reason || 'Os bytes locais divergem do ledger assinado. Execute o pipeline forense CLI para recalcular CLAP e contorno melódico.' }}
-              </p>
+        <div role="status" aria-live="polite" aria-atomic="true">
+          @if (audioMetrics().source === 'unmeasured') {
+            <div
+              data-testid="audio-metrics-unmeasured-banner"
+              class="rounded-xl border border-amber-500/40 bg-amber-950/30 px-4 py-3 flex items-start gap-3 text-xs">
+              <mat-icon class="text-amber-400 text-[18px] shrink-0 mt-0.5" aria-hidden="true" svgIcon="warning"></mat-icon>
+              <div class="space-y-0.5 min-w-0">
+                <div class="font-semibold text-amber-200">Métricas comparativas não medidas para o áudio atual</div>
+                <p class="text-slate-200 leading-relaxed">
+                  {{ audioMetrics().reason || 'Os bytes locais divergem do ledger assinado. Execute o pipeline forense CLI para recalcular CLAP e contorno melódico.' }}
+                </p>
+              </div>
             </div>
-          </div>
-        }
+          }
+        </div>
 
         <div class="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
           <div class="bg-slate-950/50 p-3.5 rounded-xl border border-slate-800/80">
