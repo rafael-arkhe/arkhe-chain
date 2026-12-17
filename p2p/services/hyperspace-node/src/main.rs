@@ -1,6 +1,7 @@
 use hyperspace_node_service::consensus::MysticetiConsensusEngine;
 use hyperspace_node_service::health::{spawn_loopback_health_server, HyperspaceHealthMonitor};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 fn parse_allow_volatile_flag() -> Result<bool, String> {
     let mut allow_volatile = false;
@@ -29,18 +30,6 @@ async fn main() {
         }
     };
 
-    if !allow_volatile {
-        let msg = "Inicialização bloqueada (fail-closed): o Hyperspace Node ainda mantém o estado DAG Mysticeti em memória volátil até a Fase 2 (SQLite WAL). Passe --allow-volatile-state explicitamente para autorizar execução volátil.";
-        tracing::error!(service = "hyperspace-node", "{msg}");
-        eprintln!("{msg}");
-        telemetry.shutdown().await;
-        std::process::exit(1);
-    }
-
-    tracing::warn!(
-        service = "hyperspace-node",
-        "Iniciando serviço Arkhe Hyperspace Node em modo volátil explícito (--allow-volatile-state); persistência durável pendente da Fase 2 (SQLite WAL)"
-    );
     let node_id =
         std::env::var("HYPERSPACE_NODE_ID").unwrap_or_else(|_| "node_hyperspace_1".into());
     let bind_addr: SocketAddr = std::env::var("HYPERSPACE_BIND_ADDR")
@@ -51,8 +40,44 @@ async fn main() {
         .unwrap_or_else(|_| "127.0.0.1:9101".into())
         .parse()
         .expect("HYPERSPACE_HEALTH_ADDR deve ser um SocketAddr válido");
+    let state_path: Option<PathBuf> = std::env::var("HYPERSPACE_STATE_PATH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
 
-    let engine = MysticetiConsensusEngine::new(node_id.clone());
+    let engine = if let Some(ref path) = state_path {
+        match MysticetiConsensusEngine::open(node_id.clone(), path) {
+            Ok(engine) => engine,
+            Err(err) => {
+                tracing::error!(
+                    service = "hyperspace-node",
+                    state_path = %path.display(),
+                    error = %err,
+                    "Falha ao abrir armazenamento SQLite WAL do motor de consenso"
+                );
+                eprintln!(
+                    "Falha ao abrir armazenamento SQLite WAL do Hyperspace Node '{}': {err}",
+                    path.display()
+                );
+                telemetry.shutdown().await;
+                std::process::exit(1);
+            }
+        }
+    } else if allow_volatile {
+        tracing::warn!(
+            service = "hyperspace-node",
+            "Iniciando serviço Arkhe Hyperspace Node em modo volátil explícito (--allow-volatile-state); defina HYPERSPACE_STATE_PATH para persistência durável SQLite WAL"
+        );
+        MysticetiConsensusEngine::new(node_id.clone())
+    } else {
+        let msg = "Inicialização bloqueada (fail-closed): defina HYPERSPACE_STATE_PATH para persistência durável SQLite WAL ou passe --allow-volatile-state explicitamente para autorizar execução volátil.";
+        tracing::error!(service = "hyperspace-node", "{msg}");
+        eprintln!("{msg}");
+        telemetry.shutdown().await;
+        std::process::exit(1);
+    };
+
     let health = HyperspaceHealthMonitor::new(&engine);
     let health_task = match spawn_loopback_health_server(health_addr, health.registry()).await {
         Ok((addr, handle)) => {
@@ -79,6 +104,7 @@ async fn main() {
         service = "hyperspace-node",
         node_id = %node_id,
         %bind_addr,
+        state_path = ?state_path,
         "Motor de consenso Mysticeti DAG inicializado"
     );
     let exit_code = if let Err(err) = engine
