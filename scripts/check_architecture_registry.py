@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import datetime
 import hashlib
 import json
 import os
@@ -46,6 +47,7 @@ EXCLUDED_INTEGRATION_SOURCE_EXTS = {
 }
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 GIT_REV_RE = re.compile(r"^[0-9a-f]{40}$")
+ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 SEMVER_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$")
 SOLIDITY_DECL_RE = re.compile(
     r"^\s*(?:abstract\s+)?(?:contract|interface|library)\s+([A-Za-z_][A-Za-z0-9_]*)\b"
@@ -146,6 +148,38 @@ def load_registry(registry_path: Path) -> dict:
             raise ValueError(
                 f"Entrada [deprecated_duplicates.{crate_name}] possui campo 'frozen' inválido (esperado booleano)"
             )
+        if "sunset_date" in entry:
+            sunset_date = entry.get("sunset_date")
+            if not isinstance(sunset_date, str) or not ISO_DATE_RE.match(sunset_date.strip()):
+                raise ValueError(
+                    f"Entrada [deprecated_duplicates.{crate_name}] possui 'sunset_date' inválido "
+                    f"(esperado YYYY-MM-DD): {sunset_date!r}"
+                )
+            try:
+                datetime.date.fromisoformat(sunset_date.strip())
+            except ValueError as exc:
+                raise ValueError(
+                    f"Entrada [deprecated_duplicates.{crate_name}] possui 'sunset_date' inválido "
+                    f"no calendário ISO-8601: {sunset_date!r}"
+                ) from exc
+        for opt_str_field in ("sunset_owner", "consolidation_status"):
+            if opt_str_field in entry:
+                opt_val = entry.get(opt_str_field)
+                if not isinstance(opt_val, str) or not opt_val.strip():
+                    raise ValueError(
+                        f"Entrada [deprecated_duplicates.{crate_name}] possui campo "
+                        f"{opt_str_field!r} inválido (esperada string não vazia)"
+                    )
+        if "tracking_prs" in entry:
+            tracking_prs = entry.get("tracking_prs")
+            if (
+                not isinstance(tracking_prs, list)
+                or not all(isinstance(pr, str) and pr.strip() for pr in tracking_prs)
+            ):
+                raise ValueError(
+                    f"Entrada [deprecated_duplicates.{crate_name}] possui 'tracking_prs' inválido "
+                    f"(esperada lista de strings não vazias)"
+                )
         legacy_paths = entry.get("legacy_paths")
         if not isinstance(legacy_paths, list) or not legacy_paths:
             raise ValueError(
@@ -2606,6 +2640,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Diretório pai contendo os clones dos cinco repositórios Arkhe para validação global.",
     )
     parser.add_argument(
+        "--ecosystem-repos",
+        default=None,
+        help=(
+            "Lista separada por vírgula de nomes curtos em [repositories] para filtrar a validação "
+            "com --ecosystem-dir (ex.: arkhe-chain,arkhe)."
+        ),
+    )
+    parser.add_argument(
         "--compare-repo",
         action="append",
         default=[],
@@ -2693,10 +2735,15 @@ def main(argv: list[str] | None = None) -> int:
             eco_dir = Path(args.ecosystem_dir).resolve()
             registry = load_registry(registry_path)
             all_repos = registry.get("repositories", {})
-            if args.ecosystem_repos:
+            if args.ecosystem_repos is not None:
                 selected_names = [
                     name.strip() for name in args.ecosystem_repos.split(",") if name.strip()
                 ]
+                if not selected_names:
+                    raise ValueError(
+                        "Argumento --ecosystem-repos não pode ser vazio; informe ao menos um "
+                        "repositório registrado em [repositories]"
+                    )
                 unknown = [name for name in selected_names if name not in all_repos]
                 if unknown:
                     raise ValueError(

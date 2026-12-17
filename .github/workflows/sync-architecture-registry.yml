@@ -73,6 +73,9 @@ jobs:
           REGISTRY_SHA: ${{ steps.source_hashes.outputs.registry_sha }}
           VALIDATOR_SHA: ${{ steps.source_hashes.outputs.validator_sha }}
           SYNC_BRANCH: chore/sync-architecture-registry
+          GUARD_WORKFLOW_PATH: .github/workflows/architecture-registry-guard.yml
+          DRIFT_REPORT_FILE: /tmp/architecture-registry-drift-report.txt
+          DRIFT_POLICY: report-in-pr
         run: |
           set -euo pipefail
           if [[ -z "${GH_TOKEN}" ]]; then
