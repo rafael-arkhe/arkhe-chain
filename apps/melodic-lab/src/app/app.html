@@ -330,7 +330,7 @@
                         {{ (pair.score * 100).toFixed(1) }}%
                       </span>
                       <span class="text-[10px] text-[color:var(--arkhe-dark-text-muted)]">
-                        {{ pair.score > pipeline.calibrationResult().threshold ? 'Acima de &tau;' : 'Abaixo de &tau;' }}
+                        {{ pair.score > pipeline.calibrationResult().threshold ? 'Acima de τ' : 'Abaixo de τ' }}
                       </span>
                     </div>
                   </div>
@@ -433,12 +433,12 @@
                     type="button"
                     (click)="selectCasePreset(preset.id)"
                     class="p-4 rounded-xl border text-left transition cursor-pointer flex flex-col justify-between space-y-3 w-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
-                    [class]="pipeline.activePresetId() === preset.id ? 'bg-amber-500/10 border-amber-500/40 ring-1 ring-amber-500/30' : 'bg-slate-950 border-slate-800 hover:border-slate-700'"
+                    [class]="!pipeline.isCustomSession() && pipeline.activePresetId() === preset.id ? 'bg-amber-500/10 border-amber-500/40 ring-1 ring-amber-500/30' : 'bg-slate-950 border-slate-800 hover:border-slate-700'"
                   >
                     <div>
                       <div class="flex items-center justify-between text-[10px] text-slate-400">
                         <span>{{ preset.yearA }} &times; {{ preset.yearB }}</span>
-                        @if (pipeline.activePresetId() === preset.id) {
+                        @if (!pipeline.isCustomSession() && pipeline.activePresetId() === preset.id) {
                           <span class="text-amber-400 font-bold">ATIVO</span>
                         }
                       </div>
@@ -468,31 +468,61 @@
             aria-labelledby="melodic-tab-youtube"
             class="space-y-6"
           >
-            @defer {
-              <app-youtube-music-explorer />
-            } @placeholder {
-              <div class="min-h-80 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 flex flex-col justify-center gap-2 text-xs font-mono text-slate-400">
-                <span>Carregando explorador do YouTube Music…</span>
-              </div>
-            } @loading (minimum 150ms) {
-              <div role="status" aria-live="polite" class="min-h-80 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 space-y-4 animate-pulse">
-                <div class="h-4 w-56 rounded bg-slate-800"></div>
-                <div class="h-3 w-72 max-w-full rounded bg-slate-800/80"></div>
-                <div class="h-44 w-full rounded-xl bg-slate-800/60"></div>
-                <span class="sr-only">Carregando explorador do YouTube Music…</span>
-              </div>
-            } @error {
-              <div role="alert" class="min-h-80 rounded-2xl border border-rose-500/30 bg-rose-950/20 p-6 flex flex-col items-start justify-center gap-3 text-xs font-mono text-rose-300">
-                <div class="flex items-center gap-2 font-bold">
-                  <mat-icon class="text-base text-rose-400" aria-hidden="true" svgIcon="info"></mat-icon>
-                  <span>Não foi possível carregar o explorador do YouTube Music.</span>
+            @if (!pipeline.isCustomSession()) {
+              @defer {
+                <app-youtube-music-explorer />
+              } @placeholder {
+                <div class="min-h-80 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 flex flex-col justify-center gap-2 text-xs font-mono text-slate-400">
+                  <span>Carregando explorador do YouTube Music…</span>
+                </div>
+              } @loading (minimum 150ms) {
+                <div role="status" aria-live="polite" class="min-h-80 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 space-y-4 animate-pulse">
+                  <div class="h-4 w-56 rounded bg-slate-800"></div>
+                  <div class="h-3 w-72 max-w-full rounded bg-slate-800/80"></div>
+                  <div class="h-44 w-full rounded-xl bg-slate-800/60"></div>
+                  <span class="sr-only">Carregando explorador do YouTube Music…</span>
+                </div>
+              } @error {
+                <div role="alert" class="min-h-80 rounded-2xl border border-rose-500/30 bg-rose-950/20 p-6 flex flex-col items-start justify-center gap-3 text-xs font-mono text-rose-300">
+                  <div class="flex items-center gap-2 font-bold">
+                    <mat-icon class="text-base text-rose-400" aria-hidden="true" svgIcon="info"></mat-icon>
+                    <span>Não foi possível carregar o explorador do YouTube Music.</span>
+                  </div>
+                  <button
+                    type="button"
+                    (click)="reloadPage()"
+                    class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
+                  >
+                    Recarregar página
+                  </button>
+                </div>
+              }
+            } @else {
+              <div
+                data-testid="youtube-custom-session-notice"
+                class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 sm:p-8 flex flex-col items-start gap-4"
+              >
+                <div class="flex items-center gap-3">
+                  <div class="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/25 text-rose-400">
+                    <mat-icon class="text-xl" aria-hidden="true" svgIcon="play_circle_filled"></mat-icon>
+                  </div>
+                  <div>
+                    <h3 class="text-base font-bold text-white">
+                      Provas oficiais do YouTube Music disponíveis apenas para precedentes históricos
+                    </h3>
+                    <p class="text-xs text-slate-400 mt-0.5">
+                      Sessão personalizada ativa ({{ sessionCaseTitle() }}). Para inspecionar referências oficiais de áudio no YouTube Music, selecione um caso na Biblioteca de Casos.
+                    </p>
+                  </div>
                 </div>
                 <button
                   type="button"
-                  (click)="reloadPage()"
-                  class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
+                  data-testid="open-cases-from-youtube-empty-state"
+                  (click)="selectTab('cases')"
+                  class="flex items-center gap-2 px-4 py-2 rounded-lg border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 text-sky-200 text-xs font-mono font-bold transition cursor-pointer"
                 >
-                  Recarregar página
+                  <mat-icon class="text-base text-sky-400" aria-hidden="true" svgIcon="folder_special"></mat-icon>
+                  <span>Abrir Biblioteca de Casos</span>
                 </button>
               </div>
             }
@@ -506,7 +536,7 @@
   <footer class="border-t border-slate-900 bg-slate-950 py-6 text-center text-xs text-[color:var(--arkhe-dark-text-muted)] font-mono">
     <div class="max-w-7xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-2">
       <p>
-        Pipeline Melódico Arkhe v11 &bull; Caso Ativo: {{ pipeline.isCustomSession() ? (pipeline.activeTargetA().title + ' × ' + pipeline.activeTargetB().title) : activePreset().name }} (2026)
+        Pipeline Melódico Arkhe v11 &bull; Caso Ativo: {{ sessionCaseTitle() }} (2026)
       </p>
       <div class="flex items-center space-x-3 text-[11px]">
         <span>JSON com chaves ordenadas</span>

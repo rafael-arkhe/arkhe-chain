@@ -152,4 +152,11 @@ export class App {
       this.pipeline.presets()[0]
     );
   }
+
+  sessionCaseTitle(): string {
+    if (this.pipeline.isCustomSession()) {
+      return `${this.pipeline.activeTargetA().title} × ${this.pipeline.activeTargetB().title}`;
+    }
+    return this.activePreset().name;
+  }
 }
