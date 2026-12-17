@@ -137,10 +137,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "arkhe-gate-fp-core"
+version = "0.1.0"
+dependencies = [
+ "ed25519-compact",
+]
+
+[[package]]
 name = "arkhe-stylus-metacognitive-gate"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
+ "arkhe-gate-fp-core",
  "ed25519-compact",
  "ed25519-dalek",
  "hex",

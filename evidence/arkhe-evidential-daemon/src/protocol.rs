@@ -51,8 +51,12 @@ pub enum EvidentialError {
     InvalidSignature(String),
     #[error("falha de ancoragem (WAL revertido atomicamente): {0}")]
     AnchorFailed(String),
+    #[error("falha na reconciliação de âncora na inicialização: {0}")]
+    AnchorReconciliationFailed(String),
     #[error("prova de ancoragem forjável ou inválida rejeitada em modo fail-closed: {0}")]
     InvalidAnchorProof(String),
+    #[error("arquivo WAL em formato legado NDJSON ou não-SQLite em '{path}': migre os registros existentes ou aponte `--wal-path` para um banco de dados SQLite válido")]
+    LegacyWalFormat { path: String },
     #[error("falha de WAL evidencial: {0}")]
     Wal(String),
     #[error("falha de I/O IPC: {0}")]
@@ -248,6 +252,21 @@ pub struct WalEntry {
     pub receipt: EvidentialReceipt,
 }
 
+/// Resumo do estado comprometido no topo do WAL evidencial usado para reconciliação de âncoras.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalTip {
+    pub wal_sequence: u64,
+    pub record_hash: Option<Digest32>,
+    pub mmr_root: Option<Digest32>,
+}
+
+/// Resultado da reconciliação de registros de âncora órfãos na inicialização do daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorReconciliationReport {
+    pub retained_anchors: u64,
+    pub reconciled_orphans: u64,
+}
+
 /// Fronteira de ancoragem obrigatória executada ANTES da persistência no WAL.
 #[async_trait]
 pub trait EvidenceAnchor: Send + Sync {
@@ -255,6 +274,15 @@ pub trait EvidenceAnchor: Send + Sync {
         &self,
         commitment: &AnchorCommitment,
     ) -> Result<AnchorProof, EvidentialError>;
+
+    /// Reconcilia registros de âncora órfãos ou truncados na inicialização contra o topo
+    /// comprometido no WAL evidencial.
+    async fn reconcile_with_wal_tip(
+        &self,
+        _tip: &WalTip,
+    ) -> Result<AnchorReconciliationReport, EvidentialError> {
+        Ok(AnchorReconciliationReport::default())
+    }
 }
 
 /// Fronteira de assinatura de recibos do daemon com chave `ML-DSA-65` fixada.
@@ -271,11 +299,35 @@ pub trait DaemonReceiptSigner: Send + Sync {
     ) -> Result<EvidentialReceipt, EvidentialError>;
 }
 
-/// Fronteira de persistência durável do WAL evidencial.
+/// Fronteira de persistência transacional durável do WAL evidencial, independente de framing NDJSON.
 pub trait EvidentialWalStore: Send + Sync {
+    /// Carrega todas as entradas comprometidas em ordem crescente estrita de `wal_sequence`.
     fn load_entries(&self) -> Result<Vec<WalEntry>, EvidentialError>;
+    /// Persiste atomicamente uma entrada em transação durável, rejeitando sequências duplicadas
+    /// ou não contíguas em modo fail-closed.
     fn append_atomic(&self, entry: &WalEntry) -> Result<(), EvidentialError>;
+    /// Retorna a quantidade total de entradas comprometidas no WAL.
     fn len(&self) -> Result<u64, EvidentialError>;
+    /// Retorna o topo comprometido no WAL para reconciliação de âncoras na inicialização.
+    fn wal_tip(&self) -> Result<WalTip, EvidentialError> {
+        let entries = self.load_entries()?;
+        let Some(last) = entries.last() else {
+            return Ok(WalTip {
+                wal_sequence: 0,
+                record_hash: None,
+                mmr_root: None,
+            });
+        };
+        let mmr_root = hex::decode(last.receipt.mmr_root_hex.trim())
+            .ok()
+            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            .map(Digest32);
+        Ok(WalTip {
+            wal_sequence: last.wal_sequence,
+            record_hash: Some(last.envelope.record_hash),
+            mmr_root,
+        })
+    }
     fn is_empty(&self) -> Result<bool, EvidentialError> {
         Ok(self.len()? == 0)
     }
