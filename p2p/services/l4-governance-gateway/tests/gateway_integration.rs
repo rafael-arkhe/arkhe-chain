@@ -237,10 +237,10 @@ async fn test_http_ingestion_endpoint_auth_and_error_codes() {
         )
         .unwrap(),
     );
-    let app = build_router(HttpGatewayState {
+    let app = build_router(HttpGatewayState::new(
         service,
-        bearer_token: "secret-gateway-token-v2".to_string(),
-    });
+        "secret-gateway-token-v2".to_string(),
+    ));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
