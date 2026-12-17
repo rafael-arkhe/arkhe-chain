@@ -14,7 +14,7 @@ import math
 from collections import deque
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
 import numpy as np
 
@@ -28,10 +28,12 @@ from arkhe_runtime.driver import IntrinsicDriver
 from arkhe_runtime.embodiment import (
     ActuationGrant,
     EtherCatHumanoidBody,
+    EtherCatTransportError,
     SimulatedBody,
     decode_obstacle_map,
     sensory_energy,
 )
+from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX
 from arkhe_runtime.ethics import EthicsModule
 from arkhe_runtime.hierarchy import HierarchicalPlanner, HTNRegistry
 from arkhe_runtime.lifelong import LifelongProjector
@@ -80,6 +82,18 @@ class ActionGateProtocol(Protocol):
     def execute_action(self, **kwargs: Any) -> ActionGateReceipt | ActionGateExecutionResult: ...
 
 
+class ActionGatePayload(TypedDict):
+    """Contrato de retorno do payload normalizado do ActionGate, incluindo `metadata`."""
+
+    approved: bool
+    reason_code: str
+    receipt_hash: str | None
+    chat_seed: str | None
+    reply_hash: str | None
+    reply: str
+    metadata: dict[str, Any]
+
+
 def _dispatch_action_gate(
     client: ActionGateProtocol | EvmActionGateClient | WormGraphActionGateClient,
     *,
@@ -91,12 +105,16 @@ def _dispatch_action_gate(
     causal_parents: tuple[str, ...] = (),
 ) -> tuple[
     bool,
-    dict[str, Any],
+    ActionGatePayload,
     dict[str, Any],
     ActionGateReceipt | ActionGateExecutionResult,
     ActuationGrant | None,
 ]:
-    """Despacha exatamente uma chamada `execute_action` adaptando clientes EVM e WormGraph."""
+    """Despacha exatamente uma chamada `execute_action` adaptando clientes EVM e WormGraph.
+
+    Retorna `(approved, action_gate_payload, action_gate_receipt_dict, result, actuation_grant)`,
+    em que `action_gate_payload` segue o contrato `ActionGatePayload` (incluindo `metadata`).
+    """
     sig = inspect.signature(client.execute_action)
     params = sig.parameters
     accepts_anchor_state = "anchor_state" in params or "causal_parents" in params
@@ -119,6 +137,29 @@ def _dispatch_action_gate(
         )
 
     approved = bool(result.approved)
+    if approved:
+        # Defesa em profundidade: recibos EVM exigem âncora on-chain (sequence > 0 e mmr_root não nulo).
+        if isinstance(result, ActionGateReceipt):
+            if (
+                not isinstance(result.sequence, int)
+                or isinstance(result.sequence, bool)
+                or result.sequence <= 0
+                or result.mmr_root in (None, "", ZERO_BYTES32_HEX)
+            ):
+                approved = False
+        else:
+            metadata = getattr(result, "metadata", None)
+            if isinstance(metadata, dict) and ("sequence" in metadata or "mmr_root" in metadata):
+                seq = metadata.get("sequence")
+                mmr_root = metadata.get("mmr_root")
+                if (
+                    not isinstance(seq, int)
+                    or isinstance(seq, bool)
+                    or seq <= 0
+                    or mmr_root in (None, "", ZERO_BYTES32_HEX)
+                ):
+                    approved = False
+
     raw_receipt_hash = result.receipt_hash
     actuation_grant: ActuationGrant | None = None
     if approved:
@@ -140,20 +181,52 @@ def _dispatch_action_gate(
     else:
         reply_text = str(raw_reply)
 
-    action_gate_payload: dict[str, Any] = {
+    raw_metadata = getattr(result, "metadata", None)
+    if isinstance(raw_metadata, dict):
+        action_gate_metadata: dict[str, Any] = dict(raw_metadata)
+    elif hasattr(result, "to_dict") and callable(result.to_dict):
+        action_gate_metadata = dict(result.to_dict())
+    else:
+        action_gate_metadata = {}
+
+    action_gate_payload: ActionGatePayload = {
         "approved": approved,
         "reason_code": result.reason_code,
         "receipt_hash": result.receipt_hash if approved else None,
         "chat_seed": result.chat_seed if approved else None,
         "reply_hash": result.reply_hash if approved else None,
         "reply": reply_text if approved else "",
+        "metadata": action_gate_metadata,
     }
     if hasattr(result, "to_dict") and callable(result.to_dict):
         action_gate_receipt_dict = result.to_dict()
+        if not approved:
+            action_gate_receipt_dict["approved"] = False
+            action_gate_receipt_dict["receipt_hash"] = ZERO_BYTES32_HEX
+            action_gate_receipt_dict["chat_seed"] = ZERO_BYTES32_HEX
+            action_gate_receipt_dict["reply_hash"] = ZERO_BYTES32_HEX
+            action_gate_receipt_dict["reply_hex"] = "0x"
     else:
         action_gate_receipt_dict = dict(action_gate_payload)
 
     return approved, action_gate_payload, action_gate_receipt_dict, result, actuation_grant
+
+
+def _build_default_body(
+    *,
+    allow_simulation_fallback: bool,
+    require_actuation_grant: bool,
+) -> EtherCatHumanoidBody | SimulatedBody:
+    """Inicializa o corpo EtherCAT padrão, com fallback explícito para `SimulatedBody` se autorizado."""
+    try:
+        return EtherCatHumanoidBody(
+            allow_simulation_fallback=allow_simulation_fallback,
+            require_actuation_grant=require_actuation_grant,
+        )
+    except EtherCatTransportError:
+        if not allow_simulation_fallback:
+            raise
+        return SimulatedBody()
 
 
 _MUTABLE_LAYER_NAMES: tuple[str, ...] = (
@@ -245,8 +318,10 @@ class AgenticCognitiveCycle:
         ) = None,
         htn_registry: HTNRegistry | None = None,
         strict_onchain_finality: bool = True,
+        allow_simulation_fallback: bool = True,
     ):
         self.encoder_seed = encoder_seed
+        self.allow_simulation_fallback = bool(allow_simulation_fallback)
         self.projector = LifelongProjector(lr=0.08, seed=encoder_seed)
         self.curiosity = DisagreementCuriosity(dim=self.projector.state_dim)
         self.affect = AffectiveController()
@@ -258,8 +333,8 @@ class AgenticCognitiveCycle:
         self.body = (
             body
             if body is not None
-            else EtherCatHumanoidBody(
-                allow_simulation_fallback=True,
+            else _build_default_body(
+                allow_simulation_fallback=allow_simulation_fallback,
                 require_actuation_grant=action_gate_client is not None,
             )
         )
