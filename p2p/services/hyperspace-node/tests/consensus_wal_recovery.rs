@@ -83,7 +83,9 @@ async fn hyperspace_persists_dag_replay_and_anchors_across_restart() {
     };
 
     let now_secs = 1_770_000_200u64;
-    let afir_signer = AfirSigner::new(MlDsa65KeyPair::generate());
+    let afir_kp = MlDsa65KeyPair::generate();
+    let afir_pubkey = afir_kp.public.clone();
+    let afir_signer = AfirSigner::new(afir_kp);
     let afir_receipt = afir_signer
         .issue_receipt(
             "session-wal-1",
@@ -97,10 +99,10 @@ async fn hyperspace_persists_dag_replay_and_anchors_across_restart() {
         )
         .expect("gerar recibo AFiR");
     let expected_afir_root = afir_receipt.inference_root;
-    let expected_mmr_root = arkhe_core::hash_blake3(b"mmr-peak-wal-1");
+    let anchor_payload = AnchorPayload::AfirReceipt(Box::new(afir_receipt));
+    let anchor_bytes = serde_json::to_vec(&anchor_payload).expect("serializar AnchorPayload");
 
-    let dag_block =
-        DagBlock::new_signed(1, "val-1".into(), vec![], b"payload-round-1", &validator_kp);
+    let dag_block = DagBlock::new_signed(1, "val-1".into(), vec![], &anchor_bytes, &validator_kp);
     let expected_block_hash = dag_block.block_hash;
 
     let acc_hash = arkhe_core::hash_blake3(b"acc-wal-1");
@@ -135,32 +137,26 @@ async fn hyperspace_persists_dag_replay_and_anchors_across_restart() {
             commitment: MmrAnchorCommitment {
                 device_id: "dev-wal-1".into(),
                 checkpoint_seq: 1,
-                bagged_peak_hash: expected_mmr_root,
+                bagged_peak_hash: arkhe_core::hash_blake3(b"mmr-peak-wal-1"),
                 total_leaves: 8,
             },
         })
         .unwrap(),
-    );
-    let afir_frame = sign_frame(
-        "client-wal",
-        &client_sk,
-        serde_json::to_vec(&HyperspaceMessage::SubmitAfirAnchor {
-            receipt: Box::new(afir_receipt.clone()),
-        })
-        .unwrap(),
+        now_secs,
     );
     let dag_frame = sign_frame(
         "peer-wal",
         &peer_sk,
         serde_json::to_vec(&HyperspaceMessage::DagBlockBroadcast {
             block: dag_block,
-            anchor: AnchorPayload::AfirReceipt(Box::new(afir_receipt)),
+            anchor: anchor_payload,
             replay_snapshot: AfirReplaySnapshot::default(),
         })
         .unwrap(),
+        now_secs,
     );
 
-    // 1. Executa mutações em DAG, replay_guard, âncoras AFiR/MMR e propostas RSI e encerra.
+    // 1. Executa mutações em DAG, replay_guard, âncora AFiR verificada e propostas RSI e encerra.
     {
         let mut engine = MysticetiConsensusEngine::open_with_validators(
             "node-wal-1".into(),
@@ -178,18 +174,17 @@ async fn hyperspace_persists_dag_replay_and_anchors_across_restart() {
             })
             .expect("adicionar peer");
         engine.allow_client(client_pk);
+        engine
+            .add_trusted_afir_key(afir_pubkey)
+            .expect("registrar chave AFiR confiável");
 
         assert!(matches!(
             engine.process_authenticated_frame(&dag_frame, now_secs),
             HyperspaceResponse::Ack { block_hash, round: 1 } if block_hash == expected_block_hash
         ));
         assert!(matches!(
-            engine.process_authenticated_frame(&afir_frame, now_secs),
-            HyperspaceResponse::Anchored { .. }
-        ));
-        assert!(matches!(
             engine.process_authenticated_frame(&mmr_frame, now_secs),
-            HyperspaceResponse::Anchored { .. }
+            HyperspaceResponse::Rejected { .. }
         ));
         assert_eq!(
             engine
@@ -216,15 +211,11 @@ async fn hyperspace_persists_dag_replay_and_anchors_across_restart() {
             "raiz AFiR ancorada deve sobreviver ao reinício"
         );
         assert!(
-            reopened.is_mmr_root_anchored(&expected_mmr_root),
-            "raiz MMR ancorada deve sobreviver ao reinício"
-        );
-        assert!(
             reopened.is_proposal_admitted(&expected_proposal_id),
             "proposta RSI admitida deve sobreviver ao reinício"
         );
         assert!(
-            reopened.replay_snapshot().tracked_entries >= 3,
+            reopened.replay_snapshot().tracked_entries >= 2,
             "entradas da guarda de replay devem ser restauradas"
         );
 
@@ -250,6 +241,7 @@ async fn hyperspace_persists_dag_replay_and_anchors_across_restart() {
             "client-wal",
             &client_sk,
             serde_json::to_vec(&HyperspaceMessage::QueryStatus).unwrap(),
+            now_secs + 2,
         );
         let poisoned_resp = reopened.process_authenticated_frame(&query_frame, now_secs + 2);
         assert!(

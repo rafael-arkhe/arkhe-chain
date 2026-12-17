@@ -19,7 +19,7 @@ ark-ff = { version = "0.5", default-features = false }
 ark-groth16 = { version = "0.5", default-features = false }
 ark-serialize = { version = "0.5", default-features = false }
 arkhe-cw-secp256k1 = { path = "../arkhe-cw-secp256k1" }
-arkhe-tee = { git = "https://github.com/rafael-arkhe/arkhe", rev = "19278761d4f84f319fc48601d936894675e31edc", default-features = false, features = ["co-attestation"] }
+arkhe-tee = { workspace = true, features = ["co-attestation"] }
 blake3 = { version = "1.5", default-features = false }
 cosmwasm-schema = "2.2"
 cosmwasm-std = "2.2"
@@ -40,7 +40,7 @@ bn254-groth16-verifier = { path = "../bn254-groth16-verifier", features = ["libr
 cw-multi-test = "2.2"
 ed25519-dalek = "2.2"
 hex = "0.4"
-k256 = { version = "0.13", features = ["ecdsa"] }
+k256 = { workspace = true, features = ["ecdsa"] }
 num-bigint = "0.4"
 num-traits = "0.2"
 rand = "0.8"
