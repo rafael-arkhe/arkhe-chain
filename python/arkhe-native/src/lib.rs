@@ -7,6 +7,7 @@
 //! - `arkhe-metacognition`: gate metacognitivo MG-1..MG-7 e hash canônico de pesos.
 
 use std::collections::BTreeMap;
+use std::str::FromStr;
 
 use arkhe_core::{Digest32, CONSTITUTIONAL_MANIFEST_SHA256, CONSTITUTIONAL_MANIFEST_VERSION};
 use arkhe_metacognition::{
@@ -15,6 +16,15 @@ use arkhe_metacognition::{
     LedgerEntry as RustLedgerEntry, MetacognitiveGate as RustMetacognitiveGate, WeightPayload,
     WeightTensor, DEFAULT_ALLOWED_SCOPES, FORBIDDEN_AUTHORITY_TOKENS, REJECTED_AUTHORITY_VIOLATION,
     REJECTED_UNVERIFIED_FORGETTING,
+};
+use arkhe_tee::co_attestation::{
+    derive_co_attestation_report_data as rust_derive_co_attestation_report_data,
+    derive_co_attestation_report_data_with_domain as rust_derive_co_attestation_report_data_with_domain,
+    ProofSchemeId as RustProofSchemeId, ProofSchemePolicy as RustProofSchemePolicy,
+    ProofSchemeStatus as RustProofSchemeStatus, APPROVED as CO_ATTESTATION_APPROVED,
+    CO_ATTESTATION_DOMAIN, CO_ATTESTATION_DOMAIN_V1, CO_ATTESTATION_DOMAIN_V2, PQ_STARK_DOMAIN,
+    REJECTED_DEPRECATED_PROOF_SCHEME, REJECTED_INVALID_PROOF, REJECTED_INVALID_TEE_ATTESTATION,
+    REJECTED_MISSING_TEE_ATTESTATION, REJECTED_UNSUPPORTED_PROOF_SCHEME,
 };
 use arkhe_verify_core::attestation::{self, AttestationRecord};
 use arkhe_verify_core::mmr::{
@@ -1345,6 +1355,75 @@ fn compute_weights_hash(weights: &Bound<'_, PyAny>) -> PyResult<String> {
     rust_compute_weights_hash(&payload).map_err(gate_error_to_py)
 }
 
+// ---------------------------------------------------------------------------
+// arkhe-tee: Co-atestação TEE multi-esquema (BN254, BLS12-381, PQ STARK)
+// ---------------------------------------------------------------------------
+
+#[pyfunction]
+fn derive_co_attestation_report_data<'py>(
+    py: Python<'py>,
+    scheme_id: &str,
+    action_digest: &[u8],
+    proof_digest: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    let scheme = RustProofSchemeId::from_str(scheme_id)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let action = parse_hash32(action_digest, "action_digest")?;
+    let proof = parse_hash32(proof_digest, "proof_digest")?;
+    let rd = rust_derive_co_attestation_report_data(scheme, &action, &proof);
+    Ok(PyBytes::new(py, &rd))
+}
+
+#[pyfunction]
+fn derive_co_attestation_report_data_with_domain<'py>(
+    py: Python<'py>,
+    domain: &[u8],
+    scheme_id: &str,
+    action_digest: &[u8],
+    proof_digest: &[u8],
+) -> PyResult<Bound<'py, PyBytes>> {
+    let scheme = RustProofSchemeId::from_str(scheme_id)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let action = parse_hash32(action_digest, "action_digest")?;
+    let proof = parse_hash32(proof_digest, "proof_digest")?;
+    let rd = rust_derive_co_attestation_report_data_with_domain(domain, scheme, &action, &proof);
+    Ok(PyBytes::new(py, &rd))
+}
+
+#[pyfunction]
+fn validate_proof_scheme_policy(
+    scheme_id: &str,
+    status: &str,
+    sunset_timestamp: u64,
+    requires_tee_co_attestation: bool,
+) -> PyResult<()> {
+    let scheme = RustProofSchemeId::from_str(scheme_id)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let st = RustProofSchemeStatus::from_str(status)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    RustProofSchemePolicy::new(scheme, st, sunset_timestamp, requires_tee_co_attestation)
+        .map(|_| ())
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyfunction]
+fn evaluate_proof_scheme_policy(
+    scheme_id: &str,
+    status: &str,
+    sunset_timestamp: u64,
+    requires_tee_co_attestation: bool,
+    now_secs: u64,
+) -> PyResult<(bool, &'static str)> {
+    let scheme = RustProofSchemeId::from_str(scheme_id)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let st = RustProofSchemeStatus::from_str(status)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let policy =
+        RustProofSchemePolicy::new(scheme, st, sunset_timestamp, requires_tee_co_attestation)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(policy.evaluate(now_secs))
+}
+
 #[pymodule]
 fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     // arkhe-core constants & hashing
@@ -1404,6 +1483,46 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyLedgerEntry>()?;
     m.add_class::<PyMetacognitiveGate>()?;
     m.add_function(wrap_pyfunction!(compute_weights_hash, m)?)?;
+
+    // arkhe-tee co-attestation
+    m.add(
+        "CO_ATTESTATION_DOMAIN",
+        PyBytes::new(py, CO_ATTESTATION_DOMAIN),
+    )?;
+    m.add(
+        "CO_ATTESTATION_DOMAIN_V1",
+        PyBytes::new(py, CO_ATTESTATION_DOMAIN_V1),
+    )?;
+    m.add(
+        "CO_ATTESTATION_DOMAIN_V2",
+        PyBytes::new(py, CO_ATTESTATION_DOMAIN_V2),
+    )?;
+    m.add("PQ_STARK_DOMAIN", PyBytes::new(py, PQ_STARK_DOMAIN))?;
+    m.add("CO_ATTESTATION_APPROVED", CO_ATTESTATION_APPROVED)?;
+    m.add(
+        "REJECTED_DEPRECATED_PROOF_SCHEME",
+        REJECTED_DEPRECATED_PROOF_SCHEME,
+    )?;
+    m.add(
+        "REJECTED_MISSING_TEE_ATTESTATION",
+        REJECTED_MISSING_TEE_ATTESTATION,
+    )?;
+    m.add(
+        "REJECTED_INVALID_TEE_ATTESTATION",
+        REJECTED_INVALID_TEE_ATTESTATION,
+    )?;
+    m.add(
+        "REJECTED_UNSUPPORTED_PROOF_SCHEME",
+        REJECTED_UNSUPPORTED_PROOF_SCHEME,
+    )?;
+    m.add("REJECTED_INVALID_PROOF", REJECTED_INVALID_PROOF)?;
+    m.add_function(wrap_pyfunction!(derive_co_attestation_report_data, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        derive_co_attestation_report_data_with_domain,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(validate_proof_scheme_policy, m)?)?;
+    m.add_function(wrap_pyfunction!(evaluate_proof_scheme_policy, m)?)?;
 
     Ok(())
 }

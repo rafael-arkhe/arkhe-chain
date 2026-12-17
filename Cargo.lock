@@ -2036,6 +2036,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-metacognition",
+ "arkhe-tee 0.1.0",
  "arkhe-verify-core",
  "blake3",
  "hex",

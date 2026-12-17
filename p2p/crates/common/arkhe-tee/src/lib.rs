@@ -36,6 +36,7 @@
 #![warn(missing_docs)]
 
 pub mod binding;
+pub mod co_attestation;
 pub mod collateral_cache;
 pub mod error;
 pub mod invariant;
@@ -46,6 +47,12 @@ pub mod types;
 pub mod verifier;
 
 pub use binding::ProvenanceBinding;
+pub use co_attestation::{
+    derive_co_attestation_report_data, derive_co_attestation_report_data_v2,
+    derive_co_attestation_report_data_with_domain, proof_digest_blake3, CoAttestationError,
+    ProofSchemeId, ProofSchemePolicy, ProofSchemeStatus, CO_ATTESTATION_DOMAIN,
+    CO_ATTESTATION_DOMAIN_V1, CO_ATTESTATION_DOMAIN_V2, PQ_STARK_DOMAIN,
+};
 pub use collateral_cache::{
     load_newest, CachedCollateral, CollateralSource, CollateralValidity, DEFAULT_COLLATERAL_TTL,
 };
