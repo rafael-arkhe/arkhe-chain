@@ -17,6 +17,8 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use sqlx::postgres::PgListener;
+use sqlx::Row;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -625,29 +627,295 @@ pub struct RevokeRequest {
 
 const MAX_TENANT_REVOCATION_TTL_SECONDS: i64 = 30 * 86_400;
 
-async fn persist_revoked_token(
+/// Canal PostgreSQL `LISTEN/NOTIFY` usado para propagar revogações de tokens entre réplicas.
+pub const TOKEN_REVOCATION_CHANNEL: &str = "arkhe_token_revocation";
+
+/// Intervalo padrão de limpeza periódica de entradas expiradas em [`arkhe_platform::RevocationList`].
+pub const DEFAULT_REVOCATION_PRUNE_INTERVAL: Duration = Duration::from_secs(300);
+
+const REVOCATION_LISTENER_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
+
+fn current_unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Backend PostgreSQL para [`arkhe_platform::RevocationSyncBackend`]:
+/// persiste revogações em `revoked_tokens` sob `FORCE ROW LEVEL SECURITY`
+/// (`SELECT set_config('app.tenant_id', $1, true)`), emite `NOTIFY arkhe_token_revocation`
+/// na mesma transação e hidrata revogações ativas via `arkhe_list_active_revoked_tokens()`.
+#[derive(Clone, Debug)]
+pub struct PgRevocationBackend {
+    pool: sqlx::PgPool,
+}
+
+impl PgRevocationBackend {
+    pub fn new(pool: sqlx::PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+impl arkhe_platform::RevocationSyncBackend for PgRevocationBackend {
+    fn load_active_revocations(
+        &self,
+    ) -> arkhe_platform::RevocationBoxFuture<'_, anyhow::Result<Vec<arkhe_platform::RevocationEntry>>>
+    {
+        Box::pin(async move {
+            let rows = sqlx::query(
+                "SELECT tenant_id, token_id, expires_at_unix, is_global \
+                 FROM arkhe_list_active_revoked_tokens()",
+            )
+            .fetch_all(&self.pool)
+            .await?;
+
+            let mut entries = Vec::with_capacity(rows.len());
+            for row in rows {
+                entries.push(arkhe_platform::RevocationEntry {
+                    tenant_id: row.try_get::<String, _>("tenant_id")?,
+                    token_id: row.try_get::<String, _>("token_id")?,
+                    expires_at: row.try_get::<i64, _>("expires_at_unix")?,
+                    is_global: row.try_get::<bool, _>("is_global")?,
+                });
+            }
+            Ok(entries)
+        })
+    }
+
+    fn persist_revocation<'a>(
+        &'a self,
+        entry: &'a arkhe_platform::RevocationEntry,
+    ) -> arkhe_platform::RevocationBoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            let payload = serde_json::to_string(entry)?;
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+                .bind(&entry.tenant_id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "INSERT INTO revoked_tokens (tenant_id, token_id, expires_at, is_global) \
+                 VALUES ( \
+                     $1, \
+                     $2, \
+                     CASE WHEN $3 = 0 THEN 'infinity'::timestamptz ELSE to_timestamp($3::double precision) END, \
+                     $4 \
+                 ) \
+                 ON CONFLICT (tenant_id, token_id) DO UPDATE \
+                 SET expires_at = GREATEST(revoked_tokens.expires_at, EXCLUDED.expires_at), \
+                     is_global = revoked_tokens.is_global OR EXCLUDED.is_global",
+            )
+            .bind(&entry.tenant_id)
+            .bind(&entry.token_id)
+            .bind(entry.expires_at)
+            .bind(entry.is_global)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("SELECT pg_notify($1, $2)")
+                .bind(TOKEN_REVOCATION_CHANNEL)
+                .bind(&payload)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            Ok(())
+        })
+    }
+}
+
+/// Hidrata [`arkhe_platform::RevocationList`] com todas as revogações ativas
+/// (não expiradas e permanentes) a partir do PostgreSQL via `arkhe_list_active_revoked_tokens()`.
+pub async fn hydrate_revocations_from_db(
     pool: &sqlx::PgPool,
-    tenant_id: &str,
-    token_id: &str,
-    expires_at_unix: i64,
-) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
-        .bind(tenant_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "INSERT INTO revoked_tokens (tenant_id, token_id, expires_at) \
-         VALUES ($1, $2, to_timestamp($3::double precision)) \
-         ON CONFLICT (tenant_id, token_id) DO UPDATE SET expires_at = EXCLUDED.expires_at",
-    )
-    .bind(tenant_id)
-    .bind(token_id)
-    .bind(expires_at_unix as f64)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(())
+    revocations: &arkhe_platform::RevocationList,
+) -> anyhow::Result<usize> {
+    use arkhe_platform::RevocationSyncBackend;
+
+    let backend = PgRevocationBackend::new(pool.clone());
+    let entries = backend.load_active_revocations().await?;
+    revocations.hydrate_entries(entries, current_unix_seconds())
+}
+
+/// Aplica imediatamente um payload JSON recebido no canal `arkhe_token_revocation`.
+pub fn apply_revocation_notification_payload(
+    revocations: &arkhe_platform::RevocationList,
+    payload: &str,
+) -> anyhow::Result<bool> {
+    let entry: arkhe_platform::RevocationEntry = serde_json::from_str(payload)?;
+    revocations.apply_entry(&entry, current_unix_seconds())
+}
+
+/// Inicia uma tarefa em segundo plano `PgListener` no canal `arkhe_token_revocation`.
+///
+/// Aplica notificações imediatamente em memória e executa re-hidratação completa
+/// a partir do PostgreSQL após qualquer desconexão, erro ou reconexão do listener.
+pub fn spawn_revocation_listener(
+    pool: sqlx::PgPool,
+    revocations: Arc<arkhe_platform::RevocationList>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let connect_res = tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                res = PgListener::connect_with(&pool) => res,
+            };
+            let mut listener = match connect_res {
+                Ok(listener) => listener,
+                Err(err) => {
+                    tracing::warn!(
+                        channel = TOKEN_REVOCATION_CHANNEL,
+                        error = %err,
+                        "falha ao conectar PgListener de revogação de tokens; tentando reconectar"
+                    );
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        _ = tokio::time::sleep(REVOCATION_LISTENER_RECONNECT_BACKOFF) => continue,
+                    }
+                }
+            };
+            if let Err(err) = listener.listen(TOKEN_REVOCATION_CHANNEL).await {
+                tracing::warn!(
+                    channel = TOKEN_REVOCATION_CHANNEL,
+                    error = %err,
+                    "falha ao executar LISTEN no canal de revogação de tokens; tentando reconectar"
+                );
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(REVOCATION_LISTENER_RECONNECT_BACKOFF) => continue,
+                }
+            }
+            match hydrate_revocations_from_db(&pool, &revocations).await {
+                Ok(hydrated) => {
+                    tracing::info!(
+                        channel = TOKEN_REVOCATION_CHANNEL,
+                        hydrated,
+                        "listener de revogação de tokens ativo após hidratação"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        channel = TOKEN_REVOCATION_CHANNEL,
+                        error = %err,
+                        "falha ao re-hidratar revogações após conectar listener; reconectando"
+                    );
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        _ = tokio::time::sleep(REVOCATION_LISTENER_RECONNECT_BACKOFF) => continue,
+                    }
+                }
+            }
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            return;
+                        }
+                    }
+                    recv_res = listener.try_recv() => {
+                        match recv_res {
+                            Ok(Some(notification)) => {
+                                match apply_revocation_notification_payload(
+                                    &revocations,
+                                    notification.payload(),
+                                ) {
+                                    Ok(applied) => {
+                                        tracing::debug!(
+                                            channel = TOKEN_REVOCATION_CHANNEL,
+                                            applied,
+                                            "notificação de revogação de token aplicada"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            channel = TOKEN_REVOCATION_CHANNEL,
+                                            error = %err,
+                                            "payload inválido em NOTIFY de revogação; acionando re-hidratação completa"
+                                        );
+                                        if let Err(rehydrate_err) =
+                                            hydrate_revocations_from_db(&pool, &revocations).await
+                                        {
+                                            tracing::warn!(
+                                                channel = TOKEN_REVOCATION_CHANNEL,
+                                                error = %rehydrate_err,
+                                                "falha ao re-hidratar revogações após payload inválido"
+                                            );
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                tracing::warn!(
+                                    channel = TOKEN_REVOCATION_CHANNEL,
+                                    "listener de revogação reconectou após queda; re-hidratando a partir do PostgreSQL"
+                                );
+                                if let Err(err) =
+                                    hydrate_revocations_from_db(&pool, &revocations).await
+                                {
+                                    tracing::warn!(
+                                        channel = TOKEN_REVOCATION_CHANNEL,
+                                        error = %err,
+                                        "falha ao re-hidratar revogações após reconexão do listener; reiniciando conexão"
+                                    );
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    channel = TOKEN_REVOCATION_CHANNEL,
+                                    error = %err,
+                                    "erro no listener de revogação de tokens; reconectando e re-hidratando"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                _ = tokio::time::sleep(REVOCATION_LISTENER_RECONNECT_BACKOFF) => {}
+            }
+        }
+    })
+}
+
+/// Inicia limpeza periódica de entradas expiradas em [`arkhe_platform::RevocationList`]
+/// para limitar o crescimento de memória.
+pub fn spawn_revocation_pruner(
+    revocations: Arc<arkhe_platform::RevocationList>,
+    interval: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let tick_interval = if interval.is_zero() {
+            Duration::from_secs(1)
+        } else {
+            interval
+        };
+        let mut ticker = tokio::time::interval(tick_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let pruned = revocations.prune_expired(current_unix_seconds());
+                    if pruned > 0 {
+                        tracing::debug!(pruned, "entradas expiradas removidas de RevocationList");
+                    }
+                }
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
 }
 
 /// `POST /v1/auth/revoke`: revoke a token `jti` or `nonce` scoped to the
@@ -719,12 +987,20 @@ pub async fn revoke_token_http(
     };
 
     if let Some(pool) = &state.pool {
-        if let Err(err) =
-            persist_revoked_token(pool, &tenant_id, &req.token_id, effective_expires_at).await
-        {
+        use arkhe_platform::RevocationSyncBackend;
+
+        let backend = PgRevocationBackend::new(pool.clone());
+        let entry = arkhe_platform::RevocationEntry {
+            tenant_id: tenant_id.clone(),
+            token_id: req.token_id.clone(),
+            expires_at: effective_expires_at,
+            is_global: is_operator,
+        };
+        if let Err(err) = backend.persist_revocation(&entry).await {
             tracing::warn!(
                 token_id = %req.token_id,
                 tenant_id = %tenant_id,
+                is_global = is_operator,
                 error = %err,
                 "failed to persist revoked token to PostgreSQL revoked_tokens table"
             );

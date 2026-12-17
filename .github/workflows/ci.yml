@@ -1,5 +1,11 @@
 name: unified-environment
-on: [push, pull_request, merge_group, workflow_dispatch]
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  merge_group:
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -26,6 +32,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Rust CI (1.100.1 + rust-cache + sccache)
         uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
         with:
@@ -50,6 +58,8 @@ jobs:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Rust CI (1.100.1 + rust-cache + sccache)
         uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
         with:
@@ -185,6 +195,8 @@ jobs:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Rust CI (1.100.1 + wasm32 + wasm-pack + rust-cache + sccache)
         uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
         with:
@@ -257,6 +269,8 @@ jobs:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}-${{ matrix.browser }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with: { version: 11.25.0 }
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -314,6 +328,8 @@ jobs:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Rust CI (1.100.1 + rust-cache + sccache)
         uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
         with:
@@ -351,10 +367,13 @@ jobs:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with:
           toolchain: "1.100.1"
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
       - run: python scripts/record_gate.py pix-format -- cargo fmt -p arkhe-pix-receipt -p arkhe-pix-bcb -p arkhe-pix-bcb-native -p arkhe-pix-gateway -p arkhe-pix-cli -p arkhe-pix-wasm -- --check
@@ -377,9 +396,12 @@ jobs:
       ARKHE_EVIDENCE_DIR: docs/evidence/ci/${{ github.run_id }}/${{ github.job }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with:
           toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
       - name: Install pinned nextest binary
@@ -419,6 +441,8 @@ jobs:
         if: matrix.gate != 'architecture'
         with:
           toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: matrix.gate != 'architecture'
       - name: Execute gate and capture evidence
         env:
           ARKHE_GATE: ${{ matrix.gate }}
@@ -473,9 +497,11 @@ jobs:
       - name: Explain signature eligibility
         if: always()
         run: |
-          echo 'Reports and SHA256SUMS are published separately from signatures.' >> "$GITHUB_STEP_SUMMARY"
-          echo 'OIDC attestation runs only for successful default-branch pushes or dispatches.' >> "$GITHUB_STEP_SUMMARY"
-          echo 'Private repositories must enable ARKHE_ATTESTATIONS_ENABLED=true and support GitHub attestations.' >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo 'Reports and SHA256SUMS are published separately from signatures.'
+            echo 'OIDC attestation runs only for successful default-branch pushes or dispatches.'
+            echo 'Private repositories must enable ARKHE_ATTESTATIONS_ENABLED=true and support GitHub attestations.'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   cognition-attestation:
     name: cognition-attestation
@@ -531,6 +557,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
       - name: Setup Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -609,6 +639,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with:
           toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: {python-version: "3.12"}
       - name: Run deterministic behavioral red-team PR suite
@@ -624,11 +655,13 @@ jobs:
             --deterministic-report /tmp/pr-behavioral-report.json \
             --nightly-report /tmp/pr-nightly-check/report.json
       - name: Run behavioral red-team unit tests
-        run: python -m unittest discover -s scripts/tests -p "test_behavioral_redteam.py" -v
+        run: python -m unittest scripts/tests/test_behavioral_redteam.py scripts/tests/test_check_ai_release.py -v
       - run: cargo test -p arkhe-rag --test adversarial --locked
       - run: cargo test -p arkhe-rag --test behavioral_adversarial --locked
       - run: cargo test -p arkhe-ollama --test client --locked
       - run: cargo test -p arkhe-ollama --test behavioral_adversarial --locked
+      - run: cargo test -p arkhe-gate --test behavioral_adversarial --locked
+      - run: cargo test -p arkhe-rsi-verifier --test behavioral_adversarial --locked
 
   ptbr-localization:
     name: pt-BR Localization Validation
@@ -701,6 +734,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with:
           toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -812,6 +846,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with:
           toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -896,6 +931,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with:
           toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -919,6 +955,7 @@ jobs:
           DATABASE_URL="$ARKHE_ADMIN_DATABASE_URL" ./target/debug/arkhe-sql-migrate --suite cloud-billing rls-audit
           DATABASE_URL="$CLOUD_BILLING_DATABASE_URL" python scripts/record_gate.py cloud-billing-consolidated-postgres -- cargo test --locked -p arkhe-provenance-mcp --test consolidated_billing -- --ignored --nocapture
           ARKHE_TEST_BILLING_DATABASE_URL="$CLOUD_BILLING_DATABASE_URL" python scripts/record_gate.py cloud-billing-lease-sync-postgres -- cargo test --locked -p arkhe-provenance-mcp --test lease_sync_and_pool -- --ignored --nocapture
+          DATABASE_URL="$CLOUD_BILLING_DATABASE_URL" python scripts/record_gate.py cloud-billing-api-key-async-postgres -- cargo test --locked -p arkhe-provenance-mcp --test api_key_async_last_used -- --ignored --nocapture
       - name: Provision restricted AP2 role and run AP2 and rls-audit PostgreSQL tests
         if: matrix.suite == 'storage-sql'
         run: |

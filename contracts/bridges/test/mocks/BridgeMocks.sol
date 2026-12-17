@@ -3,7 +3,7 @@ pragma solidity 0.8.28;
 
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 
-/// @notice Mock ERC20 token (USDC / ARKHE) for local Hardhat bridge simulation tests.
+/// @notice Mock ERC20 token (USDC / ARKHE) for Foundry bridge tests.
 contract MockERC20 is ERC20 {
     uint8 private immutable _decimals;
 
@@ -24,9 +24,10 @@ contract MockERC20 is ERC20 {
     }
 }
 
-/// @notice Mock Circle CCTP TokenMessenger simulating burn-and-nonce issuance (V1 + V2 hooks).
+/// @notice Strict mock Circle CCTP V2 TokenMessenger mirroring void depositForBurnWithHook.
 contract MockTokenMessenger {
     uint64 public nextNonce = 1;
+    uint256 public burnCount;
     uint256 public totalBurned;
     bytes32 public lastMintRecipient;
     bytes32 public lastDestinationCaller;
@@ -45,7 +46,6 @@ contract MockTokenMessenger {
     );
 
     event BurnDepositedWithHook(
-        uint64 indexed nonce,
         uint256 amount,
         uint32 destinationDomain,
         bytes32 mintRecipient,
@@ -59,7 +59,7 @@ contract MockTokenMessenger {
         external
         returns (uint64 nonce)
     {
-        return _burn(amount, destinationDomain, mintRecipient, burnToken, bytes32(0), "");
+        return _burnV1(amount, destinationDomain, mintRecipient, burnToken, bytes32(0), "");
     }
 
     function depositForBurnWithCaller(
@@ -69,9 +69,10 @@ contract MockTokenMessenger {
         address burnToken,
         bytes32 destinationCaller
     ) external returns (uint64 nonce) {
-        return _burn(amount, destinationDomain, mintRecipient, burnToken, destinationCaller, "");
+        return _burnV1(amount, destinationDomain, mintRecipient, burnToken, destinationCaller, "");
     }
 
+    /// @notice Official Circle CCTP V2 signature: returns void (empty returndata).
     function depositForBurnWithHook(
         uint256 amount,
         uint32 destinationDomain,
@@ -81,16 +82,25 @@ contract MockTokenMessenger {
         uint256 maxFee,
         uint32 minFinalityThreshold,
         bytes calldata hookData
-    ) external returns (uint64 nonce) {
-        nonce = _burn(amount, destinationDomain, mintRecipient, burnToken, destinationCaller, hookData);
+    ) external {
+        MockERC20(burnToken).transferFrom(msg.sender, address(this), amount);
+        MockERC20(burnToken).burnFrom(address(this), amount);
+
+        burnCount += 1;
+        totalBurned += amount;
+        lastMintRecipient = mintRecipient;
+        lastDestinationCaller = destinationCaller;
+        lastDestinationDomain = destinationDomain;
         lastMaxFee = maxFee;
         lastMinFinalityThreshold = minFinalityThreshold;
+        lastHookData = hookData;
+
         emit BurnDepositedWithHook(
-            nonce, amount, destinationDomain, mintRecipient, destinationCaller, maxFee, minFinalityThreshold, hookData
+            amount, destinationDomain, mintRecipient, destinationCaller, maxFee, minFinalityThreshold, hookData
         );
     }
 
-    function _burn(
+    function _burnV1(
         uint256 amount,
         uint32 destinationDomain,
         bytes32 mintRecipient,
@@ -102,6 +112,7 @@ contract MockTokenMessenger {
         MockERC20(burnToken).burnFrom(address(this), amount);
 
         nonce = nextNonce++;
+        burnCount += 1;
         totalBurned += amount;
         lastMintRecipient = mintRecipient;
         lastDestinationCaller = destinationCaller;
@@ -112,13 +123,15 @@ contract MockTokenMessenger {
     }
 }
 
-/// @notice Mock Circle CCTP MessageTransmitter simulating attestation check and USDC minting.
+/// @notice Strict mock Circle CCTP V2 MessageTransmitter supporting full 256-bit bytes32 nonces.
 contract MockMessageTransmitter {
     MockERC20 public immutable usdc;
     bytes32 public requiredAttestationHash;
-    mapping(bytes32 => bool) public usedMessages;
+    mapping(bytes32 => bool) public usedNonces;
 
-    event MessageReceived(bytes32 indexed messageHash, address indexed recipient, uint256 amount);
+    event MessageReceived(
+        bytes32 indexed messageHash, bytes32 indexed sourceNonce, address indexed recipient, uint256 amount
+    );
 
     constructor(address usdcToken, bytes32 expectedAttestationHash) {
         usdc = MockERC20(usdcToken);
@@ -129,89 +142,27 @@ contract MockMessageTransmitter {
         if (keccak256(attestation) != requiredAttestationHash) {
             return false;
         }
-        bytes32 msgHash = keccak256(message);
-        if (usedMessages[msgHash]) {
+        require(message.length >= 248, "short CCTP V2 message");
+
+        uint32 sourceDomain = uint32(bytes4(message[4:8]));
+        bytes32 sourceNonce = bytes32(message[12:44]);
+        bytes32 nonceKey = keccak256(abi.encode(sourceDomain, sourceNonce));
+        if (usedNonces[nonceKey]) {
             return false;
         }
-        usedMessages[msgHash] = true;
+        usedNonces[nonceKey] = true;
 
         // Parse mintRecipient (bytes 184..216) and amount (bytes 216..248) from CCTP V2 BurnMessage.
-        require(message.length >= 248, "short CCTP V2 message");
         bytes32 mintRecipient = bytes32(message[184:216]);
         uint256 amount = uint256(bytes32(message[216:248]));
         address recipient = address(uint160(uint256(mintRecipient)));
         usdc.mint(recipient, amount);
-        emit MessageReceived(msgHash, recipient, amount);
+        emit MessageReceived(keccak256(message), sourceNonce, recipient, amount);
         return true;
     }
 }
 
-/// @notice Mock Wormhole NTT Manager simulating outbound capacity and lock/burn transfer.
-contract MockNttManager {
-    MockERC20 public immutable token;
-    uint64 public nextSequence = 1;
-    uint256 public outboundCapacity;
-    bytes public lastInstructions;
-    bool public failInboundDelivery;
-    uint256 public inboundShortfall;
-
-    event NttTransferInitiated(
-        uint64 indexed sequence, uint256 amount, uint16 recipientChain, bytes32 recipient, bool shouldQueue
-    );
-
-    event NttInboundCompleted(bytes32 indexed vaaHash, address indexed recipient, uint256 amount);
-
-    constructor(address token_, uint256 initialCapacity) {
-        token = MockERC20(token_);
-        outboundCapacity = initialCapacity;
-    }
-
-    function setOutboundCapacity(uint256 cap) external {
-        outboundCapacity = cap;
-    }
-
-    function setFailInboundDelivery(bool fail_) external {
-        failInboundDelivery = fail_;
-    }
-
-    function setInboundShortfall(uint256 shortfall_) external {
-        inboundShortfall = shortfall_;
-    }
-
-    function getCurrentOutboundCapacity() external view returns (uint256) {
-        return outboundCapacity;
-    }
-
-    function completeInboundTransfer(bytes32 vaaHash, address recipient, uint256 amount) external {
-        if (failInboundDelivery) {
-            revert("MockNttManager: inbound delivery failed");
-        }
-        uint256 toMint = amount > inboundShortfall ? amount - inboundShortfall : 0;
-        if (toMint > 0) {
-            token.mint(recipient, toMint);
-        }
-        emit NttInboundCompleted(vaaHash, recipient, toMint);
-    }
-
-    function transfer(
-        uint256 amount,
-        uint16 recipientChain,
-        bytes32 recipient,
-        bytes32,
-        bool shouldQueue,
-        bytes memory transceiverInstructions
-    ) external payable returns (uint64 msgId) {
-        token.transferFrom(msg.sender, address(this), amount);
-        if (outboundCapacity >= amount) {
-            outboundCapacity -= amount;
-        }
-        lastInstructions = transceiverInstructions;
-        msgId = nextSequence++;
-        emit NttTransferInitiated(msgId, amount, recipientChain, recipient, shouldQueue);
-    }
-}
-
-/// @notice Mock Wormhole Core Bridge simulating VAA parsing & signature verification.
+/// @notice Strict mock Wormhole Core Bridge simulating VAA parsing & signature verification.
 contract MockWormholeCore {
     struct VM {
         uint8 version;
@@ -261,5 +212,159 @@ contract MockWormholeCore {
             return (vm, false, "invalid guardian quorum");
         }
         return (vm, true, "");
+    }
+}
+
+/// @notice Strict mock Wormhole NTT Manager enforcing real LOCKING custody and official INttManager surface.
+/// @dev Deliberately omits non-existent `completeInboundTransfer`.
+contract MockNttManager {
+    enum Mode {
+        LOCKING,
+        BURNING
+    }
+
+    struct QueuedTransfer {
+        address recipient;
+        uint256 amount;
+        bool exists;
+    }
+
+    MockERC20 public immutable token;
+    Mode public mode;
+    address public transceiver;
+    uint64 public nextSequence = 1;
+    uint256 public outboundCapacity;
+    bytes public lastInstructions;
+    bool public failInboundDelivery;
+    bool public queueInboundTransfers;
+    uint256 public inboundShortfall;
+
+    mapping(bytes32 => QueuedTransfer) public inboundQueue;
+    mapping(bytes32 => bool) public executedDigests;
+
+    event NttTransferInitiated(
+        uint64 indexed sequence, uint256 amount, uint16 recipientChain, bytes32 recipient, bool shouldQueue
+    );
+
+    event NttInboundQueued(bytes32 indexed digest, address indexed recipient, uint256 amount);
+    event NttInboundDelivered(bytes32 indexed digest, address indexed recipient, uint256 amount, Mode mode);
+
+    constructor(address token_, uint256 initialCapacity, Mode initialMode) {
+        token = MockERC20(token_);
+        outboundCapacity = initialCapacity;
+        mode = initialMode;
+    }
+
+    function setTransceiver(address transceiver_) external {
+        transceiver = transceiver_;
+    }
+
+    function setMode(Mode mode_) external {
+        mode = mode_;
+    }
+
+    function setOutboundCapacity(uint256 cap) external {
+        outboundCapacity = cap;
+    }
+
+    function setFailInboundDelivery(bool fail_) external {
+        failInboundDelivery = fail_;
+    }
+
+    function setQueueInboundTransfers(bool queue_) external {
+        queueInboundTransfers = queue_;
+    }
+
+    function setInboundShortfall(uint256 shortfall_) external {
+        inboundShortfall = shortfall_;
+    }
+
+    function getCurrentOutboundCapacity() external view returns (uint256) {
+        return outboundCapacity;
+    }
+
+    function transfer(
+        uint256 amount,
+        uint16 recipientChain,
+        bytes32 recipient,
+        bytes32,
+        bool shouldQueue,
+        bytes memory transceiverInstructions
+    ) external payable returns (uint64 msgId) {
+        token.transferFrom(msg.sender, address(this), amount);
+        if (mode == Mode.BURNING) {
+            token.burnFrom(address(this), amount);
+        }
+        if (outboundCapacity >= amount) {
+            outboundCapacity -= amount;
+        }
+        lastInstructions = transceiverInstructions;
+        msgId = nextSequence++;
+        emit NttTransferInitiated(msgId, amount, recipientChain, recipient, shouldQueue);
+    }
+
+    /// @notice Called exclusively by the configured Wormhole transceiver on inbound attestation.
+    function attestationReceived(bytes32 digest, address recipient, uint256 amount) external {
+        require(msg.sender == transceiver, "MockNttManager: caller is not transceiver");
+        require(!executedDigests[digest], "MockNttManager: digest already executed");
+        if (failInboundDelivery) {
+            revert("MockNttManager: inbound delivery failed");
+        }
+        if (queueInboundTransfers) {
+            inboundQueue[digest] = QueuedTransfer({recipient: recipient, amount: amount, exists: true});
+            emit NttInboundQueued(digest, recipient, amount);
+            return;
+        }
+        _deliver(digest, recipient, amount);
+    }
+
+    /// @notice Official INttManager.completeInboundQueuedTransfer(bytes32 digest).
+    function completeInboundQueuedTransfer(bytes32 digest) external {
+        QueuedTransfer memory queued = inboundQueue[digest];
+        require(queued.exists, "MockNttManager: queued transfer not found");
+        delete inboundQueue[digest];
+        _deliver(digest, queued.recipient, queued.amount);
+    }
+
+    function _deliver(bytes32 digest, address recipient, uint256 amount) internal {
+        executedDigests[digest] = true;
+        uint256 toDeliver = amount > inboundShortfall ? amount - inboundShortfall : 0;
+        if (mode == Mode.LOCKING) {
+            require(token.balanceOf(address(this)) >= toDeliver, "MockNttManager: insufficient locked custody");
+            if (toDeliver > 0) {
+                require(token.transfer(recipient, toDeliver), "MockNttManager: custody transfer failed");
+            }
+        } else {
+            if (toDeliver > 0) {
+                token.mint(recipient, toDeliver);
+            }
+        }
+        emit NttInboundDelivered(digest, recipient, toDeliver, mode);
+    }
+}
+
+/// @notice Strict mock Wormhole NTT Transceiver implementing IWormholeTransceiver.receiveMessage.
+contract MockWormholeTransceiver {
+    bytes32 public constant ARKHE_NTT_PAYLOAD_V1_TAG = keccak256("ARKHE_NTT_PAYLOAD_V1");
+    uint256 public constant ARKHE_NTT_PAYLOAD_V1_LEN = 224;
+
+    MockWormholeCore public immutable wormhole;
+    MockNttManager public immutable nttManager;
+
+    constructor(address wormhole_, address nttManager_) {
+        wormhole = MockWormholeCore(wormhole_);
+        nttManager = MockNttManager(nttManager_);
+    }
+
+    function receiveMessage(bytes calldata encodedMessage) external {
+        (MockWormholeCore.VM memory vm, bool valid, string memory reason) = wormhole.parseAndVerifyVM(encodedMessage);
+        require(valid, reason);
+        require(vm.payload.length == ARKHE_NTT_PAYLOAD_V1_LEN, "MockWormholeTransceiver: invalid payload length");
+        (bytes32 tag,,, uint256 amount, bytes32 recipientBytes,,) =
+            abi.decode(vm.payload, (bytes32, bytes32, bytes32, uint256, bytes32, uint256, bytes32));
+        require(tag == ARKHE_NTT_PAYLOAD_V1_TAG, "MockWormholeTransceiver: invalid payload tag");
+        require(uint256(recipientBytes) >> 160 == 0, "MockWormholeTransceiver: non-EVM recipient");
+        address recipient = address(uint160(uint256(recipientBytes)));
+        nttManager.attestationReceived(vm.hash, recipient, amount);
     }
 }

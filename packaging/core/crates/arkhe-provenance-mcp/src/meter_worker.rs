@@ -27,7 +27,7 @@ pub const DEFAULT_MAX_CONCURRENCY: usize = 16;
 pub const DEFAULT_LEASE_DURATION: Duration = Duration::from_secs(60);
 
 /// Cap concurrent database operations to protect the 5-connection `PgPool`.
-const MAX_CONCURRENT_DB_OPS: usize = 2;
+pub const MAX_CONCURRENT_DB_OPS: usize = 2;
 
 static WORKER_INSTANCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 

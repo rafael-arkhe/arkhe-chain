@@ -1,23 +1,23 @@
+use arkhe_afir::AFIR_V2_FIPS204_CONTEXT;
 use arkhe_crypto::MlDsa65KeyPair;
 use arkhe_hyperspace_sdk::payment::{PaymentChannel, SETTLEMENT_DOMAIN as SDK_SETTLEMENT_DOMAIN};
 #[cfg(any(feature = "local-prover", feature = "bonsai"))]
 use arkhe_zkvm_prover::RISC0_GROTH16_SELECTOR;
+use arkhe_zkvm_prover::{
+    afir_claim_payload, guest_image_id, hash_blake3, EmbeddedZkvmProver, GuestError,
+    GuestProvenanceRoute, GuestRequest, InferenceClaimInput, ProverConfig, ProverError,
+    SettlementBatchInput, SettlementVoucher, AFIR_INFERENCE_FIPS204_CONTEXT,
+    DEFAULT_MAX_CONCURRENT_PROOFS, PINNED_GUEST_IMAGE_ID,
+    SETTLEMENT_DOMAIN as GUEST_SETTLEMENT_DOMAIN, SETTLEMENT_FIPS204_CONTEXT,
+};
 #[cfg(feature = "local-prover")]
 use arkhe_zkvm_prover::{
-    afir_claim_payload, compute_quorum_certificate_hash, compute_validator_set_hash,
-    compute_vote_signing_digest, BftQuorumInput, GuestBftVote, GuestProvenanceRoute,
-    GuestQuorumCertificate, GuestValidatorSet, InferenceClaimInput,
-};
-use arkhe_zkvm_prover::{
-    guest_image_id, hash_blake3, EmbeddedZkvmProver, GuestRequest, ProverConfig, ProverError,
-    SettlementBatchInput, SettlementVoucher, DEFAULT_MAX_CONCURRENT_PROOFS, PINNED_GUEST_IMAGE_ID,
-    SETTLEMENT_DOMAIN as GUEST_SETTLEMENT_DOMAIN,
+    compute_quorum_certificate_hash, compute_validator_set_hash, compute_vote_signing_digest,
+    BftQuorumInput, GuestBftVote, GuestQuorumCertificate, GuestValidatorSet,
 };
 #[cfg(feature = "local-prover")]
 use ed25519_dalek::{Signer as Ed25519Signer, SigningKey};
-#[cfg(feature = "local-prover")]
 use fips204::ml_dsa_65;
-#[cfg(feature = "local-prover")]
 use fips204::traits::{KeyGen, SerDes, Signer as MlDsaSigner};
 #[cfg(feature = "local-prover")]
 use std::collections::BTreeMap;
@@ -132,8 +132,7 @@ fn build_bft_quorum_input() -> BftQuorumInput {
     }
 }
 
-#[cfg(feature = "local-prover")]
-fn build_inference_claim_input() -> InferenceClaimInput {
+fn build_inference_claim_input_with_context(context: &[u8]) -> InferenceClaimInput {
     let (pk, sk) = ml_dsa_65::KG::try_keygen().expect("ML-DSA-65 keygen must succeed");
     let chain_id = 31337u64;
     let contract = [0x77u8; 20];
@@ -142,7 +141,7 @@ fn build_inference_claim_input() -> InferenceClaimInput {
     let proof_digest = hash_blake3(b"afir-receipt-body");
 
     let payload = afir_claim_payload(chain_id, &contract, &root, &cid_hash, &proof_digest);
-    let sig = sk.try_sign(&payload, &[]).unwrap().to_vec();
+    let sig = sk.try_sign(&payload, context).unwrap().to_vec();
 
     InferenceClaimInput {
         chain_id,
@@ -154,7 +153,13 @@ fn build_inference_claim_input() -> InferenceClaimInput {
         measurement_digest: [0u8; 32],
         prover_pubkey: pk.into_bytes().to_vec(),
         signature_or_evidence: sig,
+        tdx_collateral: None,
+        zkml_input: None,
     }
+}
+
+fn build_inference_claim_input() -> InferenceClaimInput {
+    build_inference_claim_input_with_context(AFIR_INFERENCE_FIPS204_CONTEXT)
 }
 
 #[test]
@@ -170,6 +175,40 @@ fn settlement_domain_matches_between_sdk_and_zkvm_guest() {
         .preflight(&GuestRequest::SettlementBatch(batch))
         .expect("SDK-signed ML-DSA-65 vouchers must pass guest pre-flight verification");
     assert_eq!(abi.len(), 192);
+}
+
+#[test]
+fn afir_fips204_context_matches_between_arkhe_afir_and_zkvm_guest() {
+    assert_eq!(
+        AFIR_V2_FIPS204_CONTEXT, AFIR_INFERENCE_FIPS204_CONTEXT,
+        "Contexto FIPS 204 AFiR v2 divergiu entre arkhe-afir e arkhe-zkvm-guest"
+    );
+
+    let claim = build_inference_claim_input();
+    let prover = EmbeddedZkvmProver::new(ProverConfig::local()).unwrap();
+    let abi = prover
+        .preflight(&GuestRequest::InferenceClaim(claim))
+        .expect("Reivindicação AFiR assinada com contexto canônico deve passar no preflight");
+    assert_eq!(abi.len(), 256);
+}
+
+#[test]
+fn test_guest_rejects_empty_fips204_context_afir_claim() {
+    let prover = EmbeddedZkvmProver::new(ProverConfig::local()).unwrap();
+
+    // Contexto vazio (&[]) deve ser rejeitado fail-closed pelo guest zkVM
+    let empty_ctx_input = build_inference_claim_input_with_context(&[]);
+    let err = prover
+        .preflight(&GuestRequest::InferenceClaim(empty_ctx_input))
+        .expect_err("assinatura AFiR com contexto FIPS 204 vazio deve falhar fail-closed");
+    assert!(matches!(err, ProverError::PreflightFailed(_)));
+
+    // Contexto de domínio cruzado (liquidação) também deve ser rejeitado fail-closed
+    let settlement_ctx_input = build_inference_claim_input_with_context(SETTLEMENT_FIPS204_CONTEXT);
+    let err = prover
+        .preflight(&GuestRequest::InferenceClaim(settlement_ctx_input))
+        .expect_err("assinatura AFiR com contexto de liquidação deve falhar fail-closed");
+    assert!(matches!(err, ProverError::PreflightFailed(_)));
 }
 
 #[test]
@@ -193,6 +232,55 @@ async fn preflight_rejects_forged_voucher_before_proving() {
         .await
         .expect_err("forged voucher must fail pre-flight before invoking prover");
     assert!(matches!(err, ProverError::PreflightFailed(_)));
+}
+
+#[test]
+fn preflight_rejects_forged_tee_and_zkml_inference_claims() {
+    let prover = EmbeddedZkvmProver::new(ProverConfig::local()).unwrap();
+    let payload = b"inert-unverified-payload".to_vec();
+    let digest = hash_blake3(&payload);
+
+    let forged_tdx = InferenceClaimInput {
+        chain_id: 31_337,
+        verifying_contract: [0x77u8; 20],
+        inference_root: hash_blake3(b"spice-inference-root"),
+        model_weights_cid_hash: hash_blake3(b"bafk2-llama3-weights"),
+        provenance_route: GuestProvenanceRoute::TeeAccelerated,
+        proof_digest: digest,
+        measurement_digest: hash_blake3(b"tdx-mrtd"),
+        prover_pubkey: b"tdx-enclave-key".to_vec(),
+        signature_or_evidence: payload.clone(),
+        tdx_collateral: None,
+        zkml_input: None,
+    };
+    let tdx_err = prover
+        .preflight(&GuestRequest::InferenceClaim(forged_tdx))
+        .expect_err("forged TDX claim with matching BLAKE3 digest must be rejected");
+    assert!(matches!(
+        tdx_err,
+        ProverError::PreflightFailed(GuestError::InvalidTdxQuote(_))
+    ));
+
+    let forged_zkml = InferenceClaimInput {
+        chain_id: 31_337,
+        verifying_contract: [0x77u8; 20],
+        inference_root: hash_blake3(b"spice-inference-root"),
+        model_weights_cid_hash: hash_blake3(b"bafk2-llama3-weights"),
+        provenance_route: GuestProvenanceRoute::ZkmlCertified,
+        proof_digest: digest,
+        measurement_digest: [0u8; 32],
+        prover_pubkey: b"zkml-prover".to_vec(),
+        signature_or_evidence: payload,
+        tdx_collateral: None,
+        zkml_input: None,
+    };
+    let zkml_err = prover
+        .preflight(&GuestRequest::InferenceClaim(forged_zkml))
+        .expect_err("forged ZKML claim with matching BLAKE3 digest must be rejected");
+    assert!(matches!(
+        zkml_err,
+        ProverError::PreflightFailed(GuestError::InvalidZkmlProof(_))
+    ));
 }
 
 #[cfg(feature = "local-prover")]

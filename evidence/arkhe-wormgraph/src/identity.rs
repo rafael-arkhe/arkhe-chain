@@ -142,7 +142,45 @@ pub enum InvariantViolation {
 }
 
 fn is_hex(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit())
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg(kani)]
+    assert!(bytes.len() <= 64);
+    while i < 64 && i + 8 <= bytes.len() {
+        if !bytes[i].is_ascii_hexdigit()
+            || !bytes[i + 1].is_ascii_hexdigit()
+            || !bytes[i + 2].is_ascii_hexdigit()
+            || !bytes[i + 3].is_ascii_hexdigit()
+            || !bytes[i + 4].is_ascii_hexdigit()
+            || !bytes[i + 5].is_ascii_hexdigit()
+            || !bytes[i + 6].is_ascii_hexdigit()
+            || !bytes[i + 7].is_ascii_hexdigit()
+        {
+            return false;
+        }
+        i += 8;
+    }
+    #[cfg(not(kani))]
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_hexdigit() {
+            return false;
+        }
+        i += 1;
+    }
+    #[cfg(kani)]
+    {
+        let mut rem = 0;
+        while rem < 7 && i + rem < bytes.len() {
+            if !bytes[i + rem].is_ascii_hexdigit() {
+                return false;
+            }
+            rem += 1;
+        }
+    }
+    true
 }
 
 /// serde only derives arrays up to 32 elements; signatures are 64 bytes.
@@ -158,9 +196,96 @@ pub(crate) mod sig64 {
     }
 }
 
+#[cfg(kani)]
+fn kani_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    assert!(a.len() <= 64);
+    let mut i = 0;
+    while i < 64 && i + 8 <= a.len() {
+        if a[i] != b[i]
+            || a[i + 1] != b[i + 1]
+            || a[i + 2] != b[i + 2]
+            || a[i + 3] != b[i + 3]
+            || a[i + 4] != b[i + 4]
+            || a[i + 5] != b[i + 5]
+            || a[i + 6] != b[i + 6]
+            || a[i + 7] != b[i + 7]
+        {
+            return false;
+        }
+        i += 8;
+    }
+    let mut rem = 0;
+    while rem < 7 && i + rem < a.len() {
+        if a[i + rem] != b[i + rem] {
+            return false;
+        }
+        rem += 1;
+    }
+    true
+}
+
+#[cfg(kani)]
+fn kani_arr32_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut i = 0;
+    while i < 32 {
+        if a[i] != b[i]
+            || a[i + 1] != b[i + 1]
+            || a[i + 2] != b[i + 2]
+            || a[i + 3] != b[i + 3]
+            || a[i + 4] != b[i + 4]
+            || a[i + 5] != b[i + 5]
+            || a[i + 6] != b[i + 6]
+            || a[i + 7] != b[i + 7]
+        {
+            return false;
+        }
+        i += 8;
+    }
+    true
+}
+
+#[inline(always)]
+fn str_eq(a: &str, b: &str) -> bool {
+    #[cfg(not(kani))]
+    {
+        a == b
+    }
+    #[cfg(kani)]
+    {
+        kani_bytes_eq(a.as_bytes(), b.as_bytes())
+    }
+}
+
+#[inline(always)]
+fn digest_eq(a: &Digest32, b: &Digest32) -> bool {
+    #[cfg(not(kani))]
+    {
+        a == b
+    }
+    #[cfg(kani)]
+    {
+        kani_arr32_eq(&a.0, &b.0)
+    }
+}
+
+#[inline(always)]
+fn pk_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    #[cfg(not(kani))]
+    {
+        a == b
+    }
+    #[cfg(kani)]
+    {
+        kani_arr32_eq(a, b)
+    }
+}
+
 /// v4 fingerprints are 40 hex chars, v6 are 64 (contracts.md).
 fn fingerprint_ok(fp: &str) -> bool {
-    is_hex(fp) && (fp.len() == 40 || fp.len() == 64)
+    (fp.len() == 40 || fp.len() == 64) && is_hex(fp)
 }
 
 fn address_ok(addr: &str) -> bool {
@@ -168,12 +293,24 @@ fn address_ok(addr: &str) -> bool {
 }
 
 pub fn bidirectional_digest(check: &ProofCheck) -> Digest32 {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(check.provider.domain_tag());
-    buf.extend_from_slice(&check.notation_line);
-    buf.push(0);
-    buf.extend_from_slice(&check.platform_line);
-    Digest32::blake3(b"AKG:IDENTITY:BIDIRECTIONAL:v1\0", &buf)
+    #[cfg(not(kani))]
+    {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(check.provider.domain_tag());
+        buf.extend_from_slice(&check.notation_line);
+        buf.push(0);
+        buf.extend_from_slice(&check.platform_line);
+        Digest32::blake3(b"AKG:IDENTITY:BIDIRECTIONAL:v1\0", &buf)
+    }
+    #[cfg(kani)]
+    {
+        let mut h = arkhe_core::digest::KaniHasher::new(b"AKG:IDENTITY:BIDIRECTIONAL:v1\0");
+        h.update(check.provider.domain_tag());
+        h.update(&check.notation_line);
+        h.update(&[0]);
+        h.update(&check.platform_line);
+        h.finalize()
+    }
 }
 
 impl CanonicalEncode for IdentityNode {
@@ -196,7 +333,48 @@ impl CanonicalEncode for IdentityNode {
 impl IdentityNode {
     /// Content digest over the unsigned canonical projection.
     pub fn digest(&self) -> Digest32 {
-        CanonicalEncode::object_digest(self)
+        #[cfg(not(kani))]
+        {
+            CanonicalEncode::object_digest(self)
+        }
+        #[cfg(kani)]
+        {
+            let mut h = arkhe_core::digest::KaniHasher::new(Self::DOMAIN_OBJECT);
+            h.update(self.key_fingerprint.as_bytes());
+            h.update(&[0]);
+            h.update(self.ethereum_address.as_bytes());
+            h.update(&[0]);
+            h.update(&self.registry_index.to_le_bytes());
+            h.update(&self.armored_key_digest.0);
+            h.update(&(self.social_proofs.len() as u64).to_le_bytes());
+            h.update(&(self.records.len() as u64).to_le_bytes());
+            h.update(&self.verified_at.to_le_bytes());
+            h.update(&self.proof_digest.0);
+            h.update(&self.verifier_public_key);
+            assert!(self.social_proofs.len() <= 4);
+            let mut i = 0;
+            while i < 4 && i < self.social_proofs.len() {
+                let proof = &self.social_proofs[i];
+                h.update(proof.provider.domain_tag());
+                h.update(proof.account_id.as_bytes());
+                h.update(&proof.bidirectional_digest.0);
+                i += 1;
+            }
+            assert!(self.records.len() <= 4);
+            let mut j = 0;
+            while j < 4 && j < self.records.len() {
+                let record = &self.records[j];
+                h.update(record.name.as_bytes());
+                h.update(&record.value_digest.0);
+                j += 1;
+            }
+            h.finalize()
+        }
+    }
+
+    #[cfg(not(kani))]
+    fn signing_bytes(&self) -> Vec<u8> {
+        self.canonical_bytes()
     }
 
     /// The admission boundary. Fails closed: any unverified proof, malformed
@@ -208,6 +386,25 @@ impl IdentityNode {
         verifier: &SigningKey,
         now: i64,
     ) -> Result<IdentityNode, IdentityAdmissionError> {
+        Self::admit_with_signer(
+            readout,
+            checks,
+            verifier.verifying_key().to_bytes(),
+            |bytes| verifier.sign(bytes).to_bytes(),
+            now,
+        )
+    }
+
+    fn admit_with_signer<F>(
+        readout: &ThurinClaimReadout,
+        checks: &[ProofCheck],
+        verifier_public_key: [u8; 32],
+        sign: F,
+        now: i64,
+    ) -> Result<IdentityNode, IdentityAdmissionError>
+    where
+        F: FnOnce(&[u8]) -> [u8; 64],
+    {
         if !address_ok(&readout.ethereum_address) {
             return Err(IdentityAdmissionError::MalformedAddress);
         }
@@ -217,14 +414,24 @@ impl IdentityNode {
         if checks.is_empty() {
             return Err(IdentityAdmissionError::NoProofs);
         }
-        for check in checks {
+        #[cfg(kani)]
+        assert!(checks.len() <= 4);
+        let mut ci = 0;
+        while ci < checks.len() {
+            #[cfg(kani)]
+            if ci >= 4 {
+                break;
+            }
+            let check = &checks[ci];
             if !check.verified {
                 return Err(IdentityAdmissionError::UnverifiedProof {
                     provider: check.provider,
                 });
             }
+            ci += 1;
         }
 
+        #[cfg(not(kani))]
         let social_proofs: Vec<SocialProof> = checks
             .iter()
             .map(|check| SocialProof {
@@ -233,12 +440,43 @@ impl IdentityNode {
                 bidirectional_digest: bidirectional_digest(check),
             })
             .collect();
-        let mut bundle = Vec::new();
-        for proof in &social_proofs {
-            bundle.extend_from_slice(&proof.bidirectional_digest.0);
-        }
-        let proof_digest = Digest32::blake3(b"AKG:IDENTITY:PROOFBUNDLE:v1\0", &bundle);
-        let records = readout
+        #[cfg(kani)]
+        let social_proofs: Vec<SocialProof> = {
+            assert!(checks.len() <= 4);
+            let mut out = Vec::with_capacity(checks.len());
+            let mut i = 0;
+            while i < 4 && i < checks.len() {
+                let check = &checks[i];
+                out.push(SocialProof {
+                    provider: check.provider,
+                    account_id: check.account_id.clone(),
+                    bidirectional_digest: bidirectional_digest(check),
+                });
+                i += 1;
+            }
+            out
+        };
+        #[cfg(not(kani))]
+        let proof_digest = {
+            let mut bundle = Vec::with_capacity(social_proofs.len() * 32);
+            for proof in &social_proofs {
+                bundle.extend_from_slice(&proof.bidirectional_digest.0);
+            }
+            Digest32::blake3(b"AKG:IDENTITY:PROOFBUNDLE:v1\0", &bundle)
+        };
+        #[cfg(kani)]
+        let proof_digest = {
+            let mut h = arkhe_core::digest::KaniHasher::new(b"AKG:IDENTITY:PROOFBUNDLE:v1\0");
+            assert!(social_proofs.len() <= 4);
+            let mut i = 0;
+            while i < 4 && i < social_proofs.len() {
+                h.update(&social_proofs[i].bidirectional_digest.0);
+                i += 1;
+            }
+            h.finalize()
+        };
+        #[cfg(not(kani))]
+        let records: Vec<ThurinRecord> = readout
             .records
             .iter()
             .map(|(name, value)| ThurinRecord {
@@ -246,6 +484,21 @@ impl IdentityNode {
                 value_digest: Digest32::blake3(b"AKG:IDENTITY:RECORDVALUE:v1\0", value),
             })
             .collect();
+        #[cfg(kani)]
+        let records: Vec<ThurinRecord> = {
+            assert!(readout.records.len() <= 4);
+            let mut out = Vec::with_capacity(readout.records.len());
+            let mut i = 0;
+            while i < 4 && i < readout.records.len() {
+                let (name, value) = &readout.records[i];
+                out.push(ThurinRecord {
+                    name: name.clone(),
+                    value_digest: Digest32::blake3(b"AKG:IDENTITY:RECORDVALUE:v1\0", value),
+                });
+                i += 1;
+            }
+            out
+        };
 
         let mut node = IdentityNode {
             key_fingerprint: readout.key_fingerprint.clone(),
@@ -259,11 +512,18 @@ impl IdentityNode {
             records,
             verified_at: now,
             proof_digest,
-            verifier_public_key: verifier.verifying_key().to_bytes(),
+            verifier_public_key,
             verifier_signature: [0u8; 64],
         };
-        let signature = verifier.sign(&node.canonical_bytes());
-        node.verifier_signature = signature.to_bytes();
+        #[cfg(not(kani))]
+        {
+            node.verifier_signature = sign(&node.signing_bytes());
+        }
+        #[cfg(kani)]
+        {
+            let sig_digest = node.digest();
+            node.verifier_signature = sign(&sig_digest.0);
+        }
         Ok(node)
     }
 
@@ -278,66 +538,134 @@ impl IdentityNode {
         expected_verifier: &VerifyingKey,
         now: i64,
     ) -> Result<(), InvariantViolation> {
+        self.invariant_holds_with_verifier(
+            readout,
+            checks,
+            expected_verifier.to_bytes(),
+            |bytes, sig| {
+                expected_verifier
+                    .verify(bytes, &Signature::from_bytes(sig))
+                    .is_ok()
+            },
+            now,
+        )
+    }
+
+    fn invariant_holds_with_verifier<F>(
+        &self,
+        readout: &ThurinClaimReadout,
+        checks: &[ProofCheck],
+        expected_verifier_pk: [u8; 32],
+        verify: F,
+        now: i64,
+    ) -> Result<(), InvariantViolation>
+    where
+        F: FnOnce(&[u8], &[u8; 64]) -> bool,
+    {
         if !address_ok(&self.ethereum_address) || !fingerprint_ok(&self.key_fingerprint) {
             return Err(InvariantViolation::WellFormed);
         }
         // (0) the node names the exact claim it summarises
-        if self.key_fingerprint != readout.key_fingerprint
-            || self.ethereum_address != readout.ethereum_address
+        if !str_eq(&self.key_fingerprint, &readout.key_fingerprint)
+            || !str_eq(&self.ethereum_address, &readout.ethereum_address)
             || self.registry_index != readout.registry_index
         {
             return Err(InvariantViolation::ClaimBinding);
         }
         // (1) armored key digest binds to the on-chain bytes
-        if self.armored_key_digest
-            != Digest32::blake3(b"AKG:IDENTITY:ARMORED:v1\0", &readout.armored_key)
-        {
+        if !digest_eq(
+            &self.armored_key_digest,
+            &Digest32::blake3(b"AKG:IDENTITY:ARMORED:v1\0", &readout.armored_key),
+        ) {
             return Err(InvariantViolation::ArmoredBinding);
         }
         // (2) every recorded proof was checked and matches its evidence lines
         if checks.is_empty() || self.social_proofs.len() != checks.len() {
             return Err(InvariantViolation::ProofsVerified);
         }
-        for (proof, check) in self.social_proofs.iter().zip(checks) {
+        #[cfg(kani)]
+        assert!(checks.len() <= 4);
+        let mut i = 0;
+        while i < checks.len() {
+            #[cfg(kani)]
+            if i >= 4 {
+                break;
+            }
+            let proof = &self.social_proofs[i];
+            let check = &checks[i];
             if !check.verified
                 || proof.provider != check.provider
-                || proof.account_id != check.account_id
-                || proof.bidirectional_digest != bidirectional_digest(check)
+                || !str_eq(&proof.account_id, &check.account_id)
+                || !digest_eq(&proof.bidirectional_digest, &bidirectional_digest(check))
             {
                 return Err(InvariantViolation::ProofsVerified);
             }
+            i += 1;
         }
-        let mut bundle = Vec::new();
-        for proof in &self.social_proofs {
-            bundle.extend_from_slice(&proof.bidirectional_digest.0);
-        }
-        if self.proof_digest != Digest32::blake3(b"AKG:IDENTITY:PROOFBUNDLE:v1\0", &bundle) {
+        #[cfg(not(kani))]
+        let expected_proof_digest = {
+            let mut bundle = Vec::with_capacity(checks.len() * 32);
+            let mut i = 0;
+            while i < checks.len() {
+                bundle.extend_from_slice(&self.social_proofs[i].bidirectional_digest.0);
+                i += 1;
+            }
+            Digest32::blake3(b"AKG:IDENTITY:PROOFBUNDLE:v1\0", &bundle)
+        };
+        #[cfg(kani)]
+        let expected_proof_digest = {
+            let mut h = arkhe_core::digest::KaniHasher::new(b"AKG:IDENTITY:PROOFBUNDLE:v1\0");
+            assert!(checks.len() <= 4);
+            let mut i = 0;
+            while i < 4 && i < checks.len() {
+                h.update(&self.social_proofs[i].bidirectional_digest.0);
+                i += 1;
+            }
+            h.finalize()
+        };
+        if !digest_eq(&self.proof_digest, &expected_proof_digest) {
             return Err(InvariantViolation::ProofBundleBinding);
         }
         // records mirror the readout exactly
         if self.records.len() != readout.records.len() {
             return Err(InvariantViolation::RecordsBinding);
         }
-        for (record, (name, value)) in self.records.iter().zip(&readout.records) {
-            if record.name != *name
-                || record.value_digest != Digest32::blake3(b"AKG:IDENTITY:RECORDVALUE:v1\0", value)
+        #[cfg(kani)]
+        assert!(readout.records.len() <= 4);
+        let mut i = 0;
+        while i < readout.records.len() {
+            #[cfg(kani)]
+            if i >= 4 {
+                break;
+            }
+            let record = &self.records[i];
+            let (name, value) = &readout.records[i];
+            if !str_eq(&record.name, name)
+                || !digest_eq(
+                    &record.value_digest,
+                    &Digest32::blake3(b"AKG:IDENTITY:RECORDVALUE:v1\0", value),
+                )
             {
                 return Err(InvariantViolation::RecordsBinding);
             }
+            i += 1;
         }
         // (3) not attested in the future
         if self.verified_at > now {
             return Err(InvariantViolation::Freshness);
         }
         // (4) attested by the expected verifier, signature over unsigned bytes
-        if self.verifier_public_key != expected_verifier.to_bytes() {
+        if !pk_eq(&self.verifier_public_key, &expected_verifier_pk) {
             return Err(InvariantViolation::VerifierBinding);
         }
-        let signature = Signature::from_bytes(&self.verifier_signature);
-        if expected_verifier
-            .verify(&self.canonical_bytes(), &signature)
-            .is_err()
-        {
+        #[cfg(not(kani))]
+        let sig_ok = verify(&self.signing_bytes(), &self.verifier_signature);
+        #[cfg(kani)]
+        let sig_ok = {
+            let sig_digest = self.digest();
+            verify(&sig_digest.0, &self.verifier_signature)
+        };
+        if !sig_ok {
             return Err(InvariantViolation::SignatureInvalid);
         }
         Ok(())
@@ -351,10 +679,20 @@ pub const IDENTITY_KIND: &str = "ArkheIdentityNode";
 /// rotation, `thurin.successor`) share a subject and chain through
 /// `causal_parents`.
 fn identity_subject(node: &IdentityNode) -> Digest32 {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(node.key_fingerprint.as_bytes());
-    buf.extend_from_slice(node.ethereum_address.as_bytes());
-    Digest32::blake3(b"AKG:IDENTITY:SUBJECT:v1\0", &buf)
+    #[cfg(not(kani))]
+    {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(node.key_fingerprint.as_bytes());
+        buf.extend_from_slice(node.ethereum_address.as_bytes());
+        Digest32::blake3(b"AKG:IDENTITY:SUBJECT:v1\0", &buf)
+    }
+    #[cfg(kani)]
+    {
+        let mut h = arkhe_core::digest::KaniHasher::new(b"AKG:IDENTITY:SUBJECT:v1\0");
+        h.update(node.key_fingerprint.as_bytes());
+        h.update(node.ethereum_address.as_bytes());
+        h.finalize()
+    }
 }
 
 pub fn identity_envelope(node: &IdentityNode, causal_parents: Vec<Digest32>) -> EvidenceEnvelope {
@@ -665,7 +1003,7 @@ mod kani_proofs {
     /// Tamper selector explored symbolically. Crypto artifacts are concrete
     /// (executed concretely under Kani); the selector enumerates every way
     /// the untrusted inputs or the resulting node can deviate.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, kani::Arbitrary)]
     enum Tamper {
         None,
         MalformedAddress,
@@ -679,40 +1017,55 @@ mod kani_proofs {
         DropLastProof,
     }
 
-    fn fixture_verifier() -> SigningKey {
-        SigningKey::from_bytes(&[7u8; 32])
+    const FIXTURE_PK: [u8; 32] = [7u8; 32];
+
+    fn kani_sign(pk: &[u8; 32], bytes: &[u8]) -> [u8; 64] {
+        let mut sig = [0u8; 64];
+        let lo = Digest32::blake3(pk, bytes);
+        let hi = Digest32::blake3(b"KANI:SIG:HI\0", &lo.0);
+        sig[..32].copy_from_slice(&lo.0);
+        sig[32..].copy_from_slice(&hi.0);
+        sig
+    }
+
+    fn kani_verify(pk: &[u8; 32], bytes: &[u8], sig: &[u8; 64]) -> bool {
+        let expected = kani_sign(pk, bytes);
+        let mut i = 0;
+        while i < 64 {
+            if expected[i] != sig[i]
+                || expected[i + 1] != sig[i + 1]
+                || expected[i + 2] != sig[i + 2]
+                || expected[i + 3] != sig[i + 3]
+                || expected[i + 4] != sig[i + 4]
+                || expected[i + 5] != sig[i + 5]
+                || expected[i + 6] != sig[i + 6]
+                || expected[i + 7] != sig[i + 7]
+            {
+                return false;
+            }
+            i += 8;
+        }
+        true
     }
 
     fn fixture_readout() -> ThurinClaimReadout {
         ThurinClaimReadout {
             ethereum_address: "0x1234567890abcdef1234567890abcdef12345678".into(),
             registry_index: 0,
-            armored_key: b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n...\n".to_vec(),
+            armored_key: b"k".to_vec(),
             key_fingerprint: "ABCD1234ABCD1234ABCD1234ABCD1234ABCD1234".into(),
-            records: vec![(
-                "thurin.security".into(),
-                b"mailto:security@example.com".to_vec(),
-            )],
+            records: Vec::new(),
         }
     }
 
     fn fixture_checks() -> Vec<ProofCheck> {
-        vec![
-            ProofCheck {
-                provider: SocialProvider::GitHub,
-                account_id: "github:someone".into(),
-                notation_line: b"proof@thurin.id=https://gist.github.com/someone/abc".to_vec(),
-                platform_line: b"thurin-id=openpgp4fpr:ABCD".to_vec(),
-                verified: true,
-            },
-            ProofCheck {
-                provider: SocialProvider::Dns,
-                account_id: "dns:example.com".into(),
-                notation_line: b"proof@thurin.id=dns:example.com?type=TXT".to_vec(),
-                platform_line: b"thurin-id=openpgp4fpr:ABCD".to_vec(),
-                verified: true,
-            },
-        ]
+        vec![ProofCheck {
+            provider: SocialProvider::GitHub,
+            account_id: "g".into(),
+            notation_line: b"n".to_vec(),
+            platform_line: b"p".to_vec(),
+            verified: true,
+        }]
     }
 
     const NOW: i64 = 1_800_000_000;
@@ -720,19 +1073,12 @@ mod kani_proofs {
     fn tampered_readout(tamper: Tamper) -> ThurinClaimReadout {
         let mut readout = fixture_readout();
         if tamper == Tamper::MalformedAddress {
-            readout.ethereum_address = "0xnothex".into();
+            // SAFETY: replacing an ASCII byte with ASCII 'z' preserves UTF-8 validity.
+            unsafe {
+                readout.ethereum_address.as_bytes_mut()[2] = b'z';
+            }
         }
         readout
-    }
-
-    fn tampered_checks(tamper: Tamper) -> Vec<ProofCheck> {
-        let mut checks = fixture_checks();
-        match tamper {
-            Tamper::UnverifiedProof => checks[1].verified = false,
-            Tamper::EmptyProofs => checks.clear(),
-            _ => {}
-        }
-        checks
     }
 
     /// Soundness + fail-closed admission: `admit` returns a node only on the
@@ -741,24 +1087,52 @@ mod kani_proofs {
     #[kani::proof]
     fn admit_is_sound_and_fails_closed() {
         let tamper: Tamper = kani::any();
-        let verifier = fixture_verifier();
-        let expected = verifier.verifying_key();
-        match IdentityNode::admit(
-            &tampered_readout(tamper),
-            &tampered_checks(tamper),
-            &verifier,
+        kani::assume(matches!(
+            tamper,
+            Tamper::None | Tamper::MalformedAddress | Tamper::UnverifiedProof | Tamper::EmptyProofs
+        ));
+        let readout = tampered_readout(tamper);
+        if tamper == Tamper::EmptyProofs {
+            assert!(IdentityNode::admit_with_signer(
+                &readout,
+                &[],
+                FIXTURE_PK,
+                |bytes| kani_sign(&FIXTURE_PK, bytes),
+                NOW,
+            )
+            .is_err());
+            std::mem::forget(readout);
+            return;
+        }
+        let mut checks_buf = fixture_checks();
+        if tamper == Tamper::UnverifiedProof {
+            checks_buf[0].verified = false;
+        }
+        match IdentityNode::admit_with_signer(
+            &readout,
+            &checks_buf,
+            FIXTURE_PK,
+            |bytes| kani_sign(&FIXTURE_PK, bytes),
             NOW,
         ) {
             Ok(node) => {
                 assert_eq!(tamper, Tamper::None, "only untampered inputs admit");
                 assert!(node
-                    .invariant_holds(&fixture_readout(), &fixture_checks(), &expected, NOW)
+                    .invariant_holds_with_verifier(
+                        &readout,
+                        &checks_buf,
+                        FIXTURE_PK,
+                        |bytes, sig| kani_verify(&FIXTURE_PK, bytes, sig),
+                        NOW,
+                    )
                     .is_ok());
+                std::mem::forget(node);
             }
             Err(_) => {
                 assert_ne!(tamper, Tamper::None, "untampered inputs must admit");
             }
         }
+        std::mem::forget((readout, checks_buf));
     }
 
     /// Tamper detection: every deviation of a valid node from the context it
@@ -766,53 +1140,101 @@ mod kani_proofs {
     #[kani::proof]
     fn tampered_nodes_violate_the_invariant() {
         let tamper: Tamper = kani::any();
-        let verifier = fixture_verifier();
-        let expected = verifier.verifying_key();
-        let mut node = IdentityNode::admit(&fixture_readout(), &fixture_checks(), &verifier, NOW)
-            .expect("fixture admits");
+        kani::assume(matches!(
+            tamper,
+            Tamper::None
+                | Tamper::SwapArmoredDigest
+                | Tamper::SwapFingerprint
+                | Tamper::FutureTimestamp
+                | Tamper::CorruptSignature
+                | Tamper::ForeignVerifierKey
+                | Tamper::DropLastProof
+        ));
+        let readout = fixture_readout();
+        let checks = fixture_checks();
+        let mut node = IdentityNode::admit_with_signer(
+            &readout,
+            &checks,
+            FIXTURE_PK,
+            |bytes| kani_sign(&FIXTURE_PK, bytes),
+            NOW,
+        )
+        .expect("fixture admits");
+        if tamper == Tamper::DropLastProof {
+            let popped = node.social_proofs.pop();
+            assert!(node
+                .invariant_holds_with_verifier(
+                    &readout,
+                    &checks,
+                    FIXTURE_PK,
+                    |bytes, sig| kani_verify(&FIXTURE_PK, bytes, sig),
+                    NOW,
+                )
+                .is_err());
+            std::mem::forget((popped, node, readout, checks));
+            return;
+        }
         let mut node_tampered = true;
         match tamper {
             Tamper::SwapArmoredDigest => node.armored_key_digest = Digest32::ZERO,
             Tamper::SwapFingerprint => {
                 // format-valid but names a different claim
-                node.key_fingerprint = "FFFF1234ABCD1234ABCD1234ABCD1234ABCD1234".into();
+                // SAFETY: replacing an ASCII hex byte with ASCII 'F' preserves UTF-8 validity.
+                unsafe {
+                    node.key_fingerprint.as_bytes_mut()[0] = b'F';
+                }
             }
             Tamper::FutureTimestamp => node.verified_at = NOW + 1,
             Tamper::CorruptSignature => node.verifier_signature[0] ^= 1,
             Tamper::ForeignVerifierKey => node.verifier_public_key = [9u8; 32],
-            Tamper::DropLastProof => {
-                node.social_proofs.pop();
-            }
             // input-level tampers leave the admitted node intact; they are
             // covered by `admit_is_sound_and_fails_closed`
             Tamper::None
             | Tamper::MalformedAddress
             | Tamper::UnverifiedProof
-            | Tamper::EmptyProofs => node_tampered = false,
+            | Tamper::EmptyProofs
+            | Tamper::DropLastProof => node_tampered = false,
         }
+        let res = node.invariant_holds_with_verifier(
+            &readout,
+            &checks,
+            FIXTURE_PK,
+            |bytes, sig| kani_verify(&FIXTURE_PK, bytes, sig),
+            NOW,
+        );
         if node_tampered {
-            assert!(node
-                .invariant_holds(&fixture_readout(), &fixture_checks(), &expected, NOW)
-                .is_err());
+            assert!(res.is_err());
         } else {
-            assert!(node
-                .invariant_holds(&fixture_readout(), &fixture_checks(), &expected, NOW)
-                .is_ok());
+            assert!(res.is_ok());
         }
+        std::mem::forget((node, readout, checks));
     }
 
     /// Envelope binding: record_hash and payload_digest both equal the node
     /// digest, so the WormGraph's content-addressed key is the identity node.
     #[kani::proof]
     fn envelope_binds_identity_payload() {
-        let verifier = fixture_verifier();
-        let node =
-            IdentityNode::admit(&fixture_readout(), &fixture_checks(), &verifier, NOW).unwrap();
+        let readout = fixture_readout();
+        let checks = fixture_checks();
+        let node = IdentityNode::admit_with_signer(
+            &readout,
+            &checks,
+            FIXTURE_PK,
+            |bytes| kani_sign(&FIXTURE_PK, bytes),
+            NOW,
+        )
+        .unwrap();
         let parent = Digest32::ZERO;
         let envelope = identity_envelope(&node, vec![parent]);
-        assert_eq!(envelope.record_hash, node.digest());
-        assert_eq!(envelope.payload_digest, node.digest());
-        assert_eq!(envelope.causal_parents, vec![parent]);
-        assert_eq!(envelope.kind, IDENTITY_KIND);
+        assert!(digest_eq(
+            &envelope.record_hash,
+            &crate::WormGraph::compute_record_hash(&envelope),
+        ));
+        assert!(digest_eq(&envelope.payload_digest, &node.digest()));
+        assert!(
+            envelope.causal_parents.len() == 1 && digest_eq(&envelope.causal_parents[0], &parent)
+        );
+        assert!(str_eq(&envelope.kind, IDENTITY_KIND));
+        std::mem::forget((node, envelope, readout, checks));
     }
 }

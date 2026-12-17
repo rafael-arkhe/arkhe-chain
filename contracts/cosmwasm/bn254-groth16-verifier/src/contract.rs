@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 
+use ark_bn254::Fr;
+use ark_ff::PrimeField;
 use arkhe_cw_secp256k1::{validate_compact_low_s_signature, CompactSignatureError};
 #[cfg(not(feature = "library"))]
 use cosmwasm_std::entry_point;
@@ -10,10 +12,12 @@ use cw2::set_contract_version;
 use sha2::{Digest, Sha256};
 
 use crate::bn254::{
-    decode_hex_32, decode_hex_bytes, validate_verifying_key, verify_groth16, Groth16ProofHex,
-    ESTIMATED_JUNO_V30_BN254_GAS,
+    decode_hex_32, decode_hex_bytes, parse_fr, validate_verifying_key, verify_groth16,
+    Groth16ProofHex, ESTIMATED_JUNO_V30_BN254_GAS,
 };
-use crate::error::ContractError;
+use crate::error::{
+    ContractError, CODE_REJECTED_DEPRECATED_PROOF_SCHEME, CODE_REJECTED_UNSUPPORTED_PROOF_SCHEME,
+};
 use crate::msg::{
     ConfigResponse, ExecuteMsg, InstantiateMsg, ProofSchemeResponse, QueryMsg, TeeAttestationMsg,
     VerifiedDigestResponse, VerifyGroth16Response, VerifyProofEnvelopeResponse,
@@ -151,6 +155,14 @@ pub fn instantiate(
     PROOF_SCHEMES.save(
         deps.storage,
         PROOF_SCHEME_BN254_GROTH16_TEE_V1,
+        &ProofSchemeRecord {
+            status: ProofSchemeStatus::Active,
+            requires_dual_factor: true,
+        },
+    )?;
+    PROOF_SCHEMES.save(
+        deps.storage,
+        PROOF_SCHEME_BN254_GROTH16_CANONICAL,
         &ProofSchemeRecord {
             status: ProofSchemeStatus::Active,
             requires_dual_factor: true,
@@ -427,7 +439,12 @@ fn execute_verify_dual_factor(
 ) -> Result<Response, ContractError> {
     let cfg = CONFIG.load(deps.storage)?;
 
-    // 1. Verifica estado do esquema de prova (fail-closed se DEPRECATED/REVOKED/desconhecido).
+    // 1. Restringe o esquema a BN254 e verifica estado em PROOF_SCHEMES (fail-closed se DEPRECATED/REVOKED/ausente).
+    if scheme_id != PROOF_SCHEME_BN254_GROTH16_CANONICAL
+        && scheme_id != PROOF_SCHEME_BN254_GROTH16_TEE_V1
+    {
+        return Err(ContractError::UnsupportedProofScheme { scheme_id });
+    }
     let scheme = PROOF_SCHEMES
         .may_load(deps.storage, &scheme_id)?
         .ok_or_else(|| ContractError::DeprecatedProofScheme {
@@ -448,7 +465,22 @@ fn execute_verify_dual_factor(
     // 3. Nunca permite BN254 sozinho: exige atestação TEE WAVS/SGX obrigatória.
     let att = tee_attestation.ok_or(ContractError::MissingTeeAttestation {})?;
 
-    // 4. Verifica prova Groth16 BN254 real.
+    // 4. Decodifica o digest e vincula public_inputs[0] a digest (mod Fr) antes da verificação Groth16.
+    let digest_bytes = decode_hex_32(&digest).map_err(|reason| ContractError::InvalidZkProof {
+        reason: format!("digest inválido: {reason}"),
+    })?;
+    let expected_digest_fr = Fr::from_be_bytes_mod_order(&digest_bytes);
+    let input0_fr =
+        parse_fr(&public_inputs[0]).map_err(|reason| ContractError::InvalidZkProof {
+            reason: format!("public_inputs[0] inválido: {reason}"),
+        })?;
+    if input0_fr != expected_digest_fr {
+        return Err(ContractError::InvalidZkProof {
+            reason: "public_inputs[0] não corresponde ao digest (mod Fr)".to_string(),
+        });
+    }
+
+    // 5. Verifica prova Groth16 BN254 real.
     let vk = VERIFYING_KEY
         .may_load(deps.storage)?
         .ok_or(ContractError::VerifyingKeyNotConfigured {})?;
@@ -459,10 +491,7 @@ fn execute_verify_dual_factor(
         });
     }
 
-    // 5. Verifica simultaneamente a atestação TEE WAVS/SGX vinculada ao mesmo digest.
-    let digest_bytes = decode_hex_32(&digest).map_err(|reason| ContractError::InvalidZkProof {
-        reason: format!("digest inválido: {reason}"),
-    })?;
+    // 6. Verifica simultaneamente a atestação TEE WAVS/SGX vinculada ao mesmo digest.
     let policy = TEE_POLICY.load(deps.storage)?;
     verify_tee_attestation(deps.as_ref(), &env, &policy, &digest_bytes, &att)?;
 
@@ -572,7 +601,16 @@ pub fn query(deps: Deps, _env: Env, msg: QueryMsg) -> StdResult<Binary> {
             {
                 return to_json_binary(&VerifyProofEnvelopeResponse {
                     valid: false,
-                    reason_code: "REJECTED_UNSUPPORTED_PROOF_SCHEME".to_string(),
+                    reason_code: CODE_REJECTED_UNSUPPORTED_PROOF_SCHEME.to_string(),
+                });
+            }
+            let scheme_active = PROOF_SCHEMES
+                .may_load(deps.storage, &proof_scheme_id)?
+                .is_some_and(|rec| rec.status == ProofSchemeStatus::Active);
+            if !scheme_active {
+                return to_json_binary(&VerifyProofEnvelopeResponse {
+                    valid: false,
+                    reason_code: CODE_REJECTED_DEPRECATED_PROOF_SCHEME.to_string(),
                 });
             }
             if ESTIMATED_JUNO_V30_BN254_GAS > cfg.max_bn254_gas_budget {
@@ -723,13 +761,8 @@ mod tests {
             tcb_status,
         );
         let sig: Signature = signing_key.sign_prehash(&hash).unwrap();
-        let sig = sig.normalize_s().unwrap_or(sig);
-        let pubkey_hex = hex::encode(
-            signing_key
-                .verifying_key()
-                .to_encoded_point(true)
-                .as_bytes(),
-        );
+        let sig = sig.normalize_s();
+        let pubkey_hex = hex::encode(signing_key.verifying_key().to_sec1_point(true).as_bytes());
         WavsSignatureMsg {
             signer_pubkey_hex: pubkey_hex,
             signature: Binary::from(sig.to_bytes().to_vec()),
@@ -752,8 +785,8 @@ mod tests {
 
         let sk1 = SigningKey::from_bytes((&[0x11u8; 32]).into()).unwrap();
         let sk2 = SigningKey::from_bytes((&[0x22u8; 32]).into()).unwrap();
-        let pk1_hex = hex::encode(sk1.verifying_key().to_encoded_point(true).as_bytes());
-        let pk2_hex = hex::encode(sk2.verifying_key().to_encoded_point(true).as_bytes());
+        let pk1_hex = hex::encode(sk1.verifying_key().to_sec1_point(true).as_bytes());
+        let pk2_hex = hex::encode(sk2.verifying_key().to_sec1_point(true).as_bytes());
 
         let pinned_measurement = "aa".repeat(64);
         let unpinned_measurement = "bb".repeat(64);
@@ -779,7 +812,9 @@ mod tests {
             )
             .unwrap();
 
-        let in0 = Fr::from(0x1234_5678_9abc_def0u64);
+        let digest = [0x42u8; 32];
+        let digest_hex = format!("0x{}", hex::encode(digest));
+        let in0 = Fr::from_be_bytes_mod_order(&digest);
         let in1 = Fr::from(42u64);
         let (vk, proof, public_inputs) = deterministic_groth16_fixture(in0, in1);
 
@@ -840,8 +875,6 @@ mod tests {
         assert!(!q_bad_proof.valid);
 
         // Prepara atestação TEE WAVS/SGX válida vinculada ao digest.
-        let digest = [0x42u8; 32];
-        let digest_hex = format!("0x{}", hex::encode(digest));
         let report_data = derive_tee_report_data(&digest);
         let fetched_at = 1_797_156_900u64;
 
@@ -970,6 +1003,33 @@ mod tests {
             .to_string()
             .contains("REJECTED_INVALID_ZK_PROOF"));
 
+        // Caso negativo 4b: prova BN254 matematicamente válida mas com public_inputs[0] não vinculado ao digest (mod Fr).
+        let (_, unbound_proof, unbound_inputs) =
+            deterministic_groth16_fixture(Fr::from(0x1234_5678_9abc_def0u64), in1);
+        let err_unbound_digest = app
+            .execute_contract(
+                relayer.clone(),
+                contract_addr.clone(),
+                &ExecuteMsg::VerifyDualFactor {
+                    scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                    digest: digest_hex.clone(),
+                    proof: unbound_proof,
+                    public_inputs: unbound_inputs,
+                    tee_attestation: Some(make_att(
+                        &pinned_measurement,
+                        fetched_at,
+                        "UpToDate",
+                        report_data,
+                    )),
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert!(err_unbound_digest
+            .root_cause()
+            .to_string()
+            .contains("REJECTED_INVALID_ZK_PROOF"));
+
         // Caso negativo 5: assinatura secp256k1 high-s maleável deve ser rejeitada antes de secp256k1_verify.
         let mut high_s_att = make_att(&pinned_measurement, fetched_at, "UpToDate", report_data);
         let orig_sig = high_s_att.signatures[0].signature.as_slice();
@@ -1057,13 +1117,13 @@ mod tests {
 
         let err_deprecated = app
             .execute_contract(
-                relayer,
+                relayer.clone(),
                 contract_addr.clone(),
                 &ExecuteMsg::VerifyDualFactor {
                     scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
                     digest: digest_hex.clone(),
-                    proof,
-                    public_inputs,
+                    proof: proof.clone(),
+                    public_inputs: public_inputs.clone(),
                     tee_attestation: Some(make_att(
                         &pinned_measurement,
                         fetched_at,
@@ -1094,13 +1154,38 @@ mod tests {
         let scheme_info: ProofSchemeResponse = app
             .wrap()
             .query_wasm_smart(
-                contract_addr,
+                contract_addr.clone(),
                 &QueryMsg::ProofScheme {
                     scheme_id: "PROOF_SCHEME_BLS12_381_TEE_V2".to_string(),
                 },
             )
             .unwrap();
         assert_eq!(scheme_info.status, Some(ProofSchemeStatus::Active));
+
+        // Mesmo estando ACTIVE em PROOF_SCHEMES, esquema não-BN254 é rejeitado por VerifyDualFactor.
+        let err_unsupported_scheme = app
+            .execute_contract(
+                relayer,
+                contract_addr.clone(),
+                &ExecuteMsg::VerifyDualFactor {
+                    scheme_id: "PROOF_SCHEME_BLS12_381_TEE_V2".to_string(),
+                    digest: digest_hex.clone(),
+                    proof,
+                    public_inputs,
+                    tee_attestation: Some(make_att(
+                        &pinned_measurement,
+                        fetched_at,
+                        "UpToDate",
+                        report_data,
+                    )),
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert!(err_unsupported_scheme
+            .root_cause()
+            .to_string()
+            .contains("REJECTED_UNSUPPORTED_PROOF_SCHEME"));
 
         // Caso negativo 5 (spy Api): assinatura high-s maleável deve ser rejeitada
         // estritamente ANTES de `secp256k1_verify` ser invocado (0 chamadas ao hostcall).
@@ -1329,7 +1414,7 @@ mod tests {
         env.block.time = Timestamp::from_seconds(1_797_156_960);
 
         let sk1 = SigningKey::from_bytes((&[0x11u8; 32]).into()).unwrap();
-        let pk1_hex = hex::encode(sk1.verifying_key().to_encoded_point(true).as_bytes());
+        let pk1_hex = hex::encode(sk1.verifying_key().to_sec1_point(true).as_bytes());
         let pinned_measurement = "aa".repeat(64);
         let policy = TeePolicy {
             quorum_threshold: 1,
@@ -1371,7 +1456,7 @@ mod tests {
         let gov = app.api().addr_make("governance");
 
         let sk1 = SigningKey::from_bytes((&[0x11u8; 32]).into()).unwrap();
-        let pk1_hex = hex::encode(sk1.verifying_key().to_encoded_point(true).as_bytes());
+        let pk1_hex = hex::encode(sk1.verifying_key().to_sec1_point(true).as_bytes());
         let contract_addr = app
             .instantiate_contract(
                 code_id,
@@ -1417,7 +1502,7 @@ mod tests {
 
         // Configura a VK real sob governança.
         app.execute_contract(
-            gov,
+            gov.clone(),
             contract_addr.clone(),
             &ExecuteMsg::SetVerifyingKey { vk },
             &[],
@@ -1461,16 +1546,70 @@ mod tests {
         let bad_inputs: VerifyProofEnvelopeResponse = app
             .wrap()
             .query_wasm_smart(
-                contract_addr,
+                contract_addr.clone(),
                 &QueryMsg::VerifyProofEnvelope {
                     proof_scheme_id: PROOF_SCHEME_BN254_GROTH16_CANONICAL.to_string(),
-                    proof_envelope,
+                    proof_envelope: proof_envelope.clone(),
                     public_inputs_hex: vec![public_inputs[0].clone(), fr_to_hex(Fr::from(201u64))],
                 },
             )
             .unwrap();
         assert!(!bad_inputs.valid);
         assert_eq!(bad_inputs.reason_code, "REJECTED_INVALID_PROOF");
+
+        // Depreciação de PROOF_SCHEME_BN254_GROTH16 bloqueia VerifyProofEnvelope fail-closed.
+        app.execute_contract(
+            gov.clone(),
+            contract_addr.clone(),
+            &ExecuteMsg::DeprecateProofScheme {
+                scheme_id: PROOF_SCHEME_BN254_GROTH16_CANONICAL.to_string(),
+            },
+            &[],
+        )
+        .unwrap();
+        let deprecated_envelope: VerifyProofEnvelopeResponse = app
+            .wrap()
+            .query_wasm_smart(
+                contract_addr.clone(),
+                &QueryMsg::VerifyProofEnvelope {
+                    proof_scheme_id: PROOF_SCHEME_BN254_GROTH16_CANONICAL.to_string(),
+                    proof_envelope: proof_envelope.clone(),
+                    public_inputs_hex: public_inputs.to_vec(),
+                },
+            )
+            .unwrap();
+        assert!(!deprecated_envelope.valid);
+        assert_eq!(
+            deprecated_envelope.reason_code,
+            "REJECTED_DEPRECATED_PROOF_SCHEME"
+        );
+
+        // Revogação de PROOF_SCHEME_BN254_GROTH16_TEE_V1 também bloqueia VerifyProofEnvelope.
+        app.execute_contract(
+            gov,
+            contract_addr.clone(),
+            &ExecuteMsg::RevokeProofScheme {
+                scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+            },
+            &[],
+        )
+        .unwrap();
+        let revoked_envelope: VerifyProofEnvelopeResponse = app
+            .wrap()
+            .query_wasm_smart(
+                contract_addr,
+                &QueryMsg::VerifyProofEnvelope {
+                    proof_scheme_id: PROOF_SCHEME_BN254_GROTH16_TEE_V1.to_string(),
+                    proof_envelope,
+                    public_inputs_hex: public_inputs.to_vec(),
+                },
+            )
+            .unwrap();
+        assert!(!revoked_envelope.valid);
+        assert_eq!(
+            revoked_envelope.reason_code,
+            "REJECTED_DEPRECATED_PROOF_SCHEME"
+        );
     }
 
     /// Converte uma assinatura low-`s` (`r || s`) na sua assinatura maleável high-`s` (`r || (n - s)`).
@@ -1638,7 +1777,7 @@ mod tests {
         env.block.time = Timestamp::from_seconds(1_797_156_960);
 
         let sk1 = SigningKey::from_bytes((&[0x11u8; 32]).into()).unwrap();
-        let pk1_hex = hex::encode(sk1.verifying_key().to_encoded_point(true).as_bytes());
+        let pk1_hex = hex::encode(sk1.verifying_key().to_sec1_point(true).as_bytes());
         let pinned_measurement = "aa".repeat(64);
 
         let policy = TeePolicy {
@@ -1661,7 +1800,9 @@ mod tests {
         )
         .unwrap();
 
-        let in0 = Fr::from(0x1234_5678_9abc_def0u64);
+        let digest = [0x42u8; 32];
+        let digest_hex = format!("0x{}", hex::encode(digest));
+        let in0 = Fr::from_be_bytes_mod_order(&digest);
         let in1 = Fr::from(42u64);
         let (vk, proof, public_inputs) = deterministic_groth16_fixture(in0, in1);
         execute(
@@ -1672,8 +1813,6 @@ mod tests {
         )
         .unwrap();
 
-        let digest = [0x42u8; 32];
-        let digest_hex = format!("0x{}", hex::encode(digest));
         let report_data = derive_tee_report_data(&digest);
         let fetched_at = 1_797_156_900u64;
 

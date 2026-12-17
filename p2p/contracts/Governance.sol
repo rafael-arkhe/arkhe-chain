@@ -26,7 +26,8 @@ contract Governance {
     enum ProposalKind {
         Standard,
         Action,
-        EpochTransition
+        EpochTransition,
+        EmergencySlhDsaRotation
     }
 
     struct Proposal {
@@ -61,12 +62,30 @@ contract Governance {
         bytes32 certificateHash;
     }
 
+    struct SlhDsaEmergencyRotationPublicValues {
+        uint256 chainId;
+        address governanceContract;
+        bytes32 slhDsaQuorumRoot;
+        uint64 currentEpoch;
+        uint64 rotationEpoch;
+        bytes32 proposalId;
+        bytes32 nextValidatorSetHash;
+        uint256 nextTotalWeight;
+        uint256 signedWeight;
+        uint256 totalSlhDsaWeight;
+        bytes32 envelopeHash;
+    }
+
     uint256 public constant QUORUM_NUMERATOR = 2;
     uint256 public constant QUORUM_DENOMINATOR = 3;
     uint256 public constant MIN_TIMELOCK_DELAY = 1 hours;
 
     IZkVerifier public immutable verifier;
     bytes32 public bftProgramVKey;
+
+    bytes32 public slhDsaQuorumRoot;
+    bytes32 public slhDsaEmergencyProgramVKey;
+    bool public slhDsaStarkVerificationEnabled;
 
     bytes32 public validatorSetHash;
     uint64 public epoch;
@@ -75,6 +94,8 @@ contract Governance {
     uint256 public proposalNonce;
 
     mapping(bytes32 => Proposal) public proposals;
+    mapping(uint64 => bool) public consumedEmergencyRotationEpochs;
+    mapping(bytes32 => bool) public consumedEmergencyEnvelopeHashes;
 
     error ZeroAddress();
     error InvalidVKey();
@@ -98,6 +119,14 @@ contract Governance {
     error InvalidProof();
     error ExecutionFailed();
     error OnlySelf();
+    error SlhDsaEmergencyVerificationDisabled();
+    error InvalidSlhDsaQuorumRoot();
+    error SlhDsaQuorumRootMismatch();
+    error InvalidEmergencyProposalKind();
+    error EmergencyEnvelopeAlreadyConsumed();
+    error EmergencyRotationEpochAlreadyConsumed();
+    error EmergencyValidatorSetMismatch();
+    error SlhDsaStarkVerificationDeferredToPhase2();
 
     event ProposalCreated(
         bytes32 indexed proposalId,
@@ -125,6 +154,26 @@ contract Governance {
     );
     event BftProgramVKeyUpdated(bytes32 previousVKey, bytes32 newVKey);
     event TimelockDelayUpdated(uint256 previousDelay, uint256 newDelay);
+    event SlhDsaEmergencyFallbackConfigured(
+        bytes32 slhDsaQuorumRoot,
+        bytes32 slhDsaEmergencyProgramVKey,
+        bool starkVerificationEnabled
+    );
+    event EmergencySlhDsaRotationRatified(
+        bytes32 indexed proposalId,
+        uint64 indexed rotationEpoch,
+        bytes32 slhDsaQuorumRoot,
+        bytes32 nextValidatorSetHash,
+        uint256 nextTotalWeight,
+        bytes32 envelopeHash,
+        uint256 eta
+    );
+    event EmergencySlhDsaCommitmentUpdated(
+        bytes32 indexed previousRoot,
+        bytes32 indexed newRoot,
+        uint64 indexed epoch,
+        uint256 timestamp
+    );
 
     modifier onlySelf() {
         if (msg.sender != address(this)) revert OnlySelf();
@@ -229,6 +278,146 @@ contract Governance {
             nextEpoch,
             nextTotalWeight
         );
+    }
+
+    /**
+     * @notice Creates an emergency validator-set rotation proposal under constitutional fallback I-WG-06.
+     *         Must be ratified via `ratifyEmergencySlhDsaRotation` and respects the mandatory `timelockDelay`.
+     */
+    function createEmergencySlhDsaRotationProposal(
+        bytes32 nextValidatorSetHash,
+        uint64 nextEpoch,
+        uint256 nextTotalWeight,
+        string calldata description,
+        uint256 votingPeriod
+    ) external returns (bytes32) {
+        if (votingPeriod == 0) revert InvalidVotingPeriod();
+        if (nextValidatorSetHash == bytes32(0) || nextTotalWeight == 0) {
+            revert InvalidValidatorSet();
+        }
+        if (nextEpoch != epoch + 1) revert StaleOrInvalidEpoch();
+
+        bytes32 emergencyHash = keccak256(
+            abi.encode(
+                "ARKHE:SLH_DSA_EMERGENCY_ROTATION:v1",
+                epoch,
+                nextEpoch,
+                nextValidatorSetHash,
+                nextTotalWeight
+            )
+        );
+        return _createProposal(
+            emergencyHash,
+            description,
+            ProposalKind.EmergencySlhDsaRotation,
+            votingPeriod,
+            address(this),
+            "",
+            nextValidatorSetHash,
+            nextEpoch,
+            nextTotalWeight
+        );
+    }
+
+    /**
+     * @notice Ratifies a pending emergency validator-set rotation proposal using a ZK/STARK proof
+     *         attesting to a > 2/3 SLH-DSA-SHA2-128s constitutional quorum over `slhDsaQuorumRoot`.
+     *         Preserves the mandatory `timelockDelay` before execution via `executeEmergencySlhDsaRotation`.
+     */
+    function ratifyEmergencySlhDsaRotation(
+        bytes32 proposalId,
+        bytes calldata publicValues,
+        bytes calldata proofBytes
+    ) external {
+        if (!slhDsaStarkVerificationEnabled) revert SlhDsaEmergencyVerificationDisabled();
+        if (slhDsaQuorumRoot == bytes32(0)) revert InvalidSlhDsaQuorumRoot();
+        if (slhDsaEmergencyProgramVKey == bytes32(0)) revert InvalidVKey();
+
+        Proposal storage p = proposals[proposalId];
+        if (p.deadline == 0) revert ProposalNotFound();
+        if (p.status != Status.Pending) revert ProposalNotPending();
+        if (p.kind != ProposalKind.EmergencySlhDsaRotation) revert InvalidEmergencyProposalKind();
+        if (block.timestamp > p.deadline) revert ProposalExpired();
+
+        SlhDsaEmergencyRotationPublicValues memory pv =
+            abi.decode(publicValues, (SlhDsaEmergencyRotationPublicValues));
+
+        if (pv.chainId != block.chainid) revert InvalidChainId();
+        if (pv.governanceContract != address(this)) revert InvalidGovernanceContract();
+        if (pv.slhDsaQuorumRoot != slhDsaQuorumRoot) revert SlhDsaQuorumRootMismatch();
+        if (pv.currentEpoch != epoch || pv.rotationEpoch != p.nextEpoch || pv.rotationEpoch != epoch + 1) {
+            revert StaleOrInvalidEpoch();
+        }
+        if (pv.proposalId != proposalId) revert ProposalIdMismatch();
+        if (
+            pv.nextValidatorSetHash != p.nextValidatorSetHash ||
+            pv.nextTotalWeight != p.nextTotalWeight
+        ) {
+            revert EmergencyValidatorSetMismatch();
+        }
+        if (pv.envelopeHash == bytes32(0) || consumedEmergencyEnvelopeHashes[pv.envelopeHash]) {
+            revert EmergencyEnvelopeAlreadyConsumed();
+        }
+        if (consumedEmergencyRotationEpochs[pv.rotationEpoch]) {
+            revert EmergencyRotationEpochAlreadyConsumed();
+        }
+        if (
+            pv.totalSlhDsaWeight == 0 ||
+            pv.signedWeight > pv.totalSlhDsaWeight ||
+            pv.signedWeight * QUORUM_DENOMINATOR <= pv.totalSlhDsaWeight * QUORUM_NUMERATOR
+        ) {
+            revert InsufficientBftQuorum();
+        }
+
+        if (!verifier.verifyProof(slhDsaEmergencyProgramVKey, publicValues, proofBytes)) {
+            revert InvalidProof();
+        }
+
+        consumedEmergencyEnvelopeHashes[pv.envelopeHash] = true;
+        consumedEmergencyRotationEpochs[pv.rotationEpoch] = true;
+
+        p.ratifiedEpoch = pv.currentEpoch;
+        p.certificateHash = pv.envelopeHash;
+        p.status = Status.Passed;
+        p.eta = uint64(block.timestamp + timelockDelay);
+
+        emit EmergencySlhDsaRotationRatified(
+            proposalId,
+            pv.rotationEpoch,
+            pv.slhDsaQuorumRoot,
+            pv.nextValidatorSetHash,
+            pv.nextTotalWeight,
+            pv.envelopeHash,
+            p.eta
+        );
+    }
+
+    /**
+     * @notice Executes a ratified emergency SLH-DSA validator-set rotation after `timelockDelay` elapses.
+     */
+    function executeEmergencySlhDsaRotation(bytes32 proposalId) external {
+        Proposal storage p = proposals[proposalId];
+        if (p.deadline == 0) revert ProposalNotFound();
+        if (p.status != Status.Passed) revert ProposalNotPassed();
+        if (p.kind != ProposalKind.EmergencySlhDsaRotation) revert InvalidEmergencyProposalKind();
+        if (block.timestamp < p.eta) revert TimelockNotElapsed();
+        if (p.nextEpoch != epoch + 1) revert StaleOrInvalidEpoch();
+
+        uint64 previousEpoch = epoch;
+        bytes32 previousHash = validatorSetHash;
+        epoch = p.nextEpoch;
+        validatorSetHash = p.nextValidatorSetHash;
+        totalValidatorWeight = p.nextTotalWeight;
+        p.status = Status.Executed;
+
+        emit EpochTransitioned(
+            previousEpoch,
+            epoch,
+            previousHash,
+            validatorSetHash,
+            totalValidatorWeight
+        );
+        emit ProposalExecuted(proposalId, address(this));
     }
 
     /**
@@ -354,6 +543,57 @@ contract Governance {
         uint256 previous = timelockDelay;
         timelockDelay = newDelay;
         emit TimelockDelayUpdated(previous, newDelay);
+    }
+
+    /**
+     * @notice Configures the SLH-DSA emergency quorum root, STARK verification key, and activation flag
+     *         via timelocked self-governance. Remains disabled by default until PQ-STARK soundness audit completes.
+     */
+    function configureSlhDsaEmergencyFallback(
+        bytes32 newQuorumRoot,
+        bytes32 newProgramVKey,
+        bool enableStarkVerification
+    ) external onlySelf {
+        if (enableStarkVerification) {
+            if (newQuorumRoot == bytes32(0)) revert InvalidSlhDsaQuorumRoot();
+            if (newProgramVKey == bytes32(0)) revert InvalidVKey();
+        }
+        slhDsaQuorumRoot = newQuorumRoot;
+        slhDsaEmergencyProgramVKey = newProgramVKey;
+        slhDsaStarkVerificationEnabled = enableStarkVerification;
+        emit SlhDsaEmergencyFallbackConfigured(
+            newQuorumRoot,
+            newProgramVKey,
+            enableStarkVerification
+        );
+    }
+
+    /**
+     * @notice Anchors the Phase 1 emergency SLH-DSA-SHA2-128s quorum root commitment (I-WG-06)
+     *         via ratified, timelocked self-governance (`onlySelf`).
+     * @dev Off-chain L4 verification validates SLH-DSA-SHA2-128s envelopes via `arkhe-pqc-core`
+     *      and commits the 32-byte digest here; on-chain PQ-STARK verification is deferred to Phase 2.
+     */
+    function setEmergencySlhDsaQuorumRoot(bytes32 newSlhDsaQuorumRoot) external onlySelf {
+        if (newSlhDsaQuorumRoot == bytes32(0)) revert InvalidSlhDsaQuorumRoot();
+        bytes32 previous = slhDsaQuorumRoot;
+        slhDsaQuorumRoot = newSlhDsaQuorumRoot;
+        emit EmergencySlhDsaCommitmentUpdated(previous, newSlhDsaQuorumRoot, epoch, block.timestamp);
+    }
+
+    /**
+     * @notice Explicit Phase 2 hook for trustless on-chain PQ-STARK verification over `slhDsaQuorumRoot`.
+     * @dev Phase 1 intentionally ships NO stubbed or mocked STARK verifier; this hook always reverts
+     *      fail-closed until the PQ-STARK verifier soundness fix is delivered.
+     */
+    function rotateEmergencyAuthorityWithSlhDsaStark(
+        bytes32,
+        uint64,
+        uint256,
+        bytes calldata,
+        bytes calldata
+    ) external pure {
+        revert SlhDsaStarkVerificationDeferredToPhase2();
     }
 
     function _createProposal(
