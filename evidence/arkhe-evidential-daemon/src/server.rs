@@ -14,7 +14,6 @@ use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader},
     Digest32,
 };
-use arkhe_mmr::Mmr;
 use arkhe_safety_transport::{bind_restricted_unix_listener, read_peer_credentials};
 use arkhe_wormgraph::WormGraph;
 use std::collections::{HashMap, HashSet};
@@ -47,11 +46,12 @@ impl EvidentialDaemonEngine {
         pinned_anchor_pk_hex: String,
     ) -> Result<Self, EvidentialError> {
         let _ = parse_ml_dsa_65_public_key_hex(&pinned_anchor_pk_hex)?;
-        let wal = Arc::new(FileEvidentialWal::open(wal_path)?);
+        let (wal, entries) = FileEvidentialWal::open_and_load(wal_path)?;
+        let wal = Arc::new(wal);
         let graph = WormGraph::new();
         let mut receipts = HashMap::new();
 
-        for entry in wal.load_entries()? {
+        for entry in entries {
             graph
                 .append_verified(entry.envelope.clone())
                 .await
@@ -159,13 +159,17 @@ impl EvidentialDaemonEngine {
         Ok(None)
     }
 
-    async fn compute_prospective_mmr(&self, new_record_hash: Digest32) -> (Digest32, u64) {
-        let mut mmr = Mmr::new();
-        for existing in self.graph.record_hashes().await {
-            mmr.append(existing.0);
-        }
-        mmr.append(new_record_hash.0);
-        (Digest32(mmr.root()), mmr.len() as u64)
+    async fn compute_prospective_mmr(
+        &self,
+        new_record_hash: Digest32,
+    ) -> Result<(Digest32, u64), String> {
+        let (leaf_count, peaks) = self.graph.mmr_peaks_snapshot().await;
+        let snapshot =
+            arkhe_wormgraph::regenerate::advance_peaks(leaf_count, &peaks, new_record_hash)
+                .map_err(|status| {
+                    format!("falha ao avançar picos MMR prospectivos (fail-closed): {status:?}")
+                })?;
+        Ok((snapshot.root, snapshot.leaf_count))
     }
 
     pub async fn handle_command(
@@ -287,7 +291,20 @@ impl EvidentialDaemonEngine {
 
                 // 1. Calcula o compromisso MMR prospectivo SEM mutar WormGraph nem WAL.
                 let (prospective_mmr_root, prospective_leaf_count) =
-                    self.compute_prospective_mmr(envelope.record_hash).await;
+                    match self.compute_prospective_mmr(envelope.record_hash).await {
+                        Ok(prospective) => prospective,
+                        Err(err) => {
+                            let (root, mmr_len, wal_len) = self.snapshot_meta().await;
+                            return Self::error_response(
+                                CODE_ENVELOPE_REJECTED,
+                                Some(creds),
+                                root,
+                                mmr_len,
+                                wal_len,
+                                err,
+                            );
+                        }
+                    };
                 let wal_sequence = self.wal.len().unwrap_or(0).saturating_add(1);
                 let commitment = AnchorCommitment {
                     record_hash: envelope.record_hash,

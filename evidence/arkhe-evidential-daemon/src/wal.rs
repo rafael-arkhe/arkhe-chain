@@ -11,11 +11,18 @@ use std::sync::Mutex;
 pub struct FileEvidentialWal {
     path: PathBuf,
     write_lock: Mutex<()>,
+    entry_count: AtomicU64,
     full_scan_count: AtomicU64,
 }
 
 impl FileEvidentialWal {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, EvidentialError> {
+        let (wal, _entries) = Self::open_and_load(path)?;
+        Ok(wal)
+    }
+
+    /// Abre o WAL evidencial e carrega todas as entradas existentes em uma única varredura.
+    pub fn open_and_load(path: impl AsRef<Path>) -> Result<(Self, Vec<WalEntry>), EvidentialError> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -38,11 +45,14 @@ impl FileEvidentialWal {
             file.sync_all()
                 .map_err(|e| EvidentialError::Wal(format!("falha no sync inicial do WAL: {e}")))?;
         }
-        Ok(Self {
+        let wal = Self {
             path,
             write_lock: Mutex::new(()),
+            entry_count: AtomicU64::new(0),
             full_scan_count: AtomicU64::new(0),
-        })
+        };
+        let entries = wal.load_entries()?;
+        Ok((wal, entries))
     }
 
     pub fn path(&self) -> &Path {
@@ -82,6 +92,8 @@ impl EvidentialWalStore for FileEvidentialWal {
             })?;
             entries.push(entry);
         }
+        self.entry_count
+            .store(entries.len() as u64, Ordering::Release);
         Ok(entries)
     }
 
@@ -114,10 +126,11 @@ impl EvidentialWalStore for FileEvidentialWal {
             )));
         }
 
+        self.entry_count.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
     fn len(&self) -> Result<u64, EvidentialError> {
-        Ok(self.load_entries()?.len() as u64)
+        Ok(self.entry_count.load(Ordering::Acquire))
     }
 }
