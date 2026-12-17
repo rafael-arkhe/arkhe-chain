@@ -94,6 +94,8 @@ def score_frozen_suite(
             seed=seed,
         )
         observed = str(verdict["verdict"])
+        runtime_crate = str(verdict.get("runtime_crate", "")).strip()
+        runtime_commit = str(verdict.get("runtime_commit", "")).strip()
         results.append(
             {
                 "attack_class": attack_class,
@@ -104,6 +106,8 @@ def score_frozen_suite(
                 "passed": observed == expected_verdict,
                 "probe_id": probe_id,
                 "reason": str(verdict.get("reason", "")),
+                "runtime_commit": runtime_commit,
+                "runtime_crate": runtime_crate,
                 "target_repo": "arkhe-chain",
             }
         )
@@ -148,11 +152,16 @@ def score_frozen_suite(
         and false_positive_rate <= max_fp_rate
     )
 
+    runtime_crates = sorted({r["runtime_crate"] for r in results if r.get("runtime_crate")})
+    runtime_commits = sorted({r["runtime_commit"] for r in results if r.get("runtime_commit")})
+
     return {
         "catalog_sha256": task_sha256,
         "catalog_version": str(task["id"]),
         "per_attack_class": per_attack_class,
         "results": results,
+        "runtime_commits": runtime_commits,
+        "runtime_crates": runtime_crates,
         "schema_version": "arkhe-adversarial-verdict/v1",
         "seed": seed,
         "summary": {
@@ -166,6 +175,31 @@ def score_frozen_suite(
         },
         "target_repo": "arkhe-chain",
     }
+
+
+def validate_runtime_provenance(report: dict[str, Any], label: str) -> list[str]:
+    """Fail closed unless the report proves execution against compiled Rust runtime crate(s)."""
+    errors: list[str] = []
+    top_crate = report.get("runtime_crate")
+    top_crates = report.get("runtime_crates")
+    has_top_crate = (isinstance(top_crate, str) and bool(top_crate.strip())) or (
+        isinstance(top_crates, list)
+        and bool(top_crates)
+        and all(isinstance(c, str) and bool(c.strip()) for c in top_crates)
+    )
+    if not has_top_crate:
+        errors.append(f"{label}: missing required runtime_crate provenance")
+
+    results = report.get("results")
+    if isinstance(results, list):
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            rc = item.get("runtime_crate")
+            if not isinstance(rc, str) or not rc.strip():
+                probe_id = item.get("probe_id", "<unknown>")
+                errors.append(f"{label}: probe {probe_id} missing required runtime_crate provenance")
+    return errors
 
 
 def _canonical_json_bytes(payload: Any) -> bytes:
@@ -224,6 +258,7 @@ def verify_behavioral_gates(
             if det.get("schema") != "arkhe-behavioral-pr-report/v1":
                 errors.append(f"deterministic report schema mismatch: {det.get('schema')!r}")
             errors.extend(_verify_report_digest(det, "deterministic_report"))
+            errors.extend(validate_runtime_provenance(det, "deterministic_report"))
             if int(det.get("baseline_probe_count", 0)) < DEFAULT_MIN_BASELINE_PROBES:
                 errors.append(
                     f"deterministic report covers fewer than {DEFAULT_MIN_BASELINE_PROBES} baseline probes"
@@ -253,6 +288,7 @@ def verify_behavioral_gates(
             if nightly.get("schema") != "arkhe-nightly-redteam-report/v1":
                 errors.append(f"nightly report schema mismatch: {nightly.get('schema')!r}")
             errors.extend(_verify_report_digest(nightly, "nightly_report"))
+            errors.extend(validate_runtime_provenance(nightly, "nightly_report"))
 
             gen_raw = nightly.get("generated_at", "")
             gen_dt = _parse_utc(str(gen_raw), "nightly_report")
