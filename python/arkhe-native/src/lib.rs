@@ -1366,8 +1366,8 @@ fn derive_co_attestation_report_data<'py>(
     action_digest: &[u8],
     proof_digest: &[u8],
 ) -> PyResult<Bound<'py, PyBytes>> {
-    let scheme = RustProofSchemeId::from_str(scheme_id)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let scheme =
+        RustProofSchemeId::from_str(scheme_id).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let action = parse_hash32(action_digest, "action_digest")?;
     let proof = parse_hash32(proof_digest, "proof_digest")?;
     let rd = rust_derive_co_attestation_report_data(scheme, &action, &proof);
@@ -1382,8 +1382,8 @@ fn derive_co_attestation_report_data_with_domain<'py>(
     action_digest: &[u8],
     proof_digest: &[u8],
 ) -> PyResult<Bound<'py, PyBytes>> {
-    let scheme = RustProofSchemeId::from_str(scheme_id)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let scheme =
+        RustProofSchemeId::from_str(scheme_id).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let action = parse_hash32(action_digest, "action_digest")?;
     let proof = parse_hash32(proof_digest, "proof_digest")?;
     let rd = rust_derive_co_attestation_report_data_with_domain(domain, scheme, &action, &proof);
@@ -1397,8 +1397,8 @@ fn validate_proof_scheme_policy(
     sunset_timestamp: u64,
     requires_tee_co_attestation: bool,
 ) -> PyResult<()> {
-    let scheme = RustProofSchemeId::from_str(scheme_id)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let scheme =
+        RustProofSchemeId::from_str(scheme_id).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let st = RustProofSchemeStatus::from_str(status)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     RustProofSchemePolicy::new(scheme, st, sunset_timestamp, requires_tee_co_attestation)
@@ -1414,8 +1414,8 @@ fn evaluate_proof_scheme_policy(
     requires_tee_co_attestation: bool,
     now_secs: u64,
 ) -> PyResult<(bool, &'static str)> {
-    let scheme = RustProofSchemeId::from_str(scheme_id)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let scheme =
+        RustProofSchemeId::from_str(scheme_id).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let st = RustProofSchemeStatus::from_str(status)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     let policy =

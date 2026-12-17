@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 
 import pytest
-
 from arkhe_attestation.co_attestation import (
     APPROVED,
     REJECTED_DEPRECATED_PROOF_SCHEME,
