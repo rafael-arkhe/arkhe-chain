@@ -494,6 +494,7 @@ export class MediaIntakeCard {
   readonly progress = signal<MediaIngestionProgress | null>(null);
   readonly cardError = signal<string>('');
   readonly cliCopied = signal<boolean>(false);
+  readonly statusAnnouncement = signal<string>('');
 
   private activeController: AbortController | null = null;
 
@@ -739,7 +740,8 @@ export class MediaIntakeCard {
     }
   }
 
-  cancelIngestion(): void {
+  cancelIngestion(restoreFocus = false): void {
+    void restoreFocus;
     if (this.activeController) {
       const controller = this.activeController;
       this.activeController = null;
