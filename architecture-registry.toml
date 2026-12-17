@@ -47,7 +47,7 @@ min_rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b"
 p2p_workspace = "p2p"
 p2p_crates_path = "p2p/crates"
 p2p_services_path = "p2p/services"
-p2p_contracts_path = "contracts/p2p"
+p2p_contracts_path = "p2p/contracts"
 p2p_zkvm_guest_path = "p2p/crates/common/arkhe-zkvm-guest"
 agievm_contracts_path = "contracts/agievm"
 juno_onchain_evm_contracts = ["ActionGate", "SafetyPlane", "AegisPolicyRegistry", "WavsSgxTeeVerifier", "ProofSchemeRouter"]
@@ -518,7 +518,7 @@ description = "Artefatos legados AGI-N1 consolidados na subárvore canônica con
 
 [reserved_solidity_subtrees.p2p-contracts]
 owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "contracts/p2p"
+canonical_path = "p2p/contracts"
 ci_workflow = ".github/workflows/p2p-zk-contracts.yml"
 solc_version = "0.8.28"
 evm_version = "cancun"
@@ -551,9 +551,11 @@ description = "Contratos de ancoragem determinística de checkpoint RBB"
 [reserved_solidity_subtrees.bridges]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "contracts/bridges"
+ci_workflow = ".github/workflows/bridge-contracts.yml"
 solc_version = "0.8.28"
 evm_version = "cancun"
-description = "Contratos Solidity canônicos de bridge cross-chain de royalties (Circle CCTP e Wormhole NTT)"
+isolated_from_rust_workspace = true
+description = "Contratos Solidity canônicos de pontes cross-chain de royalties (Circle CCTP e Wormhole NTT)"
 
 [reserved_solidity_contracts.IChatModel]
 owner_repo = "rafael-arkhe/arkhe-chain"
@@ -613,23 +615,23 @@ kind = "contract"
 
 [reserved_solidity_contracts.Governance]
 owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_subtree = "contracts/p2p"
-canonical_path = "contracts/p2p/Governance.sol"
-canonical_file = "contracts/p2p/Governance.sol"
+canonical_subtree = "p2p/contracts"
+canonical_path = "p2p/contracts/Governance.sol"
+canonical_file = "p2p/contracts/Governance.sol"
 kind = "contract"
 
 [reserved_solidity_contracts.InferenceAttestation]
 owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_subtree = "contracts/p2p"
-canonical_path = "contracts/p2p/InferenceAttestation.sol"
-canonical_file = "contracts/p2p/InferenceAttestation.sol"
+canonical_subtree = "p2p/contracts"
+canonical_path = "p2p/contracts/InferenceAttestation.sol"
+canonical_file = "p2p/contracts/InferenceAttestation.sol"
 kind = "contract"
 
 [reserved_solidity_contracts.PaymentChannel]
 owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_subtree = "contracts/p2p"
-canonical_path = "contracts/p2p/PaymentChannel.sol"
-canonical_file = "contracts/p2p/PaymentChannel.sol"
+canonical_subtree = "p2p/contracts"
+canonical_path = "p2p/contracts/PaymentChannel.sol"
+canonical_file = "p2p/contracts/PaymentChannel.sol"
 kind = "contract"
 
 # --- Subárvores e artefatos Solidity legados depreciados com marco de remoção ---
@@ -639,10 +641,10 @@ repo = "rafael-arkhe/quadratic-agi"
 path = "archive/arkhe-agi-p2p/contracts"
 deprecated = true
 sunset_milestone = "milestone-remove-quadratic-agi-p2p-contracts-archive"
-canonical_replacement = "rafael-arkhe/arkhe-chain:contracts/p2p"
+canonical_replacement = "rafael-arkhe/arkhe-chain:p2p/contracts"
 has_foundry_toml = false
 allowed_reserved_contracts = ["Governance", "InferenceAttestation", "PaymentChannel"]
-description = "Arquivo histórico depreciado de contratos P2P migrados para rafael-arkhe/arkhe-chain:contracts/p2p"
+description = "Arquivo histórico depreciado de contratos P2P migrados para rafael-arkhe/arkhe-chain:p2p/contracts"
 
 [legacy_solidity_subtrees.arkhe-allo]
 repo = "rafael-arkhe/arkhe"

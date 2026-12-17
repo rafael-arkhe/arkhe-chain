@@ -1,9 +1,9 @@
 {
   "contracts": {
     "ActionGate": {
-      "abi_sha256": "e20625b2b0e2bd0b6f1ceb8372890ea231350a6620417eb97bccf0a5dc2cc7a1",
+      "abi_sha256": "e8faba16b7cebd7b759c6d97c3dbc87ec91b4b92af2db263cbe5a6269d33f7cb",
       "file": "ActionGate.json",
-      "file_sha256": "c86d8c9ecb42f48b1ecd2c6e3a003ebbeb0485d11d23750e7d40b9f3117f285c"
+      "file_sha256": "9ac59bd4a34bf2212d2e1592662e53ab4e747b17b34e86932773d878048634cf"
     },
     "AegisPolicyRegistry": {
       "abi_sha256": "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
@@ -30,10 +30,20 @@
       "file": "IChatModel.json",
       "file_sha256": "8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b"
     },
+    "IOpenACVerifier": {
+      "abi_sha256": "3f08c0879a741a79610516907cc126cab874716253a0ceedf75037d36b631f1c",
+      "file": "IOpenACVerifier.json",
+      "file_sha256": "e027dac48e92d1d19cd68bd636909fa9e14db7c066e322d643f9c7fa4696e0b8"
+    },
+    "LeanIMTPlus": {
+      "abi_sha256": "51740c7616c2267d80e83903d564f1b5b0f08676ef26da82bccd4fe48580066a",
+      "file": "LeanIMTPlus.json",
+      "file_sha256": "bf5ced2d78d4219391d7e56b65e92fc0a29eb69348115d06dcc8a79ffb6ee9ca"
+    },
     "MetacognitiveGate": {
-      "abi_sha256": "de3b7df1a2a892be9aba66ed97bc5d7f0364927fd0f2a31796beafaeb839b7de",
+      "abi_sha256": "8f9cae693698430c52520149be89a956987907cba2402d94c4259526c3801d89",
       "file": "MetacognitiveGate.json",
-      "file_sha256": "2b29d8a5ed08443588f0c593404f3419fe094a329e1ca6167b91f164a4a62ec9"
+      "file_sha256": "60af992b86c6cba14b66170713980a2164e81aed88000e7e3893a46c87f403ea"
     },
     "ModelRegistry": {
       "abi_sha256": "30a6be1e3bc65e8f9554839e48b873280a132326cde8d2f0cf8164b473bb5270",

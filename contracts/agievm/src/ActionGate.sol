@@ -7,6 +7,7 @@ import {IChatModel} from "./IChatModel.sol";
 import {IDualFactorGroth16Verifier, IDualFactorTeeVerifier} from "./IDualFactorVerifiers.sol";
 import {IERC1271} from "./IERC1271.sol";
 import {IHTNStepVerifier} from "./IHTNStepVerifier.sol";
+import {IOpenACVerifier} from "./IOpenACVerifier.sol";
 import {IP256StylusVerifier} from "./IP256StylusVerifier.sol";
 import {IProofSchemeVerifier, ITeeAttestationVerifier} from "./IProofSchemeVerifier.sol";
 import {ISafetyPlane, ISafetyPlaneV2} from "./ISafetyPlane.sol";
@@ -93,6 +94,11 @@ contract ActionGate {
         bytes32 indexed receiptHash, bytes32 indexed modelId, bytes32 indexed proofSchemeId, bytes32 proofDigest
     );
     event PolicyRegistryUpdated(address indexed previousRegistry, address indexed newRegistry);
+    event OpenACVerifierUpdated(address indexed previousVerifier, address indexed newVerifier);
+    event OpenACRequiredUpdated(bool required);
+    event IdentityProofVerified(
+        bytes32 indexed receiptHash, bytes32 indexed nullifier, bytes32 indexed issuerId, bytes32 merkleRoot
+    );
 
     event ReceiptAnchored(
         bytes32 indexed receiptHash,
@@ -171,6 +177,8 @@ contract ActionGate {
     AegisPolicyRegistry public policyRegistry;
     IHTNStepVerifier public htnStepVerifier;
     bytes32 public defaultActionScope;
+    IOpenACVerifier public openACVerifier;
+    bool public openACRequired;
 
     mapping(bytes32 => address) public verifiers;
     address public p256StylusVerifier;
@@ -306,6 +314,20 @@ contract ActionGate {
         address previous = address(htnStepVerifier);
         htnStepVerifier = verifier_;
         emit HtnStepVerifierUpdated(previous, address(verifier_));
+    }
+
+    /// @notice Configura o verificador OpenAC+ G0 (`IOpenACVerifier`); restrito à governança.
+    function setOpenACVerifier(IOpenACVerifier verifier_) external onlyGovernance {
+        if (address(verifier_) == address(0)) revert ZeroAddress();
+        address previous = address(openACVerifier);
+        openACVerifier = verifier_;
+        emit OpenACVerifierUpdated(previous, address(verifier_));
+    }
+
+    /// @notice Ativa ou desativa a obrigatoriedade do portão de identidade G0 em todos os entrypoints; restrito à governança.
+    function setOpenACRequired(bool required_) external onlyGovernance {
+        openACRequired = required_;
+        emit OpenACRequiredUpdated(required_);
     }
 
     /// @notice Resolve o `AegisPolicyRegistry` vinculado diretamente ou exposto por `safetyPlane`.
@@ -516,7 +538,7 @@ contract ActionGate {
 
     /// @notice Executa uma ação Stage 0 (7 argumentos) delegando integralmente para `_preflightAndExecute`.
     /// @dev Qualquer rejeição (REJECTED_*) retorna imediatamente sem mutar `lastNonce` ou invocar `IChatModel.chat()`.
-    ///      A supervisão de vivacidade Juno `x/clock` v2 é imposta exclusivamente em `SafetyPlane.sol`.
+    ///      Quando `openACRequired == true`, falha fechado no portão G0 com `REJECTED_MISSING_IDENTITY_PROOF`.
     function executeAction(
         bytes32 proposalHash,
         bytes32 modelId,
@@ -534,19 +556,67 @@ contract ActionGate {
         req.signature = signature;
         req.pubkey = pubkey;
         req.signatureScheme = signatureScheme;
-        return _preflightAndExecute(req, false);
+        IOpenACVerifier.IdentityProof memory emptyIdentity;
+        return _preflightAndExecute(req, false, false, emptyIdentity);
+    }
+
+    /// @notice Executa uma ação Stage 0 com prova de identidade OpenAC+ G0 executada antes de G1–G5.
+    function executeActionWithIdentity(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        uint256 nonce,
+        bytes calldata prompt,
+        bytes calldata signature,
+        bytes calldata pubkey,
+        bytes32 signatureScheme,
+        IOpenACVerifier.IdentityProof calldata identityProof
+    ) external returns (GateResult memory result) {
+        ActionRequestV2 memory req;
+        req.proposalHash = proposalHash;
+        req.modelId = modelId;
+        req.nonce = nonce;
+        req.prompt = prompt;
+        req.signature = signature;
+        req.pubkey = pubkey;
+        req.signatureScheme = signatureScheme;
+        return _preflightAndExecute(req, false, true, identityProof);
     }
 
     /// @notice Executa uma requisição tipada versionada V2 delegando integralmente para `_preflightAndExecute`.
-    /// @dev Impõe SafetyPlane, assinatura, decaimento de confiança atestada, nonce monotônico, capacidades opcionais,
-    ///      ModelRegistry e política de esquema de prova antes de mutar `lastNonce` ou chamar `IChatModel.chat()`.
+    /// @dev Quando `openACRequired == true`, falha fechado no portão G0 com `REJECTED_MISSING_IDENTITY_PROOF`.
     function executeRequestV2(ActionRequestV2 calldata req) external returns (GateResult memory result) {
-        return _preflightAndExecute(req, true);
+        IOpenACVerifier.IdentityProof memory emptyIdentity;
+        return _preflightAndExecute(req, true, false, emptyIdentity);
     }
 
-    /// @dev Pipeline único e canônico de validação pré-voo e execução compartilhado entre `executeAction` e `executeRequestV2`.
-    function _preflightAndExecute(ActionRequestV2 memory req, bool isV2) internal returns (GateResult memory result) {
+    /// @notice Executa uma requisição tipada versionada V2 com prova de identidade OpenAC+ G0 antes de G1–G5.
+    function executeRequestV2WithIdentity(
+        ActionRequestV2 calldata req,
+        IOpenACVerifier.IdentityProof calldata identityProof
+    ) external returns (GateResult memory result) {
+        return _preflightAndExecute(req, true, true, identityProof);
+    }
+
+    /// @dev Pipeline único e canônico de validação pré-voo e execução (G0 -> G1..G5) compartilhado entre todos os entrypoints.
+    function _preflightAndExecute(
+        ActionRequestV2 memory req,
+        bool isV2,
+        bool hasIdentity,
+        IOpenACVerifier.IdentityProof memory identityProof
+    ) internal returns (GateResult memory result) {
         bytes32 signerKey = keccak256(abi.encodePacked(req.signatureScheme, req.pubkey));
+        bytes32 messageHash = isV2
+            ? computeRequestV2MessageHash(req)
+            : computeMessageHash(req.proposalHash, req.modelId, req.nonce, req.prompt);
+
+        // 0. Portão de identidade OpenAC+ G0 (executado estritamente ANTES de G1–G5, em modo fail-closed)
+        bool enforceG0 = openACRequired || hasIdentity;
+        if (enforceG0) {
+            (bool g0Ok, bytes32 g0Reason) = _verifyIdentityG0(hasIdentity, identityProof, messageHash);
+            if (!g0Ok) {
+                return _rejected(g0Reason);
+            }
+        }
 
         // 1. Verificação única do plano de segurança (M1: inclui heartbeat TTL Juno x/clock v2 e actionScope em V2)
         {
@@ -557,9 +627,6 @@ contract ActionGate {
         }
 
         // 2. Verificação de assinatura via tabela leve de despacho
-        bytes32 messageHash = isV2
-            ? computeRequestV2MessageHash(req)
-            : computeMessageHash(req.proposalHash, req.modelId, req.nonce, req.prompt);
         {
             (bool validSig, bytes32 verifyReason) =
                 _verifySignature(messageHash, req.signature, req.pubkey, req.signatureScheme);
@@ -629,7 +696,13 @@ contract ActionGate {
             return _rejected(hvReason);
         }
 
-        // 7. Registro do nonce monotônico e invocação de IChatModel.chat com teto de gás maxGas (fail-closed)
+        // 7. Consumo atômico do nullifier G0, registro do nonce monotônico e invocação de IChatModel.chat com teto de gás maxGas (fail-closed)
+        if (enforceG0) {
+            (bool consumed, bytes32 consumeReason) = _consumeIdentityG0(identityProof, messageHash);
+            if (!consumed) {
+                return _rejected(consumeReason);
+            }
+        }
         uint256 maxGas = _resolveMaxGas(req.modelId);
         uint256 previousNonce = lastNonce[signerKey];
         lastNonce[signerKey] = req.nonce;
@@ -695,6 +768,13 @@ contract ActionGate {
         if (hasProofEnvelope || hasDualFactor) {
             // forge-lint: disable-next-line(reentrancy-events)
             emit HighValueActionVerified(receiptHash, req.modelId, req.proofSchemeId, proofDigest);
+        }
+
+        if (enforceG0) {
+            // forge-lint: disable-next-line(reentrancy-events)
+            emit IdentityProofVerified(
+                receiptHash, identityProof.nullifier, identityProof.issuerId, identityProof.merkleRoot
+            );
         }
 
         if (address(receiptAnchor) != address(0)) {
@@ -876,7 +956,7 @@ contract ActionGate {
 
         address verifier = verifiers[signatureScheme];
         if (verifier == address(0)) {
-            return (false, ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
+            return signatureVerifier.verify(messageHash, signature, pubkey, signatureScheme);
         }
 
         return ISignatureVerifier(verifier).verify(messageHash, signature, pubkey, signatureScheme);
@@ -1138,6 +1218,56 @@ contract ActionGate {
             return (true, ReasonCodes.APPROVED);
         } catch {
             return (false, ReasonCodes.REJECTED_HTN_STEP_OUT_OF_ORDER);
+        }
+    }
+
+    function _verifyIdentityG0(
+        bool hasIdentity,
+        IOpenACVerifier.IdentityProof memory identityProof,
+        bytes32 expectedActionHash
+    ) internal view returns (bool ok, bytes32 reasonCode) {
+        if (!hasIdentity) {
+            return (false, ReasonCodes.REJECTED_MISSING_IDENTITY_PROOF);
+        }
+        address verifierAddr = address(openACVerifier);
+        if (verifierAddr == address(0)) {
+            return (false, ReasonCodes.REJECTED_MISSING_IDENTITY_PROOF);
+        }
+        if (verifierAddr.code.length == 0) {
+            return (false, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
+        }
+        try openACVerifier.verifyIdentity(identityProof, policyId, expectedActionHash) returns (
+            bool valid, bytes32 reason
+        ) {
+            if (!valid) {
+                return (false, reason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF : reason);
+            }
+            return (true, ReasonCodes.APPROVED);
+        } catch {
+            return (false, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
+        }
+    }
+
+    function _consumeIdentityG0(IOpenACVerifier.IdentityProof memory identityProof, bytes32 expectedActionHash)
+        internal
+        returns (bool ok, bytes32 reasonCode)
+    {
+        address verifierAddr = address(openACVerifier);
+        if (verifierAddr == address(0)) {
+            return (false, ReasonCodes.REJECTED_MISSING_IDENTITY_PROOF);
+        }
+        if (verifierAddr.code.length == 0) {
+            return (false, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
+        }
+        try openACVerifier.verifyAndConsumeIdentity(identityProof, policyId, expectedActionHash) returns (
+            bool valid, bytes32 reason
+        ) {
+            if (!valid) {
+                return (false, reason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF : reason);
+            }
+            return (true, ReasonCodes.APPROVED);
+        } catch {
+            return (false, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
         }
     }
 

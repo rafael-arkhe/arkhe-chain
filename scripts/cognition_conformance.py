@@ -31,6 +31,8 @@ subprocess.check_call(
         "-p",
         "arkhe-perception",
         "-p",
+        "arkhe-perception-posix",
+        "-p",
         "arkhe-rag",
         "-p",
         "arkhe-agent",
