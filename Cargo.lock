@@ -3204,6 +3204,7 @@ dependencies = [
 name = "arkhe-zkvm-prover"
 version = "0.1.0"
 dependencies = [
+ "arkhe-afir",
  "arkhe-crypto",
  "arkhe-hyperspace-sdk",
  "arkhe-zkvm-guest",
