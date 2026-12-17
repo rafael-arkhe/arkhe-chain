@@ -328,12 +328,14 @@ contract SafetyPlaneDeployContractTest is Test {
         );
 
         bytes memory sig1 = _signAction(gate, PROPOSAL_GATE_APPROVED, 1);
-        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        // Durante HOLD, chat() não é chamado (total acumulado no teste = 1 chamada apenas após liberação 2-de-3).
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
         ActionGate.GateResult memory heldRes = gate.executeAction(
             PROPOSAL_GATE_APPROVED, MODEL_ID, 1, PROMPT, sig1, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
         assertFalse(heldRes.approved, "ActionGate deve bloquear proposta em HOLD");
         assertEq(heldRes.reasonCode, ReasonCodes.SAFETY_HOLD, "ActionGate deve retornar SAFETY_HOLD");
+        assertEq(heldRes.reply.length, 0, "proposta em HOLD nao deve retornar resposta de chat()");
 
         // Primeiro Warden aprova liberação do HOLD -> 1 de 2 aprovações não libera o estado.
         bytes32 releaseHash = prodPlane.computeRecoveryActionHash(

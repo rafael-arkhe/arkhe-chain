@@ -225,8 +225,9 @@ contract AegisSafetyPlaneTest is Test {
         safetyPlane.tripCircuitBreaker();
         assertTrue(safetyPlane.circuitBreakerTripped(), "disjuntor deve estar acionado");
 
-        vm.expectCall(address(verifier), abi.encodeWithSelector(ECDSAVerifier.verify.selector), 0);
-        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        // Durante os 2 bloqueios por circuit breaker, verifier e chat NÃO são chamados (1 chamada total apenas após desarme 2-de-3).
+        vm.expectCall(address(verifier), abi.encodeWithSelector(ECDSAVerifier.verify.selector), 1);
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
         ActionGate.GateResult memory blockedRes = gate.executeAction(
             PROPOSAL_HASH,
             MODEL_ID,
@@ -313,8 +314,9 @@ contract AegisSafetyPlaneTest is Test {
             uint256(safetyPlane.getProposalHoldState(PROPOSAL_HASH)), uint256(IGuardianHierarchy.ProposalHoldState.HELD)
         );
 
-        // ActionGate deve curto-circuitar antes do verificador e de IChatModel.chat com SAFETY_HOLD.
-        vm.expectCall(address(verifier), abi.encodeWithSelector(ECDSAVerifier.verify.selector), 0);
+        // ActionGate deve curto-circuitar antes do verificador e de IChatModel.chat com SAFETY_HOLD
+        // (verifier é chamado exatamente 1 vez depois, apenas em recordSignedSafetyVeto; chat nunca é chamado).
+        vm.expectCall(address(verifier), abi.encodeWithSelector(ECDSAVerifier.verify.selector), 1);
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
         ActionGate.GateResult memory heldRes = gate.executeAction(
             PROPOSAL_HASH,
