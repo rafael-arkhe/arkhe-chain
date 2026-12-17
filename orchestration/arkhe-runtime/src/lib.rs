@@ -41,6 +41,7 @@ pub mod http_auth;
 pub mod http_error;
 pub mod http_routes;
 pub mod key_custody;
+pub mod l4_governance;
 pub mod lean_bridge;
 pub mod onchain_client;
 pub mod pg_broker;

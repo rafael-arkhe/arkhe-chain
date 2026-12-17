@@ -407,6 +407,14 @@ impl AfirReplayGuard {
         self.seen.is_empty()
     }
 
+    /// Restaura uma entrada persistida em WAL durante a recuperação de inicialização.
+    pub fn restore_entry(&mut self, sender: [u8; 32], message_id: [u8; 32], timestamp_secs: u64) {
+        let key = (sender, message_id);
+        if self.seen.insert(key, timestamp_secs).is_none() {
+            self.order.push_back((sender, message_id, timestamp_secs));
+        }
+    }
+
     /// Valida frescor e unicidade de `(sender, message_id)` e registra em caso de sucesso.
     pub fn validate_and_record(
         &mut self,

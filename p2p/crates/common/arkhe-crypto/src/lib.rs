@@ -128,6 +128,45 @@ impl MlDsa65KeyPair {
         }
     }
 
+    /// Serializa o par de chaves ML-DSA-65 em `pk (PK_LEN) || sk (SK_LEN)` para custódia local `0600`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(ml_dsa_65::PK_LEN + ml_dsa_65::SK_LEN);
+        out.extend_from_slice(&self.public.key_bytes);
+        out.extend_from_slice(&self.private.clone().into_bytes());
+        out
+    }
+
+    /// Reconstrói um [`MlDsa65KeyPair`] a partir de bytes `pk (PK_LEN) || sk (SK_LEN)`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
+        let expected_len = ml_dsa_65::PK_LEN + ml_dsa_65::SK_LEN;
+        if bytes.len() != expected_len {
+            return Err(CryptoError::InvalidPqcKeyLength);
+        }
+        let pk_bytes: [u8; ml_dsa_65::PK_LEN] = bytes[..ml_dsa_65::PK_LEN]
+            .try_into()
+            .map_err(|_| CryptoError::InvalidPqcKeyLength)?;
+        let sk_bytes: [u8; ml_dsa_65::SK_LEN] = bytes[ml_dsa_65::PK_LEN..]
+            .try_into()
+            .map_err(|_| CryptoError::InvalidPqcSignature)?;
+        let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_bytes)
+            .map_err(|_| CryptoError::InvalidPqcKeyLength)?;
+        let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_bytes)
+            .map_err(|_| CryptoError::InvalidPqcSignature)?;
+        let keypair = Self {
+            public: MlDsa65PublicKey {
+                key_bytes: pk.into_bytes().to_vec(),
+            },
+            private: sk,
+        };
+        // Valida criptograficamente que a chave privada corresponde à chave pública.
+        let probe = b"ARKHE:MLDSA65:KEYPAIR_SELF_CHECK:v1";
+        let sig = keypair.sign(probe);
+        if !keypair.public.verify(probe, &sig) {
+            return Err(CryptoError::InvalidPqcSignature);
+        }
+        Ok(keypair)
+    }
+
     pub fn sign(&self, message: &[u8]) -> MlDsa65Signature {
         self.sign_with_context(message, ML_DSA_CONTEXT)
             .expect("FIPS 204 ML-DSA-65 signing failed")

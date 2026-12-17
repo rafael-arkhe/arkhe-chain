@@ -6,6 +6,7 @@
 //! - Enforces owner-only `0600` permissions (`mode & 0o077 == 0`) on Unix and fails closed
 //!   on missing, inaccessible, or permissive key files.
 
+use arkhe_crypto::MlDsa65KeyPair;
 use ed25519_dalek::SigningKey;
 use std::path::Path;
 
@@ -16,10 +17,8 @@ pub fn decode_hex_32(hex_str: &str, label: &str) -> Result<[u8; 32], String> {
         .map_err(|_| format!("{label} must be exactly 32 bytes (64 hex chars)"))
 }
 
-/// Load a 32-byte hex Ed25519 signing key from a local file with strict `0600`
-/// owner-only permission verification on Unix. Fails closed on missing files,
-/// non-regular files, or group/world-accessible modes.
-pub fn load_signing_key_file(path: &Path, label: &str) -> Result<SigningKey, String> {
+/// Lê um arquivo de chave local exigindo arquivo regular e permissão estrita `0600` no Unix.
+fn read_strict_0600_key_file(path: &Path) -> Result<String, String> {
     let meta = std::fs::metadata(path)
         .map_err(|e| format!("signing key {} inaccessible: {e}", path.display()))?;
     if !meta.is_file() {
@@ -40,10 +39,27 @@ pub fn load_signing_key_file(path: &Path, label: &str) -> Result<SigningKey, Str
             ));
         }
     }
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| format!("failed to read signing key {}: {e}", path.display()))?;
+    std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read signing key {}: {e}", path.display()))
+}
+
+/// Load a 32-byte hex Ed25519 signing key from a local file with strict `0600`
+/// owner-only permission verification on Unix. Fails closed on missing files,
+/// non-regular files, or group/world-accessible modes.
+pub fn load_signing_key_file(path: &Path, label: &str) -> Result<SigningKey, String> {
+    let raw = read_strict_0600_key_file(path)?;
     let seed = decode_hex_32(&raw, label)?;
     Ok(SigningKey::from_bytes(&seed))
+}
+
+/// Carrega um par de chaves ML-DSA-65 (FIPS 204) codificado em hex (`pk || sk`) de um arquivo
+/// local com verificação estrita de permissão `0600` no Unix (fail-closed).
+pub fn load_mldsa65_keypair_file(path: &Path, label: &str) -> Result<MlDsa65KeyPair, String> {
+    let raw = read_strict_0600_key_file(path)?;
+    let bytes =
+        hex::decode(raw.trim()).map_err(|e| format!("invalid hex for {label}: {e}"))?;
+    MlDsa65KeyPair::from_bytes(&bytes)
+        .map_err(|e| format!("invalid ML-DSA-65 keypair for {label}: {e}"))
 }
 
 #[cfg(test)]

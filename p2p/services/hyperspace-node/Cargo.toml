@@ -12,7 +12,9 @@ zkvm-bonsai = ["zkvm-prover", "arkhe-zkvm-prover/bonsai"]
 
 [dependencies]
 arkhe-health = { workspace = true, features = ["axum", "heartbeat"] }
+arkhe-observability.workspace = true
 arkhe-telemetry.workspace = true
+rusqlite = { version = "0.43", features = ["bundled"] }
 arkhe-core = { package = "arkhe-p2p-core", path = "../../crates/common/arkhe-p2p-core" }
 arkhe-crypto.workspace = true
 arkhe-afir.workspace = true

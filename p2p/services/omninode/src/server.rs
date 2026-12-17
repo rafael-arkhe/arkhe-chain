@@ -395,6 +395,32 @@ impl OmniNodeServer {
         self.run_with_health(&health).await
     }
 
+    /// Vincula o listener TCP e executa o loop de aceite até receber o futuro de encerramento `shutdown`,
+    /// atualizando o [`OmniNodeHealthMonitor`].
+    pub async fn run_until_shutdown_with_health<F>(
+        &self,
+        shutdown: F,
+        health: &OmniNodeHealthMonitor,
+    ) -> std::io::Result<()>
+    where
+        F: std::future::Future<Output = ()> + Send,
+    {
+        let listener = self.bind().await?;
+        let local_addr = listener.local_addr()?;
+        tracing::info!(service = "omninode", listen = %local_addr, "Servidor OmniNode escutando");
+        let (tx, rx) = oneshot::channel();
+        tokio::pin!(shutdown);
+        let serve_fut = self.serve_until_with_health(listener, rx, health);
+        tokio::pin!(serve_fut);
+        tokio::select! {
+            res = &mut serve_fut => res,
+            _ = &mut shutdown => {
+                let _ = tx.send(());
+                serve_fut.await
+            }
+        }
+    }
+
     /// Vincula o listener TCP e executa o loop de aceite atualizando o [`OmniNodeHealthMonitor`].
     pub async fn run_with_health(&self, health: &OmniNodeHealthMonitor) -> std::io::Result<()> {
         let listener = self.bind().await?;

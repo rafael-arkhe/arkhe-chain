@@ -15,6 +15,11 @@ arkhe-agi-lean-bridge.workspace = true
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
 arkhe-gate = { path = "../../kernel/arkhe-gate" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
+arkhe-ann-spec.workspace = true
+arkhe-crypto.workspace = true
+arkhe-governance-journal.workspace = true
+governance-sidecar = { path = "../../p2p/services/governance-sidecar" }
+l4-governance-gateway = { path = "../../p2p/services/l4-governance-gateway" }
 arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core" }
 arkhe-agent = { path = "../../cognition/arkhe-agent", optional = true }
 arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk", optional = true }

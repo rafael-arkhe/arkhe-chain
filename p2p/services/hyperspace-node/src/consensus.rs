@@ -105,6 +105,61 @@ impl SelfImprovementProposal {
 }
 
 #[derive(Debug, Error)]
+pub enum ConsensusStoreError {
+    #[error("mutex do armazenamento de consenso envenenado")]
+    LockPoisoned,
+    #[error("falha de persistência SQLite WAL do consenso: {0}")]
+    Persistence(String),
+    #[error("falha de serialização do estado de consenso: {0}")]
+    Serialization(String),
+}
+
+/// Instantâneo de estado recuperado do armazenamento durável de consenso Mysticeti.
+#[derive(Clone, Debug, Default)]
+pub struct RecoveredConsensusState {
+    pub validators: BTreeMap<String, MlDsa65PublicKey>,
+    pub dag_blocks: Vec<arkhe_hyperspace_sdk::DagBlock>,
+    pub replay_entries: Vec<([u8; 32], [u8; 32], u64)>,
+    pub anchored_afir_roots: HashMap<Digest32, Digest32>,
+    pub anchored_mmr_roots: HashMap<Digest32, Digest32>,
+    pub admitted_proposals: HashMap<Digest32, SelfImprovementProposal>,
+}
+
+/// Contrato de persistência durável para DAG, guarda de replay, âncoras e propostas admitidas.
+pub trait ConsensusStateStore: Send + Sync {
+    fn save_validators(
+        &self,
+        validators: &BTreeMap<String, MlDsa65PublicKey>,
+    ) -> Result<(), ConsensusStoreError>;
+    fn persist_dag_block(
+        &self,
+        block: &arkhe_hyperspace_sdk::DagBlock,
+    ) -> Result<(), ConsensusStoreError>;
+    fn persist_replay_entry(
+        &self,
+        sender: [u8; 32],
+        message_id: [u8; 32],
+        timestamp_secs: u64,
+    ) -> Result<(), ConsensusStoreError>;
+    fn persist_afir_anchor(
+        &self,
+        inference_root: Digest32,
+        block_hash: Digest32,
+    ) -> Result<(), ConsensusStoreError>;
+    fn persist_mmr_anchor(
+        &self,
+        bagged_peak_hash: Digest32,
+        block_hash: Digest32,
+    ) -> Result<(), ConsensusStoreError>;
+    fn persist_admitted_proposal(
+        &self,
+        proposal: &SelfImprovementProposal,
+    ) -> Result<(), ConsensusStoreError>;
+    fn load_state(&self) -> Result<RecoveredConsensusState, ConsensusStoreError>;
+    fn is_healthy(&self) -> bool;
+}
+
+#[derive(Debug, Error)]
 pub enum ConsensusAdmissionError {
     #[error("política de confiança de gateway L4 não configurada (fail-closed)")]
     GatewayTrustUnconfigured,
@@ -120,6 +175,10 @@ pub enum ConsensusAdmissionError {
     ReplayRejected(#[from] ReplayError),
     #[error("limite de taxa excedido para o remetente")]
     RateLimited,
+    #[error("estado interno de consenso indisponível (mutex envenenado)")]
+    LockPoisoned,
+    #[error("falha de persistência do estado de consenso: {0}")]
+    Persistence(#[from] ConsensusStoreError),
 }
 
 /// Authenticated peer endpoint in the Mysticeti DAG cluster.
@@ -451,12 +510,17 @@ impl MysticetiConsensusEngine {
         self.bind_and_serve_with_health(bind_addr, &health).await
     }
 
-    /// Vincula o listener TCP e inicia o loop de aceite P2P autenticado atualizando o [`HyperspaceHealthMonitor`].
-    pub async fn bind_and_serve_with_health(
+    /// Vincula o listener TCP e inicia o loop de aceite P2P autenticado encerrável por `shutdown`,
+    /// atualizando o [`HyperspaceHealthMonitor`].
+    pub async fn bind_and_serve_until_with_health<F>(
         &self,
         bind_addr: SocketAddr,
         health: &HyperspaceHealthMonitor,
-    ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), P2pError> {
+        shutdown: F,
+    ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), P2pError>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
         let listener = TcpListener::bind(bind_addr).await?;
         let local_addr = listener.local_addr()?;
         let engine = self.clone();
@@ -469,9 +533,18 @@ impl MysticetiConsensusEngine {
             let _guard = exit_guard;
             let mut heartbeat_ticker = tokio::time::interval(health.heartbeat_interval());
             heartbeat_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tokio::pin!(shutdown);
 
             loop {
                 tokio::select! {
+                    _ = &mut shutdown => {
+                        tracing::info!(
+                            service = "hyperspace-node",
+                            node_id = %engine.node_id,
+                            "Sinal de encerramento recebido no loop de aceite do Hyperspace Node"
+                        );
+                        break;
+                    }
                     _ = heartbeat_ticker.tick() => {
                         health.beat();
                     }
@@ -494,6 +567,16 @@ impl MysticetiConsensusEngine {
         });
 
         Ok((local_addr, handle))
+    }
+
+    /// Vincula o listener TCP e inicia o loop de aceite P2P autenticado atualizando o [`HyperspaceHealthMonitor`].
+    pub async fn bind_and_serve_with_health(
+        &self,
+        bind_addr: SocketAddr,
+        health: &HyperspaceHealthMonitor,
+    ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), P2pError> {
+        self.bind_and_serve_until_with_health(bind_addr, health, std::future::pending())
+            .await
     }
 
     /// Configures pinned L4 Governance Gateway trust roots and quorum threshold.
@@ -545,13 +628,20 @@ impl MysticetiConsensusEngine {
         let health = HyperspaceHealthMonitor::new(self);
         self.start_with_health(bind_addr, &health).await
     }
-    /// Inicia o listener TCP autenticado do Hyperspace Node atualizando o [`HyperspaceHealthMonitor`].
-    pub async fn start_with_health(
+    /// Inicia o listener TCP autenticado do Hyperspace Node encerrável por `shutdown`,
+    /// atualizando o [`HyperspaceHealthMonitor`].
+    pub async fn start_until_with_health<F>(
         &self,
         bind_addr: SocketAddr,
         health: &HyperspaceHealthMonitor,
-    ) -> Result<(), P2pError> {
-        let (local_addr, handle) = self.bind_and_serve_with_health(bind_addr, health).await?;
+        shutdown: F,
+    ) -> Result<(), P2pError>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let (local_addr, handle) = self
+            .bind_and_serve_until_with_health(bind_addr, health, shutdown)
+            .await?;
         tracing::info!(
             service = "hyperspace-node",
             node_id = %self.node_id,
@@ -561,6 +651,16 @@ impl MysticetiConsensusEngine {
         let _ = handle.await;
         health.mark_unhealthy();
         Ok(())
+    }
+
+    /// Inicia o listener TCP autenticado do Hyperspace Node atualizando o [`HyperspaceHealthMonitor`].
+    pub async fn start_with_health(
+        &self,
+        bind_addr: SocketAddr,
+        health: &HyperspaceHealthMonitor,
+    ) -> Result<(), P2pError> {
+        self.start_until_with_health(bind_addr, health, std::future::pending())
+            .await
     }
 }
 
