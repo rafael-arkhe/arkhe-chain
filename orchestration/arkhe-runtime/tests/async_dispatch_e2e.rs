@@ -350,6 +350,8 @@ async fn postgres_concurrent_enqueue_and_work_status_e2e() {
         policy,
         token: "0123456789abcdef0123456789abcdef".into(),
         actor: "agent-prod".into(),
+        delegation_key: None,
+        allow_static_dev_token: true,
         retention: RetentionPolicy::default(),
         dispatch: Some(Arc::new(LiveDispatchPipeline::async_daemon(
             tenant.clone(),
@@ -358,6 +360,7 @@ async fn postgres_concurrent_enqueue_and_work_status_e2e() {
         cognition_bridge: None,
         formal_verifier: Some(Arc::new(AllowTestFormalVerifier)),
         telemetry_verifying_key: Some(telem_sk.verifying_key()),
+        domain_evidence_verifying_key: None,
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
     });

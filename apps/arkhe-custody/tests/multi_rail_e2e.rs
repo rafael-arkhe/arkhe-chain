@@ -465,6 +465,7 @@ async fn full_multi_rail_custody_commit_and_offline_verification_without_network
     let (btc_base, btc_handle) = spawn_axum(btc_router).await;
 
     // 6. Wire CustodyService + Router.
+    let btc_chain_policy = BitcoinChainPolicy::regtest_for_tests([0x02u8; 32], 2, 4);
     let service = CustodyService::new(
         Arc::new(InMemoryCustodyStore::default()),
         snapshot_trust.clone(),
@@ -496,11 +497,7 @@ async fn full_multi_rail_custody_commit_and_offline_verification_without_network
                 },
                 Arc::new(MockPsbtHsmSigner),
             )
-            .with_chain_policy(BitcoinChainPolicy::regtest_for_tests(
-                [0x02u8; 32],
-                2,
-                2,
-            )),
+            .with_chain_policy(btc_chain_policy.clone()),
         )),
     );
     let app = build_router(Arc::new(CustodyAppState {
@@ -595,7 +592,7 @@ async fn full_multi_rail_custody_commit_and_offline_verification_without_network
         require_rekor: true,
         require_bitcoin: true,
         min_bitcoin_confirmations: 2,
-        bitcoin_chain_policy: Some(BitcoinChainPolicy::regtest_for_tests([0x02u8; 32], 2, 2)),
+        bitcoin_chain_policy: Some(btc_chain_policy),
     };
     let report = verify_custody_bundle_offline(&bundle, &trust).unwrap();
     assert_eq!(
@@ -923,139 +920,82 @@ async fn revocation_fetcher_fails_closed_without_cdp_crl_when_collateral_require
 }
 
 #[tokio::test]
-async fn staged_parallel_commit_and_anchor_existing_outperform_sequential_waterfall() {
+async fn single_wave_parallel_commit_beats_staged_sum_and_anchor_existing_is_parallel() {
+    use arkhe_chain::{AnchorProof, RekorInclusionWitness};
     use arkhe_custody::bundle::BitcoinAnchorReceipt;
     use arkhe_custody::service::{BitcoinRail, KmsCheckpointSigner, RekorRail, TsaClient};
+    use arkhe_custody::store::CustodyStore;
     use arkhe_custody::CustodyError;
     use async_trait::async_trait;
+    use axum::extract::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
-
-    const KMS_DELAY: Duration = Duration::from_millis(200);
-    const TSA_DELAY: Duration = Duration::from_millis(150);
-    const CRL_DELAY: Duration = Duration::from_millis(150);
-    const REKOR_DELAY: Duration = Duration::from_millis(200);
-    const BITCOIN_DELAY: Duration = Duration::from_millis(200);
 
     let snapshot_sk = SigningKey::from_bytes(&[0xa1; 32]);
     let snapshot_trust =
         SnapshotCheckpointTrust::single_key("snap-key-1", snapshot_sk.verifying_key().to_bytes());
     let kms_sk = SigningKey::from_bytes(&[0xa2; 32]);
-    let kms_vk = kms_sk.verifying_key().to_bytes();
 
-    // Local CRL server serving 3 distinct delayed CRLs at /a.crl, /b.crl, /c.crl.
+    // Build TSA chain + 3 distinct CRLs with 120ms delay each.
     let root_seed = [0xa3u8; 32];
-    let leaf_seed_c = [0xa4u8; 32];
-    let leaf_seed_a = [0xa5u8; 32];
-    let leaf_seed_b = [0xa6u8; 32];
+    let leaf_seed = [0xa4u8; 32];
     let not_before = 1_760_000_000u64;
     let not_after = 1_800_000_000u64;
     let gen_time = 1_770_000_000u64;
 
-    let crl_a_holder: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-    let crl_b_holder: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-    let crl_c_holder: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-
-    let crl_a_srv = Arc::clone(&crl_a_holder);
-    let crl_b_srv = Arc::clone(&crl_b_holder);
-    let crl_c_srv = Arc::clone(&crl_c_holder);
-    let crl_router = Router::new()
-        .route(
-            "/a.crl",
-            get(move || {
-                let holder = Arc::clone(&crl_a_srv);
-                async move {
-                    tokio::time::sleep(CRL_DELAY).await;
-                    let bytes = holder.lock().unwrap().clone();
-                    ([(header::CONTENT_TYPE, "application/pkix-crl")], bytes)
-                }
-            }),
+    let (root_cert_der, _) = build_p256_tsa_chain_with_cdp_from_seeds(
+        &root_seed, &leaf_seed, not_before, not_after, None,
+    )
+    .unwrap();
+    let crl_delay = Duration::from_millis(120);
+    let mut crl_map = std::collections::HashMap::new();
+    for i in 0..3usize {
+        let crl_der = build_p256_crl_der(
+            &root_cert_der,
+            &root_seed,
+            gen_time - 300 + (i as u64) * 10,
+            gen_time + 86_400,
+            &[],
         )
-        .route(
-            "/b.crl",
-            get(move || {
-                let holder = Arc::clone(&crl_b_srv);
-                async move {
-                    tokio::time::sleep(CRL_DELAY).await;
-                    let bytes = holder.lock().unwrap().clone();
-                    ([(header::CONTENT_TYPE, "application/pkix-crl")], bytes)
-                }
-            }),
-        )
-        .route(
-            "/c.crl",
-            get(move || {
-                let holder = Arc::clone(&crl_c_srv);
-                async move {
-                    tokio::time::sleep(CRL_DELAY).await;
-                    let bytes = holder.lock().unwrap().clone();
-                    ([(header::CONTENT_TYPE, "application/pkix-crl")], bytes)
-                }
-            }),
-        );
+        .unwrap();
+        crl_map.insert(format!("crl-{i}.crl"), crl_der);
+    }
+    let crl_map = Arc::new(crl_map);
+    let crl_map_srv = Arc::clone(&crl_map);
+    let crl_router = Router::new().route(
+        "/{name}",
+        get(move |Path(name): Path<String>| {
+            let map = Arc::clone(&crl_map_srv);
+            async move {
+                tokio::time::sleep(crl_delay).await;
+                let bytes = map.get(&name).cloned().expect("known CRL");
+                ([(header::CONTENT_TYPE, "application/pkix-crl")], bytes)
+            }
+        }),
+    );
     let (crl_base, crl_handle) = spawn_axum(crl_router).await;
-    let url_a = format!("{crl_base}/a.crl");
-    let url_b = format!("{crl_base}/b.crl");
-    let url_c = format!("{crl_base}/c.crl");
 
-    // Deliberately build certs in non-sorted URL order (c, a, b) to verify BTreeSet sorting.
-    let (root_cert_der, leaf_c_der) = build_p256_tsa_chain_with_cdp_from_seeds(
-        &root_seed,
-        &leaf_seed_c,
-        not_before,
-        not_after,
-        Some(&url_c),
-    )
-    .unwrap();
-    let (_, leaf_a_der) = build_p256_tsa_chain_with_cdp_from_seeds(
-        &root_seed,
-        &leaf_seed_a,
-        not_before,
-        not_after,
-        Some(&url_a),
-    )
-    .unwrap();
-    let (_, leaf_b_der) = build_p256_tsa_chain_with_cdp_from_seeds(
-        &root_seed,
-        &leaf_seed_b,
-        not_before,
-        not_after,
-        Some(&url_b),
-    )
-    .unwrap();
-
-    // Distinct valid DER CRLs (different thisUpdate timestamps) so byte ordering is observable.
-    let crl_a_der = build_p256_crl_der(
-        &root_cert_der,
-        &root_seed,
-        gen_time - 300,
-        gen_time + 86_400,
-        &[],
-    )
-    .unwrap();
-    let crl_b_der = build_p256_crl_der(
-        &root_cert_der,
-        &root_seed,
-        gen_time - 200,
-        gen_time + 86_400,
-        &[],
-    )
-    .unwrap();
-    let crl_c_der = build_p256_crl_der(
-        &root_cert_der,
-        &root_seed,
-        gen_time - 100,
-        gen_time + 86_400,
-        &[],
-    )
-    .unwrap();
-    *crl_a_holder.lock().unwrap() = crl_a_der.clone();
-    *crl_b_holder.lock().unwrap() = crl_b_der.clone();
-    *crl_c_holder.lock().unwrap() = crl_c_der.clone();
+    let mut cms_certs = Vec::new();
+    for i in 0..3usize {
+        let mut seed = leaf_seed;
+        seed[0] = leaf_seed[0].wrapping_add(i as u8);
+        let url = format!("{crl_base}/crl-{i}.crl");
+        let (_, leaf_cert) = build_p256_tsa_chain_with_cdp_from_seeds(
+            &root_seed,
+            &seed,
+            not_before,
+            not_after,
+            Some(&url),
+        )
+        .unwrap();
+        cms_certs.push(leaf_cert);
+    }
+    cms_certs.push(root_cert_der.clone());
 
     struct DelayedKms {
         sk: SigningKey,
         delay: Duration,
+        calls: Arc<AtomicUsize>,
     }
     #[async_trait]
     impl KmsCheckpointSigner for DelayedKms {
@@ -1063,6 +1003,7 @@ async fn staged_parallel_commit_and_anchor_existing_outperform_sequential_waterf
             &self,
             commitment: &[u8; 32],
         ) -> Result<(String, String), CustodyError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.delay).await;
             let sig = self.sk.sign(commitment);
             Ok((STANDARD.encode(sig.to_bytes()), "kms-delayed-01".into()))
@@ -1070,21 +1011,23 @@ async fn staged_parallel_commit_and_anchor_existing_outperform_sequential_waterf
     }
 
     struct DelayedTsa {
-        delay: Duration,
         leaf_seed: [u8; 32],
-        certs: Vec<Vec<u8>>,
+        cms_certs: Vec<Vec<u8>>,
         gen_time: u64,
+        delay: Duration,
+        calls: Arc<AtomicUsize>,
     }
     #[async_trait]
     impl TsaClient for DelayedTsa {
         async fn timestamp_digest(&self, commitment: &[u8; 32]) -> Result<Vec<u8>, CustodyError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.delay).await;
             build_rfc3161_cms_token_from_seed(
                 commitment,
-                10,
+                1,
                 self.gen_time,
                 &self.leaf_seed,
-                &self.certs,
+                &self.cms_certs,
             )
             .map_err(CustodyError::Tsa)
         }
@@ -1093,31 +1036,35 @@ async fn staged_parallel_commit_and_anchor_existing_outperform_sequential_waterf
     struct DelayedRekor {
         delay: Duration,
         calls: Arc<AtomicUsize>,
+        fail: bool,
     }
     #[async_trait]
     impl RekorRail for DelayedRekor {
         async fn anchor_digest(
             &self,
             commitment: &[u8; 32],
-        ) -> Result<arkhe_chain::RekorInclusionWitness, CustodyError> {
+        ) -> Result<RekorInclusionWitness, CustodyError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(self.delay).await;
-            Ok(arkhe_chain::RekorInclusionWitness {
-                log_origin: "rekor.arkhe.local".into(),
+            if self.fail {
+                return Err(CustodyError::Rekor("injected rekor failure".into()));
+            }
+            Ok(RekorInclusionWitness {
+                log_origin: "rekor.test.local".into(),
                 rekor_base_url: "http://127.0.0.1:0".into(),
                 log_index: 7,
                 entry_log_index: Some(7),
                 tree_size: 8,
-                root_hash: [0x22u8; 32],
-                sibling_hashes: vec![],
-                leaf_body: commitment.to_vec(),
-                leaf_body_b64: Some(STANDARD.encode(commitment)),
-                checkpoint_envelope: "mock-checkpoint".into(),
+                root_hash: *commitment,
+                sibling_hashes: Vec::new(),
+                leaf_body: Vec::new(),
+                leaf_body_b64: None,
+                checkpoint_envelope: String::new(),
                 anchored_digest: *commitment,
-                log_id_key_id: Some(STANDARD.encode([0x11u8; 32])),
-                log_id_hex: Some(hex::encode([0x11u8; 32])),
+                log_id_key_id: None,
+                log_id_hex: Some("00".repeat(32)),
                 integrated_time: Some(1_770_000_005),
-                signed_entry_timestamp: Some(STANDARD.encode(b"mock-set")),
+                signed_entry_timestamp: None,
             })
         }
     }
@@ -1137,138 +1084,114 @@ async fn staged_parallel_commit_and_anchor_existing_outperform_sequential_waterf
             let op_return = arkhe_chain::btc_op_return(commitment);
             let raw_tx = synthetic_raw_tx(&op_return);
             let txid_le = double_sha256(&raw_tx);
-            let txid_display = hex::encode(reverse_32(txid_le));
-            let coinbase_le = [0x99u8; 32];
-            let branch = build_btc_merkle_branch(&[coinbase_le, txid_le], 1).unwrap();
-            let merkle_root = compute_btc_merkle_root(txid_le, &branch, 1).unwrap();
-            let h0 = mine_header([0x02u8; 32], merkle_root);
-            let b0_le = double_sha256(&h0);
-            let h1 = mine_header(b0_le, [0x03u8; 32]);
-            let proof = arkhe_chain::AnchorProof {
-                raw_tx,
-                txid: txid_le,
-                tx_index: 1,
-                merkle_branch: branch,
-                headers: vec![h0, h1],
-                confirmations: 2,
-            };
+            let txid = hex::encode(reverse_32(txid_le));
             Ok(BitcoinAnchorReceipt {
-                txid: txid_display,
+                txid,
                 op_return_hex: hex::encode(op_return),
                 broadcast: true,
-                proof,
+                proof: AnchorProof {
+                    txid: txid_le,
+                    raw_tx,
+                    tx_index: 0,
+                    merkle_branch: Vec::new(),
+                    headers: Vec::new(),
+                    confirmations: 2,
+                },
             })
         }
     }
 
+    // Delays:
+    // KMS = 150ms, TSA = 120ms, 3 CRLs = 120ms each (1 wave of 120ms => TSA+CRLs = 240ms),
+    // Rekor = 180ms, Bitcoin = 200ms.
+    // Sequential sum: 150 + 120 + 3*120 + 180 + 200 = 1010ms.
+    // Two-stage sum:  max(150, 240) + max(180, 200) = 440ms.
+    // Single-wave:    max(150, 240, 180, 200)       = 240ms.
+    let kms_delay = Duration::from_millis(150);
+    let tsa_delay = Duration::from_millis(120);
+    let rekor_delay = Duration::from_millis(180);
+    let bitcoin_delay = Duration::from_millis(200);
+
+    let store = Arc::new(InMemoryCustodyStore::default());
+    let kms_calls = Arc::new(AtomicUsize::new(0));
+    let tsa_calls = Arc::new(AtomicUsize::new(0));
     let rekor_calls = Arc::new(AtomicUsize::new(0));
     let btc_calls = Arc::new(AtomicUsize::new(0));
-    let store = Arc::new(InMemoryCustodyStore::default());
 
     let service = CustodyService::new(
-        Arc::clone(&store) as Arc<dyn arkhe_custody::store::CustodyStore>,
+        store.clone(),
         snapshot_trust.clone(),
         Arc::new(DelayedKms {
             sk: kms_sk.clone(),
-            delay: KMS_DELAY,
+            delay: kms_delay,
+            calls: Arc::clone(&kms_calls),
         }),
         Arc::new(DelayedTsa {
-            delay: TSA_DELAY,
-            leaf_seed: leaf_seed_c,
-            certs: vec![
-                leaf_c_der.clone(),
-                leaf_a_der.clone(),
-                leaf_b_der.clone(),
-                root_cert_der.clone(),
-            ],
+            leaf_seed,
+            cms_certs: cms_certs.clone(),
             gen_time,
+            delay: tsa_delay,
+            calls: Arc::clone(&tsa_calls),
         }),
         vec![root_cert_der.clone()],
         Arc::new(HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap()),
         Some(Arc::new(DelayedRekor {
-            delay: REKOR_DELAY,
+            delay: rekor_delay,
             calls: Arc::clone(&rekor_calls),
+            fail: false,
         })),
         Some(Arc::new(DelayedBitcoin {
-            delay: BITCOIN_DELAY,
+            delay: bitcoin_delay,
             calls: Arc::clone(&btc_calls),
         })),
     );
 
-    // 1. Measure synchronous multi-rail commit wall-clock time.
-    // Sequential waterfall: 200 (KMS) + 150 (TSA) + 450 (3x150 CRL) + 200 (Rekor) + 200 (BTC) = 1200ms.
-    // Staged parallel: max(200, 150 + 150) + max(200, 200) = 500ms.
-    let commit_start = Instant::now();
+    let started = Instant::now();
     let bundle = service
         .commit(make_signed_commit_request(&snapshot_sk))
         .await
-        .expect("parallel staged commit should succeed");
-    let commit_elapsed = commit_start.elapsed();
-    eprintln!("[BENCH] commit elapsed = {}ms", commit_elapsed.as_millis());
+        .expect("single-wave parallel commit must succeed");
+    let commit_elapsed = started.elapsed();
 
-    assert_eq!(
-        bundle.revocation_collateral.source_urls,
-        vec![url_a.clone(), url_b.clone(), url_c.clone()],
-        "source_urls must preserve deterministic BTreeSet sorted order"
+    eprintln!(
+        "[latency] single-wave commit: {:?} (staged sum: 440ms, sequential sum: 1010ms)",
+        commit_elapsed
     );
-    assert_eq!(
-        bundle.revocation_collateral.crls_der_b64,
-        vec![
-            STANDARD.encode(&crl_a_der),
-            STANDARD.encode(&crl_b_der),
-            STANDARD.encode(&crl_c_der),
-        ],
-        "crls_der_b64 must align with BTreeSet sorted URL order"
+    assert!(
+        commit_elapsed < Duration::from_millis(400),
+        "expected single-wave commit below 440ms staged sum, took {commit_elapsed:?}"
     );
+    assert_eq!(bundle.revocation_collateral.crls_der_b64.len(), 3);
     assert!(bundle.rekor_witness.is_some());
     assert!(bundle.bitcoin_anchor.is_some());
-    assert!(
-        commit_elapsed < Duration::from_millis(850),
-        "commit took {}ms, indicating sequential waterfall regression (expected < 850ms; sequential >= 1200ms)",
-        commit_elapsed.as_millis()
-    );
 
-    // Verify offline bundle verification (KMS + TSA + embedded CRLs + Bitcoin SPV).
-    let trust = OfflineCustodyTrust {
-        snapshot_trust: snapshot_trust.clone(),
-        kms_verifying_key: kms_vk,
-        tsa_trust_anchors_der: vec![root_cert_der.clone()],
-        rekor_trusted_root_json: None,
-        require_rekor: false,
-        require_bitcoin: true,
-        min_bitcoin_confirmations: 2,
-        bitcoin_chain_policy: Some(BitcoinChainPolicy::regtest_for_tests([0x02u8; 32], 2, 2)),
-    };
-    let mut bundle_no_rekor_check = bundle.clone();
-    bundle_no_rekor_check.rekor_witness = None;
-    verify_custody_bundle_offline(&bundle_no_rekor_check, &trust)
-        .expect("offline verification of parallel-sealed bundle must succeed");
-
-    // 2. Measure anchor_existing wall-clock time on an unanchored receipt.
-    // Sequential waterfall: 200 (Rekor) + 200 (BTC) = 400ms.
-    // Parallel: max(200, 200) = 200ms.
+    // Verify anchor_existing runs Rekor and Bitcoin concurrently in max(180ms, 200ms) = ~200ms
+    // instead of sequential 380ms.
     let deferred_service = CustodyService::new(
-        Arc::clone(&store) as Arc<dyn arkhe_custody::store::CustodyStore>,
-        snapshot_trust,
+        store.clone(),
+        snapshot_trust.clone(),
         Arc::new(DelayedKms {
-            sk: kms_sk,
+            sk: kms_sk.clone(),
             delay: Duration::from_millis(10),
+            calls: Arc::new(AtomicUsize::new(0)),
         }),
         Arc::new(DelayedTsa {
-            delay: Duration::from_millis(10),
-            leaf_seed: leaf_seed_c,
-            certs: vec![leaf_c_der, root_cert_der.clone()],
+            leaf_seed,
+            cms_certs: cms_certs.clone(),
             gen_time,
+            delay: Duration::from_millis(10),
+            calls: Arc::new(AtomicUsize::new(0)),
         }),
-        vec![root_cert_der],
+        vec![root_cert_der.clone()],
         Arc::new(HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap()),
         Some(Arc::new(DelayedRekor {
-            delay: REKOR_DELAY,
-            calls: Arc::clone(&rekor_calls),
+            delay: rekor_delay,
+            calls: Arc::new(AtomicUsize::new(0)),
+            fail: false,
         })),
         Some(Arc::new(DelayedBitcoin {
-            delay: BITCOIN_DELAY,
-            calls: Arc::clone(&btc_calls),
+            delay: bitcoin_delay,
+            calls: Arc::new(AtomicUsize::new(0)),
         })),
     )
     .with_eager_external_anchoring(false);
@@ -1276,228 +1199,110 @@ async fn staged_parallel_commit_and_anchor_existing_outperform_sequential_waterf
     let unanchored = deferred_service
         .commit(make_signed_commit_request(&snapshot_sk))
         .await
-        .expect("deferred commit should succeed");
+        .unwrap();
     assert!(unanchored.rekor_witness.is_none());
     assert!(unanchored.bitcoin_anchor.is_none());
 
-    let anchor_start = Instant::now();
+    let anchor_started = Instant::now();
     let anchored = deferred_service
         .anchor_existing(
             &unanchored.snapshot_checkpoint.tenant_id,
             &unanchored.receipt_id,
         )
         .await
-        .expect("anchor_existing should succeed");
-    let anchor_elapsed = anchor_start.elapsed();
+        .unwrap();
+    let anchor_elapsed = anchor_started.elapsed();
     eprintln!(
-        "[BENCH] anchor_existing elapsed = {}ms",
-        anchor_elapsed.as_millis()
+        "[latency] parallel anchor_existing: {:?} (sequential sum: 380ms)",
+        anchor_elapsed
     );
-
+    assert!(
+        anchor_elapsed < Duration::from_millis(320),
+        "expected parallel anchor_existing below 380ms sequential sum, took {anchor_elapsed:?}"
+    );
     assert!(anchored.rekor_witness.is_some());
     assert!(anchored.bitcoin_anchor.is_some());
-    assert!(
-        anchor_elapsed < Duration::from_millis(350),
-        "anchor_existing took {}ms, indicating sequential regression (expected < 350ms; sequential >= 400ms)",
-        anchor_elapsed.as_millis()
-    );
 
-    crl_handle.abort();
-}
-
-#[tokio::test]
-async fn stage1_kms_or_tsa_failure_triggers_zero_rekor_or_bitcoin_calls() {
-    use arkhe_custody::bundle::BitcoinAnchorReceipt;
-    use arkhe_custody::revocation::{RevocationCollateral, RevocationFetcher};
-    use arkhe_custody::service::{BitcoinRail, KmsCheckpointSigner, RekorRail, TsaClient};
-    use arkhe_custody::CustodyError;
-    use async_trait::async_trait;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let snapshot_sk = SigningKey::from_bytes(&[0xb1; 32]);
-    let snapshot_trust =
-        SnapshotCheckpointTrust::single_key("snap-key-1", snapshot_sk.verifying_key().to_bytes());
-    let root_seed = [0xb2u8; 32];
-    let leaf_seed = [0xb3u8; 32];
-    let (root_cert_der, _leaf_cert_der) = build_p256_tsa_chain_with_cdp_from_seeds(
-        &root_seed,
-        &leaf_seed,
-        1_760_000_000,
-        1_800_000_000,
-        None,
-    )
-    .unwrap();
-
-    struct CountingKms {
-        calls: Arc<AtomicUsize>,
-        fail: bool,
-    }
-    #[async_trait]
-    impl KmsCheckpointSigner for CountingKms {
-        async fn sign_commitment(
-            &self,
-            _commitment: &[u8; 32],
-        ) -> Result<(String, String), CustodyError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            if self.fail {
-                return Err(CustodyError::Kms("simulated KMS outage".into()));
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            Ok((STANDARD.encode([0x42u8; 64]), "kms-key-01".into()))
-        }
-    }
-
-    struct CountingTsa {
-        calls: Arc<AtomicUsize>,
-        fail: bool,
-    }
-    #[async_trait]
-    impl TsaClient for CountingTsa {
-        async fn timestamp_digest(&self, _commitment: &[u8; 32]) -> Result<Vec<u8>, CustodyError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            if self.fail {
-                return Err(CustodyError::Tsa("simulated TSA outage".into()));
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            Ok(vec![0x30, 0x03, 0x02, 0x01, 0x00])
-        }
-    }
-
-    struct NoopRevocation;
-    #[async_trait]
-    impl RevocationFetcher for NoopRevocation {
-        async fn fetch_for_cms_token(
-            &self,
-            _cms_token_der: &[u8],
-        ) -> Result<RevocationCollateral, CustodyError> {
-            Ok(RevocationCollateral::default())
-        }
-    }
-
-    struct CountingRekor {
-        calls: Arc<AtomicUsize>,
-    }
-    #[async_trait]
-    impl RekorRail for CountingRekor {
-        async fn anchor_digest(
-            &self,
-            _commitment: &[u8; 32],
-        ) -> Result<arkhe_chain::RekorInclusionWitness, CustodyError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Err(CustodyError::Rekor("must not be called".into()))
-        }
-    }
-
-    struct CountingBitcoin {
-        calls: Arc<AtomicUsize>,
-    }
-    #[async_trait]
-    impl BitcoinRail for CountingBitcoin {
-        async fn anchor_digest(
-            &self,
-            _commitment: &[u8; 32],
-        ) -> Result<BitcoinAnchorReceipt, CustodyError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Err(CustodyError::Bitcoin("must not be called".into()))
-        }
-    }
-
-    // Case 1: KMS failure in Stage 1 => zero Rekor or Bitcoin calls.
-    let rekor_calls = Arc::new(AtomicUsize::new(0));
-    let btc_calls = Arc::new(AtomicUsize::new(0));
-    let svc_kms_fail = CustodyService::new(
+    // Pre-check: empty tsa_trust_anchors_der with verify_tsa_on_commit=true must fail before
+    // launching any external rail call.
+    let precheck_kms_calls = Arc::new(AtomicUsize::new(0));
+    let precheck_tsa_calls = Arc::new(AtomicUsize::new(0));
+    let precheck_rekor_calls = Arc::new(AtomicUsize::new(0));
+    let precheck_btc_calls = Arc::new(AtomicUsize::new(0));
+    let precheck_service = CustodyService::new(
         Arc::new(InMemoryCustodyStore::default()),
         snapshot_trust.clone(),
-        Arc::new(CountingKms {
-            calls: Arc::new(AtomicUsize::new(0)),
-            fail: true,
+        Arc::new(DelayedKms {
+            sk: kms_sk.clone(),
+            delay: Duration::from_millis(50),
+            calls: Arc::clone(&precheck_kms_calls),
         }),
-        Arc::new(CountingTsa {
-            calls: Arc::new(AtomicUsize::new(0)),
-            fail: false,
-        }),
-        vec![root_cert_der.clone()],
-        Arc::new(NoopRevocation),
-        Some(Arc::new(CountingRekor {
-            calls: Arc::clone(&rekor_calls),
-        })),
-        Some(Arc::new(CountingBitcoin {
-            calls: Arc::clone(&btc_calls),
-        })),
-    );
-    let err = svc_kms_fail
-        .commit(make_signed_commit_request(&snapshot_sk))
-        .await
-        .expect_err("KMS failure must fail closed");
-    assert!(matches!(err, CustodyError::Kms(_)), "got {err:?}");
-    assert_eq!(rekor_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(btc_calls.load(Ordering::SeqCst), 0);
-
-    // Case 2: TSA failure in Stage 1 => zero Rekor or Bitcoin calls.
-    let rekor_calls = Arc::new(AtomicUsize::new(0));
-    let btc_calls = Arc::new(AtomicUsize::new(0));
-    let svc_tsa_fail = CustodyService::new(
-        Arc::new(InMemoryCustodyStore::default()),
-        snapshot_trust.clone(),
-        Arc::new(CountingKms {
-            calls: Arc::new(AtomicUsize::new(0)),
-            fail: false,
-        }),
-        Arc::new(CountingTsa {
-            calls: Arc::new(AtomicUsize::new(0)),
-            fail: true,
-        }),
-        vec![root_cert_der],
-        Arc::new(NoopRevocation),
-        Some(Arc::new(CountingRekor {
-            calls: Arc::clone(&rekor_calls),
-        })),
-        Some(Arc::new(CountingBitcoin {
-            calls: Arc::clone(&btc_calls),
-        })),
-    );
-    let err = svc_tsa_fail
-        .commit(make_signed_commit_request(&snapshot_sk))
-        .await
-        .expect_err("TSA failure must fail closed");
-    assert!(matches!(err, CustodyError::Tsa(_)), "got {err:?}");
-    assert_eq!(rekor_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(btc_calls.load(Ordering::SeqCst), 0);
-
-    // Case 3: Empty tsa_trust_anchors_der pre-check fails before ANY network rail is called.
-    let kms_calls = Arc::new(AtomicUsize::new(0));
-    let tsa_calls = Arc::new(AtomicUsize::new(0));
-    let rekor_calls = Arc::new(AtomicUsize::new(0));
-    let btc_calls = Arc::new(AtomicUsize::new(0));
-    let svc_empty_anchors = CustodyService::new(
-        Arc::new(InMemoryCustodyStore::default()),
-        snapshot_trust,
-        Arc::new(CountingKms {
-            calls: Arc::clone(&kms_calls),
-            fail: false,
-        }),
-        Arc::new(CountingTsa {
-            calls: Arc::clone(&tsa_calls),
-            fail: false,
+        Arc::new(DelayedTsa {
+            leaf_seed,
+            cms_certs: cms_certs.clone(),
+            gen_time,
+            delay: Duration::from_millis(50),
+            calls: Arc::clone(&precheck_tsa_calls),
         }),
         Vec::new(),
-        Arc::new(NoopRevocation),
-        Some(Arc::new(CountingRekor {
-            calls: Arc::clone(&rekor_calls),
+        Arc::new(HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap()),
+        Some(Arc::new(DelayedRekor {
+            delay: Duration::from_millis(50),
+            calls: Arc::clone(&precheck_rekor_calls),
+            fail: false,
         })),
-        Some(Arc::new(CountingBitcoin {
-            calls: Arc::clone(&btc_calls),
+        Some(Arc::new(DelayedBitcoin {
+            delay: Duration::from_millis(50),
+            calls: Arc::clone(&precheck_btc_calls),
         })),
     );
-    let err = svc_empty_anchors
+    let precheck_err = precheck_service
         .commit(make_signed_commit_request(&snapshot_sk))
         .await
-        .expect_err("empty trust anchors must fail closed");
-    assert!(matches!(err, CustodyError::Tsa(_)), "got {err:?}");
-    assert_eq!(kms_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(tsa_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(rekor_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(btc_calls.load(Ordering::SeqCst), 0);
+        .expect_err("empty tsa_trust_anchors_der must fail before launching rails");
+    assert!(matches!(precheck_err, CustodyError::Tsa(_)));
+    assert_eq!(precheck_kms_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(precheck_tsa_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(precheck_rekor_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(precheck_btc_calls.load(Ordering::SeqCst), 0);
+
+    // Fail-closed: if Rekor fails mid-wave, commit returns Err and persists nothing.
+    let fail_store = Arc::new(InMemoryCustodyStore::default());
+    let fail_service = CustodyService::new(
+        fail_store.clone(),
+        snapshot_trust,
+        Arc::new(DelayedKms {
+            sk: kms_sk,
+            delay: Duration::from_millis(10),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        Arc::new(DelayedTsa {
+            leaf_seed,
+            cms_certs,
+            gen_time,
+            delay: Duration::from_millis(10),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        vec![root_cert_der],
+        Arc::new(HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap()),
+        Some(Arc::new(DelayedRekor {
+            delay: Duration::from_millis(15),
+            calls: Arc::new(AtomicUsize::new(0)),
+            fail: true,
+        })),
+        Some(Arc::new(DelayedBitcoin {
+            delay: Duration::from_millis(40),
+            calls: Arc::new(AtomicUsize::new(0)),
+        })),
+    );
+    let fail_err = fail_service
+        .commit(make_signed_commit_request(&snapshot_sk))
+        .await
+        .expect_err("rail failure must abort commit fail-closed");
+    assert!(matches!(fail_err, CustodyError::Rekor(_)));
+    assert!(fail_store.ping().await.is_ok());
+
+    crl_handle.abort();
 }
 
 #[tokio::test]

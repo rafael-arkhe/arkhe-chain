@@ -2,18 +2,11 @@
 
 from __future__ import annotations
 
-import sys
 import time
-from pathlib import Path
 
 import blake3
 import pytest
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-from rsi_evidence import (
+from arkhe_rsi_jax.rsi_evidence import (
     GATE_LEASE_DOMAIN,
     SchemaValidationError,
     canonical_json_bytes,
@@ -21,6 +14,8 @@ from rsi_evidence import (
     verify_evidence_bundle_with_authority,
     verify_gate_decision_lease,
 )
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 
 def _sign_lease(
