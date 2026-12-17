@@ -27,6 +27,9 @@ from arkhe_runtime.wormgraph_client import ActionGateExecutionResult
 
 SCHEME_ECDSA_SECP256K1_HEX = keccak256_hex(b"ECDSA_SECP256K1")
 REASON_APPROVED_HEX = keccak256_hex(b"APPROVED")
+REASON_RECEIPT_UNMINED_HEX = keccak256_hex(b"RECEIPT_UNMINED")
+REASON_TX_REVERTED_HEX = keccak256_hex(b"TX_REVERTED")
+REASON_ANCHOR_LOG_MISSING_HEX = keccak256_hex(b"ANCHOR_LOG_MISSING")
 
 _EXECUTE_ACTION_SELECTOR = keccak256(
     b"executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)"
@@ -203,6 +206,8 @@ class ActionGateClient:
         executor: Callable[[str, str, int, bytes], ActionGateReceipt] | None = None,
         starting_nonce: int = 0,
         timeout_secs: float = 10.0,
+        receipt_poll_attempts: int = 5,
+        receipt_poll_interval_secs: float = 0.2,
     ) -> None:
         self.rpc_url = rpc_url
         self.gate_address = gate_address
@@ -213,6 +218,18 @@ class ActionGateClient:
         self._executor = executor
         self._nonce = int(starting_nonce)
         self.timeout_secs = float(timeout_secs)
+        self.receipt_poll_attempts = max(1, int(receipt_poll_attempts))
+        self.receipt_poll_interval_secs = max(0.0, float(receipt_poll_interval_secs))
+
+    def _verify_mined_receipt(
+        self,
+        tx_hash: str,
+    ) -> tuple[bool, str, str, str, str, int, str]:
+        """Consulta e valida o recibo minerado e o evento `ReceiptAnchored` em modo fail-closed.
+
+        Retorna `(verified, reason_code, receipt_hash, parent_hash, chat_seed, sequence, mmr_root)`.
+        """
+        raise NotImplementedError("_verify_mined_receipt ainda não implementado")
 
     @staticmethod
     def build_prompt(
