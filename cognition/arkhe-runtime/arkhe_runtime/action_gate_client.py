@@ -9,6 +9,7 @@ prontos para verificação externa via `replay()`.
 from __future__ import annotations
 
 import json
+import time
 import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
@@ -27,6 +28,9 @@ from arkhe_runtime.wormgraph_client import ActionGateExecutionResult
 
 SCHEME_ECDSA_SECP256K1_HEX = keccak256_hex(b"ECDSA_SECP256K1")
 REASON_APPROVED_HEX = keccak256_hex(b"APPROVED")
+REASON_RECEIPT_UNMINED_HEX = keccak256_hex(b"RECEIPT_UNMINED")
+REASON_TX_REVERTED_HEX = keccak256_hex(b"TX_REVERTED")
+REASON_ANCHOR_LOG_MISSING_HEX = keccak256_hex(b"ANCHOR_LOG_MISSING")
 
 _EXECUTE_ACTION_SELECTOR = keccak256(
     b"executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)"
@@ -391,6 +395,8 @@ class ActionGateClient:
         timeout_secs: float = 10.0,
         action_scope: str | None = None,
         default_plan_id: str | None = None,
+        receipt_poll_attempts: int = 5,
+        receipt_poll_interval_secs: float = 0.2,
     ) -> None:
         self.rpc_url = rpc_url
         self.gate_address = gate_address
@@ -403,6 +409,88 @@ class ActionGateClient:
         self.timeout_secs = float(timeout_secs)
         self.action_scope = action_scope
         self.default_plan_id = default_plan_id
+        self.receipt_poll_attempts = max(1, int(receipt_poll_attempts))
+        self.receipt_poll_interval_secs = max(0.0, float(receipt_poll_interval_secs))
+
+    def _verify_mined_receipt(
+        self,
+        tx_hash: str,
+    ) -> tuple[bool, str, str, str, str, int, str]:
+        """Consulta e valida o recibo minerado e o evento `ReceiptAnchored` em modo fail-closed.
+
+        Retorna `(verified, reason_code, receipt_hash, parent_hash, chat_seed, sequence, mmr_root)`.
+        """
+        tx_receipt: Any = None
+        for attempt in range(self.receipt_poll_attempts):
+            tx_receipt = _json_rpc(
+                self.rpc_url,  # type: ignore[arg-type]
+                "eth_getTransactionReceipt",
+                [tx_hash],
+                timeout_secs=self.timeout_secs,
+            )
+            if isinstance(tx_receipt, dict):
+                break
+            if attempt + 1 < self.receipt_poll_attempts and self.receipt_poll_interval_secs > 0.0:
+                time.sleep(self.receipt_poll_interval_secs)
+
+        if not isinstance(tx_receipt, dict):
+            return (
+                False,
+                REASON_RECEIPT_UNMINED_HEX,
+                ZERO_BYTES32_HEX,
+                ZERO_BYTES32_HEX,
+                ZERO_BYTES32_HEX,
+                0,
+                ZERO_BYTES32_HEX,
+            )
+
+        if str(tx_receipt.get("status", "")).lower() != "0x1":
+            return (
+                False,
+                REASON_TX_REVERTED_HEX,
+                ZERO_BYTES32_HEX,
+                ZERO_BYTES32_HEX,
+                ZERO_BYTES32_HEX,
+                0,
+                ZERO_BYTES32_HEX,
+            )
+
+        for log in tx_receipt.get("logs") or []:
+            if not isinstance(log, dict):
+                continue
+            topics = log.get("topics") or []
+            if not topics or str(topics[0]).lower() != RECEIPT_ANCHORED_TOPIC0:
+                continue
+            if self.anchor_address and str(log.get("address", "")).lower() != self.anchor_address:
+                continue
+            try:
+                anchored = decode_receipt_anchored_log(log)
+            except Exception:
+                continue
+            if (
+                anchored.sequence > 0
+                and anchored.mmr_root != ZERO_BYTES32_HEX
+                and anchored.receipt_hash != ZERO_BYTES32_HEX
+            ):
+                return (
+                    True,
+                    REASON_APPROVED_HEX,
+                    anchored.receipt_hash,
+                    anchored.parent_hash,
+                    anchored.chat_seed,
+                    anchored.sequence,
+                    anchored.mmr_root,
+                )
+
+        return (
+            False,
+            REASON_ANCHOR_LOG_MISSING_HEX,
+            ZERO_BYTES32_HEX,
+            ZERO_BYTES32_HEX,
+            ZERO_BYTES32_HEX,
+            0,
+            ZERO_BYTES32_HEX,
+        )
 
     @staticmethod
     def build_prompt(
@@ -526,43 +614,103 @@ class ActionGateClient:
             call_result_hex
         )
 
+        # Falha fechada: pré-voo rejeitado não transmite eth_sendTransaction.
+        if not approved:
+            return ActionGateReceipt(
+                approved=False,
+                reason_code=reason_code,
+                receipt_hash=ZERO_BYTES32_HEX,
+                parent_hash=ZERO_BYTES32_HEX,
+                model_id=self.model_id,
+                chat_seed=ZERO_BYTES32_HEX,
+                reply_hash=ZERO_BYTES32_HEX,
+                reply=b"",
+                sequence=0,
+                mmr_root=ZERO_BYTES32_HEX,
+                proposal_hash=proposal_hash,
+                nonce=nonce,
+                prompt=prompt,
+                action=action,
+                tx_hash=None,
+                plan_id=resolved_plan_id,
+                step_index=normalized_step_index,
+                parent_receipt_hash=resolved_parent_receipt_hash,
+                action_scope=resolved_action_scope,
+                causal_parents=resolved_parents,
+            )
+
         tx_hash = _json_rpc(
             self.rpc_url,
             "eth_sendTransaction",
             [{"from": from_addr, "to": self.gate_address, "data": tx_calldata, "gas": "0x2dc6c0"}],
             timeout_secs=self.timeout_secs,
         )
-        tx_receipt = _json_rpc(
-            self.rpc_url,
-            "eth_getTransactionReceipt",
-            [tx_hash],
-            timeout_secs=self.timeout_secs,
-        )
+        tx_hash_str = str(tx_hash) if tx_hash else None
+        if not tx_hash_str:
+            return ActionGateReceipt(
+                approved=False,
+                reason_code=REASON_RECEIPT_UNMINED_HEX,
+                receipt_hash=ZERO_BYTES32_HEX,
+                parent_hash=ZERO_BYTES32_HEX,
+                model_id=self.model_id,
+                chat_seed=ZERO_BYTES32_HEX,
+                reply_hash=ZERO_BYTES32_HEX,
+                reply=b"",
+                sequence=0,
+                mmr_root=ZERO_BYTES32_HEX,
+                proposal_hash=proposal_hash,
+                nonce=nonce,
+                prompt=prompt,
+                action=action,
+                tx_hash=None,
+                plan_id=resolved_plan_id,
+                step_index=normalized_step_index,
+                parent_receipt_hash=resolved_parent_receipt_hash,
+                action_scope=resolved_action_scope,
+                causal_parents=resolved_parents,
+            )
 
-        parent_hash = ZERO_BYTES32_HEX
-        sequence = 0
-        mmr_root = ZERO_BYTES32_HEX
-        for log in (tx_receipt or {}).get("logs", []):
-            topics = log.get("topics") or []
-            if not topics or str(topics[0]).lower() != RECEIPT_ANCHORED_TOPIC0:
-                continue
-            if self.anchor_address and str(log.get("address", "")).lower() != self.anchor_address:
-                continue
-            anchored = decode_receipt_anchored_log(log)
-            receipt_hash = anchored.receipt_hash
-            parent_hash = anchored.parent_hash
-            chat_seed = anchored.chat_seed
-            sequence = anchored.sequence
-            mmr_root = anchored.mmr_root
-            break
+        (
+            verified,
+            verify_reason,
+            anchored_receipt_hash,
+            parent_hash,
+            anchored_chat_seed,
+            sequence,
+            mmr_root,
+        ) = self._verify_mined_receipt(tx_hash_str)
+
+        if not verified:
+            return ActionGateReceipt(
+                approved=False,
+                reason_code=verify_reason,
+                receipt_hash=ZERO_BYTES32_HEX,
+                parent_hash=ZERO_BYTES32_HEX,
+                model_id=self.model_id,
+                chat_seed=ZERO_BYTES32_HEX,
+                reply_hash=ZERO_BYTES32_HEX,
+                reply=b"",
+                sequence=0,
+                mmr_root=ZERO_BYTES32_HEX,
+                proposal_hash=proposal_hash,
+                nonce=nonce,
+                prompt=prompt,
+                action=action,
+                tx_hash=tx_hash_str,
+                plan_id=resolved_plan_id,
+                step_index=normalized_step_index,
+                parent_receipt_hash=resolved_parent_receipt_hash,
+                action_scope=resolved_action_scope,
+                causal_parents=resolved_parents,
+            )
 
         return ActionGateReceipt(
-            approved=approved,
+            approved=True,
             reason_code=reason_code,
-            receipt_hash=receipt_hash,
+            receipt_hash=anchored_receipt_hash,
             parent_hash=parent_hash,
             model_id=self.model_id,
-            chat_seed=chat_seed,
+            chat_seed=anchored_chat_seed,
             reply_hash=reply_hash,
             reply=reply,
             sequence=sequence,
@@ -571,7 +719,7 @@ class ActionGateClient:
             nonce=nonce,
             prompt=prompt,
             action=action,
-            tx_hash=str(tx_hash) if tx_hash else None,
+            tx_hash=tx_hash_str,
             plan_id=resolved_plan_id,
             step_index=normalized_step_index,
             parent_receipt_hash=resolved_parent_receipt_hash,
