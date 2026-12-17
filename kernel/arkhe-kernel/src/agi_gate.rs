@@ -47,12 +47,12 @@ impl AgiAuthorizationMetrics {
         let prev = AgiStateMetrics {
             safety_e6: safety_e6.max(850_000),
             utility_e6: utility_e6.max(800_000),
-            capability_e6: 750_000,
+            capability_e6: 840_000,
         };
         let next = AgiStateMetrics {
             safety_e6,
             utility_e6,
-            capability_e6: 800_000,
+            capability_e6: 920_000,
         };
         Ok(Self {
             transition: AgiTransitionMetrics {
@@ -599,13 +599,13 @@ mod tests {
                 prev: AgiStateMetrics {
                     safety_e6: 950_000,
                     utility_e6: 900_000,
-                    capability_e6: 750_000,
+                    capability_e6: 840_000,
                 },
                 prev_violations: 0,
                 next: AgiStateMetrics {
                     safety_e6: 950_000,
                     utility_e6: 900_000,
-                    capability_e6: 800_000,
+                    capability_e6: 920_000,
                 },
                 next_violations: 0,
             },
@@ -613,7 +613,7 @@ mod tests {
                 state: AgiStateMetrics {
                     safety_e6: 950_000,
                     utility_e6: 900_000,
-                    capability_e6: 800_000,
+                    capability_e6: 920_000,
                 },
                 radius_e6: 25_000,
             }),
@@ -661,6 +661,22 @@ mod tests {
         non_contracting.transition.next.capability_e6 = 750_000;
         assert_eq!(
             binding.check(&non_contracting),
+            Err(AgiGateError::Rejected(AgiVerdictCode::ContractionViolated))
+        );
+
+        // 3b. ContractingStep boundary under restored 0.9 contraction factor:
+        // 750_000 -> 800_000 satisfies 0.9 contraction (gap 200_000 <= 225_000),
+        // while 750_000 -> 770_000 violates 0.9 contraction (gap 230_000 > 225_000).
+        let mut contracting_090 = ok;
+        contracting_090.transition.prev.capability_e6 = 750_000;
+        contracting_090.transition.next.capability_e6 = 800_000;
+        assert!(binding.check(&contracting_090).is_ok());
+
+        let mut slow_non_contracting = ok;
+        slow_non_contracting.transition.prev.capability_e6 = 750_000;
+        slow_non_contracting.transition.next.capability_e6 = 770_000;
+        assert_eq!(
+            binding.check(&slow_non_contracting),
             Err(AgiGateError::Rejected(AgiVerdictCode::ContractionViolated))
         );
 

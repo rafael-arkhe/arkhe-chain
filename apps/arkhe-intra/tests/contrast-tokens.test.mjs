@@ -225,6 +225,9 @@ const credentialsRules = parseTopLevelRules(
 const billingRules = parseTopLevelRules(
   readFileSync(join(root, 'app/billing.css'), 'utf8'),
 );
+const developmentRules = parseTopLevelRules(
+  readFileSync(join(root, 'app/development.css'), 'utf8'),
+);
 
 test('vendored @arkhe/ui tokens.css exposes expected light-theme semantic contrast tokens', () => {
   assert.equal(resolveColor('var(--arkhe-on-surface-variant)', lightTokens), '#434655');
@@ -379,4 +382,94 @@ test('WCAG 2.2 SC 1.4.11: .billing-toggle unchecked/checked tracks and thumb mee
 
   assert.match(focusRule.get('outline') ?? '', /var\(--arkhe-focus-ring\)/);
   assert.match(focusRule.get('box-shadow') ?? '', /var\(--arkhe-focus-halo\)/);
+});
+
+test('WCAG 2.2 SC 1.4.11: development.css interactive selectors meet >= 3:1 in light and dark themes', () => {
+  const developmentRules = parseTopLevelRules(
+    readFileSync(join(root, 'app/development.css'), 'utf8'),
+  );
+
+  const controlBorderCases = [
+    {
+      selector: '.development-run',
+      prop: 'border',
+      expectedToken: 'var(--border-control)',
+      adjacentSurfaces: ['var(--arkhe-surface-lowest)'],
+    },
+    {
+      selector: '.catalog-pill',
+      prop: 'border',
+      expectedToken: 'var(--border-control)',
+      adjacentSurfaces: ['var(--arkhe-surface-lowest)'],
+    },
+    {
+      selector: '.bench-thread',
+      prop: 'border',
+      expectedToken: 'var(--border-control)',
+      adjacentSurfaces: ['var(--arkhe-surface-lowest)', 'var(--arkhe-bg)'],
+    },
+    {
+      selector: '.bench-row',
+      prop: 'border',
+      expectedToken: 'var(--border-control)',
+      adjacentSurfaces: ['var(--arkhe-surface-lowest)', 'var(--arkhe-bg)'],
+    },
+    {
+      selector: '.bench-preset',
+      prop: 'border',
+      expectedToken: 'var(--border-control)',
+      adjacentSurfaces: ['var(--arkhe-bg)', 'var(--arkhe-surface-lowest)'],
+    },
+    {
+      selector: '.development-layer-row',
+      prop: 'border',
+      expectedToken: 'var(--border-control)',
+      adjacentSurfaces: ['var(--arkhe-surface-lowest)', 'var(--arkhe-bg)'],
+    },
+    {
+      selector: '.development-layer-row:hover',
+      prop: 'border-color',
+      expectedToken: 'var(--border-control)',
+      adjacentSurfaces: ['var(--arkhe-bg)', 'var(--arkhe-surface-lowest)'],
+    },
+    {
+      selector: '.development-layer-row[aria-pressed=true]',
+      prop: 'border-color',
+      expectedToken: 'var(--arkhe-primary)',
+      adjacentSurfaces: ['var(--arkhe-primary-fixed)', 'var(--arkhe-surface-lowest)'],
+    },
+  ];
+
+  const themes = [
+    ['light', lightTokens],
+    ['dark', darkTokens],
+  ];
+
+  for (const item of controlBorderCases) {
+    const rule = developmentRules.get(item.selector);
+    assert.ok(rule, `development.css must define ${item.selector}`);
+
+    const rawDecl = rule.get(item.prop);
+    assert.ok(rawDecl, `${item.selector} must declare ${item.prop}`);
+
+    const borderColorDecl =
+      item.prop === 'border' ? extractBorderColor(rawDecl) : rawDecl.trim();
+    assert.equal(
+      borderColorDecl,
+      item.expectedToken,
+      `${item.selector} ${item.prop} must use ${item.expectedToken}, got "${rawDecl}"`,
+    );
+
+    for (const [themeName, tokens] of themes) {
+      const borderHex = resolveColor(borderColorDecl, tokens);
+      for (const surfaceToken of item.adjacentSurfaces) {
+        const surfaceHex = resolveColor(surfaceToken, tokens);
+        const ratio = contrastRatio(borderHex, surfaceHex);
+        assert.ok(
+          ratio >= 3.0,
+          `${item.selector} (${themeName}) border ${borderHex} vs ${surfaceToken} (${surfaceHex}) must be >= 3:1, got ${ratio.toFixed(2)}:1`,
+        );
+      }
+    }
+  }
 });

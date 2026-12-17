@@ -31,6 +31,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - name: Validar manifestos Cargo, caminhos de workflows e integridade de Cargo.lock
+        run: |
+          python3 scripts/check_cargo_manifests.py
+          python3 -B -m unittest scripts/tests/test_cargo_lock_integrity.py -v
       - name: Validar cargo metadata --locked e unicidade de pacotes
         run: |
           python3 - <<'PY'
@@ -69,6 +73,7 @@ jobs:
   detect-changes:
     name: Detectar camadas alteradas
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       rust_core: ${{ steps.filter.outputs.rust_core }}
       rust_p2p: ${{ steps.filter.outputs.rust_p2p }}
@@ -86,12 +91,14 @@ jobs:
         shell: bash
         run: |
           if [ "${{ github.event_name }}" != "pull_request" ]; then
-            echo "rust_core=true" >> "$GITHUB_OUTPUT"
-            echo "rust_p2p=true" >> "$GITHUB_OUTPUT"
-            echo "rust_os=true" >> "$GITHUB_OUTPUT"
-            echo "rust_isolated=true" >> "$GITHUB_OUTPUT"
-            echo "lean_formal=true" >> "$GITHUB_OUTPUT"
-            echo "python_runtime=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "rust_core=true"
+              echo "rust_p2p=true"
+              echo "rust_os=true"
+              echo "rust_isolated=true"
+              echo "lean_formal=true"
+              echo "python_runtime=true"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -105,12 +112,14 @@ jobs:
             fi
           }
 
-          echo "rust_core=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|kernel/|governance/|p2p/crates/l4-governance/|verification/|evidence/|cognition/|orchestration/|storage/|work/|barrier/|state/|probes/|config/architecture\.json)')" >> "$GITHUB_OUTPUT"
-          echo "rust_p2p=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|p2p/|integration/arkhe-p2p/)')" >> "$GITHUB_OUTPUT"
-          echo "rust_os=$(check_match '^(\.gitmodules|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|os$|os/|evidence/arkhe-wormgraph/)')" >> "$GITHUB_OUTPUT"
-          echo "rust_isolated=$(check_match '^(apps/arkhe-shmup/backend/|integration/arkhe-kya/|integration/arkhe-ritual/|integrations/superapp-pilot/|verification/c2pa-sidecar/|verification/crates/arkhe-verify-core/|kernel/|governance/|evidence/|.github/workflows/monorepo-ci\.yml)')" >> "$GITHUB_OUTPUT"
-          echo "lean_formal=$(check_match '^formal/lean-llm-agi/')" >> "$GITHUB_OUTPUT"
-          echo "python_runtime=$(check_match '^(cognition/arkhe-runtime/|cognition/arkhe-metacognition/|python/arkhe-native/|python/arkhe-attestation/|scripts/|tools/)')" >> "$GITHUB_OUTPUT"
+          {
+            echo "rust_core=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|kernel/|governance/|p2p/crates/l4-governance/|verification/|evidence/|cognition/|orchestration/|storage/|work/|barrier/|state/|probes/|config/architecture\.json)')"
+            echo "rust_p2p=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|p2p/|integration/arkhe-p2p/)')"
+            echo "rust_os=$(check_match '^(\.gitmodules|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|os$|os/|evidence/arkhe-wormgraph/)')"
+            echo "rust_isolated=$(check_match '^(apps/arkhe-shmup/backend/|integration/arkhe-kya/|integration/arkhe-ritual/|integrations/superapp-pilot/|verification/c2pa-sidecar/|verification/crates/arkhe-verify-core/|kernel/|governance/|evidence/|.github/workflows/monorepo-ci\.yml)')"
+            echo "lean_formal=$(check_match '^formal/lean-llm-agi/')"
+            echo "python_runtime=$(check_match '^(cognition/arkhe-runtime/|cognition/arkhe-metacognition/|python/arkhe-native/|python/arkhe-attestation/|scripts/|tools/)')"
+          } >> "$GITHUB_OUTPUT"
 
   rust-core:
     name: Rust — Núcleo, Governança, Verificação, Evidência e Runtime
@@ -168,6 +177,7 @@ jobs:
             -p arkhe-verify-core \
             -p arkhe-runtime
           cargo test --locked -p arkhe-ann-spec
+          cargo test --locked -p arkhe-rsi-verifier
           cargo test --locked -p arkhe-openclaw
           cargo test --locked --lib -p arkhe-kernel --features sqlite-activation,sqlite-broker
       - name: Testar ponte Rust-Python IPC e verificação de rollback
@@ -435,22 +445,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Configurar ambiente Python e Rust compartilhado (uv + arkhe-native)
+        uses: ./.github/actions/setup-arkhe-python-env
         with:
           python-version: "3.12"
-      - name: Configurar Rust 1.100.1
-        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@3f62b0117b6b49a1c4d04c5c69ba609c08a6a4df
-        with:
-          toolchain: "1.100.1"
-          enable-sccache: "true"
-      - name: Instalar dependências do arkhe-runtime e pytest
-        run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install maturin pytest numpy blake3
-          maturin build --release --manifest-path python/arkhe-native/Cargo.toml --out /tmp/arkhe-wheels
-          python3 -m pip install /tmp/arkhe-wheels/arkhe_native-*.whl -e "python/arkhe-attestation[solidity]" -e cognition/arkhe-runtime
+          rust-toolchain: "1.100.1"
       - name: Executar testes Python
         run: |
-          python3 -m unittest discover -s scripts/tests -v
+          uv run python -m unittest discover -s scripts/tests -v
           # test_agi_n1_copilot.py exige o extra [agi-n1] (agi-core) e roda no job dedicado agi-n1-copilot-python em agi-n1-stage0.yml
-          python3 -m pytest cognition/arkhe-runtime/tests --ignore=cognition/arkhe-runtime/tests/test_agi_n1_copilot.py -v
+          uv run pytest cognition/arkhe-runtime/tests --ignore=cognition/arkhe-runtime/tests/test_agi_n1_copilot.py -v

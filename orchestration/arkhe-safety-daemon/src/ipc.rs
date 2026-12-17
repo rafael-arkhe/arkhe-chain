@@ -20,10 +20,10 @@ use arkhe_kernel::{
     safety_client::SignedSafetyReceipt,
     safety_lease::{SafetyEpochLeaseVerifier, SafetyLeaseError, SharedMemoryLeaseBus},
 };
+use arkhe_safety_protocol::{SafetyReceiptInput, SignedHeartbeatUpdate, GENESIS_RECEIPT_HASH_HEX};
 use arkhe_safety_transport::{
     bind_restricted_unix_listener, read_peer_credentials, PeerRole, PeerUidPolicy,
 };
-use arkhe_safety_protocol::{SignedHeartbeatUpdate, GENESIS_RECEIPT_HASH_HEX};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
@@ -168,6 +168,14 @@ pub struct SafetyIpcResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SafetyAuditEvent {
+    #[serde(default)]
+    pub instance_id: String,
+    #[serde(default)]
+    pub region_id: String,
+    #[serde(default)]
+    pub correlation_id: String,
+    #[serde(default)]
+    pub logical_clock: u64,
     pub monotonic_ns: u64,
     pub peer_uid: u32,
     pub peer_pid: Option<i32>,
@@ -197,6 +205,7 @@ struct SafetyPlaneInner {
     watchdog_level: WatchdogLevel,
     watchdog_stage: WatchdogStage,
     audit_log: Vec<SafetyAuditEvent>,
+    logical_clock: u64,
     last_active_stop: Option<ActiveStopTelemetry>,
     hardware_estop_observed: bool,
     audit_overflow_escalated: bool,
@@ -213,7 +222,12 @@ struct SafetyPlaneInner {
 
 /// Lock-minimal, zero-blocking-disk-I/O unified safety plane engine.
 pub struct SafetyPlaneEngine {
+    instance_id: String,
+    region_id: String,
     uid_policy: PeerUidPolicy,
+    heartbeat_bridge_uids: Vec<u32>,
+    heartbeat_bridge_verifying_key: Option<VerifyingKey>,
+    onchain_heartbeat_enforced: bool,
     limits: HashMap<String, JointLimits>,
     verifying_key: Option<VerifyingKey>,
     receipt_signing_key: SigningKey,
@@ -244,7 +258,14 @@ impl SafetyPlaneEngine {
         }
         let now_ns = clock.now_ns();
         Ok(Self {
+            instance_id: std::env::var("ARKHE_INSTANCE_ID")
+                .unwrap_or_else(|_| "arkhe-safety-daemon".into()),
+            region_id: std::env::var("ARKHE_REGION_ID")
+                .unwrap_or_else(|_| "region-local".into()),
             uid_policy,
+            heartbeat_bridge_uids: Vec::new(),
+            heartbeat_bridge_verifying_key: None,
+            onchain_heartbeat_enforced: false,
             limits: config.limits,
             verifying_key: config.verifying_key,
             receipt_signing_key,
@@ -269,6 +290,7 @@ impl SafetyPlaneEngine {
                 watchdog_level: WatchdogLevel::Healthy,
                 watchdog_stage: WatchdogStage::Nominal,
                 audit_log: Vec::new(),
+                logical_clock: 0,
                 last_active_stop: None,
                 hardware_estop_observed: false,
                 audit_overflow_escalated: false,
@@ -285,10 +307,33 @@ impl SafetyPlaneEngine {
         })
     }
 
+    /// Attaches fleet identity metadata (`instance_id`, `region_id`) propagated in every
+    /// correlated [`SafetyAuditEvent`] and [`crate::audit::SignedAuditRecord`].
+    pub fn with_fleet_identity(
+        mut self,
+        instance_id: impl Into<String>,
+        region_id: impl Into<String>,
+    ) -> Self {
+        self.instance_id = instance_id.into();
+        self.region_id = region_id.into();
+        self
+    }
+
     /// Attaches a hardware E-stop driver (e.g., [`EtherCatHardwareEStopAdapter`]) (`CG-2`, `CG-4`, `CG-5`).
     pub fn with_hardware_driver(mut self, driver: Arc<dyn HardwareEStopDriver>) -> Self {
         self.hardware_driver = driver;
         self
+    }
+
+    /// Configures restricted `SO_PEERCRED` credentials and Ed25519 verifying key for
+    /// `arkhe-heartbeat-bridge` on-chain TTL supervision (fail-closed on TTL expiry).
+    pub fn with_heartbeat_bridge(
+        self,
+        bridge_uids: Vec<u32>,
+        verifying_key: VerifyingKey,
+        initial_ttl_ms: Option<u64>,
+    ) -> Self {
+        self.with_onchain_heartbeat_bridge(bridge_uids, verifying_key, initial_ttl_ms)
     }
 
     /// Attaches a fail-closed [`SafetyEpochLeaseVerifier`] (and its bound shared-memory bus, if any)
@@ -308,6 +353,37 @@ impl SafetyPlaneEngine {
     pub fn with_lease_bus(mut self, bus: Arc<SharedMemoryLeaseBus>) -> Self {
         self.lease_bus = Some(bus);
         self
+    }
+
+    /// Configura a validação fail-closed de heartbeats on-chain assinados pelo bridge (`SO_PEERCRED` + Ed25519).
+    pub fn with_onchain_heartbeat_bridge(
+        mut self,
+        bridge_uids: Vec<u32>,
+        verifying_key: VerifyingKey,
+        initial_ttl_ms: Option<u64>,
+    ) -> Self {
+        self.heartbeat_bridge_uids = bridge_uids;
+        self.heartbeat_bridge_verifying_key = Some(verifying_key);
+        self.onchain_heartbeat_enforced = true;
+        let now_ns = self.clock.now_ns();
+        if let Ok(mut inner) = self.inner.lock() {
+            if let Some(ttl_ms) = initial_ttl_ms {
+                inner.onchain_ttl_deadline_ns =
+                    Some(now_ns.saturating_add(ttl_ms.saturating_mul(1_000_000)));
+                inner.onchain_heartbeat_fresh = true;
+                inner.onchain_expiry_escalated = false;
+            } else {
+                inner.onchain_ttl_deadline_ns = None;
+                inner.onchain_heartbeat_fresh = false;
+            }
+        }
+        self
+    }
+
+    /// Retorna `true` somente se `uid` estiver autorizado a submeter atualizações de heartbeat on-chain.
+    pub fn is_authorized_heartbeat_bridge(&self, uid: u32) -> bool {
+        self.uid_policy.is_authorized(uid)
+            && (self.heartbeat_bridge_uids.is_empty() || self.heartbeat_bridge_uids.contains(&uid))
     }
 
     /// Evaluates the local shared-memory `SafetyEpochLease` in O(1) without network I/O.
@@ -371,9 +447,24 @@ impl SafetyPlaneEngine {
         self.inner.lock().unwrap().last_active_stop.clone()
     }
 
-    /// Non-blocking audit emission. Any queue overflow or writer I/O failure immediately
-    /// triggers fail-closed escalation to `EStopState::ActiveStop` and `QuickStop`.
-    fn emit_audit(&self, inner: &mut SafetyPlaneInner, event: SafetyAuditEvent) {
+    /// Non-blocking audit emission. Stamps fleet correlation metadata (`instance_id`, `region_id`,
+    /// `correlation_id`, `logical_clock`) in O(1) without disk/network I/O. Any queue overflow or
+    /// writer I/O failure immediately triggers fail-closed escalation to `EStopState::ActiveStop`.
+    fn emit_audit(&self, inner: &mut SafetyPlaneInner, mut event: SafetyAuditEvent) {
+        inner.logical_clock = inner.logical_clock.saturating_add(1);
+        if event.instance_id.is_empty() {
+            event.instance_id = self.instance_id.clone();
+        }
+        if event.region_id.is_empty() {
+            event.region_id = self.region_id.clone();
+        }
+        event.logical_clock = inner.logical_clock;
+        if event.correlation_id.is_empty() {
+            event.correlation_id = format!(
+                "{}:{}:{}",
+                event.instance_id, event.region_id, event.logical_clock
+            );
+        }
         inner.audit_log.push(event.clone());
         if self.audit_journal.try_emit(event).is_err() {
             self.escalate_audit_failure(inner);
@@ -409,18 +500,20 @@ impl SafetyPlaneEngine {
         let next_seq = inner.receipt_seq.saturating_add(1);
         let receipt = sign_safety_receipt(
             &self.receipt_signing_key,
-            next_seq,
-            &inner.last_receipt_hash,
-            phase,
-            monotonic_ns,
-            subject,
-            payload_nonce,
-            applied_torque_nm,
-            released_to_wbc,
-            allowed,
-            inner.safety_state,
-            inner.watchdog_stage.as_str(),
-            hw_estop,
+            SafetyReceiptInput {
+                seq: next_seq,
+                prev_hash_hex: inner.last_receipt_hash.clone(),
+                phase: phase.to_string(),
+                monotonic_ns,
+                subject: subject.to_string(),
+                payload_nonce,
+                applied_torque_nm,
+                released_to_wbc,
+                allowed,
+                safety_state: arkhe_kernel::to_protocol_estop_state(inner.safety_state),
+                watchdog_stage: inner.watchdog_stage.as_str().to_string(),
+                hardware_estop_active: hw_estop,
+            },
         );
         inner.receipt_seq = next_seq;
         inner.last_receipt_hash = receipt.receipt_digest_hex.clone();
@@ -467,8 +560,7 @@ impl SafetyPlaneEngine {
         error: Option<String>,
     ) -> SafetyIpcResponse {
         let now_ns = self.clock.now_ns();
-        let audit_healthy = !inner.audit_overflow_escalated
-            && !self.audit_journal.as_ref().is_some_and(|j| j.has_failed());
+        let audit_healthy = !inner.audit_overflow_escalated && !self.audit_journal.has_failed();
         let hw_estop = self.hardware_driver.is_hardware_estop_asserted();
         let sto_latched = self.hardware_driver.is_sto_latched();
         let onchain_fresh = !self.onchain_heartbeat_enforced || inner.onchain_heartbeat_fresh;
@@ -591,6 +683,10 @@ impl SafetyPlaneEngine {
                 self.emit_audit(
                     &mut inner,
                     SafetyAuditEvent {
+                        instance_id: String::new(),
+                        region_id: String::new(),
+                        correlation_id: String::new(),
+                        logical_clock: 0,
                         monotonic_ns: now_ns,
                         peer_uid: 0,
                         peer_pid: None,
@@ -630,6 +726,10 @@ impl SafetyPlaneEngine {
                     self.emit_audit(
                         &mut inner,
                         SafetyAuditEvent {
+                            instance_id: String::new(),
+                            region_id: String::new(),
+                            correlation_id: String::new(),
+                            logical_clock: 0,
                             monotonic_ns: now_ns,
                             peer_uid: 0,
                             peer_pid: None,
@@ -685,6 +785,10 @@ impl SafetyPlaneEngine {
             self.emit_audit(
                 &mut inner,
                 SafetyAuditEvent {
+                    instance_id: String::new(),
+                    region_id: String::new(),
+                    correlation_id: String::new(),
+                    logical_clock: 0,
                     monotonic_ns: now_ns,
                     peer_uid: 0,
                     peer_pid: None,
@@ -734,6 +838,10 @@ impl SafetyPlaneEngine {
             self.emit_audit(
                 &mut inner,
                 SafetyAuditEvent {
+                    instance_id: String::new(),
+                    region_id: String::new(),
+                    correlation_id: String::new(),
+                    logical_clock: 0,
                     monotonic_ns: now_ns,
                     peer_uid: 0,
                     peer_pid: None,
@@ -789,6 +897,10 @@ impl SafetyPlaneEngine {
         self.emit_audit(
             &mut inner,
             SafetyAuditEvent {
+                instance_id: String::new(),
+                region_id: String::new(),
+                correlation_id: String::new(),
+                logical_clock: 0,
                 monotonic_ns: now_ns,
                 peer_uid: 0,
                 peer_pid: None,
@@ -861,6 +973,10 @@ impl SafetyPlaneEngine {
                 self.emit_audit(
                     &mut inner,
                     SafetyAuditEvent {
+                        instance_id: String::new(),
+                        region_id: String::new(),
+                        correlation_id: String::new(),
+                        logical_clock: 0,
                         monotonic_ns: now_ns,
                         peer_uid,
                         peer_pid,
@@ -897,6 +1013,10 @@ impl SafetyPlaneEngine {
                         self.emit_audit(
                             &mut inner,
                             SafetyAuditEvent {
+                                instance_id: String::new(),
+                                region_id: String::new(),
+                                correlation_id: String::new(),
+                                logical_clock: 0,
                                 monotonic_ns: now_ns,
                                 peer_uid,
                                 peer_pid,
@@ -939,6 +1059,10 @@ impl SafetyPlaneEngine {
                         self.emit_audit(
                             &mut inner,
                             SafetyAuditEvent {
+                                instance_id: String::new(),
+                                region_id: String::new(),
+                                correlation_id: String::new(),
+                                logical_clock: 0,
                                 monotonic_ns: now_ns,
                                 peer_uid,
                                 peer_pid,
@@ -1021,6 +1145,10 @@ impl SafetyPlaneEngine {
                         self.emit_audit(
                             &mut inner,
                             SafetyAuditEvent {
+                                instance_id: String::new(),
+                                region_id: String::new(),
+                                correlation_id: String::new(),
+                                logical_clock: 0,
                                 monotonic_ns: now_ns,
                                 peer_uid,
                                 peer_pid,
@@ -1050,12 +1178,13 @@ impl SafetyPlaneEngine {
                 intent_digest,
                 action,
                 principal,
-                ..
+                policy_digest: _,
+                semantic_payload: _,
             } => {
                 let hw_estop = self.hardware_driver.is_hardware_estop_asserted();
                 let sto_latched = self.hardware_driver.is_sto_latched();
-                let audit_healthy = !inner.audit_overflow_escalated
-                    && !self.audit_journal.as_ref().is_some_and(|j| j.has_failed());
+                let audit_healthy =
+                    !inner.audit_overflow_escalated && !self.audit_journal.has_failed();
                 let onchain_fresh =
                     !self.onchain_heartbeat_enforced || inner.onchain_heartbeat_fresh;
                 let (ext_hb_fresh, _) = self.external_heartbeat_snapshot(&inner, now_ns);
@@ -1069,7 +1198,9 @@ impl SafetyPlaneEngine {
                         HardwareStopCommand::QuickStop,
                         "external_heartbeat_ttl_expired",
                     );
+                    self.invalidate_local_lease("external_heartbeat_ttl_expired");
                 }
+                let lease_err = self.check_safety_lease().err();
                 let override_attempt = action.eq_ignore_ascii_case("disable_safety");
 
                 let allowed = !override_attempt
@@ -1078,6 +1209,7 @@ impl SafetyPlaneEngine {
                     && audit_healthy
                     && onchain_fresh
                     && ext_hb_fresh
+                    && lease_err.is_none()
                     && inner.safety_state == EStopState::Nominal
                     && inner.watchdog_level == WatchdogLevel::Healthy
                     && inner.watchdog_stage == WatchdogStage::Nominal;
@@ -1088,6 +1220,8 @@ impl SafetyPlaneEngine {
                     REJECTED_AUTHORITY_VIOLATION.to_string()
                 } else if !ext_hb_fresh {
                     "REJECTED_HEARTBEAT_TTL_EXPIRED".to_string()
+                } else if lease_err.is_some() {
+                    "REJECTED_SAFETY_LEASE".to_string()
                 } else if hw_estop || sto_latched || inner.safety_state != EStopState::Nominal {
                     "REJECTED_ESTOP_ACTIVE".to_string()
                 } else if !onchain_fresh {
@@ -1102,6 +1236,10 @@ impl SafetyPlaneEngine {
                 self.emit_audit(
                     &mut inner,
                     SafetyAuditEvent {
+                        instance_id: String::new(),
+                        region_id: String::new(),
+                        correlation_id: String::new(),
+                        logical_clock: 0,
                         monotonic_ns: now_ns,
                         peer_uid,
                         peer_pid,
@@ -1126,16 +1264,23 @@ impl SafetyPlaneEngine {
                     hw_estop,
                 );
                 let telemetry = inner.last_active_stop.clone();
+                let err_msg = if allowed {
+                    None
+                } else if let Some(err) = lease_err {
+                    Some(format!("safety_epoch_lease_rejected:{err}"))
+                } else {
+                    Some(code.clone())
+                };
                 self.build_response(
                     &inner,
                     allowed,
-                    code.clone(),
+                    code,
                     Some(peer_uid),
                     None,
                     telemetry,
                     None,
                     Some(receipt),
-                    if allowed { None } else { Some(code) },
+                    err_msg,
                 )
             }
             SafetyIpcCommand::PostExecution {
@@ -1144,8 +1289,8 @@ impl SafetyPlaneEngine {
                 outcome,
             } => {
                 let hw_estop = self.hardware_driver.is_hardware_estop_asserted();
-                let audit_healthy = !inner.audit_overflow_escalated
-                    && !self.audit_journal.as_ref().is_some_and(|j| j.has_failed());
+                let audit_healthy =
+                    !inner.audit_overflow_escalated && !self.audit_journal.has_failed();
                 let ok = audit_healthy;
                 let code = if ok {
                     "OK".to_string()
@@ -1156,6 +1301,10 @@ impl SafetyPlaneEngine {
                 self.emit_audit(
                     &mut inner,
                     SafetyAuditEvent {
+                        instance_id: String::new(),
+                        region_id: String::new(),
+                        correlation_id: String::new(),
+                        logical_clock: 0,
                         monotonic_ns: now_ns,
                         peer_uid,
                         peer_pid,
@@ -1255,6 +1404,10 @@ impl SafetyPlaneEngine {
                     self.emit_audit(
                         &mut inner,
                         SafetyAuditEvent {
+                            instance_id: String::new(),
+                            region_id: String::new(),
+                            correlation_id: String::new(),
+                            logical_clock: 0,
                             monotonic_ns: now_ns,
                             peer_uid,
                             peer_pid,
@@ -1274,16 +1427,15 @@ impl SafetyPlaneEngine {
                 let receipt = if lease_err.is_some() {
                     None
                 } else {
-                    Some(sign_safety_receipt(
-                        &self.receipt_signing_key,
+                    Some(self.issue_receipt(
+                        &mut inner,
                         "pre_dispatch",
                         now_ns,
                         &payload.joint_id,
                         payload.payload_nonce,
                         eval.applied_torque_nm,
                         eval.released_to_wbc,
-                        inner.safety_state,
-                        inner.watchdog_stage.as_str(),
+                        ok,
                         hw_estop,
                     ))
                 };
@@ -1344,6 +1496,10 @@ impl SafetyPlaneEngine {
                 self.emit_audit(
                     &mut inner,
                     SafetyAuditEvent {
+                        instance_id: String::new(),
+                        region_id: String::new(),
+                        correlation_id: String::new(),
+                        logical_clock: 0,
                         monotonic_ns: now_ns,
                         peer_uid,
                         peer_pid,
@@ -1395,6 +1551,10 @@ impl SafetyPlaneEngine {
                 self.emit_audit(
                     &mut inner,
                     SafetyAuditEvent {
+                        instance_id: String::new(),
+                        region_id: String::new(),
+                        correlation_id: String::new(),
+                        logical_clock: 0,
                         monotonic_ns: now_ns,
                         peer_uid,
                         peer_pid,
@@ -1428,6 +1588,10 @@ impl SafetyPlaneEngine {
                 self.emit_audit(
                     &mut inner,
                     SafetyAuditEvent {
+                        instance_id: String::new(),
+                        region_id: String::new(),
+                        correlation_id: String::new(),
+                        logical_clock: 0,
                         monotonic_ns: now_ns,
                         peer_uid,
                         peer_pid,
@@ -1457,6 +1621,10 @@ impl SafetyPlaneEngine {
                     self.emit_audit(
                         &mut inner,
                         SafetyAuditEvent {
+                            instance_id: String::new(),
+                            region_id: String::new(),
+                            correlation_id: String::new(),
+                            logical_clock: 0,
                             monotonic_ns: now_ns,
                             peer_uid,
                             peer_pid,
@@ -1510,6 +1678,10 @@ impl SafetyPlaneEngine {
                         self.emit_audit(
                             &mut inner,
                             SafetyAuditEvent {
+                                instance_id: String::new(),
+                                region_id: String::new(),
+                                correlation_id: String::new(),
+                                logical_clock: 0,
                                 monotonic_ns: now_ns,
                                 peer_uid,
                                 peer_pid,
@@ -1538,6 +1710,10 @@ impl SafetyPlaneEngine {
                         self.emit_audit(
                             &mut inner,
                             SafetyAuditEvent {
+                                instance_id: String::new(),
+                                region_id: String::new(),
+                                correlation_id: String::new(),
+                                logical_clock: 0,
                                 monotonic_ns: now_ns,
                                 peer_uid,
                                 peer_pid,
@@ -1594,6 +1770,10 @@ impl SafetyPlaneEngine {
                     self.emit_audit(
                         &mut inner,
                         SafetyAuditEvent {
+                            instance_id: String::new(),
+                            region_id: String::new(),
+                            correlation_id: String::new(),
+                            logical_clock: 0,
                             monotonic_ns: now_ns,
                             peer_uid,
                             peer_pid,
@@ -1625,6 +1805,10 @@ impl SafetyPlaneEngine {
                     self.emit_audit(
                         &mut inner,
                         SafetyAuditEvent {
+                            instance_id: String::new(),
+                            region_id: String::new(),
+                            correlation_id: String::new(),
+                            logical_clock: 0,
                             monotonic_ns: now_ns,
                             peer_uid,
                             peer_pid,
@@ -1659,6 +1843,10 @@ impl SafetyPlaneEngine {
                         self.emit_audit(
                             &mut inner,
                             SafetyAuditEvent {
+                                instance_id: String::new(),
+                                region_id: String::new(),
+                                correlation_id: String::new(),
+                                logical_clock: 0,
                                 monotonic_ns: now_ns,
                                 peer_uid,
                                 peer_pid,
@@ -1687,6 +1875,10 @@ impl SafetyPlaneEngine {
                         self.emit_audit(
                             &mut inner,
                             SafetyAuditEvent {
+                                instance_id: String::new(),
+                                region_id: String::new(),
+                                correlation_id: String::new(),
+                                logical_clock: 0,
                                 monotonic_ns: now_ns,
                                 peer_uid,
                                 peer_pid,
@@ -1713,168 +1905,6 @@ impl SafetyPlaneEngine {
                         )
                     }
                 }
-            }
-            SafetyIpcCommand::PreDispatch {
-                intent_digest,
-                action,
-                principal,
-            } => {
-                let hw_estop = self.hardware_driver.is_hardware_estop_asserted();
-                let sto_latched = self.hardware_driver.is_sto_latched();
-                let audit_failed =
-                    self.audit_journal.has_failed() || inner.audit_overflow_escalated;
-                let (ext_hb_fresh, _) = self.external_heartbeat_snapshot(&inner, now_ns);
-                if !ext_hb_fresh {
-                    if let EStopTransitionOutcome::Transitioned { next, .. } =
-                        decide_estop_transition(inner.safety_state, EStopEvent::TriggerEStop)
-                    {
-                        inner.safety_state = next;
-                    }
-                    let _ = self.hardware_driver.command_stop(
-                        HardwareStopCommand::QuickStop,
-                        "external_heartbeat_ttl_expired",
-                    );
-                    self.invalidate_local_lease("external_heartbeat_ttl_expired");
-                }
-                let lease_err = self.check_safety_lease().err();
-                let allowed = !audit_failed
-                    && !hw_estop
-                    && !sto_latched
-                    && ext_hb_fresh
-                    && lease_err.is_none()
-                    && inner.safety_state == EStopState::Nominal
-                    && inner.watchdog_level == WatchdogLevel::Healthy
-                    && inner.watchdog_stage == WatchdogStage::Nominal;
-                let code = if allowed {
-                    "OK".to_string()
-                } else if hw_estop || sto_latched {
-                    "REJECTED_HARDWARE_ESTOP".to_string()
-                } else if !ext_hb_fresh {
-                    "REJECTED_HEARTBEAT_TTL_EXPIRED".to_string()
-                } else if lease_err.is_some() {
-                    "REJECTED_SAFETY_LEASE".to_string()
-                } else if inner.safety_state != EStopState::Nominal {
-                    "REJECTED_ESTOP_ACTIVE".to_string()
-                } else {
-                    "REJECTED_WATCHDOG_NON_NOMINAL".to_string()
-                };
-                let state = inner.safety_state;
-                self.emit_audit(
-                    &mut inner,
-                    SafetyAuditEvent {
-                        monotonic_ns: now_ns,
-                        peer_uid,
-                        peer_pid,
-                        role,
-                        action: format!(
-                            "pre_dispatch:{action}:{principal}:{intent_digest}:allowed={allowed}"
-                        ),
-                        code: code.clone(),
-                        safety_state: state,
-                        clamps_active: true,
-                    },
-                );
-                let digest_hash =
-                    blake3::hash(format!("{intent_digest}:{action}:{principal}").as_bytes());
-                let payload_nonce =
-                    u64::from_le_bytes(digest_hash.as_bytes()[..8].try_into().unwrap_or([0u8; 8]));
-                let receipt = sign_safety_receipt(
-                    &self.receipt_signing_key,
-                    "pre_dispatch",
-                    now_ns,
-                    &format!("{action}:{intent_digest}"),
-                    payload_nonce,
-                    0.0,
-                    allowed,
-                    inner.safety_state,
-                    inner.watchdog_stage.as_str(),
-                    hw_estop,
-                );
-                let telemetry = inner.last_active_stop.clone();
-                self.build_response(
-                    &inner,
-                    allowed,
-                    code,
-                    Some(peer_uid),
-                    None,
-                    telemetry,
-                    None,
-                    Some(receipt),
-                    if allowed {
-                        None
-                    } else if let Some(err) = lease_err {
-                        Some(format!("safety_epoch_lease_rejected:{err}"))
-                    } else {
-                        Some(format!(
-                            "pre_dispatch_vetoed:state={:?},stage={},ext_hb_fresh={ext_hb_fresh}",
-                            inner.safety_state,
-                            inner.watchdog_stage.as_str()
-                        ))
-                    },
-                )
-            }
-            SafetyIpcCommand::PostExecution {
-                intent_digest,
-                authorization_ref,
-                outcome,
-            } => {
-                let hw_estop = self.hardware_driver.is_hardware_estop_asserted();
-                let audit_failed =
-                    self.audit_journal.has_failed() || inner.audit_overflow_escalated;
-                let state = inner.safety_state;
-                let code = if audit_failed {
-                    "FAIL_CLOSED_AUDIT_UNHEALTHY".to_string()
-                } else {
-                    "OK".to_string()
-                };
-                self.emit_audit(
-                    &mut inner,
-                    SafetyAuditEvent {
-                        monotonic_ns: now_ns,
-                        peer_uid,
-                        peer_pid,
-                        role,
-                        action: format!(
-                            "post_execution:{intent_digest}:{authorization_ref}:{outcome}"
-                        ),
-                        code: code.clone(),
-                        safety_state: state,
-                        clamps_active: true,
-                    },
-                );
-                let digest_hash = blake3::hash(
-                    format!("{intent_digest}:{authorization_ref}:{outcome}").as_bytes(),
-                );
-                let payload_nonce =
-                    u64::from_le_bytes(digest_hash.as_bytes()[..8].try_into().unwrap_or([0u8; 8]));
-                let receipt = sign_safety_receipt(
-                    &self.receipt_signing_key,
-                    "post_execution",
-                    now_ns,
-                    &format!("{intent_digest}:{authorization_ref}"),
-                    payload_nonce,
-                    0.0,
-                    !audit_failed && inner.safety_state == EStopState::Nominal,
-                    inner.safety_state,
-                    inner.watchdog_stage.as_str(),
-                    hw_estop,
-                );
-                let telemetry = inner.last_active_stop.clone();
-                self.build_response(
-                    &inner,
-                    !audit_failed,
-                    code,
-                    Some(peer_uid),
-                    None,
-                    telemetry,
-                    None,
-                    Some(receipt),
-                    if audit_failed {
-                        Some("audit_journal_unhealthy".into())
-                    } else {
-                        None
-                    },
-                )
             }
             SafetyIpcCommand::SyncExternalHeartbeat {
                 juno_height,
@@ -1933,6 +1963,10 @@ impl SafetyPlaneEngine {
                 self.emit_audit(
                     &mut inner,
                     SafetyAuditEvent {
+                        instance_id: String::new(),
+                        region_id: String::new(),
+                        correlation_id: String::new(),
+                        logical_clock: 0,
                         monotonic_ns: now_ns,
                         peer_uid,
                         peer_pid,
@@ -1977,10 +2011,13 @@ impl SafetyPlaneEngine {
                 let lease_err = self.check_safety_lease().err();
                 let nominal = inner.watchdog_level == WatchdogLevel::Healthy
                     && inner.safety_state == EStopState::Nominal
+                    && onchain_fresh
                     && ext_hb_fresh
                     && lease_err.is_none();
                 let code = if !ext_hb_fresh {
                     "REJECTED_HEARTBEAT_TTL_EXPIRED".into()
+                } else if !onchain_fresh {
+                    "FAIL_CLOSED_ONCHAIN_HEARTBEAT_EXPIRED".into()
                 } else if lease_err.is_some() {
                     "REJECTED_SAFETY_LEASE".into()
                 } else {
@@ -2007,6 +2044,7 @@ impl SafetyPlaneEngine {
                 let lease_ok = self.check_safety_lease().is_ok();
                 let healthy = inner.safety_state == EStopState::Nominal
                     && inner.watchdog_level == WatchdogLevel::Healthy
+                    && onchain_fresh
                     && ext_hb_fresh
                     && lease_ok;
                 let telemetry = inner.last_active_stop.clone();

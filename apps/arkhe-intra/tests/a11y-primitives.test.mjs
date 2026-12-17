@@ -198,3 +198,93 @@ test('No <label> in apps/arkhe-intra/**/*.tsx nests <button> or <div> and all fo
   const desenvolvimentoPage = readFileSync(join(root, 'app/desenvolvimento/page.tsx'), 'utf8');
   assert.ok(desenvolvimentoPage.includes('<SearchFilterField'), 'desenvolvimento/page.tsx must use SearchFilterField');
 });
+
+function extractOpeningTags(source, tagName) {
+  const tags = [];
+  const pattern = new RegExp(`<${tagName}(?=[\\s/>])`, 'g');
+  let match;
+  while ((match = pattern.exec(source)) !== null) {
+    let i = match.index;
+    let braceDepth = 0;
+    let quote = null;
+    while (i < source.length) {
+      const ch = source[i];
+      if (quote) {
+        if (ch === '\\') {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'" || ch === '`') {
+        quote = ch;
+      } else if (ch === '{') {
+        braceDepth += 1;
+      } else if (ch === '}') {
+        braceDepth = Math.max(0, braceDepth - 1);
+      } else if (ch === '>' && braceDepth === 0) {
+        tags.push(source.slice(match.index, i + 1));
+        break;
+      }
+      i += 1;
+    }
+  }
+  return tags;
+}
+
+test('No generic <div> in apps/arkhe-intra/**/*.tsx applies aria-label without an explicit role', () => {
+  const tsxFiles = collectTsxFiles(root);
+  assert.ok(tsxFiles.length > 0, 'Expected .tsx files in apps/arkhe-intra');
+
+  const violations = [];
+  for (const filePath of tsxFiles) {
+    const source = stripComments(readFileSync(filePath, 'utf8'));
+    for (const tag of extractOpeningTags(source, 'div')) {
+      if (/\baria-label\s*=/.test(tag) && !/\brole\s*=/.test(tag)) {
+        violations.push(`${filePath}: ${tag.replace(/\s+/g, ' ')}`);
+      }
+    }
+  }
+  assert.deepEqual(
+    violations,
+    [],
+    `Generic <div> elements with aria-label and no explicit role found:\n${violations.join('\n')}`,
+  );
+
+  const desenvolvimentoPage = readFileSync(join(root, 'app/desenvolvimento/page.tsx'), 'utf8');
+  assert.ok(
+    desenvolvimentoPage.includes(
+      '<section className="development-inspector-col" aria-labelledby="development-active-layers-heading">',
+    ),
+    'desenvolvimento/page.tsx must render .development-inspector-col as a named <section>',
+  );
+  assert.ok(
+    desenvolvimentoPage.includes('<h3 id="development-active-layers-heading">'),
+    'desenvolvimento/page.tsx must bind id="development-active-layers-heading" to the active layers heading',
+  );
+  assert.ok(
+    desenvolvimentoPage.includes('<section className="development-layer-detail" aria-label={`Limite: ${selectedLayerView.title}`}>'),
+    'desenvolvimento/page.tsx must render .development-layer-detail as a named <section>',
+  );
+
+  const equipePage = readFileSync(join(root, 'app/equipe/page.tsx'), 'utf8');
+  assert.ok(
+    equipePage.includes('<ul className="equipe-issued-list" aria-label="Códigos de convite emitidos">'),
+    'equipe/page.tsx must render .equipe-issued-list as a semantic <ul>',
+  );
+  assert.ok(
+    equipePage.includes('<li className="equipe-issued-item" key={item.id}>'),
+    'equipe/page.tsx must render .equipe-issued-item as a semantic <li>',
+  );
+
+  const equipeCss = readFileSync(join(root, 'app/equipe.css'), 'utf8');
+  assert.match(
+    equipeCss,
+    /\.equipe-issued-list\s*\{[^}]*list-style\s*:\s*none/,
+    'equipe.css must reset list-style on .equipe-issued-list',
+  );
+  assert.match(
+    equipeCss,
+    /\.equipe-issued-list\s*\{[^}]*padding\s*:\s*0/,
+    'equipe.css must reset padding on .equipe-issued-list',
+  );
+});

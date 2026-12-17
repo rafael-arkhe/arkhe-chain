@@ -1,18 +1,25 @@
+import datetime
 import json
+import os
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from check_architecture import (  # noqa: E402
+    CONTAINER_TOOLCHAIN_FILES,
+    check_container_rust_toolchain_parity,
     check_migration_manifest,
     check_migration_prefixes,
     check_preflight_verifier,
     discover_migration_dirs,
     function_body,
+    has_active_waiver,
+    parse_boundary_waivers,
 )
 from check_architecture_registry import validate_repository  # noqa: E402
 
@@ -235,7 +242,9 @@ class ArchitectureBoundariesTests(unittest.TestCase):
                     }
                 },
             }
-            (root / "config/migrations.lock.json").write_text(json.dumps(manifest), encoding="utf-8")
+            (root / "config/migrations.lock.json").write_text(
+                json.dumps(manifest), encoding="utf-8"
+            )
             errors, count = check_migration_manifest(root)
             self.assertEqual(errors, [])
             self.assertEqual(count, 1)
@@ -324,23 +333,18 @@ class ArchitectureBoundariesTests(unittest.TestCase):
 
     def test_architecture_registry_rejects_os_mirror_and_agpl_domain_crates(self):
         registry_path = ROOT / "architecture-registry.toml"
+        registry = tomllib.loads(registry_path.read_text(encoding="utf-8"))
+        canonical_crates = [
+            (entry["canonical_path"], name)
+            for section in ("reserved_crates", "domain_crates")
+            for name, entry in registry.get(section, {}).items()
+            if entry.get("owner_repo") == "rafael-arkhe/arkhe-chain"
+        ]
+        self.assertTrue(canonical_crates)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # Create minimal canonical reserved crates for arkhe-chain
-            for rel, name in [
-                ("kernel/arkhe-core", "arkhe-core"),
-                ("kernel/arkhe-kernel", "arkhe-kernel"),
-                ("governance/arkhe-governance", "arkhe-governance"),
-                ("verification/crates/arkhe-verify-core", "arkhe-verify-core"),
-                ("evidence/arkhe-wormgraph", "arkhe-wormgraph"),
-                ("orchestration/arkhe-runtime", "arkhe-runtime"),
-                ("p2p/crates/l4-governance/arkhe-openclaw", "arkhe-openclaw"),
-                ("p2p/crates/l4-governance/arkhe-ann-spec", "arkhe-ann-spec"),
-                ("p2p/crates/l4-governance/arkhe-ann-py", "arkhe-ann-py"),
-                ("p2p/crates/common/arkhe-p2p-core", "arkhe-p2p-core"),
-                ("kernel/arkhe-l10n", "arkhe-l10n"),
-                ("probes/arkhe-observability", "arkhe-observability"),
-            ]:
+            # Create minimal canonical reserved crates for arkhe-chain from architecture-registry.toml
+            for rel, name in canonical_crates:
                 crate_dir = root / rel
                 crate_dir.mkdir(parents=True, exist_ok=True)
                 (crate_dir / "Cargo.toml").write_text(
@@ -379,6 +383,215 @@ class ArchitectureBoundariesTests(unittest.TestCase):
             self.assertEqual(
                 validate_repository(root, "rafael-arkhe/arkhe-chain", registry_path),
                 [],
+            )
+
+    def test_boundary_waivers_accept_valid_active_entry_and_scope_narrowly(self):
+        arch = {
+            "boundary_waivers": [
+                {
+                    "id": "waiver-rfc3161-time",
+                    "path": "verification/crates/arkhe-verify-core/src/rfc3161.rs",
+                    "owner": "@arkhe-verification",
+                    "reason": "Tracked follow-up refactor to replace std::time::Duration",
+                    "expires_on": "2027-03-16",
+                    "rule": "pure_verifier",
+                    "detail": "std::time",
+                }
+            ]
+        }
+        waivers, errors = parse_boundary_waivers(arch, today=datetime.date(2026, 12, 17))
+        self.assertEqual(errors, [])
+        self.assertEqual(len(waivers), 1)
+        self.assertTrue(
+            has_active_waiver(
+                waivers,
+                rule="pure_verifier",
+                path="verification/crates/arkhe-verify-core/src/rfc3161.rs",
+                detail="std::time",
+            )
+        )
+        # Different token or different file must NOT be waived.
+        self.assertFalse(
+            has_active_waiver(
+                waivers,
+                rule="pure_verifier",
+                path="verification/crates/arkhe-verify-core/src/rfc3161.rs",
+                detail="std::fs",
+            )
+        )
+        self.assertFalse(
+            has_active_waiver(
+                waivers,
+                rule="pure_verifier",
+                path="verification/crates/arkhe-verify-core/src/other.rs",
+                detail="std::time",
+            )
+        )
+
+    def test_boundary_waivers_fail_closed_when_expired_or_malformed(self):
+        # Missing expires_on (permanent waiver attempt) must fail closed.
+        waivers, errors = parse_boundary_waivers(
+            {
+                "boundary_waivers": [
+                    {
+                        "id": "waiver-no-expiry",
+                        "path": "kernel/arkhe-kernel/src/lib.rs",
+                        "owner": "@arkhe-kernel",
+                        "reason": "Attempted permanent waiver",
+                    }
+                ]
+            },
+            today=datetime.date(2026, 12, 17),
+        )
+        self.assertEqual(waivers, [])
+        self.assertTrue(any("expires_on" in e for e in errors), errors)
+
+        # Malformed expires_on format must fail closed.
+        waivers, errors = parse_boundary_waivers(
+            {
+                "boundary_waivers": [
+                    {
+                        "id": "waiver-bad-date",
+                        "path": "kernel/arkhe-kernel/src/lib.rs",
+                        "owner": "@arkhe-kernel",
+                        "reason": "Malformed date",
+                        "expires_on": "2027/03/16",
+                    }
+                ]
+            },
+            today=datetime.date(2026, 12, 17),
+        )
+        self.assertEqual(waivers, [])
+        self.assertTrue(any("YYYY-MM-DD" in e for e in errors), errors)
+
+        # Expired waiver (today > expires_on) must fail closed.
+        waivers, errors = parse_boundary_waivers(
+            {
+                "boundary_waivers": [
+                    {
+                        "id": "waiver-expired",
+                        "path": "kernel/arkhe-kernel/src/lib.rs",
+                        "owner": "@arkhe-kernel",
+                        "reason": "Past sunset date",
+                        "expires_on": "2026-12-01",
+                    }
+                ]
+            },
+            today=datetime.date(2026, 12, 17),
+        )
+        self.assertEqual(waivers, [])
+        self.assertTrue(
+            any("expired boundary waiver" in e and "waiver-expired" in e for e in errors),
+            errors,
+        )
+
+        # Duplicate id, unknown rule, and path traversal must all fail closed.
+        waivers, errors = parse_boundary_waivers(
+            {
+                "boundary_waivers": [
+                    {
+                        "id": "dup-id",
+                        "path": "../outside.rs",
+                        "owner": "@arkhe",
+                        "reason": "Bad path",
+                        "expires_on": "2027-03-16",
+                        "rule": "nonexistent_rule",
+                    },
+                    {
+                        "id": "dup-id",
+                        "path": "kernel/arkhe-kernel/src/lib.rs",
+                        "owner": "@arkhe",
+                        "reason": "Duplicate id",
+                        "expires_on": "2027-03-16",
+                    },
+                ]
+            },
+            today=datetime.date(2026, 12, 17),
+        )
+        self.assertEqual(waivers, [])
+        self.assertTrue(any("invalid relative path" in e for e in errors), errors)
+        self.assertTrue(any("unknown waiver rule" in e for e in errors), errors)
+        self.assertTrue(any("duplicate boundary waiver id" in e for e in errors), errors)
+
+    def test_check_architecture_cli_fails_closed_with_exit_1_when_waivers_expired(self):
+        arch = json.loads((ROOT / "config/architecture.json").read_text(encoding="utf-8"))
+        if not arch.get("boundary_waivers"):
+            # Even with empty waivers, invalid ARKHE_WAIVER_TODAY must fail closed with exit 1.
+            env = os.environ.copy()
+            env["ARKHE_WAIVER_TODAY"] = "not-a-date"
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/check_architecture.py")],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+            self.assertIn("invalid ARKHE_WAIVER_TODAY", proc.stdout + proc.stderr)
+            return
+
+        # Far-future date past every waiver's expires_on must fail closed with exit code 1.
+        env = os.environ.copy()
+        env["ARKHE_WAIVER_TODAY"] = "2099-01-01"
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/check_architecture.py")],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+        self.assertIn("expired boundary waiver", proc.stdout + proc.stderr)
+
+    def test_container_rust_toolchain_parity_passes_and_rejects_drift(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "validate_cloud_manifests_toolchain",
+            ROOT / "packaging/core/deploy/cloud/validate_cloud_manifests.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # Real repository must pass both validators.
+        self.assertEqual(check_container_rust_toolchain_parity(ROOT), [])
+        self.assertEqual(mod.check_container_rust_toolchain_parity(ROOT), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "rust-toolchain.toml").write_text(
+                '[toolchain]\nchannel = "1.100.1"\n', encoding="utf-8"
+            )
+            for rel_path in CONTAINER_TOOLCHAIN_FILES:
+                target = root / rel_path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(
+                    "FROM docker.io/library/rust:1.100.1-bookworm AS build\n",
+                    encoding="utf-8",
+                )
+            self.assertEqual(check_container_rust_toolchain_parity(root), [])
+            self.assertEqual(mod.check_container_rust_toolchain_parity(root), [])
+
+            # Mutate one Dockerfile to 1.96-bookworm; both validators must fail closed.
+            drifted = root / "packaging/core/deploy/Dockerfile"
+            drifted.write_text("FROM rust:1.96.0-bookworm AS build\n", encoding="utf-8")
+            arch_errors = check_container_rust_toolchain_parity(root)
+            cloud_errors = mod.check_container_rust_toolchain_parity(root)
+            self.assertTrue(
+                any(
+                    "packaging/core/deploy/Dockerfile" in e and "1.96.0-bookworm" in e
+                    for e in arch_errors
+                ),
+                arch_errors,
+            )
+            self.assertTrue(
+                any(
+                    "packaging/core/deploy/Dockerfile" in e and "1.96.0-bookworm" in e
+                    for e in cloud_errors
+                ),
+                cloud_errors,
             )
 
 

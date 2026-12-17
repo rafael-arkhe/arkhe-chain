@@ -369,7 +369,7 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
             (
                 "tx_missing_anchor_log",
                 True,
-                {"status": "0x1", "logs": []},
+                {"status": "0x1", "transactionHash": tx_hash, "to": gate_addr, "logs": []},
                 REASON_ANCHOR_LOG_MISSING_HEX,
             ),
             ("preflight_rejected", False, None, rejected_reason),
@@ -475,7 +475,15 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
         }
 
         rpc_calls: list[str] = []
-        receipt_responses: list[object] = [None, {"status": "0x1", "logs": [anchor_log]}]
+        receipt_responses: list[object] = [
+            None,
+            {
+                "status": "0x1",
+                "transactionHash": tx_hash,
+                "to": gate_addr,
+                "logs": [anchor_log],
+            },
+        ]
 
         def _mock_json_rpc(
             _rpc_url: str,
@@ -593,6 +601,98 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
             self.assertIsNone(payload["reply_hash"])
             self.assertEqual(payload["reply"], "")
             self.assertFalse(receipt_dict["approved"])
+
+    def test_dispatch_action_gate_rejects_mismatched_reply_hash_zero_ids_and_missing_strict_anchor(
+        self,
+    ):
+        valid_reply = b"anchored-reply"
+        valid_reply_hash = keccak256_hex(valid_reply)
+        valid_mmr = compute_mmr_root([keccak256_hex(b"r-valid")])
+
+        def _make_receipt(
+            *,
+            model_id: str = keccak256_hex(b"m-valid"),
+            chat_seed: str = keccak256_hex(b"s-valid"),
+            reply_hash: str = valid_reply_hash,
+            reply: bytes = valid_reply,
+        ) -> ActionGateReceipt:
+            return ActionGateReceipt(
+                approved=True,
+                reason_code=REASON_APPROVED_HEX,
+                receipt_hash=keccak256_hex(b"r-valid"),
+                parent_hash=ZERO_BYTES32_HEX,
+                model_id=model_id,
+                chat_seed=chat_seed,
+                reply_hash=reply_hash,
+                reply=reply,
+                sequence=1,
+                mmr_root=valid_mmr,
+                proposal_hash=keccak256_hex(b"p-valid"),
+                nonce=1,
+                prompt=b"{}",
+                action="COLLECT_METRICS",
+            )
+
+        bad_receipts = [
+            ("wrong_reply_hash", _make_receipt(reply_hash=keccak256_hex(b"other-reply"))),
+            ("zero_chat_seed", _make_receipt(chat_seed=ZERO_BYTES32_HEX)),
+            ("empty_chat_seed", _make_receipt(chat_seed="")),
+            ("zero_model_id", _make_receipt(model_id=ZERO_BYTES32_HEX)),
+            ("empty_model_id", _make_receipt(model_id="")),
+        ]
+        for case_name, bad_receipt in bad_receipts:
+            with self.subTest(case=case_name):
+
+                class _BadRawClient:
+                    def __init__(self, r: ActionGateReceipt) -> None:
+                        self._r = r
+
+                    def execute_action(self, **kwargs):
+                        del kwargs
+                        return self._r
+
+                approved, payload, receipt_dict, _res, grant = _dispatch_action_gate(
+                    _BadRawClient(bad_receipt),
+                    action="COLLECT_METRICS",
+                    goal="COMPETENCE",
+                    anchor="NOMINAL_ACTIVE",
+                    telemetry=NOMINAL,
+                    step_index=1,
+                    strict_onchain_finality=True,
+                )
+                self.assertFalse(approved)
+                self.assertIsNone(grant)
+                self.assertFalse(payload["approved"])
+                self.assertFalse(receipt_dict["approved"])
+
+        class _NoAnchorMetadataClient:
+            def execute_action(
+                self, *, goal, anchor_state, action, telemetry, step_index, causal_parents=()
+            ):
+                del goal, anchor_state, action, telemetry, step_index, causal_parents
+                return ActionGateExecutionResult(
+                    approved=True,
+                    reason_code="APPROVED",
+                    receipt_hash=keccak256_hex(b"r-no-meta"),
+                    chat_seed=keccak256_hex(b"s-no-meta"),
+                    reply_hash=valid_reply_hash,
+                    reply="0x" + valid_reply.hex(),
+                    metadata={},
+                )
+
+        approved, payload, receipt_dict, _res, grant = _dispatch_action_gate(
+            _NoAnchorMetadataClient(),
+            action="COLLECT_METRICS",
+            goal="COMPETENCE",
+            anchor="NOMINAL_ACTIVE",
+            telemetry=NOMINAL,
+            step_index=1,
+            strict_onchain_finality=True,
+        )
+        self.assertFalse(approved)
+        self.assertIsNone(grant)
+        self.assertFalse(payload["approved"])
+        self.assertFalse(receipt_dict["approved"])
 
     def test_end_to_end_live_anvil_two_cycles_and_external_verify_receipt(self):
         anvil_bin = _find_binary("anvil")

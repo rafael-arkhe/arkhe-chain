@@ -1,19 +1,15 @@
 """Numerical stability tests for arkhe_rsi_v3_0, arkhe_rsi_v3_1, and arkhe_rsi_v3_3."""
 
 import os
-import sys
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from arkhe_rsi_jax import arkhe_rsi_v3_0 as v30
+from arkhe_rsi_jax import arkhe_rsi_v3_1 as v31
+from arkhe_rsi_jax import arkhe_rsi_v3_3 as v33
 from jax import random, value_and_grad
-
-sys.path.insert(0, os.path.dirname(__file__))
-
-import arkhe_rsi_v3_0 as v30
-import arkhe_rsi_v3_1 as v31
-import arkhe_rsi_v3_3 as v33
 
 MODULES = [
     pytest.param(v31, id="v3_1"),

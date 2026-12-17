@@ -1,3 +1,5 @@
+pub mod key_custody;
+
 use arkhe_core::Digest32;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 pub use ed25519_dalek::{
@@ -75,8 +77,206 @@ pub fn verify_ed25519_against(
 /// Byte length of a FIPS 204 ML-DSA-65 public key.
 pub const MLDSA65_PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
 
+/// Byte length of a FIPS 204 ML-DSA-65 secret key.
+pub const MLDSA65_SECRET_KEY_LEN: usize = ml_dsa_65::SK_LEN;
+
+/// Byte length of a FIPS 204 ML-DSA-65 private key.
+pub const MLDSA65_PRIVATE_KEY_LEN: usize = ml_dsa_65::SK_LEN;
+
 /// Byte length of a FIPS 204 ML-DSA-65 signature.
 pub const MLDSA65_SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
+
+/// Comprimento em bytes de uma chave pública FIPS 205 SLH-DSA-SHA2-128s (32 bytes).
+pub const SLH_DSA_128S_PUBLIC_KEY_LEN: usize = arkhe_pqc_core::SLH_DSA_SHA2_128S_PK_LEN;
+
+/// Comprimento em bytes de uma chave privada FIPS 205 SLH-DSA-SHA2-128s (64 bytes).
+pub const SLH_DSA_128S_SECRET_KEY_LEN: usize = arkhe_pqc_core::SLH_DSA_SHA2_128S_SK_LEN;
+
+/// Comprimento em bytes de uma assinatura FIPS 205 SLH-DSA-SHA2-128s (7856 bytes).
+pub const SLH_DSA_128S_SIGNATURE_LEN: usize = arkhe_pqc_core::SLH_DSA_SHA2_128S_SIG_LEN;
+
+/// Comprimento em bytes da semente determinística FIPS 205 SLH-DSA-SHA2-128s (48 bytes).
+pub const SLH_DSA_128S_SEED_LEN: usize = arkhe_pqc_core::SLH_DSA_SHA2_128S_SEED_LEN;
+
+/// Contexto canônico não vazio de separação de domínio FIPS 205 para
+/// contingência constitucional SLH-DSA no diário L4 (`b"arkhe-l4-slh-dsa-contingency-v1"`).
+pub const FIPS205_CTX_L4_CONTINGENCY_V1: &[u8] = b"arkhe-l4-slh-dsa-contingency-v1";
+
+/// Contexto canônico não vazio FIPS 205 para rotação emergencial constitucional (I-WG-06).
+pub const FIPS205_CTX_EMERGENCY_ROTATION_V1: &[u8] = b"arkhe-slh-dsa-emergency-rotation-v1";
+
+/// Assinatura digital pós-quântica FIPS 205 SLH-DSA-SHA2-128s (7856 bytes).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlhDsa128sSignature {
+    pub sig_bytes: Vec<u8>,
+}
+
+/// Chave pública pós-quântica FIPS 205 SLH-DSA-SHA2-128s (32 bytes).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlhDsa128sPublicKey {
+    pub key_bytes: Vec<u8>,
+}
+
+/// Par de chaves pós-quântico FIPS 205 SLH-DSA-SHA2-128s via `arkhe-pqc-core`.
+pub struct SlhDsa128sKeyPair {
+    pub public: SlhDsa128sPublicKey,
+    private: arkhe_pqc_core::SlhDsaSha2_128sPrivateKey,
+}
+
+/// Contrato de verificação fail-closed para assinaturas SLH-DSA-SHA2-128s (FIPS 205).
+pub trait SlhDsa128sVerifier {
+    /// Verifica `signature` sobre `message` sob `context` não vazio (`1..=255` bytes).
+    fn verify_slh_dsa_128s(
+        &self,
+        message: &[u8],
+        signature: &SlhDsa128sSignature,
+        context: &[u8],
+    ) -> Result<(), CryptoError>;
+}
+
+fn map_slh_dsa_pqc_error(err: arkhe_pqc_core::PqcError) -> CryptoError {
+    match err {
+        arkhe_pqc_core::PqcError::EmptyContext => CryptoError::EmptyContext,
+        arkhe_pqc_core::PqcError::ContextTooLong { .. } => CryptoError::InvalidContextLength,
+        arkhe_pqc_core::PqcError::InvalidPublicKeyLength { .. }
+        | arkhe_pqc_core::PqcError::InvalidPublicKey => CryptoError::InvalidSlhDsaKeyLength,
+        _ => CryptoError::InvalidSlhDsaSignature,
+    }
+}
+
+/// Verifica estritamente uma assinatura FIPS 205 `SLH-DSA-SHA2-128s` via `arkhe-pqc-core`,
+/// impondo contexto de domínio não vazio (`1..=255` bytes) e comprimentos normativos
+/// (chave pública 32 B, assinatura 7856 B).
+pub fn verify_slh_dsa_128s_strict(
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+    context: &[u8],
+) -> Result<(), CryptoError> {
+    if context.is_empty() {
+        return Err(CryptoError::EmptyContext);
+    }
+    if context.len() > arkhe_pqc_core::MAX_FIPS204_CONTEXT_LEN {
+        return Err(CryptoError::InvalidContextLength);
+    }
+    arkhe_pqc_core::verify_slh_dsa_sha2_128s(public_key, message, signature, context)
+        .map_err(map_slh_dsa_pqc_error)
+}
+
+impl SlhDsa128sKeyPair {
+    /// Gera um novo par de chaves FIPS 205 `SLH-DSA-SHA2-128s` via CSPRNG do sistema.
+    pub fn generate() -> Self {
+        let (pk, sk) = arkhe_pqc_core::generate_slh_dsa_sha2_128s_keypair()
+            .expect("falha ao gerar par de chaves FIPS 205 SLH-DSA-SHA2-128s");
+        Self {
+            public: SlhDsa128sPublicKey {
+                key_bytes: pk.to_bytes().to_vec(),
+            },
+            private: sk,
+        }
+    }
+
+    /// Deriva deterministicamente um par de chaves FIPS 205 `SLH-DSA-SHA2-128s`
+    /// a partir de uma semente de 48 bytes (`SK.seed || SK.prf || PK.seed`).
+    pub fn from_seed(seed: &[u8; SLH_DSA_128S_SEED_LEN]) -> Result<Self, CryptoError> {
+        let (pk, sk) = arkhe_pqc_core::keygen_slh_dsa_sha2_128s_from_seed(seed)
+            .map_err(map_slh_dsa_pqc_error)?;
+        Ok(Self {
+            public: SlhDsa128sPublicKey {
+                key_bytes: pk.to_bytes().to_vec(),
+            },
+            private: sk,
+        })
+    }
+
+    /// Assina `message` sob o contexto canônico não vazio [`FIPS205_CTX_L4_CONTINGENCY_V1`].
+    pub fn sign(&self, message: &[u8]) -> SlhDsa128sSignature {
+        self.sign_with_context(message, FIPS205_CTX_L4_CONTINGENCY_V1)
+            .expect("falha ao assinar com FIPS 205 SLH-DSA-SHA2-128s")
+    }
+
+    /// Assina `message` com CSPRNG sob `context` FIPS 205 não vazio (`1..=255` bytes).
+    pub fn sign_with_context(
+        &self,
+        message: &[u8],
+        context: &[u8],
+    ) -> Result<SlhDsa128sSignature, CryptoError> {
+        if context.is_empty() {
+            return Err(CryptoError::EmptyContext);
+        }
+        if context.len() > arkhe_pqc_core::MAX_FIPS204_CONTEXT_LEN {
+            return Err(CryptoError::InvalidContextLength);
+        }
+        let sig = self
+            .private
+            .sign(message, context)
+            .map_err(map_slh_dsa_pqc_error)?;
+        Ok(SlhDsa128sSignature {
+            sig_bytes: sig.to_vec(),
+        })
+    }
+
+    /// Assina `message` de forma determinística (`hedged = false`) sob `context` FIPS 205
+    /// não vazio (`1..=255` bytes).
+    pub fn sign_deterministic_with_context(
+        &self,
+        message: &[u8],
+        context: &[u8],
+    ) -> Result<SlhDsa128sSignature, CryptoError> {
+        if context.is_empty() {
+            return Err(CryptoError::EmptyContext);
+        }
+        if context.len() > arkhe_pqc_core::MAX_FIPS204_CONTEXT_LEN {
+            return Err(CryptoError::InvalidContextLength);
+        }
+        let sig = self
+            .private
+            .sign_deterministic(message, context)
+            .map_err(map_slh_dsa_pqc_error)?;
+        Ok(SlhDsa128sSignature {
+            sig_bytes: sig.to_vec(),
+        })
+    }
+}
+
+impl SlhDsa128sPublicKey {
+    /// Decodifica e valida uma chave pública SLH-DSA-SHA2-128s (32 bytes) via `arkhe-pqc-core`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
+        let pk = arkhe_pqc_core::SlhDsaSha2_128sPublicKey::from_bytes(bytes)
+            .map_err(map_slh_dsa_pqc_error)?;
+        Ok(Self {
+            key_bytes: pk.to_bytes().to_vec(),
+        })
+    }
+
+    /// Verifica `signature` sobre `message` sob o contexto canônico [`FIPS205_CTX_L4_CONTINGENCY_V1`].
+    pub fn verify(&self, message: &[u8], signature: &SlhDsa128sSignature) -> bool {
+        self.verify_with_context(message, signature, FIPS205_CTX_L4_CONTINGENCY_V1)
+            .is_ok()
+    }
+
+    /// Verifica `signature` sobre `message` sob um `context` FIPS 205 explícito não vazio
+    /// (`1..=255` bytes), sem fallback para contexto vazio.
+    pub fn verify_with_context(
+        &self,
+        message: &[u8],
+        signature: &SlhDsa128sSignature,
+        context: &[u8],
+    ) -> Result<(), CryptoError> {
+        verify_slh_dsa_128s_strict(&self.key_bytes, message, &signature.sig_bytes, context)
+    }
+}
+
+impl SlhDsa128sVerifier for SlhDsa128sPublicKey {
+    fn verify_slh_dsa_128s(
+        &self,
+        message: &[u8],
+        signature: &SlhDsa128sSignature,
+        context: &[u8],
+    ) -> Result<(), CryptoError> {
+        self.verify_with_context(message, signature, context)
+    }
+}
 
 /// Byte length of a BIP-340 x-only secp256k1 public key.
 pub const BIP340_PUBLIC_KEY_LEN: usize = 32;
@@ -128,19 +328,61 @@ impl MlDsa65KeyPair {
         }
     }
 
+    /// Serializa a chave privada ML-DSA-65 (FIPS 204) em bytes brutos (`MLDSA65_SECRET_KEY_LEN`).
+    pub fn to_private_bytes(&self) -> [u8; MLDSA65_SECRET_KEY_LEN] {
+        self.private.clone().into_bytes()
+    }
+
+    /// Reconstrói o par de chaves ML-DSA-65 a partir dos bytes da chave privada FIPS 204.
+    pub fn from_private_bytes(bytes: [u8; MLDSA65_SECRET_KEY_LEN]) -> Result<Self, CryptoError> {
+        let sk = ml_dsa_65::PrivateKey::try_from_bytes(bytes)
+            .map_err(|_| CryptoError::InvalidPqcSignature)?;
+        let pk = sk.get_public_key();
+        Ok(Self {
+            public: MlDsa65PublicKey {
+                key_bytes: pk.into_bytes().to_vec(),
+            },
+            private: sk,
+        })
+    }
+
+    /// Reconstructs an ML-DSA-65 keypair from serialized public and private key bytes.
+    pub fn from_bytes(pk_bytes: &[u8], sk_bytes: &[u8]) -> Result<Self, CryptoError> {
+        let pk_arr: [u8; ml_dsa_65::PK_LEN] = pk_bytes
+            .try_into()
+            .map_err(|_| CryptoError::InvalidPqcKeyLength)?;
+        let sk_arr: [u8; ml_dsa_65::SK_LEN] = sk_bytes
+            .try_into()
+            .map_err(|_| CryptoError::InvalidPqcKeyLength)?;
+        let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr)
+            .map_err(|_| CryptoError::InvalidPqcKeyLength)?;
+        let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr)
+            .map_err(|_| CryptoError::InvalidPqcKeyLength)?;
+        Ok(Self {
+            public: MlDsa65PublicKey {
+                key_bytes: pk.into_bytes().to_vec(),
+            },
+            private: sk,
+        })
+    }
+
+    /// Exports the serialized ML-DSA-65 private key bytes for controlled `0600` storage.
+    pub fn private_key_bytes(&self) -> Vec<u8> {
+        self.private.clone().into_bytes().to_vec()
+    }
     pub fn sign(&self, message: &[u8]) -> MlDsa65Signature {
         self.sign_with_context(message, ML_DSA_CONTEXT)
             .expect("FIPS 204 ML-DSA-65 signing failed")
     }
 
-    /// Signs `message` with an explicit FIPS 204 domain-separation `context`
-    /// (at most 255 bytes per NIST FIPS 204 §5.2).
+    /// Assina `message` com um `context` explícito não vazio de separação de
+    /// domínio FIPS 204 (`1..=255` bytes conforme NIST FIPS 204 §5.2).
     pub fn sign_with_context(
         &self,
         message: &[u8],
         context: &[u8],
     ) -> Result<MlDsa65Signature, CryptoError> {
-        if context.len() > 255 {
+        if context.is_empty() || context.len() > 255 {
             return Err(CryptoError::InvalidContextLength);
         }
         let sig = self
@@ -158,15 +400,16 @@ impl MlDsa65PublicKey {
         self.verify_with_context(message, signature, ML_DSA_CONTEXT)
     }
 
-    /// Verifies `signature` over `message` under an explicit FIPS 204
-    /// domain-separation `context` (never retries with an empty context).
+    /// Verifica `signature` sobre `message` sob um `context` explícito não vazio
+    /// de separação de domínio FIPS 204 (`1..=255` bytes), sem fallback para
+    /// contexto vazio.
     pub fn verify_with_context(
         &self,
         message: &[u8],
         signature: &MlDsa65Signature,
         context: &[u8],
     ) -> bool {
-        if context.len() > 255 {
+        if context.is_empty() || context.len() > 255 {
             return false;
         }
         let Ok(pk_bytes): Result<[u8; ml_dsa_65::PK_LEN], _> = self.key_bytes.as_slice().try_into()
@@ -204,7 +447,7 @@ impl DistributedHybridSignature {
             .expect("FIPS 204 hybrid signing failed")
     }
 
-    /// Signs `message` with both ML-DSA-65 (under `context`) and Ed25519.
+    /// Assina `message` com ML-DSA-65 (sob `context` não vazio) e Ed25519.
     pub fn sign_with_context(
         pqc_key: &MlDsa65KeyPair,
         ed_key: &SigningKey,
@@ -239,8 +482,8 @@ impl DistributedHybridSignature {
         )
     }
 
-    /// Verifies both signatures strictly against expected pinned public keys
-    /// using an explicit FIPS 204 `context` for the ML-DSA-65 half.
+    /// Verifica ambas as assinaturas estritamente contra as chaves públicas
+    /// fixadas usando um `context` explícito não vazio FIPS 204 para ML-DSA-65.
     pub fn verify_with_context(
         &self,
         message: &[u8],
@@ -336,6 +579,8 @@ pub fn verify_bip340_schnorr(
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustRootRegistry {
     mldsa65_keys: Vec<MlDsa65PublicKey>,
+    #[serde(default)]
+    slh_dsa_128s_keys: Vec<SlhDsa128sPublicKey>,
     ed25519_keys: Vec<[u8; 32]>,
     secp256k1_xonly_keys: Vec<[u8; BIP340_PUBLIC_KEY_LEN]>,
 }
@@ -355,6 +600,14 @@ impl TrustRootRegistry {
             .map_err(|_| CryptoError::InvalidPqcKeyLength)?;
         if !self.mldsa65_keys.contains(&key) {
             self.mldsa65_keys.push(key);
+        }
+        Ok(())
+    }
+
+    pub fn register_slh_dsa_128s(&mut self, key: SlhDsa128sPublicKey) -> Result<(), CryptoError> {
+        let validated = SlhDsa128sPublicKey::from_bytes(&key.key_bytes)?;
+        if !self.slh_dsa_128s_keys.contains(&validated) {
+            self.slh_dsa_128s_keys.push(validated);
         }
         Ok(())
     }
@@ -381,6 +634,28 @@ impl TrustRootRegistry {
 
     pub fn is_mldsa65_trusted(&self, key: &MlDsa65PublicKey) -> bool {
         self.mldsa65_keys.contains(key)
+    }
+
+    pub fn is_slh_dsa_128s_trusted(&self, key: &SlhDsa128sPublicKey) -> bool {
+        self.slh_dsa_128s_keys.contains(key)
+    }
+
+    pub fn slh_dsa_128s_keys(&self) -> &[SlhDsa128sPublicKey] {
+        &self.slh_dsa_128s_keys
+    }
+
+    /// Verifica assinatura SLH-DSA-SHA2-128s offline estritamente contra raiz confiável fixada.
+    pub fn verify_slh_dsa_128s_with_context(
+        &self,
+        public_key: &SlhDsa128sPublicKey,
+        message: &[u8],
+        signature: &SlhDsa128sSignature,
+        context: &[u8],
+    ) -> Result<(), CryptoError> {
+        if !self.is_slh_dsa_128s_trusted(public_key) {
+            return Err(CryptoError::UntrustedKey);
+        }
+        public_key.verify_slh_dsa_128s(message, signature, context)
     }
 
     pub fn is_ed25519_trusted(&self, key: &[u8; 32]) -> bool {
@@ -413,8 +688,8 @@ impl TrustRootRegistry {
         self.verify_mldsa65_with_context(public_key, message, signature, ML_DSA_CONTEXT)
     }
 
-    /// Verifies an ML-DSA-65 signature offline strictly against a pinned trust
-    /// root under an explicit FIPS 204 `context`.
+    /// Verifica uma assinatura ML-DSA-65 offline estritamente contra um trust
+    /// root fixado sob um `context` explícito não vazio FIPS 204.
     pub fn verify_mldsa65_with_context(
         &self,
         public_key: &MlDsa65PublicKey,
@@ -460,8 +735,14 @@ pub enum CryptoError {
     InvalidPqcSignature,
     #[error("Comprimento ou codificação de chave pública ML-DSA-65 inválida")]
     InvalidPqcKeyLength,
-    #[error("Contexto FIPS 204 excede o limite normativo de 255 bytes")]
+    #[error("Comprimento de contexto FIPS 204/205 inválido (exigido entre 1 e 255 bytes)")]
     InvalidContextLength,
+    #[error("Contexto FIPS 205 vazio é proibido (fail-closed)")]
+    EmptyContext,
+    #[error("Assinatura PQC SLH-DSA-SHA2-128s inválida")]
+    InvalidSlhDsaSignature,
+    #[error("Comprimento ou codificação de chave pública SLH-DSA-SHA2-128s inválida")]
+    InvalidSlhDsaKeyLength,
     #[error("Comprimento de chave ou assinatura Ed25519 inválido")]
     InvalidEd25519KeyLength,
     #[error("Erro Ed25519: {0}")]
@@ -755,22 +1036,147 @@ mod tests {
     fn test_mldsa65_context_parameterized_sign_and_verify() {
         let keypair = MlDsa65KeyPair::generate();
         let msg = b"arkhe afir v2 payload";
+
         let sig = keypair
-            .sign_with_context(msg, b"arkhe-afir-v2")
-            .expect("sign with context");
+            .sign_with_context(msg, FIPS204_CTX_AFIR_V2)
+            .expect("sign with registered non-empty context");
 
         assert!(keypair
             .public
-            .verify_with_context(msg, &sig, b"arkhe-afir-v2"));
+            .verify_with_context(msg, &sig, FIPS204_CTX_AFIR_V2));
+        // Default verifier (FIPS204_CTX_HYBRID_PQC_V1) must reject a different context
+        assert!(!keypair.public.verify(msg, &sig));
+        assert!(!keypair
+            .public
+            .verify_with_context(msg, &sig, FIPS204_CTX_HYBRID_PQC_V1));
         assert!(!keypair.public.verify_with_context(msg, &sig, b""));
         assert!(!keypair
             .public
             .verify_with_context(msg, &sig, b"arkhe-evidential-v3"));
+
+        // Empty and >255-byte contexts fail closed
+        assert!(matches!(
+            keypair.sign_with_context(msg, b""),
+            Err(CryptoError::InvalidContextLength)
+        ));
         assert!(matches!(
             keypair.sign_with_context(msg, &[0u8; 256]),
             Err(CryptoError::InvalidContextLength)
         ));
         assert!(!keypair.public.verify_with_context(msg, &sig, &[0u8; 256]));
+
+        // Boundary: 255-byte context is valid per FIPS 204 §5.2
+        let max_ctx = [0x5Au8; 255];
+        let max_sig = keypair
+            .sign_with_context(msg, &max_ctx)
+            .expect("255-byte context is allowed");
+        assert!(keypair.public.verify_with_context(msg, &max_sig, &max_ctx));
+    }
+
+    #[test]
+    fn test_mldsa65_and_hybrid_reject_empty_context_signatures() {
+        let (raw_pk, raw_sk) = ml_dsa_65::try_keygen().expect("keygen");
+        let msg = b"arkhe empty-context regression payload";
+        let raw_empty_ctx_sig = raw_sk
+            .try_sign(msg, &[])
+            .expect("raw fips204 empty-context signature");
+
+        let pqc_pubkey = MlDsa65PublicKey {
+            key_bytes: raw_pk.into_bytes().to_vec(),
+        };
+        let empty_ctx_sig = MlDsa65Signature {
+            sig_bytes: raw_empty_ctx_sig.to_vec(),
+        };
+
+        // Direct ML-DSA-65 verifiers reject empty-context signatures fail-closed
+        assert!(!pqc_pubkey.verify(msg, &empty_ctx_sig));
+        assert!(!pqc_pubkey.verify_with_context(msg, &empty_ctx_sig, b""));
+        assert!(!pqc_pubkey.verify_with_context(msg, &empty_ctx_sig, FIPS204_CTX_HYBRID_PQC_V1));
+
+        // TrustRootRegistry rejects empty-context signatures fail-closed
+        let mut rng = OsRng;
+        let ed_key = SigningKey::generate(&mut rng);
+        let ed_pubkey = ed_key.verifying_key().to_bytes();
+        let ed_sig = ed_key.sign(msg).to_bytes().to_vec();
+
+        let hybrid_with_empty_ctx = DistributedHybridSignature {
+            strongbox_pqc_sig: empty_ctx_sig.clone(),
+            strongbox_pqc_pubkey: pqc_pubkey.clone(),
+            tee_ed25519_sig: ed_sig,
+            tee_ed25519_pubkey: ed_pubkey.to_vec(),
+        };
+
+        assert!(matches!(
+            hybrid_with_empty_ctx.verify(msg, &pqc_pubkey, &ed_pubkey),
+            Err(CryptoError::InvalidPqcSignature)
+        ));
+        assert!(matches!(
+            hybrid_with_empty_ctx.verify_with_context(msg, &pqc_pubkey, &ed_pubkey, b""),
+            Err(CryptoError::InvalidPqcSignature)
+        ));
+        assert!(matches!(
+            hybrid_with_empty_ctx.verify_against(
+                msg,
+                std::slice::from_ref(&pqc_pubkey),
+                &[ed_pubkey],
+            ),
+            Err(CryptoError::InvalidPqcSignature)
+        ));
+
+        let mut registry = TrustRootRegistry::new();
+        registry.register_mldsa65(pqc_pubkey.clone()).unwrap();
+        registry.register_ed25519(ed_pubkey).unwrap();
+
+        assert!(matches!(
+            registry.verify_mldsa65(&pqc_pubkey, msg, &empty_ctx_sig),
+            Err(CryptoError::InvalidPqcSignature)
+        ));
+        assert!(matches!(
+            registry.verify_mldsa65_with_context(&pqc_pubkey, msg, &empty_ctx_sig, b""),
+            Err(CryptoError::InvalidPqcSignature)
+        ));
+        assert!(matches!(
+            registry.verify_hybrid(msg, &hybrid_with_empty_ctx),
+            Err(CryptoError::InvalidPqcSignature)
+        ));
+    }
+
+    #[test]
+    fn test_distributed_hybrid_context_separation() {
+        let pqc_key = MlDsa65KeyPair::generate();
+        let mut rng = OsRng;
+        let ed_key = SigningKey::generate(&mut rng);
+        let ed_pubkey = ed_key.verifying_key().to_bytes();
+        let msg = b"hybrid context-separated payload";
+
+        assert!(matches!(
+            DistributedHybridSignature::sign_with_context(&pqc_key, &ed_key, msg, b""),
+            Err(CryptoError::InvalidContextLength)
+        ));
+        assert!(matches!(
+            DistributedHybridSignature::sign_with_context(&pqc_key, &ed_key, msg, &[0u8; 256]),
+            Err(CryptoError::InvalidContextLength)
+        ));
+
+        let afir_hybrid = DistributedHybridSignature::sign_with_context(
+            &pqc_key,
+            &ed_key,
+            msg,
+            FIPS204_CTX_AFIR_V2,
+        )
+        .expect("hybrid sign with FIPS204_CTX_AFIR_V2");
+
+        assert!(afir_hybrid
+            .verify_with_context(msg, &pqc_key.public, &ed_pubkey, FIPS204_CTX_AFIR_V2)
+            .is_ok());
+        assert!(matches!(
+            afir_hybrid.verify(msg, &pqc_key.public, &ed_pubkey),
+            Err(CryptoError::InvalidPqcSignature)
+        ));
+        assert!(matches!(
+            afir_hybrid.verify_with_context(msg, &pqc_key.public, &ed_pubkey, b""),
+            Err(CryptoError::InvalidPqcSignature)
+        ));
     }
 
     #[test]
@@ -1142,6 +1548,135 @@ mod tests {
                 )
                 .unwrap_err(),
             CryptoError::CertificateBindingMismatch("manifest_digest")
+        );
+    }
+
+    #[test]
+    fn test_slh_dsa_128s_verify_7856b_and_reject_empty_context() {
+        let seed = [0x5Au8; SLH_DSA_128S_SEED_LEN];
+        let kp = SlhDsa128sKeyPair::from_seed(&seed).expect("keygen slh-dsa-128s");
+        assert_eq!(kp.public.key_bytes.len(), SLH_DSA_128S_PUBLIC_KEY_LEN);
+        assert_eq!(SLH_DSA_128S_PUBLIC_KEY_LEN, 32);
+        assert_eq!(SLH_DSA_128S_SIGNATURE_LEN, 7856);
+
+        let msg = b"arkhe-i-wg-06-emergency-rotation-envelope";
+        let sig = kp
+            .sign_deterministic_with_context(msg, FIPS205_CTX_EMERGENCY_ROTATION_V1)
+            .expect("sign slh-dsa-128s");
+        assert_eq!(sig.sig_bytes.len(), 7856);
+
+        assert_eq!(
+            kp.public
+                .verify_slh_dsa_128s(msg, &sig, FIPS205_CTX_EMERGENCY_ROTATION_V1),
+            Ok(())
+        );
+        assert_eq!(
+            kp.public.verify_slh_dsa_128s(msg, &sig, b""),
+            Err(CryptoError::EmptyContext)
+        );
+        assert_eq!(
+            kp.sign_deterministic_with_context(msg, b""),
+            Err(CryptoError::EmptyContext)
+        );
+
+        let mut registry = TrustRootRegistry::new();
+        assert_eq!(
+            registry.verify_slh_dsa_128s_with_context(
+                &kp.public,
+                msg,
+                &sig,
+                FIPS205_CTX_EMERGENCY_ROTATION_V1,
+            ),
+            Err(CryptoError::UntrustedKey)
+        );
+        registry
+            .register_slh_dsa_128s(kp.public.clone())
+            .expect("register slh-dsa key");
+        assert_eq!(
+            registry.verify_slh_dsa_128s_with_context(
+                &kp.public,
+                msg,
+                &sig,
+                FIPS205_CTX_EMERGENCY_ROTATION_V1,
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn test_slh_dsa_128s_sign_verify_and_non_empty_context_enforcement() {
+        let seed = [0x42u8; SLH_DSA_128S_SEED_LEN];
+        let kp = SlhDsa128sKeyPair::from_seed(&seed).expect("keygen determinístico SLH-DSA-128s");
+        assert_eq!(kp.public.key_bytes.len(), SLH_DSA_128S_PUBLIC_KEY_LEN);
+        assert_eq!(SLH_DSA_128S_PUBLIC_KEY_LEN, 32);
+        assert_eq!(SLH_DSA_128S_SIGNATURE_LEN, 7856);
+
+        let msg = b"arkhe-l4-contingency-envelope-v1";
+        let sig = kp
+            .sign_deterministic_with_context(msg, FIPS205_CTX_L4_CONTINGENCY_V1)
+            .expect("assinatura SLH-DSA-128s válida");
+        assert_eq!(sig.sig_bytes.len(), SLH_DSA_128S_SIGNATURE_LEN);
+
+        // Verificação válida com contexto não vazio.
+        assert!(kp.public.verify(msg, &sig));
+        assert_eq!(
+            verify_slh_dsa_128s_strict(
+                &kp.public.key_bytes,
+                msg,
+                &sig.sig_bytes,
+                FIPS205_CTX_L4_CONTINGENCY_V1,
+            ),
+            Ok(())
+        );
+
+        // Contexto vazio deve ser rejeitado (fail-closed) na assinatura e na verificação.
+        assert_eq!(
+            kp.sign_deterministic_with_context(msg, b""),
+            Err(CryptoError::EmptyContext)
+        );
+        assert_eq!(
+            verify_slh_dsa_128s_strict(&kp.public.key_bytes, msg, &sig.sig_bytes, b""),
+            Err(CryptoError::EmptyContext)
+        );
+
+        // Contexto > 255 bytes deve ser rejeitado.
+        let long_ctx = [b'x'; 256];
+        assert_eq!(
+            verify_slh_dsa_128s_strict(&kp.public.key_bytes, msg, &sig.sig_bytes, &long_ctx),
+            Err(CryptoError::InvalidContextLength)
+        );
+
+        // Mensagem ou assinatura adulterada deve falhar.
+        assert_eq!(
+            verify_slh_dsa_128s_strict(
+                &kp.public.key_bytes,
+                b"tampered-payload",
+                &sig.sig_bytes,
+                FIPS205_CTX_L4_CONTINGENCY_V1,
+            ),
+            Err(CryptoError::InvalidSlhDsaSignature)
+        );
+        let mut tampered_sig = sig.sig_bytes.clone();
+        tampered_sig[0] ^= 0x01;
+        assert_eq!(
+            verify_slh_dsa_128s_strict(
+                &kp.public.key_bytes,
+                msg,
+                &tampered_sig,
+                FIPS205_CTX_L4_CONTINGENCY_V1,
+            ),
+            Err(CryptoError::InvalidSlhDsaSignature)
+        );
+
+        // Chave pública truncada deve falhar.
+        assert_eq!(
+            verify_slh_dsa_128s_strict(
+                &kp.public.key_bytes[..16],
+                msg,
+                &sig.sig_bytes,
+                FIPS205_CTX_L4_CONTINGENCY_V1,
+            ),
+            Err(CryptoError::InvalidSlhDsaKeyLength)
         );
     }
 }

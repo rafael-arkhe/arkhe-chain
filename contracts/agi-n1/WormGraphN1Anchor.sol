@@ -16,8 +16,9 @@ import {HumanDecisionRecord} from "@agi-n1/AgiN1Types.sol";
 ///         (`APPROVED` e `safetyApproved == true`) e selados on-chain pelo `AgiN1GateFacade`, com
 ///         `pinnedModelId != 0`, `consentScope` válido (respeitando `strictConsentRegistry`) e fora
 ///         de `prohibitedPiiScopes`;
-///      2) Episódios `HumanDecision` só podem ser registrados para recibos previamente ancorados
-///         e aprovados, com `consentScope` em conformidade e assinatura verificável via `ISignatureVerifier`;
+///      2) Episódios `HumanDecision` só podem ser registrados por atendentes humanos autorizados
+///         no `SafetyPlane` (`isAuthorizedAttendant`) para recibos previamente ancorados e aprovados,
+///         com `consentScope` em conformidade e assinatura verificável via `ISignatureVerifier`;
 ///      3) O copiloto nunca possui autoridade sobre o efeito final.
 contract WormGraphN1Anchor is IWormGraphN1Anchor {
     error Unauthorized();
@@ -30,6 +31,7 @@ contract WormGraphN1Anchor is IWormGraphN1Anchor {
     error ProhibitedPiiScope(bytes32 consentScope);
     error ProposalNotAnchored(bytes32 receiptHash);
     error HumanDecisionAlreadyRecorded(bytes32 receiptHash);
+    error UnauthorizedAttendant(address attendant);
     error InvalidAttendantSignature();
     error InvalidDecisionKind();
 
@@ -187,7 +189,8 @@ contract WormGraphN1Anchor is IWormGraphN1Anchor {
     }
 
     /// @notice Registra e ancora uma decisão humana (`HumanDecision`) sobre uma proposta N1 aprovada.
-    /// @dev Garante que propostas vetadas (PII proibido ou consentimento revogado) nunca geram `HumanDecision`.
+    /// @dev Exige atendente humano autorizado no `SafetyPlane` e garante que propostas vetadas
+    ///      (PII proibido ou consentimento revogado) nunca geram `HumanDecision`.
     function recordHumanDecision(
         bytes32 receiptHash,
         address attendant,
@@ -197,6 +200,7 @@ contract WormGraphN1Anchor is IWormGraphN1Anchor {
         bytes calldata attendantSignature
     ) external returns (HumanDecisionRecord memory record) {
         if (attendant == address(0)) revert ZeroAddress();
+        if (!safetyPlane.isAuthorizedAttendant(attendant)) revert UnauthorizedAttendant(attendant);
         if (decisionKind == bytes32(0) || finalActionHash == bytes32(0)) {
             revert InvalidDecisionKind();
         }

@@ -9,6 +9,7 @@ arkhe-core = { package = "arkhe-p2p-core", path = "../../common/arkhe-p2p-core" 
 arkhe-crypto.workspace = true
 arkhe-afir.workspace = true
 arkhe-spice.workspace = true
+arkhe-spice-halo2 = { workspace = true, default-features = false, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -17,11 +18,11 @@ tokio.workspace = true
 [features]
 default = []
 pccs = ["arkhe-spice/pccs"]
-zkml-halo2 = ["arkhe-spice/zkml-halo2"]
-zkml-risc0 = ["arkhe-spice/zkml-risc0"]
+zkml-halo2 = ["dep:arkhe-spice-halo2"]
+zkml-risc0 = ["arkhe-spice/zkml-risc0", "arkhe-spice-halo2?/zkml-risc0"]
 
 [dev-dependencies]
-arkhe-tee.workspace = true
+arkhe-tee = { workspace = true, features = ["tdx"] }
 async-trait.workspace = true
 dcap-qvl = { version = "0.6.3", default-features = false, features = ["std", "rustcrypto", "default-x509"] }
 rand.workspace = true

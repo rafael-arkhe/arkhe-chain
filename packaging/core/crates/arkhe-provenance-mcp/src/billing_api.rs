@@ -1608,6 +1608,182 @@ pub async fn pg_record_quota_alert_delivery(
     Ok(inserted.is_some())
 }
 
+/// Consolidated single-transaction snapshot of a tenant's quota alert rules, billing account,
+/// and metered cycle usage under PostgreSQL `FORCE ROW LEVEL SECURITY`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantQuotaContext {
+    pub rules: Vec<QuotaAlertRow>,
+    pub account: Option<TenantBillingAccount>,
+    pub current_units: u64,
+}
+
+/// Load a tenant's quota alert rules, billing account, and metered usage sum for
+/// `[period_start, period_end)` inside a single PostgreSQL RLS transaction.
+pub async fn pg_load_tenant_quota_context(
+    pool: &PgPool,
+    tenant_id: &str,
+    period_start: DateTime<Utc>,
+    period_end: DateTime<Utc>,
+) -> Result<TenantQuotaContext, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(SQL_SET_LOCAL_TENANT)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+
+    let rule_rows = sqlx::query(
+        "SELECT tenant_id, threshold_percent, enabled, channel, destination,
+                last_triggered_cycle, last_triggered_at
+         FROM billing_quota_alerts
+         WHERE tenant_id = $1
+         ORDER BY threshold_percent ASC",
+    )
+    .bind(tenant_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let account_row = sqlx::query(SQL_SELECT_BILLING_ACCOUNT)
+        .bind(tenant_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+    let usage_row = sqlx::query(
+        "SELECT COALESCE(SUM(units), 0)::bigint AS total
+         FROM billing_meter_events
+         WHERE tenant_id = $1 AND recorded_at >= $2 AND recorded_at < $3",
+    )
+    .bind(tenant_id)
+    .bind(period_start)
+    .bind(period_end)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    let rules = rule_rows
+        .into_iter()
+        .map(|r| {
+            let pct: i16 = r.get("threshold_percent");
+            QuotaAlertRow {
+                tenant_id: r.get("tenant_id"),
+                threshold_percent: u8::try_from(pct).unwrap_or(100),
+                enabled: r.get("enabled"),
+                channel: r.get("channel"),
+                destination: r.get("destination"),
+                last_triggered_cycle: r.get("last_triggered_cycle"),
+                last_triggered_at: r.get("last_triggered_at"),
+            }
+        })
+        .collect();
+
+    let account = account_row.map(|r| TenantBillingAccount {
+        tenant_id: r.get("tenant_id"),
+        stripe_customer_id: r.get("stripe_customer_id"),
+        stripe_subscription_id: r.get("stripe_subscription_id"),
+        plan_tier: r.get("plan_tier"),
+        status: r.get("status"),
+        updated_at: r.get::<DateTime<Utc>, _>("updated_at"),
+    });
+
+    let total: i64 = usage_row.get("total");
+    let current_units = u64::try_from(total).unwrap_or(0);
+
+    Ok(TenantQuotaContext {
+        rules,
+        account,
+        current_units,
+    })
+}
+
+/// Candidate quota alert delivery to persist idempotently inside a single per-tenant RLS transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotaAlertDeliveryCandidate {
+    pub threshold_percent: u8,
+    pub channel: String,
+    pub destination: String,
+    pub idempotency_key: String,
+}
+
+/// Record all newly crossed quota alert deliveries for `tenant_id` in a single
+/// PostgreSQL RLS transaction.
+///
+/// Returns a `Vec<bool>` aligned with `deliveries` where `true` indicates the delivery
+/// was newly recorded for `(tenant_id, cycle_key, threshold_percent)` and `false`
+/// indicates it was already delivered idempotently.
+pub async fn pg_record_tenant_quota_alert_deliveries(
+    pool: &PgPool,
+    tenant_id: &str,
+    cycle_key: &str,
+    deliveries: &[QuotaAlertDeliveryCandidate],
+) -> Result<Vec<bool>, sqlx::Error> {
+    if deliveries.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let idempotency_keys: Vec<&str> = deliveries
+        .iter()
+        .map(|d| d.idempotency_key.as_str())
+        .collect();
+    let thresholds: Vec<i16> = deliveries
+        .iter()
+        .map(|d| i16::from(d.threshold_percent))
+        .collect();
+    let channels: Vec<&str> = deliveries.iter().map(|d| d.channel.as_str()).collect();
+    let destinations: Vec<&str> = deliveries.iter().map(|d| d.destination.as_str()).collect();
+
+    let mut tx = pool.begin().await?;
+    sqlx::query(SQL_SET_LOCAL_TENANT)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+
+    let inserted_rows = sqlx::query(
+        "INSERT INTO billing_quota_alert_deliveries (
+             idempotency_key, tenant_id, cycle_key, threshold_percent, channel, destination
+         )
+         SELECT v.idempotency_key, $1, $2, v.threshold_percent, v.channel, v.destination
+         FROM UNNEST($3::text[], $4::smallint[], $5::text[], $6::text[])
+              AS v(idempotency_key, threshold_percent, channel, destination)
+         ON CONFLICT DO NOTHING
+         RETURNING idempotency_key, threshold_percent",
+    )
+    .bind(tenant_id)
+    .bind(cycle_key)
+    .bind(&idempotency_keys)
+    .bind(&thresholds)
+    .bind(&channels)
+    .bind(&destinations)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut inserted_keys: HashSet<String> = HashSet::with_capacity(inserted_rows.len());
+    let mut inserted_thresholds: Vec<i16> = Vec::with_capacity(inserted_rows.len());
+    for row in inserted_rows {
+        inserted_keys.insert(row.get::<String, _>("idempotency_key"));
+        inserted_thresholds.push(row.get::<i16, _>("threshold_percent"));
+    }
+
+    if !inserted_thresholds.is_empty() {
+        sqlx::query(
+            "UPDATE billing_quota_alerts
+             SET last_triggered_cycle = $1, last_triggered_at = clock_timestamp(), updated_at = clock_timestamp()
+             WHERE tenant_id = $2 AND threshold_percent = ANY($3::smallint[])",
+        )
+        .bind(cycle_key)
+        .bind(tenant_id)
+        .bind(&inserted_thresholds)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+
+    Ok(deliveries
+        .iter()
+        .map(|d| inserted_keys.remove(&d.idempotency_key))
+        .collect())
+}
+
 async fn load_tenant_account(
     state: &AppState,
     tenant_id: &str,

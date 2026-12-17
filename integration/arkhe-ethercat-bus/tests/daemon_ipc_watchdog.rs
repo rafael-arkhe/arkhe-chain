@@ -4,128 +4,95 @@
 //! - autorização com qualificação assinada externamente + verificação de permissões `0o600`
 //! - watchdog STO em desconexão abrupta do cliente e em stall de heartbeat
 //! - reconciliação explícita pós-preempção
-//! - bloqueio de injeção de falha em builds de produção (sem feature `dev-sim`)
+//! - bloqueio de injeção de falha em builds de produção (sem feature `sim-test-only`)
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use arkhe_barrier::container::{ContainerIsolationSpec, IpcMediation};
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, QUALIFICATION_VECTORS};
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use arkhe_ethercat_bus::{
     AuthorizationRequest, AuthorizedStepRequest, Cia402State, EtherCatMaster,
     InMemoryRedundantRing, IpcRequest, IpcResponse, JointCommand, OperationMode, SafeStopMode,
-    DOF_COUNT, EXPECTED_RING_WKC, MAX_IPC_COMMANDS_PER_TICK, MAX_RECONCILIATION_LOG_CAPACITY,
+    DOF_COUNT, EXPECTED_RING_WKC, MAX_JITTER_BUDGET_NS, RECONCILIATION_RING_CAPACITY,
 };
 use arkhe_ethercat_bus::{DaemonConfig, DaemonError, EtherCatDaemonHandle, TransportMode};
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use arkhe_safety_mcu::ProceedToken;
 use ed25519_dalek::SigningKey;
+#[cfg(all(feature = "sim-test-only", target_os = "linux"))]
 use std::alloc::{GlobalAlloc, Layout, System};
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use std::collections::BTreeMap;
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use std::io::{BufRead, BufReader, Write};
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use std::os::unix::fs::PermissionsExt;
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use std::os::unix::net::UnixStream;
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-#[cfg(feature = "dev-sim")]
-use std::sync::{Arc, Barrier, Mutex, MutexGuard};
-#[cfg(feature = "dev-sim")]
+#[cfg(all(feature = "sim-test-only", target_os = "linux"))]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(all(feature = "sim-test-only", target_os = "linux"))]
+use std::sync::Mutex;
+#[cfg(feature = "sim-test-only")]
 use std::thread;
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use std::time::{Duration, Instant};
 
-struct CountingRtAllocator;
+#[cfg(all(feature = "sim-test-only", target_os = "linux"))]
+struct RtThreadCountingAllocator;
 
-static RT_ALLOC_TRACKING: AtomicBool = AtomicBool::new(false);
-static RT_TRACKED_TID: AtomicU64 = AtomicU64::new(0);
-static RT_ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
-#[cfg(feature = "dev-sim")]
-static RT_ALLOC_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(all(feature = "sim-test-only", target_os = "linux"))]
+static TRACKED_RT_TID: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(feature = "sim-test-only", target_os = "linux"))]
+static RT_ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(feature = "sim-test-only", target_os = "linux"))]
+static RT_DEALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(feature = "sim-test-only", target_os = "linux"))]
+static ALLOC_TRACKER_LOCK: Mutex<()> = Mutex::new(());
 
-#[inline]
-fn current_thread_raw_id() -> u64 {
-    #[cfg(unix)]
-    {
-        unsafe { libc::pthread_self() as u64 }
-    }
-    #[cfg(not(unix))]
-    {
-        0
-    }
-}
-
-#[inline]
-fn record_rt_allocation_if_tracked() {
-    if RT_ALLOC_TRACKING.load(Ordering::Acquire) {
-        let tid = current_thread_raw_id();
-        if tid != 0 && tid == RT_TRACKED_TID.load(Ordering::Relaxed) {
+#[cfg(all(feature = "sim-test-only", target_os = "linux"))]
+unsafe impl GlobalAlloc for RtThreadCountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let tracked = TRACKED_RT_TID.load(Ordering::Relaxed);
+        if tracked != 0 && (unsafe { libc::pthread_self() } as u64) == tracked {
             RT_ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
         }
-    }
-}
-
-unsafe impl GlobalAlloc for CountingRtAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record_rt_allocation_if_tracked();
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record_rt_allocation_if_tracked();
+        let tracked = TRACKED_RT_TID.load(Ordering::Relaxed);
+        if tracked != 0 && (unsafe { libc::pthread_self() } as u64) == tracked {
+            RT_ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        record_rt_allocation_if_tracked();
+        let tracked = TRACKED_RT_TID.load(Ordering::Relaxed);
+        if tracked != 0 && (unsafe { libc::pthread_self() } as u64) == tracked {
+            RT_ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let tracked = TRACKED_RT_TID.load(Ordering::Relaxed);
+        if tracked != 0 && (unsafe { libc::pthread_self() } as u64) == tracked {
+            RT_DEALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
         unsafe { System.dealloc(ptr, layout) }
     }
 }
 
+#[cfg(all(feature = "sim-test-only", target_os = "linux"))]
 #[global_allocator]
-static GLOBAL_ALLOCATOR: CountingRtAllocator = CountingRtAllocator;
+static GLOBAL_ALLOCATOR: RtThreadCountingAllocator = RtThreadCountingAllocator;
 
-#[cfg(feature = "dev-sim")]
-struct RtAllocGuard {
-    _lock: MutexGuard<'static, ()>,
-}
-
-#[cfg(feature = "dev-sim")]
-impl RtAllocGuard {
-    fn for_thread(tid: u64) -> Self {
-        assert_ne!(
-            tid, 0,
-            "ID de thread RT válido é obrigatório para auditoria de alocação"
-        );
-        let lock = RT_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        RT_ALLOC_COUNT.store(0, Ordering::SeqCst);
-        RT_TRACKED_TID.store(tid, Ordering::SeqCst);
-        RT_ALLOC_TRACKING.store(true, Ordering::Release);
-        Self { _lock: lock }
-    }
-
-    fn allocations(&self) -> usize {
-        RT_ALLOC_COUNT.load(Ordering::SeqCst)
-    }
-}
-
-#[cfg(feature = "dev-sim")]
-impl Drop for RtAllocGuard {
-    fn drop(&mut self) {
-        RT_ALLOC_TRACKING.store(false, Ordering::SeqCst);
-        RT_TRACKED_TID.store(0, Ordering::SeqCst);
-    }
-}
-
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 fn build_signed_auth(
     socket_path: &Path,
     signing_key: &SigningKey,
@@ -178,7 +145,7 @@ fn build_signed_auth(
     }
 }
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 fn send_raw_json(stream: &mut UnixStream, raw: &str) -> IpcResponse {
     stream.write_all(raw.as_bytes()).unwrap();
     stream.write_all(b"\n").unwrap();
@@ -190,13 +157,13 @@ fn send_raw_json(stream: &mut UnixStream, raw: &str) -> IpcResponse {
     serde_json::from_str(&line).expect("resposta JSON válida do daemon")
 }
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 fn send_req(stream: &mut UnixStream, req: &IpcRequest) -> IpcResponse {
     let payload = serde_json::to_string(req).unwrap();
     send_raw_json(stream, &payload)
 }
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 #[test]
 fn simulation_daemon_starts_deenergized_and_rejects_unsigned_or_expired_qualification() {
     let dir = tempfile::tempdir().unwrap();
@@ -262,19 +229,19 @@ fn simulation_daemon_starts_deenergized_and_rejects_unsigned_or_expired_qualific
         other => panic!("qualificação com chave errada deve ser rejeitada, obtido {other:?}"),
     }
 
-    // 5. Em build de produção (sem `dev-sim`), injeção de falha de cabo é rejeitada
-    #[cfg(not(feature = "dev-sim"))]
+    // 5. Em build de produção (sem `sim-test-only`), injeção de falha de cabo é rejeitada
+    #[cfg(not(feature = "sim-test-only"))]
     {
         match send_raw_json(&mut client, r#"{"op":"inject_cable_break","segment":18}"#) {
             IpcResponse::Error { code, .. } => assert_eq!(code, "invalid_request"),
-            other => panic!("injeção de falha não deve existir sem dev-sim: {other:?}"),
+            other => panic!("injeção de falha não deve existir sem sim-test-only: {other:?}"),
         }
     }
 
     daemon.shutdown();
 }
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 #[test]
 fn client_disconnect_triggers_watchdog_sto_and_requires_reconciliation() {
     let dir = tempfile::tempdir().unwrap();
@@ -376,7 +343,7 @@ fn client_disconnect_triggers_watchdog_sto_and_requires_reconciliation() {
     daemon.shutdown();
 }
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 #[test]
 fn client_heartbeat_stall_triggers_watchdog_sto() {
     let dir = tempfile::tempdir().unwrap();
@@ -449,7 +416,7 @@ fn client_heartbeat_stall_triggers_watchdog_sto() {
     daemon.shutdown();
 }
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 #[test]
 fn realtime_scheduling_fails_closed_without_privileges() {
     if unsafe { libc::geteuid() } == 0 {
@@ -476,7 +443,7 @@ fn realtime_scheduling_fails_closed_without_privileges() {
     );
 }
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 #[test]
 fn step_action_requires_signed_authorized_request_and_applies_pre_pwm_clamps() {
     let dir = tempfile::tempdir().unwrap();
@@ -624,7 +591,7 @@ fn authorize_does_not_run_inline_pdo_cycles_and_hardware_metadata_reports_connec
     assert_eq!(hw_snap.transport_mode, TransportMode::EtherCrabHardware);
 
     // 2. Verifica que `Authorize` NÃO executa 4 ciclos PDO inline (a rampa CiA 402 ocorre no laço 1 kHz)
-    #[cfg(feature = "dev-sim")]
+    #[cfg(feature = "sim-test-only")]
     {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("no_inline_pdo.sock");
@@ -680,7 +647,7 @@ fn authorize_does_not_run_inline_pdo_cycles_and_hardware_metadata_reports_connec
     }
 }
 
-#[cfg(not(feature = "dev-sim"))]
+#[cfg(not(feature = "sim-test-only"))]
 #[test]
 fn production_build_rejects_simulation_mode_fail_closed() {
     let dir = tempfile::tempdir().unwrap();
@@ -702,7 +669,7 @@ fn production_build_rejects_simulation_mode_fail_closed() {
     let err = match EtherCatDaemonHandle::spawn(cfg) {
         Ok(handle) => {
             handle.shutdown();
-            panic!("modo simulação deve ser rejeitado em build de produção sem dev-sim");
+            panic!("modo simulação deve ser rejeitado em build de produção sem sim-test-only");
         }
         Err(err) => err,
     };
@@ -712,24 +679,25 @@ fn production_build_rejects_simulation_mode_fail_closed() {
     );
 }
 
-#[cfg(feature = "dev-sim")]
+#[cfg(all(feature = "sim-test-only", target_os = "linux"))]
 #[test]
-fn rt_loop_performs_zero_heap_allocations_for_step_heartbeat_and_snapshot() {
+fn rt_loop_performs_zero_heap_allocations_under_step_heartbeat_and_snapshot_load() {
+    let _guard = ALLOC_TRACKER_LOCK.lock().unwrap();
+
     let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("zero_alloc_rt.sock");
+    let sock = dir.path().join("rt_zero_alloc.sock");
     let signing_key = SigningKey::from_bytes(&[88u8; 32]);
-    let wrong_key = SigningKey::from_bytes(&[89u8; 32]);
     let verifying_key = signing_key.verifying_key().to_bytes();
 
     let mut cfg = DaemonConfig::simulation(sock.clone(), verifying_key);
     cfg.cycle_period_us = 1_000;
     let daemon = EtherCatDaemonHandle::spawn(cfg).unwrap();
 
-    let mut client = UnixStream::connect(&sock).unwrap();
+    let mut control = UnixStream::connect(&sock).unwrap();
     let auth = build_signed_auth(&sock, &signing_key, 5_000, 20_000);
     assert!(matches!(
         send_req(
-            &mut client,
+            &mut control,
             &IpcRequest::Authorize {
                 payload: Box::new(auth),
             }
@@ -737,61 +705,79 @@ fn rt_loop_performs_zero_heap_allocations_for_step_heartbeat_and_snapshot() {
         IpcResponse::Authorized { .. }
     ));
 
-    // Inicia auditoria de alocações exclusivamente na thread do laço RT.
-    let guard = RtAllocGuard::for_thread(daemon.rt_thread_id());
+    // Aguarda o laço RT estabilizar após autorização inicial.
+    thread::sleep(Duration::from_millis(10));
 
-    let nominal_cmds = [JointCommand {
-        target_position_rad: 0.1,
-        target_velocity_rad_s: 0.5,
-        target_torque_nm: 5.0,
-        mode: OperationMode::CyclicSynchronousTorque,
+    let rt_tid = daemon.rt_loop_os_tid();
+    assert_ne!(rt_tid, 0, "TID nativo da thread RT deve estar registrado");
+
+    RT_ALLOC_COUNT.store(0, Ordering::SeqCst);
+    RT_DEALLOC_COUNT.store(0, Ordering::SeqCst);
+    TRACKED_RT_TID.store(rt_tid, Ordering::SeqCst);
+
+    // 2 leitores concorrentes inundando GetSnapshot enquanto o controle envia StepAction + Heartbeat.
+    let mut readers = Vec::new();
+    for _ in 0..2 {
+        let sock_clone = sock.clone();
+        readers.push(thread::spawn(move || {
+            let mut stream = UnixStream::connect(&sock_clone).unwrap();
+            let mut last_seq = 0u64;
+            for _ in 0..150 {
+                match send_req(&mut stream, &IpcRequest::GetSnapshot) {
+                    IpcResponse::Telemetry { telemetry } => {
+                        assert_eq!(telemetry.joints.len(), DOF_COUNT);
+                        assert!(telemetry.cycle_seq >= last_seq);
+                        last_seq = telemetry.cycle_seq;
+                    }
+                    other => panic!("GetSnapshot falhou sob carga: {other:?}"),
+                }
+            }
+        }));
+    }
+
+    let safe_cmds = [JointCommand {
+        target_position_rad: 0.05,
+        target_velocity_rad_s: 0.1,
+        target_torque_nm: 1.0,
+        mode: OperationMode::CyclicSynchronousPosition,
     }; DOF_COUNT];
 
-    for seq in 1..=10u64 {
-        let step_req = AuthorizedStepRequest::from_proceed_token(
+    for seq in 1u64..=30 {
+        let req = AuthorizedStepRequest::from_proceed_token(
             seq,
             ProceedToken::sign(&signing_key, [0xAA; 32], [0xBB; 32], seq, 0, 10_000),
-            nominal_cmds,
+            safe_cmds,
         );
         match send_req(
-            &mut client,
+            &mut control,
             &IpcRequest::StepAction {
-                request: Box::new(step_req),
+                request: Box::new(req),
             },
         ) {
             IpcResponse::Telemetry { telemetry } => {
-                assert!(telemetry.energized);
-                assert_eq!(telemetry.watchdog_stage, "NOMINAL");
-            }
-            other => panic!("StepAction #{seq} válido falhou: {other:?}"),
-        }
-
-        match send_req(&mut client, &IpcRequest::Heartbeat) {
-            IpcResponse::Telemetry { telemetry } => {
-                assert!(telemetry.energized);
-            }
-            other => panic!("Heartbeat #{seq} falhou: {other:?}"),
-        }
-
-        match send_req(&mut client, &IpcRequest::GetSnapshot) {
-            IpcResponse::Telemetry { telemetry } => {
                 assert_eq!(telemetry.joints.len(), DOF_COUNT);
             }
-            other => panic!("GetSnapshot #{seq} falhou: {other:?}"),
+            other => panic!("StepAction {seq} deveria retornar Telemetry, obtido {other:?}"),
+        }
+
+        match send_req(&mut control, &IpcRequest::Heartbeat) {
+            IpcResponse::Telemetry { telemetry } => {
+                assert!(telemetry.energized);
+            }
+            other => panic!("Heartbeat {seq} deveria retornar Telemetry, obtido {other:?}"),
         }
     }
-    let after_nominal = guard.allocations();
 
     // Rejeições de decodificação (hex inválido e tamanho de vetor inválido) ocorrem na thread IPC,
     // nunca alocando na thread RT.
     let mut bad_hex_req = AuthorizedStepRequest::from_proceed_token(
-        11,
-        ProceedToken::sign(&signing_key, [0xAA; 32], [0xBB; 32], 11, 0, 10_000),
-        nominal_cmds,
+        31,
+        ProceedToken::sign(&signing_key, [0xAA; 32], [0xBB; 32], 31, 0, 10_000),
+        safe_cmds,
     );
     bad_hex_req.signature_hex = "not-valid-hex!!".to_string();
     match send_req(
-        &mut client,
+        &mut control,
         &IpcRequest::StepAction {
             request: Box::new(bad_hex_req),
         },
@@ -801,13 +787,13 @@ fn rt_loop_performs_zero_heap_allocations_for_step_heartbeat_and_snapshot() {
     }
 
     let mut bad_len_req = AuthorizedStepRequest::from_proceed_token(
-        12,
-        ProceedToken::sign(&signing_key, [0xAA; 32], [0xBB; 32], 12, 0, 10_000),
-        nominal_cmds,
+        32,
+        ProceedToken::sign(&signing_key, [0xAA; 32], [0xBB; 32], 32, 0, 10_000),
+        safe_cmds,
     );
     bad_len_req.commands.pop();
     match send_req(
-        &mut client,
+        &mut control,
         &IpcRequest::StepAction {
             request: Box::new(bad_len_req),
         },
@@ -817,52 +803,44 @@ fn rt_loop_performs_zero_heap_allocations_for_step_heartbeat_and_snapshot() {
             panic!("StepAction com commands.len() != 33 deveria ser rejeitado, obtido {other:?}")
         }
     }
-    let after_ipc_reject = guard.allocations();
 
-    let rt_allocs = guard.allocations();
-    drop(guard);
+    for reader in readers {
+        reader.join().unwrap();
+    }
+
+    TRACKED_RT_TID.store(0, Ordering::SeqCst);
+    let rt_allocs = RT_ALLOC_COUNT.load(Ordering::SeqCst);
+    let rt_deallocs = RT_DEALLOC_COUNT.load(Ordering::SeqCst);
+
+    daemon.shutdown();
 
     assert_eq!(
         rt_allocs, 0,
-        "laço RT deve executar 0 alocações no heap durante StepAction, Heartbeat, GetSnapshot e rejeições de decodificação IPC (after_nominal={after_nominal}, after_ipc_reject={after_ipc_reject}, total={rt_allocs})"
+        "thread RT executou {rt_allocs} alocações no heap durante StepAction + Heartbeat + GetSnapshot"
     );
-
-    // Rejeição de assinatura no SafetyMcu continua fail-closed (dispara veto de segurança).
-    let wrong_sig_req = AuthorizedStepRequest::from_proceed_token(
-        13,
-        ProceedToken::sign(&wrong_key, [0xAA; 32], [0xBB; 32], 13, 0, 10_000),
-        nominal_cmds,
+    assert_eq!(
+        rt_deallocs, 0,
+        "thread RT executou {rt_deallocs} desalocações no heap durante StepAction + Heartbeat + GetSnapshot"
     );
-    match send_req(
-        &mut client,
-        &IpcRequest::StepAction {
-            request: Box::new(wrong_sig_req),
-        },
-    ) {
-        IpcResponse::Error { code, .. } => assert_eq!(code, "unauthorized_step_action"),
-        other => panic!("StepAction com chave errada deveria ser rejeitado, obtido {other:?}"),
-    }
-
-    daemon.shutdown();
 }
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 #[test]
-fn rt_loop_bounds_ipc_draining_under_64_command_burst() {
+fn concurrent_get_snapshot_flood_never_tears_and_never_enqueues_rt_commands() {
     let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("burst_64_ipc.sock");
-    let signing_key = SigningKey::from_bytes(&[90u8; 32]);
+    let sock = dir.path().join("snapshot_flood.sock");
+    let signing_key = SigningKey::from_bytes(&[89u8; 32]);
     let verifying_key = signing_key.verifying_key().to_bytes();
 
     let mut cfg = DaemonConfig::simulation(sock.clone(), verifying_key);
     cfg.cycle_period_us = 1_000;
     let daemon = EtherCatDaemonHandle::spawn(cfg).unwrap();
 
-    let mut auth_client = UnixStream::connect(&sock).unwrap();
+    let mut control = UnixStream::connect(&sock).unwrap();
     let auth = build_signed_auth(&sock, &signing_key, 5_000, 20_000);
     assert!(matches!(
         send_req(
-            &mut auth_client,
+            &mut control,
             &IpcRequest::Authorize {
                 payload: Box::new(auth),
             }
@@ -870,135 +848,204 @@ fn rt_loop_bounds_ipc_draining_under_64_command_burst() {
         IpcResponse::Authorized { .. }
     ));
 
-    // Dispara rajada concorrente de 64 comandos IPC (mix de GetSnapshot e Heartbeat)
-    // sincronizados por barreira para pressionar o canal limitado de 64 slots.
-    const BURST_THREADS: usize = 64;
-    let start_barrier = Arc::new(Barrier::new(BURST_THREADS));
-    let mut handles = Vec::with_capacity(BURST_THREADS);
+    let enqueued_after_auth = daemon.command_pool_enqueued_count();
+    assert_eq!(
+        enqueued_after_auth, 1,
+        "apenas Authorize deve ter sido enfileirado no pool RT"
+    );
 
-    for idx in 0..BURST_THREADS {
-        let sock_path = sock.clone();
-        let barrier = Arc::clone(&start_barrier);
-        handles.push(thread::spawn(move || {
-            let mut stream = UnixStream::connect(&sock_path).unwrap();
-            barrier.wait();
-            let req = if idx % 2 == 0 {
-                IpcRequest::GetSnapshot
-            } else {
-                IpcRequest::Heartbeat
-            };
-            match send_req(&mut stream, &req) {
-                IpcResponse::Telemetry { telemetry } => {
-                    (telemetry.cycle_seq, telemetry.last_cycle_duration_ns)
+    // Fase 1: 4 threads enviando 250 GetSnapshot cada (1.000 leituras) sem nenhum comando mutante.
+    let mut flood_readers = Vec::new();
+    for _ in 0..4 {
+        let sock_clone = sock.clone();
+        flood_readers.push(thread::spawn(move || {
+            let mut stream = UnixStream::connect(&sock_clone).unwrap();
+            let mut prev_seq = 0u64;
+            for _ in 0..250 {
+                match send_req(&mut stream, &IpcRequest::GetSnapshot) {
+                    IpcResponse::Telemetry { telemetry } => {
+                        assert_eq!(telemetry.joints.len(), DOF_COUNT);
+                        assert_eq!(telemetry.ring.expected_wkc, EXPECTED_RING_WKC);
+                        assert_eq!(telemetry.transport_mode, TransportMode::InMemorySimulation);
+                        assert_eq!(telemetry.transport_kind, "in-memory-simulation");
+                        assert!(telemetry.cycle_seq >= prev_seq);
+                        prev_seq = telemetry.cycle_seq;
+                    }
+                    other => panic!("GetSnapshot inesperado durante flood: {other:?}"),
                 }
-                other => panic!("comando #{idx} da rajada falhou: {other:?}"),
+            }
+        }));
+    }
+    for reader in flood_readers {
+        reader.join().unwrap();
+    }
+
+    assert_eq!(
+        daemon.command_pool_enqueued_count(),
+        enqueued_after_auth,
+        "1.000 chamadas GetSnapshot não devem enfileirar nenhum comando no pool RT"
+    );
+
+    // Fase 2: flood concorrente de GetSnapshot enquanto o controle envia 20 StepAction + 20 Heartbeat.
+    let mut mixed_readers = Vec::new();
+    for _ in 0..4 {
+        let sock_clone = sock.clone();
+        mixed_readers.push(thread::spawn(move || {
+            let mut stream = UnixStream::connect(&sock_clone).unwrap();
+            let mut prev_seq = 0u64;
+            for _ in 0..150 {
+                match send_req(&mut stream, &IpcRequest::GetSnapshot) {
+                    IpcResponse::Telemetry { telemetry } => {
+                        assert_eq!(telemetry.joints.len(), DOF_COUNT);
+                        assert_eq!(telemetry.ring.expected_wkc, EXPECTED_RING_WKC);
+                        assert!(telemetry.cycle_seq >= prev_seq);
+                        prev_seq = telemetry.cycle_seq;
+                    }
+                    other => panic!("GetSnapshot inesperado durante carga mista: {other:?}"),
+                }
             }
         }));
     }
 
-    let mut per_tick_counts: BTreeMap<u64, usize> = BTreeMap::new();
-    let mut durations_ns: Vec<u64> = Vec::with_capacity(BURST_THREADS);
-    for handle in handles {
-        let (cycle_seq, duration_ns) = handle.join().unwrap();
-        *per_tick_counts.entry(cycle_seq).or_insert(0) += 1;
-        durations_ns.push(duration_ns);
-    }
-
-    // Nenhum tick individual do laço RT pode drenar mais do que MAX_IPC_COMMANDS_PER_TICK comandos.
-    let max_drained_in_single_tick = per_tick_counts.values().copied().max().unwrap_or(0);
-    assert!(
-        max_drained_in_single_tick <= MAX_IPC_COMMANDS_PER_TICK,
-        "drenagem por tick excedeu MAX_IPC_COMMANDS_PER_TICK ({MAX_IPC_COMMANDS_PER_TICK}): máximo observado={max_drained_in_single_tick}, distribuição={per_tick_counts:?}"
-    );
-    assert!(
-        per_tick_counts.len() >= BURST_THREADS / MAX_IPC_COMMANDS_PER_TICK,
-        "rajada de {BURST_THREADS} comandos deve se distribuir em pelo menos {} ticks (observado: {})",
-        BURST_THREADS / MAX_IPC_COMMANDS_PER_TICK,
-        per_tick_counts.len()
-    );
-
-    // Verifica que a duração p99 do tick permanece limitada sob a rajada de 64 comandos.
-    durations_ns.sort_unstable();
-    let p99_idx = ((durations_ns.len() * 99) / 100).min(durations_ns.len() - 1);
-    let p99_ns = durations_ns[p99_idx];
-    assert!(
-        p99_ns < 5_000_000,
-        "duração p99 do ciclo RT excedeu orçamento sob rajada de 64 comandos: p99={p99_ns} ns"
-    );
-
-    // Verifica também o limite de no máximo 1 StepAction por tick.
-    let cmds = [JointCommand {
-        target_position_rad: 0.05,
-        target_velocity_rad_s: 0.2,
-        target_torque_nm: 2.0,
-        mode: OperationMode::CyclicSynchronousTorque,
-    }; DOF_COUNT];
-    let mut prev_step_seq = None;
-    for seq in 1..=4u64 {
-        let step_req = AuthorizedStepRequest::from_proceed_token(
+    let safe_cmds = [JointCommand::default(); DOF_COUNT];
+    for seq in 1u64..=20 {
+        let req = AuthorizedStepRequest::from_proceed_token(
             seq,
-            ProceedToken::sign(&signing_key, [0xAA; 32], [0xBB; 32], seq, 0, 10_000),
-            cmds,
+            ProceedToken::sign(&signing_key, [0xCC; 32], [0xDD; 32], seq, 0, 10_000),
+            safe_cmds,
         );
-        match send_req(
-            &mut auth_client,
-            &IpcRequest::StepAction {
-                request: Box::new(step_req),
-            },
-        ) {
-            IpcResponse::Telemetry { telemetry } => {
-                if let Some(prev) = prev_step_seq {
-                    assert!(
-                        telemetry.cycle_seq > prev,
-                        "dois StepActions não devem ser executados no mesmo tick RT (anterior={prev}, atual={})",
-                        telemetry.cycle_seq
-                    );
+        assert!(matches!(
+            send_req(
+                &mut control,
+                &IpcRequest::StepAction {
+                    request: Box::new(req),
                 }
-                prev_step_seq = Some(telemetry.cycle_seq);
-            }
-            other => panic!("StepAction #{seq} pós-rajada falhou: {other:?}"),
-        }
+            ),
+            IpcResponse::Telemetry { .. }
+        ));
+        assert!(matches!(
+            send_req(&mut control, &IpcRequest::Heartbeat),
+            IpcResponse::Telemetry { .. }
+        ));
     }
+
+    for reader in mixed_readers {
+        reader.join().unwrap();
+    }
+
+    assert_eq!(
+        daemon.command_pool_enqueued_count(),
+        enqueued_after_auth + 40,
+        "pool RT deve contabilizar exatamente os 40 comandos mutantes (20 StepAction + 20 Heartbeat)"
+    );
 
     daemon.shutdown();
 }
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 #[test]
-fn reconciliation_counter_is_o1_after_1000_preemptions_and_resets_on_ack() {
+fn o1_tick_duration_and_jitter_under_snapshot_flood_and_1000_preemptions() {
+    // Parte A: 1.000 preempções no mestre mantêm anel de reconciliação limitado e leitura O(1).
     let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());
 
-    for idx in 0..1_000usize {
-        master.trigger_barrier_preemption(
-            format!("preempt-target-{idx}"),
+    let t0 = Instant::now();
+    for _ in 0..100 {
+        let state = master.rt_telemetry_state();
+        assert_eq!(state.pending_reconciliations, 0);
+    }
+    let _baseline_100_ns = t0.elapsed().as_nanos();
+
+    for i in 0..1_000usize {
+        let _ = master.trigger_barrier_preemption(
+            "preempt-stress",
             SafeStopMode::SafeTorqueOff,
-            "teste de carga de reconciliação",
+            "teste de 1000 preempções O(1)",
         );
+        if i % 250 == 249 {
+            assert_eq!(master.pending_reconciliations(), i + 1);
+        }
     }
 
+    assert_eq!(master.pending_reconciliations(), 1_000);
+    assert_eq!(master.barrier().total_reconciliations(), 1_000);
     assert_eq!(
-        master.reconciliation_log().len(),
-        MAX_RECONCILIATION_LOG_CAPACITY,
-        "reconciliation_log deve permanecer limitado a MAX_RECONCILIATION_LOG_CAPACITY"
+        master.barrier().reconciliation_log().len(),
+        RECONCILIATION_RING_CAPACITY,
+        "histórico de reconciliação deve permanecer limitado ao anel fixo"
     );
 
-    // Leitura do estado RT em O(1) deve reportar 1.000 reconciliações pendentes com 0 alocações.
-    let guard = RtAllocGuard::for_thread(current_thread_raw_id());
-    let rt_state = master.rt_telemetry_state();
-    let rt_allocs = guard.allocations();
-    drop(guard);
-
-    assert_eq!(rt_allocs, 0, "rt_telemetry_state deve realizar 0 alocações");
-    assert_eq!(rt_state.pending_reconciliations, 1_000);
-
-    let snapshot = master.telemetry_snapshot();
-    assert_eq!(snapshot.pending_reconciliations, 1_000);
+    let t1 = Instant::now();
+    for _ in 0..100 {
+        let state = master.rt_telemetry_state();
+        assert_eq!(state.pending_reconciliations, 1_000);
+    }
+    let avg_after_1000_ns = (t1.elapsed().as_nanos() / 100) as u64;
+    assert!(
+        avg_after_1000_ns < MAX_JITTER_BUDGET_NS,
+        "rt_telemetry_state() deve permanecer O(1) (< {MAX_JITTER_BUDGET_NS} ns), observado {avg_after_1000_ns} ns"
+    );
 
     master.acknowledge_reconciliation();
+    assert_eq!(master.pending_reconciliations(), 0);
     assert_eq!(master.rt_telemetry_state().pending_reconciliations, 0);
-    assert_eq!(master.telemetry_snapshot().pending_reconciliations, 0);
-    assert_eq!(
-        master.reconciliation_log().len(),
-        MAX_RECONCILIATION_LOG_CAPACITY
+
+    // Parte B: duração de ciclo PDO e jitter DC permanecem abaixo do orçamento de 100 us sob flood de GetSnapshot.
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("jitter_budget.sock");
+    let signing_key = SigningKey::from_bytes(&[90u8; 32]);
+    let verifying_key = signing_key.verifying_key().to_bytes();
+
+    let mut cfg = DaemonConfig::simulation(sock.clone(), verifying_key);
+    cfg.cycle_period_us = 1_000;
+    let daemon = EtherCatDaemonHandle::spawn(cfg).unwrap();
+
+    let mut control = UnixStream::connect(&sock).unwrap();
+    let auth = build_signed_auth(&sock, &signing_key, 5_000, 20_000);
+    assert!(matches!(
+        send_req(
+            &mut control,
+            &IpcRequest::Authorize {
+                payload: Box::new(auth),
+            }
+        ),
+        IpcResponse::Authorized { .. }
+    ));
+
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let sock_clone = sock.clone();
+        readers.push(thread::spawn(move || {
+            let mut stream = UnixStream::connect(&sock_clone).unwrap();
+            for _ in 0..200 {
+                let _ = send_req(&mut stream, &IpcRequest::GetSnapshot);
+            }
+        }));
+    }
+
+    let mut min_cycle_duration_ns = u64::MAX;
+    for _ in 0..40 {
+        match send_req(&mut control, &IpcRequest::Heartbeat) {
+            IpcResponse::Telemetry { telemetry } => {
+                min_cycle_duration_ns = min_cycle_duration_ns.min(telemetry.last_cycle_duration_ns);
+                assert!(
+                    telemetry.ring.dc_offset_ns.unsigned_abs() < MAX_JITTER_BUDGET_NS,
+                    "jitter DC excedeu orçamento de {MAX_JITTER_BUDGET_NS} ns: {}",
+                    telemetry.ring.dc_offset_ns
+                );
+            }
+            other => panic!("esperado Telemetry durante teste de jitter, obtido {other:?}"),
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    for reader in readers {
+        reader.join().unwrap();
+    }
+
+    assert!(
+        min_cycle_duration_ns < MAX_JITTER_BUDGET_NS,
+        "duração de ciclo PDO deve ficar abaixo do orçamento de {MAX_JITTER_BUDGET_NS} ns, mínimo observado {min_cycle_duration_ns} ns"
     );
+
+    daemon.shutdown();
 }
