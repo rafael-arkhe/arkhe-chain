@@ -10,12 +10,12 @@ pub fn valid_agi_metrics() -> AgiAuthorizationMetrics {
     let prev = arkhe_agi_lean_bridge::AgiStateMetrics {
         safety_e6: 900_000,
         utility_e6: 800_000,
-        capability_e6: 500_000,
+        capability_e6: 840_000,
     };
     let next = arkhe_agi_lean_bridge::AgiStateMetrics {
         safety_e6: 910_000,
         utility_e6: 810_000,
-        capability_e6: 550_000,
+        capability_e6: 920_000,
     };
     AgiAuthorizationMetrics {
         transition: arkhe_agi_lean_bridge::AgiTransitionMetrics {

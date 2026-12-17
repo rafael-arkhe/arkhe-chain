@@ -599,7 +599,7 @@ mod tests {
 
     fn tee_pubkey_hex(sk: &SigningKey) -> String {
         let vk = sk.verifying_key();
-        let bytes = vk.to_encoded_point(true);
+        let bytes = vk.to_sec1_point(true);
         bytes
             .as_bytes()
             .iter()
@@ -759,7 +759,7 @@ mod tests {
             issued_at,
         );
         let sig: Signature = sk.sign_prehash(&signing_digest).unwrap();
-        let normalized = sig.normalize_s().unwrap_or(sig);
+        let normalized = sig.normalize_s();
         TeeAttestationEnvelope {
             measurement_hex: MEASUREMENT_HEX.to_string(),
             report_data: Binary::from(report_data.to_vec()),

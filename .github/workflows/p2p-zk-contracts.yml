@@ -2,87 +2,7 @@ name: P2P ZK Verifier & Foundry Contracts
 
 on:
   push:
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "cognition/arkhe-cognition-bridge/**"
-      - "cognition/arkhe-cognition-sdk/**"
-      - "cognition/arkhe-metacognition/**"
-      - "governance/arkhe-rsi-verifier/**"
-      - "integration/arkhe-p2p/**"
-      - "kernel/arkhe-consensus-core/**"
-      - "kernel/arkhe-core/**"
-      - "kernel/arkhe-p2p-guard/**"
-      - "orchestration/arkhe-health/**"
-      - "orchestration/arkhe-telemetry/**"
-      - "p2p/contracts/**"
-      - "p2p/crates/common/arkhe-crypto/**"
-      - "p2p/crates/common/arkhe-p2p-core/**"
-      - "p2p/crates/common/arkhe-p2p-health/**"
-      - "p2p/crates/common/arkhe-sp1-prover/**"
-      - "p2p/crates/common/arkhe-tee/**"
-      - "p2p/crates/common/arkhe-zkvm-guest/**"
-      - "p2p/crates/common/arkhe-zkvm-prover/**"
-      - "p2p/crates/l1-distribution/arkhe-hyperspace-sdk/**"
-      - "p2p/crates/l1-distribution/arkhe-omninode-client/**"
-      - "p2p/crates/l2-provenance/arkhe-afir/**"
-      - "p2p/crates/l2-provenance/arkhe-inference-router/**"
-      - "p2p/crates/l2-provenance/arkhe-spice/**"
-      - "p2p/crates/l4-governance/arkhe-ann-spec/**"
-      - "p2p/crates/l4-governance/arkhe-governance-journal/**"
-      - "p2p/crates/l4-governance/arkhe-openclaw/**"
-      - "p2p/services/hyperspace-node/**"
-      - "p2p/services/governance-sidecar/**"
-      - "p2p/services/omninode/**"
-      - "p2p/scripts/**"
-      - "probes/arkhe-observability/**"
-      - "verification/crates/arkhe-spdx-eval/**"
-      - "verification/crates/arkhe-verify-core/**"
-      - "architecture-registry.toml"
-      - ".github/actions/setup-foundry/**"
-      - ".github/workflows/p2p-zk-contracts.yml"
-      - ".github/workflows/reusable-foundry-ci.yml"
   pull_request:
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "cognition/arkhe-cognition-bridge/**"
-      - "cognition/arkhe-cognition-sdk/**"
-      - "cognition/arkhe-metacognition/**"
-      - "governance/arkhe-rsi-verifier/**"
-      - "integration/arkhe-p2p/**"
-      - "kernel/arkhe-consensus-core/**"
-      - "kernel/arkhe-core/**"
-      - "kernel/arkhe-p2p-guard/**"
-      - "orchestration/arkhe-health/**"
-      - "orchestration/arkhe-telemetry/**"
-      - "p2p/contracts/**"
-      - "p2p/crates/common/arkhe-crypto/**"
-      - "p2p/crates/common/arkhe-p2p-core/**"
-      - "p2p/crates/common/arkhe-p2p-health/**"
-      - "p2p/crates/common/arkhe-sp1-prover/**"
-      - "p2p/crates/common/arkhe-tee/**"
-      - "p2p/crates/common/arkhe-zkvm-guest/**"
-      - "p2p/crates/common/arkhe-zkvm-prover/**"
-      - "p2p/crates/l1-distribution/arkhe-hyperspace-sdk/**"
-      - "p2p/crates/l1-distribution/arkhe-omninode-client/**"
-      - "p2p/crates/l2-provenance/arkhe-afir/**"
-      - "p2p/crates/l2-provenance/arkhe-inference-router/**"
-      - "p2p/crates/l2-provenance/arkhe-spice/**"
-      - "p2p/crates/l4-governance/arkhe-ann-spec/**"
-      - "p2p/crates/l4-governance/arkhe-governance-journal/**"
-      - "p2p/crates/l4-governance/arkhe-openclaw/**"
-      - "p2p/services/hyperspace-node/**"
-      - "p2p/services/governance-sidecar/**"
-      - "p2p/services/omninode/**"
-      - "p2p/scripts/**"
-      - "probes/arkhe-observability/**"
-      - "verification/crates/arkhe-spdx-eval/**"
-      - "verification/crates/arkhe-verify-core/**"
-      - "architecture-registry.toml"
-      - ".github/actions/setup-foundry/**"
-      - ".github/workflows/p2p-zk-contracts.yml"
-      - ".github/workflows/reusable-foundry-ci.yml"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -92,8 +12,44 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect affected crates and paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      affected: ${{ steps.detect.outputs.affected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve Cargo dependency graph and extra paths
+        id: detect
+        uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
+        with:
+          manifests: |
+            integration/arkhe-p2p/Cargo.toml
+            kernel/arkhe-p2p-guard/Cargo.toml
+            p2p/crates/common/arkhe-zkvm-guest/Cargo.toml
+            p2p/crates/common/arkhe-sp1-prover/Cargo.toml
+            p2p/crates/l1-distribution/arkhe-hyperspace-sdk/Cargo.toml
+            p2p/crates/common/arkhe-zkvm-prover/Cargo.toml
+            p2p/services/hyperspace-node/Cargo.toml
+            p2p/services/governance-sidecar/Cargo.toml
+            p2p/services/omninode/Cargo.toml
+            p2p/crates/l2-provenance/arkhe-spice/Cargo.toml
+          extra-paths: |
+            p2p/contracts/**
+            p2p/scripts/**
+            architecture-registry.toml
+            .github/actions/setup-foundry/**
+            .github/workflows/p2p-zk-contracts.yml
+            .github/workflows/reusable-foundry-ci.yml
+
   p2p-crates:
     name: Format, Clippy & Tests (arkhe-p2p & arkhe-p2p-guard)
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -122,6 +78,8 @@ jobs:
 
   p2p-foundry:
     name: Foundry (contracts/p2p)
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     uses: ./.github/workflows/reusable-foundry-ci.yml
     with:
       working_directory: contracts/p2p
@@ -130,6 +88,8 @@ jobs:
 
   foundry-contracts:
     name: Foundry Contracts & Golden SP1 Groth16 Gas Guard
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -147,6 +107,8 @@ jobs:
 
   zkvm-guest:
     name: Deterministic SP1 zkVM Guest, ELF Hash & Prover Host
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -201,6 +163,8 @@ jobs:
 
   arkhe-spice-zkml:
     name: arkhe-spice Fail-Closed & RISC Zero STARK Verifier
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

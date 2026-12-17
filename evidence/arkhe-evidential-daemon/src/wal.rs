@@ -4,16 +4,25 @@ use crate::protocol::{EvidentialError, EvidentialWalStore, WalEntry};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// Armazenamento WAL durável em NDJSON com escrita atômica e recuperação fail-closed.
 pub struct FileEvidentialWal {
     path: PathBuf,
     write_lock: Mutex<()>,
+    entry_count: AtomicU64,
+    full_scan_count: AtomicU64,
 }
 
 impl FileEvidentialWal {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, EvidentialError> {
+        let (wal, _entries) = Self::open_and_load(path)?;
+        Ok(wal)
+    }
+
+    /// Abre o WAL evidencial e carrega todas as entradas existentes em uma única varredura.
+    pub fn open_and_load(path: impl AsRef<Path>) -> Result<(Self, Vec<WalEntry>), EvidentialError> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -36,14 +45,23 @@ impl FileEvidentialWal {
             file.sync_all()
                 .map_err(|e| EvidentialError::Wal(format!("falha no sync inicial do WAL: {e}")))?;
         }
-        Ok(Self {
+        let wal = Self {
             path,
             write_lock: Mutex::new(()),
-        })
+            entry_count: AtomicU64::new(0),
+            full_scan_count: AtomicU64::new(0),
+        };
+        let entries = wal.load_entries()?;
+        Ok((wal, entries))
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Retorna quantas varreduras completas do arquivo WAL foram executadas desde a abertura.
+    pub fn full_scan_count(&self) -> u64 {
+        self.full_scan_count.load(Ordering::Acquire)
     }
 }
 
@@ -53,6 +71,7 @@ impl EvidentialWalStore for FileEvidentialWal {
             .write_lock
             .lock()
             .map_err(|_| EvidentialError::Wal("lock do WAL envenenado".into()))?;
+        self.full_scan_count.fetch_add(1, Ordering::AcqRel);
         let file = File::open(&self.path).map_err(|e| {
             EvidentialError::Wal(format!("falha ao abrir WAL {}: {e}", self.path.display()))
         })?;
@@ -73,6 +92,8 @@ impl EvidentialWalStore for FileEvidentialWal {
             })?;
             entries.push(entry);
         }
+        self.entry_count
+            .store(entries.len() as u64, Ordering::Release);
         Ok(entries)
     }
 
@@ -105,10 +126,11 @@ impl EvidentialWalStore for FileEvidentialWal {
             )));
         }
 
+        self.entry_count.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
     fn len(&self) -> Result<u64, EvidentialError> {
-        Ok(self.load_entries()?.len() as u64)
+        Ok(self.entry_count.load(Ordering::Acquire))
     }
 }
