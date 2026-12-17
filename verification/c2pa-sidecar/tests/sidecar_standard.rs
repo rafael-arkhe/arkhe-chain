@@ -2,7 +2,9 @@ use arkhe_verify_core::c2pa::cose::{
     build_ed25519_cert_der, build_p256_cert_der, COSE_ALG_EDDSA, COSE_ALG_ES256, COSE_ALG_ES384,
     COSE_ALG_PS256,
 };
-use arkhe_verify_core::c2pa::jumbf::{build_c2pa_signed_jpeg, build_c2pa_signed_jpeg_with_claim};
+use arkhe_verify_core::c2pa::jumbf::{
+    build_c2pa_signed_jpeg, build_c2pa_signed_jpeg_with_claim, verify_c2pa_asset_offline,
+};
 use arkhe_verify_core::c2pa::signature::{
     signing_payload, verify_with_c2pa_asset, TrustRoot, TrustRoots, PROFILE as CLAIM_PROFILE,
 };
@@ -167,17 +169,16 @@ fn invoke_sidecar(request_json: &str, extra_args: &[&str]) -> (i32, String, Stri
 }
 
 #[test]
-fn c2pa_001_standard_cose_sign1_x509_verifies_offline_and_emits_dsse_receipt() {
+fn c2pa_001_standard_cose_sign1_x509_verifies_offline_with_jumbf_claim_digest() {
     let now = now_unix();
     let pki = generate_test_p256_pki(0x11, now - 3600, now + 86_400);
-    let (signed_jpeg, expected_claim_sha) = sign_c2pa_001_jpeg(&pki);
+    let (signed_jpeg, _) = sign_c2pa_001_jpeg(&pki);
 
     let req = json!({
         "schema": 1,
         "asset_base64": BASE64.encode(&signed_jpeg),
         "mime_type": "image/jpeg",
         "trust_anchors_pem": pki.root_pem,
-        "expected_claim_canonical_sha256": expected_claim_sha,
         "vector_id": "C2PA-001"
     });
     let (code, stdout, stderr) = invoke_sidecar(&req.to_string(), &[]);
@@ -193,21 +194,35 @@ fn c2pa_001_standard_cose_sign1_x509_verifies_offline_and_emits_dsse_receipt() {
     assert_eq!(verdict["authority"], false);
     assert_eq!(verdict["signature_algorithm"], "ES256");
     assert!(verdict["manifest_label"].as_str().is_some());
-
-    // Validate in-toto DSSE receipt binds the asset digest
-    assert_eq!(
-        verdict["dsse_receipt"]["payloadType"],
-        "application/vnd.in-toto+json"
+    assert!(
+        verdict.get("dsse_receipt").is_none(),
+        "CLI não deve emitir dsse_receipt não assinado"
     );
-    let statement_bytes = BASE64
-        .decode(verdict["dsse_receipt"]["payload"].as_str().unwrap())
-        .unwrap();
-    let statement: Value = serde_json::from_slice(&statement_bytes).unwrap();
-    assert_eq!(statement["_type"], "https://in-toto.io/Statement/v1");
-    assert_eq!(statement["subject"][0]["name"], "C2PA-001");
+
+    // Digest deve ser derivado exclusivamente do claim JUMBF verificado
+    let offline = verify_c2pa_asset_offline(&signed_jpeg, "image/jpeg", &pki.root_pem, now)
+        .expect("verificação offline JUMBF deve suceder");
+    let expected_jumbf_digest = offline
+        .claim_canonical_sha256
+        .expect("claim_canonical_sha256 deve estar presente no resultado JUMBF válido");
+    assert_eq!(expected_jumbf_digest.len(), 64);
     assert_eq!(
-        statement["subject"][0]["digest"]["sha256"],
-        verdict["asset_sha256"]
+        verdict["claim_canonical_sha256"].as_str(),
+        Some(expected_jumbf_digest.as_str())
+    );
+
+    // O campo legado expected_claim_canonical_sha256 não é mais aceito pela CLI
+    let echo_req = json!({
+        "schema": 1,
+        "asset_base64": BASE64.encode(&signed_jpeg),
+        "mime_type": "image/jpeg",
+        "trust_anchors_pem": pki.root_pem,
+        "expected_claim_canonical_sha256": "00".repeat(32)
+    });
+    let (echo_code, _echo_stdout, _echo_stderr) = invoke_sidecar(&echo_req.to_string(), &[]);
+    assert_eq!(
+        echo_code, 2,
+        "CLI deve rejeitar o campo desconhecido expected_claim_canonical_sha256"
     );
 }
 
@@ -309,6 +324,11 @@ fn c2pa_rs_golden_interoperability_jpeg_verifies_and_rejects_tampering() {
     assert_eq!(verdict["trust_chain_valid"], true);
     assert_eq!(verdict["signature_algorithm"], "ES256");
     assert_eq!(verdict["authority"], false);
+    assert!(verdict.get("dsse_receipt").is_none());
+    assert_eq!(
+        verdict["claim_canonical_sha256"].as_str().map(str::len),
+        Some(64)
+    );
 
     // Flipping a pixel byte in the golden JPEG must fail hard-binding verification
     let mut tampered = golden_jpeg.to_vec();
