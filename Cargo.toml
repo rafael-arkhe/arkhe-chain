@@ -6,6 +6,7 @@ members = [
   "kernel/arkhe-l10n",
   "kernel/arkhe-gate",
   "kernel/arkhe-safety-core",
+  "kernel/arkhe-safety-protocol",
   "kernel/arkhe-safety-transport",
   "kernel/arkhe-kernel",
   "firmware/arkhe-safety-mcu-stm32h7-hal",
@@ -60,6 +61,7 @@ members = [
   "orchestration/arkhe-safety-daemon",
   "orchestration/arkhe-lease-distributor",
   "orchestration/arkhe-safety-gateway",
+  "orchestration/arkhe-heartbeat-bridge",
   "orchestration/arkhe-health-agent",
 
   # Storage (SQL)
@@ -149,6 +151,7 @@ members = [
 
   # CosmWasm Contracts (Juno)
   "contracts/cosmwasm/arkhe-cw-secp256k1",
+  "contracts/cosmwasm/arkhe-gate-fp-core",
   "contracts/cosmwasm/bn254-groth16-verifier",
   "contracts/cosmwasm/metacognitive-gate",
   "contracts/cosmwasm/proof-scheme-router",

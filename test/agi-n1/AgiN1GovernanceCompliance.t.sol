@@ -83,7 +83,7 @@ contract AgiN1GovernanceComplianceTest is Test {
 
         safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(verifier);
-        safetyPlane.setGuardian(safetySigner, true);
+        safetyPlane.configureWardenTriumvirate(safetySigner, address(0x2002), address(0x2003));
         safetyPlane.setActivePolicy(POLICY_ID, policyVersionNum);
         safetyPlane.setModelAllowed(modelV1Id, true);
         safetyPlane.setModelAllowed(modelV2Id, true);
@@ -91,6 +91,7 @@ contract AgiN1GovernanceComplianceTest is Test {
         safetyPlane.registerConsentScope(CONSENT_SCOPE_ACTIVE, true, uint64(block.timestamp + 1 days), bytes32(0));
         safetyPlane.registerConsentScope(CONSENT_SCOPE_PROHIBITED, true, uint64(block.timestamp + 1 days), bytes32(0));
         safetyPlane.setProhibitedPiiScope(CONSENT_SCOPE_PROHIBITED, true);
+        safetyPlane.setAuthorizedAttendant(attendant, true);
 
         gate = new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, POLICY_ID, POLICY_VERSION, 5000, 8000, 1);
         safetyPlane.setAuthorizedGate(address(gate));
@@ -98,7 +99,6 @@ contract AgiN1GovernanceComplianceTest is Test {
 
         baseAnchor = new WormGraphReceiptAnchor(address(0));
         n1Anchor = new WormGraphN1Anchor(baseAnchor, verifier, safetyPlane, gate);
-        n1Anchor.setAuthorizedAttendant(attendant, true);
         baseAnchor.setActionGate(address(n1Anchor));
         gate.setWormGraphN1Anchor(n1Anchor);
     }
@@ -138,8 +138,12 @@ contract AgiN1GovernanceComplianceTest is Test {
         });
     }
 
-    function _signProposal(AgiN1GateFacade.Proposal memory p) internal view returns (bytes memory) {
-        bytes32 digest = gate.computeSigningDigest(p);
+    function _signProposal(AgiN1GateFacade.Proposal memory p, AgiN1GateFacade.ComplianceContext memory ctx)
+        internal
+        view
+        returns (bytes memory)
+    {
+        bytes32 digest = gate.computeSigningDigest(p, ctx);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
         return abi.encodePacked(r, s, v);
     }
@@ -189,7 +193,7 @@ contract AgiN1GovernanceComplianceTest is Test {
     function test_unified_n1_receipt_binds_consent_pii_decree_and_pinned_model() public {
         AgiN1GateFacade.Proposal memory p = _baseProposal(keccak256("m6-prop-unified-001"));
         AgiN1GateFacade.ComplianceContext memory ctx = _validCompliance();
-        bytes memory sig = _signProposal(p);
+        bytes memory sig = _signProposal(p, ctx);
 
         AgiN1GateFacade.FacadeDecision memory decision = gate.evaluateProposalWithCompliance(p, ctx, sig);
 
@@ -206,7 +210,7 @@ contract AgiN1GovernanceComplianceTest is Test {
         AgiN1GateFacade.Proposal memory p = _baseProposal(keccak256("m6-prop-prohibited-pii"));
         AgiN1GateFacade.ComplianceContext memory ctx = _validCompliance();
         ctx.consentScope = CONSENT_SCOPE_PROHIBITED;
-        bytes memory sig = _signProposal(p);
+        bytes memory sig = _signProposal(p, ctx);
 
         (AgiN1GateFacade.FacadeDecision memory decision, uint64 propSeq, bytes32 parentHash, bytes32 propMmrRoot) =
             gate.evaluateAndAnchorWithCompliance(p, ctx, sig, keccak256("chat-seed-vetoed"));
@@ -241,7 +245,7 @@ contract AgiN1GovernanceComplianceTest is Test {
 
         AgiN1GateFacade.Proposal memory p = _baseProposal(keccak256("m6-prop-revoked-consent"));
         AgiN1GateFacade.ComplianceContext memory ctx = _validCompliance();
-        bytes memory sig = _signProposal(p);
+        bytes memory sig = _signProposal(p, ctx);
 
         (AgiN1GateFacade.FacadeDecision memory decision, uint64 propSeq, bytes32 parentHash, bytes32 propMmrRoot) =
             gate.evaluateAndAnchorWithCompliance(p, ctx, sig, keccak256("chat-seed-revoked"));
@@ -261,11 +265,11 @@ contract AgiN1GovernanceComplianceTest is Test {
     /// 5. PII não sanitizado ou falta de supervisão humana (Decreto 13.135/2026) dispara veto M6.
     function test_unsanitized_pii_or_missing_decree_13135_oversight_vetoes() public {
         AgiN1GateFacade.Proposal memory p = _baseProposal(keccak256("m6-prop-unsanitized"));
-        bytes memory sig = _signProposal(p);
 
         AgiN1GateFacade.ComplianceContext memory unsanitized = _validCompliance();
         unsanitized.piiSanitized = false;
         unsanitized.lgpdAnonymizationOpinion = true; // Nunca dispensa sanitização.
+        bytes memory sig = _signProposal(p, unsanitized);
         AgiN1GateFacade.FacadeDecision memory d1 = gate.evaluateProposalWithCompliance(p, unsanitized, sig);
         assertFalse(d1.approved);
         assertEq(d1.reasonCode, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION);
@@ -274,7 +278,7 @@ contract AgiN1GovernanceComplianceTest is Test {
         AgiN1GateFacade.ComplianceContext memory noOversight = _validCompliance();
         noOversight.decree13135HumanOversight = false;
         AgiN1GateFacade.FacadeDecision memory d2 =
-            gate.evaluateProposalWithCompliance(pNoOversight, noOversight, _signProposal(pNoOversight));
+            gate.evaluateProposalWithCompliance(pNoOversight, noOversight, _signProposal(pNoOversight, noOversight));
         assertFalse(d2.approved);
         assertEq(d2.reasonCode, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION);
     }
@@ -286,7 +290,7 @@ contract AgiN1GovernanceComplianceTest is Test {
 
         AgiN1GateFacade.Proposal memory p = _baseProposal(keccak256("m6-prop-expired-consent"));
         AgiN1GateFacade.ComplianceContext memory ctx = _validCompliance();
-        bytes memory sig = _signProposal(p);
+        bytes memory sig = _signProposal(p, ctx);
 
         AgiN1GateFacade.FacadeDecision memory decision = gate.evaluateProposalWithCompliance(p, ctx, sig);
         assertFalse(decision.approved);
@@ -297,7 +301,7 @@ contract AgiN1GovernanceComplianceTest is Test {
     function test_wormgraph_n1_anchor_and_human_decision_flow() public {
         AgiN1GateFacade.Proposal memory p = _baseProposal(keccak256("m6-prop-anchor-ok"));
         AgiN1GateFacade.ComplianceContext memory ctx = _validCompliance();
-        bytes memory sig = _signProposal(p);
+        bytes memory sig = _signProposal(p, ctx);
 
         (AgiN1GateFacade.FacadeDecision memory decision, uint64 propSeq, bytes32 parentHash, bytes32 propMmrRoot) =
             gate.evaluateAndAnchorWithCompliance(p, ctx, sig, keccak256("chat-seed-ok-001"));
@@ -350,11 +354,10 @@ contract AgiN1GovernanceComplianceTest is Test {
         freshGate.setWormGraphN1Anchor(IWormGraphN1Anchor(address(0)));
 
         AgiN1GateFacade.Proposal memory pUnbound = _baseProposal(keccak256("m6-prop-unbound"));
-        bytes memory sigUnbound = _signProposal(pUnbound);
+        AgiN1GateFacade.ComplianceContext memory ctxUnbound = _validCompliance();
+        bytes memory sigUnbound = _signProposal(pUnbound, ctxUnbound);
         vm.expectRevert(AgiN1GateFacade.WormGraphN1AnchorNotSet.selector);
-        freshGate.evaluateAndAnchorWithCompliance(
-            pUnbound, _validCompliance(), sigUnbound, keccak256("chat-seed-unbound")
-        );
+        freshGate.evaluateAndAnchorWithCompliance(pUnbound, ctxUnbound, sigUnbound, keccak256("chat-seed-unbound"));
 
         // Recibo forjado arbitrário com decisionCode == APPROVED e safetyApproved == true.
         AgiN1GateFacade.SealedReceipt memory forged = AgiN1GateFacade.SealedReceipt({
@@ -435,14 +438,15 @@ contract AgiN1GovernanceComplianceTest is Test {
         AgiN1GateFacade.ComplianceContext memory ctxRejected = _validCompliance();
         ctxRejected.consentScope = CONSENT_SCOPE_PROHIBITED;
         AgiN1GateFacade.FacadeDecision memory dRejected =
-            gate.evaluateProposalWithCompliance(pRejected, ctxRejected, _signProposal(pRejected));
+            gate.evaluateProposalWithCompliance(pRejected, ctxRejected, _signProposal(pRejected, ctxRejected));
         assertFalse(dRejected.approved);
         assertFalse(gate.isReceiptSealed(dRejected.receipt.receiptHash));
 
         // Recibo aprovado pelo gate mas com metadados adulterados em calldata reverte com ReceiptMetadataMismatch.
         AgiN1GateFacade.Proposal memory pValid = _baseProposal(keccak256("m6-prop-tampered-calldata"));
+        AgiN1GateFacade.ComplianceContext memory ctxValid = _validCompliance();
         AgiN1GateFacade.FacadeDecision memory dValid =
-            gate.evaluateProposalWithCompliance(pValid, _validCompliance(), _signProposal(pValid));
+            gate.evaluateProposalWithCompliance(pValid, ctxValid, _signProposal(pValid, ctxValid));
         assertTrue(dValid.approved);
         assertTrue(gate.isReceiptSealed(dValid.receipt.receiptHash));
 
@@ -466,7 +470,7 @@ contract AgiN1GovernanceComplianceTest is Test {
         ctxZero.consentScope = bytes32(0);
         ctxZero.piiExposed = false;
         AgiN1GateFacade.FacadeDecision memory dZeroAnchor =
-            gate.evaluateProposalWithCompliance(pZeroAnchor, ctxZero, _signProposal(pZeroAnchor));
+            gate.evaluateProposalWithCompliance(pZeroAnchor, ctxZero, _signProposal(pZeroAnchor, ctxZero));
         assertTrue(dZeroAnchor.approved);
         assertEq(dZeroAnchor.receipt.consentScope, bytes32(0));
 
@@ -479,8 +483,9 @@ contract AgiN1GovernanceComplianceTest is Test {
 
         // 10.2. Ancoragem bloqueia escopo marcado em prohibitedPiiScopes mesmo registrado como ativo.
         AgiN1GateFacade.Proposal memory pProhibAnchor = _baseProposal(keccak256("m6-prop-prohibited-anchor"));
+        AgiN1GateFacade.ComplianceContext memory ctxProhib = _validCompliance();
         AgiN1GateFacade.FacadeDecision memory dProhibAnchor =
-            gate.evaluateProposalWithCompliance(pProhibAnchor, _validCompliance(), _signProposal(pProhibAnchor));
+            gate.evaluateProposalWithCompliance(pProhibAnchor, ctxProhib, _signProposal(pProhibAnchor, ctxProhib));
         assertTrue(dProhibAnchor.approved);
 
         safetyPlane.setProhibitedPiiScope(CONSENT_SCOPE_ACTIVE, true);
@@ -495,8 +500,9 @@ contract AgiN1GovernanceComplianceTest is Test {
         // 10.3. recordHumanDecision bloqueia consentScope == bytes32(0) quando strictConsentRegistry é ativado posteriormente.
         safetyPlane.setStrictConsentRegistry(false);
         AgiN1GateFacade.Proposal memory pZero = _baseProposal(keccak256("m6-prop-zero-consent-non-strict"));
-        (AgiN1GateFacade.FacadeDecision memory dZero, uint64 seqZero,,) =
-            gate.evaluateAndAnchorWithCompliance(pZero, ctxZero, _signProposal(pZero), keccak256("chat-seed-zero-ok"));
+        (AgiN1GateFacade.FacadeDecision memory dZero, uint64 seqZero,,) = gate.evaluateAndAnchorWithCompliance(
+            pZero, ctxZero, _signProposal(pZero, ctxZero), keccak256("chat-seed-zero-ok")
+        );
         assertTrue(dZero.approved);
         assertEq(seqZero, 1);
 
@@ -513,7 +519,7 @@ contract AgiN1GovernanceComplianceTest is Test {
         AgiN1GateFacade.Proposal memory pActive = _baseProposal(keccak256("m6-prop-later-prohibited"));
         AgiN1GateFacade.ComplianceContext memory ctxActive = _validCompliance();
         (AgiN1GateFacade.FacadeDecision memory dActive, uint64 seqActive,,) = gate.evaluateAndAnchorWithCompliance(
-            pActive, ctxActive, _signProposal(pActive), keccak256("chat-seed-later-prohibited")
+            pActive, ctxActive, _signProposal(pActive, ctxActive), keccak256("chat-seed-later-prohibited")
         );
         assertTrue(dActive.approved);
         assertEq(seqActive, 2);
@@ -539,7 +545,7 @@ contract AgiN1GovernanceComplianceTest is Test {
         // Propositalmente não vinculamos unlinkedBaseAnchor.setActionGate(address(unlinkedN1Anchor)), forçando reversão.
 
         AgiN1GateFacade.Proposal memory pAtomic = _baseProposal(keccak256("m6-prop-atomic-revert"));
-        bytes32 atomicDigest = atomicGate.computeSigningDigest(pAtomic);
+        bytes32 atomicDigest = atomicGate.computeSigningDigest(pAtomic, ctxActive);
         (uint8 vAtomic, bytes32 rAtomic, bytes32 sAtomic) = vm.sign(SIGNER_PK, atomicDigest);
         bytes memory sigAtomic = abi.encodePacked(rAtomic, sAtomic, vAtomic);
         bytes32 signerKey = atomicGate.computeSignerKey(pAtomic.signatureScheme, pAtomic.pubkey);
@@ -553,74 +559,169 @@ contract AgiN1GovernanceComplianceTest is Test {
         assertEq(unlinkedBaseAnchor.mmrRoot(), bytes32(0));
     }
 
-    /// 11. Atendente não registrado na lista de permissão é rejeitado sem bloquear o atendente legítimo.
-    function test_record_human_decision_rejects_unregistered_attendant() public {
-        AgiN1GateFacade.Proposal memory p = _baseProposal(keccak256("m6-prop-unregistered-attendant"));
-        AgiN1GateFacade.ComplianceContext memory ctx = _validCompliance();
-        bytes memory sig = _signProposal(p);
+    /// 11. Qualquer mutação em qualquer um dos 7 campos de ComplianceContext após a assinatura falha em G1
+    ///     com REJECTED_INVALID_SIGNATURE e não consome lastNonce.
+    function test_g1_compliance_context_mutation_rejects_signature() public {
+        AgiN1GateFacade.Proposal memory p = _baseProposal(keccak256("m6-prop-compliance-mutation"));
+        AgiN1GateFacade.ComplianceContext memory baseCtx = _validCompliance();
+        bytes memory sig = _signProposal(p, baseCtx);
+        bytes32 signerKey = gate.computeSignerKey(p.signatureScheme, p.pubkey);
+        uint256 nonceBefore = gate.lastNonce(signerKey);
 
-        (AgiN1GateFacade.FacadeDecision memory decision, uint64 propSeq,, bytes32 propMmrRoot) =
-            gate.evaluateAndAnchorWithCompliance(p, ctx, sig, keccak256("chat-seed-unregistered-attendant"));
-        assertTrue(decision.approved);
-        assertEq(propSeq, 1);
+        // 1. Mutar consentScope
+        AgiN1GateFacade.ComplianceContext memory mConsent = _validCompliance();
+        mConsent.consentScope = keccak256("consent-adulterado");
+        AgiN1GateFacade.FacadeDecision memory d1 = gate.evaluateProposalWithCompliance(p, mConsent, sig);
+        assertFalse(d1.approved);
+        assertEq(d1.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
 
-        // EOA não privilegiada assina o digest canônico com sua própria chave e tenta forjar a decisão humana.
-        uint256 attackerPk = 0xBAD002;
-        address attacker = vm.addr(attackerPk);
-        assertFalse(n1Anchor.authorizedAttendants(attacker));
+        // 2. Mutar piiCommitment
+        AgiN1GateFacade.ComplianceContext memory mPiiCommit = _validCompliance();
+        mPiiCommit.piiCommitment = keccak256("pii-commitment-adulterado");
+        AgiN1GateFacade.FacadeDecision memory d2 = gate.evaluateProposalWithCompliance(p, mPiiCommit, sig);
+        assertFalse(d2.approved);
+        assertEq(d2.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
 
-        bytes32 forgedFinalAction = keccak256("forged-action-by-unprivileged-eoa");
-        bytes32 attackerDigest = n1Anchor.computeHumanDecisionDigest(
-            decision.receipt.receiptHash, attacker, HUMAN_DECISION_APPROVED, forgedFinalAction, 10_000
-        );
-        (uint8 vAtt, bytes32 rAtt, bytes32 sAtt) = vm.sign(attackerPk, attackerDigest);
-        bytes memory attackerSig = abi.encodePacked(rAtt, sAtt, vAtt);
+        // 3. Mutar regulatoryTrailHash
+        AgiN1GateFacade.ComplianceContext memory mTrail = _validCompliance();
+        mTrail.regulatoryTrailHash = keccak256("trilha-adulterada");
+        AgiN1GateFacade.FacadeDecision memory d3 = gate.evaluateProposalWithCompliance(p, mTrail, sig);
+        assertFalse(d3.approved);
+        assertEq(d3.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
 
-        vm.prank(attacker);
-        vm.expectRevert(abi.encodeWithSelector(WormGraphN1Anchor.UnauthorizedAttendant.selector, attacker));
-        n1Anchor.recordHumanDecision(
-            decision.receipt.receiptHash, attacker, HUMAN_DECISION_APPROVED, forgedFinalAction, 10_000, attackerSig
-        );
+        // 4. Mutar piiExposed
+        AgiN1GateFacade.ComplianceContext memory mExposed = _validCompliance();
+        mExposed.piiExposed = !baseCtx.piiExposed;
+        AgiN1GateFacade.FacadeDecision memory d4 = gate.evaluateProposalWithCompliance(p, mExposed, sig);
+        assertFalse(d4.approved);
+        assertEq(d4.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
 
-        // Estado permanece intacto e a proposta não foi bloqueada.
-        assertFalse(n1Anchor.hasHumanDecision(decision.receipt.receiptHash));
-        assertEq(baseAnchor.sequence(), 1);
-        assertEq(baseAnchor.mmrRoot(), propMmrRoot);
+        // 5. Mutar piiSanitized
+        AgiN1GateFacade.ComplianceContext memory mSanitized = _validCompliance();
+        mSanitized.piiSanitized = !baseCtx.piiSanitized;
+        AgiN1GateFacade.FacadeDecision memory d5 = gate.evaluateProposalWithCompliance(p, mSanitized, sig);
+        assertFalse(d5.approved);
+        assertEq(d5.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
 
-        // Atendente legítimo autorizado continua podendo registrar a decisão humana normalmente.
-        bytes memory humanSig =
-            _signHumanDecision(decision.receipt.receiptHash, HUMAN_DECISION_APPROVED, FINAL_ACTION_HASH, 48_000);
-        HumanDecisionRecord memory hd = n1Anchor.recordHumanDecision(
-            decision.receipt.receiptHash, attendant, HUMAN_DECISION_APPROVED, FINAL_ACTION_HASH, 48_000, humanSig
-        );
+        // 6. Mutar decree13135HumanOversight
+        AgiN1GateFacade.ComplianceContext memory mOversight = _validCompliance();
+        mOversight.decree13135HumanOversight = !baseCtx.decree13135HumanOversight;
+        AgiN1GateFacade.FacadeDecision memory d6 = gate.evaluateProposalWithCompliance(p, mOversight, sig);
+        assertFalse(d6.approved);
+        assertEq(d6.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
 
-        assertTrue(n1Anchor.hasHumanDecision(decision.receipt.receiptHash));
-        assertEq(hd.attendant, attendant);
-        assertEq(hd.final_action_hash, FINAL_ACTION_HASH);
-        assertEq(hd.sequence, 2);
-        assertTrue(hd.mmr_root != propMmrRoot);
+        // 7. Mutar lgpdAnonymizationOpinion
+        AgiN1GateFacade.ComplianceContext memory mOpinion = _validCompliance();
+        mOpinion.lgpdAnonymizationOpinion = !baseCtx.lgpdAnonymizationOpinion;
+        AgiN1GateFacade.FacadeDecision memory d7 = gate.evaluateProposalWithCompliance(p, mOpinion, sig);
+        assertFalse(d7.approved);
+        assertEq(d7.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
+
+        // Nenhuma mutação consumiu lastNonce; a combinação original assinada ainda aprova.
+        assertEq(gate.lastNonce(signerKey), nonceBefore);
+        AgiN1GateFacade.FacadeDecision memory dOk = gate.evaluateProposalWithCompliance(p, baseCtx, sig);
+        assertTrue(dOk.approved);
+        assertEq(dOk.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(signerKey), p.nonce);
     }
 
-    /// 12. Apenas admin gerencia `authorizedAttendants`, rejeitando endereço zero e aplicando revogação imediata.
+    /// 12. Atendente não autorizado ou revogado no SafetyPlane é bloqueado fail-closed em WormGraphN1Anchor
+    ///     com UnauthorizedAttendant(attendant) em todas as âncoras conectadas ao mesmo SafetyPlane.
+    function test_revoked_safetyplane_attendant_blocked_in_wormgraph_anchor() public {
+        AgiN1GateFacade.Proposal memory p1 = _baseProposal(keccak256("m6-prop-attendant-acl-1"));
+        AgiN1GateFacade.ComplianceContext memory ctx = _validCompliance();
+        (AgiN1GateFacade.FacadeDecision memory d1,,,) = gate.evaluateAndAnchorWithCompliance(
+            p1, ctx, _signProposal(p1, ctx), keccak256("chat-seed-attendant-acl-1")
+        );
+        assertTrue(d1.approved);
+
+        // A. Atendente nunca autorizado no SafetyPlane reverte com UnauthorizedAttendant mesmo com assinatura válida.
+        uint256 roguePk = 0xBAD555;
+        address rogueAttendant = vm.addr(roguePk);
+        assertFalse(safetyPlane.isAuthorizedAttendant(rogueAttendant));
+        bytes32 rogueDigest = n1Anchor.computeHumanDecisionDigest(
+            d1.receipt.receiptHash, rogueAttendant, HUMAN_DECISION_APPROVED, FINAL_ACTION_HASH, 10_000
+        );
+        (uint8 rv, bytes32 rr, bytes32 rs) = vm.sign(roguePk, rogueDigest);
+        vm.expectRevert(abi.encodeWithSelector(WormGraphN1Anchor.UnauthorizedAttendant.selector, rogueAttendant));
+        n1Anchor.recordHumanDecision(
+            d1.receipt.receiptHash,
+            rogueAttendant,
+            HUMAN_DECISION_APPROVED,
+            FINAL_ACTION_HASH,
+            10_000,
+            abi.encodePacked(rr, rs, rv)
+        );
+        assertFalse(n1Anchor.hasHumanDecision(d1.receipt.receiptHash));
+
+        // B. Segunda instância de WormGraphN1Anchor conectada ao mesmo SafetyPlane também ancora uma proposta.
+        WormGraphReceiptAnchor secondBaseAnchor = new WormGraphReceiptAnchor(address(0));
+        AgiN1GateFacade secondGate =
+            new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, POLICY_ID, POLICY_VERSION, 5000, 8000, 1);
+        secondGate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
+        WormGraphN1Anchor secondN1Anchor = new WormGraphN1Anchor(secondBaseAnchor, verifier, safetyPlane, secondGate);
+        secondBaseAnchor.setActionGate(address(secondN1Anchor));
+        secondGate.setWormGraphN1Anchor(secondN1Anchor);
+
+        AgiN1GateFacade.Proposal memory p2 = _baseProposal(keccak256("m6-prop-attendant-acl-2"));
+        bytes32 d2Digest = secondGate.computeSigningDigest(p2, ctx);
+        (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(SIGNER_PK, d2Digest);
+        (AgiN1GateFacade.FacadeDecision memory d2,,,) = secondGate.evaluateAndAnchorWithCompliance(
+            p2, ctx, abi.encodePacked(r2, s2, v2), keccak256("chat-seed-attendant-acl-2")
+        );
+        assertTrue(d2.approved);
+
+        // C. Guardião revoga o atendente no SafetyPlane -> bloqueio imediato nas duas âncoras.
+        assertTrue(safetyPlane.isAuthorizedAttendant(attendant));
+        vm.prank(safetySigner);
+        safetyPlane.revokeAuthorizedAttendant(attendant);
+        assertFalse(safetyPlane.isAuthorizedAttendant(attendant));
+
+        bytes memory sigAnchor1 =
+            _signHumanDecision(d1.receipt.receiptHash, HUMAN_DECISION_APPROVED, FINAL_ACTION_HASH, 11_000);
+        vm.expectRevert(abi.encodeWithSelector(WormGraphN1Anchor.UnauthorizedAttendant.selector, attendant));
+        n1Anchor.recordHumanDecision(
+            d1.receipt.receiptHash, attendant, HUMAN_DECISION_APPROVED, FINAL_ACTION_HASH, 11_000, sigAnchor1
+        );
+        assertFalse(n1Anchor.hasHumanDecision(d1.receipt.receiptHash));
+
+        bytes32 digestAnchor2 = secondN1Anchor.computeHumanDecisionDigest(
+            d2.receipt.receiptHash, attendant, HUMAN_DECISION_APPROVED, FINAL_ACTION_HASH, 12_000
+        );
+        (uint8 av2, bytes32 ar2, bytes32 as2) = vm.sign(ATTENDANT_PK, digestAnchor2);
+        vm.expectRevert(abi.encodeWithSelector(WormGraphN1Anchor.UnauthorizedAttendant.selector, attendant));
+        secondN1Anchor.recordHumanDecision(
+            d2.receipt.receiptHash,
+            attendant,
+            HUMAN_DECISION_APPROVED,
+            FINAL_ACTION_HASH,
+            12_000,
+            abi.encodePacked(ar2, as2, av2)
+        );
+        assertFalse(secondN1Anchor.hasHumanDecision(d2.receipt.receiptHash));
+    }
+
+    /// 13. Apenas admin gerencia `authorizedAttendants` no SafetyPlane, rejeitando endereço zero,
+    ///     preservando decisões já ancoradas e aplicando revogação imediata.
     function test_set_authorized_attendant_admin_controls_and_revocation() public {
         address nonAdmin = address(0xBAD003);
         address candidate = address(0xCAFE01);
 
         // Chamador não-admin é rejeitado com Unauthorized().
         vm.prank(nonAdmin);
-        vm.expectRevert(WormGraphN1Anchor.Unauthorized.selector);
-        n1Anchor.setAuthorizedAttendant(candidate, true);
-        assertFalse(n1Anchor.authorizedAttendants(candidate));
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.setAuthorizedAttendant(candidate, true);
+        assertFalse(safetyPlane.isAuthorizedAttendant(candidate));
 
         // Endereço zero é rejeitado com ZeroAddress().
-        vm.expectRevert(WormGraphN1Anchor.ZeroAddress.selector);
-        n1Anchor.setAuthorizedAttendant(address(0), true);
+        vm.expectRevert(SafetyPlane.ZeroAddress.selector);
+        safetyPlane.setAuthorizedAttendant(address(0), true);
 
         // Ancora primeira proposta e registra decisão enquanto o atendente está autorizado.
         AgiN1GateFacade.Proposal memory p1 = _baseProposal(keccak256("m6-prop-before-revoke"));
-        (AgiN1GateFacade.FacadeDecision memory d1,,,) = gate.evaluateAndAnchorWithCompliance(
-            p1, _validCompliance(), _signProposal(p1), keccak256("chat-seed-before-revoke")
-        );
+        AgiN1GateFacade.ComplianceContext memory ctx = _validCompliance();
+        (AgiN1GateFacade.FacadeDecision memory d1,,,) =
+            gate.evaluateAndAnchorWithCompliance(p1, ctx, _signProposal(p1, ctx), keccak256("chat-seed-before-revoke"));
         bytes memory sig1 =
             _signHumanDecision(d1.receipt.receiptHash, HUMAN_DECISION_APPROVED, FINAL_ACTION_HASH, 30_000);
         HumanDecisionRecord memory hd1 = n1Anchor.recordHumanDecision(
@@ -628,11 +729,11 @@ contract AgiN1GovernanceComplianceTest is Test {
         );
         assertTrue(n1Anchor.hasHumanDecision(d1.receipt.receiptHash));
 
-        // Revogação pelo admin emite AuthorizedAttendantUpdated e atualiza o mapeamento.
-        vm.expectEmit(true, false, false, true, address(n1Anchor));
-        emit WormGraphN1Anchor.AuthorizedAttendantUpdated(attendant, false);
-        n1Anchor.setAuthorizedAttendant(attendant, false);
-        assertFalse(n1Anchor.authorizedAttendants(attendant));
+        // Revogação pelo admin emite AuthorizedAttendantUpdated e atualiza o mapeamento central.
+        vm.expectEmit(true, false, false, true, address(safetyPlane));
+        emit SafetyPlane.AuthorizedAttendantUpdated(attendant, false);
+        safetyPlane.setAuthorizedAttendant(attendant, false);
+        assertFalse(safetyPlane.isAuthorizedAttendant(attendant));
 
         // Decisão já ancorada permanece preservada após a revogação.
         assertTrue(n1Anchor.hasHumanDecision(d1.receipt.receiptHash));
@@ -640,9 +741,8 @@ contract AgiN1GovernanceComplianceTest is Test {
 
         // Novas chamadas do atendente revogado são bloqueadas imediatamente com UnauthorizedAttendant.
         AgiN1GateFacade.Proposal memory p2 = _baseProposal(keccak256("m6-prop-after-revoke"));
-        (AgiN1GateFacade.FacadeDecision memory d2,,,) = gate.evaluateAndAnchorWithCompliance(
-            p2, _validCompliance(), _signProposal(p2), keccak256("chat-seed-after-revoke")
-        );
+        (AgiN1GateFacade.FacadeDecision memory d2,,,) =
+            gate.evaluateAndAnchorWithCompliance(p2, ctx, _signProposal(p2, ctx), keccak256("chat-seed-after-revoke"));
         bytes memory sig2 =
             _signHumanDecision(d2.receipt.receiptHash, HUMAN_DECISION_APPROVED, FINAL_ACTION_HASH, 35_000);
         vm.expectRevert(abi.encodeWithSelector(WormGraphN1Anchor.UnauthorizedAttendant.selector, attendant));

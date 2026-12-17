@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -330,23 +331,18 @@ class ArchitectureBoundariesTests(unittest.TestCase):
 
     def test_architecture_registry_rejects_os_mirror_and_agpl_domain_crates(self):
         registry_path = ROOT / "architecture-registry.toml"
+        registry = tomllib.loads(registry_path.read_text(encoding="utf-8"))
+        canonical_crates = [
+            (entry["canonical_path"], name)
+            for section in ("reserved_crates", "domain_crates")
+            for name, entry in registry.get(section, {}).items()
+            if entry.get("owner_repo") == "rafael-arkhe/arkhe-chain"
+        ]
+        self.assertTrue(canonical_crates)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # Create minimal canonical reserved crates for arkhe-chain
-            for rel, name in [
-                ("kernel/arkhe-core", "arkhe-core"),
-                ("kernel/arkhe-kernel", "arkhe-kernel"),
-                ("governance/arkhe-governance", "arkhe-governance"),
-                ("verification/crates/arkhe-verify-core", "arkhe-verify-core"),
-                ("evidence/arkhe-wormgraph", "arkhe-wormgraph"),
-                ("orchestration/arkhe-runtime", "arkhe-runtime"),
-                ("p2p/crates/l4-governance/arkhe-openclaw", "arkhe-openclaw"),
-                ("p2p/crates/l4-governance/arkhe-ann-spec", "arkhe-ann-spec"),
-                ("p2p/crates/l4-governance/arkhe-ann-py", "arkhe-ann-py"),
-                ("p2p/crates/common/arkhe-p2p-core", "arkhe-p2p-core"),
-                ("kernel/arkhe-l10n", "arkhe-l10n"),
-                ("probes/arkhe-observability", "arkhe-observability"),
-            ]:
+            # Create minimal canonical reserved crates for arkhe-chain from architecture-registry.toml
+            for rel, name in canonical_crates:
                 crate_dir = root / rel
                 crate_dir.mkdir(parents=True, exist_ok=True)
                 (crate_dir / "Cargo.toml").write_text(
