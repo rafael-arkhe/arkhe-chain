@@ -4,25 +4,23 @@ import { readFileSync } from 'node:fs';
 import { credentialFor, loadFixture, privateKeyPath } from './helpers.mjs';
 
 function parseRgb(color) {
-  const match = /rgba?\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)/.exec(color);
+  const match = /rgba?\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)/.exec(String(color));
   if (!match) throw new Error(`Unsupported color format: ${color}`);
   return [Number(match[1]), Number(match[2]), Number(match[3])];
 }
 
 function relativeLuminance([r, g, b]) {
-  const toLinear = (c) => {
-    const s = c / 255;
+  const channel = (v) => {
+    const s = v / 255;
     return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
   };
-  return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+  return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b);
 }
 
 function contrastRatio(c1, c2) {
   const l1 = relativeLuminance(parseRgb(c1));
   const l2 = relativeLuminance(parseRgb(c2));
-  const lighter = Math.max(l1, l2);
-  const darker = Math.min(l1, l2);
-  return (lighter + 0.05) / (darker + 0.05);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
 }
 
 async function apiJson(origin, path, cookie, body) {
@@ -97,23 +95,32 @@ test.describe('GovTech Offline Web Crypto verifier', () => {
     await page.goto('/govtech/offline.html');
     await expect(page.locator('h1')).toContainText(/Verifique a evidência/i);
 
-    // SC 1.4.11: Input borders must achieve >= 3:1 contrast against input and main backgrounds
-    const offlineColors = await page.evaluate(() => {
+    // WCAG 2.2 SC 1.4.11: offline.html input borders must achieve >= 3:1 non-text contrast
+    const offlineContrast = await page.evaluate(() => {
       const mainBg = getComputedStyle(document.querySelector('main')).backgroundColor;
-      const fileStyle = getComputedStyle(document.querySelector('#file'));
-      const checkpointStyle = getComputedStyle(document.querySelector('#checkpoint'));
-      return {
-        mainBg,
-        fileBorder: fileStyle.borderTopColor,
-        fileBg: fileStyle.backgroundColor,
-        checkpointBorder: checkpointStyle.borderTopColor,
-        checkpointBg: checkpointStyle.backgroundColor,
-      };
+      return ['#file', '#checkpoint'].map((selector) => {
+        const el = document.querySelector(selector);
+        const cs = getComputedStyle(el);
+        return {
+          selector,
+          borderColor: cs.borderTopColor,
+          inputBg: cs.backgroundColor,
+          mainBg,
+        };
+      });
     });
-    expect(contrastRatio(offlineColors.fileBorder, offlineColors.fileBg)).toBeGreaterThanOrEqual(3);
-    expect(contrastRatio(offlineColors.fileBorder, offlineColors.mainBg)).toBeGreaterThanOrEqual(3);
-    expect(contrastRatio(offlineColors.checkpointBorder, offlineColors.checkpointBg)).toBeGreaterThanOrEqual(3);
-    expect(contrastRatio(offlineColors.checkpointBorder, offlineColors.mainBg)).toBeGreaterThanOrEqual(3);
+    for (const item of offlineContrast) {
+      const onInput = contrastRatio(item.borderColor, item.inputBg);
+      const onMain = contrastRatio(item.borderColor, item.mainBg);
+      expect(
+        onInput,
+        `${item.selector} border ${item.borderColor} on input bg ${item.inputBg} measured ${onInput.toFixed(2)}:1`,
+      ).toBeGreaterThanOrEqual(3.0);
+      expect(
+        onMain,
+        `${item.selector} border ${item.borderColor} on main bg ${item.mainBg} measured ${onMain.toFixed(2)}:1`,
+      ).toBeGreaterThanOrEqual(3.0);
+    }
 
     await page.locator('#file').setInputFiles({
       name: 'govtech-bundle.json',
