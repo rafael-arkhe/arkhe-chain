@@ -631,4 +631,96 @@ contract MetacognitiveGateTest {
         assert(dOk.recomputedDeltaNorm == 5_000_000);
         assert(prodRegistry.activeModelId() == MODEL_V1_ID);
     }
+
+    /// 8. Construtor reverte com InvalidGatePolicy() quando limiares MG-6 são inválidos.
+    function test_reverts_on_invalid_policy_thresholds() public {
+        string[] memory scopes = new string[](1);
+        scopes[0] = "lifelong_projector.encoder";
+        bytes[] memory signers = new bytes[](1);
+        signers[0] = TRAINER_PUBKEY;
+
+        // 1. maxDeltaNorm == 0
+        MetacognitiveGate.GatePolicy memory zeroDelta = MetacognitiveGate.GatePolicy({
+            maxDeltaNorm: 0,
+            maxBudgetRatio: 800_000,
+            maxForgettingTolerance: 150_000,
+            maxCumulativeDeltaNorm: 10_000_000,
+            deltaTolerance: 1
+        });
+        vm.expectRevert(MetacognitiveGate.InvalidGatePolicy.selector);
+        new MetacognitiveGate(
+            ed25519Verifier,
+            l2Verifier,
+            registry,
+            zeroDelta,
+            scopes,
+            signers,
+            initialModelHash,
+            DAODAO_ADDR,
+            AGENTS_DAO_ADDR
+        );
+
+        // 2. maxCumulativeDeltaNorm < maxDeltaNorm
+        MetacognitiveGate.GatePolicy memory cumulativeBelowDelta = MetacognitiveGate.GatePolicy({
+            maxDeltaNorm: 5_000_000,
+            maxBudgetRatio: 800_000,
+            maxForgettingTolerance: 150_000,
+            maxCumulativeDeltaNorm: 4_999_999,
+            deltaTolerance: 1
+        });
+        vm.expectRevert(MetacognitiveGate.InvalidGatePolicy.selector);
+        new MetacognitiveGate(
+            ed25519Verifier,
+            l2Verifier,
+            registry,
+            cumulativeBelowDelta,
+            scopes,
+            signers,
+            initialModelHash,
+            DAODAO_ADDR,
+            AGENTS_DAO_ADDR
+        );
+
+        // 3. maxBudgetRatio > FIXED_POINT_SCALE
+        MetacognitiveGate.GatePolicy memory budgetOverScale = MetacognitiveGate.GatePolicy({
+            maxDeltaNorm: 5_000_000,
+            maxBudgetRatio: 1_000_001,
+            maxForgettingTolerance: 150_000,
+            maxCumulativeDeltaNorm: 10_000_000,
+            deltaTolerance: 1
+        });
+        vm.expectRevert(MetacognitiveGate.InvalidGatePolicy.selector);
+        new MetacognitiveGate(
+            ed25519Verifier,
+            l2Verifier,
+            registry,
+            budgetOverScale,
+            scopes,
+            signers,
+            initialModelHash,
+            DAODAO_ADDR,
+            AGENTS_DAO_ADDR
+        );
+
+        // 4. maxForgettingTolerance > FIXED_POINT_SCALE
+        MetacognitiveGate.GatePolicy memory forgettingOverScale = MetacognitiveGate.GatePolicy({
+            maxDeltaNorm: 5_000_000,
+            maxBudgetRatio: 800_000,
+            maxForgettingTolerance: 1_000_001,
+            maxCumulativeDeltaNorm: 10_000_000,
+            deltaTolerance: 1
+        });
+        vm.expectRevert(MetacognitiveGate.InvalidGatePolicy.selector);
+        new MetacognitiveGate(
+            ed25519Verifier,
+            l2Verifier,
+            registry,
+            forgettingOverScale,
+            scopes,
+            signers,
+            initialModelHash,
+            DAODAO_ADDR,
+            AGENTS_DAO_ADDR
+        );
+    }
 }

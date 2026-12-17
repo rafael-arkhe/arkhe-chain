@@ -4,7 +4,7 @@ use cosmwasm_std::{
     to_json_binary, Binary, Deps, DepsMut, Env, Event, MessageInfo, Response, StdResult,
 };
 use cw2::set_contract_version;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 
 use crate::error::ContractError;
 use crate::msg::{
@@ -84,6 +84,42 @@ pub fn compute_l2_norm_fp(weights_before: &[i64], weights_after: &[i64]) -> Opti
         sum_sq = sum_sq.checked_add(sq)?;
     }
     u64::try_from(isqrt_u128(sum_sq)).ok()
+}
+
+const WEIGHTS_HASH_DOMAIN: &[u8] = b"arkhe:fp-weights:v1";
+
+/// Calcula o compromisso criptográfico canônico de 32 bytes (SHA-512 truncado) de um vetor
+/// de pesos quantizados em ponto fixo (`i64`), em paridade com `CompactHash32` do Stylus (MG-1/MG-4).
+pub fn compute_weights_hash_fp(weights: &[i64]) -> Option<[u8; 32]> {
+    if weights.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha512::new();
+    hasher.update(WEIGHTS_HASH_DOMAIN);
+    hasher.update((weights.len() as u64).to_be_bytes());
+    for &w in weights {
+        hasher.update(w.to_be_bytes());
+    }
+    let full = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&full[..32]);
+    Some(out)
+}
+
+fn normalize_hash_hex(hash: &str) -> Option<String> {
+    let trimmed = hash.trim();
+    let stripped = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if stripped.len() != 64 || !stripped.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(stripped.to_ascii_lowercase())
+}
+
+fn canonical_hash_key(hash: &str) -> String {
+    normalize_hash_hex(hash).unwrap_or_else(|| hash.trim().to_string())
 }
 
 fn compute_policy_hash(policy: &GatePolicyMsg) -> String {
@@ -293,6 +329,28 @@ pub fn instantiate(
             "plasticity.adapter".to_string(),
         ],
     });
+    if policy.max_delta_norm == 0 {
+        return Err(ContractError::InvalidPolicy {
+            reason: "max_delta_norm deve ser maior que zero (MG-6)".to_string(),
+        });
+    }
+    if policy.max_cumulative_delta_norm < policy.max_delta_norm {
+        return Err(ContractError::InvalidPolicy {
+            reason: "max_cumulative_delta_norm deve ser maior ou igual a max_delta_norm (MG-6)"
+                .to_string(),
+        });
+    }
+    if policy.max_budget_ratio > FIXED_POINT_SCALE {
+        return Err(ContractError::InvalidPolicy {
+            reason: "max_budget_ratio não pode exceder FIXED_POINT_SCALE (MG-6)".to_string(),
+        });
+    }
+    if policy.max_forgetting_tolerance > FIXED_POINT_SCALE {
+        return Err(ContractError::InvalidPolicy {
+            reason: "max_forgetting_tolerance não pode exceder FIXED_POINT_SCALE (MG-6)"
+                .to_string(),
+        });
+    }
     if policy.allowed_scopes.is_empty() {
         return Err(ContractError::EmptyAllowedScopes {});
     }
@@ -394,7 +452,9 @@ pub fn execute(
             expires_at,
             false,
         ),
-        ExecuteMsg::RevokeMandate { proposal_id } => execute_revoke_mandate(deps, info, proposal_id),
+        ExecuteMsg::RevokeMandate { proposal_id } => {
+            execute_revoke_mandate(deps, info, proposal_id)
+        }
         ExecuteMsg::EvaluateAndPromote { proposal } => {
             execute_evaluate_and_promote(deps, env, proposal)
         }
@@ -575,18 +635,17 @@ fn finalize_gate_decision(
         state.active_model_hash = proposal.model_hash_after.clone();
         state.bridge_nonce = state.bridge_nonce.saturating_add(1);
 
+        let before_key = canonical_hash_key(&proposal.model_hash_before);
+        let after_key = canonical_hash_key(&proposal.model_hash_after);
         CONSUMED_PROPOSALS.save(deps.storage, proposal.proposal_id.as_str(), &true)?;
         REGISTERED_MODELS.save(deps.storage, proposal.new_model_id.as_str(), &true)?;
         APPROVED_TRANSITIONS.save(
             deps.storage,
-            (
-                proposal.model_hash_before.as_str(),
-                proposal.model_hash_after.as_str(),
-            ),
+            (before_key.as_str(), after_key.as_str()),
             &true,
         )?;
-        if proposal.model_hash_before != proposal.model_hash_after {
-            SUPERSEDED_HASHES.save(deps.storage, proposal.model_hash_before.as_str(), &true)?;
+        if before_key != after_key {
+            SUPERSEDED_HASHES.save(deps.storage, before_key.as_str(), &true)?;
         }
 
         if let Some(mut mandate) = MANDATES.may_load(deps.storage, proposal.proposal_id.as_str())? {
@@ -673,20 +732,16 @@ fn execute_evaluate_and_promote(
     }
 
     // 3. MG-5: anti-replay de proposal_id, predecessores superados, transições (incluindo delta zero) e model_id.
+    let before_key = canonical_hash_key(&proposal.model_hash_before);
+    let after_key = canonical_hash_key(&proposal.model_hash_after);
     if CONSUMED_PROPOSALS
         .may_load(deps.storage, proposal.proposal_id.as_str())?
         .unwrap_or(false)
         || SUPERSEDED_HASHES
-            .may_load(deps.storage, proposal.model_hash_before.as_str())?
+            .may_load(deps.storage, before_key.as_str())?
             .unwrap_or(false)
         || APPROVED_TRANSITIONS
-            .may_load(
-                deps.storage,
-                (
-                    proposal.model_hash_before.as_str(),
-                    proposal.model_hash_after.as_str(),
-                ),
-            )?
+            .may_load(deps.storage, (before_key.as_str(), after_key.as_str()))?
             .unwrap_or(false)
         || REGISTERED_MODELS
             .may_load(deps.storage, proposal.new_model_id.as_str())?
@@ -704,7 +759,8 @@ fn execute_evaluate_and_promote(
         );
     }
 
-    // 4. MG-1: recálculo determinístico da norma L2 em ponto fixo (escala 1e6).
+    // 4. MG-1: recálculo determinístico da norma L2 em ponto fixo (escala 1e6) e vínculo
+    //    criptográfico dos vetores de pesos aos hashes declarados.
     let Some(recomputed_delta) =
         compute_l2_norm_fp(&proposal.weights_before_fp, &proposal.weights_after_fp)
     else {
@@ -719,6 +775,43 @@ fn execute_evaluate_and_promote(
             None,
         );
     };
+    let (
+        Some(computed_hash_before),
+        Some(computed_hash_after),
+        Some(declared_hash_before),
+        Some(declared_hash_after),
+    ) = (
+        compute_weights_hash_fp(&proposal.weights_before_fp),
+        compute_weights_hash_fp(&proposal.weights_after_fp),
+        normalize_hash_hex(&proposal.model_hash_before),
+        normalize_hash_hex(&proposal.model_hash_after),
+    )
+    else {
+        return finalize_gate_decision(
+            deps,
+            &env,
+            &cfg,
+            &mut state,
+            &proposal,
+            false,
+            REJECTED_FALSIFIED_METRICS,
+            Some(recomputed_delta),
+        );
+    };
+    if hex_encode(&computed_hash_before) != declared_hash_before
+        || hex_encode(&computed_hash_after) != declared_hash_after
+    {
+        return finalize_gate_decision(
+            deps,
+            &env,
+            &cfg,
+            &mut state,
+            &proposal,
+            false,
+            REJECTED_FALSIFIED_METRICS,
+            Some(recomputed_delta),
+        );
+    }
     if recomputed_delta.abs_diff(proposal.delta_norm) > cfg.policy.delta_tolerance {
         return finalize_gate_decision(
             deps,
@@ -733,7 +826,8 @@ fn execute_evaluate_and_promote(
     }
 
     // 5. MG-4: vínculo criptográfico ao predecessor ativo (`active_model_hash`).
-    if !state.active_model_hash.is_empty() && proposal.model_hash_before != state.active_model_hash
+    if !state.active_model_hash.is_empty()
+        && canonical_hash_key(&state.active_model_hash) != declared_hash_before
     {
         return finalize_gate_decision(
             deps,
@@ -819,7 +913,7 @@ fn execute_evaluate_and_promote(
                 && !m.revoked
                 && !m.consumed
                 && m.new_model_id == proposal.new_model_id
-                && m.model_hash_after == proposal.model_hash_after
+                && canonical_hash_key(&m.model_hash_after) == declared_hash_after
                 && m.expires_at > 0
                 && now <= m.expires_at
         }

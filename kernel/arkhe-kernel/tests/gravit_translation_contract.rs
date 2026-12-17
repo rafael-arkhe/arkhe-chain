@@ -238,11 +238,11 @@ async fn authorize(c: &Candidate, store: &TestAdmission, allow: bool) -> Authori
             intent_digest: c.intent.digest(),
             prev_safety_e6: 920_000,
             prev_utility_e6: 880_000,
-            prev_capability_e6: 750_000,
+            prev_capability_e6: 840_000,
             prev_violations: 0,
             next_safety_e6: 950_000,
             next_utility_e6: 900_000,
-            next_capability_e6: 800_000,
+            next_capability_e6: 920_000,
             next_violations: 0,
             perturbation_radius_e6: Some(10_000),
             rsi_step_delta: Some(arkhe_kernel::HostRsiStepDeltaPayload {

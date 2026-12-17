@@ -92,6 +92,14 @@ impl WormGraph {
         self.mmr.read().await.len()
     }
 
+    /// Retorna `(leaf_count, peaks)` do acumulador `AKG-MMR-v2` sob um único lock de leitura.
+    pub async fn mmr_peaks_snapshot(&self) -> (u64, Vec<Digest32>) {
+        let mmr = self.mmr.read().await;
+        let leaf_count = mmr.len() as u64;
+        let peaks = mmr.peaks().into_iter().map(Digest32).collect();
+        (leaf_count, peaks)
+    }
+
     /// Retorna o índice da folha no MMR interno para `record_hash`, se admitido.
     pub async fn leaf_index(&self, record_hash: Digest32) -> Option<usize> {
         self.leaf_indices.read().await.get(&record_hash).copied()
@@ -491,5 +499,35 @@ mod tests {
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0].record_hash, child_id.to_hex());
         assert!(receipts[0].is_onchain_finalized());
+    }
+
+    #[tokio::test]
+    async fn mmr_peaks_snapshot_matches_live_mmr_and_advance_peaks() {
+        let graph = WormGraph::new();
+        assert_eq!(graph.mmr_peaks_snapshot().await, (0, Vec::new()));
+
+        let mut prev_hash = None;
+        for idx in 1..=33u64 {
+            let parents = prev_hash.into_iter().collect();
+            let env = WormGraph::build_canonical_envelope(
+                "PeakSnapshotTest",
+                Digest32::blake3(b"test:subject\0", &idx.to_le_bytes()),
+                Digest32::blake3(b"test:payload\0", &idx.to_le_bytes()),
+                None,
+                parents,
+            );
+            let (leaf_count, peaks) = graph.mmr_peaks_snapshot().await;
+            assert_eq!(leaf_count, idx - 1);
+            let prospective = crate::regenerate::advance_peaks(leaf_count, &peaks, env.record_hash)
+                .expect("advance_peaks deve aceitar snapshot de picos do WormGraph");
+
+            let id = graph.append_verified(env).await.unwrap();
+            assert_eq!(graph.mmr_len().await as u64, prospective.leaf_count);
+            assert_eq!(graph.mmr_root().await, prospective.root);
+            let (after_count, after_peaks) = graph.mmr_peaks_snapshot().await;
+            assert_eq!(after_count, prospective.leaf_count);
+            assert_eq!(after_peaks, prospective.peaks);
+            prev_hash = Some(id);
+        }
     }
 }

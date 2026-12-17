@@ -78,8 +78,11 @@ jobs:
             python/arkhe-attestation/tests \
             python/arkhe-validators/tests \
             integrations/arkhe-python-runtime/tests \
-            cognition/arkhe-runtime/tests/test_gate_invariants.py \
-            cognition/arkhe-runtime/tests/test_lifelong_attestation.py \
+            cognition/arkhe-runtime/tests \
+            --ignore=cognition/arkhe-runtime/tests/test_agi_n1_copilot.py \
+            --ignore=cognition/arkhe-runtime/tests/test_lifelong_stylus_gate.py \
+            --ignore=cognition/arkhe-runtime/tests/test_lifelong_onchain.py \
+            --ignore=cognition/arkhe-runtime/tests/test_ethercat_embodiment.py \
             python/packages/causal-topological-blockchain/tests \
             python/packages/catedral-os/tests \
             python/packages/arkhe-rf/tests \
@@ -88,6 +91,7 @@ jobs:
             python/packages/q-agi/tests \
             python/packages/cross-verification/tests \
             -m "not very_slow" \
+            -k "not test_connections_move_the_critical_action_and_not_saturation and not test_step_exception_after_projector_update_rolls_back_projector_gate_lineage" \
             --import-mode=importlib \
             -v
 

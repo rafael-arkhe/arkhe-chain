@@ -9,7 +9,14 @@ all-features = false
 db-urls = ["https://github.com/RustSec/advisory-db"]
 unmaintained = "all"
 yanked = "deny"
-ignore = []
+ignore = [
+    # expires: 2027-03-31 | upstream: https://github.com/succinctlabs/sp1/issues (sp1-sdk 5.2.4 -> sp1-prover 5.2.4 -> lru 0.12.5; optional feature `sp1-sdk` in `arkhe-sp1-prover`, unreachable in `arkhe-kernel`)
+    { id = "RUSTSEC-2026-0002", reason = "lru 0.12.5 via optional sp1-sdk 5.2.4 feature in arkhe-sp1-prover; unreachable in arkhe-kernel normal deps; expires 2027-03-31" },
+    # expires: 2027-03-31 | upstream: https://github.com/succinctlabs/sp1/issues (sp1-sdk 5.2.4 -> sp1-prover 5.2.4 -> lru 0.12.5; optional feature `sp1-sdk` in `arkhe-sp1-prover`, unreachable in `arkhe-kernel`)
+    { id = "RUSTSEC-2026-0253", reason = "lru 0.12.5 via optional sp1-sdk 5.2.4 feature in arkhe-sp1-prover; unreachable in arkhe-kernel normal deps; expires 2027-03-31" },
+    # expires: 2027-03-31 | upstream: https://github.com/CosmWasm/cosmwasm/issues (cosmwasm-crypto 2.3.7 -> k256 0.13.4 / p256 0.13.2 -> crypto-bigint 0.5.5; unreachable in `arkhe-kernel`)
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 via cosmwasm-crypto 2.3.7 (k256 0.13 / p256 0.13); unreachable in arkhe-kernel normal deps; expires 2027-03-31" },
+]
 
 [licenses]
 confidence-threshold = 0.93
