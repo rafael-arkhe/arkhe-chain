@@ -408,8 +408,10 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                     }
                 },
             }
-            fail_errors = check_architecture_registry.validate_canonical_paths_and_main_reachability(
-                root, "rafael-arkhe/arkhe-solana", registry_without_default
+            fail_errors = (
+                check_architecture_registry.validate_canonical_paths_and_main_reachability(
+                    root, "rafael-arkhe/arkhe-solana", registry_without_default
+                )
             )
             self.assertTrue(
                 any("Não foi possível resolver a branch principal" in err for err in fail_errors),
