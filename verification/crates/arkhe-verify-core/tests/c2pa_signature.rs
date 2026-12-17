@@ -537,3 +537,123 @@ fn standard_cose_rejects_oversize_input_and_unsupported_alg() {
     assert_eq!(res.c2pa_standard_validation, "UNSUPPORTED");
     assert!(!res.authority);
 }
+
+#[cfg(feature = "c2pa-standard")]
+#[test]
+fn in_process_c2pa_asset_binding_enforces_claim_digest_and_tamper_resistance() {
+    use arkhe_verify_core::c2pa::cose::{build_p256_cert_der, COSE_ALG_ES256};
+    use arkhe_verify_core::c2pa::jumbf::build_c2pa_signed_jpeg_with_claim;
+    use arkhe_verify_core::c2pa::signature::verify_with_c2pa_asset;
+    use arkhe_verify_core::error::VerifyError;
+    use p256::ecdsa::{signature::Signer as _, Signature as P256Signature, SigningKey as P256Key};
+
+    const MINIMAL_JPEG: &[u8] = &[
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00,
+        0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xD9,
+    ];
+
+    let not_before = 1_700_000_000u64;
+    let not_after = 1_900_000_000u64;
+    let eval_time = 1_770_000_000u64;
+
+    let root_key = P256Key::from_slice(&[0x51u8; 32]).unwrap();
+    let leaf_key = P256Key::from_slice(&[0x52u8; 32]).unwrap();
+    let root_der = build_p256_cert_der(
+        1,
+        "Arkhe In-Process Root CA",
+        "Arkhe In-Process Root CA",
+        not_before,
+        not_after,
+        root_key.verifying_key(),
+        &root_key,
+        true,
+    )
+    .unwrap();
+    let leaf_der = build_p256_cert_der(
+        2,
+        "Arkhe In-Process Signer",
+        "Arkhe In-Process Root CA",
+        not_before,
+        not_after,
+        leaf_key.verifying_key(),
+        &root_key,
+        false,
+    )
+    .unwrap();
+    let root_pem =
+        der::pem::encode_string("CERTIFICATE", der::pem::LineEnding::LF, &root_der).unwrap();
+
+    let (signed_jpeg, jumbf_claim) = build_c2pa_signed_jpeg_with_claim(
+        MINIMAL_JPEG,
+        "urn:c2pa:in-process-1",
+        "in_process.jpg",
+        COSE_ALG_ES256,
+        &[leaf_der.clone(), root_der.clone()],
+        |sig_structure| {
+            let sig: P256Signature = leaf_key.sign(sig_structure);
+            Ok(sig.to_bytes().to_vec())
+        },
+    )
+    .unwrap();
+
+    let sig = signed(&jumbf_claim, "signer-1", "arkhe.test", "Ed25519");
+    let env_json = envelope(&jumbf_claim, "signer-1", "arkhe.test", "Ed25519", &sig);
+    let roots_json = roots(active_root());
+
+    let verified = verify_with_c2pa_asset(
+        &env_json,
+        &roots_json,
+        &signed_jpeg,
+        "image/jpeg",
+        &root_pem,
+        eval_time,
+    )
+    .unwrap();
+    assert_eq!(verified.status, "SIGNATURE_VALID");
+    assert!(verified.signature_verified);
+    assert_eq!(verified.c2pa_standard_validation, "VALID");
+    assert_eq!(verified.provenance_verification, "VERIFIED");
+    assert!(!verified.authority);
+
+    // Claim divergente em outro ativo JUMBF válido -> erro fail-closed
+    let (other_jpeg, _) = build_c2pa_signed_jpeg_with_claim(
+        MINIMAL_JPEG,
+        "urn:c2pa:in-process-2",
+        "different.jpg",
+        COSE_ALG_ES256,
+        &[leaf_der, root_der],
+        |sig_structure| {
+            let sig: P256Signature = leaf_key.sign(sig_structure);
+            Ok(sig.to_bytes().to_vec())
+        },
+    )
+    .unwrap();
+    let err = verify_with_c2pa_asset(
+        &env_json,
+        &roots_json,
+        &other_jpeg,
+        "image/jpeg",
+        &root_pem,
+        eval_time,
+    )
+    .expect_err("claim JUMBF divergente deve ser rejeitado");
+    assert!(matches!(err, VerifyError::InvalidInput(_)));
+
+    // Ativo adulterado -> C2PA_STANDARD_INVALID com signature_verified = false
+    let mut tampered = signed_jpeg.clone();
+    let idx = tampered.len() - 3;
+    tampered[idx] ^= 0xFF;
+    let tampered_res = verify_with_c2pa_asset(
+        &env_json,
+        &roots_json,
+        &tampered,
+        "image/jpeg",
+        &root_pem,
+        eval_time,
+    )
+    .unwrap();
+    assert_eq!(tampered_res.status, "C2PA_STANDARD_INVALID");
+    assert!(!tampered_res.signature_verified);
+    assert_eq!(tampered_res.c2pa_standard_validation, "INVALID");
+    assert!(!tampered_res.authority);
+}

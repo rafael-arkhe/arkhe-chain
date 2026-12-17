@@ -3340,7 +3340,7 @@ def verify_evidence_envelope(
         trusted_pubkeys=trusted_nostr_pubkeys,
         policy_ceiling=policy_ceiling,
         max_grad_norm_fp=max_grad_norm_fp,
-        verify_with_rust=verify_with_rust,
+        verify_with_rust=False,
     )
 
     if extensions is not None:
@@ -3360,8 +3360,11 @@ def verify_evidence_envelope(
         verify_with_rust
         if verify_with_rust is not None
         else (
-            _arkhe_ann_py is not None
-            and hasattr(_arkhe_ann_py, "verify_rsi_evidence_envelope_json")
+            (
+                _arkhe_ann_py is not None
+                and hasattr(_arkhe_ann_py, "verify_rsi_evidence_envelope_json")
+            )
+            or require_rust_verifier_enabled()
         )
     )
     if use_rust_env and trusted_nostr_pubkeys is not None:

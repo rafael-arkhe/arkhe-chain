@@ -6,7 +6,7 @@ use arkhe_ann_spec::{
 };
 use arkhe_core::Digest32;
 use arkhe_rsi_verifier::{
-    CanonicalRsiVerifier, RsiEvidenceVerifier, RsiVerificationPolicy as RustEnvelopePolicy,
+    CanonicalRsiVerifier, RsiEvidenceVerifier, RsiVerificationPolicy as RustVerifierPolicy,
     RsiVerifierError, SignedRsiEvidenceEnvelope, RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION,
 };
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -108,7 +108,54 @@ fn rsi_evidence_error_to_py(err: RsiEvidenceError) -> PyErr {
 fn rsi_verifier_error_to_py(err: RsiVerifierError) -> PyErr {
     match err {
         RsiVerifierError::CanonicalEvidence(inner) => rsi_evidence_error_to_py(inner),
-        other => AnnVerificationError::new_err(format!("[{}] {other}", other.reason_code())),
+        RsiVerifierError::UnsupportedEnvelopeSchemaVersion { .. } => AnnVerificationError::new_err(
+            "[UnsupportedEnvelopeSchemaVersion] unsupported_envelope_schema_version",
+        ),
+        RsiVerifierError::UnsupportedBundleSchemaVersion { .. } => AnnVerificationError::new_err(
+            "[UnsupportedBundleSchemaVersion] unsupported_bundle_schema_version",
+        ),
+        RsiVerifierError::EmptyTrustRoots => {
+            AnnVerificationError::new_err("[EmptyTrustRoots] empty_trust_roots")
+        }
+        RsiVerifierError::EmptyTrustedNostrPubkeys => {
+            AnnVerificationError::new_err("[EmptyTrustedNostrPubkeys] empty_trusted_nostr_pubkeys")
+        }
+        RsiVerifierError::UnsupportedAttestationScheme { .. } => AnnVerificationError::new_err(
+            "[UnsupportedAttestationScheme] unsupported_attestation_scheme",
+        ),
+        RsiVerifierError::InvalidAttestationKey { .. } => {
+            AnnVerificationError::new_err("[InvalidAttestationKey] invalid_attestation_key")
+        }
+        RsiVerifierError::UntrustedAttestationKey { .. } => {
+            AnnVerificationError::new_err("[UntrustedAttestationKey] untrusted_attestation_key")
+        }
+        RsiVerifierError::InvalidAttestationSignature { .. } => AnnVerificationError::new_err(
+            "[InvalidAttestationSignature] invalid_attestation_signature",
+        ),
+        RsiVerifierError::InvalidEnvelopeDigest { .. } => {
+            AnnVerificationError::new_err("[InvalidEnvelopeDigest] invalid_envelope_digest")
+        }
+        RsiVerifierError::EnvelopeDigestMismatch { .. } => {
+            AnnVerificationError::new_err("[EnvelopeDigestMismatch] envelope_digest_mismatch")
+        }
+        RsiVerifierError::UnexpectedNeuralCertificateInV2 => AnnVerificationError::new_err(
+            "[UnexpectedNeuralCertificateInV2] unexpected_neural_certificate_in_v2",
+        ),
+        RsiVerifierError::MissingNeuralCertificateInV3 => AnnVerificationError::new_err(
+            "[MissingNeuralCertificateInV3] missing_neural_abstraction_certificate",
+        ),
+        RsiVerifierError::InvalidNeuralCertificate { reason } => {
+            AnnVerificationError::new_err(format!("[InvalidNeuralCertificate] {reason}"))
+        }
+        RsiVerifierError::NeuralCertificateDigestMismatch { .. } => AnnVerificationError::new_err(
+            "[NeuralCertificateDigestMismatch] certificate_digest_mismatch",
+        ),
+        RsiVerifierError::EvalVerdictHashMismatch { .. } => {
+            AnnVerificationError::new_err("[EvalVerdictHashMismatch] eval_verdict_hash_mismatch")
+        }
+        RsiVerifierError::Serialization(reason) => {
+            AnnVerificationError::new_err(format!("[Serialization] {reason}"))
+        }
     }
 }
 
@@ -414,12 +461,9 @@ fn verify_rsi_evidence_bundle_json(
     Ok(acc.accumulator_hash().to_hex())
 }
 
-/// Verifica um envelope canônico `arkhe.rsi.evidence_envelope.v2` assinado com Ed25519
-/// via `arkhe-rsi-verifier`, validando raízes de confiança Ed25519, chaves públicas Nostr
-/// BIP-340 e limites de convergência em ponto fixo.
-///
-/// Retorna o `final_accumulator_hash` verificado em hexadecimal em caso de sucesso, ou lança
-/// `AnnVerificationError` / `ConvergenceViolationError` em falha fechada.
+/// Verifica um envelope RSI assinado com Ed25519 (`arkhe.rsi.evidence_envelope.v2` ou `v3`)
+/// em modo fail-closed via `arkhe_rsi_verifier::CanonicalRsiVerifier`, validando raízes de
+/// confiança Ed25519, chaves públicas Nostr BIP-340 e limites de convergência em ponto fixo.
 #[pyfunction]
 #[pyo3(signature = (
     envelope_json,
@@ -440,20 +484,18 @@ fn verify_rsi_evidence_envelope_json(
         .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
     let mut trust_roots = Vec::with_capacity(trusted_ed25519_pubkeys.len());
     for pk_hex in &trusted_ed25519_pubkeys {
-        let bytes = hex::decode(pk_hex.trim()).map_err(|e| {
-            AnnVerificationError::new_err(format!(
-                "[invalid_attestation_key] trusted_ed25519_pubkey inválido: {e}"
-            ))
+        let trimmed = pk_hex.trim();
+        let pk_bytes = hex::decode(trimmed).map_err(|_| {
+            AnnVerificationError::new_err("[InvalidAttestationKey] invalid_attestation_key")
         })?;
-        let arr: [u8; 32] = bytes.try_into().map_err(|_| {
-            AnnVerificationError::new_err(
-                "[invalid_attestation_key] trusted_ed25519_pubkey deve ter 32 bytes",
-            )
+        let pk_arr: [u8; 32] = pk_bytes.try_into().map_err(|_| {
+            AnnVerificationError::new_err("[InvalidAttestationKey] invalid_attestation_key")
         })?;
-        trust_roots.push(arr);
+        trust_roots.push(pk_arr);
     }
+
     let ceiling = policy_ceiling.map(|b| b.inner).unwrap_or_default();
-    let policy = RustEnvelopePolicy::new(trust_roots, trusted_nostr_pubkeys, ceiling)
+    let policy = RustVerifierPolicy::new(trust_roots, trusted_nostr_pubkeys, ceiling)
         .with_max_grad_norm(max_grad_norm_fp);
     let verifier = CanonicalRsiVerifier::new(policy);
     let acc = verifier

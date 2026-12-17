@@ -2,7 +2,10 @@ name: P2P ZK Verifier & Foundry Contracts
 
 on:
   push:
+    branches:
+      - main
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -78,16 +81,6 @@ jobs:
         run: |
           cargo test --locked -p arkhe-p2p -p arkhe-p2p-guard
           cargo test --locked -p arkhe-rsi-verifier
-
-  p2p-foundry:
-    name: Foundry (contracts/p2p)
-    needs: changes
-    if: needs.changes.outputs.affected == 'true'
-    uses: ./.github/workflows/reusable-foundry-ci.yml
-    with:
-      working_directory: contracts/p2p
-      forge_build_args: "--force"
-      forge_test_args: "-vv"
 
   foundry-contracts:
     name: Foundry Contracts & Golden SP1 Groth16 Gas Guard

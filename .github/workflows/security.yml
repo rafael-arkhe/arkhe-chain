@@ -1,7 +1,12 @@
 # Security gates scoped to `kernel/arkhe-chain`. The copied monorepo workflow
 # (AI/RAG/billing/gov-worker) does not apply to this repository layout.
 name: security
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -17,9 +22,12 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with:
           toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Consensus and admission falsifiers
         run: |
           cargo test --locked -p arkhe-chain --test c1_reorg -- --nocapture
@@ -40,6 +48,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with:
           toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Locked dependency tree (arkhe-chain)
         run: cargo tree -p arkhe-chain --locked --depth 0
       - name: Install cargo-audit and cargo-deny
@@ -57,6 +66,77 @@ jobs:
           printf '%s  %s\n' "$SBOM_SHA256" "${RUNNER_TEMP}/sbom-tools/cargo-sbom" | sha256sum -c -
           install -m 0755 "${RUNNER_TEMP}/sbom-tools/cargo-sbom" "$HOME/.local/bin/cargo-sbom"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Verify kernel reachability and scoped waiver expiry
+        shell: bash
+        run: |
+          set -euo pipefail
+          KERNEL_TREE=$(cargo tree --locked -p arkhe-kernel -e normal)
+          if echo "$KERNEL_TREE" | grep -Eq '\blru v|crypto-bigint v0\.5\.5\b'; then
+            echo "ERROR: arkhe-kernel normal dependency tree resolved waived crate (lru or crypto-bigint 0.5.5)" >&2
+            echo "$KERNEL_TREE" | grep -E '\blru v|crypto-bigint v0\.5\.5\b' >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import datetime
+          import pathlib
+          import re
+          import sys
+          import tomllib
+
+          today = datetime.date.today()
+          expected_waivers = {"RUSTSEC-2026-0002", "RUSTSEC-2026-0253", "RUSTSEC-2026-0387"}
+          errors = []
+
+          def check_file(path_str: str, require_all_entries_dated: bool) -> None:
+              text = pathlib.Path(path_str).read_text(encoding="utf-8")
+              data = tomllib.loads(text)
+              ignores = data.get("advisories", {}).get("ignore", [])
+              lines = text.splitlines()
+
+              found_waivers = set()
+              for entry in ignores:
+                  adv_id = entry["id"] if isinstance(entry, dict) else entry
+                  if adv_id in expected_waivers:
+                      found_waivers.add(adv_id)
+                  elif require_all_entries_dated:
+                      errors.append(f"{path_str}: unexpected waiver {adv_id} exceeds waiver ceiling")
+                      continue
+                  else:
+                      # Pre-existing Group A unreachable advisory in .cargo/audit.toml
+                      continue
+
+                  # Find expiry date on preceding comment line or inline reason
+                  expiry_match = None
+                  if isinstance(entry, dict):
+                      expiry_match = re.search(r"expires[:\s]+(\d{4}-\d{2}-\d{2})", entry.get("reason", ""))
+                  if not expiry_match:
+                      for idx, line in enumerate(lines):
+                          if adv_id in line:
+                              window = "\n".join(lines[max(0, idx - 4) : idx + 1])
+                              expiry_match = re.search(r"expires:\s*(\d{4}-\d{2}-\d{2})", window)
+                              if expiry_match:
+                                  break
+                  if not expiry_match:
+                      errors.append(f"{path_str}: waiver {adv_id} is missing an expiry date (expires: YYYY-MM-DD)")
+                      continue
+
+                  exp_date = datetime.date.fromisoformat(expiry_match.group(1))
+                  if today > exp_date:
+                      errors.append(f"{path_str}: waiver {adv_id} expired on {exp_date.isoformat()} (today is {today.isoformat()})")
+
+              missing = expected_waivers - found_waivers
+              if missing:
+                  errors.append(f"{path_str}: missing expected scoped waivers: {sorted(missing)}")
+
+          check_file("deny.toml", require_all_entries_dated=True)
+          check_file(".cargo/audit.toml", require_all_entries_dated=False)
+
+          if errors:
+              for err in errors:
+                  print(f"ERROR: {err}", file=sys.stderr)
+              sys.exit(1)
+          print(f"OK: kernel reachability clean and all scoped waivers valid as of {today.isoformat()}")
+          PY
       - name: Workspace dependency policy (root deny.toml)
         run: cargo deny --locked check --warn unmaintained
       - name: Dependency vulnerability audit (root Cargo.lock)
@@ -93,9 +173,12 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with:
           toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Security regression tests (fail-closed crate gates)
         run: |
           cargo test --locked -p arkhe-chain --test limits -- --nocapture
@@ -106,6 +189,7 @@ jobs:
   billing-migration:
     if: github.repository == 'rafael-arkhe/arkhe' # N/A: billing SQL gates belong to the full Arkhe monorepo, not arkhe-chain.
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - run: echo "skipped — billing-migration is not applicable to arkhe-chain"
 
@@ -114,9 +198,12 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with:
           toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Audit, Rekor, and replay adversarial tests
         run: |
           cargo test --locked -p arkhe-chain --test rekor_fixture -- --nocapture
@@ -131,10 +218,13 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with:
           toolchain: "1.100.1"
           targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install pinned RISC Zero Rust toolchain (r0.1.97.0) with SHA-256 verification
         shell: bash
         run: |
