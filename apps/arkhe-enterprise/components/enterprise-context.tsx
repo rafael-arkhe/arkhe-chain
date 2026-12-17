@@ -191,7 +191,7 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
           rightSlot={rightSlot}
           surfaceUrls={urls}
         />
-        <main id="conteudo" className="ent-workspace">
+        <main id="conteudo" className="ent-workspace" tabIndex={-1}>
           {logoutError ? (
             <p className="ent-alert" role="alert">
               {logoutError}
