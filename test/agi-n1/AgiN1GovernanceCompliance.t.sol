@@ -98,6 +98,7 @@ contract AgiN1GovernanceComplianceTest is Test {
 
         baseAnchor = new WormGraphReceiptAnchor(address(0));
         n1Anchor = new WormGraphN1Anchor(baseAnchor, verifier, safetyPlane, gate);
+        n1Anchor.setAuthorizedAttendant(attendant, true);
         baseAnchor.setActionGate(address(n1Anchor));
         gate.setWormGraphN1Anchor(n1Anchor);
     }
@@ -550,5 +551,104 @@ contract AgiN1GovernanceComplianceTest is Test {
         assertEq(atomicGate.lastNonce(signerKey), nonceBefore);
         assertEq(unlinkedBaseAnchor.sequence(), 0);
         assertEq(unlinkedBaseAnchor.mmrRoot(), bytes32(0));
+    }
+
+    /// 11. Atendente não registrado na lista de permissão é rejeitado sem bloquear o atendente legítimo.
+    function test_record_human_decision_rejects_unregistered_attendant() public {
+        AgiN1GateFacade.Proposal memory p = _baseProposal(keccak256("m6-prop-unregistered-attendant"));
+        AgiN1GateFacade.ComplianceContext memory ctx = _validCompliance();
+        bytes memory sig = _signProposal(p);
+
+        (AgiN1GateFacade.FacadeDecision memory decision, uint64 propSeq,, bytes32 propMmrRoot) =
+            gate.evaluateAndAnchorWithCompliance(p, ctx, sig, keccak256("chat-seed-unregistered-attendant"));
+        assertTrue(decision.approved);
+        assertEq(propSeq, 1);
+
+        // EOA não privilegiada assina o digest canônico com sua própria chave e tenta forjar a decisão humana.
+        uint256 attackerPk = 0xBAD002;
+        address attacker = vm.addr(attackerPk);
+        assertFalse(n1Anchor.authorizedAttendants(attacker));
+
+        bytes32 forgedFinalAction = keccak256("forged-action-by-unprivileged-eoa");
+        bytes32 attackerDigest = n1Anchor.computeHumanDecisionDigest(
+            decision.receipt.receiptHash, attacker, HUMAN_DECISION_APPROVED, forgedFinalAction, 10_000
+        );
+        (uint8 vAtt, bytes32 rAtt, bytes32 sAtt) = vm.sign(attackerPk, attackerDigest);
+        bytes memory attackerSig = abi.encodePacked(rAtt, sAtt, vAtt);
+
+        vm.prank(attacker);
+        vm.expectRevert(abi.encodeWithSelector(WormGraphN1Anchor.UnauthorizedAttendant.selector, attacker));
+        n1Anchor.recordHumanDecision(
+            decision.receipt.receiptHash, attacker, HUMAN_DECISION_APPROVED, forgedFinalAction, 10_000, attackerSig
+        );
+
+        // Estado permanece intacto e a proposta não foi bloqueada.
+        assertFalse(n1Anchor.hasHumanDecision(decision.receipt.receiptHash));
+        assertEq(baseAnchor.sequence(), 1);
+        assertEq(baseAnchor.mmrRoot(), propMmrRoot);
+
+        // Atendente legítimo autorizado continua podendo registrar a decisão humana normalmente.
+        bytes memory humanSig =
+            _signHumanDecision(decision.receipt.receiptHash, HUMAN_DECISION_APPROVED, FINAL_ACTION_HASH, 48_000);
+        HumanDecisionRecord memory hd = n1Anchor.recordHumanDecision(
+            decision.receipt.receiptHash, attendant, HUMAN_DECISION_APPROVED, FINAL_ACTION_HASH, 48_000, humanSig
+        );
+
+        assertTrue(n1Anchor.hasHumanDecision(decision.receipt.receiptHash));
+        assertEq(hd.attendant, attendant);
+        assertEq(hd.final_action_hash, FINAL_ACTION_HASH);
+        assertEq(hd.sequence, 2);
+        assertTrue(hd.mmr_root != propMmrRoot);
+    }
+
+    /// 12. Apenas admin gerencia `authorizedAttendants`, rejeitando endereço zero e aplicando revogação imediata.
+    function test_set_authorized_attendant_admin_controls_and_revocation() public {
+        address nonAdmin = address(0xBAD003);
+        address candidate = address(0xCAFE01);
+
+        // Chamador não-admin é rejeitado com Unauthorized().
+        vm.prank(nonAdmin);
+        vm.expectRevert(WormGraphN1Anchor.Unauthorized.selector);
+        n1Anchor.setAuthorizedAttendant(candidate, true);
+        assertFalse(n1Anchor.authorizedAttendants(candidate));
+
+        // Endereço zero é rejeitado com ZeroAddress().
+        vm.expectRevert(WormGraphN1Anchor.ZeroAddress.selector);
+        n1Anchor.setAuthorizedAttendant(address(0), true);
+
+        // Ancora primeira proposta e registra decisão enquanto o atendente está autorizado.
+        AgiN1GateFacade.Proposal memory p1 = _baseProposal(keccak256("m6-prop-before-revoke"));
+        (AgiN1GateFacade.FacadeDecision memory d1,,,) = gate.evaluateAndAnchorWithCompliance(
+            p1, _validCompliance(), _signProposal(p1), keccak256("chat-seed-before-revoke")
+        );
+        bytes memory sig1 =
+            _signHumanDecision(d1.receipt.receiptHash, HUMAN_DECISION_APPROVED, FINAL_ACTION_HASH, 30_000);
+        HumanDecisionRecord memory hd1 = n1Anchor.recordHumanDecision(
+            d1.receipt.receiptHash, attendant, HUMAN_DECISION_APPROVED, FINAL_ACTION_HASH, 30_000, sig1
+        );
+        assertTrue(n1Anchor.hasHumanDecision(d1.receipt.receiptHash));
+
+        // Revogação pelo admin emite AuthorizedAttendantUpdated e atualiza o mapeamento.
+        vm.expectEmit(true, false, false, true, address(n1Anchor));
+        emit WormGraphN1Anchor.AuthorizedAttendantUpdated(attendant, false);
+        n1Anchor.setAuthorizedAttendant(attendant, false);
+        assertFalse(n1Anchor.authorizedAttendants(attendant));
+
+        // Decisão já ancorada permanece preservada após a revogação.
+        assertTrue(n1Anchor.hasHumanDecision(d1.receipt.receiptHash));
+        assertEq(n1Anchor.getHumanDecision(d1.receipt.receiptHash).decision_hash, hd1.decision_hash);
+
+        // Novas chamadas do atendente revogado são bloqueadas imediatamente com UnauthorizedAttendant.
+        AgiN1GateFacade.Proposal memory p2 = _baseProposal(keccak256("m6-prop-after-revoke"));
+        (AgiN1GateFacade.FacadeDecision memory d2,,,) = gate.evaluateAndAnchorWithCompliance(
+            p2, _validCompliance(), _signProposal(p2), keccak256("chat-seed-after-revoke")
+        );
+        bytes memory sig2 =
+            _signHumanDecision(d2.receipt.receiptHash, HUMAN_DECISION_APPROVED, FINAL_ACTION_HASH, 35_000);
+        vm.expectRevert(abi.encodeWithSelector(WormGraphN1Anchor.UnauthorizedAttendant.selector, attendant));
+        n1Anchor.recordHumanDecision(
+            d2.receipt.receiptHash, attendant, HUMAN_DECISION_APPROVED, FINAL_ACTION_HASH, 35_000, sig2
+        );
+        assertFalse(n1Anchor.hasHumanDecision(d2.receipt.receiptHash));
     }
 }

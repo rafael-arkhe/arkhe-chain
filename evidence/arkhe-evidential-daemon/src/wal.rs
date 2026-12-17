@@ -10,6 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -70,10 +71,18 @@ fn ensure_sqlite_or_empty(path: &Path) -> Result<(), EvidentialError> {
 pub struct SqliteEvidentialWal {
     path: PathBuf,
     conn: Mutex<Connection>,
+    entry_count: AtomicU64,
+    full_scan_count: AtomicU64,
 }
 
 impl SqliteEvidentialWal {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, EvidentialError> {
+        let (wal, _entries) = Self::open_and_load(path)?;
+        Ok(wal)
+    }
+
+    /// Abre o WAL evidencial e carrega todas as entradas existentes em uma única varredura.
+    pub fn open_and_load(path: impl AsRef<Path>) -> Result<(Self, Vec<WalEntry>), EvidentialError> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -103,7 +112,6 @@ impl SqliteEvidentialWal {
                 "PRAGMA journal_mode não ativou modo WAL (obtido '{journal_mode}')"
             )));
         }
-
         conn.execute_batch(
             "PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;
@@ -131,14 +139,23 @@ impl SqliteEvidentialWal {
             })?;
         }
 
-        Ok(Self {
+        let wal = Self {
             path,
             conn: Mutex::new(conn),
-        })
+            entry_count: AtomicU64::new(0),
+            full_scan_count: AtomicU64::new(0),
+        };
+        let entries = wal.load_entries()?;
+        Ok((wal, entries))
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Retorna quantas varreduras completas do arquivo WAL foram executadas desde a abertura.
+    pub fn full_scan_count(&self) -> u64 {
+        self.full_scan_count.load(Ordering::Acquire)
     }
 }
 
@@ -148,6 +165,7 @@ impl EvidentialWalStore for SqliteEvidentialWal {
             .conn
             .lock()
             .map_err(|_| EvidentialError::Wal("lock do WAL envenenado".into()))?;
+        self.full_scan_count.fetch_add(1, Ordering::AcqRel);
         let mut stmt = conn
             .prepare(
                 "SELECT wal_sequence, record_hash, envelope_json, anchor_proof_json, receipt_json
@@ -215,6 +233,8 @@ impl EvidentialWalStore for SqliteEvidentialWal {
             });
             expected_seq = expected_seq.saturating_add(1);
         }
+        self.entry_count
+            .store(entries.len() as u64, Ordering::Release);
         Ok(entries)
     }
 
@@ -293,24 +313,12 @@ impl EvidentialWalStore for SqliteEvidentialWal {
             EvidentialError::Wal(format!("falha ao confirmar transação SQLite WAL: {e}"))
         })?;
 
+        self.entry_count.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
     fn len(&self) -> Result<u64, EvidentialError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| EvidentialError::Wal("lock do WAL envenenado".into()))?;
-        let count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM evidential_wal_entries", [], |row| {
-                row.get(0)
-            })
-            .map_err(|e| {
-                EvidentialError::Wal(format!("falha ao contar entradas do WAL SQLite: {e}"))
-            })?;
-        u64::try_from(count).map_err(|_| {
-            EvidentialError::Wal(format!("contagem negativa retornada pelo WAL: {count}"))
-        })
+        Ok(self.entry_count.load(Ordering::Acquire))
     }
 
     fn wal_tip(&self) -> Result<WalTip, EvidentialError> {

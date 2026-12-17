@@ -33,5 +33,5 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-arkhe-tee.workspace = true
+arkhe-tee = { workspace = true, features = ["tdx"] }
 async-trait.workspace = true
