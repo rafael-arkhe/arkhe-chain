@@ -3000,7 +3000,7 @@ def sign_evidence_envelope(
     pub_bytes = priv_key.public_key().public_bytes_raw()
 
     if neural_abstraction_certificate is not None:
-        import neural_certificate as _neural_certificate
+        from arkhe_rsi_jax import neural_certificate as _neural_certificate
 
         try:
             _neural_certificate.verify_neural_certificate(neural_abstraction_certificate)
@@ -3152,7 +3152,7 @@ def verify_evidence_envelope(
         ) from exc
 
     if is_certified:
-        import neural_certificate as _neural_certificate
+        from arkhe_rsi_jax import neural_certificate as _neural_certificate
 
         try:
             _neural_certificate.verify_neural_certificate(

@@ -267,7 +267,7 @@ def propose_from_telemetry(
     """Generate a bounded cognitive proposal from host telemetry using ``world_model_simulate``
     and ``arkhe_chain_handoff.build_worker_execution_record`` without writing files to disk.
     """
-    from arkhe_chain_handoff import build_worker_execution_record
+    from arkhe_rsi_jax.arkhe_chain_handoff import build_worker_execution_record
 
     cpu_usage = float(telemetry.get("cpu_usage", 0.0))
     network_latency = float(telemetry.get("network_latency", 0.0))
