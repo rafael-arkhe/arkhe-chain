@@ -14,9 +14,11 @@ use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader},
     Digest32,
 };
-use arkhe_mmr::Mmr;
 use arkhe_safety_transport::{bind_restricted_unix_listener, read_peer_credentials};
-use arkhe_wormgraph::WormGraph;
+use arkhe_wormgraph::{
+    regenerate::{advance_peaks, MmrSnapshot},
+    WormGraph,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,6 +36,7 @@ pub struct EvidentialDaemonEngine {
     anchor: Arc<dyn EvidenceAnchor>,
     pinned_anchor_pk_hex: String,
     receipts: Mutex<HashMap<Digest32, EvidentialReceipt>>,
+    mmr_peaks: Mutex<(u64, Vec<Digest32>)>,
     append_gate: Mutex<()>,
 }
 
@@ -50,6 +53,9 @@ impl EvidentialDaemonEngine {
         let wal = Arc::new(FileEvidentialWal::open(wal_path)?);
         let graph = WormGraph::new();
         let mut receipts = HashMap::new();
+        let mut leaf_count = 0u64;
+        let mut peaks: Vec<Digest32> = Vec::new();
+        let mut last_root: Option<Digest32> = None;
 
         for entry in wal.load_entries()? {
             graph
@@ -58,7 +64,28 @@ impl EvidentialDaemonEngine {
                 .map_err(|e| {
                     EvidentialError::Wal(format!("falha no replay do WAL no WormGraph: {e}"))
                 })?;
+            let snapshot = advance_peaks(leaf_count, &peaks, entry.envelope.record_hash).map_err(
+                |status| {
+                    EvidentialError::Wal(format!(
+                        "falha ao avançar picos MMR no replay do WAL: {status:?}"
+                    ))
+                },
+            )?;
+            leaf_count = snapshot.leaf_count;
+            peaks = snapshot.peaks;
+            last_root = Some(snapshot.root);
             receipts.insert(entry.envelope.record_hash, entry.receipt);
+        }
+
+        if let Some(cached_root) = last_root {
+            let graph_root = graph.mmr_root().await;
+            if cached_root != graph_root {
+                return Err(EvidentialError::Wal(format!(
+                    "divergência fail-closed no replay do WAL: raiz MMR em cache ({}) != WormGraph ({})",
+                    cached_root.to_hex(),
+                    graph_root.to_hex()
+                )));
+            }
         }
 
         Ok(Self {
@@ -69,6 +96,7 @@ impl EvidentialDaemonEngine {
             anchor,
             pinned_anchor_pk_hex: pinned_anchor_pk_hex.trim().to_ascii_lowercase(),
             receipts: Mutex::new(receipts),
+            mmr_peaks: Mutex::new((leaf_count, peaks)),
             append_gate: Mutex::new(()),
         })
     }
@@ -159,13 +187,19 @@ impl EvidentialDaemonEngine {
         Ok(None)
     }
 
-    async fn compute_prospective_mmr(&self, new_record_hash: Digest32) -> (Digest32, u64) {
-        let mut mmr = Mmr::new();
-        for existing in self.graph.record_hashes().await {
-            mmr.append(existing.0);
-        }
-        mmr.append(new_record_hash.0);
-        (Digest32(mmr.root()), mmr.len() as u64)
+    async fn compute_prospective_mmr(
+        &self,
+        new_record_hash: Digest32,
+    ) -> Result<MmrSnapshot, EvidentialError> {
+        let (leaf_count, peaks) = {
+            let guard = self.mmr_peaks.lock().await;
+            (guard.0, guard.1.clone())
+        };
+        advance_peaks(leaf_count, &peaks, new_record_hash).map_err(|status| {
+            EvidentialError::Protocol(format!(
+                "falha ao computar raiz MMR prospectiva em O(log N): {status:?}"
+            ))
+        })
     }
 
     pub async fn handle_command(
@@ -285,9 +319,23 @@ impl EvidentialDaemonEngine {
                     }
                 }
 
-                // 1. Calcula o compromisso MMR prospectivo SEM mutar WormGraph nem WAL.
-                let (prospective_mmr_root, prospective_leaf_count) =
-                    self.compute_prospective_mmr(envelope.record_hash).await;
+                // 1. Calcula o compromisso MMR prospectivo em O(log N) SEM mutar WormGraph, WAL nem cache.
+                let prospective = match self.compute_prospective_mmr(envelope.record_hash).await {
+                    Ok(snapshot) => snapshot,
+                    Err(err) => {
+                        let (root, mmr_len, wal_len) = self.snapshot_meta().await;
+                        return Self::error_response(
+                            CODE_ENVELOPE_REJECTED,
+                            Some(creds),
+                            root,
+                            mmr_len,
+                            wal_len,
+                            err.to_string(),
+                        );
+                    }
+                };
+                let prospective_mmr_root = prospective.root;
+                let prospective_leaf_count = prospective.leaf_count;
                 let wal_sequence = self.wal.len().unwrap_or(0).saturating_add(1);
                 let commitment = AnchorCommitment {
                     record_hash: envelope.record_hash,
@@ -379,6 +427,26 @@ impl EvidentialDaemonEngine {
                         wal_len,
                         err,
                     );
+                }
+                let graph_mmr_root = self.graph.mmr_root().await;
+                if prospective_mmr_root != graph_mmr_root {
+                    let (root, mmr_len, wal_len) = self.snapshot_meta().await;
+                    return Self::error_response(
+                        CODE_ENVELOPE_REJECTED,
+                        Some(creds),
+                        root,
+                        mmr_len,
+                        wal_len,
+                        format!(
+                            "divergência fail-closed entre raiz MMR em cache ({}) e WormGraph ({})",
+                            prospective_mmr_root.to_hex(),
+                            graph_mmr_root.to_hex()
+                        ),
+                    );
+                }
+                {
+                    let mut cache = self.mmr_peaks.lock().await;
+                    *cache = (prospective.leaf_count, prospective.peaks);
                 }
                 self.receipts
                     .lock()
