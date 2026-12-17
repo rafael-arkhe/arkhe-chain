@@ -204,6 +204,13 @@ contract MetacognitiveGate {
         agentsDaoAuthority = agentsDaoAuthority_;
         emit DaoAuthoritiesUpdated(daoDaoAuthority_, agentsDaoAuthority_);
 
+        if (
+            policy_.maxDeltaNorm == 0 || policy_.maxCumulativeDeltaNorm < policy_.maxDeltaNorm
+                || policy_.maxBudgetRatio > FIXED_POINT_SCALE || policy_.maxForgettingTolerance > FIXED_POINT_SCALE
+        ) {
+            revert InvalidGatePolicy();
+        }
+
         maxDeltaNorm = policy_.maxDeltaNorm;
         maxBudgetRatio = policy_.maxBudgetRatio;
         maxForgettingTolerance = policy_.maxForgettingTolerance;
