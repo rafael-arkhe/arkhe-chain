@@ -105,10 +105,33 @@ pub fn load_or_create_persistent_keypair(path: &Path) -> io::Result<Keypair> {
 /// e `/arkhe/omninode/chunk/1.0.0` até o sinal de `shutdown`, atualizando o monitor de saúde.
 pub async fn serve_libp2p_until_with_health(
     server: &OmniNodeServer,
-    mut shutdown: oneshot::Receiver<()>,
+    shutdown: oneshot::Receiver<()>,
     health: &OmniNodeHealthMonitor,
     bound_tx: Option<oneshot::Sender<(PeerId, Multiaddr)>>,
 ) -> io::Result<()> {
+    serve_libp2p_with_health_and_shutdown(
+        server,
+        async move {
+            let _ = shutdown.await;
+        },
+        health,
+        bound_tx,
+    )
+    .await
+}
+
+/// Executa o swarm `libp2p` unificado do `OmniNodeServer` até concluir o futuro `shutdown`,
+/// atualizando o monitor de saúde e opcionalmente notificando o endereço vinculado.
+pub async fn serve_libp2p_with_health_and_shutdown<F>(
+    server: &OmniNodeServer,
+    shutdown: F,
+    health: &OmniNodeHealthMonitor,
+    bound_tx: Option<oneshot::Sender<(PeerId, Multiaddr)>>,
+) -> io::Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
+    tokio::pin!(shutdown);
     let guard_policy = server.guard_policy().clone();
     let admission_policy = server.admission_policy();
     let rate_limiter = TokenBucketRateLimiter::<PeerId>::from_policy(&guard_policy);
@@ -297,7 +320,18 @@ pub async fn serve_libp2p_until_with_health(
                         let tx = reply_tx.clone();
                         if worker_pool
                             .try_spawn(async move {
-                                let data = storage.get_by_cid_str(&request.cid);
+                                let data = match storage.get_by_cid_str(&request.cid) {
+                                    Ok(bytes) => bytes,
+                                    Err(err) => {
+                                        tracing::error!(
+                                            service = "omninode",
+                                            cid = %request.cid,
+                                            error = %err,
+                                            "Erro ao ler chunk no armazenamento (lock envenenado)"
+                                        );
+                                        None
+                                    }
+                                };
                                 let _ = tx
                                     .send(OutboundReply::Chunk(channel, ChunkResponse { data }))
                                     .await;

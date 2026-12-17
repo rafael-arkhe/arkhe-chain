@@ -62,6 +62,21 @@ impl IsolatedGatewayKeystore {
             ed_key,
         }
     }
+
+    /// Carrega as chaves híbridas Ed25519 e ML-DSA-65 a partir de arquivos locais `0600` (fail-closed).
+    pub fn load_from_files(
+        gateway_id: impl Into<String>,
+        ed25519_key_path: &std::path::Path,
+        pqc_key_path: &std::path::Path,
+    ) -> Result<Self, String> {
+        let ed_key = arkhe_crypto::key_custody::load_ed25519_signing_key_file(
+            ed25519_key_path,
+            "gateway-ed25519",
+        )?;
+        let pqc_key =
+            arkhe_crypto::key_custody::load_mldsa65_keypair_file(pqc_key_path, "gateway-mldsa65")?;
+        Ok(Self::from_isolated_keys(gateway_id, pqc_key, ed_key))
+    }
 }
 
 impl GatewayKeyProvider for IsolatedGatewayKeystore {

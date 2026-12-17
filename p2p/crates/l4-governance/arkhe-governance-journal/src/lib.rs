@@ -60,6 +60,18 @@ pub struct ReplayJournalEntry {
     pub issuer: String,
 }
 
+/// Registro persistido de rotação emergencial constitucional via quórum SLH-DSA (I-WG-06).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlhDsaEmergencyRotationEntry {
+    pub chain_id: String,
+    pub rotation_epoch: u64,
+    pub envelope_hash: String,
+    pub slh_dsa_quorum_root: String,
+    pub new_validator_set_hash: String,
+    pub recorded_at: u64,
+    pub issuer: String,
+}
+
 /// Registro persistido de envelope de contingência constitucional `SLH-DSA-SHA2-128s`
 /// (Invariante I-WG-06, Fase 1: verificação off-chain + compromisso on-chain).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +161,19 @@ impl GovernanceReplayJournal {
             CREATE TABLE IF NOT EXISTS gateway_publisher_watermarks (
                 publisher_pubkey TEXT PRIMARY KEY,
                 max_created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS slh_dsa_emergency_rotations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chain_id TEXT NOT NULL,
+                rotation_epoch INTEGER NOT NULL,
+                envelope_hash TEXT NOT NULL,
+                slh_dsa_quorum_root TEXT NOT NULL,
+                new_validator_set_hash TEXT NOT NULL,
+                recorded_at INTEGER NOT NULL,
+                issuer TEXT NOT NULL,
+                UNIQUE(envelope_hash),
+                UNIQUE(chain_id, rotation_epoch)
             );
 
             CREATE TABLE IF NOT EXISTS slh_dsa_contingency_journal (
@@ -519,6 +544,139 @@ impl GovernanceReplayJournal {
         Ok(found.map(|v| v.max(0) as u64))
     }
 
+    /// Registra atomicamente um evento de rotação emergencial constitucional SLH-DSA (I-WG-06),
+    /// impondo unicidade por `envelope_hash` e `(chain_id, rotation_epoch)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_slh_dsa_emergency_rotation(
+        &mut self,
+        chain_id: &str,
+        rotation_epoch: u64,
+        envelope_hash: &str,
+        slh_dsa_quorum_root: &str,
+        new_validator_set_hash: &str,
+        recorded_at: u64,
+        issuer: &str,
+    ) -> Result<(), ReplayJournalError> {
+        if chain_id.trim().is_empty() {
+            return Err(ReplayJournalError::InvalidInput("chain_id"));
+        }
+        if rotation_epoch == 0 {
+            return Err(ReplayJournalError::InvalidInput("rotation_epoch"));
+        }
+        if envelope_hash.trim().is_empty() {
+            return Err(ReplayJournalError::InvalidInput("envelope_hash"));
+        }
+        if slh_dsa_quorum_root.trim().is_empty() {
+            return Err(ReplayJournalError::InvalidInput("slh_dsa_quorum_root"));
+        }
+        if new_validator_set_hash.trim().is_empty() {
+            return Err(ReplayJournalError::InvalidInput("new_validator_set_hash"));
+        }
+        if issuer.trim().is_empty() {
+            return Err(ReplayJournalError::InvalidInput("issuer"));
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| ReplayJournalError::Persistence(e.to_string()))?;
+
+        let dup_envelope: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM slh_dsa_emergency_rotations WHERE envelope_hash = ?1",
+                params![envelope_hash],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| ReplayJournalError::Persistence(e.to_string()))?;
+        if dup_envelope.is_some() {
+            return Err(ReplayJournalError::DuplicateEnvelopeHash(
+                envelope_hash.to_string(),
+            ));
+        }
+
+        let dup_epoch: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM slh_dsa_emergency_rotations WHERE chain_id = ?1 AND rotation_epoch = ?2",
+                params![chain_id, rotation_epoch as i64],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| ReplayJournalError::Persistence(e.to_string()))?;
+        if dup_epoch.is_some() {
+            return Err(ReplayJournalError::DuplicateSlhDsaRotationEpoch {
+                chain_id: chain_id.to_string(),
+                rotation_epoch,
+            });
+        }
+
+        let insert_res = tx.execute(
+            "INSERT INTO slh_dsa_emergency_rotations
+             (chain_id, rotation_epoch, envelope_hash, slh_dsa_quorum_root, new_validator_set_hash, recorded_at, issuer)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                chain_id,
+                rotation_epoch as i64,
+                envelope_hash,
+                slh_dsa_quorum_root,
+                new_validator_set_hash,
+                recorded_at as i64,
+                issuer,
+            ],
+        );
+
+        match insert_res {
+            Ok(_) => {}
+            Err(rusqlite::Error::SqliteFailure(err, msg))
+                if err.code == ErrorCode::ConstraintViolation =>
+            {
+                let detail = msg.unwrap_or_default();
+                if detail.contains("envelope_hash") {
+                    return Err(ReplayJournalError::DuplicateEnvelopeHash(
+                        envelope_hash.to_string(),
+                    ));
+                }
+                return Err(ReplayJournalError::DuplicateSlhDsaRotationEpoch {
+                    chain_id: chain_id.to_string(),
+                    rotation_epoch,
+                });
+            }
+            Err(e) => return Err(ReplayJournalError::Persistence(e.to_string())),
+        }
+
+        tx.commit()
+            .map_err(|e| ReplayJournalError::Persistence(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn has_slh_dsa_rotation_envelope(
+        &self,
+        envelope_hash: &str,
+    ) -> Result<bool, ReplayJournalError> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM slh_dsa_emergency_rotations WHERE envelope_hash = ?1",
+                params![envelope_hash],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| ReplayJournalError::Persistence(e.to_string()))?;
+        Ok(found.is_some())
+    }
+
+    pub fn slh_dsa_emergency_rotation_count(&self) -> Result<usize, ReplayJournalError> {
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM slh_dsa_emergency_rotations",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| ReplayJournalError::Persistence(e.to_string()))?;
+        Ok(count.max(0) as usize)
+    }
+
     /// Persiste atomicamente um envelope de contingência `SLH-DSA-SHA2-128s` sob
     /// `BEGIN IMMEDIATE` com travas `UNIQUE(chain_id, rotation_epoch)` e `UNIQUE(envelope_hash)`.
     pub fn record_slh_dsa_contingency_envelope(
@@ -678,7 +836,10 @@ impl GovernanceReplayJournal {
         let found: Option<i64> = self
             .conn
             .query_row(
-                "SELECT 1 FROM slh_dsa_contingency_journal WHERE chain_id = ?1 AND rotation_epoch = ?2",
+                "SELECT 1 FROM slh_dsa_emergency_rotations WHERE chain_id = ?1 AND rotation_epoch = ?2
+                 UNION ALL
+                 SELECT 1 FROM slh_dsa_contingency_journal WHERE chain_id = ?1 AND rotation_epoch = ?2
+                 LIMIT 1",
                 params![chain_id, rotation_epoch as i64],
                 |row| row.get(0),
             )
@@ -881,6 +1042,100 @@ mod tests {
                 watermark: 100,
             })
         );
+    }
+
+    #[test]
+    fn test_slh_dsa_emergency_rotation_replay_rejected() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("slh_dsa_emergency_replay.sqlite");
+
+        {
+            let mut journal = GovernanceReplayJournal::open(&db_path).unwrap();
+            journal
+                .record_slh_dsa_emergency_rotation(
+                    "arkhe-mainnet",
+                    2,
+                    "slh-env-hash-001",
+                    "slh-quorum-root-v1",
+                    "valset-epoch-2",
+                    1_770_000_100,
+                    "constitutional-quorum",
+                )
+                .expect("primeira rotação emergencial SLH-DSA deve ser persistida");
+
+            assert!(journal
+                .has_slh_dsa_rotation_envelope("slh-env-hash-001")
+                .unwrap());
+            assert!(journal
+                .has_slh_dsa_rotation_epoch("arkhe-mainnet", 2)
+                .unwrap());
+            assert_eq!(journal.slh_dsa_emergency_rotation_count().unwrap(), 1);
+        }
+
+        // Reabre o banco simulando reinício do processo e valida bloqueio de replay.
+        let mut reopened = GovernanceReplayJournal::open(&db_path).unwrap();
+        assert_eq!(reopened.slh_dsa_emergency_rotation_count().unwrap(), 1);
+
+        // Replay pelo mesmo envelope_hash em outra época deve falhar fail-closed.
+        assert_eq!(
+            reopened.record_slh_dsa_emergency_rotation(
+                "arkhe-mainnet",
+                3,
+                "slh-env-hash-001",
+                "slh-quorum-root-v1",
+                "valset-epoch-3",
+                1_770_000_200,
+                "constitutional-quorum",
+            ),
+            Err(ReplayJournalError::DuplicateEnvelopeHash(
+                "slh-env-hash-001".to_string()
+            ))
+        );
+
+        // Replay pela mesma (chain_id, rotation_epoch) com envelope_hash distinto deve falhar.
+        assert_eq!(
+            reopened.record_slh_dsa_emergency_rotation(
+                "arkhe-mainnet",
+                2,
+                "slh-env-hash-002",
+                "slh-quorum-root-v1",
+                "valset-epoch-2-alt",
+                1_770_000_300,
+                "constitutional-quorum",
+            ),
+            Err(ReplayJournalError::DuplicateSlhDsaRotationEpoch {
+                chain_id: "arkhe-mainnet".to_string(),
+                rotation_epoch: 2,
+            })
+        );
+
+        // Época zero ou campos vazios devem falhar fail-closed.
+        assert_eq!(
+            reopened.record_slh_dsa_emergency_rotation(
+                "arkhe-mainnet",
+                0,
+                "slh-env-hash-003",
+                "slh-quorum-root-v1",
+                "valset-epoch-0",
+                1_770_000_400,
+                "constitutional-quorum",
+            ),
+            Err(ReplayJournalError::InvalidInput("rotation_epoch"))
+        );
+
+        // Nova época com novo envelope_hash deve ser aceita.
+        reopened
+            .record_slh_dsa_emergency_rotation(
+                "arkhe-mainnet",
+                3,
+                "slh-env-hash-003",
+                "slh-quorum-root-v1",
+                "valset-epoch-3",
+                1_770_000_500,
+                "constitutional-quorum",
+            )
+            .expect("nova época SLH-DSA com novo envelope_hash deve passar");
+        assert_eq!(reopened.slh_dsa_emergency_rotation_count().unwrap(), 2);
     }
 
     #[test]

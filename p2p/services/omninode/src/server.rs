@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, Semaphore};
 
 use crate::health::OmniNodeHealthMonitor;
-use crate::libp2p_transport::serve_libp2p_until_with_health;
+use crate::libp2p_transport::{
+    serve_libp2p_until_with_health, serve_libp2p_with_health_and_shutdown,
+};
 use crate::storage::ChunkStorage;
 
 pub use crate::libp2p_transport::{send_request, OMNINODE_RPC_PROTOCOL};
@@ -395,15 +397,42 @@ impl OmniNodeServer {
         serve_libp2p_until_with_health(self, shutdown, health, bound_tx).await
     }
 
-    pub async fn run(&self) -> std::io::Result<()> {
-        let health = OmniNodeHealthMonitor::new(self);
-        self.run_with_health(&health).await
+    /// Executa o swarm `libp2p` unificado até concluir o futuro de encerramento `shutdown`,
+    /// atualizando o [`OmniNodeHealthMonitor`].
+    pub async fn serve_with_health_and_shutdown<F>(
+        &self,
+        shutdown: F,
+        health: &OmniNodeHealthMonitor,
+    ) -> std::io::Result<()>
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        serve_libp2p_with_health_and_shutdown(self, shutdown, health, None).await
     }
 
-    /// Executa o swarm `libp2p` unificado indefinidamente atualizando o [`OmniNodeHealthMonitor`].
+    /// Executa o swarm `libp2p` unificado até receber o sinal de encerramento `shutdown`.
+    pub async fn run_with_shutdown<F>(
+        &self,
+        health: &OmniNodeHealthMonitor,
+        shutdown: F,
+    ) -> std::io::Result<()>
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        self.serve_with_health_and_shutdown(shutdown, health).await
+    }
+
+    pub async fn run(&self) -> std::io::Result<()> {
+        let health = OmniNodeHealthMonitor::new(self);
+        self.run_with_shutdown(&health, arkhe_telemetry::shutdown_signal())
+            .await
+    }
+
+    /// Executa o swarm `libp2p` unificado até o sinal de encerramento do processo,
+    /// atualizando o [`OmniNodeHealthMonitor`].
     pub async fn run_with_health(&self, health: &OmniNodeHealthMonitor) -> std::io::Result<()> {
-        let (_tx, rx) = oneshot::channel();
-        serve_libp2p_until_with_health(self, rx, health, None).await
+        self.run_with_shutdown(health, arkhe_telemetry::shutdown_signal())
+            .await
     }
 }
 

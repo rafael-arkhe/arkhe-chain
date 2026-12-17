@@ -21,7 +21,8 @@ pub use arkhe_zkvm_guest::{
     BftQuorumPublicValues, GuestBftVote, GuestError, GuestProvenanceRoute, GuestQuorumCertificate,
     GuestRequest, GuestValidatorSet, InferenceClaimInput, InferencePublicValues,
     SettlementBatchInput, SettlementPublicValues, SettlementVoucher, TdxQuoteCollateralInput,
-    ZkmlVerificationInput, SETTLEMENT_DOMAIN,
+    ZkmlVerificationInput, AFIR_INFERENCE_FIPS204_CONTEXT, SETTLEMENT_DOMAIN,
+    SETTLEMENT_FIPS204_CONTEXT,
 };
 
 use serde::{Deserialize, Serialize};
