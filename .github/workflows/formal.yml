@@ -203,6 +203,11 @@ jobs:
           test "$BUILT_SHA" = "$PINNED_SHA"
       - name: Run Lean 4 vs Rust vs WASM differential verification suite
         run: RUSTFLAGS="" cargo test -p arkhe-kernel --test wasm_agi_differential --locked
+      - name: Run arkhe-kernel unit and AGI gate enforcement suites
+        run: |
+          set -euo pipefail
+          RUSTFLAGS="" cargo test -p arkhe-kernel --lib --locked
+          RUSTFLAGS="" cargo test -p arkhe-kernel --test agi_gate_enforcement --locked
       - name: Run TLA+ Rust trace conformance suites (admit, decide, resume)
         run: |
           set -euo pipefail
