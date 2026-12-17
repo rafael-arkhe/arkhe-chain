@@ -820,15 +820,29 @@ mod tests {
         assert!(matches!(unauth_resp, HyperspaceResponse::Rejected { .. }));
         assert!(!engine.is_mmr_root_anchored(&arkhe_core::hash_blake3(b"peak-1")));
 
-        // 2. Allow client explicitly -> first submission succeeds
+        // 2. Allow client explicitly and pin MMR device trust root -> first submission succeeds
         engine.allow_client(client_pk);
+        engine.add_trusted_mmr_keys(mmr_pqc.public.clone(), mmr_ed.verifying_key().to_bytes());
         assert!(engine.is_authorized_submitter(&client_pk));
 
+        let peak = arkhe_core::hash_blake3(b"peak-1");
         let ok_resp = engine
             .process_authenticated_frame(&frame, 1_700_000_000)
             .await;
-        assert!(matches!(ok_resp, HyperspaceResponse::Anchored { .. }));
-        assert!(engine.is_mmr_root_anchored(&arkhe_core::hash_blake3(b"peak-1")));
+        match ok_resp {
+            HyperspaceResponse::Anchored {
+                block_hash, round, ..
+            } => {
+                assert_eq!(round, 1);
+                assert_ne!(block_hash, arkhe_core::hash_blake3(peak.as_bytes()));
+                assert!(
+                    engine.dag.lock().unwrap().blocks.contains_key(&block_hash),
+                    "block_hash ancorado deve existir em self.dag.blocks"
+                );
+            }
+            other => panic!("esperava HyperspaceResponse::Anchored, obteve {other:?}"),
+        }
+        assert!(engine.is_mmr_root_anchored(&peak));
 
         // 3. Replaying the exact same frame is rejected by AfirReplayGuard
         let replay_resp = engine
