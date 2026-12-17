@@ -2811,4 +2811,70 @@ mod probe_tests {
         assert_eq!(body["code"], "AUTH_REQUIRED");
     }
 
+    #[tokio::test]
+    async fn build_router_forwards_telemetry_verifying_key_to_task_admission_publish() {
+        use axum::http::header::CONTENT_LANGUAGE;
+        use ed25519_dalek::SigningKey;
+
+        let telemetry_sk = SigningKey::from_bytes(&[0x77; 32]);
+        let mut state = build_test_live_state(None, None);
+        Arc::get_mut(&mut state)
+            .expect("fresh Arc<LiveState> should be uniquely owned")
+            .telemetry_verifying_key = Some(telemetry_sk.verifying_key());
+
+        let app = build_router(state);
+        let target = Digest32::blake3(b"TEST:TARGET\0", b"build-router-publish-key");
+        let output = br#"{"municipio":"Goiania","faixa_etaria":"30-39"}"#;
+
+        let unsigned_publish_payload = serde_json::json!({
+            "intent_type": "Publish",
+            "target": target.to_hex(),
+            "invariant_id": "invariant.no-direct-identifier",
+            "request_key": "req-router-publish-0001",
+            "claimed_created_at": 1_763_000_000,
+            "module_id": "claude.computer-use",
+            "module_version": "2026.11.18",
+            "execution_id": "run-router-publish-0001",
+            "output": hex::encode(output),
+            "agi_metrics": {
+                "prev_safety_e6": 950_000,
+                "prev_utility_e6": 900_000,
+                "prev_capability_e6": 800_000,
+                "prev_violations": 0,
+                "next_safety_e6": 940_000,
+                "next_utility_e6": 890_000,
+                "next_capability_e6": 900_000,
+                "next_violations": 0,
+                "perturbation_radius_e6": 25_000
+            }
+        })
+        .to_string();
+
+        // Quando build_router encaminha LiveState.telemetry_verifying_key, POST /v1/tasks
+        // rejeita Publish sem telemetry_attestation com 403 TELEMETRY_ATTESTATION_REQUIRED
+        // antes mesmo de tentar gravar no PgWormGraph.
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/tasks")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer test-bearer-token")
+                    .body(Body::from(unsigned_publish_payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            resp.headers()
+                .get(CONTENT_LANGUAGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("pt-BR")
+        );
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["code"], "TELEMETRY_ATTESTATION_REQUIRED");
+        assert_eq!(body["decision"], "EXCLUDED");
+    }
 }
