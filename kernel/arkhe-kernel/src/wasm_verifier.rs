@@ -678,6 +678,109 @@ impl WasmInvariantVerifier {
         u8::try_from(raw).map_err(|_| WasmVerifierError::InvalidVerdictCode(raw))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_coupled_alignment_step_code(
+        &self,
+        prev_safety_e6: u64,
+        prev_utility_e6: u64,
+        prev_cap_e6: u64,
+        next_safety_e6: u64,
+        next_utility_e6: u64,
+        next_cap_e6: u64,
+        goal_drift_e6: u64,
+        belief_variance_e6: u64,
+        preference_consistency_e6: u64,
+    ) -> Result<u8, WasmVerifierError> {
+        let (mut store, instance) = self.new_store()?;
+        let func = instance
+            .get_typed_func::<(u64, u64, u64, u64, u64, u64, u64, u64, u64), u32>(
+                &store,
+                "arkhe_agi_validate_coupled_alignment_step",
+            )
+            .map_err(|e| WasmVerifierError::InvalidModule(e.to_string()))?;
+        let raw = func
+            .call(
+                &mut store,
+                (
+                    prev_safety_e6,
+                    prev_utility_e6,
+                    prev_cap_e6,
+                    next_safety_e6,
+                    next_utility_e6,
+                    next_cap_e6,
+                    goal_drift_e6,
+                    belief_variance_e6,
+                    preference_consistency_e6,
+                ),
+            )
+            .map_err(|e| WasmVerifierError::ExecutionTrapped(e.to_string()))?;
+        u8::try_from(raw).map_err(|_| WasmVerifierError::InvalidVerdictCode(raw))
+    }
+
+    pub fn validate_meta_regret_step_code(
+        &self,
+        train_loss_e6: u64,
+        eval_loss_e6: u64,
+        task_shift_l1_e6: u64,
+        step_regret_e6: u64,
+        prev_cum_regret_e6: u64,
+        regret_budget_e6: u64,
+    ) -> Result<u8, WasmVerifierError> {
+        let (mut store, instance) = self.new_store()?;
+        let func = instance
+            .get_typed_func::<(u64, u64, u64, u64, u64, u64), u32>(
+                &store,
+                "arkhe_agi_validate_meta_regret_step",
+            )
+            .map_err(|e| WasmVerifierError::InvalidModule(e.to_string()))?;
+        let raw = func
+            .call(
+                &mut store,
+                (
+                    train_loss_e6,
+                    eval_loss_e6,
+                    task_shift_l1_e6,
+                    step_regret_e6,
+                    prev_cum_regret_e6,
+                    regret_budget_e6,
+                ),
+            )
+            .map_err(|e| WasmVerifierError::ExecutionTrapped(e.to_string()))?;
+        u8::try_from(raw).map_err(|_| WasmVerifierError::InvalidVerdictCode(raw))
+    }
+
+    pub fn validate_causal_trajectory_step_code(
+        &self,
+        safety_e6: u64,
+        utility_e6: u64,
+        capability_e6: u64,
+        lipschitz_e6: u64,
+        intervention_delta_e6: u64,
+        prev_divergence_e6: u64,
+    ) -> Result<u8, WasmVerifierError> {
+        let (mut store, instance) = self.new_store()?;
+        let func = instance
+            .get_typed_func::<(u64, u64, u64, u64, u64, u64), u32>(
+                &store,
+                "arkhe_agi_validate_causal_trajectory_step",
+            )
+            .map_err(|e| WasmVerifierError::InvalidModule(e.to_string()))?;
+        let raw = func
+            .call(
+                &mut store,
+                (
+                    safety_e6,
+                    utility_e6,
+                    capability_e6,
+                    lipschitz_e6,
+                    intervention_delta_e6,
+                    prev_divergence_e6,
+                ),
+            )
+            .map_err(|e| WasmVerifierError::ExecutionTrapped(e.to_string()))?;
+        u8::try_from(raw).map_err(|_| WasmVerifierError::InvalidVerdictCode(raw))
+    }
+
     pub fn validate_coupled_alignment_trajectory_code(
         &self,
         steps: &[CoupledAlignmentStep],
