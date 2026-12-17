@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -938,3 +940,108 @@ def test_signed_evidence_envelope_verify_and_fail_closed(tmp_path):
             trusted_nostr_pubkeys=[TEST_NOSTR_PUBKEY_HEX],
         )
     assert exc_digest.value.reason == "envelope_digest_mismatch"
+
+
+def test_rust_verifier_accepts_real_v3_3_v2_envelope_with_ext_digest(tmp_path):
+    """Envelope v2 real de arkhe_rsi_v3_3.py com anexo rsi_extensions.v1 deve passar direto no Rust."""
+    if not rsi_evidence.has_rust_verifier():
+        if rsi_evidence.require_rust_verifier_enabled():
+            pytest.fail("ARKHE_REQUIRE_RUST_VERIFIER=1 is set but arkhe_ann_py is not installed")
+        pytest.skip("arkhe_ann_py not installed in local environment")
+
+    ed_seed_hex = "55" * 32
+    ed_pub_hex = (
+        rsi_evidence.Ed25519PrivateKey.from_private_bytes(bytes.fromhex(ed_seed_hex))
+        .public_key()
+        .public_bytes_raw()
+        .hex()
+    )
+    out_dir = tmp_path / "run_out"
+    env_path = tmp_path / "v3_3_real_envelope.json"
+    ext_path = rsi_evidence.default_extensions_path(env_path)
+
+    env = dict(os.environ)
+    env["JAX_PLATFORMS"] = "cpu"
+    env["ARKHE_NOSTR_PRIVKEY_HEX"] = TEST_NOSTR_PRIVKEY_HEX
+    script_path = Path(__file__).resolve().parents[1] / "arkhe_rsi_v3_3.py"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--mode",
+            "sharp",
+            "--dim",
+            "32",
+            "--ensemble",
+            "16",
+            "--steps",
+            "3",
+            "--seed",
+            "42",
+            "--no-plot",
+            "--output",
+            str(out_dir),
+            "--envelope-out",
+            str(env_path),
+            "--signing-key-hex",
+            ed_seed_hex,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"arkhe_rsi_v3_3.py falhou:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert env_path.is_file()
+    assert ext_path.is_file()
+
+    envelope_raw = env_path.read_text(encoding="utf-8")
+    envelope = json.loads(envelope_raw)
+    extensions = json.loads(ext_path.read_text(encoding="utf-8"))
+
+    # Núcleo v2 estrito sem extensões embutidas
+    assert envelope["schema_version"] == rsi_evidence.ENVELOPE_SCHEMA_VERSION
+    assert tuple(sorted(envelope.keys())) == rsi_evidence.ENVELOPE_KEYS_ORDERED
+    assert "neural_abstraction_certificate" not in envelope
+    assert "alignment_metrics" not in envelope["bundle"]
+    assert "coupled_trajectory" not in envelope["bundle"]
+
+    # Anexo rsi_extensions.v1 ancorado na tag ext_digest autenticada em nostr_event.tags
+    assert extensions["schema_version"] == rsi_evidence.EXTENSIONS_SCHEMA_VERSION
+    assert "alignment_metrics" in extensions
+    assert "coupled_trajectory" in extensions
+    assert "neural_abstraction_certificate" in extensions
+    ext_digest = rsi_evidence.compute_extensions_digest(extensions)
+    assert rsi_evidence.extract_ext_digest_tag(envelope["bundle"]["nostr_event"]) == ext_digest
+
+    # Verificador Rust (arkhe-rsi-verifier via arkhe_ann_py) aceita o JSON bruto sem filtragem
+    rust_final_hash = rsi_evidence._arkhe_ann_py.verify_rsi_evidence_envelope_json(
+        envelope_raw,
+        [ed_pub_hex],
+        [TEST_NOSTR_PUBKEY_HEX],
+    )
+    assert rust_final_hash == envelope["bundle"]["final_accumulator_hash"]
+
+    # Validação completa Python + Rust + anexo com certificado neural
+    loaded = rsi_evidence.load_and_verify_envelope_file(
+        env_path,
+        trusted_ed25519_pubkeys=[ed_pub_hex],
+        trusted_nostr_pubkeys=[TEST_NOSTR_PUBKEY_HEX],
+        require_neural_certificate=True,
+    )
+    assert loaded["envelope_digest"] == envelope["envelope_digest"]
+
+    # Qualquer alteração no anexo de extensões falha deterministicamente contra ext_digest
+    tampered_ext = copy.deepcopy(extensions)
+    tampered_ext["alignment_metrics"]["goal_drift_e6"] += 1
+    with pytest.raises(rsi_evidence.SchemaValidationError) as exc_ext:
+        rsi_evidence.verify_evidence_envelope(
+            envelope,
+            trusted_ed25519_pubkeys=[ed_pub_hex],
+            trusted_nostr_pubkeys=[TEST_NOSTR_PUBKEY_HEX],
+            extensions=tampered_ext,
+            require_neural_certificate=True,
+        )
+    assert exc_ext.value.reason == "ext_digest_mismatch"

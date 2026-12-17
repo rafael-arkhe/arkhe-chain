@@ -8,6 +8,7 @@ on:
       - "cognition/arkhe-cognition-sdk/**"
       - "cognition/arkhe-metacognition/**"
       - "contracts/p2p/**"
+      - "governance/arkhe-rsi-verifier/**"
       - "integration/arkhe-p2p/**"
       - "kernel/arkhe-agi-lean-bridge/**"
       - "kernel/arkhe-consensus-core/**"
@@ -47,6 +48,7 @@ on:
       - "cognition/arkhe-cognition-sdk/**"
       - "cognition/arkhe-metacognition/**"
       - "contracts/p2p/**"
+      - "governance/arkhe-rsi-verifier/**"
       - "integration/arkhe-p2p/**"
       - "kernel/arkhe-agi-lean-bridge/**"
       - "kernel/arkhe-consensus-core/**"
@@ -114,7 +116,9 @@ jobs:
         run: cargo clippy --locked -p arkhe-p2p -p arkhe-p2p-guard -- -D warnings
 
       - name: Run tests (arkhe-p2p & arkhe-p2p-guard)
-        run: cargo test --locked -p arkhe-p2p -p arkhe-p2p-guard
+        run: |
+          cargo test --locked -p arkhe-p2p -p arkhe-p2p-guard
+          cargo test --locked -p arkhe-rsi-verifier
 
   p2p-foundry:
     name: Foundry (contracts/p2p)

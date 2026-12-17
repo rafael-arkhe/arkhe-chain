@@ -3580,4 +3580,55 @@ pub(crate) mod tests {
         ));
         assert!(!sim.is_proposal_admitted(&untrusted_prop.proposal_id));
     }
+
+    #[test]
+    fn admit_signed_proposal_accepts_real_python_v2_envelope() {
+        const REAL_PYTHON_V2_ENVELOPE_JSON: &str =
+            include_str!("../../../../tests/fixtures/rsi_v3_3_v2_envelope_with_ext_digest.json");
+
+        let envelope: SignedRsiEvidenceEnvelope = serde_json::from_str(REAL_PYTHON_V2_ENVELOPE_JSON)
+            .expect(
+                "envelope v2 real gerado por arkhe_rsi_v3_3.py deve desserializar em SignedRsiEvidenceEnvelope estrito",
+            );
+        assert_eq!(envelope.schema_version, "arkhe.rsi.evidence_envelope.v2");
+
+        let ext_digest_tag = envelope
+            .bundle
+            .nostr_event
+            .tags
+            .iter()
+            .find(|tag| tag.len() == 2 && tag[0] == "ext_digest")
+            .expect("nostr_event.tags deve conter a tag ext_digest ancorando rsi_extensions.v1");
+        assert_eq!(ext_digest_tag[1].len(), 64);
+
+        let trust_root_bytes: [u8; 32] = *Digest32::from_hex(&envelope.attestation.public_key_hex)
+            .expect("public_key_hex Ed25519 válido (32 bytes)")
+            .as_bytes();
+        let trusted_nostr_pk = envelope.bundle.nostr_event.pubkey.clone();
+        let expected_acc_hash = Digest32::from_hex(&envelope.bundle.final_accumulator_hash)
+            .expect("final_accumulator_hash válido");
+
+        let policy = VerifierPolicy::new(
+            vec![trust_root_bytes],
+            vec![trusted_nostr_pk],
+            envelope.bundle.convergence_bounds,
+        );
+        let (vset, _keys) = make_validator_swarm("arkhe-real-py-v2", 1, 4, 1);
+        let mut sim = BftConsensusSimulator::new_with_canonical_rsi_verifier(vset, policy).unwrap();
+
+        let proposal = SelfImprovementProposal::new(
+            "agent-rsi-v3-3".into(),
+            "envelope v2 real com anexo rsi_extensions.v1 ancorado via ext_digest".into(),
+            "bafk2-real-python-v3-3-v2".into(),
+            expected_acc_hash,
+            1_770_000_200,
+            ProposalScope::ProtectedWeights,
+        );
+
+        let acc = sim
+            .admit_signed_proposal(&proposal, &envelope)
+            .expect("admit_signed_proposal deve admitir envelope v2 real gerado pelo Python");
+        assert_eq!(acc.accumulator_hash(), expected_acc_hash);
+        assert!(sim.is_proposal_admitted(&proposal.proposal_id));
+    }
 }
