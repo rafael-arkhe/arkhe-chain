@@ -318,6 +318,14 @@ function DevelopmentWorkbench() {
                 : ''
             }
           />
+          <LiveStatus
+            visuallyHidden
+            message={
+              selectedLayerView
+                ? `Limite ${selectedLayerView.title}: ${selectedLayerView.line}`
+                : ''
+            }
+          />
 
           <section
             className="panel development-panel"
@@ -458,9 +466,9 @@ function DevelopmentWorkbench() {
                 )}
               </div>
 
-              <div className="development-inspector-col" role="region" aria-label="Camadas ativas">
+              <section className="development-inspector-col" aria-labelledby="development-active-layers-heading">
                 <div className="development-inspector-head">
-                  <h3>Camadas ativas ({implementedLayers.length})</h3>
+                  <h3 id="development-active-layers-heading">Camadas ativas ({implementedLayers.length})</h3>
                   <span className="pill">{activeRun ? 'Sincronizado' : 'Sem execução'}</span>
                 </div>
                 <div className="development-layer-list" role="group" aria-label="Camadas ativas">
@@ -487,25 +495,18 @@ function DevelopmentWorkbench() {
                 </div>
 
                 {selectedLayerView ? (
-                  <div
-                    className="development-layer-detail"
-                    role="region"
-                    aria-label={`Limite: ${selectedLayerView.title}`}
-                  >
+                  <section className="development-layer-detail" aria-label={`Limite: ${selectedLayerView.title}`}>
                     <div className="bench-layer-status">
                       <strong>Limite: {selectedLayerView.title}</strong>
                       <span
                         className="bench-status"
                         data-tone={boundaryTone(selectedLayerView.line)}
-                        role="status"
-                        aria-atomic="true"
                       >
-                        <span className="sr-only">{selectedLayerView.title}: </span>
                         {selectedLayerView.line}
                       </span>
                     </div>
                     <BenchResult id={selectedLayerView.id} context={benchContext} />
-                  </div>
+                  </section>
                 ) : null}
 
                 <details className="development-unimplemented-disclosure">
@@ -530,7 +531,7 @@ function DevelopmentWorkbench() {
                     ))}
                   </ul>
                 </details>
-              </div>
+              </section>
             </div>
           </section>
 
