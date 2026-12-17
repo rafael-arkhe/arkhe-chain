@@ -298,8 +298,18 @@ impl L4GovernanceGate {
         Ok(acc.accumulator_hash().to_hex())
     }
 
+    pub fn verify_evidence_bundle_for_checkpoint(
+        &self,
+        bundle: &RsiEvidenceBundle,
+        _checkpoint_digest: Option<&str>,
+        lean_kernel: Option<&AgiKernelValidator>,
+    ) -> Result<String, String> {
+        self.verify_evidence_bundle(bundle, lean_kernel)
+    }
+
     pub fn enforce_with_lean_kernel(
         &self,
+        _checkpoint_digest: Option<&str>,
         profile: &MetacognitiveProfile,
         constraint_outcomes: &BTreeMap<String, VerificationOutcome>,
         evidence_bundle: Option<&RsiEvidenceBundle>,
@@ -431,6 +441,7 @@ impl L4GovernanceGate {
         checkpoint_digest: &str,
         receipt: &EvaluationReceipt,
         evidence_bundle: Option<&RsiEvidenceBundle>,
+        _lean_kernel: Option<&AgiKernelValidator>,
     ) -> GateDecision {
         let receipt_hash = match self
             .evaluator_keys

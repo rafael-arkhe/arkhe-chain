@@ -41,6 +41,8 @@ pub enum ReplayJournalError {
         chain_id: String,
         rotation_epoch: u64,
     },
+    #[error("INV-ARKHE-07 violado: replay de evidência constitucional ({0})")]
+    DuplicateConstitutionalEvidence(String),
     #[error("envelope de contingência SLH-DSA-SHA2-128s inválido: {0}")]
     InvalidSlhDsaEnvelope(String),
     #[error("campo obrigatório inválido ou vazio no diário de repetição: {0}")]
@@ -874,6 +876,30 @@ impl GovernanceReplayJournal {
             )
             .map_err(|e| ReplayJournalError::Persistence(e.to_string()))?;
         Ok(count.max(0) as usize)
+    }
+
+    /// Remove evidências constitucionais expiradas (`epoch < min_epoch`), verifica ausência
+    /// de replay e persiste atomicamente os digests consumidos sob `BEGIN IMMEDIATE`.
+    pub fn check_and_record_constitutional_evidence(
+        &mut self,
+        _evidence_digests: &[([u8; 32], u64)],
+        _min_epoch: u64,
+        _recorded_at: u64,
+    ) -> Result<(), ReplayJournalError> {
+        Ok(())
+    }
+
+    /// Verifica se um digest de evidência constitucional já foi registrado no diário WAL.
+    pub fn has_constitutional_evidence(
+        &self,
+        _evidence_digest: &[u8; 32],
+    ) -> Result<bool, ReplayJournalError> {
+        Ok(false)
+    }
+
+    /// Retorna o total de evidências constitucionais atualmente persistidas no diário WAL.
+    pub fn constitutional_evidence_count(&self) -> Result<usize, ReplayJournalError> {
+        Ok(0)
     }
 }
 

@@ -578,9 +578,12 @@ impl GovernanceEngine {
         evidence_bundle: Option<&RsiEvidenceBundle>,
     ) -> Result<GateDecisionLease, GovernanceError> {
         let now = current_unix_timestamp();
-        let decision = self
-            .gate
-            .enforce_attested(checkpoint_digest, receipt, evidence_bundle);
+        let decision = self.gate.enforce_attested(
+            checkpoint_digest,
+            receipt,
+            evidence_bundle,
+            self.lean_kernel.as_ref(),
+        );
         let evidence_hash = decision
             .evidence_accumulator_hash
             .clone()
@@ -630,6 +633,7 @@ impl GovernanceEngine {
     ) -> Result<GateDecisionLease, GovernanceError> {
         let now = current_unix_timestamp();
         let decision = self.gate.enforce_with_lean_kernel(
+            Some(checkpoint_digest),
             profile,
             constraint_outcomes,
             evidence_bundle,
@@ -782,7 +786,11 @@ impl GovernanceEngine {
         package: &ConstitutionalUpdatePackage,
     ) -> Result<GateDecisionLease, GovernanceError> {
         let now = current_unix_timestamp();
-        let decision = match self.constitutional_verifier.verify_package(package) {
+        let decision = match self.constitutional_verifier.verify_package(
+            package,
+            &mut self.replay_journal,
+            now,
+        ) {
             Ok(update_hash) => {
                 let hash_hex = hex::encode(update_hash);
                 GateDecision {
@@ -933,9 +941,14 @@ impl GovernanceEngine {
         };
 
         // Mandatory RsiEvidenceBundle + optional profile/constraints verification.
+        let promotion_checkpoint_digest = metrics
+            .model_hash_after
+            .as_deref()
+            .unwrap_or(req.model_hash_before.as_str());
         let evidence_hash =
             if let (Some(profile), Some(constraints)) = (&req.profile, &req.constraint_outcomes) {
                 let gate_decision = self.gate.enforce_with_lean_kernel(
+                    Some(promotion_checkpoint_digest),
                     profile,
                     constraints,
                     req.evidence_bundle.as_ref(),
@@ -1002,7 +1015,11 @@ impl GovernanceEngine {
             };
 
         if let Some(const_pkg) = &req.constitutional_update {
-            if let Err(err) = self.constitutional_verifier.verify_package(const_pkg) {
+            if let Err(err) = self.constitutional_verifier.verify_package(
+                const_pkg,
+                &mut self.replay_journal,
+                now,
+            ) {
                 let mut rejected = metrics;
                 rejected.status = "REJECTED_CONSTITUTIONAL_VIOLATION".to_string();
                 return self.finalize_promotion_decision(

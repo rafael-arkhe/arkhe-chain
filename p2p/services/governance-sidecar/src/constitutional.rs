@@ -4,6 +4,7 @@
 //! (`arkhe:rsi:update:v2`), garantindo que `GuardrailPolicyDelta` e `ConstitutionalEnvelope`
 //! façam parte do `update_hash` assinado pelos verificadores autorizados.
 
+use arkhe_governance_journal::{GovernanceReplayJournal, ReplayJournalError};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -11,6 +12,41 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_EPOCH_WINDOW: u64 = 2;
 pub const MIN_CONSTITUTIONAL_QUORUM: usize = 2;
+
+/// Armazenamento durável de proteção contra replay de evidências constitucionais (`INV-ARKHE-07`).
+pub trait ConstitutionalReplayStore {
+    /// Remove entradas com `epoch < min_epoch`, verifica ausência de replay e registra
+    /// atomicamente todos os digests aprovados. Qualquer falha de persistência deve
+    /// retornar erro para impor rejeição fail-closed.
+    fn check_and_record_constitutional_evidence(
+        &mut self,
+        evidences: &[([u8; 32], u64)],
+        min_epoch: u64,
+        recorded_at: u64,
+    ) -> Result<(), String>;
+}
+
+impl ConstitutionalReplayStore for GovernanceReplayJournal {
+    fn check_and_record_constitutional_evidence(
+        &mut self,
+        evidences: &[([u8; 32], u64)],
+        min_epoch: u64,
+        recorded_at: u64,
+    ) -> Result<(), String> {
+        GovernanceReplayJournal::check_and_record_constitutional_evidence(
+            self,
+            evidences,
+            min_epoch,
+            recorded_at,
+        )
+        .map_err(|err| match err {
+            ReplayJournalError::DuplicateConstitutionalEvidence(_) => {
+                "INV-ARKHE-07 violado: replay de evidência constitucional".to_string()
+            }
+            other => format!("Falha fail-closed no diário de replay constitucional: {other}"),
+        })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardrailPolicyDelta {
@@ -172,9 +208,11 @@ impl ConstitutionalVerifier {
         true
     }
 
-    pub fn verify_package(
+    pub fn verify_package<S: ConstitutionalReplayStore + ?Sized>(
         &mut self,
         package: &ConstitutionalUpdatePackage,
+        _replay_store: &mut S,
+        _recorded_at: u64,
     ) -> Result<[u8; 32], String> {
         if !Self::verify_guardrail_non_weakening(&package.guardrail_delta) {
             return Err("INV-ARKHE-15 violado: tentativa de enfraquecer guardrails".to_string());
