@@ -73,6 +73,9 @@ contract Governance {
     uint256 public totalValidatorWeight;
     uint256 public timelockDelay;
     uint256 public proposalNonce;
+    /// Phase 1 (I-WG-06): 32-byte emergency SLH-DSA-SHA2-128s quorum root commitment.
+    /// Phase 2 will consume this commitment with an on-chain PQ-STARK verifier once soundness is complete.
+    bytes32 public slhDsaQuorumRoot;
 
     mapping(bytes32 => Proposal) public proposals;
 
@@ -98,6 +101,8 @@ contract Governance {
     error InvalidProof();
     error ExecutionFailed();
     error OnlySelf();
+    error InvalidSlhDsaQuorumRoot();
+    error SlhDsaStarkVerificationDeferredToPhase2();
 
     event ProposalCreated(
         bytes32 indexed proposalId,
@@ -125,6 +130,12 @@ contract Governance {
     );
     event BftProgramVKeyUpdated(bytes32 previousVKey, bytes32 newVKey);
     event TimelockDelayUpdated(uint256 previousDelay, uint256 newDelay);
+    event EmergencySlhDsaCommitmentUpdated(
+        bytes32 indexed previousRoot,
+        bytes32 indexed newRoot,
+        uint64 indexed epoch,
+        uint256 timestamp
+    );
 
     modifier onlySelf() {
         if (msg.sender != address(this)) revert OnlySelf();
@@ -354,6 +365,34 @@ contract Governance {
         uint256 previous = timelockDelay;
         timelockDelay = newDelay;
         emit TimelockDelayUpdated(previous, newDelay);
+    }
+
+    /**
+     * @notice Anchors the Phase 1 emergency SLH-DSA-SHA2-128s quorum root commitment (I-WG-06)
+     *         via ratified, timelocked self-governance (`onlySelf`).
+     * @dev Off-chain L4 verification validates SLH-DSA-SHA2-128s envelopes via `arkhe-pqc-core`
+     *      and commits the 32-byte digest here; on-chain PQ-STARK verification is deferred to Phase 2.
+     */
+    function setEmergencySlhDsaQuorumRoot(bytes32 newSlhDsaQuorumRoot) external onlySelf {
+        if (newSlhDsaQuorumRoot == bytes32(0)) revert InvalidSlhDsaQuorumRoot();
+        bytes32 previous = slhDsaQuorumRoot;
+        slhDsaQuorumRoot = newSlhDsaQuorumRoot;
+        emit EmergencySlhDsaCommitmentUpdated(previous, newSlhDsaQuorumRoot, epoch, block.timestamp);
+    }
+
+    /**
+     * @notice Explicit Phase 2 hook for trustless on-chain PQ-STARK verification over `slhDsaQuorumRoot`.
+     * @dev Phase 1 intentionally ships NO stubbed or mocked STARK verifier; this hook always reverts
+     *      fail-closed until the PQ-STARK verifier soundness fix is delivered.
+     */
+    function rotateEmergencyAuthorityWithSlhDsaStark(
+        bytes32,
+        uint64,
+        uint256,
+        bytes calldata,
+        bytes calldata
+    ) external pure {
+        revert SlhDsaStarkVerificationDeferredToPhase2();
     }
 
     function _createProposal(
