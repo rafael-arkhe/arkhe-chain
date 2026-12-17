@@ -38,6 +38,7 @@ import {AudioTabComponent} from './components/audio-tab.component';
 import {MatrixTabComponent} from './components/matrix-tab.component';
 import {MmrTabComponent} from './components/mmr-tab.component';
 import {C2paTabComponent} from './components/c2pa-tab.component';
+import {C2paManifestDrawerComponent} from './components/c2pa-manifest-drawer.component';
 import {SolanaTabComponent} from './components/solana-tab.component';
 import {CalibrationTabComponent} from './components/calibration-tab.component';
 import {SelftestTabComponent} from './components/selftest-tab.component';
@@ -74,6 +75,7 @@ export const MAX_LOCAL_AUDIO_BYTES = MAX_AUDIO_UPLOAD_BYTES;
     MatrixTabComponent,
     MmrTabComponent,
     C2paTabComponent,
+    C2paManifestDrawerComponent,
     SolanaTabComponent,
     CalibrationTabComponent,
     SelftestTabComponent,
@@ -1431,8 +1433,7 @@ export class App {
   }
 
   selectInspectorTarget(target: 'A' | 'B') {
-    this.c2paStore.selectInspectorTarget(target);
-    this.setTab('c2pa');
+    this.c2paStore.openInspector(target);
   }
 
   async handleLandingFiles(files: File[]) {
