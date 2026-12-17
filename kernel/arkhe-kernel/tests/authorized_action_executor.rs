@@ -8,31 +8,45 @@ mod production_excludes_energized_test_constructor {
         fn new_loopback_energized_for_test(_limits: SafetyLimits) -> &'static str {
             "absent_in_production"
         }
+
+        fn new_loopback(_limits: SafetyLimits) -> &'static str {
+            "absent_in_production"
+        }
     }
 
     impl ProbeNoEnergizedCtor for McuSafetyPlaneClient {}
 
     #[test]
     fn new_loopback_energized_for_test_is_not_exposed_without_test_utils() {
-        // Em builds sem `test-utils`, `McuSafetyPlaneClient::new_loopback_energized_for_test`
-        // não pode existir como método inerente; caso contrário, sombrearia o trait acima
-        // retornando `McuSafetyPlaneClient` em vez de `&'static str` e falharia a compilação.
-        let marker: &'static str =
+        // Em builds sem `test-utils`, nem `new_loopback` nem `new_loopback_energized_for_test`
+        // podem existir como métodos inerentes; caso contrário, sombreariam o trait acima
+        // retornando `McuSafetyPlaneClient` em vez de `&'static str` e falhariam a compilação.
+        let marker_energized: &'static str =
             McuSafetyPlaneClient::new_loopback_energized_for_test(SafetyLimits::default());
-        assert_eq!(marker, "absent_in_production");
+        assert_eq!(marker_energized, "absent_in_production");
+        let marker_loopback: &'static str =
+            McuSafetyPlaneClient::new_loopback(SafetyLimits::default());
+        assert_eq!(marker_loopback, "absent_in_production");
     }
 }
 
 #[cfg(feature = "test-utils")]
 use arkhe_core::Digest32;
+#[cfg(all(unix, feature = "test-utils"))]
+use arkhe_kernel::authorized_action_executor::UnixSocketMcuServer;
 #[cfg(feature = "test-utils")]
 use arkhe_kernel::authorized_action_executor::{
-    journal_path_for_db, sign_authorization_token, ActionProposal, ActuatorDispatcher,
-    AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode, Ed25519AuthorizationStore,
-    ExecutionDecision, HybridNonceWalConfig, InitialKillSwitchMode, McuSafetyPlaneClient,
+    engage_kill_switch_external, journal_path_for_db, kill_switch_shm_path_for_db,
+    sign_authorization_token, ActionProposal, ActuatorDispatcher, AuthenticatedOperator,
+    AuthorizedActionExecutor, BlockedCode, Ed25519AuthorizationStore, ExecutionDecision,
+    HybridNonceWalConfig, InitialKillSwitchMode, LoopbackMcuTransport, McuSafetyPlaneClient,
     SafeActuatorCommand, SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlaneClient,
-    SafetyRejection, WatchdogStage, REJECTED_AUTHORITY_VIOLATION,
+    SafetyRejection, WatchdogStage, MCU_GOVERNANCE_SIGNING_KEY_HEX_ENV,
+    MCU_SERVER_GOVERNANCE_VERIFYING_KEY_HEX_ENV, MCU_SERVER_SIGNING_KEY_HEX_ENV,
+    MCU_VERIFYING_KEY_HEX_ENV, REJECTED_AUTHORITY_VIOLATION,
 };
+#[cfg(feature = "test-utils")]
+use arkhe_safety_transport::PeerUidPolicy;
 #[cfg(feature = "test-utils")]
 use ed25519_dalek::SigningKey;
 #[cfg(feature = "test-utils")]
@@ -149,10 +163,11 @@ fn cleanup_db(path: &PathBuf) {
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     let _ = std::fs::remove_file(journal_path_for_db(path));
+    let _ = std::fs::remove_file(kill_switch_shm_path_for_db(path));
 }
 
 #[cfg(feature = "test-utils")]
-fn default_mcu_client() -> McuSafetyPlaneClient {
+fn default_mcu_client() -> McuSafetyPlaneClient<LoopbackMcuTransport> {
     McuSafetyPlaneClient::new_loopback_energized_for_test(SafetyLimits::default())
 }
 
@@ -847,6 +862,381 @@ fn aae_6_release_latency_p99_under_100_us_with_16_threads() {
         p99_us <= 100.0,
         "latência p99 ({p99_us:.2} us) excedeu o orçamento de 100 us sob 16 threads"
     );
+
+    executor.shutdown().unwrap();
+    drop(executor);
+    cleanup_db(&db_path);
+}
+
+#[cfg(all(unix, feature = "test-utils"))]
+fn current_unix_uid() -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    let probe = std::env::temp_dir().join(format!(
+        "arkhe-uid-probe-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(&probe, b"uid").unwrap();
+    let uid = std::fs::metadata(&probe).unwrap().uid();
+    let _ = std::fs::remove_file(&probe);
+    uid
+}
+
+#[cfg(all(unix, feature = "test-utils"))]
+#[test]
+#[ignore = "subprocesso servidor MCU sobre UDS, invocado por cg7_cross_process_uds_mcu_and_multi_joint_limits"]
+fn cg7_uds_mcu_server_child() {
+    let sock_path = PathBuf::from(
+        std::env::var_os("ARKHE_TEST_MCU_UDS_SOCKET").expect("ARKHE_TEST_MCU_UDS_SOCKET"),
+    );
+    let allowed_uid: u32 = std::env::var("ARKHE_TEST_MCU_ALLOWED_UID")
+        .expect("ARKHE_TEST_MCU_ALLOWED_UID")
+        .parse()
+        .unwrap();
+    let policy = PeerUidPolicy::new(vec![allowed_uid], vec![]).unwrap();
+
+    let mut joint_limits = [SafetyLimits::new(10.0, 2.0, -0.5, 0.5); 33];
+    joint_limits[0] = SafetyLimits::new(20.0, 3.0, -1.0, 1.0);
+    joint_limits[1] = SafetyLimits::new(50.0, 5.0, -1.5, 1.5);
+    joint_limits[32] = SafetyLimits::new(8.0, 1.5, -0.3, 0.3);
+
+    let server = Arc::new(
+        UnixSocketMcuServer::from_env(joint_limits, policy)
+            .expect("servidor MCU deve carregar chaves obrigatórias via arkhe-safety-transport"),
+    );
+    // Simula reset físico auditável por chave de hardware no processo MCU isolado.
+    server.physical_key_reset_estop();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        let listener = UnixSocketMcuServer::bind_listener(&sock_path)
+            .expect("bind 0o600 do socket Unix da MCU");
+        server.serve_listener(listener).await;
+    });
+}
+
+#[cfg(all(unix, feature = "test-utils"))]
+#[test]
+fn cg7_cross_process_uds_mcu_and_multi_joint_limits() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let uid = current_unix_uid();
+    let policy = PeerUidPolicy::new(vec![uid], vec![]).unwrap();
+    let sock_path =
+        std::env::temp_dir().join(format!("arkhe-cg7-mcu-{}.sock", uuid::Uuid::new_v4()));
+    let db_path = temp_db_path("cg7-uds");
+
+    let mcu_sk = SigningKey::from_bytes(&[0x31u8; 32]);
+    let gov_sk = SigningKey::from_bytes(&[0x62u8; 32]);
+    let auth_sk = signing_key(0x73);
+    let state_hash = digest(77);
+
+    // Sem chaves configuradas no ambiente, connect_unix_from_env deve falhar fechado.
+    assert!(
+        McuSafetyPlaneClient::connect_unix_from_env(
+            &sock_path,
+            Duration::from_secs(2),
+            policy.clone(),
+            [0x42u8; 32],
+            5_000,
+        )
+        .is_err(),
+        "connect_unix_from_env deve falhar fechado sem chaves Ed25519 configuradas"
+    );
+
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "cg7_uds_mcu_server_child",
+            "--nocapture",
+        ])
+        .env("ARKHE_TEST_MCU_UDS_SOCKET", &sock_path)
+        .env("ARKHE_TEST_MCU_ALLOWED_UID", uid.to_string())
+        .env(
+            MCU_SERVER_SIGNING_KEY_HEX_ENV,
+            hex::encode(mcu_sk.to_bytes()),
+        )
+        .env(
+            MCU_SERVER_GOVERNANCE_VERIFYING_KEY_HEX_ENV,
+            hex::encode(gov_sk.verifying_key().as_bytes()),
+        )
+        .spawn()
+        .expect("falha ao iniciar processo isolado da MCU");
+
+    // Aguarda o socket Unix 0o600 ficar pronto no processo filho.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !sock_path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "timeout aguardando socket Unix da MCU em {}",
+            sock_path.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Pequena espera para garantir que set_permissions(0o600) concluiu no filho.
+    let perm_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        if mode == 0o600 {
+            break;
+        }
+        assert!(
+            Instant::now() < perm_deadline,
+            "permissões do socket MCU não convergiram para 0o600: obtido 0o{mode:03o}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let mcu_client = McuSafetyPlaneClient::connect_unix(
+        &sock_path,
+        Duration::from_secs(2),
+        policy,
+        gov_sk,
+        mcu_sk.verifying_key(),
+        [0x42u8; 32],
+        5_000,
+    );
+
+    // Valida limites individuais das juntas 0, 1 e 32 recebidos via UDS cross-process.
+    let limits = mcu_client.joint_limits().unwrap();
+    assert_eq!(limits[0].max_torque_nm(), 20.0);
+    assert_eq!(limits[1].max_torque_nm(), 50.0);
+    assert_eq!(limits[32].max_torque_nm(), 8.0);
+
+    let executor = AuthorizedActionExecutor::open_halted(
+        &db_path,
+        mcu_client,
+        Ed25519AuthorizationStore::from_signing_key(&auth_sk),
+        RecordingDispatcher::new(),
+    )
+    .unwrap();
+    executor
+        .disengage_kill_switch(&operator(), "teste CG-7 cross-process UDS", 1_000)
+        .unwrap();
+
+    // Junta 0: limite 20 N·m (solicitado 30 -> clamped para 20).
+    let prop_j0 = ActionProposal {
+        actuator_id: "joint_0".into(),
+        joint_index: 0,
+        proposal_hash: digest(100),
+        nonce: digest_u64(1000),
+        context_id: digest(200),
+        requested_torque_nm: 30.0,
+        requested_velocity_radps: 1.0,
+        requested_position_rad: 0.1,
+        payload: Vec::new(),
+    };
+    let tok_j0 = sign_authorization_token(
+        &auth_sk,
+        prop_j0.proposal_hash,
+        state_hash,
+        prop_j0.nonce,
+        prop_j0.context_id,
+        i64::MAX,
+    );
+    match executor.execute(&prop_j0, &tok_j0, state_hash, 2_000) {
+        ExecutionDecision::Approved(receipt) => {
+            assert!((receipt.applied_torque_nm - 20.0).abs() < 1e-9);
+            assert!(receipt.clamped);
+        }
+        other => panic!("esperado Approved na junta 0: {other:?}"),
+    }
+
+    // Junta 1: limite 50 N·m (solicitado 45 -> não deve ser limitado pela junta 0).
+    let prop_j1 = ActionProposal {
+        actuator_id: "joint_1".into(),
+        joint_index: 1,
+        proposal_hash: digest(101),
+        nonce: digest_u64(1001),
+        context_id: digest(200),
+        requested_torque_nm: 45.0,
+        requested_velocity_radps: 2.0,
+        requested_position_rad: 0.2,
+        payload: Vec::new(),
+    };
+    let tok_j1 = sign_authorization_token(
+        &auth_sk,
+        prop_j1.proposal_hash,
+        state_hash,
+        prop_j1.nonce,
+        prop_j1.context_id,
+        i64::MAX,
+    );
+    match executor.execute(&prop_j1, &tok_j1, state_hash, 3_000) {
+        ExecutionDecision::Approved(receipt) => {
+            assert!((receipt.applied_torque_nm - 45.0).abs() < 1e-9);
+            assert!(!receipt.clamped);
+        }
+        other => panic!("esperado Approved na junta 1: {other:?}"),
+    }
+
+    // Junta 32: limite 8 N·m (solicitado 15 -> clamped para 8).
+    let prop_j32 = ActionProposal {
+        actuator_id: "joint_32".into(),
+        joint_index: 32,
+        proposal_hash: digest(102),
+        nonce: digest_u64(1002),
+        context_id: digest(200),
+        requested_torque_nm: 15.0,
+        requested_velocity_radps: 1.0,
+        requested_position_rad: 0.1,
+        payload: Vec::new(),
+    };
+    let tok_j32 = sign_authorization_token(
+        &auth_sk,
+        prop_j32.proposal_hash,
+        state_hash,
+        prop_j32.nonce,
+        prop_j32.context_id,
+        i64::MAX,
+    );
+    match executor.execute(&prop_j32, &tok_j32, state_hash, 4_000) {
+        ExecutionDecision::Approved(receipt) => {
+            assert!((receipt.applied_torque_nm - 8.0).abs() < 1e-9);
+            assert!(receipt.clamped);
+        }
+        other => panic!("esperado Approved na junta 32: {other:?}"),
+    }
+
+    // Junta inválida (>= 33) deve falhar fechado com BlockedSafetyViolation sem despachar.
+    let prop_invalid = ActionProposal {
+        actuator_id: "joint_33_invalid".into(),
+        joint_index: 33,
+        proposal_hash: digest(103),
+        nonce: digest_u64(1003),
+        context_id: digest(200),
+        requested_torque_nm: 5.0,
+        requested_velocity_radps: 0.5,
+        requested_position_rad: 0.0,
+        payload: Vec::new(),
+    };
+    let tok_invalid = sign_authorization_token(
+        &auth_sk,
+        prop_invalid.proposal_hash,
+        state_hash,
+        prop_invalid.nonce,
+        prop_invalid.context_id,
+        i64::MAX,
+    );
+    assert_eq!(
+        executor
+            .execute(&prop_invalid, &tok_invalid, state_hash, 5_000)
+            .blocked_code(),
+        Some(BlockedCode::BlockedSafetyViolation)
+    );
+    assert_eq!(executor.dispatcher().count(), 3);
+
+    // Verifica que variáveis de ambiente do cliente estão definidas nas constantes públicas.
+    assert!(!MCU_GOVERNANCE_SIGNING_KEY_HEX_ENV.is_empty());
+    assert!(!MCU_VERIFYING_KEY_HEX_ENV.is_empty());
+
+    let _ = child.kill();
+    let _ = child.wait();
+    executor.shutdown().unwrap();
+    drop(executor);
+    let _ = std::fs::remove_file(&sock_path);
+    cleanup_db(&db_path);
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
+#[ignore = "subprocesso supervisor de kill switch, invocado por cross_process_kill_switch_engages_gate_zero"]
+fn cross_process_kill_switch_supervisor_child() {
+    let db_path = PathBuf::from(std::env::var_os("ARKHE_TEST_KS_DB").expect("ARKHE_TEST_KS_DB"));
+    let op = AuthenticatedOperator::from_verified_boundary("supervisor:external-estop").unwrap();
+    let state = engage_kill_switch_external(
+        &db_path,
+        &op,
+        "parada de emergência acionada por processo supervisor externo",
+        10_000,
+    )
+    .expect("supervisor externo deve acionar kill switch sem contenção de lock exclusivo");
+    assert!(state.engaged);
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
+fn cross_process_kill_switch_engages_gate_zero() {
+    let db_path = temp_db_path("ks-cross-proc");
+    let key = signing_key(0x91);
+    let state_hash = digest(91);
+
+    let executor = AuthorizedActionExecutor::open_halted(
+        &db_path,
+        default_mcu_client(),
+        Ed25519AuthorizationStore::from_signing_key(&key),
+        RecordingDispatcher::new(),
+    )
+    .unwrap();
+    executor
+        .disengage_kill_switch(
+            &operator(),
+            "habilitando teste de kill switch cross-process",
+            1_000,
+        )
+        .unwrap();
+
+    // Antes do acionamento externo, uma execução nominal deve ser aprovada.
+    let prop_ok = make_proposal(digest_u64(5001), 20.0);
+    let tok_ok = sign_authorization_token(
+        &key,
+        prop_ok.proposal_hash,
+        state_hash,
+        prop_ok.nonce,
+        prop_ok.context_id,
+        i64::MAX,
+    );
+    assert!(executor
+        .execute(&prop_ok, &tok_ok, state_hash, 2_000)
+        .is_approved());
+    assert_eq!(executor.dispatcher().count(), 1);
+
+    // Um segundo processo supervisor conectado ao mesmo SQLite (locking_mode = NORMAL)
+    // e à mesma página compartilhada dispara o kill switch.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "cross_process_kill_switch_supervisor_child",
+            "--nocapture",
+        ])
+        .env("ARKHE_TEST_KS_DB", &db_path)
+        .output()
+        .expect("falha ao executar processo supervisor de kill switch");
+    assert!(
+        output.status.success(),
+        "supervisor falhou: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Sem consultar SQLite no processo pai, Gate 0 lê a página compartilhada em O(1)
+    // e retorna BlockedCode::BlockedKillSwitch imediatamente.
+    let prop_blocked = make_proposal(digest_u64(5002), 20.0);
+    let tok_blocked = sign_authorization_token(
+        &key,
+        prop_blocked.proposal_hash,
+        state_hash,
+        prop_blocked.nonce,
+        prop_blocked.context_id,
+        i64::MAX,
+    );
+    assert_eq!(
+        executor
+            .execute(&prop_blocked, &tok_blocked, state_hash, 11_000)
+            .blocked_code(),
+        Some(BlockedCode::BlockedKillSwitch)
+    );
+    assert_eq!(executor.dispatcher().count(), 1);
+
+    // Estado persistido no SQLite reflete o operador externo.
+    let persisted = executor.global_kill_switch_state().unwrap();
+    assert!(persisted.engaged);
+    assert_eq!(persisted.updated_by, "supervisor:external-estop");
 
     executor.shutdown().unwrap();
     drop(executor);

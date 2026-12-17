@@ -73,6 +73,9 @@ fn fixture(target: u8) -> Fixture {
     fixture_at(target, now)
 }
 fn fixture_at(target: u8, now: i64) -> Fixture {
+    fixture_at_with_nonce(target, now, b"same-caller-nonce")
+}
+fn fixture_at_with_nonce(target: u8, now: i64, nonce: &[u8]) -> Fixture {
     let pkey = SigningKey::from_bytes(&[7; 32]);
     let wkey = SigningKey::from_bytes(&[8; 32]);
     let rules = policy::Policy {
@@ -99,7 +102,7 @@ fn fixture_at(target: u8, now: i64) -> Fixture {
         parameters_digest: Digest32::ZERO,
         context: vec![],
         context_refs: vec![],
-        request_identity: RequestIdentity::new(b"same-caller-nonce"),
+        request_identity: RequestIdentity::new(nonce),
         claimed_created_at: now,
     };
     let action = Action {
@@ -743,4 +746,195 @@ async fn local_effect_receipt_and_nonce_commit_atomically_and_replay() {
             .unwrap(),
         1
     );
+}
+
+#[tokio::test]
+async fn benchmark_sync_baseline_vs_async_worker() {
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    struct AsyncWorkerJournal {
+        inner: Arc<Mutex<SqliteDispatchJournal>>,
+    }
+
+    #[async_trait]
+    impl AsyncDispatchJournal for AsyncWorkerJournal {
+        async fn reserve_authenticated(
+            &self,
+            caller: &str,
+            operation: Digest32,
+            binding: Digest32,
+            nonce: Digest32,
+        ) -> Result<Reservation, String> {
+            let inner = Arc::clone(&self.inner);
+            let caller = caller.to_owned();
+            tokio::task::spawn_blocking(move || {
+                inner
+                    .lock()
+                    .map_err(|_| "lock envenenado no worker assíncrono".to_owned())?
+                    .reserve_authenticated(&caller, operation, binding, nonce)
+            })
+            .await
+            .map_err(|e| format!("falha de join no worker assíncrono: {e}"))?
+        }
+
+        async fn reserve(
+            &self,
+            caller: &str,
+            operation: Digest32,
+            binding: Digest32,
+        ) -> Result<Reservation, String> {
+            let inner = Arc::clone(&self.inner);
+            let caller = caller.to_owned();
+            tokio::task::spawn_blocking(move || {
+                inner
+                    .lock()
+                    .map_err(|_| "lock envenenado no worker assíncrono".to_owned())?
+                    .reserve(&caller, operation, binding)
+            })
+            .await
+            .map_err(|e| format!("falha de join no worker assíncrono: {e}"))?
+        }
+
+        async fn complete(
+            &self,
+            caller: &str,
+            operation: Digest32,
+            binding: Digest32,
+            receipt: &[u8],
+        ) -> Result<(), String> {
+            let inner = Arc::clone(&self.inner);
+            let caller = caller.to_owned();
+            let receipt = receipt.to_vec();
+            tokio::task::spawn_blocking(move || {
+                inner
+                    .lock()
+                    .map_err(|_| "lock envenenado no worker assíncrono".to_owned())?
+                    .complete(&caller, operation, binding, &receipt)
+            })
+            .await
+            .map_err(|e| format!("falha de join no worker assíncrono: {e}"))?
+        }
+    }
+
+    struct AsyncEffect {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl AsyncCapabilityExecutor for AsyncEffect {
+        async fn execute(&self, _: &WorkIntent) -> Result<Vec<u8>, String> {
+            panic!("broker autenticado nunca deve usar caminho não autenticado")
+        }
+
+        async fn execute_authenticated(
+            &self,
+            intent: &WorkIntent,
+            action: &Action,
+        ) -> Result<Vec<u8>, String> {
+            assert_eq!(
+                intent.parameters_digest,
+                policy::legacy_parameters_digest(action)
+            );
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(b"receipt-async".to_vec())
+        }
+    }
+
+    let ops: u8 = 24;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let mut bench_metrics = agi_test_gate::valid_agi_metrics();
+    bench_metrics.transition.prev.capability_e6 = 900_000;
+    bench_metrics.transition.next.capability_e6 = 950_000;
+    if let Some(ref mut perturbed) = bench_metrics.perturbed {
+        perturbed.state = bench_metrics.transition.next;
+    }
+
+    // Linha de base síncrona (`CapabilityBroker` + `SqliteDispatchJournal`).
+    let sync_path = db();
+    let sync_calls = Arc::new(AtomicUsize::new(0));
+    let sync_start = Instant::now();
+    for i in 0..ops {
+        let f = fixture_at_with_nonce(i.wrapping_add(1), now, &[b's', i]);
+        let mut att_payload = sign_test_attestation(&f).payload;
+        att_payload.agi_metrics = arkhe_kernel::AttestedAgiMetrics::from(bench_metrics);
+        let att = arkhe_kernel::SignedConstitutionalAttestation::sign(
+            att_payload,
+            &attestation_signing_key(),
+        )
+        .expect("assinar atestação do benchmark");
+        let mut b = broker(&f, &sync_path, Arc::clone(&sync_calls), false)
+            .with_agi_metrics(bench_metrics)
+            .with_constitutional_attestation(att);
+        assert_eq!(execute(&mut b, &f).await.unwrap(), b"receipt");
+    }
+    let sync_elapsed = sync_start.elapsed();
+
+    // Caminho com worker assíncrono (`AsyncCapabilityBroker` + `AsyncWorkerJournal`).
+    let async_path = db();
+    let async_calls = Arc::new(AtomicUsize::new(0));
+    let shared_journal = Arc::new(Mutex::new(
+        SqliteDispatchJournal::open(&async_path).unwrap(),
+    ));
+    let async_start = Instant::now();
+    for i in 0..ops {
+        let f = fixture_at_with_nonce(i.wrapping_add(101), now, &[b'a', i]);
+        let mut att_payload = sign_test_attestation(&f).payload;
+        att_payload.agi_metrics = arkhe_kernel::AttestedAgiMetrics::from(bench_metrics);
+        let att = arkhe_kernel::SignedConstitutionalAttestation::sign(
+            att_payload,
+            &attestation_signing_key(),
+        )
+        .expect("assinar atestação do benchmark assíncrono");
+        let verifier_vk = attestation_signing_key().verifying_key();
+        let async_broker = AsyncCapabilityBroker::new(
+            ContainmentGate::with_capability_gate(
+                AuthenticatedResolver::new(Allow, f.ctx.clone()),
+                arkhe_gate::Gate {
+                    capabilities: vec![arkhe_kernel::capability_for_intent(
+                        &f.intent,
+                        &f.policy,
+                        u64::MAX,
+                    )],
+                },
+                arkhe_kernel::kill_switch_model::EStopState::Nominal,
+            )
+            .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding())
+            .with_attestation_verifying_key(verifier_vk)
+            .with_safety_plane_client(Arc::new(NominalTestSafetyClient::new())),
+            AsyncWorkerJournal {
+                inner: Arc::clone(&shared_journal),
+            },
+            AsyncEffect {
+                calls: Arc::clone(&async_calls),
+            },
+        )
+        .with_agi_metrics(bench_metrics)
+        .with_constitutional_attestation(att);
+        let e = AuthenticatedEvidence {
+            source: &f.store,
+            worker: f.worker.digest(),
+            request: &f.request,
+        };
+        let receipt = async_broker
+            .execute(&f.intent, &f.worker, &f.policy, &e, &f.proof, &f.trust)
+            .await
+            .unwrap();
+        assert_eq!(receipt, b"receipt-async");
+    }
+    let async_elapsed = async_start.elapsed();
+
+    println!(
+        "=== Benchmark sync baseline vs async worker ({ops} ops) === sync={:.2}ms async_worker={:.2}ms",
+        sync_elapsed.as_secs_f64() * 1_000.0,
+        async_elapsed.as_secs_f64() * 1_000.0,
+    );
+
+    assert_eq!(sync_calls.load(Ordering::SeqCst), ops as usize);
+    assert_eq!(async_calls.load(Ordering::SeqCst), ops as usize);
+    let _ = std::fs::remove_file(&sync_path);
+    let _ = std::fs::remove_file(&async_path);
 }

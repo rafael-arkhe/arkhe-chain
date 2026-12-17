@@ -13,10 +13,10 @@ use arkhe_ethercat_bus::{
     EtherCatMaster, InMemoryRedundantRing, JointId, RingHealth, EXPECTED_RING_WKC,
 };
 use arkhe_kernel::authorized_action_executor::{
-    journal_path_for_db, sign_authorization_token, ActionProposal, ActuatorDispatcher,
-    AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode, Ed25519AuthorizationStore,
-    EtherCatMailboxDispatcher, ExecutionDecision, McuSafetyPlaneClient, SafetyCommand,
-    SafetyDecision, SafetyLimits, SafetyPlaneClient, SafetyRejection, WatchdogStage,
+    journal_path_for_db, kill_switch_shm_path_for_db, sign_authorization_token, ActionProposal,
+    ActuatorDispatcher, AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode,
+    Ed25519AuthorizationStore, EtherCatMailboxDispatcher, ExecutionDecision, McuSafetyPlaneClient,
+    SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlaneClient, SafetyRejection, WatchdogStage,
     REJECTED_AUTHORITY_VIOLATION,
 };
 use ed25519_dalek::SigningKey;
@@ -40,6 +40,7 @@ fn cleanup_db(path: &PathBuf) {
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     let _ = std::fs::remove_file(journal_path_for_db(path));
+    let _ = std::fs::remove_file(kill_switch_shm_path_for_db(path));
 }
 
 fn digest(seed: u8) -> Digest32 {
