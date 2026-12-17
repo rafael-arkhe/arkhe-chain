@@ -1,5 +1,5 @@
 'use client';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { CheckCircle2, Copy, Eye, EyeOff, Plus, X } from 'lucide-react';
 import { api } from '@/lib/client';
@@ -24,8 +24,26 @@ export type ApiKeyItem = {
 type RevealBanner = {
   action: 'created' | 'rotated';
   name: string;
+  seat: string;
   secret: string;
 };
+
+type PendingKeyAction = {
+  mode: 'rotate' | 'revoke';
+  item: ApiKeyItem;
+};
+
+const DEFAULT_ROTATE_GRACE_SECONDS = 900;
+const VERIFY_ENDPOINT = 'https://intra.arkhe.local/v1/verify';
+
+const ROTATE_GRACE_OPTIONS = [
+  { value: 0, label: 'Expirar imediatamente' },
+  { value: 900, label: '15 minutos' },
+  { value: 3600, label: '1 hora' },
+  { value: 86400, label: '24 horas' },
+  { value: 259200, label: '3 dias' },
+  { value: 604800, label: '7 dias' },
+] as const;
 
 const AVAILABLE_SCOPES = [
   { id: 'verify:read', label: 'verify:read' },
@@ -37,6 +55,10 @@ const AVAILABLE_SCOPES = [
 function maskSecret(secret: string): string {
   if (secret.length <= 17) return secret.slice(0, 9) + '••••••••••••';
   return `${secret.slice(0, 13)}${'•'.repeat(20)}${secret.slice(-4)}`;
+}
+
+function buildVerifyCurlSnippet(secret: string, seat: string): string {
+  return `curl -X POST ${VERIFY_ENDPOINT} \\\n  -H "Authorization: Bearer ${secret}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"seat": "${seat}"}'`;
 }
 
 function formatRelativeUse(iso: string | null): string {
@@ -75,8 +97,51 @@ export function ApiKeysTab() {
   const [reveal, setReveal] = useState<RevealBanner | null>(null);
   const [secretVisible, setSecretVisible] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copiedCurl, setCopiedCurl] = useState(false);
+  const [copyAnnouncement, setCopyAnnouncement] = useState('');
+  const [pendingAction, setPendingAction] = useState<PendingKeyAction | null>(null);
+  const [rotateGraceSeconds, setRotateGraceSeconds] = useState<number>(
+    DEFAULT_ROTATE_GRACE_SECONDS,
+  );
+  const actionDialogRef = useRef<HTMLDialogElement | null>(null);
+  const actionTriggerRef = useRef<HTMLElement | null>(null);
+  const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const keys = keysQuery.data?.keys ?? [];
+
+  function openActionDialog(
+    mode: PendingKeyAction['mode'],
+    item: ApiKeyItem,
+    trigger: HTMLButtonElement,
+  ) {
+    actionTriggerRef.current = trigger;
+    setRotateGraceSeconds(DEFAULT_ROTATE_GRACE_SECONDS);
+    setError('');
+    setPendingAction({ mode, item });
+  }
+
+  function closeActionDialog() {
+    setPendingAction(null);
+    setRotateGraceSeconds(DEFAULT_ROTATE_GRACE_SECONDS);
+  }
+
+  useEffect(() => {
+    const element = actionDialogRef.current;
+    if (!pendingAction || !element) return;
+    const previous = actionTriggerRef.current;
+    if (!element.open) {
+      element.showModal();
+      cancelButtonRef.current?.focus();
+    }
+    return () => {
+      if (element.open) {
+        element.close();
+      }
+      if (previous instanceof HTMLElement) {
+        previous.focus();
+      }
+    };
+  }, [pendingAction]);
 
   async function refresh() {
     await Promise.all([
@@ -110,9 +175,16 @@ export function ApiKeysTab() {
         payload.expiresInDays = Number(expiresInDays);
       }
       const created = await api<{ key: ApiKeyItem; secret: string }>('credentials/api-keys', payload);
-      setReveal({ action: 'created', name: created.key.name, secret: created.secret });
+      setReveal({
+        action: 'created',
+        name: created.key.name,
+        seat: created.key.seat,
+        secret: created.secret,
+      });
       setSecretVisible(false);
       setCopied(false);
+      setCopiedCurl(false);
+      setCopyAnnouncement('');
       setName('');
       setShowCreate(false);
       await refresh();
@@ -123,17 +195,25 @@ export function ApiKeysTab() {
     }
   }
 
-  async function handleRotate(item: ApiKeyItem) {
+  async function handleRotate(item: ApiKeyItem, graceSeconds: number) {
     setBusy(true);
     setError('');
     try {
       const rotated = await api<{ key: ApiKeyItem; secret: string }>(
         `credentials/api-keys/${item.id}/rotate`,
-        { graceSeconds: 900 },
+        { graceSeconds },
       );
-      setReveal({ action: 'rotated', name: rotated.key.name, secret: rotated.secret });
+      setReveal({
+        action: 'rotated',
+        name: rotated.key.name,
+        seat: rotated.key.seat,
+        secret: rotated.secret,
+      });
       setSecretVisible(false);
       setCopied(false);
+      setCopiedCurl(false);
+      setCopyAnnouncement('');
+      closeActionDialog();
       await refresh();
     } catch (cause) {
       setError((cause as Error).message);
@@ -147,6 +227,7 @@ export function ApiKeysTab() {
     setError('');
     try {
       await api(`credentials/api-keys/${item.id}`, undefined, 'DELETE');
+      closeActionDialog();
       await refresh();
     } catch (cause) {
       setError((cause as Error).message);
@@ -160,14 +241,47 @@ export function ApiKeysTab() {
     try {
       await navigator.clipboard.writeText(reveal.secret);
       setCopied(true);
+      setCopyAnnouncement('Chave de API copiada para a área de transferência.');
       setTimeout(() => setCopied(false), 2000);
     } catch {
       setError('Não foi possível copiar a chave. Confira a permissão do navegador.');
+      setCopyAnnouncement('Não foi possível copiar a chave de API.');
+    }
+  }
+
+  async function handleCopyCurl() {
+    if (!reveal) return;
+    try {
+      await navigator.clipboard.writeText(buildVerifyCurlSnippet(reveal.secret, reveal.seat));
+      setCopiedCurl(true);
+      setCopyAnnouncement('Comando curl copiado para a área de transferência.');
+      setTimeout(() => setCopiedCurl(false), 2000);
+    } catch {
+      setError('Não foi possível copiar o comando curl. Confira a permissão do navegador.');
+      setCopyAnnouncement('Não foi possível copiar o comando curl.');
     }
   }
 
   return (
     <div className="api-keys-view">
+      <span
+        className="sr-only"
+        role="status"
+        aria-live="polite"
+        style={{
+          position: 'absolute',
+          width: '1px',
+          height: '1px',
+          padding: 0,
+          margin: '-1px',
+          overflow: 'hidden',
+          clip: 'rect(0, 0, 0, 0)',
+          whiteSpace: 'nowrap',
+          border: 0,
+        }}
+      >
+        {copyAnnouncement}
+      </span>
       {error ? <Notice error>{error}</Notice> : null}
 
       {reveal ? (
@@ -216,6 +330,51 @@ export function ApiKeysTab() {
             >
               <X size={16} />
             </button>
+          </div>
+          <div className="token-curl-block" style={{ flexBasis: '100%', width: '100%' }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '12px',
+                marginBottom: '8px',
+                flexWrap: 'wrap',
+              }}
+            >
+              <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--arkhe-pass)' }}>
+                Exemplo rápido para POST /v1/verify
+              </span>
+              <button
+                type="button"
+                className="button secondary"
+                onClick={handleCopyCurl}
+              >
+                <Copy size={15} />
+                <span>{copiedCurl ? 'Curl copiado' : 'Copiar curl'}</span>
+              </button>
+            </div>
+            <pre
+              className="mono"
+              style={{
+                margin: 0,
+                padding: '12px 14px',
+                borderRadius: '8px',
+                background: 'var(--arkhe-surface-lowest)',
+                border: '1px solid var(--arkhe-pass-border)',
+                color: 'var(--arkhe-on-surface)',
+                overflowX: 'auto',
+                fontSize: '12px',
+                lineHeight: 1.6,
+              }}
+            >
+              <code>
+                {buildVerifyCurlSnippet(
+                  secretVisible ? reveal.secret : maskSecret(reveal.secret),
+                  reveal.seat,
+                )}
+              </code>
+            </pre>
           </div>
         </section>
       ) : null}
@@ -392,16 +551,18 @@ export function ApiKeysTab() {
                             <button
                               type="button"
                               className="api-key-action-rotate"
+                              aria-haspopup="dialog"
                               disabled={busy}
-                              onClick={() => void handleRotate(item)}
+                              onClick={event => openActionDialog('rotate', item, event.currentTarget)}
                             >
                               Rotacionar
                             </button>
                             <button
                               type="button"
                               className="api-key-action-revoke"
+                              aria-haspopup="dialog"
                               disabled={busy}
-                              onClick={() => void handleRevoke(item)}
+                              onClick={event => openActionDialog('revoke', item, event.currentTarget)}
                             >
                               Revogar
                             </button>
@@ -416,6 +577,144 @@ export function ApiKeysTab() {
           </div>
         )}
       </section>
+
+      {pendingAction ? (
+        <dialog
+          ref={actionDialogRef}
+          className="directory-action-drawer"
+          aria-labelledby="api-key-action-dialog-title"
+          onCancel={event => {
+            event.preventDefault();
+            if (!busy) closeActionDialog();
+          }}
+        >
+          <div className="directory-action-drawer-header">
+            <div>
+              <p className="eyebrow">
+                {pendingAction.mode === 'revoke'
+                  ? 'CONFIRMAÇÃO DE REVOGAÇÃO'
+                  : 'ROTAÇÃO COM JANELA DE CARÊNCIA'}
+              </p>
+              <h3 id="api-key-action-dialog-title">
+                {pendingAction.mode === 'revoke'
+                  ? 'Revogar chave de API'
+                  : 'Rotacionar chave de API'}
+              </h3>
+            </div>
+            <button
+              type="button"
+              className="directory-close-btn"
+              aria-label="Fechar confirmação"
+              disabled={busy}
+              onClick={closeActionDialog}
+            >
+              <X size={16} />
+            </button>
+          </div>
+
+          <dl style={{ margin: '0 0 16px', fontSize: '13px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', padding: '6px 0', borderBottom: '1px solid var(--arkhe-border)' }}>
+              <dt style={{ color: 'var(--arkhe-on-surface-variant)' }}>Nome</dt>
+              <dd style={{ margin: 0, fontWeight: 600 }}>{pendingAction.item.name}</dd>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', padding: '6px 0', borderBottom: '1px solid var(--arkhe-border)' }}>
+              <dt style={{ color: 'var(--arkhe-on-surface-variant)' }}>Prefixo</dt>
+              <dd className="mono" style={{ margin: 0 }}>{pendingAction.item.keyPrefix}...</dd>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', padding: '6px 0' }}>
+              <dt style={{ color: 'var(--arkhe-on-surface-variant)' }}>Assento</dt>
+              <dd className="mono" style={{ margin: 0 }}>{pendingAction.item.seat}</dd>
+            </div>
+          </dl>
+
+          {pendingAction.mode === 'revoke' ? (
+            <>
+              <p
+                role="alert"
+                style={{
+                  margin: '0 0 18px',
+                  padding: '12px 14px',
+                  borderRadius: '8px',
+                  background: 'var(--arkhe-fail-bg)',
+                  color: 'var(--arkhe-fail)',
+                  fontSize: '13px',
+                  lineHeight: 1.5,
+                }}
+              >
+                Esta ação é irreversível. A chave perderá o acesso imediatamente para chamadas em{' '}
+                <code>POST /v1/verify</code> e não poderá ser reativada.
+              </p>
+              <div className="directory-drawer-buttons">
+                <button
+                  ref={cancelButtonRef}
+                  type="button"
+                  className="button secondary"
+                  autoFocus
+                  disabled={busy}
+                  onClick={closeActionDialog}
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  className="directory-action-btn danger-soft"
+                  disabled={busy}
+                  onClick={() => void handleRevoke(pendingAction.item)}
+                >
+                  {busy ? 'Revogando…' : 'Confirmar revogação'}
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <p style={{ margin: '0 0 14px', fontSize: '13px', color: 'var(--arkhe-on-surface-variant)', lineHeight: 1.5 }}>
+                Uma nova chave ativa será emitida imediatamente. Escolha por quanto tempo a chave
+                anterior permanecerá válida durante a migração.
+              </p>
+              <label
+                htmlFor="api-key-rotate-grace"
+                style={{ display: 'block', fontSize: '13px', fontWeight: 500, marginBottom: '16px' }}
+              >
+                Janela de carência da chave atual
+                <select
+                  id="api-key-rotate-grace"
+                  name="graceSeconds"
+                  value={String(rotateGraceSeconds)}
+                  disabled={busy}
+                  onChange={event => setRotateGraceSeconds(Number(event.target.value))}
+                  style={{ display: 'block', width: '100%', marginTop: '6px' }}
+                >
+                  {ROTATE_GRACE_OPTIONS.map(option => (
+                    <option key={option.value} value={String(option.value)}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <div className="directory-drawer-buttons">
+                <button
+                  ref={cancelButtonRef}
+                  type="button"
+                  className="button secondary"
+                  autoFocus
+                  disabled={busy}
+                  onClick={closeActionDialog}
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  className="button"
+                  disabled={busy}
+                  onClick={() => void handleRotate(pendingAction.item, rotateGraceSeconds)}
+                >
+                  {busy ? 'Rotacionando…' : 'Confirmar rotação'}
+                </button>
+              </div>
+            </>
+          )}
+        </dialog>
+      ) : null}
     </div>
   );
 }

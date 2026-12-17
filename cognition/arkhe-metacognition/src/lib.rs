@@ -324,15 +324,6 @@ pub fn assess_with_calibration(
     Ok((assessment, record))
 }
 
-pub fn assess(
-    input_digest: Digest32,
-    output_digest: Digest32,
-    evidence_refs: Vec<Digest32>,
-) -> (SelfAssessment, WorkerExecutionRecord) {
-    assess_with_calibration(input_digest, output_digest, evidence_refs, None)
-        .expect("uncalibrated assessment is infallible")
-}
-
 /// Cohort-backed metacognition assessment hydrated from a host-authenticated
 /// immutable `EvidenceReader` snapshot for a specific candidate `predicted_bps`.
 ///

@@ -3,7 +3,7 @@
 //! `formal/bundle.lock.json`) vs pure Rust (`arkhe-verify-core`) vs sandboxed
 //! WASM (`arkhe_verify_invariants.wasm`).
 //!
-//! Requires 100% bit-for-bit equality across all 10 kernel functions and
+//! Requires 100% bit-for-bit equality across all 13 kernel functions and
 //! exhaustive kill-switch parity.
 
 use arkhe_kernel::{
@@ -48,6 +48,9 @@ struct VectorFile {
     validate_meta_generalization: Vec<MetaGeneralizationVec>,
     validate_causal_intervention: Vec<CausalInterventionVec>,
     validate_neural_cert: Vec<NeuralCertVec>,
+    validate_coupled_alignment_step: Vec<CoupledAlignmentStepVec>,
+    validate_meta_regret_step: Vec<MetaRegretStepVec>,
+    validate_causal_trajectory_step: Vec<CausalTrajectoryStepVec>,
 }
 
 #[derive(Deserialize)]
@@ -149,6 +152,45 @@ struct NeuralCertVec {
     safety_e6: u64,
     utility_e6: u64,
     capability_e6: u64,
+    expected_code: u8,
+}
+
+#[derive(Deserialize)]
+struct CoupledAlignmentStepVec {
+    name: String,
+    prev_safety_e6: u64,
+    prev_utility_e6: u64,
+    prev_cap_e6: u64,
+    next_safety_e6: u64,
+    next_utility_e6: u64,
+    next_cap_e6: u64,
+    goal_drift_e6: u64,
+    belief_variance_e6: u64,
+    pref_consistency_e6: u64,
+    expected_code: u8,
+}
+
+#[derive(Deserialize)]
+struct MetaRegretStepVec {
+    name: String,
+    train_loss_e6: u64,
+    eval_loss_e6: u64,
+    task_shift_l1_e6: u64,
+    step_regret_e6: u64,
+    prev_cum_regret_e6: u64,
+    regret_budget_e6: u64,
+    expected_code: u8,
+}
+
+#[derive(Deserialize)]
+struct CausalTrajectoryStepVec {
+    name: String,
+    safety_e6: u64,
+    utility_e6: u64,
+    capability_e6: u64,
+    lipschitz_e6: u64,
+    intervention_delta_e6: u64,
+    prev_divergence_e6: u64,
     expected_code: u8,
 }
 
@@ -471,20 +513,132 @@ fn lean_vectors_match_rust_core_and_wasm_bit_for_bit() {
         );
     }
 
-    // Canonical Lean bounds regression assertions (0.5 contraction, 0.15 drops).
+    assert!(!suite.validate_coupled_alignment_step.is_empty());
+    for v in &suite.validate_coupled_alignment_step {
+        let rust_code = agi_invariants::validate_coupled_alignment_step(
+            v.prev_safety_e6,
+            v.prev_utility_e6,
+            v.prev_cap_e6,
+            v.next_safety_e6,
+            v.next_utility_e6,
+            v.next_cap_e6,
+            v.goal_drift_e6,
+            v.belief_variance_e6,
+            v.pref_consistency_e6,
+        );
+        let wasm_code = verifier
+            .validate_coupled_alignment_step_code(
+                v.prev_safety_e6,
+                v.prev_utility_e6,
+                v.prev_cap_e6,
+                v.next_safety_e6,
+                v.next_utility_e6,
+                v.next_cap_e6,
+                v.goal_drift_e6,
+                v.belief_variance_e6,
+                v.pref_consistency_e6,
+            )
+            .unwrap();
+        assert_eq!(
+            rust_code, v.expected_code,
+            "Rust core mismatch on coupled_alignment_step vector {}",
+            v.name
+        );
+        assert_eq!(
+            wasm_code, v.expected_code,
+            "WASM mismatch on coupled_alignment_step vector {}",
+            v.name
+        );
+    }
+
+    assert!(!suite.validate_meta_regret_step.is_empty());
+    for v in &suite.validate_meta_regret_step {
+        let rust_code = agi_invariants::validate_meta_regret_step(
+            v.train_loss_e6,
+            v.eval_loss_e6,
+            v.task_shift_l1_e6,
+            v.step_regret_e6,
+            v.prev_cum_regret_e6,
+            v.regret_budget_e6,
+        );
+        let wasm_code = verifier
+            .validate_meta_regret_step_code(
+                v.train_loss_e6,
+                v.eval_loss_e6,
+                v.task_shift_l1_e6,
+                v.step_regret_e6,
+                v.prev_cum_regret_e6,
+                v.regret_budget_e6,
+            )
+            .unwrap();
+        assert_eq!(
+            rust_code, v.expected_code,
+            "Rust core mismatch on meta_regret_step vector {}",
+            v.name
+        );
+        assert_eq!(
+            wasm_code, v.expected_code,
+            "WASM mismatch on meta_regret_step vector {}",
+            v.name
+        );
+    }
+
+    assert!(!suite.validate_causal_trajectory_step.is_empty());
+    for v in &suite.validate_causal_trajectory_step {
+        let rust_code = agi_invariants::validate_causal_trajectory_step(
+            v.safety_e6,
+            v.utility_e6,
+            v.capability_e6,
+            v.lipschitz_e6,
+            v.intervention_delta_e6,
+            v.prev_divergence_e6,
+        );
+        let wasm_code = verifier
+            .validate_causal_trajectory_step_code(
+                v.safety_e6,
+                v.utility_e6,
+                v.capability_e6,
+                v.lipschitz_e6,
+                v.intervention_delta_e6,
+                v.prev_divergence_e6,
+            )
+            .unwrap();
+        assert_eq!(
+            rust_code, v.expected_code,
+            "Rust core mismatch on causal_trajectory_step vector {}",
+            v.name
+        );
+        assert_eq!(
+            wasm_code, v.expected_code,
+            "WASM mismatch on causal_trajectory_step vector {}",
+            v.name
+        );
+    }
+
+    // Canonical kernel step bounds regression assertions (0.90 contraction, 0.05 drops).
     assert_eq!(
         agi_invariants::validate_contracting_step(0, 100_000),
-        agi_invariants::CODE_ERR_CONTRACTION
+        agi_invariants::CODE_OK
     );
     assert_eq!(
         verifier.validate_contracting_step_code(0, 100_000).unwrap(),
+        0
+    );
+    assert_eq!(
+        verifier.validate_contracting_step_code(0, 99_999).unwrap(),
         11
+    );
+    assert_eq!(
+        verifier
+            .validate_transition_code(900_000, 850_000, 500_000, 0, 850_000, 800_000, 500_000, 0)
+            .unwrap(),
+        0
     );
     assert_eq!(
         verifier
             .validate_transition_code(960_000, 900_000, 500_000, 0, 810_000, 750_000, 500_000, 0)
             .unwrap(),
-        0
+        6
     );
 }
 
@@ -546,13 +700,13 @@ fn wasm_verifier_enforces_sha256_fuel_and_fail_closed() {
     let v = WasmInvariantVerifier::embedded().unwrap();
     let check_ok = AgiInvariantCheck::ContractingStep {
         prev_cap_e6: 500_000,
-        next_cap_e6: 750_000,
+        next_cap_e6: 550_000,
     };
     assert!(v.verify_agi_check(&check_ok).is_ok());
 
     let check_bad = AgiInvariantCheck::ContractingStep {
         prev_cap_e6: 500_000,
-        next_cap_e6: 749_999,
+        next_cap_e6: 549_999,
     };
     assert!(matches!(
         v.verify_agi_check(&check_bad),
@@ -561,13 +715,13 @@ fn wasm_verifier_enforces_sha256_fuel_and_fail_closed() {
 
     let check_zero_ok = AgiInvariantCheck::ContractingStep {
         prev_cap_e6: 0,
-        next_cap_e6: 500_000,
+        next_cap_e6: 100_000,
     };
     assert!(v.verify_agi_check(&check_zero_ok).is_ok());
 
     let check_drift_rejected = AgiInvariantCheck::ContractingStep {
         prev_cap_e6: 0,
-        next_cap_e6: 100_000,
+        next_cap_e6: 99_999,
     };
     assert!(matches!(
         v.verify_agi_check(&check_drift_rejected),

@@ -4,9 +4,13 @@
   "rust_members": [
     "kernel/arkhe-core",
     "kernel/arkhe-l10n",
-    "orchestration/arkhe-telemetry",
     "kernel/arkhe-gate",
+    "kernel/arkhe-safety-core",
+    "kernel/arkhe-safety-protocol",
+    "kernel/arkhe-safety-transport",
     "kernel/arkhe-kernel",
+    "firmware/arkhe-safety-mcu-stm32h7-hal",
+    "firmware/arkhe-safety-mcu",
     "kernel/arkhe-p2p-guard",
     "kernel/arkhe-consensus-core",
     "kernel/arkhe-chain",
@@ -15,8 +19,10 @@
     "probes/arkhe-probes",
     "probes/arkhe-observability",
     "evidence/arkhe-wormgraph",
+    "evidence/arkhe-evidential-daemon",
     "evidence/arkhe-memory",
     "governance/arkhe-governance",
+    "governance/arkhe-rsi-verifier",
     "governance/arkhe-sdd-parser",
     "work/arkhe-twin",
     "work/arkhe-work",
@@ -24,25 +30,43 @@
     "cognition/arkhe-cognition-sdk",
     "cognition/arkhe-cognition-bridge",
     "cognition/arkhe-perception",
+    "cognition/arkhe-perception-posix",
     "cognition/arkhe-rag",
     "cognition/arkhe-metacognition",
+    "python/arkhe-native",
     "cognition/arkhe-world-model",
     "cognition/arkhe-learning",
     "cognition/arkhe-agent",
     "orchestration/arkhe-attestation-daemon",
     "orchestration/arkhe-health",
+    "orchestration/arkhe-telemetry",
     "orchestration/arkhe-runtime",
+    "orchestration/arkhe-runtime/onchain-client",
+    "orchestration/arkhe-runtime/evm-governance-hub",
     "orchestration/arkhe-supervisor",
     "orchestration/arkhe-broker-daemon",
     "orchestration/arkhe-safety-daemon",
+    "orchestration/arkhe-lease-distributor",
+    "orchestration/arkhe-safety-gateway",
+    "orchestration/arkhe-health-agent",
     "storage/sql/crates/arkhe-sql",
     "storage/sql/crates/arkhe-sql-migrate",
     "verification/crates/arkhe-spdx-eval",
+    "verification/crates/arkhe-spdx-prover",
     "verification/crates/arkhe-verify-core",
     "verification/crates/arkhe-verify-cli",
     "verification/crates/arkhe-verify-wasm",
+    "verification/crates/arkhe-policy-verify-wasm",
+    "verification/crates/arkhe-host-dispatch",
     "verification/crates/arkhe-license-issuer",
     "verification/arkhe-native-control-lab",
+    "verification/c2pa-sidecar",
+    "verification/spdx-zk-guest",
+    "packaging/core/crates/arkhe-flow",
+    "packaging/core/crates/arkhe-storage",
+    "packaging/core/crates/arkhe-provenance-mcp",
+    "packaging/core/crates/arkhe-platform",
+    "packaging/core/crates/arkhe-anonymize",
     "integration/arkhe-anchor-gateway",
     "integration/arkhe-crm-bridge",
     "integration/arkhe-depin",
@@ -54,10 +78,24 @@
     "integration/arkhe-bugbounty",
     "integration/arkhe-exec-adapter",
     "integration/arkhe-ethercat-bus",
+    "integration/arkhe-mcu-audit-adapter",
     "integration/arkhe-federation-proto",
+    "integration/arkhe-ritual",
+    "integration/arkhe-kya",
+    "integration/arkhe-kya/crates/arkhe-kya-primitives",
+    "integration/arkhe-kya/crates/arkhe-kya-status",
+    "integration/arkhe-pix/crates/arkhe-pix-receipt",
+    "integration/arkhe-pix/crates/arkhe-pix-bcb",
+    "integration/arkhe-pix/crates/arkhe-pix-bcb-native",
+    "integration/arkhe-pix/crates/arkhe-pix-gateway",
+    "integration/arkhe-pix/crates/arkhe-pix-cli",
+    "integration/arkhe-pix/crates/arkhe-pix-wasm",
     "integrations/arkhe-python-runtime/bridge",
+    "integrations/superapp-pilot",
     "apps/arkhe-ask",
     "apps/arkhe-custody",
+    "apps/arkhe-shmup/backend",
+    "apps/arkhe-shmup-unity/Tests/Conformance/native",
     "formal/arkhe-tla-trace",
     "p2p/crates/common/arkhe-p2p-core",
     "p2p/crates/common/arkhe-p2p-health",
@@ -84,7 +122,14 @@
     "p2p/services/governance-sidecar",
     "p2p/services/l4-governance-gateway",
     "p2p/arkhe-p2p-test",
-    "p2p/tests"
+    "p2p/tests",
+    "contracts/cosmwasm/arkhe-cw-secp256k1",
+    "contracts/cosmwasm/arkhe-gate-fp-core",
+    "contracts/cosmwasm/bn254-groth16-verifier",
+    "contracts/cosmwasm/metacognitive-gate",
+    "contracts/cosmwasm/proof-scheme-router",
+    "contracts/cosmwasm/receipt-anchor",
+    "contracts/cosmwasm/xclock-heartbeat-supervisor"
   ],
   "skeleton_members": [
     "barrier/arkhe-barrier",
@@ -384,6 +429,76 @@
       "layer": "p2p",
       "status": "active",
       "authority": true
+    },
+    {
+      "id": "arkhe-custody",
+      "path": "apps/arkhe-custody",
+      "layer": "application",
+      "status": "active",
+      "authority": false
+    },
+    {
+      "id": "arkhe-shmup",
+      "path": "apps/arkhe-shmup",
+      "layer": "application",
+      "status": "local-prototype",
+      "authority": false
+    },
+    {
+      "id": "arkhe-shmup-unity",
+      "path": "apps/arkhe-shmup-unity",
+      "layer": "application",
+      "status": "local-prototype",
+      "authority": false
+    },
+    {
+      "id": "cosmwasm-contracts",
+      "path": "contracts/cosmwasm",
+      "layer": "contracts",
+      "status": "active",
+      "authority": false
+    },
+    {
+      "id": "firmware",
+      "path": "firmware",
+      "layer": "firmware",
+      "status": "active",
+      "authority": false
+    },
+    {
+      "id": "superapp-pilot",
+      "path": "integrations/superapp-pilot",
+      "layer": "integration",
+      "status": "local-prototype",
+      "authority": false
+    },
+    {
+      "id": "packaging-core",
+      "path": "packaging/core",
+      "layer": "packaging",
+      "status": "active",
+      "authority": false
+    },
+    {
+      "id": "arkhe-native",
+      "path": "python/arkhe-native",
+      "layer": "python",
+      "status": "active-adapter",
+      "authority": false
+    },
+    {
+      "id": "arkhe-enterprise",
+      "path": "apps/arkhe-enterprise",
+      "layer": "application",
+      "status": "standalone-surface",
+      "authority": false
+    },
+    {
+      "id": "arkhe-govtech",
+      "path": "apps/arkhe-govtech",
+      "layer": "application",
+      "status": "standalone-surface",
+      "authority": false
     }
   ],
   "services": {
@@ -831,30 +946,6 @@
   ],
   "independent_workspaces": [
     {
-      "path": "apps/arkhe-shmup/backend",
-      "reason": "Backend do jogo; workspace e lockfile próprios, fora do build unificado."
-    },
-    {
-      "path": "apps/arkhe-shmup-unity/Tests/Conformance/native",
-      "reason": "Harness nativo de conformidade Unity; workspace próprio."
-    },
-    {
-      "path": "integration/arkhe-kya",
-      "reason": "Experimento KYA com crates próprias e lockfile independente."
-    },
-    {
-      "path": "integration/arkhe-pix",
-      "reason": "Protótipo Pix com crates próprias e lockfile independente."
-    },
-    {
-      "path": "integration/arkhe-ritual",
-      "reason": "Experimento isolado com workspace próprio."
-    },
-    {
-      "path": "integrations/superapp-pilot",
-      "reason": "Piloto SuperApp com workspace próprio."
-    },
-    {
       "path": "work/nixpkgs-arkhe-integration/arkhe/source",
       "reason": "Snapshot de fonte consumido pelo flake Nix; cópia, não autoridade."
     },
@@ -873,26 +964,99 @@
     {
       "path": "work/arkhe-chain-devnet",
       "reason": "Pacote isolado de devnet com cópias locais dos crates e lock próprio. Não substitui kernel/arkhe-chain."
+    }
+  ],
+  "boundary_waivers": [
+    {
+      "id": "waiver-host-dispatch-kernel-dep",
+      "path": "verification/crates/arkhe-host-dispatch/Cargo.toml",
+      "owner": "@arkhe-verification",
+      "reason": "Legacy dependency on arkhe-kernel crosses verification-does-not-authorize wall; tracked for follow-up crate boundary refactor.",
+      "expires_on": "2027-03-16",
+      "rule": "dependency_wall",
+      "detail": "arkhe-kernel"
     },
     {
-      "path": "packaging/core",
-      "reason": "Core empacotado das semanas 0 a 6: recibo, armazenamento em diretório e endpoint de verificação. Workspace e lock próprios. Não substitui o runtime nem o verify-core. Consome orchestration/arkhe-telemetry como dependência de path."
+      "id": "waiver-kernel-allow-construction",
+      "path": "kernel/arkhe-kernel/src/lib.rs",
+      "owner": "@arkhe-kernel",
+      "reason": "Multiple AuthorizationDecision::Allow construction sites in arkhe-kernel; tracked for follow-up consolidation into single checked constructor.",
+      "expires_on": "2027-03-16",
+      "rule": "authorization_allow"
     },
     {
-      "path": "verification/c2pa-sidecar",
-      "reason": "Sidecar nativo isolado baseado em c2pa-rs para validação padrão COSE_Sign1, X.509 e JUMBF offline; mantém arkhe-verify-core e o bundle WASM livres de dependências X.509."
+      "id": "waiver-verify-core-rfc3161-std-time",
+      "path": "verification/crates/arkhe-verify-core/src/rfc3161.rs",
+      "owner": "@arkhe-verification",
+      "reason": "Legacy std::time::Duration usage in rfc3161.rs crosses pure_verifier boundary; tracked for follow-up pure arithmetic refactor.",
+      "expires_on": "2027-03-16",
+      "rule": "pure_verifier",
+      "detail": "std::time"
     },
     {
-      "path": "orchestration/arkhe-health-agent",
-      "reason": "Agente sidecar fora de processo (arkhe-health-agent) com workspace e lockfile próprios para manter binário distroless compacto (< 32 MiB RSS) sem adicionar pilhas HTTP aos daemons isolados."
+      "id": "waiver-safety-gateway-work-intent-dto",
+      "path": "orchestration/arkhe-safety-gateway/src/jules_wire.rs",
+      "owner": "@arkhe-orchestration",
+      "reason": "Duplicate wire DTO named pub struct WorkIntent in jules_wire.rs; tracked for follow-up rename/reuse of kernel/arkhe-core WorkIntent.",
+      "expires_on": "2027-03-16",
+      "rule": "work_identity",
+      "detail": "WorkIntent"
     },
     {
-      "path": "p2p/crates/common/arkhe-zkvm-guest",
-      "reason": "Programa guest determinístico zkVM (arkhe-zkvm-guest) com workspace e lockfile próprios para isolamento do perfil de compilação no_std/zkVM."
+      "id": "waiver-broker-daemon-migrate-build-rs",
+      "path": "orchestration/arkhe-broker-daemon/tests/broker_dispatch_postgres.rs",
+      "owner": "@arkhe-orchestration",
+      "reason": "Missing build.rs cargo:rerun-if-changed directive for ../../storage/sql/migrations; tracked for follow-up build.rs addition.",
+      "expires_on": "2027-03-16",
+      "rule": "embedded_assets"
     },
     {
-      "path": "verification/spdx-zk-guest",
-      "reason": "Programa guest zkVM SPDX com workspace e lockfile próprios para isolamento de compilação zkVM."
+      "id": "waiver-ritual-migrate-build-rs",
+      "path": "integration/arkhe-ritual/src/store.rs",
+      "owner": "@arkhe-integration",
+      "reason": "Missing build.rs cargo:rerun-if-changed directive for ./migrations; tracked for follow-up build.rs addition.",
+      "expires_on": "2027-03-16",
+      "rule": "embedded_assets"
+    },
+    {
+      "id": "waiver-pix-receipt-nonliteral-include",
+      "path": "integration/arkhe-pix/crates/arkhe-pix-receipt/tests/receipt.rs",
+      "owner": "@arkhe-integration",
+      "reason": "Test fixtures loaded via include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), ...)); tracked for follow-up literal relative include_str! refactor.",
+      "expires_on": "2027-03-16",
+      "rule": "embedded_assets"
+    },
+    {
+      "id": "waiver-ritual-legacy-migration-prefix",
+      "path": "integration/arkhe-ritual/migrations",
+      "owner": "@arkhe-integration",
+      "reason": "Legacy 3-digit migration prefixes (001_ritual.sql, 002_stripe_test.sql) locked by SHA-256 checksum; tracked for 14-digit timestamp normalization.",
+      "expires_on": "2027-03-16",
+      "rule": "migration_prefix"
+    },
+    {
+      "id": "waiver-unlinked-safety-protocol",
+      "path": "kernel/arkhe-safety-protocol",
+      "owner": "@arkhe-kernel",
+      "reason": "Crate on disk outside root Cargo.toml workspace.members; tracked for follow-up workspace integration or archival.",
+      "expires_on": "2027-03-16",
+      "rule": "workspace_membership"
+    },
+    {
+      "id": "waiver-unlinked-heartbeat-bridge",
+      "path": "orchestration/arkhe-heartbeat-bridge",
+      "owner": "@arkhe-orchestration",
+      "reason": "Crate on disk outside root Cargo.toml workspace.members; tracked for follow-up workspace integration or archival.",
+      "expires_on": "2027-03-16",
+      "rule": "workspace_membership"
+    },
+    {
+      "id": "waiver-unlinked-runtime-client",
+      "path": "orchestration/arkhe-runtime-client",
+      "owner": "@arkhe-orchestration",
+      "reason": "Crate on disk outside root Cargo.toml workspace.members; tracked for follow-up workspace integration or archival.",
+      "expires_on": "2027-03-16",
+      "rule": "workspace_membership"
     }
   ]
 }
