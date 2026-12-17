@@ -4,12 +4,14 @@ use crate::protocol::{EvidentialError, EvidentialWalStore, WalEntry};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// Armazenamento WAL durável em NDJSON com escrita atômica e recuperação fail-closed.
 pub struct FileEvidentialWal {
     path: PathBuf,
     write_lock: Mutex<()>,
+    full_scan_count: AtomicU64,
 }
 
 impl FileEvidentialWal {
@@ -39,11 +41,17 @@ impl FileEvidentialWal {
         Ok(Self {
             path,
             write_lock: Mutex::new(()),
+            full_scan_count: AtomicU64::new(0),
         })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Retorna quantas varreduras completas do arquivo WAL foram executadas desde a abertura.
+    pub fn full_scan_count(&self) -> u64 {
+        self.full_scan_count.load(Ordering::Acquire)
     }
 }
 
@@ -53,6 +61,7 @@ impl EvidentialWalStore for FileEvidentialWal {
             .write_lock
             .lock()
             .map_err(|_| EvidentialError::Wal("lock do WAL envenenado".into()))?;
+        self.full_scan_count.fetch_add(1, Ordering::AcqRel);
         let file = File::open(&self.path).map_err(|e| {
             EvidentialError::Wal(format!("falha ao abrir WAL {}: {e}", self.path.display()))
         })?;
