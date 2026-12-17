@@ -7,13 +7,16 @@ use governance_sidecar::{
 use rand::rngs::OsRng;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 
 #[derive(Deserialize)]
 struct SidecarFileConfig {
     socket_path: Option<PathBuf>,
     ledger_path: Option<PathBuf>,
     replay_journal_path: Option<PathBuf>,
+    metrics_addr: Option<String>,
+    sidecar_signing_key_file: Option<PathBuf>,
     sidecar_signing_key_hex: Option<String>,
     validators: HashMap<String, String>,
     #[serde(default)]
@@ -38,8 +41,32 @@ fn default_lease_ttl() -> u64 {
     60
 }
 
+fn verify_strict_0600_file(path: &Path) -> Result<(), String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("arquivo de chave '{}' inacessível: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "arquivo de chave '{}' não é um arquivo regular",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "permissões do arquivo de chave '{}' ({mode:o}) são excessivamente permissivas (exigido 0600)",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn parse_signing_key(hex_str: &str) -> Result<SigningKey, String> {
-    let raw = hex::decode(hex_str).map_err(|e| format!("hex inválido para chave privada: {e}"))?;
+    let raw =
+        hex::decode(hex_str.trim()).map_err(|e| format!("hex inválido para chave privada: {e}"))?;
     if raw.len() != 32 {
         return Err(format!(
             "comprimento de chave privada inválido: esperado 32 bytes, obtido {}",
@@ -49,6 +76,13 @@ fn parse_signing_key(hex_str: &str) -> Result<SigningKey, String> {
     let mut bytes = [0u8; 32];
     bytes.copy_from_slice(&raw);
     Ok(SigningKey::from_bytes(&bytes))
+}
+
+fn load_signing_key_file(path: &Path) -> Result<SigningKey, String> {
+    verify_strict_0600_file(path)?;
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("falha ao ler arquivo de chave '{}': {e}", path.display()))?;
+    parse_signing_key(&raw)
 }
 
 fn parse_key_map(map: &HashMap<String, String>) -> Result<HashMap<String, VerifyingKey>, String> {
@@ -61,7 +95,7 @@ fn parse_key_map(map: &HashMap<String, String>) -> Result<HashMap<String, Verify
     Ok(out)
 }
 
-fn build_default_config(
+fn build_ephemeral_dev_config(
     ledger_path: Option<PathBuf>,
     replay_journal_path: Option<PathBuf>,
 ) -> GovernanceConfig {
@@ -102,6 +136,9 @@ async fn main() {
     let mut socket_override: Option<PathBuf> = None;
     let mut ledger_override: Option<PathBuf> = None;
     let mut replay_journal_override: Option<PathBuf> = None;
+    let mut signing_key_file_override: Option<PathBuf> = None;
+    let mut metrics_addr_override: Option<String> = None;
+    let mut ephemeral_dev = false;
     let mut check_health = false;
 
     while let Some(arg) = args.next() {
@@ -117,6 +154,15 @@ async fn main() {
             }
             "--replay-journal" => {
                 replay_journal_override = args.next().map(PathBuf::from);
+            }
+            "--signing-key-file" => {
+                signing_key_file_override = args.next().map(PathBuf::from);
+            }
+            "--metrics-addr" => {
+                metrics_addr_override = args.next();
+            }
+            "--ephemeral-dev" => {
+                ephemeral_dev = true;
             }
             "--check-health" => {
                 check_health = true;
@@ -218,7 +264,17 @@ async fn main() {
         }
     }
 
-    let (socket_path, gov_config, evaluator_registry) = if let Some(cfg_path) = config_path {
+    let env_signing_key_file = std::env::var("ARKHE_SIDECAR_SIGNING_KEY_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let env_metrics_addr = std::env::var("ARKHE_SIDECAR_METRICS_ADDR")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+
+    let (socket_path, metrics_addr_raw, gov_config, evaluator_registry) = if let Some(cfg_path) =
+        config_path
+    {
         let raw = match std::fs::read_to_string(&cfg_path) {
             Ok(raw) => raw,
             Err(e) => {
@@ -240,17 +296,57 @@ async fn main() {
                 std::process::exit(1);
             }
         };
-        let signing_key = match file_cfg.sidecar_signing_key_hex {
-            Some(hex_sk) => match parse_signing_key(&hex_sk) {
+
+        let key_file_path = signing_key_file_override
+            .or(env_signing_key_file)
+            .or(file_cfg.sidecar_signing_key_file);
+
+        let signing_key = if let Some(ref key_path) = key_file_path {
+            match load_signing_key_file(key_path) {
+                Ok(key) => key,
+                Err(e) => {
+                    tracing::error!(
+                        service = "governance-sidecar",
+                        error = %e,
+                        "Falha ao carregar arquivo de chave 0600 do sidecar (fail-closed)"
+                    );
+                    telemetry.shutdown().await;
+                    std::process::exit(1);
+                }
+            }
+        } else if let Some(hex_sk) = file_cfg.sidecar_signing_key_hex {
+            if let Err(e) = verify_strict_0600_file(&cfg_path) {
+                tracing::error!(
+                    service = "governance-sidecar",
+                    error = %e,
+                    "Arquivo de configuração contendo chave privada precisa ter permissão 0600"
+                );
+                telemetry.shutdown().await;
+                std::process::exit(1);
+            }
+            match parse_signing_key(&hex_sk) {
                 Ok(key) => key,
                 Err(e) => {
                     tracing::error!(error = %e, "Falha ao carregar chave privada do sidecar");
                     telemetry.shutdown().await;
                     std::process::exit(1);
                 }
-            },
-            None => SigningKey::generate(&mut OsRng),
+            }
+        } else if ephemeral_dev {
+            tracing::warn!(
+                service = "governance-sidecar",
+                "Modo --ephemeral-dev ativo: gerando chave de assinatura efêmera em memória"
+            );
+            SigningKey::generate(&mut OsRng)
+        } else {
+            tracing::error!(
+                service = "governance-sidecar",
+                "Custódia fail-closed: configure sidecar_signing_key_file (0600), --signing-key-file ou ARKHE_SIDECAR_SIGNING_KEY_FILE"
+            );
+            telemetry.shutdown().await;
+            std::process::exit(1);
         };
+
         let validators = match parse_key_map(&file_cfg.validators) {
             Ok(map) => map,
             Err(e) => {
@@ -322,8 +418,21 @@ async fn main() {
             .unwrap_or_else(|| PathBuf::from("/tmp/arkhe-governance-sidecar.sock"));
         let ledger = ledger_override.or(file_cfg.ledger_path);
         let replay_journal = replay_journal_override.or(file_cfg.replay_journal_path);
+        if !ephemeral_dev && (ledger.is_none() || replay_journal.is_none()) {
+            tracing::error!(
+                service = "governance-sidecar",
+                "Custódia fail-closed: caminhos explícitos --ledger e --replay-journal são obrigatórios fora do modo --ephemeral-dev"
+            );
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+        let metrics_raw = metrics_addr_override
+            .or(env_metrics_addr)
+            .or(file_cfg.metrics_addr)
+            .unwrap_or_else(|| "127.0.0.1:9102".to_string());
         (
             socket,
+            metrics_raw,
             GovernanceConfig {
                 sidecar_signing_key: signing_key,
                 validators,
@@ -339,12 +448,49 @@ async fn main() {
             },
             evaluator_registry,
         )
-    } else {
+    } else if ephemeral_dev {
+        tracing::warn!(
+            service = "governance-sidecar",
+            "Modo --ephemeral-dev ativo: inicializando configuração efêmera em memória (proibido em produção)"
+        );
         let socket =
             socket_override.unwrap_or_else(|| PathBuf::from("/tmp/arkhe-governance-sidecar.sock"));
-        let cfg = build_default_config(ledger_override, replay_journal_override);
-        (socket, cfg, EvaluatorKeyRegistry::default())
+        let metrics_raw = metrics_addr_override
+            .or(env_metrics_addr)
+            .unwrap_or_else(|| "127.0.0.1:9102".to_string());
+        let cfg = build_ephemeral_dev_config(ledger_override, replay_journal_override);
+        (socket, metrics_raw, cfg, EvaluatorKeyRegistry::default())
+    } else {
+        tracing::error!(
+            service = "governance-sidecar",
+            "Custódia fail-closed: --config com chave 0600, --ledger e --replay-journal são obrigatórios (ou passe --ephemeral-dev explicitamente)"
+        );
+        telemetry.shutdown().await;
+        std::process::exit(1);
     };
+
+    let metrics_addr: SocketAddr = match metrics_addr_raw.parse() {
+        Ok(addr) => addr,
+        Err(err) => {
+            tracing::error!(
+                service = "governance-sidecar",
+                metrics_addr = %metrics_addr_raw,
+                error = %err,
+                "Endereço de métricas inválido"
+            );
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
+    if !metrics_addr.ip().is_loopback() {
+        tracing::error!(
+            service = "governance-sidecar",
+            %metrics_addr,
+            "Listener de métricas do governance-sidecar deve escutar apenas em endereço loopback"
+        );
+        telemetry.shutdown().await;
+        std::process::exit(1);
+    }
 
     let engine = match GovernanceEngine::new(gov_config) {
         Ok(engine) => engine.with_evaluator_keys(evaluator_registry),
@@ -375,10 +521,29 @@ async fn main() {
                 std::process::exit(1);
             }
         };
+
+    let (bound_metrics_addr, metrics_task) =
+        match arkhe_observability::spawn_metrics_http_server(metrics_addr, "governance-sidecar")
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::error!(
+                    service = "governance-sidecar",
+                    %metrics_addr,
+                    error = %err,
+                    "Falha ao iniciar servidor HTTP de métricas Prometheus"
+                );
+                telemetry.shutdown().await;
+                std::process::exit(1);
+            }
+        };
+
     let pubkey_hex = engine.sidecar_pubkey_hex();
     let server = match SidecarServer::bind(&socket_path, engine) {
         Ok(server) => server,
         Err(e) => {
+            metrics_task.abort();
             tracing::error!(
                 service = "governance-sidecar",
                 socket_path = %socket_path.display(),
@@ -394,6 +559,7 @@ async fn main() {
     tracing::info!(
         status = "ready",
         socket_path = %socket_path.to_string_lossy(),
+        metrics_addr = %bound_metrics_addr,
         sidecar_pubkey_hex = %pubkey_hex,
         "governance-sidecar pronto"
     );
@@ -405,12 +571,19 @@ async fn main() {
     });
 
     let exit_code = match server.serve(shutdown_rx).await {
-        Ok(()) => 0,
+        Ok(()) => {
+            tracing::info!(
+                service = "governance-sidecar",
+                "governance-sidecar encerrado de forma limpa"
+            );
+            0
+        }
         Err(err) => {
             tracing::error!(service = "governance-sidecar", error = %err, "Erro no loop IPC do sidecar");
             1
         }
     };
+    metrics_task.abort();
     telemetry.shutdown().await;
     if exit_code != 0 {
         std::process::exit(exit_code);
