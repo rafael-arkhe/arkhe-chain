@@ -359,15 +359,36 @@ impl OmniNodeServer {
     pub async fn serve_until_with_health(
         &self,
         listener: TcpListener,
-        mut shutdown: oneshot::Receiver<()>,
+        shutdown: oneshot::Receiver<()>,
         health: &OmniNodeHealthMonitor,
     ) -> std::io::Result<()> {
+        self.serve_with_health_and_shutdown(
+            listener,
+            async move {
+                let _ = shutdown.await;
+            },
+            health,
+        )
+        .await
+    }
+
+    /// Aceita conexões até concluir o futuro de encerramento `shutdown`, atualizando o [`OmniNodeHealthMonitor`].
+    pub async fn serve_with_health_and_shutdown<F>(
+        &self,
+        listener: TcpListener,
+        shutdown: F,
+        health: &OmniNodeHealthMonitor,
+    ) -> std::io::Result<()>
+    where
+        F: std::future::Future<Output = ()>,
+    {
         let _guard = health.loop_exit_guard();
         health.set_listener_ready(true);
         health.beat();
 
         let mut heartbeat_ticker = tokio::time::interval(health.heartbeat_interval());
         heartbeat_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tokio::pin!(shutdown);
 
         loop {
             tokio::select! {
@@ -390,38 +411,26 @@ impl OmniNodeServer {
         Ok(())
     }
 
-    pub async fn run(&self) -> std::io::Result<()> {
-        let health = OmniNodeHealthMonitor::new(self);
-        self.run_with_health(&health).await
-    }
-
-    /// Vincula o listener TCP e executa o loop de aceite atualizando o [`OmniNodeHealthMonitor`].
-    pub async fn run_with_health(&self, health: &OmniNodeHealthMonitor) -> std::io::Result<()> {
+    /// Vincula o listener TCP e executa o loop de aceite até receber o sinal de encerramento `shutdown`.
+    pub async fn run_with_shutdown<F>(
+        &self,
+        health: &OmniNodeHealthMonitor,
+        shutdown: F,
+    ) -> std::io::Result<()>
+    where
+        F: std::future::Future<Output = ()>,
+    {
         let listener = self.bind().await?;
         let local_addr = listener.local_addr()?;
-        let _guard = health.loop_exit_guard();
-        health.set_listener_ready(true);
-        health.beat();
         tracing::info!(service = "omninode", listen = %local_addr, "Servidor OmniNode escutando");
+        self.serve_with_health_and_shutdown(listener, shutdown, health)
+            .await
+    }
 
-        let mut heartbeat_ticker = tokio::time::interval(health.heartbeat_interval());
-        heartbeat_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-        loop {
-            tokio::select! {
-                _ = heartbeat_ticker.tick() => {
-                    health.beat();
-                }
-                accepted = listener.accept() => {
-                    let (stream, _addr) = accepted?;
-                    health.beat();
-                    let server = self.clone();
-                    tokio::spawn(async move {
-                        Self::handle_connection(server, stream).await;
-                    });
-                }
-            }
-        }
+    pub async fn run(&self) -> std::io::Result<()> {
+        let health = OmniNodeHealthMonitor::new(self);
+        self.run_with_shutdown(&health, arkhe_telemetry::shutdown_signal())
+            .await
     }
 }
 

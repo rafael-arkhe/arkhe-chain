@@ -45,7 +45,10 @@ async fn main() {
         port = 9001,
         "Servidor OmniNode inicializado"
     );
-    let exit_code = if let Err(err) = server.run_with_health(&health).await {
+    let exit_code = if let Err(err) = server
+        .run_with_shutdown(&health, arkhe_telemetry::shutdown_signal())
+        .await
+    {
         health.mark_unhealthy();
         tracing::error!(service = "omninode", error = %err, "Erro ao executar servidor OmniNode");
         1

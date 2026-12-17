@@ -120,6 +120,8 @@ pub enum ConsensusAdmissionError {
     ReplayRejected(#[from] ReplayError),
     #[error("limite de taxa excedido para o remetente")]
     RateLimited,
+    #[error("mutex envenenado em '{0}'")]
+    LockPoisoned(&'static str),
 }
 
 /// Authenticated peer endpoint in the Mysticeti DAG cluster.
@@ -202,53 +204,87 @@ impl MysticetiConsensusEngine {
         self.signing_key.verifying_key().to_bytes()
     }
 
-    pub fn add_peer(&self, peer: PeerEndpoint) {
+    pub fn add_peer(&self, peer: PeerEndpoint) -> Result<(), ConsensusAdmissionError> {
         self.submitter_acl.allow_peer(peer.pubkey);
-        let mut peers = self.peers.lock().unwrap();
+        let mut peers = self
+            .peers
+            .lock()
+            .map_err(|_| ConsensusAdmissionError::LockPoisoned("peers"))?;
         if !peers.iter().any(|p| p.pubkey == peer.pubkey) {
             peers.push(peer);
         }
+        Ok(())
     }
 
     pub fn allow_client(&self, pubkey: [u8; 32]) {
         self.submitter_acl.allow_client(pubkey);
     }
 
-    pub fn add_trusted_afir_key(&self, key: MlDsa65PublicKey) {
-        let mut keys = self.trusted_afir_keys.lock().unwrap();
+    pub fn add_trusted_afir_key(
+        &self,
+        key: MlDsa65PublicKey,
+    ) -> Result<(), ConsensusAdmissionError> {
+        let mut keys = self
+            .trusted_afir_keys
+            .lock()
+            .map_err(|_| ConsensusAdmissionError::LockPoisoned("trusted_afir_keys"))?;
         if !keys.contains(&key) {
             keys.push(key);
         }
+        Ok(())
     }
 
-    pub fn is_block_finalized(&self, block_hash: &Digest32) -> bool {
+    pub fn is_block_finalized(
+        &self,
+        block_hash: &Digest32,
+    ) -> Result<bool, ConsensusAdmissionError> {
         use arkhe_hyperspace_sdk::DagConsensusReader;
-        self.dag.lock().unwrap().is_finalized(block_hash)
-    }
-
-    pub fn is_afir_root_anchored(&self, inference_root: &Digest32) -> bool {
-        self.anchored_afir_roots
+        let dag = self
+            .dag
             .lock()
-            .unwrap()
-            .contains_key(inference_root)
+            .map_err(|_| ConsensusAdmissionError::LockPoisoned("dag"))?;
+        Ok(dag.is_finalized(block_hash))
     }
 
-    pub fn is_mmr_root_anchored(&self, bagged_peak_hash: &Digest32) -> bool {
-        self.anchored_mmr_roots
+    pub fn is_afir_root_anchored(
+        &self,
+        inference_root: &Digest32,
+    ) -> Result<bool, ConsensusAdmissionError> {
+        let roots = self
+            .anchored_afir_roots
             .lock()
-            .unwrap()
-            .contains_key(bagged_peak_hash)
+            .map_err(|_| ConsensusAdmissionError::LockPoisoned("anchored_afir_roots"))?;
+        Ok(roots.contains_key(inference_root))
     }
 
-    pub fn current_round(&self) -> u64 {
+    pub fn is_mmr_root_anchored(
+        &self,
+        bagged_peak_hash: &Digest32,
+    ) -> Result<bool, ConsensusAdmissionError> {
+        let roots = self
+            .anchored_mmr_roots
+            .lock()
+            .map_err(|_| ConsensusAdmissionError::LockPoisoned("anchored_mmr_roots"))?;
+        Ok(roots.contains_key(bagged_peak_hash))
+    }
+
+    pub fn current_round(&self) -> Result<u64, ConsensusAdmissionError> {
         use arkhe_hyperspace_sdk::DagConsensusReader;
-        self.dag.lock().unwrap().get_round()
+        let dag = self
+            .dag
+            .lock()
+            .map_err(|_| ConsensusAdmissionError::LockPoisoned("dag"))?;
+        Ok(dag.get_round())
     }
 
-    pub fn replay_snapshot(&self) -> AfirReplaySnapshot {
-        AfirReplaySnapshot {
-            tracked_entries: self.replay_guard.lock().unwrap().len(),
-        }
+    pub fn replay_snapshot(&self) -> Result<AfirReplaySnapshot, ConsensusAdmissionError> {
+        let guard = self
+            .replay_guard
+            .lock()
+            .map_err(|_| ConsensusAdmissionError::LockPoisoned("replay_guard"))?;
+        Ok(AfirReplaySnapshot {
+            tracked_entries: guard.len(),
+        })
     }
 
     /// Verifica se o estado DAG Mysticeti está acessível (mutex não envenenado).
@@ -270,6 +306,14 @@ impl MysticetiConsensusEngine {
                 let _ = guard.len();
             })
             .is_ok()
+    }
+
+    /// Verifica se os demais mutexes de estado de consenso estão acessíveis (não envenenados).
+    pub fn is_consensus_locks_healthy(&self) -> bool {
+        self.peers.lock().is_ok()
+            && self.trusted_afir_keys.lock().is_ok()
+            && self.anchored_afir_roots.lock().is_ok()
+            && self.anchored_mmr_roots.lock().is_ok()
     }
 
     fn now_unix_secs() -> u64 {
@@ -304,12 +348,10 @@ impl MysticetiConsensusEngine {
             return Err(ConsensusAdmissionError::RateLimited);
         }
         let msg_id = AfirReplayGuard::message_id(SUBMITTER_REPLAY_DOMAIN, &frame.payload);
-        self.replay_guard.lock().unwrap().validate_and_record(
-            frame.sender_pubkey,
-            msg_id,
-            timestamp_secs,
-            now_secs,
-        )?;
+        self.replay_guard
+            .lock()
+            .map_err(|_| ConsensusAdmissionError::LockPoisoned("replay_guard"))?
+            .validate_and_record(frame.sender_pubkey, msg_id, timestamp_secs, now_secs)?;
         Ok(msg_id)
     }
 
@@ -356,12 +398,42 @@ impl MysticetiConsensusEngine {
                         reason: "unauthorized submitter".into(),
                     }
                 } else {
-                    HyperspaceResponse::Status {
-                        node_id: self.node_id.clone(),
-                        current_round: self.current_round(),
-                        finalized_blocks: self.dag.lock().unwrap().blocks.len(),
-                        anchored_afir_roots: self.anchored_afir_roots.lock().unwrap().len(),
-                        anchored_mmr_roots: self.anchored_mmr_roots.lock().unwrap().len(),
+                    let status_result: Result<HyperspaceResponse, ConsensusAdmissionError> =
+                        (|| {
+                            let current_round = self.current_round()?;
+                            let finalized_blocks = self
+                                .dag
+                                .lock()
+                                .map_err(|_| ConsensusAdmissionError::LockPoisoned("dag"))?
+                                .blocks
+                                .len();
+                            let anchored_afir_roots = self
+                                .anchored_afir_roots
+                                .lock()
+                                .map_err(|_| {
+                                    ConsensusAdmissionError::LockPoisoned("anchored_afir_roots")
+                                })?
+                                .len();
+                            let anchored_mmr_roots = self
+                                .anchored_mmr_roots
+                                .lock()
+                                .map_err(|_| {
+                                    ConsensusAdmissionError::LockPoisoned("anchored_mmr_roots")
+                                })?
+                                .len();
+                            Ok(HyperspaceResponse::Status {
+                                node_id: self.node_id.clone(),
+                                current_round,
+                                finalized_blocks,
+                                anchored_afir_roots,
+                                anchored_mmr_roots,
+                            })
+                        })();
+                    match status_result {
+                        Ok(resp) => resp,
+                        Err(err) => HyperspaceResponse::Rejected {
+                            reason: err.to_string(),
+                        },
                     }
                 }
             }
@@ -373,14 +445,26 @@ impl MysticetiConsensusEngine {
                 } else {
                     let root = receipt.inference_root;
                     let block_hash = arkhe_core::hash_blake3(root.as_bytes());
-                    self.anchored_afir_roots
-                        .lock()
-                        .unwrap()
-                        .insert(root, block_hash);
-                    HyperspaceResponse::Anchored {
-                        block_hash,
-                        round: self.current_round(),
-                        peer_acks: 0,
+                    let anchor_result: Result<HyperspaceResponse, ConsensusAdmissionError> =
+                        (|| {
+                            let round = self.current_round()?;
+                            self.anchored_afir_roots
+                                .lock()
+                                .map_err(|_| {
+                                    ConsensusAdmissionError::LockPoisoned("anchored_afir_roots")
+                                })?
+                                .insert(root, block_hash);
+                            Ok(HyperspaceResponse::Anchored {
+                                block_hash,
+                                round,
+                                peer_acks: 0,
+                            })
+                        })();
+                    match anchor_result {
+                        Ok(resp) => resp,
+                        Err(err) => HyperspaceResponse::Rejected {
+                            reason: err.to_string(),
+                        },
                     }
                 }
             }
@@ -392,14 +476,26 @@ impl MysticetiConsensusEngine {
                 } else {
                     let root = commitment.bagged_peak_hash;
                     let block_hash = arkhe_core::hash_blake3(root.as_bytes());
-                    self.anchored_mmr_roots
-                        .lock()
-                        .unwrap()
-                        .insert(root, block_hash);
-                    HyperspaceResponse::Anchored {
-                        block_hash,
-                        round: self.current_round(),
-                        peer_acks: 0,
+                    let anchor_result: Result<HyperspaceResponse, ConsensusAdmissionError> =
+                        (|| {
+                            let round = self.current_round()?;
+                            self.anchored_mmr_roots
+                                .lock()
+                                .map_err(|_| {
+                                    ConsensusAdmissionError::LockPoisoned("anchored_mmr_roots")
+                                })?
+                                .insert(root, block_hash);
+                            Ok(HyperspaceResponse::Anchored {
+                                block_hash,
+                                round,
+                                peer_acks: 0,
+                            })
+                        })();
+                    match anchor_result {
+                        Ok(resp) => resp,
+                        Err(err) => HyperspaceResponse::Rejected {
+                            reason: err.to_string(),
+                        },
                     }
                 }
             }
@@ -415,8 +511,17 @@ impl MysticetiConsensusEngine {
                 } else {
                     let block_hash = block.block_hash;
                     let round = block.round;
-                    match self.dag.lock().unwrap().insert_block(block) {
-                        Ok(()) => HyperspaceResponse::Ack { block_hash, round },
+                    match self
+                        .dag
+                        .lock()
+                        .map_err(|_| ConsensusAdmissionError::LockPoisoned("dag"))
+                    {
+                        Ok(mut dag) => match dag.insert_block(block) {
+                            Ok(()) => HyperspaceResponse::Ack { block_hash, round },
+                            Err(err) => HyperspaceResponse::Rejected {
+                                reason: err.to_string(),
+                            },
+                        },
                         Err(err) => HyperspaceResponse::Rejected {
                             reason: err.to_string(),
                         },
@@ -457,6 +562,20 @@ impl MysticetiConsensusEngine {
         bind_addr: SocketAddr,
         health: &HyperspaceHealthMonitor,
     ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), P2pError> {
+        self.bind_and_serve_with_health_and_shutdown(bind_addr, health, std::future::pending())
+            .await
+    }
+
+    /// Vincula o listener TCP e inicia o loop de aceite P2P autenticado até receber o sinal `shutdown`.
+    pub async fn bind_and_serve_with_health_and_shutdown<F>(
+        &self,
+        bind_addr: SocketAddr,
+        health: &HyperspaceHealthMonitor,
+        shutdown: F,
+    ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), P2pError>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
         let listener = TcpListener::bind(bind_addr).await?;
         let local_addr = listener.local_addr()?;
         let engine = self.clone();
@@ -469,9 +588,13 @@ impl MysticetiConsensusEngine {
             let _guard = exit_guard;
             let mut heartbeat_ticker = tokio::time::interval(health.heartbeat_interval());
             heartbeat_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tokio::pin!(shutdown);
 
             loop {
                 tokio::select! {
+                    _ = &mut shutdown => {
+                        break;
+                    }
                     _ = heartbeat_ticker.tick() => {
                         health.beat();
                     }
@@ -545,13 +668,30 @@ impl MysticetiConsensusEngine {
         let health = HyperspaceHealthMonitor::new(self);
         self.start_with_health(bind_addr, &health).await
     }
-    /// Inicia o listener TCP autenticado do Hyperspace Node atualizando o [`HyperspaceHealthMonitor`].
+    /// Inicia o listener TCP autenticado do Hyperspace Node atualizando o [`HyperspaceHealthMonitor`]
+    /// e encerrando de forma limpa ao receber `SIGTERM`/`SIGINT`.
     pub async fn start_with_health(
         &self,
         bind_addr: SocketAddr,
         health: &HyperspaceHealthMonitor,
     ) -> Result<(), P2pError> {
-        let (local_addr, handle) = self.bind_and_serve_with_health(bind_addr, health).await?;
+        self.start_with_health_and_shutdown(bind_addr, health, arkhe_telemetry::shutdown_signal())
+            .await
+    }
+
+    /// Inicia o listener TCP autenticado do Hyperspace Node até concluir o futuro `shutdown`.
+    pub async fn start_with_health_and_shutdown<F>(
+        &self,
+        bind_addr: SocketAddr,
+        health: &HyperspaceHealthMonitor,
+        shutdown: F,
+    ) -> Result<(), P2pError>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let (local_addr, handle) = self
+            .bind_and_serve_with_health_and_shutdown(bind_addr, health, shutdown)
+            .await?;
         tracing::info!(
             service = "hyperspace-node",
             node_id = %self.node_id,
@@ -604,7 +744,9 @@ mod tests {
 
         let unauth_resp = engine.process_authenticated_frame(&frame, 1_700_000_000);
         assert!(matches!(unauth_resp, HyperspaceResponse::Rejected { .. }));
-        assert!(!engine.is_mmr_root_anchored(&arkhe_core::hash_blake3(b"peak-1")));
+        assert!(!engine
+            .is_mmr_root_anchored(&arkhe_core::hash_blake3(b"peak-1"))
+            .unwrap());
 
         // 2. Allow client explicitly -> first submission succeeds
         engine.allow_client(client_pk);
@@ -612,7 +754,9 @@ mod tests {
 
         let ok_resp = engine.process_authenticated_frame(&frame, 1_700_000_000);
         assert!(matches!(ok_resp, HyperspaceResponse::Anchored { .. }));
-        assert!(engine.is_mmr_root_anchored(&arkhe_core::hash_blake3(b"peak-1")));
+        assert!(engine
+            .is_mmr_root_anchored(&arkhe_core::hash_blake3(b"peak-1"))
+            .unwrap());
 
         // 3. Replaying the exact same frame is rejected by AfirReplayGuard
         let replay_resp = engine.process_authenticated_frame(&frame, 1_700_000_001);
