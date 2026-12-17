@@ -1960,11 +1960,16 @@ async fn federated_work(
             use crate::federation::FederationError;
             let status = match err {
                 FederationError::ProtocolVersionMismatch { .. }
-                | FederationError::ContractRejected { .. } => StatusCode::BAD_REQUEST,
+                | FederationError::ContractRejected { .. }
+                | FederationError::InvalidConfig(_) => StatusCode::BAD_REQUEST,
                 FederationError::FormalVerdictRejected { .. }
-                | FederationError::ContainmentRejected(_) => StatusCode::FORBIDDEN,
-                FederationError::ServiceUnavailable { .. }
+                | FederationError::ContainmentRejected(_)
+                | FederationError::EmergentInvariantViolated { .. } => StatusCode::FORBIDDEN,
+                FederationError::NetworkQuarantined { .. }
+                | FederationError::QuorumNotMet { .. }
+                | FederationError::ServiceUnavailable { .. }
                 | FederationError::EvidenceCommitFailed(_)
+                | FederationError::AuditSinkFailed(_)
                 | FederationError::ExecutionFailed(_)
                 | FederationError::ReceiptVerificationFailed(_) => StatusCode::SERVICE_UNAVAILABLE,
             };
@@ -2470,30 +2475,45 @@ mod probe_tests {
     }
 
     fn build_test_federation_coordinator() -> Arc<FederationCoordinator> {
-        use crate::federation::FederationConfig;
+        use crate::federation::{FederationConfig, RegionalHubEndpoint};
         use arkhe_federation_proto::MtlsMaterials;
         use ed25519_dalek::SigningKey;
 
         let key = SigningKey::from_bytes(&[0x29; 32]);
         let vk = key.verifying_key();
-        Arc::new(FederationCoordinator::new(FederationConfig {
-            cognition_url: "https://127.0.0.1:50051".into(),
-            cognition_server_domain: "cognition.local".into(),
-            cognition_verifying_key: vk,
-            verifier_url: "https://127.0.0.1:50052".into(),
-            verifier_server_domain: "verifier.local".into(),
-            verifier_verifying_key: vk,
-            evidence_anchor: None,
-            gateway_verifying_key: vk,
-            runtime_signing_key: key,
-            mtls: MtlsMaterials {
-                ca_cert_pem: Vec::new(),
-                cert_pem: Vec::new(),
-                key_pem: Vec::new(),
-            },
-            tenant_id: "tenant-test".into(),
-            rpc_timeout: Duration::from_secs(1),
-        }))
+        Arc::new(
+            FederationCoordinator::try_new(FederationConfig {
+                instance_id: "runtime-test-1".into(),
+                region_id: "us-east-1".into(),
+                regional_hubs: vec![RegionalHubEndpoint {
+                    hub_id: "hub-test-1".into(),
+                    region_id: "us-east-1".into(),
+                    cognition_url: "https://127.0.0.1:50051".into(),
+                    cognition_server_domain: "cognition.local".into(),
+                    cognition_verifying_key: vk,
+                    verifier_url: "https://127.0.0.1:50052".into(),
+                    verifier_server_domain: "verifier.local".into(),
+                    verifier_verifying_key: vk,
+                    evidence_anchor: None,
+                    quarantine_url: None,
+                    quarantine_server_domain: None,
+                    hub_verifying_key: vk,
+                }],
+                quorum_k: 1,
+                quorum_n: 1,
+                trusted_quarantine_signers: vec![vk],
+                gateway_verifying_key: vk,
+                runtime_signing_key: key,
+                mtls: MtlsMaterials {
+                    ca_cert_pem: b"test-ca".to_vec(),
+                    cert_pem: b"test-cert".to_vec(),
+                    key_pem: b"test-key".to_vec(),
+                },
+                tenant_id: "tenant-test".into(),
+                rpc_timeout: Duration::from_secs(1),
+            })
+            .expect("valid test federation config"),
+        )
     }
 
     #[tokio::test]
