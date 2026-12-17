@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -125,6 +125,289 @@ impl PeerAllowlist {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+/// Erro retornado por uma [`PeerAdmissionPolicy`] fail-closed ao rejeitar um par `libp2p`.
+#[cfg(feature = "libp2p")]
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+pub enum PeerAdmissionError {
+    #[error("snapshot de stake ou reputação ausente (fail-closed)")]
+    MissingSnapshot,
+    #[error("snapshot de stake ou reputação expirado (fail-closed)")]
+    ExpiredSnapshot,
+    #[error("raiz de estado de reputação divergente no snapshot (fail-closed)")]
+    StateRootMismatch,
+    #[error("par não registrado ou sem vínculo ativo de stake: {peer_id}")]
+    UnregisteredPeer { peer_id: String },
+    #[error("par encarcerado (jailed) por equivocação: {peer_id}")]
+    JailedPeer { peer_id: String },
+    #[error("stake insuficiente para {peer_id}: {actual} < mínimo {required}")]
+    InsufficientStake {
+        peer_id: String,
+        actual: u64,
+        required: u64,
+    },
+    #[error("reputação insuficiente para {peer_id}: {actual_bps} bps < mínimo {required_bps} bps")]
+    InsufficientReputation {
+        peer_id: String,
+        actual_bps: u32,
+        required_bps: u32,
+    },
+    #[error("par ainda em período probatório: {peer_id}")]
+    InProbation { peer_id: String },
+    #[error("par rejeitado pela política de admissão: {reason}")]
+    Denied { reason: String },
+}
+
+/// Contrato fail-closed para decisão de admissão de pares autenticados pelo handshake Noise.
+#[cfg(feature = "libp2p")]
+pub trait PeerAdmissionPolicy: Send + Sync {
+    /// Decide se `peer_id` está autorizado a manter conexão e submeter requisições.
+    fn check_peer(&self, peer_id: &libp2p_identity::PeerId) -> Result<(), PeerAdmissionError>;
+}
+
+#[cfg(feature = "libp2p")]
+impl PeerAdmissionPolicy for PeerAllowlist {
+    fn check_peer(&self, peer_id: &libp2p_identity::PeerId) -> Result<(), PeerAdmissionError> {
+        if self.is_allowed(peer_id) {
+            Ok(())
+        } else {
+            Err(PeerAdmissionError::UnregisteredPeer {
+                peer_id: peer_id.to_string(),
+            })
+        }
+    }
+}
+
+/// Política padrão fail-closed que recusa todos os pares enquanto nenhum snapshot válido estiver ativo.
+#[cfg(feature = "libp2p")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DenyAllAdmissionPolicy;
+
+#[cfg(feature = "libp2p")]
+impl PeerAdmissionPolicy for DenyAllAdmissionPolicy {
+    fn check_peer(&self, _peer_id: &libp2p_identity::PeerId) -> Result<(), PeerAdmissionError> {
+        Err(PeerAdmissionError::MissingSnapshot)
+    }
+}
+
+/// Configuração de admissão anti-Sybil baseada em stake mínimo, `reputation_bps` mínimo
+/// e janela máxima de validade do snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StakeAdmissionConfig {
+    /// Stake mínimo caucionado exigido para admitir o par.
+    pub min_bonded_stake: u64,
+    /// Limiar mínimo de reputação (em basis points, `[0, 10_000]`).
+    pub min_reputation_bps: u32,
+    /// Idade máxima aceita (em segundos) para o snapshot de stake e reputação.
+    pub max_snapshot_age_secs: u64,
+    /// Época atual usada para avaliar elegibilidade após período probatório.
+    pub current_epoch: u64,
+}
+
+impl Default for StakeAdmissionConfig {
+    fn default() -> Self {
+        Self {
+            min_bonded_stake: 100_000,
+            min_reputation_bps: 5_000,
+            max_snapshot_age_secs: 300,
+            current_epoch: 0,
+        }
+    }
+}
+
+/// Deriva o [`libp2p_identity::PeerId`] canônico a partir de uma chave pública Ed25519 de 32 bytes.
+#[cfg(feature = "libp2p")]
+pub fn peer_id_from_ed25519_pubkey(pubkey: &[u8; 32]) -> Option<libp2p_identity::PeerId> {
+    let ed_pk = libp2p_identity::ed25519::PublicKey::try_from_bytes(pubkey).ok()?;
+    let public_key = libp2p_identity::PublicKey::from(ed_pk);
+    Some(libp2p_identity::PeerId::from_public_key(&public_key))
+}
+
+/// Extrai a chave pública Ed25519 bruta (32 bytes) de um [`libp2p_identity::Keypair`].
+#[cfg(feature = "libp2p")]
+pub fn ed25519_pubkey_from_keypair(keypair: &libp2p_identity::Keypair) -> Option<[u8; 32]> {
+    let ed_pk = keypair.public().try_into_ed25519().ok()?;
+    Some(ed_pk.to_bytes())
+}
+
+/// Registro econômico e de reputação de um par para avaliação direta na camada L1.
+#[cfg(feature = "libp2p")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StakePeerRecord {
+    pub bonded_stake: u64,
+    pub reputation_bps: u32,
+    pub jailed: bool,
+}
+
+/// Snapshot imutável de registros de stake/reputação com carimbo temporal e raiz de estado.
+#[cfg(feature = "libp2p")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StakeSnapshot {
+    pub records: HashMap<libp2p_identity::PeerId, StakePeerRecord>,
+    pub state_root: [u8; 32],
+    pub captured_at_unix_secs: u64,
+}
+
+#[cfg(feature = "libp2p")]
+impl StakeSnapshot {
+    /// Calcula a raiz BLAKE3 determinística sobre os registros ordenados por `PeerId`.
+    pub fn compute_state_root(
+        records: &HashMap<libp2p_identity::PeerId, StakePeerRecord>,
+    ) -> [u8; 32] {
+        let mut entries: Vec<(Vec<u8>, StakePeerRecord)> = records
+            .iter()
+            .map(|(peer, rec)| (peer.to_bytes(), *rec))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"ARKHE:P2P_GUARD:STAKE_SNAPSHOT_ROOT:v1");
+        hasher.update(&[0u8]);
+        for (peer_bytes, rec) in entries {
+            hasher.update(&(peer_bytes.len() as u64).to_be_bytes());
+            hasher.update(&peer_bytes);
+            hasher.update(&rec.bonded_stake.to_be_bytes());
+            hasher.update(&rec.reputation_bps.to_be_bytes());
+            hasher.update(&[u8::from(rec.jailed)]);
+        }
+        *hasher.finalize().as_bytes()
+    }
+
+    /// Constrói um snapshot válido com `state_root` calculado deterministicamente.
+    pub fn new(
+        records: HashMap<libp2p_identity::PeerId, StakePeerRecord>,
+        captured_at_unix_secs: u64,
+    ) -> Self {
+        let state_root = Self::compute_state_root(&records);
+        Self {
+            records,
+            state_root,
+            captured_at_unix_secs,
+        }
+    }
+}
+
+#[cfg(feature = "libp2p")]
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Política fail-closed de admissão por stake e reputação independente de `arkhe-openclaw`,
+/// adequada para camadas base como `arkhe-omninode-client`.
+#[cfg(feature = "libp2p")]
+#[derive(Clone)]
+pub struct StakeAdmissionPolicy {
+    config: StakeAdmissionConfig,
+    snapshot: Arc<RwLock<Option<StakeSnapshot>>>,
+    expected_state_root: Arc<RwLock<Option<[u8; 32]>>>,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+#[cfg(feature = "libp2p")]
+impl StakeAdmissionPolicy {
+    /// Cria uma política vazia (fail-closed) que rejeita todos os pares até receber um snapshot válido.
+    pub fn empty(config: StakeAdmissionConfig) -> Self {
+        Self {
+            config,
+            snapshot: Arc::new(RwLock::new(None)),
+            expected_state_root: Arc::new(RwLock::new(None)),
+            clock: Arc::new(current_unix_secs),
+        }
+    }
+
+    /// Cria uma política inicializada com um snapshot de stake e reputação.
+    pub fn with_snapshot(config: StakeAdmissionConfig, snapshot: StakeSnapshot) -> Self {
+        Self {
+            config,
+            snapshot: Arc::new(RwLock::new(Some(snapshot))),
+            expected_state_root: Arc::new(RwLock::new(None)),
+            clock: Arc::new(current_unix_secs),
+        }
+    }
+
+    /// Injeta um relógio determinístico (útil para testes de expiração de snapshot).
+    pub fn with_clock<F>(mut self, clock: F) -> Self
+    where
+        F: Fn() -> u64 + Send + Sync + 'static,
+    {
+        self.clock = Arc::new(clock);
+        self
+    }
+
+    /// Fixa o `state_root` esperado; qualquer divergência falha fechado.
+    pub fn with_expected_state_root(self, root: [u8; 32]) -> Self {
+        if let Ok(mut guard) = self.expected_state_root.write() {
+            *guard = Some(root);
+        }
+        self
+    }
+
+    /// Atualiza o snapshot ativo de forma atômica.
+    pub fn update_snapshot(&self, snapshot: Option<StakeSnapshot>) {
+        if let Ok(mut guard) = self.snapshot.write() {
+            *guard = snapshot;
+        }
+    }
+}
+
+#[cfg(feature = "libp2p")]
+impl PeerAdmissionPolicy for StakeAdmissionPolicy {
+    fn check_peer(&self, peer_id: &libp2p_identity::PeerId) -> Result<(), PeerAdmissionError> {
+        let guard = self
+            .snapshot
+            .read()
+            .map_err(|_| PeerAdmissionError::MissingSnapshot)?;
+        let Some(snapshot) = guard.as_ref() else {
+            return Err(PeerAdmissionError::MissingSnapshot);
+        };
+
+        let now = (self.clock)();
+        if now.saturating_sub(snapshot.captured_at_unix_secs) > self.config.max_snapshot_age_secs {
+            return Err(PeerAdmissionError::ExpiredSnapshot);
+        }
+
+        let recomputed_root = StakeSnapshot::compute_state_root(&snapshot.records);
+        if snapshot.state_root != recomputed_root {
+            return Err(PeerAdmissionError::StateRootMismatch);
+        }
+        if let Ok(expected_guard) = self.expected_state_root.read() {
+            if let Some(expected) = *expected_guard {
+                if snapshot.state_root != expected {
+                    return Err(PeerAdmissionError::StateRootMismatch);
+                }
+            }
+        }
+
+        let Some(record) = snapshot.records.get(peer_id) else {
+            return Err(PeerAdmissionError::UnregisteredPeer {
+                peer_id: peer_id.to_string(),
+            });
+        };
+        if record.jailed {
+            return Err(PeerAdmissionError::JailedPeer {
+                peer_id: peer_id.to_string(),
+            });
+        }
+        if record.bonded_stake < self.config.min_bonded_stake {
+            return Err(PeerAdmissionError::InsufficientStake {
+                peer_id: peer_id.to_string(),
+                actual: record.bonded_stake,
+                required: self.config.min_bonded_stake,
+            });
+        }
+        if record.reputation_bps < self.config.min_reputation_bps {
+            return Err(PeerAdmissionError::InsufficientReputation {
+                peer_id: peer_id.to_string(),
+                actual_bps: record.reputation_bps,
+                required_bps: self.config.min_reputation_bps,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -558,5 +841,112 @@ mod tests {
 
         let policy = P2pGuardPolicy::default();
         let _behaviour = connection_limits_behaviour(&policy);
+    }
+
+    #[cfg(feature = "libp2p")]
+    #[test]
+    fn stake_admission_policy_fails_closed_on_missing_expired_root_mismatch_and_thresholds() {
+        let kp_valid = libp2p_identity::Keypair::generate_ed25519();
+        let peer_valid = kp_valid.public().to_peer_id();
+        let pk_valid = ed25519_pubkey_from_keypair(&kp_valid).expect("ed25519 pubkey");
+        assert_eq!(peer_id_from_ed25519_pubkey(&pk_valid), Some(peer_valid));
+
+        let peer_low_stake = libp2p_identity::PeerId::random();
+        let peer_low_rep = libp2p_identity::PeerId::random();
+        let peer_jailed = libp2p_identity::PeerId::random();
+        let peer_unknown = libp2p_identity::PeerId::random();
+
+        let config = StakeAdmissionConfig {
+            min_bonded_stake: 100_000,
+            min_reputation_bps: 5_000,
+            max_snapshot_age_secs: 60,
+            current_epoch: 2,
+        };
+
+        // 1. Missing snapshot fails closed
+        let empty = StakeAdmissionPolicy::empty(config).with_clock(|| 1_000);
+        assert_eq!(
+            empty.check_peer(&peer_valid),
+            Err(PeerAdmissionError::MissingSnapshot)
+        );
+        assert_eq!(
+            DenyAllAdmissionPolicy.check_peer(&peer_valid),
+            Err(PeerAdmissionError::MissingSnapshot)
+        );
+
+        let mut records = HashMap::new();
+        records.insert(
+            peer_valid,
+            StakePeerRecord {
+                bonded_stake: 150_000,
+                reputation_bps: 8_000,
+                jailed: false,
+            },
+        );
+        records.insert(
+            peer_low_stake,
+            StakePeerRecord {
+                bonded_stake: 50_000,
+                reputation_bps: 9_000,
+                jailed: false,
+            },
+        );
+        records.insert(
+            peer_low_rep,
+            StakePeerRecord {
+                bonded_stake: 200_000,
+                reputation_bps: 2_500,
+                jailed: false,
+            },
+        );
+        records.insert(
+            peer_jailed,
+            StakePeerRecord {
+                bonded_stake: 200_000,
+                reputation_bps: 9_000,
+                jailed: true,
+            },
+        );
+
+        let snapshot = StakeSnapshot::new(records, 1_000);
+        let policy = StakeAdmissionPolicy::with_snapshot(config, snapshot.clone())
+            .with_clock(|| 1_030)
+            .with_expected_state_root(snapshot.state_root);
+
+        // 2. Valid peer admitted; insufficient stake, low rep, jailed, and unknown denied
+        assert_eq!(policy.check_peer(&peer_valid), Ok(()));
+        assert!(matches!(
+            policy.check_peer(&peer_low_stake),
+            Err(PeerAdmissionError::InsufficientStake { .. })
+        ));
+        assert!(matches!(
+            policy.check_peer(&peer_low_rep),
+            Err(PeerAdmissionError::InsufficientReputation { .. })
+        ));
+        assert!(matches!(
+            policy.check_peer(&peer_jailed),
+            Err(PeerAdmissionError::JailedPeer { .. })
+        ));
+        assert!(matches!(
+            policy.check_peer(&peer_unknown),
+            Err(PeerAdmissionError::UnregisteredPeer { .. })
+        ));
+
+        // 3. Expired snapshot fails closed
+        let expired =
+            StakeAdmissionPolicy::with_snapshot(config, snapshot.clone()).with_clock(|| 1_061);
+        assert_eq!(
+            expired.check_peer(&peer_valid),
+            Err(PeerAdmissionError::ExpiredSnapshot)
+        );
+
+        // 4. Divergent state root fails closed
+        let mut tampered = snapshot;
+        tampered.state_root[0] ^= 0xff;
+        let divergent = StakeAdmissionPolicy::with_snapshot(config, tampered).with_clock(|| 1_010);
+        assert_eq!(
+            divergent.check_peer(&peer_valid),
+            Err(PeerAdmissionError::StateRootMismatch)
+        );
     }
 }

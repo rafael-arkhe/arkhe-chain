@@ -6,6 +6,9 @@ use arkhe_core::Digest32;
 use arkhe_inference_router::{
     verify_prepared_async, AttestationProof, RoutedInferenceEnvelope, SemanticInferenceRouter,
 };
+use arkhe_p2p_guard::{DenyAllAdmissionPolicy, P2pGuardPolicy, PeerAdmissionPolicy};
+use libp2p::identity::Keypair;
+use libp2p::{Multiaddr, PeerId};
 use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -15,8 +18,8 @@ use tokio::sync::{oneshot, Semaphore};
 use crate::health::OmniNodeHealthMonitor;
 use crate::storage::ChunkStorage;
 
-/// Limite máximo de bytes por requisição JSON-line recebida via TCP.
-const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+/// Limite máximo de bytes por frame CBOR de requisição recebida via `libp2p`.
+pub const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
 /// Capacidade padrão do canal limitado `mpsc` do ator de commit.
 const DEFAULT_COMMIT_CHANNEL_CAPACITY: usize = 256;
@@ -102,6 +105,10 @@ pub struct OmniNodeServer {
     pub node_id: String,
     pub storage: ChunkStorage,
     pub port: u16,
+    listen_addr: Multiaddr,
+    identity: Keypair,
+    admission_policy: Arc<dyn PeerAdmissionPolicy>,
+    guard_policy: P2pGuardPolicy,
     router: Arc<RwLock<SemanticInferenceRouter>>,
     config: OmniNodeConfig,
     verification_semaphore: Arc<Semaphore>,
@@ -124,17 +131,80 @@ impl OmniNodeServer {
         router: SemanticInferenceRouter,
         config: OmniNodeConfig,
     ) -> Self {
+        let identity = Keypair::generate_ed25519();
+        let listen_addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/{port}")
+            .parse()
+            .expect("multiaddr loopback válido");
+        Self::with_libp2p(
+            storage,
+            listen_addr,
+            identity,
+            router,
+            config,
+            Arc::new(DenyAllAdmissionPolicy),
+            P2pGuardPolicy::default(),
+        )
+    }
+
+    /// Inicializa o `OmniNodeServer` com identidade `libp2p` persistente, política de admissão
+    /// fail-closed e política de proteção P2P (`connection_limits`, rate limiting e worker pool).
+    pub fn with_libp2p(
+        storage: ChunkStorage,
+        listen_addr: Multiaddr,
+        identity: Keypair,
+        router: SemanticInferenceRouter,
+        config: OmniNodeConfig,
+        admission_policy: Arc<dyn PeerAdmissionPolicy>,
+        guard_policy: P2pGuardPolicy,
+    ) -> Self {
         let config = config.normalized();
         let verification_semaphore = Arc::new(Semaphore::new(config.max_concurrent_verifications));
+        let peer_id = identity.public().to_peer_id();
+        let port = listen_addr
+            .iter()
+            .find_map(|proto| match proto {
+                libp2p::multiaddr::Protocol::Tcp(p) => Some(p),
+                _ => None,
+            })
+            .unwrap_or(0);
 
         Self {
-            node_id: format!("omninode-{port}"),
+            node_id: format!("omninode-{peer_id}"),
             storage,
             port,
+            listen_addr,
+            identity,
+            admission_policy,
+            guard_policy,
             router: Arc::new(RwLock::new(router)),
             config,
             verification_semaphore,
         }
+    }
+
+    /// Retorna o `PeerId` persistente deste `OmniNodeServer`.
+    pub fn peer_id(&self) -> PeerId {
+        self.identity.public().to_peer_id()
+    }
+
+    /// Retorna o `Keypair` persistente configurado neste servidor.
+    pub fn identity(&self) -> &Keypair {
+        &self.identity
+    }
+
+    /// Retorna o `Multiaddr` de escuta `libp2p` configurado.
+    pub fn listen_addr(&self) -> &Multiaddr {
+        &self.listen_addr
+    }
+
+    /// Retorna a política fail-closed de admissão de pares.
+    pub fn admission_policy(&self) -> Arc<dyn PeerAdmissionPolicy> {
+        Arc::clone(&self.admission_policy)
+    }
+
+    /// Retorna a política P2P (`connection_limits`, rate limiting e worker pool).
+    pub fn guard_policy(&self) -> &P2pGuardPolicy {
+        &self.guard_policy
     }
 
     /// Retorna a configuração efetiva de concorrência do servidor.

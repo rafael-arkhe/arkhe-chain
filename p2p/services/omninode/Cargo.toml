@@ -20,8 +20,13 @@ arkhe-afir.workspace = true
 arkhe-spice.workspace = true
 arkhe-inference-router.workspace = true
 arkhe-omninode-client.workspace = true
+arkhe-openclaw.workspace = true
+arkhe-consensus-core.workspace = true
+arkhe-p2p-guard = { workspace = true, features = ["libp2p"] }
 arkhe-sp1-prover.workspace = true
 arkhe-zkvm-prover = { workspace = true, optional = true }
+futures = "0.3"
+libp2p = { version = "0.56", default-features = false, features = ["tokio", "tcp", "noise", "yamux", "request-response", "cbor", "ed25519", "macros"] }
 opentelemetry.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true

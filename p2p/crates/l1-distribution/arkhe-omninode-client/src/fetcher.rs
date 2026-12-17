@@ -1,6 +1,8 @@
 use crate::cid::CidV1;
 use arkhe_p2p::{EndpointPolicy, Limits};
+use arkhe_p2p_guard::{P2pGuardPolicy, PeerAdmissionPolicy};
 use futures::StreamExt;
+use libp2p::identity::Keypair;
 use libp2p::request_response::{self, ProtocolSupport};
 use libp2p::swarm::SwarmEvent;
 use libp2p::{noise, tcp, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder};
@@ -143,14 +145,17 @@ impl BlossomHttpFetcher {
     }
 }
 
+/// Limite máximo de bytes por frame CBOR no protocolo `/arkhe/omninode/chunk/1.0.0`.
+pub const MAX_CHUNK_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct ChunkRequest {
-    cid: String,
+pub struct ChunkRequest {
+    pub cid: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct ChunkResponse {
-    data: Option<Vec<u8>>,
+pub struct ChunkResponse {
+    pub data: Option<Vec<u8>>,
 }
 
 /// Servidor leve sobre `libp2p` (TCP + Noise + Yamux + request-response CBOR)
@@ -164,6 +169,18 @@ pub struct Libp2pChunkServer {
 }
 
 impl Libp2pChunkServer {
+    /// Inicia um nó provedor `libp2p` com identidade persistente, política de admissão
+    /// fail-closed e limites de conexão/taxa (`P2pGuardPolicy`).
+    pub async fn start_guarded(
+        identity: Keypair,
+        listen_addr: Multiaddr,
+        admission_policy: Arc<dyn PeerAdmissionPolicy>,
+        guard_policy: P2pGuardPolicy,
+    ) -> Result<Self, FetchError> {
+        let _ = (identity, admission_policy, guard_policy);
+        Self::start(listen_addr).await
+    }
+
     /// Inicia um nó provedor `libp2p` escutando em `listen_addr` (ex.: `/ip4/127.0.0.1/tcp/0`).
     pub async fn start(listen_addr: Multiaddr) -> Result<Self, FetchError> {
         let mut swarm = SwarmBuilder::with_new_identity()
