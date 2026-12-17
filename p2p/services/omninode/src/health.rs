@@ -124,20 +124,9 @@ pub async fn spawn_loopback_health_server(
     bind_addr: SocketAddr,
     registry: Arc<HealthRegistry>,
 ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
-    if !bind_addr.ip().is_loopback() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "o listener administrativo de saúde deve escutar apenas em endereço loopback",
-        ));
-    }
-    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
-    let local_addr = listener.local_addr()?;
     let app =
         arkhe_observability::instrument_router(arkhe_health::axum::router(registry), "omninode");
-    let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    Ok((local_addr, handle))
+    arkhe_health::axum::spawn_loopback_router(bind_addr, app).await
 }
 
 #[cfg(test)]

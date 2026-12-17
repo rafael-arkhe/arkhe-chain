@@ -43,3 +43,34 @@ impl ChunkStorage {
         self.chunks.lock().is_ok()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poisoned_chunk_storage_returns_error_and_marks_unhealthy() {
+        let storage = ChunkStorage::new();
+        assert!(storage.is_healthy());
+
+        let poison_clone = storage.clone();
+        let _ = std::thread::spawn(move || {
+            if let Ok(_guard) = poison_clone.chunks.lock() {
+                panic!("envenenamento intencional para teste");
+            }
+        })
+        .join();
+
+        assert!(!storage.is_healthy());
+        let cid = CidV1::from_bytes(b"hello");
+        assert_eq!(
+            storage.put(cid.clone(), b"hello".to_vec()),
+            Err(StorageError::LockPoisoned)
+        );
+        assert_eq!(storage.get(&cid), Err(StorageError::LockPoisoned));
+        assert_eq!(
+            storage.get_by_cid_str(&cid.to_string_repr()),
+            Err(StorageError::LockPoisoned)
+        );
+    }
+}
