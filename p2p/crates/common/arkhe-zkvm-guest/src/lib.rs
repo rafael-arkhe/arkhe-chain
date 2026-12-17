@@ -6,6 +6,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const SETTLEMENT_DOMAIN: &[u8] = b"arkhe.hyperspace.payment_settlement.v2";
 pub const SETTLEMENT_FIPS204_CONTEXT: &[u8] = b"arkhe-hybrid-pqc-v1";
+/// Contexto canônico NIST FIPS 204 para reivindicações de inferência AFiR v2
+/// (compatível com `arkhe_afir::AFIR_V2_FIPS204_CONTEXT`).
+pub const AFIR_INFERENCE_FIPS204_CONTEXT: &[u8] = b"arkhe-afir-v2";
 pub const VALIDATOR_SET_DOMAIN: &str = "ARKHE:OPENCLAW:VALIDATOR_SET:v1";
 pub const BFT_VOTE_DOMAIN: &str = "ARKHE:OPENCLAW:BFT_VOTE:v2";
 pub const QUORUM_CERTIFICATE_DOMAIN: &str = "ARKHE:OPENCLAW:QUORUM_CERTIFICATE:v1";
