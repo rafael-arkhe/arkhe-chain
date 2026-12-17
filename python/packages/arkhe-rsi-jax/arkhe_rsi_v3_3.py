@@ -415,6 +415,11 @@ def main():
         help="caminho para gravar SignedRsiEvidenceEnvelope assinado com Ed25519 (JSON)",
     )
     p.add_argument(
+        "--extensions-out",
+        default=None,
+        help="caminho opcional para gravar o anexo canonico rsi_extensions.v1 (JSON)",
+    )
+    p.add_argument(
         "--signing-key-hex",
         default=None,
         help="semente privada Ed25519 de 32 bytes em hex (64 chars) para assinar o envelope",
@@ -546,7 +551,17 @@ def main():
             private_key_hex=nostr_privkey,
         )
 
+    # Gera certificado quantizado de abstracao neural sem alterar a trajetoria numerica
+    neural_cert = neural_certificate.build_neural_certificate(
+        final,
+        initial_state=state,
+        mode=args.mode,
+        script_version=SCRIPT_VERSION,
+    )
+
     bundle = None
+    extensions = None
+    ext_digest = None
     policy_profile = None
     convergence_bounds = None
     if args.evidence_out or args.envelope_out:
@@ -556,6 +571,12 @@ def main():
         alignment_metrics, coupled_trajectory = (
             rsi_evidence.derive_alignment_and_coupled_trajectory(hist, mode=args.mode)
         )
+        extensions = rsi_evidence.build_extensions_attachment(
+            alignment_metrics=alignment_metrics,
+            coupled_trajectory=coupled_trajectory,
+            neural_abstraction_certificate=neural_cert,
+        )
+        ext_digest = rsi_evidence.compute_extensions_digest(extensions)
         bundle = rsi_evidence.build_evidence_bundle(
             initial_state=state,
             hist=hist,
@@ -568,8 +589,7 @@ def main():
             nostr_event=nostr_ev,
             convergence_bounds=convergence_bounds,
             nostr_private_key_hex=nostr_privkey,
-            alignment_metrics=alignment_metrics,
-            coupled_trajectory=coupled_trajectory,
+            extensions_digest=ext_digest,
         )
         nostr_ev = bundle["nostr_event"]
 
@@ -579,17 +599,15 @@ def main():
             bundle,
             policy_ceiling=convergence_bounds,
         )
+        ext_out_path = args.extensions_out or rsi_evidence.default_extensions_path(
+            args.evidence_out
+        )
+        written_ext_path = rsi_evidence.write_extensions_attachment(ext_out_path, extensions)
         print(f"\n[3b] Evidencia canonica step-delta salva em {ev_path}")
-        print(f"     policy_profile         = {policy_profile}")
-        print(f"     final_accumulator_hash = {bundle['final_accumulator_hash']}")
-
-    # Gera certificado quantizado de abstracao neural sem alterar a trajetoria numerica
-    neural_cert = neural_certificate.build_neural_certificate(
-        final,
-        initial_state=state,
-        mode=args.mode,
-        script_version=SCRIPT_VERSION,
-    )
+        print(f"     anexo rsi_extensions.v1 = {written_ext_path}")
+        print(f"     ext_digest              = {ext_digest}")
+        print(f"     policy_profile          = {policy_profile}")
+        print(f"     final_accumulator_hash  = {bundle['final_accumulator_hash']}")
 
     if args.envelope_out:
         key_seed = args.signing_key_hex or os.environ.get("ARKHE_RSI_ED25519_SEED_HEX")
@@ -601,15 +619,17 @@ def main():
                 "Erro: --envelope-out requer --signing-key-hex, --signing-key-file "
                 "ou ARKHE_RSI_ED25519_SEED_HEX"
             )
-        envelope = rsi_evidence.sign_evidence_envelope(
-            bundle,
-            key_seed,
-            neural_abstraction_certificate=neural_cert,
-        )
+        envelope = rsi_evidence.sign_evidence_envelope(bundle, key_seed)
         env_path = rsi_evidence.write_signed_envelope(args.envelope_out, envelope)
-        print(f"\n[3c] Envelope assinado (Ed25519) salvo em {env_path}")
-        print(f"     envelope_digest = {envelope['envelope_digest']}")
-        print(f"     public_key_hex  = {envelope['attestation']['public_key_hex']}")
+        env_ext_path = args.extensions_out or rsi_evidence.default_extensions_path(
+            args.envelope_out
+        )
+        written_env_ext = rsi_evidence.write_extensions_attachment(env_ext_path, extensions)
+        print(f"\n[3c] Envelope assinado (Ed25519, v2) salvo em {env_path}")
+        print(f"     anexo rsi_extensions.v1 = {written_env_ext}")
+        print(f"     ext_digest              = {ext_digest}")
+        print(f"     envelope_digest         = {envelope['envelope_digest']}")
+        print(f"     public_key_hex          = {envelope['attestation']['public_key_hex']}")
 
     if args.nostr:
         c = rsi_evidence.parse_nostr_content(nostr_ev)

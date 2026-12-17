@@ -228,7 +228,7 @@ def test_neural_certificate_rejects_tampering_and_loose_ibp() -> None:
         )
 
 
-def test_certified_evidence_envelope_v3_roundtrip_and_tamper() -> None:
+def test_certified_evidence_envelope_v2_with_anchored_extensions_roundtrip_and_tamper() -> None:
     import types
 
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -244,6 +244,8 @@ def test_certified_evidence_envelope_v3_roundtrip_and_tamper() -> None:
     state0 = types.SimpleNamespace(**state0_dict)
     state1 = types.SimpleNamespace(**state1_dict)
     cert = nc.build_neural_certificate(state1_dict, initial_state=state0_dict, mode="sharp")
+    extensions = re_mod.build_extensions_attachment(neural_abstraction_certificate=cert)
+    ext_digest = re_mod.compute_extensions_digest(extensions)
 
     hist = {
         "S": [0.80, 0.78],
@@ -277,37 +279,37 @@ def test_certified_evidence_envelope_v3_roundtrip_and_tamper() -> None:
         },
         nostr_private_key_hex="11" * 32,
         created_at=1_700_000_000,
+        extensions_digest=ext_digest,
     )
 
     priv = Ed25519PrivateKey.generate()
     priv_bytes = priv.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
     pub_hex = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
 
-    env = re_mod.sign_evidence_envelope(
-        bundle,
-        priv_bytes,
-        neural_abstraction_certificate=cert,
-    )
-    assert env["schema_version"] == re_mod.ENVELOPE_CERTIFIED_SCHEMA_VERSION
-    assert env["neural_abstraction_certificate"]["certificate_digest"] == cert["certificate_digest"]
+    env = re_mod.sign_evidence_envelope(bundle, priv_bytes)
+    assert env["schema_version"] == re_mod.ENVELOPE_SCHEMA_VERSION
+    assert "neural_abstraction_certificate" not in env
+    assert re_mod.extract_ext_digest_tag(env["bundle"]["nostr_event"]) == ext_digest
 
     final_hash = re_mod.verify_evidence_envelope(
         env,
         trusted_ed25519_pubkeys=[pub_hex],
         trusted_nostr_pubkeys=[bundle["nostr_event"]["pubkey"]],
+        extensions=extensions,
         require_neural_certificate=True,
         require_lean_kernel=True,
     )
     assert final_hash == bundle["final_accumulator_hash"]
 
-    # Adulteração do certificado dentro do envelope deve invalidar o envelope assinado
-    bad_env = json.loads(json.dumps(env))
-    bad_env["neural_abstraction_certificate"]["dim"] = 999
+    # Adulteração do certificado no anexo deve falhar deterministicamente na verificação de ext_digest
+    bad_ext = json.loads(json.dumps(extensions))
+    bad_ext["neural_abstraction_certificate"]["dim"] = 999
     with pytest.raises(re_mod.SchemaValidationError):
         re_mod.verify_evidence_envelope(
-            bad_env,
+            env,
             trusted_ed25519_pubkeys=[pub_hex],
             trusted_nostr_pubkeys=[bundle["nostr_event"]["pubkey"]],
+            extensions=bad_ext,
             require_neural_certificate=True,
             require_lean_kernel=True,
         )

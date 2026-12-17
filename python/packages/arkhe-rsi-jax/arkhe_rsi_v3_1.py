@@ -400,6 +400,11 @@ def main():
         default=None,
         help="caminho para arquivo contendo chave privada secp256k1 (hex, nunca registrada)",
     )
+    p.add_argument(
+        "--extensions-out",
+        default=None,
+        help="caminho opcional para gravar o anexo canonico rsi_extensions.v1 (JSON)",
+    )
     args = p.parse_args()
 
     os.makedirs(args.output, exist_ok=True)
@@ -493,6 +498,11 @@ def main():
         alignment_metrics, coupled_trajectory = (
             rsi_evidence.derive_alignment_and_coupled_trajectory(hist, mode=args.mode)
         )
+        extensions = rsi_evidence.build_extensions_attachment(
+            alignment_metrics=alignment_metrics,
+            coupled_trajectory=coupled_trajectory,
+        )
+        ext_digest = rsi_evidence.compute_extensions_digest(extensions)
         bundle = rsi_evidence.build_evidence_bundle(
             initial_state=state,
             hist=hist,
@@ -505,18 +515,23 @@ def main():
             nostr_event=nostr_ev,
             convergence_bounds=convergence_bounds,
             nostr_private_key_hex=nostr_privkey,
-            alignment_metrics=alignment_metrics,
-            coupled_trajectory=coupled_trajectory,
+            extensions_digest=ext_digest,
         )
         ev_path = rsi_evidence.write_evidence_bundle(
             args.evidence_out,
             bundle,
             policy_ceiling=convergence_bounds,
         )
+        ext_out_path = args.extensions_out or rsi_evidence.default_extensions_path(
+            args.evidence_out
+        )
+        written_ext_path = rsi_evidence.write_extensions_attachment(ext_out_path, extensions)
         nostr_ev = bundle["nostr_event"]
         print(f"\n[3b] Evidencia canonica step-delta salva em {ev_path}")
-        print(f"     policy_profile         = {policy_profile}")
-        print(f"     final_accumulator_hash = {bundle['final_accumulator_hash']}")
+        print(f"     anexo rsi_extensions.v1 = {written_ext_path}")
+        print(f"     ext_digest              = {ext_digest}")
+        print(f"     policy_profile          = {policy_profile}")
+        print(f"     final_accumulator_hash  = {bundle['final_accumulator_hash']}")
 
     if args.nostr:
         c = rsi_evidence.parse_nostr_content(nostr_ev)

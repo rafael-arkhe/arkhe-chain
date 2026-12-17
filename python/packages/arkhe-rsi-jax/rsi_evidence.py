@@ -53,8 +53,6 @@ EXTENSIONS_ALLOWED_KEYS = frozenset(
         "schema_version",
     }
 )
-ENVELOPE_CERTIFIED_SCHEMA_VERSION = "arkhe.rsi.evidence_envelope.v3"
-ENVELOPE_CERTIFIED_DOMAIN = "ARKHE:RSI:EVIDENCE_BUNDLE:CERTIFIED:v3"
 EVAL_RECEIPT_SCHEMA_VERSION = "arkhe.eval.receipt.v1"
 EVAL_RECEIPT_DOMAIN = b"ARKHE:EVAL:RECEIPT:v1\x00"
 PROVENANCE_SCHEMA_VERSION = "arkhe.rsi.provenance.v1"
@@ -118,8 +116,6 @@ COUPLED_TRAJECTORY_KEYS_ORDERED = (
     "regret_budget_e6",
 )
 
-OPTIONAL_BUNDLE_KEYS = frozenset({"alignment_metrics", "coupled_trajectory"})
-
 PROVENANCE_ARTIFACT_KINDS = (
     "interference_ablation_report",
     "rsi_training_metadata",
@@ -176,14 +172,6 @@ ENVELOPE_KEYS_ORDERED = (
     "attestation",
     "bundle",
     "envelope_digest",
-    "schema_version",
-)
-
-ENVELOPE_CERTIFIED_KEYS_ORDERED = (
-    "attestation",
-    "bundle",
-    "envelope_digest",
-    "neural_abstraction_certificate",
     "schema_version",
 )
 
@@ -1660,8 +1648,7 @@ def build_evidence_bundle(
     nostr_private_key_hex: str | None = None,
     created_at: int | None = None,
     aux_rand: bytes | None = None,
-    alignment_metrics: AlignmentMetrics | Mapping[str, Any] | None = None,
-    coupled_trajectory: CoupledTrajectoryRecord | Mapping[str, Any] | None = None,
+    extensions_digest: str | None = None,
 ) -> dict[str, Any]:
     """Build a complete signed v2 canonical RSI step-delta evidence bundle from a training run."""
     n_steps = len(hist.get("S", []))
@@ -1777,13 +1764,25 @@ def build_evidence_bundle(
     )
     existing_tags = nostr_event.get("tags")
     tags = (
-        existing_tags
+        [list(t) for t in existing_tags]
         if isinstance(existing_tags, list)
         else [
             ["d", f"arkhe-rsi:{script_version}:{mode}:{seed}"],
             ["schema", SCHEMA_VERSION],
         ]
     )
+    if extensions_digest is not None:
+        if not _is_hex_digest(extensions_digest):
+            raise SchemaValidationError(
+                f"ext_digest inválido (esperado 64 chars hex minúsculos): {extensions_digest!r}",
+                reason="invalid_ext_digest",
+            )
+        tags = [
+            t
+            for t in tags
+            if not (isinstance(t, list) and len(t) >= 1 and t[0] == EXTENSIONS_TAG_NAME)
+        ]
+        tags.append([EXTENSIONS_TAG_NAME, extensions_digest])
 
     bound_nostr = sign_nostr_event(
         bound_nostr_content,
@@ -1808,10 +1807,6 @@ def build_evidence_bundle(
         "seed": int(seed),
         "steps": records,
     }
-    if alignment_metrics is not None:
-        bundle["alignment_metrics"] = AlignmentMetrics.coerce(alignment_metrics).to_dict()
-    if coupled_trajectory is not None:
-        bundle["coupled_trajectory"] = CoupledTrajectoryRecord.coerce(coupled_trajectory).to_dict()
     validate_evidence_bundle(
         bundle,
         trusted_pubkeys=[bound_nostr["pubkey"]],
@@ -2058,16 +2053,8 @@ def validate_evidence_bundle_rust(
         resolved_ceiling.min_entropy_fp,
         resolved_ceiling.max_entropy_fp,
     )
-    if isinstance(bundle, Mapping):
-        if "alignment_metrics" in bundle:
-            AlignmentMetrics.from_mapping(bundle["alignment_metrics"])
-        if "coupled_trajectory" in bundle:
-            CoupledTrajectoryRecord.from_mapping(bundle["coupled_trajectory"])
-        bundle_for_rust: Any = {k: v for k, v in bundle.items() if k not in OPTIONAL_BUNDLE_KEYS}
-    else:
-        bundle_for_rust = bundle
     try:
-        bundle_json = canonical_json_bytes(bundle_for_rust).decode("utf-8")
+        bundle_json = canonical_json_bytes(bundle).decode("utf-8")
     except (TypeError, ValueError) as exc:
         raise SchemaValidationError(f"Failed to serialize bundle JSON: {exc}") from exc
     pubkeys_list = sorted(normalized_pubkeys) if normalized_pubkeys is not None else None
@@ -2334,15 +2321,11 @@ def validate_evidence_bundle(
             reason="unsupported_schema_version",
         )
 
-    if tuple(sorted(k for k in bundle.keys() if k not in OPTIONAL_BUNDLE_KEYS)) != BUNDLE_KEYS_ORDERED:
+    if tuple(sorted(bundle.keys())) != BUNDLE_KEYS_ORDERED:
         raise SchemaValidationError(
             f"Bundle keys mismatch: expected {BUNDLE_KEYS_ORDERED}, "
             f"got {tuple(sorted(bundle.keys()))}"
         )
-    if "alignment_metrics" in bundle:
-        AlignmentMetrics.from_mapping(bundle["alignment_metrics"])
-    if "coupled_trajectory" in bundle:
-        CoupledTrajectoryRecord.from_mapping(bundle["coupled_trajectory"])
 
     dim = bundle["dim"]
     if not isinstance(dim, int) or isinstance(dim, bool) or dim <= 0:
@@ -2986,34 +2969,25 @@ def compute_envelope_digest(bundle: Mapping[str, Any]) -> str:
     return blake3_domain_hex(ENVELOPE_DOMAIN, canonical_json_bytes(bundle))
 
 
-def compute_certified_envelope_digest(
-    bundle: Mapping[str, Any],
-    neural_abstraction_certificate: Mapping[str, Any],
-) -> str:
-    """Compute BLAKE3 digest chaining both ``bundle`` and ``neural_abstraction_certificate``."""
-    payload = {
-        "bundle": dict(bundle),
-        "neural_abstraction_certificate": dict(neural_abstraction_certificate),
-    }
-    return blake3_domain_hex(ENVELOPE_CERTIFIED_DOMAIN, canonical_json_bytes(payload))
-
-
-def sign_evidence_envelope(
-    bundle: Mapping[str, Any],
-    private_key_seed: bytes | str,
+def build_extensions_attachment(
     *,
+    alignment_metrics: AlignmentMetrics | Mapping[str, Any] | None = None,
+    coupled_trajectory: CoupledTrajectoryRecord | Mapping[str, Any] | None = None,
     neural_abstraction_certificate: Mapping[str, Any] | None = None,
-    trusted_pubkeys: Collection[str] | None = None,
 ) -> dict[str, Any]:
-    """Validate an RSI evidence bundle and seal it in an Ed25519 ``SignedRsiEvidenceEnvelope``."""
-    effective_pubkeys = (
-        trusted_pubkeys if trusted_pubkeys is not None else _producer_self_pubkeys(bundle)
-    )
-    validate_evidence_bundle(bundle, trusted_pubkeys=effective_pubkeys)
-    seed_bytes = _parse_hex_bytes(private_key_seed, 32, "ed25519_private_key_seed")
-    priv_key = Ed25519PrivateKey.from_private_bytes(seed_bytes)
-    pub_bytes = priv_key.public_key().public_bytes_raw()
+    """Constrói um anexo canônico ``rsi_extensions.v1`` separado do núcleo v2.
 
+    Encapsula telemetria de alinhamento, trajetória acoplada e certificado neural
+    fora de ``RsiEvidenceBundle``/``SignedRsiEvidenceEnvelope`` para ancoragem por
+    digest BLAKE3 na tag ``ext_digest`` de ``nostr_event.tags``.
+    """
+    attachment: dict[str, Any] = {"schema_version": EXTENSIONS_SCHEMA_VERSION}
+    if alignment_metrics is not None:
+        attachment["alignment_metrics"] = AlignmentMetrics.coerce(alignment_metrics).to_dict()
+    if coupled_trajectory is not None:
+        attachment["coupled_trajectory"] = CoupledTrajectoryRecord.coerce(
+            coupled_trajectory
+        ).to_dict()
     if neural_abstraction_certificate is not None:
         import neural_certificate as _neural_certificate
 
@@ -3024,21 +2998,185 @@ def sign_evidence_envelope(
                 f"Invalid neural_abstraction_certificate: {exc}",
                 reason=exc.reason,
             ) from exc
-        envelope_digest = compute_certified_envelope_digest(
-            bundle, neural_abstraction_certificate
+        attachment["neural_abstraction_certificate"] = dict(neural_abstraction_certificate)
+    return attachment
+
+
+def compute_extensions_digest(extensions: Mapping[str, Any]) -> str:
+    """Calcula o digest BLAKE3 canônico de um anexo ``rsi_extensions.v1``."""
+    if not isinstance(extensions, Mapping):
+        raise SchemaValidationError(
+            "Anexo de extensões deve ser um objeto JSON",
+            reason="invalid_extensions_attachment",
         )
-        signature = priv_key.sign(bytes.fromhex(envelope_digest))
-        return {
-            "attestation": {
-                "public_key_hex": pub_bytes.hex(),
-                "scheme": "ed25519",
-                "signature_hex": signature.hex(),
-            },
-            "bundle": dict(bundle),
-            "envelope_digest": envelope_digest,
-            "neural_abstraction_certificate": dict(neural_abstraction_certificate),
-            "schema_version": ENVELOPE_CERTIFIED_SCHEMA_VERSION,
-        }
+    return blake3_hex(canonical_json_bytes(extensions))
+
+
+def extract_ext_digest_tag(nostr_event: Mapping[str, Any]) -> str | None:
+    """Extrai o digest hexadecimal da tag ``["ext_digest", "<blake3_hex>"]`` em ``nostr_event.tags``."""
+    if not isinstance(nostr_event, Mapping):
+        raise SchemaValidationError("nostr_event deve ser um objeto JSON")
+    tags = nostr_event.get("tags")
+    if not isinstance(tags, list):
+        return None
+    matches = [
+        tag
+        for tag in tags
+        if isinstance(tag, list) and len(tag) >= 1 and tag[0] == EXTENSIONS_TAG_NAME
+    ]
+    if not matches:
+        return None
+    if len(matches) > 1:
+        raise SchemaValidationError(
+            "Tags ext_digest duplicadas em nostr_event.tags",
+            reason="duplicate_ext_digest_tag",
+        )
+    tag = matches[0]
+    if len(tag) != 2 or not isinstance(tag[1], str) or not _is_hex_digest(tag[1]):
+        raise SchemaValidationError(
+            f"Tag ext_digest malformada em nostr_event.tags: {tag!r}",
+            reason="invalid_ext_digest_tag",
+        )
+    return tag[1]
+
+
+def validate_extensions_attachment(
+    extensions: Mapping[str, Any],
+    *,
+    bundle: Mapping[str, Any] | None = None,
+    expected_digest: str | None = None,
+    require_neural_certificate: bool = False,
+    require_lean_kernel: bool = False,
+) -> str:
+    """Valida um anexo ``rsi_extensions.v1`` e confere seu digest BLAKE3 contra ``ext_digest``.
+
+    Retorna o digest BLAKE3 hexadecimal do anexo validado.
+    """
+    if not isinstance(extensions, Mapping):
+        raise SchemaValidationError(
+            "Anexo de extensões deve ser um objeto JSON",
+            reason="invalid_extensions_attachment",
+        )
+    unknown_keys = set(extensions.keys()) - EXTENSIONS_ALLOWED_KEYS
+    if unknown_keys:
+        raise SchemaValidationError(
+            f"Chaves desconhecidas no anexo rsi_extensions.v1: {sorted(unknown_keys)}",
+            reason="unknown_extensions_keys",
+        )
+    if extensions.get("schema_version") != EXTENSIONS_SCHEMA_VERSION:
+        raise SchemaValidationError(
+            f"schema_version de anexo não suportado: {extensions.get('schema_version')!r}",
+            reason="unsupported_extensions_schema_version",
+        )
+    if "alignment_metrics" in extensions:
+        AlignmentMetrics.from_mapping(extensions["alignment_metrics"])
+    if "coupled_trajectory" in extensions:
+        CoupledTrajectoryRecord.from_mapping(extensions["coupled_trajectory"])
+    if "neural_abstraction_certificate" in extensions:
+        cert = extensions["neural_abstraction_certificate"]
+        if not isinstance(cert, Mapping):
+            raise SchemaValidationError(
+                "neural_abstraction_certificate deve ser um objeto JSON",
+                reason="invalid_neural_abstraction_certificate",
+            )
+        import neural_certificate as _neural_certificate
+
+        try:
+            _neural_certificate.verify_neural_certificate(
+                cert,
+                require_lean_kernel=require_lean_kernel,
+            )
+        except _neural_certificate.NeuralCertificateError as exc:
+            raise SchemaValidationError(
+                f"neural_abstraction_certificate falhou na verificação: {exc}",
+                reason=exc.reason,
+            ) from exc
+    elif require_neural_certificate:
+        raise SchemaValidationError(
+            "Anexo rsi_extensions.v1 não contém neural_abstraction_certificate obrigatório",
+            reason="missing_neural_abstraction_certificate",
+        )
+
+    computed_digest = compute_extensions_digest(extensions)
+    target_digest = expected_digest
+    if bundle is not None:
+        nostr_event = bundle.get("nostr_event")
+        tag_digest = (
+            extract_ext_digest_tag(nostr_event) if isinstance(nostr_event, Mapping) else None
+        )
+        if tag_digest is None:
+            raise SchemaValidationError(
+                "Bundle não contém tag ext_digest em nostr_event.tags",
+                reason="missing_ext_digest_tag",
+            )
+        if target_digest is not None and target_digest != tag_digest:
+            raise SchemaValidationError(
+                "expected_digest diverge da tag ext_digest em nostr_event.tags",
+                reason="ext_digest_mismatch",
+            )
+        target_digest = tag_digest
+
+    if target_digest is not None and computed_digest != target_digest:
+        raise SchemaValidationError(
+            f"Digest do anexo rsi_extensions.v1 divergente de ext_digest: "
+            f"esperado {target_digest}, obtido {computed_digest}",
+            reason="ext_digest_mismatch",
+        )
+    return computed_digest
+
+
+def default_extensions_path(artifact_path: str | Path) -> Path:
+    """Deriva o caminho padrão do anexo ``rsi_extensions.v1`` adjacente a um bundle/envelope."""
+    p = Path(artifact_path)
+    if p.suffix == ".json":
+        return p.with_name(f"{p.stem}.extensions.json")
+    return p.with_name(f"{p.name}.extensions.json")
+
+
+def write_extensions_attachment(path: str | Path, extensions: Mapping[str, Any]) -> Path:
+    """Valida e grava um anexo canônico ``rsi_extensions.v1`` em disco."""
+    validate_extensions_attachment(extensions)
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(canonical_json_bytes(extensions) + b"\n")
+    return out_path
+
+
+def load_and_validate_extensions_file(
+    path: str | Path,
+    *,
+    bundle: Mapping[str, Any] | None = None,
+    expected_digest: str | None = None,
+    require_neural_certificate: bool = False,
+    require_lean_kernel: bool = False,
+) -> dict[str, Any]:
+    """Carrega e valida um arquivo anexo ``rsi_extensions.v1`` contra ``ext_digest``."""
+    raw_text = Path(path).read_text(encoding="utf-8")
+    data = json.loads(raw_text)
+    validate_extensions_attachment(
+        data,
+        bundle=bundle,
+        expected_digest=expected_digest,
+        require_neural_certificate=require_neural_certificate,
+        require_lean_kernel=require_lean_kernel,
+    )
+    return data
+
+
+def sign_evidence_envelope(
+    bundle: Mapping[str, Any],
+    private_key_seed: bytes | str,
+    *,
+    trusted_pubkeys: Collection[str] | None = None,
+) -> dict[str, Any]:
+    """Validate an RSI evidence bundle and seal it in an Ed25519 ``SignedRsiEvidenceEnvelope`` v2."""
+    effective_pubkeys = (
+        trusted_pubkeys if trusted_pubkeys is not None else _producer_self_pubkeys(bundle)
+    )
+    validate_evidence_bundle(bundle, trusted_pubkeys=effective_pubkeys)
+    seed_bytes = _parse_hex_bytes(private_key_seed, 32, "ed25519_private_key_seed")
+    priv_key = Ed25519PrivateKey.from_private_bytes(seed_bytes)
+    pub_bytes = priv_key.public_key().public_bytes_raw()
 
     envelope_digest = compute_envelope_digest(bundle)
     signature = priv_key.sign(bytes.fromhex(envelope_digest))
@@ -3054,6 +3192,51 @@ def sign_evidence_envelope(
     }
 
 
+def verify_evidence_envelope_rust(
+    envelope: Mapping[str, Any],
+    *,
+    trusted_ed25519_pubkeys: Sequence[str | bytes],
+    trusted_nostr_pubkeys: Collection[str],
+    policy_ceiling: ConvergenceBounds | Mapping[str, Any] | None = None,
+    max_grad_norm_fp: int = DEFAULT_MAX_GRAD_NORM_FP,
+) -> str:
+    """Verifica um ``SignedRsiEvidenceEnvelope`` v2 via ponte PyO3 ``arkhe_ann_py`` (Rust)."""
+    if _arkhe_ann_py is None or not hasattr(_arkhe_ann_py, "verify_rsi_evidence_envelope_json"):
+        raise SchemaValidationError(
+            "Verificador Rust 'arkhe_ann_py.verify_rsi_evidence_envelope_json' indisponível",
+            reason="rust_verifier_unavailable",
+        )
+    ed_pubkeys_hex = [
+        k.hex() if isinstance(k, bytes) else str(k).strip() for k in trusted_ed25519_pubkeys
+    ]
+    nostr_pubkeys_list = sorted(str(k) for k in trusted_nostr_pubkeys)
+    bundle = envelope.get("bundle") if isinstance(envelope, Mapping) else {}
+    _, resolved_ceiling = resolve_policy_ceiling_for_bundle(
+        bundle if isinstance(bundle, Mapping) else {},
+        policy_ceiling=policy_ceiling,
+    )
+    rust_ceiling = _arkhe_ann_py.ConvergenceBounds(
+        resolved_ceiling.max_weight_norm_fp,
+        resolved_ceiling.max_loss_delta_fp,
+        resolved_ceiling.min_entropy_fp,
+        resolved_ceiling.max_entropy_fp,
+    )
+    try:
+        envelope_json = canonical_json_bytes(envelope).decode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise SchemaValidationError(f"Failed to serialize envelope JSON: {exc}") from exc
+    try:
+        return _arkhe_ann_py.verify_rsi_evidence_envelope_json(
+            envelope_json,
+            ed_pubkeys_hex,
+            nostr_pubkeys_list,
+            policy_ceiling=rust_ceiling,
+            max_grad_norm_fp=int(max_grad_norm_fp),
+        )
+    except Exception as exc:
+        raise _schema_error_from_rust(exc) from exc
+
+
 def verify_evidence_envelope(
     envelope: Mapping[str, Any],
     *,
@@ -3062,44 +3245,31 @@ def verify_evidence_envelope(
     policy_ceiling: ConvergenceBounds | Mapping[str, Any] | None = None,
     max_grad_norm_fp: int = DEFAULT_MAX_GRAD_NORM_FP,
     verify_with_rust: bool | None = None,
+    extensions: Mapping[str, Any] | None = None,
     require_neural_certificate: bool = False,
     require_lean_kernel: bool = False,
 ) -> str:
-    """Verify a ``SignedRsiEvidenceEnvelope`` (v2 or certified v3) against pinned Ed25519 trust roots.
+    """Verify a canonical v2 ``SignedRsiEvidenceEnvelope`` against pinned Ed25519 trust roots.
 
     Fails closed when ``trusted_ed25519_pubkeys`` is empty, the signer key is untrusted,
-    the Ed25519 signature is invalid, ``envelope_digest`` mismatches, an embedded
-    ``neural_abstraction_certificate`` fails verification, or the inner bundle fails
-    ``validate_evidence_bundle``. Returns the verified ``final_accumulator_hash``.
+    the Ed25519 signature is invalid, ``envelope_digest`` mismatches, the anchored
+    ``rsi_extensions.v1`` attachment fails digest or certificate verification, or the inner
+    bundle fails ``validate_evidence_bundle``. Returns the verified ``final_accumulator_hash``.
     """
     if not isinstance(envelope, Mapping):
         raise SchemaValidationError("Evidence envelope must be a JSON object")
 
     env_keys = tuple(sorted(envelope.keys()))
     schema_version = envelope.get("schema_version")
-    is_certified = schema_version == ENVELOPE_CERTIFIED_SCHEMA_VERSION
-
-    if is_certified:
-        if env_keys != ENVELOPE_CERTIFIED_KEYS_ORDERED:
-            raise SchemaValidationError(
-                f"Envelope keys mismatch: expected {ENVELOPE_CERTIFIED_KEYS_ORDERED}, "
-                f"got {env_keys}"
-            )
-    else:
-        if require_neural_certificate:
-            raise SchemaValidationError(
-                "Certified evidence envelope (v3 with neural_abstraction_certificate) required",
-                reason="missing_neural_abstraction_certificate",
-            )
-        if env_keys != ENVELOPE_KEYS_ORDERED:
-            raise SchemaValidationError(
-                f"Envelope keys mismatch: expected {ENVELOPE_KEYS_ORDERED}, "
-                f"got {env_keys}"
-            )
-        if schema_version != ENVELOPE_SCHEMA_VERSION:
-            raise SchemaValidationError(
-                f"Unsupported envelope schema_version: {schema_version!r}"
-            )
+    if env_keys != ENVELOPE_KEYS_ORDERED:
+        raise SchemaValidationError(
+            f"Envelope keys mismatch: expected {ENVELOPE_KEYS_ORDERED}, got {env_keys}"
+        )
+    if schema_version != ENVELOPE_SCHEMA_VERSION:
+        raise SchemaValidationError(
+            f"Unsupported envelope schema_version: {schema_version!r}",
+            reason="unsupported_envelope_schema_version",
+        )
     if not trusted_ed25519_pubkeys:
         raise SchemaValidationError(
             "Trusted Ed25519 public key list cannot be empty (fail closed)",
@@ -3120,20 +3290,14 @@ def verify_evidence_envelope(
     if not isinstance(bundle, Mapping):
         raise SchemaValidationError("Envelope bundle must be a JSON object")
     try:
-        if is_certified:
-            cert = envelope["neural_abstraction_certificate"]
-            if not isinstance(cert, Mapping):
-                raise SchemaValidationError("neural_abstraction_certificate must be a JSON object")
-            computed_digest = compute_certified_envelope_digest(bundle, cert)
-        else:
-            computed_digest = compute_envelope_digest(bundle)
+        computed_digest = compute_envelope_digest(bundle)
     except SchemaValidationError:
         raise
     except (KeyError, TypeError, ValueError) as exc:
         raise SchemaValidationError(f"Malformed bundle inside envelope: {exc}") from exc
     if declared_digest != computed_digest:
         raise SchemaValidationError(
-            "Envelope digest mismatch (bundle or certificate was altered)",
+            "Envelope digest mismatch (bundle was altered)",
             reason="envelope_digest_mismatch",
         )
 
@@ -3171,27 +3335,51 @@ def verify_evidence_envelope(
             reason="invalid_ed25519_signature",
         ) from exc
 
-    if is_certified:
-        import neural_certificate as _neural_certificate
-
-        try:
-            _neural_certificate.verify_neural_certificate(
-                envelope["neural_abstraction_certificate"],
-                require_lean_kernel=require_lean_kernel,
-            )
-        except _neural_certificate.NeuralCertificateError as exc:
-            raise SchemaValidationError(
-                f"Embedded neural_abstraction_certificate failed verification: {exc}",
-                reason=exc.reason,
-            ) from exc
-
-    return validate_evidence_bundle(
+    verified_hash = validate_evidence_bundle(
         bundle,
         trusted_pubkeys=trusted_nostr_pubkeys,
         policy_ceiling=policy_ceiling,
         max_grad_norm_fp=max_grad_norm_fp,
         verify_with_rust=verify_with_rust,
     )
+
+    if extensions is not None:
+        validate_extensions_attachment(
+            extensions,
+            bundle=bundle,
+            require_neural_certificate=require_neural_certificate,
+            require_lean_kernel=require_lean_kernel,
+        )
+    elif require_neural_certificate:
+        raise SchemaValidationError(
+            "Anexo rsi_extensions.v1 com neural_abstraction_certificate obrigatório ausente",
+            reason="missing_neural_abstraction_certificate",
+        )
+
+    use_rust_env = (
+        verify_with_rust
+        if verify_with_rust is not None
+        else (
+            _arkhe_ann_py is not None
+            and hasattr(_arkhe_ann_py, "verify_rsi_evidence_envelope_json")
+        )
+    )
+    if use_rust_env and trusted_nostr_pubkeys is not None:
+        rust_hash = verify_evidence_envelope_rust(
+            envelope,
+            trusted_ed25519_pubkeys=trusted_ed25519_pubkeys,
+            trusted_nostr_pubkeys=trusted_nostr_pubkeys,
+            policy_ceiling=policy_ceiling,
+            max_grad_norm_fp=max_grad_norm_fp,
+        )
+        if rust_hash != verified_hash:
+            raise SchemaValidationError(
+                f"Divergência entre verificador Python e Rust para envelope: "
+                f"{verified_hash} != {rust_hash}",
+                reason="rust_python_envelope_mismatch",
+            )
+
+    return verified_hash
 
 
 def verify_evaluation_receipt(
@@ -3286,10 +3474,7 @@ def write_signed_envelope(
     trusted_nostr_pubkeys: Collection[str] | None = None,
 ) -> Path:
     """Validate envelope structure and write canonical JSON to disk."""
-    if not isinstance(envelope, Mapping) or tuple(sorted(envelope.keys())) not in (
-        ENVELOPE_KEYS_ORDERED,
-        ENVELOPE_CERTIFIED_KEYS_ORDERED,
-    ):
+    if not isinstance(envelope, Mapping) or tuple(sorted(envelope.keys())) != ENVELOPE_KEYS_ORDERED:
         raise SchemaValidationError("Invalid signed evidence envelope structure")
     attestation = envelope.get("attestation")
     if not isinstance(attestation, Mapping) or "public_key_hex" not in attestation:
@@ -3315,14 +3500,28 @@ def load_and_verify_envelope_file(
     *,
     trusted_ed25519_pubkeys: Sequence[str | bytes],
     trusted_nostr_pubkeys: Collection[str] | None = None,
+    extensions_path: str | Path | None = None,
+    require_neural_certificate: bool = False,
+    require_lean_kernel: bool = False,
 ) -> dict[str, Any]:
     """Load and verify a ``SignedRsiEvidenceEnvelope`` JSON file against pinned trust roots."""
-    raw_text = Path(path).read_text(encoding="utf-8")
+    env_path = Path(path)
+    raw_text = env_path.read_text(encoding="utf-8")
     data = json.loads(raw_text)
+    extensions: dict[str, Any] | None = None
+    if extensions_path is not None:
+        extensions = json.loads(Path(extensions_path).read_text(encoding="utf-8"))
+    else:
+        default_ext = default_extensions_path(env_path)
+        if default_ext.is_file():
+            extensions = json.loads(default_ext.read_text(encoding="utf-8"))
     verify_evidence_envelope(
         data,
         trusted_ed25519_pubkeys=trusted_ed25519_pubkeys,
         trusted_nostr_pubkeys=trusted_nostr_pubkeys,
+        extensions=extensions,
+        require_neural_certificate=require_neural_certificate,
+        require_lean_kernel=require_lean_kernel,
     )
     return data
 
