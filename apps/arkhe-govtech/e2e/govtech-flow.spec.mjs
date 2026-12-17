@@ -4,6 +4,56 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadFixture, loginAs, privateKeyPath } from './helpers.mjs';
 
+function parseRgb(color) {
+  const match = String(color).match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+  if (!match) throw new Error(`Unsupported color format: ${color}`);
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function relativeLuminance([r, g, b]) {
+  const channel = (v) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b);
+}
+
+function contrastRatio(c1, c2) {
+  const l1 = relativeLuminance(parseRgb(c1));
+  const l2 = relativeLuminance(parseRgb(c2));
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+async function expectNoSkippedHeadings(page, contextLabel) {
+  const levels = await page.evaluate(() =>
+    Array.from(document.querySelectorAll('main h1, main h2, main h3, main h4, main h5, main h6'))
+      .filter((el) => el.getBoundingClientRect().width > 0 || el.getBoundingClientRect().height > 0)
+      .map((el) => Number(el.tagName[1])),
+  );
+  expect(levels.length, `${contextLabel}: expected at least one heading`).toBeGreaterThan(0);
+  for (let i = 1; i < levels.length; i += 1) {
+    expect(
+      levels[i],
+      `${contextLabel}: skipped heading level from h${levels[i - 1]} to h${levels[i]} (${levels.join(',')})`,
+    ).toBeLessThanOrEqual(levels[i - 1] + 1);
+  }
+}
+
+async function expectBorderContrastAtLeast(locator, minRatio, label) {
+  const { borderColor, backgroundColor } = await locator.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    return {
+      borderColor: cs.borderTopColor,
+      backgroundColor: cs.backgroundColor,
+    };
+  });
+  const ratio = contrastRatio(borderColor, backgroundColor);
+  expect(
+    ratio,
+    `${label}: border ${borderColor} on ${backgroundColor} measured ${ratio.toFixed(2)}:1 (expected >= ${minRatio}:1)`,
+  ).toBeGreaterThanOrEqual(minRatio);
+}
+
 test.describe('Arkhe GovTech approval and simulator flow', () => {
   test('creates proposal, submits, signs review in browser with Web Crypto Ed25519, and executes in simulator', async ({ page, browserName }) => {
     const pageErrors = [];
@@ -22,6 +72,7 @@ test.describe('Arkhe GovTech approval and simulator flow', () => {
     }
 
     await page.getByRole('button', { name: /Novo processo/i }).first().click();
+    await expectNoSkippedHeadings(page, 'GovNewCase');
     await page.locator('input[name="title"]').fill(title);
     await page.locator('input[name="reference"]').fill(uniqueRef);
     await page.locator('textarea[name="body"]').fill(
@@ -36,19 +87,52 @@ test.describe('Arkhe GovTech approval and simulator flow', () => {
     await page.getByRole('button', { name: /Enviar para revisão/i }).click();
     await expect(page.locator('.gov-message')).toContainText(/Enviado para revisão/i);
 
-    // 2. Reviewer logs in, opens the proposal, and signs approval using Web Crypto Ed25519
+    // WCAG 2.2 SC 2.5.8: alert/status dismiss button must be at least 24x24 CSS px
+    const dismissBox = await page.locator('.gov-message button').first().boundingBox();
+    expect(dismissBox, 'Dismiss button bounding box').toBeTruthy();
+    expect(dismissBox.width, 'Dismiss button width >= 24px').toBeGreaterThanOrEqual(24);
+    expect(dismissBox.height, 'Dismiss button height >= 24px').toBeGreaterThanOrEqual(24);
+
+    // 2. Reviewer logs in, checks filter contrast + empty state headings, opens proposal, and signs approval
     await loginAs(page, 'reviewer');
     await expect(page.locator('.gov-app')).toBeVisible();
     await page.getByRole('button', { name: 'Processos', exact: true }).click();
+
+    // WCAG 2.2 SC 1.4.11: filter input wrapper and selects must meet 3:1 border contrast
+    await expectBorderContrastAtLeast(page.locator('.gov-filters > label').first(), 3.0, '.gov-filters > label');
+    await expectBorderContrastAtLeast(page.locator('.gov-filters select').nth(0), 3.0, '.gov-filters select[0]');
+    await expectBorderContrastAtLeast(page.locator('.gov-filters select').nth(1), 3.0, '.gov-filters select[1]');
+
+    // WCAG 2.2 SC 1.3.1: empty cases state must not skip h2
+    await page.locator('input[aria-label="Buscar processos"]').fill('__sem_resultado_a11y__');
+    await expect(page.locator('.gov-empty')).toBeVisible();
+    await expectNoSkippedHeadings(page, 'Empty cases view');
+    await page.getByRole('button', { name: /Limpar/i }).click();
+
     await page.getByRole('button', { name: title }).first().click();
     await expect(page.locator('.gov-detail-title')).toContainText(title);
 
-    await page.getByRole('button', { name: /Revisar e assinar/i }).click();
+    // WCAG 2.2 SC 2.4.3: modal dialog must use unique title id and restore focus on close
+    const reviewTrigger = page.getByRole('button', { name: /Revisar e assinar/i });
+    await reviewTrigger.click();
     const dialog = page.locator('dialog.gov-modal');
+    await expect(dialog).toBeVisible();
+    const reviewLabelId = await dialog.getAttribute('aria-labelledby');
+    expect(reviewLabelId, 'GovReview aria-labelledby').toBeTruthy();
+    expect(reviewLabelId).not.toBe('gov-review-title');
+    expect(reviewLabelId).not.toBe('gov-dialog-title');
+    await expect(dialog.locator(`h2[id="${reviewLabelId}"]`)).toContainText(/Revisar e autorizar/i);
+    await dialog.getByRole('button', { name: /Cancelar/i }).click();
+    await expect(dialog).toBeHidden();
+    await expect(reviewTrigger).toBeFocused();
+
+    await reviewTrigger.click();
     await expect(dialog).toBeVisible();
     await dialog.locator('input[type="file"]').setInputFiles(privateKeyPath('reviewer'));
     await dialog.getByRole('button', { name: /Assinar aprovação/i }).click();
     await expect(page.locator('.gov-message')).toContainText(/Revisão assinada/i);
+    const activeAfterReview = await page.evaluate(() => document.activeElement?.tagName || '');
+    expect(activeAfterReview, 'Focus after review submission must not fall back to BODY').not.toBe('BODY');
 
     // 3. Owner logs in, opens the proposal, and executes in simulator
     await loginAs(page, 'owner');
@@ -57,17 +141,51 @@ test.describe('Arkhe GovTech approval and simulator flow', () => {
     await page.getByRole('button', { name: title }).first().click();
     await expect(page.locator('.gov-detail-title')).toContainText(title);
 
-    await page.getByRole('button', { name: /Executar no simulador/i }).click();
+    const execTrigger = page.getByRole('button', { name: /Executar no simulador/i });
+    await execTrigger.click();
     const confirmDialog = page.locator('dialog.gov-modal');
+    await expect(confirmDialog).toBeVisible();
+    const confirmLabelId = await confirmDialog.getAttribute('aria-labelledby');
+    expect(confirmLabelId, 'GovConfirm aria-labelledby').toBeTruthy();
+    expect(confirmLabelId).not.toBe('gov-dialog-title');
+    await expect(confirmDialog.locator(`h2[id="${confirmLabelId}"]`)).toContainText(/Confirmar execução local/i);
+    await confirmDialog.getByRole('button', { name: /Voltar/i }).click();
+    await expect(confirmDialog).toBeHidden();
+    await expect(execTrigger).toBeFocused();
+
+    await execTrigger.click();
     await expect(confirmDialog).toBeVisible();
     await confirmDialog.getByRole('button', { name: /Confirmar/i }).click();
 
     await expect(page.locator('.gov-proof', { hasText: /Recibo do simulador persistido/i })).toBeVisible();
+    const activeAfterConfirm = await page.evaluate(() => document.activeElement?.tagName || '');
+    expect(activeAfterConfirm, 'Focus after simulator confirmation must not fall back to BODY').not.toBe('BODY');
 
     // Verify Evidence tab shows chain integrity and local journal entry
     await page.getByRole('button', { name: 'Evidências', exact: true }).click();
     await expect(page.locator('.gov-app')).toContainText(/Cadeia íntegra/i);
     await expect(page.locator('.gov-journal').first()).toBeVisible();
+
+    // WCAG 2.2 SC 4.1.2: pilot progress bar must expose progressbar role and value semantics
+    await page.getByRole('button', { name: 'Plano do piloto', exact: true }).click();
+    const progressBar = page.locator('.gov-progress[role="progressbar"]');
+    await expect(progressBar).toBeVisible();
+    await expect(progressBar).toHaveAttribute('aria-valuemin', '0');
+    await expect(progressBar).toHaveAttribute('aria-valuemax', '5');
+    await expect(progressBar).toHaveAttribute('aria-valuenow', /^[0-5]$/);
+    await expect(progressBar).toHaveAttribute('aria-label', /de 5 controles documentados/i);
+
+    if (process.env.ARKHE_E2E_SCREENSHOTS && browserName === 'chromium') {
+      await page.screenshot({ path: '/tmp/e2e-govtech-pilot.png', fullPage: true });
+    }
+
+    // WCAG 2.2 SC 1.4.11: upload zone border must meet 3:1 contrast
+    await page.getByRole('button', { name: 'Verificar pacote', exact: true }).click();
+    await expectBorderContrastAtLeast(page.locator('.gov-upload'), 3.0, '.gov-upload');
+
+    if (process.env.ARKHE_E2E_SCREENSHOTS && browserName === 'chromium') {
+      await page.screenshot({ path: '/tmp/e2e-govtech-verify.png', fullPage: true });
+    }
 
     expect(pageErrors, `Uncaught page errors: ${pageErrors.join('; ')}`).toEqual([]);
   });
