@@ -577,32 +577,20 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
         self,
     ) -> None:
         registry = guard.load_registry(self.registry_path)
-        # Outside contracts/agi-n1 inside arkhe-chain.
+        # Outside contracts/agievm inside arkhe-chain (e.g. legacy contracts/agi-n1).
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            wrong_dir = root / "contracts/agievm/src"
+            wrong_dir = root / "contracts/agi-n1"
             wrong_dir.mkdir(parents=True)
-            (wrong_dir / "AgiN1ActionGate.sol").write_text(
-                "pragma solidity 0.8.28;\ncontract AgiN1ActionGate {}\n",
-                encoding="utf-8",
-            )
-            (wrong_dir / "AgiN1SafetyPlane.sol").write_text(
-                "pragma solidity 0.8.28;\ncontract AgiN1SafetyPlane {}\n",
+            (wrong_dir / "AgiN1GateFacade.sol").write_text(
+                "pragma solidity 0.8.28;\ncontract AgiN1GateFacade {}\n",
                 encoding="utf-8",
             )
             errors = guard.validate_solidity_boundaries(root, "rafael-arkhe/arkhe-chain", registry)
             self.assertTrue(
                 any(
-                    "AgiN1ActionGate" in e
-                    and "rafael-arkhe/arkhe-chain:contracts/agi-n1/AgiN1ActionGate.sol" in e
-                    for e in errors
-                ),
-                errors,
-            )
-            self.assertTrue(
-                any(
-                    "AgiN1SafetyPlane" in e
-                    and "rafael-arkhe/arkhe-chain:contracts/agi-n1/AgiN1SafetyPlane.sol" in e
+                    "AgiN1GateFacade" in e
+                    and "rafael-arkhe/arkhe-chain:contracts/agievm/src/AgiN1GateFacade.sol" in e
                     for e in errors
                 ),
                 errors,
@@ -619,27 +607,15 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 root = Path(tmp)
                 sol_dir = root / "adapters/local"
                 sol_dir.mkdir(parents=True)
-                (sol_dir / "AgiN1ActionGate.sol").write_text(
-                    "pragma solidity 0.8.28;\ncontract AgiN1ActionGate {}\n",
-                    encoding="utf-8",
-                )
-                (sol_dir / "AgiN1SafetyPlane.sol").write_text(
-                    "pragma solidity 0.8.28;\ncontract AgiN1SafetyPlane {}\n",
+                (sol_dir / "AgiN1GateFacade.sol").write_text(
+                    "pragma solidity 0.8.28;\ncontract AgiN1GateFacade {}\n",
                     encoding="utf-8",
                 )
                 errors = guard.validate_solidity_boundaries(root, repo_name, registry)
                 self.assertTrue(
                     any(
-                        "AgiN1ActionGate" in e
-                        and "rafael-arkhe/arkhe-chain:contracts/agi-n1/AgiN1ActionGate.sol" in e
-                        for e in errors
-                    ),
-                    (repo_name, errors),
-                )
-                self.assertTrue(
-                    any(
-                        "AgiN1SafetyPlane" in e
-                        and "rafael-arkhe/arkhe-chain:contracts/agi-n1/AgiN1SafetyPlane.sol" in e
+                        "AgiN1GateFacade" in e
+                        and "rafael-arkhe/arkhe-chain:contracts/agievm/src/AgiN1GateFacade.sol" in e
                         for e in errors
                     ),
                     (repo_name, errors),

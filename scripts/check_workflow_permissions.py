@@ -16,7 +16,343 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import yaml
+try:
+    import yaml
+except ModuleNotFoundError:  # pragma: no cover - exercised in stdlib-only environments
+    yaml = None  # type: ignore[assignment]
+
+
+class _StdlibYamlError(ValueError):
+    """Raised when the stdlib YAML fallback encounters malformed syntax."""
+
+
+def _strip_yaml_comment(text: str) -> str:
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "'" and not in_double:
+            if in_single and i + 1 < n and text[i + 1] == "'":
+                i += 2
+                continue
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            if in_double and ch == "\\":
+                i += 2
+                continue
+            in_double = not in_double
+        elif ch == "\\" and in_double:
+            i += 2
+            continue
+        elif ch == "#" and not in_single and not in_double:
+            if i == 0 or text[i - 1].isspace():
+                return text[:i].rstrip()
+        i += 1
+    if in_single or in_double:
+        raise _StdlibYamlError(f"unterminated quoted string: {text!r}")
+    return text.rstrip()
+
+
+def _split_flow_items(inner: str) -> list[str]:
+    items: list[str] = []
+    buf: list[str] = []
+    depth_sq = 0
+    depth_cu = 0
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == "'" and not in_double:
+            if in_single and i + 1 < n and inner[i + 1] == "'":
+                buf.append("''")
+                i += 2
+                continue
+            in_single = not in_single
+            buf.append(ch)
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+        elif ch == "\\" and in_double and i + 1 < n:
+            buf.append(ch)
+            buf.append(inner[i + 1])
+            i += 2
+            continue
+        elif not in_single and not in_double:
+            if ch == "[":
+                depth_sq += 1
+                buf.append(ch)
+            elif ch == "]":
+                depth_sq -= 1
+                if depth_sq < 0:
+                    raise _StdlibYamlError("unexpected ']' in flow collection")
+                buf.append(ch)
+            elif ch == "{":
+                depth_cu += 1
+                buf.append(ch)
+            elif ch == "}":
+                depth_cu -= 1
+                if depth_cu < 0:
+                    raise _StdlibYamlError("unexpected '}' in flow collection")
+                buf.append(ch)
+            elif ch == "," and depth_sq == 0 and depth_cu == 0:
+                items.append("".join(buf).strip())
+                buf = []
+            else:
+                buf.append(ch)
+        else:
+            buf.append(ch)
+        i += 1
+    if in_single or in_double or depth_sq != 0 or depth_cu != 0:
+        raise _StdlibYamlError(f"unterminated flow collection: {inner!r}")
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _find_mapping_colon(text: str) -> int:
+    in_single = False
+    in_double = False
+    depth_sq = 0
+    depth_cu = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "'" and not in_double:
+            if in_single and i + 1 < n and text[i + 1] == "'":
+                i += 2
+                continue
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "\\" and in_double:
+            i += 2
+            continue
+        elif not in_single and not in_double:
+            if ch == "[":
+                depth_sq += 1
+            elif ch == "]":
+                depth_sq -= 1
+            elif ch == "{":
+                depth_cu += 1
+            elif ch == "}":
+                depth_cu -= 1
+            elif ch == ":" and depth_sq == 0 and depth_cu == 0:
+                if i + 1 == n or text[i + 1].isspace():
+                    return i
+        i += 1
+    return -1
+
+
+def _parse_scalar(raw: str) -> Any:
+    val = raw.strip()
+    if not val:
+        return None
+    if val.startswith("["):
+        if not val.endswith("]"):
+            raise _StdlibYamlError(f"unclosed flow sequence: {val!r}")
+        inner = val[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_scalar(item) for item in _split_flow_items(inner)]
+    if val.startswith("{"):
+        if not val.endswith("}"):
+            raise _StdlibYamlError(f"unclosed flow mapping: {val!r}")
+        inner = val[1:-1].strip()
+        if not inner:
+            return {}
+        result: dict[str, Any] = {}
+        for item in _split_flow_items(inner):
+            colon = _find_mapping_colon(item)
+            if colon < 0:
+                raise _StdlibYamlError(f"invalid flow mapping entry: {item!r}")
+            k = str(_parse_scalar(item[:colon]))
+            v = _parse_scalar(item[colon + 1 :])
+            result[k] = v
+        return result
+    if val.startswith("'") and val.endswith("'") and len(val) >= 2:
+        return val[1:-1].replace("''", "'")
+    if val.startswith('"') and val.endswith('"') and len(val) >= 2:
+        return bytes(val[1:-1], "utf-8").decode("unicode_escape")
+    if val.startswith("'") or val.startswith('"'):
+        raise _StdlibYamlError(f"unterminated quoted scalar: {val!r}")
+    lower = val.lower()
+    if lower in ("null", "~"):
+        return None
+    if lower == "true":
+        return True
+    if lower == "false":
+        return False
+    return val
+
+
+def _parse_yaml_stdlib(raw_text: str) -> Any:
+    """Minimal fail-closed YAML subset parser for GitHub Actions workflow files."""
+    lines = raw_text.splitlines()
+    n = len(lines)
+
+    def _next_meaningful(idx: int) -> int:
+        while idx < n:
+            stripped = lines[idx].strip()
+            if not stripped or stripped.startswith("#") or stripped in ("---", "..."):
+                idx += 1
+                continue
+            return idx
+        return n
+
+    def _indent_of(line: str) -> int:
+        if "\t" in line[: len(line) - len(line.lstrip(" \t"))]:
+            raise _StdlibYamlError("tabs are not allowed for YAML indentation")
+        return len(line) - len(line.lstrip(" "))
+
+    def _parse_block_scalar(idx: int, parent_indent: int, style: str) -> tuple[str, int]:
+        folded = style.startswith(">")
+        chomp = style[1:] if len(style) > 1 else ""
+        content_lines: list[str] = []
+        block_indent: int | None = None
+        while idx < n:
+            line = lines[idx]
+            if not line.strip():
+                content_lines.append("")
+                idx += 1
+                continue
+            ind = _indent_of(line)
+            if ind <= parent_indent:
+                break
+            if block_indent is None:
+                block_indent = ind
+            content_lines.append(line[min(ind, block_indent) :])
+            idx += 1
+        while content_lines and content_lines[-1] == "" and chomp == "-":
+            content_lines.pop()
+        if folded:
+            text = " ".join(s.strip() for s in content_lines if s.strip())
+        else:
+            text = "\n".join(content_lines)
+        if chomp != "-" and text and not text.endswith("\n"):
+            text += "\n"
+        return text, idx
+
+    def _parse_node(idx: int, min_indent: int) -> tuple[Any, int]:
+        idx = _next_meaningful(idx)
+        if idx >= n:
+            return None, idx
+        ind = _indent_of(lines[idx])
+        if ind < min_indent:
+            return None, idx
+        stripped = lines[idx].lstrip(" ")
+        if stripped == "-" or stripped.startswith("- "):
+            return _parse_sequence(idx, ind)
+        return _parse_mapping(idx, ind)
+
+    def _parse_sequence(idx: int, seq_indent: int) -> tuple[list[Any], int]:
+        items: list[Any] = []
+        while True:
+            idx = _next_meaningful(idx)
+            if idx >= n:
+                break
+            ind = _indent_of(lines[idx])
+            if ind < seq_indent:
+                break
+            if ind > seq_indent:
+                raise _StdlibYamlError(f"unexpected indentation in sequence at line {idx + 1}")
+            stripped = lines[idx].lstrip(" ")
+            if not (stripped == "-" or stripped.startswith("- ")):
+                break
+            rest = stripped[1:].lstrip(" ")
+            rest = _strip_yaml_comment(rest)
+            if not rest:
+                val, idx = _parse_node(idx + 1, seq_indent + 1)
+                items.append(val)
+                continue
+            colon = _find_mapping_colon(rest)
+            if colon >= 0 and not rest.startswith(("[", "{", "'", '"')):
+                # Inline mapping item inside sequence (e.g. `- uses: ...` / `- run: |`)
+                item_indent = ind + 2
+                key = str(_parse_scalar(rest[:colon]))
+                val_part = rest[colon + 1 :].strip()
+                item_map: dict[str, Any] = {}
+                if val_part in ("|", "|-", "|+", ">", ">-", ">+"):
+                    val, idx = _parse_block_scalar(idx + 1, ind, val_part)
+                    item_map[key] = val
+                elif not val_part:
+                    val, idx = _parse_node(idx + 1, item_indent)
+                    item_map[key] = val
+                else:
+                    item_map[key] = _parse_scalar(val_part)
+                    idx += 1
+                # Collect any sibling keys aligned with item_indent
+                nxt = _next_meaningful(idx)
+                if nxt < n and _indent_of(lines[nxt]) >= item_indent:
+                    extra, idx = _parse_mapping(nxt, _indent_of(lines[nxt]))
+                    if isinstance(extra, dict):
+                        item_map.update(extra)
+                items.append(item_map)
+            else:
+                if rest in ("|", "|-", "|+", ">", ">-", ">+"):
+                    val, idx = _parse_block_scalar(idx + 1, ind, rest)
+                    items.append(val)
+                else:
+                    items.append(_parse_scalar(rest))
+                    idx += 1
+        return items, idx
+
+    def _parse_mapping(idx: int, map_indent: int) -> tuple[dict[str, Any], int]:
+        mapping: dict[str, Any] = {}
+        while True:
+            idx = _next_meaningful(idx)
+            if idx >= n:
+                break
+            ind = _indent_of(lines[idx])
+            if ind < map_indent:
+                break
+            if ind > map_indent:
+                raise _StdlibYamlError(f"unexpected indentation in mapping at line {idx + 1}")
+            content = _strip_yaml_comment(lines[idx].lstrip(" "))
+            if not content:
+                idx += 1
+                continue
+            colon = _find_mapping_colon(content)
+            if colon < 0:
+                raise _StdlibYamlError(f"expected mapping key:value at line {idx + 1}: {content!r}")
+            raw_key = content[:colon].strip()
+            key_val = _parse_scalar(raw_key)
+            key = str(key_val) if not isinstance(key_val, bool) else raw_key.strip("'\"")
+            val_part = content[colon + 1 :].strip()
+            if val_part in ("|", "|-", "|+", ">", ">-", ">+"):
+                val, idx = _parse_block_scalar(idx + 1, map_indent, val_part)
+                mapping[key] = val
+            elif not val_part:
+                nxt = _next_meaningful(idx + 1)
+                if nxt < n and _indent_of(lines[nxt]) > map_indent:
+                    val, idx = _parse_node(nxt, map_indent + 1)
+                elif nxt < n and _indent_of(lines[nxt]) == map_indent and lines[nxt].lstrip(" ").startswith("-"):
+                    val, idx = _parse_sequence(nxt, map_indent)
+                else:
+                    val = None
+                    idx += 1
+                mapping[key] = val
+            else:
+                mapping[key] = _parse_scalar(val_part)
+                idx += 1
+        return mapping, idx
+
+    first = _next_meaningful(0)
+    if first >= n:
+        return None
+    doc, _ = _parse_node(first, _indent_of(lines[first]))
+    return doc
+
+
+def _load_yaml_document(raw_text: str) -> Any:
+    if yaml is not None:
+        return yaml.safe_load(raw_text)
+    return _parse_yaml_stdlib(raw_text)
 
 PR_TRIGGERS = ("pull_request", "pull_request_target")
 
@@ -296,9 +632,12 @@ def audit_workflow_file(path: Path, display_path: str | None = None) -> list[Vio
     except OSError as exc:
         return [Violation(label, "", f"Failed to read workflow file: {exc}")]
 
+    yaml_exc_types: tuple[type[BaseException], ...] = (
+        (_StdlibYamlError, yaml.YAMLError) if yaml is not None else (_StdlibYamlError,)
+    )
     try:
-        data = yaml.safe_load(raw_text)
-    except yaml.YAMLError as exc:
+        data = _load_yaml_document(raw_text)
+    except yaml_exc_types as exc:
         return [Violation(label, "", f"YAML parse error (fail-closed): {exc}")]
 
     if not isinstance(data, dict):
