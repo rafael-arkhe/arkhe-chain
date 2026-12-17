@@ -45,23 +45,29 @@ append_flag "--remap-path-prefix=${CARGO_HOME_DIR}=/cargo-home"
 append_flag "--remap-path-prefix=${RUSTC_SYSROOT}=/rustc-sysroot"
 
 LOCK_FLAG=()
-if [[ -f "$GUEST_DIR/Cargo.lock" ]]; then
+if [[ -f "$GUEST_DIR/Cargo.lock" || -f "$REPO_ROOT/Cargo.lock" ]]; then
   LOCK_FLAG=(--locked)
 fi
 
 mkdir -p "$(dirname "$OUT_ELF")"
 
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+
 CARGO_INCREMENTAL=0 \
+CARGO_PROFILE_RELEASE_LTO=true \
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
 SOURCE_DATE_EPOCH=1704067200 \
 RISC0_FEATURE_bigint2="" \
 CARGO_ENCODED_RUSTFLAGS="$ENCODED_RUSTFLAGS" \
 cargo "+${TOOLCHAIN}" build \
   --manifest-path "$GUEST_DIR/Cargo.toml" \
   --target riscv32im-risc0-zkvm-elf \
+  --target-dir "$TARGET_DIR" \
+  --features zkvm-guest \
   --release \
   "${LOCK_FLAG[@]}"
 
-BUILT_ELF="$GUEST_DIR/target/riscv32im-risc0-zkvm-elf/release/arkhe-spdx-zk-guest"
+BUILT_ELF="$TARGET_DIR/riscv32im-risc0-zkvm-elf/release/arkhe-spdx-zk-guest"
 cp "$BUILT_ELF" "$OUT_ELF"
 ELF_SHA256="$(sha256sum "$OUT_ELF" | awk '{print $1}')"
 ELF_BYTES="$(wc -c < "$OUT_ELF" | tr -d ' ')"

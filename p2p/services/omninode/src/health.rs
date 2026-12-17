@@ -118,13 +118,15 @@ impl OmniNodeHealthMonitor {
     }
 }
 
-/// Inicia o servidor HTTP administrativo em loopback servindo `/healthz` e `/readyz`.
+/// Inicia o servidor HTTP administrativo em loopback servindo `/healthz`, `/readyz` e `/metrics`.
 /// Rejeita endereços que não sejam loopback (`InvalidInput`).
 pub async fn spawn_loopback_health_server(
     bind_addr: SocketAddr,
     registry: Arc<HealthRegistry>,
 ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
-    arkhe_health::axum::spawn_loopback_server(bind_addr, registry).await
+    let app =
+        arkhe_observability::instrument_router(arkhe_health::axum::router(registry), "omninode");
+    arkhe_health::axum::spawn_loopback_router(bind_addr, app).await
 }
 
 #[cfg(test)]
