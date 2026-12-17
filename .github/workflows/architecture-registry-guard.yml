@@ -75,6 +75,7 @@ jobs:
             architecture-registry.toml
             scripts/check_architecture_registry.py
             formal/constitutional_invariants.json
+          sparse-checkout-cone-mode: false
           persist-credentials: false
 
       - name: Verificar paridade SHA-256 do registro e do validador canônico

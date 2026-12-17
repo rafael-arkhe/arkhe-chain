@@ -577,32 +577,20 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
         self,
     ) -> None:
         registry = guard.load_registry(self.registry_path)
-        # Outside contracts/agi-n1 inside arkhe-chain.
+        # Outside contracts/agievm inside arkhe-chain (e.g. legacy contracts/agi-n1).
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            wrong_dir = root / "contracts/agievm/src"
+            wrong_dir = root / "contracts/agi-n1"
             wrong_dir.mkdir(parents=True)
-            (wrong_dir / "AgiN1ActionGate.sol").write_text(
-                "pragma solidity 0.8.28;\ncontract AgiN1ActionGate {}\n",
-                encoding="utf-8",
-            )
-            (wrong_dir / "AgiN1SafetyPlane.sol").write_text(
-                "pragma solidity 0.8.28;\ncontract AgiN1SafetyPlane {}\n",
+            (wrong_dir / "AgiN1GateFacade.sol").write_text(
+                "pragma solidity 0.8.28;\ncontract AgiN1GateFacade {}\n",
                 encoding="utf-8",
             )
             errors = guard.validate_solidity_boundaries(root, "rafael-arkhe/arkhe-chain", registry)
             self.assertTrue(
                 any(
-                    "AgiN1ActionGate" in e
-                    and "rafael-arkhe/arkhe-chain:contracts/agi-n1/AgiN1ActionGate.sol" in e
-                    for e in errors
-                ),
-                errors,
-            )
-            self.assertTrue(
-                any(
-                    "AgiN1SafetyPlane" in e
-                    and "rafael-arkhe/arkhe-chain:contracts/agi-n1/AgiN1SafetyPlane.sol" in e
+                    "AgiN1GateFacade" in e
+                    and "rafael-arkhe/arkhe-chain:contracts/agievm/src/AgiN1GateFacade.sol" in e
                     for e in errors
                 ),
                 errors,
@@ -619,27 +607,15 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 root = Path(tmp)
                 sol_dir = root / "adapters/local"
                 sol_dir.mkdir(parents=True)
-                (sol_dir / "AgiN1ActionGate.sol").write_text(
-                    "pragma solidity 0.8.28;\ncontract AgiN1ActionGate {}\n",
-                    encoding="utf-8",
-                )
-                (sol_dir / "AgiN1SafetyPlane.sol").write_text(
-                    "pragma solidity 0.8.28;\ncontract AgiN1SafetyPlane {}\n",
+                (sol_dir / "AgiN1GateFacade.sol").write_text(
+                    "pragma solidity 0.8.28;\ncontract AgiN1GateFacade {}\n",
                     encoding="utf-8",
                 )
                 errors = guard.validate_solidity_boundaries(root, repo_name, registry)
                 self.assertTrue(
                     any(
-                        "AgiN1ActionGate" in e
-                        and "rafael-arkhe/arkhe-chain:contracts/agi-n1/AgiN1ActionGate.sol" in e
-                        for e in errors
-                    ),
-                    (repo_name, errors),
-                )
-                self.assertTrue(
-                    any(
-                        "AgiN1SafetyPlane" in e
-                        and "rafael-arkhe/arkhe-chain:contracts/agi-n1/AgiN1SafetyPlane.sol" in e
+                        "AgiN1GateFacade" in e
+                        and "rafael-arkhe/arkhe-chain:contracts/agievm/src/AgiN1GateFacade.sol" in e
                         for e in errors
                     ),
                     (repo_name, errors),
@@ -1218,6 +1194,69 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
             '--constitutional-manifest "arkhe-chain/formal/constitutional_invariants.json"',
             joined_cross,
         )
+
+    def test_ignores_architecture_registry_guard_dir_and_disables_sparse_cone_mode(self) -> None:
+        import re
+
+        # 1. Repositório satélite com .architecture-registry-guard/Cargo.toml não deve disparar
+        # falso positivo de workspace Cargo não registrado.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.toml").write_text(
+                '[workspace]\nresolver = "2"\nmembers = ["crates/arkhe-solana-billing"]\n',
+                encoding="utf-8",
+            )
+            billing = root / "crates/arkhe-solana-billing"
+            billing.mkdir(parents=True)
+            (billing / "Cargo.toml").write_text(
+                '[package]\nname = "arkhe-solana-billing"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            wf_dir = root / ".github/workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+
+            # Simula artefato vazado pelo checkout do guarda em .architecture-registry-guard/
+            guard_checkout = root / ".architecture-registry-guard"
+            guard_checkout.mkdir(parents=True)
+            (guard_checkout / "Cargo.toml").write_text(
+                '[workspace]\nresolver = "2"\nmembers = ["kernel/arkhe-core"]\n',
+                encoding="utf-8",
+            )
+
+            self.assertEqual(guard.scan_cargo_workspaces(root), ["."])
+            registry = guard.load_registry(self.registry_path)
+            ws_errors = guard.validate_workspaces(root, "rafael-arkhe/arkhe-solana", registry)
+            self.assertEqual(ws_errors, [], ws_errors)
+
+            repo_errors = guard.validate_repository(
+                root, "rafael-arkhe/arkhe-solana", self.registry_path
+            )
+            self.assertEqual(repo_errors, [], repo_errors)
+
+        # 2. Workflows reutilizáveis devem declarar sparse-checkout-cone-mode: false
+        # no step de checkout de .architecture-registry-guard.
+        for rel_wf in (
+            ".github/workflows/reusable-architecture-guard.yml",
+            ".github/workflows/architecture-registry-guard.yml",
+        ):
+            wf_text = (ROOT / rel_wf).read_text(encoding="utf-8")
+            match = re.search(
+                r"path:\s*\.architecture-registry-guard\b.*?(?=\n\s*-\s+name:|\Z)",
+                wf_text,
+                re.DOTALL,
+            )
+            self.assertIsNotNone(
+                match,
+                f"Step de checkout em .architecture-registry-guard ausente em {rel_wf}",
+            )
+            assert match is not None
+            step_block = match.group(0)
+            self.assertRegex(
+                step_block,
+                r"(?m)^\s*sparse-checkout-cone-mode:\s*false\s*$",
+                f"{rel_wf} deve declarar 'sparse-checkout-cone-mode: false' no checkout de .architecture-registry-guard",
+            )
 
 
 if __name__ == "__main__":

@@ -468,10 +468,13 @@ impl SidecarServer {
         Arc::clone(&self.engine)
     }
 
-    /// Executa o loop de aceite IPC até receber `SIGTERM`/`SIGINT`, removendo o socket Unix ao sair.
-    pub async fn serve(self) -> std::io::Result<()> {
-        self.serve_with_shutdown(arkhe_telemetry::shutdown_signal())
-            .await
+    /// Executa o loop de aceite IPC até receber o sinal de encerramento `shutdown`,
+    /// removendo o arquivo de socket Unix na saída limpa.
+    pub async fn serve(self, shutdown: tokio::sync::oneshot::Receiver<()>) -> std::io::Result<()> {
+        self.serve_with_shutdown(async move {
+            let _ = shutdown.await;
+        })
+        .await
     }
 
     /// Executa o loop de aceite IPC até concluir o futuro `shutdown`, removendo o socket Unix ao sair.

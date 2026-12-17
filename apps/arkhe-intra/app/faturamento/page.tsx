@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
@@ -9,8 +9,15 @@ import {
   RefreshCw,
   ShieldAlert,
 } from 'lucide-react';
-import { api } from '@/lib/client';
-import type { User } from '@/lib/types';
+import { api, ApiError } from '@/lib/client';
+import type {
+  BillingCheckoutResponse,
+  BillingCurrency,
+  BillingPlansResponse,
+  BillingPortalResponse,
+  BillingState,
+  User,
+} from '@/lib/types';
 import { LoadingCards, Notice } from '@/components/ui';
 
 type UsagePoint = {
@@ -78,6 +85,33 @@ type BillingAlertsResponse = {
   channel: string;
   destination: string;
   thresholds: AlertThresholdRow[];
+};
+
+const PLAN_PRESENTATION: Record<
+  string,
+  {
+    tierLabel: string;
+    description: string;
+    prices: Record<BillingCurrency, string>;
+    recommended?: boolean;
+  }
+> = {
+  starter: {
+    tierLabel: 'Starter',
+    description: 'Endpoint REST verificável com recibos ML-DSA-65 e cobrança por uso.',
+    prices: { BRL: 'R$ 249 / mês', USD: 'US$ 49 / mês' },
+  },
+  pro: {
+    tierLabel: 'Pro',
+    description: 'Verificador dedicado com assinatura recorrente e 100.000 unidades incluídas.',
+    prices: { BRL: 'R$ 1.490 / mês', USD: 'US$ 290 / mês' },
+    recommended: true,
+  },
+  enterprise: {
+    tierLabel: 'Enterprise',
+    description: 'Atestação jurisdicional com pacotes de conformidade e 1.000.000 unidades.',
+    prices: { BRL: 'R$ 7.490 / mês', USD: 'US$ 1.490 / mês' },
+  },
 };
 
 const MONTH_NAMES_FULL = [
@@ -370,12 +404,17 @@ function UsageChart({
 
 export default function FaturamentoPage() {
   const queryClient = useQueryClient();
+  const catalogRef = useRef<HTMLElement | null>(null);
   const cycleOptions = useMemo(() => recentCycleOptions(), []);
   const [selectedCycle, setSelectedCycle] = useState(cycleOptions[0].value);
   const [granularity, setGranularity] = useState<'daily' | 'monthly'>('daily');
+  const [currency, setCurrency] = useState<BillingCurrency>('BRL');
   const [reconciling, setReconciling] = useState(false);
   const [portalLoading, setPortalLoading] = useState(false);
   const [portalError, setPortalError] = useState('');
+  const [checkoutPlan, setCheckoutPlan] = useState<string | null>(null);
+  const [checkoutError, setCheckoutError] = useState('');
+  const [checkoutNotice, setCheckoutNotice] = useState<string>('');
 
   const [alertRows, setAlertRows] = useState<AlertThresholdRow[]>([]);
   const [alertChannel, setAlertChannel] = useState<'email' | 'webhook'>('email');
@@ -391,6 +430,18 @@ export default function FaturamentoPage() {
   });
 
   const isOwner = user.data?.role === 'owner';
+
+  const billingStateQuery = useQuery({
+    queryKey: ['billing', 'state'],
+    queryFn: () => api<BillingState>('billing'),
+    enabled: isOwner,
+  });
+
+  const plansQuery = useQuery({
+    queryKey: ['billing', 'plans'],
+    queryFn: () => api<BillingPlansResponse>('billing/plans'),
+    enabled: isOwner,
+  });
 
   const usageQuery = useQuery({
     queryKey: ['billing', 'usage', selectedCycle],
@@ -411,6 +462,21 @@ export default function FaturamentoPage() {
   });
 
   useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const statusParam = new URLSearchParams(window.location.search).get('billing');
+    if (statusParam === 'success') {
+      setCheckoutNotice(
+        'Assinatura confirmada no Stripe Checkout. Atualizando os dados de faturamento do ambiente.',
+      );
+      void queryClient.invalidateQueries({ queryKey: ['billing'] });
+    } else if (statusParam === 'canceled') {
+      setCheckoutNotice(
+        'Checkout cancelado. Nenhuma cobrança foi realizada — escolha um plano quando desejar ativar a assinatura.',
+      );
+    }
+  }, [queryClient]);
+
+  useEffect(() => {
     if (!alertsQuery.data) return;
     setAlertRows(alertsQuery.data.thresholds);
     setAlertChannel(alertsQuery.data.channel === 'webhook' ? 'webhook' : 'email');
@@ -429,20 +495,53 @@ export default function FaturamentoPage() {
     }
   }
 
+  function handleFocusCatalog() {
+    catalogRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    catalogRef.current?.focus();
+  }
+
+  async function handleStartCheckout(planTier: string) {
+    setCheckoutError('');
+    setCheckoutPlan(planTier);
+    try {
+      const result = await api<BillingCheckoutResponse>('billing/checkout', {
+        plan: planTier,
+        currency,
+      });
+      if (result.url) {
+        window.location.assign(result.url);
+        return;
+      }
+      setCheckoutError('O gateway não retornou uma URL válida do Stripe Checkout.');
+    } catch (err) {
+      setCheckoutError(
+        err instanceof Error ? err.message : 'Não foi possível iniciar o Stripe Checkout.',
+      );
+    } finally {
+      setCheckoutPlan(null);
+    }
+  }
+
   async function handleOpenPortal() {
     setPortalError('');
     setPortalLoading(true);
     try {
-      const result = await api<{ url?: string }>('billing/portal', {});
+      const result = await api<BillingPortalResponse>('billing/portal', {});
       if (result.url) {
         window.open(result.url, '_blank', 'noopener,noreferrer');
       } else {
         setPortalError('O portal Stripe ainda não está configurado para este tenant.');
       }
     } catch (err) {
-      setPortalError(
-        err instanceof Error ? err.message : 'Não foi possível abrir o portal Stripe.',
-      );
+      if (err instanceof ApiError && err.status === 404) {
+        setPortalError(
+          'Nenhuma assinatura ativa foi encontrada para este ambiente. Escolha um plano abaixo para iniciar sua assinatura antes de abrir o portal Stripe.',
+        );
+      } else {
+        setPortalError(
+          err instanceof Error ? err.message : 'Não foi possível abrir o portal Stripe.',
+        );
+      }
     } finally {
       setPortalLoading(false);
     }
@@ -493,9 +592,14 @@ export default function FaturamentoPage() {
     );
   }
 
+  const billingState = billingStateQuery.data;
+  const plansData = plansQuery.data;
+  const plans = plansData?.plans ?? [];
+  const hasBillingAccount = Boolean(billingState?.customerId);
+  const prioritizeCatalog = !billingState?.customerId || !billingState?.anchoringAllowed;
   const usage = usageQuery.data;
   const invoices = invoicesQuery.data?.invoices ?? [];
-  const planBadge = statusMeta(usage?.status ?? 'inactive');
+  const planBadge = statusMeta(usage?.status ?? billingState?.status ?? 'inactive');
 
   const rawPct = usage ? Math.max(0, usage.usagePercent) : 0;
   const baseBarPct = Math.min(rawPct, 75);
@@ -507,6 +611,118 @@ export default function FaturamentoPage() {
       : rawPct >= 75
         ? 'billing-pill--warn'
         : 'billing-pill--ok';
+
+  const catalogSection = (
+    <section
+      ref={catalogRef}
+      id="catalogo-planos"
+      tabIndex={-1}
+      className="panel billing-panel billing-catalog-panel"
+      aria-label="Catálogo de planos comerciais"
+    >
+      <div className="billing-section-head billing-catalog-head">
+        <div>
+          <h2>
+            {prioritizeCatalog
+              ? 'Ativar assinatura para ancoragem'
+              : 'Planos comerciais e assinatura'}
+          </h2>
+          <p>
+            Selecione um plano para liberar a publicação de documentos via Stripe Checkout.
+          </p>
+        </div>
+        <div
+          className="billing-segmented billing-currency-toggle"
+          role="group"
+          aria-label="Moeda do catálogo de planos"
+        >
+          {(['BRL', 'USD'] as BillingCurrency[]).map(code => (
+            <button
+              key={code}
+              type="button"
+              aria-pressed={currency === code}
+              onClick={() => setCurrency(code)}
+            >
+              {code}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {checkoutError ? <Notice error>{checkoutError}</Notice> : null}
+
+      {plansQuery.isPending ? (
+        <LoadingCards />
+      ) : plansQuery.isError ? (
+        <Notice error>
+          {plansQuery.error instanceof Error
+            ? plansQuery.error.message
+            : 'Não foi possível carregar o catálogo de planos comerciais.'}
+        </Notice>
+      ) : plansData?.mode === 'offline-bypass' && plans.length === 0 ? (
+        <Notice>
+          Modo local sem gateway de faturamento configurado (offline-bypass). A ancoragem local
+          permanece liberada neste ambiente.
+        </Notice>
+      ) : plans.length === 0 ? (
+        <Notice>Nenhum plano comercial disponível no momento.</Notice>
+      ) : (
+        <div className="billing-plan-grid">
+          {plans.map(plan => {
+            const tierKey = plan.tier.toLowerCase();
+            const meta = PLAN_PRESENTATION[tierKey];
+            const isRecommended = Boolean(meta?.recommended);
+            const isCurrentPlan =
+              Boolean(billingState?.anchoringAllowed) &&
+              billingState?.plan?.toLowerCase() === tierKey;
+            const isBusy = checkoutPlan === plan.tier;
+            const priceLabel =
+              meta?.prices[currency] ??
+              (plan.billing_mode === 'metered' ? 'Cobrança por uso' : 'Assinatura recorrente');
+            const titleLabel = meta ? `${meta.tierLabel} · ${plan.name}` : plan.name;
+            const actionLabel = isBusy
+              ? 'Redirecionando…'
+              : isCurrentPlan
+                ? 'Plano atual'
+                : `Assinar ${meta?.tierLabel ?? plan.name}`;
+
+            return (
+              <article
+                key={plan.tier}
+                className={`billing-plan-card${isRecommended ? ' billing-plan-card--featured' : ''}`}
+              >
+                <div className="billing-plan-card-body">
+                  {isRecommended || isCurrentPlan ? (
+                    <div className="billing-plan-badges">
+                      {isRecommended ? (
+                        <span className="billing-plan-badge">Recomendado</span>
+                      ) : null}
+                      {isCurrentPlan ? (
+                        <span className="billing-pill billing-pill--ok">Ativo</span>
+                      ) : null}
+                    </div>
+                  ) : null}
+                  <h3>{titleLabel}</h3>
+                  <p>{meta?.description ?? plan.description}</p>
+                </div>
+                <div className="billing-plan-card-footer">
+                  <div className="billing-plan-price billing-mono">{priceLabel}</div>
+                  <button
+                    type="button"
+                    className={`billing-plan-btn${isRecommended ? ' billing-plan-btn--primary' : ''}`}
+                    onClick={() => void handleStartCheckout(plan.tier)}
+                    disabled={checkoutPlan !== null || isCurrentPlan}
+                  >
+                    {actionLabel}
+                  </button>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
 
   return (
     <div className="billing-page">
@@ -528,11 +744,25 @@ export default function FaturamentoPage() {
               </option>
             ))}
           </select>
+          {!hasBillingAccount ? (
+            <button
+              type="button"
+              className="billing-choose-plan-btn"
+              onClick={handleFocusCatalog}
+            >
+              Escolher plano
+            </button>
+          ) : null}
           <button
             type="button"
             className="billing-portal-btn"
             onClick={handleOpenPortal}
-            disabled={portalLoading}
+            disabled={portalLoading || !hasBillingAccount}
+            title={
+              !hasBillingAccount
+                ? 'Assinatura ativa necessária para abrir o portal Stripe'
+                : undefined
+            }
           >
             <span>{portalLoading ? 'Abrindo…' : 'Abrir portal Stripe'}</span>
             <ExternalLink size={15} aria-hidden="true" />
@@ -540,7 +770,15 @@ export default function FaturamentoPage() {
         </div>
       </header>
 
+      {checkoutNotice ? <Notice>{checkoutNotice}</Notice> : null}
       {portalError ? <Notice error>{portalError}</Notice> : null}
+      {billingStateQuery.isError ? (
+        <Notice error>
+          {billingStateQuery.error instanceof Error
+            ? billingStateQuery.error.message
+            : 'Não foi possível consultar o status da assinatura.'}
+        </Notice>
+      ) : null}
       {usageQuery.isError ? (
         <Notice error>
           {usageQuery.error instanceof Error
@@ -551,6 +789,8 @@ export default function FaturamentoPage() {
 
       <div className="billing-grid">
         <div className="billing-main-col">
+          {prioritizeCatalog ? catalogSection : null}
+
           <section className="panel billing-panel" aria-label="Cota e projeção do ciclo">
             {usageQuery.isPending || !usage ? (
               <LoadingCards />
@@ -729,6 +969,8 @@ export default function FaturamentoPage() {
               </div>
             )}
           </section>
+
+          {!prioritizeCatalog ? catalogSection : null}
         </div>
 
         <aside className="billing-rail-col" aria-label="Sincronização e alertas de cota">
@@ -759,7 +1001,11 @@ export default function FaturamentoPage() {
                 <CheckCircle2 size={18} aria-hidden="true" />
                 <div>
                   Rollup criptográfico local ativo
-                  <small>Medidor Stripe ainda não vinculado neste ambiente.</small>
+                  <small>
+                    {hasBillingAccount
+                      ? 'Medidor Stripe ainda não vinculado neste ambiente.'
+                      : 'Assinatura Stripe ainda não vinculada.'}
+                  </small>
                 </div>
               </div>
             )}
