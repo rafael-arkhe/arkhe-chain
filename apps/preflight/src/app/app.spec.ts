@@ -1479,4 +1479,37 @@ describe('App (Arkhe Preflight Studio)', () => {
       expect(exportedCsv).toContain(check.id);
     }
   });
+
+  it('navigates from Cockpit inspect button to C2PA tab with target detail expanded', async () => {
+    await TestBed.configureTestingModule({
+      imports: [App],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const inspectBtnB = el.querySelector('[data-testid="cockpit-inspect-c2pa-B"]') as HTMLButtonElement;
+    expect(inspectBtnB).toBeTruthy();
+
+    inspectBtnB.click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    expect(app.activeTab()).toBe('c2pa');
+    expect(app.c2paStore.activeInspectorTarget()).toBe('B');
+    expect(app.c2paStore.expandedTargetDetail()).toBe('B');
+
+    const toggleB = el.querySelector('[data-testid="c2pa-toggle-detail-B"]') as HTMLButtonElement;
+    expect(toggleB).toBeTruthy();
+    expect(toggleB.getAttribute('aria-expanded')).toBe('true');
+    expect(el.querySelector('[data-testid="c2pa-inline-detail-B"]')).toBeTruthy();
+    expect(el.querySelector('[data-testid="c2pa-manifest-json-B"]')).toBeTruthy();
+  });
 });

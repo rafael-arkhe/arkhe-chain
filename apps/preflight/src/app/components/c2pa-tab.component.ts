@@ -1,4 +1,4 @@
-import {ChangeDetectionStrategy, Component, computed, inject, input, output, signal} from '@angular/core';
+import {ChangeDetectionStrategy, Component, ElementRef, computed, effect, inject, input, output, signal} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
 import {C2PAAssertion, C2PAManifestDetail} from '../models/arkhe.types';
 import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
@@ -40,7 +40,8 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
         @for (card of targetCards(); track card.target) {
           <section
             [attr.data-testid]="'c2pa-card-' + card.target"
-            class="bg-slate-900/60 border rounded-2xl flex flex-col justify-between transition-colors"
+            tabindex="-1"
+            class="bg-slate-900/60 border rounded-2xl flex flex-col justify-between transition-colors focus:outline-none focus:ring-2 focus:ring-cyan-400/60"
             [class.border-cyan-500/50]="resolvedActiveTarget() === card.target"
             [class.border-slate-800]="resolvedActiveTarget() !== card.target">
             <div class="p-5 space-y-4">
@@ -325,14 +326,64 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
                   </div>
                 </div>
               }
+
+              @if (card.detailExpanded) {
+                <div
+                  [id]="'c2pa-inline-detail-' + card.target"
+                  [attr.data-testid]="'c2pa-inline-detail-' + card.target"
+                  class="rounded-xl bg-slate-950 border border-slate-700/80 p-4 space-y-3">
+                  <div class="flex items-center justify-between gap-2">
+                    <h3 class="text-[11px] font-semibold text-cyan-300 uppercase tracking-wider">
+                      Detalhes Completos do Manifesto · Alvo {{ card.target }}
+                    </h3>
+                    <span class="text-[10px] font-mono text-slate-400">
+                      {{ card.manifest ? card.manifest.assertions.length + ' asserção(ões)' : 'sem manifesto embutido' }}
+                    </span>
+                  </div>
+
+                  @if (card.manifest; as fullManifest) {
+                    <div class="space-y-2">
+                      <p class="text-[11px] font-semibold text-slate-300">Todas as Asserções</p>
+                      @if (fullManifest.assertions.length === 0) {
+                        <p class="text-xs text-slate-400">Nenhuma asserção declarada neste manifesto.</p>
+                      } @else {
+                        <div
+                          [attr.data-testid]="'c2pa-inline-assertions-' + card.target"
+                          class="space-y-2">
+                          @for (assertion of fullManifest.assertions; track assertion.label + '-inline-' + $index) {
+                            <div class="rounded-lg bg-slate-900/80 border border-slate-800 p-2.5 space-y-1">
+                              <div class="flex items-center justify-between gap-2">
+                                <code class="text-[11px] font-mono text-cyan-300 break-all">{{ assertion.label }}</code>
+                                <span class="text-[10px] text-slate-400 truncate max-w-[200px]">
+                                  {{ summarizeAssertion(assertion) }}
+                                </span>
+                              </div>
+                              <pre class="text-[11px] font-mono text-slate-300 overflow-x-auto whitespace-pre-wrap break-words">{{ formatAssertionData(assertion.data) }}</pre>
+                            </div>
+                          }
+                        </div>
+                      }
+                    </div>
+                  }
+
+                  <div class="space-y-1.5">
+                    <p class="text-[11px] font-semibold text-slate-300">JSON do Manifesto</p>
+                    <pre
+                      [attr.data-testid]="'c2pa-manifest-json-' + card.target"
+                      class="max-h-72 overflow-auto rounded-lg bg-slate-900/90 border border-slate-800 p-3 text-[11px] font-mono text-slate-200 whitespace-pre-wrap break-words">{{ formatManifestJson(card.target, card.manifest, card.verified, card.inspectState, card.fileName) }}</pre>
+                  </div>
+                </div>
+              }
             </div>
 
             <!-- Action buttons -->
             <div class="px-5 py-4 border-t border-slate-800 flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                [attr.data-testid]="'c2pa-open-drawer-' + card.target"
-                (click)="c2paStore.selectInspectorTarget(card.target)"
+                [attr.data-testid]="'c2pa-toggle-detail-' + card.target"
+                [attr.aria-expanded]="card.detailExpanded"
+                [attr.aria-controls]="'c2pa-inline-detail-' + card.target"
+                (click)="toggleTargetDetail(card.target)"
                 class="w-full py-2 px-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                 [class.bg-cyan-500/20]="card.target === 'A'"
                 [class.hover:bg-cyan-500/30]="card.target === 'A'"
@@ -343,7 +394,12 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
                 [class.border-amber-500/40]="card.target === 'B'"
                 [class.text-amber-200]="card.target === 'B'">
                 <mat-icon class="text-sm" aria-hidden="true" svgIcon="policy"></mat-icon>
-                <span>Inspecionar Manifesto Completo</span>
+                <span>{{ card.detailExpanded ? 'Ocultar Manifesto Completo' : 'Inspecionar Manifesto Completo' }}</span>
+                <mat-icon
+                  class="text-base transition-transform duration-150"
+                  [class.rotate-180]="card.detailExpanded"
+                  aria-hidden="true"
+                  svgIcon="expand_more"></mat-icon>
               </button>
               <button
                 type="button"
@@ -370,6 +426,7 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
 })
 export class C2paTabComponent {
   readonly c2paStore = inject(C2paInspectionStore);
+  private readonly hostRef = inject<ElementRef<HTMLElement>>(ElementRef);
   readonly appVersion = input.required<string>();
   readonly c2paAVerified = input<C2paVerifiedStatus | null>(null);
   readonly c2paBVerified = input<C2paVerifiedStatus | null>(null);
@@ -436,6 +493,7 @@ export class C2paTabComponent {
       source: this.audioASource(),
       fileName: this.audioAName(),
       assertionsExpanded: this.assertionsExpandedA(),
+      detailExpanded: this.c2paStore.expandedTargetDetail() === 'A',
     },
     {
       target: 'B' as const,
@@ -447,8 +505,33 @@ export class C2paTabComponent {
       source: this.audioBSource(),
       fileName: this.audioBName(),
       assertionsExpanded: this.assertionsExpandedB(),
+      detailExpanded: this.c2paStore.expandedTargetDetail() === 'B',
     },
   ]);
+
+  constructor() {
+    effect(() => {
+      const expanded = this.c2paStore.expandedTargetDetail();
+      if (!expanded) return;
+      if (expanded === 'A') {
+        this.assertionsExpandedA.set(true);
+      } else {
+        this.assertionsExpandedB.set(true);
+      }
+      if (typeof document !== 'undefined') {
+        queueMicrotask(() => {
+          const cardEl = this.hostRef.nativeElement.querySelector<HTMLElement>(
+            `[data-testid="c2pa-card-${expanded}"]`,
+          );
+          cardEl?.focus({preventScroll: false});
+        });
+      }
+    });
+  }
+
+  toggleTargetDetail(target: 'A' | 'B'): void {
+    this.c2paStore.toggleTargetDetail(target);
+  }
 
   onToggleIntegrity(target: 'A' | 'B'): void {
     const source = target === 'A' ? this.audioASource() : this.audioBSource();
@@ -516,6 +599,30 @@ export class C2paTabComponent {
   formatAssertionData(data: Record<string, unknown>): string {
     try {
       return JSON.stringify(data, null, 2);
+    } catch {
+      return '{}';
+    }
+  }
+
+  formatManifestJson(
+    target: 'A' | 'B',
+    manifest: C2PAManifestDetail | null,
+    verified: C2paVerifiedStatus,
+    inspectState: C2paInspectState,
+    fileName: string,
+  ): string {
+    try {
+      return JSON.stringify(
+        manifest ?? {
+          target,
+          fileName: fileName || null,
+          inspectState,
+          verified,
+          manifest: null,
+        },
+        null,
+        2,
+      );
     } catch {
       return '{}';
     }

@@ -1431,7 +1431,7 @@ export class App {
   }
 
   selectInspectorTarget(target: 'A' | 'B') {
-    this.c2paStore.selectInspectorTarget(target);
+    this.c2paStore.expandTargetDetail(target);
     this.setTab('c2pa');
   }
 

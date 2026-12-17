@@ -200,12 +200,14 @@ describe('C2paTabComponent', () => {
     expect(el.querySelector('[data-testid="c2pa-state-unavailable-A"]')).toBeTruthy();
   });
 
-  it('renders live store-backed certificate summaries and opens the manifest drawer', () => {
+  it('toggles inline full manifest details and updates aria-expanded for Target A and B', () => {
     const fixture = TestBed.createComponent(C2paTabComponent);
     fixture.componentRef.setInput('appVersion', '23');
     fixture.detectChanges();
 
     const el = fixture.nativeElement as HTMLElement;
+    expect(el.querySelector('[data-testid="c2pa-open-drawer-A"]')).toBeNull();
+    expect(el.querySelector('[data-testid="c2pa-open-drawer-B"]')).toBeNull();
     expect(el.querySelector('[data-testid="c2pa-state-missing-A"]')).toBeTruthy();
     expect(el.querySelector('[data-testid="c2pa-state-missing-B"]')).toBeTruthy();
     expect(el.textContent).not.toContain('DigiCert');
@@ -225,14 +227,57 @@ describe('C2paTabComponent', () => {
         fingerprintSha256: 'ee'.repeat(32),
         status: 'trusted',
       },
-      assertions: [{label: 'c2pa.actions', data: {actions: []}}],
+      assertions: [
+        {label: 'c2pa.actions', data: {actions: [{action: 'c2pa.created'}]}},
+        {label: 'c2pa.hash.data', data: {alg: 'sha256'}},
+      ],
+    });
+    store.c2paBManifestDetail.set({
+      ...MOCK_MANIFEST_A,
+      title: 'Remix Derivado B',
     });
     fixture.detectChanges();
 
     expect(el.querySelector('[data-testid="c2pa-cert-summary-A"]')?.textContent).toContain('Live Studio Signer');
 
-    const selectSpy = vi.spyOn(store, 'selectInspectorTarget');
-    (el.querySelector('[data-testid="c2pa-open-drawer-B"]') as HTMLButtonElement).click();
-    expect(selectSpy).toHaveBeenCalledWith('B');
+    const toggleA = el.querySelector('[data-testid="c2pa-toggle-detail-A"]') as HTMLButtonElement;
+    const toggleB = el.querySelector('[data-testid="c2pa-toggle-detail-B"]') as HTMLButtonElement;
+    expect(toggleA.getAttribute('aria-expanded')).toBe('false');
+    expect(toggleB.getAttribute('aria-expanded')).toBe('false');
+    expect(el.querySelector('[data-testid="c2pa-inline-detail-A"]')).toBeNull();
+    expect(el.querySelector('[data-testid="c2pa-inline-detail-B"]')).toBeNull();
+
+    // Expand Target A inline details
+    toggleA.click();
+    fixture.detectChanges();
+    expect(store.expandedTargetDetail()).toBe('A');
+    expect(toggleA.getAttribute('aria-expanded')).toBe('true');
+    expect(toggleB.getAttribute('aria-expanded')).toBe('false');
+    expect(el.querySelector('[data-testid="c2pa-inline-detail-A"]')).toBeTruthy();
+    expect(el.querySelector('[data-testid="c2pa-inline-assertions-A"]')?.textContent).toContain('c2pa.hash.data');
+    expect(el.querySelector('[data-testid="c2pa-manifest-json-A"]')?.textContent).toContain('Live Verifier CLI 2.0');
+
+    // Collapse Target A inline details
+    toggleA.click();
+    fixture.detectChanges();
+    expect(store.expandedTargetDetail()).toBeNull();
+    expect(toggleA.getAttribute('aria-expanded')).toBe('false');
+    expect(el.querySelector('[data-testid="c2pa-inline-detail-A"]')).toBeNull();
+
+    // Expand Target B inline details
+    toggleB.click();
+    fixture.detectChanges();
+    expect(store.expandedTargetDetail()).toBe('B');
+    expect(store.activeInspectorTarget()).toBe('B');
+    expect(toggleB.getAttribute('aria-expanded')).toBe('true');
+    expect(el.querySelector('[data-testid="c2pa-inline-detail-B"]')).toBeTruthy();
+    expect(el.querySelector('[data-testid="c2pa-manifest-json-B"]')?.textContent).toContain('Remix Derivado B');
+
+    // Collapse Target B inline details
+    toggleB.click();
+    fixture.detectChanges();
+    expect(store.expandedTargetDetail()).toBeNull();
+    expect(toggleB.getAttribute('aria-expanded')).toBe('false');
+    expect(el.querySelector('[data-testid="c2pa-inline-detail-B"]')).toBeNull();
   });
 });
