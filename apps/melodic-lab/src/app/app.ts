@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, ElementRef, computed, inject, signal } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
 import { MatTabsModule } from '@angular/material/tabs';
 import { Header } from './components/header';
@@ -15,6 +15,8 @@ import { YoutubeMusicExplorer } from './components/youtube-music-explorer';
 import { PipelineService } from './services/pipeline.service';
 import { I18nService } from './services/i18n.service';
 import { NativeDialogRef, NativeDialogService } from './shared/accessible-dialog';
+
+export type MelodicTabKey = 'workbench' | 'calibration' | 'report' | 'cases' | 'youtube';
 
 export type DeferredPanelKey =
   | 'contour'
@@ -46,12 +48,13 @@ export type DeferredPanelKey =
   styleUrl: './app.css',
 })
 export class App {
+  private readonly elementRef = inject<ElementRef<HTMLElement>>(ElementRef);
   readonly pipeline = inject(PipelineService);
   readonly i18n = inject(I18nService);
   private readonly dialog = inject(NativeDialogService);
 
-  readonly tabOrder = ['workbench', 'calibration', 'report', 'cases', 'youtube'] as const;
-  readonly activeTab = signal<'workbench' | 'calibration' | 'report' | 'cases' | 'youtube'>('workbench');
+  readonly tabOrder: readonly MelodicTabKey[] = ['workbench', 'calibration', 'report', 'cases', 'youtube'];
+  readonly activeTab = signal<MelodicTabKey>('workbench');
   readonly activeTabIndex = computed(() => this.tabOrder.indexOf(this.activeTab()));
   private readonly deferRetryAttempts = signal<Record<DeferredPanelKey, number>>({
     contour: 0,
@@ -71,6 +74,43 @@ export class App {
       ...current,
       [panel]: current[panel] + 1,
     }));
+  }
+
+  selectTab(tab: MelodicTabKey): void {
+    this.activeTab.set(tab);
+  }
+
+  onTabKeydown(event: KeyboardEvent, currentTab: MelodicTabKey): void {
+    const currentIndex = this.tabOrder.indexOf(currentTab);
+    if (currentIndex === -1) {
+      return;
+    }
+
+    let nextIndex: number | null = null;
+    switch (event.key) {
+      case 'ArrowRight':
+        nextIndex = (currentIndex + 1) % this.tabOrder.length;
+        break;
+      case 'ArrowLeft':
+        nextIndex = (currentIndex - 1 + this.tabOrder.length) % this.tabOrder.length;
+        break;
+      case 'Home':
+        nextIndex = 0;
+        break;
+      case 'End':
+        nextIndex = this.tabOrder.length - 1;
+        break;
+      default:
+        return;
+    }
+
+    event.preventDefault();
+    const nextTab = this.tabOrder[nextIndex];
+    this.activeTab.set(nextTab);
+    const nextTabEl = this.elementRef.nativeElement.querySelector<HTMLButtonElement>(
+      `#melodic-tab-${nextTab}`,
+    );
+    nextTabEl?.focus();
   }
 
   onTabIndexChange(index: number): void {
