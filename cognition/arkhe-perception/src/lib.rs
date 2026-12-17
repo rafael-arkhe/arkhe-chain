@@ -29,8 +29,8 @@ pub use encoder::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use engine::DualTierPerceptionEngine;
 pub use engine::{
-    DualTierConfig, EngineRunMetrics, FusedPerceptionSnapshot, RealTimePacer, StdRealTimePacer,
-    MCU_RING_CAPACITY,
+    DualTierConfig, EngineRunMetrics, FusedPerceptionSnapshot, PacerProfile, PosixRealTimePacer,
+    RealTimePacer, StdRealTimePacer, MCU_RING_CAPACITY,
 };
 pub use lockfree::{AtomicSnapshotBus, FixedWords, McuStateRing};
 #[cfg(any(test, feature = "test-utils"))]

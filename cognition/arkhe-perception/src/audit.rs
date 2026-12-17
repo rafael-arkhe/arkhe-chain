@@ -3,6 +3,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::clock::{MonotonicClock, TemporalAlignmentValidator, DEFAULT_MAX_SKEW_NS};
+pub use crate::engine::PacerProfile;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::engine::{DualTierConfig, DualTierPerceptionEngine};
 #[cfg(not(target_arch = "wasm32"))]
@@ -28,6 +29,7 @@ pub struct AuditOptions {
     pub trt_engine_path: Option<PathBuf>,
     pub stereo_dataset_dir: Option<PathBuf>,
     pub worker_command: Option<PathBuf>,
+    pub pacer_profile: PacerProfile,
 }
 
 impl AuditOptions {
@@ -53,6 +55,10 @@ impl AuditOptions {
             worker_command: std::env::var("ARKHE_ORIN_VISION_WORKER")
                 .ok()
                 .map(PathBuf::from),
+            pacer_profile: std::env::var("ARKHE_PACER_PROFILE")
+                .ok()
+                .and_then(|v| PacerProfile::parse(&v).ok())
+                .unwrap_or_default(),
         }
     }
 }
@@ -230,6 +236,7 @@ pub struct PerceptionConformanceReport {
     pub target: AuditTargetMetadata,
     pub specification: AuditSpecificationMetadata,
     pub module: String,
+    pub pacer_profile: String,
     pub vision_backend: String,
     pub hardware_accelerated: bool,
     pub overall_status: String,
@@ -860,6 +867,7 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
             invariant_range: "PC-1..PC-6".into(),
         },
         module: "arkhe-perception".into(),
+        pacer_profile: options.pacer_profile.as_str().to_string(),
         vision_backend: vision_backend_name,
         hardware_accelerated,
         overall_status,
