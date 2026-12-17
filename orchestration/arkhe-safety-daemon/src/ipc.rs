@@ -297,6 +297,17 @@ impl SafetyPlaneEngine {
         self
     }
 
+    /// Configures restricted `SO_PEERCRED` credentials and Ed25519 verifying key for
+    /// `arkhe-heartbeat-bridge` on-chain TTL supervision (fail-closed on TTL expiry).
+    pub fn with_heartbeat_bridge(
+        self,
+        bridge_uids: Vec<u32>,
+        verifying_key: VerifyingKey,
+        initial_ttl_ms: Option<u64>,
+    ) -> Self {
+        self.with_onchain_heartbeat_bridge(bridge_uids, verifying_key, initial_ttl_ms)
+    }
+
     /// Attaches a fail-closed [`SafetyEpochLeaseVerifier`] (and its bound shared-memory bus, if any)
     /// so every actuation, receipt, capability check, and readiness query requires a valid nominal
     /// `SafetyEpochLease` from local shared memory without network I/O.

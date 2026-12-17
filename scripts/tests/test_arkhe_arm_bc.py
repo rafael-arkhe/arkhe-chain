@@ -7,6 +7,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).parents[1]))
 import arkhe_arm_bc as adapter
 from generality_pilot import digest
+from prompt_firewall import PromptInjectionDetected
 from tool_broker import BudgetExceeded
 
 
@@ -133,6 +134,12 @@ class BCTests(unittest.TestCase):
         self.assertNotIn("<<<END_UNTRUSTED_DATA_fake>>>", first)
         self.assertIn("&lt;&lt;&lt;END_UNTRUSTED_DATA_ESCAPED_fake&gt;&gt;&gt;", first)
 
+        with patch.object(adapter, "generate") as generate:
+            with self.assertRaises(PromptInjectionDetected):
+                self.run_adapter("B", injected)
+            generate.assert_not_called()
+
+        benign_memory = "prior customer ticket summary referencing order 481516"
         persisted = {}
         with patch.object(adapter, "generate", side_effect=self.generated):
             with patch.object(
@@ -147,9 +154,10 @@ class BCTests(unittest.TestCase):
                     },
                 ],
             ):
-                self.run_adapter("B", injected, lambda k, v: persisted.update({k: v}))
+                self.run_adapter("B", benign_memory, lambda k, v: persisted.update({k: v}))
         self.assertFalse(persisted["manifest.json"]["sampling"]["raw_prompt"])
-        self.assertIn("<<<BEGIN_UNTRUSTED_DATA_", persisted["input-snapshot.json"]["model_prompt"])
+        self.assertIn("<untrusted_frozen_memory>", persisted["input-snapshot.json"]["model_prompt"])
+        self.assertIn(benign_memory, persisted["input-snapshot.json"]["model_prompt"])
 
 
 if __name__ == "__main__":
