@@ -32,6 +32,7 @@ from arkhe_runtime.embodiment import (
     decode_obstacle_map,
     sensory_energy,
 )
+from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX
 from arkhe_runtime.ethics import EthicsModule
 from arkhe_runtime.hierarchy import HierarchicalPlanner, HTNRegistry
 from arkhe_runtime.lifelong import LifelongProjector
@@ -122,6 +123,29 @@ def _dispatch_action_gate(
         result = client.execute_action(**call_kwargs)
 
     approved = bool(result.approved)
+    if approved:
+        # Defesa em profundidade: recibos EVM exigem âncora on-chain (sequence > 0 e mmr_root não nulo).
+        if isinstance(result, ActionGateReceipt):
+            if (
+                not isinstance(result.sequence, int)
+                or isinstance(result.sequence, bool)
+                or result.sequence <= 0
+                or result.mmr_root in (None, "", ZERO_BYTES32_HEX)
+            ):
+                approved = False
+        else:
+            metadata = getattr(result, "metadata", None)
+            if isinstance(metadata, dict) and ("sequence" in metadata or "mmr_root" in metadata):
+                seq = metadata.get("sequence")
+                mmr_root = metadata.get("mmr_root")
+                if (
+                    not isinstance(seq, int)
+                    or isinstance(seq, bool)
+                    or seq <= 0
+                    or mmr_root in (None, "", ZERO_BYTES32_HEX)
+                ):
+                    approved = False
+
     raw_receipt_hash = result.receipt_hash
     actuation_grant: ActuationGrant | None = None
     if approved:
@@ -153,6 +177,12 @@ def _dispatch_action_gate(
     }
     if hasattr(result, "to_dict") and callable(result.to_dict):
         action_gate_receipt_dict = result.to_dict()
+        if not approved:
+            action_gate_receipt_dict["approved"] = False
+            action_gate_receipt_dict["receipt_hash"] = ZERO_BYTES32_HEX
+            action_gate_receipt_dict["chat_seed"] = ZERO_BYTES32_HEX
+            action_gate_receipt_dict["reply_hash"] = ZERO_BYTES32_HEX
+            action_gate_receipt_dict["reply_hex"] = "0x"
     else:
         action_gate_receipt_dict = dict(action_gate_payload)
 
