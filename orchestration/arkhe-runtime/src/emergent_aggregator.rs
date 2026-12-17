@@ -1,7 +1,21 @@
-//! Fail-closed cross-instance correlated audit sink and emergent effect aggregator interfaces (Layer L10).
+//! Fail-closed cross-instance correlated audit sink and emergent effect aggregator (Layer L10).
 
-use arkhe_federation_proto::{CorrelatedAuditRecord, EffectVector, EmergentInvariantVerdict};
+use arkhe_federation_proto::{
+    verify_correlated_audit_record, CorrelatedAuditRecord, EffectVector, EmergentInvariantVerdict,
+};
 use async_trait::async_trait;
+use ed25519_dalek::VerifyingKey;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fs::{File, OpenOptions},
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+};
 
 /// Policy budget governing aggregate emergent effects across fleet instances in a causal window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,4 +60,355 @@ pub trait EmergentEffectAggregator: Send + Sync {
         &self,
         effect: EffectVector,
     ) -> Result<EmergentInvariantVerdict, String>;
+}
+
+/// Canonical JSON serialization of a [`CorrelatedAuditRecord`] for append-only NDJSON persistence.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersistedCorrelatedAuditLine {
+    pub protocol_version: String,
+    pub instance_id: String,
+    pub region_id: String,
+    pub correlation_id: String,
+    pub logical_clock: u64,
+    pub source_component: String,
+    pub stage: String,
+    pub intent_digest_hex: String,
+    pub error_code: String,
+    pub payload_digest_hex: String,
+    pub prev_hash_hex: String,
+    pub canonical_digest_hex: String,
+    pub signer_public_key_hex: String,
+    pub signature_hex: String,
+}
+
+impl PersistedCorrelatedAuditLine {
+    #[must_use]
+    pub fn from_proto(record: &CorrelatedAuditRecord) -> Self {
+        Self {
+            protocol_version: record.protocol_version.clone(),
+            instance_id: record.instance_id.clone(),
+            region_id: record.region_id.clone(),
+            correlation_id: record.correlation_id.clone(),
+            logical_clock: record.logical_clock,
+            source_component: record.source_component.clone(),
+            stage: record.stage.clone(),
+            intent_digest_hex: hex::encode(&record.intent_digest),
+            error_code: record.error_code.clone(),
+            payload_digest_hex: hex::encode(&record.payload_digest),
+            prev_hash_hex: hex::encode(&record.prev_hash),
+            canonical_digest_hex: hex::encode(&record.canonical_digest),
+            signer_public_key_hex: hex::encode(&record.signer_public_key),
+            signature_hex: hex::encode(&record.signature),
+        }
+    }
+
+    pub fn to_proto(&self) -> Result<CorrelatedAuditRecord, String> {
+        Ok(CorrelatedAuditRecord {
+            protocol_version: self.protocol_version.clone(),
+            instance_id: self.instance_id.clone(),
+            region_id: self.region_id.clone(),
+            correlation_id: self.correlation_id.clone(),
+            logical_clock: self.logical_clock,
+            source_component: self.source_component.clone(),
+            stage: self.stage.clone(),
+            intent_digest: hex::decode(&self.intent_digest_hex).map_err(|e| e.to_string())?,
+            error_code: self.error_code.clone(),
+            payload_digest: hex::decode(&self.payload_digest_hex).map_err(|e| e.to_string())?,
+            prev_hash: hex::decode(&self.prev_hash_hex).map_err(|e| e.to_string())?,
+            canonical_digest: hex::decode(&self.canonical_digest_hex).map_err(|e| e.to_string())?,
+            signer_public_key: hex::decode(&self.signer_public_key_hex)
+                .map_err(|e| e.to_string())?,
+            signature: hex::decode(&self.signature_hex).map_err(|e| e.to_string())?,
+        })
+    }
+}
+
+/// Durable append-only NDJSON sink for signed [`CorrelatedAuditRecord`]s with `sync_data` durability.
+pub struct NdjsonCorrelatedAuditSink {
+    path: PathBuf,
+    write_lock: Mutex<()>,
+    unavailable: AtomicBool,
+}
+
+impl NdjsonCorrelatedAuditSink {
+    pub fn open(path: PathBuf) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create correlated audit dir: {e}"))?;
+            }
+        }
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| format!("failed to open correlated audit sink {}: {e}", path.display()))?;
+        Ok(Self {
+            path,
+            write_lock: Mutex::new(()),
+            unavailable: AtomicBool::new(false),
+        })
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Injects a fail-closed persistence fault for testing.
+    pub fn set_unavailable(&self, unavailable: bool) {
+        self.unavailable.store(unavailable, Ordering::Release);
+    }
+
+    /// Reads all persisted correlated audit records from disk.
+    pub fn read_all(&self) -> Result<Vec<CorrelatedAuditRecord>, String> {
+        read_correlated_audit_log(&self.path)
+    }
+}
+
+#[async_trait]
+impl CorrelatedAuditSink for NdjsonCorrelatedAuditSink {
+    async fn append_record(&self, record: CorrelatedAuditRecord) -> Result<(), String> {
+        if self.unavailable.load(Ordering::Acquire) {
+            return Err("FAIL_CLOSED: correlated audit sink unavailable".into());
+        }
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| "FAIL_CLOSED: correlated audit sink lock poisoned".to_string())?;
+        let persisted = PersistedCorrelatedAuditLine::from_proto(&record);
+        let mut line = serde_json::to_string(&persisted)
+            .map_err(|e| format!("failed to serialize CorrelatedAuditRecord: {e}"))?;
+        line.push('\n');
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|e| format!("failed to open correlated audit sink: {e}"))?;
+        file.write_all(line.as_bytes())
+            .map_err(|e| format!("failed to write correlated audit record: {e}"))?;
+        file.flush()
+            .map_err(|e| format!("failed to flush correlated audit record: {e}"))?;
+        file.sync_data()
+            .map_err(|e| format!("failed to sync correlated audit record: {e}"))?;
+        Ok(())
+    }
+}
+
+/// Reads all [`CorrelatedAuditRecord`]s from an append-only NDJSON audit log.
+pub fn read_correlated_audit_log(path: &Path) -> Result<Vec<CorrelatedAuditRecord>, String> {
+    let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let reader = BufReader::new(file);
+    let mut records = Vec::new();
+    for (idx, line) in reader.lines().enumerate() {
+        let raw = line.map_err(|e| format!("I/O error at line {}: {e}", idx + 1))?;
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let parsed: PersistedCorrelatedAuditLine = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid JSON at line {}: {e}", idx + 1))?;
+        records.push(parsed.to_proto()?);
+    }
+    Ok(records)
+}
+
+/// Offline verifier over a shared multi-instance correlated audit NDJSON log.
+///
+/// Verifies every record's BLAKE3 canonical digest, Ed25519 signature against `trusted_keys`
+/// (indexed by `instance_id`), and per-instance `prev_hash` chaining.
+pub fn verify_correlated_audit_log(
+    path: &Path,
+    trusted_keys: &HashMap<String, VerifyingKey>,
+) -> Result<Vec<CorrelatedAuditRecord>, String> {
+    let records = read_correlated_audit_log(path)?;
+    if records.is_empty() {
+        return Err("correlated audit log is empty".into());
+    }
+    let mut last_hash_by_instance: HashMap<String, [u8; 32]> = HashMap::new();
+    for (idx, rec) in records.iter().enumerate() {
+        let vk = trusted_keys.get(&rec.instance_id).ok_or_else(|| {
+            format!(
+                "line {}: untrusted instance_id '{}'",
+                idx + 1,
+                rec.instance_id
+            )
+        })?;
+        let digest = verify_correlated_audit_record(rec, vk)
+            .map_err(|e| format!("line {}: {e}", idx + 1))?;
+        let expected_prev = last_hash_by_instance
+            .get(&rec.instance_id)
+            .copied()
+            .unwrap_or([0u8; 32]);
+        if rec.prev_hash.as_slice() != expected_prev.as_slice() {
+            return Err(format!(
+                "line {}: broken BLAKE3 prev_hash chain for instance '{}'",
+                idx + 1,
+                rec.instance_id
+            ));
+        }
+        last_hash_by_instance.insert(rec.instance_id.clone(), digest);
+    }
+    Ok(records)
+}
+
+/// In-memory append-only correlated audit sink (default fallback when no file path is configured).
+#[derive(Default)]
+pub struct InMemoryCorrelatedAuditSink {
+    records: Mutex<Vec<CorrelatedAuditRecord>>,
+    unavailable: AtomicBool,
+}
+
+impl InMemoryCorrelatedAuditSink {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_unavailable(&self, unavailable: bool) {
+        self.unavailable.store(unavailable, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<CorrelatedAuditRecord> {
+        self.records.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+#[async_trait]
+impl CorrelatedAuditSink for InMemoryCorrelatedAuditSink {
+    async fn append_record(&self, record: CorrelatedAuditRecord) -> Result<(), String> {
+        if self.unavailable.load(Ordering::Acquire) {
+            return Err("FAIL_CLOSED: correlated audit sink unavailable".into());
+        }
+        let mut guard = self
+            .records
+            .lock()
+            .map_err(|_| "FAIL_CLOSED: correlated audit sink lock poisoned".to_string())?;
+        guard.push(record);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct AggregatorState {
+    aggregate_risk_e6: u64,
+    aggregate_resource_e6: u64,
+    aggregate_blast_radius_bps: u32,
+    max_observed_clock: u64,
+    last_clock_by_instance: HashMap<String, u64>,
+    contributing_instances: BTreeSet<String>,
+}
+
+/// Fail-closed multi-instance emergent effect aggregator shared across fleet coordinators.
+pub struct FleetEmergentEffectAggregator {
+    budget: EmergentPolicyBudget,
+    state: Mutex<AggregatorState>,
+    unavailable: AtomicBool,
+}
+
+impl FleetEmergentEffectAggregator {
+    #[must_use]
+    pub fn new(budget: EmergentPolicyBudget) -> Self {
+        Self {
+            budget,
+            state: Mutex::new(AggregatorState::default()),
+            unavailable: AtomicBool::new(false),
+        }
+    }
+
+    /// Injects a fail-closed unavailability fault for testing.
+    pub fn set_unavailable(&self, unavailable: bool) {
+        self.unavailable.store(unavailable, Ordering::Release);
+    }
+}
+
+#[async_trait]
+impl EmergentEffectAggregator for FleetEmergentEffectAggregator {
+    async fn evaluate_and_reserve(
+        &self,
+        effect: EffectVector,
+    ) -> Result<EmergentInvariantVerdict, String> {
+        if self.unavailable.load(Ordering::Acquire) {
+            return Err("FAIL_CLOSED: emergent effect aggregator unavailable".into());
+        }
+        if effect.instance_id.trim().is_empty() || effect.region_id.trim().is_empty() {
+            return Err("FAIL_CLOSED: effect vector missing instance_id or region_id".into());
+        }
+
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| "FAIL_CLOSED: emergent aggregator lock poisoned".to_string())?;
+
+        // Fail-closed logical clock monotonicity & skew check.
+        if let Some(&prev_clock) = st.last_clock_by_instance.get(&effect.instance_id) {
+            if effect.logical_clock <= prev_clock {
+                return Err(format!(
+                    "FAIL_CLOSED: non-monotonic logical_clock for instance '{}' ({} <= {})",
+                    effect.instance_id, effect.logical_clock, prev_clock
+                ));
+            }
+        }
+        if st.max_observed_clock > effect.logical_clock
+            && st.max_observed_clock - effect.logical_clock > self.budget.max_clock_skew
+        {
+            return Err(format!(
+                "FAIL_CLOSED: logical clock skew exceeded ({} vs max {})",
+                effect.logical_clock, st.max_observed_clock
+            ));
+        }
+
+        let next_risk = st.aggregate_risk_e6.saturating_add(effect.risk_cost_e6);
+        let next_resource = st
+            .aggregate_resource_e6
+            .saturating_add(effect.resource_delta_e6);
+        let next_blast = st
+            .aggregate_blast_radius_bps
+            .saturating_add(effect.blast_radius_bps);
+
+        let mut instances = st.contributing_instances.clone();
+        instances.insert(effect.instance_id.clone());
+
+        if next_risk > self.budget.max_risk_e6
+            || next_resource > self.budget.max_resource_e6
+            || next_blast > self.budget.max_blast_radius_bps
+        {
+            return Ok(EmergentInvariantVerdict {
+                allowed: false,
+                reason: format!(
+                    "emergent budget exceeded: risk={next_risk}/{}, resource={next_resource}/{}, blast_bps={next_blast}/{}",
+                    self.budget.max_risk_e6,
+                    self.budget.max_resource_e6,
+                    self.budget.max_blast_radius_bps,
+                ),
+                aggregate_risk_e6: next_risk,
+                risk_budget_e6: self.budget.max_risk_e6,
+                aggregate_resource_e6: next_resource,
+                resource_budget_e6: self.budget.max_resource_e6,
+                aggregate_blast_radius_bps: next_blast,
+                blast_radius_budget_bps: self.budget.max_blast_radius_bps,
+                contributing_instances: instances.into_iter().collect(),
+            });
+        }
+
+        st.aggregate_risk_e6 = next_risk;
+        st.aggregate_resource_e6 = next_resource;
+        st.aggregate_blast_radius_bps = next_blast;
+        st.max_observed_clock = st.max_observed_clock.max(effect.logical_clock);
+        st.last_clock_by_instance
+            .insert(effect.instance_id, effect.logical_clock);
+        st.contributing_instances = instances.clone();
+
+        Ok(EmergentInvariantVerdict {
+            allowed: true,
+            reason: "OK".into(),
+            aggregate_risk_e6: next_risk,
+            risk_budget_e6: self.budget.max_risk_e6,
+            aggregate_resource_e6: next_resource,
+            resource_budget_e6: self.budget.max_resource_e6,
+            aggregate_blast_radius_bps: next_blast,
+            blast_radius_budget_bps: self.budget.max_blast_radius_bps,
+            contributing_instances: instances.into_iter().collect(),
+        })
+    }
 }

@@ -26,9 +26,18 @@ use arkhe_federation_proto::{
     VerifyProposalRequest, VerifyProposalResponse, WorkIntent, PROTOCOL_VERSION,
 };
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
-use arkhe_kernel::{broker::AsyncCapabilityExecutor, ContainmentGate};
+use arkhe_kernel::{
+    broker::AsyncCapabilityExecutor,
+    kill_switch_model::EStopState,
+    safety_client::{
+        PreDispatchActuatorCommand, PreDispatchClampResult, SafetyClientError, SafetyPlaneClient,
+        SafetyPlaneStatus, SignedSafetyReceipt,
+    },
+    to_protocol_estop_state, CapabilityChecker, ContainmentGate, GateDecision,
+};
 use arkhe_runtime::federation::{
     EvidenceAnchorEndpoint, FederationConfig, FederationCoordinator, FederationError,
+    RegionalHubEndpoint,
 };
 use arkhe_verify_core::federation::{
     verify_federated_execution_receipt, FederatedTrustAnchor, FederationVerifyError,
@@ -92,6 +101,155 @@ impl PolicyResolver for AllowAllPolicy {
     fn resolve(&self, _intent: &CoreWorkIntent, _policy: &PolicyBinding) -> PolicyVerdict {
         PolicyVerdict::Allow
     }
+}
+
+struct NominalSafetyPlane {
+    signing_key: SigningKey,
+}
+
+impl NominalSafetyPlane {
+    fn new() -> Self {
+        Self {
+            signing_key: SigningKey::from_bytes(&[0x71u8; 32]),
+        }
+    }
+
+    fn sign_receipt(&self, phase: &str, subject: &str) -> SignedSafetyReceipt {
+        SignedSafetyReceipt::seal(
+            &self.signing_key,
+            1,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            phase,
+            1_000,
+            subject,
+            0,
+            0.0,
+            true,
+            true,
+            to_protocol_estop_state(EStopState::Nominal),
+            "NOMINAL",
+            false,
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl CapabilityChecker for NominalSafetyPlane {
+    async fn check_capability(
+        &self,
+        _principal: &str,
+        action: &str,
+        _scope: &str,
+        _now: u64,
+    ) -> GateDecision {
+        GateDecision::Allow {
+            action: action.to_string(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl SafetyPlaneClient for NominalSafetyPlane {
+    async fn fetch_status(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
+        self.fetch_status_blocking()
+    }
+
+    fn fetch_status_blocking(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
+        Ok(SafetyPlaneStatus {
+            ok: true,
+            code: "OK".into(),
+            safety_state: EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            sto_latched: false,
+            quick_stop_latched: false,
+            audit_healthy: true,
+            onchain_heartbeat_fresh: true,
+            audit_events: 1,
+            external_heartbeat_fresh: true,
+            external_heartbeat_ttl_remaining_secs: Some(30),
+        })
+    }
+
+    async fn check_pre_dispatch_clamp(
+        &self,
+        cmd: &PreDispatchActuatorCommand,
+    ) -> Result<PreDispatchClampResult, SafetyClientError> {
+        let receipt = self.sign_receipt("pre_dispatch_clamp", &cmd.joint_id);
+        Ok(PreDispatchClampResult {
+            ok: true,
+            code: "OK".into(),
+            safety_state: EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            released_to_wbc: true,
+            applied_torque_nm: cmd.torque_nm,
+            pre_token_clamp_applied: true,
+            receipt: Some(receipt),
+        })
+    }
+
+    fn verify_signed_receipt(
+        &self,
+        receipt: &SignedSafetyReceipt,
+    ) -> Result<(), SafetyClientError> {
+        receipt
+            .verify(&self.signing_key.verifying_key())
+            .map_err(SafetyClientError::from)
+    }
+
+    async fn pre_dispatch(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        Ok(self.sign_receipt("pre_dispatch", action))
+    }
+
+    async fn record_post_execution(
+        &self,
+        _intent_digest: &str,
+        _authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        Ok(self.sign_receipt("post_execution", outcome))
+    }
+
+    fn pre_dispatch_blocking(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        Ok(self.sign_receipt("pre_dispatch", action))
+    }
+
+    fn record_post_execution_blocking(
+        &self,
+        _intent_digest: &str,
+        _authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        Ok(self.sign_receipt("post_execution", outcome))
+    }
+}
+
+fn test_gate() -> ContainmentGate<AllowAllPolicy> {
+    let plane = Arc::new(NominalSafetyPlane::new());
+    let cap_gate = arkhe_kernel::CapabilityGate {
+        capabilities: vec![arkhe_kernel::Capability {
+            principal: "operator@arkhe".into(),
+            action: "Simulate".into(),
+            scope: "fed-policy-v1".into(),
+            expires_at: u64::MAX,
+        }],
+    };
+    ContainmentGate::with_capability_gate(AllowAllPolicy, cap_gate, EStopState::Nominal)
+        .with_safety_plane_client(plane.clone())
+        .with_capability_checker(plane)
 }
 
 #[derive(Default)]
@@ -236,6 +394,7 @@ impl FormalVerificationService for MockVerifierServer {
             canonical_digest: vec![],
             signer_public_key: vec![],
             signature: vec![],
+            attestations: vec![],
         };
         sign_verdict(&mut verdict, &self.signing_key);
         Ok(Response::new(VerifyProposalResponse {
@@ -386,17 +545,29 @@ async fn spawn_mesh(
     });
 
     let cfg = FederationConfig {
-        cognition_url: format!("https://{cog_addr}"),
-        cognition_server_domain: "cognition.arkhe.local".into(),
-        cognition_verifying_key: cog_key.verifying_key(),
-        verifier_url: format!("https://{ver_addr}"),
-        verifier_server_domain: "verifier.arkhe.local".into(),
-        verifier_verifying_key: ver_key.verifying_key(),
-        evidence_anchor: Some(EvidenceAnchorEndpoint {
-            url: format!("https://{anc_addr}"),
-            server_domain: "anchor.arkhe.local".into(),
-            verifying_key: anc_key.verifying_key(),
-        }),
+        instance_id: "runtime-e2e-1".into(),
+        region_id: "us-east-1".into(),
+        regional_hubs: vec![RegionalHubEndpoint {
+            hub_id: "hub-us-east-1".into(),
+            region_id: "us-east-1".into(),
+            cognition_url: format!("https://{cog_addr}"),
+            cognition_server_domain: "cognition.arkhe.local".into(),
+            cognition_verifying_key: cog_key.verifying_key(),
+            verifier_url: format!("https://{ver_addr}"),
+            verifier_server_domain: "verifier.arkhe.local".into(),
+            verifier_verifying_key: ver_key.verifying_key(),
+            evidence_anchor: Some(EvidenceAnchorEndpoint {
+                url: format!("https://{anc_addr}"),
+                server_domain: "anchor.arkhe.local".into(),
+                verifying_key: anc_key.verifying_key(),
+            }),
+            quarantine_url: None,
+            quarantine_server_domain: None,
+            hub_verifying_key: ver_key.verifying_key(),
+        }],
+        quorum_k: 1,
+        quorum_n: 1,
+        trusted_quarantine_signers: vec![gateway_key.verifying_key(), ver_key.verifying_key()],
         gateway_verifying_key: gateway_key.verifying_key(),
         runtime_signing_key: rt_key.clone(),
         mtls: rt_tls,
@@ -409,8 +580,8 @@ async fn spawn_mesh(
 #[tokio::test]
 async fn e2e_five_layers_mtls_and_verify_core_receipt() {
     let (cfg, gateway_key, cog_key, ver_key, rt_key, _) = spawn_mesh(false, false).await;
-    let coordinator = FederationCoordinator::new(cfg);
-    let gate = ContainmentGate::new(AllowAllPolicy);
+    let coordinator = FederationCoordinator::try_new(cfg).unwrap();
+    let gate = test_gate();
     let store = InMemoryEvidenceStore::default();
     let exec_calls = Arc::new(AtomicUsize::new(0));
     let executor = CountingExecutor {
@@ -468,9 +639,9 @@ async fn cognition_service_crash_blocks_execution_deterministically() {
         .unwrap()
         .local_addr()
         .unwrap();
-    cfg.cognition_url = format!("https://{dead_port}");
+    cfg.regional_hubs[0].cognition_url = format!("https://{dead_port}");
 
-    let coordinator = FederationCoordinator::new(cfg);
+    let coordinator = FederationCoordinator::try_new(cfg).unwrap();
     let gate = ContainmentGate::new(AllowAllPolicy);
     let store = InMemoryEvidenceStore::default();
     let exec_calls = Arc::new(AtomicUsize::new(0));
@@ -513,9 +684,9 @@ async fn lean_verifier_crash_blocks_execution_deterministically() {
         .unwrap()
         .local_addr()
         .unwrap();
-    cfg.verifier_url = format!("https://{dead_port}");
+    cfg.regional_hubs[0].verifier_url = format!("https://{dead_port}");
 
-    let coordinator = FederationCoordinator::new(cfg);
+    let coordinator = FederationCoordinator::try_new(cfg).unwrap();
     let gate = ContainmentGate::new(AllowAllPolicy);
     let store = InMemoryEvidenceStore::default();
     let exec_calls = Arc::new(AtomicUsize::new(0));
@@ -553,7 +724,7 @@ async fn lean_verifier_crash_blocks_execution_deterministically() {
 #[tokio::test]
 async fn protocol_version_mismatch_blocks_and_records_evidence() {
     let (cfg, gateway_key, _, _, _, _) = spawn_mesh(false, false).await;
-    let coordinator = FederationCoordinator::new(cfg);
+    let coordinator = FederationCoordinator::try_new(cfg).unwrap();
     let gate = ContainmentGate::new(AllowAllPolicy);
     let store = InMemoryEvidenceStore::default();
     let exec_calls = Arc::new(AtomicUsize::new(0));
@@ -588,7 +759,7 @@ async fn protocol_version_mismatch_blocks_and_records_evidence() {
 #[tokio::test]
 async fn formal_verdict_rejection_blocks_execution() {
     let (cfg, gateway_key, _, _, _, _) = spawn_mesh(false, true).await;
-    let coordinator = FederationCoordinator::new(cfg);
+    let coordinator = FederationCoordinator::try_new(cfg).unwrap();
     let gate = ContainmentGate::new(AllowAllPolicy);
     let store = InMemoryEvidenceStore::default();
     let exec_calls = Arc::new(AtomicUsize::new(0));
@@ -623,7 +794,7 @@ async fn formal_verdict_rejection_blocks_execution() {
 #[tokio::test]
 async fn tampered_proposal_signature_fails_closed() {
     let (cfg, gateway_key, _, _, _, _) = spawn_mesh(true, false).await;
-    let coordinator = FederationCoordinator::new(cfg);
+    let coordinator = FederationCoordinator::try_new(cfg).unwrap();
     let gate = ContainmentGate::new(AllowAllPolicy);
     let store = InMemoryEvidenceStore::default();
     let exec_calls = Arc::new(AtomicUsize::new(0));
@@ -786,17 +957,29 @@ async fn multiprocess_cross_repo_binaries_e2e() {
     }
 
     let cfg = FederationConfig {
-        cognition_url: format!("https://{cog_addr}"),
-        cognition_server_domain: "cognition.arkhe.local".into(),
-        cognition_verifying_key: cog_key.verifying_key(),
-        verifier_url: format!("https://{ver_addr}"),
-        verifier_server_domain: "verifier.arkhe.local".into(),
-        verifier_verifying_key: ver_key.verifying_key(),
-        evidence_anchor: Some(EvidenceAnchorEndpoint {
-            url: format!("https://{anc_addr}"),
-            server_domain: "anchor.arkhe.local".into(),
-            verifying_key: anc_key.verifying_key(),
-        }),
+        instance_id: "runtime-cross-repo".into(),
+        region_id: "us-east-1".into(),
+        regional_hubs: vec![RegionalHubEndpoint {
+            hub_id: "hub-cross-repo".into(),
+            region_id: "us-east-1".into(),
+            cognition_url: format!("https://{cog_addr}"),
+            cognition_server_domain: "cognition.arkhe.local".into(),
+            cognition_verifying_key: cog_key.verifying_key(),
+            verifier_url: format!("https://{ver_addr}"),
+            verifier_server_domain: "verifier.arkhe.local".into(),
+            verifier_verifying_key: ver_key.verifying_key(),
+            evidence_anchor: Some(EvidenceAnchorEndpoint {
+                url: format!("https://{anc_addr}"),
+                server_domain: "anchor.arkhe.local".into(),
+                verifying_key: anc_key.verifying_key(),
+            }),
+            quarantine_url: None,
+            quarantine_server_domain: None,
+            hub_verifying_key: ver_key.verifying_key(),
+        }],
+        quorum_k: 1,
+        quorum_n: 1,
+        trusted_quarantine_signers: vec![gateway_key.verifying_key(), ver_key.verifying_key()],
         gateway_verifying_key: gateway_key.verifying_key(),
         runtime_signing_key: rt_key.clone(),
         mtls: rt_tls,
@@ -804,8 +987,8 @@ async fn multiprocess_cross_repo_binaries_e2e() {
         rpc_timeout: Duration::from_secs(5),
     };
 
-    let coordinator = FederationCoordinator::new(cfg);
-    let gate = ContainmentGate::new(AllowAllPolicy);
+    let coordinator = FederationCoordinator::try_new(cfg).unwrap();
+    let gate = test_gate();
     let store = InMemoryEvidenceStore::default();
     let exec_calls = Arc::new(AtomicUsize::new(0));
     let executor = CountingExecutor {

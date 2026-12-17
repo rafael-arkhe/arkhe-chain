@@ -6,8 +6,10 @@ license.workspace = true
 description = "Gateway federado de E-stop e relayer de heartbeat on-chain sobre arkhe-safety-daemon, arkhe-jules-safety-sidecar e arkhe."
 
 [dependencies]
+arkhe-federation-proto = { path = "../../integration/arkhe-federation-proto" }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
 arkhe-safety-daemon = { path = "../arkhe-safety-daemon" }
+tonic = { version = "0.12", features = ["transport", "tls"] }
 async-trait.workspace = true
 base64.workspace = true
 blake3.workspace = true

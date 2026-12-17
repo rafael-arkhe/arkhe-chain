@@ -2700,6 +2700,7 @@ name = "arkhe-safety-gateway"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "arkhe-federation-proto",
  "arkhe-gate",
  "arkhe-governance",
  "arkhe-kernel",
@@ -2718,6 +2719,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tonic",
  "tracing",
  "tracing-subscriber 0.3.23",
 ]
