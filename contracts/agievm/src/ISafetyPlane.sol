@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {IGuardianHierarchy} from "./IGuardianHierarchy.sol";
+
 /// @title ISafetyPlane
-/// @notice Interface canônica do plano de segurança on-chain do AGIEVM (Stage 0 -> Stage 3, v1.5).
-/// @dev Implementada por SafetyPlane e AegisSafetyPlane (Stage 3).
-interface ISafetyPlane {
+/// @notice Interface canônica do plano de segurança on-chain do AGIEVM (Stage 0 -> Stage 3, v1.5 + L7).
+/// @dev Implementada por SafetyPlane e SafetyPlaneStub; herda `IGuardianHierarchy` para expor
+///      `getProposalHoldState`, papéis de Guardian AI (`ALPHA`, `BETA`, `GAMMA`), quórum 2-de-3 do
+///      `Warden Triumvirate` e eventos canônicos de `HOLD`.
+interface ISafetyPlane is IGuardianHierarchy {
     /// @notice Registro imutável de um `SAFETY_VETO` assinado e irreversível (v1.5).
     struct SignedSafetyVeto {
         bool active;

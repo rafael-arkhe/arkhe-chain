@@ -621,8 +621,9 @@ fn custody_seal_event_enforces_bounded_timeout_on_hung_kms() {
     use std::time::{Duration, Instant};
 
     struct HungSigner;
+    #[async_trait]
     impl WerSigner for HungSigner {
-        fn sign(&self, _payload: &[u8]) -> Result<[u8; 64], String> {
+        async fn sign(&self, _payload: &[u8]) -> Result<[u8; 64], String> {
             std::thread::sleep(Duration::from_secs(30));
             Ok([0u8; 64])
         }
@@ -635,8 +636,12 @@ fn custody_seal_event_enforces_bounded_timeout_on_hung_kms() {
     }
 
     struct UnusedTsa;
+    #[async_trait]
     impl TimestampProvider for UnusedTsa {
-        fn timestamp_checkpoint(&self, _cp: &SignedCheckpoint) -> Result<TimestampProof, String> {
+        async fn timestamp_checkpoint(
+            &self,
+            _cp: &SignedCheckpoint,
+        ) -> Result<TimestampProof, String> {
             Err("should not reach TSA when KMS times out".into())
         }
     }

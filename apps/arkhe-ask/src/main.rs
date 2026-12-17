@@ -476,7 +476,8 @@ async fn main() {
                 .collect();
             let flag = Arc::new(AtomicBool::new(false));
             let driver = PgKafkaOutboxDriver::new(worker_journal.clone(), broker_list, topic)
-                .with_readiness_flag(Arc::clone(&flag));
+                .with_readiness_flag(Arc::clone(&flag))
+                .with_lag_sample_interval(worker_config.lag_sample_interval);
             let poll_interval = worker_config.idle_poll;
             let backoff =
                 BackoffPolicy::new(worker_config.initial_backoff, worker_config.max_backoff);

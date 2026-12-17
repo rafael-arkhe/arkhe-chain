@@ -21,6 +21,66 @@ contract RevertingModelRegistry {
 
 /// @notice Mock de SafetyPlane que reverte para validar fallback fail-closed (REJECTED_INDETERMINATE).
 contract RevertingSafetyPlane is ISafetyPlane {
+    function getGuardianRole(address) external pure override returns (GuardianRole) {
+        revert("safety-plane-unavailable");
+    }
+
+    function getGuardianAi(GuardianRole) external pure override returns (address) {
+        revert("safety-plane-unavailable");
+    }
+
+    function getWardenTriumvirate() external pure override returns (address[3] memory) {
+        revert("safety-plane-unavailable");
+    }
+
+    function isWarden(address) external pure override returns (bool) {
+        revert("safety-plane-unavailable");
+    }
+
+    function isGuardianOrWarden(address) external pure override returns (bool) {
+        revert("safety-plane-unavailable");
+    }
+
+    function getProposalHoldState(bytes32) external pure override returns (ProposalHoldState) {
+        revert("safety-plane-unavailable");
+    }
+
+    function computeRecoveryActionHash(bytes32, bytes32, uint256) external pure override returns (bytes32) {
+        revert("safety-plane-unavailable");
+    }
+
+    function tripCircuitBreaker() external pure override {
+        revert("safety-plane-unavailable");
+    }
+
+    function pauseModel(bytes32) external pure override {
+        revert("safety-plane-unavailable");
+    }
+
+    function placeProposalHold(bytes32, bytes32) external pure override {
+        revert("safety-plane-unavailable");
+    }
+
+    function approveRecoveryAction(bytes32) external pure override {
+        revert("safety-plane-unavailable");
+    }
+
+    function disarmCircuitBreaker() external pure override {
+        revert("safety-plane-unavailable");
+    }
+
+    function unpauseModel(bytes32) external pure override {
+        revert("safety-plane-unavailable");
+    }
+
+    function releaseProposalHold(bytes32) external pure override {
+        revert("safety-plane-unavailable");
+    }
+
+    function rotateWarden(uint8, address) external pure override {
+        revert("safety-plane-unavailable");
+    }
+
     function isActionAllowed(bytes32, bytes32) external pure override returns (bool, bytes32) {
         revert("safety-plane-unavailable");
     }
@@ -142,7 +202,7 @@ contract AgiN1GateFacadeTest is Test {
         safetyPlane.setModelAllowed(modelId, true);
         safetyPlane.setWindowConfig(3600, 100);
         safetyPlane.setSignatureVerifier(verifier);
-        safetyPlane.setGuardian(guardian, true);
+        safetyPlane.configureWardenTriumvirate(guardian, address(0x2002), address(0x2003));
 
         facade = new AgiN1GateFacade(
             verifier,
@@ -236,16 +296,31 @@ contract AgiN1GateFacadeTest is Test {
         bytes32 vetoHash = _recordGuardianSignedVeto(p.proposalHash, ReasonCodes.SAFETY_VETO);
         assertTrue(safetyPlane.hasPermanentSafetyVeto(p.proposalHash));
 
-        // Mutador legado onlyGuardian não pode remover um SAFETY_VETO assinado.
+        // releaseProposalHold não pode remover um SAFETY_VETO assinado (nem sob quórum 2-de-3).
         vm.prank(guardian);
         vm.expectRevert(abi.encodeWithSelector(SafetyPlane.SignedVetoIrreversible.selector, p.proposalHash));
-        safetyPlane.setProposalVeto(p.proposalHash, false);
+        safetyPlane.releaseProposalHold(p.proposalHash);
 
-        // Outros mutadores onlyGuardian (desarmar disjuntor / despausar modelo) também não removem o veto.
+        // Outros mutadores de recuperação (desarmar disjuntor / despausar modelo) também não removem o veto.
+        bytes32 disarmHash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_DISARM_CIRCUIT_BREAKER(), bytes32(0), safetyPlane.recoveryNonce()
+        );
         vm.prank(guardian);
-        safetyPlane.setCircuitBreaker(false);
+        safetyPlane.approveRecoveryAction(disarmHash);
+        vm.prank(address(0x2002));
+        safetyPlane.approveRecoveryAction(disarmHash);
+        vm.prank(address(0x2002));
+        safetyPlane.disarmCircuitBreaker();
+
+        bytes32 unpauseHash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_UNPAUSE_MODEL(), p.modelId, safetyPlane.recoveryNonce()
+        );
         vm.prank(guardian);
-        safetyPlane.setModelPaused(p.modelId, false);
+        safetyPlane.approveRecoveryAction(unpauseHash);
+        vm.prank(address(0x2002));
+        safetyPlane.approveRecoveryAction(unpauseHash);
+        vm.prank(address(0x2002));
+        safetyPlane.unpauseModel(p.modelId);
         assertTrue(safetyPlane.hasPermanentSafetyVeto(p.proposalHash));
 
         AgiN1GateFacade.FacadeDecision memory decision = facade.evaluateProposalWithCompliance(p, ctx, sig);
@@ -691,7 +766,7 @@ contract AgiN1GateFacadeTest is Test {
         goldenSafetyPlane.setModelAllowed(modelId, true);
         goldenSafetyPlane.setWindowConfig(3600, 100);
         goldenSafetyPlane.setSignatureVerifier(verifier);
-        goldenSafetyPlane.setGuardian(guardian, true);
+        goldenSafetyPlane.configureWardenTriumvirate(guardian, address(0x2002), address(0x2003));
         vm.stopPrank();
 
         address facadeDeployer = address(0xD001);

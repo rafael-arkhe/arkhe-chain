@@ -6,6 +6,7 @@ import {ActionGate} from "../src/ActionGate.sol";
 import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {IChatModel} from "../src/IChatModel.sol";
+import {IGuardianHierarchy} from "../src/IGuardianHierarchy.sol";
 import {ISafetyPlane} from "../src/ISafetyPlane.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
@@ -20,7 +21,10 @@ import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
 ///      integração com `ActionGate` e superfície v1.5 de veto assinado irreversível (`vetoHash`).
 contract SafetyPlaneDeployContractTest is Test {
     uint256 private constant GUARDIAN_PK = 0xA11CE;
+    uint256 private constant WARDEN2_PK = 0x2222;
+    uint256 private constant WARDEN3_PK = 0x3333;
     uint256 private constant SIGNER_PK = 0xB0B;
+    address private constant GUARDIAN_GAMMA = address(0x60A2D1A3);
 
     bytes32 private constant GATE_VERSION = keccak256("agievm-stage0-v0.1.0");
     bytes32 private constant POLICY_ID = keccak256("policy-stage0-default");
@@ -37,6 +41,8 @@ contract SafetyPlaneDeployContractTest is Test {
     bytes private constant PROMPT = bytes("verificar ciclo de vida ISafetyPlane");
 
     address private guardian;
+    address private warden2;
+    address private warden3;
     bytes private guardianPubkey;
     address private signer;
     bytes private signerPubkey;
@@ -51,6 +57,8 @@ contract SafetyPlaneDeployContractTest is Test {
     function setUp() public {
         vm.warp(1_700_000_000);
         guardian = vm.addr(GUARDIAN_PK);
+        warden2 = vm.addr(WARDEN2_PK);
+        warden3 = vm.addr(WARDEN3_PK);
         guardianPubkey = abi.encodePacked(guardian);
         signer = vm.addr(SIGNER_PK);
         signerPubkey = abi.encodePacked(signer);
@@ -62,7 +70,7 @@ contract SafetyPlaneDeployContractTest is Test {
         );
         modelRegistry.setModel(MODEL_ID, address(mockModel));
 
-        // 1. SafetyPlane de produção configurado como no fluxo DeployLocal.
+        // 1. SafetyPlane de produção configurado como no fluxo DeployLocal + L7 Warden Triumvirate.
         AegisPolicyRegistry policyRegistry = new AegisPolicyRegistry();
         uint256 policyVersion = policyRegistry.registerPolicy(
             POLICY_ID,
@@ -76,7 +84,8 @@ contract SafetyPlaneDeployContractTest is Test {
         prodPlane.setSignatureVerifier(verifier);
         prodPlane.setActivePolicy(POLICY_ID, policyVersion);
         prodPlane.setModelAllowed(MODEL_ID, true);
-        prodPlane.setGuardian(guardian, true);
+        prodPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.GAMMA, GUARDIAN_GAMMA);
+        prodPlane.configureWardenTriumvirate(guardian, warden2, warden3);
 
         // 2. SafetyPlaneStub (Stage 0) sob controle do mesmo guardião.
         vm.prank(guardian);
@@ -108,30 +117,60 @@ contract SafetyPlaneDeployContractTest is Test {
         return abi.encodePacked(r, s, v);
     }
 
-    function _setModelPause(ISafetyPlane plane, bool isStub, bytes32 modelId, bool paused) internal {
+    function _approveQuorum(SafetyPlane realPlane, bytes32 actionType, bytes32 targetId) internal {
+        bytes32 actionHash = realPlane.computeRecoveryActionHash(actionType, targetId, realPlane.recoveryNonce());
         vm.prank(guardian);
+        realPlane.approveRecoveryAction(actionHash);
+        vm.prank(warden2);
+        realPlane.approveRecoveryAction(actionHash);
+    }
+
+    function _setModelPause(ISafetyPlane plane, bool isStub, bytes32 modelId, bool paused) internal {
         if (isStub) {
+            vm.prank(guardian);
             SafetyPlaneStub(address(plane)).setModelVeto(modelId, paused);
+        } else if (paused) {
+            vm.prank(guardian);
+            plane.pauseModel(modelId);
         } else {
-            SafetyPlane(address(plane)).setModelPaused(modelId, paused);
+            SafetyPlane realPlane = SafetyPlane(address(plane));
+            _approveQuorum(realPlane, realPlane.RECOVERY_UNPAUSE_MODEL(), modelId);
+            vm.prank(warden2);
+            plane.unpauseModel(modelId);
         }
     }
 
     function _setGlobalPause(ISafetyPlane plane, bool isStub, bool paused) internal {
-        vm.prank(guardian);
         if (isStub) {
+            vm.prank(guardian);
             SafetyPlaneStub(address(plane)).setVetoAll(paused);
+        } else if (paused) {
+            vm.prank(guardian);
+            plane.tripCircuitBreaker();
         } else {
-            SafetyPlane(address(plane)).setCircuitBreaker(paused);
+            SafetyPlane realPlane = SafetyPlane(address(plane));
+            _approveQuorum(realPlane, realPlane.RECOVERY_DISARM_CIRCUIT_BREAKER(), bytes32(0));
+            vm.prank(warden2);
+            plane.disarmCircuitBreaker();
         }
     }
 
-    function _setProposalVeto(ISafetyPlane plane, bool isStub, bytes32 proposalHash, bool vetoed) internal {
-        vm.prank(guardian);
+    function _setProposalHold(ISafetyPlane plane, bool isStub, bytes32 proposalHash, bool held) internal {
         if (isStub) {
-            SafetyPlaneStub(address(plane)).setProposalVeto(proposalHash, vetoed);
+            vm.prank(guardian);
+            if (held) {
+                plane.placeProposalHold(proposalHash, ReasonCodes.SAFETY_HOLD);
+            } else {
+                plane.releaseProposalHold(proposalHash);
+            }
+        } else if (held) {
+            vm.prank(guardian);
+            plane.placeProposalHold(proposalHash, ReasonCodes.SAFETY_HOLD);
         } else {
-            SafetyPlane(address(plane)).setProposalVeto(proposalHash, vetoed);
+            SafetyPlane realPlane = SafetyPlane(address(plane));
+            _approveQuorum(realPlane, realPlane.RECOVERY_RELEASE_HOLD(), proposalHash);
+            vm.prank(warden2);
+            plane.releaseProposalHold(proposalHash);
         }
     }
 
@@ -173,16 +212,16 @@ contract SafetyPlaneDeployContractTest is Test {
         assertTrue(allowedView, "desarme da pausa global deve restaurar aprovacao");
         assertEq(reasonView, ReasonCodes.APPROVED, "desarme global deve retornar APPROVED");
 
-        // 4. Veto reversível de proposta específica.
-        _setProposalVeto(plane, isStub, PROPOSAL_LEGACY_VETO, true);
+        // 4. Suspensão reversível de proposta em HOLD e liberação sob quórum.
+        _setProposalHold(plane, isStub, PROPOSAL_LEGACY_VETO, true);
         (allowedView, reasonView) = plane.isActionAllowed(PROPOSAL_LEGACY_VETO, MODEL_ID);
-        assertFalse(allowedView, "proposta vetada deve ser bloqueada");
-        assertEq(reasonView, ReasonCodes.REJECTED_SAFETY_PLANE, "veto de proposta deve retornar REJECTED_SAFETY_PLANE");
+        assertFalse(allowedView, "proposta em HOLD deve ser bloqueada");
+        assertEq(reasonView, ReasonCodes.SAFETY_HOLD, "HOLD de proposta deve retornar SAFETY_HOLD");
 
-        _setProposalVeto(plane, isStub, PROPOSAL_LEGACY_VETO, false);
+        _setProposalHold(plane, isStub, PROPOSAL_LEGACY_VETO, false);
         (allowedView, reasonView) = plane.isActionAllowed(PROPOSAL_LEGACY_VETO, MODEL_ID);
-        assertTrue(allowedView, "liberacao de veto legado deve restaurar aprovacao");
-        assertEq(reasonView, ReasonCodes.APPROVED, "liberacao de veto legado deve retornar APPROVED");
+        assertTrue(allowedView, "liberacao de HOLD deve restaurar aprovacao");
+        assertEq(reasonView, ReasonCodes.APPROVED, "liberacao de HOLD deve retornar APPROVED");
 
         // 5. Superfície v1.5 de veto assinado irreversível (recordSignedSafetyVeto / getSignedSafetyVeto / vetoHash).
         ISafetyPlane.SignedSafetyVeto memory emptyVeto = plane.getSignedSafetyVeto(PROPOSAL_SIGNED_VETO);
@@ -215,9 +254,20 @@ contract SafetyPlaneDeployContractTest is Test {
         assertFalse(allowedEval, "veto assinado deve bloquear evaluateAction");
         assertEq(reasonEval, ReasonCodes.SAFETY_VETO, "evaluateAction deve retornar SAFETY_VETO");
 
-        // Irreversibilidade append-only: nem setProposalVeto(false) nem regravação podem desfazer.
-        vm.expectRevert();
-        _setProposalVeto(plane, isStub, PROPOSAL_SIGNED_VETO, false);
+        // Irreversibilidade append-only: nem releaseProposalHold com quórum nem regravação podem desfazer.
+        if (!isStub) {
+            SafetyPlane realPlane = SafetyPlane(address(plane));
+            _approveQuorum(realPlane, realPlane.RECOVERY_RELEASE_HOLD(), PROPOSAL_SIGNED_VETO);
+            vm.prank(warden2);
+            vm.expectRevert(abi.encodeWithSelector(SafetyPlane.SignedVetoIrreversible.selector, PROPOSAL_SIGNED_VETO));
+            plane.releaseProposalHold(PROPOSAL_SIGNED_VETO);
+        } else {
+            vm.prank(guardian);
+            vm.expectRevert(
+                abi.encodeWithSelector(SafetyPlaneStub.SignedVetoIrreversible.selector, PROPOSAL_SIGNED_VETO)
+            );
+            plane.releaseProposalHold(PROPOSAL_SIGNED_VETO);
+        }
 
         vm.prank(guardian);
         vm.expectRevert();
@@ -295,5 +345,62 @@ contract SafetyPlaneDeployContractTest is Test {
     /// @notice Valida o contrato completo de ciclo de vida do `ISafetyPlane` em `SafetyPlane` (produção).
     function test_contract_safety_plane_prod_deploy_lifecycle() public {
         _assertSafetyPlaneDeployContract(prodPlane, false);
+    }
+
+    /// @notice Valida que quórum 2-de-3 do Warden Triumvirate libera HOLD e restaura execução no consumidor ActionGate.
+    function test_triumvirate_quorum_releases_hold_and_restores_execution() public {
+        ActionGate gate = new ActionGate(prodPlane, verifier, modelRegistry, GATE_VERSION, POLICY_ID);
+        prodPlane.setAuthorizedGate(address(gate));
+
+        // Guardian AI GAMMA suspende proposta em HOLD imediatamente (fail-closed).
+        vm.prank(GUARDIAN_GAMMA);
+        prodPlane.placeProposalHold(PROPOSAL_GATE_APPROVED, ReasonCodes.SAFETY_HOLD);
+        assertEq(
+            uint256(prodPlane.getProposalHoldState(PROPOSAL_GATE_APPROVED)),
+            uint256(IGuardianHierarchy.ProposalHoldState.HELD)
+        );
+
+        bytes memory sig1 = _signAction(gate, PROPOSAL_GATE_APPROVED, 1);
+        // Durante HOLD, chat() não é chamado (total acumulado no teste = 1 chamada apenas após liberação 2-de-3).
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
+        ActionGate.GateResult memory heldRes = gate.executeAction(
+            PROPOSAL_GATE_APPROVED, MODEL_ID, 1, PROMPT, sig1, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(heldRes.approved, "ActionGate deve bloquear proposta em HOLD");
+        assertEq(heldRes.reasonCode, ReasonCodes.SAFETY_HOLD, "ActionGate deve retornar SAFETY_HOLD");
+        assertEq(heldRes.reply.length, 0, "proposta em HOLD nao deve retornar resposta de chat()");
+
+        // Primeiro Warden aprova liberação do HOLD -> 1 de 2 aprovações não libera o estado.
+        bytes32 releaseHash = prodPlane.computeRecoveryActionHash(
+            prodPlane.RECOVERY_RELEASE_HOLD(), PROPOSAL_GATE_APPROVED, prodPlane.recoveryNonce()
+        );
+        vm.prank(guardian);
+        prodPlane.approveRecoveryAction(releaseHash);
+
+        vm.prank(guardian);
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, releaseHash, uint8(1), uint8(2)));
+        prodPlane.releaseProposalHold(PROPOSAL_GATE_APPROVED);
+        assertEq(
+            uint256(prodPlane.getProposalHoldState(PROPOSAL_GATE_APPROVED)),
+            uint256(IGuardianHierarchy.ProposalHoldState.HELD)
+        );
+
+        // Segundo Warden distinto aprova e executa liberação do HOLD -> estado RELEASED e ActionGate aprova.
+        vm.prank(warden3);
+        prodPlane.approveRecoveryAction(releaseHash);
+
+        vm.prank(warden3);
+        prodPlane.releaseProposalHold(PROPOSAL_GATE_APPROVED);
+        assertEq(
+            uint256(prodPlane.getProposalHoldState(PROPOSAL_GATE_APPROVED)),
+            uint256(IGuardianHierarchy.ProposalHoldState.RELEASED)
+        );
+
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 1);
+        ActionGate.GateResult memory okRes = gate.executeAction(
+            PROPOSAL_GATE_APPROVED, MODEL_ID, 1, PROMPT, sig1, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertTrue(okRes.approved, "ActionGate deve aprovar proposta apos liberacao de HOLD por quorum 2-de-3");
+        assertEq(okRes.reasonCode, ReasonCodes.APPROVED);
     }
 }
