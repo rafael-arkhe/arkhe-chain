@@ -32,7 +32,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with:
           toolchain: "1.100.1"
-      - name: Install pinned cargo-sbom (v0.10.0) with SHA-256 verification
+      - name: Install pinned cargo-sbom (v0.10.0) and cargo-deny (0.20.2) with SHA-256 verification
         shell: bash
         run: |
           set -euo pipefail
@@ -42,6 +42,13 @@ jobs:
           curl -fsSL -o "${RUNNER_TEMP}/sbom-tools/cargo-sbom" "$SBOM_URL"
           printf '%s  %s\n' "$SBOM_SHA256" "${RUNNER_TEMP}/sbom-tools/cargo-sbom" | sha256sum -c -
           install -m 0755 "${RUNNER_TEMP}/sbom-tools/cargo-sbom" "$HOME/.local/bin/cargo-sbom"
+
+          DENY_URL="https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz"
+          DENY_SHA256="9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f"
+          curl -fsSL -o "${RUNNER_TEMP}/sbom-tools/cargo-deny.tar.gz" "$DENY_URL"
+          printf '%s  %s\n' "$DENY_SHA256" "${RUNNER_TEMP}/sbom-tools/cargo-deny.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/sbom-tools/cargo-deny.tar.gz" -C "$HOME/.local/bin" \
+            --strip-components=1 cargo-deny-0.20.2-x86_64-unknown-linux-musl/cargo-deny
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Generate authentic SPDX-2.3 and CycloneDX 1.5 SBOMs
         run: bash scripts/generate-sbom.sh dist/sbom Cargo.lock
