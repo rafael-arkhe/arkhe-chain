@@ -528,6 +528,125 @@ pub fn handshake_signing_message(
     msg
 }
 
+/// Transporte lock-free sobre memória compartilhada POSIX (`0o600`) com anel SPSC (`CG-7`).
+///
+/// A implementação completa do canal POSIX SHM e handshake `SO_PEERCRED` é conectada no Commit 3.
+pub struct SharedMemoryMcuTransport {
+    _private: (),
+}
+
+impl crate::authorized_action_executor::McuTransport for SharedMemoryMcuTransport {
+    fn health_check(&self) -> Result<(), crate::authorized_action_executor::McuTransportError> {
+        Err(
+            crate::authorized_action_executor::McuTransportError::Disconnected(
+                "canal SHM MCU ainda não conectado".into(),
+            ),
+        )
+    }
+
+    fn joint_limits(
+        &self,
+    ) -> Result<[SafetyLimits; MCU_DOF_COUNT], crate::authorized_action_executor::McuTransportError>
+    {
+        Err(
+            crate::authorized_action_executor::McuTransportError::Disconnected(
+                "canal SHM MCU ainda não conectado".into(),
+            ),
+        )
+    }
+
+    fn watchdog_stage(
+        &self,
+    ) -> Result<WatchdogStage, crate::authorized_action_executor::McuTransportError> {
+        Err(
+            crate::authorized_action_executor::McuTransportError::Disconnected(
+                "canal SHM MCU ainda não conectado".into(),
+            ),
+        )
+    }
+
+    fn authority_violations(
+        &self,
+    ) -> Result<u64, crate::authorized_action_executor::McuTransportError> {
+        Err(
+            crate::authorized_action_executor::McuTransportError::Disconnected(
+                "canal SHM MCU ainda não conectado".into(),
+            ),
+        )
+    }
+
+    fn clamp_activations(
+        &self,
+    ) -> Result<u64, crate::authorized_action_executor::McuTransportError> {
+        Err(
+            crate::authorized_action_executor::McuTransportError::Disconnected(
+                "canal SHM MCU ainda não conectado".into(),
+            ),
+        )
+    }
+
+    fn mcu_verifying_key(
+        &self,
+    ) -> Result<ed25519_dalek::VerifyingKey, crate::authorized_action_executor::McuTransportError>
+    {
+        Err(
+            crate::authorized_action_executor::McuTransportError::Disconnected(
+                "canal SHM MCU ainda não conectado".into(),
+            ),
+        )
+    }
+
+    fn uptime_ms(&self) -> Result<u64, crate::authorized_action_executor::McuTransportError> {
+        Err(
+            crate::authorized_action_executor::McuTransportError::Disconnected(
+                "canal SHM MCU ainda não conectado".into(),
+            ),
+        )
+    }
+
+    fn send_control_frame(
+        &self,
+        _frame: &CanFdIntentFrame,
+        _now_ns: i64,
+    ) -> Result<WatchdogStage, crate::authorized_action_executor::McuTransportError> {
+        Err(
+            crate::authorized_action_executor::McuTransportError::Disconnected(
+                "canal SHM MCU ainda não conectado".into(),
+            ),
+        )
+    }
+
+    fn tick_watchdog(
+        &self,
+        _now_ns: i64,
+    ) -> Result<WatchdogStage, crate::authorized_action_executor::McuTransportError> {
+        Err(
+            crate::authorized_action_executor::McuTransportError::Disconnected(
+                "canal SHM MCU ainda não conectado".into(),
+            ),
+        )
+    }
+
+    fn execute_actuation_cycle(
+        &self,
+        _frame: &CanFdIntentFrame,
+        _requested: &[JointActuationCommand; MCU_DOF_COUNT],
+        _now_ns: i64,
+    ) -> Result<
+        (
+            arkhe_safety_mcu::CycleOutcome,
+            [ClampedJointCommand; MCU_DOF_COUNT],
+        ),
+        crate::authorized_action_executor::McuTransportError,
+    > {
+        Err(
+            crate::authorized_action_executor::McuTransportError::Disconnected(
+                "canal SHM MCU ainda não conectado".into(),
+            ),
+        )
+    }
+}
+
 #[cfg(test)]
 mod contract_tests {
     use super::*;

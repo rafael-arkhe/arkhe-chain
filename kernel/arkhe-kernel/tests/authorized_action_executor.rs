@@ -4,19 +4,26 @@
 mod production_excludes_energized_test_constructor {
     use arkhe_kernel::authorized_action_executor::{McuSafetyPlaneClient, SafetyLimits};
 
-    trait ProbeNoEnergizedCtor {
+    trait ProbeNoLoopbackCtors {
+        fn new_loopback(_limits: SafetyLimits) -> &'static str {
+            "absent_in_production"
+        }
+
         fn new_loopback_energized_for_test(_limits: SafetyLimits) -> &'static str {
             "absent_in_production"
         }
     }
 
-    impl ProbeNoEnergizedCtor for McuSafetyPlaneClient {}
+    impl ProbeNoLoopbackCtors for McuSafetyPlaneClient {}
 
     #[test]
     fn new_loopback_energized_for_test_is_not_exposed_without_test_utils() {
-        // Em builds sem `test-utils`, `McuSafetyPlaneClient::new_loopback_energized_for_test`
-        // não pode existir como método inerente; caso contrário, sombrearia o trait acima
-        // retornando `McuSafetyPlaneClient` em vez de `&'static str` e falharia a compilação.
+        // Em builds sem `test-utils`, nem `new_loopback` nem `new_loopback_energized_for_test`
+        // podem existir como métodos inerentes; caso contrário, sombreariam o trait acima
+        // retornando `McuSafetyPlaneClient` em vez de `&'static str` e falhariam a compilação.
+        let marker_loopback: &'static str =
+            McuSafetyPlaneClient::new_loopback(SafetyLimits::default());
+        assert_eq!(marker_loopback, "absent_in_production");
         let marker: &'static str =
             McuSafetyPlaneClient::new_loopback_energized_for_test(SafetyLimits::default());
         assert_eq!(marker, "absent_in_production");
@@ -29,9 +36,9 @@ use arkhe_core::Digest32;
 use arkhe_kernel::authorized_action_executor::{
     journal_path_for_db, sign_authorization_token, ActionProposal, ActuatorDispatcher,
     AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode, Ed25519AuthorizationStore,
-    ExecutionDecision, HybridNonceWalConfig, InitialKillSwitchMode, McuSafetyPlaneClient,
-    SafeActuatorCommand, SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlaneClient,
-    SafetyRejection, WatchdogStage, REJECTED_AUTHORITY_VIOLATION,
+    ExecutionDecision, HybridNonceWalConfig, InitialKillSwitchMode, LoopbackMcuTransport,
+    McuSafetyPlaneClient, SafeActuatorCommand, SafetyCommand, SafetyDecision, SafetyLimits,
+    SafetyPlaneClient, SafetyRejection, WatchdogStage, REJECTED_AUTHORITY_VIOLATION,
 };
 #[cfg(feature = "test-utils")]
 use ed25519_dalek::SigningKey;
@@ -152,7 +159,7 @@ fn cleanup_db(path: &PathBuf) {
 }
 
 #[cfg(feature = "test-utils")]
-fn default_mcu_client() -> McuSafetyPlaneClient {
+fn default_mcu_client() -> McuSafetyPlaneClient<LoopbackMcuTransport> {
     McuSafetyPlaneClient::new_loopback_energized_for_test(SafetyLimits::default())
 }
 

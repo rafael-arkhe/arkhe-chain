@@ -21,6 +21,7 @@ pub use crate::broker_sqlite::{
     AuthenticatedOperator, GlobalKillSwitchState, InitialKillSwitchMode,
 };
 use crate::kill_switch_model::{evaluate_kill_switch, ObservedKillSwitch};
+use crate::mcu_shm_transport::SharedMemoryMcuTransport;
 use arkhe_core::Digest32;
 #[cfg(feature = "ethercat-dispatch")]
 use arkhe_ethercat_bus::{JointCommand, JointId, NonBlockingBusMailbox, OperationMode, DOF_COUNT};
@@ -28,10 +29,11 @@ pub use arkhe_gate::{
     SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlane, SafetyRejection, WatchdogStage,
     REJECTED_AUTHORITY_VIOLATION,
 };
+#[cfg(any(test, feature = "test-utils"))]
+use arkhe_safety_mcu::SafetyMcuController;
 use arkhe_safety_mcu::{
     CanFdCommandKind, CanFdIntentFrame, ClampedJointCommand, CycleOutcome, EtherCatMailboxReceipt,
-    JointActuationCommand, McuCommandError, ProceedToken, SafetyMcuController,
-    DOF_COUNT as MCU_DOF_COUNT,
+    JointActuationCommand, McuCommandError, ProceedToken, DOF_COUNT as MCU_DOF_COUNT,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -258,8 +260,17 @@ pub enum McuTransportError {
 /// Abstração de transporte determinístico entre `McuSafetyPlaneClient` e `arkhe-safety-mcu`.
 pub trait McuTransport: Send + Sync {
     fn health_check(&self) -> Result<(), McuTransportError>;
-    fn limits(&self) -> Result<SafetyLimits, McuTransportError>;
     fn joint_limits(&self) -> Result<[SafetyLimits; MCU_DOF_COUNT], McuTransportError>;
+    fn limits_for_joint(&self, joint_index: u8) -> Result<SafetyLimits, McuTransportError> {
+        let idx = usize::from(joint_index);
+        let all = self.joint_limits()?;
+        all.get(idx).copied().ok_or_else(|| {
+            McuTransportError::BusError(format!(
+                "índice de junta fora dos limites 0..{}: {joint_index}",
+                MCU_DOF_COUNT - 1
+            ))
+        })
+    }
     fn watchdog_stage(&self) -> Result<WatchdogStage, McuTransportError>;
     fn authority_violations(&self) -> Result<u64, McuTransportError>;
     fn clamp_activations(&self) -> Result<u64, McuTransportError>;
@@ -279,15 +290,18 @@ pub trait McuTransport: Send + Sync {
     ) -> Result<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT]), McuTransportError>;
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 struct LoopbackMcuState {
     mcu: SafetyMcuController,
     last_now_ns: i64,
 }
 
-/// Transporte determinístico em loopback acoplado a uma instância isolada de [`SafetyMcuController`].
+/// Transporte determinístico em loopback acoplado a uma instância isolada de [`SafetyMcuController`],
+/// restrito a `#[cfg(any(test, feature = "test-utils"))]` para garantir isolamento `CG-7` em produção.
 ///
 /// Suporta injeção determinística de falhas de barramento CAN FD, timeout, desconexão do MCU,
 /// adulteração de assinatura de recibo e disparo de E-stop físico para testes HIL/costura.
+#[cfg(any(test, feature = "test-utils"))]
 pub struct LoopbackMcuTransport {
     state: Mutex<LoopbackMcuState>,
     connected: AtomicBool,
@@ -296,13 +310,14 @@ pub struct LoopbackMcuTransport {
     uptime_ms_cached: AtomicU64,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl LoopbackMcuTransport {
     pub fn new(
         limits: SafetyLimits,
         mcu_signing_key: SigningKey,
         governance_verifying_key: VerifyingKey,
     ) -> Self {
-        Self::with_initial_clock(limits, mcu_signing_key, governance_verifying_key, 0)
+        Self::with_joint_limits([limits; MCU_DOF_COUNT], mcu_signing_key, governance_verifying_key, 0)
     }
 
     pub fn with_initial_clock(
@@ -311,8 +326,22 @@ impl LoopbackMcuTransport {
         governance_verifying_key: VerifyingKey,
         initial_now_ns: i64,
     ) -> Self {
-        let mcu = SafetyMcuController::new_stm32h7(
+        Self::with_joint_limits(
             [limits; MCU_DOF_COUNT],
+            mcu_signing_key,
+            governance_verifying_key,
+            initial_now_ns,
+        )
+    }
+
+    pub fn with_joint_limits(
+        joint_limits: [SafetyLimits; MCU_DOF_COUNT],
+        mcu_signing_key: SigningKey,
+        governance_verifying_key: VerifyingKey,
+        initial_now_ns: i64,
+    ) -> Self {
+        let mcu = SafetyMcuController::new_stm32h7(
+            joint_limits,
             mcu_signing_key,
             governance_verifying_key,
         );
@@ -408,22 +437,16 @@ impl LoopbackMcuTransport {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[inline]
 fn drain_mcu_audit_ring(mcu: &mut SafetyMcuController) {
     while mcu.drain_next_audit_frame().is_some() {}
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl McuTransport for LoopbackMcuTransport {
     fn health_check(&self) -> Result<(), McuTransportError> {
         self.check_link()
-    }
-
-    fn limits(&self) -> Result<SafetyLimits, McuTransportError> {
-        self.check_link()?;
-        self.state
-            .lock()
-            .map(|guard| guard.mcu.joint_limits()[0])
-            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))
     }
 
     fn joint_limits(&self) -> Result<[SafetyLimits; MCU_DOF_COUNT], McuTransportError> {
@@ -527,7 +550,7 @@ impl McuTransport for LoopbackMcuTransport {
 
 /// Cliente de produção da `SafetyPlane` sobre o protocolo binário de `arkhe-safety-mcu`
 /// (`CanFdIntentFrame`, `ProceedToken` e `EtherCatMailboxReceipt`) atendendo `CG-7`.
-pub struct McuSafetyPlaneClient<T: McuTransport = LoopbackMcuTransport> {
+pub struct McuSafetyPlaneClient<T: McuTransport = SharedMemoryMcuTransport> {
     transport: Arc<T>,
     governance_signing_key: SigningKey,
     mcu_verifying_key: VerifyingKey,
@@ -537,8 +560,12 @@ pub struct McuSafetyPlaneClient<T: McuTransport = LoopbackMcuTransport> {
     token_ttl_ms: u64,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl McuSafetyPlaneClient<LoopbackMcuTransport> {
     /// Cria um cliente conectado a um [`LoopbackMcuTransport`] determinístico com limites imutáveis.
+    ///
+    /// Restrito a `#[cfg(any(test, feature = "test-utils"))]` para impedir chaves fixas e execução
+    /// in-process da MCU em binários de produção (`CG-7`).
     pub fn new_loopback(limits: SafetyLimits) -> Self {
         let mcu_key = SigningKey::from_bytes(&[0x5Au8; 32]);
         let gov_key = SigningKey::from_bytes(&[0xA5u8; 32]);
@@ -555,7 +582,6 @@ impl McuSafetyPlaneClient<LoopbackMcuTransport> {
     ///
     /// Verifica explicitamente que o boot fail-closed da MCU inicia em [`WatchdogStage::DeEnergized`]
     /// antes de aplicar o reset físico auditável (`physical_key_reset_estop`).
-    #[cfg(any(test, feature = "test-utils"))]
     pub fn new_loopback_energized_for_test(limits: SafetyLimits) -> Self {
         let client = Self::new_loopback(limits);
         assert_eq!(
@@ -609,6 +635,20 @@ impl<T: McuTransport> McuSafetyPlaneClient<T> {
         &self.transport
     }
 
+    /// Retorna os limites físicos imutáveis das 33 juntas configuradas na MCU.
+    pub fn joint_limits(&self) -> Result<[SafetyLimits; MCU_DOF_COUNT], (BlockedCode, String)> {
+        self.transport
+            .joint_limits()
+            .map_err(Self::map_transport_err)
+    }
+
+    /// Retorna os limites físicos imutáveis de uma junta específica (`0..32`).
+    pub fn limits_for_joint(&self, joint_index: u8) -> Result<SafetyLimits, (BlockedCode, String)> {
+        self.transport
+            .limits_for_joint(joint_index)
+            .map_err(Self::map_transport_err)
+    }
+
     fn map_transport_err(err: McuTransportError) -> (BlockedCode, String) {
         match err {
             McuTransportError::Disconnected(msg)
@@ -645,7 +685,7 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
     }
 
     fn limits(&self) -> Result<SafetyLimits, (BlockedCode, String)> {
-        self.transport.limits().map_err(Self::map_transport_err)
+        self.limits_for_joint(0)
     }
 
     fn watchdog_stage(&self) -> Result<WatchdogStage, (BlockedCode, String)> {
@@ -787,10 +827,25 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
             ));
         }
 
+        let joint_idx = usize::from(proposal.joint_index);
+        if joint_idx >= MCU_DOF_COUNT {
+            return Err((
+                BlockedCode::BlockedSafetyViolation,
+                format!(
+                    "índice de junta fora dos limites 0..{}: {}",
+                    MCU_DOF_COUNT - 1,
+                    proposal.joint_index
+                ),
+            ));
+        }
+
         let intent_digest = proposal.proposal_hash.0;
         let mut requested = [JointActuationCommand::default(); MCU_DOF_COUNT];
-        requested[0] = JointActuationCommand {
-            joint_index: 0,
+        for (idx, slot) in requested.iter_mut().enumerate() {
+            slot.joint_index = idx as u8;
+        }
+        requested[joint_idx] = JointActuationCommand {
+            joint_index: proposal.joint_index,
             torque_nm: proposal.requested_torque_nm,
             velocity_radps: proposal.requested_velocity_radps,
             position_rad: proposal.requested_position_rad,
@@ -834,7 +889,7 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
             ));
         }
 
-        let clamped_joint = clamped_joints[0];
+        let clamped_joint = clamped_joints[joint_idx];
         let clamped = clamped_joint.torque_nm != proposal.requested_torque_nm
             || clamped_joint.velocity_radps != proposal.requested_velocity_radps
             || clamped_joint.position_rad != proposal.requested_position_rad;
@@ -1279,6 +1334,7 @@ struct SafetyPlaneState {
     last_heartbeat_ns: i64,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[inline]
 fn elapsed_since_heartbeat_ms(now_ns: i64, last_heartbeat_ns: i64) -> u64 {
     let delta_ns = now_ns.saturating_sub(last_heartbeat_ns);
@@ -1925,7 +1981,7 @@ fn open_and_initialize_sqlite(
     }
 
     conn.execute_batch(
-        "PRAGMA locking_mode = EXCLUSIVE;
+        "PRAGMA locking_mode = NORMAL;
          PRAGMA journal_mode = WAL;
          PRAGMA synchronous = FULL;
          CREATE TABLE IF NOT EXISTS aae_consumed_nonces(
