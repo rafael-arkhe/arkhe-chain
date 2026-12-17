@@ -119,11 +119,53 @@ impl Invariant for WasmAgiInvariant {
     }
 }
 
+/// Configuração tipada para montagem do roteador `POST /v1/tasks`.
+#[derive(Clone)]
+pub struct TaskRouterConfig {
+    pub safety_state: EStopState,
+    pub agi_gate: AgiGateBinding,
+    pub telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
+    pub domain_evidence_verifying_key: Option<ed25519_dalek::VerifyingKey>,
+    pub safety_plane_client: Option<Arc<dyn arkhe_kernel::SafetyPlaneClient>>,
+}
+
+impl Default for TaskRouterConfig {
+    fn default() -> Self {
+        Self {
+            safety_state: EStopState::Nominal,
+            agi_gate: AgiGateBinding::from_env_strict(),
+            telemetry_verifying_key: None,
+            domain_evidence_verifying_key: None,
+            safety_plane_client: None,
+        }
+    }
+}
+
 struct TaskRouteState<S> {
     endpoint: Arc<TaskEndpoint<S>>,
     safety_state: EStopState,
     agi_gate: AgiGateBinding,
     telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
+    domain_evidence_verifying_key: Option<ed25519_dalek::VerifyingKey>,
+    safety_plane_client: Option<Arc<dyn arkhe_kernel::SafetyPlaneClient>>,
+}
+
+/// Monta `POST /v1/tasks` a partir de uma configuração tipada com chaves opcionais de
+/// telemetria do host e evidências de domínio.
+pub fn router_with_config<S>(endpoint: Arc<TaskEndpoint<S>>, config: TaskRouterConfig) -> Router
+where
+    S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
+{
+    Router::new()
+        .route("/v1/tasks", post(propose))
+        .with_state(Arc::new(TaskRouteState {
+            endpoint,
+            safety_state: config.safety_state,
+            agi_gate: config.agi_gate,
+            telemetry_verifying_key: config.telemetry_verifying_key,
+            domain_evidence_verifying_key: config.domain_evidence_verifying_key,
+            safety_plane_client: config.safety_plane_client,
+        }))
 }
 
 /// Same bearer token as the other runtime routes.
@@ -145,14 +187,13 @@ pub fn router_with_safety_state<S>(
 where
     S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
 {
-    Router::new()
-        .route("/v1/tasks", post(propose))
-        .with_state(Arc::new(TaskRouteState {
-            endpoint,
+    router_with_config(
+        endpoint,
+        TaskRouterConfig {
             safety_state,
-            agi_gate: AgiGateBinding::from_env_strict(),
-            telemetry_verifying_key: None,
-        }))
+            ..TaskRouterConfig::default()
+        },
+    )
 }
 
 /// Mounts `POST /v1/tasks` with an explicit fail-closed Lean 4 `AgiGateBinding`.
@@ -160,14 +201,13 @@ pub fn router_with_agi_gate<S>(endpoint: Arc<TaskEndpoint<S>>, agi_gate: AgiGate
 where
     S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
 {
-    Router::new()
-        .route("/v1/tasks", post(propose))
-        .with_state(Arc::new(TaskRouteState {
-            endpoint,
-            safety_state: EStopState::Nominal,
+    router_with_config(
+        endpoint,
+        TaskRouterConfig {
             agi_gate,
-            telemetry_verifying_key: None,
-        }))
+            ..TaskRouterConfig::default()
+        },
+    )
 }
 
 /// Monta `POST /v1/tasks` com `AgiGateBinding` e chave pública Ed25519 imutável para
@@ -180,14 +220,14 @@ pub fn router_with_agi_gate_and_telemetry_key<S>(
 where
     S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
 {
-    Router::new()
-        .route("/v1/tasks", post(propose))
-        .with_state(Arc::new(TaskRouteState {
-            endpoint,
-            safety_state: EStopState::Nominal,
+    router_with_config(
+        endpoint,
+        TaskRouterConfig {
             agi_gate,
             telemetry_verifying_key: Some(telemetry_verifying_key),
-        }))
+            ..TaskRouterConfig::default()
+        },
+    )
 }
 
 /// Optional fixed-point (`1_000_000` = 1.0) RSI step-delta metrics supplied by a task proposal.
@@ -284,6 +324,9 @@ pub struct TaskRunReport {
     /// Atestado de telemetria assinado pelo host via Ed25519, vinculado ao `WorkIntent`.
     #[serde(default)]
     pub telemetry_attestation: Option<arkhe_kernel::SignedHostTelemetryBundle>,
+    /// Pacote opcional de evidências tipadas de domínio assinado via Ed25519, vinculado ao `WorkIntent`.
+    #[serde(default)]
+    pub domain_evidence: Option<arkhe_kernel::SignedDomainEvidenceBundle>,
 }
 
 fn digest(value: &str) -> Option<Digest32> {
@@ -374,6 +417,18 @@ where
         return Err(agi_gate_error_to_http(err, locale));
     }
 
+    // Fail-closed: quando a chave de verificação de telemetria está configurada no roteador,
+    // nenhuma intenção (protegida ou não protegida) pode prosseguir sem atestação Ed25519 assinada.
+    if state.telemetry_verifying_key.is_some() && report.telemetry_attestation.is_none() {
+        return Err(HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "TELEMETRY_ATTESTATION_REQUIRED",
+            "http.error.TELEMETRY_ATTESTATION_REQUIRED",
+        )
+        .with_decision("EXCLUDED"));
+    }
+
     let spec = TaskSpec {
         requested_by: e.actor.clone(),
         intent_type: report.intent_type.clone(),
@@ -430,27 +485,64 @@ where
     if let Some(checker) = &e.capability_checker {
         gate = gate.with_capability_checker(Arc::clone(checker));
     }
+    if let Some(client) = &state.safety_plane_client {
+        gate = gate.with_safety_plane_client(Arc::clone(client));
+    } else {
+        gate = gate.with_safety_plane_client(Arc::new(
+            arkhe_kernel::UnixSocketSafetyPlaneClient::from_env(),
+        ));
+    }
     if let Some(vk) = state.telemetry_verifying_key {
         gate = gate.with_telemetry_verifying_key(vk);
     }
-    let receipt_result = if let Some(attestation) = report.telemetry_attestation.as_ref() {
-        gate.authorize_admitted_with_host_telemetry_and_receipt(
-            &admission.intent,
-            &admission.analysis,
-            &binding,
-            e.store.as_ref(),
-            attestation,
-        )
-        .await
-    } else {
-        gate.authorize_admitted_with_receipt(
-            &admission.intent,
-            &admission.analysis,
-            &binding,
-            e.store.as_ref(),
-            &agi_metrics,
-        )
-        .await
+    if let Some(domain_vk) = state.domain_evidence_verifying_key {
+        gate = gate.with_domain_evidence_verifying_key(domain_vk);
+    }
+    let receipt_result = match (
+        state.telemetry_verifying_key.is_some(),
+        report.telemetry_attestation.as_ref(),
+        report.domain_evidence.as_ref(),
+    ) {
+        (_, Some(attestation), Some(domain_evidence)) => {
+            gate.authorize_admitted_with_host_telemetry_domain_evidence_and_receipt(
+                &admission.intent,
+                &admission.analysis,
+                &binding,
+                e.store.as_ref(),
+                attestation,
+                domain_evidence,
+            )
+            .await
+        }
+        (_, Some(attestation), None) => {
+            gate.authorize_admitted_with_host_telemetry_and_receipt(
+                &admission.intent,
+                &admission.analysis,
+                &binding,
+                e.store.as_ref(),
+                attestation,
+            )
+            .await
+        }
+        (true, None, _) => {
+            return Err(HttpApiError::new(
+                StatusCode::FORBIDDEN,
+                locale,
+                "TELEMETRY_ATTESTATION_REQUIRED",
+                "http.error.TELEMETRY_ATTESTATION_REQUIRED",
+            )
+            .with_decision("EXCLUDED"));
+        }
+        (false, None, _) => {
+            gate.authorize_admitted_with_receipt(
+                &admission.intent,
+                &admission.analysis,
+                &binding,
+                e.store.as_ref(),
+                &agi_metrics,
+            )
+            .await
+        }
     };
     match receipt_result {
         Ok(receipt) => Ok(Json(json!({

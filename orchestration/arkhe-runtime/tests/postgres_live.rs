@@ -23,7 +23,14 @@ fn intent() -> WorkIntent {
     }
 }
 fn worker(i: &WorkIntent) -> WorkerExecutionRecord {
-    arkhe_agent::plan(i, vec![]).1
+    use arkhe_agent::{Planner, PlanningTask, TopologicalDagPlanner};
+    let task = PlanningTask {
+        task_id: "postgres-live-simulate".into(),
+        nodes: vec!["simulate".into()],
+        dependencies: vec![],
+        protected_nodes: std::collections::BTreeSet::new(),
+    };
+    TopologicalDagPlanner.plan_task(i, &task).unwrap().1
 }
 fn policy() -> PolicyBinding {
     PolicyBinding {
@@ -428,6 +435,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         cognition_bridge: None,
         formal_verifier: None,
         telemetry_verifying_key: None,
+        domain_evidence_verifying_key: None,
         federation: None,
     }));
 
