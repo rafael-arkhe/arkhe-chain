@@ -146,6 +146,24 @@ fn test_multi_gateway_threshold_quorum_certification() {
     )
     .unwrap();
 
+    let delta_digest_hex = bundle
+        .nostr_event
+        .parsed_content()
+        .unwrap()
+        .delta_bundle_digest
+        .expect("delta_bundle_digest no fixture");
+    let mut quorum_manifest = WeightArtifactManifest {
+        weights_cid: "bafk2-blake3-quorum".into(),
+        target_layers: vec!["constitution_rules".into()],
+        modifies_protected_weights: false,
+        modifies_constitution: true,
+        parameter_delta_count: bundle.steps.len() as u64,
+        artifact_payload_digest: Some(delta_digest_hex),
+        nostr_event_id: Some(bundle.nostr_event.id.clone()),
+        publisher_signature: None,
+    };
+    quorum_manifest.sign_bip340(&TRUSTED_PRIVKEY_BYTES).unwrap();
+
     let req = IngestRsiRequest {
         bundle,
         proposer_id: "trainer-quorum".into(),
@@ -153,16 +171,7 @@ fn test_multi_gateway_threshold_quorum_certification() {
         new_weights_cid: "bafk2-blake3-quorum".into(),
         // Caller attempts to downgrade to Standard, but constitutional manifest overrides it
         scope: ProposalScope::Standard,
-        artifact_manifest: Some(WeightArtifactManifest {
-            weights_cid: "bafk2-blake3-quorum".into(),
-            target_layers: vec!["constitution_rules".into()],
-            modifies_protected_weights: false,
-            modifies_constitution: true,
-            parameter_delta_count: 0,
-            artifact_payload_digest: None,
-            nostr_event_id: None,
-            publisher_signature: None,
-        }),
+        artifact_manifest: Some(quorum_manifest),
     };
     let resp1 = gw1.ingest_and_certify(req.clone()).unwrap();
     let resp2 = gw2.ingest_and_certify(req).unwrap();

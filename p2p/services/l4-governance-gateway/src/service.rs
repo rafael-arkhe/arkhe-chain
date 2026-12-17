@@ -7,7 +7,10 @@ use arkhe_ann_spec::{
 use arkhe_core::Digest32;
 use arkhe_crypto::{CryptoError, GatewayTrustRoot, RsiAdmissionCertificate};
 use arkhe_openclaw::{ProposalScope, SelfImprovementProposal};
-use k256::schnorr::{signature::hazmat::PrehashSigner, Signature, SigningKey};
+use k256::schnorr::{
+    signature::hazmat::{PrehashSigner, PrehashVerifier},
+    Signature, SigningKey, VerifyingKey,
+};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -166,19 +169,121 @@ impl WeightArtifactManifest {
         expected_publisher_pubkey: &str,
         min_parameter_delta_count: u64,
     ) -> Result<Digest32, GatewayError> {
-        let _ = (
-            expected_weights_cid,
-            expected_delta_bundle_digest,
-            expected_nostr_event_id,
-            expected_publisher_pubkey,
-            min_parameter_delta_count,
-        );
-        Err(GatewayError::Evidence(
-            RsiEvidenceError::UnsignedOrUnboundTelemetry(
-                "manifest_authentication_not_implemented".to_string(),
-            ),
-        ))
+        let weights_cid = self.weights_cid.trim();
+        let expected_cid = expected_weights_cid.trim();
+        if weights_cid.is_empty() || weights_cid != expected_cid {
+            return Err(GatewayError::Evidence(
+                RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                    "manifest_weights_cid_mismatch".to_string(),
+                ),
+            ));
+        }
+
+        let expected_digest_hex = expected_delta_bundle_digest.to_hex();
+        let Some(payload_digest) = self.artifact_payload_digest.as_deref() else {
+            return Err(GatewayError::Evidence(
+                RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                    "manifest_payload_digest_missing".to_string(),
+                ),
+            ));
+        };
+        if !is_lowercase_hex(payload_digest, 64) || payload_digest != expected_digest_hex {
+            return Err(GatewayError::Evidence(
+                RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                    "manifest_payload_digest_mismatch".to_string(),
+                ),
+            ));
+        }
+
+        let Some(event_id) = self.nostr_event_id.as_deref() else {
+            return Err(GatewayError::Evidence(
+                RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                    "manifest_nostr_event_id_missing".to_string(),
+                ),
+            ));
+        };
+        if !is_lowercase_hex(event_id, 64) || event_id != expected_nostr_event_id {
+            return Err(GatewayError::Evidence(
+                RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                    "manifest_nostr_event_id_mismatch".to_string(),
+                ),
+            ));
+        }
+
+        if self.parameter_delta_count < min_parameter_delta_count {
+            return Err(GatewayError::Evidence(
+                RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                    "manifest_parameter_delta_count_below_steps".to_string(),
+                ),
+            ));
+        }
+
+        if !is_lowercase_hex(expected_publisher_pubkey, 64) {
+            return Err(GatewayError::Evidence(
+                RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                    "manifest_publisher_pubkey_invalid".to_string(),
+                ),
+            ));
+        }
+        let pk_bytes = hex::decode(expected_publisher_pubkey).map_err(|_| {
+            GatewayError::Evidence(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                "manifest_publisher_pubkey_invalid".to_string(),
+            ))
+        })?;
+        let pk_arr: [u8; 32] = pk_bytes.try_into().map_err(|_| {
+            GatewayError::Evidence(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                "manifest_publisher_pubkey_invalid".to_string(),
+            ))
+        })?;
+        let verifying_key = VerifyingKey::from_bytes((&pk_arr).into()).map_err(|_| {
+            GatewayError::Evidence(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                "manifest_publisher_pubkey_invalid".to_string(),
+            ))
+        })?;
+
+        let Some(sig_hex) = self.publisher_signature.as_deref() else {
+            return Err(GatewayError::Evidence(
+                RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                    "manifest_publisher_signature_missing".to_string(),
+                ),
+            ));
+        };
+        if !is_lowercase_hex(sig_hex, 128) {
+            return Err(GatewayError::Evidence(
+                RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                    "manifest_publisher_signature_invalid".to_string(),
+                ),
+            ));
+        }
+        let sig_bytes = hex::decode(sig_hex).map_err(|_| {
+            GatewayError::Evidence(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                "manifest_publisher_signature_invalid".to_string(),
+            ))
+        })?;
+        let signature = Signature::try_from(sig_bytes.as_slice()).map_err(|_| {
+            GatewayError::Evidence(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                "manifest_publisher_signature_invalid".to_string(),
+            ))
+        })?;
+
+        let digest = self.canonical_digest()?;
+        verifying_key
+            .verify_prehash(digest.as_bytes(), &signature)
+            .map_err(|_| {
+                GatewayError::Evidence(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                    "manifest_publisher_signature_verification_failed".to_string(),
+                ))
+            })?;
+
+        Ok(digest)
     }
+}
+
+fn is_lowercase_hex(value: &str, expected_len: usize) -> bool {
+    value.len() == expected_len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -328,12 +433,14 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
         //    Caller-supplied `req.scope` is strictly ignored; absent manifests fail closed
         //    to `ProposalScope::ProtectedWeights`.
         let (derived_scope, manifest_digest) = if let Some(manifest) = &req.artifact_manifest {
-            if manifest.weights_cid.trim() != req.new_weights_cid.trim() {
-                return Err(GatewayError::InvalidRequest(
-                    "artifact_manifest.weights_cid diverge de new_weights_cid".to_string(),
-                ));
-            }
-            (manifest.derive_scope(), manifest.canonical_digest()?)
+            let manifest_digest = manifest.verify_authenticated(
+                &req.new_weights_cid,
+                &delta_bundle_digest,
+                &req.bundle.nostr_event.id,
+                &publisher_pubkey,
+                req.bundle.steps.len() as u64,
+            )?;
+            (manifest.derive_scope(), manifest_digest)
         } else {
             let synthetic = WeightArtifactManifest {
                 weights_cid: req.new_weights_cid.clone(),
