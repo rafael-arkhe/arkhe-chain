@@ -1620,7 +1620,9 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-mmr",
+ "arkhe-observability",
  "arkhe-safety-transport",
+ "arkhe-telemetry",
  "arkhe-wormgraph",
  "async-trait",
  "blake3",
@@ -1635,7 +1637,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -1771,6 +1772,32 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber 0.3.23",
+]
+
+[[package]]
+name = "arkhe-heartbeat-bridge"
+version = "0.1.0"
+dependencies = [
+ "arkhe-kernel",
+ "arkhe-observability",
+ "arkhe-safety-daemon",
+ "arkhe-safety-protocol",
+ "arkhe-telemetry",
+ "async-trait",
+ "base64 0.22.1",
+ "blake3",
+ "clap",
+ "ed25519-dalek",
+ "hex",
+ "libc",
+ "metrics",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha3 0.10.8",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1912,11 +1939,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arkhe-kernel",
+ "arkhe-observability",
+ "arkhe-telemetry",
  "async-trait",
  "base64 0.22.1",
  "clap",
  "ed25519-dalek",
  "hex",
+ "metrics",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -1924,7 +1954,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -2710,7 +2739,10 @@ dependencies = [
  "arkhe-gate",
  "arkhe-governance",
  "arkhe-kernel",
+ "arkhe-observability",
  "arkhe-safety-daemon",
+ "arkhe-safety-transport",
+ "arkhe-telemetry",
  "async-trait",
  "base64 0.22.1",
  "blake3",
@@ -2726,7 +2758,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
