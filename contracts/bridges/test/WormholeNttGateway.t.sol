@@ -55,6 +55,47 @@ contract WormholeNttGatewayTest is Test {
         token.approve(address(gateway), 20_000_000_000);
     }
 
+    function _buildOfficialEnvelope(
+        uint16 sourceChainId,
+        uint64 sequence,
+        uint256 amount,
+        bytes32 recipientBytes,
+        WormholeArkheRoyaltyGateway.NttMode mode
+    ) internal view returns (bytes memory transceiverPayload, bytes32 digest) {
+        bytes memory arkhePayload =
+            gateway.encodeNttPayload(WORK_ID, PROVENANCE_HASH, amount, recipientBytes, mode, CLIENT_NONCE);
+
+        // Trim 9-decimal ARKHE token amount to 8-decimal Wormhole NTT TrimmedAmount (when divisible by 10),
+        // exercising official NTT untrimming parity.
+        uint8 trimmedDecimals = 8;
+        uint64 trimmedAmount = uint64(amount / 10);
+
+        bytes memory encodedNtt = gateway.encodeNativeTokenTransfer(
+            WormholeArkheRoyaltyGateway.NativeTokenTransfer({
+                trimmedDecimals: trimmedDecimals,
+                trimmedAmount: trimmedAmount,
+                sourceToken: bytes32(uint256(uint160(address(token)))),
+                to: recipientBytes,
+                toChain: 2,
+                additionalPayload: arkhePayload
+            })
+        );
+        bytes memory encodedManagerMsg = gateway.encodeNttManagerMessage(
+            WormholeArkheRoyaltyGateway.NttManagerMessage({
+                id: bytes32(uint256(sequence)), sender: TRUSTED_EMITTER, payload: encodedNtt
+            })
+        );
+        digest = gateway.computeNttManagerMessageDigest(sourceChainId, encodedManagerMsg);
+        transceiverPayload = gateway.encodeTransceiverMessage(
+            WormholeArkheRoyaltyGateway.TransceiverMessage({
+                sourceNttManagerAddress: TRUSTED_EMITTER,
+                recipientNttManagerAddress: bytes32(uint256(uint160(address(nttManager)))),
+                nttManagerPayload: encodedManagerMsg,
+                transceiverPayload: ""
+            })
+        );
+    }
+
     function testBridgesRoyaltyTokensViaWormholeNttWithProvenanceBinding() public {
         uint256 amount = 5_000_000_000;
 
@@ -94,18 +135,29 @@ contract WormholeNttGatewayTest is Test {
         // Custody must live exclusively in nttManager (gateway balance remains 0)
         assertEq(token.balanceOf(address(gateway)), 0);
         assertEq(token.balanceOf(address(nttManager)), amount);
-        // Outbound transceiverInstructions must match canonical 224-byte ARKHE_NTT_PAYLOAD_V1
-        assertEq(nttManager.lastInstructions(), expectedPayload);
+        // Outbound transceiverInstructions MUST be valid empty TransceiverInstruction[], NOT 224-byte payload
+        assertEq(nttManager.lastInstructions(), bytes(""));
+        // Canonical 224-byte ARKHE_NTT_PAYLOAD_V1 MUST travel via NTT v2 additionalPayload
+        assertEq(nttManager.lastAdditionalPayload(), expectedPayload);
         assertEq(expectedPayload.length, 224);
+
+        // Negative guardrail: passing raw 224-byte ARKHE_NTT_PAYLOAD_V1 as transceiverInstructions MUST revert
+        vm.prank(sender);
+        token.approve(address(nttManager), amount);
+        vm.prank(sender);
+        vm.expectRevert();
+        nttManager.transfer(
+            amount, SOLANA_CHAIN_ID, SOLANA_RECIPIENT, bytes32(uint256(uint160(sender))), false, expectedPayload, ""
+        );
     }
 
     function testVerifiesGuardianVaaDeliversInLockingModeEnforcesReplayAndRejectsUntrustedOrTampered() public {
         uint256 amount = 1_000_000_000;
         bytes32 creatorBytes32 = bytes32(uint256(uint160(creator)));
-        bytes memory payload = gateway.encodeNttPayload(
-            WORK_ID, PROVENANCE_HASH, amount, creatorBytes32, WormholeArkheRoyaltyGateway.NttMode.LOCKING, CLIENT_NONCE
+        (bytes memory envelope,) = _buildOfficialEnvelope(
+            SOLANA_CHAIN_ID, 7, amount, creatorBytes32, WormholeArkheRoyaltyGateway.NttMode.LOCKING
         );
-        bytes memory encodedVm = wormhole.encodeMockVm(SOLANA_CHAIN_ID, TRUSTED_EMITTER, 7, payload, true);
+        bytes memory encodedVm = wormhole.encodeMockVm(SOLANA_CHAIN_ID, TRUSTED_EMITTER, 7, envelope, true);
 
         // Without locked custody in NttManager, inbound release must revert
         vm.prank(relayer);
@@ -120,6 +172,19 @@ contract WormholeNttGatewayTest is Test {
         );
         assertEq(token.balanceOf(address(gateway)), 0);
         assertEq(token.balanceOf(address(nttManager)), amount * 2);
+
+        // Raw unwrapped 224-byte ARKHE_NTT_PAYLOAD_V1 in vm.payload MUST be rejected fail-closed
+        bytes memory rawPayload = gateway.encodeNttPayload(
+            WORK_ID, PROVENANCE_HASH, amount, creatorBytes32, WormholeArkheRoyaltyGateway.NttMode.LOCKING, CLIENT_NONCE
+        );
+        bytes memory rawPayloadVm = wormhole.encodeMockVm(SOLANA_CHAIN_ID, TRUSTED_EMITTER, 6, rawPayload, true);
+        vm.prank(relayer);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                WormholeArkheRoyaltyGateway.InvalidNttPayload.selector, "invalid TransceiverMessage prefix"
+            )
+        );
+        gateway.verifyAndCompleteSettlement(rawPayloadVm, WORK_ID, PROVENANCE_HASH);
 
         // Unauthorized caller rejected
         vm.prank(unauthorized);
@@ -136,7 +201,7 @@ contract WormholeNttGatewayTest is Test {
 
         // Valid VAA succeeds by unlocking from NttManager custody while gateway balance stays 0
         uint256 balanceBefore = token.balanceOf(creator);
-        bytes32 expectedVaaHash = keccak256(abi.encode(SOLANA_CHAIN_ID, TRUSTED_EMITTER, uint64(7), payload));
+        bytes32 expectedVaaHash = keccak256(abi.encode(SOLANA_CHAIN_ID, TRUSTED_EMITTER, uint64(7), envelope));
 
         vm.expectEmit(true, true, true, true, address(gateway));
         emit WormholeArkheRoyaltyGateway.WormholeRoyaltySettled(
@@ -161,7 +226,7 @@ contract WormholeNttGatewayTest is Test {
 
         // Untrusted emitter rejected
         bytes32 untrustedEmitter = bytes32(uint256(uint160(address(0x9999999999999999999999999999999999999999))));
-        bytes memory untrustedVm = wormhole.encodeMockVm(SOLANA_CHAIN_ID, untrustedEmitter, 8, payload, true);
+        bytes memory untrustedVm = wormhole.encodeMockVm(SOLANA_CHAIN_ID, untrustedEmitter, 8, envelope, true);
         vm.prank(relayer);
         vm.expectRevert(
             abi.encodeWithSelector(
@@ -171,7 +236,7 @@ contract WormholeNttGatewayTest is Test {
         gateway.verifyAndCompleteSettlement(untrustedVm, WORK_ID, PROVENANCE_HASH);
 
         // Invalid guardian quorum rejected
-        bytes memory invalidQuorumVm = wormhole.encodeMockVm(SOLANA_CHAIN_ID, TRUSTED_EMITTER, 9, payload, false);
+        bytes memory invalidQuorumVm = wormhole.encodeMockVm(SOLANA_CHAIN_ID, TRUSTED_EMITTER, 9, envelope, false);
         vm.prank(relayer);
         vm.expectRevert(
             abi.encodeWithSelector(WormholeArkheRoyaltyGateway.InvalidVaa.selector, "invalid guardian quorum")
@@ -179,20 +244,20 @@ contract WormholeNttGatewayTest is Test {
         gateway.verifyAndCompleteSettlement(invalidQuorumVm, WORK_ID, PROVENANCE_HASH);
     }
 
-    function testMintsViaNttManagerInBurningModeAndRevertsOnFailedOrShortDelivery() public {
+    function testMintsViaNttManagerInBurningModeQueuesAcrossRateLimitWarpAndRevertsOnShortDelivery() public {
         vm.prank(admin);
         gateway.setNttMode(WormholeArkheRoyaltyGateway.NttMode.BURNING);
         nttManager.setMode(MockNttManager.Mode.BURNING);
 
         uint256 amount = 2_500_000_000;
         bytes32 creatorBytes32 = bytes32(uint256(uint160(creator)));
-        bytes memory payload = gateway.encodeNttPayload(
-            WORK_ID, PROVENANCE_HASH, amount, creatorBytes32, WormholeArkheRoyaltyGateway.NttMode.BURNING, CLIENT_NONCE
-        );
 
         // Reverts when nttManager inbound delivery fails
         nttManager.setFailInboundDelivery(true);
-        bytes memory failVm = wormhole.encodeMockVm(SOLANA_CHAIN_ID, TRUSTED_EMITTER, 30, payload, true);
+        (bytes memory failEnv,) = _buildOfficialEnvelope(
+            SOLANA_CHAIN_ID, 30, amount, creatorBytes32, WormholeArkheRoyaltyGateway.NttMode.BURNING
+        );
+        bytes memory failVm = wormhole.encodeMockVm(SOLANA_CHAIN_ID, TRUSTED_EMITTER, 30, failEnv, true);
         vm.prank(relayer);
         vm.expectRevert(bytes("MockNttManager: inbound delivery failed"));
         gateway.verifyAndCompleteSettlement(failVm, WORK_ID, PROVENANCE_HASH);
@@ -200,7 +265,10 @@ contract WormholeNttGatewayTest is Test {
 
         // Reverts with TokenDeliveryFailed when nttManager short-delivers
         nttManager.setInboundShortfall(1);
-        bytes memory shortVm = wormhole.encodeMockVm(SOLANA_CHAIN_ID, TRUSTED_EMITTER, 31, payload, true);
+        (bytes memory shortEnv,) = _buildOfficialEnvelope(
+            SOLANA_CHAIN_ID, 31, amount, creatorBytes32, WormholeArkheRoyaltyGateway.NttMode.BURNING
+        );
+        bytes memory shortVm = wormhole.encodeMockVm(SOLANA_CHAIN_ID, TRUSTED_EMITTER, 31, shortEnv, true);
         vm.prank(relayer);
         vm.expectRevert(
             abi.encodeWithSelector(
@@ -210,11 +278,41 @@ contract WormholeNttGatewayTest is Test {
         gateway.verifyAndCompleteSettlement(shortVm, WORK_ID, PROVENANCE_HASH);
         nttManager.setInboundShortfall(0);
 
-        // Succeeds via IWormholeTransceiver.receiveMessage + INttManager.completeInboundQueuedTransfer when queued
+        // Rate-limited inbound transfer: verifyAndCompleteSettlement enqueues without reverting,
+        // early completeQueuedSettlement reverts before rateLimitDuration, and succeeds after vm.warp
         nttManager.setQueueInboundTransfers(true);
         uint256 balanceBefore = token.balanceOf(creator);
-        bytes memory okVm = wormhole.encodeMockVm(SOLANA_CHAIN_ID, TRUSTED_EMITTER, 32, payload, true);
-        bytes32 expectedVaaHash = keccak256(abi.encode(SOLANA_CHAIN_ID, TRUSTED_EMITTER, uint64(32), payload));
+        (bytes memory queuedEnv, bytes32 digest) = _buildOfficialEnvelope(
+            SOLANA_CHAIN_ID, 32, amount, creatorBytes32, WormholeArkheRoyaltyGateway.NttMode.BURNING
+        );
+        bytes memory queuedVm = wormhole.encodeMockVm(SOLANA_CHAIN_ID, TRUSTED_EMITTER, 32, queuedEnv, true);
+        bytes32 expectedVaaHash = keccak256(abi.encode(SOLANA_CHAIN_ID, TRUSTED_EMITTER, uint64(32), queuedEnv));
+
+        vm.expectEmit(true, true, true, true, address(gateway));
+        emit WormholeArkheRoyaltyGateway.WormholeRoyaltyQueued(
+            expectedVaaHash, digest, WORK_ID, PROVENANCE_HASH, creator, amount, uint64(block.timestamp)
+        );
+
+        vm.prank(relayer);
+        bytes32 returnedHash = gateway.verifyAndCompleteSettlement(queuedVm, WORK_ID, PROVENANCE_HASH);
+        assertEq(returnedHash, expectedVaaHash);
+        assertEq(token.balanceOf(creator), balanceBefore);
+        assertFalse(gateway.consumedVaas(expectedVaaHash));
+        assertTrue(nttManager.getInboundQueuedTransfer(digest).txTimestamp > 0);
+
+        // Calling verifyAndCompleteSettlement again while queued reverts with TransferAlreadyQueued
+        vm.prank(relayer);
+        vm.expectRevert(abi.encodeWithSelector(WormholeArkheRoyaltyGateway.TransferAlreadyQueued.selector, digest));
+        gateway.verifyAndCompleteSettlement(queuedVm, WORK_ID, PROVENANCE_HASH);
+
+        // Attempting to complete before rateLimitDuration MUST revert
+        vm.prank(relayer);
+        vm.expectRevert(bytes("MockNttManager: inbound transfer still rate-limited"));
+        gateway.completeQueuedSettlement(digest);
+        assertEq(token.balanceOf(creator), balanceBefore);
+
+        // Advance time past rateLimitDuration and release using real nttManagerMessageDigest
+        vm.warp(block.timestamp + nttManager.rateLimitDuration());
 
         vm.expectEmit(true, true, true, true, address(gateway));
         emit WormholeArkheRoyaltyGateway.WormholeRoyaltySettled(
@@ -222,9 +320,93 @@ contract WormholeNttGatewayTest is Test {
         );
 
         vm.prank(relayer);
-        gateway.verifyAndCompleteSettlement(okVm, WORK_ID, PROVENANCE_HASH);
+        bytes32 completedHash = gateway.completeQueuedSettlement(digest);
+        assertEq(completedHash, expectedVaaHash);
         assertEq(token.balanceOf(creator), balanceBefore + amount);
+        assertTrue(gateway.consumedVaas(expectedVaaHash));
+        assertTrue(nttManager.isMessageExecuted(digest));
+
+        // Second completion attempt reverts with QueuedSettlementNotFound
+        vm.prank(relayer);
+        vm.expectRevert(abi.encodeWithSelector(WormholeArkheRoyaltyGateway.QueuedSettlementNotFound.selector, digest));
+        gateway.completeQueuedSettlement(digest);
+
         nttManager.setQueueInboundTransfers(false);
+    }
+
+    function testHandlesPermissionlessReceiveMessageFrontRunImmediateAndQueued() public {
+        vm.prank(admin);
+        gateway.setNttMode(WormholeArkheRoyaltyGateway.NttMode.BURNING);
+        nttManager.setMode(MockNttManager.Mode.BURNING);
+
+        uint256 amount = 1_500_000_000;
+        bytes32 creatorBytes32 = bytes32(uint256(uint160(creator)));
+
+        // Sub-case A: Third party front-runs receiveMessage and NttManager executes immediately
+        (bytes memory envImmediate, bytes32 digestImmediate) = _buildOfficialEnvelope(
+            SOLANA_CHAIN_ID, 40, amount, creatorBytes32, WormholeArkheRoyaltyGateway.NttMode.BURNING
+        );
+        bytes memory vmImmediate = wormhole.encodeMockVm(SOLANA_CHAIN_ID, TRUSTED_EMITTER, 40, envImmediate, true);
+        bytes32 expectedHashImmediate =
+            keccak256(abi.encode(SOLANA_CHAIN_ID, TRUSTED_EMITTER, uint64(40), envImmediate));
+
+        uint256 balBefore = token.balanceOf(creator);
+        vm.prank(unauthorized);
+        transceiver.receiveMessage(vmImmediate);
+        assertEq(token.balanceOf(creator), balBefore + amount);
+        assertTrue(nttManager.isMessageExecuted(digestImmediate));
+
+        // Gateway relayer calls verifyAndCompleteSettlement after front-run: must NOT revert
+        vm.expectEmit(true, true, true, true, address(gateway));
+        emit WormholeArkheRoyaltyGateway.WormholeRoyaltySettled(
+            expectedHashImmediate,
+            WORK_ID,
+            PROVENANCE_HASH,
+            SOLANA_CHAIN_ID,
+            TRUSTED_EMITTER,
+            40,
+            amount,
+            creator,
+            relayer
+        );
+        vm.prank(relayer);
+        bytes32 settledHash = gateway.verifyAndCompleteSettlement(vmImmediate, WORK_ID, PROVENANCE_HASH);
+        assertEq(settledHash, expectedHashImmediate);
+        assertEq(token.balanceOf(creator), balBefore + amount);
+        assertTrue(gateway.consumedVaas(expectedHashImmediate));
+
+        // Replay still reverts
+        vm.prank(relayer);
+        vm.expectRevert(
+            abi.encodeWithSelector(WormholeArkheRoyaltyGateway.VaaAlreadyConsumed.selector, expectedHashImmediate)
+        );
+        gateway.verifyAndCompleteSettlement(vmImmediate, WORK_ID, PROVENANCE_HASH);
+
+        // Sub-case B: Third party front-runs receiveMessage while NttManager is rate-limited (queued)
+        nttManager.setQueueInboundTransfers(true);
+        (bytes memory envQueued, bytes32 digestQueued) = _buildOfficialEnvelope(
+            SOLANA_CHAIN_ID, 41, amount, creatorBytes32, WormholeArkheRoyaltyGateway.NttMode.BURNING
+        );
+        bytes memory vmQueued = wormhole.encodeMockVm(SOLANA_CHAIN_ID, TRUSTED_EMITTER, 41, envQueued, true);
+        bytes32 expectedHashQueued = keccak256(abi.encode(SOLANA_CHAIN_ID, TRUSTED_EMITTER, uint64(41), envQueued));
+
+        vm.prank(unauthorized);
+        transceiver.receiveMessage(vmQueued);
+        assertFalse(nttManager.isMessageExecuted(digestQueued));
+        assertTrue(nttManager.getInboundQueuedTransfer(digestQueued).txTimestamp > 0);
+
+        // Gateway records pending queue without re-calling transceiver.receiveMessage
+        vm.prank(relayer);
+        gateway.verifyAndCompleteSettlement(vmQueued, WORK_ID, PROVENANCE_HASH);
+        assertFalse(gateway.consumedVaas(expectedHashQueued));
+
+        // Warp past rateLimitDuration and complete queued settlement
+        vm.warp(block.timestamp + nttManager.rateLimitDuration());
+        vm.prank(relayer);
+        bytes32 completedHash = gateway.completeQueuedSettlement(digestQueued);
+        assertEq(completedHash, expectedHashQueued);
+        assertEq(token.balanceOf(creator), balBefore + amount * 2);
+        assertTrue(gateway.consumedVaas(expectedHashQueued));
     }
 
     function testCanonicalBinaryPayloadV1RoundTripAndRejectsJsonPayload() public {

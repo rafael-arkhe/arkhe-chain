@@ -215,7 +215,8 @@ contract MockWormholeCore {
     }
 }
 
-/// @notice Strict mock Wormhole NTT Manager enforcing real LOCKING custody and official INttManager surface.
+/// @notice Strict mock Wormhole NTT Manager enforcing real LOCKING custody, NTT v2 transfer with
+///         additionalPayload, strict TransceiverInstruction[] validation, and rateLimitDuration inbound queue.
 /// @dev Deliberately omits non-existent `completeInboundTransfer`.
 contract MockNttManager {
     enum Mode {
@@ -223,10 +224,15 @@ contract MockNttManager {
         BURNING
     }
 
-    struct QueuedTransfer {
+    struct TrimmedAmount {
+        uint64 amount;
+        uint8 decimals;
+    }
+
+    struct InboundQueuedTransfer {
+        TrimmedAmount amount;
         address recipient;
-        uint256 amount;
-        bool exists;
+        uint64 txTimestamp;
     }
 
     MockERC20 public immutable token;
@@ -234,19 +240,22 @@ contract MockNttManager {
     address public transceiver;
     uint64 public nextSequence = 1;
     uint256 public outboundCapacity;
+    uint64 public rateLimitDuration = 1 days;
     bytes public lastInstructions;
+    bytes public lastAdditionalPayload;
     bool public failInboundDelivery;
     bool public queueInboundTransfers;
     uint256 public inboundShortfall;
 
-    mapping(bytes32 => QueuedTransfer) public inboundQueue;
+    mapping(bytes32 => InboundQueuedTransfer) private _inboundQueue;
+    mapping(bytes32 => uint256) private _queuedUntrimmedAmount;
     mapping(bytes32 => bool) public executedDigests;
 
     event NttTransferInitiated(
         uint64 indexed sequence, uint256 amount, uint16 recipientChain, bytes32 recipient, bool shouldQueue
     );
 
-    event NttInboundQueued(bytes32 indexed digest, address indexed recipient, uint256 amount);
+    event NttInboundQueued(bytes32 indexed digest, address indexed recipient, uint256 amount, uint64 txTimestamp);
     event NttInboundDelivered(bytes32 indexed digest, address indexed recipient, uint256 amount, Mode mode);
 
     constructor(address token_, uint256 initialCapacity, Mode initialMode) {
@@ -267,6 +276,10 @@ contract MockNttManager {
         outboundCapacity = cap;
     }
 
+    function setRateLimitDuration(uint64 duration_) external {
+        rateLimitDuration = duration_;
+    }
+
     function setFailInboundDelivery(bool fail_) external {
         failInboundDelivery = fail_;
     }
@@ -283,14 +296,26 @@ contract MockNttManager {
         return outboundCapacity;
     }
 
+    function isMessageExecuted(bytes32 digest) external view returns (bool) {
+        return executedDigests[digest];
+    }
+
+    function getInboundQueuedTransfer(bytes32 digest) external view returns (InboundQueuedTransfer memory) {
+        return _inboundQueue[digest];
+    }
+
+    /// @notice Official Wormhole NTT v2 transfer accepting TransceiverInstruction[] and additionalPayload.
     function transfer(
         uint256 amount,
         uint16 recipientChain,
         bytes32 recipient,
         bytes32,
         bool shouldQueue,
-        bytes memory transceiverInstructions
+        bytes memory transceiverInstructions,
+        bytes memory additionalPayload
     ) external payable returns (uint64 msgId) {
+        _validateTransceiverInstructions(transceiverInstructions);
+
         token.transferFrom(msg.sender, address(this), amount);
         if (mode == Mode.BURNING) {
             token.burnFrom(address(this), amount);
@@ -299,31 +324,45 @@ contract MockNttManager {
             outboundCapacity -= amount;
         }
         lastInstructions = transceiverInstructions;
+        lastAdditionalPayload = additionalPayload;
         msgId = nextSequence++;
         emit NttTransferInitiated(msgId, amount, recipientChain, recipient, shouldQueue);
     }
 
     /// @notice Called exclusively by the configured Wormhole transceiver on inbound attestation.
-    function attestationReceived(bytes32 digest, address recipient, uint256 amount) external {
+    function attestationReceived(bytes32 digest, address recipient, uint256 amount, uint64 trimmedAmt, uint8 trimmedDec)
+        external
+    {
         require(msg.sender == transceiver, "MockNttManager: caller is not transceiver");
         require(!executedDigests[digest], "MockNttManager: digest already executed");
+        require(_inboundQueue[digest].txTimestamp == 0, "MockNttManager: digest already queued");
         if (failInboundDelivery) {
             revert("MockNttManager: inbound delivery failed");
         }
         if (queueInboundTransfers) {
-            inboundQueue[digest] = QueuedTransfer({recipient: recipient, amount: amount, exists: true});
-            emit NttInboundQueued(digest, recipient, amount);
+            uint64 ts = uint64(block.timestamp);
+            _inboundQueue[digest] = InboundQueuedTransfer({
+                amount: TrimmedAmount({amount: trimmedAmt, decimals: trimmedDec}), recipient: recipient, txTimestamp: ts
+            });
+            _queuedUntrimmedAmount[digest] = amount;
+            emit NttInboundQueued(digest, recipient, amount, ts);
             return;
         }
         _deliver(digest, recipient, amount);
     }
 
-    /// @notice Official INttManager.completeInboundQueuedTransfer(bytes32 digest).
+    /// @notice Official INttManager.completeInboundQueuedTransfer(bytes32 digest) enforcing rateLimitDuration.
     function completeInboundQueuedTransfer(bytes32 digest) external {
-        QueuedTransfer memory queued = inboundQueue[digest];
-        require(queued.exists, "MockNttManager: queued transfer not found");
-        delete inboundQueue[digest];
-        _deliver(digest, queued.recipient, queued.amount);
+        InboundQueuedTransfer memory queued = _inboundQueue[digest];
+        require(queued.txTimestamp > 0, "MockNttManager: queued transfer not found");
+        require(
+            block.timestamp >= uint256(queued.txTimestamp) + uint256(rateLimitDuration),
+            "MockNttManager: inbound transfer still rate-limited"
+        );
+        uint256 amount = _queuedUntrimmedAmount[digest];
+        delete _inboundQueue[digest];
+        delete _queuedUntrimmedAmount[digest];
+        _deliver(digest, queued.recipient, amount);
     }
 
     function _deliver(bytes32 digest, address recipient, uint256 amount) internal {
@@ -341,15 +380,36 @@ contract MockNttManager {
         }
         emit NttInboundDelivered(digest, recipient, toDeliver, mode);
     }
+
+    /// @dev Strictly validates official Wormhole NTT `TransceiverInstruction[]` wire encoding:
+    ///      empty `""` OR `[uint8 count, (uint8 index, uint8 payloadLen, bytes payload)...]` with exact length.
+    function _validateTransceiverInstructions(bytes memory encoded) internal pure {
+        if (encoded.length == 0) {
+            return;
+        }
+        uint8 count = uint8(encoded[0]);
+        uint256 offset = 1;
+        for (uint256 i = 0; i < count; i++) {
+            require(offset + 2 <= encoded.length, "MockNttManager: malformed transceiverInstructions");
+            uint8 payloadLen = uint8(encoded[offset + 1]);
+            offset += 2 + uint256(payloadLen);
+            require(offset <= encoded.length, "MockNttManager: truncated transceiverInstruction payload");
+        }
+        require(offset == encoded.length, "MockNttManager: trailing bytes in transceiverInstructions");
+    }
 }
 
-/// @notice Strict mock Wormhole NTT Transceiver implementing IWormholeTransceiver.receiveMessage.
+/// @notice Strict mock Wormhole NTT Transceiver implementing IWormholeTransceiver.receiveMessage
+///         and validating the official TransceiverMessage (0x9945ff10) -> NttManagerMessage ->
+///         NativeTokenTransfer (0x994e5454) envelope and real nttManagerMessageDigest.
 contract MockWormholeTransceiver {
-    bytes32 public constant ARKHE_NTT_PAYLOAD_V1_TAG = keccak256("ARKHE_NTT_PAYLOAD_V1");
-    uint256 public constant ARKHE_NTT_PAYLOAD_V1_LEN = 224;
+    bytes4 public constant WH_TRANSCEIVER_PAYLOAD_PREFIX = 0x9945ff10;
+    bytes4 public constant NATIVE_TOKEN_TRANSFER_PREFIX = 0x994e5454;
 
     MockWormholeCore public immutable wormhole;
     MockNttManager public immutable nttManager;
+
+    mapping(bytes32 => bool) public consumedVmHashes;
 
     constructor(address wormhole_, address nttManager_) {
         wormhole = MockWormholeCore(wormhole_);
@@ -359,12 +419,91 @@ contract MockWormholeTransceiver {
     function receiveMessage(bytes calldata encodedMessage) external {
         (MockWormholeCore.VM memory vm, bool valid, string memory reason) = wormhole.parseAndVerifyVM(encodedMessage);
         require(valid, reason);
-        require(vm.payload.length == ARKHE_NTT_PAYLOAD_V1_LEN, "MockWormholeTransceiver: invalid payload length");
-        (bytes32 tag,,, uint256 amount, bytes32 recipientBytes,,) =
-            abi.decode(vm.payload, (bytes32, bytes32, bytes32, uint256, bytes32, uint256, bytes32));
-        require(tag == ARKHE_NTT_PAYLOAD_V1_TAG, "MockWormholeTransceiver: invalid payload tag");
+        require(!consumedVmHashes[vm.hash], "MockWormholeTransceiver: VAA already delivered");
+        consumedVmHashes[vm.hash] = true;
+
+        bytes memory payload = vm.payload;
+        require(payload.length >= 72, "MockWormholeTransceiver: TransceiverMessage too short");
+        require(_readBytes4(payload, 0) == WH_TRANSCEIVER_PAYLOAD_PREFIX, "MockWormholeTransceiver: invalid prefix");
+
+        uint16 nttManagerPayloadLen = _readUint16(payload, 68);
+        uint256 offset = 70 + uint256(nttManagerPayloadLen);
+        require(payload.length >= offset + 2, "MockWormholeTransceiver: truncated nttManagerPayload");
+        bytes memory encodedNttManagerMsg = _sliceBytes(payload, 70, nttManagerPayloadLen);
+        uint16 transceiverPayloadLen = _readUint16(payload, offset);
+        require(
+            payload.length == offset + 2 + uint256(transceiverPayloadLen),
+            "MockWormholeTransceiver: TransceiverMessage length mismatch"
+        );
+
+        // Derive official nttManagerMessageDigest = keccak256(abi.encodePacked(sourceChainId, encodedNttManagerMessage))
+        bytes32 digest = keccak256(abi.encodePacked(vm.emitterChainId, encodedNttManagerMsg));
+
+        // Parse NttManagerMessage -> NativeTokenTransfer (0x994e5454)
+        require(encodedNttManagerMsg.length >= 66, "MockWormholeTransceiver: NttManagerMessage too short");
+        uint16 nttPayloadLen = _readUint16(encodedNttManagerMsg, 64);
+        require(
+            encodedNttManagerMsg.length == 66 + uint256(nttPayloadLen),
+            "MockWormholeTransceiver: NttManagerMessage length mismatch"
+        );
+        bytes memory encodedNtt = _sliceBytes(encodedNttManagerMsg, 66, nttPayloadLen);
+
+        require(encodedNtt.length >= 81, "MockWormholeTransceiver: NativeTokenTransfer too short");
+        require(
+            _readBytes4(encodedNtt, 0) == NATIVE_TOKEN_TRANSFER_PREFIX,
+            "MockWormholeTransceiver: invalid NativeTokenTransfer prefix"
+        );
+
+        uint8 trimmedDecimals = uint8(encodedNtt[4]);
+        uint64 trimmedAmount = _readUint64(encodedNtt, 5);
+        bytes32 recipientBytes = _readBytes32(encodedNtt, 45);
+        uint16 additionalPayloadLen = _readUint16(encodedNtt, 79);
+        require(
+            encodedNtt.length == 81 + uint256(additionalPayloadLen),
+            "MockWormholeTransceiver: NativeTokenTransfer length mismatch"
+        );
         require(uint256(recipientBytes) >> 160 == 0, "MockWormholeTransceiver: non-EVM recipient");
         address recipient = address(uint160(uint256(recipientBytes)));
-        nttManager.attestationReceived(vm.hash, recipient, amount);
+
+        uint8 tokenDecimals = nttManager.token().decimals();
+        uint256 untrimmedAmount;
+        if (trimmedDecimals == tokenDecimals) {
+            untrimmedAmount = uint256(trimmedAmount);
+        } else if (trimmedDecimals < tokenDecimals) {
+            untrimmedAmount = uint256(trimmedAmount) * (10 ** (tokenDecimals - trimmedDecimals));
+        } else {
+            untrimmedAmount = uint256(trimmedAmount) / (10 ** (trimmedDecimals - tokenDecimals));
+        }
+
+        nttManager.attestationReceived(digest, recipient, untrimmedAmount, trimmedAmount, trimmedDecimals);
+    }
+
+    function _readBytes4(bytes memory data, uint256 offset) internal pure returns (bytes4 out) {
+        assembly {
+            out := mload(add(add(data, 32), offset))
+        }
+    }
+
+    function _readBytes32(bytes memory data, uint256 offset) internal pure returns (bytes32 out) {
+        assembly {
+            out := mload(add(add(data, 32), offset))
+        }
+    }
+
+    function _readUint16(bytes memory data, uint256 offset) internal pure returns (uint16 out) {
+        out = (uint16(uint8(data[offset])) << 8) | uint16(uint8(data[offset + 1]));
+    }
+
+    function _readUint64(bytes memory data, uint256 offset) internal pure returns (uint64 out) {
+        for (uint256 i = 0; i < 8; i++) {
+            out = (out << 8) | uint64(uint8(data[offset + i]));
+        }
+    }
+
+    function _sliceBytes(bytes memory data, uint256 offset, uint256 length) internal pure returns (bytes memory out) {
+        out = new bytes(length);
+        for (uint256 i = 0; i < length; i++) {
+            out[i] = data[offset + i];
+        }
     }
 }

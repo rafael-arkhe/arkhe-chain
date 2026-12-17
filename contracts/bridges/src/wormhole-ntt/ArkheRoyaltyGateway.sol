@@ -27,15 +27,6 @@ interface INttManager {
         bytes32 recipient,
         bytes32 refundAddress,
         bool shouldQueue,
-        bytes memory transceiverInstructions
-    ) external payable returns (uint64 msgId);
-
-    function transfer(
-        uint256 amount,
-        uint16 recipientChain,
-        bytes32 recipient,
-        bytes32 refundAddress,
-        bool shouldQueue,
         bytes memory transceiverInstructions,
         bytes memory additionalPayload
     ) external payable returns (uint64 msgId);
@@ -283,6 +274,118 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         mode = NttMode(uint8(rawMode));
     }
 
+    /// @notice Computes the official Wormhole NTT manager message digest:
+    ///         `keccak256(abi.encodePacked(sourceChainId, encodedNttManagerMessage))`.
+    function computeNttManagerMessageDigest(uint16 sourceChainId, bytes memory encodedNttManagerMessage)
+        public
+        pure
+        returns (bytes32)
+    {
+        return keccak256(abi.encodePacked(sourceChainId, encodedNttManagerMessage));
+    }
+
+    /// @notice Encodes an official Wormhole NTT `TransceiverMessage` (`0x9945ff10`).
+    function encodeTransceiverMessage(TransceiverMessage memory message) public pure returns (bytes memory) {
+        if (message.nttManagerPayload.length > type(uint16).max) {
+            revert InvalidNttPayload("nttManagerPayload exceeds uint16");
+        }
+        if (message.transceiverPayload.length > type(uint16).max) {
+            revert InvalidNttPayload("transceiverPayload exceeds uint16");
+        }
+        return abi.encodePacked(
+            WH_TRANSCEIVER_PAYLOAD_PREFIX,
+            message.sourceNttManagerAddress,
+            message.recipientNttManagerAddress,
+            uint16(message.nttManagerPayload.length),
+            message.nttManagerPayload,
+            uint16(message.transceiverPayload.length),
+            message.transceiverPayload
+        );
+    }
+
+    /// @notice Decodes and validates an official Wormhole NTT `TransceiverMessage` (`0x9945ff10`).
+    function decodeTransceiverMessage(bytes memory encoded) public pure returns (TransceiverMessage memory message) {
+        if (encoded.length < 72) {
+            revert InvalidNttPayload("TransceiverMessage too short");
+        }
+        if (_readBytes4(encoded, 0) != WH_TRANSCEIVER_PAYLOAD_PREFIX) {
+            revert InvalidNttPayload("invalid TransceiverMessage prefix");
+        }
+        message.sourceNttManagerAddress = _readBytes32(encoded, 4);
+        message.recipientNttManagerAddress = _readBytes32(encoded, 36);
+        uint16 nttManagerPayloadLen = _readUint16(encoded, 68);
+        uint256 offset = 70 + uint256(nttManagerPayloadLen);
+        if (encoded.length < offset + 2) {
+            revert InvalidNttPayload("TransceiverMessage truncated nttManagerPayload");
+        }
+        message.nttManagerPayload = _sliceBytes(encoded, 70, nttManagerPayloadLen);
+        uint16 transceiverPayloadLen = _readUint16(encoded, offset);
+        offset += 2;
+        if (encoded.length != offset + uint256(transceiverPayloadLen)) {
+            revert InvalidNttPayload("TransceiverMessage length mismatch");
+        }
+        message.transceiverPayload = _sliceBytes(encoded, offset, transceiverPayloadLen);
+    }
+
+    /// @notice Encodes an official Wormhole NTT `NttManagerMessage`.
+    function encodeNttManagerMessage(NttManagerMessage memory message) public pure returns (bytes memory) {
+        if (message.payload.length > type(uint16).max) {
+            revert InvalidNttPayload("NttManagerMessage payload exceeds uint16");
+        }
+        return abi.encodePacked(message.id, message.sender, uint16(message.payload.length), message.payload);
+    }
+
+    /// @notice Decodes and validates an official Wormhole NTT `NttManagerMessage`.
+    function decodeNttManagerMessage(bytes memory encoded) public pure returns (NttManagerMessage memory message) {
+        if (encoded.length < 66) {
+            revert InvalidNttPayload("NttManagerMessage too short");
+        }
+        message.id = _readBytes32(encoded, 0);
+        message.sender = _readBytes32(encoded, 32);
+        uint16 payloadLen = _readUint16(encoded, 64);
+        if (encoded.length != 66 + uint256(payloadLen)) {
+            revert InvalidNttPayload("NttManagerMessage length mismatch");
+        }
+        message.payload = _sliceBytes(encoded, 66, payloadLen);
+    }
+
+    /// @notice Encodes an official Wormhole NTT v2 `NativeTokenTransfer` (`0x994e5454`) with `additionalPayload`.
+    function encodeNativeTokenTransfer(NativeTokenTransfer memory ntt) public pure returns (bytes memory) {
+        if (ntt.additionalPayload.length > type(uint16).max) {
+            revert InvalidNttPayload("additionalPayload exceeds uint16");
+        }
+        return abi.encodePacked(
+            NATIVE_TOKEN_TRANSFER_PREFIX,
+            ntt.trimmedDecimals,
+            ntt.trimmedAmount,
+            ntt.sourceToken,
+            ntt.to,
+            ntt.toChain,
+            uint16(ntt.additionalPayload.length),
+            ntt.additionalPayload
+        );
+    }
+
+    /// @notice Decodes and validates an official Wormhole NTT v2 `NativeTokenTransfer` (`0x994e5454`).
+    function decodeNativeTokenTransfer(bytes memory encoded) public pure returns (NativeTokenTransfer memory ntt) {
+        if (encoded.length < 81) {
+            revert InvalidNttPayload("NativeTokenTransfer too short");
+        }
+        if (_readBytes4(encoded, 0) != NATIVE_TOKEN_TRANSFER_PREFIX) {
+            revert InvalidNttPayload("invalid NativeTokenTransfer prefix");
+        }
+        ntt.trimmedDecimals = uint8(encoded[4]);
+        ntt.trimmedAmount = _readUint64(encoded, 5);
+        ntt.sourceToken = _readBytes32(encoded, 13);
+        ntt.to = _readBytes32(encoded, 45);
+        ntt.toChain = _readUint16(encoded, 77);
+        uint16 additionalPayloadLen = _readUint16(encoded, 79);
+        if (encoded.length != 81 + uint256(additionalPayloadLen)) {
+            revert InvalidNttPayload("NativeTokenTransfer length mismatch");
+        }
+        ntt.additionalPayload = _sliceBytes(encoded, 81, additionalPayloadLen);
+    }
+
     constructor(
         address admin,
         address token,
@@ -347,7 +450,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         royaltyToken.safeTransferFrom(msg.sender, address(this), amount);
         royaltyToken.forceApprove(address(nttManager), amount);
 
-        bytes memory transceiverInstructions =
+        bytes memory transceiverInstructions = "";
+        bytes memory additionalPayload =
             encodeNttPayload(workId, provenanceHash, amount, recipient, nttMode, clientNonce);
 
         nttSequence = nttManager.transfer{value: msg.value}(
@@ -356,7 +460,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
             recipient,
             bytes32(uint256(uint160(msg.sender))),
             shouldQueue,
-            transceiverInstructions
+            transceiverInstructions,
+            additionalPayload
         );
 
         // Protected by nonReentrant; nttSequence is returned by nttManager.transfer.
@@ -379,8 +484,11 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         );
     }
 
-    /// @notice Verifies a Wormhole VAA attestation bound to workId and provenanceHash and records settlement.
+    /// @notice Verifies a Wormhole VAA carrying an official NTT TransceiverMessage/NativeTokenTransfer
+    ///         envelope bound to workId and provenanceHash, delivers or queues via WormholeTransceiver,
+    ///         and records settlement (or pending queued settlement if rate-limited).
     /// @dev Restricted to RELAYER_ROLE and protected against replay via consumedVaas[vm.hash].
+    ///      Safely handles permissionless front-runs where a third party already called receiveMessage.
     function verifyAndCompleteSettlement(
         bytes calldata encodedVm,
         bytes32 expectedWorkId,
@@ -399,8 +507,17 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
 
         if (consumedVaas[vm.hash]) revert VaaAlreadyConsumed(vm.hash);
 
+        TransceiverMessage memory transceiverMsg = decodeTransceiverMessage(vm.payload);
+        bytes32 digest = computeNttManagerMessageDigest(vm.emitterChainId, transceiverMsg.nttManagerPayload);
+        if (pendingQueuedSettlements[digest].vaaHash != bytes32(0)) {
+            revert TransferAlreadyQueued(digest);
+        }
+
+        NttManagerMessage memory managerMsg = decodeNttManagerMessage(transceiverMsg.nttManagerPayload);
+        NativeTokenTransfer memory ntt = decodeNativeTokenTransfer(managerMsg.payload);
+
         (bytes32 payloadWorkId, bytes32 payloadProvenanceHash, uint256 amount, bytes32 recipientBytes,,) =
-            decodeNttPayload(vm.payload);
+            decodeNttPayload(ntt.additionalPayload);
 
         if (payloadWorkId != expectedWorkId || payloadProvenanceHash != expectedProvenanceHash) {
             revert ProvenanceBindingMismatch(expectedWorkId, expectedProvenanceHash);
@@ -409,41 +526,161 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         if (recipientBytes == bytes32(0) || uint256(recipientBytes) >> 160 != 0) {
             revert InvalidRecipient();
         }
-        address recipient = address(uint160(uint256(recipientBytes)));
+        if (ntt.to != recipientBytes) {
+            revert InvalidNttPayload("NativeTokenTransfer recipient mismatch");
+        }
+        if (_untrimAmount(ntt.trimmedAmount, ntt.trimmedDecimals, royaltyTokenDecimals) != amount) {
+            revert InvalidNttPayload("NativeTokenTransfer amount mismatch");
+        }
 
-        consumedVaas[vm.hash] = true;
+        address recipient = address(uint160(uint256(recipientBytes)));
         vaaHash = vm.hash;
 
-        uint256 recipientBalanceBefore = royaltyToken.balanceOf(recipient);
+        // Case 1: Permissionless front-run already executed the NTT transfer in NttManager.
+        if (nttManager.isMessageExecuted(digest)) {
+            _recordSettled(
+                vaaHash,
+                payloadWorkId,
+                payloadProvenanceHash,
+                vm.emitterChainId,
+                vm.emitterAddress,
+                vm.sequence,
+                amount,
+                recipient
+            );
+            return vaaHash;
+        }
 
+        // Case 2: Permissionless front-run already queued the NTT transfer in NttManager.
+        INttManager.InboundQueuedTransfer memory alreadyQueued = nttManager.getInboundQueuedTransfer(digest);
+        if (alreadyQueued.txTimestamp > 0) {
+            _recordQueued(
+                vaaHash,
+                digest,
+                payloadWorkId,
+                payloadProvenanceHash,
+                vm.emitterChainId,
+                vm.emitterAddress,
+                vm.sequence,
+                amount,
+                recipient,
+                alreadyQueued.txTimestamp
+            );
+            return vaaHash;
+        }
+
+        // Case 3: Normal path — deliver VAA to WormholeTransceiver and inspect outcome.
+        uint256 recipientBalanceBefore = royaltyToken.balanceOf(recipient);
         wormholeTransceiver.receiveMessage(encodedVm);
 
-        uint256 recipientBalanceAfter = royaltyToken.balanceOf(recipient);
-        uint256 delivered =
-            recipientBalanceAfter >= recipientBalanceBefore ? recipientBalanceAfter - recipientBalanceBefore : 0;
+        if (nttManager.isMessageExecuted(digest)) {
+            uint256 recipientBalanceAfter = royaltyToken.balanceOf(recipient);
+            uint256 delivered =
+                recipientBalanceAfter >= recipientBalanceBefore ? recipientBalanceAfter - recipientBalanceBefore : 0;
+            if (delivered < amount) {
+                revert TokenDeliveryFailed(recipient, amount, delivered);
+            }
+            _recordSettled(
+                vaaHash,
+                payloadWorkId,
+                payloadProvenanceHash,
+                vm.emitterChainId,
+                vm.emitterAddress,
+                vm.sequence,
+                amount,
+                recipient
+            );
+            return vaaHash;
+        }
 
-        if (delivered < amount) {
-            try nttManager.completeInboundQueuedTransfer(vaaHash) {
-                recipientBalanceAfter = royaltyToken.balanceOf(recipient);
-                delivered = recipientBalanceAfter >= recipientBalanceBefore
-                    ? recipientBalanceAfter - recipientBalanceBefore
-                    : 0;
-            } catch {
-                // Transfer was not queued; preserve original delivered delta for fail-closed check below.
+        INttManager.InboundQueuedTransfer memory queuedAfter = nttManager.getInboundQueuedTransfer(digest);
+        if (queuedAfter.txTimestamp > 0) {
+            _recordQueued(
+                vaaHash,
+                digest,
+                payloadWorkId,
+                payloadProvenanceHash,
+                vm.emitterChainId,
+                vm.emitterAddress,
+                vm.sequence,
+                amount,
+                recipient,
+                queuedAfter.txTimestamp
+            );
+            return vaaHash;
+        }
+
+        uint256 balanceAfterFailed = royaltyToken.balanceOf(recipient);
+        uint256 deliveredFailed =
+            balanceAfterFailed >= recipientBalanceBefore ? balanceAfterFailed - recipientBalanceBefore : 0;
+        revert TokenDeliveryFailed(recipient, amount, deliveredFailed);
+    }
+
+    /// @notice Completes a previously rate-limited inbound Wormhole NTT transfer after `rateLimitDuration`
+    ///         has elapsed, using the real `nttManagerMessageDigest`.
+    /// @dev Restricted to RELAYER_ROLE. Safely handles permissionless completion in NttManager.
+    function completeQueuedSettlement(bytes32 nttManagerMessageDigest)
+        external
+        nonReentrant
+        whenNotPaused
+        onlyRole(RELAYER_ROLE)
+        returns (bytes32 vaaHash)
+    {
+        PendingQueuedSettlement memory pending = pendingQueuedSettlements[nttManagerMessageDigest];
+        if (pending.vaaHash == bytes32(0)) {
+            revert QueuedSettlementNotFound(nttManagerMessageDigest);
+        }
+        if (consumedVaas[pending.vaaHash]) {
+            revert VaaAlreadyConsumed(pending.vaaHash);
+        }
+
+        delete pendingQueuedSettlements[nttManagerMessageDigest];
+
+        if (!nttManager.isMessageExecuted(nttManagerMessageDigest)) {
+            uint256 recipientBalanceBefore = royaltyToken.balanceOf(pending.recipient);
+            nttManager.completeInboundQueuedTransfer(nttManagerMessageDigest);
+            uint256 recipientBalanceAfter = royaltyToken.balanceOf(pending.recipient);
+            uint256 delivered =
+                recipientBalanceAfter >= recipientBalanceBefore ? recipientBalanceAfter - recipientBalanceBefore : 0;
+            if (delivered < pending.amount) {
+                revert TokenDeliveryFailed(pending.recipient, pending.amount, delivered);
             }
         }
 
-        if (delivered < amount) {
-            revert TokenDeliveryFailed(recipient, amount, delivered);
-        }
+        _recordSettled(
+            pending.vaaHash,
+            pending.workId,
+            pending.provenanceHash,
+            pending.emitterChainId,
+            pending.emitterAddress,
+            pending.sequence,
+            pending.amount,
+            pending.recipient
+        );
+        return pending.vaaHash;
+    }
 
+    function _recordSettled(
+        bytes32 vaaHash,
+        bytes32 workId,
+        bytes32 provenanceHash,
+        uint16 emitterChainId,
+        bytes32 emitterAddress,
+        uint64 sequence,
+        uint256 amount,
+        address recipient
+    ) internal {
+        // Protected by nonReentrant on external entrypoints.
+        // solhint-disable-next-line reentrancy
+        consumedVaas[vaaHash] = true;
+        // solhint-disable-next-line reentrancy
         inboundSettlements[vaaHash] = InboundVaaSettlement({
             vaaHash: vaaHash,
-            workId: payloadWorkId,
-            provenanceHash: payloadProvenanceHash,
-            emitterChainId: vm.emitterChainId,
-            emitterAddress: vm.emitterAddress,
-            sequence: vm.sequence,
+            workId: workId,
+            provenanceHash: provenanceHash,
+            emitterChainId: emitterChainId,
+            emitterAddress: emitterAddress,
+            sequence: sequence,
             amount: amount,
             recipient: recipient,
             relayer: msg.sender,
@@ -451,16 +688,80 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         });
 
         emit WormholeRoyaltySettled(
-            vaaHash,
-            payloadWorkId,
-            payloadProvenanceHash,
-            vm.emitterChainId,
-            vm.emitterAddress,
-            vm.sequence,
-            amount,
-            recipient,
-            msg.sender
+            vaaHash, workId, provenanceHash, emitterChainId, emitterAddress, sequence, amount, recipient, msg.sender
         );
+    }
+
+    function _recordQueued(
+        bytes32 vaaHash,
+        bytes32 digest,
+        bytes32 workId,
+        bytes32 provenanceHash,
+        uint16 emitterChainId,
+        bytes32 emitterAddress,
+        uint64 sequence,
+        uint256 amount,
+        address recipient,
+        uint64 queuedAt
+    ) internal {
+        // Protected by nonReentrant on external entrypoints.
+        // solhint-disable-next-line reentrancy
+        pendingQueuedSettlements[digest] = PendingQueuedSettlement({
+            vaaHash: vaaHash,
+            nttManagerMessageDigest: digest,
+            workId: workId,
+            provenanceHash: provenanceHash,
+            emitterChainId: emitterChainId,
+            emitterAddress: emitterAddress,
+            sequence: sequence,
+            amount: amount,
+            recipient: recipient,
+            queuedAt: queuedAt
+        });
+
+        emit WormholeRoyaltyQueued(vaaHash, digest, workId, provenanceHash, recipient, amount, queuedAt);
+    }
+
+    function _untrimAmount(uint64 trimmedAmount, uint8 fromDecimals, uint8 toDecimals) internal pure returns (uint256) {
+        if (fromDecimals > 18 || toDecimals > 18) {
+            revert InvalidNttPayload("invalid NTT decimals");
+        }
+        if (fromDecimals == toDecimals) {
+            return uint256(trimmedAmount);
+        }
+        if (fromDecimals < toDecimals) {
+            return uint256(trimmedAmount) * (10 ** (toDecimals - fromDecimals));
+        }
+        return uint256(trimmedAmount) / (10 ** (fromDecimals - toDecimals));
+    }
+
+    function _readBytes4(bytes memory data, uint256 offset) internal pure returns (bytes4 out) {
+        assembly {
+            out := mload(add(add(data, 32), offset))
+        }
+    }
+
+    function _readBytes32(bytes memory data, uint256 offset) internal pure returns (bytes32 out) {
+        assembly {
+            out := mload(add(add(data, 32), offset))
+        }
+    }
+
+    function _readUint16(bytes memory data, uint256 offset) internal pure returns (uint16 out) {
+        out = (uint16(uint8(data[offset])) << 8) | uint16(uint8(data[offset + 1]));
+    }
+
+    function _readUint64(bytes memory data, uint256 offset) internal pure returns (uint64 out) {
+        for (uint256 i = 0; i < 8; i++) {
+            out = (out << 8) | uint64(uint8(data[offset + i]));
+        }
+    }
+
+    function _sliceBytes(bytes memory data, uint256 offset, uint256 length) internal pure returns (bytes memory out) {
+        out = new bytes(length);
+        for (uint256 i = 0; i < length; i++) {
+            out[i] = data[offset + i];
+        }
     }
 
     function computeTransferId(
