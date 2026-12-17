@@ -240,7 +240,7 @@ fn scope_freshness_and_replay_conflicts_leave_no_new_leaf() {
         first.checkpoint.hash().unwrap()
     );
     let mut bad = second.clone();
-    bad.proof[0].hash[0] ^= 1;
+    bad.proof.hashes[0][0] ^= 1;
     assert!(v2::verify(&bad, &policy).is_err());
 }
 

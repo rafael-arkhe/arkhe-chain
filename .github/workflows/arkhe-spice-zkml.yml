@@ -2,21 +2,9 @@ name: arkhe-spice ZKML Verifiers
 
 on:
   pull_request:
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "p2p/crates/common/arkhe-p2p-core/**"
-      - "p2p/crates/l2-provenance/arkhe-spice/**"
-      - ".github/workflows/arkhe-spice-zkml.yml"
   push:
     branches:
       - main
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "p2p/crates/common/arkhe-p2p-core/**"
-      - "p2p/crates/l2-provenance/arkhe-spice/**"
-      - ".github/workflows/arkhe-spice-zkml.yml"
   workflow_dispatch:
 
 concurrency:
@@ -27,8 +15,31 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect affected crates and paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      affected: ${{ steps.detect.outputs.affected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve Cargo dependency graph and extra paths
+        id: detect
+        uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
+        with:
+          manifests: |
+            p2p/crates/common/arkhe-p2p-core/Cargo.toml
+            p2p/crates/l2-provenance/arkhe-spice/Cargo.toml
+          extra-paths: |
+            .github/workflows/arkhe-spice-zkml.yml
+
   arkhe-spice-zkml:
     name: arkhe-spice Halo2-KZG & RISC Zero ZKML Verifiers
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
