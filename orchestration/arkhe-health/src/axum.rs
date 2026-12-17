@@ -42,6 +42,17 @@ pub async fn spawn_loopback_server(
     bind_addr: SocketAddr,
     registry: Arc<HealthRegistry>,
 ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    spawn_loopback_router(bind_addr, router(registry)).await
+}
+
+/// Inicia um servidor HTTP administrativo em loopback (`127.0.0.1` ou `::1`)
+/// servindo um [`Router`] já montado (por exemplo, instrumentado com `/metrics`).
+///
+/// Rejeita endereços que não sejam loopback para preservar o isolamento de nós P2P.
+pub async fn spawn_loopback_router(
+    bind_addr: SocketAddr,
+    app: Router,
+) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     if !bind_addr.ip().is_loopback() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -50,7 +61,6 @@ pub async fn spawn_loopback_server(
     }
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
-    let app = router(registry);
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });

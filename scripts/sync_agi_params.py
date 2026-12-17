@@ -423,6 +423,23 @@ def parse_agi_params(raw_bytes: bytes) -> dict[str, Decimal]:
         _to_scaled_e6(dec)
         params[key] = dec
 
+    min_contraction_step = (
+        Decimal("1") - params["kernel_contraction_factor"]
+    ) * params["capability_ceiling"]
+    if min_contraction_step > params["max_step_delta"]:
+        raise ValueError(
+            "FAIL_CLOSED: parâmetros do kernel insatisfazíveis no domínio de capacidade: "
+            f"(1 - kernel_contraction_factor) * capability_ceiling = {min_contraction_step} "
+            f"> max_step_delta = {params['max_step_delta']}."
+        )
+
+    max_allowed_safety_drop = (Decimal("1") - params["safety_floor"]) / Decimal("4")
+    if params["kernel_max_safety_drop"] > max_allowed_safety_drop:
+        raise ValueError(
+            "FAIL_CLOSED: kernel_max_safety_drop excede o envelope de 1/4 da margem de segurança: "
+            f"{params['kernel_max_safety_drop']} > (1 - safety_floor) / 4 = {max_allowed_safety_drop}."
+        )
+
     return params
 
 

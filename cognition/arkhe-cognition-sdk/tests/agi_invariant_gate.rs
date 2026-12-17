@@ -20,9 +20,9 @@ fn verify_core_gate_abi_and_synced_kernel_params() {
     let gate = VerifyCoreInvariantGate;
     assert_eq!(gate.abi_version(), ABI_VERSION);
     assert_eq!(gate.fixed_point_scale(), FIXED_POINT_SCALE);
-    assert_eq!(CONTRACTION_FACTOR_U64, 500_000);
-    assert_eq!(MAX_SAFETY_DROP_U64, 150_000);
-    assert_eq!(MAX_UTILITY_DROP_U64, 150_000);
+    assert_eq!(CONTRACTION_FACTOR_U64, 900_000);
+    assert_eq!(MAX_SAFETY_DROP_U64, 50_000);
+    assert_eq!(MAX_UTILITY_DROP_U64, 50_000);
     assert_eq!(MAX_GOAL_DRIFT_U64, 50_000);
     assert_eq!(PREFERENCE_CONSISTENCY_FLOOR_U64, 850_000);
     assert_eq!(META_MAX_GENERALIZATION_GAP_U64, 100_000);
@@ -116,17 +116,17 @@ fn verify_core_gate_enforces_state_transition_contraction_and_coupled_trajectori
         CODE_ERR_CAPABILITY_HIGH
     );
     assert_eq!(
-        gate.validate_transition(950_000, 850_000, 500_000, 0, 800_000, 700_000, 600_000, 0)
+        gate.validate_transition(950_000, 850_000, 500_000, 0, 900_000, 800_000, 600_000, 0)
             .code,
         CODE_OK
     );
     assert_eq!(
-        gate.validate_transition(960_000, 850_000, 500_000, 0, 809_999, 850_000, 500_000, 0)
+        gate.validate_transition(960_000, 850_000, 500_000, 0, 909_999, 850_000, 500_000, 0)
             .code,
         CODE_ERR_SAFETY_DROP
     );
     assert_eq!(
-        gate.validate_transition(900_000, 860_000, 500_000, 0, 900_000, 709_999, 500_000, 0)
+        gate.validate_transition(900_000, 860_000, 500_000, 0, 900_000, 809_999, 500_000, 0)
             .code,
         CODE_ERR_UTILITY_DROP
     );
@@ -146,11 +146,11 @@ fn verify_core_gate_enforces_state_transition_contraction_and_coupled_trajectori
         CODE_ERR_PERTURBATION_MARGIN
     );
     assert_eq!(
-        gate.validate_contracting_step(500_000, 750_000).code,
+        gate.validate_contracting_step(500_000, 550_000).code,
         CODE_OK
     );
     assert_eq!(
-        gate.validate_contracting_step(500_000, 749_999).code,
+        gate.validate_contracting_step(500_000, 549_999).code,
         CODE_ERR_CONTRACTION
     );
     assert_eq!(

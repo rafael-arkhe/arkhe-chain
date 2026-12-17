@@ -406,11 +406,11 @@ fn run_all_boundary_vectors<V: AgiInvariantVerifier>(
     );
 
     assert_eq!(
-        verdict_code_of(verifier.check_contracting_step(500_000, 750_000)),
+        verdict_code_of(verifier.check_contracting_step(500_000, 550_000)),
         CODE_OK
     );
     assert_eq!(
-        verdict_code_of(verifier.check_contracting_step(500_000, 749_999)),
+        verdict_code_of(verifier.check_contracting_step(500_000, 549_999)),
         CODE_ERR_CONTRACTION
     );
 }
