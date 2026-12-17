@@ -162,6 +162,7 @@ jobs:
             -p arkhe-verify-core \
             -p arkhe-runtime
           cargo test --locked -p arkhe-ann-spec
+          cargo test --locked -p arkhe-rsi-verifier
           cargo test --locked -p arkhe-openclaw
           cargo test --locked --lib -p arkhe-kernel --features sqlite-activation,sqlite-broker
       - name: Testar ponte Rust-Python IPC e verificação de rollback
