@@ -403,6 +403,36 @@ fn verify_rsi_evidence_bundle_json(
     Ok(acc.accumulator_hash().to_hex())
 }
 
+/// Verifica um envelope RSI assinado com Ed25519 (`arkhe.rsi.evidence_envelope.v2` ou `v3`)
+/// em modo fail-closed via `arkhe_rsi_verifier::CanonicalRsiVerifier`.
+#[pyfunction]
+#[pyo3(signature = (
+    envelope_json,
+    trusted_ed25519_pubkeys,
+    trusted_nostr_pubkeys,
+    *,
+    policy_ceiling = None,
+    max_grad_norm_fp = DEFAULT_MAX_GRAD_NORM_FP,
+))]
+fn verify_rsi_evidence_envelope_json(
+    envelope_json: &str,
+    trusted_ed25519_pubkeys: Vec<String>,
+    trusted_nostr_pubkeys: Vec<String>,
+    policy_ceiling: Option<PyConvergenceBounds>,
+    max_grad_norm_fp: u64,
+) -> PyResult<String> {
+    let _ = (
+        envelope_json,
+        trusted_ed25519_pubkeys,
+        trusted_nostr_pubkeys,
+        policy_ceiling,
+        max_grad_norm_fp,
+    );
+    Err(AnnVerificationError::new_err(
+        "[NotImplemented] verify_rsi_evidence_envelope_json interface stub",
+    ))
+}
+
 /// Verify an Ed25519-signed `GateDecisionLease` JSON object issued by the Rust `governance-sidecar`.
 #[pyfunction]
 #[pyo3(signature = (
@@ -582,6 +612,7 @@ fn arkhe_ann_py(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyStepMetrics>()?;
     m.add_class::<PyWindingAccumulatorState>()?;
     m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle_json, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_rsi_evidence_envelope_json, m)?)?;
     m.add_function(wrap_pyfunction!(verify_gate_decision_lease, m)?)?;
     m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle_with_policy, m)?)?;
     Ok(())

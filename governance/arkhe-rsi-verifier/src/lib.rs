@@ -9,8 +9,9 @@ use std::collections::HashSet;
 
 pub use arkhe_ann_spec::{
     compute_bundle_header_digest, compute_nostr_state_digest, compute_policy_digest,
-    ConvergenceBounds, RsiEvidenceBundle, RsiEvidenceError, RsiNostrContent, RsiNostrEvent,
-    RsiStepDeltaPayload, RsiStepDeltaRecord, StepMetrics, WindingAccumulatorState,
+    AlignmentMetrics, CausalTrajectoryStep, ConvergenceBounds, CoupledAlignmentStep,
+    CoupledTrajectoryRecord, MetaRegretStep, RsiEvidenceBundle, RsiEvidenceError, RsiNostrContent,
+    RsiNostrEvent, RsiStepDeltaPayload, RsiStepDeltaRecord, StepMetrics, WindingAccumulatorState,
     DEFAULT_MAX_GRAD_NORM_FP, FIXED_POINT_SCALE, NOSTR_KIND_RSI_EVIDENCE,
     RSI_STEP_DELTA_SCHEMA_VERSION,
 };
@@ -19,11 +20,23 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Identificador canônico da versão de esquema de envelope RSI assinado com Ed25519.
+/// Identificador canônico da versão de esquema de envelope RSI v2 assinado com Ed25519.
 pub const RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION: &str = "arkhe.rsi.evidence_envelope.v2";
 
-/// Domínio de separação BLAKE3 compartilhado com `python/packages/arkhe-rsi-jax/rsi_evidence.py`.
+/// Domínio de separação BLAKE3 v2 compartilhado com `python/packages/arkhe-rsi-jax/rsi_evidence.py`.
 pub const RSI_EVIDENCE_ENVELOPE_DOMAIN: &str = "ARKHE:RSI:EVIDENCE_BUNDLE:v2";
+
+/// Identificador canônico da versão de esquema de envelope RSI v3 certificado com Ed25519.
+pub const RSI_EVIDENCE_ENVELOPE_CERTIFIED_SCHEMA_VERSION: &str = "arkhe.rsi.evidence_envelope.v3";
+
+/// Domínio de separação BLAKE3 v3 compartilhado com `python/packages/arkhe-rsi-jax/rsi_evidence.py`.
+pub const RSI_EVIDENCE_ENVELOPE_CERTIFIED_DOMAIN: &str = "ARKHE:RSI:EVIDENCE_BUNDLE:CERTIFIED:v3";
+
+/// Identificador canônico de esquema para `neural_abstraction_certificate` v1.
+pub const RSI_NEURAL_ABSTRACTION_CERT_SCHEMA_VERSION: &str = "arkhe.rsi.neural_abstraction_cert.v1";
+
+/// Domínio de separação BLAKE3 para `certificate_digest` de `neural_abstraction_certificate`.
+pub const RSI_NEURAL_ABSTRACTION_CERT_DOMAIN: &str = "ARKHE:RSI:NEURAL_ABSTRACTION_CERT:v1";
 
 /// Esquema criptográfico aceito para atestação de envelope RSI.
 pub const RSI_ENVELOPE_ATTESTATION_SCHEME_ED25519: &str = "ed25519";
@@ -59,6 +72,14 @@ pub enum RsiVerifierError {
     InvalidEnvelopeDigest { reason: String },
     #[error("envelope_digest divergente do conteúdo canônico do pacote: esperado {expected}, obtido {actual}")]
     EnvelopeDigestMismatch { expected: String, actual: String },
+    #[error("envelope v2 não pode conter neural_abstraction_certificate (falha fechada)")]
+    UnexpectedNeuralCertificateInV2,
+    #[error("envelope v3 exige neural_abstraction_certificate obrigatório (falha fechada)")]
+    MissingNeuralCertificateInV3,
+    #[error("neural_abstraction_certificate inválido: {reason}")]
+    InvalidNeuralCertificate { reason: String },
+    #[error("certificate_digest divergente do corpo canônico do certificado neural: esperado {expected}, obtido {actual}")]
+    NeuralCertificateDigestMismatch { expected: String, actual: String },
     #[error("eval_verdict_hash divergente do acumulador RSI verificado: esperado {expected}, obtido {actual}")]
     EvalVerdictHashMismatch {
         expected: Digest32,
@@ -84,6 +105,10 @@ impl RsiVerifierError {
             Self::InvalidAttestationSignature { .. } => "invalid_attestation_signature",
             Self::InvalidEnvelopeDigest { .. } => "invalid_envelope_digest",
             Self::EnvelopeDigestMismatch { .. } => "envelope_digest_mismatch",
+            Self::UnexpectedNeuralCertificateInV2 => "unexpected_neural_certificate_in_v2",
+            Self::MissingNeuralCertificateInV3 => "missing_neural_abstraction_certificate",
+            Self::InvalidNeuralCertificate { .. } => "invalid_neural_abstraction_certificate",
+            Self::NeuralCertificateDigestMismatch { .. } => "certificate_digest_mismatch",
             Self::EvalVerdictHashMismatch { .. } => "eval_verdict_hash_mismatch",
             Self::Serialization(_) => "envelope_serialization_error",
             Self::CanonicalEvidence(_) => "canonical_evidence_rejected",
@@ -170,7 +195,93 @@ pub struct EnvelopeAttestation {
     pub signature_hex: String,
 }
 
-/// Envelope RSI assinado com Ed25519, compatível com o contrato `arkhe.rsi.evidence_envelope.v2`.
+/// Envelope de estado do agente quantizado (`1e6`) derivado do certificado neural.
+///
+/// Ordem lexicográfica dos campos preservada para serialização JSON canônica.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NeuralAgentEnvelopeE6 {
+    pub capability_e6: u64,
+    pub safety_e6: u64,
+    pub utility_e6: u64,
+}
+
+/// Cotas espectrais, de Lipschitz, IBP e deriva de meta-gradiente quantizadas (`1e6`).
+///
+/// Ordem lexicográfica dos campos preservada para serialização JSON canônica.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NeuralBoundsE6 {
+    pub ibp_radius_e6: u64,
+    pub lipschitz_e6: u64,
+    pub meta_drift_e6: u64,
+    pub spec_b_e6: u64,
+    pub spec_w1_e6: u64,
+    pub spec_w2_e6: u64,
+}
+
+/// Normas de Frobenius das matrizes `B`, `W1` e `W2` no certificado neural.
+///
+/// Ordem lexicográfica dos campos preservada (`B` < `W1` < `W2`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NeuralFrobNorms {
+    #[serde(rename = "B")]
+    pub b: f64,
+    #[serde(rename = "W1")]
+    pub w1: f64,
+    #[serde(rename = "W2")]
+    pub w2: f64,
+}
+
+/// Resumo de propagação de intervalos (IBP) no certificado neural.
+///
+/// Ordem lexicográfica dos campos preservada para serialização JSON canônica.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NeuralIbpSummary {
+    pub ibp_inscribed_box_max_radius: f64,
+    pub ibp_max_radius: f64,
+    pub ibp_mean_radius: f64,
+    pub layer1_max_half_width: f64,
+    pub output_lower_min: f64,
+    pub output_upper_max: f64,
+}
+
+/// Certificado canônico de abstração neural (`arkhe.rsi.neural_abstraction_cert.v1`).
+///
+/// Ordem lexicográfica dos campos preservada para serialização JSON canônica.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NeuralAbstractionCertificate {
+    pub agent_envelope_e6: NeuralAgentEnvelopeE6,
+    pub bounds_e6: NeuralBoundsE6,
+    pub certificate_digest: String,
+    pub checkpoint_blake3: String,
+    pub dim: u64,
+    pub frob_norms: NeuralFrobNorms,
+    pub ibp_summary: NeuralIbpSummary,
+    pub input_radius_e6: u64,
+    pub mode: String,
+    pub schema_version: String,
+    pub script_version: String,
+}
+
+impl NeuralAbstractionCertificate {
+    /// Calcula o digest BLAKE3 canônico sobre o corpo do certificado (domínio
+    /// `ARKHE:RSI:NEURAL_ABSTRACTION_CERT:v1`).
+    pub fn compute_digest(&self) -> Result<Digest32, RsiVerifierError> {
+        unimplemented!("interface commit: implemented in runtime commit")
+    }
+
+    /// Valida a integridade estrutural, o `certificate_digest` e as cotas quantizadas do certificado.
+    pub fn validate(&self) -> Result<(), RsiVerifierError> {
+        unimplemented!("interface commit: implemented in runtime commit")
+    }
+}
+
+/// Envelope RSI assinado com Ed25519, compatível com os contratos
+/// `arkhe.rsi.evidence_envelope.v2` e `arkhe.rsi.evidence_envelope.v3`.
 ///
 /// Ordem lexicográfica dos campos preservada para serialização JSON canônica.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -179,6 +290,8 @@ pub struct SignedRsiEvidenceEnvelope {
     pub attestation: EnvelopeAttestation,
     pub bundle: RsiEvidenceBundle,
     pub envelope_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neural_abstraction_certificate: Option<NeuralAbstractionCertificate>,
     pub schema_version: String,
 }
 
@@ -189,6 +302,15 @@ impl SignedRsiEvidenceEnvelope {
         let canonical_bytes = serde_json::to_vec(bundle)
             .map_err(|err| RsiVerifierError::Serialization(err.to_string()))?;
         Ok(hash_domain(RSI_EVIDENCE_ENVELOPE_DOMAIN, &canonical_bytes))
+    }
+
+    /// Calcula o resumo BLAKE3 com separação de domínio `ARKHE:RSI:EVIDENCE_BUNDLE:CERTIFIED:v3`
+    /// encadeando `bundle` e `neural_abstraction_certificate`.
+    pub fn compute_certified_digest(
+        _bundle: &RsiEvidenceBundle,
+        _neural_abstraction_certificate: &NeuralAbstractionCertificate,
+    ) -> Result<Digest32, RsiVerifierError> {
+        unimplemented!("interface commit: implemented in runtime commit")
     }
 
     /// Sela um `RsiEvidenceBundle` em um `SignedRsiEvidenceEnvelope` v2 assinado com Ed25519.
@@ -207,8 +329,19 @@ impl SignedRsiEvidenceEnvelope {
             },
             bundle,
             envelope_digest: digest.to_hex(),
+            neural_abstraction_certificate: None,
             schema_version: RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION.to_string(),
         })
+    }
+
+    /// Sela um `RsiEvidenceBundle` e seu `NeuralAbstractionCertificate` em um
+    /// `SignedRsiEvidenceEnvelope` v3 assinado com Ed25519.
+    pub fn sign_certified(
+        _bundle: RsiEvidenceBundle,
+        _neural_abstraction_certificate: NeuralAbstractionCertificate,
+        _signing_key: &SigningKey,
+    ) -> Result<Self, RsiVerifierError> {
+        unimplemented!("interface commit: implemented in runtime commit")
     }
 }
 
@@ -425,7 +558,9 @@ mod tests {
         let tags: Vec<Vec<String>> = Vec::new();
 
         let mut bundle = RsiEvidenceBundle {
+            alignment_metrics: None,
             convergence_bounds: bounds,
+            coupled_trajectory: None,
             dim: 16,
             final_accumulator_hash: final_hash.clone(),
             mode: "sharp".into(),

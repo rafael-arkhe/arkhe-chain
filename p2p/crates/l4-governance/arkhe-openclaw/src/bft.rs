@@ -2559,7 +2559,9 @@ pub(crate) mod tests {
         };
 
         let mut bundle = RsiEvidenceBundle {
+            alignment_metrics: None,
             convergence_bounds: bounds,
+            coupled_trajectory: None,
             dim: 8,
             final_accumulator_hash: final_acc_hash.to_hex(),
             mode: "sharp".into(),
@@ -3122,7 +3124,9 @@ pub(crate) mod tests {
         };
 
         let mut bundle = RsiEvidenceBundle {
+            alignment_metrics: None,
             convergence_bounds: bounds,
+            coupled_trajectory: None,
             dim: 8,
             final_accumulator_hash: final_acc_hash.to_hex(),
             mode: "sharp".into(),
