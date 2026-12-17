@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {AegisPolicyRegistry} from "./AegisPolicyRegistry.sol";
+import {IBitLlmReceiptValidator} from "./IBitLlmReceiptValidator.sol";
 import {IChatModel} from "./IChatModel.sol";
 import {IDualFactorGroth16Verifier, IDualFactorTeeVerifier} from "./IDualFactorVerifiers.sol";
 import {IERC1271} from "./IERC1271.sol";
@@ -125,6 +126,15 @@ contract ActionGate {
     event TrustDecayConfigUpdated(uint256 lambdaWad, uint256 minEffectiveTrust, bool enabled);
     event AgentTrustAttested(bytes32 indexed signerKey, uint256 trustScore, uint64 lastVerifiedAt);
     event TrustAttestorUpdated(address indexed previousAttestor, address indexed newAttestor);
+    event BitLlmReceiptValidatorUpdated(address indexed previousValidator, address indexed newValidator);
+    event BitLlmReceiptAnchored(
+        bytes32 indexed receiptHash,
+        bytes32 indexed proposalHash,
+        bytes32 indexed modelId,
+        bytes32 bitLlmReceiptDigest,
+        bytes32 weightsClaim,
+        uint64 accountedTokens
+    );
 
     uint256 public constant CAP_SKILL_PIN = 1 << 0;
     uint256 public constant CAP_TYPED_ACTION = 1 << 1;
@@ -175,6 +185,7 @@ contract ActionGate {
     bool public trustEnforcementEnabled;
     address public trustAttestor;
     mapping(bytes32 => TrustAttestation) public agentTrust;
+    IBitLlmReceiptValidator public bitLlmReceiptValidator;
 
     constructor(
         ISafetyPlane safetyPlane_,
@@ -312,6 +323,14 @@ contract ActionGate {
         address previous = trustAttestor;
         trustAttestor = attestor_;
         emit TrustAttestorUpdated(previous, attestor_);
+    }
+
+    /// @notice Configura o validador fail-closed de recibos de inferência BitLLM para a camada G4.
+    function setBitLlmReceiptValidator(IBitLlmReceiptValidator validator_) external onlyDeployer {
+        if (address(validator_) == address(0)) revert ZeroAddress();
+        address previous = address(bitLlmReceiptValidator);
+        bitLlmReceiptValidator = validator_;
+        emit BitLlmReceiptValidatorUpdated(previous, address(validator_));
     }
 
     /// @notice Registra metadados atestados de confiança (`trustScore`, `lastVerifiedAt`) para um signatário.
@@ -489,6 +508,114 @@ contract ActionGate {
     ///      ModelRegistry e política de esquema de prova antes de mutar `lastNonce` ou chamar `IChatModel.chat()`.
     function executeRequestV2(ActionRequestV2 calldata req) external returns (GateResult memory result) {
         return _preflightAndExecute(req, true);
+    }
+
+    /// @notice Valida um recibo de inferência BitLLM na camada G4 (fail-closed) e ancora o recibo aprovado no
+    ///         `WormGraphReceiptAnchor` vinculado, sem mutar `lastNonce` em caso de rejeição.
+    function executeActionWithBitLlmReceipt(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        uint256 nonce,
+        bytes calldata prompt,
+        bytes calldata signature,
+        bytes calldata pubkey,
+        bytes32 signatureScheme,
+        IBitLlmReceiptValidator.BitLlmInferenceReceipt calldata bitLlmReceipt
+    ) external returns (GateResult memory result) {
+        bytes32 signerKey = keccak256(abi.encodePacked(signatureScheme, pubkey));
+
+        // 1. Plano de segurança (SafetyPlane)
+        {
+            (bool allowed, bytes32 safetyReason) = safetyPlane.evaluateAction(proposalHash, modelId, signerKey);
+            if (!allowed) {
+                return _rejected(safetyReason);
+            }
+        }
+
+        // 2. Verificação de assinatura da ação
+        bytes32 messageHash = computeMessageHash(proposalHash, modelId, nonce, prompt);
+        {
+            (bool validSig, bytes32 verifyReason) = _verifySignature(messageHash, signature, pubkey, signatureScheme);
+            if (!validSig) {
+                return _rejected(verifyReason);
+            }
+        }
+
+        // 3. Confiança atestada e nonce monotônico
+        {
+            (bool trustOk, bytes32 trustReason) = _verifyAttestedTrust(signerKey);
+            if (!trustOk) {
+                return _rejected(trustReason);
+            }
+        }
+        if (nonce <= lastNonce[signerKey]) {
+            return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
+        }
+
+        // 4. Resolução do modelo no ModelRegistry
+        if (modelRegistry.resolve(modelId) == address(0)) {
+            return _rejected(ReasonCodes.REJECTED_UNKNOWN_MODEL);
+        }
+
+        // 5. G4: Validação fail-closed do recibo de inferência BitLLM (incluindo `weights` como claim, not a proof)
+        if (address(bitLlmReceiptValidator) == address(0) || address(bitLlmReceiptValidator).code.length == 0) {
+            return _rejected(ReasonCodes.REJECTED_INDETERMINATE);
+        }
+
+        bytes32 bitLlmReceiptDigest;
+        try bitLlmReceiptValidator.validateInferenceReceipt(
+            modelRegistry, proposalHash, modelId, bitLlmReceipt
+        ) returns (
+            bool validReceipt, bytes32 receiptReason, bytes32 digest
+        ) {
+            if (!validReceipt) {
+                return _rejected(
+                    receiptReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_INFERENCE_RECEIPT : receiptReason
+                );
+            }
+            bitLlmReceiptDigest = digest;
+        } catch {
+            return _rejected(ReasonCodes.REJECTED_INDETERMINATE);
+        }
+
+        // 6. Registro do nonce monotônico e ancoragem no WormGraphReceiptAnchor canônico
+        lastNonce[signerKey] = nonce;
+
+        bytes32 replyHash = bitLlmReceipt.responseSha256;
+        bytes32 receiptHash = keccak256(
+            abi.encode(
+                proposalHash, modelId, nonce, bitLlmReceiptDigest, replyHash, gateVersion, policyId, signatureScheme
+            )
+        );
+
+        // forge-lint: disable-next-line(reentrancy-events)
+        emit ReceiptAnchored(
+            receiptHash, proposalHash, modelId, bitLlmReceiptDigest, replyHash, gateVersion, policyId, signatureScheme
+        );
+        // forge-lint: disable-next-line(reentrancy-events)
+        emit BitLlmReceiptAnchored(
+            receiptHash,
+            proposalHash,
+            modelId,
+            bitLlmReceiptDigest,
+            bitLlmReceipt.weights,
+            bitLlmReceipt.accountedTokens
+        );
+
+        if (address(receiptAnchor) != address(0)) {
+            (uint64 anchoredSeq, bytes32 parentHash, bytes32 newMmrRoot) =
+                receiptAnchor.anchorReceipt(receiptHash, modelId, bitLlmReceiptDigest);
+            assert(anchoredSeq > 0 && newMmrRoot != bytes32(0) && (anchoredSeq == 1 || parentHash != bytes32(0)));
+        }
+
+        return GateResult({
+            approved: true,
+            reasonCode: ReasonCodes.APPROVED,
+            receiptHash: receiptHash,
+            chatSeed: bitLlmReceiptDigest,
+            replyHash: replyHash,
+            reply: bitLlmReceipt.responseBytes
+        });
     }
 
     /// @dev Pipeline único e canônico de validação pré-voo e execução compartilhado entre `executeAction` e `executeRequestV2`.
