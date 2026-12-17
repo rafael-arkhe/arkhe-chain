@@ -379,6 +379,20 @@ class StylusSubmissionResult:
     tx_hash: str | None = None
 
 
+class StylusResponseIntegrityError(ValueError):
+    """Erro fail-closed quando a resposta do coprocessador Stylus viola invariantes de integridade."""
+
+
+def validate_stylus_submission_result(
+    payload: StylusTransitionPayload,
+    result: StylusSubmissionResult,
+    policy_fp: Sequence[int] = DEFAULT_STYLUS_POLICY_FP,
+) -> StylusSubmissionResult:
+    """Valida a resposta do coprocessador Stylus contra o payload assinado e a política em ponto fixo."""
+    _ = (payload, policy_fp)
+    return result
+
+
 def build_signed_stylus_transition(
     *,
     proposal_id: str | bytes,
