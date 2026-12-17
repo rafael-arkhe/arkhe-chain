@@ -34,5 +34,8 @@
     "verification/interop/gravit-golden-v1/README.md",
     "work/arc-agi-3/references/**",
     "work/nixpkgs-upstream-proposal/pull-request.md"
+  ],
+  "parallelPtPtCatalogs": [
+    "kernel/arkhe-l10n/locales/pt-PT.json"
   ]
 }
