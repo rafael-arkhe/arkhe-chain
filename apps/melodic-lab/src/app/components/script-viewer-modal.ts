@@ -54,7 +54,7 @@ interface KeyFunctionChip {
               </span>
             </div>
             <p class="text-xs text-slate-400">
-              Pipeline Forense de Autoria e Similaridade Melódica &bull; Caso Ativo: {{ activePreset().name }}
+              Pipeline Forense de Autoria e Similaridade Melódica &bull; Caso Ativo: {{ sessionCaseTitle() }}
             </p>
           </div>
         </div>
