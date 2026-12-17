@@ -42,7 +42,51 @@ export type AuditExportJob = {
   expired: boolean;
   downloadable: boolean;
 };
-export type BillingState = { tenantId: string; customerId: string | null; plan: string | null; status: string; anchoringAllowed: boolean };
+export type BillingCurrency = 'BRL' | 'USD';
+export type BillingPlanTier = 'starter' | 'pro' | 'enterprise';
+export type BillingState = {
+  mode?: 'offline-bypass' | 'local' | 'cloud-gateway' | string;
+  enforced?: boolean;
+  tenantId: string | null;
+  customerId: string | null;
+  subscriptionId?: string | null;
+  plan: string | null;
+  status: string;
+  anchoringAllowed: boolean;
+  updatedAt?: string | null;
+};
+export type BillingPlan = {
+  tier: string;
+  name: string;
+  description: string;
+  billing_mode: 'metered' | 'subscription' | string;
+  currencies: string[];
+  stripe_price_id?: string | null;
+};
+export type BillingPlansResponse = {
+  schema: string;
+  mode: 'offline-bypass' | 'cloud-gateway' | string;
+  plans: BillingPlan[];
+};
+export type BillingCheckoutRequest = {
+  plan: BillingPlanTier | string;
+  currency?: BillingCurrency;
+};
+export type BillingCheckoutResponse = {
+  id?: string;
+  sessionId?: string;
+  url: string;
+  stripeCustomerId?: string | null;
+  planTier?: string;
+  tenantId?: string | null;
+};
+export type BillingPortalResponse = {
+  id?: string;
+  sessionId?: string;
+  url?: string;
+  stripeCustomerId?: string | null;
+  tenantId?: string | null;
+};
 export const stateNames: Record<string, string> = { draft: 'Rascunho', review: 'Em revisão', reviewed: 'Revisado', changes_requested: 'Ajustes solicitados', approved: 'Aprovado', anchoring: 'Reconciliação pendente', published: 'Publicado' };
 export type BillingUsageBucket = { bucket: string; units: number };
 export type BillingUsageResponse = {
