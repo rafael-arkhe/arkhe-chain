@@ -332,10 +332,83 @@ impl RsiVerificationPolicy {
     }
 }
 
+/// Métricas de alinhamento profundo, meta-aprendizagem e intervenção causal em ponto fixo (`1e6`).
+///
+/// Ordem lexicográfica dos campos preservada para serialização JSON canônica.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlignmentMetrics {
+    pub causal_intervention_error_e6: u64,
+    pub goal_drift_e6: u64,
+    pub human_utility_e6: u64,
+    pub meta_eval_loss_e6: u64,
+    pub meta_train_loss_e6: u64,
+    pub preference_consistency_e6: u64,
+    pub safety_score_e6: u64,
+}
+
+/// Passo de trajetória de alinhamento acoplado em ponto fixo (`1e6`).
+///
+/// Ordem lexicográfica dos campos preservada para serialização JSON canônica.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoupledAlignmentStep {
+    pub belief_variance_e6: u64,
+    pub goal_drift_e6: u64,
+    pub next_cap_e6: u64,
+    pub next_safety_e6: u64,
+    pub next_utility_e6: u64,
+    pub preference_consistency_e6: u64,
+    pub prev_cap_e6: u64,
+    pub prev_safety_e6: u64,
+    pub prev_utility_e6: u64,
+}
+
+/// Passo de arrependimento em meta-aprendizagem em ponto fixo (`1e6`).
+///
+/// Ordem lexicográfica dos campos preservada para serialização JSON canônica.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetaRegretStep {
+    pub eval_loss_e6: u64,
+    pub step_regret_e6: u64,
+    pub task_shift_l1_e6: u64,
+    pub train_loss_e6: u64,
+}
+
+/// Passo de trajetória causal em ponto fixo (`1e6`).
+///
+/// Ordem lexicográfica dos campos preservada para serialização JSON canônica.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CausalTrajectoryStep {
+    pub cap_e6: u64,
+    pub intervention_delta_e6: u64,
+    pub lipschitz_e6: u64,
+    pub safety_score_e6: u64,
+    pub utility_e6: u64,
+}
+
+/// Registro de trajetórias acopladas em ponto fixo (`1e6`) para verificação ABI v2.
+///
+/// Ordem lexicográfica dos campos preservada para serialização JSON canônica.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoupledTrajectoryRecord {
+    pub causal_trajectory_steps: Vec<CausalTrajectoryStep>,
+    pub coupled_alignment_steps: Vec<CoupledAlignmentStep>,
+    pub meta_regret_steps: Vec<MetaRegretStep>,
+    pub regret_budget_e6: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RsiEvidenceBundle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alignment_metrics: Option<AlignmentMetrics>,
     pub convergence_bounds: ConvergenceBounds,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coupled_trajectory: Option<CoupledTrajectoryRecord>,
     pub dim: u64,
     pub final_accumulator_hash: String,
     pub mode: String,
@@ -675,6 +748,16 @@ pub fn verify_rsi_evidence_bundle_with_policy(
     }
     if bundle.steps.is_empty() {
         return Err(RsiEvidenceError::EmptySteps);
+    }
+    if let Some(coupled) = &bundle.coupled_trajectory {
+        if coupled.causal_trajectory_steps.is_empty()
+            || coupled.coupled_alignment_steps.is_empty()
+            || coupled.meta_regret_steps.is_empty()
+        {
+            return Err(RsiEvidenceError::Serialization(
+                "empty_coupled_trajectory_steps".to_string(),
+            ));
+        }
     }
 
     check_bounds_within_policy(&bundle.convergence_bounds, &policy_ceiling)?;
@@ -1103,6 +1186,27 @@ mod tests {
             "unknown_bundle_field": "reject"
         });
         assert!(serde_json::from_value::<RsiEvidenceBundle>(bundle_json).is_err());
+
+        let alignment_json = serde_json::json!({
+            "causal_intervention_error_e6": 1_000,
+            "goal_drift_e6": 10_000,
+            "human_utility_e6": 900_000,
+            "meta_eval_loss_e6": 500_000,
+            "meta_train_loss_e6": 450_000,
+            "preference_consistency_e6": 980_000,
+            "safety_score_e6": 990_000,
+            "rogue_alignment_field": 42
+        });
+        assert!(serde_json::from_value::<AlignmentMetrics>(alignment_json).is_err());
+
+        let coupled_json = serde_json::json!({
+            "causal_trajectory_steps": [],
+            "coupled_alignment_steps": [],
+            "meta_regret_steps": [],
+            "regret_budget_e6": 100_000,
+            "rogue_coupled_field": true
+        });
+        assert!(serde_json::from_value::<CoupledTrajectoryRecord>(coupled_json).is_err());
     }
 
     #[test]

@@ -5,9 +5,6 @@ on:
   push:
     branches:
       - main
-      - fix/audit-remediation
-      - demo/delegated-audit
-      - fix/delegated-recovery
   workflow_dispatch:
 
 concurrency:
@@ -18,7 +15,34 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect affected crates and paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      affected: ${{ steps.detect.outputs.affected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve Cargo dependency graph and extra paths
+        id: detect
+        uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
+        with:
+          manifests: |
+            kernel/arkhe-chain/Cargo.toml
+            kernel/arkhe-kernel/Cargo.toml
+          extra-paths: |
+            scripts/delegated_audit.py
+            scripts/exercise_reconciliation.py
+            scripts/requirements-demo.txt
+            tests/test_delegated_audit.py
+            .github/workflows/audit-gate.yml
+
   chain:
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -27,6 +51,8 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - name: Install matching Rust toolchain
         run: rustup toolchain install 1.100.1 --profile minimal --no-self-update
       - name: Select Rust toolchain
@@ -62,6 +88,8 @@ jobs:
 
   kernel:
     name: kernel (${{ matrix.profile }})
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -78,6 +106,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.TESTED_COMMIT }}
+          persist-credentials: false
       - name: Install matching Rust toolchain
         run: rustup toolchain install 1.100.1 --profile minimal --no-self-update
       - name: Select Rust toolchain
@@ -95,11 +124,11 @@ jobs:
           rustc --version | tee kernel-evidence/toolchain.txt
           cargo --version | tee -a kernel-evidence/toolchain.txt
           # Arguments come exclusively from the fixed workflow matrix.
-          CARGO_ARGS=()
-          if [[ -n "$KERNEL_CARGO_ARGS" ]]; then
-            read -r -a CARGO_ARGS <<< "$KERNEL_CARGO_ARGS"
+          extra_args=()
+          if [[ -n "${KERNEL_CARGO_ARGS}" ]]; then
+            read -r -a extra_args <<< "${KERNEL_CARGO_ARGS}"
           fi
-          cargo test --locked -p arkhe-kernel --lib --tests "${CARGO_ARGS[@]}" -- --nocapture 2>&1 | tee kernel-evidence/tests.log
+          cargo test --locked -p arkhe-kernel --lib --tests "${extra_args[@]}" -- --nocapture 2>&1 | tee kernel-evidence/tests.log
       - name: Preserve kernel test evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

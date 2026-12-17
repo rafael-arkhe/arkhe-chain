@@ -215,13 +215,6 @@ min_rev = "484a096409bc3b242061fd405c623249b563f61a"
 license = "AGPL-3.0-only"
 description = "Adaptador de proveniência do arkhe-os integrado ao arkhe-wormgraph canônico"
 
-[domain_crates.arkhe-os-governance]
-owner_repo = "rafael-arkhe/arkhe-os"
-canonical_path = "crates/arkhe-os-governance"
-min_rev = "484a096409bc3b242061fd405c623249b563f61a"
-license = "AGPL-3.0-only"
-description = "Quórum local de governança do arkhe-os desambiguado de arkhe-governance"
-
 [domain_crates.arkhe-rfc0002-attestation]
 owner_repo = "rafael-arkhe/quadratic-agi"
 canonical_path = "arkhe/crates/arkhe-rfc0002-attestation"
@@ -335,6 +328,10 @@ owner_repo = "rafael-arkhe/quadratic-agi"
 canonical_path = "arkhe/crates/arkhe-boot"
 wave = 2
 target_removal_version = "0.3.0-wave2"
+sunset_date = "2027-03-31"
+sunset_owner = "rafael-arkhe/quadratic-agi"
+consolidation_status = "pendente-consolidacao-em-arkhe-solana"
+tracking_prs = []
 legacy_paths = [
     { repo = "rafael-arkhe/arkhe-solana", path = "crates/arkhe-boot", target_removal_version = "0.3.0-wave2" },
 ]
@@ -353,6 +350,10 @@ owner_repo = "rafael-arkhe/arkhe"
 canonical_path = "safe-core-monorepo/crates/arkhe-evidence-client"
 wave = 2
 target_removal_version = "0.3.0-wave2"
+sunset_date = "2027-03-31"
+sunset_owner = "rafael-arkhe/arkhe"
+consolidation_status = "pendente-consolidacao-em-quadratic-agi"
+tracking_prs = []
 legacy_paths = [
     { repo = "rafael-arkhe/quadratic-agi", path = "arkhe/crates/arkhe-evidence-client", target_removal_version = "0.3.0-wave2" },
 ]
@@ -362,6 +363,10 @@ owner_repo = "rafael-arkhe/arkhe"
 canonical_path = "safe-core-monorepo/crates/arkhe-evidence-service"
 wave = 2
 target_removal_version = "0.3.0-wave2"
+sunset_date = "2027-03-31"
+sunset_owner = "rafael-arkhe/arkhe"
+consolidation_status = "pendente-consolidacao-em-quadratic-agi"
+tracking_prs = []
 legacy_paths = [
     { repo = "rafael-arkhe/quadratic-agi", path = "arkhe/crates/arkhe-evidence-service", target_removal_version = "0.3.0-wave2" },
 ]
@@ -372,6 +377,10 @@ canonical_path = "kernel/arkhe-l10n"
 wave = 2
 frozen = true
 target_removal_version = "0.3.0-wave2"
+sunset_date = "2027-02-28"
+sunset_owner = "rafael-arkhe/arkhe-chain"
+consolidation_status = "parcial-arkhe-502-faltam-arkhe-os-e-quadratic-agi"
+tracking_prs = ["rafael-arkhe/arkhe#502"]
 legacy_paths = [
     { repo = "rafael-arkhe/quadratic-agi", path = "arkhe/crates/arkhe-l10n", target_removal_version = "0.3.0-wave2" },
     { repo = "rafael-arkhe/arkhe-os", path = "crates/arkhe-l10n", target_removal_version = "0.3.0-wave2" },
@@ -383,18 +392,12 @@ canonical_path = "evidence/arkhe-memory"
 wave = 2
 frozen = true
 target_removal_version = "0.3.0-wave2"
+sunset_date = "2027-02-28"
+sunset_owner = "rafael-arkhe/arkhe-chain"
+consolidation_status = "renomeio-em-andamento-em-arkhe"
+tracking_prs = ["rafael-arkhe/arkhe#502"]
 legacy_paths = [
     { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-memory", target_removal_version = "0.3.0-wave2" },
-]
-
-[deprecated_duplicates.arkhe-mmr]
-owner_repo = "rafael-arkhe/arkhe"
-canonical_path = "safe-core-monorepo/crates/arkhe-mmr"
-wave = 2
-target_removal_version = "0.3.0-wave2"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe-os", path = "crates/arkhe-mmr", target_removal_version = "0.3.0-wave2" },
-    { repo = "rafael-arkhe/arkhe-solana", path = "crates/arkhe-mmr", target_removal_version = "0.3.0-wave2" },
 ]
 
 [deprecated_duplicates.arkhe-network]
@@ -403,6 +406,10 @@ canonical_path = "integration/arkhe-network"
 wave = 2
 frozen = true
 target_removal_version = "0.3.0-wave2"
+sunset_date = "2027-02-28"
+sunset_owner = "rafael-arkhe/arkhe-chain"
+consolidation_status = "renomeio-em-andamento-em-arkhe"
+tracking_prs = ["rafael-arkhe/arkhe#502"]
 legacy_paths = [
     { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-network", target_removal_version = "0.3.0-wave2" },
 ]
@@ -412,6 +419,10 @@ owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "probes/arkhe-observability"
 wave = 2
 target_removal_version = "0.3.0-wave2"
+sunset_date = "2027-03-31"
+sunset_owner = "rafael-arkhe/arkhe-chain"
+consolidation_status = "pendente-consolidacao-arkhe-os-e-quadratic-agi"
+tracking_prs = []
 legacy_paths = [
     { repo = "rafael-arkhe/quadratic-agi", path = "arkhe/crates/arkhe-observability", target_removal_version = "0.3.0-wave2" },
     { repo = "rafael-arkhe/arkhe-os", path = "crates/arkhe-observability", target_removal_version = "0.3.0-wave2" },
@@ -425,15 +436,6 @@ frozen = true
 target_removal_version = "0.3.0-wave2"
 legacy_paths = [
     { repo = "rafael-arkhe/arkhe", path = "arkhe-monorepo/packages/arkhe-p2p", target_removal_version = "0.3.0-wave2" },
-]
-
-[deprecated_duplicates.arkhe-pea]
-owner_repo = "rafael-arkhe/arkhe"
-canonical_path = "safe-core-monorepo/crates/arkhe-pea"
-wave = 2
-target_removal_version = "0.3.0-wave2"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe-os", path = "crates/arkhe-pea", target_removal_version = "0.3.0-wave2" },
 ]
 
 [deprecated_duplicates.arkhe-provenance-mcp]
@@ -451,6 +453,10 @@ canonical_path = "packaging/core/crates/arkhe-storage"
 wave = 2
 frozen = true
 target_removal_version = "0.3.0-wave2"
+sunset_date = "2027-02-28"
+sunset_owner = "rafael-arkhe/arkhe-chain"
+consolidation_status = "renomeio-em-andamento-em-arkhe"
+tracking_prs = ["rafael-arkhe/arkhe#502"]
 legacy_paths = [
     { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-storage", target_removal_version = "0.3.0-wave2" },
 ]
@@ -461,6 +467,10 @@ canonical_path = "safe-core-monorepo/crates/arkhe-tee"
 wave = 2
 frozen = true
 target_removal_version = "0.3.0-wave2"
+sunset_date = "2027-02-28"
+sunset_owner = "rafael-arkhe/arkhe"
+consolidation_status = "isolamento-em-andamento-arkhe-chain-793-pos-778"
+tracking_prs = ["rafael-arkhe/arkhe-chain#778", "rafael-arkhe/arkhe-chain#793"]
 legacy_paths = [
     { repo = "rafael-arkhe/arkhe-chain", path = "p2p/crates/common/arkhe-tee", target_removal_version = "0.3.0-wave2" },
 ]
@@ -700,12 +710,42 @@ sunset_milestone = "milestone-consolidate-arkhe-solidity-subtrees"
 has_foundry_toml = false
 description = "Teste Solidity legado não-AGIEVM em rafael-arkhe/arkhe"
 
+[legacy_solidity_subtrees.arkhe-solana-bridge-circle-gateway-royalty]
+repo = "rafael-arkhe/arkhe-solana"
+path = "bridge/circle-gateway/contracts/ArkheRoyaltyGateway.sol"
+deprecated = true
+sunset_milestone = "milestone-migrate-solana-bridge-solidity-to-arkhe-chain"
+tracking_prs = ["rafael-arkhe/arkhe-solana#174", "rafael-arkhe/arkhe-solana#180"]
+canonical_replacement = "rafael-arkhe/arkhe-chain:contracts/bridges"
+has_foundry_toml = false
+description = "Contrato Solidity legado da ponte Circle Gateway em rafael-arkhe/arkhe-solana com remoção obrigatória após migração para rafael-arkhe/arkhe-chain:contracts/bridges"
+
+[legacy_solidity_subtrees.arkhe-solana-bridge-wormhole-ntt-royalty]
+repo = "rafael-arkhe/arkhe-solana"
+path = "bridge/wormhole-ntt/contracts/ArkheRoyaltyGateway.sol"
+deprecated = true
+sunset_milestone = "milestone-migrate-solana-bridge-solidity-to-arkhe-chain"
+tracking_prs = ["rafael-arkhe/arkhe-solana#174", "rafael-arkhe/arkhe-solana#180"]
+canonical_replacement = "rafael-arkhe/arkhe-chain:contracts/bridges"
+has_foundry_toml = false
+description = "Contrato Solidity legado da ponte Wormhole NTT em rafael-arkhe/arkhe-solana com remoção obrigatória após migração para rafael-arkhe/arkhe-chain:contracts/bridges"
+
+[legacy_solidity_subtrees.arkhe-solana-bridge-mocks]
+repo = "rafael-arkhe/arkhe-solana"
+path = "bridge/mocks/BridgeMocks.sol"
+deprecated = true
+sunset_milestone = "milestone-migrate-solana-bridge-solidity-to-arkhe-chain"
+tracking_prs = ["rafael-arkhe/arkhe-solana#174", "rafael-arkhe/arkhe-solana#180"]
+canonical_replacement = "rafael-arkhe/arkhe-chain:contracts/bridges"
+has_foundry_toml = false
+description = "Mocks Solidity legados das pontes em rafael-arkhe/arkhe-solana com remoção obrigatória após migração para rafael-arkhe/arkhe-chain:contracts/bridges"
+
 # --- Contratos CosmWasm canônicos (rafael-arkhe/arkhe-chain) ---
 
 [reserved_cosmwasm_contracts.xclock-heartbeat-supervisor]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "contracts/cosmwasm/xclock-heartbeat-supervisor"
-isolated_from_rust_workspace = true
+isolated_from_rust_workspace = false
 sudo_unjail_required = true
 max_endblocker_gas = 100000
 adr = "docs/adr/ADR-020-juno-xclock-v2-and-cwhooks-exclusion.md"

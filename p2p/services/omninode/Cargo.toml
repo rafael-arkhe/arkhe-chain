@@ -13,6 +13,7 @@ zkvm-bonsai = ["zkvm-prover", "arkhe-zkvm-prover/bonsai"]
 [dependencies]
 arkhe-ann-spec.workspace = true
 arkhe-health = { workspace = true, features = ["axum", "heartbeat"] }
+arkhe-observability = { workspace = true, features = ["axum"] }
 arkhe-telemetry.workspace = true
 arkhe-core = { package = "arkhe-p2p-core", path = "../../crates/common/arkhe-p2p-core" }
 arkhe-crypto.workspace = true
@@ -20,12 +21,14 @@ arkhe-afir.workspace = true
 arkhe-spice.workspace = true
 arkhe-inference-router.workspace = true
 arkhe-omninode-client.workspace = true
+arkhe-p2p-guard.workspace = true
 arkhe-sp1-prover.workspace = true
 arkhe-zkvm-prover = { workspace = true, optional = true }
 opentelemetry.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
 rand.workspace = true
+rusqlite = { version = "0.43", features = ["bundled"] }
 tokio.workspace = true
 tracing.workspace = true
 serde.workspace = true
