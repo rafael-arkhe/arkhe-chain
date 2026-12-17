@@ -41,6 +41,8 @@ pub enum ReplayJournalError {
         chain_id: String,
         rotation_epoch: u64,
     },
+    #[error("INV-ARKHE-07 violado: replay de evidência constitucional ({0})")]
+    DuplicateConstitutionalEvidence(String),
     #[error("envelope de contingência SLH-DSA-SHA2-128s inválido: {0}")]
     InvalidSlhDsaEnvelope(String),
     #[error("campo obrigatório inválido ou vazio no diário de repetição: {0}")]
@@ -188,6 +190,15 @@ impl GovernanceReplayJournal {
                 UNIQUE(chain_id, rotation_epoch),
                 UNIQUE(envelope_hash)
             );
+
+            CREATE TABLE IF NOT EXISTS constitutional_consumed_evidence (
+                evidence_digest TEXT PRIMARY KEY,
+                epoch INTEGER NOT NULL,
+                recorded_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_constitutional_consumed_evidence_epoch
+                ON constitutional_consumed_evidence (epoch);
             ",
         )
         .map_err(|e| ReplayJournalError::Persistence(e.to_string()))?;
@@ -875,6 +886,99 @@ impl GovernanceReplayJournal {
             .map_err(|e| ReplayJournalError::Persistence(e.to_string()))?;
         Ok(count.max(0) as usize)
     }
+
+    /// Remove evidências constitucionais expiradas (`epoch < min_epoch`), verifica ausência
+    /// de replay e persiste atomicamente os digests consumidos sob `BEGIN IMMEDIATE`.
+    pub fn check_and_record_constitutional_evidence(
+        &mut self,
+        evidence_digests: &[([u8; 32], u64)],
+        min_epoch: u64,
+        recorded_at: u64,
+    ) -> Result<(), ReplayJournalError> {
+        if evidence_digests.is_empty() {
+            return Err(ReplayJournalError::InvalidInput("evidence_digests"));
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| ReplayJournalError::Persistence(e.to_string()))?;
+
+        tx.execute(
+            "DELETE FROM constitutional_consumed_evidence WHERE epoch < ?1",
+            params![min_epoch as i64],
+        )
+        .map_err(|e| ReplayJournalError::Persistence(e.to_string()))?;
+
+        for (digest, epoch) in evidence_digests {
+            let digest_hex = hex::encode(digest);
+            let existing: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM constitutional_consumed_evidence WHERE evidence_digest = ?1",
+                    params![&digest_hex],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| ReplayJournalError::Persistence(e.to_string()))?;
+            if existing.is_some() {
+                return Err(ReplayJournalError::DuplicateConstitutionalEvidence(
+                    digest_hex,
+                ));
+            }
+
+            let insert_res = tx.execute(
+                "INSERT INTO constitutional_consumed_evidence (evidence_digest, epoch, recorded_at)
+                 VALUES (?1, ?2, ?3)",
+                params![&digest_hex, *epoch as i64, recorded_at as i64],
+            );
+            match insert_res {
+                Ok(_) => {}
+                Err(rusqlite::Error::SqliteFailure(err, _))
+                    if err.code == ErrorCode::ConstraintViolation =>
+                {
+                    return Err(ReplayJournalError::DuplicateConstitutionalEvidence(
+                        digest_hex,
+                    ));
+                }
+                Err(e) => return Err(ReplayJournalError::Persistence(e.to_string())),
+            }
+        }
+
+        tx.commit()
+            .map_err(|e| ReplayJournalError::Persistence(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Verifica se um digest de evidência constitucional já foi registrado no diário WAL.
+    pub fn has_constitutional_evidence(
+        &self,
+        evidence_digest: &[u8; 32],
+    ) -> Result<bool, ReplayJournalError> {
+        let digest_hex = hex::encode(evidence_digest);
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM constitutional_consumed_evidence WHERE evidence_digest = ?1",
+                params![digest_hex],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| ReplayJournalError::Persistence(e.to_string()))?;
+        Ok(found.is_some())
+    }
+
+    /// Retorna o total de evidências constitucionais atualmente persistidas no diário WAL.
+    pub fn constitutional_evidence_count(&self) -> Result<usize, ReplayJournalError> {
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM constitutional_consumed_evidence",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| ReplayJournalError::Persistence(e.to_string()))?;
+        Ok(count.max(0) as usize)
+    }
 }
 
 #[cfg(test)]
@@ -1262,5 +1366,56 @@ mod tests {
             )
             .expect("época 2 com envelope distinto deve passar");
         assert_eq!(reopened.slh_dsa_contingency_count().unwrap(), 2);
+    }
+
+    #[test]
+    fn test_constitutional_consumed_evidence_persists_prunes_and_is_atomic() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("constitutional_replay.sqlite");
+
+        let d1 = [0x11u8; 32];
+        let d2 = [0x22u8; 32];
+        let d3 = [0x33u8; 32];
+
+        {
+            let mut journal = GovernanceReplayJournal::open(&db_path).unwrap();
+            journal
+                .check_and_record_constitutional_evidence(&[(d1, 1), (d2, 2)], 0, 1_770_000_000)
+                .expect("primeiro lote constitucional deve ser persistido");
+            assert!(journal.has_constitutional_evidence(&d1).unwrap());
+            assert!(journal.has_constitutional_evidence(&d2).unwrap());
+            assert_eq!(journal.constitutional_evidence_count().unwrap(), 2);
+
+            // Atomicidade: d3 é novo mas d2 já foi consumido -> transação inteira sofre rollback
+            let err = journal
+                .check_and_record_constitutional_evidence(&[(d3, 2), (d2, 2)], 0, 1_770_000_010)
+                .unwrap_err();
+            assert_eq!(
+                err,
+                ReplayJournalError::DuplicateConstitutionalEvidence(hex::encode(d2))
+            );
+            assert!(
+                !journal.has_constitutional_evidence(&d3).unwrap(),
+                "d3 não pode vazar em caso de rollback atômico"
+            );
+        }
+
+        // Reinício: d1 e d2 continuam bloqueados; poda por min_epoch=2 remove d1 (epoch 1)
+        let mut reopened = GovernanceReplayJournal::open(&db_path).unwrap();
+        assert_eq!(reopened.constitutional_evidence_count().unwrap(), 2);
+        assert_eq!(
+            reopened.check_and_record_constitutional_evidence(&[(d1, 1)], 1, 1_770_000_020),
+            Err(ReplayJournalError::DuplicateConstitutionalEvidence(
+                hex::encode(d1)
+            ))
+        );
+
+        reopened
+            .check_and_record_constitutional_evidence(&[(d3, 4)], 2, 1_770_000_030)
+            .expect("registro com poda de min_epoch=2 deve suceder");
+        assert!(!reopened.has_constitutional_evidence(&d1).unwrap());
+        assert!(reopened.has_constitutional_evidence(&d2).unwrap());
+        assert!(reopened.has_constitutional_evidence(&d3).unwrap());
+        assert_eq!(reopened.constitutional_evidence_count().unwrap(), 2);
     }
 }
