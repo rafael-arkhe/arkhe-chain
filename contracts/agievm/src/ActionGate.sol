@@ -807,7 +807,7 @@ contract ActionGate {
 
         address verifier = verifiers[signatureScheme];
         if (verifier == address(0)) {
-            return (false, ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
+            return signatureVerifier.verify(messageHash, signature, pubkey, signatureScheme);
         }
 
         return ISignatureVerifier(verifier).verify(messageHash, signature, pubkey, signatureScheme);
