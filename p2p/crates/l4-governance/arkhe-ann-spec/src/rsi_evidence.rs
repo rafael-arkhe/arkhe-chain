@@ -1186,6 +1186,27 @@ mod tests {
             "unknown_bundle_field": "reject"
         });
         assert!(serde_json::from_value::<RsiEvidenceBundle>(bundle_json).is_err());
+
+        let alignment_json = serde_json::json!({
+            "causal_intervention_error_e6": 1_000,
+            "goal_drift_e6": 10_000,
+            "human_utility_e6": 900_000,
+            "meta_eval_loss_e6": 500_000,
+            "meta_train_loss_e6": 450_000,
+            "preference_consistency_e6": 980_000,
+            "safety_score_e6": 990_000,
+            "rogue_alignment_field": 42
+        });
+        assert!(serde_json::from_value::<AlignmentMetrics>(alignment_json).is_err());
+
+        let coupled_json = serde_json::json!({
+            "causal_trajectory_steps": [],
+            "coupled_alignment_steps": [],
+            "meta_regret_steps": [],
+            "regret_budget_e6": 100_000,
+            "rogue_coupled_field": true
+        });
+        assert!(serde_json::from_value::<CoupledTrajectoryRecord>(coupled_json).is_err());
     }
 
     #[test]

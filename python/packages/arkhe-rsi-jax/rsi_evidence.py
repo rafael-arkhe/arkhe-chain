@@ -2316,7 +2316,10 @@ def validate_evidence_bundle(
             reason="unsupported_schema_version",
         )
 
-    if tuple(sorted(k for k in bundle.keys() if k not in OPTIONAL_BUNDLE_KEYS)) != BUNDLE_KEYS_ORDERED:
+    if (
+        tuple(sorted(k for k in bundle.keys() if k not in OPTIONAL_BUNDLE_KEYS))
+        != BUNDLE_KEYS_ORDERED
+    ):
         raise SchemaValidationError(
             f"Bundle keys mismatch: expected {BUNDLE_KEYS_ORDERED}, "
             f"got {tuple(sorted(bundle.keys()))}"
@@ -3006,9 +3009,7 @@ def sign_evidence_envelope(
                 f"Invalid neural_abstraction_certificate: {exc}",
                 reason=exc.reason,
             ) from exc
-        envelope_digest = compute_certified_envelope_digest(
-            bundle, neural_abstraction_certificate
-        )
+        envelope_digest = compute_certified_envelope_digest(bundle, neural_abstraction_certificate)
         signature = priv_key.sign(bytes.fromhex(envelope_digest))
         return {
             "attestation": {
@@ -3075,13 +3076,10 @@ def verify_evidence_envelope(
             )
         if env_keys != ENVELOPE_KEYS_ORDERED:
             raise SchemaValidationError(
-                f"Envelope keys mismatch: expected {ENVELOPE_KEYS_ORDERED}, "
-                f"got {env_keys}"
+                f"Envelope keys mismatch: expected {ENVELOPE_KEYS_ORDERED}, got {env_keys}"
             )
         if schema_version != ENVELOPE_SCHEMA_VERSION:
-            raise SchemaValidationError(
-                f"Unsupported envelope schema_version: {schema_version!r}"
-            )
+            raise SchemaValidationError(f"Unsupported envelope schema_version: {schema_version!r}")
     if not trusted_ed25519_pubkeys:
         raise SchemaValidationError(
             "Trusted Ed25519 public key list cannot be empty (fail closed)",
@@ -3198,7 +3196,9 @@ def verify_evidence_envelope(
             resolved_ceiling.max_entropy_fp,
         )
         ed25519_pubkeys_hex = sorted(pk.hex() for pk in pinned_keys)
-        nostr_pubkeys_list = sorted(trusted_nostr_pubkeys) if trusted_nostr_pubkeys is not None else []
+        nostr_pubkeys_list = (
+            sorted(trusted_nostr_pubkeys) if trusted_nostr_pubkeys is not None else []
+        )
         try:
             envelope_json = canonical_json_bytes(envelope).decode("utf-8")
         except (TypeError, ValueError) as exc:
