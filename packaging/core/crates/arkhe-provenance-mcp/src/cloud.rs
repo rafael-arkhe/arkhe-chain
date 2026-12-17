@@ -17,7 +17,6 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use sqlx::Row;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -761,46 +760,33 @@ pub async fn revoke_token_http(
 }
 
 /// Hydrate or reconcile the local [`arkhe_platform::EntitlementCache`] from PostgreSQL
-/// `tenant_billing_accounts` under `SET LOCAL app.tenant_id` (`FORCE ROW LEVEL SECURITY`)
-/// for the given tenant IDs.
+/// `tenant_billing_accounts` in bounded `SECURITY DEFINER` batches
+/// (`arkhe_batch_get_tenant_entitlements`) for the given tenant IDs.
 pub async fn hydrate_entitlement_cache_from_db(
     pool: &sqlx::PgPool,
     cache: &arkhe_platform::EntitlementCache,
     tenant_ids: &[String],
 ) -> usize {
-    let mut updated = 0usize;
-    for tenant_id in tenant_ids {
-        let Ok(mut tx) = pool.begin().await else {
-            continue;
-        };
-        if sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
-            .bind(tenant_id)
-            .execute(&mut *tx)
-            .await
-            .is_err()
-        {
-            continue;
+    if tenant_ids.is_empty() {
+        return 0;
+    }
+    match crate::billing_api::pg_batch_get_tenant_entitlements(pool, tenant_ids).await {
+        Ok(entitlements) => {
+            let updated = entitlements.len();
+            if updated > 0 {
+                cache.hydrate(entitlements);
+            }
+            updated
         }
-        let row = sqlx::query(
-            "SELECT tenant_id, plan_tier, status, updated_at
-             FROM tenant_billing_accounts
-             WHERE tenant_id = $1",
-        )
-        .bind(tenant_id)
-        .fetch_optional(&mut *tx)
-        .await;
-        let _ = tx.commit().await;
-        if let Ok(Some(r)) = row {
-            cache.hydrate([arkhe_platform::TenantEntitlement {
-                tenant_id: r.get("tenant_id"),
-                plan_tier: r.get("plan_tier"),
-                status: r.get("status"),
-                updated_at: r.get("updated_at"),
-            }]);
-            updated += 1;
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                tenant_count = tenant_ids.len(),
+                "failed to batch-hydrate entitlement cache from PostgreSQL"
+            );
+            0
         }
     }
-    updated
 }
 
 /// Spawn a background subscriber listening on `billing.entitlement.updates`
