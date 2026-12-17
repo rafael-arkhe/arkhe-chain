@@ -167,6 +167,7 @@ async fn outbox_worker_retries_with_backoff_logs_via_tracing_updates_metrics_and
         max_backoff: Duration::from_millis(80),
         idle_poll: Duration::from_millis(20),
         drain_timeout: Duration::from_secs(2),
+        ..OutboxWorkerConfig::default()
     };
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -254,6 +255,7 @@ async fn drain_outbox_worker_bounds_wedged_worker_with_timeout() {
         max_backoff: Duration::from_millis(50),
         idle_poll: Duration::from_millis(10),
         drain_timeout: Duration::from_millis(80),
+        ..OutboxWorkerConfig::default()
     };
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let handle = spawn_outbox_worker(backend, config, shutdown_rx);
@@ -324,6 +326,7 @@ async fn outbox_worker_latches_halted_on_poison_pill_updates_metrics_and_stops_r
         max_backoff: Duration::from_millis(20),
         idle_poll: Duration::from_millis(10),
         drain_timeout: Duration::from_secs(2),
+        ..OutboxWorkerConfig::default()
     };
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -449,5 +452,374 @@ async fn run_outbox_worker_latches_halted_on_poison_pill_and_exits_on_shutdown()
     assert!(
         report.is_clean(),
         "halted supervised worker must drain cleanly on shutdown, got {report:?}"
+    );
+}
+
+struct SlowLagDriverState {
+    connect_calls: AtomicUsize,
+    tick_calls: AtomicUsize,
+    max_tick_us: std::sync::atomic::AtomicU64,
+    active_samplers: AtomicUsize,
+    sample_calls: AtomicUsize,
+    readiness_flag: Arc<std::sync::atomic::AtomicBool>,
+    lag_snapshot: arkhe_ask::events::LagSnapshot,
+    lag_sample_interval: Duration,
+    sampler_entered_slow_rpc: Arc<Notify>,
+    release_slow_rpc: Arc<Notify>,
+    sampler_updated_lag: Arc<Notify>,
+}
+
+struct SlowLagDriver(Arc<SlowLagDriverState>);
+
+struct ActiveSamplerGuard(Arc<SlowLagDriverState>);
+
+impl Drop for ActiveSamplerGuard {
+    fn drop(&mut self) {
+        self.0.active_samplers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl arkhe_ask::events::OutboxWorkerDriver for SlowLagDriver {
+    type Session = usize;
+
+    async fn connect(&self) -> Result<Self::Session, String> {
+        let session_id = self.0.connect_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        self.0.readiness_flag.store(true, Ordering::Release);
+        Ok(session_id)
+    }
+
+    async fn tick(
+        &self,
+        session: &Self::Session,
+    ) -> Result<arkhe_ask::events::OutboxTickMetrics, String> {
+        self.tick_classified(session)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn tick_classified(
+        &self,
+        _session: &Self::Session,
+    ) -> Result<arkhe_ask::events::OutboxTickMetrics, arkhe_ask::events::OutboxCycleError> {
+        let started = Instant::now();
+        self.0.tick_calls.fetch_add(1, Ordering::SeqCst);
+        let lag = self.0.lag_snapshot.load();
+        self.0.readiness_flag.store(true, Ordering::Release);
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        self.0.max_tick_us.fetch_max(elapsed_us, Ordering::SeqCst);
+        Ok(arkhe_ask::events::OutboxTickMetrics {
+            pending_outbox_rows: 0,
+            kafka_offset_lag: lag,
+            quarantine_rows: 0,
+        })
+    }
+
+    fn spawn_lag_sampler(
+        &self,
+        _session: &Self::Session,
+        shutdown: arkhe_supervisor::ShutdownToken,
+    ) -> Option<arkhe_ask::events::LagSamplerHandle> {
+        let state = Arc::clone(&self.0);
+        state.active_samplers.fetch_add(1, Ordering::SeqCst);
+        let guard = Arc::new(ActiveSamplerGuard(Arc::clone(&state)));
+        Some(arkhe_ask::events::LagSamplerHandle::spawn(
+            state.lag_sample_interval,
+            shutdown,
+            state.lag_snapshot.clone(),
+            move || {
+                let state = Arc::clone(&state);
+                let _guard = Arc::clone(&guard);
+                async move {
+                    let call = state.sample_calls.fetch_add(1, Ordering::SeqCst);
+                    if call == 0 {
+                        // Simulate a slow Kafka OffsetAt::Latest metadata RPC.
+                        state.sampler_entered_slow_rpc.notify_waiters();
+                        state.release_slow_rpc.notified().await;
+                        Err("simulated slow kafka metadata timeout".into())
+                    } else if call == 1 {
+                        // Second sample succeeds and publishes updated aggregate + partition lag.
+                        arkhe_ask::telemetry::record_kafka_partition_offset_lag(0, 17);
+                        arkhe_ask::telemetry::record_kafka_partition_offset_lag(1, 25);
+                        state.sampler_updated_lag.notify_waiters();
+                        Ok(42)
+                    } else {
+                        Ok(42)
+                    }
+                }
+            },
+        ))
+    }
+}
+
+#[tokio::test]
+async fn outbox_worker_tick_does_not_block_on_slow_partition_lag_sampler() {
+    let events = captured_events();
+    let app = router(
+        Box::new(InMemoryStore { chunks: vec![] }),
+        Box::new(EchoProvider),
+    );
+
+    let readiness_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let state = Arc::new(SlowLagDriverState {
+        connect_calls: AtomicUsize::new(0),
+        tick_calls: AtomicUsize::new(0),
+        max_tick_us: std::sync::atomic::AtomicU64::new(0),
+        active_samplers: AtomicUsize::new(0),
+        sample_calls: AtomicUsize::new(0),
+        readiness_flag: Arc::clone(&readiness_flag),
+        lag_snapshot: arkhe_ask::events::LagSnapshot::new(0),
+        lag_sample_interval: Duration::from_millis(25),
+        sampler_entered_slow_rpc: Arc::new(Notify::new()),
+        release_slow_rpc: Arc::new(Notify::new()),
+        sampler_updated_lag: Arc::new(Notify::new()),
+    });
+
+    let backoff =
+        arkhe_supervisor::BackoffPolicy::new(Duration::from_millis(10), Duration::from_millis(40));
+    let mut supervisor = arkhe_supervisor::WorkerSupervisor::new(Duration::from_secs(2));
+    let worker_driver = SlowLagDriver(Arc::clone(&state));
+    supervisor.spawn("proof_outbox", move |shutdown| async move {
+        arkhe_ask::events::run_outbox_worker(
+            worker_driver,
+            Duration::from_millis(15),
+            backoff,
+            shutdown,
+        )
+        .await;
+    });
+
+    // Wait until the background lag sampler is actively blocked on the slow offset RPC.
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        state.sampler_entered_slow_rpc.notified(),
+    )
+    .await
+    .expect("lag sampler should enter slow offset RPC");
+
+    // While the lag sampler is blocked, the relay loop must keep ticking rapidly
+    // and readiness_flag must remain true.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let ticks_while_blocked = state.tick_calls.load(Ordering::SeqCst);
+    assert!(
+        ticks_while_blocked >= 4,
+        "expected >= 4 relay ticks while lag sampler was blocked on slow RPC, got {ticks_while_blocked}"
+    );
+    assert!(
+        readiness_flag.load(Ordering::Acquire),
+        "readiness_flag must remain true while lag sampler is blocked"
+    );
+    assert!(
+        state.max_tick_us.load(Ordering::SeqCst) < 5_000,
+        "tick_classified must complete in < 5 ms (zero inline lag RPCs), got {}us",
+        state.max_tick_us.load(Ordering::SeqCst)
+    );
+
+    // Release the slow RPC so it returns an error; verify readiness stays true,
+    // the relay session is NOT torn down, and the subsequent sample updates the snapshot.
+    state.release_slow_rpc.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(2), state.sampler_updated_lag.notified())
+        .await
+        .expect("lag sampler should recover on next cadence and update lag");
+
+    // Allow the snapshot store and a subsequent tick to run.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        state.connect_calls.load(Ordering::SeqCst),
+        1,
+        "lag sampler error must not tear down or reconnect the relay session"
+    );
+    assert!(
+        readiness_flag.load(Ordering::Acquire),
+        "lag sampler error must not flip readiness_flag to false"
+    );
+    assert_eq!(state.lag_snapshot.load(), 42);
+
+    let response = app
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let rendered = String::from_utf8(body.to_vec()).unwrap();
+    assert!(
+        rendered.contains("arkhe_kafka_consumer_offset_lag 42"),
+        "expected updated aggregate lag gauge in /metrics:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("arkhe_kafka_consumer_partition_offset_lag{partition=\"0\"} 17"),
+        "expected per-partition lag gauge for partition 0 in /metrics:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("arkhe_outbox_lag_sample_retries_total"),
+        "expected dedicated lag sampler retry counter in /metrics:\n{rendered}"
+    );
+
+    let logged = events.0.lock().unwrap().clone();
+    assert!(
+        logged.iter().any(|(lvl, msg)| *lvl == Level::WARN
+            && msg.contains("simulated slow kafka metadata timeout")),
+        "expected WARN tracing log for lag sampler failure, got: {logged:?}"
+    );
+
+    let report = supervisor.drain().await;
+    assert!(
+        report.is_clean(),
+        "outbox worker with async lag sampler must drain cleanly on shutdown, got {report:?}"
+    );
+    assert_eq!(
+        state.active_samplers.load(Ordering::SeqCst),
+        0,
+        "lag sampler task leaked after graceful shutdown"
+    );
+}
+
+struct ReconnectLifecycleState {
+    connect_calls: AtomicUsize,
+    tick_calls: AtomicUsize,
+    active_samplers: AtomicUsize,
+    max_concurrent_samplers: AtomicUsize,
+    lifecycle_events: Mutex<Vec<String>>,
+    second_sampler_started: Arc<Notify>,
+}
+
+struct ReconnectLifecycleDriver(Arc<ReconnectLifecycleState>);
+
+struct LifecycleSamplerDrop {
+    session_id: usize,
+    state: Arc<ReconnectLifecycleState>,
+}
+
+impl Drop for LifecycleSamplerDrop {
+    fn drop(&mut self) {
+        self.state.active_samplers.fetch_sub(1, Ordering::SeqCst);
+        self.state
+            .lifecycle_events
+            .lock()
+            .unwrap()
+            .push(format!("stop:{}", self.session_id));
+    }
+}
+
+#[async_trait]
+impl arkhe_ask::events::OutboxWorkerDriver for ReconnectLifecycleDriver {
+    type Session = usize;
+
+    async fn connect(&self) -> Result<Self::Session, String> {
+        Ok(self.0.connect_calls.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+
+    async fn tick(
+        &self,
+        session: &Self::Session,
+    ) -> Result<arkhe_ask::events::OutboxTickMetrics, String> {
+        self.tick_classified(session)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn tick_classified(
+        &self,
+        session: &Self::Session,
+    ) -> Result<arkhe_ask::events::OutboxTickMetrics, arkhe_ask::events::OutboxCycleError> {
+        let n = self.0.tick_calls.fetch_add(1, Ordering::SeqCst);
+        if *session == 1 && n == 0 {
+            return Err(arkhe_ask::events::OutboxCycleError::transient(
+                "simulated transient broker disconnect",
+            ));
+        }
+        Ok(arkhe_ask::events::OutboxTickMetrics::default())
+    }
+
+    fn spawn_lag_sampler(
+        &self,
+        session: &Self::Session,
+        shutdown: arkhe_supervisor::ShutdownToken,
+    ) -> Option<arkhe_ask::events::LagSamplerHandle> {
+        let session_id = *session;
+        let state = Arc::clone(&self.0);
+        let active = state.active_samplers.fetch_add(1, Ordering::SeqCst) + 1;
+        state
+            .max_concurrent_samplers
+            .fetch_max(active, Ordering::SeqCst);
+        state
+            .lifecycle_events
+            .lock()
+            .unwrap()
+            .push(format!("start:{session_id}"));
+        if session_id == 2 {
+            state.second_sampler_started.notify_waiters();
+        }
+        let guard = Arc::new(LifecycleSamplerDrop {
+            session_id,
+            state: Arc::clone(&state),
+        });
+        Some(arkhe_ask::events::LagSamplerHandle::spawn(
+            Duration::from_secs(60),
+            shutdown,
+            arkhe_ask::events::LagSnapshot::default(),
+            move || {
+                let _guard = Arc::clone(&guard);
+                async move {
+                    // Stay parked on a long metadata RPC until cancelled by reconnect or shutdown.
+                    std::future::pending::<Result<u64, String>>().await
+                }
+            },
+        ))
+    }
+}
+
+#[tokio::test]
+async fn outbox_worker_cancels_prior_lag_sampler_before_spawning_replacement_on_reconnect() {
+    let state = Arc::new(ReconnectLifecycleState {
+        connect_calls: AtomicUsize::new(0),
+        tick_calls: AtomicUsize::new(0),
+        active_samplers: AtomicUsize::new(0),
+        max_concurrent_samplers: AtomicUsize::new(0),
+        lifecycle_events: Mutex::new(Vec::new()),
+        second_sampler_started: Arc::new(Notify::new()),
+    });
+
+    let backoff =
+        arkhe_supervisor::BackoffPolicy::new(Duration::from_millis(10), Duration::from_millis(20));
+    let mut supervisor = arkhe_supervisor::WorkerSupervisor::new(Duration::from_secs(2));
+    let worker_driver = ReconnectLifecycleDriver(Arc::clone(&state));
+    supervisor.spawn("proof_outbox", move |shutdown| async move {
+        arkhe_ask::events::run_outbox_worker(
+            worker_driver,
+            Duration::from_millis(15),
+            backoff,
+            shutdown,
+        )
+        .await;
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        state.second_sampler_started.notified(),
+    )
+    .await
+    .expect("worker should reconnect and start replacement lag sampler");
+
+    let report = supervisor.drain().await;
+    assert!(
+        report.is_clean(),
+        "reconnected worker must drain cleanly, got {report:?}"
+    );
+    assert_eq!(
+        state.active_samplers.load(Ordering::SeqCst),
+        0,
+        "all lag samplers must exit on shutdown"
+    );
+    assert_eq!(
+        state.max_concurrent_samplers.load(Ordering::SeqCst),
+        1,
+        "prior lag sampler must be cancelled before replacement sampler spawns"
+    );
+    let events = state.lifecycle_events.lock().unwrap().clone();
+    assert_eq!(
+        events,
+        vec!["start:1", "stop:1", "start:2", "stop:2"],
+        "expected deterministic start/stop ordering across session reconnect"
     );
 }

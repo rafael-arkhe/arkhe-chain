@@ -32,6 +32,7 @@ risc0-zkos-v1compat = { version = "2.2.3", optional = true }
 risc0-zkvm = { version = "3.1.0", default-features = false, features = ["prove", "disable-dev-mode"], optional = true }
 
 [dev-dependencies]
+arkhe-afir.workspace = true
 arkhe-crypto.workspace = true
 arkhe-hyperspace-sdk.workspace = true
 ed25519-dalek.workspace = true

@@ -35,7 +35,7 @@ pub use master::{
     EVIDENCE_RING_CAPACITY, MAX_JITTER_BUDGET_NS, MAX_TRANSPORT_KIND_BYTES,
     NOMINAL_CYCLE_PERIOD_US,
 };
-#[cfg(any(test, feature = "dev-sim"))]
+#[cfg(any(test, feature = "sim-test-only"))]
 pub use ring::InMemoryRedundantRing;
 pub use ring::{
     reconcile_dual_group_ring_cycle, reconcile_group_ring_cycle, reconcile_ring_cycle,

@@ -2,11 +2,14 @@ use crate::cid::CidV1;
 use arkhe_p2p::{EndpointPolicy, Limits};
 use arkhe_p2p_guard::{P2pGuardPolicy, TokenBucketRateLimiter};
 use futures::StreamExt;
-use libp2p::connection_limits::{self, ConnectionLimits};
-use libp2p::identity::Keypair;
-use libp2p::request_response::{self, ProtocolSupport};
-use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
-use libp2p::{noise, tcp, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder};
+use libp2p_connection_limits::{self as connection_limits, ConnectionLimits};
+use libp2p_core::{upgrade, Multiaddr, Transport};
+use libp2p_identity::{Keypair, PeerId};
+use libp2p_noise as noise;
+use libp2p_request_response::{self as request_response, ProtocolSupport};
+use libp2p_swarm::{self as swarm, NetworkBehaviour, StreamProtocol, Swarm, SwarmEvent};
+use libp2p_tcp as tcp;
+use libp2p_yamux as yamux;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -161,6 +164,7 @@ mod chunk_server_behaviour {
     use super::*;
 
     #[derive(NetworkBehaviour)]
+    #[behaviour(prelude = "libp2p_swarm::derive_prelude")]
     pub(super) struct ChunkServerBehaviour {
         pub(super) connection_limits: connection_limits::Behaviour,
         pub(super) request_response: request_response::cbor::Behaviour<ChunkRequest, ChunkResponse>,
@@ -168,6 +172,24 @@ mod chunk_server_behaviour {
 }
 
 use chunk_server_behaviour::{ChunkServerBehaviour, ChunkServerBehaviourEvent};
+
+fn build_tcp_swarm<B: NetworkBehaviour>(
+    identity: Keypair,
+    behaviour: B,
+    idle_connection_timeout: Duration,
+) -> Result<Swarm<B>, FetchError> {
+    let peer_id = identity.public().to_peer_id();
+    let noise_cfg =
+        noise::Config::new(&identity).map_err(|e| FetchError::Transport(e.to_string()))?;
+    let transport = tcp::tokio::Transport::new(tcp::Config::default())
+        .upgrade(upgrade::Version::V1Lazy)
+        .authenticate(noise_cfg)
+        .multiplex(yamux::Config::default())
+        .boxed();
+    let config =
+        swarm::Config::with_tokio_executor().with_idle_connection_timeout(idle_connection_timeout);
+    Ok(Swarm::new(transport, behaviour, peer_id, config))
+}
 
 /// Servidor leve sobre `libp2p` (TCP + Noise + Yamux + request-response CBOR)
 /// blindado com `connection_limits::Behaviour`, identidade persistente, allowlist fail-closed
@@ -199,15 +221,9 @@ impl Libp2pChunkServer {
             .with_max_pending_incoming(Some(policy.max_pending_incoming))
             .with_max_pending_outgoing(Some(policy.max_pending_outgoing));
 
-        let mut swarm = SwarmBuilder::with_existing_identity(identity)
-            .with_tokio()
-            .with_tcp(
-                tcp::Config::default(),
-                noise::Config::new,
-                yamux::Config::default,
-            )
-            .map_err(|e| FetchError::Transport(e.to_string()))?
-            .with_behaviour(move |_| ChunkServerBehaviour {
+        let mut swarm = build_tcp_swarm(
+            identity,
+            ChunkServerBehaviour {
                 connection_limits: connection_limits::Behaviour::new(conn_limits),
                 request_response:
                     request_response::cbor::Behaviour::<ChunkRequest, ChunkResponse>::new(
@@ -217,10 +233,9 @@ impl Libp2pChunkServer {
                         )],
                         request_response::Config::default(),
                     ),
-            })
-            .expect("infallible behaviour")
-            .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::from_secs(30)))
-            .build();
+            },
+            Duration::from_secs(30),
+        )?;
 
         let peer_id = *swarm.local_peer_id();
         swarm
@@ -398,26 +413,17 @@ impl Libp2pContentFetcher {
         addr: Multiaddr,
         cid: &CidV1,
     ) -> Result<Vec<u8>, FetchError> {
-        let mut swarm = SwarmBuilder::with_existing_identity(self.identity.clone())
-            .with_tokio()
-            .with_tcp(
-                tcp::Config::default(),
-                noise::Config::new,
-                yamux::Config::default,
-            )
-            .map_err(|e| FetchError::Transport(e.to_string()))?
-            .with_behaviour(|_| {
-                request_response::cbor::Behaviour::<ChunkRequest, ChunkResponse>::new(
-                    [(
-                        StreamProtocol::new(CHUNK_FETCH_PROTOCOL),
-                        ProtocolSupport::Outbound,
-                    )],
-                    request_response::Config::default().with_request_timeout(self.timeout),
-                )
-            })
-            .expect("infallible behaviour")
-            .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(self.timeout))
-            .build();
+        let mut swarm = build_tcp_swarm(
+            self.identity.clone(),
+            request_response::cbor::Behaviour::<ChunkRequest, ChunkResponse>::new(
+                [(
+                    StreamProtocol::new(CHUNK_FETCH_PROTOCOL),
+                    ProtocolSupport::Outbound,
+                )],
+                request_response::Config::default().with_request_timeout(self.timeout),
+            ),
+            self.timeout,
+        )?;
 
         swarm.add_peer_address(peer_id, addr.clone());
         swarm
