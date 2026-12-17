@@ -4,9 +4,14 @@ pragma solidity 0.8.28;
 import {ActionGate} from "../src/ActionGate.sol";
 import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
+import {EIP1271Verifier} from "../src/EIP1271Verifier.sol";
+import {ISignatureVerifier} from "../src/ISignatureVerifier.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
+import {P256Verifier} from "../src/P256Verifier.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
+import {SignatureVerifierRouter} from "../src/SignatureVerifierRouter.sol";
+import {WormGraphReceiptAnchor} from "../src/WormGraphReceiptAnchor.sol";
 
 interface VmDeployStage3 {
     function startBroadcast(uint256 privateKey) external;
@@ -15,7 +20,8 @@ interface VmDeployStage3 {
 }
 
 /// @title DeployStage3
-/// @notice Script Foundry para deploy do AGIEVM Stage 3 com `SafetyPlane` unificado e `ActionGate`.
+/// @notice Script Foundry para deploy do AGIEVM Stage 3 com `SafetyPlane`, `SignatureVerifierRouter`,
+///         `WormGraphReceiptAnchor` e `ActionGate`.
 contract DeployStage3 {
     VmDeployStage3 private constant vm = VmDeployStage3(address(uint160(uint256(keccak256("hevm cheat code")))));
 
@@ -27,15 +33,57 @@ contract DeployStage3 {
     bytes32 public constant DEFAULT_POLICY_SCOPE = keccak256("scope:agievm:stage3-default");
     bytes32 public constant DEFAULT_POLICY_HASH = keccak256("aegis-policy-v1");
     bytes32 public constant DEFAULT_MODEL_ID = keccak256("chatevm-mock-v0");
+    uint256 public constant DEFAULT_CHAT_MAX_GAS = 500_000;
 
+    /// @notice Executa o deploy completo do Stage 3 com parâmetros padrão de `IChatModel` e Ed25519.
     function run(address stylusP256Verifier, bool enableRip7212)
         external
         returns (
             SafetyPlane safetyPlane,
-            ECDSAVerifier verifier,
+            SignatureVerifierRouter router,
             ModelRegistry registry,
-            MockChatModel mockModel,
-            ActionGate gate
+            address chatModel,
+            ActionGate gate,
+            WormGraphReceiptAnchor receiptAnchor
+        )
+    {
+        return _deploy(stylusP256Verifier, enableRip7212, address(0), address(0));
+    }
+
+    /// @notice Executa o deploy completo do Stage 3 permitindo parametrizar `IChatModel` e verificador Ed25519.
+    function run(
+        address stylusP256Verifier,
+        bool enableRip7212,
+        address chatModelAddress,
+        address ed25519VerifierAddress
+    )
+        external
+        returns (
+            SafetyPlane safetyPlane,
+            SignatureVerifierRouter router,
+            ModelRegistry registry,
+            address chatModel,
+            ActionGate gate,
+            WormGraphReceiptAnchor receiptAnchor
+        )
+    {
+        return _deploy(stylusP256Verifier, enableRip7212, chatModelAddress, ed25519VerifierAddress);
+    }
+
+    function _deploy(
+        address stylusP256Verifier,
+        bool enableRip7212,
+        address chatModelAddress,
+        address ed25519VerifierAddress
+    )
+        internal
+        returns (
+            SafetyPlane safetyPlane,
+            SignatureVerifierRouter router,
+            ModelRegistry registry,
+            address chatModel,
+            ActionGate gate,
+            WormGraphReceiptAnchor receiptAnchor
         )
     {
         address guardian = vm.addr(ANVIL_DEFAULT_PK);
@@ -54,23 +102,39 @@ contract DeployStage3 {
         );
 
         safetyPlane = new SafetyPlane(policyRegistry);
-        verifier = new ECDSAVerifier();
-        safetyPlane.setSignatureVerifier(verifier);
+        ECDSAVerifier ecdsaVerifier = new ECDSAVerifier();
+        EIP1271Verifier eip1271Verifier = new EIP1271Verifier(0);
+        P256Verifier p256Verifier = new P256Verifier();
+        ISignatureVerifier ed25519Verifier = ed25519VerifierAddress != address(0)
+            ? ISignatureVerifier(ed25519VerifierAddress)
+            : ISignatureVerifier(address(ecdsaVerifier));
+        router = new SignatureVerifierRouter(ecdsaVerifier, eip1271Verifier, p256Verifier, ed25519Verifier);
+
+        safetyPlane.setSignatureVerifier(router);
         safetyPlane.setGuardian(guardian, true);
         safetyPlane.setActivePolicy(DEFAULT_POLICY_ID, policyVersion);
         safetyPlane.setWindowConfig(60, 1_000);
         safetyPlane.setModelWindowBudget(DEFAULT_MODEL_ID, 500);
+        safetyPlane.setDefaultMaxGas(DEFAULT_CHAT_MAX_GAS);
 
         registry = new ModelRegistry();
-        mockModel = new MockChatModel(
-            "mock-chatevm-stage3", bytes("agievm-stage3-mock-reply"), keccak256("agievm-stage3-seed-salt")
-        );
-        registry.setModel(DEFAULT_MODEL_ID, address(mockModel));
+        if (chatModelAddress != address(0)) {
+            chatModel = chatModelAddress;
+        } else {
+            MockChatModel mockModel = new MockChatModel(
+                "mock-chatevm-stage3", bytes("agievm-stage3-mock-reply"), keccak256("agievm-stage3-seed-salt")
+            );
+            chatModel = address(mockModel);
+        }
+        registry.setModel(DEFAULT_MODEL_ID, chatModel);
         safetyPlane.setModelAllowed(DEFAULT_MODEL_ID, true);
 
-        gate = new ActionGate(safetyPlane, verifier, registry, DEFAULT_GATE_VERSION, DEFAULT_POLICY_ID);
+        gate = new ActionGate(safetyPlane, router, registry, DEFAULT_GATE_VERSION, DEFAULT_POLICY_ID);
         gate.setPolicyRegistry(policyRegistry);
         safetyPlane.setAuthorizedGate(address(gate));
+
+        receiptAnchor = new WormGraphReceiptAnchor(address(gate));
+        gate.setReceiptAnchor(receiptAnchor);
 
         if (stylusP256Verifier != address(0)) {
             gate.setP256StylusVerifier(stylusP256Verifier);

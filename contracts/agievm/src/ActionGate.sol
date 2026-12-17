@@ -77,6 +77,10 @@ contract ActionGate {
         bytes32[] proofPublicInputs;
         bytes teeAttestation;
         DualFactorProof dualFactor;
+        bytes32 actionScope;
+        bytes32 planId;
+        uint256 stepIndex;
+        bytes32 parentReceiptHash;
     }
 
     event ReceiptAnchorBound(address indexed receiptAnchor);
@@ -116,7 +120,10 @@ contract ActionGate {
         bytes32 skillId,
         bytes32 skillHash,
         bytes32 proofSchemeId,
-        bytes32 proofDigest
+        bytes32 proofDigest,
+        bytes32 planId,
+        uint256 stepIndex,
+        bytes32 parentReceiptHash
     );
 
     event VerifierRegistered(bytes32 indexed signatureScheme, address indexed verifier);
@@ -430,7 +437,11 @@ contract ActionGate {
                 req.skillHash,
                 req.actionType,
                 keccak256(bytes(req.dappName)),
-                req.proofSchemeId
+                req.proofSchemeId,
+                req.actionScope,
+                req.planId,
+                req.stepIndex,
+                req.parentReceiptHash
             )
         );
     }
@@ -456,7 +467,10 @@ contract ActionGate {
                 req.skillId,
                 req.skillHash,
                 req.proofSchemeId,
-                proofDigest
+                proofDigest,
+                req.planId,
+                req.stepIndex,
+                req.parentReceiptHash
             )
         );
     }
@@ -495,9 +509,10 @@ contract ActionGate {
     function _preflightAndExecute(ActionRequestV2 memory req, bool isV2) internal returns (GateResult memory result) {
         bytes32 signerKey = keccak256(abi.encodePacked(req.signatureScheme, req.pubkey));
 
-        // 1. Verificação única do plano de segurança (M1: inclui heartbeat TTL Juno x/clock v2)
+        // 1. Verificação única do plano de segurança (M1: inclui actionScope e heartbeat TTL Juno x/clock v2)
         {
-            (bool allowed, bytes32 safetyReason) = safetyPlane.evaluateAction(req.proposalHash, req.modelId, signerKey);
+            (bool allowed, bytes32 safetyReason) =
+                safetyPlane.evaluateAction(req.proposalHash, req.modelId, signerKey, req.actionScope);
             if (!allowed) {
                 return _rejected(safetyReason);
             }
@@ -570,11 +585,27 @@ contract ActionGate {
             return _rejected(hvReason);
         }
 
-        // 7. Registro do nonce monotônico e invocação de IChatModel.chat(bytes)
+        // 7. Registro do nonce monotônico e invocação de IChatModel.chat(bytes) com teto maxGas fail-closed
+        uint256 previousNonce = lastNonce[signerKey];
         lastNonce[signerKey] = req.nonce;
-        IChatModel.Answer memory answer = IChatModel(modelAddr).chat(req.prompt);
+        IChatModel.Answer memory answer;
+        {
+            uint256 maxGas = safetyPlane.getEffectiveMaxGas(req.modelId);
+            if (maxGas > 0) {
+                try IChatModel(modelAddr).chat{gas: maxGas}(req.prompt) returns (
+                    IChatModel.Answer memory cappedAnswer
+                ) {
+                    answer = cappedAnswer;
+                } catch {
+                    lastNonce[signerKey] = previousNonce;
+                    return _rejected(ReasonCodes.REJECTED_GAS_LIMIT_EXCEEDED);
+                }
+            } else {
+                answer = IChatModel(modelAddr).chat(req.prompt);
+            }
+        }
 
-        // 8. Ancoragem do recibo (Stage 0 8-field ou V2 15-field)
+        // 8. Ancoragem do recibo (Stage 0 8-field ou V2 18-field com metadados HTN)
         bytes32 replyHash = keccak256(answer.reply);
         bytes32 receiptHash;
         if (isV2) {
@@ -596,7 +627,10 @@ contract ActionGate {
                 req.skillId,
                 req.skillHash,
                 req.proofSchemeId,
-                proofDigest
+                proofDigest,
+                req.planId,
+                req.stepIndex,
+                req.parentReceiptHash
             );
         } else {
             receiptHash = keccak256(
