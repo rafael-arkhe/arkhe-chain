@@ -15,7 +15,7 @@ const DEFAULT_DURATIONS_MS: Record<PreflightToastSeverity, number> = {
   success: 3500,
   info: 3500,
   warning: 5000,
-  error: 6000,
+  error: 0,
 };
 
 @Injectable({
@@ -83,6 +83,26 @@ export class PreflightNotificationService {
 
   error(message: string, durationMs?: number): string {
     return this.show('error', message, durationMs);
+  }
+
+  pause(id: string): void {
+    void id;
+  }
+
+  resume(id: string): void {
+    void id;
+  }
+
+  pauseAll(): void {
+    for (const toast of this._toasts()) {
+      this.pause(toast.id);
+    }
+  }
+
+  resumeAll(): void {
+    for (const toast of this._toasts()) {
+      this.resume(toast.id);
+    }
   }
 
   dismiss(id: string): void {
