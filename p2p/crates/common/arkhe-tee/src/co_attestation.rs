@@ -1,29 +1,34 @@
-//! Co-atestação TEE multi-esquema (BN254, BLS12-381 e PQ STARK).
+//! Envelopes de prova ZK/PQ multi-esquema e vínculo de co-atestação TEE
+//! WAVS/SGX/TDX com separação de domínio.
 //!
-//! Primitivas puras e determinísticas para derivação de `report_data` (64 bytes)
-//! vinculada por domínio (`ARKHE-TEE-COATTEST-V1`, com suporte explícito a
-//! `ARKHE-TEE-COATTEST-V2` para reconciliação com `proof-scheme-router`) e
-//! avaliação fail-closed de políticas de migração de esquemas de prova.
+//! Integra a derivação de `report_data` do `arkhe-tee` em pipelines de prova
+//! multi-esquema (`BN254`, `BLS12-381` e `STARK` pós-quântico baseado em hash)
+//! para que toda ação crítica carregue tanto o envelope de prova quanto a
+//! atestação TEE vinculada por domínio, além de políticas fail-closed de
+//! migração (`ProofSchemePolicy`) e compatibilidade explícita entre o domínio
+//! legado V1 (`ARKHE-TEE-COATTEST-V1`, BLAKE3) e o domínio canônico V2
+//! (`ARKHE-TEE-COATTEST-V2`, SHA-256, compartilhado com EVM/CosmWasm).
 
 use core::fmt;
 use core::str::FromStr;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::report_data::{derive_report_data_with_domain, REPORT_DATA_LEN};
+use crate::types::{Digest32, ReportData64};
 
-/// Prefixo de separação de domínio canônico v1 para co-atestação TEE (`proof_scheme_migration_v1.json`).
+/// Prefixo de separação de domínio v1 (BLAKE3) para co-atestação TEE (`proof_scheme_migration_v1.json`).
 pub const CO_ATTESTATION_DOMAIN_V1: &[u8] = b"ARKHE-TEE-COATTEST-V1";
 
-/// Prefixo de separação de domínio v2 utilizado no adaptador CosmWasm `proof-scheme-router`.
-///
-/// Mantido explicitamente separado de [`CO_ATTESTATION_DOMAIN_V1`] para reconciliação
-/// controlada antes de migrar `contracts/cosmwasm/proof-scheme-router` para o crate local.
+/// Prefixo canônico de separação de domínio v2 (SHA-256) compartilhado entre `arkhe-tee`,
+/// `arkhe-chain` CosmWasm (`proof-scheme-router`), `WavsSgxTeeVerifier.sol` (EVM)
+/// e `quadratic-agi`.
 pub const CO_ATTESTATION_DOMAIN_V2: &[u8] = b"ARKHE-TEE-COATTEST-V2";
 
-/// Prefixo padrão de co-atestação TEE (`ARKHE-TEE-COATTEST-V1`).
-pub const CO_ATTESTATION_DOMAIN: &[u8] = CO_ATTESTATION_DOMAIN_V1;
+/// Prefixo canônico de separação de domínio V2 padrão em Rust/CosmWasm/EVM.
+pub const CO_ATTESTATION_DOMAIN: &[u8] = CO_ATTESTATION_DOMAIN_V2;
 
 /// Prefixo de separação de domínio para provas PQ STARK baseadas em hash.
 pub const PQ_STARK_DOMAIN: &[u8] = b"ARKHE-PQ-STARK-HASH-V1";
@@ -64,34 +69,42 @@ pub enum CoAttestationError {
     UnknownProofSchemeStatus(String),
 }
 
-/// Identificadores canônicos de esquemas de prova ZK/PQ.
+/// Identificadores canônicos de esquema de prova para migração criptográfica escalonada.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProofSchemeId {
-    /// Groth16 sobre curva BN254 (exige co-atestação TEE imutavelmente).
-    #[serde(rename = "PROOF_SCHEME_BN254_GROTH16")]
+    /// Esquema transitório Juno v30/v31 BN254 Groth16 (~68 bits de margem de segurança).
+    /// Exige imutavelmente co-atestação TEE WAVS/SGX simultânea.
     Bn254Groth16,
-    /// Groth16 sobre curva BLS12-381.
-    #[serde(rename = "PROOF_SCHEME_BLS12_381_GROTH16")]
-    Bls12_381Groth16,
-    /// STARK pós-quântico baseado em hash.
-    #[serde(rename = "PROOF_SCHEME_PQ_STARK_HASH")]
-    PqStarkHash,
+    /// Curva de emparelhamento alvo de ~128 bits (EIP-2537 / CosmWasm arkworks).
+    Bls12381Groth16,
+    /// STARK pós-quântico baseado em hash (FRI/Merkle).
+    PqHashStark,
 }
 
 impl ProofSchemeId {
-    /// Retorna a representação textual canônica do esquema.
-    pub const fn as_str(&self) -> &'static str {
+    /// Rótulo canônico de domínio compatível com identificadores on-chain.
+    pub const fn as_tag(self) -> &'static str {
         match self {
             Self::Bn254Groth16 => "PROOF_SCHEME_BN254_GROTH16",
-            Self::Bls12_381Groth16 => "PROOF_SCHEME_BLS12_381_GROTH16",
-            Self::PqStarkHash => "PROOF_SCHEME_PQ_STARK_HASH",
+            Self::Bls12381Groth16 => "PROOF_SCHEME_BLS12_381_GROTH16",
+            Self::PqHashStark => "PROOF_SCHEME_PQ_STARK_HASH",
         }
+    }
+
+    /// Retorna a representação textual canônica do esquema (alias de [`Self::as_tag`]).
+    pub const fn as_str(&self) -> &'static str {
+        self.as_tag()
+    }
+
+    /// Retorna `true` se o esquema exige imutavelmente co-atestação TEE WAVS/SGX.
+    pub const fn requires_tee_co_attestation_immutable(self) -> bool {
+        matches!(self, Self::Bn254Groth16)
     }
 }
 
 impl fmt::Display for ProofSchemeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        f.write_str(self.as_tag())
     }
 }
 
@@ -101,22 +114,21 @@ impl FromStr for ProofSchemeId {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "PROOF_SCHEME_BN254_GROTH16" => Ok(Self::Bn254Groth16),
-            "PROOF_SCHEME_BLS12_381_GROTH16" => Ok(Self::Bls12_381Groth16),
-            "PROOF_SCHEME_PQ_STARK_HASH" => Ok(Self::PqStarkHash),
+            "PROOF_SCHEME_BLS12_381_GROTH16" => Ok(Self::Bls12381Groth16),
+            "PROOF_SCHEME_PQ_STARK_HASH" => Ok(Self::PqHashStark),
             other => Err(CoAttestationError::UnknownProofScheme(other.to_string())),
         }
     }
 }
 
-/// Estado de ciclo de vida de um esquema de prova.
+/// Estado de ciclo de vida de uma política de esquema de prova.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ProofSchemeStatus {
-    /// Esquema ativo para novas submissões.
+    /// Ativo e elegível para execução.
     Active,
-    /// Esquema depreciado (rejeitado em verificação).
+    /// Descontinuado por governança; deve falhar fechado com `REJECTED_DEPRECATED_PROOF_SCHEME`.
     Deprecated,
-    /// Esquema revogado (rejeitado em verificação).
+    /// Revogado em emergência; deve falhar fechado com `REJECTED_DEPRECATED_PROOF_SCHEME`.
     Revoked,
 }
 
@@ -173,7 +185,7 @@ impl ProofSchemePolicy {
         sunset_timestamp: u64,
         requires_tee_co_attestation: bool,
     ) -> Result<Self, CoAttestationError> {
-        if scheme_id == ProofSchemeId::Bn254Groth16 && !requires_tee_co_attestation {
+        if scheme_id.requires_tee_co_attestation_immutable() && !requires_tee_co_attestation {
             return Err(CoAttestationError::Bn254RequiresTeeCoAttestation);
         }
         Ok(Self {
@@ -204,7 +216,94 @@ pub fn proof_digest_blake3(proof_bytes: &[u8]) -> [u8; 32] {
     *blake3::hash(proof_bytes).as_bytes()
 }
 
-/// Deriva `report_data` de 64 bytes usando um prefixo de domínio explícito:
+/// Envelope de prova ZK/PQ rotulado por esquema emitido por provers off-chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemeProofEnvelope {
+    /// Identificador canônico do esquema de prova.
+    pub proof_scheme_id: ProofSchemeId,
+    /// Identificador não nulo de circuito / imagem guest.
+    pub image_id: Digest32,
+    /// Bytes brutos da prova específica do esquema.
+    pub proof_bytes: Vec<u8>,
+    /// Entradas públicas canônicas de 32 bytes.
+    pub public_inputs: Vec<Digest32>,
+}
+
+impl SchemeProofEnvelope {
+    /// Calcula o resumo determinístico BLAKE3 sobre `proof_bytes`.
+    pub fn proof_digest(&self) -> Digest32 {
+        Digest32::from(proof_digest_blake3(&self.proof_bytes))
+    }
+}
+
+/// Pacote de duplo fator combinando um envelope de prova rotulado por esquema
+/// com o compromisso `report_data` TEE WAVS/SGX/TDX vinculado por domínio.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeeCoAttestationBundle {
+    /// Envelope de prova ZK ou pós-quântico rotulado por esquema.
+    pub envelope: SchemeProofEnvelope,
+    /// Resumo da ação ou liquidação vinculado à atestação TEE.
+    pub action_digest: Digest32,
+    /// Compromisso `report_data` TEE derivado de 64 bytes.
+    pub report_data: ReportData64,
+    /// Resumo hexadecimal da medição do enclave (`MRTD` ou `MRENCLAVE`).
+    pub enclave_measurement_hex: String,
+    /// Carimbo de tempo UNIX (segundos) da emissão da atestação TEE.
+    pub issued_at_secs: u64,
+}
+
+/// Deriva o `report_data` canônico V2 de 64 bytes vinculando `scheme_tag`,
+/// `action_digest` e `proof_digest`:
+/// `SHA-256("ARKHE-TEE-COATTEST-V2" || scheme_tag || action_digest || proof_digest)`
+/// nos primeiros 32 bytes, preenchido com zeros nos 32 bytes finais.
+///
+/// Compatível byte-a-byte com o pré-compilado nativo `sha256` (0x02) da EVM em
+/// `WavsSgxTeeVerifier.sol` e com `proof-scheme-router` em CosmWasm.
+pub fn derive_co_attestation_report_data_bytes(
+    scheme_tag: &[u8],
+    action_digest: &[u8; 32],
+    proof_digest: &[u8; 32],
+) -> [u8; REPORT_DATA_LEN] {
+    let mut hasher = Sha256::new();
+    hasher.update(CO_ATTESTATION_DOMAIN);
+    hasher.update(scheme_tag);
+    hasher.update(action_digest);
+    hasher.update(proof_digest);
+    let digest = hasher.finalize();
+
+    let mut out = [0u8; REPORT_DATA_LEN];
+    out[..32].copy_from_slice(&digest);
+    out
+}
+
+/// Deriva o `report_data` canônico V2 de 64 bytes para um [`ProofSchemeId`],
+/// `action_digest` e `proof_digest`.
+pub fn derive_co_attestation_report_data(
+    scheme: ProofSchemeId,
+    action_digest: &Digest32,
+    proof_digest: &Digest32,
+) -> [u8; REPORT_DATA_LEN] {
+    derive_co_attestation_report_data_bytes(
+        scheme.as_tag().as_bytes(),
+        action_digest.as_bytes(),
+        proof_digest.as_bytes(),
+    )
+}
+
+/// Deriva o `report_data` canônico V2 (SHA-256) de 64 bytes usando arrays brutos de 32 bytes.
+pub fn derive_co_attestation_report_data_v2(
+    scheme_id: ProofSchemeId,
+    action_digest: &[u8; 32],
+    proof_digest: &[u8; 32],
+) -> [u8; REPORT_DATA_LEN] {
+    derive_co_attestation_report_data_bytes(
+        scheme_id.as_tag().as_bytes(),
+        action_digest,
+        proof_digest,
+    )
+}
+
+/// Deriva `report_data` de 64 bytes usando um prefixo de domínio explícito com BLAKE3:
 /// `BLAKE3(domain || scheme_id || action_digest || proof_digest)` preenchido com 32 bytes zero.
 pub fn derive_co_attestation_report_data_with_domain(
     domain: &[u8],
@@ -221,8 +320,9 @@ pub fn derive_co_attestation_report_data_with_domain(
     derive_report_data_with_domain(domain, &payload)
 }
 
-/// Deriva `report_data` de 64 bytes para o domínio padrão `ARKHE-TEE-COATTEST-V1`.
-pub fn derive_co_attestation_report_data(
+/// Deriva `report_data` de 64 bytes para o domínio V1 (`ARKHE-TEE-COATTEST-V1`, BLAKE3),
+/// validado contra `proof_scheme_migration_v1.json`.
+pub fn derive_co_attestation_report_data_v1(
     scheme_id: ProofSchemeId,
     action_digest: &[u8; 32],
     proof_digest: &[u8; 32],
@@ -235,19 +335,41 @@ pub fn derive_co_attestation_report_data(
     )
 }
 
-/// Deriva `report_data` de 64 bytes para o domínio `ARKHE-TEE-COATTEST-V2`
-/// (reconciliação com `contracts/cosmwasm/proof-scheme-router`).
-pub fn derive_co_attestation_report_data_v2(
-    scheme_id: ProofSchemeId,
-    action_digest: &[u8; 32],
-    proof_digest: &[u8; 32],
-) -> [u8; REPORT_DATA_LEN] {
-    derive_co_attestation_report_data_with_domain(
-        CO_ATTESTATION_DOMAIN_V2,
-        scheme_id,
+/// Constrói um [`TeeCoAttestationBundle`] com `report_data` vinculado por domínio.
+pub fn build_co_attestation_bundle(
+    envelope: SchemeProofEnvelope,
+    action_digest: Digest32,
+    enclave_measurement_hex: String,
+    issued_at_secs: u64,
+) -> TeeCoAttestationBundle {
+    let proof_digest = envelope.proof_digest();
+    let rd =
+        derive_co_attestation_report_data(envelope.proof_scheme_id, &action_digest, &proof_digest);
+    TeeCoAttestationBundle {
+        envelope,
         action_digest,
-        proof_digest,
-    )
+        report_data: ReportData64::from(rd),
+        enclave_measurement_hex,
+        issued_at_secs,
+    }
+}
+
+/// Verifica se o `report_data` de um [`TeeCoAttestationBundle`] corresponde a
+/// `proof_scheme_id`, `action_digest` e `envelope.proof_bytes`.
+pub fn verify_co_attestation_binding(bundle: &TeeCoAttestationBundle) -> bool {
+    if bundle.envelope.proof_bytes.is_empty()
+        || bundle.envelope.image_id == Digest32::from([0u8; 32])
+        || bundle.enclave_measurement_hex.trim().is_empty()
+        || bundle.issued_at_secs == 0
+    {
+        return false;
+    }
+    let expected = derive_co_attestation_report_data(
+        bundle.envelope.proof_scheme_id,
+        &bundle.action_digest,
+        &bundle.envelope.proof_digest(),
+    );
+    bundle.report_data.as_bytes() == &expected
 }
 
 #[cfg(test)]
@@ -274,6 +396,81 @@ mod tests {
         proof_digest_blake3_hex: String,
         expected_tee_report_data_hex: String,
         requires_tee_co_attestation: bool,
+    }
+
+    #[test]
+    fn bn254_immutably_requires_tee_co_attestation() {
+        assert!(ProofSchemeId::Bn254Groth16.requires_tee_co_attestation_immutable());
+        assert!(!ProofSchemeId::Bls12381Groth16.requires_tee_co_attestation_immutable());
+        assert!(!ProofSchemeId::PqHashStark.requires_tee_co_attestation_immutable());
+
+        let err = ProofSchemePolicy::new(
+            ProofSchemeId::Bn254Groth16,
+            ProofSchemeStatus::Active,
+            1_800_086_400,
+            false,
+        )
+        .expect_err("BN254 nunca pode desabilitar requires_tee_co_attestation");
+        assert_eq!(err, CoAttestationError::Bn254RequiresTeeCoAttestation);
+        assert!(err.to_string().contains("requires_tee_co_attestation=True"));
+    }
+
+    #[test]
+    fn report_data_is_domain_and_scheme_separated() {
+        let action = Digest32::from([0x55u8; 32]);
+        let proof = Digest32::from([0x77u8; 32]);
+
+        let bn = derive_co_attestation_report_data(ProofSchemeId::Bn254Groth16, &action, &proof);
+        let bls =
+            derive_co_attestation_report_data(ProofSchemeId::Bls12381Groth16, &action, &proof);
+        let pq = derive_co_attestation_report_data(ProofSchemeId::PqHashStark, &action, &proof);
+
+        assert_ne!(bn, bls);
+        assert_ne!(bls, pq);
+        assert_ne!(bn, pq);
+        assert!(bn[32..].iter().all(|&b| b == 0));
+
+        // Confirma paridade exata com SHA-256("ARKHE-TEE-COATTEST-V2" || tag || action || proof).
+        let mut expected = Sha256::new();
+        expected.update(b"ARKHE-TEE-COATTEST-V2");
+        expected.update(b"PROOF_SCHEME_BN254_GROTH16");
+        expected.update([0x55u8; 32]);
+        expected.update([0x77u8; 32]);
+        let expected_digest = expected.finalize();
+        assert_eq!(&bn[..32], expected_digest.as_slice());
+        assert_eq!(
+            bn,
+            derive_co_attestation_report_data_bytes(
+                b"PROOF_SCHEME_BN254_GROTH16",
+                &[0x55u8; 32],
+                &[0x77u8; 32],
+            )
+        );
+    }
+
+    #[test]
+    fn bundle_verification_accepts_valid_and_rejects_tampered() {
+        let env = SchemeProofEnvelope {
+            proof_scheme_id: ProofSchemeId::Bls12381Groth16,
+            image_id: Digest32::from([0x11u8; 32]),
+            proof_bytes: vec![0xab; 192],
+            public_inputs: vec![Digest32::from([0x01u8; 32]), Digest32::from([0x02u8; 32])],
+        };
+        let bundle = build_co_attestation_bundle(
+            env,
+            Digest32::from([0x55u8; 32]),
+            "aa".repeat(48),
+            1_800_000_000,
+        );
+        assert!(verify_co_attestation_binding(&bundle));
+
+        let mut tampered_scheme = bundle.clone();
+        tampered_scheme.envelope.proof_scheme_id = ProofSchemeId::Bn254Groth16;
+        assert!(!verify_co_attestation_binding(&tampered_scheme));
+
+        let mut tampered_proof = bundle.clone();
+        tampered_proof.envelope.proof_bytes[0] ^= 0x01;
+        assert!(!verify_co_attestation_binding(&tampered_proof));
     }
 
     #[test]
@@ -306,7 +503,7 @@ mod tests {
             let action_digest: [u8; 32] = action_vec.try_into().expect("action_digest de 32 bytes");
 
             let report_data =
-                derive_co_attestation_report_data(scheme, &action_digest, &proof_digest);
+                derive_co_attestation_report_data_v1(scheme, &action_digest, &proof_digest);
             assert_eq!(
                 hex::encode(report_data),
                 vec.expected_tee_report_data_hex,
@@ -321,7 +518,7 @@ mod tests {
     fn v2_domain_is_distinct_from_v1() {
         let action_digest = [0x55u8; 32];
         let proof_digest = [0x11u8; 32];
-        let v1 = derive_co_attestation_report_data(
+        let v1 = derive_co_attestation_report_data_v1(
             ProofSchemeId::Bn254Groth16,
             &action_digest,
             &proof_digest,
@@ -333,19 +530,6 @@ mod tests {
         );
         assert_ne!(v1, v2);
         assert_eq!(&v2[32..], &[0u8; 32]);
-    }
-
-    #[test]
-    fn bn254_immutably_requires_tee_co_attestation() {
-        let err = ProofSchemePolicy::new(
-            ProofSchemeId::Bn254Groth16,
-            ProofSchemeStatus::Active,
-            1_800_086_400,
-            false,
-        )
-        .expect_err("BN254 nunca pode desabilitar requires_tee_co_attestation");
-        assert_eq!(err, CoAttestationError::Bn254RequiresTeeCoAttestation);
-        assert!(err.to_string().contains("requires_tee_co_attestation=True"));
     }
 
     #[test]
@@ -371,7 +555,7 @@ mod tests {
         );
 
         let deprecated = ProofSchemePolicy::new(
-            ProofSchemeId::Bls12_381Groth16,
+            ProofSchemeId::Bls12381Groth16,
             ProofSchemeStatus::Deprecated,
             0,
             true,
@@ -383,7 +567,7 @@ mod tests {
         );
 
         let revoked = ProofSchemePolicy::new(
-            ProofSchemeId::PqStarkHash,
+            ProofSchemeId::PqHashStark,
             ProofSchemeStatus::Revoked,
             0,
             false,
@@ -395,7 +579,7 @@ mod tests {
         );
 
         let active_no_sunset = ProofSchemePolicy::new(
-            ProofSchemeId::Bls12_381Groth16,
+            ProofSchemeId::Bls12381Groth16,
             ProofSchemeStatus::Active,
             0,
             true,

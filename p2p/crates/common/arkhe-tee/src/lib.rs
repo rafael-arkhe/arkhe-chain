@@ -35,38 +35,52 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
+#[cfg(feature = "tdx")]
 pub mod binding;
 pub mod co_attestation;
+#[cfg(feature = "tdx")]
 pub mod collateral_cache;
 pub mod error;
+#[cfg(feature = "tdx")]
 pub mod invariant;
+#[cfg(feature = "tdx")]
 pub mod quote_meta;
 pub mod report_data;
+#[cfg(feature = "tdx")]
 pub mod rtmr;
 pub mod types;
+#[cfg(feature = "tdx")]
 pub mod verifier;
 
+#[cfg(feature = "tdx")]
 pub use binding::ProvenanceBinding;
 pub use co_attestation::{
-    derive_co_attestation_report_data, derive_co_attestation_report_data_v2,
-    derive_co_attestation_report_data_with_domain, proof_digest_blake3, CoAttestationError,
-    ProofSchemeId, ProofSchemePolicy, ProofSchemeStatus, CO_ATTESTATION_DOMAIN,
-    CO_ATTESTATION_DOMAIN_V1, CO_ATTESTATION_DOMAIN_V2, PQ_STARK_DOMAIN,
+    build_co_attestation_bundle, derive_co_attestation_report_data,
+    derive_co_attestation_report_data_bytes, derive_co_attestation_report_data_v1,
+    derive_co_attestation_report_data_v2, derive_co_attestation_report_data_with_domain,
+    proof_digest_blake3, verify_co_attestation_binding, CoAttestationError, ProofSchemeId,
+    ProofSchemePolicy, ProofSchemeStatus, SchemeProofEnvelope, TeeCoAttestationBundle,
+    CO_ATTESTATION_DOMAIN, CO_ATTESTATION_DOMAIN_V1, CO_ATTESTATION_DOMAIN_V2, PQ_STARK_DOMAIN,
 };
+#[cfg(feature = "tdx")]
 pub use collateral_cache::{
     load_newest, CachedCollateral, CollateralSource, CollateralValidity, DEFAULT_COLLATERAL_TTL,
 };
+#[cfg(feature = "tdx")]
 pub use dcap_qvl::QuoteCollateralV3;
 pub use error::{TeeError, TeeResult};
+#[cfg(feature = "tdx")]
 pub use quote_meta::{parse_tdx_quote, TdReportKind, TdxQuoteMetadata, TEE_TYPE_SGX, TEE_TYPE_TDX};
 pub use report_data::{
     derive_report_data, derive_report_data_with_domain, report_data_matches, REPORT_DATA_DOMAIN,
     REPORT_DATA_LEN,
 };
+#[cfg(feature = "tdx")]
 pub use rtmr::{
     agent_artifact_digest, extend_digest, RtmrBackend, RtmrExtension, RTMR_COUNT, RTMR_DIGEST_LEN,
 };
 pub use types::{Digest32, Digest48, ReportData64};
+#[cfg(feature = "tdx")]
 pub use verifier::{
     enforce_strict_collateral, select_collateral, select_collateral_with_policy,
     CollateralDecision, CollateralPolicy, QuoteVerification, TdxVerifier,
@@ -77,6 +91,7 @@ pub use verifier::{
 ///
 /// This is the crate's only source of wall-clock time; every time-dependent API
 /// also accepts an explicit `now` so that it can be tested deterministically.
+#[cfg(feature = "tdx")]
 pub fn now_unix_us() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -88,13 +103,14 @@ pub fn now_unix_us() -> u64 {
 /// Render a Unix timestamp in microseconds as an RFC 3339 / ISO 8601 string.
 ///
 /// Returns `None` for values that do not fit a `chrono` `DateTime<Utc>`.
+#[cfg(feature = "tdx")]
 pub fn unix_us_to_rfc3339(unix_us: u64) -> Option<String> {
     let secs = (unix_us / 1_000_000) as i64;
     let nanos = ((unix_us % 1_000_000) * 1_000) as u32;
     chrono::DateTime::<chrono::Utc>::from_timestamp(secs, nanos).map(|dt| dt.to_rfc3339())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tdx"))]
 mod tests {
     use super::*;
 

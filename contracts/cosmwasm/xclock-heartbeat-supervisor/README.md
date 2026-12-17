@@ -10,9 +10,9 @@ Contrato CosmWasm isolado em `rafael-arkhe/arkhe-chain` para supervisão de viva
 
 ## Verificação Pré-Registro (Fail-Closed)
 
-Antes de registrar o contrato na Juno (`junod tx clock register-contract`), instale o toolchain Rust legado `1.88.0` (necessário para vincular `wasmer-vm 4.3.7` / `__rust_probestack` em `cosmwasm-vm 2.3.0`, sobrescrevível via `COSMWASM_VM_TOOLCHAIN`) e execute:
+Antes de registrar o contrato na Juno (`junod tx clock register-contract`), certifique-se de que o target `wasm32-unknown-unknown` está instalado no toolchain Rust do workspace fixado em `rust-toolchain.toml` (`1.100.1`) e execute:
 
 ```bash
-rustup toolchain install 1.88.0 --profile minimal --target wasm32-unknown-unknown
+rustup target add wasm32-unknown-unknown
 ./contracts/cosmwasm/xclock-heartbeat-supervisor/scripts/verify_preregistration.sh
 ```

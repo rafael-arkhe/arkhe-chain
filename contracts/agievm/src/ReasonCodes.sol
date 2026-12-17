@@ -44,6 +44,12 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_MODEL_NOT_PINNED = keccak256("REJECTED_MODEL_NOT_PINNED");
     bytes32 internal constant REJECTED_COMPLIANCE_VIOLATION = keccak256("REJECTED_COMPLIANCE_VIOLATION");
 
+    // Códigos canônicos da camada L7 (Guardian AIs tipados, Warden Triumvirate 2-de-3 e estado HOLD).
+    bytes32 internal constant SAFETY_HOLD = keccak256("SAFETY_HOLD");
+    bytes32 internal constant REJECTED_WARDEN_QUORUM_REQUIRED = keccak256("REJECTED_WARDEN_QUORUM_REQUIRED");
+    bytes32 internal constant REJECTED_GUARDIAN_ROLE_UNAUTHORIZED = keccak256("REJECTED_GUARDIAN_ROLE_UNAUTHORIZED");
+    bytes32 internal constant REJECTED_HOLD_ACTIVE = keccak256("REJECTED_HOLD_ACTIVE");
+
     // Códigos canônicos da integração Arkhe–Juno (AegisPolicyRegistry e ReceiptAnchor CosmWasm).
     bytes32 internal constant REJECTED_UNPINNED_SKILL = keccak256("REJECTED_UNPINNED_SKILL");
     bytes32 internal constant REJECTED_REVOKED_SKILL = keccak256("REJECTED_REVOKED_SKILL");
@@ -67,6 +73,15 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_INVALID_TEE_ATTESTATION = keccak256("REJECTED_INVALID_TEE_ATTESTATION");
     bytes32 internal constant REJECTED_INVALID_ZK_PROOF = keccak256("REJECTED_INVALID_ZK_PROOF");
     bytes32 internal constant REJECTED_INVALID_PROOF = keccak256("REJECTED_INVALID_PROOF");
+
+    // Códigos canônicos do portão de identidade OpenAC+ G0 (Fase 0).
+    bytes32 internal constant REJECTED_MISSING_IDENTITY_PROOF = keccak256("REJECTED_MISSING_IDENTITY_PROOF");
+    bytes32 internal constant REJECTED_INVALID_IDENTITY_PROOF = keccak256("REJECTED_INVALID_IDENTITY_PROOF");
+    bytes32 internal constant REJECTED_IDENTITY_NULLIFIER_REPLAY = keccak256("REJECTED_IDENTITY_NULLIFIER_REPLAY");
+    bytes32 internal constant REJECTED_IDENTITY_EXPIRED = keccak256("REJECTED_IDENTITY_EXPIRED");
+    bytes32 internal constant REJECTED_IDENTITY_REVOKED = keccak256("REJECTED_IDENTITY_REVOKED");
+    bytes32 internal constant REJECTED_UNAUTHORIZED_ISSUER = keccak256("REJECTED_UNAUTHORIZED_ISSUER");
+    bytes32 internal constant REJECTED_IDENTITY_POLICY_MISMATCH = keccak256("REJECTED_IDENTITY_POLICY_MISMATCH");
 
     bytes32 internal constant PROOF_SCHEME_BN254_GROTH16 = keccak256("PROOF_SCHEME_BN254_GROTH16");
     bytes32 internal constant PROOF_SCHEME_BLS12_381_GROTH16 = keccak256("PROOF_SCHEME_BLS12_381_GROTH16");

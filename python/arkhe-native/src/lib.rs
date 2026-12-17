@@ -18,11 +18,11 @@ use arkhe_metacognition::{
     REJECTED_UNVERIFIED_FORGETTING,
 };
 use arkhe_tee::co_attestation::{
-    derive_co_attestation_report_data as rust_derive_co_attestation_report_data,
+    derive_co_attestation_report_data_v1 as rust_derive_co_attestation_report_data,
     derive_co_attestation_report_data_with_domain as rust_derive_co_attestation_report_data_with_domain,
     ProofSchemeId as RustProofSchemeId, ProofSchemePolicy as RustProofSchemePolicy,
     ProofSchemeStatus as RustProofSchemeStatus, APPROVED as CO_ATTESTATION_APPROVED,
-    CO_ATTESTATION_DOMAIN, CO_ATTESTATION_DOMAIN_V1, CO_ATTESTATION_DOMAIN_V2, PQ_STARK_DOMAIN,
+    CO_ATTESTATION_DOMAIN_V1, CO_ATTESTATION_DOMAIN_V2, PQ_STARK_DOMAIN,
     REJECTED_DEPRECATED_PROOF_SCHEME, REJECTED_INVALID_PROOF, REJECTED_INVALID_TEE_ATTESTATION,
     REJECTED_MISSING_TEE_ATTESTATION, REJECTED_UNSUPPORTED_PROOF_SCHEME,
 };
@@ -1487,7 +1487,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     // arkhe-tee co-attestation
     m.add(
         "CO_ATTESTATION_DOMAIN",
-        PyBytes::new(py, CO_ATTESTATION_DOMAIN),
+        PyBytes::new(py, CO_ATTESTATION_DOMAIN_V1),
     )?;
     m.add(
         "CO_ATTESTATION_DOMAIN_V1",
