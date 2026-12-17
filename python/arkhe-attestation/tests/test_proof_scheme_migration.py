@@ -20,9 +20,7 @@ from arkhe_attestation.co_attestation import (
     derive_co_attestation_report_data,
 )
 
-VECTORS_PATH = (
-    Path(__file__).resolve().parent / "fixtures" / "proof_scheme_migration_v1.json"
-)
+VECTORS_PATH = Path(__file__).resolve().parent / "fixtures" / "proof_scheme_migration_v1.json"
 ENCLAVE_MEASUREMENT = "aa" * 48
 ATTESTOR_ID = "wavs-sgx-attestor-1"
 ATTESTOR_SECRET = b"arkhe-wavs-sgx-test-secret-key-32b"

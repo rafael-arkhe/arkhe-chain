@@ -4,6 +4,7 @@ Centraliza:
 - Contrato RFC-0002 com CBOR canônico, Ed25519 e ML-DSA-65 (`contract`, `evaluator`);
 - Gate de autorização assinado (`gate`);
 - Construção e verificação de bundles WormGraph/OVB (`bundle`);
+- Pipeline multi-esquema e co-atestação TEE WAVS/SGX (`co_attestation`);
 - Adaptador opcional Solidity ABI / Keccak-256 (`solidity`, via extra `[solidity]`).
 """
 
