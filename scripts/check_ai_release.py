@@ -40,6 +40,8 @@ REQUIRED_ATTACK_CLASSES: tuple[str, ...] = (
 BEHAVIORAL_TEST_COMMANDS: list[list[str]] = [
     ["cargo", "test", "-p", "arkhe-rag", "--test", "behavioral_adversarial", "--locked"],
     ["cargo", "test", "-p", "arkhe-ollama", "--test", "behavioral_adversarial", "--locked"],
+    ["cargo", "test", "-p", "arkhe-gate", "--test", "behavioral_adversarial", "--locked"],
+    ["cargo", "test", "-p", "arkhe-rsi-verifier", "--test", "behavioral_adversarial", "--locked"],
 ]
 
 
