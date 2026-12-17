@@ -2730,12 +2730,22 @@ def main(argv: list[str] | None = None) -> int:
                         f"Argumento --compare-repo inválido {spec!r}; esperado OWNER/REPO=PATH"
                     )
                 other_repo, other_path = spec.split("=", 1)
-                candidate = Path(other_path).resolve()
+                other_repo_name = other_repo.strip()
+                candidate = Path(other_path.strip()).resolve()
                 if not candidate.is_dir():
                     raise FileNotFoundError(
-                        f"Repositório de comparação ausente em {candidate} ({other_repo})"
+                        f"Repositório de comparação ausente em {candidate} ({other_repo_name})"
                     )
-                repo_roots[other_repo.strip()] = candidate
+                for existing_repo, existing_path in repo_roots.items():
+                    if candidate.is_relative_to(existing_path) or existing_path.is_relative_to(
+                        candidate
+                    ):
+                        raise ValueError(
+                            "Diretório --compare-repo aninhado ou sobreposto a outro repositório "
+                            f"(fail-closed): {other_repo_name}={candidate} sobrepõe "
+                            f"{existing_repo}={existing_path}. Use diretórios irmãos separados."
+                        )
+                repo_roots[other_repo_name] = candidate
             errors = validate_ecosystem(
                 repo_roots,
                 registry_path,
