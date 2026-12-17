@@ -307,6 +307,13 @@ describe('CockpitTabComponent', () => {
     expect(reportCsvBtn).toBeTruthy();
     expect(ledgerJsonBtn).toBeTruthy();
 
+    expect(reportJsonBtn.textContent?.trim()).toBe('Relatório JSON');
+    expect(reportCsvBtn.textContent?.trim()).toBe('Relatório CSV');
+    expect(reportJsonBtn.getAttribute('aria-label')).toBe('Relatório JSON: exportar verificação');
+    expect(reportCsvBtn.getAttribute('aria-label')).toBe('Relatório CSV: exportar verificação');
+    expect(reportJsonBtn.getAttribute('aria-label')?.startsWith('Relatório JSON')).toBe(true);
+    expect(reportCsvBtn.getAttribute('aria-label')?.startsWith('Relatório CSV')).toBe(true);
+
     reportJsonBtn.click();
     reportCsvBtn.click();
     ledgerJsonBtn.click();
@@ -314,5 +321,108 @@ describe('CockpitTabComponent', () => {
     expect(jsonSpy).toHaveBeenCalledTimes(1);
     expect(csvSpy).toHaveBeenCalledTimes(1);
     expect(ledgerSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('announces intake messages via persistent arkhe-status-region with severity text badges and contextual dismiss labels', () => {
+    const store = TestBed.inject(C2paInspectionStore);
+    store.clearIntakeMessages();
+
+    const fixture = TestBed.createComponent(CockpitTabComponent);
+    fixture.componentRef.setInput('verificationReport', sampleReport);
+    fixture.componentRef.setInput('scenarios', scenarios);
+    fixture.componentRef.setInput('selectedScenarioId', scenarios[0].id);
+    fixture.componentRef.setInput('appVersion', '23');
+    fixture.componentRef.setInput('totalChecksCount', 15);
+    fixture.componentRef.setInput('passCount', 15);
+    fixture.componentRef.setInput('failCount', 0);
+    fixture.componentRef.setInput('warnCount', 0);
+    fixture.componentRef.setInput('currentLedger', scenarios[0].ledger);
+    fixture.componentRef.setInput('audioASizeKb', '128.0');
+    fixture.componentRef.setInput('audioBSizeKb', '128.0');
+    fixture.componentRef.setInput('audioAComputedSha', 'aaa');
+    fixture.componentRef.setInput('audioBComputedSha', 'bbb');
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const intakeRegion = el.querySelector(
+      'arkhe-status-region[data-testid="cockpit-intake-status-region"]',
+    );
+    expect(intakeRegion).toBeTruthy();
+    expect(intakeRegion?.querySelector('[role="status"][aria-live="polite"]')).toBeTruthy();
+    expect(el.querySelector('[data-testid="cockpit-intake-messages"]')).toBeNull();
+
+    announceSpy.mockClear();
+
+    store.addIntakeMessage(
+      'warning',
+      'Limite de 2 arquivos de áudio excedido',
+      'Apenas os dois primeiros arquivos foram carregados nos Decks A e B.',
+    );
+    fixture.detectChanges();
+
+    expect(announceSpy).toHaveBeenCalledWith(
+      expect.stringContaining('Aviso: Limite de 2 arquivos de áudio excedido'),
+      'polite',
+    );
+
+    store.addIntakeMessage(
+      'info',
+      'Ledger local importado',
+      'Metadados de verificação atualizados com sucesso.',
+    );
+    fixture.detectChanges();
+
+    expect(announceSpy).toHaveBeenCalledWith(
+      expect.stringContaining('Informação: Ledger local importado'),
+      'polite',
+    );
+
+    store.addIntakeMessage(
+      'error',
+      'Alvo A: arquivo acima do limite',
+      'Arquivo excede 25 MB (HTTP 413).',
+    );
+    fixture.detectChanges();
+
+    expect(intakeRegion?.querySelector('[role="alert"][aria-live="assertive"]')).toBeTruthy();
+    expect(announceSpy).toHaveBeenCalledWith(
+      expect.stringContaining('Erro: Alvo A: arquivo acima do limite'),
+      'assertive',
+    );
+
+    const messagesContainer = intakeRegion?.querySelector('[data-testid="cockpit-intake-messages"]');
+    expect(messagesContainer).toBeTruthy();
+
+    const badges = Array.from(
+      messagesContainer!.querySelectorAll('[data-testid="intake-severity-badge"]'),
+    ).map(node => node.textContent?.trim());
+    expect(badges).toEqual(['Aviso', 'Informação', 'Erro']);
+
+    const severityIcons = Array.from(
+      messagesContainer!.querySelectorAll('mat-icon'),
+    );
+    expect(severityIcons.length).toBeGreaterThanOrEqual(6);
+    for (const icon of severityIcons) {
+      expect(icon.getAttribute('aria-hidden')).toBe('true');
+    }
+
+    const dismissButtons = Array.from(
+      messagesContainer!.querySelectorAll('arkhe-icon-button button'),
+    ) as HTMLButtonElement[];
+    expect(dismissButtons.map(btn => btn.getAttribute('aria-label'))).toEqual([
+      'Dispensar aviso: Limite de 2 arquivos de áudio excedido',
+      'Dispensar aviso: Ledger local importado',
+      'Dispensar aviso: Alvo A: arquivo acima do limite',
+    ]);
+
+    dismissButtons[0].click();
+    fixture.detectChanges();
+
+    expect(store.intakeMessages().length).toBe(2);
+    expect(
+      messagesContainer?.querySelector(
+        'button[aria-label="Dispensar aviso: Limite de 2 arquivos de áudio excedido"]',
+      ),
+    ).toBeNull();
   });
 });
