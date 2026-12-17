@@ -1,0 +1,16 @@
+[profile.default]
+src = "src"
+test = "test"
+out = "out"
+libs = ["../agievm/lib"]
+allow_paths = ["../agievm"]
+solc = "0.8.28"
+evm_version = "cancun"
+optimizer = true
+optimizer_runs = 200
+via_ir = true
+bytecode_hash = "ipfs"
+remappings = [
+    "@openzeppelin/contracts/=../agievm/lib/openzeppelin-contracts/contracts/",
+    "forge-std/=../agievm/lib/forge-std/src/",
+]

@@ -58,6 +58,9 @@ pub enum ContractError {
     #[error("REJECTED_FORBIDDEN_SCOPE: escopo proibido na política imutável ({scope})")]
     ForbiddenScope { scope: String },
 
+    #[error("REJECTED_INVALID_POLICY: política de limiares MG-6 inválida ({reason})")]
+    InvalidPolicy { reason: String },
+
     #[error("REJECTED_MANDATE_MISMATCH: parâmetros de mandato inválidos ou divergentes")]
     MandateMismatch {},
 
