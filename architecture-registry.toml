@@ -551,9 +551,11 @@ description = "Contratos de ancoragem determinística de checkpoint RBB"
 [reserved_solidity_subtrees.bridges]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "contracts/bridges"
+ci_workflow = ".github/workflows/bridge-contracts.yml"
 solc_version = "0.8.28"
 evm_version = "cancun"
-description = "Contratos Solidity canônicos de bridge cross-chain de royalties (Circle CCTP e Wormhole NTT)"
+isolated_from_rust_workspace = true
+description = "Contratos Solidity canônicos de pontes cross-chain de royalties (Circle CCTP e Wormhole NTT)"
 
 [reserved_solidity_contracts.IChatModel]
 owner_repo = "rafael-arkhe/arkhe-chain"
