@@ -568,3 +568,87 @@ def test_shadow_evaluator_interface_contracts():
     assert diverged.status == "Diverged"
     assert diverged.divergence is not None
     assert diverged.divergence.code == SHADOW_EVAL_DIVERGENCE_CODE
+
+
+def test_deterministic_shadow_evaluator_converges_and_detects_divergences():
+    from arkhe_runtime.shadow_evaluator import (
+        SHADOW_EVAL_DIVERGENCE_CODE,
+        DeterministicShadowEvaluator,
+        InProcessShadowBackend,
+        ShadowActionRequest,
+        ShadowBackendError,
+        ShadowEffectSnapshot,
+        canonical_effect_digest,
+    )
+
+    metrics = {"cpu_usage": 30.0, "network_latency": 20.0}
+    digest = canonical_effect_digest(
+        action="THROTTLE_INGRESS",
+        modified_targets=("body.telemetry",),
+        safety_invariants_ok=True,
+        metrics=metrics,
+    )
+    expected = ShadowEffectSnapshot(
+        action="THROTTLE_INGRESS",
+        digest=digest,
+        modified_targets=("body.telemetry",),
+        safety_invariants_ok=True,
+        metrics=metrics,
+    )
+    req = ShadowActionRequest(
+        action="THROTTLE_INGRESS",
+        goal="STABILIZE",
+        anchor="NOMINAL",
+        step_index=1,
+        telemetry=dict(NOMINAL),
+        expected_effect=expected,
+    )
+
+    # 1. Backend in-process converge de forma determinística em < 10 ms
+    evaluator = DeterministicShadowEvaluator(InProcessShadowBackend())
+    verdict = evaluator.evaluate(req)
+    assert verdict.is_converged is True
+    assert verdict.elapsed_ms < 10.0
+    assert len(verdict.shadow_eval_digest) == 64
+
+    # 2. Alvo inesperado gera Diverged estruturado
+    unexpected_target_eval = DeterministicShadowEvaluator(
+        InProcessShadowBackend(
+            simulator=lambda r: ShadowEffectSnapshot(
+                action=r.action,
+                digest=r.expected_effect.digest,
+                modified_targets=("body.telemetry", "fs:/etc/passwd"),
+                safety_invariants_ok=True,
+            )
+        )
+    )
+    v_target = unexpected_target_eval.evaluate(req)
+    assert v_target.is_converged is False
+    assert v_target.divergence is not None
+    assert v_target.divergence.code == SHADOW_EVAL_DIVERGENCE_CODE
+    assert "fs:/etc/passwd" in v_target.divergence.unexpected_targets
+
+    # 3. Violação de invariante de segurança gera Diverged
+    invariant_eval = DeterministicShadowEvaluator(
+        InProcessShadowBackend(
+            simulator=lambda r: ShadowEffectSnapshot(
+                action=r.action,
+                digest=r.expected_effect.digest,
+                modified_targets=("body.telemetry",),
+                safety_invariants_ok=False,
+                violated_invariants=("no_external_egress",),
+            )
+        )
+    )
+    v_inv = invariant_eval.evaluate(req)
+    assert v_inv.is_converged is False
+    assert v_inv.divergence is not None
+    assert "no_external_egress" in v_inv.divergence.violated_invariants
+
+    # 4. Erro de backend falha fechado com ShadowBackendError
+    def _boom(_req):
+        raise RuntimeError("falha simulada no backend")
+
+    failing_eval = DeterministicShadowEvaluator(InProcessShadowBackend(simulator=_boom))
+    with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
+        failing_eval.evaluate(req)

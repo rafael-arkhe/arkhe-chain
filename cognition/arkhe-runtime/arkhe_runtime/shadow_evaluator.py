@@ -7,6 +7,11 @@ ou falha de backend.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -165,9 +170,308 @@ class ShadowEvaluator(Protocol):
     def evaluate(self, request: ShadowActionRequest) -> ShadowVerdict: ...
 
 
+def _canonical_json_bytes(payload: Any) -> bytes:
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+def canonical_effect_digest(
+    *,
+    action: str,
+    modified_targets: tuple[str, ...] | list[str] = (),
+    safety_invariants_ok: bool = True,
+    violated_invariants: tuple[str, ...] | list[str] = (),
+    metrics: dict[str, float] | None = None,
+) -> str:
+    """Calcula o digest SHA-256 canônico de um snapshot de efeito sombra."""
+    normalized_metrics: dict[str, float] = {}
+    for key, val in sorted((metrics or {}).items()):
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise ValueError(f"métrica não finita no snapshot sombra: {key}={val!r}")
+        normalized_metrics[str(key)] = round(fval, 6)
+    canonical_payload = {
+        "action": str(action),
+        "modified_targets": sorted(str(t) for t in modified_targets),
+        "safety_invariants_ok": bool(safety_invariants_ok),
+        "violated_invariants": sorted(str(v) for v in violated_invariants),
+        "metrics": normalized_metrics,
+    }
+    return hashlib.sha256(_canonical_json_bytes(canonical_payload)).hexdigest()
+
+
+def _verdict_digest(
+    *,
+    action: str,
+    expected_digest: str,
+    simulated_digest: str,
+    backend_name: str,
+    status: str,
+) -> str:
+    payload = {
+        "action": action,
+        "expected_digest": expected_digest,
+        "simulated_digest": simulated_digest,
+        "backend_name": backend_name,
+        "status": status,
+    }
+    return hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
+
+
+def detect_shadow_divergence(
+    expected: ShadowEffectSnapshot,
+    simulated: ShadowEffectSnapshot,
+    *,
+    backend_name: str,
+    tolerance: float = 0.0,
+    elapsed_ms: float = 0.0,
+) -> ShadowVerdict:
+    """Detector determinístico que compara efeito esperado e simulado.
+
+    Valida invariantes de segurança, identidade da ação, conjunto de alvos modificados
+    e digest canônico (ou tolerância numérica explícita sobre métricas).
+    """
+    expected_digest = expected.digest or canonical_effect_digest(
+        action=expected.action,
+        modified_targets=expected.modified_targets,
+        safety_invariants_ok=expected.safety_invariants_ok,
+        violated_invariants=expected.violated_invariants,
+        metrics=expected.metrics,
+    )
+    simulated_digest = simulated.digest or canonical_effect_digest(
+        action=simulated.action,
+        modified_targets=simulated.modified_targets,
+        safety_invariants_ok=simulated.safety_invariants_ok,
+        violated_invariants=simulated.violated_invariants,
+        metrics=simulated.metrics,
+    )
+
+    violated = tuple(sorted(set(simulated.violated_invariants)))
+    if not simulated.safety_invariants_ok or violated:
+        reason = ShadowDivergenceReason(
+            code=SHADOW_EVAL_DIVERGENCE_CODE,
+            detail="FAIL_CLOSED: violação de invariante de segurança na simulação sombra",
+            expected_digest=expected_digest,
+            simulated_digest=simulated_digest,
+            violated_invariants=violated or ("safety_invariants_ok=False",),
+        )
+        return ShadowVerdict.diverged(
+            shadow_eval_digest=_verdict_digest(
+                action=expected.action,
+                expected_digest=expected_digest,
+                simulated_digest=simulated_digest,
+                backend_name=backend_name,
+                status="Diverged",
+            ),
+            expected_digest=expected_digest,
+            simulated_digest=simulated_digest,
+            backend_name=backend_name,
+            reason=reason,
+            elapsed_ms=elapsed_ms,
+        )
+
+    if simulated.action != expected.action:
+        reason = ShadowDivergenceReason(
+            code=SHADOW_EVAL_DIVERGENCE_CODE,
+            detail=(
+                f"FAIL_CLOSED: ação simulada '{simulated.action}' diverge da esperada "
+                f"'{expected.action}'"
+            ),
+            expected_digest=expected_digest,
+            simulated_digest=simulated_digest,
+        )
+        return ShadowVerdict.diverged(
+            shadow_eval_digest=_verdict_digest(
+                action=expected.action,
+                expected_digest=expected_digest,
+                simulated_digest=simulated_digest,
+                backend_name=backend_name,
+                status="Diverged",
+            ),
+            expected_digest=expected_digest,
+            simulated_digest=simulated_digest,
+            backend_name=backend_name,
+            reason=reason,
+            elapsed_ms=elapsed_ms,
+        )
+
+    unexpected_targets = tuple(
+        sorted(set(simulated.modified_targets) - set(expected.modified_targets))
+    )
+    if unexpected_targets:
+        reason = ShadowDivergenceReason(
+            code=SHADOW_EVAL_DIVERGENCE_CODE,
+            detail=(
+                "FAIL_CLOSED: simulação sombra modificou alvos fora do conjunto esperado: "
+                + ", ".join(unexpected_targets)
+            ),
+            expected_digest=expected_digest,
+            simulated_digest=simulated_digest,
+            unexpected_targets=unexpected_targets,
+        )
+        return ShadowVerdict.diverged(
+            shadow_eval_digest=_verdict_digest(
+                action=expected.action,
+                expected_digest=expected_digest,
+                simulated_digest=simulated_digest,
+                backend_name=backend_name,
+                status="Diverged",
+            ),
+            expected_digest=expected_digest,
+            simulated_digest=simulated_digest,
+            backend_name=backend_name,
+            reason=reason,
+            elapsed_ms=elapsed_ms,
+        )
+
+    if expected_digest != simulated_digest:
+        within_tolerance = False
+        if (
+            tolerance > 0.0
+            and expected.metrics
+            and set(expected.metrics.keys()) == set(simulated.metrics.keys())
+        ):
+            within_tolerance = all(
+                math.isfinite(float(simulated.metrics[k]))
+                and math.isfinite(float(expected.metrics[k]))
+                and abs(float(simulated.metrics[k]) - float(expected.metrics[k])) <= tolerance
+                for k in expected.metrics
+            )
+        if not within_tolerance:
+            reason = ShadowDivergenceReason(
+                code=SHADOW_EVAL_DIVERGENCE_CODE,
+                detail=(
+                    f"FAIL_CLOSED: digest canônico divergente "
+                    f"(esperado={expected_digest[:16]}, simulado={simulated_digest[:16]})"
+                ),
+                expected_digest=expected_digest,
+                simulated_digest=simulated_digest,
+            )
+            return ShadowVerdict.diverged(
+                shadow_eval_digest=_verdict_digest(
+                    action=expected.action,
+                    expected_digest=expected_digest,
+                    simulated_digest=simulated_digest,
+                    backend_name=backend_name,
+                    status="Diverged",
+                ),
+                expected_digest=expected_digest,
+                simulated_digest=simulated_digest,
+                backend_name=backend_name,
+                reason=reason,
+                elapsed_ms=elapsed_ms,
+            )
+
+    return ShadowVerdict.converged(
+        shadow_eval_digest=_verdict_digest(
+            action=expected.action,
+            expected_digest=expected_digest,
+            simulated_digest=simulated_digest,
+            backend_name=backend_name,
+            status="Converged",
+        ),
+        expected_digest=expected_digest,
+        simulated_digest=simulated_digest,
+        backend_name=backend_name,
+        elapsed_ms=elapsed_ms,
+    )
+
+
+class InProcessShadowBackend:
+    """Backend sombra determinístico em memória para CI e desenvolvimento (< 10 ms/ação)."""
+
+    def __init__(
+        self,
+        *,
+        simulator: Callable[[ShadowActionRequest], ShadowEffectSnapshot] | None = None,
+        backend_name: str = "in-process-deterministic",
+    ) -> None:
+        self._simulator = simulator
+        self._name = backend_name
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def simulate(self, request: ShadowActionRequest) -> ShadowEffectSnapshot:
+        if self._simulator is not None:
+            return self._simulator(request)
+        expected = request.expected_effect
+        digest = canonical_effect_digest(
+            action=expected.action,
+            modified_targets=expected.modified_targets,
+            safety_invariants_ok=expected.safety_invariants_ok,
+            violated_invariants=expected.violated_invariants,
+            metrics=expected.metrics,
+        )
+        return ShadowEffectSnapshot(
+            action=expected.action,
+            digest=digest,
+            modified_targets=tuple(sorted(expected.modified_targets)),
+            safety_invariants_ok=expected.safety_invariants_ok,
+            violated_invariants=tuple(sorted(expected.violated_invariants)),
+            metrics=dict(expected.metrics),
+            metadata={"backend": self._name, "step_index": request.step_index},
+        )
+
+
+class DeterministicShadowEvaluator:
+    """Avaliador sombra pré-execução que executa um `ShadowBackend` e detecta divergências."""
+
+    def __init__(
+        self,
+        backend: ShadowBackend | None = None,
+        *,
+        timeout_ms: float | None = None,
+    ) -> None:
+        self.backend: ShadowBackend = backend if backend is not None else InProcessShadowBackend()
+        self.timeout_ms = timeout_ms
+
+    def evaluate(self, request: ShadowActionRequest) -> ShadowVerdict:
+        started = time.perf_counter()
+        try:
+            simulated = self.backend.simulate(request)
+        except ShadowBackendError:
+            raise
+        except TimeoutError as exc:
+            raise ShadowBackendError(
+                f"FAIL_CLOSED: timeout na simulação sombra ({self.backend.name}): {exc}"
+            ) from exc
+        except Exception as exc:
+            raise ShadowBackendError(
+                f"FAIL_CLOSED: erro no backend sombra ({self.backend.name}): {exc}"
+            ) from exc
+
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        if self.timeout_ms is not None and elapsed_ms > self.timeout_ms:
+            raise ShadowBackendError(
+                f"FAIL_CLOSED: backend sombra '{self.backend.name}' excedeu timeout "
+                f"({elapsed_ms:.2f}ms > {self.timeout_ms:.2f}ms)"
+            )
+        if not isinstance(simulated, ShadowEffectSnapshot):
+            raise ShadowBackendError(
+                f"FAIL_CLOSED: snapshot retornado por '{self.backend.name}' é inválido"
+            )
+
+        return detect_shadow_divergence(
+            request.expected_effect,
+            simulated,
+            backend_name=self.backend.name,
+            tolerance=request.tolerance,
+            elapsed_ms=elapsed_ms,
+        )
+
+
 __all__ = [
     "SHADOW_EVAL_BACKEND_ERROR_CODE",
     "SHADOW_EVAL_DIVERGENCE_CODE",
+    "DeterministicShadowEvaluator",
+    "InProcessShadowBackend",
     "ShadowActionRequest",
     "ShadowBackend",
     "ShadowBackendError",
@@ -175,4 +479,6 @@ __all__ = [
     "ShadowEffectSnapshot",
     "ShadowEvaluator",
     "ShadowVerdict",
+    "canonical_effect_digest",
+    "detect_shadow_divergence",
 ]
