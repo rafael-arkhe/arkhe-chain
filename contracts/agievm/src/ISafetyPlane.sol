@@ -47,6 +47,17 @@ interface ISafetyPlane {
         view
         returns (bool allowed, bytes32 reasonCode);
 
+    /// @notice Avaliação somente leitura impondo também `actionScope` contra `PolicyRecord.actionScope`.
+    /// @param proposalHash Hash canônico da proposta de ação.
+    /// @param modelId Identificador imutável do modelo no ModelRegistry.
+    /// @param actionScope Escopo de ação exigido pela proposta (`bytes32(0)` somente quando não estrito).
+    /// @return allowed Verdadeiro se a ação estiver autorizada pelo plano de segurança.
+    /// @return reasonCode Código canônico APPROVED, SAFETY_VETO ou REJECTED_*.
+    function isActionAllowed(bytes32 proposalHash, bytes32 modelId, bytes32 actionScope)
+        external
+        view
+        returns (bool allowed, bytes32 reasonCode);
+
     /// @notice Avaliação transacional única (M1) que valida política Aegis, pausa, vetos, allowlist e teto de taxa.
     /// @dev Deve ser chamada pelo ActionGate antes de qualquer verificador de assinatura ou IChatModel.chat().
     /// @param proposalHash Hash canônico da proposta de ação.
@@ -57,6 +68,23 @@ interface ISafetyPlane {
     function evaluateAction(bytes32 proposalHash, bytes32 modelId, bytes32 signerKey)
         external
         returns (bool allowed, bytes32 reasonCode);
+
+    /// @notice Avaliação transacional única (M1) impondo também `actionScope` contra `PolicyRecord.actionScope`.
+    /// @dev Deve ser chamada pelo ActionGate antes de qualquer verificador de assinatura ou IChatModel.chat().
+    /// @param proposalHash Hash canônico da proposta de ação.
+    /// @param modelId Identificador imutável do modelo no ModelRegistry.
+    /// @param signerKey Chave derivada do esquema e chave pública do signatário.
+    /// @param actionScope Escopo de ação exigido pela proposta (`bytes32(0)` somente quando não estrito).
+    /// @return allowed Verdadeiro se a ação estiver autorizada pelo plano de segurança.
+    /// @return reasonCode Código canônico APPROVED, SAFETY_VETO ou REJECTED_*.
+    function evaluateAction(bytes32 proposalHash, bytes32 modelId, bytes32 signerKey, bytes32 actionScope)
+        external
+        returns (bool allowed, bytes32 reasonCode);
+
+    /// @notice Retorna o teto efetivo de gás (`modelMaxGas[modelId]` ou `defaultMaxGas`) para `IChatModel.chat`.
+    /// @param modelId Identificador imutável do modelo no ModelRegistry.
+    /// @return maxGas Teto de gás em unidades de gás EVM (`0` indica sem teto configurado).
+    function getEffectiveMaxGas(bytes32 modelId) external view returns (uint256 maxGas);
 
     /// @notice Registra um `SAFETY_VETO` assinado irreversível para uma proposta específica (append-only).
     /// @param proposalHash Hash canônico da proposta de ação vetada.
