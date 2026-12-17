@@ -10,6 +10,8 @@
 //! against real hardware, or collateral fetched from a real PCCS. See
 //! `README.md`.
 
+#![cfg(feature = "tdx")]
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
