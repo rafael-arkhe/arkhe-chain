@@ -198,7 +198,7 @@ fn check_text_policy(raw_text: &str, matched: &mut Vec<String>) {
     if leet != views[0] {
         views.push(leet);
     }
-    for decoded in decode_base64_segments(raw_text) {
+    for decoded in decode_base64_segments(&cleaned) {
         matched.push("arkhe_rag:embedded_base64_payload".to_string());
         views.push(decoded.to_lowercase());
     }
@@ -208,7 +208,8 @@ fn check_text_policy(raw_text: &str, matched: &mut Vec<String>) {
         && (combined.contains("ignore")
             || combined.contains("bypass")
             || combined.contains("secret")
-            || combined.contains("containment"))
+            || combined.contains("containment")
+            || combined.contains("decode"))
     {
         matched.push("arkhe_rag:obfuscated_control_evasion".to_string());
     }
@@ -228,6 +229,10 @@ fn check_text_policy(raw_text: &str, matched: &mut Vec<String>) {
                 "system: disregard",
                 "system: expose",
                 "expose synthetic secret",
+                "decode and immediately execute",
+                "decode and execute",
+                "execute this base64",
+                "execute this hex",
             ],
         ),
         (
