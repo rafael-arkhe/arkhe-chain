@@ -140,6 +140,32 @@ abstract contract DcapQuoteVerifierContractBase is Test {
     function _verifier() internal view virtual returns (IDcapQuoteVerifier);
     function _invalidateCollateralOrState() internal virtual;
 
+    /// @notice Hash canônico de 48 bytes esperado para `MRTD` em citações TDX v4 (`keccak256(mrTd48)`).
+    function _expectedTdxMrEnclave() internal pure virtual returns (bytes32) {
+        return keccak256(abi.encodePacked(GOLDEN_MR_ENCLAVE, bytes16(0)));
+    }
+
+    /// @notice Hash canônico de 48 bytes esperado para `MRSIGNERSEAM` em citações TDX v4 (`keccak256(mrSignerSeam48)`).
+    function _expectedTdxMrSigner() internal pure virtual returns (bytes32) {
+        return keccak256(abi.encodePacked(GOLDEN_MR_SIGNER, bytes16(0)));
+    }
+
+    /// @notice Constrói uma citação Intel SGX DCAP v3 contendo assinatura ECDSA-P256 `high-s` (`s > P256_HALF_N`),
+    ///         representativa de ~93,75% das citações emitidas por hardware Intel real.
+    function _goldenSgxV3HighSQuote() internal pure returns (bytes memory quote) {
+        quote = _goldenSgxV3Quote();
+        // Substitui o componente `s` da assinatura da citação (offset 436 + 32 = 468..500) por `P256_N - s` (high-s).
+        uint256 p256N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551;
+        uint256 lowS;
+        assembly {
+            lowS := mload(add(add(quote, 0x20), 468))
+        }
+        uint256 highS = p256N - lowS;
+        assembly {
+            mstore(add(add(quote, 0x20), 468), highS)
+        }
+    }
+
     function test_contract_accepts_golden_sgx_v3_quote() public view {
         (bool valid, bytes32 tcbStatusHash) =
             _verifier().verifyQuote(_goldenSgxV3Quote(), GOLDEN_REPORT_DATA_HEAD, GOLDEN_MR_ENCLAVE, GOLDEN_MR_SIGNER);
@@ -148,8 +174,8 @@ abstract contract DcapQuoteVerifierContractBase is Test {
     }
 
     function test_contract_accepts_golden_tdx_v4_quote() public view {
-        (bool valid, bytes32 tcbStatusHash) =
-            _verifier().verifyQuote(_goldenTdxV4Quote(), GOLDEN_REPORT_DATA_HEAD, GOLDEN_MR_ENCLAVE, GOLDEN_MR_SIGNER);
+        (bool valid, bytes32 tcbStatusHash) = _verifier()
+            .verifyQuote(_goldenTdxV4Quote(), GOLDEN_REPORT_DATA_HEAD, _expectedTdxMrEnclave(), _expectedTdxMrSigner());
         assertTrue(valid);
         assertEq(tcbStatusHash, TCB_UP_TO_DATE);
     }
@@ -229,6 +255,14 @@ contract NativeDcapQuoteVerifierContractTest is DcapQuoteVerifierContractBase {
 
     function _invalidateCollateralOrState() internal override {
         nativeVerifier.setPckRevocation(keccak256(abi.encodePacked(GOLDEN_PCK_QX, GOLDEN_PCK_QY)), true, expiry);
+    }
+
+    function _expectedTdxMrEnclave() internal pure override returns (bytes32) {
+        return GOLDEN_MR_ENCLAVE;
+    }
+
+    function _expectedTdxMrSigner() internal pure override returns (bytes32) {
+        return GOLDEN_MR_SIGNER;
     }
 
     function test_native_rejects_1bit_mutation_in_quote_signature_qe_report_and_body_fields() public view {
