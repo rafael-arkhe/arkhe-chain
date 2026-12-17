@@ -19,21 +19,16 @@ seguindo ``arkhe_rsi_v3_3.py`` e os limites canônicos de ``agi_params.py``:
 from __future__ import annotations
 
 import math
-import os
-import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, NamedTuple
 
-_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-if _SCRIPT_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPT_DIR)
+import jax
+import jax.numpy as jnp
+from jax import jit
 
-import agi_params  # noqa: E402
-import jax  # noqa: E402
-import jax.numpy as jnp  # noqa: E402
-from jax import jit  # noqa: E402
+from arkhe_rsi_jax import agi_params
 
 DEFAULT_CLIP_NORM: float = 5.0
 DEFAULT_WEIGHT_DECAY: float = 1e-2

@@ -14,9 +14,11 @@ import {ISafetyPlane} from "../src/ISafetyPlane.sol";
 import {LeanIMTPlus} from "../src/LeanIMTPlus.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
+import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
+import {MockDcapQuoteVerifier} from "./mocks/MockDcapQuoteVerifier.sol";
 import {SafetyPlaneStub, SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
 contract RevertingAegisPolicyRegistry {
@@ -57,7 +59,18 @@ contract ApprovingProofSchemeStub is IProofSchemeVerifier {
         external
         pure
         override
-        returns (bool valid, bytes32 reasonCode)
+        returns (bool, bytes32)
+    {
+        return (true, ReasonCodes.APPROVED);
+    }
+}
+
+contract AlwaysValidProofVerifier is IProofSchemeVerifier {
+    function verifyProofEnvelope(bytes32, bytes calldata, bytes32[] calldata)
+        external
+        pure
+        override
+        returns (bool, bytes32)
     {
         return (true, ReasonCodes.APPROVED);
     }
@@ -740,83 +753,204 @@ contract ActionGateTest is Test {
         assertTrue(res.receiptHash != bytes32(0));
     }
 
-    /// 9. Falsificador de desvio DCAP: ActionGate.executeRequestV2(CAP_PROOF_ENVELOPE) deve
-    ///    falhar fechado quando a atestacao TEE nao possui citacao DCAP verificada (sem consumir nonce nem chamar chat).
+    function _makeV2CoAttestation(
+        WavsSgxTeeVerifier tee,
+        uint256 attestorPk,
+        bytes32 mrEnclave,
+        bytes32 mrSigner,
+        bytes32 proofSchemeId,
+        bytes32 actionDigest,
+        bytes32 proofDigest,
+        uint64 issuedAt,
+        bytes32 tcbStatusHash,
+        bytes memory rawDcapQuote
+    ) internal view returns (bytes memory) {
+        bytes32 reportDataDigest = tee.computeReportDataDigest(proofSchemeId, actionDigest, proofDigest);
+        bytes32 digest = keccak256(
+            abi.encode(
+                tee.TEE_CO_ATTESTATION_DOMAIN(),
+                block.chainid,
+                address(tee),
+                tee.measurementKey(mrEnclave, mrSigner),
+                reportDataDigest,
+                issuedAt,
+                tcbStatusHash
+            )
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(attestorPk, digest);
+        return abi.encode(
+            mrEnclave, mrSigner, reportDataDigest, issuedAt, tcbStatusHash, abi.encodePacked(r, s, v), rawDcapQuote
+        );
+    }
+
+    /// 9. Costura fail-closed: ActionGate.executeRequestV2 (CAP_PROOF_ENVELOPE) rejeita
+    ///    citação DCAP ausente, verificador address(0), envelope legado 4-tupla, TCB revogado e revert DCAP.
     function test_action_gate_high_value_rejects_unverified_dcap_quote() public {
         vm.warp(1_800_000_000);
 
         uint256 attestorPk = 0x7EE1;
         address attestor = vm.addr(attestorPk);
-        bytes32 enclaveMeasurement = keccak256("agievm-enclave-measurement-v1");
-        bytes32 hvModelId = keccak256("chatevm-high-value-dcap-v1");
+        bytes32 mrEnclave = keccak256("agievm-seam-mrenclave");
+        bytes32 mrSigner = keccak256("agievm-seam-mrsigner");
+        bytes32 tcbUpToDate = keccak256("UpToDate");
+        bytes32 tcbRevoked = keccak256("Revoked");
+        bytes memory sampleQuote = hex"0300020000000000aabbccdd";
 
-        ApprovingProofSchemeStub proofRouterStub = new ApprovingProofSchemeStub();
-        WavsSgxTeeVerifier dcapTeeVerifier = new WavsSgxTeeVerifier(address(this), 3600);
-        dcapTeeVerifier.setPinnedMeasurement(enclaveMeasurement, true);
-        dcapTeeVerifier.setAuthorizedAttestor(attestor, true);
-
-        registry.setModel(hvModelId, address(mockModel));
-        registry.setProofSchemePolicy(
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
-            ModelRegistry.ProofSchemeStatus.ACTIVE,
-            uint64(block.timestamp + 30 days),
-            true
+        AlwaysValidProofVerifier proofVerifier = new AlwaysValidProofVerifier();
+        ProofSchemeRouter router = new ProofSchemeRouter(address(this));
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(proofVerifier));
+        router.setSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 0, true
         );
-        registry.bindModelProofScheme(hvModelId, ReasonCodes.PROOF_SCHEME_BN254_GROTH16);
 
-        gate.setProofSchemeRouter(proofRouterStub);
-        gate.setTeeAttestationVerifier(dcapTeeVerifier);
+        registry.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true
+        );
+        registry.setModel(MODEL_ID_ALT, address(mockModel));
+        registry.bindModelProofScheme(MODEL_ID_ALT, ReasonCodes.PROOF_SCHEME_BN254_GROTH16);
+
+        WavsSgxTeeVerifier tee = new WavsSgxTeeVerifier(address(this), 3600);
+        assertTrue(tee.requireDcapQuote(), "requireDcapQuote deve iniciar true por padrao");
+        vm.expectRevert(WavsSgxTeeVerifier.ZeroAddress.selector);
+        tee.setDcapQuoteVerifier(address(0), true);
+
+        tee.setPinnedMeasurement(mrEnclave, mrSigner, true);
+        tee.setPinnedMeasurement(mrEnclave, true);
+        tee.setAuthorizedAttestor(attestor, true);
+
+        gate.setProofSchemeRouter(router);
+        gate.setTeeAttestationVerifier(tee);
 
         bytes memory pubkey = abi.encodePacked(signer);
         bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
-        ActionGate.DualFactorProof memory emptyDualFactor;
-        ActionGate.ActionRequestV2 memory req = ActionGate.ActionRequestV2({
-            proposalHash: PROPOSAL_HASH,
-            modelId: hvModelId,
-            nonce: 1,
-            prompt: PROMPT,
-            signature: "",
-            pubkey: pubkey,
-            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
-            capabilityFlags: gate.CAP_PROOF_ENVELOPE(),
-            skillId: bytes32(0),
-            skillHash: bytes32(0),
-            actionType: ActionGate.ActionType.CHAT,
-            dappName: "",
-            proofSchemeId: ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
-            proofEnvelope: "",
-            proofPublicInputs: new bytes32[](0),
-            teeAttestation: "",
-            dualFactor: emptyDualFactor
-        });
-        bytes32 messageHash = gate.computeRequestV2MessageHash(req);
-        (uint8 sv, bytes32 sr, bytes32 ss) = vm.sign(SIGNER_PK, messageHash);
-        req.signature = abi.encodePacked(sr, ss, sv);
-
-        bytes memory proofEnvelope = abi.encode(keccak256("valid-proof-envelope"));
+        bytes memory proofEnvelope = abi.encode(bytes32(uint256(1)));
         bytes32[] memory proofInputs = new bytes32[](1);
-        proofInputs[0] = messageHash;
+        proofInputs[0] = bytes32(uint256(1));
+        uint64 nowTs = uint64(block.timestamp);
 
-        // Atestacao legada de 4 campos sem citacao Intel DCAP: deve ser rejeitada em modo fail-closed.
-        uint64 issuedAt = uint64(block.timestamp);
-        bytes32 reportDataDigest = dcapTeeVerifier.computeReportDataDigest(
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, messageHash, keccak256(proofEnvelope)
+        ActionGate.ActionRequestV2 memory v2Req;
+        v2Req.proposalHash = PROPOSAL_HASH;
+        v2Req.modelId = MODEL_ID_ALT;
+        v2Req.nonce = 1;
+        v2Req.prompt = PROMPT;
+        v2Req.pubkey = pubkey;
+        v2Req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+        v2Req.capabilityFlags = gate.CAP_PROOF_ENVELOPE();
+        v2Req.proofSchemeId = ReasonCodes.PROOF_SCHEME_BN254_GROTH16;
+        v2Req.proofEnvelope = proofEnvelope;
+        v2Req.proofPublicInputs = proofInputs;
+        bytes32 v2MsgHash = gate.computeRequestV2MessageHash(v2Req);
+        (uint8 v2v, bytes32 v2r, bytes32 v2s) = vm.sign(SIGNER_PK, v2MsgHash);
+        v2Req.signature = abi.encodePacked(v2r, v2s, v2v);
+        v2Req.teeAttestation = _makeV2CoAttestation(
+            tee,
+            attestorPk,
+            mrEnclave,
+            mrSigner,
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            v2MsgHash,
+            keccak256(proofEnvelope),
+            nowTs,
+            tcbUpToDate,
+            sampleQuote
         );
-        bytes32 attestDigest = dcapTeeVerifier.computeAttestationDigest(enclaveMeasurement, reportDataDigest, issuedAt);
-        (uint8 tv, bytes32 tr, bytes32 ts) = vm.sign(attestorPk, attestDigest);
-        bytes memory legacyTeeAttestation =
-            abi.encode(enclaveMeasurement, reportDataDigest, issuedAt, abi.encodePacked(tr, ts, tv));
 
-        req.proofEnvelope = proofEnvelope;
-        req.proofPublicInputs = proofInputs;
-        req.teeAttestation = legacyTeeAttestation;
+        // 0 chamadas nos 6 casos rejeitados + exatamente 1 chamada no caso válido final.
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
 
-        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
-        ActionGate.GateResult memory res = gate.executeRequestV2(req);
-
-        assertFalse(res.approved);
-        assertEq(res.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+        // 1. Verificador DCAP = address(0) (padrão pós-deploy) falha fechado.
+        ActionGate.GateResult memory resZero = gate.executeRequestV2(v2Req);
+        assertFalse(resZero.approved);
+        assertEq(resZero.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         assertEq(gate.lastNonce(signerKey), 0);
+
+        // 2. Configura MockDcapQuoteVerifier e testa envelope legado 4-tupla ECDSA-only.
+        MockDcapQuoteVerifier mockDcap = new MockDcapQuoteVerifier(true, tcbUpToDate);
+        tee.setDcapQuoteVerifier(address(mockDcap), true);
+
+        {
+            bytes32 rdLegacy = tee.computeReportDataDigest(
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, v2MsgHash, keccak256(proofEnvelope)
+            );
+            bytes32 legacyDigest = tee.computeAttestationDigest(mrEnclave, rdLegacy, nowTs);
+            (uint8 lv, bytes32 lr, bytes32 ls) = vm.sign(attestorPk, legacyDigest);
+            v2Req.teeAttestation = abi.encode(mrEnclave, rdLegacy, nowTs, abi.encodePacked(lr, ls, lv));
+
+            ActionGate.GateResult memory resLegacy = gate.executeRequestV2(v2Req);
+            assertFalse(resLegacy.approved);
+            assertEq(resLegacy.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+            assertEq(gate.lastNonce(signerKey), 0);
+        }
+
+        // 3. V2 com rawDcapQuote vazio falha fechado.
+        v2Req.teeAttestation = _makeV2CoAttestation(
+            tee,
+            attestorPk,
+            mrEnclave,
+            mrSigner,
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            v2MsgHash,
+            keccak256(proofEnvelope),
+            nowTs,
+            tcbUpToDate,
+            ""
+        );
+        ActionGate.GateResult memory resEmpty = gate.executeRequestV2(v2Req);
+        assertFalse(resEmpty.approved);
+        assertEq(resEmpty.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 4. V2 com tcbStatusHash revogado falha fechado.
+        v2Req.teeAttestation = _makeV2CoAttestation(
+            tee,
+            attestorPk,
+            mrEnclave,
+            mrSigner,
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            v2MsgHash,
+            keccak256(proofEnvelope),
+            nowTs,
+            tcbRevoked,
+            sampleQuote
+        );
+        ActionGate.GateResult memory resRevokedTcb = gate.executeRequestV2(v2Req);
+        assertFalse(resRevokedTcb.approved);
+        assertEq(resRevokedTcb.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 5. V2 com IDcapQuoteVerifier revertendo falha fechado.
+        v2Req.teeAttestation = _makeV2CoAttestation(
+            tee,
+            attestorPk,
+            mrEnclave,
+            mrSigner,
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            v2MsgHash,
+            keccak256(proofEnvelope),
+            nowTs,
+            tcbUpToDate,
+            sampleQuote
+        );
+        mockDcap.setResult(true, tcbUpToDate, true);
+        ActionGate.GateResult memory resRevert = gate.executeRequestV2(v2Req);
+        assertFalse(resRevert.approved);
+        assertEq(resRevert.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 6. V2 quando IDcapQuoteVerifier retorna inválido falha fechado.
+        mockDcap.setResult(false, bytes32(0), false);
+        ActionGate.GateResult memory resV2Invalid = gate.executeRequestV2(v2Req);
+        assertFalse(resV2Invalid.approved);
+        assertEq(resV2Invalid.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 7. Com DCAP válido e TCB permitido, executeRequestV2 aprova, consome nonce e invoca chat().
+        mockDcap.setResult(true, tcbUpToDate, false);
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 1);
+        ActionGate.GateResult memory resOk = gate.executeRequestV2(v2Req);
+        assertTrue(resOk.approved);
+        assertEq(resOk.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(signerKey), 1);
     }
 
     function _buildSignedBasicRequestV2(bytes32 proposalHash, bytes32 modelId, uint256 nonce, bytes memory prompt)

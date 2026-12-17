@@ -674,10 +674,10 @@ class AgenticCognitiveCycle:
         self.meta._proposal_seq = int(state["proposal_seq"])
 
     def _capture_self_model(self) -> dict[str, Any]:
-        return {"workspace": copy.deepcopy(self.self_model.workspace)}
+        return self.self_model.capture_state()
 
     def _restore_self_model(self, state: dict[str, Any]) -> None:
-        self.self_model.workspace = copy.deepcopy(state["workspace"])
+        self.self_model.restore_state(state)
 
     def _capture_cycle_state(self) -> dict[str, Any]:
         return {
@@ -1495,17 +1495,39 @@ class AgenticCognitiveCycle:
             self._previous_action = action
 
             salience_base = 0.5 * affect["arousal"] + 0.5 * prediction_error + energy
+            base_noise = max(0.04, min(0.45, 0.06 + 0.15 * float(prediction_error)))
             broadcast = self.self_model.broadcast(
                 [
                     {
                         "kind": "anchor",
                         "value": anchor,
                         "salience": 0.4 + (0.6 if anchor == "CRITICAL_STRESS" else 0.0),
+                        "noise_level": base_noise,
                     },
-                    {"kind": "goal", "value": drive["goal"], "salience": drive["urgency"]},
-                    {"kind": "action", "value": action, "salience": salience_base},
-                    {"kind": "surprise", "value": prediction_error, "salience": prediction_error},
-                    {"kind": "social", "value": social_act, "salience": 0.3 if social_act else 0.0},
+                    {
+                        "kind": "goal",
+                        "value": drive["goal"],
+                        "salience": drive["urgency"],
+                        "noise_level": base_noise * 0.9,
+                    },
+                    {
+                        "kind": "action",
+                        "value": action,
+                        "salience": salience_base,
+                        "noise_level": base_noise * 1.05,
+                    },
+                    {
+                        "kind": "surprise",
+                        "value": prediction_error,
+                        "salience": prediction_error,
+                        "noise_level": base_noise * 1.15,
+                    },
+                    {
+                        "kind": "social",
+                        "value": social_act,
+                        "salience": 0.3 if social_act else 0.0,
+                        "noise_level": base_noise * 0.95,
+                    },
                 ]
             )
             meu, purge, probs = self.causal.evaluate_decisions(
