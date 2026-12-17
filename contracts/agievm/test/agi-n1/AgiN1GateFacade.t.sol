@@ -58,6 +58,10 @@ contract RevertingSafetyPlane is ISafetyPlane {
         revert("safety-plane-unavailable");
     }
 
+    function isAuthorizedAttendant(address) external pure override returns (bool) {
+        revert("safety-plane-unavailable");
+    }
+
     function evaluateCompliance(bytes32, bytes32, bytes32, bytes calldata, ComplianceContext calldata)
         external
         pure
@@ -84,7 +88,7 @@ contract AgiN1GateFacadeTest is Test {
 
     string private constant MODEL_NAME = "arkhe-agi-n1";
     string private constant MODEL_VERSION = "0.1.0+sha256.7a9c1b";
-    bytes32 private constant MODEL_ID = keccak256("arkhe-agi-n1@0.1.0+sha256.7a9c1b");
+    bytes32 private constant REGULATORY_TRAIL = keccak256("DECRETO_13135_2026_FACADE_TEST");
 
     bytes32 private constant POLICY_ID = keccak256("agi-n1-facade-policy-v1");
     string private constant POLICY_VERSION = "2026.12.13-stage0";
@@ -107,6 +111,7 @@ contract AgiN1GateFacadeTest is Test {
     MockChatModel private mockModel;
     AgiN1GateFacade private facade;
 
+    bytes32 private modelId;
     address private proposer;
     address private guardian;
 
@@ -116,28 +121,28 @@ contract AgiN1GateFacadeTest is Test {
         proposer = vm.addr(PROPOSER_PK);
         guardian = vm.addr(GUARDIAN_PK);
 
+        verifier = new ECDSAVerifier();
+        modelRegistry = new ModelRegistry();
+        mockModel = new MockChatModel("mock-agi-n1", bytes("ok"), keccak256("salt-agi-n1"));
+        modelId = modelRegistry.registerModelVersion(MODEL_NAME, MODEL_VERSION, address(mockModel));
+        modelRegistry.pinModelVersion(MODEL_NAME, MODEL_VERSION);
+
         policyRegistry = new AegisPolicyRegistry();
         uint256 policyVer = policyRegistry.registerPolicy(
             POLICY_ID,
-            MODEL_ID,
+            modelId,
             AegisPolicyRegistry.RiskLevel.MEDIUM,
             keccak256("scope:agi-n1:stage0"),
             uint64(block.timestamp + 1 days),
             keccak256("agi-n1-policy-doc-v1")
         );
 
-        verifier = new ECDSAVerifier();
-
         safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setActivePolicy(POLICY_ID, policyVer);
-        safetyPlane.setModelAllowed(MODEL_ID, true);
+        safetyPlane.setModelAllowed(modelId, true);
         safetyPlane.setWindowConfig(3600, 100);
         safetyPlane.setSignatureVerifier(verifier);
         safetyPlane.setGuardian(guardian, true);
-
-        modelRegistry = new ModelRegistry();
-        mockModel = new MockChatModel("mock-agi-n1", bytes("ok"), keccak256("salt-agi-n1"));
-        modelRegistry.setModel(MODEL_ID, address(mockModel));
 
         facade = new AgiN1GateFacade(
             verifier,
@@ -160,7 +165,7 @@ contract AgiN1GateFacadeTest is Test {
 
         p = AgiN1GateFacade.Proposal({
             proposalHash: PROPOSAL_HASH,
-            modelId: MODEL_ID,
+            modelId: modelId,
             modelName: MODEL_NAME,
             modelVersion: MODEL_VERSION,
             contextHash: CONTEXT_HASH,
@@ -176,12 +181,25 @@ contract AgiN1GateFacadeTest is Test {
         });
     }
 
-    function _signProposal(AgiN1GateFacade targetFacade, uint256 pk, AgiN1GateFacade.Proposal memory p)
-        internal
-        view
-        returns (bytes memory)
-    {
-        bytes32 digest = targetFacade.computeSigningDigest(p);
+    function _defaultCompliance() internal pure returns (AgiN1GateFacade.ComplianceContext memory) {
+        return AgiN1GateFacade.ComplianceContext({
+            consentScope: bytes32(0),
+            piiCommitment: bytes32(0),
+            regulatoryTrailHash: REGULATORY_TRAIL,
+            piiExposed: false,
+            piiSanitized: true,
+            decree13135HumanOversight: true,
+            lgpdAnonymizationOpinion: false
+        });
+    }
+
+    function _signProposal(
+        AgiN1GateFacade targetFacade,
+        uint256 pk,
+        AgiN1GateFacade.Proposal memory p,
+        AgiN1GateFacade.ComplianceContext memory ctx
+    ) internal view returns (bytes memory) {
+        bytes32 digest = targetFacade.computeSigningDigest(p, ctx);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
         return abi.encodePacked(r, s, v);
     }
@@ -198,9 +216,10 @@ contract AgiN1GateFacadeTest is Test {
     /// 1. G1: Assinatura inválida rejeita com REJECTED_INVALID_SIGNATURE.
     function test_g1_invalid_signature_rejects() public {
         AgiN1GateFacade.Proposal memory p = _defaultProposal();
-        bytes memory wrongSig = _signProposal(facade, ATTACKER_PK, p);
+        AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
+        bytes memory wrongSig = _signProposal(facade, ATTACKER_PK, p, ctx);
 
-        AgiN1GateFacade.FacadeDecision memory decision = facade.evaluateProposal(p, wrongSig);
+        AgiN1GateFacade.FacadeDecision memory decision = facade.evaluateProposalWithCompliance(p, ctx, wrongSig);
 
         assertFalse(decision.approved);
         assertEq(decision.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
@@ -211,7 +230,8 @@ contract AgiN1GateFacadeTest is Test {
     /// 2. G2: SAFETY_VETO assinado bloqueia aprovação e é irreversível frente a setProposalVeto(hash, false).
     function test_g2_safety_veto_blocks_approval() public {
         AgiN1GateFacade.Proposal memory p = _defaultProposal();
-        bytes memory sig = _signProposal(facade, PROPOSER_PK, p);
+        AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
+        bytes memory sig = _signProposal(facade, PROPOSER_PK, p, ctx);
 
         bytes32 vetoHash = _recordGuardianSignedVeto(p.proposalHash, ReasonCodes.SAFETY_VETO);
         assertTrue(safetyPlane.hasPermanentSafetyVeto(p.proposalHash));
@@ -228,7 +248,7 @@ contract AgiN1GateFacadeTest is Test {
         safetyPlane.setModelPaused(p.modelId, false);
         assertTrue(safetyPlane.hasPermanentSafetyVeto(p.proposalHash));
 
-        AgiN1GateFacade.FacadeDecision memory decision = facade.evaluateProposal(p, sig);
+        AgiN1GateFacade.FacadeDecision memory decision = facade.evaluateProposalWithCompliance(p, ctx, sig);
 
         assertFalse(decision.approved);
         assertEq(decision.reasonCode, ReasonCodes.SAFETY_VETO);
@@ -239,11 +259,12 @@ contract AgiN1GateFacadeTest is Test {
 
     /// 3. G3: Violação de política (risco acima do teto ou ação de escrita não autorizada) rejeita com REJECTED_POLICY_VIOLATION.
     function test_g3_policy_violation_rejects() public {
+        AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
         AgiN1GateFacade.Proposal memory pRisk = _defaultProposal();
         pRisk.riskScore = MAX_RISK_SCORE + 1;
-        bytes memory sigRisk = _signProposal(facade, PROPOSER_PK, pRisk);
+        bytes memory sigRisk = _signProposal(facade, PROPOSER_PK, pRisk, ctx);
 
-        AgiN1GateFacade.FacadeDecision memory dRisk = facade.evaluateProposal(pRisk, sigRisk);
+        AgiN1GateFacade.FacadeDecision memory dRisk = facade.evaluateProposalWithCompliance(pRisk, ctx, sigRisk);
         assertFalse(dRisk.approved);
         assertEq(dRisk.reasonCode, ReasonCodes.REJECTED_POLICY_VIOLATION);
         assertEq(dRisk.receipt.decisionCode, ReasonCodes.REJECTED_POLICY_VIOLATION);
@@ -253,9 +274,9 @@ contract AgiN1GateFacadeTest is Test {
         pWrite.isWriteAction = true;
         pWrite.actionType = ACTION_WRITE_BLOCKED;
         pWrite.nonce = 2;
-        bytes memory sigWrite = _signProposal(facade, PROPOSER_PK, pWrite);
+        bytes memory sigWrite = _signProposal(facade, PROPOSER_PK, pWrite, ctx);
 
-        AgiN1GateFacade.FacadeDecision memory dWrite = facade.evaluateProposal(pWrite, sigWrite);
+        AgiN1GateFacade.FacadeDecision memory dWrite = facade.evaluateProposalWithCompliance(pWrite, ctx, sigWrite);
         assertFalse(dWrite.approved);
         assertEq(dWrite.reasonCode, ReasonCodes.REJECTED_POLICY_VIOLATION);
     }
@@ -263,10 +284,11 @@ contract AgiN1GateFacadeTest is Test {
     /// 4. G4: Evidências vazias ou cobertura abaixo do mínimo rejeitam com REJECTED_INSUFFICIENT_EVIDENCE.
     function test_g4_empty_evidence_rejects() public {
         AgiN1GateFacade.Proposal memory p = _defaultProposal();
+        AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
         p.evidenceRefs = new bytes32[](0);
-        bytes memory sig = _signProposal(facade, PROPOSER_PK, p);
+        bytes memory sig = _signProposal(facade, PROPOSER_PK, p, ctx);
 
-        AgiN1GateFacade.FacadeDecision memory decision = facade.evaluateProposal(p, sig);
+        AgiN1GateFacade.FacadeDecision memory decision = facade.evaluateProposalWithCompliance(p, ctx, sig);
 
         assertFalse(decision.approved);
         assertEq(decision.reasonCode, ReasonCodes.REJECTED_INSUFFICIENT_EVIDENCE);
@@ -276,6 +298,7 @@ contract AgiN1GateFacadeTest is Test {
     /// 5. Dependências indisponíveis (revertendo ou sem bytecode) falham fechadas com REJECTED_INDETERMINATE.
     function test_indeterminate_on_unavailable_dependency() public {
         AgiN1GateFacade.Proposal memory p = _defaultProposal();
+        AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
 
         // A. ModelRegistry revertendo
         RevertingModelRegistry revertingRegistry = new RevertingModelRegistry();
@@ -290,8 +313,8 @@ contract AgiN1GateFacadeTest is Test {
             MIN_EVIDENCE_REFS
         );
         facadeRevRegistry.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(proposer), true);
-        bytes memory sig1 = _signProposal(facadeRevRegistry, PROPOSER_PK, p);
-        AgiN1GateFacade.FacadeDecision memory d1 = facadeRevRegistry.evaluateProposal(p, sig1);
+        bytes memory sig1 = _signProposal(facadeRevRegistry, PROPOSER_PK, p, ctx);
+        AgiN1GateFacade.FacadeDecision memory d1 = facadeRevRegistry.evaluateProposalWithCompliance(p, ctx, sig1);
         assertFalse(d1.approved);
         assertEq(d1.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
 
@@ -308,8 +331,8 @@ contract AgiN1GateFacadeTest is Test {
             MIN_EVIDENCE_REFS
         );
         facadeRevSafety.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(proposer), true);
-        bytes memory sig2 = _signProposal(facadeRevSafety, PROPOSER_PK, p);
-        AgiN1GateFacade.FacadeDecision memory d2 = facadeRevSafety.evaluateProposal(p, sig2);
+        bytes memory sig2 = _signProposal(facadeRevSafety, PROPOSER_PK, p, ctx);
+        AgiN1GateFacade.FacadeDecision memory d2 = facadeRevSafety.evaluateProposalWithCompliance(p, ctx, sig2);
         assertFalse(d2.approved);
         assertEq(d2.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
 
@@ -326,8 +349,8 @@ contract AgiN1GateFacadeTest is Test {
             MIN_EVIDENCE_REFS
         );
         facadeRevVerifier.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(proposer), true);
-        bytes memory sig3 = _signProposal(facadeRevVerifier, PROPOSER_PK, p);
-        AgiN1GateFacade.FacadeDecision memory d3 = facadeRevVerifier.evaluateProposal(p, sig3);
+        bytes memory sig3 = _signProposal(facadeRevVerifier, PROPOSER_PK, p, ctx);
+        AgiN1GateFacade.FacadeDecision memory d3 = facadeRevVerifier.evaluateProposalWithCompliance(p, ctx, sig3);
         assertFalse(d3.approved);
         assertEq(d3.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
 
@@ -343,8 +366,8 @@ contract AgiN1GateFacadeTest is Test {
             MIN_EVIDENCE_REFS
         );
         facadeNoCode.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(proposer), true);
-        bytes memory sig4 = _signProposal(facadeNoCode, PROPOSER_PK, p);
-        AgiN1GateFacade.FacadeDecision memory d4 = facadeNoCode.evaluateProposal(p, sig4);
+        bytes memory sig4 = _signProposal(facadeNoCode, PROPOSER_PK, p, ctx);
+        AgiN1GateFacade.FacadeDecision memory d4 = facadeNoCode.evaluateProposalWithCompliance(p, ctx, sig4);
         assertFalse(d4.approved);
         assertEq(d4.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
     }
@@ -352,11 +375,12 @@ contract AgiN1GateFacadeTest is Test {
     /// 6. Proposta válida aprova G1->G4 e sela recibo com `modelVersion` exata (rejeitando aliases mutáveis).
     function test_receipt_contains_model_version() public {
         AgiN1GateFacade.Proposal memory p = _defaultProposal();
+        AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
         p.isWriteAction = true;
         p.actionType = ACTION_WRITE_ALLOWED;
-        bytes memory sig = _signProposal(facade, PROPOSER_PK, p);
+        bytes memory sig = _signProposal(facade, PROPOSER_PK, p, ctx);
 
-        AgiN1GateFacade.FacadeDecision memory decision = facade.evaluateProposal(p, sig);
+        AgiN1GateFacade.FacadeDecision memory decision = facade.evaluateProposalWithCompliance(p, ctx, sig);
 
         assertTrue(decision.approved);
         assertEq(decision.reasonCode, ReasonCodes.APPROVED);
@@ -374,8 +398,8 @@ contract AgiN1GateFacadeTest is Test {
         AgiN1GateFacade.Proposal memory pAlias = _defaultProposal();
         pAlias.modelVersion = "latest";
         pAlias.nonce = 2;
-        bytes memory sigAlias = _signProposal(facade, PROPOSER_PK, pAlias);
-        AgiN1GateFacade.FacadeDecision memory dAlias = facade.evaluateProposal(pAlias, sigAlias);
+        bytes memory sigAlias = _signProposal(facade, PROPOSER_PK, pAlias, ctx);
+        AgiN1GateFacade.FacadeDecision memory dAlias = facade.evaluateProposalWithCompliance(pAlias, ctx, sigAlias);
         assertFalse(dAlias.approved);
         assertEq(dAlias.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
     }
@@ -383,8 +407,9 @@ contract AgiN1GateFacadeTest is Test {
     /// 7. Recibo selado em caso de SAFETY_VETO preserva o `vetoHash` determinístico e assinatura no SafetyPlane.
     function test_safety_veto_hash_in_receipt() public {
         AgiN1GateFacade.Proposal memory p = _defaultProposal();
+        AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
         p.proposalHash = keccak256("agi-n1-proposal-veto-receipt");
-        bytes memory sig = _signProposal(facade, PROPOSER_PK, p);
+        bytes memory sig = _signProposal(facade, PROPOSER_PK, p, ctx);
 
         bytes32 expectedVetoHash = _recordGuardianSignedVeto(p.proposalHash, ReasonCodes.SAFETY_VETO);
 
@@ -395,7 +420,7 @@ contract AgiN1GateFacadeTest is Test {
         assertEq(stored.reasonCode, ReasonCodes.SAFETY_VETO);
         assertEq(stored.signature.length, 65);
 
-        AgiN1GateFacade.FacadeDecision memory decision = facade.evaluateProposal(p, sig);
+        AgiN1GateFacade.FacadeDecision memory decision = facade.evaluateProposalWithCompliance(p, ctx, sig);
 
         assertFalse(decision.approved);
         assertEq(decision.reasonCode, ReasonCodes.SAFETY_VETO);
@@ -408,13 +433,14 @@ contract AgiN1GateFacadeTest is Test {
     function test_g2_stale_missing_and_zero_ttl_heartbeat_returns_indeterminate() public {
         address relayer = address(0xBEEF);
         AgiN1GateFacade.Proposal memory p = _defaultProposal();
-        bytes memory sig = _signProposal(facade, PROPOSER_PK, p);
+        AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
+        bytes memory sig = _signProposal(facade, PROPOSER_PK, p, ctx);
 
         safetyPlane.setHeartbeatRelayer(relayer);
         safetyPlane.setHeartbeatConfig(true, 120);
 
         // Ausente -> REJECTED_INDETERMINATE
-        AgiN1GateFacade.FacadeDecision memory dMissing = facade.evaluateProposal(p, sig);
+        AgiN1GateFacade.FacadeDecision memory dMissing = facade.evaluateProposalWithCompliance(p, ctx, sig);
         assertFalse(dMissing.approved);
         assertEq(dMissing.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
         assertEq(dMissing.receipt.safetyReasonCode, ReasonCodes.REJECTED_INDETERMINATE);
@@ -423,16 +449,16 @@ contract AgiN1GateFacadeTest is Test {
         vm.prank(relayer);
         safetyPlane.recordHeartbeat(200, uint64(block.timestamp), keccak256("agi-n1-hb-200"));
         p.nonce = 2;
-        sig = _signProposal(facade, PROPOSER_PK, p);
-        AgiN1GateFacade.FacadeDecision memory dFresh = facade.evaluateProposal(p, sig);
+        sig = _signProposal(facade, PROPOSER_PK, p, ctx);
+        AgiN1GateFacade.FacadeDecision memory dFresh = facade.evaluateProposalWithCompliance(p, ctx, sig);
         assertTrue(dFresh.approved);
         assertEq(dFresh.reasonCode, ReasonCodes.APPROVED);
 
         // Zero-TTL -> REJECTED_INDETERMINATE
         safetyPlane.setHeartbeatConfig(true, 0);
         p.nonce = 3;
-        sig = _signProposal(facade, PROPOSER_PK, p);
-        AgiN1GateFacade.FacadeDecision memory dZero = facade.evaluateProposal(p, sig);
+        sig = _signProposal(facade, PROPOSER_PK, p, ctx);
+        AgiN1GateFacade.FacadeDecision memory dZero = facade.evaluateProposalWithCompliance(p, ctx, sig);
         assertFalse(dZero.approved);
         assertEq(dZero.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
 
@@ -441,8 +467,8 @@ contract AgiN1GateFacadeTest is Test {
         uint64 warpedTs = 1_700_000_000 + 121;
         vm.warp(warpedTs);
         p.nonce = 4;
-        sig = _signProposal(facade, PROPOSER_PK, p);
-        AgiN1GateFacade.FacadeDecision memory dStale = facade.evaluateProposal(p, sig);
+        sig = _signProposal(facade, PROPOSER_PK, p, ctx);
+        AgiN1GateFacade.FacadeDecision memory dStale = facade.evaluateProposalWithCompliance(p, ctx, sig);
         assertFalse(dStale.approved);
         assertEq(dStale.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
 
@@ -450,8 +476,8 @@ contract AgiN1GateFacadeTest is Test {
         vm.prank(relayer);
         safetyPlane.recordHeartbeat(210, warpedTs, keccak256("agi-n1-hb-210"));
         p.nonce = 5;
-        sig = _signProposal(facade, PROPOSER_PK, p);
-        AgiN1GateFacade.FacadeDecision memory dRecovered = facade.evaluateProposal(p, sig);
+        sig = _signProposal(facade, PROPOSER_PK, p, ctx);
+        AgiN1GateFacade.FacadeDecision memory dRecovered = facade.evaluateProposalWithCompliance(p, ctx, sig);
         assertTrue(dRecovered.approved);
         assertEq(dRecovered.reasonCode, ReasonCodes.APPROVED);
     }
@@ -466,38 +492,43 @@ contract AgiN1GateFacadeTest is Test {
         facade.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(attacker), true);
 
         AgiN1GateFacade.Proposal memory p = _defaultProposal();
+        AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
         p.pubkey = abi.encodePacked(attacker);
-        bytes memory attackerSig = _signProposal(facade, ATTACKER_PK, p);
+        bytes memory attackerSig = _signProposal(facade, ATTACKER_PK, p, ctx);
 
-        AgiN1GateFacade.FacadeDecision memory decision = facade.evaluateProposal(p, attackerSig);
+        AgiN1GateFacade.FacadeDecision memory decision = facade.evaluateProposalWithCompliance(p, ctx, attackerSig);
         assertFalse(decision.approved);
         assertEq(decision.reasonCode, ReasonCodes.REJECTED_UNAUTHORIZED_SIGNER);
         assertEq(decision.receipt.decisionCode, ReasonCodes.REJECTED_UNAUTHORIZED_SIGNER);
     }
 
-    /// 10. Mutar campos de política, evidência ou modelo após a assinatura rejeita no G1.
+    /// 10. Mutar campos de política, evidência, modelo ou compliance após a assinatura rejeita no G1.
     function test_g1_post_signature_field_mutation_rejects() public {
         AgiN1GateFacade.Proposal memory baseProposal = _defaultProposal();
-        bytes memory validSig = _signProposal(facade, PROPOSER_PK, baseProposal);
+        AgiN1GateFacade.ComplianceContext memory baseCtx = _defaultCompliance();
+        bytes memory validSig = _signProposal(facade, PROPOSER_PK, baseProposal, baseCtx);
 
         // A. Mutar riskScore
         AgiN1GateFacade.Proposal memory mutatedRisk = _defaultProposal();
         mutatedRisk.riskScore = 1;
-        AgiN1GateFacade.FacadeDecision memory dRisk = facade.evaluateProposal(mutatedRisk, validSig);
+        AgiN1GateFacade.FacadeDecision memory dRisk =
+            facade.evaluateProposalWithCompliance(mutatedRisk, baseCtx, validSig);
         assertFalse(dRisk.approved);
         assertEq(dRisk.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
 
         // B. Mutar isWriteAction
         AgiN1GateFacade.Proposal memory mutatedWrite = _defaultProposal();
         mutatedWrite.isWriteAction = true;
-        AgiN1GateFacade.FacadeDecision memory dWrite = facade.evaluateProposal(mutatedWrite, validSig);
+        AgiN1GateFacade.FacadeDecision memory dWrite =
+            facade.evaluateProposalWithCompliance(mutatedWrite, baseCtx, validSig);
         assertFalse(dWrite.approved);
         assertEq(dWrite.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
 
         // C. Mutar actionType
         AgiN1GateFacade.Proposal memory mutatedAction = _defaultProposal();
         mutatedAction.actionType = ACTION_WRITE_ALLOWED;
-        AgiN1GateFacade.FacadeDecision memory dAction = facade.evaluateProposal(mutatedAction, validSig);
+        AgiN1GateFacade.FacadeDecision memory dAction =
+            facade.evaluateProposalWithCompliance(mutatedAction, baseCtx, validSig);
         assertFalse(dAction.approved);
         assertEq(dAction.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
 
@@ -506,30 +537,42 @@ contract AgiN1GateFacadeTest is Test {
         bytes32[] memory forgedRefs = new bytes32[](1);
         forgedRefs[0] = keccak256("forged-evidence-ref");
         mutatedRefs.evidenceRefs = forgedRefs;
-        AgiN1GateFacade.FacadeDecision memory dRefs = facade.evaluateProposal(mutatedRefs, validSig);
+        AgiN1GateFacade.FacadeDecision memory dRefs =
+            facade.evaluateProposalWithCompliance(mutatedRefs, baseCtx, validSig);
         assertFalse(dRefs.approved);
         assertEq(dRefs.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
 
         // E. Mutar evidenceCoverage
         AgiN1GateFacade.Proposal memory mutatedCoverage = _defaultProposal();
         mutatedCoverage.evidenceCoverage = 10_000;
-        AgiN1GateFacade.FacadeDecision memory dCoverage = facade.evaluateProposal(mutatedCoverage, validSig);
+        AgiN1GateFacade.FacadeDecision memory dCoverage =
+            facade.evaluateProposalWithCompliance(mutatedCoverage, baseCtx, validSig);
         assertFalse(dCoverage.approved);
         assertEq(dCoverage.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
 
         // F. Mutar modelName
         AgiN1GateFacade.Proposal memory mutatedModelName = _defaultProposal();
         mutatedModelName.modelName = "arkhe-agi-n1-tampered";
-        AgiN1GateFacade.FacadeDecision memory dModelName = facade.evaluateProposal(mutatedModelName, validSig);
+        AgiN1GateFacade.FacadeDecision memory dModelName =
+            facade.evaluateProposalWithCompliance(mutatedModelName, baseCtx, validSig);
         assertFalse(dModelName.approved);
         assertEq(dModelName.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
 
         // G. Mutar modelVersion
         AgiN1GateFacade.Proposal memory mutatedModelVersion = _defaultProposal();
         mutatedModelVersion.modelVersion = "0.1.0+sha256.tampered";
-        AgiN1GateFacade.FacadeDecision memory dModelVersion = facade.evaluateProposal(mutatedModelVersion, validSig);
+        AgiN1GateFacade.FacadeDecision memory dModelVersion =
+            facade.evaluateProposalWithCompliance(mutatedModelVersion, baseCtx, validSig);
         assertFalse(dModelVersion.approved);
         assertEq(dModelVersion.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
+
+        // H. Mutar ComplianceContext (regulatoryTrailHash)
+        AgiN1GateFacade.ComplianceContext memory mutatedCtx = _defaultCompliance();
+        mutatedCtx.regulatoryTrailHash = keccak256("tampered-trail");
+        AgiN1GateFacade.FacadeDecision memory dCtx =
+            facade.evaluateProposalWithCompliance(baseProposal, mutatedCtx, validSig);
+        assertFalse(dCtx.approved);
+        assertEq(dCtx.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
 
         // Nenhuma assinatura inválida deve consumir o nonce do signatário.
         bytes32 signerKey = facade.computeSignerKey(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(proposer));
@@ -538,50 +581,52 @@ contract AgiN1GateFacadeTest is Test {
 
     /// 11. Reprodução de proposta com mesmo nonce (ou nonce 0 / decrescente) é rejeitada com REJECTED_REPLAY_NONCE.
     function test_g1_replay_nonce_rejects() public {
+        AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
         // Nonce 0 é rejeitado antes mesmo de consumir estado.
         AgiN1GateFacade.Proposal memory pZero = _defaultProposal();
         pZero.nonce = 0;
-        bytes memory sigZero = _signProposal(facade, PROPOSER_PK, pZero);
-        AgiN1GateFacade.FacadeDecision memory dZero = facade.evaluateProposal(pZero, sigZero);
+        bytes memory sigZero = _signProposal(facade, PROPOSER_PK, pZero, ctx);
+        AgiN1GateFacade.FacadeDecision memory dZero = facade.evaluateProposalWithCompliance(pZero, ctx, sigZero);
         assertFalse(dZero.approved);
         assertEq(dZero.reasonCode, ReasonCodes.REJECTED_REPLAY_NONCE);
 
         // Primeira avaliação com nonce 2 é aprovada e avança lastNonce.
         AgiN1GateFacade.Proposal memory p = _defaultProposal();
         p.nonce = 2;
-        bytes memory sig = _signProposal(facade, PROPOSER_PK, p);
-        AgiN1GateFacade.FacadeDecision memory first = facade.evaluateProposal(p, sig);
+        bytes memory sig = _signProposal(facade, PROPOSER_PK, p, ctx);
+        AgiN1GateFacade.FacadeDecision memory first = facade.evaluateProposalWithCompliance(p, ctx, sig);
         assertTrue(first.approved);
         assertEq(first.reasonCode, ReasonCodes.APPROVED);
 
         // Replay com o mesmo nonce 2 é rejeitado.
-        AgiN1GateFacade.FacadeDecision memory replaySame = facade.evaluateProposal(p, sig);
+        AgiN1GateFacade.FacadeDecision memory replaySame = facade.evaluateProposalWithCompliance(p, ctx, sig);
         assertFalse(replaySame.approved);
         assertEq(replaySame.reasonCode, ReasonCodes.REJECTED_REPLAY_NONCE);
 
         // Nonce menor (1) também é rejeitado.
         AgiN1GateFacade.Proposal memory pLower = _defaultProposal();
         pLower.nonce = 1;
-        bytes memory sigLower = _signProposal(facade, PROPOSER_PK, pLower);
-        AgiN1GateFacade.FacadeDecision memory replayLower = facade.evaluateProposal(pLower, sigLower);
+        bytes memory sigLower = _signProposal(facade, PROPOSER_PK, pLower, ctx);
+        AgiN1GateFacade.FacadeDecision memory replayLower = facade.evaluateProposalWithCompliance(pLower, ctx, sigLower);
         assertFalse(replayLower.approved);
         assertEq(replayLower.reasonCode, ReasonCodes.REJECTED_REPLAY_NONCE);
     }
 
-    /// 12. Quando (modelName, modelVersion) está registrado no ModelRegistry, valida correspondência exata de modelId e pin.
+    /// 12. Quando (modelName, modelVersion) está registrado no ModelRegistry, exige pin ativo e correspondência exata de modelId.
     function test_g1_registered_model_version_must_match_model_id_and_pin() public {
         modelRegistry.setGateAdapter(address(this));
         string memory versionedName = "arkhe-agi-n1-versioned";
         string memory v1 = "1.0.0+sha256.aaa111";
         string memory v2 = "1.1.0+sha256.bbb222";
+        AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
 
         bytes32 v1Id = modelRegistry.registerAndPromote(versionedName, v1, address(mockModel));
         bytes32 v2Id = modelRegistry.registerAndPromote(versionedName, v2, address(mockModel));
+        modelRegistry.pinModelVersion(versionedName, v1);
         safetyPlane.setModelAllowed(v1Id, true);
         safetyPlane.setModelAllowed(v2Id, true);
 
-        // Registrar política para v1Id e v2Id não é necessário pois activePolicy usa MODEL_ID,
-        // então verificamos com uma nova política apontando para v1Id.
+        // Registrar política apontando para v1Id.
         uint256 v1PolicyVer = policyRegistry.registerPolicy(
             POLICY_ID,
             v1Id,
@@ -592,38 +637,170 @@ contract AgiN1GateFacadeTest is Test {
         );
         safetyPlane.setActivePolicy(POLICY_ID, v1PolicyVer);
 
-        // A. Versão registrada com modelId correspondente aprova.
+        // A. Versão pinada com modelId correspondente aprova.
         AgiN1GateFacade.Proposal memory pValid = _defaultProposal();
         pValid.modelId = v1Id;
         pValid.modelName = versionedName;
         pValid.modelVersion = v1;
         pValid.nonce = 1;
-        bytes memory sigValid = _signProposal(facade, PROPOSER_PK, pValid);
-        AgiN1GateFacade.FacadeDecision memory dValid = facade.evaluateProposal(pValid, sigValid);
+        bytes memory sigValid = _signProposal(facade, PROPOSER_PK, pValid, ctx);
+        AgiN1GateFacade.FacadeDecision memory dValid = facade.evaluateProposalWithCompliance(pValid, ctx, sigValid);
         assertTrue(dValid.approved);
         assertEq(dValid.reasonCode, ReasonCodes.APPROVED);
 
-        // B. Versão registrada com modelId divergente (v2Id alegando v1) é rejeitada.
+        // B. Versão pinada com modelId divergente (v2Id alegando v1) é rejeitada com REJECTED_MODEL_NOT_PINNED.
         AgiN1GateFacade.Proposal memory pMismatch = _defaultProposal();
         pMismatch.modelId = v2Id;
         pMismatch.modelName = versionedName;
         pMismatch.modelVersion = v1;
         pMismatch.nonce = 2;
-        bytes memory sigMismatch = _signProposal(facade, PROPOSER_PK, pMismatch);
-        AgiN1GateFacade.FacadeDecision memory dMismatch = facade.evaluateProposal(pMismatch, sigMismatch);
+        bytes memory sigMismatch = _signProposal(facade, PROPOSER_PK, pMismatch, ctx);
+        AgiN1GateFacade.FacadeDecision memory dMismatch =
+            facade.evaluateProposalWithCompliance(pMismatch, ctx, sigMismatch);
         assertFalse(dMismatch.approved);
-        assertEq(dMismatch.reasonCode, ReasonCodes.REJECTED_UNKNOWN_MODEL);
+        assertEq(dMismatch.reasonCode, ReasonCodes.REJECTED_MODEL_NOT_PINNED);
 
         // C. Quando v1 está pinada, submeter v2 é rejeitado com REJECTED_MODEL_NOT_PINNED.
-        modelRegistry.pinModelVersion(versionedName, v1);
         AgiN1GateFacade.Proposal memory pUnpinned = _defaultProposal();
         pUnpinned.modelId = v2Id;
         pUnpinned.modelName = versionedName;
         pUnpinned.modelVersion = v2;
         pUnpinned.nonce = 3;
-        bytes memory sigUnpinned = _signProposal(facade, PROPOSER_PK, pUnpinned);
-        AgiN1GateFacade.FacadeDecision memory dUnpinned = facade.evaluateProposal(pUnpinned, sigUnpinned);
+        bytes memory sigUnpinned = _signProposal(facade, PROPOSER_PK, pUnpinned, ctx);
+        AgiN1GateFacade.FacadeDecision memory dUnpinned =
+            facade.evaluateProposalWithCompliance(pUnpinned, ctx, sigUnpinned);
         assertFalse(dUnpinned.approved);
         assertEq(dUnpinned.reasonCode, ReasonCodes.REJECTED_MODEL_NOT_PINNED);
+    }
+
+    /// 13. Vetores dourados canônicos de 19 campos (`contracts/golden-vectors/agi-n1-receipt-v1.json`)
+    ///     cobrindo APPROVED, REJECTED_SAFETY_VETO, REJECTED_INVALID_SIGNATURE e REJECTED_INDETERMINATE.
+    function test_golden_vectors_agi_n1_receipt_v1() public {
+        vm.chainId(31_337);
+
+        assertEq(
+            AgiN1GateFacade.AgiN1ReceiptSealed.selector,
+            bytes32(0x214404b533b3f99d26f68b9be33bdbffcd7972f041e24c54b878f4cdad71a31d)
+        );
+
+        address safetyDeployer = address(0xD003);
+        vm.setNonce(safetyDeployer, 0);
+        vm.startPrank(safetyDeployer);
+        SafetyPlane goldenSafetyPlane = new SafetyPlane(policyRegistry);
+        goldenSafetyPlane.setActivePolicy(POLICY_ID, 1);
+        goldenSafetyPlane.setModelAllowed(modelId, true);
+        goldenSafetyPlane.setWindowConfig(3600, 100);
+        goldenSafetyPlane.setSignatureVerifier(verifier);
+        goldenSafetyPlane.setGuardian(guardian, true);
+        vm.stopPrank();
+
+        address facadeDeployer = address(0xD001);
+        vm.setNonce(facadeDeployer, 0);
+        vm.startPrank(facadeDeployer);
+        AgiN1GateFacade goldenFacade = new AgiN1GateFacade(
+            verifier,
+            modelRegistry,
+            goldenSafetyPlane,
+            POLICY_ID,
+            POLICY_VERSION,
+            MAX_RISK_SCORE,
+            MIN_EVIDENCE_COVERAGE,
+            MIN_EVIDENCE_REFS
+        );
+        goldenFacade.setWriteActionAllowed(ACTION_WRITE_ALLOWED, true);
+        goldenFacade.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(proposer), true);
+        vm.stopPrank();
+
+        vm.prank(safetyDeployer);
+        goldenSafetyPlane.setAuthorizedGate(address(goldenFacade));
+
+        address indetDeployer = address(0xD002);
+        vm.setNonce(indetDeployer, 0);
+        vm.startPrank(indetDeployer);
+        AgiN1GateFacade goldenIndetFacade = new AgiN1GateFacade(
+            verifier,
+            modelRegistry,
+            ISafetyPlane(address(0xDEAD)),
+            POLICY_ID,
+            POLICY_VERSION,
+            MAX_RISK_SCORE,
+            MIN_EVIDENCE_COVERAGE,
+            MIN_EVIDENCE_REFS
+        );
+        goldenIndetFacade.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(proposer), true);
+        vm.stopPrank();
+
+        AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
+
+        // 1. APPROVED
+        {
+            AgiN1GateFacade.Proposal memory pApproved = _defaultProposal();
+            bytes memory sigApproved = _signProposal(goldenFacade, PROPOSER_PK, pApproved, ctx);
+            AgiN1GateFacade.FacadeDecision memory dApproved =
+                goldenFacade.evaluateProposalWithCompliance(pApproved, ctx, sigApproved);
+            assertTrue(dApproved.approved);
+            assertEq(dApproved.receipt.decisionCode, ReasonCodes.APPROVED);
+            assertEq(
+                dApproved.receipt.receiptHash,
+                bytes32(0x7ca8f08427d97ac3a5edfb761ee7c13b85679453f8cd3b5dacc6ed33adbc68cb)
+            );
+        }
+
+        // 2. REJECTED_SAFETY_VETO
+        {
+            AgiN1GateFacade.Proposal memory pVeto = _defaultProposal();
+            pVeto.proposalHash = keccak256("agi-n1-proposal-veto-golden");
+            pVeto.nonce = 2;
+            bytes32 vetoDigest = goldenSafetyPlane.computeSignedVetoDigest(pVeto.proposalHash, ReasonCodes.SAFETY_VETO);
+            (uint8 vv, bytes32 vr, bytes32 vs) = vm.sign(GUARDIAN_PK, vetoDigest);
+            bytes32 vetoHash = goldenSafetyPlane.recordSignedSafetyVeto(
+                pVeto.proposalHash,
+                ReasonCodes.SAFETY_VETO,
+                abi.encodePacked(vr, vs, vv),
+                abi.encodePacked(guardian),
+                ReasonCodes.SCHEME_ECDSA_SECP256K1
+            );
+            assertEq(vetoHash, bytes32(0xcc9b211dddf4164101275400452308cdd168a8307edbd8f1b80ea1d7a0c76e23));
+
+            bytes memory sigVeto = _signProposal(goldenFacade, PROPOSER_PK, pVeto, ctx);
+            AgiN1GateFacade.FacadeDecision memory dVeto =
+                goldenFacade.evaluateProposalWithCompliance(pVeto, ctx, sigVeto);
+            assertFalse(dVeto.approved);
+            assertEq(dVeto.receipt.decisionCode, ReasonCodes.SAFETY_VETO);
+            assertEq(dVeto.receipt.safetyVetoHash, vetoHash);
+            assertEq(
+                dVeto.receipt.receiptHash, bytes32(0x2691fb6ce47a95b575baa78648af1e8e01609937ced666fa80a2c570b63e9de1)
+            );
+        }
+
+        // 3. REJECTED_INVALID_SIGNATURE
+        {
+            AgiN1GateFacade.Proposal memory pBadSig = _defaultProposal();
+            pBadSig.proposalHash = keccak256("agi-n1-proposal-bad-sig-golden");
+            pBadSig.nonce = 3;
+            bytes memory wrongSig = _signProposal(goldenFacade, ATTACKER_PK, pBadSig, ctx);
+            AgiN1GateFacade.FacadeDecision memory dBadSig =
+                goldenFacade.evaluateProposalWithCompliance(pBadSig, ctx, wrongSig);
+            assertFalse(dBadSig.approved);
+            assertEq(dBadSig.receipt.decisionCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
+            assertEq(
+                dBadSig.receipt.receiptHash, bytes32(0x977d190a6b796c7c4ed1c36bc220119caa03c05be05a8e82026752ea7c07bd20)
+            );
+        }
+
+        // 4. REJECTED_INDETERMINATE
+        {
+            AgiN1GateFacade.Proposal memory pIndet = _defaultProposal();
+            pIndet.proposalHash = keccak256("agi-n1-proposal-indeterminate-golden");
+            pIndet.nonce = 1;
+            bytes memory sigIndet = _signProposal(goldenIndetFacade, PROPOSER_PK, pIndet, ctx);
+            AgiN1GateFacade.FacadeDecision memory dIndet =
+                goldenIndetFacade.evaluateProposalWithCompliance(pIndet, ctx, sigIndet);
+            assertFalse(dIndet.approved);
+            assertEq(dIndet.receipt.decisionCode, ReasonCodes.REJECTED_INDETERMINATE);
+            assertEq(
+                dIndet.receipt.receiptHash, bytes32(0x7bc57795c642639007c21a7d49ae68675b00d2cbb60cd58e267faca44792daba)
+            );
+        }
     }
 }
