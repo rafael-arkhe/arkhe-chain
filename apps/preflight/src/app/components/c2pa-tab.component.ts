@@ -332,7 +332,7 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
               <button
                 type="button"
                 [attr.data-testid]="'c2pa-open-drawer-' + card.target"
-                (click)="c2paStore.selectInspectorTarget(card.target)"
+                (click)="c2paStore.openInspector(card.target)"
                 class="w-full py-2 px-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                 [class.bg-cyan-500/20]="card.target === 'A'"
                 [class.hover:bg-cyan-500/30]="card.target === 'A'"

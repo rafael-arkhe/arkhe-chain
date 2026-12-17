@@ -1479,4 +1479,105 @@ describe('App (Arkhe Preflight Studio)', () => {
       expect(exportedCsv).toContain(check.id);
     }
   });
+
+  it('opens C2paManifestDrawerComponent from Cockpit and C2PA tab buttons and closes on Escape', async () => {
+    await TestBed.configureTestingModule({
+      imports: [App],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    document.body.appendChild(fixture.nativeElement);
+    try {
+      fixture.detectChanges();
+      await vi.waitFor(() => {
+        expect(app.isVerifying()).toBe(false);
+      });
+      fixture.detectChanges();
+
+      const el = fixture.nativeElement as HTMLElement;
+      expect(app.c2paStore.drawerOpen()).toBe(false);
+      expect(el.querySelector('[data-testid="c2pa-manifest-drawer"]')).toBeNull();
+
+      // 1) Open drawer from Cockpit Target A button and close via Escape with focus restoration
+      const cockpitBtnA = el.querySelector('[data-testid="cockpit-inspect-c2pa-A"]') as HTMLButtonElement;
+      expect(cockpitBtnA).toBeTruthy();
+      cockpitBtnA.focus();
+      cockpitBtnA.click();
+      fixture.detectChanges();
+
+      expect(app.c2paStore.drawerOpen()).toBe(true);
+      expect(app.c2paStore.activeInspectorTarget()).toBe('A');
+      const drawerA = el.querySelector('[data-testid="c2pa-manifest-drawer"]');
+      expect(drawerA).toBeTruthy();
+      expect(drawerA?.getAttribute('role')).toBe('dialog');
+      expect(drawerA?.getAttribute('aria-modal')).toBe('true');
+      expect(drawerA?.textContent).toContain('Alvo A');
+      const expectedIssuerA = app.c2paStore.c2paAManifestDetail()?.certificate.issuer;
+      if (expectedIssuerA) {
+        expect(el.querySelector('[data-testid="drawer-cert-issuer"]')?.textContent).toContain(expectedIssuerA);
+      }
+
+      document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+      fixture.detectChanges();
+      expect(app.c2paStore.drawerOpen()).toBe(false);
+      expect(el.querySelector('[data-testid="c2pa-manifest-drawer"]')).toBeNull();
+      expect(document.activeElement).toBe(cockpitBtnA);
+
+      // 2) Open drawer from Cockpit Target B button and close via close button
+      const cockpitBtnB = el.querySelector('[data-testid="cockpit-inspect-c2pa-B"]') as HTMLButtonElement;
+      expect(cockpitBtnB).toBeTruthy();
+      cockpitBtnB.focus();
+      cockpitBtnB.click();
+      fixture.detectChanges();
+
+      expect(app.c2paStore.drawerOpen()).toBe(true);
+      expect(app.c2paStore.activeInspectorTarget()).toBe('B');
+      expect(el.querySelector('[data-testid="c2pa-manifest-drawer"]')?.textContent).toContain('Alvo B');
+
+      (el.querySelector('[data-testid="c2pa-drawer-close-btn"]') as HTMLButtonElement).click();
+      fixture.detectChanges();
+      expect(app.c2paStore.drawerOpen()).toBe(false);
+      expect(el.querySelector('[data-testid="c2pa-manifest-drawer"]')).toBeNull();
+      expect(document.activeElement).toBe(cockpitBtnB);
+
+      // 3) Open drawer from C2PA tab Target A & B buttons and close on Escape
+      app.setTab('c2pa');
+      fixture.detectChanges();
+
+      const c2paBtnA = el.querySelector('[data-testid="c2pa-open-drawer-A"]') as HTMLButtonElement;
+      expect(c2paBtnA).toBeTruthy();
+      c2paBtnA.focus();
+      c2paBtnA.click();
+      fixture.detectChanges();
+
+      expect(app.c2paStore.drawerOpen()).toBe(true);
+      expect(app.c2paStore.activeInspectorTarget()).toBe('A');
+      expect(el.querySelector('[data-testid="c2pa-manifest-drawer"]')?.textContent).toContain('Alvo A');
+
+      document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+      fixture.detectChanges();
+      expect(app.c2paStore.drawerOpen()).toBe(false);
+      expect(el.querySelector('[data-testid="c2pa-manifest-drawer"]')).toBeNull();
+      expect(document.activeElement).toBe(c2paBtnA);
+
+      const c2paBtnB = el.querySelector('[data-testid="c2pa-open-drawer-B"]') as HTMLButtonElement;
+      expect(c2paBtnB).toBeTruthy();
+      c2paBtnB.focus();
+      c2paBtnB.click();
+      fixture.detectChanges();
+
+      expect(app.c2paStore.drawerOpen()).toBe(true);
+      expect(app.c2paStore.activeInspectorTarget()).toBe('B');
+      expect(el.querySelector('[data-testid="c2pa-manifest-drawer"]')?.textContent).toContain('Alvo B');
+
+      document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+      fixture.detectChanges();
+      expect(app.c2paStore.drawerOpen()).toBe(false);
+      expect(el.querySelector('[data-testid="c2pa-manifest-drawer"]')).toBeNull();
+      expect(document.activeElement).toBe(c2paBtnB);
+    } finally {
+      fixture.nativeElement.remove();
+    }
+  });
 });

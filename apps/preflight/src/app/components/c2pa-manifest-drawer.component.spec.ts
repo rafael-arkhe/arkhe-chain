@@ -1,7 +1,7 @@
 import {TestBed} from '@angular/core/testing';
 import {providePreflightIcons} from '../icons/preflight-icons';
 import {C2PAManifestDetail} from '../models/arkhe.types';
-import {C2paProvenanceStore} from '../services/c2pa-provenance.store';
+import {C2paInspectionStore} from '../services/c2pa-inspection.store';
 import {C2paManifestDrawerComponent} from './c2pa-manifest-drawer.component';
 
 const MANIFEST_A: C2PAManifestDetail = {
@@ -31,14 +31,14 @@ const MANIFEST_A: C2PAManifestDetail = {
 };
 
 describe('C2paManifestDrawerComponent', () => {
-  let store: C2paProvenanceStore;
+  let store: C2paInspectionStore;
 
   beforeEach(async () => {
     await TestBed.configureTestingModule({
       imports: [C2paManifestDrawerComponent],
       providers: [providePreflightIcons()],
     }).compileComponents();
-    store = TestBed.inject(C2paProvenanceStore);
+    store = TestBed.inject(C2paInspectionStore);
   });
 
   it('renders full C2PAManifestDetail with X.509 chain, hard binding, assertions, and ARIA dialog semantics', () => {
