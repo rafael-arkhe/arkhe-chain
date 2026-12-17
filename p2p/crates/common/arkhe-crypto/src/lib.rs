@@ -133,8 +133,8 @@ impl MlDsa65KeyPair {
             .expect("FIPS 204 ML-DSA-65 signing failed")
     }
 
-    /// Signs `message` with an explicit FIPS 204 domain-separation `context`
-    /// (at most 255 bytes per NIST FIPS 204 §5.2).
+    /// Assina `message` com um `context` explícito não vazio de separação de
+    /// domínio FIPS 204 (`1..=255` bytes conforme NIST FIPS 204 §5.2).
     pub fn sign_with_context(
         &self,
         message: &[u8],
@@ -158,8 +158,9 @@ impl MlDsa65PublicKey {
         self.verify_with_context(message, signature, ML_DSA_CONTEXT)
     }
 
-    /// Verifies `signature` over `message` under an explicit FIPS 204
-    /// domain-separation `context` (never retries with an empty context).
+    /// Verifica `signature` sobre `message` sob um `context` explícito não vazio
+    /// de separação de domínio FIPS 204 (`1..=255` bytes), sem fallback para
+    /// contexto vazio.
     pub fn verify_with_context(
         &self,
         message: &[u8],
@@ -204,7 +205,7 @@ impl DistributedHybridSignature {
             .expect("FIPS 204 hybrid signing failed")
     }
 
-    /// Signs `message` with both ML-DSA-65 (under `context`) and Ed25519.
+    /// Assina `message` com ML-DSA-65 (sob `context` não vazio) e Ed25519.
     pub fn sign_with_context(
         pqc_key: &MlDsa65KeyPair,
         ed_key: &SigningKey,
@@ -239,8 +240,8 @@ impl DistributedHybridSignature {
         )
     }
 
-    /// Verifies both signatures strictly against expected pinned public keys
-    /// using an explicit FIPS 204 `context` for the ML-DSA-65 half.
+    /// Verifica ambas as assinaturas estritamente contra as chaves públicas
+    /// fixadas usando um `context` explícito não vazio FIPS 204 para ML-DSA-65.
     pub fn verify_with_context(
         &self,
         message: &[u8],
@@ -413,8 +414,8 @@ impl TrustRootRegistry {
         self.verify_mldsa65_with_context(public_key, message, signature, ML_DSA_CONTEXT)
     }
 
-    /// Verifies an ML-DSA-65 signature offline strictly against a pinned trust
-    /// root under an explicit FIPS 204 `context`.
+    /// Verifica uma assinatura ML-DSA-65 offline estritamente contra um trust
+    /// root fixado sob um `context` explícito não vazio FIPS 204.
     pub fn verify_mldsa65_with_context(
         &self,
         public_key: &MlDsa65PublicKey,
@@ -460,7 +461,7 @@ pub enum CryptoError {
     InvalidPqcSignature,
     #[error("Comprimento ou codificação de chave pública ML-DSA-65 inválida")]
     InvalidPqcKeyLength,
-    #[error("Contexto FIPS 204 excede o limite normativo de 255 bytes")]
+    #[error("Comprimento de contexto FIPS 204 inválido (exigido entre 1 e 255 bytes)")]
     InvalidContextLength,
     #[error("Comprimento de chave ou assinatura Ed25519 inválido")]
     InvalidEd25519KeyLength,
