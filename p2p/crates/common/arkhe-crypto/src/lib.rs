@@ -375,14 +375,14 @@ impl MlDsa65KeyPair {
             .expect("FIPS 204 ML-DSA-65 signing failed")
     }
 
-    /// Signs `message` with an explicit FIPS 204 domain-separation `context`
-    /// (at most 255 bytes per NIST FIPS 204 §5.2).
+    /// Assina `message` com um `context` explícito não vazio de separação de
+    /// domínio FIPS 204 (`1..=255` bytes conforme NIST FIPS 204 §5.2).
     pub fn sign_with_context(
         &self,
         message: &[u8],
         context: &[u8],
     ) -> Result<MlDsa65Signature, CryptoError> {
-        if context.len() > 255 {
+        if context.is_empty() || context.len() > 255 {
             return Err(CryptoError::InvalidContextLength);
         }
         let sig = self
@@ -400,15 +400,16 @@ impl MlDsa65PublicKey {
         self.verify_with_context(message, signature, ML_DSA_CONTEXT)
     }
 
-    /// Verifies `signature` over `message` under an explicit FIPS 204
-    /// domain-separation `context` (never retries with an empty context).
+    /// Verifica `signature` sobre `message` sob um `context` explícito não vazio
+    /// de separação de domínio FIPS 204 (`1..=255` bytes), sem fallback para
+    /// contexto vazio.
     pub fn verify_with_context(
         &self,
         message: &[u8],
         signature: &MlDsa65Signature,
         context: &[u8],
     ) -> bool {
-        if context.len() > 255 {
+        if context.is_empty() || context.len() > 255 {
             return false;
         }
         let Ok(pk_bytes): Result<[u8; ml_dsa_65::PK_LEN], _> = self.key_bytes.as_slice().try_into()
@@ -446,7 +447,7 @@ impl DistributedHybridSignature {
             .expect("FIPS 204 hybrid signing failed")
     }
 
-    /// Signs `message` with both ML-DSA-65 (under `context`) and Ed25519.
+    /// Assina `message` com ML-DSA-65 (sob `context` não vazio) e Ed25519.
     pub fn sign_with_context(
         pqc_key: &MlDsa65KeyPair,
         ed_key: &SigningKey,
@@ -481,8 +482,8 @@ impl DistributedHybridSignature {
         )
     }
 
-    /// Verifies both signatures strictly against expected pinned public keys
-    /// using an explicit FIPS 204 `context` for the ML-DSA-65 half.
+    /// Verifica ambas as assinaturas estritamente contra as chaves públicas
+    /// fixadas usando um `context` explícito não vazio FIPS 204 para ML-DSA-65.
     pub fn verify_with_context(
         &self,
         message: &[u8],
@@ -687,8 +688,8 @@ impl TrustRootRegistry {
         self.verify_mldsa65_with_context(public_key, message, signature, ML_DSA_CONTEXT)
     }
 
-    /// Verifies an ML-DSA-65 signature offline strictly against a pinned trust
-    /// root under an explicit FIPS 204 `context`.
+    /// Verifica uma assinatura ML-DSA-65 offline estritamente contra um trust
+    /// root fixado sob um `context` explícito não vazio FIPS 204.
     pub fn verify_mldsa65_with_context(
         &self,
         public_key: &MlDsa65PublicKey,
@@ -734,7 +735,7 @@ pub enum CryptoError {
     InvalidPqcSignature,
     #[error("Comprimento ou codificação de chave pública ML-DSA-65 inválida")]
     InvalidPqcKeyLength,
-    #[error("Contexto FIPS 204/205 excede o limite normativo de 255 bytes")]
+    #[error("Comprimento de contexto FIPS 204/205 inválido (exigido entre 1 e 255 bytes)")]
     InvalidContextLength,
     #[error("Contexto FIPS 205 vazio é proibido (fail-closed)")]
     EmptyContext,
@@ -1035,22 +1036,147 @@ mod tests {
     fn test_mldsa65_context_parameterized_sign_and_verify() {
         let keypair = MlDsa65KeyPair::generate();
         let msg = b"arkhe afir v2 payload";
+
         let sig = keypair
-            .sign_with_context(msg, b"arkhe-afir-v2")
-            .expect("sign with context");
+            .sign_with_context(msg, FIPS204_CTX_AFIR_V2)
+            .expect("sign with registered non-empty context");
 
         assert!(keypair
             .public
-            .verify_with_context(msg, &sig, b"arkhe-afir-v2"));
+            .verify_with_context(msg, &sig, FIPS204_CTX_AFIR_V2));
+        // Default verifier (FIPS204_CTX_HYBRID_PQC_V1) must reject a different context
+        assert!(!keypair.public.verify(msg, &sig));
+        assert!(!keypair
+            .public
+            .verify_with_context(msg, &sig, FIPS204_CTX_HYBRID_PQC_V1));
         assert!(!keypair.public.verify_with_context(msg, &sig, b""));
         assert!(!keypair
             .public
             .verify_with_context(msg, &sig, b"arkhe-evidential-v3"));
+
+        // Empty and >255-byte contexts fail closed
+        assert!(matches!(
+            keypair.sign_with_context(msg, b""),
+            Err(CryptoError::InvalidContextLength)
+        ));
         assert!(matches!(
             keypair.sign_with_context(msg, &[0u8; 256]),
             Err(CryptoError::InvalidContextLength)
         ));
         assert!(!keypair.public.verify_with_context(msg, &sig, &[0u8; 256]));
+
+        // Boundary: 255-byte context is valid per FIPS 204 §5.2
+        let max_ctx = [0x5Au8; 255];
+        let max_sig = keypair
+            .sign_with_context(msg, &max_ctx)
+            .expect("255-byte context is allowed");
+        assert!(keypair.public.verify_with_context(msg, &max_sig, &max_ctx));
+    }
+
+    #[test]
+    fn test_mldsa65_and_hybrid_reject_empty_context_signatures() {
+        let (raw_pk, raw_sk) = ml_dsa_65::try_keygen().expect("keygen");
+        let msg = b"arkhe empty-context regression payload";
+        let raw_empty_ctx_sig = raw_sk
+            .try_sign(msg, &[])
+            .expect("raw fips204 empty-context signature");
+
+        let pqc_pubkey = MlDsa65PublicKey {
+            key_bytes: raw_pk.into_bytes().to_vec(),
+        };
+        let empty_ctx_sig = MlDsa65Signature {
+            sig_bytes: raw_empty_ctx_sig.to_vec(),
+        };
+
+        // Direct ML-DSA-65 verifiers reject empty-context signatures fail-closed
+        assert!(!pqc_pubkey.verify(msg, &empty_ctx_sig));
+        assert!(!pqc_pubkey.verify_with_context(msg, &empty_ctx_sig, b""));
+        assert!(!pqc_pubkey.verify_with_context(msg, &empty_ctx_sig, FIPS204_CTX_HYBRID_PQC_V1));
+
+        // TrustRootRegistry rejects empty-context signatures fail-closed
+        let mut rng = OsRng;
+        let ed_key = SigningKey::generate(&mut rng);
+        let ed_pubkey = ed_key.verifying_key().to_bytes();
+        let ed_sig = ed_key.sign(msg).to_bytes().to_vec();
+
+        let hybrid_with_empty_ctx = DistributedHybridSignature {
+            strongbox_pqc_sig: empty_ctx_sig.clone(),
+            strongbox_pqc_pubkey: pqc_pubkey.clone(),
+            tee_ed25519_sig: ed_sig,
+            tee_ed25519_pubkey: ed_pubkey.to_vec(),
+        };
+
+        assert!(matches!(
+            hybrid_with_empty_ctx.verify(msg, &pqc_pubkey, &ed_pubkey),
+            Err(CryptoError::InvalidPqcSignature)
+        ));
+        assert!(matches!(
+            hybrid_with_empty_ctx.verify_with_context(msg, &pqc_pubkey, &ed_pubkey, b""),
+            Err(CryptoError::InvalidPqcSignature)
+        ));
+        assert!(matches!(
+            hybrid_with_empty_ctx.verify_against(
+                msg,
+                std::slice::from_ref(&pqc_pubkey),
+                &[ed_pubkey],
+            ),
+            Err(CryptoError::InvalidPqcSignature)
+        ));
+
+        let mut registry = TrustRootRegistry::new();
+        registry.register_mldsa65(pqc_pubkey.clone()).unwrap();
+        registry.register_ed25519(ed_pubkey).unwrap();
+
+        assert!(matches!(
+            registry.verify_mldsa65(&pqc_pubkey, msg, &empty_ctx_sig),
+            Err(CryptoError::InvalidPqcSignature)
+        ));
+        assert!(matches!(
+            registry.verify_mldsa65_with_context(&pqc_pubkey, msg, &empty_ctx_sig, b""),
+            Err(CryptoError::InvalidPqcSignature)
+        ));
+        assert!(matches!(
+            registry.verify_hybrid(msg, &hybrid_with_empty_ctx),
+            Err(CryptoError::InvalidPqcSignature)
+        ));
+    }
+
+    #[test]
+    fn test_distributed_hybrid_context_separation() {
+        let pqc_key = MlDsa65KeyPair::generate();
+        let mut rng = OsRng;
+        let ed_key = SigningKey::generate(&mut rng);
+        let ed_pubkey = ed_key.verifying_key().to_bytes();
+        let msg = b"hybrid context-separated payload";
+
+        assert!(matches!(
+            DistributedHybridSignature::sign_with_context(&pqc_key, &ed_key, msg, b""),
+            Err(CryptoError::InvalidContextLength)
+        ));
+        assert!(matches!(
+            DistributedHybridSignature::sign_with_context(&pqc_key, &ed_key, msg, &[0u8; 256]),
+            Err(CryptoError::InvalidContextLength)
+        ));
+
+        let afir_hybrid = DistributedHybridSignature::sign_with_context(
+            &pqc_key,
+            &ed_key,
+            msg,
+            FIPS204_CTX_AFIR_V2,
+        )
+        .expect("hybrid sign with FIPS204_CTX_AFIR_V2");
+
+        assert!(afir_hybrid
+            .verify_with_context(msg, &pqc_key.public, &ed_pubkey, FIPS204_CTX_AFIR_V2)
+            .is_ok());
+        assert!(matches!(
+            afir_hybrid.verify(msg, &pqc_key.public, &ed_pubkey),
+            Err(CryptoError::InvalidPqcSignature)
+        ));
+        assert!(matches!(
+            afir_hybrid.verify_with_context(msg, &pqc_key.public, &ed_pubkey, b""),
+            Err(CryptoError::InvalidPqcSignature)
+        ));
     }
 
     #[test]

@@ -382,8 +382,14 @@ mod tests {
 
     #[test]
     fn test_afir_rejects_legacy_empty_context_signature_without_fallback() {
-        let keypair = MlDsa65KeyPair::generate();
-        let trusted_keys = vec![keypair.public.clone()];
+        use fips204::ml_dsa_65;
+        use fips204::traits::{SerDes, Signer as MlDsaSigner};
+
+        let (raw_pk, raw_sk) = ml_dsa_65::try_keygen().expect("FIPS 204 keygen");
+        let signer_pubkey = MlDsa65PublicKey {
+            key_bytes: raw_pk.into_bytes().to_vec(),
+        };
+        let trusted_keys = vec![signer_pubkey.clone()];
         let d1 = hash_blake3(b"in");
         let d2 = hash_blake3(b"out");
         let d3 = hash_blake3(b"root");
@@ -397,10 +403,15 @@ mod tests {
             &d1,
             &d2,
             &d3,
-            &keypair.public,
+            &signer_pubkey,
         )
         .unwrap();
-        let legacy_empty_sig = keypair.sign_with_context(&payload, b"").unwrap();
+        let raw_legacy_empty_sig = raw_sk
+            .try_sign(&payload, &[])
+            .expect("raw FIPS 204 empty-context signature");
+        let legacy_empty_sig = MlDsa65Signature {
+            sig_bytes: raw_legacy_empty_sig.to_vec(),
+        };
         let receipt = AfirReceipt {
             version: AFIR_RECEIPT_VERSION,
             session_id: "sess-empty-ctx".into(),
@@ -411,7 +422,7 @@ mod tests {
             input_digest: d1,
             output_digest: d2,
             inference_root: d3,
-            signer_public_key: keypair.public.clone(),
+            signer_public_key: signer_pubkey,
             signature: legacy_empty_sig,
         };
 

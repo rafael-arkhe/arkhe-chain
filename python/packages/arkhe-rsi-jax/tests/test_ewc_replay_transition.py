@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import json
 
-import arkhe_chain_bridge
 import jax.numpy as jnp
 import numpy as np
-import rsi_core
+from arkhe_rsi_jax import arkhe_chain_bridge, rsi_core
 from jax import random
 
 

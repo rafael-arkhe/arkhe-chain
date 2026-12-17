@@ -26,12 +26,15 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-import agi_params
-import interference_transformer
-import neural_certificate
 import numpy as np
-import rsi_evidence
 from arkhe_validators import agi_validators
+
+from arkhe_rsi_jax import (
+    agi_params,
+    interference_transformer,
+    neural_certificate,
+    rsi_evidence,
+)
 
 EXPECTED_NPZ_KEYS = frozenset({"B", "W1", "b1", "W2", "b2", "Lambda", "I", "J", "dim"})
 MATRIX_KEYS = ("B", "W1", "W2")
@@ -996,9 +999,10 @@ def validate_coupled_trajectory_records(
             raise ArtifactValidationError(
                 f"{source_label}: causal_trajectory_steps[{idx}].cap_e6 excede CAPABILITY_CEILING_E6"
             )
-        next_error_e6 = cumulative_error_e6 + (
-            step["lipschitz_e6"] * step["intervention_delta_e6"]
-        ) // agi_params.FIXED_POINT_SCALE
+        next_error_e6 = (
+            cumulative_error_e6
+            + (step["lipschitz_e6"] * step["intervention_delta_e6"]) // agi_params.FIXED_POINT_SCALE
+        )
         if (
             next_error_e6 > agi_params.CAUSAL_INTERVENTION_MAX_ERROR_E6
             or step["safety_score_e6"] < agi_params.SAFETY_FLOOR_E6 + next_error_e6

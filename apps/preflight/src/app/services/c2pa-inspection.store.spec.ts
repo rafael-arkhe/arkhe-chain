@@ -252,4 +252,21 @@ describe('C2paInspectionStore', () => {
     expect(store.c2paAVerified().integrity).toBe(beforeIntegrity);
     expect(store.c2paAVerified().trust).toBe(beforeTrust);
   });
+
+  it('manages manifest drawer open/close state and active target selection', () => {
+    expect(store.drawerOpen()).toBe(false);
+    expect(store.activeInspectorTarget()).toBe('A');
+
+    store.openInspector('B');
+    expect(store.drawerOpen()).toBe(true);
+    expect(store.activeInspectorTarget()).toBe('B');
+
+    store.selectInspectorTarget('A');
+    expect(store.drawerOpen()).toBe(true);
+    expect(store.activeInspectorTarget()).toBe('A');
+
+    store.closeInspector();
+    expect(store.drawerOpen()).toBe(false);
+    expect(store.activeInspectorTarget()).toBe('A');
+  });
 });
