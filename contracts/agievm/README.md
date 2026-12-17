@@ -127,5 +127,5 @@ Os hashes abaixo correspondem aos 17 contratos exportados em `contracts/agievm/a
 | `SafetyPlane` | `SafetyPlane.json` | `d814b87201dcab085bdbdc62752488492d1b7f3dd69b2ec8201c255374e17e9f` | `e8694484d79df86bdb1813dfc3d3932b3d2906cde975514080dcc2fb9e4661a6` |
 | `SeamS6AxiomaticCore` | `SeamS6AxiomaticCore.json` | `52db74e301cf476dd04c0d1f96f22af5fcdc44f33007c1939e9680824efb5e48` | `7dadcd4eb0186d342836704bd125160fe50977c78dfda10e458e73dcde492120` |
 | `Uni7BridgeReceiver` | `Uni7BridgeReceiver.json` | `a3fb75bba8fc4c1ae2a7d045e07a202065b6c62b18e1ff017c075456a560f5ce` | `7ad077b1602b66cce581c2d4c611af22993cd967259b69aa7466207f21503a7f` |
-| `WavsSgxTeeVerifier` | `WavsSgxTeeVerifier.json` | `f6f702e745111efe5bf62c932b944c84aa039009a6eacf7434a4fb363fb68fb7` | `b57c6967d1812a9294c11e1ec04057dd9917e3f58cebe9d0b806241c18fab487` |
+| `WavsSgxTeeVerifier` | `WavsSgxTeeVerifier.json` | `e16c8a3c6ad7f8a5404f30612cbbc2c0e85c56bbfc78322bbc54c85c724cdd19` | `bb64dd844f1e0b5b01d5dbb553fa47a249de2ed672c018817021257c580ee751` |
 <!-- END:AGIEVM_ABI_HASHES -->

@@ -14,6 +14,7 @@ arkhe-mobile-wer.workspace = true
 arkhe-mobile-mmr.workspace = true
 arkhe-afir.workspace = true
 arkhe-spice.workspace = true
+arkhe-spice-halo2 = { workspace = true, default-features = false, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -25,7 +26,7 @@ getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] 
 
 [features]
 default = []
-zkml-halo2 = ["arkhe-spice/zkml-halo2"]
+zkml-halo2 = ["dep:arkhe-spice-halo2"]
 zkml-risc0 = ["arkhe-spice/zkml-risc0"]
 
 [dev-dependencies]
