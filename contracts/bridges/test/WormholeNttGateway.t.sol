@@ -2,7 +2,7 @@
 pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
-import {ArkheRoyaltyGateway as WormholeArkheRoyaltyGateway} from "../src/wormhole/ArkheRoyaltyGateway.sol";
+import {ArkheRoyaltyGateway as WormholeArkheRoyaltyGateway} from "../src/wormhole-ntt/ArkheRoyaltyGateway.sol";
 import {MockERC20, MockNttManager, MockWormholeCore} from "./mocks/BridgeMocks.sol";
 
 contract WormholeNttGatewayTest is Test {
@@ -68,10 +68,12 @@ contract WormholeNttGatewayTest is Test {
         );
 
         vm.prank(sender);
-        gateway.bridgeRoyaltyTokens(
+        (bytes32 transferId, uint64 nttSequence) = gateway.bridgeRoyaltyTokens(
             WORK_ID, PROVENANCE_HASH, amount, SOLANA_CHAIN_ID, SOLANA_RECIPIENT, false, clientNonce
         );
 
+        assertEq(transferId, expectedTransferId);
+        assertEq(nttSequence, 1);
         assertEq(nttManager.getCurrentOutboundCapacity(), 45_000_000_000);
     }
 
@@ -114,8 +116,9 @@ contract WormholeNttGatewayTest is Test {
         );
 
         vm.prank(relayer);
-        gateway.verifyAndCompleteSettlement(encodedVm, WORK_ID, PROVENANCE_HASH);
+        bytes32 vaaHash = gateway.verifyAndCompleteSettlement(encodedVm, WORK_ID, PROVENANCE_HASH);
 
+        assertEq(vaaHash, expectedVaaHash);
         assertEq(token.balanceOf(creator), balanceBefore + amount);
         assertEq(token.balanceOf(creator), amount);
         assertEq(token.balanceOf(address(gateway)), amount);

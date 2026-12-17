@@ -2,8 +2,8 @@
 pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
-import {ArkheRoyaltyGateway as CircleArkheRoyaltyGateway} from "../src/circle/ArkheRoyaltyGateway.sol";
-import {MockERC20, MockTokenMessenger, MockMessageTransmitter} from "./mocks/BridgeMocks.sol";
+import {ArkheRoyaltyGateway as CircleArkheRoyaltyGateway} from "../src/circle-gateway/ArkheRoyaltyGateway.sol";
+import {MockERC20, MockMessageTransmitter, MockTokenMessenger} from "./mocks/BridgeMocks.sol";
 
 contract CircleGatewayTest is Test {
     uint32 private constant SOLANA_DOMAIN = 5;
@@ -122,10 +122,12 @@ contract CircleGatewayTest is Test {
         );
 
         vm.prank(licensee);
-        gateway.settleRoyaltyViaCCTP(
+        (bytes32 settlementId, uint64 cctpNonce) = gateway.settleRoyaltyViaCCTP(
             WORK_ID, PROVENANCE_HASH, amount, SOLANA_DOMAIN, MINT_RECIPIENT, DEST_CALLER, splits, clientNonce
         );
 
+        assertEq(settlementId, expectedSettlementId);
+        assertEq(cctpNonce, 1);
         assertEq(tokenMessenger.totalBurned(), amount);
         assertEq(tokenMessenger.lastHookData(), expectedHookData);
         assertEq(usdc.balanceOf(licensee), 7_500_000);
@@ -257,11 +259,12 @@ contract CircleGatewayTest is Test {
         bytes32 sourceTxHash = keccak256("tx-replay");
 
         vm.prank(relayer);
-        gateway.completeRoyaltySettlement(
+        bytes32 receiptId = gateway.completeRoyaltySettlement(
             cctpMessage, ATTESTATION, WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, 1, sourceTxHash
         );
 
-        bytes32 receiptId = gateway.computeReceiptId(WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, 1, sourceTxHash);
+        assertEq(receiptId, gateway.computeReceiptId(WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, 1, sourceTxHash));
+
         vm.prank(relayer);
         vm.expectRevert(abi.encodeWithSelector(CircleArkheRoyaltyGateway.ReceiptAlreadyProcessed.selector, receiptId));
         gateway.completeRoyaltySettlement(
