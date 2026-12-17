@@ -145,23 +145,25 @@ members = [
   "p2p/services/l4-governance-gateway",
   "p2p/arkhe-p2p-test",
   "p2p/tests",
+]
 
-  # CosmWasm Contracts (Juno)
+# Bindings FFI nativos Android JNI, o guest SP1 (riscv32im-succinct-zkvm-elf), o adaptador host sp1-sdk,
+# contratos isolados Arbitrum Stylus (subárvore contracts/agievm) e o workspace CosmWasm (contracts/cosmwasm)
+# permanecem excluídos do workspace raiz.
+exclude = [
+  "p2p/mobile/native",
+  "p2p/crates/common/arkhe-zkvm-guest",
+  "p2p/crates/common/arkhe-sp1-sdk-adapter",
+  "contracts/agievm/stylus/p256-verifier",
+  "contracts/agievm/stylus-ed25519",
+  "contracts/agievm/stylus-metacognitive-gate",
+  "contracts/cosmwasm",
   "contracts/cosmwasm/arkhe-cw-secp256k1",
   "contracts/cosmwasm/bn254-groth16-verifier",
   "contracts/cosmwasm/metacognitive-gate",
   "contracts/cosmwasm/proof-scheme-router",
   "contracts/cosmwasm/receipt-anchor",
   "contracts/cosmwasm/xclock-heartbeat-supervisor",
-]
-
-# Bindings FFI nativos Android JNI, o guest SP1 (riscv32im-succinct-zkvm-elf) e contratos isolados Arbitrum Stylus (subárvore contracts/agievm) permanecem excluídos do workspace raiz.
-exclude = [
-  "p2p/mobile/native",
-  "p2p/crates/common/arkhe-zkvm-guest",
-  "contracts/agievm/stylus/p256-verifier",
-  "contracts/agievm/stylus-ed25519",
-  "contracts/agievm/stylus-metacognitive-gate",
 ]
 
 [workspace.package]

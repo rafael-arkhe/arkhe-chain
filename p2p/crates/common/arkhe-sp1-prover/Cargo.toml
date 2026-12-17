@@ -7,8 +7,6 @@ description = "Cliente provador host SP1 BN254 Groth16 para ArkheZkVerifier.sol 
 
 [features]
 default = []
-sp1-sdk = ["dep:sp1-sdk"]
-cuda = ["sp1-sdk", "sp1-sdk/cuda"]
 
 [dependencies]
 arkhe-afir.workspace = true
@@ -21,7 +19,6 @@ blake3.workspace = true
 ciborium.workspace = true
 hex.workspace = true
 serde.workspace = true
-sp1-sdk = { version = "5.2.4", optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
