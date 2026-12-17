@@ -6,6 +6,7 @@ import {IDcapQuoteVerifier} from "../../src/IDcapQuoteVerifier.sol";
 /// @title MockDcapQuoteVerifier
 /// @notice Simulador exclusivo de testes Foundry para `IDcapQuoteVerifier` (proibido em produção e scripts de deploy).
 contract MockDcapQuoteVerifier is IDcapQuoteVerifier {
+    bool public constant IS_TEST_MOCK = true;
     bool public shouldRevert;
     bool public nextValid;
     bytes32 public nextTcbStatusHash;

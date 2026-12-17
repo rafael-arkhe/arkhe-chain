@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
+import {DeployStage3} from "../script/DeployStage3.s.sol";
 import {AutomataDcapQuoteAdapter} from "../src/AutomataDcapQuoteAdapter.sol";
 import {IDcapQuoteVerifier} from "../src/IDcapQuoteVerifier.sol";
 import {MockAutomataDcapAttestation} from "./mocks/MockAutomataDcapAttestation.sol";
@@ -316,5 +317,64 @@ contract AutomataDcapQuoteAdapterContractTest is DcapQuoteVerifierContractBase {
 
         vm.expectRevert(AutomataDcapQuoteAdapter.ZeroAddress.selector);
         adapter.setAutomataAttestation(address(0), true);
+    }
+
+    /// @notice Valida o provisionamento via `DeployStage3.deployAutomataDcapAdapter` (modo on-chain com RIP-7212
+    ///         e fallback automático para modo ZK-DCAP sem RIP-7212) e confirma o isolamento dos mocks em `test/mocks/`.
+    function test_deploy_stage3_automata_dcap_and_mock_isolation() public {
+        assertTrue(automataMock.IS_TEST_MOCK(), "MockAutomataDcapAttestation deve declarar IS_TEST_MOCK");
+        MockDcapQuoteVerifier dcapMock = new MockDcapQuoteVerifier(true, TCB_UP_TO_DATE);
+        assertTrue(dcapMock.IS_TEST_MOCK(), "MockDcapQuoteVerifier deve declarar IS_TEST_MOCK");
+
+        DeployStage3 deployScript = new DeployStage3();
+        address pccsRouterAddr = address(0x50CC);
+        MockAutomataDcapAttestation zkMock = new MockAutomataDcapAttestation();
+
+        // 1. Rede com RIP-7212 disponível usa Automata on-chain diretamente.
+        (AutomataDcapQuoteAdapter onchainAdapter, bool usedFallbackOnchain) = deployScript.deployAutomataDcapAdapter(
+            DeployStage3.AutomataDcapDeployConfig({
+                governance: address(this),
+                automataAttestation: address(automataMock),
+                zkDcapAttestation: address(0),
+                pccsRouter: pccsRouterAddr,
+                verifyGasCap: 5_000_000,
+                rip7212Available: true,
+                wavsTeeVerifier: address(0)
+            })
+        );
+        assertFalse(usedFallbackOnchain);
+        assertFalse(onchainAdapter.zkDcapMode());
+        assertEq(onchainAdapter.automataAttestation(), address(automataMock));
+        assertEq(onchainAdapter.pccsRouter(), pccsRouterAddr);
+
+        // 2. Rede AGIEVM customizada sem RIP-7212 e teto de gas acima do limiar falha fechado sem zkDcapAttestation.
+        vm.expectRevert(DeployStage3.MissingZkDcapFallbackAddress.selector);
+        deployScript.deployAutomataDcapAdapter(
+            DeployStage3.AutomataDcapDeployConfig({
+                governance: address(this),
+                automataAttestation: address(automataMock),
+                zkDcapAttestation: address(0),
+                pccsRouter: pccsRouterAddr,
+                verifyGasCap: 5_000_000,
+                rip7212Available: false,
+                wavsTeeVerifier: address(0)
+            })
+        );
+
+        // 3. Rede AGIEVM customizada sem RIP-7212 com zkDcapAttestation configurado ativa modo ZK-DCAP.
+        (AutomataDcapQuoteAdapter zkAdapter, bool usedFallbackZk) = deployScript.deployAutomataDcapAdapter(
+            DeployStage3.AutomataDcapDeployConfig({
+                governance: address(this),
+                automataAttestation: address(automataMock),
+                zkDcapAttestation: address(zkMock),
+                pccsRouter: pccsRouterAddr,
+                verifyGasCap: 5_000_000,
+                rip7212Available: false,
+                wavsTeeVerifier: address(0)
+            })
+        );
+        assertTrue(usedFallbackZk);
+        assertTrue(zkAdapter.zkDcapMode());
+        assertEq(zkAdapter.automataAttestation(), address(zkMock));
     }
 }

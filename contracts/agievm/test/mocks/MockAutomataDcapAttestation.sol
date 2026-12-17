@@ -11,6 +11,7 @@ import {IAutomataDcapAttestation} from "../../src/IAutomataDcapAttestation.sol";
 ///      payload canônico `Output` da Automata:
 ///      `uint16 quoteVersion (BE) || bytes4 tee || uint8 tcbStatus || bytes6 fmspc || bytes quoteBody`.
 contract MockAutomataDcapAttestation is IAutomataDcapAttestation {
+    bool public constant IS_TEST_MOCK = true;
     uint256 internal constant HEADER_LEN = 48;
     uint256 internal constant SGX_BODY_LEN = 384;
     uint256 internal constant TDX_BODY_LEN = 584;
