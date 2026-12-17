@@ -10,12 +10,26 @@ export interface LocalJumbfNotice {
   status: C2PAVerifiedStatus;
 }
 
+export type IntakeMessageLevel = 'info' | 'warning' | 'error';
+
 export interface IntakeMessage {
   id: string;
-  level: 'info' | 'warning' | 'error';
+  level: IntakeMessageLevel;
   title: string;
   detail: string;
 }
+
+export const INTAKE_SEVERITY_LABELS: Readonly<Record<IntakeMessageLevel, string>> = {
+  error: 'Erro',
+  warning: 'Aviso',
+  info: 'Informação',
+};
+
+export const INTAKE_SEVERITY_ICONS: Readonly<Record<IntakeMessageLevel, 'error' | 'warning' | 'info'>> = {
+  error: 'error',
+  warning: 'warning',
+  info: 'info',
+};
 
 export type C2paInspectState = 'demo' | 'inspecting' | 'verified' | 'failed' | 'unavailable';
 

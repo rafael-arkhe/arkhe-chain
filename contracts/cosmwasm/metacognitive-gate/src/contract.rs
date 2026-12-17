@@ -1,6 +1,8 @@
+pub use arkhe_gate_fp_core::{
+    compute_weights_hash_fp, is_forbidden_scope, recompute_l2_delta_fp as compute_l2_norm_fp,
+};
 use arkhe_gate_fp_core::{
-    is_forbidden_scope, parse_hash32_hex, validate_gate_policy_thresholds,
-    verify_l2_delta_with_commitments_fp,
+    parse_hash32_hex, validate_gate_policy_thresholds, verify_l2_delta_with_commitments_fp,
 };
 #[cfg(not(feature = "library"))]
 use cosmwasm_std::entry_point;
@@ -42,6 +44,11 @@ pub const REJECTED_BUDGET_EXHAUSTED: &str = "REJECTED_BUDGET_EXHAUSTED";
 pub const REJECTED_CATASTROPHIC_FORGETTING_RISK: &str = "REJECTED_CATASTROPHIC_FORGETTING_RISK";
 pub const REJECTED_NO_MANDATE: &str = "REJECTED_NO_MANDATE";
 
+fn canonical_hash_key(hash: &str) -> String {
+    parse_hash32_hex(hash)
+        .map(|bytes| hex_encode(&bytes))
+        .unwrap_or_else(|| hash.trim().to_string())
+}
 fn compute_policy_hash(policy: &GatePolicyMsg) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"ARKHE-CW-GATE-POLICY-V1|");
@@ -544,18 +551,17 @@ fn finalize_gate_decision(
         state.active_model_hash = proposal.model_hash_after.clone();
         state.bridge_nonce = state.bridge_nonce.saturating_add(1);
 
+        let before_key = canonical_hash_key(&proposal.model_hash_before);
+        let after_key = canonical_hash_key(&proposal.model_hash_after);
         CONSUMED_PROPOSALS.save(deps.storage, proposal.proposal_id.as_str(), &true)?;
         REGISTERED_MODELS.save(deps.storage, proposal.new_model_id.as_str(), &true)?;
         APPROVED_TRANSITIONS.save(
             deps.storage,
-            (
-                proposal.model_hash_before.as_str(),
-                proposal.model_hash_after.as_str(),
-            ),
+            (before_key.as_str(), after_key.as_str()),
             &true,
         )?;
-        if proposal.model_hash_before != proposal.model_hash_after {
-            SUPERSEDED_HASHES.save(deps.storage, proposal.model_hash_before.as_str(), &true)?;
+        if before_key != after_key {
+            SUPERSEDED_HASHES.save(deps.storage, before_key.as_str(), &true)?;
         }
 
         if let Some(mut mandate) = MANDATES.may_load(deps.storage, proposal.proposal_id.as_str())? {
@@ -642,20 +648,16 @@ fn execute_evaluate_and_promote(
     }
 
     // 3. MG-5: anti-replay de proposal_id, predecessores superados, transições (incluindo delta zero) e model_id.
+    let before_key = canonical_hash_key(&proposal.model_hash_before);
+    let after_key = canonical_hash_key(&proposal.model_hash_after);
     if CONSUMED_PROPOSALS
         .may_load(deps.storage, proposal.proposal_id.as_str())?
         .unwrap_or(false)
         || SUPERSEDED_HASHES
-            .may_load(deps.storage, proposal.model_hash_before.as_str())?
+            .may_load(deps.storage, before_key.as_str())?
             .unwrap_or(false)
         || APPROVED_TRANSITIONS
-            .may_load(
-                deps.storage,
-                (
-                    proposal.model_hash_before.as_str(),
-                    proposal.model_hash_after.as_str(),
-                ),
-            )?
+            .may_load(deps.storage, (before_key.as_str(), after_key.as_str()))?
             .unwrap_or(false)
         || REGISTERED_MODELS
             .may_load(deps.storage, proposal.new_model_id.as_str())?
@@ -811,7 +813,7 @@ fn execute_evaluate_and_promote(
                 && !m.revoked
                 && !m.consumed
                 && m.new_model_id == proposal.new_model_id
-                && m.model_hash_after == proposal.model_hash_after
+                && canonical_hash_key(&m.model_hash_after) == after_key
                 && m.expires_at > 0
                 && now <= m.expires_at
         }
