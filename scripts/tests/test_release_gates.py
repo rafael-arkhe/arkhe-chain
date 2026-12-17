@@ -182,9 +182,10 @@ class ReleaseGatesTests(unittest.TestCase):
             repo = _copy_minimal_repo(Path(td))
             wf_path = repo / rg.WINDOWS_MSI_WORKFLOW_REL
             text, replaced = re.subn(
-                r"taiki-e/install-action@[0-9a-f]{40}",
-                "taiki-e/install-action@v2",
+                r"actions/setup-dotnet@[0-9a-f]{40}",
+                "actions/setup-dotnet@v6",
                 wf_path.read_text(encoding="utf-8"),
+                count=1,
             )
             self.assertGreaterEqual(replaced, 1)
             wf_path.write_text(text, encoding="utf-8")

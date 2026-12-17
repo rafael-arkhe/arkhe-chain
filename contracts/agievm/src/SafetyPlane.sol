@@ -2,14 +2,16 @@
 pragma solidity 0.8.28;
 
 import {AegisPolicyRegistry} from "./AegisPolicyRegistry.sol";
+import {IGuardianHierarchy} from "./IGuardianHierarchy.sol";
 import {ISafetyPlane} from "./ISafetyPlane.sol";
 import {ISignatureVerifier} from "./ISignatureVerifier.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
 /// @title SafetyPlane
-/// @notice Plano de segurança on-chain de produção (Stage 3 + fachada AGI-N1) atrás de ISafetyPlane.
+/// @notice Plano de segurança on-chain de produção (Stage 3 + fachada AGI-N1 + governança L7) atrás de ISafetyPlane.
 /// @dev Totalmente desacoplado dos grampos de atuadores robóticos off-chain em kernel/arkhe-gate.
-///      Avalia vetos assinados irreversíveis (SAFETY_VETO), disjuntor de guardiões, vetos legados,
+///      Avalia vetos assinados irreversíveis (SAFETY_VETO), disjuntor global, estado ternário HOLD,
+///      Guardian AIs tipados (ALPHA/BETA/GAMMA), quórum 2-de-3 do Warden Triumvirate,
 ///      versão ativa de política Aegis, lista de permissão de modelos e orçamento de ações por janela.
 contract SafetyPlane is ISafetyPlane {
     error Unauthorized();
@@ -22,8 +24,15 @@ contract SafetyPlane is ISafetyPlane {
     error StaleHeartbeatHeight(uint64 providedHeight, uint64 lastHeight);
     error StaleHeartbeatTimestamp(uint64 providedTimestamp, uint64 lastTimestamp);
     error FutureHeartbeatTimestamp(uint64 providedTimestamp, uint64 maxAllowedTimestamp);
+    error InvalidGuardianRole(GuardianRole role);
+    error DuplicateWarden();
+    error TriumvirateAlreadyConfigured();
+    error InvalidWardenIndex(uint8 index);
+    error InvalidRecoveryAction();
+    error InvalidProposalHash();
+    error QuorumNotReached(bytes32 actionHash, uint8 currentApprovals, uint8 requiredApprovals);
+    error AlreadyApproved(bytes32 actionHash, address warden);
 
-    event GuardianUpdated(address indexed guardian, bool enabled);
     event AuthorizedGateUpdated(address indexed gate);
     event SignatureVerifierUpdated(address indexed verifier);
     event ActivePolicyUpdated(bytes32 indexed policyId, uint256 indexed version);
@@ -50,6 +59,7 @@ contract SafetyPlane is ISafetyPlane {
     event ConsentScopeRevoked(bytes32 indexed scope, address indexed guardian);
     event ProhibitedPiiScopeUpdated(bytes32 indexed scope, bool prohibited);
     event StrictConsentRegistryUpdated(bool enabled);
+    event AuthorizedAttendantUpdated(address indexed attendant, bool allowed);
 
     struct ConsentScopePolicy {
         bool registered;
@@ -81,10 +91,32 @@ contract SafetyPlane is ISafetyPlane {
     /// @notice Declaração explícita de que este contrato é o plano de segurança de produção (não stub).
     bool public constant IS_STAGE0_STUB = false;
 
+    uint8 public constant WARDEN_QUORUM = 2;
+    uint64 public constant RECOVERY_APPROVAL_TTL = 1 days;
+    bytes32 public constant RECOVERY_DISARM_CIRCUIT_BREAKER = keccak256("DISARM_CIRCUIT_BREAKER");
+    bytes32 public constant RECOVERY_UNPAUSE_MODEL = keccak256("UNPAUSE_MODEL");
+    bytes32 public constant RECOVERY_RELEASE_HOLD = keccak256("RELEASE_HOLD");
+    bytes32 public constant RECOVERY_ROTATE_WARDEN = keccak256("ROTATE_WARDEN");
+
+    struct RecoveryApprovalState {
+        uint64 round;
+        uint64 expiresAt;
+        uint8 approvalCount;
+    }
+
     address public immutable admin;
     AegisPolicyRegistry public immutable policyRegistry;
 
-    mapping(address => bool) public guardians;
+    // Hierarquia L7: Guardian AIs tipados (ALPHA, BETA, GAMMA) e Warden Triumvirate (quórum 2-de-3).
+    address public guardianAlpha;
+    address public guardianBeta;
+    address public guardianGamma;
+    address[3] private _wardens;
+    bool public triumvirateConfigured;
+    uint256 public recoveryNonce;
+    mapping(bytes32 => RecoveryApprovalState) private _recoveryApprovals;
+    mapping(bytes32 => mapping(uint64 => mapping(address => bool))) private _wardenApprovedRound;
+
     address public authorizedGate;
     ISignatureVerifier public signatureVerifier;
 
@@ -97,6 +129,8 @@ contract SafetyPlane is ISafetyPlane {
     mapping(bytes32 => bool) public vetoedProposal;
     mapping(bytes32 => bool) public permanentSafetyVeto;
     mapping(bytes32 => SignedSafetyVeto) private _signedSafetyVetos;
+    mapping(bytes32 => ProposalHoldState) private _proposalHoldState;
+    mapping(bytes32 => bytes32) public proposalHoldReason;
     mapping(bytes32 => bool) public allowedModels;
 
     uint64 public windowDuration;
@@ -117,13 +151,14 @@ contract SafetyPlane is ISafetyPlane {
     bool public override strictConsentRegistry;
     mapping(bytes32 => ConsentScopePolicy) private _consentScopes;
     mapping(bytes32 => bool) public override prohibitedPiiScopes;
+    mapping(address => bool) public authorizedAttendants;
 
     constructor(AegisPolicyRegistry policyRegistry_) {
         if (address(policyRegistry_) == address(0)) revert ZeroAddress();
         admin = msg.sender;
         policyRegistry = policyRegistry_;
-        guardians[msg.sender] = true;
-        emit GuardianUpdated(msg.sender, true);
+        guardianAlpha = msg.sender;
+        emit GuardianAiUpdated(GuardianRole.ALPHA, address(0), msg.sender);
     }
 
     modifier onlyAdmin() {
@@ -131,16 +166,118 @@ contract SafetyPlane is ISafetyPlane {
         _;
     }
 
-    modifier onlyGuardian() {
-        if (!guardians[msg.sender]) revert Unauthorized();
+    modifier onlyWarden() {
+        if (!isWarden(msg.sender)) revert Unauthorized();
         _;
     }
 
-    /// @notice Adiciona ou remove um guardião de segurança autorizado a acionar vetos e disjuntor.
-    function setGuardian(address guardian, bool enabled) external onlyAdmin {
-        if (guardian == address(0)) revert ZeroAddress();
-        guardians[guardian] = enabled;
-        emit GuardianUpdated(guardian, enabled);
+    modifier onlyGuardianOrWarden() {
+        if (!isGuardianOrWarden(msg.sender)) revert Unauthorized();
+        _;
+    }
+
+    /// @notice Configura ou atualiza o endereço de um Guardian AI tipado (`ALPHA`, `BETA` ou `GAMMA`).
+    function setGuardianAi(GuardianRole role, address account) external onlyAdmin {
+        if (account == address(0)) revert ZeroAddress();
+        address previous;
+        if (role == GuardianRole.ALPHA) {
+            previous = guardianAlpha;
+            guardianAlpha = account;
+        } else if (role == GuardianRole.BETA) {
+            previous = guardianBeta;
+            guardianBeta = account;
+        } else if (role == GuardianRole.GAMMA) {
+            previous = guardianGamma;
+            guardianGamma = account;
+        } else {
+            revert InvalidGuardianRole(role);
+        }
+        emit GuardianAiUpdated(role, previous, account);
+    }
+
+    /// @notice Configura a tripla inicial de 3 endereços distintos do `Warden Triumvirate` (uso único por admin).
+    /// @dev Após configurada, qualquer rotação de assento exige quórum 2-de-3 via `rotateWarden`.
+    function configureWardenTriumvirate(address warden1, address warden2, address warden3) external onlyAdmin {
+        if (triumvirateConfigured) revert TriumvirateAlreadyConfigured();
+        if (warden1 == address(0) || warden2 == address(0) || warden3 == address(0)) revert ZeroAddress();
+        if (warden1 == warden2 || warden1 == warden3 || warden2 == warden3) revert DuplicateWarden();
+
+        _wardens[0] = warden1;
+        _wardens[1] = warden2;
+        _wardens[2] = warden3;
+        triumvirateConfigured = true;
+        emit WardenTriumvirateConfigured(warden1, warden2, warden3);
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    function getGuardianRole(address account) public view override returns (GuardianRole) {
+        if (account == address(0)) return GuardianRole.NONE;
+        if (isWarden(account)) return GuardianRole.WARDEN;
+        if (account == guardianAlpha) return GuardianRole.ALPHA;
+        if (account == guardianBeta) return GuardianRole.BETA;
+        if (account == guardianGamma) return GuardianRole.GAMMA;
+        return GuardianRole.NONE;
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    function getGuardianAi(GuardianRole role) external view override returns (address) {
+        if (role == GuardianRole.ALPHA) return guardianAlpha;
+        if (role == GuardianRole.BETA) return guardianBeta;
+        if (role == GuardianRole.GAMMA) return guardianGamma;
+        return address(0);
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    function getWardenTriumvirate() external view override returns (address[3] memory) {
+        return _wardens;
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    function isWarden(address account) public view override returns (bool) {
+        if (!triumvirateConfigured || account == address(0)) return false;
+        return account == _wardens[0] || account == _wardens[1] || account == _wardens[2];
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    function isGuardianOrWarden(address account) public view override returns (bool) {
+        if (account == address(0)) return false;
+        return isWarden(account) || account == guardianAlpha || account == guardianBeta || account == guardianGamma;
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    function getProposalHoldState(bytes32 proposalHash) external view override returns (ProposalHoldState) {
+        return _proposalHoldState[proposalHash];
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    function computeRecoveryActionHash(bytes32 actionType, bytes32 targetId, uint256 nonce)
+        public
+        view
+        override
+        returns (bytes32)
+    {
+        return keccak256(
+            abi.encode("WARDEN_RECOVERY_ACTION", block.chainid, address(this), actionType, targetId, nonce)
+        );
+    }
+
+    /// @notice Autoriza ou revoga um atendente humano na lista governada central do `SafetyPlane`.
+    function setAuthorizedAttendant(address attendant, bool allowed) external onlyAdmin {
+        if (attendant == address(0)) revert ZeroAddress();
+        authorizedAttendants[attendant] = allowed;
+        emit AuthorizedAttendantUpdated(attendant, allowed);
+    }
+
+    /// @notice Revoga imediatamente um atendente humano sob autoridade de contenção L7 (fail-closed).
+    function revokeAuthorizedAttendant(address attendant) external onlyGuardianOrWarden {
+        if (attendant == address(0)) revert ZeroAddress();
+        authorizedAttendants[attendant] = false;
+        emit AuthorizedAttendantUpdated(attendant, false);
+    }
+
+    /// @inheritdoc ISafetyPlane
+    function isAuthorizedAttendant(address attendant) external view override returns (bool) {
+        return attendant != address(0) && authorizedAttendants[attendant];
     }
 
     /// @notice Vincula o ActionGate autorizado a consumir orçamento de ações por janela.
@@ -173,26 +310,122 @@ contract SafetyPlane is ISafetyPlane {
         emit RequireRegisteredClaimUpdated(required);
     }
 
-    /// @notice Aciona ou desarma o disjuntor global (circuit breaker) de emergência.
-    function setCircuitBreaker(bool tripped) external onlyGuardian {
-        circuitBreakerTripped = tripped;
-        emit CircuitBreakerUpdated(tripped, msg.sender);
+    /// @inheritdoc IGuardianHierarchy
+    /// @notice Aciona imediatamente o disjuntor global (fail-closed) sem exigir quórum prévio.
+    function tripCircuitBreaker() external override onlyGuardianOrWarden {
+        circuitBreakerTripped = true;
+        emit CircuitBreakerUpdated(true, msg.sender);
     }
 
-    /// @notice Pausa ou retoma um modelId específico sob controle de guardião.
-    function setModelPaused(bytes32 modelId, bool paused) external onlyGuardian {
-        pausedModel[modelId] = paused;
-        emit ModelPausedUpdated(modelId, paused, msg.sender);
+    /// @inheritdoc IGuardianHierarchy
+    /// @notice Pausa imediatamente um `modelId` específico (fail-closed) sem exigir quórum prévio.
+    function pauseModel(bytes32 modelId) external override onlyGuardianOrWarden {
+        pausedModel[modelId] = true;
+        emit ModelPausedUpdated(modelId, true, msg.sender);
     }
 
-    /// @notice Veta ou libera uma proposta específica sob controle de guardião.
-    /// @dev Nunca permite remover um `SAFETY_VETO` assinado já gravado no mapeamento append-only.
-    function setProposalVeto(bytes32 proposalHash, bool vetoed) external onlyGuardian {
-        if (!vetoed && permanentSafetyVeto[proposalHash]) {
+    /// @inheritdoc IGuardianHierarchy
+    /// @notice Coloca imediatamente uma proposta em estado `HOLD` (fail-closed) sem exigir quórum prévio.
+    function placeProposalHold(bytes32 proposalHash, bytes32 reasonCode) external override onlyGuardianOrWarden {
+        if (proposalHash == bytes32(0)) revert InvalidProposalHash();
+        if (permanentSafetyVeto[proposalHash] || _proposalHoldState[proposalHash] == ProposalHoldState.ESCALATED_VETO) {
             revert SignedVetoIrreversible(proposalHash);
         }
-        vetoedProposal[proposalHash] = vetoed;
-        emit ProposalVetoUpdated(proposalHash, vetoed, msg.sender);
+        bytes32 effectiveReason = reasonCode == bytes32(0) ? ReasonCodes.SAFETY_HOLD : reasonCode;
+        _proposalHoldState[proposalHash] = ProposalHoldState.HELD;
+        proposalHoldReason[proposalHash] = effectiveReason;
+        emit ProposalHoldPlaced(proposalHash, msg.sender, getGuardianRole(msg.sender), effectiveReason);
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    /// @notice Registra aprovação de um membro do `Warden Triumvirate` para uma ação de recuperação 2-de-3.
+    function approveRecoveryAction(bytes32 actionHash) external override onlyWarden {
+        if (actionHash == bytes32(0)) revert InvalidRecoveryAction();
+        RecoveryApprovalState storage state = _recoveryApprovals[actionHash];
+
+        // Conversão segura para uint64 (timestamp Unix cabe até o ano 584942417355).
+        // forge-lint: disable-next-line(unsafe-typecast)
+        uint64 nowTs = uint64(block.timestamp);
+        if (state.expiresAt != 0 && nowTs > state.expiresAt) {
+            state.round += 1;
+            state.approvalCount = 0;
+            state.expiresAt = 0;
+        }
+
+        uint64 currentRound = state.round;
+        if (_wardenApprovedRound[actionHash][currentRound][msg.sender]) {
+            revert AlreadyApproved(actionHash, msg.sender);
+        }
+
+        _wardenApprovedRound[actionHash][currentRound][msg.sender] = true;
+        state.approvalCount += 1;
+        if (state.expiresAt == 0) {
+            state.expiresAt = nowTs + RECOVERY_APPROVAL_TTL;
+        }
+
+        emit TriumvirateApprovalRecorded(actionHash, msg.sender, state.approvalCount, state.expiresAt);
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    /// @notice Desarma o disjuntor global após confirmação de quórum 2-de-3 do `Warden Triumvirate`.
+    function disarmCircuitBreaker() external override onlyWarden {
+        _consumeRecoveryQuorum(RECOVERY_DISARM_CIRCUIT_BREAKER, bytes32(0));
+        circuitBreakerTripped = false;
+        emit CircuitBreakerUpdated(false, msg.sender);
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    /// @notice Retoma um `modelId` pausado após confirmação de quórum 2-de-3 do `Warden Triumvirate`.
+    function unpauseModel(bytes32 modelId) external override onlyWarden {
+        _consumeRecoveryQuorum(RECOVERY_UNPAUSE_MODEL, modelId);
+        pausedModel[modelId] = false;
+        emit ModelPausedUpdated(modelId, false, msg.sender);
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    /// @notice Libera uma proposta em `HOLD` após confirmação de quórum 2-de-3 do `Warden Triumvirate`.
+    /// @dev Nunca permite liberar uma proposta já escalada para `SAFETY_VETO` assinado irreversível.
+    function releaseProposalHold(bytes32 proposalHash) external override onlyWarden {
+        if (permanentSafetyVeto[proposalHash] || _proposalHoldState[proposalHash] == ProposalHoldState.ESCALATED_VETO) {
+            revert SignedVetoIrreversible(proposalHash);
+        }
+        bytes32 actionHash = _consumeRecoveryQuorum(RECOVERY_RELEASE_HOLD, proposalHash);
+        _proposalHoldState[proposalHash] = ProposalHoldState.RELEASED;
+        proposalHoldReason[proposalHash] = bytes32(0);
+        emit ProposalHoldReleased(proposalHash, actionHash, msg.sender);
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    /// @notice Rotaciona um assento (`0..2`) do `Warden Triumvirate` sob quórum 2-de-3.
+    function rotateWarden(uint8 index, address newWarden) external override onlyWarden {
+        if (index >= 3) revert InvalidWardenIndex(index);
+        if (newWarden == address(0)) revert ZeroAddress();
+        if (isWarden(newWarden)) revert DuplicateWarden();
+
+        bytes32 actionHash = _consumeRecoveryQuorum(RECOVERY_ROTATE_WARDEN, keccak256(abi.encode(index, newWarden)));
+        address previous = _wardens[index];
+        _wardens[index] = newWarden;
+        emit WardenRotated(index, previous, newWarden, actionHash);
+    }
+
+    /// @dev Consome quórum 2-de-3 dentro do TTL para o `recoveryNonce` atual e incrementa o nonce.
+    function _consumeRecoveryQuorum(bytes32 actionType, bytes32 targetId) internal returns (bytes32 actionHash) {
+        actionHash = computeRecoveryActionHash(actionType, targetId, recoveryNonce);
+        RecoveryApprovalState storage state = _recoveryApprovals[actionHash];
+
+        uint8 validCount = 0;
+        // forge-lint: disable-next-line(block-timestamp)
+        if (state.expiresAt != 0 && block.timestamp <= uint256(state.expiresAt)) {
+            validCount = state.approvalCount;
+        }
+        if (validCount < WARDEN_QUORUM) {
+            revert QuorumNotReached(actionHash, validCount, WARDEN_QUORUM);
+        }
+
+        state.round += 1;
+        state.approvalCount = 0;
+        state.expiresAt = 0;
+        recoveryNonce += 1;
     }
 
     /// @notice Calcula o digest canônico separado por domínio para assinatura de `SAFETY_VETO` irreversível.
@@ -202,9 +435,9 @@ contract SafetyPlane is ISafetyPlane {
     }
 
     /// @inheritdoc ISafetyPlane
-    /// @notice Registra um `SAFETY_VETO` assinado irreversível validado via `ISignatureVerifier`.
-    /// @dev Append-only: uma vez gravado para `proposalHash`, nenhum mutador `onlyGuardian` pode removê-lo
-    ///      nem sobrescrever seu registro assinado.
+    /// @notice Registra um `SAFETY_VETO` assinado irreversível validado via `ISignatureVerifier` sob autoridade de Warden.
+    /// @dev Append-only: uma vez gravado para `proposalHash`, nenhum mutador nem quórum 2-de-3 pode removê-lo
+    ///      nem sobrescrever seu registro assinado. Se a proposta estiver em `HOLD`, escala para `ESCALATED_VETO`.
     function recordSignedSafetyVeto(
         bytes32 proposalHash,
         bytes32 reasonCode,
@@ -225,9 +458,9 @@ contract SafetyPlane is ISafetyPlane {
             // Conversão segura para bytes20 porque pubkey.length == 20 foi validado acima.
             // forge-lint: disable-next-line(unsafe-typecast)
             guardianSigner = address(bytes20(pubkey));
-            if (!guardians[guardianSigner]) revert Unauthorized();
+            if (!isWarden(guardianSigner)) revert Unauthorized();
         } else {
-            if (!guardians[msg.sender]) revert Unauthorized();
+            if (!isWarden(msg.sender)) revert Unauthorized();
             guardianSigner = msg.sender;
         }
 
@@ -239,9 +472,11 @@ contract SafetyPlane is ISafetyPlane {
             revert InvalidVetoSignature();
         }
 
+        bool wasHeld = _proposalHoldState[proposalHash] == ProposalHoldState.HELD;
         vetoHash = digest;
         permanentSafetyVeto[proposalHash] = true;
         vetoedProposal[proposalHash] = true;
+        _proposalHoldState[proposalHash] = ProposalHoldState.ESCALATED_VETO;
         _signedSafetyVetos[proposalHash] = SignedSafetyVeto({
             active: true,
             vetoHash: vetoHash,
@@ -255,6 +490,9 @@ contract SafetyPlane is ISafetyPlane {
         });
 
         emit SignedSafetyVetoRecorded(proposalHash, vetoHash, guardianSigner, effectiveReason, signatureScheme);
+        if (wasHeld) {
+            emit ProposalHoldEscalated(proposalHash, vetoHash, guardianSigner);
+        }
     }
 
     /// @notice Retorna verdadeiro se a proposta possuir um `SAFETY_VETO` assinado irreversível.
@@ -360,17 +598,22 @@ contract SafetyPlane is ISafetyPlane {
         override
         returns (bool allowed, bytes32 reasonCode)
     {
-        // 0. Veto assinado irreversível (SAFETY_VETO) — prioridade máxima, imune a setProposalVeto
+        // 0. Veto assinado irreversível (SAFETY_VETO) — prioridade máxima, imune a qualquer liberação
         if (permanentSafetyVeto[proposalHash]) {
             return (false, ReasonCodes.SAFETY_VETO);
         }
 
-        // 1. Disjuntor global de guardiões (fail-closed)
+        // 1. Disjuntor global (fail-closed)
         if (circuitBreakerTripped) {
             return (false, ReasonCodes.REJECTED_CIRCUIT_BREAKER);
         }
 
-        // 2. Supervisão de liveness fail-closed (heartbeat TTL Juno x/clock v2)
+        // 2. Estado ternário HOLD (fail-closed até liberação por quórum 2-de-3 ou escalação para SAFETY_VETO)
+        if (_proposalHoldState[proposalHash] == ProposalHoldState.HELD) {
+            return (false, ReasonCodes.SAFETY_HOLD);
+        }
+
+        // 3. Supervisão de liveness fail-closed (heartbeat TTL Juno x/clock v2)
         if (!isHeartbeatFresh()) {
             return (false, ReasonCodes.REJECTED_INDETERMINATE);
         }
@@ -468,10 +711,10 @@ contract SafetyPlane is ISafetyPlane {
         emit ConsentScopeRegistered(scope, true, allowsPii, expiresAt, purposeHash);
     }
 
-    /// @notice Concede ou reativa uma política de `consentScope` sob autoridade de guardião.
+    /// @notice Concede ou reativa uma política de `consentScope` sob autoridade de Warden.
     function grantConsentScope(bytes32 scope, bool allowsPii, uint64 expiresAt, bytes32 purposeHash)
         external
-        onlyGuardian
+        onlyWarden
     {
         if (scope == bytes32(0)) revert InvalidHeartbeat();
         _consentScopes[scope] = ConsentScopePolicy({
@@ -480,8 +723,8 @@ contract SafetyPlane is ISafetyPlane {
         emit ConsentScopeRegistered(scope, true, allowsPii, expiresAt, purposeHash);
     }
 
-    /// @notice Revoga imediatamente um `consentScope` sob autoridade de guardião (fail-closed).
-    function revokeConsentScope(bytes32 scope) external onlyGuardian {
+    /// @notice Revoga imediatamente um `consentScope` sob autoridade de contenção L7 (fail-closed).
+    function revokeConsentScope(bytes32 scope) external onlyGuardianOrWarden {
         ConsentScopePolicy storage policy = _consentScopes[scope];
         policy.registered = true;
         policy.active = false;
