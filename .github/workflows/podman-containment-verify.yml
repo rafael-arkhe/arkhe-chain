@@ -91,9 +91,11 @@ jobs:
           fi
           EXPECTED_SECCOMP="fa5338973b097190125cea4b489f88698df74365085f734d7c462e9381359a2f"
           printf '%s  config/seccomp/arkhe-unified-x86_64-v1/profile.json\n' "$EXPECTED_SECCOMP" | sha256sum -c -
-          echo "podman_version=${PODMAN_VER}" >> "$GITHUB_OUTPUT"
-          echo "oci_runtime=${OCI_RT}" >> "$GITHUB_OUTPUT"
-          echo "runner_os=$(uname -srm)" >> "$GITHUB_OUTPUT"
+          {
+            echo "podman_version=${PODMAN_VER}"
+            echo "oci_runtime=${OCI_RT}"
+            echo "runner_os=$(uname -srm)"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Prepare frozen 22-vector orchestration plan and execute live verification
         id: verify

@@ -732,7 +732,7 @@ description = "Mocks Solidity legados das pontes em rafael-arkhe/arkhe-solana co
 [reserved_cosmwasm_contracts.xclock-heartbeat-supervisor]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "contracts/cosmwasm/xclock-heartbeat-supervisor"
-isolated_from_rust_workspace = true
+isolated_from_rust_workspace = false
 sudo_unjail_required = true
 max_endblocker_gas = 100000
 adr = "docs/adr/ADR-020-juno-xclock-v2-and-cwhooks-exclusion.md"

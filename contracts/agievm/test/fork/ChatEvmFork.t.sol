@@ -148,8 +148,11 @@ contract ChatEvmForkTest is Test {
 
         address proposer = vm.addr(FORK_PROPOSER_PK);
         address guardian = vm.addr(FORK_GUARDIAN_PK);
-        bytes32 modelId = keccak256("chatevm-arbitrum-sepolia-pinned");
         bytes32 policyId = keccak256("agi-n1-fork-policy-v1");
+
+        ModelRegistry modelRegistry = new ModelRegistry();
+        bytes32 modelId = modelRegistry.registerModelVersion("chatevm-arbitrum-sepolia", "0.1.0+fork", chatModelAddress);
+        modelRegistry.pinModelVersion("chatevm-arbitrum-sepolia", "0.1.0+fork");
 
         AegisPolicyRegistry policyRegistry = new AegisPolicyRegistry();
         uint256 policyVersion = policyRegistry.registerPolicy(
@@ -168,9 +171,6 @@ contract ChatEvmForkTest is Test {
         safetyPlane.setWindowConfig(3600, 100);
         safetyPlane.setSignatureVerifier(verifier);
         safetyPlane.setGuardian(guardian, true);
-
-        ModelRegistry modelRegistry = new ModelRegistry();
-        modelRegistry.setModel(modelId, chatModelAddress);
 
         AgiN1GateFacade facade =
             new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, policyId, "2026.12.13-m4", 4_000, 7_500, 1);
@@ -196,11 +196,20 @@ contract ChatEvmForkTest is Test {
             signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
             nonce: 1
         });
+        AgiN1GateFacade.ComplianceContext memory compliance = AgiN1GateFacade.ComplianceContext({
+            consentScope: bytes32(0),
+            piiCommitment: bytes32(0),
+            regulatoryTrailHash: keccak256("DECRETO_13135_2026_M4_FORK"),
+            piiExposed: false,
+            piiSanitized: true,
+            decree13135HumanOversight: true,
+            lgpdAnonymizationOpinion: false
+        });
 
-        bytes32 digest = facade.computeSigningDigest(proposal);
+        bytes32 digest = facade.computeSigningDigest(proposal, compliance);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(FORK_PROPOSER_PK, digest);
         AgiN1GateFacade.FacadeDecision memory approvedDecision =
-            facade.evaluateProposal(proposal, abi.encodePacked(r, s, v));
+            facade.evaluateProposalWithCompliance(proposal, compliance, abi.encodePacked(r, s, v));
         assertTrue(approvedDecision.approved, "proposta valida deve aprovar na fachada AGI-N1 em fork pinado");
         assertEq(approvedDecision.reasonCode, ReasonCodes.APPROVED);
 
@@ -220,10 +229,10 @@ contract ChatEvmForkTest is Test {
         );
 
         proposal.nonce = 2;
-        bytes32 vetoProposalDigest = facade.computeSigningDigest(proposal);
+        bytes32 vetoProposalDigest = facade.computeSigningDigest(proposal, compliance);
         (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(FORK_PROPOSER_PK, vetoProposalDigest);
         AgiN1GateFacade.FacadeDecision memory vetoDecision =
-            facade.evaluateProposal(proposal, abi.encodePacked(r2, s2, v2));
+            facade.evaluateProposalWithCompliance(proposal, compliance, abi.encodePacked(r2, s2, v2));
         assertFalse(vetoDecision.approved, "SAFETY_VETO assinado deve bloquear a proposta no fork");
         assertEq(vetoDecision.reasonCode, ReasonCodes.SAFETY_VETO);
         assertEq(vetoDecision.receipt.safetyVetoHash, vetoHash);
