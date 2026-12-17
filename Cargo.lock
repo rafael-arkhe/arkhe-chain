@@ -1863,6 +1863,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "blake3",
+ "curve25519-dalek",
  "ed25519-dalek",
  "hex",
  "rusqlite",
@@ -2772,6 +2773,7 @@ dependencies = [
  "arkhe-safety-core",
  "arkhe-safety-mcu-stm32h7-hal",
  "ed25519-dalek",
+ "sha2 0.10.9",
 ]
 
 [[package]]
