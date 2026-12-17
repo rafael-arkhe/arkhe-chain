@@ -47,6 +47,12 @@ struct LastCheck {
     reason: String,
 }
 
+impl Default for Session {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Session {
     pub fn new() -> Self {
         Self {
@@ -216,12 +222,12 @@ impl Session {
             self.ladder = Some("L1");
         }
         self.record("grid", verdict, detail.as_bytes());
-        Ok(self.view()        )
+        Ok(self.view())
     }
 
     pub fn handoff(&mut self, body: &[u8]) -> Result<Value, String> {
-        let task: Value = serde_json::from_slice(body)
-            .map_err(|_| "body must be a grid task".to_string())?;
+        let task: Value =
+            serde_json::from_slice(body).map_err(|_| "body must be a grid task".to_string())?;
         self.run_grid(body)?;
         let search = serde_json::to_vec(&json!({
             "train": task["train"],
@@ -276,8 +282,9 @@ impl Session {
             x: Option<u8>,
             y: Option<u8>,
         }
-        let step: Step = serde_json::from_slice(body)
-            .map_err(|_| "body must be an action: 1, 2, 3, 4, 5, undo, click, or reset".to_string())?;
+        let step: Step = serde_json::from_slice(body).map_err(|_| {
+            "body must be an action: 1, 2, 3, 4, 5, undo, click, or reset".to_string()
+        })?;
         if step.action == "reset" || self.arc3.is_none() {
             self.arc3 = Some(crate::arc3::Seek::new());
         }
@@ -421,8 +428,8 @@ impl Session {
             return Ok(());
         }
         let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-        let entries: Vec<Value> = serde_json::from_slice(&bytes)
-            .map_err(|_| "faculty log is not valid".to_string())?;
+        let entries: Vec<Value> =
+            serde_json::from_slice(&bytes).map_err(|_| "faculty log is not valid".to_string())?;
         if entries.len() > 64 {
             return Err("faculty log is longer than 64".into());
         }
@@ -585,11 +592,10 @@ impl Session {
         let public = decode_key(&bundle.public_key_hex)?;
         let leaf = ContentHash::from_str_hash(&bundle.leaf)?;
         let root = ContentHash::from_str_hash(&bundle.root)?;
-        let verdict = if public.as_bytes() == self.key.verifying_key().as_bytes() {
-            "fail"
-        } else if public.verify(&receipt, &signature).is_err() {
-            "fail"
-        } else if !verify_inclusion(leaf, &bundle.proof, root) {
+        let verdict = if public.as_bytes() == self.key.verifying_key().as_bytes()
+            || public.verify(&receipt, &signature).is_err()
+            || !verify_inclusion(leaf, &bundle.proof, root)
+        {
             "fail"
         } else {
             "pass"
@@ -625,7 +631,9 @@ impl Session {
             .actions
             .last()
             .map(|action| action.leaf.to_string())
-            .ok_or_else(|| "prepare a bundle only after this process has recorded an action".to_string())?;
+            .ok_or_else(|| {
+                "prepare a bundle only after this process has recorded an action".to_string()
+            })?;
         Ok(json!({
             "receipt_hex": view["receipt"]["hex"],
             "signature_hex": Value::Null,
@@ -982,7 +990,10 @@ mod tests {
         let draft = session.bundle_draft().unwrap();
         assert!(draft["signature_hex"].is_null());
         assert!(draft["public_key_hex"].is_null());
-        assert_eq!(draft["process_public_key"], session.view()["process_public_key"]);
+        assert_eq!(
+            draft["process_public_key"],
+            session.view()["process_public_key"]
+        );
         assert_eq!(draft["declares_agi"], false);
         assert_eq!(session.view()["assessment"], "pending");
         let mut early = Session::new();
@@ -1099,7 +1110,10 @@ mod tests {
         assert_eq!(body["linked"], false);
         assert_eq!(body["receipt_issued"], false);
         assert_eq!(body["declares_agi"], false);
-        assert_eq!(body["reason"], "the parties were not separated, so no receipt was issued");
+        assert_eq!(
+            body["reason"],
+            "the parties were not separated, so no receipt was issued"
+        );
         assert_eq!(body["session"]["separation"]["pass"], false);
         assert_eq!(body["session"]["separation"]["reason"], "entity is missing");
         assert_eq!(body["session"]["assessment"], "contested");
@@ -1181,9 +1195,7 @@ mod tests {
     #[test]
     fn local_seek_ends_without_an_arc_score() {
         let mut session = Session::new();
-        session
-            .run_arc3(br#"{"action":"1"}"#)
-            .unwrap();
+        session.run_arc3(br#"{"action":"1"}"#).unwrap();
         let view = session.run_arc3(br#"{"action":"1"}"#).unwrap();
         assert_eq!(view["arc3"]["won"], true);
         assert_eq!(view["arc3"]["level"], 1);
@@ -1205,15 +1217,11 @@ mod tests {
                 .as_bytes(),
         );
         let mut session = Session::new();
-        let generation = include_str!(
-            "../../agi-coder-cognition/fixtures/generation/pass.json"
-        );
+        let generation = include_str!("../../agi-coder-cognition/fixtures/generation/pass.json");
         let view = session.run_generation(generation.as_bytes()).unwrap();
         assert_eq!(view["faculties"]["generation"], "pass");
         assert_eq!(view["declares_agi"], false);
-        let executive = include_str!(
-            "../../agi-coder-cognition/fixtures/executive/pass.json"
-        );
+        let executive = include_str!("../../agi-coder-cognition/fixtures/executive/pass.json");
         assert_eq!(
             session.run_executive(executive.as_bytes()).unwrap()["faculties"]["executive_function"],
             "pass"
@@ -1224,39 +1232,32 @@ mod tests {
             session.run_social(social.as_bytes()).unwrap()["faculties"]["social_cognition"],
             "pass"
         );
-        let meta = include_str!(
-            "../../agi-coder-cognition/fixtures/metacognition/agree.json"
-        );
+        let meta = include_str!("../../agi-coder-cognition/fixtures/metacognition/agree.json");
         let view = session.run_metacognition(meta.as_bytes()).unwrap();
         assert_eq!(view["faculties"]["metacognition"], "pass");
         assert_eq!(view["last_check"]["declares_agi"], false);
         assert_eq!(view["last_check"]["verdict"], "pass");
 
         let mut failed = Session::new();
-        let production = include_str!(
-            "../../agi-coder-cognition/fixtures/executive/production.json"
-        );
+        let production =
+            include_str!("../../agi-coder-cognition/fixtures/executive/production.json");
         let view = failed.run_executive(production.as_bytes()).unwrap();
         assert_eq!(view["faculties"]["executive_function"], "fail");
         assert_eq!(view["assessment"], "contested");
-        let self_claim = include_str!(
-            "../../agi-coder-cognition/fixtures/social/self-claim.json"
-        )
-        .replace("PENDING_PROCESS_KEY", &process);
+        let self_claim = include_str!("../../agi-coder-cognition/fixtures/social/self-claim.json")
+            .replace("PENDING_PROCESS_KEY", &process);
         assert_eq!(
             failed.run_social(self_claim.as_bytes()).unwrap()["faculties"]["social_cognition"],
             "fail"
         );
-        let disagree = include_str!(
-            "../../agi-coder-cognition/fixtures/metacognition/disagree.json"
-        );
+        let disagree =
+            include_str!("../../agi-coder-cognition/fixtures/metacognition/disagree.json");
         assert_eq!(
             failed.run_metacognition(disagree.as_bytes()).unwrap()["faculties"]["metacognition"],
             "fail"
         );
-        let ambiguous = include_str!(
-            "../../agi-coder-cognition/fixtures/generation/ambiguous.json"
-        );
+        let ambiguous =
+            include_str!("../../agi-coder-cognition/fixtures/generation/ambiguous.json");
         assert_eq!(
             failed.run_generation(ambiguous.as_bytes()).unwrap()["faculties"]["generation"],
             "fail"

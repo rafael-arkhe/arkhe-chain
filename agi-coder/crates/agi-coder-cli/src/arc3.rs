@@ -41,6 +41,12 @@ pub struct Seek {
     won: bool,
 }
 
+impl Default for Seek {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Seek {
     pub fn new() -> Self {
         Self::begin(1, 0)
@@ -141,7 +147,8 @@ impl Seek {
 
     pub fn load(path: &Path) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-        let saved: Saved = serde_json::from_slice(&bytes).map_err(|_| "local-seek file is not valid".to_string())?;
+        let saved: Saved = serde_json::from_slice(&bytes)
+            .map_err(|_| "local-seek file is not valid".to_string())?;
         if saved.level == 0 || saved.level > LEVELS || saved.size != 8 {
             return Err("local-seek file is out of range".into());
         }

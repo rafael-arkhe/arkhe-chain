@@ -39,6 +39,9 @@ enum Command {
         /// Numeric loopback socket, for example 127.0.0.1:8791.
         #[arg(long, default_value = "127.0.0.1:8791")]
         bind: String,
+        /// Optional durable WAL + WormGraph + Evidence directory.
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
     },
     /// Generate an unverified proposal through a trusted DeepInfer process bridge.
     Infer {
@@ -122,9 +125,9 @@ fn main() -> anyhow::Result<()> {
             &agi_coder_cli::cockpit::Session::attest(&seed, &receipt)
                 .map_err(anyhow::Error::msg)?,
         )?,
-        Command::Ui { bind } => {
+        Command::Ui { bind, state_dir } => {
             let addr = agi_coder_cli::serve::parse_loopback(&bind).map_err(anyhow::Error::msg)?;
-            agi_coder_cli::serve::serve(addr)?;
+            agi_coder_cli::serve::serve_with_state_dir(addr, state_dir)?;
         }
         Command::Infer {
             bridge_config,
@@ -150,11 +153,13 @@ fn main() -> anyhow::Result<()> {
         Command::Arc3 { actions } => {
             let path = std::path::Path::new("observations/local-seek.json");
             let mut session = agi_coder_cli::cockpit::Session::new();
-            session
-                .load_arc3(path)
-                .map_err(anyhow::Error::msg)?;
+            session.load_arc3(path).map_err(anyhow::Error::msg)?;
             let mut last = session.view();
-            for action in actions.split(',').map(str::trim).filter(|item| !item.is_empty()) {
+            for action in actions
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+            {
                 let (name, x, y) = if let Some(rest) = action.strip_prefix("click:") {
                     let mut parts = rest.split(':');
                     let x = parts
@@ -169,10 +174,9 @@ fn main() -> anyhow::Result<()> {
                 } else {
                     (action.to_string(), None, None)
                 };
-                let body = serde_json::to_vec(&serde_json::json!({"action": name, "x": x, "y": y}))?;
-                last = session
-                    .run_arc3(&body)
-                    .map_err(anyhow::Error::msg)?;
+                let body =
+                    serde_json::to_vec(&serde_json::json!({"action": name, "x": x, "y": y}))?;
+                last = session.run_arc3(&body).map_err(anyhow::Error::msg)?;
             }
             session.save_arc3(path).map_err(anyhow::Error::msg)?;
             print(&last)?;
@@ -186,15 +190,20 @@ fn main() -> anyhow::Result<()> {
                 .args(["test", "-p", "agi-coder-cli", "--lib"])
                 .current_dir(&workspace)
                 .status()?;
-            anyhow::ensure!(status.success(), "cargo test failed; local release was not written");
-            print(&agi_coder_cli::ops::release_local(
-                &goal,
-                &workspace,
-                &output,
-                true,
-                "cargo test -p agi-coder-cli --lib",
-            )
-            .map_err(anyhow::Error::msg)?)?
+            anyhow::ensure!(
+                status.success(),
+                "cargo test failed; local release was not written"
+            );
+            print(
+                &agi_coder_cli::ops::release_local(
+                    &goal,
+                    &workspace,
+                    &output,
+                    true,
+                    "cargo test -p agi-coder-cli --lib",
+                )
+                .map_err(anyhow::Error::msg)?,
+            )?
         }
         Command::Run { demo, goal } => {
             anyhow::ensure!(demo, "only the explicit offline demo runner is configured");

@@ -622,8 +622,27 @@ document.getElementById("copy-receipt").addEventListener("click", async () => {
   }
 });
 
+async function refreshPersistence() {
+  try {
+    const p = await readJson(await fetch("/api/persistence"));
+    const el = document.getElementById("persistence-summary");
+    if (!el) return;
+    if (p.mode === "durable_wal_fsync") {
+      el.textContent = `Mode: durable_wal_fsync | Journal entries: ${p.journal_entries} | Evidence files: ${p.evidence_records} | WormGraph leaves: ${p.wormgraph_leaves} | Root: ${p.wormgraph_root}`;
+    } else {
+      el.textContent = `Mode: in_memory (${p.hint || "start with --state-dir to persist WAL and MMR"})`;
+    }
+  } catch (error) {
+    const el = document.getElementById("persistence-summary");
+    if (el) el.textContent = error.message;
+  }
+}
+
+document.getElementById("refresh-persistence")?.addEventListener("click", refreshPersistence);
+
 async function refreshSession() {
   renderSession(await readJson(await fetch("/api/session")));
+  await refreshPersistence();
 }
 
 fetch("/api/status")

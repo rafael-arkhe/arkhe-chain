@@ -47,13 +47,13 @@ The MCP process speaks JSON-RPC over stdio; it waits for client messages. Config
 | Rust crate | Implemented behavior |
 | --- | --- |
 | `agi-coder-core` | Framed BLAKE3 domains, deterministic integer-only CBOR, intent IDs, Ed25519-signed WERs |
-| `agi-coder-kernel` | Trusted signer/requester/operation policy, exact intent/output binding, evidence age checks |
-| `agi-coder-journal` | Admission before dispatch, replay, conflict detection, terminal states, uncertain-outcome reconciliation |
-| `agi-coder-wormgraph` | Append-only in-process MMR, size-bound roots, portable inclusion proofs |
+| `agi-coder-journal` | Admission before dispatch, replay, conflict detection, terminal states, uncertain-outcome reconciliation, plus crash-safe WAL + snapshot compaction (`DurableOperationJournal`) |
+| `agi-coder-wormgraph` | Append-only in-process and WAL-durable (`DurableWormGraph`) MMR, size-bound roots, portable inclusion proofs |
+| `agi-coder-kernel` | Trusted signer/requester/operation policy, exact intent/output binding, evidence age checks, in-memory & content-addressed `.wer.json` disk stores (`FileEvidenceStore`) |
 | `agi-coder-cognition` | Dependency DAG validation, bounded retries, explicit perceive/decide/act/verify loop |
 | `agi-coder-memory` | Working, episodic, and sourced semantic memory; explicit JSON checkpoints |
 | `agi-coder-verification` | Independent-author finite-domain oracles and real process mutation campaigns |
-| `agi-coder-pipeline` | Evidence-gated stage execution, replay protection, conflict-aware file result merging |
+| `agi-coder-pipeline` | Evidence-gated stage execution, replay protection, conflict-aware file result merging, plus isolated staged patch verification (`verify_staged_patch_and_emit_wer`) |
 | `agi-coder-research` | Content-addressed source capture, hypothesis resolution, provider interface |
 | `agi-coder-jules` | Typed REST create/get/poll/activity pagination, patch extraction, conservative review routing |
 | `agi-coder-inference` | Validated sampling, bounded DeepInfer process bridge, content-addressed unverified proposals |
@@ -77,7 +77,7 @@ TypeScript packages: `@agi-coder/sdk` independently verifies MMR proofs and calc
 
 A signature proves which configured key attested a record and detects changed bytes. The signer remains responsible for running independent tests against the recorded output. Author strings alone cannot establish organizational independence. A local MMR proves inclusion relative to an independently trusted root; it does not establish external publication, execution truth, hardware identity, or code correctness.
 
-The journal, evidence store, and MMR are single-process and in memory. Restarting loses their state, so this version must not mediate irreversible production actions. The PostgreSQL migration is a contract for a future durable adapter. Research requires a caller-provided retrieval adapter. DeepInfer generation requires separate engine provisioning; there is no built-in LLM planner, autonomous repository editor, source mutation generator, or production deploy executor. `agi ui` serves a loopback operator page for the catalog, the dependency plan, and the labeled demo. It does not expose `infer` or `verify-spec`. A Tauri shell is not packaged.
+When launched without `--state-dir`, `agi ui` uses an in-memory session journal; passing `agi ui --state-dir <path>` activates local crash-safe BLAKE3-checksummed WAL persistence (`DurableOperationJournal`), `DurableWormGraph`, and `.wer.json` evidence persistence (`FileEvidenceStore`). Live PostgreSQL database execution and hardware GPU/TEE attestation remain separate open gates. Research requires a caller-provided retrieval adapter. DeepInfer generation requires separate engine provisioning; there is no built-in LLM planner or production deploy executor. `agi ui` serves a loopback operator page for status, planning, durable store inspection, and the labeled demo. It does not expose `infer` or `verify-spec`. A Tauri shell is not packaged.
 
 CI, a manually dispatched signed release-candidate workflow, Dockerfiles, and a one-shot Kubernetes demo Job are included. No release, package publication, database migration, or deployment was performed during implementation. `agi mcp` prints the stdio entry; it does not start the server. See [MATURITY.md](docs/MATURITY.md) and [VALIDATION.md](docs/VALIDATION.md).
 

@@ -1,6 +1,8 @@
 //! Single-process admission journal. No external effect may precede `admit`.
+pub mod durable;
 pub mod postgres;
 use agi_coder_core::{ContentHash, WorkIntent};
+pub use durable::DurableOperationJournal;
 pub use postgres::{open_database, postgres_status, SqlJournal};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -35,6 +37,10 @@ pub enum JournalError {
     Conflict,
     #[error("illegal journal transition")]
     Transition,
+    #[error("corrupt durable journal log: {0}")]
+    CorruptLog(String),
+    #[error("journal i/o error: {0}")]
+    Io(String),
     #[error("PostgreSQL is not connected. This process did not apply the migration.")]
     DatabaseUnavailable,
     #[error(transparent)]

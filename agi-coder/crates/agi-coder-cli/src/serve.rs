@@ -1,7 +1,12 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use agi_coder_core::{ContentHash, Did, RequestIdentity, Timestamp, WorkIntent, WorkIntentType};
+use agi_coder_journal::{AdmissionResult, DurableOperationJournal};
+use agi_coder_kernel::FileEvidenceStore;
+use agi_coder_wormgraph::DurableWormGraph;
 use serde::Deserialize;
 
 const INDEX: &str = include_str!("../ui/index.html");
@@ -25,6 +30,48 @@ struct GoalBody {
     goal: String,
 }
 
+#[derive(Deserialize)]
+struct AnchorBody {
+    digest_hex: String,
+}
+
+pub struct DurableRuntime {
+    pub state_dir: PathBuf,
+    pub journal: DurableOperationJournal,
+    pub evidence: FileEvidenceStore,
+    pub wormgraph: DurableWormGraph,
+}
+
+impl DurableRuntime {
+    pub fn open(dir: &Path) -> Result<Self, String> {
+        let journal = DurableOperationJournal::open(dir.join("journal"))
+            .map_err(|e| format!("failed to open durable journal: {e}"))?;
+        let evidence = FileEvidenceStore::open(dir.join("evidence"))
+            .map_err(|e| format!("failed to open durable evidence store: {e}"))?;
+        let wormgraph = DurableWormGraph::open(dir.join("wormgraph"))
+            .map_err(|e| format!("failed to open durable wormgraph: {e}"))?;
+        Ok(Self {
+            state_dir: dir.to_path_buf(),
+            journal,
+            evidence,
+            wormgraph,
+        })
+    }
+
+    pub fn summary(&self) -> serde_json::Value {
+        serde_json::json!({
+            "mode": "durable_wal_fsync",
+            "state_dir": self.state_dir.display().to_string(),
+            "journal_entries": self.journal.len(),
+            "evidence_records": self.evidence.len(),
+            "wormgraph_leaves": self.wormgraph.len(),
+            "wormgraph_root": self.wormgraph.root().to_string(),
+            "authority": false,
+            "declares_agi": false,
+        })
+    }
+}
+
 pub fn parse_loopback(value: &str) -> Result<SocketAddr, String> {
     let addr: SocketAddr = value.parse().map_err(|_| {
         "bind address must be numeric loopback, for example 127.0.0.1:8791".to_string()
@@ -44,6 +91,16 @@ pub fn handle(
     body: &[u8],
     session: &mut crate::cockpit::Session,
 ) -> HttpResponse {
+    handle_with_persistence(method, path, body, session, None)
+}
+
+pub fn handle_with_persistence(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    session: &mut crate::cockpit::Session,
+    mut persistence: Option<&mut DurableRuntime>,
+) -> HttpResponse {
     if body.len() > MAX_BODY {
         return json_error(413, "request body is too large");
     }
@@ -57,6 +114,84 @@ pub fn handle(
         ("GET", "/console.js") => text(200, "text/javascript; charset=utf-8", JS),
         ("GET", "/api/status") => json_ok(&crate::ops::status()),
         ("GET", "/api/session") => json_ok(&session.view()),
+        ("GET", "/api/persistence") => match persistence.as_deref() {
+            Some(rt) => json_ok(&rt.summary()),
+            None => json_ok(&serde_json::json!({
+                "mode": "in_memory",
+                "journal_entries": 0,
+                "evidence_records": 0,
+                "wormgraph_leaves": 0,
+                "wormgraph_root": serde_json::Value::Null,
+                "authority": false,
+                "declares_agi": false,
+                "hint": "Restart with agi ui --state-dir <path> to enable crash-safe WAL persistence."
+            })),
+        },
+        ("POST", "/api/journal/admit") => {
+            let Some(rt) = persistence.as_deref_mut() else {
+                return json_error(
+                    400,
+                    "durable --state-dir is not configured; restart with agi ui --state-dir <path>",
+                );
+            };
+            let parsed = match serde_json::from_slice::<GoalBody>(body) {
+                Ok(v) if !v.goal.trim().is_empty() => v,
+                _ => return json_error(400, "body must be JSON with a non-empty goal string"),
+            };
+            let intent = WorkIntent {
+                requested_by: Did("did:local:operator-ui".into()),
+                intent_type: WorkIntentType::Verify,
+                target: ContentHash::hash(parsed.goal.as_bytes()),
+                parameters: serde_json::json!({ "goal": parsed.goal }),
+                request_identity: RequestIdentity(ContentHash::hash(body)),
+                created_at: Timestamp(0),
+            };
+            match rt.journal.admit(&intent) {
+                Ok(AdmissionResult::New(op_id)) => json_ok(&serde_json::json!({
+                    "admission": "new",
+                    "operation_id": op_id.to_string(),
+                    "journal_entries": rt.journal.len(),
+                })),
+                Ok(AdmissionResult::InProgress) => json_ok(&serde_json::json!({
+                    "admission": "in_progress",
+                    "journal_entries": rt.journal.len(),
+                })),
+                Ok(AdmissionResult::Replay(bytes)) => json_ok(&serde_json::json!({
+                    "admission": "replay",
+                    "response_bytes": bytes.len(),
+                    "journal_entries": rt.journal.len(),
+                })),
+                Ok(other) => json_ok(&serde_json::json!({
+                    "admission": format!("{other:?}"),
+                    "journal_entries": rt.journal.len(),
+                })),
+                Err(e) => json_error(400, &e.to_string()),
+            }
+        }
+        ("POST", "/api/wormgraph/anchor") => {
+            let Some(rt) = persistence else {
+                return json_error(
+                    400,
+                    "durable --state-dir is not configured; restart with agi ui --state-dir <path>",
+                );
+            };
+            let parsed = match serde_json::from_slice::<AnchorBody>(body) {
+                Ok(v) => v,
+                Err(_) => return json_error(400, "body must be JSON with digest_hex"),
+            };
+            let leaf = match parsed.digest_hex.parse::<ContentHash>() {
+                Ok(h) => h,
+                Err(_) => return json_error(400, "digest_hex must be 64 hex chars"),
+            };
+            match rt.wormgraph.append(leaf) {
+                Ok(idx) => json_ok(&serde_json::json!({
+                    "leaf_index": idx,
+                    "root": rt.wormgraph.root().to_string(),
+                    "proof": rt.wormgraph.prove(idx),
+                })),
+                Err(e) => json_error(400, &e.to_string()),
+            }
+        }
         ("POST", "/api/plan") => recorded(session, "plan", "pass", goal(body, crate::ops::plan)),
         ("POST", "/api/demo") => recorded(
             session,
@@ -174,6 +309,17 @@ fn faculty_route(path: &str) -> bool {
 }
 
 pub fn serve(addr: SocketAddr) -> std::io::Result<()> {
+    serve_with_state_dir(addr, None)
+}
+
+pub fn serve_with_state_dir(addr: SocketAddr, state_dir: Option<PathBuf>) -> std::io::Result<()> {
+    let mut persistence = match state_dir {
+        Some(ref dir) => Some(
+            DurableRuntime::open(dir)
+                .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidData, msg))?,
+        ),
+        None => None,
+    };
     let listener = TcpListener::bind(addr)?;
     let mut session = crate::cockpit::Session::new();
     let arc3_path = std::path::Path::new("observations/local-seek.json");
@@ -208,7 +354,13 @@ pub fn serve(addr: SocketAddr) -> std::io::Result<()> {
                     let _ = write_response(&mut stream, &response);
                     continue;
                 }
-                let response = handle(&method, &route, &body, &mut session);
+                let response = handle_with_persistence(
+                    &method,
+                    &route,
+                    &body,
+                    &mut session,
+                    persistence.as_mut(),
+                );
                 if response.status == 200 {
                     if method == "POST" && route == "/api/arc3" {
                         let _ = session.save_arc3(arc3_path);
@@ -496,6 +648,54 @@ mod tests {
         assert_eq!(failed.view()["ladder"], serde_json::Value::Null);
         assert_eq!(failed.view()["assessment"], "contested");
         assert_eq!(failed.view()["declares_agi"], false);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn durable_persistence_routes_survive_runtime_reopen() {
+        let dir = std::env::temp_dir().join(format!("agi-durable-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut session = crate::cockpit::Session::new();
+        {
+            let mut rt = DurableRuntime::open(&dir).unwrap();
+            let p0 = handle_with_persistence(
+                "GET",
+                "/api/persistence",
+                &[],
+                &mut session,
+                Some(&mut rt),
+            );
+            assert_eq!(p0.status, 200);
+            let adm = handle_with_persistence(
+                "POST",
+                "/api/journal/admit",
+                br#"{"goal":"Verify crash recovery"}"#,
+                &mut session,
+                Some(&mut rt),
+            );
+            assert_eq!(adm.status, 200);
+            let anchor_body = serde_json::json!({
+                "digest_hex": ContentHash::hash(b"artifact-1").to_string()
+            })
+            .to_string();
+            let anc = handle_with_persistence(
+                "POST",
+                "/api/wormgraph/anchor",
+                anchor_body.as_bytes(),
+                &mut session,
+                Some(&mut rt),
+            );
+            assert_eq!(anc.status, 200);
+        }
+
+        let mut rt2 = DurableRuntime::open(&dir).unwrap();
+        let p1 =
+            handle_with_persistence("GET", "/api/persistence", &[], &mut session, Some(&mut rt2));
+        let json: serde_json::Value = serde_json::from_slice(&p1.body).unwrap();
+        assert_eq!(json["mode"], "durable_wal_fsync");
+        assert_eq!(json["journal_entries"], 1);
+        assert_eq!(json["wormgraph_leaves"], 1);
+        assert_eq!(json["declares_agi"], false);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -19,6 +19,7 @@
           <a href="#step-separation">Compare keys</a>
           <a href="#step-receipt">Receipt and bundle</a>
           <a href="#step-log">Session log</a>
+          <a href="#step-persistence">Durable store</a>
           <a href="#catalog">Pending catalog</a>
           <a href="#step-tools">Plan and demo</a>
         </nav>
@@ -292,6 +293,13 @@
           </table>
         </div>
         <p id="status-error" class="alert" role="alert" hidden></p>
+        <section id="step-persistence" class="card">
+          <h3>Durable WAL and WormGraph store</h3>
+          <p id="persistence-summary" class="hint">Loading persistence mode...</p>
+          <div class="actions">
+            <button id="refresh-persistence" class="secondary" type="button">Refresh durable state</button>
+          </div>
+        </section>
         <div id="catalog">
         <p id="status-lead">Loading the catalog compiled into this binary.</p>
         <div id="status-facts" class="facts" hidden></div>
