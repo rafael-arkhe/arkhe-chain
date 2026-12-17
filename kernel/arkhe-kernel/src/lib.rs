@@ -2794,6 +2794,8 @@ pub mod agi_gate;
 pub mod authenticated_transport;
 #[cfg(feature = "sqlite-broker")]
 pub mod authorized_action_executor;
+#[cfg(feature = "sqlite-broker")]
+pub mod mcu_shm_transport;
 pub mod broker;
 #[cfg(feature = "sqlite-broker")]
 pub mod broker_sqlite;

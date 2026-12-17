@@ -29,6 +29,9 @@ wasmi.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "time"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [features]
 default = ["std", "baremetal"]
 std = []
