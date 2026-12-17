@@ -48,6 +48,19 @@
     },
     {
       "inputs": [],
+      "name": "COMPLIANCE_PROPOSAL_DIGEST_DOMAIN",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "MAX_BPS",
       "outputs": [
         {
@@ -224,6 +237,48 @@
           ],
           "internalType": "struct AgiN1GateFacade.Proposal",
           "name": "proposal",
+          "type": "tuple"
+        },
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "consentScope",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "piiCommitment",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "regulatoryTrailHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bool",
+              "name": "piiExposed",
+              "type": "bool"
+            },
+            {
+              "internalType": "bool",
+              "name": "piiSanitized",
+              "type": "bool"
+            },
+            {
+              "internalType": "bool",
+              "name": "decree13135HumanOversight",
+              "type": "bool"
+            },
+            {
+              "internalType": "bool",
+              "name": "lgpdAnonymizationOpinion",
+              "type": "bool"
+            }
+          ],
+          "internalType": "struct AgiN1GateFacade.ComplianceContext",
+          "name": "compliance",
           "type": "tuple"
         }
       ],
@@ -500,211 +555,6 @@
           "internalType": "bytes32",
           "name": "mmrRoot",
           "type": "bytes32"
-        }
-      ],
-      "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "components": [
-            {
-              "internalType": "bytes32",
-              "name": "proposalHash",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "modelId",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "string",
-              "name": "modelName",
-              "type": "string"
-            },
-            {
-              "internalType": "string",
-              "name": "modelVersion",
-              "type": "string"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "contextHash",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "bytes",
-              "name": "payload",
-              "type": "bytes"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "actionType",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "uint16",
-              "name": "riskScore",
-              "type": "uint16"
-            },
-            {
-              "internalType": "bool",
-              "name": "isWriteAction",
-              "type": "bool"
-            },
-            {
-              "internalType": "bytes32[]",
-              "name": "evidenceRefs",
-              "type": "bytes32[]"
-            },
-            {
-              "internalType": "uint16",
-              "name": "evidenceCoverage",
-              "type": "uint16"
-            },
-            {
-              "internalType": "bytes",
-              "name": "pubkey",
-              "type": "bytes"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "signatureScheme",
-              "type": "bytes32"
-            },
-            {
-              "internalType": "uint256",
-              "name": "nonce",
-              "type": "uint256"
-            }
-          ],
-          "internalType": "struct AgiN1GateFacade.Proposal",
-          "name": "proposal",
-          "type": "tuple"
-        },
-        {
-          "internalType": "bytes",
-          "name": "signature",
-          "type": "bytes"
-        }
-      ],
-      "name": "evaluateProposal",
-      "outputs": [
-        {
-          "components": [
-            {
-              "internalType": "bool",
-              "name": "approved",
-              "type": "bool"
-            },
-            {
-              "internalType": "bytes32",
-              "name": "reasonCode",
-              "type": "bytes32"
-            },
-            {
-              "components": [
-                {
-                  "internalType": "bytes32",
-                  "name": "proposalHash",
-                  "type": "bytes32"
-                },
-                {
-                  "internalType": "bytes32",
-                  "name": "modelId",
-                  "type": "bytes32"
-                },
-                {
-                  "internalType": "string",
-                  "name": "modelName",
-                  "type": "string"
-                },
-                {
-                  "internalType": "string",
-                  "name": "modelVersion",
-                  "type": "string"
-                },
-                {
-                  "internalType": "bytes32",
-                  "name": "policyId",
-                  "type": "bytes32"
-                },
-                {
-                  "internalType": "string",
-                  "name": "policyVersion",
-                  "type": "string"
-                },
-                {
-                  "internalType": "bytes32",
-                  "name": "contextHash",
-                  "type": "bytes32"
-                },
-                {
-                  "internalType": "uint16",
-                  "name": "evidenceCoverage",
-                  "type": "uint16"
-                },
-                {
-                  "internalType": "uint16",
-                  "name": "riskScore",
-                  "type": "uint16"
-                },
-                {
-                  "internalType": "bool",
-                  "name": "safetyApproved",
-                  "type": "bool"
-                },
-                {
-                  "internalType": "bytes32",
-                  "name": "safetyReasonCode",
-                  "type": "bytes32"
-                },
-                {
-                  "internalType": "bytes32",
-                  "name": "safetyVetoHash",
-                  "type": "bytes32"
-                },
-                {
-                  "internalType": "bytes32",
-                  "name": "decisionCode",
-                  "type": "bytes32"
-                },
-                {
-                  "internalType": "bytes32",
-                  "name": "receiptHash",
-                  "type": "bytes32"
-                },
-                {
-                  "internalType": "bytes32",
-                  "name": "consentScope",
-                  "type": "bytes32"
-                },
-                {
-                  "internalType": "bytes32",
-                  "name": "piiCommitment",
-                  "type": "bytes32"
-                },
-                {
-                  "internalType": "bytes32",
-                  "name": "regulatoryTrailHash",
-                  "type": "bytes32"
-                },
-                {
-                  "internalType": "bytes32",
-                  "name": "pinnedModelId",
-                  "type": "bytes32"
-                }
-              ],
-              "internalType": "struct AgiN1GateFacade.SealedReceipt",
-              "name": "receipt",
-              "type": "tuple"
-            }
-          ],
-          "internalType": "struct AgiN1GateFacade.FacadeDecision",
-          "name": "decision",
-          "type": "tuple"
         }
       ],
       "stateMutability": "nonpayable",
@@ -1139,11 +989,6 @@
           "internalType": "struct IBitLlmReceiptValidator.BitLlmInferenceReceipt",
           "name": "bitLlmReceipt",
           "type": "tuple"
-        },
-        {
-          "internalType": "bool",
-          "name": "enforceCompliance",
-          "type": "bool"
         },
         {
           "internalType": "bool",
@@ -1893,7 +1738,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "cff45e6606272ca0aa7922f72a11a6f018b25d75069dc8ff5c58b51e9d18e4ce",
+  "abi_sha256": "f656c4543aadc191d62acd3aa25a6e67229a1fbda8219b2e27c1d0a0d708b110",
   "contract": "AgiN1GateFacade",
   "evm_version": "cancun",
   "schema_version": "agi-n1-abi-v1",

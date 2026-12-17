@@ -2,7 +2,7 @@ name: RAG v3 temporal gateway
 
 on:
   push:
-    branches: [main, feat/rag-v3-temporal-gateway]
+    branches: [main]
     paths:
       - scripts/arkhe_rag_v3.py
       - scripts/falsify_rag_v3.py
