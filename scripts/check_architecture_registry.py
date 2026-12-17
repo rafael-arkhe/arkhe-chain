@@ -29,7 +29,15 @@ from pathlib import Path
 
 import tomllib
 
-IGNORED_DIRS = {".git", "target", "node_modules", "__pycache__", ".venv", "archive"}
+IGNORED_DIRS = {
+    ".git",
+    ".architecture-registry-guard",
+    "target",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "archive",
+}
 IGNORED_SOLIDITY_DIRS = (IGNORED_DIRS - {"archive"}) | {"lib", "out", "cache"}
 EXCLUDED_INTEGRATION_SOURCE_EXTS = {
     ".rs",
