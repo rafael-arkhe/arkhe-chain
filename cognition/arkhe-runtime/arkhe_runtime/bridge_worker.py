@@ -112,6 +112,57 @@ def _handle_propose_rsi_jax(telemetry: dict, external_goal: str | None) -> dict:
     }
 
 
+def _build_propose_broadcast_items(
+    decision: dict,
+    telemetry: dict,
+) -> list[dict]:
+    anchor = str(decision["anchor"])
+    goal_name = str(decision["goal"]["goal"])
+    urgency = float(decision["goal"].get("urgency", 0.5))
+    action = str(decision["action"] or "MAINTAIN_STEADY_STATE")
+    prediction_error = float(decision["prediction_error"])
+    saturation = float(decision["saturation"])
+    energy = float(decision.get("sensory_energy", 0.0))
+
+    cpu_norm = max(0.0, min(1.0, float(telemetry.get("cpu_usage", 0.0)) / 100.0))
+    lat_norm = max(0.0, min(1.0, float(telemetry.get("network_latency", 0.0)) / 500.0))
+    conn_norm = max(0.0, min(1.0, float(telemetry.get("active_connections", 0.0)) / 1000.0))
+    base_noise = max(0.04, min(0.45, 0.06 + 0.08 * cpu_norm + 0.06 * lat_norm + 0.04 * conn_norm))
+
+    return [
+        {
+            "kind": "anchor",
+            "value": anchor,
+            "salience": 0.4 + (0.6 if anchor == "CRITICAL_STRESS" else 0.15 * cpu_norm),
+            "noise_level": base_noise,
+        },
+        {
+            "kind": "goal",
+            "value": goal_name,
+            "salience": max(0.1, urgency),
+            "noise_level": base_noise * 0.9,
+        },
+        {
+            "kind": "action",
+            "value": action,
+            "salience": max(0.15, 0.5 * saturation + 0.5 * prediction_error + energy + 0.25),
+            "noise_level": base_noise * 1.05,
+        },
+        {
+            "kind": "surprise",
+            "value": f"pe:{prediction_error:.4f}",
+            "salience": max(0.05, prediction_error + 0.2 * lat_norm),
+            "noise_level": base_noise * 1.15,
+        },
+        {
+            "kind": "saturation",
+            "value": f"sat:{saturation:.4f}",
+            "salience": max(0.05, saturation),
+            "noise_level": base_noise * 0.95,
+        },
+    ]
+
+
 def _handle_propose(payload: dict) -> dict:
     telemetry = payload.get("telemetry")
     if not isinstance(telemetry, dict):
@@ -119,6 +170,22 @@ def _handle_propose(payload: dict) -> dict:
     external_goal = payload.get("external_goal")
     if external_goal is not None and not isinstance(external_goal, str):
         raise ValueError("external_goal must be a string or null")
+
+    acal_lesion_raw = payload.get("acal_lesion")
+    if acal_lesion_raw is not None:
+        if not isinstance(acal_lesion_raw, str):
+            raise ValueError("acal_lesion must be a string or null")
+        acal_lesion = acal_lesion_raw.strip().lower()
+        if acal_lesion not in {
+            "none",
+            "metacognition",
+            "broadcast",
+            "attention_schema",
+            "process_self_model",
+        }:
+            raise ValueError(f"unsupported acal_lesion mode: {acal_lesion_raw!r}")
+    else:
+        acal_lesion = "none"
 
     backend = (
         str(payload.get("backend") or os.environ.get("ARKHE_COGNITION_BACKEND", "agentic_cycle"))
@@ -129,18 +196,51 @@ def _handle_propose(payload: dict) -> dict:
         return _handle_propose_rsi_jax(telemetry, external_goal)
 
     cycle = AgenticCognitiveCycle()
+    normalized_telemetry = {
+        "cpu_usage": float(telemetry.get("cpu_usage", 0.0)),
+        "network_latency": float(telemetry.get("network_latency", 0.0)),
+        "active_connections": float(telemetry.get("active_connections", 0.0)),
+        "memory_usage": float(telemetry.get("memory_usage", 0.0)),
+    }
     decision = cycle.decide(
-        {
-            "cpu_usage": float(telemetry.get("cpu_usage", 0.0)),
-            "network_latency": float(telemetry.get("network_latency", 0.0)),
-            "active_connections": float(telemetry.get("active_connections", 0.0)),
-            "memory_usage": float(telemetry.get("memory_usage", 0.0)),
-        },
+        normalized_telemetry,
         external_goal=external_goal,
         mutate=False,
     )
     l4_gate = cycle.evaluate_l4_gate_readonly(decision)
     action = str(decision["action"] or "MAINTAIN_STEADY_STATE") if l4_gate["allowed"] else "HALT"
+
+    items = _build_propose_broadcast_items(decision, normalized_telemetry)
+    # Aquecimento determinístico pré-lesão quando uma ablação controlada é solicitada,
+    # garantindo estado pré-lesão realista sem mutar persistência externa.
+    if acal_lesion != "none":
+        warmup_items = [
+            {
+                "kind": "warmup",
+                "value": "baseline-nominal",
+                "salience": 0.65,
+                "noise_level": 0.08,
+            },
+            {
+                "kind": "goal",
+                "value": "VIABILITY",
+                "salience": 0.40,
+                "noise_level": 0.08,
+            },
+        ]
+        cycle.self_model.broadcast(warmup_items)
+        if acal_lesion == "metacognition":
+            cycle.self_model.lesion_metacognition()
+        elif acal_lesion == "broadcast":
+            cycle.self_model.lesion_broadcast()
+        elif acal_lesion == "attention_schema":
+            cycle.self_model.lesion_attention_schema()
+        elif acal_lesion == "process_self_model":
+            cycle.self_model.lesion_process_self_model()
+
+    cycle.self_model.broadcast(items)
+    acal_telemetry = cycle.self_model.export_acal_telemetry(tau_status="CONFIRMADO")
+
     return {
         "anchor": str(decision["anchor"]),
         "action": action,
@@ -149,6 +249,7 @@ def _handle_propose(payload: dict) -> dict:
         "prediction_error": float(decision["prediction_error"]),
         "horizon": int(decision["plan"].get("horizon", cycle.meta.horizon)),
         "l4_gate": l4_gate,
+        "acal_telemetry": acal_telemetry,
         "env_keys_seen": sorted(os.environ.keys()),
     }
 

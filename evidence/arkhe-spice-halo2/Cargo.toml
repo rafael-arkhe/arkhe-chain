@@ -1,0 +1,19 @@
+[package]
+name = "arkhe-spice-halo2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+arkhe-core = { package = "arkhe-p2p-core", path = "../../p2p/crates/common/arkhe-p2p-core" }
+arkhe-spice.workspace = true
+halo2-axiom = { version = "0.5.3", default-features = false, features = ["circuit-params"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[features]
+default = ["zkml-risc0"]
+zkml-risc0 = ["arkhe-spice/zkml-risc0"]
+
+[dev-dependencies]
+rand.workspace = true
