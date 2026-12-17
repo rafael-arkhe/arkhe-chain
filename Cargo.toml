@@ -60,6 +60,7 @@ members = [
   "orchestration/arkhe-lease-distributor",
   "orchestration/arkhe-safety-gateway",
   "orchestration/arkhe-health-agent",
+  "orchestration/arkhe-host-dispatch",
 
   # Storage (SQL)
   "storage/sql/crates/arkhe-sql",
@@ -71,7 +72,6 @@ members = [
   "verification/crates/arkhe-verify-cli",
   "verification/crates/arkhe-verify-wasm",
   "verification/crates/arkhe-policy-verify-wasm",
-  "verification/crates/arkhe-host-dispatch",
   "verification/crates/arkhe-license-issuer",
   "verification/arkhe-native-control-lab",
   "verification/c2pa-sidecar",

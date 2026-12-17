@@ -15,7 +15,6 @@ on:
       - "kernel/arkhe-p2p-guard/**"
       - "orchestration/arkhe-health/**"
       - "orchestration/arkhe-telemetry/**"
-      - "p2p/contracts/**"
       - "p2p/crates/common/arkhe-crypto/**"
       - "p2p/crates/common/arkhe-p2p-core/**"
       - "p2p/crates/common/arkhe-p2p-health/**"
@@ -54,7 +53,6 @@ on:
       - "kernel/arkhe-p2p-guard/**"
       - "orchestration/arkhe-health/**"
       - "orchestration/arkhe-telemetry/**"
-      - "p2p/contracts/**"
       - "p2p/crates/common/arkhe-crypto/**"
       - "p2p/crates/common/arkhe-p2p-core/**"
       - "p2p/crates/common/arkhe-p2p-health/**"
@@ -138,7 +136,7 @@ jobs:
         uses: ./.github/actions/setup-foundry
 
       - name: Run Golden SP1 Groth16 Foundry tests and gas report
-        working-directory: p2p/contracts
+        working-directory: contracts/p2p
         run: forge test -vv --gas-report --match-path test/ArkheZkVerifier.t.sol --skip "InferenceAttestation" --skip "Governance" --skip "PaymentChannel"
 
   zkvm-guest:
