@@ -57,10 +57,24 @@ pub async fn spawn_loopback_server(
     Ok((local_addr, handle))
 }
 
+/// Handler Prometheus `/metrics` usando a exposição canônica de `arkhe-observability`.
+pub async fn metrics_handler() -> Response {
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            arkhe_observability::PROMETHEUS_CONTENT_TYPE,
+        )],
+        arkhe_observability::render_metrics(),
+    )
+        .into_response()
+}
+
 /// Monta um [`Router`] administrativo com `/healthz`, `/readyz` e `/metrics`,
 /// instrumentado por [`arkhe_telemetry::http::instrument`].
 pub fn admin_router(registry: Arc<HealthRegistry>) -> Router {
-    router(registry)
+    let app = router(registry).route("/metrics", get(metrics_handler));
+    arkhe_telemetry::http::instrument(app)
 }
 
 /// Inicia um servidor HTTP administrativo em loopback (`127.0.0.1` ou `::1`)
@@ -70,9 +84,32 @@ pub fn admin_router(registry: Arc<HealthRegistry>) -> Router {
 pub async fn spawn_loopback_admin_server(
     bind_addr: SocketAddr,
     registry: Arc<HealthRegistry>,
-    _shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
-    spawn_loopback_server(bind_addr, registry).await
+    if !bind_addr.ip().is_loopback() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "o listener administrativo deve escutar apenas em endereço loopback",
+        ));
+    }
+    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    let local_addr = listener.local_addr()?;
+    let app = admin_router(registry);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+                while shutdown_rx.changed().await.is_ok() {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            })
+            .await;
+    });
+    Ok((local_addr, handle))
 }
 
 #[cfg(test)]
@@ -162,9 +199,12 @@ mod tests {
     async fn admin_server_serves_healthz_readyz_and_metrics_on_loopback() {
         let ready = Arc::new(AtomicBool::new(true));
         let ready_flag = Arc::clone(&ready);
-        let registry = Arc::new(HealthRegistry::new("admin-svc").with_check(
-            SyncHealthCheck::new("worker", move || ready_flag.load(Ordering::SeqCst)),
-        ));
+        let registry = Arc::new(
+            HealthRegistry::new("admin-svc")
+                .with_check(SyncHealthCheck::new("worker", move || {
+                    ready_flag.load(Ordering::SeqCst)
+                })),
+        );
 
         // Non-loopback must be rejected fail-closed.
         let (_non_loopback_tx, non_loopback_rx) = tokio::sync::watch::channel(false);

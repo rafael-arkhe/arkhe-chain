@@ -573,7 +573,10 @@ async fn evidential_daemon_drains_inflight_append_and_times_out_idle_peer() {
         .await
         .expect("peer ocioso deve ser desconectado após read_timeout")
         .expect("leitura do peer ocioso deve terminar com EOF");
-    assert_eq!(n, 0, "servidor evidencial deve encerrar peer ocioso com EOF");
+    assert_eq!(
+        n, 0,
+        "servidor evidencial deve encerrar peer ocioso com EOF"
+    );
 
     // 2. AppendEvidence em andamento deve drenar e devolver recibo assinado antes do unlink do socket.
     let client = EvidentialDaemonClient::new(&sock, &daemon_pk_hex).unwrap();

@@ -409,18 +409,23 @@ pub async fn serve_unix_socket(
     socket_path: &Path,
     engine: Arc<EvidentialDaemonEngine>,
     mut shutdown_rx: watch::Receiver<bool>,
-    _read_timeout: std::time::Duration,
-    _drain_timeout: std::time::Duration,
+    read_timeout: std::time::Duration,
+    drain_timeout: std::time::Duration,
 ) -> Result<tokio::task::JoinHandle<()>, EvidentialError> {
     let listener = bind_restricted_unix_listener(socket_path)
         .map_err(|e| EvidentialError::Io(e.to_string()))?;
     let sock_cleanup = socket_path.to_path_buf();
 
     let handle = tokio::spawn(async move {
+        let mut tasks = tokio::task::JoinSet::new();
         loop {
+            while tasks.try_join_next().is_some() {}
+            if *shutdown_rx.borrow() {
+                break;
+            }
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
@@ -428,8 +433,9 @@ pub async fn serve_unix_socket(
                     match accepted {
                         Ok((stream, _)) => {
                             let eng = Arc::clone(&engine);
-                            tokio::spawn(async move {
-                                handle_connection(stream, eng).await;
+                            let peer_shutdown = shutdown_rx.clone();
+                            tasks.spawn(async move {
+                                handle_connection(stream, eng, peer_shutdown, read_timeout).await;
                             });
                         }
                         Err(e) => {
@@ -439,13 +445,25 @@ pub async fn serve_unix_socket(
                 }
             }
         }
+        drop(listener);
+        let _ = tokio::time::timeout(drain_timeout, async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
         let _ = std::fs::remove_file(&sock_cleanup);
     });
 
     Ok(handle)
 }
 
-async fn handle_connection(stream: UnixStream, engine: Arc<EvidentialDaemonEngine>) {
+async fn handle_connection(
+    stream: UnixStream,
+    engine: Arc<EvidentialDaemonEngine>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    read_timeout: std::time::Duration,
+) {
     let peer_creds = match read_peer_credentials(&stream) {
         Ok(c) => EvidentialPeerCredentials {
             uid: c.uid,
@@ -465,8 +483,11 @@ async fn handle_connection(stream: UnixStream, engine: Arc<EvidentialDaemonEngin
             );
             if let Ok(mut bytes) = serde_json::to_vec(&resp) {
                 bytes.push(b'\n');
-                let _ = writer.write_all(&bytes).await;
-                let _ = writer.flush().await;
+                let _ = tokio::time::timeout(read_timeout, async {
+                    let _ = writer.write_all(&bytes).await;
+                    let _ = writer.flush().await;
+                })
+                .await;
             }
             return;
         }
@@ -475,29 +496,91 @@ async fn handle_connection(stream: UnixStream, engine: Arc<EvidentialDaemonEngin
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
 
-    while let Ok(Some(line)) = lines.next_line().await {
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let next_line = tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = tokio::time::timeout(read_timeout, lines.next_line()) => res,
+        };
+
+        let line = match next_line {
+            Ok(Ok(Some(line))) => line,
+            Ok(Ok(None)) | Ok(Err(_)) => break,
+            Err(_) => {
+                arkhe_telemetry::record_rpc_duration("peer_read_timeout", "error", read_timeout);
+                arkhe_observability::record_rpc_request(
+                    "arkhe-evidential-daemon",
+                    "peer_read_timeout",
+                    "error",
+                    read_timeout,
+                );
+                tracing::warn!(
+                    "timeout de leitura/ociosidade no socket evidencial; encerrando peer"
+                );
+                break;
+            }
+        };
+
         if line.trim().is_empty() {
             continue;
         }
-        let response = match serde_json::from_str::<EvidentialIpcCommand>(&line) {
-            Ok(cmd) => engine.handle_command(peer_creds, cmd).await,
+        let started = std::time::Instant::now();
+        let (rpc_method, response) = match serde_json::from_str::<EvidentialIpcCommand>(&line) {
+            Ok(cmd) => {
+                let method = match &cmd {
+                    EvidentialIpcCommand::AppendEvidence { .. } => "append_evidence",
+                    EvidentialIpcCommand::GetEvidence { .. } => "get_evidence",
+                    EvidentialIpcCommand::Status => "status",
+                    EvidentialIpcCommand::Health => "health",
+                };
+                (method, engine.handle_command(peer_creds, cmd).await)
+            }
             Err(e) => {
                 let (root, mmr_len, wal_len) = engine.snapshot_meta().await;
-                EvidentialDaemonEngine::error_response(
-                    CODE_INVALID_REQUEST,
-                    Some(peer_creds),
-                    root,
-                    mmr_len,
-                    wal_len,
-                    format!("comando JSON inválido: {e}"),
+                (
+                    "invalid_request",
+                    EvidentialDaemonEngine::error_response(
+                        CODE_INVALID_REQUEST,
+                        Some(peer_creds),
+                        root,
+                        mmr_len,
+                        wal_len,
+                        format!("comando JSON inválido: {e}"),
+                    ),
                 )
             }
         };
+        let mut write_ok = false;
         if let Ok(mut bytes) = serde_json::to_vec(&response) {
             bytes.push(b'\n');
-            if writer.write_all(&bytes).await.is_err() || writer.flush().await.is_err() {
-                break;
-            }
+            write_ok = tokio::time::timeout(read_timeout, async {
+                writer.write_all(&bytes).await.is_ok() && writer.flush().await.is_ok()
+            })
+            .await
+            .unwrap_or(false);
+        }
+        let elapsed = started.elapsed();
+        let status = if write_ok && response.ok {
+            "ok"
+        } else {
+            "error"
+        };
+        arkhe_telemetry::record_rpc_duration(rpc_method, status, elapsed);
+        arkhe_observability::record_rpc_request(
+            "arkhe-evidential-daemon",
+            rpc_method,
+            status,
+            elapsed,
+        );
+        if !write_ok {
+            break;
         }
     }
 }

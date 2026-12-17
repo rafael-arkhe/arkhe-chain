@@ -37,13 +37,12 @@ async fn bridge_updates_safety_plane_sol_and_relayer_stop_triggers_daemon_fail_c
     let bridge_key = SigningKey::from_bytes(&[0x71u8; 32]);
     let receipt_key = SigningKey::from_bytes(&[0x72u8; 32]);
     let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
-    let (daemon_journal, _daemon_writer) =
-        arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
-            dir.join("daemon-hb-audit.ndjson"),
-            receipt_key.clone(),
-            arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
-        )
-        .unwrap();
+    let (daemon_journal, _daemon_writer) = arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+        dir.join("daemon-hb-audit.ndjson"),
+        receipt_key.clone(),
+        arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .unwrap();
 
     let engine = Arc::new(
         SafetyPlaneEngine::new(
@@ -173,13 +172,12 @@ fn restricted_heartbeat_bridge_uid_cannot_disable_safety_or_modify_limits() {
     let receipt_key = SigningKey::from_bytes(&[0x74u8; 32]);
     let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
     let dir = unique_dir("arkhe-hb-restricted");
-    let (daemon_journal, _daemon_writer) =
-        arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
-            dir.join("daemon-hb-restricted.ndjson"),
-            receipt_key.clone(),
-            arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
-        )
-        .unwrap();
+    let (daemon_journal, _daemon_writer) = arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+        dir.join("daemon-hb-restricted.ndjson"),
+        receipt_key.clone(),
+        arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .unwrap();
 
     let engine = SafetyPlaneEngine::new(
         SafetyPlaneConfig {

@@ -294,8 +294,10 @@ fn cg5_cg6_active_stop_stabilization_and_p999_latency_benchmark() {
     assert!(allows_stabilizing_torque(EStopState::ActiveStop));
 
     let plc_key = [0x42u8; 32];
-    let safety_layer =
-        arkhe_safety_core::SafetyLayer::with_uniform_limits(arkhe_safety_core::SafetyLimits::default(), plc_key);
+    let safety_layer = arkhe_safety_core::SafetyLayer::with_uniform_limits(
+        arkhe_safety_core::SafetyLimits::default(),
+        plc_key,
+    );
     let mut latencies_ms = Vec::with_capacity(1000);
     for run in 0..1000 {
         let peak_load = run % 2 == 1;

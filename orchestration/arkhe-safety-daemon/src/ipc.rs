@@ -20,10 +20,10 @@ use arkhe_kernel::{
     safety_client::SignedSafetyReceipt,
     safety_lease::{SafetyEpochLeaseVerifier, SafetyLeaseError, SharedMemoryLeaseBus},
 };
+use arkhe_safety_protocol::{SignedHeartbeatUpdate, GENESIS_RECEIPT_HASH_HEX};
 use arkhe_safety_transport::{
     bind_restricted_unix_listener, read_peer_credentials, PeerRole, PeerUidPolicy,
 };
-use arkhe_safety_protocol::{SignedHeartbeatUpdate, GENESIS_RECEIPT_HASH_HEX};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
@@ -503,8 +503,7 @@ impl SafetyPlaneEngine {
         error: Option<String>,
     ) -> SafetyIpcResponse {
         let now_ns = self.clock.now_ns();
-        let audit_healthy = !inner.audit_overflow_escalated
-            && !self.audit_journal.has_failed();
+        let audit_healthy = !inner.audit_overflow_escalated && !self.audit_journal.has_failed();
         let hw_estop = self.hardware_driver.is_hardware_estop_asserted();
         let sto_latched = self.hardware_driver.is_sto_latched();
         let onchain_fresh = !self.onchain_heartbeat_enforced || inner.onchain_heartbeat_fresh;
@@ -1090,8 +1089,8 @@ impl SafetyPlaneEngine {
             } => {
                 let hw_estop = self.hardware_driver.is_hardware_estop_asserted();
                 let sto_latched = self.hardware_driver.is_sto_latched();
-                let audit_healthy = !inner.audit_overflow_escalated
-                    && !self.audit_journal.has_failed();
+                let audit_healthy =
+                    !inner.audit_overflow_escalated && !self.audit_journal.has_failed();
                 let onchain_fresh =
                     !self.onchain_heartbeat_enforced || inner.onchain_heartbeat_fresh;
                 let (ext_hb_fresh, _) = self.external_heartbeat_snapshot(&inner, now_ns);
@@ -1185,8 +1184,8 @@ impl SafetyPlaneEngine {
                 outcome,
             } => {
                 let hw_estop = self.hardware_driver.is_hardware_estop_asserted();
-                let audit_healthy = !inner.audit_overflow_escalated
-                    && !self.audit_journal.has_failed();
+                let audit_healthy =
+                    !inner.audit_overflow_escalated && !self.audit_journal.has_failed();
                 let ok = audit_healthy;
                 let code = if ok {
                     "OK".to_string()

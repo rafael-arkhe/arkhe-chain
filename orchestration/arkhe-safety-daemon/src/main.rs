@@ -9,9 +9,7 @@ use arkhe_safety_daemon::{
     },
     watchdog::{SystemMonotonicClock, WatchdogThresholds},
 };
-use arkhe_safety_transport::{
-    load_required_signing_key, parse_verifying_key_hex,
-};
+use arkhe_safety_transport::{load_required_signing_key, parse_verifying_key_hex};
 use clap::Parser;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::{

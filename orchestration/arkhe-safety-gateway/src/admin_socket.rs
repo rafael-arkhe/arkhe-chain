@@ -160,9 +160,9 @@ pub const DEFAULT_ADMIN_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration
 pub async fn serve_admin_socket(
     socket_path: &Path,
     endpoint: Arc<AdminEndpoint>,
-    _shutdown_rx: tokio::sync::watch::Receiver<bool>,
-    _read_timeout: std::time::Duration,
-    _drain_timeout: std::time::Duration,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    read_timeout: std::time::Duration,
+    drain_timeout: std::time::Duration,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     if let Some(parent) = socket_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -182,22 +182,50 @@ pub async fn serve_admin_socket(
     std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("falha ao restringir permissões do socket admin: {e}"))?;
 
+    let sock_cleanup = socket_path.to_path_buf();
     let handle = tokio::spawn(async move {
+        let mut tasks = tokio::task::JoinSet::new();
         loop {
-            let Ok((stream, _)) = listener.accept().await else {
+            while tasks.try_join_next().is_some() {}
+            if *shutdown_rx.borrow() {
                 break;
-            };
-            let ep = Arc::clone(&endpoint);
-            tokio::spawn(async move {
-                let _ = handle_admin_peer(stream, &ep).await;
-            });
+            }
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        break;
+                    };
+                    let ep = Arc::clone(&endpoint);
+                    tasks.spawn(async move {
+                        let _ = handle_admin_peer(stream, &ep, read_timeout).await;
+                    });
+                }
+            }
         }
+        drop(listener);
+        let _ = tokio::time::timeout(drain_timeout, async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        let _ = std::fs::remove_file(&sock_cleanup);
     });
 
     Ok(handle)
 }
 
-async fn handle_admin_peer(mut stream: UnixStream, endpoint: &AdminEndpoint) -> Result<(), String> {
+async fn handle_admin_peer(
+    mut stream: UnixStream,
+    endpoint: &AdminEndpoint,
+    read_timeout: std::time::Duration,
+) -> Result<(), String> {
+    let started = std::time::Instant::now();
     let cred = stream
         .peer_cred()
         .map_err(|e| format!("falha ao ler SO_PEERCRED: {e}"))?;
@@ -206,39 +234,83 @@ async fn handle_admin_peer(mut stream: UnixStream, endpoint: &AdminEndpoint) -> 
     let (reader_half, mut writer_half) = stream.split();
     let mut reader = BufReader::new(reader_half);
     let mut line = String::new();
-    let read_bytes = reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| e.to_string())?;
+    let read_bytes = match tokio::time::timeout(read_timeout, reader.read_line(&mut line)).await {
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) => {
+            let elapsed = started.elapsed();
+            arkhe_telemetry::record_rpc_duration("admin_read", "error", elapsed);
+            arkhe_observability::record_rpc_request(
+                "arkhe-safety-gateway",
+                "admin_read",
+                "error",
+                elapsed,
+            );
+            return Err(e.to_string());
+        }
+        Err(_) => {
+            let elapsed = started.elapsed();
+            arkhe_telemetry::record_rpc_duration("admin_read_timeout", "error", elapsed);
+            arkhe_observability::record_rpc_request(
+                "arkhe-safety-gateway",
+                "admin_read_timeout",
+                "error",
+                elapsed,
+            );
+            tracing::warn!("timeout de leitura no socket admin do gateway; encerrando peer ocioso");
+            return Err("timeout de leitura no socket admin".to_string());
+        }
+    };
     if read_bytes == 0 {
         return Ok(());
     }
 
-    let response = match serde_json::from_str::<GatewayAdminCommand>(line.trim()) {
-        Ok(cmd) => endpoint.handle_command(peer_uid, cmd).await,
-        Err(err) => GatewayAdminResponse {
-            ok: false,
-            code: "FAIL_CLOSED_INVALID_COMMAND".to_string(),
-            estop_active: true,
-            safety_state: EStopState::ActiveStop,
-            watchdog_level: "UNKNOWN".to_string(),
-            watchdog_stage: None,
-            hardware_estop_active: false,
-            external_heartbeat_fresh: false,
-            external_heartbeat_ttl_remaining_secs: None,
-            peer_uid: Some(peer_uid),
-            error: Some(format!("invalid_admin_command: {err}")),
-        },
+    let (rpc_method, response) = match serde_json::from_str::<GatewayAdminCommand>(line.trim()) {
+        Ok(cmd) => {
+            let method = match cmd {
+                GatewayAdminCommand::Status => "admin_status",
+                GatewayAdminCommand::TriggerEStop { .. } => "admin_trigger_estop",
+            };
+            (method, endpoint.handle_command(peer_uid, cmd).await)
+        }
+        Err(err) => (
+            "admin_invalid",
+            GatewayAdminResponse {
+                ok: false,
+                code: "FAIL_CLOSED_INVALID_COMMAND".to_string(),
+                estop_active: true,
+                safety_state: EStopState::ActiveStop,
+                watchdog_level: "UNKNOWN".to_string(),
+                watchdog_stage: None,
+                hardware_estop_active: false,
+                external_heartbeat_fresh: false,
+                external_heartbeat_ttl_remaining_secs: None,
+                peer_uid: Some(peer_uid),
+                error: Some(format!("invalid_admin_command: {err}")),
+            },
+        ),
     };
 
     let mut out = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
     out.push(b'\n');
-    writer_half
-        .write_all(&out)
-        .await
-        .map_err(|e| e.to_string())?;
-    writer_half.flush().await.map_err(|e| e.to_string())?;
-    Ok(())
+    let write_res = tokio::time::timeout(read_timeout, async {
+        writer_half
+            .write_all(&out)
+            .await
+            .map_err(|e| e.to_string())?;
+        writer_half.flush().await.map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "timeout de escrita no socket admin".to_string())?;
+
+    let elapsed = started.elapsed();
+    let status = if write_res.is_ok() && response.ok {
+        "ok"
+    } else {
+        "error"
+    };
+    arkhe_telemetry::record_rpc_duration(rpc_method, status, elapsed);
+    arkhe_observability::record_rpc_request("arkhe-safety-gateway", rpc_method, status, elapsed);
+    write_res
 }
 
 /// Helper cliente para enviar comandos ao endpoint Unix autenticado do gateway.

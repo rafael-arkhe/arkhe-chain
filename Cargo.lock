@@ -1617,8 +1617,11 @@ name = "arkhe-evidential-daemon"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "arkhe-health",
  "arkhe-mmr",
+ "arkhe-observability",
  "arkhe-safety-transport",
+ "arkhe-telemetry",
  "arkhe-wormgraph",
  "async-trait",
  "blake3",
@@ -1632,7 +1635,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -1771,6 +1773,7 @@ dependencies = [
  "arkhe-observability",
  "arkhe-safety-daemon",
  "arkhe-safety-protocol",
+ "arkhe-telemetry",
  "async-trait",
  "base64 0.22.1",
  "blake3",
@@ -1785,7 +1788,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -1929,6 +1931,7 @@ dependencies = [
  "arkhe-health",
  "arkhe-kernel",
  "arkhe-observability",
+ "arkhe-telemetry",
  "async-trait",
  "base64 0.22.1",
  "clap",
@@ -1941,7 +1944,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
@@ -2708,8 +2710,12 @@ dependencies = [
  "arkhe-core",
  "arkhe-gate",
  "arkhe-governance",
+ "arkhe-health",
  "arkhe-kernel",
+ "arkhe-observability",
  "arkhe-safety-daemon",
+ "arkhe-safety-transport",
+ "arkhe-telemetry",
  "async-trait",
  "base64 0.22.1",
  "blake3",
@@ -2725,7 +2731,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-subscriber 0.3.23",
 ]
 
 [[package]]

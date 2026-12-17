@@ -1,14 +1,19 @@
 //! Binário `arkhe-safety-gateway` — gateway federado de E-stop e relayer on-chain.
 
+use arkhe_health::{axum::spawn_loopback_admin_server, HealthRegistry, SyncHealthCheck};
 use arkhe_safety_gateway::{
-    admin_socket::{serve_admin_socket, AdminEndpoint},
+    admin_socket::{
+        serve_admin_socket, AdminEndpoint, DEFAULT_ADMIN_DRAIN_TIMEOUT, DEFAULT_ADMIN_READ_TIMEOUT,
+    },
     daemon_client::SafetyDaemonClient,
-    jules_bridge::{serve_jules_bridge, JulesBridge},
+    jules_bridge::{serve_jules_bridge, JulesBridge, DEFAULT_DRAIN_TIMEOUT},
     jules_wire::ContentHash,
 };
+use arkhe_safety_transport::load_required_signing_key;
 use clap::Parser;
-use ed25519_dalek::SigningKey;
+use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,6 +59,22 @@ struct Cli {
     #[arg(long, env = "ARKHE_JULES_SIDECAR_TIMEOUT_MS", default_value_t = 2000)]
     sidecar_timeout_ms: u64,
 
+    /// Timeout de leitura/ociosidade em milissegundos no socket admin.
+    #[arg(
+        long,
+        env = "ARKHE_SAFETY_GATEWAY_ADMIN_READ_TIMEOUT_MS",
+        default_value_t = DEFAULT_ADMIN_READ_TIMEOUT.as_millis() as u64
+    )]
+    admin_read_timeout_ms: u64,
+
+    /// Timeout de drenagem graciosa em milissegundos ao receber SIGTERM/SIGINT.
+    #[arg(
+        long,
+        env = "ARKHE_SAFETY_GATEWAY_DRAIN_TIMEOUT_MS",
+        default_value_t = DEFAULT_DRAIN_TIMEOUT.as_millis() as u64
+    )]
+    drain_timeout_ms: u64,
+
     /// Identificador da chave Ed25519 usada pelo gateway para assinar `SafetyRejectionReceipt`.
     #[arg(
         long,
@@ -66,33 +87,52 @@ struct Cli {
     #[arg(long, env = "ARKHE_SAFETY_GATEWAY_SIGNING_KEY_HEX")]
     signing_key_hex: Option<String>,
 
+    /// Caminho de arquivo contendo a semente hexadecimal (32 bytes) da chave Ed25519.
+    #[arg(long, env = "ARKHE_SAFETY_GATEWAY_SIGNING_KEY_FILE")]
+    signing_key_file: Option<PathBuf>,
+
+    /// Endereço loopback opcional (`127.0.0.1:<porta>` ou `[::1]:<porta>`) para `/healthz`, `/readyz` e `/metrics`.
+    #[arg(long, env = "ARKHE_SAFETY_GATEWAY_ADMIN_LISTEN")]
+    admin_listen: Option<SocketAddr>,
+
     /// UIDs autorizados a consultar estado e acionar E-stop no socket admin (`SO_PEERCRED`).
     #[arg(long = "allowed-admin-uid", value_delimiter = ',')]
     allowed_admin_uids: Vec<u32>,
 }
 
-fn load_signing_key(hex_opt: Option<&str>) -> Result<SigningKey, String> {
-    if let Some(raw) = hex_opt {
-        let bytes =
-            hex::decode(raw.trim()).map_err(|e| format!("signing_key_hex inválido: {e}"))?;
-        let arr: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| "signing_key_hex deve conter exatamente 32 bytes".to_string())?;
-        Ok(SigningKey::from_bytes(&arr))
-    } else {
-        let mut seed = [0u8; 32];
-        let hash = blake3::hash(format!("arkhe-safety-gateway-{}", std::process::id()).as_bytes());
-        seed.copy_from_slice(hash.as_bytes());
-        Ok(SigningKey::from_bytes(&seed))
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let telemetry = match arkhe_telemetry::init("arkhe-safety-gateway", "info").await {
+        Ok(guard) => guard,
+        Err(err) => {
+            eprintln!("arkhe-safety-gateway (fail-closed): falha ao inicializar telemetria: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    let result = run(cli).await;
+    arkhe_telemetry::shutdown(telemetry).await;
+
+    if let Err(err) = result {
+        eprintln!("arkhe-safety-gateway (fail-closed): {err}");
+        std::process::exit(1);
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt::init();
-    let cli = Cli::parse();
+async fn run(cli: Cli) -> Result<(), String> {
+    let signing_key = load_required_signing_key(
+        cli.signing_key_hex.as_deref(),
+        cli.signing_key_file.as_deref(),
+        "ARKHE_SAFETY_GATEWAY_SIGNING_KEY_HEX",
+        "ARKHE_SAFETY_GATEWAY_SIGNING_KEY_FILE",
+    )
+    .map_err(|err| {
+        format!(
+            "chave Ed25519 obrigatória ausente ou inválida (--signing-key-hex / --signing-key-file / ARKHE_SAFETY_GATEWAY_SIGNING_KEY_HEX / ARKHE_SAFETY_GATEWAY_SIGNING_KEY_FILE): {err}"
+        )
+    })?;
 
-    let signing_key = load_signing_key(cli.signing_key_hex.as_deref())?;
     let daemon = SafetyDaemonClient::new(
         &cli.daemon_socket,
         Duration::from_millis(cli.daemon_timeout_ms),
@@ -114,20 +154,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let admin = Arc::new(AdminEndpoint::new(daemon, allowed_uids));
 
-    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let read_timeout = Duration::from_millis(cli.admin_read_timeout_ms.max(50));
+    let drain_timeout = Duration::from_millis(
+        cli.drain_timeout_ms
+            .max(DEFAULT_ADMIN_DRAIN_TIMEOUT.as_millis().min(100) as u64),
+    );
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let ready = Arc::new(AtomicBool::new(true));
+    let ready_flag = Arc::clone(&ready);
+    let admin_server = if let Some(bind_addr) = cli.admin_listen {
+        let registry = Arc::new(HealthRegistry::new("arkhe-safety-gateway").with_check(
+            SyncHealthCheck::new("gateway_sockets", move || ready_flag.load(Ordering::SeqCst)),
+        ));
+        let (local_addr, handle) =
+            spawn_loopback_admin_server(bind_addr, registry, shutdown_rx.clone())
+                .await
+                .map_err(|e| format!("falha ao iniciar servidor administrativo HTTP: {e}"))?;
+        tracing::info!(admin_listen = %local_addr, "listener administrativo loopback iniciado");
+        Some(handle)
+    } else {
+        None
+    };
+
     let jules_handle = serve_jules_bridge(
         &cli.gateway_socket,
         bridge,
         shutdown_rx.clone(),
-        arkhe_safety_gateway::jules_bridge::DEFAULT_DRAIN_TIMEOUT,
+        drain_timeout,
     )
     .await?;
     let admin_handle = serve_admin_socket(
         &cli.admin_socket,
         admin,
         shutdown_rx,
-        arkhe_safety_gateway::admin_socket::DEFAULT_ADMIN_READ_TIMEOUT,
-        arkhe_safety_gateway::admin_socket::DEFAULT_ADMIN_DRAIN_TIMEOUT,
+        read_timeout,
+        drain_timeout,
     )
     .await?;
 
@@ -138,9 +200,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "arkhe-safety-gateway iniciado em modo fail-closed"
     );
 
-    tokio::signal::ctrl_c().await?;
-    jules_handle.abort();
-    admin_handle.abort();
+    arkhe_telemetry::shutdown_signal().await;
+    tracing::info!("sinal de encerramento recebido; drenando conexões IPC do gateway");
+    ready.store(false, Ordering::SeqCst);
+    let _ = shutdown_tx.send(true);
+
+    let _ = jules_handle.await;
+    let _ = admin_handle.await;
+    if let Some(handle) = admin_server {
+        let _ = tokio::time::timeout(drain_timeout, handle).await;
+    }
     let _ = std::fs::remove_file(&cli.gateway_socket);
     let _ = std::fs::remove_file(&cli.admin_socket);
     Ok(())

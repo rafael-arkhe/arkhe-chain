@@ -2,12 +2,18 @@
 //! Binário standalone `arkhe-evidential-daemon`.
 
 use arkhe_evidential_daemon::{
-    protocol::EvidentialPeerPolicy, serve_unix_socket, EvidentialDaemonEngine,
-    FileLedgerEvidenceAnchor, MlDsa65DaemonSigner,
+    protocol::EvidentialPeerPolicy,
+    serve_unix_socket,
+    server::{DEFAULT_DRAIN_TIMEOUT, DEFAULT_PEER_READ_TIMEOUT},
+    EvidentialDaemonEngine, FileLedgerEvidenceAnchor, MlDsa65DaemonSigner,
 };
+use arkhe_health::{axum::spawn_loopback_admin_server, HealthRegistry, SyncHealthCheck};
 use clap::Parser;
+use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::watch;
 
 #[derive(Debug, Parser)]
@@ -55,19 +61,37 @@ struct Cli {
     /// Identificador da autoridade de ancoragem.
     #[arg(long, default_value = "arkhe-evidential-anchor-v1")]
     anchor_id: String,
+
+    /// Endereço loopback opcional (`127.0.0.1:<porta>` ou `[::1]:<porta>`) para `/healthz`, `/readyz` e `/metrics` (ou env `ARKHE_EVIDENTIAL_DAEMON_ADMIN_LISTEN`).
+    #[arg(long)]
+    admin_listen: Option<SocketAddr>,
+
+    /// Timeout de leitura/ociosidade em milissegundos por peer no socket Unix.
+    #[arg(long, default_value_t = DEFAULT_PEER_READ_TIMEOUT.as_millis() as u64)]
+    peer_read_timeout_ms: u64,
+
+    /// Timeout de drenagem graciosa em milissegundos ao receber SIGTERM/SIGINT.
+    #[arg(long, default_value_t = DEFAULT_DRAIN_TIMEOUT.as_millis() as u64)]
+    drain_timeout_ms: u64,
 }
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .json()
-        .init();
+    let cli = Cli::parse();
+    let telemetry = match arkhe_telemetry::init("arkhe-evidential-daemon", "info").await {
+        Ok(guard) => guard,
+        Err(err) => {
+            eprintln!(
+                "arkhe-evidential-daemon (fail-closed): falha ao inicializar telemetria: {err}"
+            );
+            std::process::exit(1);
+        }
+    };
 
-    if let Err(err) = run().await {
+    let result = run(cli).await;
+    arkhe_telemetry::shutdown(telemetry).await;
+
+    if let Err(err) = result {
         eprintln!("arkhe-evidential-daemon (fail-closed): {err}");
         std::process::exit(1);
     }
@@ -89,9 +113,26 @@ fn resolve_required_arg(
     Err(err_msg.to_string())
 }
 
-async fn run() -> Result<(), String> {
-    let cli = Cli::parse();
+fn resolve_optional_socket_addr(
+    arg: Option<SocketAddr>,
+    env_var: &str,
+) -> Result<Option<SocketAddr>, String> {
+    if let Some(addr) = arg {
+        return Ok(Some(addr));
+    }
+    if let Ok(raw) = std::env::var(env_var) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let parsed = trimmed
+                .parse::<SocketAddr>()
+                .map_err(|e| format!("endereço inválido em {env_var}: {e}"))?;
+            return Ok(Some(parsed));
+        }
+    }
+    Ok(None)
+}
 
+async fn run(cli: Cli) -> Result<(), String> {
     let signing_seed = resolve_required_arg(
         cli.signing_key_seed_hex,
         "ARKHE_EVIDENTIAL_SIGNING_KEY_SEED_HEX",
@@ -112,6 +153,8 @@ async fn run() -> Result<(), String> {
         "ARKHE_EVIDENTIAL_PINNED_ANCHOR_PUBLIC_KEY_HEX",
         "chave pública ML-DSA-65 fixada da âncora ausente (--pinned-anchor-public-key-hex / ARKHE_EVIDENTIAL_PINNED_ANCHOR_PUBLIC_KEY_HEX)",
     )?;
+    let admin_listen =
+        resolve_optional_socket_addr(cli.admin_listen, "ARKHE_EVIDENTIAL_DAEMON_ADMIN_LISTEN")?;
 
     let peer_policy =
         EvidentialPeerPolicy::new(cli.allowed_uids, cli.allowed_pids).map_err(|e| e.to_string())?;
@@ -140,13 +183,34 @@ async fn run() -> Result<(), String> {
         .map_err(|e| e.to_string())?,
     );
 
+    let read_timeout = Duration::from_millis(cli.peer_read_timeout_ms.max(50));
+    let drain_timeout = Duration::from_millis(cli.drain_timeout_ms.max(100));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let ready = Arc::new(AtomicBool::new(true));
+    let ready_flag = Arc::clone(&ready);
+    let admin_server = if let Some(bind_addr) = admin_listen {
+        let registry = Arc::new(HealthRegistry::new("arkhe-evidential-daemon").with_check(
+            SyncHealthCheck::new("evidential_socket", move || {
+                ready_flag.load(Ordering::SeqCst)
+            }),
+        ));
+        let (local_addr, handle) =
+            spawn_loopback_admin_server(bind_addr, registry, shutdown_rx.clone())
+                .await
+                .map_err(|e| format!("falha ao iniciar servidor administrativo HTTP: {e}"))?;
+        tracing::info!(admin_listen = %local_addr, "listener administrativo loopback iniciado");
+        Some(handle)
+    } else {
+        None
+    };
+
     let server_handle = serve_unix_socket(
         &cli.socket,
         engine,
         shutdown_rx,
-        arkhe_evidential_daemon::server::DEFAULT_PEER_READ_TIMEOUT,
-        arkhe_evidential_daemon::server::DEFAULT_DRAIN_TIMEOUT,
+        read_timeout,
+        drain_timeout,
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -157,24 +221,13 @@ async fn run() -> Result<(), String> {
         "arkhe-evidential-daemon iniciado com sucesso"
     );
 
-    wait_for_shutdown_signal().await;
+    arkhe_telemetry::shutdown_signal().await;
+    tracing::info!("sinal de encerramento recebido; drenando conexões do daemon evidencial");
+    ready.store(false, Ordering::SeqCst);
     let _ = shutdown_tx.send(true);
     let _ = server_handle.await;
+    if let Some(handle) = admin_server {
+        let _ = tokio::time::timeout(drain_timeout, handle).await;
+    }
     Ok(())
-}
-
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("registrar handler SIGTERM");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = sigterm.recv() => {}
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }
