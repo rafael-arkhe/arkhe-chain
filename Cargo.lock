@@ -1152,6 +1152,7 @@ dependencies = [
  "arkhe-learning",
  "arkhe-metacognition",
  "arkhe-perception",
+ "arkhe-rag",
  "arkhe-world-model",
  "llguidance",
  "serde",
