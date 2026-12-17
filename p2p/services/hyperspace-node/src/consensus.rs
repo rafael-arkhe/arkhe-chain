@@ -599,8 +599,15 @@ impl MysticetiConsensusEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::p2p::{send_authenticated_request, MmrAnchorCommitment};
-    use arkhe_crypto::{GatewayTrustRoot, MlDsa65KeyPair};
+    use crate::p2p::{
+        send_authenticated_request, verify_frame, AnchorPayload, MmrAnchorCommitment,
+    };
+    use arkhe_afir::AfirSigner;
+    use arkhe_crypto::{
+        DistributedHybridSignature, GatewayTrustRoot, MlDsa65KeyPair, MlDsa65PublicKey,
+        MlDsa65Signature,
+    };
+    use arkhe_hyperspace_sdk::DagBlock;
 
     fn make_gateway() -> (MlDsa65KeyPair, SigningKey, GatewayTrustRoot) {
         let pqc = MlDsa65KeyPair::generate();
@@ -793,5 +800,423 @@ mod tests {
         }
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_submit_afir_anchor_rejects_untrusted_key_and_inserts_dag_block_with_peer_acks() {
+        let node1_pqc = MlDsa65KeyPair::generate();
+        let node2_pqc = MlDsa65KeyPair::generate();
+        let mut validators = BTreeMap::new();
+        validators.insert("node-1".to_string(), node1_pqc.public.clone());
+        validators.insert("node-2".to_string(), node2_pqc.public.clone());
+
+        let node1 = MysticetiConsensusEngine::with_validators(
+            "node-1".into(),
+            node1_pqc,
+            validators.clone(),
+        )
+        .expect("node-1 committee");
+        let node2 =
+            MysticetiConsensusEngine::with_validators("node-2".into(), node2_pqc, validators)
+                .expect("node-2 committee");
+
+        let (addr1, handle1) = node1
+            .bind_and_serve("127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("bind node-1");
+        let (addr2, handle2) = node2
+            .bind_and_serve("127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("bind node-2");
+
+        node1.add_peer(PeerEndpoint {
+            node_id: "node-2".into(),
+            addr: addr2,
+            pubkey: node2.public_key_bytes(),
+        });
+        node2.add_peer(PeerEndpoint {
+            node_id: "node-1".into(),
+            addr: addr1,
+            pubkey: node1.public_key_bytes(),
+        });
+
+        let client_key = SigningKey::generate(&mut OsRng);
+        node1.allow_client(client_key.verifying_key().to_bytes());
+
+        let afir_keypair = MlDsa65KeyPair::generate();
+        let afir_pubkey = afir_keypair.public.clone();
+        let signer = AfirSigner::new(afir_keypair);
+        let now = MysticetiConsensusEngine::now_unix_secs();
+
+        let untrusted_receipt = signer
+            .issue_receipt(
+                "sess-afir-1",
+                1,
+                now,
+                [0x11; 16],
+                "bafk2-weights-v1",
+                arkhe_core::hash_blake3(b"prompt-1"),
+                arkhe_core::hash_blake3(b"output-1"),
+                arkhe_core::hash_blake3(b"root-untrusted"),
+            )
+            .expect("issue untrusted receipt");
+
+        // 1. Sem trusted_afir_keys configurada, o motor deve rejeitar fail-closed sem mutar o DAG.
+        let rejected: HyperspaceResponse = send_authenticated_request(
+            addr1,
+            Some(node1.public_key_bytes()),
+            "client-afir",
+            &client_key,
+            &HyperspaceMessage::SubmitAfirAnchor {
+                receipt: Box::new(untrusted_receipt.clone()),
+            },
+        )
+        .await
+        .expect("send untrusted afir");
+        assert!(
+            matches!(rejected, HyperspaceResponse::Rejected { .. }),
+            "esperava rejeição fail-closed sem chave confiável, obteve {rejected:?}"
+        );
+        assert!(node1.dag.lock().unwrap().blocks.is_empty());
+        assert!(!node1.is_afir_root_anchored(&untrusted_receipt.inference_root));
+
+        // 2. Registra chave confiável AFiR em ambos os nós e verifica rejeição de recibo adulterado.
+        node1.add_trusted_afir_key(afir_pubkey.clone());
+        node2.add_trusted_afir_key(afir_pubkey);
+
+        let mut tampered_receipt = untrusted_receipt.clone();
+        tampered_receipt.output_digest = arkhe_core::hash_blake3(b"output-tampered");
+        let tampered_resp: HyperspaceResponse = send_authenticated_request(
+            addr1,
+            Some(node1.public_key_bytes()),
+            "client-afir",
+            &client_key,
+            &HyperspaceMessage::SubmitAfirAnchor {
+                receipt: Box::new(tampered_receipt),
+            },
+        )
+        .await
+        .expect("send tampered afir");
+        assert!(
+            matches!(tampered_resp, HyperspaceResponse::Rejected { .. }),
+            "esperava rejeição de recibo AFiR adulterado, obteve {tampered_resp:?}"
+        );
+        assert!(node1.dag.lock().unwrap().blocks.is_empty());
+
+        // 3. Recibo válido com chave confiável deve criar DagBlock real, inserir em node-1 e propagar ao peer node-2.
+        let valid_receipt = signer
+            .issue_receipt(
+                "sess-afir-2",
+                2,
+                now,
+                [0x22; 16],
+                "bafk2-weights-v1",
+                arkhe_core::hash_blake3(b"prompt-2"),
+                arkhe_core::hash_blake3(b"output-2"),
+                arkhe_core::hash_blake3(b"root-valid"),
+            )
+            .expect("issue valid receipt");
+
+        let anchored: HyperspaceResponse = send_authenticated_request(
+            addr1,
+            Some(node1.public_key_bytes()),
+            "client-afir",
+            &client_key,
+            &HyperspaceMessage::SubmitAfirAnchor {
+                receipt: Box::new(valid_receipt.clone()),
+            },
+        )
+        .await
+        .expect("send valid afir");
+
+        match anchored {
+            HyperspaceResponse::Anchored {
+                block_hash,
+                round,
+                peer_acks,
+            } => {
+                assert_eq!(round, 1);
+                assert!(
+                    peer_acks > 0,
+                    "esperava peer_acks > 0 em cluster loopback, obteve {peer_acks}"
+                );
+                assert_ne!(
+                    block_hash,
+                    arkhe_core::hash_blake3(valid_receipt.inference_root.as_bytes()),
+                    "block_hash não pode ser hash sintético da raiz"
+                );
+                assert!(
+                    node1.dag.lock().unwrap().blocks.contains_key(&block_hash),
+                    "DagBlock deve estar presente em node1.dag.blocks"
+                );
+                assert!(
+                    node2.dag.lock().unwrap().blocks.contains_key(&block_hash),
+                    "DagBlock deve ser propagado para node2.dag.blocks"
+                );
+                assert!(node1.is_afir_root_anchored(&valid_receipt.inference_root));
+                assert!(node2.is_afir_root_anchored(&valid_receipt.inference_root));
+            }
+            other => panic!("esperava HyperspaceResponse::Anchored, obteve {other:?}"),
+        }
+
+        // 4. DagBlockBroadcast com payload_digest divergente deve ser rejeitado por node-2.
+        let mismatched_block = DagBlock::new_signed(
+            2,
+            "node-1".into(),
+            node1.dag.lock().unwrap().blocks.keys().copied().collect(),
+            b"outro-payload-nao-correspondente",
+            &node1.block_keypair,
+        );
+        let bad_broadcast = HyperspaceMessage::DagBlockBroadcast {
+            block: mismatched_block,
+            anchor: AnchorPayload::AfirReceipt(Box::new(valid_receipt)),
+            replay_snapshot: node1.replay_snapshot(),
+        };
+        let bad_broadcast_resp: HyperspaceResponse = send_authenticated_request(
+            addr2,
+            Some(node2.public_key_bytes()),
+            "node-1",
+            &node1.signing_key,
+            &bad_broadcast,
+        )
+        .await
+        .expect("send mismatched broadcast");
+        assert!(
+            matches!(bad_broadcast_resp, HyperspaceResponse::Rejected { .. }),
+            "esperava rejeição de DagBlockBroadcast com payload_digest divergente, obteve {bad_broadcast_resp:?}"
+        );
+
+        handle1.abort();
+        handle2.abort();
+    }
+
+    #[tokio::test]
+    async fn test_submit_mmr_anchor_rejects_unsigned_or_tampered_commitment() {
+        let engine = MysticetiConsensusEngine::new("node-mmr".into());
+        let client_sk = SigningKey::generate(&mut OsRng);
+        engine.allow_client(client_sk.verifying_key().to_bytes());
+
+        let mmr_pqc = MlDsa65KeyPair::generate();
+        let mmr_ed = SigningKey::generate(&mut OsRng);
+        let now = 1_700_000_000;
+        let peak = arkhe_core::hash_blake3(b"mmr-peak-1");
+
+        // 1. Compromisso sem assinatura válida (vazia) é rejeitado mesmo com chaves confiáveis.
+        let unsigned_commitment = MmrAnchorCommitment {
+            device_id: "dev-unsigned".into(),
+            checkpoint_seq: 1,
+            bagged_peak_hash: peak,
+            total_leaves: 8,
+            signature: DistributedHybridSignature {
+                strongbox_pqc_sig: MlDsa65Signature { sig_bytes: vec![] },
+                strongbox_pqc_pubkey: MlDsa65PublicKey { key_bytes: vec![] },
+                tee_ed25519_sig: vec![],
+                tee_ed25519_pubkey: vec![],
+            },
+        };
+        let unsigned_frame = sign_frame(
+            "client-mmr",
+            &client_sk,
+            now,
+            serde_json::to_vec(&HyperspaceMessage::SubmitMmrAnchor {
+                commitment: unsigned_commitment,
+            })
+            .unwrap(),
+        );
+        let unsigned_resp = engine
+            .process_authenticated_frame(&unsigned_frame, now)
+            .await;
+        assert!(
+            matches!(unsigned_resp, HyperspaceResponse::Rejected { .. }),
+            "esperava rejeição de compromisso MMR sem assinatura, obteve {unsigned_resp:?}"
+        );
+        assert!(engine.dag.lock().unwrap().blocks.is_empty());
+        assert!(!engine.is_mmr_root_anchored(&peak));
+
+        // 2. Compromisso assinado por chave não registrada em chaves confiáveis falha fechado.
+        let valid_commitment =
+            MmrAnchorCommitment::new_signed("dev-trusted".into(), 1, peak, 8, &mmr_pqc, &mmr_ed);
+        let untrusted_frame = sign_frame(
+            "client-mmr",
+            &client_sk,
+            now,
+            serde_json::to_vec(&HyperspaceMessage::SubmitMmrAnchor {
+                commitment: valid_commitment.clone(),
+            })
+            .unwrap(),
+        );
+        let untrusted_resp = engine
+            .process_authenticated_frame(&untrusted_frame, now)
+            .await;
+        assert!(
+            matches!(untrusted_resp, HyperspaceResponse::Rejected { .. }),
+            "esperava rejeição de compromisso MMR sem chave confiável, obteve {untrusted_resp:?}"
+        );
+        assert!(engine.dag.lock().unwrap().blocks.is_empty());
+
+        // 3. Registra chaves confiáveis, mas compromisso adulterado após assinatura é rejeitado.
+        engine.add_trusted_mmr_keys(mmr_pqc.public.clone(), mmr_ed.verifying_key().to_bytes());
+        let mut tampered_commitment = valid_commitment.clone();
+        tampered_commitment.checkpoint_seq = 99;
+        let tampered_frame = sign_frame(
+            "client-mmr",
+            &client_sk,
+            now,
+            serde_json::to_vec(&HyperspaceMessage::SubmitMmrAnchor {
+                commitment: tampered_commitment,
+            })
+            .unwrap(),
+        );
+        let tampered_resp = engine
+            .process_authenticated_frame(&tampered_frame, now)
+            .await;
+        assert!(
+            matches!(tampered_resp, HyperspaceResponse::Rejected { .. }),
+            "esperava rejeição de compromisso MMR adulterado, obteve {tampered_resp:?}"
+        );
+        assert!(engine.dag.lock().unwrap().blocks.is_empty());
+
+        // 4. Compromisso assinado e confiável (novo payload/seq para não colidir no replay guard) é ancorado em DagBlock real.
+        let fresh_peak = arkhe_core::hash_blake3(b"mmr-peak-2");
+        let fresh_commitment = MmrAnchorCommitment::new_signed(
+            "dev-trusted".into(),
+            2,
+            fresh_peak,
+            16,
+            &mmr_pqc,
+            &mmr_ed,
+        );
+        let valid_frame = sign_frame(
+            "client-mmr",
+            &client_sk,
+            now,
+            serde_json::to_vec(&HyperspaceMessage::SubmitMmrAnchor {
+                commitment: fresh_commitment,
+            })
+            .unwrap(),
+        );
+        let ok_resp = engine.process_authenticated_frame(&valid_frame, now).await;
+        match ok_resp {
+            HyperspaceResponse::Anchored {
+                block_hash,
+                round,
+                peer_acks,
+            } => {
+                assert_eq!(round, 1);
+                assert_eq!(peer_acks, 0);
+                assert_ne!(block_hash, arkhe_core::hash_blake3(fresh_peak.as_bytes()));
+                assert!(engine.dag.lock().unwrap().blocks.contains_key(&block_hash));
+                assert!(engine.is_mmr_root_anchored(&fresh_peak));
+            }
+            other => panic!("esperava Anchored, obteve {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_submitter_frame_enforces_signed_timestamp_replay_window() {
+        let policy = AfirReplayPolicy {
+            max_entries: 128,
+            max_age_secs: 60,
+            max_future_skew_secs: 10,
+        };
+        let node_sk = SigningKey::generate(&mut OsRng);
+        let engine =
+            MysticetiConsensusEngine::with_signing_key("node-replay".into(), node_sk, policy);
+        let client_sk = SigningKey::generate(&mut OsRng);
+        engine.allow_client(client_sk.verifying_key().to_bytes());
+
+        let mmr_pqc = MlDsa65KeyPair::generate();
+        let mmr_ed = SigningKey::generate(&mut OsRng);
+        engine.add_trusted_mmr_keys(mmr_pqc.public.clone(), mmr_ed.verifying_key().to_bytes());
+
+        let now_secs = 1_700_000_000;
+
+        // 1. Frame expirado (timestamp_secs < now_secs - max_age_secs) deve ser rejeitado.
+        let expired_peak = arkhe_core::hash_blake3(b"peak-expired");
+        let expired_msg = HyperspaceMessage::SubmitMmrAnchor {
+            commitment: MmrAnchorCommitment::new_signed(
+                "dev-replay".into(),
+                1,
+                expired_peak,
+                4,
+                &mmr_pqc,
+                &mmr_ed,
+            ),
+        };
+        let expired_frame = sign_frame(
+            "client-replay",
+            &client_sk,
+            now_secs - 61,
+            serde_json::to_vec(&expired_msg).unwrap(),
+        );
+        let expired_resp = engine
+            .process_authenticated_frame(&expired_frame, now_secs)
+            .await;
+        assert!(
+            matches!(expired_resp, HyperspaceResponse::Rejected { .. }),
+            "frame expirado deve ser rejeitado pelo AfirReplayGuard, obteve {expired_resp:?}"
+        );
+        assert!(engine.dag.lock().unwrap().blocks.is_empty());
+
+        // 2. Frame com desvio futuro além do permitido deve ser rejeitado.
+        let future_peak = arkhe_core::hash_blake3(b"peak-future");
+        let future_msg = HyperspaceMessage::SubmitMmrAnchor {
+            commitment: MmrAnchorCommitment::new_signed(
+                "dev-replay".into(),
+                2,
+                future_peak,
+                5,
+                &mmr_pqc,
+                &mmr_ed,
+            ),
+        };
+        let future_frame = sign_frame(
+            "client-replay",
+            &client_sk,
+            now_secs + 11,
+            serde_json::to_vec(&future_msg).unwrap(),
+        );
+        let future_resp = engine
+            .process_authenticated_frame(&future_frame, now_secs)
+            .await;
+        assert!(
+            matches!(future_resp, HyperspaceResponse::Rejected { .. }),
+            "frame com timestamp futuro deve ser rejeitado, obteve {future_resp:?}"
+        );
+        assert!(engine.dag.lock().unwrap().blocks.is_empty());
+
+        // 3. Adulteração de timestamp_secs após assinatura invalida verify_frame.
+        let mut tampered_ts_frame = expired_frame.clone();
+        tampered_ts_frame.timestamp_secs = now_secs;
+        assert!(matches!(
+            verify_frame(&tampered_ts_frame),
+            Err(P2pError::InvalidSignature)
+        ));
+
+        // 4. Frame com timestamp dentro da janela válida é aceito e ancorado.
+        let valid_peak = arkhe_core::hash_blake3(b"peak-valid-window");
+        let valid_msg = HyperspaceMessage::SubmitMmrAnchor {
+            commitment: MmrAnchorCommitment::new_signed(
+                "dev-replay".into(),
+                3,
+                valid_peak,
+                6,
+                &mmr_pqc,
+                &mmr_ed,
+            ),
+        };
+        let valid_frame = sign_frame(
+            "client-replay",
+            &client_sk,
+            now_secs - 5,
+            serde_json::to_vec(&valid_msg).unwrap(),
+        );
+        let valid_resp = engine
+            .process_authenticated_frame(&valid_frame, now_secs)
+            .await;
+        assert!(
+            matches!(valid_resp, HyperspaceResponse::Anchored { .. }),
+            "frame dentro da janela válida deve ser ancorado, obteve {valid_resp:?}"
+        );
     }
 }
