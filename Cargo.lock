@@ -1835,6 +1835,7 @@ dependencies = [
  "arkhe-crypto",
  "arkhe-p2p-core",
  "arkhe-spice",
+ "arkhe-spice-halo2",
  "arkhe-tee",
  "async-trait",
  "dcap-qvl",
@@ -2049,6 +2050,7 @@ dependencies = [
  "arkhe-mobile-wer",
  "arkhe-p2p-core",
  "arkhe-spice",
+ "arkhe-spice-halo2",
  "getrandom 0.2.17",
  "getrandom 0.4.4",
  "rand 0.8.8",
@@ -2898,8 +2900,6 @@ dependencies = [
  "async-trait",
  "blake3",
  "dcap-qvl",
- "getrandom 0.2.17",
- "halo2-axiom",
  "hex",
  "parity-scale-codec",
  "rand 0.8.8",
@@ -2908,6 +2908,18 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "arkhe-spice-halo2"
+version = "0.1.0"
+dependencies = [
+ "arkhe-p2p-core",
+ "arkhe-spice",
+ "halo2-axiom",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

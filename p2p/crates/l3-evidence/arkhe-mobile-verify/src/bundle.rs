@@ -163,13 +163,13 @@ impl OfflineBundleVerifier {
         Self::verify_bundle_with_zkml(bundle, trust_root, &zkml_verifier)
     }
 
-    /// Verifica um bundle offline injetando um [`arkhe_spice::Halo2ZkmlBackend`] configurado
+    /// Verifica um bundle offline injetando um [`arkhe_spice_halo2::Halo2ZkmlBackend`] configurado
     /// com SRS de cerimônia verificado e registro de artefatos de modelo.
     #[cfg(feature = "zkml-halo2")]
     pub fn verify_bundle_with_halo2(
         bundle: &OfflineVerificationBundle,
         trust_root: &OfflineTrustRoot,
-        halo2_backend: &arkhe_spice::Halo2ZkmlBackend,
+        halo2_backend: &arkhe_spice_halo2::Halo2ZkmlBackend,
     ) -> VerificationReport {
         let zkml_verifier = ZkmlVerifier::with_backend(halo2_backend.clone());
         Self::verify_bundle_with_zkml(bundle, trust_root, &zkml_verifier)
@@ -749,20 +749,22 @@ mod tests {
     #[cfg(feature = "zkml-halo2")]
     #[test]
     fn test_offline_bundle_verifies_real_halo2_kzg_and_fails_closed_by_default() {
-        use arkhe_spice::halo2_axiom::circuit::{Layouter, SimpleFloorPlanner, Value};
-        use arkhe_spice::halo2_axiom::halo2curves::bn256::{Bn256, Fr, G1Affine};
-        use arkhe_spice::halo2_axiom::plonk::{
+        use arkhe_spice_halo2::halo2_axiom::circuit::{Layouter, SimpleFloorPlanner, Value};
+        use arkhe_spice_halo2::halo2_axiom::halo2curves::bn256::{Bn256, Fr, G1Affine};
+        use arkhe_spice_halo2::halo2_axiom::plonk::{
             create_proof, keygen_pk, keygen_vk, Advice, Circuit, Column, ConstraintSystem,
             Error as PlonkError, Fixed, Instance, Selector,
         };
-        use arkhe_spice::halo2_axiom::poly::kzg::commitment::{KZGCommitmentScheme, ParamsKZG};
-        use arkhe_spice::halo2_axiom::poly::kzg::multiopen::ProverSHPLONK;
-        use arkhe_spice::halo2_axiom::poly::Rotation;
-        use arkhe_spice::halo2_axiom::transcript::{
+        use arkhe_spice_halo2::halo2_axiom::poly::kzg::commitment::{
+            KZGCommitmentScheme, ParamsKZG,
+        };
+        use arkhe_spice_halo2::halo2_axiom::poly::kzg::multiopen::ProverSHPLONK;
+        use arkhe_spice_halo2::halo2_axiom::poly::Rotation;
+        use arkhe_spice_halo2::halo2_axiom::transcript::{
             Blake2bWrite, Challenge255, TranscriptWriterBuffer,
         };
-        use arkhe_spice::halo2_axiom::SerdeFormat;
-        use arkhe_spice::{
+        use arkhe_spice_halo2::halo2_axiom::SerdeFormat;
+        use arkhe_spice_halo2::{
             encode_halo2_kzg_v3_proof, halo2_public_instances, Halo2CeremonySrs,
             Halo2ModelArtifact, Halo2ModelRegistry, Halo2VerifiedArtifact, Halo2ZkmlBackend,
         };
