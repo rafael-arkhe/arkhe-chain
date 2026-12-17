@@ -1,6 +1,11 @@
 from dataclasses import dataclass
 
 from ..teleology.constraint_engine import VerificationOutcome
+from .graduated_response import (
+    GraduatedResponse,
+    GraduatedStage,
+    ProvisionalPermissionToken,
+)
 
 
 @dataclass
@@ -14,6 +19,9 @@ class InterruptSignal:
     requires_interrupt: bool
     reason: str
     suggested_action: str
+    stage: GraduatedStage = GraduatedStage.NOMINAL
+    previous_stage: GraduatedStage = GraduatedStage.NOMINAL
+    provisional_token: ProvisionalPermissionToken | None = None
 
 
 class InterruptAuthority:

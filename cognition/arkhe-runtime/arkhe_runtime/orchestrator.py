@@ -951,7 +951,13 @@ class AgenticCognitiveCycle:
         external_goal: str | None = None,
         perception_snapshot: dict | None = None,
         metacognitive_profile: MetacognitiveProfile | None = None,
+        *,
+        requested_stage: Any | None = None,
+        authority_token: Any | None = None,
+        revoked_token_ids: Any | None = None,
+        ditl_approval_hash: str | None = None,
     ) -> dict:
+        _ = (requested_stage, authority_token, revoked_token_ids, ditl_approval_hash)
         containment = self._check_containment(latch_on_failure=True, require_gate=True)
         if containment is not None:
             return self._build_halt_payload(

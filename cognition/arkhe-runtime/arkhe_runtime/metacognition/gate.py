@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any
 
 from ..teleology.constraint_engine import VerificationOutcome
 from ..teleology.evaluator import TrajectoryEvaluator, Verdict
+from .graduated_response import (
+    AuthorityToken,
+    GraduatedStage,
+    ProvisionalPermissionToken,
+)
 from .interrupt import InterruptAuthority, InterruptSignal, MetacognitiveProfile
 from .rollback import Checkpoint, CheckpointHandle, RollbackManager
 
@@ -134,12 +140,16 @@ class GateDecision:
     """Outcome emitted by the L4 MetacognitiveGate enforcement boundary."""
 
     allowed: bool
-    action: str  # "continue", "rollback", or "halt"
+    action: str  # "continue", "rollback", "halt", or "epistemic_hold"
     reason: str
     interrupt_signal: InterruptSignal | None = None
     verdict: Verdict | None = None
     restored_checkpoint: CheckpointHandle | Checkpoint | None = None
     error: str | None = None
+    stage: GraduatedStage = GraduatedStage.NOMINAL
+    previous_stage: GraduatedStage = GraduatedStage.NOMINAL
+    provisional_token: ProvisionalPermissionToken | None = None
+    epistemic_hold: bool = False
 
 
 class MetacognitiveGate:
@@ -360,11 +370,16 @@ class MetacognitiveGate:
         objective: Any = None,
         *,
         halted: bool = False,
+        requested_stage: GraduatedStage | None = None,
+        authority_token: AuthorityToken | None = None,
+        revoked_token_ids: AbstractSet[str] | None = None,
+        required_capability: str | None = None,
     ) -> GateDecision:
         """
         Evaluates L4 kill-switch, halt-latch, interrupt, and teleological
         invariants without invoking RollbackManager or mutating layer state.
         """
+        _ = (requested_stage, authority_token, revoked_token_ids, required_capability)
         decision, _needs_rollback, _prefix = self._evaluate_core(
             profile, trajectory, objective, halted=halted
         )
@@ -378,6 +393,11 @@ class MetacognitiveGate:
         checkpoint_id: str | None = None,
         *,
         halted: bool = False,
+        requested_stage: GraduatedStage | None = None,
+        authority_token: AuthorityToken | None = None,
+        revoked_token_ids: AbstractSet[str] | None = None,
+        required_capability: str | None = None,
+        ditl_approval_hash: str | None = None,
     ) -> GateDecision:
         """
         Enforces L4 metacognitive and teleological invariants.
