@@ -10,21 +10,40 @@ async fn main() {
         .expect("falha ao inicializar telemetria do OmniNode");
     tracing::info!(service = "omninode", "Iniciando serviço Arkhe OmniNode");
 
+    let port: u16 = std::env::var("OMNINODE_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(9001);
     let health_addr: SocketAddr = std::env::var("OMNINODE_HEALTH_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:9002".into())
         .parse()
         .expect("OMNINODE_HEALTH_ADDR must be a valid SocketAddr");
+    let db_path = std::env::var("OMNINODE_DB_PATH")
+        .unwrap_or_else(|_| "/var/lib/arkhe/omninode.sqlite".into());
 
-    let storage = ChunkStorage::new();
-    let server = OmniNodeServer::new(storage, 9001);
+    let storage = match ChunkStorage::open(&db_path) {
+        Ok(storage) => storage,
+        Err(err) => {
+            tracing::error!(
+                service = "omninode",
+                db_path = %db_path,
+                error = %err,
+                "Falha ao abrir armazenamento SQLite WAL do OmniNode"
+            );
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
+
+    let server = OmniNodeServer::new(storage, port);
     let health = OmniNodeHealthMonitor::new(&server);
 
-    let _health_task = match spawn_loopback_health_server(health_addr, health.registry()).await {
+    let health_task = match spawn_loopback_health_server(health_addr, health.registry()).await {
         Ok((addr, handle)) => {
             tracing::info!(
                 service = "omninode",
                 health_addr = %addr,
-                "Sondas HTTP do OmniNode escutando em /healthz e /readyz"
+                "Sondas HTTP do OmniNode escutando em /healthz, /readyz e /metrics"
             );
             handle
         }
@@ -42,16 +61,25 @@ async fn main() {
 
     tracing::info!(
         service = "omninode",
-        port = 9001,
+        port,
+        db_path = %db_path,
         "Servidor OmniNode inicializado"
     );
-    let exit_code = if let Err(err) = server.run_with_health(&health).await {
+    let exit_code = if let Err(err) = server
+        .run_until_shutdown_with_health(arkhe_telemetry::shutdown_signal(), &health)
+        .await
+    {
         health.mark_unhealthy();
         tracing::error!(service = "omninode", error = %err, "Erro ao executar servidor OmniNode");
         1
     } else {
+        tracing::info!(
+            service = "omninode",
+            "Servidor OmniNode encerrado de forma graciosa"
+        );
         0
     };
+    health_task.abort();
     telemetry.shutdown().await;
     if exit_code != 0 {
         std::process::exit(exit_code);

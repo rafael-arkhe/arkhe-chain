@@ -56,8 +56,7 @@ pub fn load_signing_key_file(path: &Path, label: &str) -> Result<SigningKey, Str
 /// local com verificação estrita de permissão `0600` no Unix (fail-closed).
 pub fn load_mldsa65_keypair_file(path: &Path, label: &str) -> Result<MlDsa65KeyPair, String> {
     let raw = read_strict_0600_key_file(path)?;
-    let bytes =
-        hex::decode(raw.trim()).map_err(|e| format!("invalid hex for {label}: {e}"))?;
+    let bytes = hex::decode(raw.trim()).map_err(|e| format!("invalid hex for {label}: {e}"))?;
     MlDsa65KeyPair::from_bytes(&bytes)
         .map_err(|e| format!("invalid ML-DSA-65 keypair for {label}: {e}"))
 }

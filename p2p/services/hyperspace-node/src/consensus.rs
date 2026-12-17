@@ -16,15 +16,18 @@ use arkhe_p2p_guard::{
 use ed25519_dalek::SigningKey;
 use opentelemetry::KeyValue;
 use rand::rngs::OsRng;
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
 
 const SUBMITTER_REPLAY_DOMAIN: &[u8] = b"ARKHE-HYPERSPACE-SUBMITTER-V1";
+const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
 
 /// Proposal metadata admitted into Mysticeti consensus after L4 Gateway verification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,8 +192,353 @@ pub struct PeerEndpoint {
     pub pubkey: [u8; 32],
 }
 
+/// Armazenamento durável de estado de consenso Mysticeti em SQLite WAL
+/// (`PRAGMA journal_mode = WAL`, `PRAGMA synchronous = FULL`).
+#[derive(Clone)]
+pub struct SqliteConsensusStateStore {
+    path: Option<PathBuf>,
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl SqliteConsensusStateStore {
+    /// Abre (ou cria) o banco SQLite WAL de estado de consenso em `path`.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, ConsensusStoreError> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+            }
+        }
+        let conn =
+            Connection::open(&path).map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+        Self::configure_and_init(conn, Some(path))
+    }
+
+    /// Cria um armazenamento SQLite em memória (para testes unitários efêmeros).
+    pub fn in_memory() -> Result<Self, ConsensusStoreError> {
+        let conn = Connection::open_in_memory()
+            .map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+        Self::configure_and_init(conn, None)
+    }
+
+    fn configure_and_init(
+        conn: Connection,
+        path: Option<PathBuf>,
+    ) -> Result<Self, ConsensusStoreError> {
+        conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
+            .map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = FULL;
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE IF NOT EXISTS consensus_validators (
+                validator_id TEXT PRIMARY KEY,
+                pubkey_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS consensus_dag_blocks (
+                block_hash TEXT PRIMARY KEY,
+                round INTEGER NOT NULL,
+                block_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS consensus_replay_guard (
+                sender_hex TEXT NOT NULL,
+                message_id_hex TEXT NOT NULL,
+                timestamp_secs INTEGER NOT NULL,
+                PRIMARY KEY (sender_hex, message_id_hex)
+            );
+            CREATE TABLE IF NOT EXISTS consensus_afir_anchors (
+                inference_root TEXT PRIMARY KEY,
+                block_hash TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS consensus_mmr_anchors (
+                bagged_peak_hash TEXT PRIMARY KEY,
+                block_hash TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS consensus_admitted_proposals (
+                proposal_id TEXT PRIMARY KEY,
+                proposal_json TEXT NOT NULL
+            );
+            ",
+        )
+        .map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+        Ok(Self {
+            path,
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+}
+
+fn decode_hex_array_32(hex_str: &str) -> Result<[u8; 32], ConsensusStoreError> {
+    let raw = hex::decode(hex_str)
+        .map_err(|e| ConsensusStoreError::Serialization(format!("hex inválido: {e}")))?;
+    raw.try_into()
+        .map_err(|_| ConsensusStoreError::Serialization("comprimento esperado de 32 bytes".into()))
+}
+
+impl ConsensusStateStore for SqliteConsensusStateStore {
+    fn save_validators(
+        &self,
+        validators: &BTreeMap<String, MlDsa65PublicKey>,
+    ) -> Result<(), ConsensusStoreError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| ConsensusStoreError::LockPoisoned)?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+        for (id, pk) in validators {
+            let pk_json = serde_json::to_string(pk)
+                .map_err(|e| ConsensusStoreError::Serialization(e.to_string()))?;
+            tx.execute(
+                "INSERT OR REPLACE INTO consensus_validators (validator_id, pubkey_json) VALUES (?1, ?2)",
+                params![id, pk_json],
+            )
+            .map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+        }
+        tx.commit()
+            .map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+        Ok(())
+    }
+
+    fn persist_dag_block(
+        &self,
+        block: &arkhe_hyperspace_sdk::DagBlock,
+    ) -> Result<(), ConsensusStoreError> {
+        let block_hash = hex::encode(block.block_hash.as_bytes());
+        let block_json = serde_json::to_string(block)
+            .map_err(|e| ConsensusStoreError::Serialization(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ConsensusStoreError::LockPoisoned)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO consensus_dag_blocks (block_hash, round, block_json) VALUES (?1, ?2, ?3)",
+            params![block_hash, block.round as i64, block_json],
+        )
+        .map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+        Ok(())
+    }
+
+    fn persist_replay_entry(
+        &self,
+        sender: [u8; 32],
+        message_id: [u8; 32],
+        timestamp_secs: u64,
+    ) -> Result<(), ConsensusStoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ConsensusStoreError::LockPoisoned)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO consensus_replay_guard (sender_hex, message_id_hex, timestamp_secs) VALUES (?1, ?2, ?3)",
+            params![hex::encode(sender), hex::encode(message_id), timestamp_secs as i64],
+        )
+        .map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+        Ok(())
+    }
+
+    fn persist_afir_anchor(
+        &self,
+        inference_root: Digest32,
+        block_hash: Digest32,
+    ) -> Result<(), ConsensusStoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ConsensusStoreError::LockPoisoned)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO consensus_afir_anchors (inference_root, block_hash) VALUES (?1, ?2)",
+            params![hex::encode(inference_root.as_bytes()), hex::encode(block_hash.as_bytes())],
+        )
+        .map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+        Ok(())
+    }
+
+    fn persist_mmr_anchor(
+        &self,
+        bagged_peak_hash: Digest32,
+        block_hash: Digest32,
+    ) -> Result<(), ConsensusStoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ConsensusStoreError::LockPoisoned)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO consensus_mmr_anchors (bagged_peak_hash, block_hash) VALUES (?1, ?2)",
+            params![hex::encode(bagged_peak_hash.as_bytes()), hex::encode(block_hash.as_bytes())],
+        )
+        .map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+        Ok(())
+    }
+
+    fn persist_admitted_proposal(
+        &self,
+        proposal: &SelfImprovementProposal,
+    ) -> Result<(), ConsensusStoreError> {
+        let proposal_id = hex::encode(proposal.proposal_id.as_bytes());
+        let proposal_json = serde_json::to_string(proposal)
+            .map_err(|e| ConsensusStoreError::Serialization(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ConsensusStoreError::LockPoisoned)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO consensus_admitted_proposals (proposal_id, proposal_json) VALUES (?1, ?2)",
+            params![proposal_id, proposal_json],
+        )
+        .map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+        Ok(())
+    }
+
+    fn load_state(&self) -> Result<RecoveredConsensusState, ConsensusStoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ConsensusStoreError::LockPoisoned)?;
+        let mut state = RecoveredConsensusState::default();
+
+        {
+            let mut stmt = conn
+                .prepare("SELECT validator_id, pubkey_json FROM consensus_validators")
+                .map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+            for row in rows {
+                let (id, pk_json) =
+                    row.map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+                let pk: MlDsa65PublicKey = serde_json::from_str(&pk_json)
+                    .map_err(|e| ConsensusStoreError::Serialization(e.to_string()))?;
+                state.validators.insert(id, pk);
+            }
+        }
+
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT block_json FROM consensus_dag_blocks ORDER BY round ASC, block_hash ASC",
+                )
+                .map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+            for row in rows {
+                let block_json =
+                    row.map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+                let block: arkhe_hyperspace_sdk::DagBlock = serde_json::from_str(&block_json)
+                    .map_err(|e| ConsensusStoreError::Serialization(e.to_string()))?;
+                state.dag_blocks.push(block);
+            }
+        }
+
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT sender_hex, message_id_hex, timestamp_secs FROM consensus_replay_guard ORDER BY timestamp_secs ASC",
+                )
+                .map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+            for row in rows {
+                let (sender_hex, msg_hex, ts) =
+                    row.map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+                let sender = decode_hex_array_32(&sender_hex)?;
+                let msg_id = decode_hex_array_32(&msg_hex)?;
+                state
+                    .replay_entries
+                    .push((sender, msg_id, u64::try_from(ts).unwrap_or(0)));
+            }
+        }
+
+        {
+            let mut stmt = conn
+                .prepare("SELECT inference_root, block_hash FROM consensus_afir_anchors")
+                .map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+            for row in rows {
+                let (root_hex, bh_hex) =
+                    row.map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+                state.anchored_afir_roots.insert(
+                    Digest32(decode_hex_array_32(&root_hex)?),
+                    Digest32(decode_hex_array_32(&bh_hex)?),
+                );
+            }
+        }
+
+        {
+            let mut stmt = conn
+                .prepare("SELECT bagged_peak_hash, block_hash FROM consensus_mmr_anchors")
+                .map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+            for row in rows {
+                let (root_hex, bh_hex) =
+                    row.map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+                state.anchored_mmr_roots.insert(
+                    Digest32(decode_hex_array_32(&root_hex)?),
+                    Digest32(decode_hex_array_32(&bh_hex)?),
+                );
+            }
+        }
+
+        {
+            let mut stmt = conn
+                .prepare("SELECT proposal_id, proposal_json FROM consensus_admitted_proposals")
+                .map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+            for row in rows {
+                let (pid_hex, prop_json) =
+                    row.map_err(|e| ConsensusStoreError::Persistence(e.to_string()))?;
+                let proposal: SelfImprovementProposal = serde_json::from_str(&prop_json)
+                    .map_err(|e| ConsensusStoreError::Serialization(e.to_string()))?;
+                state
+                    .admitted_proposals
+                    .insert(Digest32(decode_hex_array_32(&pid_hex)?), proposal);
+            }
+        }
+
+        Ok(state)
+    }
+
+    fn is_healthy(&self) -> bool {
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
+            .is_ok()
+    }
+}
+
 /// Real Mysticeti DAG consensus engine with fail-closed P2P guard middleware
-/// (`SubmitterAcl`, `TokenBucketRateLimiter`, `BoundedWorkerPool`, `AfirReplayGuard`).
+/// (`SubmitterAcl`, `TokenBucketRateLimiter`, `BoundedWorkerPool`, `AfirReplayGuard`)
+/// and SQLite WAL persistence.
 #[derive(Clone)]
 pub struct MysticetiConsensusEngine {
     pub node_id: String,
@@ -205,28 +553,93 @@ pub struct MysticetiConsensusEngine {
     anchored_afir_roots: Arc<Mutex<HashMap<Digest32, Digest32>>>,
     anchored_mmr_roots: Arc<Mutex<HashMap<Digest32, Digest32>>>,
     gateway_policy: GatewayTrustPolicy,
-    admitted_proposals: HashMap<Digest32, SelfImprovementProposal>,
+    admitted_proposals: Arc<Mutex<HashMap<Digest32, SelfImprovementProposal>>>,
+    state_store: Arc<dyn ConsensusStateStore>,
 }
 
 impl MysticetiConsensusEngine {
-    /// Initializes the consensus engine with empty fail-closed ACL and gateway trust policies.
+    /// Initializes the consensus engine with empty fail-closed ACL and gateway trust policies
+    /// backed by an in-memory SQLite state store (for ephemeral unit tests).
     pub fn new(node_id: String) -> Self {
         let signing_key = SigningKey::generate(&mut OsRng);
         Self::with_signing_key(node_id, signing_key, AfirReplayPolicy::default())
     }
 
-    pub fn with_signing_key(
+    /// Abre (ou cria) o motor de consenso apoiado por persistência SQLite WAL em `db_path`,
+    /// recuperando blocos DAG, guarda de replay, âncoras AFiR/MMR e propostas admitidas.
+    pub fn open(node_id: String, db_path: impl AsRef<Path>) -> Result<Self, ConsensusStoreError> {
+        let store = Arc::new(SqliteConsensusStateStore::open(db_path)?);
+        let signing_key = SigningKey::generate(&mut OsRng);
+        Self::from_store(
+            node_id,
+            signing_key,
+            AfirReplayPolicy::default(),
+            None,
+            store,
+        )
+    }
+
+    /// Abre (ou cria) o motor de consenso com comitê de validadores fixado e persistência SQLite WAL.
+    pub fn open_with_validators(
+        node_id: String,
+        validators: BTreeMap<String, MlDsa65PublicKey>,
+        db_path: impl AsRef<Path>,
+    ) -> Result<Self, ConsensusStoreError> {
+        let store = Arc::new(SqliteConsensusStateStore::open(db_path)?);
+        let signing_key = SigningKey::generate(&mut OsRng);
+        Self::from_store(
+            node_id,
+            signing_key,
+            AfirReplayPolicy::default(),
+            Some(validators),
+            store,
+        )
+    }
+
+    /// Constrói o motor de consenso sobre qualquer implementação de [`ConsensusStateStore`],
+    /// reidratando todo o estado persistido.
+    pub fn from_store(
         node_id: String,
         signing_key: SigningKey,
         replay_policy: AfirReplayPolicy,
-    ) -> Self {
+        validators_override: Option<BTreeMap<String, MlDsa65PublicKey>>,
+        state_store: Arc<dyn ConsensusStateStore>,
+    ) -> Result<Self, ConsensusStoreError> {
+        let recovered = state_store.load_state()?;
         let guard_policy = P2pGuardPolicy::default();
-        let block_keypair = MlDsa65KeyPair::generate();
-        let mut committee = BTreeMap::new();
-        committee.insert(node_id.clone(), block_keypair.public.clone());
-        let dag = MysticetiDagState::from_committee(committee)
+
+        let committee = if let Some(v) = validators_override {
+            state_store.save_validators(&v)?;
+            v
+        } else if !recovered.validators.is_empty() {
+            recovered.validators
+        } else {
+            let block_keypair = MlDsa65KeyPair::generate();
+            let mut default_committee = BTreeMap::new();
+            default_committee.insert(node_id.clone(), block_keypair.public.clone());
+            state_store.save_validators(&default_committee)?;
+            default_committee
+        };
+
+        let mut dag = MysticetiDagState::from_committee(committee)
             .unwrap_or_else(|_| MysticetiDagState::new());
-        Self {
+        for block in recovered.dag_blocks {
+            if let Err(err) = dag.insert_block(block) {
+                tracing::warn!(
+                    service = "hyperspace-node",
+                    node_id = %node_id,
+                    error = %err,
+                    "Bloco DAG persistido ignorado durante recuperação WAL"
+                );
+            }
+        }
+
+        let mut replay_guard = AfirReplayGuard::new(replay_policy);
+        for (sender, msg_id, ts) in recovered.replay_entries {
+            replay_guard.restore_entry(sender, msg_id, ts);
+        }
+
+        Ok(Self {
             node_id,
             signing_key: Arc::new(signing_key),
             peers: Arc::new(Mutex::new(Vec::new())),
@@ -235,15 +648,29 @@ impl MysticetiConsensusEngine {
             worker_pool: BoundedWorkerPool::from_policy(&guard_policy),
             trusted_afir_keys: Arc::new(Mutex::new(Vec::new())),
             dag: Arc::new(Mutex::new(dag)),
-            replay_guard: Arc::new(Mutex::new(AfirReplayGuard::new(replay_policy))),
-            anchored_afir_roots: Arc::new(Mutex::new(HashMap::new())),
-            anchored_mmr_roots: Arc::new(Mutex::new(HashMap::new())),
+            replay_guard: Arc::new(Mutex::new(replay_guard)),
+            anchored_afir_roots: Arc::new(Mutex::new(recovered.anchored_afir_roots)),
+            anchored_mmr_roots: Arc::new(Mutex::new(recovered.anchored_mmr_roots)),
             gateway_policy: GatewayTrustPolicy {
                 trusted_gateways: Vec::new(),
                 required_quorum: 0,
             },
-            admitted_proposals: HashMap::new(),
-        }
+            admitted_proposals: Arc::new(Mutex::new(recovered.admitted_proposals)),
+            state_store,
+        })
+    }
+
+    pub fn with_signing_key(
+        node_id: String,
+        signing_key: SigningKey,
+        replay_policy: AfirReplayPolicy,
+    ) -> Self {
+        let store = Arc::new(
+            SqliteConsensusStateStore::in_memory()
+                .expect("falha ao inicializar SqliteConsensusStateStore em memória"),
+        );
+        Self::from_store(node_id, signing_key, replay_policy, None, store)
+            .expect("falha ao construir MysticetiConsensusEngine em memória")
     }
 
     /// Initializes the consensus engine with pinned L1 validators and empty fail-closed policies.
@@ -251,8 +678,9 @@ impl MysticetiConsensusEngine {
         node_id: String,
         validators: BTreeMap<String, MlDsa65PublicKey>,
     ) -> Result<Self, ConsensusError> {
-        let dag = MysticetiDagState::from_committee(validators)?;
+        let dag = MysticetiDagState::from_committee(validators.clone())?;
         let mut engine = Self::new(node_id);
+        let _ = engine.state_store.save_validators(&validators);
         engine.dag = Arc::new(Mutex::new(dag));
         Ok(engine)
     }
@@ -263,9 +691,10 @@ impl MysticetiConsensusEngine {
 
     pub fn add_peer(&self, peer: PeerEndpoint) {
         self.submitter_acl.allow_peer(peer.pubkey);
-        let mut peers = self.peers.lock().unwrap();
-        if !peers.iter().any(|p| p.pubkey == peer.pubkey) {
-            peers.push(peer);
+        if let Ok(mut peers) = self.peers.lock() {
+            if !peers.iter().any(|p| p.pubkey == peer.pubkey) {
+                peers.push(peer);
+            }
         }
     }
 
@@ -274,51 +703,65 @@ impl MysticetiConsensusEngine {
     }
 
     pub fn add_trusted_afir_key(&self, key: MlDsa65PublicKey) {
-        let mut keys = self.trusted_afir_keys.lock().unwrap();
-        if !keys.contains(&key) {
-            keys.push(key);
+        if let Ok(mut keys) = self.trusted_afir_keys.lock() {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
         }
     }
 
     pub fn is_block_finalized(&self, block_hash: &Digest32) -> bool {
         use arkhe_hyperspace_sdk::DagConsensusReader;
-        self.dag.lock().unwrap().is_finalized(block_hash)
+        self.dag
+            .lock()
+            .map(|dag| dag.is_finalized(block_hash))
+            .unwrap_or(false)
     }
 
     pub fn is_afir_root_anchored(&self, inference_root: &Digest32) -> bool {
         self.anchored_afir_roots
             .lock()
-            .unwrap()
-            .contains_key(inference_root)
+            .map(|map| map.contains_key(inference_root))
+            .unwrap_or(false)
     }
 
     pub fn is_mmr_root_anchored(&self, bagged_peak_hash: &Digest32) -> bool {
         self.anchored_mmr_roots
             .lock()
-            .unwrap()
-            .contains_key(bagged_peak_hash)
+            .map(|map| map.contains_key(bagged_peak_hash))
+            .unwrap_or(false)
     }
 
     pub fn current_round(&self) -> u64 {
         use arkhe_hyperspace_sdk::DagConsensusReader;
-        self.dag.lock().unwrap().get_round()
+        self.dag.lock().map(|dag| dag.get_round()).unwrap_or(0)
+    }
+
+    pub fn dag_block_count(&self) -> Result<usize, ConsensusStoreError> {
+        let dag = self
+            .dag
+            .lock()
+            .map_err(|_| ConsensusStoreError::LockPoisoned)?;
+        Ok(dag.blocks.len())
     }
 
     pub fn replay_snapshot(&self) -> AfirReplaySnapshot {
         AfirReplaySnapshot {
-            tracked_entries: self.replay_guard.lock().unwrap().len(),
+            tracked_entries: self.replay_guard.lock().map(|g| g.len()).unwrap_or(0),
         }
     }
 
-    /// Verifica se o estado DAG Mysticeti está acessível (mutex não envenenado).
+    /// Verifica se o estado DAG Mysticeti e o armazenamento WAL estão acessíveis (mutex não envenenado).
     pub fn is_dag_healthy(&self) -> bool {
         use arkhe_hyperspace_sdk::DagConsensusReader;
-        self.dag
-            .lock()
-            .map(|dag| {
-                let _ = dag.get_round();
-            })
-            .is_ok()
+        self.state_store.is_healthy()
+            && self
+                .dag
+                .lock()
+                .map(|dag| {
+                    let _ = dag.get_round();
+                })
+                .is_ok()
     }
 
     /// Verifica se a guarda de replay AFiR está acessível (mutex não envenenado).
@@ -329,6 +772,17 @@ impl MysticetiConsensusEngine {
                 let _ = guard.len();
             })
             .is_ok()
+    }
+
+    /// Envenena propositalmente o mutex do DAG para testes de segurança contra pânico.
+    #[doc(hidden)]
+    pub fn poison_dag_lock_for_test(&self) {
+        let dag = Arc::clone(&self.dag);
+        let _ = std::thread::spawn(move || {
+            let _guard = dag.lock().unwrap();
+            panic!("envenenamento intencional de mutex DAG em teste");
+        })
+        .join();
     }
 
     fn now_unix_secs() -> u64 {
@@ -363,12 +817,15 @@ impl MysticetiConsensusEngine {
             return Err(ConsensusAdmissionError::RateLimited);
         }
         let msg_id = AfirReplayGuard::message_id(SUBMITTER_REPLAY_DOMAIN, &frame.payload);
-        self.replay_guard.lock().unwrap().validate_and_record(
-            frame.sender_pubkey,
-            msg_id,
-            timestamp_secs,
-            now_secs,
-        )?;
+        {
+            let mut guard = self
+                .replay_guard
+                .lock()
+                .map_err(|_| ConsensusAdmissionError::LockPoisoned)?;
+            guard.validate_and_record(frame.sender_pubkey, msg_id, timestamp_secs, now_secs)?;
+        }
+        self.state_store
+            .persist_replay_entry(frame.sender_pubkey, msg_id, timestamp_secs)?;
         Ok(msg_id)
     }
 
@@ -415,12 +872,25 @@ impl MysticetiConsensusEngine {
                         reason: "unauthorized submitter".into(),
                     }
                 } else {
-                    HyperspaceResponse::Status {
-                        node_id: self.node_id.clone(),
-                        current_round: self.current_round(),
-                        finalized_blocks: self.dag.lock().unwrap().blocks.len(),
-                        anchored_afir_roots: self.anchored_afir_roots.lock().unwrap().len(),
-                        anchored_mmr_roots: self.anchored_mmr_roots.lock().unwrap().len(),
+                    match (
+                        self.dag.lock(),
+                        self.anchored_afir_roots.lock(),
+                        self.anchored_mmr_roots.lock(),
+                    ) {
+                        (Ok(dag), Ok(afir), Ok(mmr)) => {
+                            use arkhe_hyperspace_sdk::DagConsensusReader;
+                            HyperspaceResponse::Status {
+                                node_id: self.node_id.clone(),
+                                current_round: dag.get_round(),
+                                finalized_blocks: dag.blocks.len(),
+                                anchored_afir_roots: afir.len(),
+                                anchored_mmr_roots: mmr.len(),
+                            }
+                        }
+                        _ => HyperspaceResponse::Rejected {
+                            reason: "estado interno de consenso indisponível (mutex envenenado)"
+                                .into(),
+                        },
                     }
                 }
             }
@@ -432,14 +902,21 @@ impl MysticetiConsensusEngine {
                 } else {
                     let root = receipt.inference_root;
                     let block_hash = arkhe_core::hash_blake3(root.as_bytes());
-                    self.anchored_afir_roots
-                        .lock()
-                        .unwrap()
-                        .insert(root, block_hash);
-                    HyperspaceResponse::Anchored {
-                        block_hash,
-                        round: self.current_round(),
-                        peer_acks: 0,
+                    if let Err(err) = self.state_store.persist_afir_anchor(root, block_hash) {
+                        HyperspaceResponse::Rejected {
+                            reason: err.to_string(),
+                        }
+                    } else if let Ok(mut roots) = self.anchored_afir_roots.lock() {
+                        roots.insert(root, block_hash);
+                        HyperspaceResponse::Anchored {
+                            block_hash,
+                            round: self.current_round(),
+                            peer_acks: 0,
+                        }
+                    } else {
+                        HyperspaceResponse::Rejected {
+                            reason: "estado interno de âncoras AFiR envenenado".into(),
+                        }
                     }
                 }
             }
@@ -451,14 +928,21 @@ impl MysticetiConsensusEngine {
                 } else {
                     let root = commitment.bagged_peak_hash;
                     let block_hash = arkhe_core::hash_blake3(root.as_bytes());
-                    self.anchored_mmr_roots
-                        .lock()
-                        .unwrap()
-                        .insert(root, block_hash);
-                    HyperspaceResponse::Anchored {
-                        block_hash,
-                        round: self.current_round(),
-                        peer_acks: 0,
+                    if let Err(err) = self.state_store.persist_mmr_anchor(root, block_hash) {
+                        HyperspaceResponse::Rejected {
+                            reason: err.to_string(),
+                        }
+                    } else if let Ok(mut roots) = self.anchored_mmr_roots.lock() {
+                        roots.insert(root, block_hash);
+                        HyperspaceResponse::Anchored {
+                            block_hash,
+                            round: self.current_round(),
+                            peer_acks: 0,
+                        }
+                    } else {
+                        HyperspaceResponse::Rejected {
+                            reason: "estado interno de âncoras MMR envenenado".into(),
+                        }
                     }
                 }
             }
@@ -474,10 +958,21 @@ impl MysticetiConsensusEngine {
                 } else {
                     let block_hash = block.block_hash;
                     let round = block.round;
-                    match self.dag.lock().unwrap().insert_block(block) {
-                        Ok(()) => HyperspaceResponse::Ack { block_hash, round },
-                        Err(err) => HyperspaceResponse::Rejected {
-                            reason: err.to_string(),
+                    let block_for_wal = block.clone();
+                    match self.dag.lock() {
+                        Ok(mut dag) => match dag.insert_block(block) {
+                            Ok(()) => match self.state_store.persist_dag_block(&block_for_wal) {
+                                Ok(()) => HyperspaceResponse::Ack { block_hash, round },
+                                Err(err) => HyperspaceResponse::Rejected {
+                                    reason: err.to_string(),
+                                },
+                            },
+                            Err(err) => HyperspaceResponse::Rejected {
+                                reason: err.to_string(),
+                            },
+                        },
+                        Err(_) => HyperspaceResponse::Rejected {
+                            reason: "estado interno do DAG envenenado".into(),
                         },
                     }
                 }
@@ -585,13 +1080,17 @@ impl MysticetiConsensusEngine {
         self
     }
 
-    /// Returns whether `proposal_id` has been admitted into consensus.
+    /// Retorna se `proposal_id` foi admitida no consenso (fail-closed se o mutex estiver envenenado).
     pub fn is_proposal_admitted(&self, proposal_id: &Digest32) -> bool {
-        self.admitted_proposals.contains_key(proposal_id)
+        self.admitted_proposals
+            .lock()
+            .map(|proposals| proposals.contains_key(proposal_id))
+            .unwrap_or(false)
     }
 
-    /// Admits an RSI `SelfImprovementProposal` into Mysticeti consensus ONLY if accompanied
-    /// by valid hybrid-signed admission certificate(s) from pinned L4 Governance Gateway(s).
+    /// Admite uma `SelfImprovementProposal` RSI no consenso Mysticeti SOMENTE se acompanhada
+    /// de certificado(s) híbrido(s) válido(s) emitido(s) por L4 Governance Gateway(s) fixado(s),
+    /// persistindo a admissão em SQLite WAL antes de atualizar o estado em memória.
     pub fn admit_rsi_proposal(
         &mut self,
         proposal: SelfImprovementProposal,
@@ -618,8 +1117,13 @@ impl MysticetiConsensusEngine {
             proposal.scope,
         )?;
 
+        self.state_store.persist_admitted_proposal(&proposal)?;
         let proposal_id = proposal.proposal_id;
-        self.admitted_proposals.insert(proposal_id, proposal);
+        let mut proposals = self
+            .admitted_proposals
+            .lock()
+            .map_err(|_| ConsensusAdmissionError::LockPoisoned)?;
+        proposals.insert(proposal_id, proposal);
         Ok(proposal_id)
     }
 

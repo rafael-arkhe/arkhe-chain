@@ -21,15 +21,29 @@ async fn main() {
         .unwrap_or_else(|_| "127.0.0.1:9101".into())
         .parse()
         .expect("HYPERSPACE_HEALTH_ADDR must be a valid SocketAddr");
+    let db_path = std::env::var("HYPERSPACE_DB_PATH")
+        .unwrap_or_else(|_| "/var/lib/arkhe/hyperspace.sqlite".into());
 
-    let engine = MysticetiConsensusEngine::new(node_id.clone());
+    let engine = match MysticetiConsensusEngine::open(node_id.clone(), &db_path) {
+        Ok(engine) => engine,
+        Err(err) => {
+            tracing::error!(
+                service = "hyperspace-node",
+                db_path = %db_path,
+                error = %err,
+                "Falha ao abrir armazenamento SQLite WAL do Hyperspace Node"
+            );
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
     let health = HyperspaceHealthMonitor::new(&engine);
-    let _health_task = match spawn_loopback_health_server(health_addr, health.registry()).await {
+    let health_task = match spawn_loopback_health_server(health_addr, health.registry()).await {
         Ok((addr, handle)) => {
             tracing::info!(
                 service = "hyperspace-node",
                 health_addr = %addr,
-                "Hyperspace HTTP probes listening on /healthz and /readyz"
+                "Hyperspace HTTP probes listening on /healthz, /readyz and /metrics"
             );
             handle
         }
@@ -49,15 +63,24 @@ async fn main() {
         service = "hyperspace-node",
         node_id = %node_id,
         %bind_addr,
+        db_path = %db_path,
         "Motor de consenso Mysticeti DAG inicializado"
     );
-    let exit_code = if let Err(err) = engine.start_with_health(bind_addr, &health).await {
+    let exit_code = if let Err(err) = engine
+        .start_until_with_health(bind_addr, &health, arkhe_telemetry::shutdown_signal())
+        .await
+    {
         health.mark_unhealthy();
         tracing::error!(service = "hyperspace-node", error = %err, "Hyperspace node error");
         1
     } else {
+        tracing::info!(
+            service = "hyperspace-node",
+            "Hyperspace Node encerrado de forma graciosa"
+        );
         0
     };
+    health_task.abort();
     telemetry.shutdown().await;
     if exit_code != 0 {
         std::process::exit(exit_code);

@@ -2047,7 +2047,9 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
 /// Monta um roteador HTTP canônico do `arkhe-runtime` dedicado às rotas de governança L4
 /// (`/v1/trust-root`, `/v2/rsi/ingest`, `/v3/rsi/ingest`, `/v1/governance/health`,
 /// `/v1/governance/evaluate`), incluindo sondas `/healthz`, `/readyz` e `/metrics`.
-pub fn build_l4_governance_router(l4_state: Arc<crate::l4_governance::L4GovernanceState>) -> Router {
+pub fn build_l4_governance_router(
+    l4_state: Arc<crate::l4_governance::L4GovernanceState>,
+) -> Router {
     let probe_state = Arc::clone(&l4_state);
     let health_registry = Arc::new(
         arkhe_health::HealthRegistry::new("arkhe-runtime").with_check(

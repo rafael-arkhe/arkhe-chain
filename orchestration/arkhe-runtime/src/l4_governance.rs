@@ -106,11 +106,12 @@ impl L4GovernanceState {
         }
 
         let gateway_ed_key =
-            load_signing_key_file(&config.gateway_ed25519_key_path, "l4-gateway-ed25519")
-                .map_err(|reason| L4GovernanceError::KeyCustody {
+            load_signing_key_file(&config.gateway_ed25519_key_path, "l4-gateway-ed25519").map_err(
+                |reason| L4GovernanceError::KeyCustody {
                     label: "l4-gateway-ed25519",
                     reason,
-                })?;
+                },
+            )?;
 
         let gateway_pqc_key =
             load_mldsa65_keypair_file(&config.gateway_mldsa65_key_path, "l4-gateway-mldsa65")
@@ -119,12 +120,14 @@ impl L4GovernanceState {
                     reason,
                 })?;
 
-        let sidecar_ed_key =
-            load_signing_key_file(&config.sidecar_signing_key_path, "governance-engine-ed25519")
-                .map_err(|reason| L4GovernanceError::KeyCustody {
-                    label: "governance-engine-ed25519",
-                    reason,
-                })?;
+        let sidecar_ed_key = load_signing_key_file(
+            &config.sidecar_signing_key_path,
+            "governance-engine-ed25519",
+        )
+        .map_err(|reason| L4GovernanceError::KeyCustody {
+            label: "governance-engine-ed25519",
+            reason,
+        })?;
 
         // Isolamento criptográfico: a chave do gateway L4 não pode reutilizar a chave do motor.
         if bool::from(gateway_ed_key.to_bytes().ct_eq(&sidecar_ed_key.to_bytes())) {
@@ -263,9 +266,9 @@ async fn ingest_handler(
         Ok(resp) => Ok(Json(resp)),
         Err(err) => {
             let status = match &err {
-                GatewayError::Evidence(arkhe_ann_spec::RsiEvidenceError::UnsignedOrUnboundTelemetry(
-                    msg,
-                )) if msg.contains("untrusted") || msg.contains("empty_trusted_pubkeys") => {
+                GatewayError::Evidence(
+                    arkhe_ann_spec::RsiEvidenceError::UnsignedOrUnboundTelemetry(msg),
+                ) if msg.contains("untrusted") || msg.contains("empty_trusted_pubkeys") => {
                     StatusCode::FORBIDDEN
                 }
                 GatewayError::Evidence(
@@ -341,8 +344,7 @@ pub fn build_router_from_env(
         L4GovernanceError::InvalidConfig("ARKHE_L4_SIDECAR_SIGNING_KEY_PATH obrigatório".into())
     })?);
 
-    let gateway_bearer_token =
-        std::env::var("ARKHE_L4_GATEWAY_BEARER_TOKEN").unwrap_or_default();
+    let gateway_bearer_token = std::env::var("ARKHE_L4_GATEWAY_BEARER_TOKEN").unwrap_or_default();
     let governance_bearer_token =
         std::env::var("ARKHE_L4_GOVERNANCE_BEARER_TOKEN").unwrap_or_default();
 
