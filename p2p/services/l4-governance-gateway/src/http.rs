@@ -143,15 +143,13 @@ async fn healthz_handler<K: GatewayKeyProvider>(
 async fn readyz_handler<K: GatewayKeyProvider + 'static>(
     State(state): State<HttpGatewayState<K>>,
 ) -> Response {
-    let service = Arc::clone(&state.service);
-    let check = tokio::time::timeout(
+    match tokio::time::timeout(
         READINESS_PROBE_TIMEOUT,
-        tokio::task::spawn_blocking(move || service.check_readiness()),
+        state.service.check_readiness_async(),
     )
-    .await;
-
-    match check {
-        Ok(Ok(Ok(()))) => (
+    .await
+    {
+        Ok(Ok(())) => (
             StatusCode::OK,
             Json(json!({
                 "ready": true,
@@ -161,7 +159,7 @@ async fn readyz_handler<K: GatewayKeyProvider + 'static>(
             })),
         )
             .into_response(),
-        Ok(Ok(Err(component))) => (
+        Ok(Err(component)) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
                 "ready": false,
@@ -170,7 +168,7 @@ async fn readyz_handler<K: GatewayKeyProvider + 'static>(
             })),
         )
             .into_response(),
-        _ => (
+        Err(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
                 "ready": false,
@@ -205,7 +203,7 @@ fn verify_bearer_token(headers: &HeaderMap, expected_token: &str) -> bool {
         && bool::from(provided.as_bytes().ct_eq(expected_token.as_bytes()))
 }
 
-async fn ingest_handler<K: GatewayKeyProvider>(
+async fn ingest_handler<K: GatewayKeyProvider + 'static>(
     State(state): State<HttpGatewayState<K>>,
     headers: HeaderMap,
     Json(payload): Json<IngestRsiRequest>,
@@ -219,7 +217,7 @@ async fn ingest_handler<K: GatewayKeyProvider>(
         ));
     }
 
-    match state.service.ingest_and_certify(payload) {
+    match state.service.ingest_and_certify_async(payload).await {
         Ok(resp) => Ok(Json(resp)),
         Err(err) => {
             let status = match &err {
@@ -375,9 +373,9 @@ mod probe_tests {
         assert_eq!(body["ready"], false);
         assert_eq!(body["dependency"], "keystore_unavailable");
 
-        // Restore keystore, poison replay store lock -> 503.
+        // Restaura o keystore e encerra o canal do ator do diário -> 503.
         ready_flag.store(true, Ordering::Release);
-        service.poison_replay_store_lock_for_test();
+        service.shutdown_journal_actor_for_test();
         let (status, body) = get_http(addr, "/readyz").await;
         assert_eq!(status, 503);
         assert_eq!(body["ready"], false);
@@ -385,5 +383,107 @@ mod probe_tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ingest_returns_503_on_backpressure_and_500_on_closed_actor() {
+        use crate::journal_actor::{ReplayJournalCommand, ReplayJournalHandle, ReplySender};
+        use tokio::sync::{mpsc, oneshot};
+
+        const FIXTURE: &str =
+            include_str!("../../../tests/fixtures/rsi_step_delta_v3_3_sharp.json");
+        let bundle: arkhe_ann_spec::RsiEvidenceBundle = serde_json::from_str(FIXTURE).unwrap();
+        let req_body = serde_json::to_string(&IngestRsiRequest {
+            bundle,
+            proposer_id: "trainer-bp".to_string(),
+            description: "backpressure test".to_string(),
+            new_weights_cid: "bafk2-blake3-bp".to_string(),
+            scope: ProposalScope::ProtectedWeights,
+            artifact_manifest: None,
+        })
+        .unwrap();
+
+        let policy = RsiVerificationPolicy::with_training_defaults(vec![
+            "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa".to_string(),
+        ]);
+
+        // 1. Canal cheio sem consumidor -> 503 SERVICE_UNAVAILABLE após backpressure_timeout.
+        let (tx, _rx) = mpsc::channel(1);
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        tx.try_send(ReplayJournalCommand::HealthCheck {
+            reply: ReplySender::Async(reply_tx),
+        })
+        .unwrap();
+        let handle = ReplayJournalHandle::from_sender_for_test(tx, Duration::from_millis(20));
+        let service = Arc::new(L4GatewayService::with_journal_handle_for_test(
+            IsolatedGatewayKeystore::generate("gw-bp-test"),
+            policy.clone(),
+            handle,
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(HttpGatewayState {
+            service,
+            bearer_token: "test-token".to_string(),
+        });
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let post_req = format!(
+            "POST /v2/rsi/ingest HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAuthorization: Bearer test-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req_body}",
+            req_body.len()
+        );
+        stream.write_all(post_req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let status: u16 = raw
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(status, 503);
+        server.abort();
+
+        // 2. Canal fechado (ator encerrado inesperadamente) -> 500 INTERNAL_SERVER_ERROR.
+        let (tx_closed, rx_closed) = mpsc::channel(1);
+        drop(rx_closed);
+        let closed_handle =
+            ReplayJournalHandle::from_sender_for_test(tx_closed, Duration::from_millis(20));
+        let closed_service = Arc::new(L4GatewayService::with_journal_handle_for_test(
+            IsolatedGatewayKeystore::generate("gw-closed-test"),
+            policy,
+            closed_handle,
+        ));
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let app2 = build_router(HttpGatewayState {
+            service: closed_service,
+            bearer_token: "test-token".to_string(),
+        });
+        let server2 = tokio::spawn(async move {
+            let _ = axum::serve(listener2, app2).await;
+        });
+
+        let mut stream2 = TcpStream::connect(addr2).await.unwrap();
+        stream2.write_all(post_req.as_bytes()).await.unwrap();
+        let mut raw2 = String::new();
+        stream2.read_to_string(&mut raw2).await.unwrap();
+        let status2: u16 = raw2
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(status2, 500);
+        server2.abort();
     }
 }
