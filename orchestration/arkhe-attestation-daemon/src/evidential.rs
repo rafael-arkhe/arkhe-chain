@@ -148,6 +148,7 @@ impl AnchorPersistence for FileAnchorStore {
                 })?;
             }
         }
+        let existed = self.path.exists();
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -171,6 +172,23 @@ impl AnchorPersistence for FileAnchorStore {
             .and_then(|_| file.write_all(b"\n"))
             .and_then(|_| file.sync_all())
             .map_err(|e| format!("falha ao gravar âncora '{}': {e}", self.path.display()))?;
+        if !existed {
+            #[cfg(unix)]
+            {
+                let parent = match self.path.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p,
+                    _ => Path::new("."),
+                };
+                std::fs::File::open(parent)
+                    .and_then(|dir| dir.sync_all())
+                    .map_err(|e| {
+                        format!(
+                            "falha ao sincronizar diretório pai da âncora '{}': {e}",
+                            self.path.display()
+                        )
+                    })?;
+            }
+        }
         Ok(anchor_ref)
     }
 }

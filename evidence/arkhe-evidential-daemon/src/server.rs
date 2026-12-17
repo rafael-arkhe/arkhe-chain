@@ -5,9 +5,10 @@ use crate::crypto::{parse_ml_dsa_65_public_key_hex, PinnedMlDsa65Verifier};
 use crate::protocol::{
     AnchorCommitment, DaemonReceiptSigner, EvidenceAnchor, EvidentialError, EvidentialIpcCommand,
     EvidentialIpcResponse, EvidentialPeerCredentials, EvidentialPeerPolicy, EvidentialReceipt,
-    EvidentialWalStore, WalEntry, CODE_ANCHOR_FAILED_WAL_ROLLED_BACK, CODE_ENVELOPE_REJECTED,
-    CODE_INVALID_REQUEST, CODE_OK, CODE_PEER_CRED_UNAVAILABLE, CODE_SIGNING_FAILED,
-    CODE_UNAUTHORIZED_PEER_PID, CODE_UNAUTHORIZED_PEER_UID, CODE_WAL_PERSIST_FAILED,
+    EvidentialWalStore, WalEntry, WalTip, CODE_ANCHOR_FAILED_WAL_ROLLED_BACK,
+    CODE_ENVELOPE_REJECTED, CODE_INVALID_REQUEST, CODE_OK, CODE_PEER_CRED_UNAVAILABLE,
+    CODE_SIGNING_FAILED, CODE_UNAUTHORIZED_PEER_PID, CODE_UNAUTHORIZED_PEER_UID,
+    CODE_WAL_PERSIST_FAILED,
 };
 use crate::wal::FileEvidentialWal;
 use arkhe_core::{
@@ -38,7 +39,8 @@ pub struct EvidentialDaemonEngine {
 }
 
 impl EvidentialDaemonEngine {
-    /// Abre o motor evidencial, valida a chave fixada da âncora e realiza replay do WAL no `WormGraph`.
+    /// Abre o motor evidencial, valida a chave fixada da âncora, recupera o WAL no `WormGraph`
+    /// e reconcilia o ledger de ancoragem contra o topo comprometido do WAL.
     pub async fn open(
         wal_path: &Path,
         peer_policy: EvidentialPeerPolicy,
@@ -48,18 +50,36 @@ impl EvidentialDaemonEngine {
     ) -> Result<Self, EvidentialError> {
         let _ = parse_ml_dsa_65_public_key_hex(&pinned_anchor_pk_hex)?;
         let wal = Arc::new(FileEvidentialWal::open(wal_path)?);
+        let (entries, _wal_report) = wal.recover_and_load()?;
         let graph = WormGraph::new();
         let mut receipts = HashMap::new();
+        let mut last_wal_sequence = 0u64;
+        let mut last_record_hash_hex = String::new();
 
-        for entry in wal.load_entries()? {
+        for entry in entries {
             graph
                 .append_verified(entry.envelope.clone())
                 .await
                 .map_err(|e| {
                     EvidentialError::Wal(format!("falha no replay do WAL no WormGraph: {e}"))
                 })?;
+            last_wal_sequence = entry.wal_sequence;
+            last_record_hash_hex = entry.envelope.record_hash.to_hex();
             receipts.insert(entry.envelope.record_hash, entry.receipt);
         }
+
+        let mmr_len = graph.mmr_len().await as u64;
+        let wal_tip = if mmr_len > 0 {
+            Some(WalTip {
+                wal_sequence: last_wal_sequence,
+                leaf_count: mmr_len,
+                record_hash_hex: last_record_hash_hex,
+                mmr_root_hex: graph.mmr_root().await.to_hex(),
+            })
+        } else {
+            None
+        };
+        let _anchor_report = anchor.reconcile_with_wal_tip(wal_tip.as_ref()).await?;
 
         Ok(Self {
             graph,

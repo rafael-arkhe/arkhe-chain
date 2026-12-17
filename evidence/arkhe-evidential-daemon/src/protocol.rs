@@ -306,16 +306,7 @@ pub trait DaemonReceiptSigner: Send + Sync {
 
 /// Fronteira de persistência durável do WAL evidencial.
 pub trait EvidentialWalStore: Send + Sync {
-    fn load_entries(&self) -> Result<Vec<WalEntry>, EvidentialError>;
-    fn recover_and_load(&self) -> Result<(Vec<WalEntry>, WalRecoveryReport), EvidentialError> {
-        let entries = self.load_entries()?;
-        let report = WalRecoveryReport {
-            entries_loaded: entries.len() as u64,
-            truncated_tail_bytes: 0,
-            recovered_size_bytes: 0,
-        };
-        Ok((entries, report))
-    }
+    fn recover_and_load(&self) -> Result<(Vec<WalEntry>, WalRecoveryReport), EvidentialError>;
     fn append_atomic(&self, entry: &WalEntry) -> Result<(), EvidentialError>;
     fn len(&self) -> Result<u64, EvidentialError>;
     fn is_empty(&self) -> Result<bool, EvidentialError> {
