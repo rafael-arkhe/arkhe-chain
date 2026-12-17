@@ -1640,3 +1640,32 @@ def adoptable_mitigations(runner: FalsifierRunner | None = None) -> dict[str, Mi
 
 def mitigation_report(runner: FalsifierRunner | None = None) -> dict:
     return {name: m.report() for name, m in all_mitigations(runner=runner).items()}
+
+
+# =====================================================================
+# Contingência executável SLH-DSA (FIPS 205) + STARK (I-WG-06)
+# =====================================================================
+
+SLH_DSA_128S_PK_BYTES = 32
+SLH_DSA_128S_SIG_BYTES = 7856
+SOLANA_MAX_TX_BYTES = 1232
+SOLANA_EMERGENCY_ROTATION_OVERHEAD_BYTES = 350
+
+
+def slh_dsa_emergency_profile() -> dict[str, int | str | bool]:
+    """Retorna os parâmetros executáveis da contingência SLH-DSA-SHA2-128s + STARK."""
+    return {
+        "algorithm": "SLH-DSA-SHA2-128s",
+        "standard": "NIST FIPS 205",
+        "public_key_bytes": SLH_DSA_128S_PK_BYTES,
+        "signature_bytes": SLH_DSA_128S_SIG_BYTES,
+        "solana_max_tx_bytes": SOLANA_MAX_TX_BYTES,
+        "requires_stark_compression_on_solana": SLH_DSA_128S_SIG_BYTES > SOLANA_MAX_TX_BYTES,
+    }
+
+
+def validate_slh_dsa_solana_tx_budget(stark_proof_bytes: int) -> bool:
+    """Valida se uma prova STARK compacta cabe no teto de 1232 B/tx da Solana."""
+    if stark_proof_bytes <= 0 or stark_proof_bytes >= SLH_DSA_128S_SIG_BYTES:
+        return False
+    return (SOLANA_EMERGENCY_ROTATION_OVERHEAD_BYTES + stark_proof_bytes) < SOLANA_MAX_TX_BYTES
