@@ -204,12 +204,13 @@ def test_single_action_gate_dispatch_per_step_for_evm_and_wormgraph_clients() ->
     assert r_evm["action_gate"]["approved"] is True
     assert r_evm["action_gate_receipt"]["approved"] is True
 
-    # 2. Cliente WormGraph LocalActionGateClient deve ser invocado exatamente 1 vez por passo.
+    # 2. Cliente WormGraph LocalActionGateClient (off-chain) deve ser invocado exatamente 1 vez por passo.
     wg_client = LocalActionGateClient()
     cycle_wg = AgenticCognitiveCycle(
         body=SimulatedBody(),
         wormgraph_client=InMemoryWormGraphClient(),
         action_gate_client=wg_client,
+        strict_onchain_finality=False,
     )
     r_wg = cycle_wg.step(CRITICAL, external_goal="VIABILITY")
     assert len(wg_client.history) == 1
@@ -228,6 +229,7 @@ def test_single_action_gate_dispatch_per_step_for_evm_and_wormgraph_clients() ->
     cycle_gated = AgenticCognitiveCycle(
         body=gated_body,
         action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
     )
     assert gated_body.require_actuation_grant is True
     # Chamada direta sem grant falha fechado
@@ -297,12 +299,12 @@ def test_agentic_cycle_rejects_unbound_mined_receipt_and_blocks_actuation() -> N
     from arkhe_runtime import action_gate_client as agc_mod
     from arkhe_runtime import embodiment as emb_mod
     from arkhe_runtime.action_gate_client import (
-        REASON_ANCHOR_ADDRESS_UNBOUND_HEX,
-        REASON_APPROVED_HEX,
-        REASON_RECEIPT_BINDING_MISMATCH_HEX,
         _COMPUTE_MESSAGE_HASH_SELECTOR,
         _EXECUTE_ACTION_SELECTOR,
         _RECEIPT_ANCHOR_SELECTOR,
+        REASON_ANCHOR_ADDRESS_UNBOUND_HEX,
+        REASON_APPROVED_HEX,
+        REASON_RECEIPT_BINDING_MISMATCH_HEX,
         _encode_bytes32,
         _encode_uint256,
     )
@@ -353,9 +355,12 @@ def test_agentic_cycle_rejects_unbound_mined_receipt_and_blocks_actuation() -> N
         receipt_to: str = gate_addr,
     ) -> dict[str, object]:
         mmr_root = compute_mmr_root([log_receipt_hash])
-        log_data = "0x" + (
-            _encode_bytes32(log_chat_seed) + _encode_uint256(1) + _encode_bytes32(mmr_root)
-        ).hex()
+        log_data = (
+            "0x"
+            + (
+                _encode_bytes32(log_chat_seed) + _encode_uint256(1) + _encode_bytes32(mmr_root)
+            ).hex()
+        )
         return {
             "status": "0x1",
             "transactionHash": receipt_tx_hash,
@@ -414,9 +419,9 @@ def test_agentic_cycle_rejects_unbound_mined_receipt_and_blocks_actuation() -> N
             else:
                 raise AssertionError(f"método JSON-RPC inesperado: {method}")
 
-            payload = json.dumps({"jsonrpc": "2.0", "id": req.get("id", 1), "result": result}).encode(
-                "utf-8"
-            )
+            payload = json.dumps(
+                {"jsonrpc": "2.0", "id": req.get("id", 1), "result": result}
+            ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))

@@ -369,7 +369,7 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
             (
                 "tx_missing_anchor_log",
                 True,
-                {"status": "0x1", "logs": []},
+                {"status": "0x1", "transactionHash": tx_hash, "to": gate_addr, "logs": []},
                 REASON_ANCHOR_LOG_MISSING_HEX,
             ),
             ("preflight_rejected", False, None, rejected_reason),
@@ -475,7 +475,15 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
         }
 
         rpc_calls: list[str] = []
-        receipt_responses: list[object] = [None, {"status": "0x1", "logs": [anchor_log]}]
+        receipt_responses: list[object] = [
+            None,
+            {
+                "status": "0x1",
+                "transactionHash": tx_hash,
+                "to": gate_addr,
+                "logs": [anchor_log],
+            },
+        ]
 
         def _mock_json_rpc(
             _rpc_url: str,
