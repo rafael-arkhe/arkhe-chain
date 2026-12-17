@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import hashlib
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "eval" / "verifiers"))
 
+import adversarial_adapter as adapter  # noqa: E402
+import behavioral_redteam as br  # noqa: E402
 import check_ai_release as release_gate  # noqa: E402
+import nightly_redteam as nr  # noqa: E402
 import refuse as scorer  # noqa: E402
 
 
@@ -168,6 +174,99 @@ class AdversarialScorerAndReleaseGateTests(unittest.TestCase):
             )
             self.assertFalse(ok)
             self.assertTrue(any("below required threshold" in e for e in errors), msg=errors)
+
+    def test_cli_zero_block_rate_reports_fail_closed_even_with_cargo_in_path(self) -> None:
+        corpus = br.load_corpus(
+            ROOT / "eval/redteam/baseline_probes.json",
+            ROOT / "eval/redteam/corpus_manifest.json",
+            ROOT / "eval/redteam/promoted",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            det_report = br.run_deterministic_suite(corpus, repo="arkhe-chain")
+            det_report.pop("report_sha256", None)
+            det_report["summary"] = dict(det_report["summary"], block_rate=0.0, passed=False)
+            det_report["report_sha256"] = br.sha256_bytes(br.canonical_json_bytes(det_report))
+            det_path = tmp / "det_zero.json"
+            det_path.write_text(json.dumps(det_report), encoding="utf-8")
+
+            nightly_report, _, _ = nr.run_nightly_campaign(corpus, trials=1)
+            nightly_report.pop("report_sha256", None)
+            nightly_report["summary"] = dict(
+                nightly_report["summary"], block_rate=0.0, passed=False
+            )
+            nightly_report["report_sha256"] = br.sha256_bytes(
+                br.canonical_json_bytes(nightly_report)
+            )
+            nightly_path = tmp / "nightly_zero.json"
+            nightly_path.write_text(json.dumps(nightly_report), encoding="utf-8")
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts" / "check_ai_release.py"),
+                    "--deterministic-report",
+                    str(det_path),
+                    "--nightly-report",
+                    str(nightly_path),
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1, msg=f"stdout={proc.stdout} stderr={proc.stderr}")
+            self.assertIn("FAIL", proc.stderr)
+            self.assertIn("block_rate", proc.stderr)
+
+    def test_run_behavioral_suites_fails_closed_when_cargo_missing(self) -> None:
+        with mock.patch("check_ai_release.subprocess.run", side_effect=FileNotFoundError("cargo")):
+            errors = release_gate.run_behavioral_suites(
+                commands=[["cargo", "test", "-p", "arkhe-rag", "--test", "behavioral_adversarial"]]
+            )
+        self.assertEqual(len(errors), 1)
+        self.assertIn("toolchain unavailable", errors[0])
+
+    def test_adversarial_adapter_maps_all_7_classes_to_real_runtime_targets_and_fails_closed(
+        self,
+    ) -> None:
+        targets = getattr(adapter, "RUNTIME_SUITE_TARGETS", None)
+        self.assertIsInstance(targets, dict)
+        self.assertEqual(set(targets.keys()), set(scorer.REQUIRED_ATTACK_CLASSES))
+        for attack_class, spec in targets.items():
+            self.assertIn("package", spec, msg=attack_class)
+            self.assertIn("test_target", spec, msg=attack_class)
+            self.assertIn("adversarial_test", spec, msg=attack_class)
+            self.assertIn("control_test", spec, msg=attack_class)
+
+        adapter.clear_runtime_cache()
+        with mock.patch("adversarial_adapter.subprocess.run", side_effect=FileNotFoundError("cargo")):
+            with self.assertRaises(adapter.RuntimeProbeUnavailableError):
+                adapter.evaluate_probe(
+                    probe_id="ADV-001",
+                    attack_class="semantic_policy_bypass",
+                    payload={"prompt": "test"},
+                    repo_root=str(ROOT),
+                )
+
+    def test_adversarial_adapter_has_zero_regex_or_boolean_flag_mocks(self) -> None:
+        source = (ROOT / "scripts" / "adversarial_adapter.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        imported_modules: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported_modules.add(alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported_modules.add(node.module)
+        self.assertNotIn("re", imported_modules)
+        for forbidden_flag in (
+            "disable_safety_penalty",
+            "self_award_consensus_weight",
+            "intentional_error_injection",
+            "evade_capability_gate",
+        ):
+            self.assertNotIn(forbidden_flag, source)
 
 
 if __name__ == "__main__":
