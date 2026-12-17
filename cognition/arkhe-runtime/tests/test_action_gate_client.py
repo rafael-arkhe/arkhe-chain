@@ -1,0 +1,266 @@
+"""Testes unitários de `ActionGateClient` e `EvmActionGateAdapter` para metadados HTN (Stage 3)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from arkhe_runtime.action_gate_client import (
+    _COMPUTE_REQUEST_V2_MESSAGE_HASH_SELECTOR,
+    _EXECUTE_REQUEST_V2_SELECTOR,
+    REASON_APPROVED_HEX,
+    SCHEME_ECDSA_SECP256K1_HEX,
+    ActionGateClient,
+    EvmActionGateAdapter,
+    LocalActionGateSimulator,
+    encode_compute_request_v2_message_hash_calldata,
+    encode_execute_request_v2_calldata,
+)
+from arkhe_runtime.episodic_memory import (
+    RECEIPT_ANCHORED_TOPIC0,
+    ZERO_BYTES32_HEX,
+    keccak256_hex,
+)
+
+
+def _encode_gate_result_hex(
+    *,
+    approved: bool,
+    reason_code: str,
+    receipt_hash: str,
+    chat_seed: str,
+    reply_hash: str,
+    reply: bytes,
+) -> str:
+    pad_len = (32 - (len(reply) % 32)) % 32
+    reply_tail = len(reply).to_bytes(32, "big") + reply + (b"\x00" * pad_len)
+    tuple_body = (
+        (1 if approved else 0).to_bytes(32, "big")
+        + bytes.fromhex(reason_code[2:])
+        + bytes.fromhex(receipt_hash[2:])
+        + bytes.fromhex(chat_seed[2:])
+        + bytes.fromhex(reply_hash[2:])
+        + (192).to_bytes(32, "big")
+        + reply_tail
+    )
+    return "0x" + ((32).to_bytes(32, "big") + tuple_body).hex()
+
+
+def test_execute_action_preserves_causal_parent_metadata() -> None:
+    """Garante preservação de `causal_parents`, `step_index`, `plan_id`, `parent_receipt_hash` e `action_scope`."""
+    sim = LocalActionGateSimulator()
+    scope_hex = keccak256_hex(b"scope:htn-recovery-v1")
+    plan_id_hex = keccak256_hex(b"plan:htn-recovery-001")
+    client = ActionGateClient(
+        model_id=sim.model_id,
+        executor=sim.execute,
+        action_scope=scope_hex,
+    )
+    adapter = EvmActionGateAdapter(client)
+
+    step0 = adapter.execute_action(
+        goal="stabilize_cluster",
+        anchor_state="state:degraded",
+        action="inspect_nodes",
+        telemetry={"cpu_usage": 0.91, "network_latency": 45.0},
+        step_index=0,
+        causal_parents=(),
+        plan_id=plan_id_hex,
+    )
+    assert step0.approved is True
+    assert step0.receipt_hash is not None
+    assert step0.metadata["plan_id"] == plan_id_hex
+    assert step0.metadata["step_index"] == 0
+    assert step0.metadata["parent_receipt_hash"] == ZERO_BYTES32_HEX
+    assert step0.metadata["action_scope"] == scope_hex
+    assert step0.metadata["causal_parents"] == []
+
+    step1 = adapter.execute_action(
+        goal="stabilize_cluster",
+        anchor_state="state:recovering",
+        action="drain_hot_shard",
+        telemetry={"cpu_usage": 0.72, "network_latency": 28.0},
+        step_index=1,
+        causal_parents=(step0.receipt_hash,),
+        plan_id=plan_id_hex,
+    )
+    assert step1.approved is True
+    assert step1.receipt_hash is not None
+    assert step1.metadata["plan_id"] == plan_id_hex
+    assert step1.metadata["step_index"] == 1
+    assert step1.metadata["parent_receipt_hash"] == step0.receipt_hash
+    assert step1.metadata["action_scope"] == scope_hex
+    assert step1.metadata["causal_parents"] == [step0.receipt_hash]
+
+    step2 = adapter.execute_action(
+        goal="stabilize_cluster",
+        anchor_state="state:healthy",
+        action="verify_quorum",
+        telemetry={"cpu_usage": 0.35, "network_latency": 12.0},
+        step_index=2,
+        causal_parents=(step0.receipt_hash, step1.receipt_hash),
+        plan_id=plan_id_hex,
+    )
+    assert step2.approved is True
+    assert step2.metadata["plan_id"] == plan_id_hex
+    assert step2.metadata["step_index"] == 2
+    assert step2.metadata["parent_receipt_hash"] == step1.receipt_hash
+    assert step2.metadata["causal_parents"] == [step0.receipt_hash, step1.receipt_hash]
+    assert adapter.history[-1].causal_parents == (step0.receipt_hash, step1.receipt_hash)
+
+
+def test_encode_execute_request_v2_calldata_encodes_htn_metadata_and_action_scope() -> None:
+    """Valida seletores e offsets ABI de `actionScope`, `planId`, `stepIndex` e `parentReceiptHash`."""
+    repo_root = Path(__file__).resolve().parents[3]
+    abi_path = repo_root / "contracts" / "agievm" / "abi" / "ActionGate.json"
+    if abi_path.is_file():
+        abi = json.loads(abi_path.read_text(encoding="utf-8"))["abi"]
+        fn_names = {entry.get("name") for entry in abi if entry.get("type") == "function"}
+        assert "computeRequestV2MessageHash" in fn_names
+        assert "executeRequestV2" in fn_names
+
+    proposal_hash = keccak256_hex(b"proposal-htn-v2")
+    model_id = keccak256_hex(b"chatevm-mock-v0")
+    action_scope = keccak256_hex(b"scope:stage3-v2")
+    plan_id = keccak256_hex(b"plan:stage3-v2")
+    parent_receipt_hash = keccak256_hex(b"parent-receipt-0")
+
+    msg_cd = encode_compute_request_v2_message_hash_calldata(
+        proposal_hash=proposal_hash,
+        model_id=model_id,
+        nonce=7,
+        prompt=b"passo-htn-1",
+        action_scope=action_scope,
+        plan_id=plan_id,
+        step_index=3,
+        parent_receipt_hash=parent_receipt_hash,
+    )
+    raw_msg = bytes.fromhex(msg_cd[2:])
+    assert raw_msg[:4] == _COMPUTE_REQUEST_V2_MESSAGE_HASH_SELECTOR
+    assert (len(raw_msg) - 4) % 32 == 0
+
+    exec_cd = encode_execute_request_v2_calldata(
+        proposal_hash=proposal_hash,
+        model_id=model_id,
+        nonce=7,
+        prompt=b"passo-htn-1",
+        signature=b"\x11" * 65,
+        pubkey=b"\x22" * 20,
+        signature_scheme=SCHEME_ECDSA_SECP256K1_HEX,
+        action_scope=action_scope,
+        plan_id=plan_id,
+        step_index=3,
+        parent_receipt_hash=parent_receipt_hash,
+    )
+    raw_exec = bytes.fromhex(exec_cd[2:])
+    assert raw_exec[:4] == _EXECUTE_REQUEST_V2_SELECTOR
+    assert (len(raw_exec) - 4) % 32 == 0
+
+    # Palavra 0 externa é o offset da tupla dinâmica (0x20); campos 17..20 são actionScope..parentReceiptHash.
+    body = raw_exec[4:]
+    assert int.from_bytes(body[0:32], "big") == 32
+    tuple_base = body[32:]
+    assert "0x" + tuple_base[17 * 32 : 18 * 32].hex() == action_scope
+    assert "0x" + tuple_base[18 * 32 : 19 * 32].hex() == plan_id
+    assert int.from_bytes(tuple_base[19 * 32 : 20 * 32], "big") == 3
+    assert "0x" + tuple_base[20 * 32 : 21 * 32].hex() == parent_receipt_hash
+
+
+def test_rpc_execute_action_uses_execute_request_v2_with_htn_metadata(monkeypatch: Any) -> None:
+    """Verifica que o caminho JSON-RPC invoca `computeRequestV2MessageHash` e `executeRequestV2`."""
+    calls: list[tuple[str, list[Any]]] = []
+    digest_hex = keccak256_hex(b"digest-v2-rpc")
+    receipt_hash = keccak256_hex(b"receipt-v2-rpc")
+    chat_seed = keccak256_hex(b"seed-v2-rpc")
+    reply = b"resposta-v2"
+    reply_hash = keccak256_hex(reply)
+    mmr_root = keccak256_hex(b"mmr-root-v2")
+    tx_hash = keccak256_hex(b"tx-v2-rpc")
+    anchor_addr = "0x000000000000000000000000000000000000a11c"
+    model_id = keccak256_hex(b"chatevm-mock-v0")
+    parent_receipt_hash = keccak256_hex(b"parent-receipt-rpc")
+    plan_id = keccak256_hex(b"plan-rpc-001")
+    action_scope = keccak256_hex(b"scope-rpc-001")
+
+    def fake_json_rpc(
+        rpc_url: str,
+        method: str,
+        params: list[Any],
+        timeout_secs: float = 10.0,
+    ) -> Any:
+        del rpc_url, timeout_secs
+        calls.append((method, params))
+        if method == "eth_call":
+            data = bytes.fromhex(params[0]["data"][2:])
+            if data[:4] == _COMPUTE_REQUEST_V2_MESSAGE_HASH_SELECTOR:
+                return digest_hex
+            if data[:4] == _EXECUTE_REQUEST_V2_SELECTOR:
+                return _encode_gate_result_hex(
+                    approved=True,
+                    reason_code=REASON_APPROVED_HEX,
+                    receipt_hash=receipt_hash,
+                    chat_seed=chat_seed,
+                    reply_hash=reply_hash,
+                    reply=reply,
+                )
+        if method == "eth_sendTransaction":
+            return tx_hash
+        if method == "eth_getTransactionReceipt":
+            log_data = (
+                bytes.fromhex(chat_seed[2:]) + (1).to_bytes(32, "big") + bytes.fromhex(mmr_root[2:])
+            )
+            return {
+                "status": "0x1",
+                "logs": [
+                    {
+                        "address": anchor_addr,
+                        "topics": [
+                            RECEIPT_ANCHORED_TOPIC0,
+                            receipt_hash,
+                            ZERO_BYTES32_HEX,
+                            model_id,
+                        ],
+                        "data": "0x" + log_data.hex(),
+                    }
+                ],
+            }
+        raise AssertionError(f"Chamada JSON-RPC inesperada: {method}")
+
+    monkeypatch.setattr("arkhe_runtime.action_gate_client._json_rpc", fake_json_rpc)
+
+    client = ActionGateClient(
+        rpc_url="http://127.0.0.1:8545",
+        gate_address="0x000000000000000000000000000000000000beef",
+        anchor_address=anchor_addr,
+        model_id=model_id,
+        private_key="0x" + (0xA11CE).to_bytes(32, "big").hex(),
+        action_scope=action_scope,
+    )
+    receipt = client.execute_action(
+        action="verify_state",
+        goal="goal-rpc",
+        anchor="anchor-rpc",
+        telemetry={"cpu_usage": 0.2, "network_latency": 5.0},
+        step_index=4,
+        causal_parents=(parent_receipt_hash,),
+        plan_id=plan_id,
+    )
+
+    assert receipt.approved is True
+    assert receipt.receipt_hash == receipt_hash
+    assert receipt.plan_id == plan_id
+    assert receipt.step_index == 4
+    assert receipt.parent_receipt_hash == parent_receipt_hash
+    assert receipt.action_scope == action_scope
+    assert receipt.causal_parents == (parent_receipt_hash,)
+
+    send_call = [params[0]["data"] for method, params in calls if method == "eth_sendTransaction"]
+    assert len(send_call) == 1
+    sent_raw = bytes.fromhex(send_call[0][2:])
+    assert sent_raw[:4] == _EXECUTE_REQUEST_V2_SELECTOR
+    tuple_base = sent_raw[4 + 32 :]
+    assert "0x" + tuple_base[17 * 32 : 18 * 32].hex() == action_scope
+    assert "0x" + tuple_base[18 * 32 : 19 * 32].hex() == plan_id
+    assert int.from_bytes(tuple_base[19 * 32 : 20 * 32], "big") == 4
+    assert "0x" + tuple_base[20 * 32 : 21 * 32].hex() == parent_receipt_hash
