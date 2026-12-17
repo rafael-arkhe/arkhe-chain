@@ -126,7 +126,9 @@ contract ActionGate {
         bytes32 skillId,
         bytes32 skillHash,
         bytes32 proofSchemeId,
-        bytes32 proofDigest
+        bytes32 proofDigest,
+        bytes32 constitutionalRoot,
+        bytes32 quorumDigest
     );
 
     event VerifierRegistered(bytes32 indexed signatureScheme, address indexed verifier);
@@ -485,11 +487,37 @@ contract ActionGate {
         );
     }
 
-    function _computeReceiptHashV2(ActionRequestV2 memory req, bytes32 chatSeed, bytes32 replyHash, bytes32 proofDigest)
-        internal
-        view
-        returns (bytes32)
-    {
+    function _computeReceiptHashV2(
+        ActionRequestV2 memory req,
+        bytes32 chatSeed,
+        bytes32 replyHash,
+        bytes32 proofDigest,
+        bytes32 s6ConstitutionalRoot,
+        bytes32 s6QuorumDigest
+    ) internal view returns (bytes32) {
+        if (s6ConstitutionalRoot != bytes32(0) || s6QuorumDigest != bytes32(0)) {
+            return keccak256(
+                abi.encode(
+                    req.proposalHash,
+                    req.modelId,
+                    req.nonce,
+                    chatSeed,
+                    replyHash,
+                    gateVersion,
+                    policyId,
+                    req.signatureScheme,
+                    req.capabilityFlags,
+                    req.actionType,
+                    keccak256(bytes(req.dappName)),
+                    req.skillId,
+                    req.skillHash,
+                    req.proofSchemeId,
+                    proofDigest,
+                    s6ConstitutionalRoot,
+                    s6QuorumDigest
+                )
+            );
+        }
         return keccak256(
             abi.encode(
                 req.proposalHash,
@@ -584,12 +612,25 @@ contract ActionGate {
             ? computeRequestV2MessageHash(req)
             : computeMessageHash(req.proposalHash, req.modelId, req.nonce, req.prompt);
 
-        // 0. Portão de identidade OpenAC+ G0 (executado estritamente ANTES de G1–G5, em modo fail-closed)
+        // 0. Portão de identidade OpenAC+ G0 (executado estritamente ANTES de Seam S6 e G1–G5, em modo fail-closed)
         bool enforceG0 = openACRequired || hasIdentity;
         if (enforceG0) {
             (bool g0Ok, bytes32 g0Reason) = _verifyIdentityG0(hasIdentity, identityProof, messageHash);
             if (!g0Ok) {
                 return _rejected(g0Reason);
+            }
+        }
+
+        // 0.5. Seam S6 — Enforcement constitucional L7 e âncora axiomática (executado ANTES de M1 em modo fail-closed)
+        bytes32 s6ConstitutionalRoot;
+        bytes32 s6QuorumDigest;
+        if (seamS6Required || address(seamS6) != address(0)) {
+            bool s6Ok;
+            bytes32 s6Reason;
+            (s6Ok, s6Reason, s6ConstitutionalRoot, s6QuorumDigest) =
+                _evaluateSeamS6(req.proposalHash, req.modelId, signerKey);
+            if (!s6Ok) {
+                return _rejected(s6Reason);
             }
         }
 
@@ -675,11 +716,12 @@ contract ActionGate {
         lastNonce[signerKey] = req.nonce;
         IChatModel.Answer memory answer = IChatModel(modelAddr).chat(req.prompt);
 
-        // 8. Ancoragem do recibo (Stage 0 8-field ou V2 15-field)
+        // 8. Ancoragem do recibo (Stage 0 8-field ou V2 17-field com âncora Seam S6)
         bytes32 replyHash = keccak256(answer.reply);
         bytes32 receiptHash;
         if (isV2) {
-            receiptHash = _computeReceiptHashV2(req, answer.seed, replyHash, proofDigest);
+            receiptHash =
+                _computeReceiptHashV2(req, answer.seed, replyHash, proofDigest, s6ConstitutionalRoot, s6QuorumDigest);
             // forge-lint: disable-next-line(reentrancy-events)
             emit ActionReceiptV2Anchored(
                 receiptHash,
@@ -697,7 +739,9 @@ contract ActionGate {
                 req.skillId,
                 req.skillHash,
                 req.proofSchemeId,
-                proofDigest
+                proofDigest,
+                s6ConstitutionalRoot,
+                s6QuorumDigest
             );
         } else {
             receiptHash = keccak256(
@@ -754,6 +798,34 @@ contract ActionGate {
             replyHash: replyHash,
             reply: answer.reply
         });
+    }
+
+    /// @dev Avalia o Seam S6 (L7) em modo estritamente fail-closed antes de `ISafetyPlane.evaluateAction`.
+    function _evaluateSeamS6(bytes32 proposalHash, bytes32 modelId, bytes32 signerKey)
+        internal
+        returns (bool allowed, bytes32 reasonCode, bytes32 s6Root, bytes32 s6QuorumDigest)
+    {
+        address s6Addr = address(seamS6);
+        if (s6Addr == address(0) || s6Addr.code.length == 0) {
+            return (false, ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE, bytes32(0), bytes32(0));
+        }
+
+        try seamS6.evaluateSeamS6(proposalHash, modelId, signerKey) returns (ISeamS6.SeamS6Evaluation memory eval) {
+            if (eval.constitutionalRoot == bytes32(0)) {
+                return (false, ReasonCodes.REJECTED_AXIOMATIC_INVARIANT, bytes32(0), eval.quorumDigest);
+            }
+            if (expectedConstitutionalRoot != bytes32(0) && eval.constitutionalRoot != expectedConstitutionalRoot) {
+                return (false, ReasonCodes.REJECTED_AXIOMATIC_INVARIANT, eval.constitutionalRoot, eval.quorumDigest);
+            }
+            if (!eval.allowed) {
+                bytes32 code =
+                    eval.reasonCode == bytes32(0) ? ReasonCodes.REJECTED_AXIOMATIC_INVARIANT : eval.reasonCode;
+                return (false, code, eval.constitutionalRoot, eval.quorumDigest);
+            }
+            return (true, ReasonCodes.APPROVED, eval.constitutionalRoot, eval.quorumDigest);
+        } catch {
+            return (false, ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE, bytes32(0), bytes32(0));
+        }
     }
 
     /// @dev Costura interna única de verificação para ações de alto valor (`CAP_PROOF_ENVELOPE` e

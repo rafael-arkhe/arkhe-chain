@@ -16,6 +16,7 @@ import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
+import {SeamS6AxiomaticCore} from "../src/SeamS6AxiomaticCore.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
 import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
 
@@ -1412,7 +1413,8 @@ contract ActionGateTest is Test {
         (ActionGate.ActionRequestV2 memory req,) = _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
         bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, req.pubkey));
 
-        uint256 safetyCallsBefore = safetyPlane.evaluateActionCalls();
+        // Mesmo com veto no SafetyPlane (M1), Seam S6 (L7) tem precedência e retorna WARDEN_HOLD.
+        safetyPlane.setProposalVeto(PROPOSAL_HASH, true);
         ActionGate.GateResult memory res = gate.executeRequestV2(req);
 
         assertFalse(res.approved);
@@ -1421,7 +1423,6 @@ contract ActionGateTest is Test {
         assertEq(res.reply.length, 0);
         assertEq(gate.lastNonce(signerKey), 0);
         assertEq(mockS6.evalCount(), 1);
-        assertEq(safetyPlane.evaluateActionCalls(), safetyCallsBefore);
     }
 
     /// Seam S6: divergência de raiz constitucional bloqueia fail-closed com REJECTED_AXIOMATIC_INVARIANT.
@@ -1461,5 +1462,75 @@ contract ActionGateTest is Test {
         ActionGate.GateResult memory resRev = gate.executeRequestV2(req);
         assertFalse(resRev.approved);
         assertEq(resRev.reasonCode, ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE);
+    }
+
+    /// Seam S6 ponta a ponta com `SeamS6AxiomaticCore`: HOLD padrão, veto axiomático e aprovação com âncora.
+    function test_seamS6_axiomatic_core_approval_hold_and_veto() public {
+        SeamS6AxiomaticCore core =
+            new SeamS6AxiomaticCore(0xc5106310c5b7c1320bd88d6a0204aa25107d18bfc0c7b3214cf74aff054edc4e, address(this));
+        bytes32 canonicalRoot = core.CANONICAL_CONSTITUTIONAL_ROOT();
+        assertEq(core.constitutionalRoot(), canonicalRoot);
+
+        gate.setSeamS6(core);
+        gate.setSeamS6Required(true);
+        gate.setExpectedConstitutionalRoot(canonicalRoot);
+
+        (ActionGate.ActionRequestV2 memory req,) = _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, req.pubkey));
+
+        // 1. Sem decisão de quórum L7 registrada -> fail-closed em WARDEN_HOLD.
+        ActionGate.GateResult memory resUnrecorded = gate.executeRequestV2(req);
+        assertFalse(resUnrecorded.approved);
+        assertEq(resUnrecorded.reasonCode, ReasonCodes.WARDEN_HOLD);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 2. Decisão com raiz constitucional divergente -> REJECTED_AXIOMATIC_INVARIANT.
+        bytes32 quorumDigest = keccak256("quorum-l7-approved-001");
+        core.recordQuorumDecision(
+            PROPOSAL_HASH, ISeamS6.Verdict.APPROVED, keccak256("wrong-root"), quorumDigest, ReasonCodes.APPROVED
+        );
+        ActionGate.GateResult memory resWrongRoot = gate.executeRequestV2(req);
+        assertFalse(resWrongRoot.approved);
+        assertEq(resWrongRoot.reasonCode, ReasonCodes.REJECTED_AXIOMATIC_INVARIANT);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 3. Decisão VETOED -> REJECTED_AXIOMATIC_INVARIANT.
+        core.recordQuorumDecision(PROPOSAL_HASH, ISeamS6.Verdict.VETOED, canonicalRoot, quorumDigest, bytes32(0));
+        ActionGate.GateResult memory resVeto = gate.executeRequestV2(req);
+        assertFalse(resVeto.approved);
+        assertEq(resVeto.reasonCode, ReasonCodes.REJECTED_AXIOMATIC_INVARIANT);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 4. Decisão APPROVED com raiz canônica e quórum válido -> aprova, consome nonce e ancora digest S6.
+        core.recordQuorumDecision(
+            PROPOSAL_HASH, ISeamS6.Verdict.APPROVED, canonicalRoot, quorumDigest, ReasonCodes.APPROVED
+        );
+        ActionGate.GateResult memory resOk = gate.executeRequestV2(req);
+        assertTrue(resOk.approved);
+        assertEq(resOk.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(signerKey), 1);
+
+        bytes32 expectedReceiptHash = keccak256(
+            abi.encode(
+                req.proposalHash,
+                req.modelId,
+                req.nonce,
+                FIXED_SEED,
+                keccak256(DEFAULT_REPLY),
+                GATE_VERSION,
+                POLICY_ID,
+                req.signatureScheme,
+                req.capabilityFlags,
+                req.actionType,
+                keccak256(bytes(req.dappName)),
+                req.skillId,
+                req.skillHash,
+                req.proofSchemeId,
+                bytes32(0),
+                canonicalRoot,
+                quorumDigest
+            )
+        );
+        assertEq(resOk.receiptHash, expectedReceiptHash);
     }
 }
