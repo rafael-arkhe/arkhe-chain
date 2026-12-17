@@ -577,32 +577,20 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
         self,
     ) -> None:
         registry = guard.load_registry(self.registry_path)
-        # Outside contracts/agi-n1 inside arkhe-chain.
+        # Outside contracts/agievm inside arkhe-chain (e.g. legacy contracts/agi-n1).
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            wrong_dir = root / "contracts/agievm/src"
+            wrong_dir = root / "contracts/agi-n1"
             wrong_dir.mkdir(parents=True)
-            (wrong_dir / "AgiN1ActionGate.sol").write_text(
-                "pragma solidity 0.8.28;\ncontract AgiN1ActionGate {}\n",
-                encoding="utf-8",
-            )
-            (wrong_dir / "AgiN1SafetyPlane.sol").write_text(
-                "pragma solidity 0.8.28;\ncontract AgiN1SafetyPlane {}\n",
+            (wrong_dir / "AgiN1GateFacade.sol").write_text(
+                "pragma solidity 0.8.28;\ncontract AgiN1GateFacade {}\n",
                 encoding="utf-8",
             )
             errors = guard.validate_solidity_boundaries(root, "rafael-arkhe/arkhe-chain", registry)
             self.assertTrue(
                 any(
-                    "AgiN1ActionGate" in e
-                    and "rafael-arkhe/arkhe-chain:contracts/agi-n1/AgiN1ActionGate.sol" in e
-                    for e in errors
-                ),
-                errors,
-            )
-            self.assertTrue(
-                any(
-                    "AgiN1SafetyPlane" in e
-                    and "rafael-arkhe/arkhe-chain:contracts/agi-n1/AgiN1SafetyPlane.sol" in e
+                    "AgiN1GateFacade" in e
+                    and "rafael-arkhe/arkhe-chain:contracts/agievm/src/AgiN1GateFacade.sol" in e
                     for e in errors
                 ),
                 errors,
@@ -619,27 +607,15 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 root = Path(tmp)
                 sol_dir = root / "adapters/local"
                 sol_dir.mkdir(parents=True)
-                (sol_dir / "AgiN1ActionGate.sol").write_text(
-                    "pragma solidity 0.8.28;\ncontract AgiN1ActionGate {}\n",
-                    encoding="utf-8",
-                )
-                (sol_dir / "AgiN1SafetyPlane.sol").write_text(
-                    "pragma solidity 0.8.28;\ncontract AgiN1SafetyPlane {}\n",
+                (sol_dir / "AgiN1GateFacade.sol").write_text(
+                    "pragma solidity 0.8.28;\ncontract AgiN1GateFacade {}\n",
                     encoding="utf-8",
                 )
                 errors = guard.validate_solidity_boundaries(root, repo_name, registry)
                 self.assertTrue(
                     any(
-                        "AgiN1ActionGate" in e
-                        and "rafael-arkhe/arkhe-chain:contracts/agi-n1/AgiN1ActionGate.sol" in e
-                        for e in errors
-                    ),
-                    (repo_name, errors),
-                )
-                self.assertTrue(
-                    any(
-                        "AgiN1SafetyPlane" in e
-                        and "rafael-arkhe/arkhe-chain:contracts/agi-n1/AgiN1SafetyPlane.sol" in e
+                        "AgiN1GateFacade" in e
+                        and "rafael-arkhe/arkhe-chain:contracts/agievm/src/AgiN1GateFacade.sol" in e
                         for e in errors
                     ),
                     (repo_name, errors),
@@ -949,6 +925,275 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 any("agi_n1_copilot" in e for e in errors),
                 errors,
             )
+
+    def test_allows_sunset_arkhe_solana_bridge_sol_files_and_blocks_new_ones(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+
+        # Propriedade Solidity continua desabilitada e exceção obsoleta removida.
+        solana_repo = registry["repositories"]["arkhe-solana"]
+        self.assertIs(solana_repo["solidity_contract_ownership"], False)
+        self.assertEqual(
+            registry["workspaces"]["rafael-arkhe/arkhe-solana"].get("exceptions", []),
+            [],
+        )
+
+        expected_sunset_paths = (
+            "bridge/circle-gateway/contracts/ArkheRoyaltyGateway.sol",
+            "bridge/wormhole-ntt/contracts/ArkheRoyaltyGateway.sol",
+            "bridge/mocks/BridgeMocks.sol",
+        )
+        solana_legacy = [
+            entry
+            for entry in registry["legacy_solidity_subtrees"].values()
+            if entry.get("repo") == "rafael-arkhe/arkhe-solana"
+        ]
+        self.assertEqual(
+            {entry["path"] for entry in solana_legacy},
+            set(expected_sunset_paths),
+        )
+        for entry in solana_legacy:
+            self.assertIs(entry["deprecated"], True)
+            self.assertIs(entry["has_foundry_toml"], False)
+            self.assertEqual(
+                entry["sunset_milestone"],
+                "milestone-migrate-solana-bridge-solidity-to-arkhe-chain",
+            )
+            self.assertEqual(
+                entry["canonical_replacement"],
+                "rafael-arkhe/arkhe-chain:contracts/bridges",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in expected_sunset_paths:
+                sol_path = root / rel
+                sol_path.parent.mkdir(parents=True, exist_ok=True)
+                sol_path.write_text(
+                    "pragma solidity ^0.8.24;\ncontract LegacyBridge {}\n",
+                    encoding="utf-8",
+                )
+            ok_errors = guard.validate_solidity_boundaries(
+                root, "rafael-arkhe/arkhe-solana", registry
+            )
+            self.assertEqual(ok_errors, [], ok_errors)
+
+            # Qualquer novo .sol fora dos 3 caminhos exatos (mesmo sob bridge/) falha fechado.
+            extra_sol = root / "bridge/circle-gateway/contracts/UnauthorizedNew.sol"
+            extra_sol.write_text(
+                "pragma solidity ^0.8.24;\ncontract UnauthorizedNew {}\n",
+                encoding="utf-8",
+            )
+            blocked_errors = guard.validate_solidity_boundaries(
+                root, "rafael-arkhe/arkhe-solana", registry
+            )
+            self.assertTrue(
+                any(
+                    "Arquivo Solidity (.sol) proibido" in err
+                    and "bridge/circle-gateway/contracts/UnauthorizedNew.sol" in err
+                    for err in blocked_errors
+                ),
+                blocked_errors,
+            )
+
+    def test_compare_repo_nested_inside_repo_root_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            chain_root = workspace / "arkhe-chain"
+            _write_minimal_arkhe_chain(chain_root)
+
+            nested_arkhe = chain_root / ".cross-repo-arkhe"
+            nested_arkhe.mkdir(parents=True, exist_ok=True)
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                rc = guard.main(
+                    [
+                        "--repo-root",
+                        str(chain_root),
+                        "--repo",
+                        "rafael-arkhe/arkhe-chain",
+                        "--compare-repo",
+                        f"rafael-arkhe/arkhe={nested_arkhe}",
+                        "--registry",
+                        str(self.registry_path),
+                        "--constitutional-manifest",
+                        str(ROOT / "formal/constitutional_invariants.json"),
+                    ]
+                )
+            self.assertEqual(rc, 1, msg=stdout.getvalue() + stderr.getvalue())
+            self.assertIn("sobreposto", stderr.getvalue())
+
+    def test_architecture_registry_guard_workflow_wiring(self) -> None:
+        import re
+
+        workflow_path = ROOT / ".github/workflows/architecture-registry-guard.yml"
+        lines = workflow_path.read_text(encoding="utf-8").splitlines()
+
+        def extract_job_block(job_name: str) -> list[str]:
+            header = f"  {job_name}:"
+            start = next(
+                (idx for idx, line in enumerate(lines) if line.rstrip() == header),
+                None,
+            )
+            self.assertIsNotNone(start, f"Job {job_name!r} não encontrado em {workflow_path}")
+            block: list[str] = []
+            for line in lines[start + 1 :]:
+                if line and not line.startswith("    ") and not line.startswith("      "):
+                    break
+                block.append(line)
+            return block
+
+        def parse_steps(job_lines: list[str]) -> list[dict[str, object]]:
+            steps_idx = next(
+                (idx for idx, line in enumerate(job_lines) if line.strip() == "steps:"),
+                None,
+            )
+            self.assertIsNotNone(steps_idx, "Seção steps: ausente no job")
+            steps: list[dict[str, object]] = []
+            current: dict[str, object] | None = None
+            in_with = False
+            in_run = False
+            run_indent = 0
+
+            for line in job_lines[steps_idx + 1 :]:
+                if in_run:
+                    if line.strip() == "" or (len(line) - len(line.lstrip(" "))) >= run_indent:
+                        current["run"] = f"{current['run']}{line[run_indent:]}\n"  # type: ignore[index]
+                        continue
+                    in_run = False
+
+                if line.startswith("      - "):
+                    if current is not None:
+                        steps.append(current)
+                    current = {"with": {}, "run": ""}
+                    in_with = False
+                    rest = line[len("      - ") :]
+                    if ":" in rest:
+                        k, v = rest.split(":", 1)
+                        current[k.strip()] = v.strip()
+                    continue
+
+                if current is None or not line.strip() or line.lstrip().startswith("#"):
+                    continue
+
+                indent = len(line) - len(line.lstrip(" "))
+                stripped = line.strip()
+                if indent == 8:
+                    in_with = False
+                    if stripped == "with:":
+                        in_with = True
+                    elif stripped.startswith("run:"):
+                        val = stripped[len("run:") :].strip()
+                        if val in ("|", ">", "|-", ">-"):
+                            in_run = True
+                            run_indent = 10
+                            current["run"] = ""
+                        else:
+                            current["run"] = val
+                    elif ":" in stripped:
+                        k, v = stripped.split(":", 1)
+                        current[k.strip()] = v.strip()
+                elif indent == 10 and in_with and ":" in stripped:
+                    k, v = stripped.split(":", 1)
+                    current["with"][k.strip()] = v.strip()  # type: ignore[index]
+
+            if current is not None:
+                steps.append(current)
+            return steps
+
+        # 1. canonical-registry-guard deve expandir extra_args na chamada a check_architecture_registry.py
+        canonical_steps = parse_steps(extract_job_block("canonical-registry-guard"))
+        guard_run_steps = [
+            str(step.get("run", ""))
+            for step in canonical_steps
+            if re.search(r"python3\s+\S*check_architecture_registry\.py", str(step.get("run", "")))
+        ]
+        self.assertEqual(len(guard_run_steps), 1, "Esperado 1 passo invocando o validador")
+        canonical_run = guard_run_steps[0]
+        self.assertIn("--check-frozen-diff", canonical_run)
+        self.assertIn("--freeze-waiver", canonical_run)
+
+        joined_canonical = re.sub(r"\\\n\s*", " ", canonical_run)
+        python_invocations = [
+            cmd.strip()
+            for cmd in joined_canonical.splitlines()
+            if re.search(r"python3\s+\S*check_architecture_registry\.py", cmd)
+        ]
+        self.assertEqual(len(python_invocations), 1, python_invocations)
+        self.assertTrue(
+            '${extra_args[@]+"${extra_args[@]}"}' in python_invocations[0]
+            or '"${extra_args[@]}"' in python_invocations[0],
+            f"extra_args não é passado ao validador: {python_invocations[0]}",
+        )
+
+        # 2. cross-repo-registry-guard deve usar fetch-depth: 0 e diretórios irmãos não aninhados
+        cross_steps = parse_steps(extract_job_block("cross-repo-registry-guard"))
+        checkout_steps = [
+            step
+            for step in cross_steps
+            if str(step.get("uses", "")).startswith("actions/checkout@")
+        ]
+        self.assertEqual(len(checkout_steps), 2, f"Esperados 2 checkouts: {checkout_steps}")
+
+        checkout_paths: list[Path] = []
+        workspace = Path("/workspace")
+        for step in checkout_steps:
+            with_cfg = step["with"]
+            assert isinstance(with_cfg, dict)
+            self.assertEqual(
+                with_cfg.get("fetch-depth"),
+                "0",
+                f"Checkout sem fetch-depth: 0 em cross-repo-registry-guard: {step}",
+            )
+            self.assertEqual(
+                with_cfg.get("persist-credentials"),
+                "false",
+                f"Checkout sem persist-credentials: false: {step}",
+            )
+            raw_path = with_cfg.get("path", "")
+            self.assertTrue(
+                raw_path and raw_path != ".cross-repo-arkhe",
+                f"Caminho de checkout inválido/aninhado: {raw_path!r}",
+            )
+            checkout_paths.append((workspace / raw_path).resolve())
+
+        self.assertFalse(
+            checkout_paths[0].is_relative_to(checkout_paths[1])
+            or checkout_paths[1].is_relative_to(checkout_paths[0]),
+            f"Checkouts aninhados detectados: {checkout_paths}",
+        )
+
+        cross_run_steps = [
+            str(step.get("run", ""))
+            for step in cross_steps
+            if "check_architecture_registry.py" in str(step.get("run", ""))
+        ]
+        self.assertEqual(len(cross_run_steps), 1, cross_run_steps)
+        joined_cross = re.sub(r"\\\n\s*", " ", cross_run_steps[0])
+        self.assertNotIn(".cross-repo-arkhe", joined_cross)
+
+        repo_root_match = re.search(r'--repo-root\s+"?([^\s"]+)"?', joined_cross)
+        compare_match = re.search(
+            r'--compare-repo\s+"?rafael-arkhe/arkhe=([^\s"]+)"?', joined_cross
+        )
+        self.assertIsNotNone(repo_root_match, joined_cross)
+        self.assertIsNotNone(compare_match, joined_cross)
+        assert repo_root_match is not None and compare_match is not None
+
+        cli_repo_root = (workspace / repo_root_match.group(1)).resolve()
+        cli_compare_path = (workspace / compare_match.group(1)).resolve()
+        self.assertFalse(
+            cli_compare_path.is_relative_to(cli_repo_root)
+            or cli_repo_root.is_relative_to(cli_compare_path),
+            f"--compare-repo aninhado em --repo-root: {cli_repo_root} vs {cli_compare_path}",
+        )
+        self.assertEqual({cli_repo_root, cli_compare_path}, set(checkout_paths))
+        self.assertIn('--registry "arkhe-chain/architecture-registry.toml"', joined_cross)
+        self.assertIn(
+            '--constitutional-manifest "arkhe-chain/formal/constitutional_invariants.json"',
+            joined_cross,
+        )
 
 
 if __name__ == "__main__":

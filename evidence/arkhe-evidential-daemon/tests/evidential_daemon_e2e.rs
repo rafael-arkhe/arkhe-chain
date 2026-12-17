@@ -16,15 +16,14 @@ use arkhe_evidential_daemon::{
     },
     EvidentialDaemonClient, EvidentialDaemonEngine, FileLedgerEvidenceAnchor, MlDsa65DaemonSigner,
 };
-use arkhe_mmr::Mmr;
 use arkhe_wormgraph::WormGraph;
 use async_trait::async_trait;
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes};
-use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -486,8 +485,120 @@ async fn default_build_rejects_forgeable_zero_or_unverified_anchor_proof() {
     assert_eq!(wal_before, wal_after);
 }
 
+struct DelayedSignedAnchor {
+    inner: arkhe_evidential_daemon::FileLedgerEvidenceAnchor,
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl EvidenceAnchor for DelayedSignedAnchor {
+    async fn anchor_commitment(
+        &self,
+        commitment: &AnchorCommitment,
+    ) -> Result<AnchorProof, EvidentialError> {
+        self.started.notify_one();
+        self.release.notified().await;
+        self.inner.anchor_commitment(commitment).await
+    }
+}
+
 #[tokio::test]
-async fn out_of_process_daemon_recovers_from_torn_trailing_wal_line() {
+async fn evidential_daemon_drains_inflight_append_and_times_out_idle_peer() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::UnixStream;
+
+    let tmp = TempDir::new().unwrap();
+    let wal_path = tmp.path().join("drain-wal.sqlite");
+    let sock = tmp.path().join("drain.sock");
+    let uid = current_uid();
+    let pid = std::process::id() as i32;
+
+    let daemon_seed = [0x81u8; 32];
+    let anchor_seed = [0x82u8; 32];
+    let daemon_pk_hex = ml_dsa_65_pk_hex_for_seed(daemon_seed);
+    let anchor_pk_hex = ml_dsa_65_pk_hex_for_seed(anchor_seed);
+
+    let daemon_signer =
+        Arc::new(MlDsa65DaemonSigner::from_seed_hex(&hex::encode(daemon_seed)).unwrap());
+    let anchor_signer = MlDsa65DaemonSigner::from_seed_hex(&hex::encode(anchor_seed)).unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let anchor_ledger = tmp.path().join("drain-anchor.ndjson");
+    let anchor = Arc::new(DelayedSignedAnchor {
+        inner: arkhe_evidential_daemon::FileLedgerEvidenceAnchor::new(
+            "delayed-drain-anchor",
+            &anchor_ledger,
+            anchor_signer,
+        ),
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+    });
+
+    let policy = EvidentialPeerPolicy::new(vec![uid], Some(vec![pid])).unwrap();
+    let engine = Arc::new(
+        EvidentialDaemonEngine::open(&wal_path, policy, daemon_signer, anchor, anchor_pk_hex)
+            .await
+            .unwrap(),
+    );
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let server_handle = arkhe_evidential_daemon::serve_unix_socket(
+        &sock,
+        engine,
+        shutdown_rx,
+        Duration::from_millis(120),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+
+    // 1. Idle peer sends nothing -> server closes the connection on read timeout.
+    let mut idle_peer = UnixStream::connect(&sock).await.unwrap();
+    let mut buf = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_secs(1), idle_peer.read(&mut buf))
+        .await
+        .expect("idle peer must be closed on read timeout, not hang forever")
+        .expect("read from idle peer");
+    assert_eq!(n, 0, "idle peer must observe EOF after read timeout");
+
+    // 2. Start an in-flight append, signal shutdown while anchor is in progress, then release ->
+    //    server drains the in-flight append cleanly before exiting.
+    let client = EvidentialDaemonClient::new(&sock, &daemon_pk_hex).unwrap();
+    let env = sample_envelope(b"drain-rec-1", b"drain-payload", vec![]);
+    let append_task = tokio::spawn(async move { client.append_evidence(env).await });
+
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("append must reach anchor_commitment");
+
+    let _ = shutdown_tx.send(true);
+    // Give the accept loop a moment to observe shutdown before releasing the anchor.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !server_handle.is_finished(),
+        "server_handle must wait for in-flight append to drain instead of exiting immediately"
+    );
+
+    release.notify_one();
+
+    let resp = tokio::time::timeout(Duration::from_secs(2), append_task)
+        .await
+        .expect("in-flight append must finish during drain")
+        .expect("append task join")
+        .expect("in-flight append must return valid response");
+    assert!(resp.ok);
+    assert_eq!(resp.code, CODE_OK);
+    assert_eq!(resp.wal_len, 1);
+
+    tokio::time::timeout(Duration::from_secs(2), server_handle)
+        .await
+        .expect("serve_unix_socket must exit cleanly after draining")
+        .expect("server_handle join");
+}
+
+#[tokio::test]
+async fn out_of_process_daemon_recovers_from_uncommitted_sqlite_wal_frame() {
     let tmp = TempDir::new().unwrap();
     let uid = current_uid();
 
@@ -496,11 +607,10 @@ async fn out_of_process_daemon_recovers_from_torn_trailing_wal_line() {
     let anchor_seed = [0x82u8; 32];
     let anchor_pk_hex = ml_dsa_65_pk_hex_for_seed(anchor_seed);
 
-    let wal_path = tmp.path().join("torn-tail-wal.ndjson");
-    let anchor_ledger = tmp.path().join("torn-tail-anchor.ndjson");
+    let wal_path = tmp.path().join("recovery-wal.sqlite");
+    let anchor_ledger = tmp.path().join("recovery-anchor.ndjson");
+    let sock1 = tmp.path().join("recovery-1.sock");
 
-    // 1. Grava uma entrada válida e encerra o daemon.
-    let sock1 = tmp.path().join("torn-1.sock");
     let mut daemon1 = spawn_daemon(
         &sock1,
         &wal_path,
@@ -514,26 +624,45 @@ async fn out_of_process_daemon_recovers_from_torn_trailing_wal_line() {
     );
     wait_for_socket(&sock1, &mut daemon1.0, Duration::from_secs(5)).await;
 
-    let env1 = sample_envelope(b"torn-tail-rec-1", b"payload-1", vec![]);
     let client1 = EvidentialDaemonClient::new(&sock1, &daemon_pk_hex).unwrap();
-    let committed1 = client1.append_evidence(env1.clone()).await.unwrap();
-    assert!(committed1.ok);
-    assert_eq!(committed1.wal_len, 1);
-    drop(daemon1);
+    let env1 = sample_envelope(b"wal-rec-1", b"committed-payload-1", vec![]);
+    let env2 = sample_envelope(b"wal-rec-2", b"committed-payload-2", vec![env1.record_hash]);
 
-    let valid_wal_len = std::fs::metadata(&wal_path).unwrap().len();
+    let r1 = client1.append_evidence(env1.clone()).await.unwrap();
+    assert!(r1.ok);
+    assert_eq!(r1.wal_len, 1);
 
-    // 2. Injeta fragmento JSON incompleto sem '\n' ao final do WAL (simulando SIGKILL / queda de energia).
-    let mut wal_file = OpenOptions::new().append(true).open(&wal_path).unwrap();
-    wal_file
-        .write_all(br#"{"wal_sequence":2,"envelope":{"kind":"torn-crash-fragment"#)
-        .unwrap();
-    wal_file.sync_all().unwrap();
-    drop(wal_file);
-    assert!(std::fs::metadata(&wal_path).unwrap().len() > valid_wal_len);
+    let r2 = client1.append_evidence(env2.clone()).await.unwrap();
+    assert!(r2.ok);
+    assert_eq!(r2.wal_len, 2);
+    let committed_root = r2.mmr_root_hex.clone();
 
-    // 3. Reinicia o daemon: deve truncar o fragmento final, iniciar com sucesso e preservar wal_len == 1.
-    let sock2 = tmp.path().join("torn-2.sock");
+    // Confirma que o arquivo WAL é SQLite 3 (e não NDJSON legado).
+    let header = std::fs::read(&wal_path).unwrap();
+    assert!(
+        header.starts_with(b"SQLite format 3\0"),
+        "WAL deve utilizar formato SQLite 3"
+    );
+
+    // Encerra abruptamente com SIGKILL para preservar o arquivo lateral `-wal` sem checkpoint de fechamento.
+    daemon1.0.kill().expect("enviar SIGKILL ao daemon");
+    let _ = daemon1.0.wait();
+
+    // Injeta um frame final truncado / não comprometido no arquivo `-wal` simulando queda de energia.
+    let wal_sidecar = PathBuf::from(format!("{}-wal", wal_path.display()));
+    let mut sidecar_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&wal_sidecar)
+        .expect("abrir arquivo -wal lateral");
+    sidecar_file
+        .write_all(&[0xA5u8; 512])
+        .and_then(|_| sidecar_file.sync_all())
+        .expect("injetar frame truncado no -wal");
+    drop(sidecar_file);
+
+    // Reinicia o daemon sobre o mesmo WAL SQLite: deve descartar o frame não comprometido e preservar env1/env2.
+    let sock2 = tmp.path().join("recovery-2.sock");
     let mut daemon2 = spawn_daemon(
         &sock2,
         &wal_path,
@@ -547,38 +676,38 @@ async fn out_of_process_daemon_recovers_from_torn_trailing_wal_line() {
     );
     wait_for_socket(&sock2, &mut daemon2.0, Duration::from_secs(5)).await;
 
-    assert_eq!(
-        std::fs::metadata(&wal_path).unwrap().len(),
-        valid_wal_len,
-        "WAL deve ser truncado de volta ao último limite válido de '\\n'"
-    );
-
     let client2 = EvidentialDaemonClient::new(&sock2, &daemon_pk_hex).unwrap();
     let status = client2.status().await.unwrap();
     assert!(status.ok);
-    assert_eq!(status.wal_len, 1);
-    assert_eq!(status.mmr_len, 1);
+    assert_eq!(status.mmr_len, 2);
+    assert_eq!(status.wal_len, 2);
+    assert_eq!(status.mmr_root_hex, committed_root);
 
-    let loaded1 = client2
+    let got1 = client2
         .get_evidence(&env1.record_hash.to_hex())
         .await
         .unwrap();
-    assert!(loaded1.ok);
-    assert_eq!(loaded1.envelope, Some(env1.clone()));
+    assert_eq!(got1.envelope, Some(env1));
+    let got2 = client2
+        .get_evidence(&env2.record_hash.to_hex())
+        .await
+        .unwrap();
+    assert_eq!(got2.envelope, Some(env2.clone()));
 
-    // 4. Confirma que uma segunda entrada é gravada normalmente com wal_sequence == 2.
-    let env2 = sample_envelope(b"torn-tail-rec-2", b"payload-2", vec![env1.record_hash]);
-    let committed2 = client2.append_evidence(env2.clone()).await.unwrap();
-    assert!(committed2.ok);
-    assert_eq!(committed2.code, CODE_OK);
-    assert_eq!(committed2.wal_len, 2);
-    assert_eq!(committed2.mmr_len, 2);
-    let receipt2 = committed2.receipt.expect("receipt da segunda entrada");
-    assert_eq!(receipt2.wal_sequence, 2);
+    // Novo append após recuperação deve funcionar normalmente.
+    let env3 = sample_envelope(
+        b"wal-rec-3",
+        b"post-recovery-payload",
+        vec![env2.record_hash],
+    );
+    let r3 = client2.append_evidence(env3).await.unwrap();
+    assert!(r3.ok);
+    assert_eq!(r3.mmr_len, 3);
+    assert_eq!(r3.wal_len, 3);
 }
 
 #[tokio::test]
-async fn out_of_process_daemon_rejects_mid_file_wal_corruption_fail_closed() {
+async fn out_of_process_daemon_reconciles_orphaned_anchor_on_restart() {
     let tmp = TempDir::new().unwrap();
     let uid = current_uid();
 
@@ -587,11 +716,10 @@ async fn out_of_process_daemon_rejects_mid_file_wal_corruption_fail_closed() {
     let anchor_seed = [0x84u8; 32];
     let anchor_pk_hex = ml_dsa_65_pk_hex_for_seed(anchor_seed);
 
-    let wal_path = tmp.path().join("mid-corrupt-wal.ndjson");
-    let anchor_ledger = tmp.path().join("mid-corrupt-anchor.ndjson");
+    let wal_path = tmp.path().join("reconcile-wal.sqlite");
+    let anchor_ledger = tmp.path().join("reconcile-anchor.ndjson");
+    let sock1 = tmp.path().join("reconcile-1.sock");
 
-    // 1. Grava duas entradas válidas no WAL.
-    let sock1 = tmp.path().join("mid-1.sock");
     let mut daemon1 = spawn_daemon(
         &sock1,
         &wal_path,
@@ -606,31 +734,230 @@ async fn out_of_process_daemon_rejects_mid_file_wal_corruption_fail_closed() {
     wait_for_socket(&sock1, &mut daemon1.0, Duration::from_secs(5)).await;
 
     let client1 = EvidentialDaemonClient::new(&sock1, &daemon_pk_hex).unwrap();
-    let env1 = sample_envelope(b"mid-corrupt-rec-1", b"payload-1", vec![]);
+    let env1 = sample_envelope(b"anchor-rec-1", b"committed-1", vec![]);
     let r1 = client1.append_evidence(env1.clone()).await.unwrap();
     assert!(r1.ok);
-    let env2 = sample_envelope(b"mid-corrupt-rec-2", b"payload-2", vec![env1.record_hash]);
-    let r2 = client1.append_evidence(env2).await.unwrap();
-    assert!(r2.ok);
+    assert_eq!(r1.wal_len, 1);
     drop(daemon1);
 
-    // 2. Corrompe a linha 1 mantendo a linha 2 válida intacta ao final do arquivo.
-    let original = std::fs::read_to_string(&wal_path).unwrap();
-    let lines: Vec<&str> = original.lines().collect();
-    assert_eq!(lines.len(), 2);
-    let corrupted = format!("{{\"corrupted_mid_line\":true\n{}\n", lines[1]);
-    std::fs::write(&wal_path, &corrupted).unwrap();
+    // Simula queda após persistência da âncora e antes do `tx.commit()` no SQLite WAL.
+    let env_orphan = sample_envelope(
+        b"anchor-orphan-2",
+        b"never-committed-to-wal",
+        vec![env1.record_hash],
+    );
+    let anchor_signer = MlDsa65DaemonSigner::from_seed_hex_with_pinned_pk(
+        &hex::encode(anchor_seed),
+        &anchor_pk_hex,
+    )
+    .unwrap();
+    let anchor =
+        FileLedgerEvidenceAnchor::new("arkhe-evidential-anchor-v1", &anchor_ledger, anchor_signer);
+    let orphan_commitment = AnchorCommitment {
+        record_hash: env_orphan.record_hash,
+        prospective_mmr_root: Digest32::blake3(b"arkhe:test:orphan-root\0", b"leaf-2"),
+        prospective_leaf_count: 2,
+        wal_sequence: 2,
+    };
+    anchor
+        .anchor_commitment(&orphan_commitment)
+        .await
+        .expect("gravar âncora órfã simulada");
 
-    // 3. Executa o binário do daemon e verifica encerramento fail-closed com status não zero.
+    let before_lines: Vec<String> = std::fs::read_to_string(&anchor_ledger)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        before_lines.len(),
+        2,
+        "ledger da âncora deve conter 1 comprometida + 1 órfã antes do reinício"
+    );
+
+    // Reinicia o daemon: deve reconciliar e remover a âncora órfã contra o topo do SQLite WAL.
+    let sock2 = tmp.path().join("reconcile-2.sock");
+    let mut daemon2 = spawn_daemon(
+        &sock2,
+        &wal_path,
+        &anchor_ledger,
+        &hex::encode(daemon_seed),
+        &daemon_pk_hex,
+        &hex::encode(anchor_seed),
+        &anchor_pk_hex,
+        &uid.to_string(),
+        None,
+    );
+    wait_for_socket(&sock2, &mut daemon2.0, Duration::from_secs(5)).await;
+
+    let after_reconcile_lines: Vec<String> = std::fs::read_to_string(&anchor_ledger)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        after_reconcile_lines.len(),
+        1,
+        "reconciliação na inicialização deve remover o registro de âncora órfão"
+    );
+    assert!(
+        after_reconcile_lines[0].contains(&env1.record_hash.to_hex()),
+        "âncora comprometida deve ser preservada"
+    );
+    assert!(
+        !after_reconcile_lines[0].contains(&env_orphan.record_hash.to_hex()),
+        "âncora órfã não pode permanecer no ledger após reconciliação"
+    );
+
+    let client2 = EvidentialDaemonClient::new(&sock2, &daemon_pk_hex).unwrap();
+    let orphan_lookup = client2
+        .get_evidence(&env_orphan.record_hash.to_hex())
+        .await
+        .unwrap();
+    assert!(orphan_lookup.ok);
+    assert!(orphan_lookup.envelope.is_none());
+
+    // Novo append após reconciliação deve confirmar normalmente.
+    let env2 = sample_envelope(
+        b"anchor-rec-2",
+        b"committed-after-reconcile",
+        vec![env1.record_hash],
+    );
+    let r2 = client2.append_evidence(env2.clone()).await.unwrap();
+    assert!(r2.ok);
+    assert_eq!(r2.wal_len, 2);
+    assert_eq!(r2.mmr_len, 2);
+
+    let final_lines: Vec<String> = std::fs::read_to_string(&anchor_ledger)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(String::from)
+        .collect();
+    assert_eq!(final_lines.len(), 2);
+    assert!(final_lines[1].contains(&env2.record_hash.to_hex()));
+}
+
+#[tokio::test]
+async fn out_of_process_daemon_survives_sigkill_and_replays_committed_entries() {
+    let tmp = TempDir::new().unwrap();
+    let uid = current_uid();
+
+    let daemon_seed = [0x85u8; 32];
+    let daemon_pk_hex = ml_dsa_65_pk_hex_for_seed(daemon_seed);
+    let anchor_seed = [0x86u8; 32];
+    let anchor_pk_hex = ml_dsa_65_pk_hex_for_seed(anchor_seed);
+
+    let wal_path = tmp.path().join("sigkill-wal.sqlite");
+    let anchor_ledger = tmp.path().join("sigkill-anchor.ndjson");
+    let sock1 = tmp.path().join("sigkill-1.sock");
+
+    let mut daemon1 = spawn_daemon(
+        &sock1,
+        &wal_path,
+        &anchor_ledger,
+        &hex::encode(daemon_seed),
+        &daemon_pk_hex,
+        &hex::encode(anchor_seed),
+        &anchor_pk_hex,
+        &uid.to_string(),
+        None,
+    );
+    wait_for_socket(&sock1, &mut daemon1.0, Duration::from_secs(5)).await;
+
+    let client1 = EvidentialDaemonClient::new(&sock1, &daemon_pk_hex).unwrap();
+    let env1 = sample_envelope(b"sigkill-1", b"payload-1", vec![]);
+    let env2 = sample_envelope(b"sigkill-2", b"payload-2", vec![env1.record_hash]);
+    let env3 = sample_envelope(b"sigkill-3", b"payload-3", vec![env2.record_hash]);
+
+    let r1 = client1.append_evidence(env1.clone()).await.unwrap();
+    let r2 = client1.append_evidence(env2.clone()).await.unwrap();
+    let r3 = client1.append_evidence(env3.clone()).await.unwrap();
+    assert!(r1.ok && r2.ok && r3.ok);
+    assert_eq!(r3.wal_len, 3);
+    assert_eq!(r3.mmr_len, 3);
+    let expected_root = r3.mmr_root_hex.clone();
+
+    // Envia SIGKILL real ao processo do daemon.
+    let child_pid = i32::try_from(daemon1.0.id()).expect("pid válido");
+    // SAFETY: `kill(pid, SIGKILL)` é chamada POSIX válida sobre processo filho pertencente a este teste.
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::kill(child_pid, libc::SIGKILL) };
+    assert_eq!(rc, 0, "envio de SIGKILL deve ter sucesso");
+    let exit_status = daemon1.0.wait().expect("aguardar encerramento por SIGKILL");
+    assert_eq!(exit_status.signal(), Some(libc::SIGKILL));
+
+    // Reinicia o daemon sobre o mesmo caminho WAL e verifica replay idêntico.
+    let sock2 = tmp.path().join("sigkill-2.sock");
+    let mut daemon2 = spawn_daemon(
+        &sock2,
+        &wal_path,
+        &anchor_ledger,
+        &hex::encode(daemon_seed),
+        &daemon_pk_hex,
+        &hex::encode(anchor_seed),
+        &anchor_pk_hex,
+        &uid.to_string(),
+        None,
+    );
+    wait_for_socket(&sock2, &mut daemon2.0, Duration::from_secs(5)).await;
+
+    let client2 = EvidentialDaemonClient::new(&sock2, &daemon_pk_hex).unwrap();
+    let status = client2.status().await.unwrap();
+    assert!(status.ok);
+    assert_eq!(status.mmr_len, 3);
+    assert_eq!(status.wal_len, 3);
+    assert_eq!(status.mmr_root_hex, expected_root);
+
+    for (env, expected_receipt) in [
+        (&env1, r1.receipt),
+        (&env2, r2.receipt),
+        (&env3, r3.receipt),
+    ] {
+        let loaded = client2
+            .get_evidence(&env.record_hash.to_hex())
+            .await
+            .unwrap();
+        assert!(loaded.ok);
+        assert_eq!(loaded.envelope.as_ref(), Some(env));
+        assert_eq!(loaded.receipt, expected_receipt);
+    }
+
+    let env4 = sample_envelope(b"sigkill-4", b"payload-4", vec![env3.record_hash]);
+    let r4 = client2.append_evidence(env4).await.unwrap();
+    assert!(r4.ok);
+    assert_eq!(r4.mmr_len, 4);
+    assert_eq!(r4.wal_len, 4);
+}
+
+#[test]
+fn out_of_process_daemon_fails_closed_on_legacy_ndjson_wal_with_pt_br_diagnostic() {
     let bin = env!("CARGO_BIN_EXE_arkhe-evidential-daemon");
-    let sock2 = tmp.path().join("mid-2.sock");
+    let tmp = TempDir::new().unwrap();
+    let sock = tmp.path().join("legacy.sock");
+    let legacy_wal = tmp.path().join("legacy-wal.ndjson");
+    let anchor = tmp.path().join("legacy-anchor.ndjson");
+
+    std::fs::write(
+        &legacy_wal,
+        "{\"wal_sequence\":1,\"envelope\":{},\"anchor_proof\":{},\"receipt\":{}}\n",
+    )
+    .unwrap();
+
+    let daemon_seed = [0x87u8; 32];
+    let daemon_pk_hex = ml_dsa_65_pk_hex_for_seed(daemon_seed);
+    let anchor_seed = [0x88u8; 32];
+    let anchor_pk_hex = ml_dsa_65_pk_hex_for_seed(anchor_seed);
+
     let output = Command::new(bin)
         .arg("--socket")
-        .arg(&sock2)
+        .arg(&sock)
         .arg("--wal-path")
-        .arg(&wal_path)
+        .arg(&legacy_wal)
         .arg("--anchor-ledger-path")
-        .arg(&anchor_ledger)
+        .arg(&anchor)
         .arg("--signing-key-seed-hex")
         .arg(hex::encode(daemon_seed))
         .arg("--pinned-public-key-hex")
@@ -640,142 +967,296 @@ async fn out_of_process_daemon_rejects_mid_file_wal_corruption_fail_closed() {
         .arg("--pinned-anchor-public-key-hex")
         .arg(&anchor_pk_hex)
         .arg("--allowed-uids")
-        .arg(uid.to_string())
+        .arg(current_uid().to_string())
         .output()
-        .expect("executar daemon com WAL corrompido no meio");
+        .expect("executar daemon contra WAL NDJSON legado");
 
     assert!(
         !output.status.success(),
-        "daemon deve falhar fechado (exit != 0) diante de corrupção no meio do WAL"
+        "daemon deve falhar fechado ao abrir arquivo WAL NDJSON legado"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("entrada WAL corrompida na linha 1"),
-        "stderr deve reportar corrupção fail-closed na linha 1; obtido: {stderr}"
+        stderr.contains("NDJSON") && stderr.contains("SQLite") && stderr.contains("--wal-path"),
+        "diagnóstico pt-BR deve orientar migração ou uso de --wal-path SQLite, obtido: {stderr}"
     );
 }
 
+struct ToggleableMlDsa65Anchor {
+    anchor_id: String,
+    authority_signer: MlDsa65DaemonSigner,
+    fail_next: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl EvidenceAnchor for ToggleableMlDsa65Anchor {
+    async fn anchor_commitment(
+        &self,
+        commitment: &AnchorCommitment,
+    ) -> Result<AnchorProof, EvidentialError> {
+        if self.fail_next.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(EvidentialError::AnchorFailed(
+                "falha simulada da âncora para verificação de rollback".into(),
+            ));
+        }
+        let proof_digest = AnchorProof::expected_proof_digest(commitment, &self.anchor_id);
+        let mut proof = AnchorProof {
+            anchor_id: self.anchor_id.clone(),
+            record_hash_hex: commitment.record_hash.to_hex(),
+            mmr_root_hex: commitment.prospective_mmr_root.to_hex(),
+            leaf_count: commitment.prospective_leaf_count,
+            proof_digest_hex: proof_digest.to_hex(),
+            authority_public_key_hex:
+                arkhe_evidential_daemon::protocol::DaemonReceiptSigner::public_key_hex(
+                    &self.authority_signer,
+                ),
+            fips204_context_hex: hex::encode(
+                arkhe_evidential_daemon::protocol::FIPS204_ANCHOR_CONTEXT,
+            ),
+            authority_signature_hex: String::new(),
+        };
+        let payload = proof.signing_payload();
+        proof.authority_signature_hex = self.authority_signer.sign_raw_with_context(
+            &payload,
+            arkhe_evidential_daemon::protocol::FIPS204_ANCHOR_CONTEXT,
+        )?;
+        Ok(proof)
+    }
+}
+
 #[tokio::test]
-async fn out_of_process_daemon_reconciles_orphaned_anchor_on_restart() {
+async fn evidential_daemon_o1_wal_len_and_incremental_mmr_parity() {
+    use arkhe_evidential_daemon::protocol::{EvidentialWalStore, WalEntry};
+    use arkhe_evidential_daemon::SqliteEvidentialWal;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let tmp = TempDir::new().unwrap();
+    let wal_path = tmp.path().join("o1-wal-parity.sqlite");
     let uid = current_uid();
-
-    let daemon_seed = [0x85u8; 32];
-    let daemon_pk_hex = ml_dsa_65_pk_hex_for_seed(daemon_seed);
-    let anchor_seed = [0x86u8; 32];
-    let anchor_pk_hex = ml_dsa_65_pk_hex_for_seed(anchor_seed);
-
-    let wal_path = tmp.path().join("orphan-anchor-wal.ndjson");
-    let anchor_ledger = tmp.path().join("orphan-anchor-ledger.ndjson");
-
-    // 1. Grava uma entrada válida (wal_sequence == 1, leaf_count == 1).
-    let sock1 = tmp.path().join("orphan-1.sock");
-    let mut daemon1 = spawn_daemon(
-        &sock1,
-        &wal_path,
-        &anchor_ledger,
-        &hex::encode(daemon_seed),
-        &daemon_pk_hex,
-        &hex::encode(anchor_seed),
-        &anchor_pk_hex,
-        &uid.to_string(),
-        None,
-    );
-    wait_for_socket(&sock1, &mut daemon1.0, Duration::from_secs(5)).await;
-
-    let env1 = sample_envelope(b"orphan-anchor-rec-1", b"payload-1", vec![]);
-    let client1 = EvidentialDaemonClient::new(&sock1, &daemon_pk_hex).unwrap();
-    let committed1 = client1.append_evidence(env1.clone()).await.unwrap();
-    assert!(committed1.ok);
-    assert_eq!(committed1.wal_len, 1);
-    drop(daemon1);
-
-    // 2. Simula queda abrupta entre a persistência da âncora e o commit no WAL:
-    //    grava uma prova assinada não comprometida para env2 (leaf_count == 2) no ledger da âncora.
-    let env2 = sample_envelope(b"orphan-anchor-rec-2", b"payload-2", vec![env1.record_hash]);
-    let mut mmr = Mmr::new();
-    mmr.append(env1.record_hash.0);
-    mmr.append(env2.record_hash.0);
-    let orphan_commitment = AnchorCommitment {
-        record_hash: env2.record_hash,
-        prospective_mmr_root: Digest32(mmr.root()),
-        prospective_leaf_count: 2,
-        wal_sequence: 2,
+    let pid = std::process::id() as i32;
+    let creds = EvidentialPeerCredentials {
+        uid,
+        gid: uid,
+        pid: Some(pid),
     };
-    let anchor_signer = MlDsa65DaemonSigner::from_seed_hex_with_pinned_pk(
-        &hex::encode(anchor_seed),
-        &anchor_pk_hex,
-    )
-    .unwrap();
-    let manual_anchor =
-        FileLedgerEvidenceAnchor::new("arkhe-evidential-anchor-v1", &anchor_ledger, anchor_signer);
-    manual_anchor
-        .anchor_commitment(&orphan_commitment)
-        .await
-        .unwrap();
 
-    let lines_before_restart: Vec<String> = std::fs::read_to_string(&anchor_ledger)
-        .unwrap()
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(String::from)
-        .collect();
-    assert_eq!(
-        lines_before_restart.len(),
-        2,
-        "ledger da âncora deve conter a prova comprometida e a prova órfã antes do restart"
-    );
+    let daemon_seed = [0x81u8; 32];
+    let anchor_seed = [0x82u8; 32];
+    let anchor_signer = MlDsa65DaemonSigner::from_seed_hex(&hex::encode(anchor_seed)).unwrap();
+    let anchor_pk_hex =
+        arkhe_evidential_daemon::protocol::DaemonReceiptSigner::public_key_hex(&anchor_signer);
+    let daemon_signer =
+        Arc::new(MlDsa65DaemonSigner::from_seed_hex(&hex::encode(daemon_seed)).unwrap());
+    let policy = EvidentialPeerPolicy::new(vec![uid], Some(vec![pid])).unwrap();
+    let anchor = Arc::new(ToggleableMlDsa65Anchor {
+        anchor_id: "toggleable-mldsa65-anchor".into(),
+        authority_signer: anchor_signer,
+        fail_next: AtomicBool::new(false),
+    });
 
-    // 3. Reinicia o daemon: deve reconciliar a prova órfã contra o topo do WAL (leaf_count == 1).
-    let sock2 = tmp.path().join("orphan-2.sock");
-    let mut daemon2 = spawn_daemon(
-        &sock2,
+    let engine = EvidentialDaemonEngine::open(
         &wal_path,
-        &anchor_ledger,
-        &hex::encode(daemon_seed),
-        &daemon_pk_hex,
-        &hex::encode(anchor_seed),
-        &anchor_pk_hex,
-        &uid.to_string(),
-        None,
-    );
-    wait_for_socket(&sock2, &mut daemon2.0, Duration::from_secs(5)).await;
+        policy.clone(),
+        Arc::clone(&daemon_signer)
+            as Arc<dyn arkhe_evidential_daemon::protocol::DaemonReceiptSigner>,
+        Arc::clone(&anchor) as Arc<dyn EvidenceAnchor>,
+        anchor_pk_hex.clone(),
+    )
+    .await
+    .unwrap();
 
-    let lines_after_reconcile: Vec<String> = std::fs::read_to_string(&anchor_ledger)
-        .unwrap()
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(String::from)
-        .collect();
+    // Exatamente 1 varredura completa na inicialização.
     assert_eq!(
-        lines_after_reconcile.len(),
+        engine.wal_full_scan_count(),
         1,
-        "prova órfã de ancoragem à frente do topo do WAL deve ser reconciliada na inicialização"
+        "inicialização deve ler o WAL exatamente uma vez"
     );
 
-    let client2 = EvidentialDaemonClient::new(&sock2, &daemon_pk_hex).unwrap();
-    let status = client2.status().await.unwrap();
+    // Status, Health e GetEvidence não podem disparar novas varreduras no WAL.
+    let status = engine
+        .handle_command(creds, EvidentialIpcCommand::Status)
+        .await;
     assert!(status.ok);
-    assert_eq!(status.wal_len, 1);
-    assert_eq!(status.mmr_len, 1);
+    assert_eq!(status.wal_len, 0);
+    assert_eq!(status.mmr_len, 0);
+    assert_eq!(engine.wal_full_scan_count(), 1);
 
-    // 4. Retenta o append de env2 e confirma commit limpo com wal_sequence contíguo == 2.
-    let committed2 = client2.append_evidence(env2.clone()).await.unwrap();
-    assert!(committed2.ok);
-    assert_eq!(committed2.code, CODE_OK);
-    assert_eq!(committed2.wal_len, 2);
-    assert_eq!(committed2.mmr_len, 2);
-    let receipt2 = committed2.receipt.expect("receipt da entrada retentada");
-    assert_eq!(receipt2.wal_sequence, 2);
+    let health = engine
+        .handle_command(creds, EvidentialIpcCommand::Health)
+        .await;
+    assert!(health.ok);
+    assert_eq!(health.wal_len, 0);
+    assert_eq!(engine.wal_full_scan_count(), 1);
 
-    let lines_after_commit: Vec<String> = std::fs::read_to_string(&anchor_ledger)
-        .unwrap()
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(String::from)
-        .collect();
-    assert_eq!(lines_after_commit.len(), 2);
-    let second_proof: AnchorProof = serde_json::from_str(&lines_after_commit[1]).unwrap();
-    assert_eq!(second_proof.record_hash_hex, env2.record_hash.to_hex());
-    assert_eq!(second_proof.leaf_count, 2);
+    let missing = engine
+        .handle_command(
+            creds,
+            EvidentialIpcCommand::GetEvidence {
+                record_hash_hex: Digest32([0xAA; 32]).to_hex(),
+            },
+        )
+        .await;
+    assert!(missing.ok);
+    assert!(missing.envelope.is_none());
+    assert_eq!(engine.wal_full_scan_count(), 1);
+
+    // 512 appends sequenciais com paridade bit a bit contra arkhe_wormgraph::regenerate::rebuild.
+    let total_appends: usize = 512;
+    let mut hashes = Vec::with_capacity(total_appends + 1);
+    let mut last_root_hex = String::new();
+    let mut last_envelope = None;
+
+    for i in 1..=total_appends {
+        let tag = format!("o1-rec-{i}");
+        let payload = format!("o1-payload-{i}");
+        let parents = hashes.last().copied().into_iter().collect();
+        let env = sample_envelope(tag.as_bytes(), payload.as_bytes(), parents);
+
+        let resp = engine
+            .handle_command(
+                creds,
+                EvidentialIpcCommand::AppendEvidence {
+                    envelope: env.clone(),
+                },
+            )
+            .await;
+        assert!(resp.ok, "append {i} falhou: {:?}", resp.error);
+        assert_eq!(resp.code, CODE_OK);
+        assert_eq!(resp.mmr_len, i);
+        assert_eq!(resp.wal_len, i as u64);
+        assert_eq!(
+            engine.wal_full_scan_count(),
+            1,
+            "AppendEvidence #{i} não pode disparar releitura completa do WAL"
+        );
+
+        let receipt = resp.receipt.expect("receipt obrigatório");
+        assert_eq!(receipt.wal_sequence, i as u64);
+        assert_eq!(receipt.mmr_leaf_count, i as u64);
+        assert_eq!(receipt.mmr_root_hex, resp.mmr_root_hex);
+
+        hashes.push(env.record_hash);
+
+        let check_rebuild = i <= 64
+            || i == total_appends
+            || i.is_power_of_two()
+            || (i + 1).is_power_of_two()
+            || (i > 1 && (i - 1).is_power_of_two());
+        if check_rebuild {
+            let rebuilt = arkhe_wormgraph::regenerate::rebuild(&hashes).unwrap();
+            assert_eq!(
+                resp.mmr_root_hex,
+                rebuilt.root.to_hex(),
+                "divergência de raiz MMR em leaf_count={i}"
+            );
+            assert_eq!(resp.mmr_len as u64, rebuilt.leaf_count);
+        }
+
+        last_root_hex = resp.mmr_root_hex;
+        last_envelope = Some(env);
+    }
+
+    // Consultas após 512 registros permanecem O(1) sem reler o WAL.
+    let status_after = engine
+        .handle_command(creds, EvidentialIpcCommand::Status)
+        .await;
+    assert!(status_after.ok);
+    assert_eq!(status_after.wal_len, total_appends as u64);
+    assert_eq!(status_after.mmr_len, total_appends);
+    assert_eq!(status_after.mmr_root_hex, last_root_hex);
+    assert_eq!(engine.wal_full_scan_count(), 1);
+
+    let last_env = last_envelope.unwrap();
+    let fetched = engine
+        .handle_command(
+            creds,
+            EvidentialIpcCommand::GetEvidence {
+                record_hash_hex: last_env.record_hash.to_hex(),
+            },
+        )
+        .await;
+    assert!(fetched.ok);
+    assert_eq!(fetched.envelope, Some(last_env.clone()));
+    assert_eq!(fetched.wal_len, total_appends as u64);
+    assert_eq!(engine.wal_full_scan_count(), 1);
+
+    // Falha na âncora mantém WAL em disco, entry_count e picos do WormGraph intactos.
+    let wal_bytes_before = std::fs::read(&wal_path).unwrap();
+    anchor.fail_next.store(true, Ordering::Release);
+    let failed_env = sample_envelope(b"o1-rec-fail", b"must-rollback", vec![last_env.record_hash]);
+    let failed_resp = engine
+        .handle_command(
+            creds,
+            EvidentialIpcCommand::AppendEvidence {
+                envelope: failed_env.clone(),
+            },
+        )
+        .await;
+    assert!(!failed_resp.ok);
+    assert_eq!(failed_resp.code, CODE_ANCHOR_FAILED_WAL_ROLLED_BACK);
+    assert_eq!(failed_resp.mmr_len, total_appends);
+    assert_eq!(failed_resp.wal_len, total_appends as u64);
+    assert_eq!(failed_resp.mmr_root_hex, last_root_hex);
+    assert_eq!(engine.wal_full_scan_count(), 1);
+    assert_eq!(std::fs::read(&wal_path).unwrap(), wal_bytes_before);
+
+    // Reabilita a âncora e confirma continuação exata no registro 513.
+    anchor.fail_next.store(false, Ordering::Release);
+    let ok_513 = engine
+        .handle_command(
+            creds,
+            EvidentialIpcCommand::AppendEvidence {
+                envelope: failed_env.clone(),
+            },
+        )
+        .await;
+    assert!(ok_513.ok);
+    assert_eq!(ok_513.mmr_len, total_appends + 1);
+    assert_eq!(ok_513.wal_len, (total_appends + 1) as u64);
+    assert_eq!(engine.wal_full_scan_count(), 1);
+    hashes.push(failed_env.record_hash);
+    let rebuilt_513 = arkhe_wormgraph::regenerate::rebuild(&hashes).unwrap();
+    assert_eq!(ok_513.mmr_root_hex, rebuilt_513.root.to_hex());
+
+    drop(engine);
+
+    // Reinicialização sobre o mesmo WAL faz exatamente 1 varredura e restaura contagem e raiz exatas.
+    let reopened =
+        EvidentialDaemonEngine::open(&wal_path, policy, daemon_signer, anchor, anchor_pk_hex)
+            .await
+            .unwrap();
+    assert_eq!(
+        reopened.wal_full_scan_count(),
+        1,
+        "reinicialização deve varrer o WAL exatamente uma vez"
+    );
+    let reopened_status = reopened
+        .handle_command(creds, EvidentialIpcCommand::Status)
+        .await;
+    assert!(reopened_status.ok);
+    assert_eq!(reopened_status.mmr_len, total_appends + 1);
+    assert_eq!(reopened_status.wal_len, (total_appends + 1) as u64);
+    assert_eq!(reopened_status.mmr_root_hex, rebuilt_513.root.to_hex());
+    assert_eq!(reopened.wal_full_scan_count(), 1);
+    drop(reopened);
+
+    // Verifica diretamente que SqliteEvidentialWal não incrementa entry_count quando append_atomic falha.
+    let direct_wal = SqliteEvidentialWal::open(&wal_path).unwrap();
+    let initial_scans = direct_wal.full_scan_count();
+    assert_eq!(direct_wal.len().unwrap(), (total_appends + 1) as u64);
+    assert_eq!(direct_wal.full_scan_count(), initial_scans);
+
+    let last_persisted: WalEntry = direct_wal.load_entries().unwrap().pop().unwrap();
+    let scans_after_load = direct_wal.full_scan_count();
+    let append_err = direct_wal.append_atomic(&last_persisted);
+    assert!(
+        append_err.is_err(),
+        "append_atomic com sequência duplicada deve falhar"
+    );
+    assert_eq!(
+        direct_wal.len().unwrap(),
+        (total_appends + 1) as u64,
+        "falha em append_atomic não pode incrementar entry_count"
+    );
+    assert_eq!(direct_wal.full_scan_count(), scans_after_load);
 }

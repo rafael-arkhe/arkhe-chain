@@ -51,8 +51,12 @@ pub enum EvidentialError {
     InvalidSignature(String),
     #[error("falha de ancoragem (WAL revertido atomicamente): {0}")]
     AnchorFailed(String),
+    #[error("falha na reconciliação de âncora na inicialização: {0}")]
+    AnchorReconciliationFailed(String),
     #[error("prova de ancoragem forjável ou inválida rejeitada em modo fail-closed: {0}")]
     InvalidAnchorProof(String),
+    #[error("arquivo WAL em formato legado NDJSON ou não-SQLite em '{path}': migre os registros existentes ou aponte `--wal-path` para um banco de dados SQLite válido")]
+    LegacyWalFormat { path: String },
     #[error("falha de WAL evidencial: {0}")]
     Wal(String),
     #[error("falha de I/O IPC: {0}")]
@@ -248,29 +252,19 @@ pub struct WalEntry {
     pub receipt: EvidentialReceipt,
 }
 
-/// Relatório estruturado da recuperação e carga inicial do WAL evidencial.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct WalRecoveryReport {
-    pub entries_loaded: u64,
-    pub truncated_tail_bytes: u64,
-    pub recovered_size_bytes: u64,
-}
-
-/// Resumo do topo comprometido do WAL usado na reconciliação de âncoras na inicialização.
+/// Resumo do estado comprometido no topo do WAL evidencial usado para reconciliação de âncoras.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalTip {
     pub wal_sequence: u64,
-    pub leaf_count: u64,
-    pub record_hash_hex: String,
-    pub mmr_root_hex: String,
+    pub record_hash: Option<Digest32>,
+    pub mmr_root: Option<Digest32>,
 }
 
-/// Relatório estruturado da reconciliação do ledger de ancoragem contra o topo do WAL.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// Resultado da reconciliação de registros de âncora órfãos na inicialização do daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnchorReconciliationReport {
-    pub committed_proofs: u64,
-    pub reconciled_orphaned_proofs: u64,
-    pub truncated_tail_bytes: u64,
+    pub retained_anchors: u64,
+    pub reconciled_orphans: u64,
 }
 
 /// Fronteira de ancoragem obrigatória executada ANTES da persistência no WAL.
@@ -281,10 +275,11 @@ pub trait EvidenceAnchor: Send + Sync {
         commitment: &AnchorCommitment,
     ) -> Result<AnchorProof, EvidentialError>;
 
-    /// Reconcilia provas de ancoragem pendentes e trunca linha final corrompida na inicialização.
+    /// Reconcilia registros de âncora órfãos ou truncados na inicialização contra o topo
+    /// comprometido no WAL evidencial.
     async fn reconcile_with_wal_tip(
         &self,
-        _wal_tip: Option<&WalTip>,
+        _tip: &WalTip,
     ) -> Result<AnchorReconciliationReport, EvidentialError> {
         Ok(AnchorReconciliationReport::default())
     }
@@ -304,11 +299,35 @@ pub trait DaemonReceiptSigner: Send + Sync {
     ) -> Result<EvidentialReceipt, EvidentialError>;
 }
 
-/// Fronteira de persistência durável do WAL evidencial.
+/// Fronteira de persistência transacional durável do WAL evidencial, independente de framing NDJSON.
 pub trait EvidentialWalStore: Send + Sync {
-    fn recover_and_load(&self) -> Result<(Vec<WalEntry>, WalRecoveryReport), EvidentialError>;
+    /// Carrega todas as entradas comprometidas em ordem crescente estrita de `wal_sequence`.
+    fn load_entries(&self) -> Result<Vec<WalEntry>, EvidentialError>;
+    /// Persiste atomicamente uma entrada em transação durável, rejeitando sequências duplicadas
+    /// ou não contíguas em modo fail-closed.
     fn append_atomic(&self, entry: &WalEntry) -> Result<(), EvidentialError>;
+    /// Retorna a quantidade total de entradas comprometidas no WAL.
     fn len(&self) -> Result<u64, EvidentialError>;
+    /// Retorna o topo comprometido no WAL para reconciliação de âncoras na inicialização.
+    fn wal_tip(&self) -> Result<WalTip, EvidentialError> {
+        let entries = self.load_entries()?;
+        let Some(last) = entries.last() else {
+            return Ok(WalTip {
+                wal_sequence: 0,
+                record_hash: None,
+                mmr_root: None,
+            });
+        };
+        let mmr_root = hex::decode(last.receipt.mmr_root_hex.trim())
+            .ok()
+            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            .map(Digest32);
+        Ok(WalTip {
+            wal_sequence: last.wal_sequence,
+            record_hash: Some(last.envelope.record_hash),
+            mmr_root,
+        })
+    }
     fn is_empty(&self) -> Result<bool, EvidentialError> {
         Ok(self.len()? == 0)
     }

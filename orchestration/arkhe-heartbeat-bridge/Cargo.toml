@@ -6,13 +6,16 @@ license.workspace = true
 description = "Separate-process heartbeat bridge reading ClockEndBlock ticks from xclock-heartbeat-supervisor, invoking recordHeartbeat on SafetyPlane.sol, and pushing Ed25519-signed TTL updates to arkhe-safety-daemon via SO_PEERCRED."
 
 [dependencies]
+arkhe-observability = { path = "../../probes/arkhe-observability", default-features = false }
 arkhe-safety-protocol.workspace = true
+arkhe-telemetry.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 blake3.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
+metrics.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -20,9 +23,8 @@ sha3 = "0.10"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "signal", "macros", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
-tracing-subscriber.workspace = true
 
 [dev-dependencies]
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
-arkhe-safety-daemon = { path = "../arkhe-safety-daemon" }
+arkhe-safety-daemon = { path = "../arkhe-safety-daemon", features = ["sim-test-only"] }
 libc = "0.2"

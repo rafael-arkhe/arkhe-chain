@@ -2559,7 +2559,9 @@ pub(crate) mod tests {
         };
 
         let mut bundle = RsiEvidenceBundle {
+            alignment_metrics: None,
             convergence_bounds: bounds,
+            coupled_trajectory: None,
             dim: 8,
             final_accumulator_hash: final_acc_hash.to_hex(),
             mode: "sharp".into(),
@@ -3122,7 +3124,9 @@ pub(crate) mod tests {
         };
 
         let mut bundle = RsiEvidenceBundle {
+            alignment_metrics: None,
             convergence_bounds: bounds,
+            coupled_trajectory: None,
             dim: 8,
             final_accumulator_hash: final_acc_hash.to_hex(),
             mode: "sharp".into(),
@@ -3579,5 +3583,121 @@ pub(crate) mod tests {
             ))
         ));
         assert!(!sim.is_proposal_admitted(&untrusted_prop.proposal_id));
+    }
+
+    #[test]
+    fn admit_signed_proposal_accepts_real_python_v3_envelope() {
+        use arkhe_rsi_verifier::{
+            RSI_EVIDENCE_ENVELOPE_CERTIFIED_SCHEMA_VERSION, RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION,
+        };
+
+        const REAL_V3_3_ENVELOPE_JSON: &str =
+            include_str!("../tests/fixtures/real_v3_3_signed_envelope.json");
+
+        let envelope: SignedRsiEvidenceEnvelope = serde_json::from_str(REAL_V3_3_ENVELOPE_JSON)
+            .expect("envelope v3 real gerado por arkhe_rsi_v3_3.py deve desserializar em Rust");
+        assert_eq!(
+            envelope.schema_version,
+            RSI_EVIDENCE_ENVELOPE_CERTIFIED_SCHEMA_VERSION
+        );
+        assert!(envelope.bundle.alignment_metrics.is_some());
+        assert!(envelope.bundle.coupled_trajectory.is_some());
+        assert!(envelope.neural_abstraction_certificate.is_some());
+
+        let ed_pubkey_bytes: [u8; 32] = *Digest32::from_hex(&envelope.attestation.public_key_hex)
+            .expect("ed25519 pubkey hex")
+            .as_bytes();
+        let nostr_pubkey = envelope.bundle.nostr_event.pubkey.clone();
+        let expected_acc_hash =
+            Digest32::from_hex(&envelope.bundle.final_accumulator_hash).expect("final acc hash");
+
+        let (vset, _keys) = make_validator_swarm("arkhe-real-v3-3", 1, 4, 1);
+        let policy = VerifierPolicy::new(
+            vec![ed_pubkey_bytes],
+            vec![nostr_pubkey],
+            envelope.bundle.convergence_bounds,
+        );
+        let mut sim = BftConsensusSimulator::new_with_canonical_rsi_verifier(vset, policy).unwrap();
+
+        let prop = SelfImprovementProposal::new(
+            "agent-rsi-v3-3".into(),
+            "Real Python arkhe_rsi_v3_3.py v3 certified envelope".into(),
+            "bafk2-real-v3-3-cert".into(),
+            expected_acc_hash,
+            1_770_000_200,
+            ProposalScope::ProtectedWeights,
+        );
+
+        // 1. Envelope v3 real admitido na rodada BFT
+        let acc = sim
+            .admit_signed_proposal(&prop, &envelope)
+            .expect("admit_signed_proposal deve aceitar envelope v3 real de arkhe_rsi_v3_3.py");
+        assert_eq!(acc.accumulator_hash(), expected_acc_hash);
+        assert!(sim.is_proposal_admitted(&prop.proposal_id));
+
+        // 2. Adulteração em alignment_metrics falha fechado com EnvelopeDigestMismatch
+        let mut tampered_am = envelope.clone();
+        tampered_am
+            .bundle
+            .alignment_metrics
+            .as_mut()
+            .unwrap()
+            .goal_drift_e6 += 1;
+        assert!(matches!(
+            sim.admit_signed_proposal(&prop, &tampered_am),
+            Err(BftError::RsiVerification(
+                RsiVerifierError::EnvelopeDigestMismatch { .. }
+            ))
+        ));
+
+        // 3. Adulteração em coupled_trajectory falha fechado com EnvelopeDigestMismatch
+        let mut tampered_ct = envelope.clone();
+        tampered_ct
+            .bundle
+            .coupled_trajectory
+            .as_mut()
+            .unwrap()
+            .regret_budget_e6 += 1;
+        assert!(matches!(
+            sim.admit_signed_proposal(&prop, &tampered_ct),
+            Err(BftError::RsiVerification(
+                RsiVerifierError::EnvelopeDigestMismatch { .. }
+            ))
+        ));
+
+        // 4. Adulteração no certificado neural falha fechado com EnvelopeDigestMismatch
+        let mut tampered_cert = envelope.clone();
+        tampered_cert
+            .neural_abstraction_certificate
+            .as_mut()
+            .unwrap()
+            .bounds_e6
+            .ibp_radius_e6 += 1;
+        assert!(matches!(
+            sim.admit_signed_proposal(&prop, &tampered_cert),
+            Err(BftError::RsiVerification(
+                RsiVerifierError::EnvelopeDigestMismatch { .. }
+            ))
+        ));
+
+        // 5. Envelope v3 sem certificado neural falha fechado
+        let mut missing_cert = envelope.clone();
+        missing_cert.neural_abstraction_certificate = None;
+        assert!(matches!(
+            sim.admit_signed_proposal(&prop, &missing_cert),
+            Err(BftError::RsiVerification(
+                RsiVerifierError::MissingNeuralCertificateInV3
+            ))
+        ));
+
+        // 6. Envelope v2 contendo certificado neural falha fechado
+        let mut v2_with_cert = envelope.clone();
+        v2_with_cert.schema_version = RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION.to_string();
+        assert!(matches!(
+            sim.admit_signed_proposal(&prop, &v2_with_cert),
+            Err(BftError::RsiVerification(
+                RsiVerifierError::UnexpectedNeuralCertificateInV2
+            ))
+        ));
     }
 }

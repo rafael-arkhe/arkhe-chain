@@ -9,8 +9,8 @@ use crate::protocol::{
 };
 use crate::wal::sync_parent_dir;
 use async_trait::async_trait;
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -138,6 +138,17 @@ impl EvidenceAnchor for FileLedgerEvidenceAnchor {
             .lock()
             .map_err(|_| EvidentialError::AnchorFailed("lock da âncora envenenado".into()))?;
 
+        if let Some(parent) = self.ledger_path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    EvidentialError::AnchorFailed(format!(
+                        "falha ao criar diretório do ledger de ancoragem {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+
         let existed = self.ledger_path.exists();
         let mut file = OpenOptions::new()
             .create(true)
@@ -171,127 +182,139 @@ impl EvidenceAnchor for FileLedgerEvidenceAnchor {
 
     async fn reconcile_with_wal_tip(
         &self,
-        wal_tip: Option<&WalTip>,
+        tip: &WalTip,
     ) -> Result<AnchorReconciliationReport, EvidentialError> {
-        let _guard = self
-            .write_lock
-            .lock()
-            .map_err(|_| EvidentialError::AnchorFailed("lock da âncora envenenado".into()))?;
+        let _guard = self.write_lock.lock().map_err(|_| {
+            EvidentialError::AnchorReconciliationFailed("lock da âncora envenenado".into())
+        })?;
 
-        if !self.ledger_path.exists() {
+        if !self.ledger_path.exists() || self.ledger_path.is_dir() {
             return Ok(AnchorReconciliationReport::default());
         }
-        if self.ledger_path.is_dir() {
-            if wal_tip.is_none() {
-                return Ok(AnchorReconciliationReport::default());
-            }
-            return Err(EvidentialError::AnchorFailed(format!(
-                "caminho do ledger de ancoragem é um diretório com WAL não vazio: {}",
-                self.ledger_path.display()
-            )));
-        }
 
-        let bytes = std::fs::read(&self.ledger_path).map_err(|e| {
-            EvidentialError::AnchorFailed(format!(
-                "falha ao ler ledger de ancoragem {}: {e}",
+        let file = File::open(&self.ledger_path).map_err(|e| {
+            EvidentialError::AnchorReconciliationFailed(format!(
+                "falha ao abrir ledger de ancoragem {} para reconciliação: {e}",
                 self.ledger_path.display()
             ))
         })?;
-
-        let mut parsed_proofs: Vec<(AnchorProof, usize)> = Vec::new();
-        let mut offset = 0usize;
-        let mut last_valid_end = 0usize;
-        let mut line_num = 0usize;
-        let mut truncated_tail_bytes = 0u64;
-
-        while offset < bytes.len() {
-            if let Some(rel_nl) = bytes[offset..].iter().position(|&b| b == b'\n') {
-                line_num += 1;
-                let line_slice = &bytes[offset..offset + rel_nl];
-                let line_end = offset + rel_nl + 1;
-                if line_slice.iter().all(|b| b.is_ascii_whitespace()) {
-                    offset = line_end;
-                    last_valid_end = line_end;
-                    continue;
-                }
-                let proof: AnchorProof = serde_json::from_slice(line_slice).map_err(|e| {
-                    EvidentialError::AnchorFailed(format!(
-                        "prova de ancoragem corrompida na linha {line_num} em {} (fail-closed): {e}",
-                        self.ledger_path.display()
-                    ))
-                })?;
-                parsed_proofs.push((proof, line_end));
-                offset = line_end;
-                last_valid_end = line_end;
-            } else {
-                truncated_tail_bytes = (bytes.len() - last_valid_end) as u64;
-                break;
-            }
-        }
-
-        let committed_leaf_count = wal_tip.map(|tip| tip.leaf_count).unwrap_or(0);
-        let committed_record_hash =
-            wal_tip.map(|tip| tip.record_hash_hex.trim().to_ascii_lowercase());
-        let mut reconciled_orphaned_proofs = 0u64;
-
-        while let Some((last_proof, _)) = parsed_proofs.last() {
-            let exceeds_leaf_count = last_proof.leaf_count > committed_leaf_count;
-            let mismatched_tip_hash = match &committed_record_hash {
-                Some(tip_hash) if last_proof.leaf_count == committed_leaf_count => {
-                    last_proof.record_hash_hex.trim().to_ascii_lowercase() != *tip_hash
-                }
-                _ => false,
-            };
-            if exceeds_leaf_count || mismatched_tip_hash {
-                parsed_proofs.pop();
-                reconciled_orphaned_proofs = reconciled_orphaned_proofs.saturating_add(1);
-            } else {
-                break;
-            }
-        }
-
-        let target_len = parsed_proofs
-            .last()
-            .map(|(_, end_offset)| *end_offset)
-            .unwrap_or(0);
-        let committed_proofs = parsed_proofs.len() as u64;
-
-        if target_len < bytes.len() {
-            let file = OpenOptions::new()
-                .write(true)
-                .open(&self.ledger_path)
-                .map_err(|e| {
-                    EvidentialError::AnchorFailed(format!(
-                        "falha ao abrir ledger de ancoragem {} para reconciliação: {e}",
-                        self.ledger_path.display()
-                    ))
-                })?;
-            file.set_len(target_len as u64).map_err(|e| {
-                EvidentialError::AnchorFailed(format!(
-                    "falha ao truncar ledger de ancoragem {} durante reconciliação: {e}",
+        let raw_lines: Vec<String> = BufReader::new(file)
+            .lines()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| {
+                EvidentialError::AnchorReconciliationFailed(format!(
+                    "falha ao ler ledger de ancoragem {}: {e}",
                     self.ledger_path.display()
                 ))
             })?;
-            file.sync_all().map_err(|e| {
-                EvidentialError::AnchorFailed(format!(
-                    "falha no sync após reconciliação do ledger de ancoragem {}: {e}",
+
+        let non_empty: Vec<&str> = raw_lines
+            .iter()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let total = non_empty.len();
+
+        let mut retained: Vec<&str> = Vec::with_capacity(total);
+        let mut reconciled_orphans: u64 = 0;
+
+        let tip_record_hash_hex = tip.record_hash.map(|h| h.to_hex());
+
+        for (idx, line) in non_empty.iter().enumerate() {
+            match serde_json::from_str::<AnchorProof>(line) {
+                Ok(proof) => {
+                    let mismatched_tip_hash = match &tip_record_hash_hex {
+                        Some(tip_hash) if proof.leaf_count == tip.wal_sequence => {
+                            proof.record_hash_hex.trim().to_ascii_lowercase() != *tip_hash
+                        }
+                        _ => false,
+                    };
+                    if proof.leaf_count <= tip.wal_sequence && !mismatched_tip_hash {
+                        retained.push(line);
+                    } else {
+                        reconciled_orphans = reconciled_orphans.saturating_add(1);
+                    }
+                }
+                Err(err) => {
+                    if idx + 1 == total {
+                        // Linha final truncada por queda durante escrita da âncora antes do commit no WAL.
+                        reconciled_orphans = reconciled_orphans.saturating_add(1);
+                    } else {
+                        return Err(EvidentialError::AnchorReconciliationFailed(format!(
+                            "registro de âncora corrompido na linha {} de {} (fail-closed): {err}",
+                            idx + 1,
+                            self.ledger_path.display()
+                        )));
+                    }
+                }
+            }
+        }
+
+        if reconciled_orphans > 0 {
+            let tmp_name = format!(
+                "{}.reconcile.{}.tmp",
+                self.ledger_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("anchor"),
+                std::process::id()
+            );
+            let tmp_path = self.ledger_path.with_file_name(tmp_name);
+            {
+                let mut tmp_file = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&tmp_path)
+                    .map_err(|e| {
+                        EvidentialError::AnchorReconciliationFailed(format!(
+                            "falha ao criar arquivo temporário de reconciliação {}: {e}",
+                            tmp_path.display()
+                        ))
+                    })?;
+                for line in &retained {
+                    tmp_file
+                        .write_all(line.as_bytes())
+                        .and_then(|_| tmp_file.write_all(b"\n"))
+                        .map_err(|e| {
+                            EvidentialError::AnchorReconciliationFailed(format!(
+                                "falha ao gravar arquivo temporário de reconciliação {}: {e}",
+                                tmp_path.display()
+                            ))
+                        })?;
+                }
+                tmp_file.sync_all().map_err(|e| {
+                    EvidentialError::AnchorReconciliationFailed(format!(
+                        "falha ao sincronizar arquivo temporário de reconciliação {}: {e}",
+                        tmp_path.display()
+                    ))
+                })?;
+            }
+            std::fs::rename(&tmp_path, &self.ledger_path).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                EvidentialError::AnchorReconciliationFailed(format!(
+                    "falha ao substituir atomicamente ledger de ancoragem {}: {e}",
+                    self.ledger_path.display()
+                ))
+            })?;
+            sync_parent_dir(&self.ledger_path).map_err(|e| {
+                EvidentialError::AnchorReconciliationFailed(format!(
+                    "falha ao sincronizar diretório pai após reconciliação de {}: {e}",
                     self.ledger_path.display()
                 ))
             })?;
             tracing::warn!(
-                ledger_path = %self.ledger_path.display(),
-                committed_proofs,
-                reconciled_orphaned_proofs,
-                truncated_tail_bytes,
-                recovered_size_bytes = target_len as u64,
-                "ledger de ancoragem reconciliado na inicialização contra o topo comprometido do WAL"
+                ledger = %self.ledger_path.display(),
+                retained_anchors = retained.len(),
+                reconciled_orphans,
+                wal_sequence = tip.wal_sequence,
+                "âncoras órfãs reconciliadas na inicialização contra o topo do WAL"
             );
         }
 
         Ok(AnchorReconciliationReport {
-            committed_proofs,
-            reconciled_orphaned_proofs,
-            truncated_tail_bytes,
+            retained_anchors: retained.len() as u64,
+            reconciled_orphans,
         })
     }
 }

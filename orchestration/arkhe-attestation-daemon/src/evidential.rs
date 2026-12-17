@@ -6,9 +6,9 @@
 //! para impedir contaminação entre superfícies.
 
 use std::collections::HashSet;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::future::Future;
-use std::io::Write;
+use std::io::{BufRead, BufReader as StdBufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -104,6 +104,29 @@ pub enum EvidentialError {
     Ipc(String),
 }
 
+/// Sincroniza o descritor do diretório pai (`fsync`) para garantir durabilidade de arquivos
+/// recém-criados ou substituídos atomicamente.
+fn sync_parent_dir(path: &Path) -> Result<(), std::io::Error> {
+    #[cfg(unix)]
+    {
+        let Some(parent) = path.parent() else {
+            return Ok(());
+        };
+        let dir_path = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let dir = File::open(dir_path)?;
+        dir.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
 /// Contrato de persistência de âncora executada obrigatoriamente antes do commit no SQLite WAL.
 pub trait AnchorPersistence: Send + Sync {
     /// Persiste a âncora criptográfica para `(record_hash, mmr_root, leaf_index)` antes do WAL.
@@ -113,6 +136,12 @@ pub trait AnchorPersistence: Send + Sync {
         mmr_root: Digest32,
         leaf_index: usize,
     ) -> Result<String, String>;
+
+    /// Reconcilia registros de âncora órfãos na inicialização contra o total de folhas
+    /// efetivamente comprometidas no SQLite WAL.
+    fn reconcile_with_wal_tip(&self, _committed_leaf_count: usize) -> Result<usize, String> {
+        Ok(0)
+    }
 }
 
 /// Persistência de âncora em arquivo dedicado fora do banco SQLite WAL.
@@ -173,23 +202,129 @@ impl AnchorPersistence for FileAnchorStore {
             .and_then(|_| file.sync_all())
             .map_err(|e| format!("falha ao gravar âncora '{}': {e}", self.path.display()))?;
         if !existed {
-            #[cfg(unix)]
-            {
-                let parent = match self.path.parent() {
-                    Some(p) if !p.as_os_str().is_empty() => p,
-                    _ => Path::new("."),
-                };
-                std::fs::File::open(parent)
-                    .and_then(|dir| dir.sync_all())
-                    .map_err(|e| {
-                        format!(
-                            "falha ao sincronizar diretório pai da âncora '{}': {e}",
-                            self.path.display()
-                        )
-                    })?;
-            }
+            sync_parent_dir(&self.path).map_err(|e| {
+                format!(
+                    "falha ao sincronizar diretório pai da âncora '{}': {e}",
+                    self.path.display()
+                )
+            })?;
         }
         Ok(anchor_ref)
+    }
+
+    fn reconcile_with_wal_tip(&self, committed_leaf_count: usize) -> Result<usize, String> {
+        if !self.path.exists() || self.path.is_dir() {
+            return Ok(0);
+        }
+        let file = File::open(&self.path).map_err(|e| {
+            format!(
+                "falha ao abrir arquivo de âncora '{}' para reconciliação: {e}",
+                self.path.display()
+            )
+        })?;
+        let raw_lines: Vec<String> = StdBufReader::new(file)
+            .lines()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| {
+                format!(
+                    "falha ao ler arquivo de âncora '{}': {e}",
+                    self.path.display()
+                )
+            })?;
+
+        let non_empty: Vec<&str> = raw_lines
+            .iter()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let total = non_empty.len();
+
+        let mut retained: Vec<&str> = Vec::with_capacity(total);
+        let mut reconciled_orphans: usize = 0;
+
+        for (idx, line) in non_empty.iter().enumerate() {
+            let parsed: Result<serde_json::Value, _> = serde_json::from_str(line);
+            match parsed
+                .ok()
+                .and_then(|v| v.get("leaf_index").and_then(|n| n.as_u64()))
+            {
+                Some(leaf_idx) => {
+                    if (leaf_idx as usize) < committed_leaf_count {
+                        retained.push(line);
+                    } else {
+                        reconciled_orphans = reconciled_orphans.saturating_add(1);
+                    }
+                }
+                None => {
+                    if idx + 1 == total {
+                        reconciled_orphans = reconciled_orphans.saturating_add(1);
+                    } else {
+                        return Err(format!(
+                            "registro de âncora corrompido na linha {} de '{}' (fail-closed)",
+                            idx + 1,
+                            self.path.display()
+                        ));
+                    }
+                }
+            }
+        }
+
+        if reconciled_orphans > 0 {
+            let tmp_name = format!(
+                "{}.reconcile.{}.tmp",
+                self.path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("anchor"),
+                std::process::id()
+            );
+            let tmp_path = self.path.with_file_name(tmp_name);
+            {
+                let mut tmp_file = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&tmp_path)
+                    .map_err(|e| {
+                        format!(
+                            "falha ao criar arquivo temporário de reconciliação '{}': {e}",
+                            tmp_path.display()
+                        )
+                    })?;
+                for line in &retained {
+                    tmp_file
+                        .write_all(line.as_bytes())
+                        .and_then(|_| tmp_file.write_all(b"\n"))
+                        .map_err(|e| {
+                            format!(
+                                "falha ao gravar arquivo temporário de reconciliação '{}': {e}",
+                                tmp_path.display()
+                            )
+                        })?;
+                }
+                tmp_file.sync_all().map_err(|e| {
+                    format!(
+                        "falha ao sincronizar arquivo temporário de reconciliação '{}': {e}",
+                        tmp_path.display()
+                    )
+                })?;
+            }
+            std::fs::rename(&tmp_path, &self.path).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                format!(
+                    "falha ao substituir atomicamente arquivo de âncora '{}': {e}",
+                    self.path.display()
+                )
+            })?;
+            sync_parent_dir(&self.path).map_err(|e| {
+                format!(
+                    "falha ao sincronizar diretório pai após reconciliação de '{}': {e}",
+                    self.path.display()
+                )
+            })?;
+        }
+
+        Ok(reconciled_orphans)
     }
 }
 
@@ -430,6 +565,7 @@ impl EvidentialService {
                 })?;
             }
         }
+        let existed = db_path.exists();
         let conn = Connection::open(db_path)
             .map_err(|e| EvidentialError::WalSqlite(format!("falha ao abrir WAL SQLite: {e}")))?;
         conn.execute_batch(
@@ -448,6 +584,14 @@ impl EvidentialService {
         .map_err(|e| {
             EvidentialError::WalSqlite(format!("falha ao inicializar esquema WAL: {e}"))
         })?;
+        if !existed {
+            sync_parent_dir(db_path).map_err(|e| {
+                EvidentialError::WalSqlite(format!(
+                    "falha ao sincronizar diretório pai do WAL evidencial '{}': {e}",
+                    db_path.display()
+                ))
+            })?;
+        }
 
         let mut persisted_envelopes: Vec<EvidenceEnvelope> = Vec::new();
         {
@@ -472,6 +616,18 @@ impl EvidentialService {
                 .append_verified(env)
                 .await
                 .map_err(EvidentialError::WormGraph)?;
+        }
+
+        let committed_leaf_count = graph.mmr_len().await;
+        let reconciled = anchor
+            .reconcile_with_wal_tip(committed_leaf_count)
+            .map_err(EvidentialError::AnchorPersistenceFailed)?;
+        if reconciled > 0 {
+            tracing::warn!(
+                reconciled_orphans = reconciled,
+                committed_leaf_count,
+                "âncoras órfãs reconciliadas na inicialização contra o topo do SQLite WAL"
+            );
         }
 
         Ok(Self {

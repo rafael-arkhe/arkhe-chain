@@ -1,20 +1,34 @@
-//! WAL evidencial append-only com `fsync`, sincronização de diretório pai, recuperação de linha final truncada e rollback atômico em erro de escrita.
+//! WAL evidencial durável baseado em SQLite (`PRAGMA journal_mode = WAL`, `PRAGMA synchronous = FULL`,
+//! `PRAGMA foreign_keys = ON`) com `fsync` do diretório pai na criação e validação fail-closed
+//! contra arquivos legados NDJSON.
 
-use crate::protocol::{EvidentialError, EvidentialWalStore, WalEntry, WalRecoveryReport};
-use std::fs::{File, OpenOptions};
-use std::io::Write;
+use crate::protocol::{
+    AnchorProof, EvidentialError, EvidentialReceipt, EvidentialWalStore, WalEntry, WalTip,
+};
+use arkhe_core::{evidence::EvidenceEnvelope, Digest32};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-/// Sincroniza (`fsync`) o descritor do diretório pai para garantir durabilidade da entrada de diretório após criação de arquivo.
+const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+/// Sincroniza o descritor do diretório pai (`fsync`) para garantir durabilidade de entradas
+/// recém-criadas ou renomeadas atomicamente no sistema de arquivos.
 pub(crate) fn sync_parent_dir(path: &Path) -> Result<(), std::io::Error> {
     #[cfg(unix)]
     {
-        let parent = match path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
+        let Some(parent) = path.parent() else {
+            return Ok(());
         };
-        let dir = File::open(parent)?;
+        let dir_path = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let dir = File::open(dir_path)?;
         dir.sync_all()?;
     }
     #[cfg(not(unix))]
@@ -24,14 +38,59 @@ pub(crate) fn sync_parent_dir(path: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-/// Armazenamento WAL durável em NDJSON com escrita atômica e recuperação fail-closed.
-pub struct FileEvidentialWal {
-    path: PathBuf,
-    write_lock: Mutex<()>,
+/// Rejeita fail-closed arquivos existentes não vazios que não possuem o cabeçalho mágico SQLite 3
+/// (por exemplo, arquivos WAL legados em formato NDJSON).
+fn ensure_sqlite_or_empty(path: &Path) -> Result<(), EvidentialError> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let meta = std::fs::metadata(path).map_err(|e| {
+        EvidentialError::Wal(format!(
+            "falha ao inspecionar arquivo WAL {}: {e}",
+            path.display()
+        ))
+    })?;
+    if meta.is_dir() {
+        return Err(EvidentialError::Wal(format!(
+            "caminho do WAL {} é um diretório, esperado arquivo SQLite",
+            path.display()
+        )));
+    }
+    if meta.len() == 0 {
+        return Ok(());
+    }
+    let mut file = File::open(path).map_err(|e| {
+        EvidentialError::Wal(format!(
+            "falha ao ler cabeçalho do WAL {}: {e}",
+            path.display()
+        ))
+    })?;
+    let mut header = [0u8; 16];
+    let read_res = file.read_exact(&mut header);
+    if read_res.is_err() || &header != SQLITE_HEADER_MAGIC {
+        return Err(EvidentialError::LegacyWalFormat {
+            path: path.display().to_string(),
+        });
+    }
+    Ok(())
 }
 
-impl FileEvidentialWal {
+/// Armazenamento WAL durável em SQLite com modo WAL, `synchronous = FULL` e commits transacionais.
+pub struct SqliteEvidentialWal {
+    path: PathBuf,
+    conn: Mutex<Connection>,
+    entry_count: AtomicU64,
+    full_scan_count: AtomicU64,
+}
+
+impl SqliteEvidentialWal {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, EvidentialError> {
+        let (wal, _entries) = Self::open_and_load(path)?;
+        Ok(wal)
+    }
+
+    /// Abre o WAL evidencial e carrega todas as entradas existentes em uma única varredura.
+    pub fn open_and_load(path: impl AsRef<Path>) -> Result<(Self, Vec<WalEntry>), EvidentialError> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -43,16 +102,43 @@ impl FileEvidentialWal {
                 })?;
             }
         }
-        if !path.exists() {
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .map_err(|e| {
-                    EvidentialError::Wal(format!("falha ao criar WAL {}: {e}", path.display()))
-                })?;
-            file.sync_all()
-                .map_err(|e| EvidentialError::Wal(format!("falha no sync inicial do WAL: {e}")))?;
+
+        ensure_sqlite_or_empty(&path)?;
+        let existed = path.exists();
+
+        let conn = Connection::open(&path).map_err(|e| {
+            EvidentialError::Wal(format!("falha ao abrir WAL SQLite {}: {e}", path.display()))
+        })?;
+
+        let journal_mode: String = conn
+            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+            .map_err(|e| {
+                EvidentialError::Wal(format!("falha ao ativar PRAGMA journal_mode = WAL: {e}"))
+            })?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            return Err(EvidentialError::Wal(format!(
+                "PRAGMA journal_mode não ativou modo WAL (obtido '{journal_mode}')"
+            )));
+        }
+        conn.execute_batch(
+            "PRAGMA synchronous = FULL;
+             PRAGMA foreign_keys = ON;
+             CREATE TABLE IF NOT EXISTS evidential_wal_entries (
+                 wal_sequence INTEGER PRIMARY KEY,
+                 record_hash TEXT UNIQUE NOT NULL,
+                 envelope_json TEXT NOT NULL,
+                 anchor_proof_json TEXT NOT NULL,
+                 receipt_json TEXT NOT NULL
+             );",
+        )
+        .map_err(|e| {
+            EvidentialError::Wal(format!(
+                "falha ao inicializar esquema do WAL SQLite {}: {e}",
+                path.display()
+            ))
+        })?;
+
+        if !existed {
             sync_parent_dir(&path).map_err(|e| {
                 EvidentialError::Wal(format!(
                     "falha ao sincronizar diretório pai do WAL {}: {e}",
@@ -60,137 +146,231 @@ impl FileEvidentialWal {
                 ))
             })?;
         }
-        Ok(Self {
+
+        let wal = Self {
             path,
-            write_lock: Mutex::new(()),
-        })
+            conn: Mutex::new(conn),
+            entry_count: AtomicU64::new(0),
+            full_scan_count: AtomicU64::new(0),
+        };
+        let entries = wal.load_entries()?;
+        Ok((wal, entries))
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Retorna quantas varreduras completas do arquivo WAL foram executadas desde a abertura.
+    pub fn full_scan_count(&self) -> u64 {
+        self.full_scan_count.load(Ordering::Acquire)
+    }
 }
 
-impl EvidentialWalStore for FileEvidentialWal {
-    fn recover_and_load(&self) -> Result<(Vec<WalEntry>, WalRecoveryReport), EvidentialError> {
-        let _guard = self
-            .write_lock
+impl EvidentialWalStore for SqliteEvidentialWal {
+    fn load_entries(&self) -> Result<Vec<WalEntry>, EvidentialError> {
+        let conn = self
+            .conn
             .lock()
             .map_err(|_| EvidentialError::Wal("lock do WAL envenenado".into()))?;
-        let bytes = std::fs::read(&self.path).map_err(|e| {
-            EvidentialError::Wal(format!("falha ao ler WAL {}: {e}", self.path.display()))
-        })?;
+        self.full_scan_count.fetch_add(1, Ordering::AcqRel);
+        let mut stmt = conn
+            .prepare(
+                "SELECT wal_sequence, record_hash, envelope_json, anchor_proof_json, receipt_json
+                 FROM evidential_wal_entries
+                 ORDER BY wal_sequence ASC",
+            )
+            .map_err(|e| {
+                EvidentialError::Wal(format!("falha ao preparar consulta do WAL SQLite: {e}"))
+            })?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(|e| {
+                EvidentialError::Wal(format!("falha ao consultar entradas do WAL SQLite: {e}"))
+            })?;
 
         let mut entries = Vec::new();
-        let mut offset = 0usize;
-        let mut last_valid_end = 0usize;
-        let mut line_num = 0usize;
-        let mut truncated_tail_bytes = 0u64;
-
-        while offset < bytes.len() {
-            if let Some(rel_nl) = bytes[offset..].iter().position(|&b| b == b'\n') {
-                line_num += 1;
-                let line_slice = &bytes[offset..offset + rel_nl];
-                let line_end = offset + rel_nl + 1;
-                if line_slice.iter().all(|b| b.is_ascii_whitespace()) {
-                    offset = line_end;
-                    last_valid_end = line_end;
-                    continue;
-                }
-                let entry: WalEntry = serde_json::from_slice(line_slice).map_err(|e| {
-                    EvidentialError::Wal(format!(
-                        "entrada WAL corrompida na linha {line_num} (fail-closed): {e}"
-                    ))
-                })?;
-                let expected_seq = (entries.len() as u64).saturating_add(1);
-                if entry.wal_sequence != expected_seq {
-                    return Err(EvidentialError::Wal(format!(
-                        "sequência WAL não contígua na linha {line_num} (esperado {expected_seq}, obtido {}; fail-closed)",
-                        entry.wal_sequence
-                    )));
-                }
-                entries.push(entry);
-                offset = line_end;
-                last_valid_end = line_end;
-            } else {
-                // Bytes finais sem terminador '\n' em EOF: linha truncada por queda abrupta.
-                truncated_tail_bytes = (bytes.len() - last_valid_end) as u64;
-                break;
+        let mut expected_seq: u64 = 1;
+        for row_res in rows {
+            let (seq_i64, record_hash, envelope_json, anchor_proof_json, receipt_json) = row_res
+                .map_err(|e| EvidentialError::Wal(format!("erro de leitura no WAL SQLite: {e}")))?;
+            let wal_sequence = u64::try_from(seq_i64).map_err(|_| {
+                EvidentialError::Wal(format!(
+                    "sequência WAL inválida (negativa): {seq_i64} (fail-closed)"
+                ))
+            })?;
+            if wal_sequence != expected_seq {
+                return Err(EvidentialError::Wal(format!(
+                    "sequência WAL não contígua no replay: esperado {expected_seq}, encontrado {wal_sequence} (fail-closed)"
+                )));
             }
-        }
-
-        if truncated_tail_bytes > 0 {
-            let file = OpenOptions::new()
-                .write(true)
-                .open(&self.path)
-                .map_err(|e| {
+            let envelope: EvidenceEnvelope = serde_json::from_str(&envelope_json).map_err(|e| {
+                EvidentialError::Wal(format!(
+                    "envelope corrompido na sequência WAL {wal_sequence} (fail-closed): {e}"
+                ))
+            })?;
+            if envelope.record_hash.to_hex() != record_hash.trim().to_ascii_lowercase() {
+                return Err(EvidentialError::Wal(format!(
+                    "divergência de record_hash na sequência WAL {wal_sequence} (fail-closed)"
+                )));
+            }
+            let anchor_proof: AnchorProof =
+                serde_json::from_str(&anchor_proof_json).map_err(|e| {
                     EvidentialError::Wal(format!(
-                        "falha ao abrir WAL {} para truncamento de recuperação: {e}",
-                        self.path.display()
+                        "prova de ancoragem corrompida na sequência WAL {wal_sequence} (fail-closed): {e}"
                     ))
                 })?;
-            file.set_len(last_valid_end as u64).map_err(|e| {
+            let receipt: EvidentialReceipt = serde_json::from_str(&receipt_json).map_err(|e| {
                 EvidentialError::Wal(format!(
-                    "falha ao truncar linha final incompleta do WAL {}: {e}",
-                    self.path.display()
+                    "recibo corrompido na sequência WAL {wal_sequence} (fail-closed): {e}"
                 ))
             })?;
-            file.sync_all().map_err(|e| {
-                EvidentialError::Wal(format!(
-                    "falha no sync após truncamento de recuperação do WAL {}: {e}",
-                    self.path.display()
-                ))
-            })?;
-            tracing::warn!(
-                wal_path = %self.path.display(),
-                truncated_tail_bytes,
-                recovered_size_bytes = last_valid_end as u64,
-                entries_loaded = entries.len() as u64,
-                "linha final truncada detectada no WAL evidencial na inicialização; arquivo truncado para o último limite válido de quebra de linha"
-            );
+            entries.push(WalEntry {
+                wal_sequence,
+                envelope,
+                anchor_proof,
+                receipt,
+            });
+            expected_seq = expected_seq.saturating_add(1);
         }
-
-        let report = WalRecoveryReport {
-            entries_loaded: entries.len() as u64,
-            truncated_tail_bytes,
-            recovered_size_bytes: last_valid_end as u64,
-        };
-        Ok((entries, report))
+        self.entry_count
+            .store(entries.len() as u64, Ordering::Release);
+        Ok(entries)
     }
 
     fn append_atomic(&self, entry: &WalEntry) -> Result<(), EvidentialError> {
-        let _guard = self
-            .write_lock
+        let seq_i64 = i64::try_from(entry.wal_sequence).map_err(|_| {
+            EvidentialError::Wal(format!(
+                "sequência WAL fora do intervalo suportado: {}",
+                entry.wal_sequence
+            ))
+        })?;
+        let record_hash = entry.envelope.record_hash.to_hex();
+        let envelope_json = serde_json::to_string(&entry.envelope).map_err(|e| {
+            EvidentialError::Wal(format!("falha ao serializar envelope para o WAL: {e}"))
+        })?;
+        let anchor_proof_json = serde_json::to_string(&entry.anchor_proof).map_err(|e| {
+            EvidentialError::Wal(format!(
+                "falha ao serializar prova de ancoragem para o WAL: {e}"
+            ))
+        })?;
+        let receipt_json = serde_json::to_string(&entry.receipt).map_err(|e| {
+            EvidentialError::Wal(format!("falha ao serializar recibo para o WAL: {e}"))
+        })?;
+
+        let mut conn = self
+            .conn
             .lock()
             .map_err(|_| EvidentialError::Wal("lock do WAL envenenado".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                EvidentialError::Wal(format!("falha ao iniciar transação SQLite WAL: {e}"))
+            })?;
 
-        let mut encoded = serde_json::to_vec(entry)
-            .map_err(|e| EvidentialError::Wal(format!("falha ao serializar entrada WAL: {e}")))?;
-        encoded.push(b'\n');
-
-        let prev_len = std::fs::metadata(&self.path)
-            .map_err(|e| EvidentialError::Wal(format!("falha ao ler tamanho do WAL: {e}")))?
-            .len();
-
-        let mut file = OpenOptions::new()
-            .append(true)
-            .open(&self.path)
-            .map_err(|e| EvidentialError::Wal(format!("falha ao abrir WAL para escrita: {e}")))?;
-
-        let write_result = file.write_all(&encoded).and_then(|_| file.sync_all());
-
-        if let Err(e) = write_result {
-            let _ = file.set_len(prev_len);
-            let _ = file.sync_all();
+        let current_max_i64: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(wal_sequence), 0) FROM evidential_wal_entries",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| {
+                EvidentialError::Wal(format!("falha ao consultar sequência atual do WAL: {e}"))
+            })?;
+        let current_max = u64::try_from(current_max_i64).map_err(|_| {
+            EvidentialError::Wal(format!(
+                "sequência máxima WAL inválida no banco: {current_max_i64}"
+            ))
+        })?;
+        let expected_seq = current_max.saturating_add(1);
+        if entry.wal_sequence != expected_seq {
             return Err(EvidentialError::Wal(format!(
-                "falha ao persistir WAL (truncado de volta para {prev_len} bytes): {e}"
+                "sequência WAL duplicada ou não contígua rejeitada em modo fail-closed: esperado {expected_seq}, recebido {}",
+                entry.wal_sequence
             )));
         }
 
+        tx.execute(
+            "INSERT INTO evidential_wal_entries
+                (wal_sequence, record_hash, envelope_json, anchor_proof_json, receipt_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                seq_i64,
+                record_hash,
+                envelope_json,
+                anchor_proof_json,
+                receipt_json
+            ],
+        )
+        .map_err(|e| {
+            EvidentialError::Wal(format!(
+                "falha ao inserir entrada na sequência WAL {}: {e}",
+                entry.wal_sequence
+            ))
+        })?;
+
+        tx.commit().map_err(|e| {
+            EvidentialError::Wal(format!("falha ao confirmar transação SQLite WAL: {e}"))
+        })?;
+
+        self.entry_count.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
     fn len(&self) -> Result<u64, EvidentialError> {
-        Ok(self.recover_and_load()?.0.len() as u64)
+        Ok(self.entry_count.load(Ordering::Acquire))
+    }
+
+    fn wal_tip(&self) -> Result<WalTip, EvidentialError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| EvidentialError::Wal("lock do WAL envenenado".into()))?;
+        let row: Option<(i64, String, String)> = conn
+            .query_row(
+                "SELECT wal_sequence, record_hash, receipt_json
+                 FROM evidential_wal_entries
+                 ORDER BY wal_sequence DESC
+                 LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| {
+                EvidentialError::Wal(format!("falha ao consultar topo do WAL SQLite: {e}"))
+            })?;
+        let Some((seq_i64, record_hash_hex, receipt_json)) = row else {
+            return Ok(WalTip {
+                wal_sequence: 0,
+                record_hash: None,
+                mmr_root: None,
+            });
+        };
+        let wal_sequence = u64::try_from(seq_i64).map_err(|_| {
+            EvidentialError::Wal(format!("sequência WAL inválida no topo: {seq_i64}"))
+        })?;
+        let record_hash = hex::decode(record_hash_hex.trim())
+            .ok()
+            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            .map(Digest32);
+        let receipt: EvidentialReceipt = serde_json::from_str(&receipt_json)
+            .map_err(|e| EvidentialError::Wal(format!("recibo corrompido no topo do WAL: {e}")))?;
+        let mmr_root = hex::decode(receipt.mmr_root_hex.trim())
+            .ok()
+            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            .map(Digest32);
+        Ok(WalTip {
+            wal_sequence,
+            record_hash,
+            mmr_root,
+        })
     }
 }

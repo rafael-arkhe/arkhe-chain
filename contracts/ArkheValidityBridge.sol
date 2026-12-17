@@ -358,8 +358,15 @@ contract ArkheValidityBridge {
         uint256[2] calldata input,
         bytes calldata teeAttestation
     ) external {
-        if (proofSchemeStatus[proofSchemeId] != ProofSchemeStatus.ACTIVE) {
-            revert DeprecatedProofScheme(proofSchemeId, REJECTED_DEPRECATED_PROOF_SCHEME);
+        if (
+            proofSchemeId != PROOF_SCHEME_BN254_GROTH16
+                && proofSchemeId != PROOF_SCHEME_BN254_GROTH16_TEE_V1
+        ) {
+            revert SettlementRejected(REJECTED_UNSUPPORTED_PROOF_SCHEME);
+        }
+        (bool schemeActive, bytes32 schemeReason) = evaluateProofScheme(proofSchemeId);
+        if (!schemeActive) {
+            revert DeprecatedProofScheme(proofSchemeId, schemeReason);
         }
         if (zkVerifier == address(0)) revert VerifierAbsent();
         if (teeVerifier == address(0)) revert TeeVerifierAbsent();
