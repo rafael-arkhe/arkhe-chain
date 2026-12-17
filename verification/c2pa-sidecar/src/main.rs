@@ -1,8 +1,10 @@
 use arkhe_verify_core::c2pa::jumbf::verify_c2pa_asset_offline;
+use arkhe_verify_core::c2pa::signature::DsseReceipt;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -27,12 +29,10 @@ pub struct SidecarRequest {
     pub vector_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DsseReceipt {
-    #[serde(rename = "payloadType")]
-    pub payload_type: String,
-    pub payload: String,
-    pub signatures: Vec<Value>,
+#[derive(Debug, Clone)]
+pub struct SidecarSigner {
+    pub key_id: String,
+    pub signing_key: SigningKey,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,13 +76,16 @@ fn read_bounded_stdin(limit: usize) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_dsse_receipt(
     asset_sha256: &str,
     trust_anchors_sha256: &str,
+    claim_canonical_sha256: Option<&str>,
     manifest_label: Option<&str>,
     c2pa_standard_validation: &str,
     provenance_verification: &str,
     vector_id: Option<&str>,
+    _signer: Option<&SidecarSigner>,
 ) -> DsseReceipt {
     let statement = json!({
         "_type": "https://in-toto.io/Statement/v1",
@@ -97,6 +100,7 @@ fn build_dsse_receipt(
             "profile": PROFILE,
             "c2pa_standard_validation": c2pa_standard_validation,
             "provenance_verification": provenance_verification,
+            "claim_canonical_sha256": claim_canonical_sha256,
             "manifest_label": manifest_label,
             "trust_anchors_sha256": trust_anchors_sha256,
             "ocsp_network_disabled": true,
@@ -114,6 +118,7 @@ fn build_dsse_receipt(
 pub fn verify_request(
     req: &SidecarRequest,
     cli_trust_anchors_pem: Option<&str>,
+    signer: Option<&SidecarSigner>,
 ) -> Result<SidecarStandardVerdict, String> {
     if req.schema != 1 {
         return Err("sidecar request requires schema 1".into());
@@ -157,10 +162,12 @@ pub fn verify_request(
     let receipt = build_dsse_receipt(
         &asset_sha256,
         &trust_anchors_sha256,
+        outcome.claim_canonical_sha256.as_deref(),
         outcome.manifest_label.as_deref(),
         &outcome.c2pa_standard_validation,
         &outcome.provenance_verification,
         req.vector_id.as_deref(),
+        signer,
     );
 
     Ok(SidecarStandardVerdict {
@@ -171,7 +178,7 @@ pub fn verify_request(
         provenance_verification: outcome.provenance_verification,
         asset_sha256,
         trust_anchors_sha256,
-        claim_canonical_sha256: req.expected_claim_canonical_sha256.clone(),
+        claim_canonical_sha256: outcome.claim_canonical_sha256,
         manifest_label: outcome.manifest_label,
         signer_subject: outcome.signer_subject,
         issuer: outcome.issuer,
@@ -242,7 +249,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    match verify_request(&req, cli_pem.as_deref()) {
+    match verify_request(&req, cli_pem.as_deref(), None) {
         Ok(verdict) => {
             let out = serde_json::to_string_pretty(&verdict).expect("verdict serializes");
             if let Err(e) = io::stdout().write_all(out.as_bytes()) {

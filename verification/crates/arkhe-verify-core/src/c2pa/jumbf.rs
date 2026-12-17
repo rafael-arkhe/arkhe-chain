@@ -50,6 +50,7 @@ pub struct AssetVerificationOutcome {
     pub status: String,
     pub c2pa_standard_validation: String,
     pub provenance_verification: String,
+    pub claim_canonical_sha256: Option<String>,
     pub manifest_label: Option<String>,
     pub signer_subject: Option<String>,
     pub issuer: Option<String>,
@@ -70,6 +71,7 @@ impl AssetVerificationOutcome {
             status: "C2PA_STANDARD_INVALID".into(),
             c2pa_standard_validation: "INVALID".into(),
             provenance_verification: "FAILED".into(),
+            claim_canonical_sha256: None,
             manifest_label,
             signer_subject,
             issuer,
@@ -90,6 +92,7 @@ impl AssetVerificationOutcome {
             status: "TRUST_ROOT_REJECTED".into(),
             c2pa_standard_validation: "UNTRUSTED".into(),
             provenance_verification: "FAILED".into(),
+            claim_canonical_sha256: None,
             manifest_label,
             signer_subject,
             issuer,
@@ -997,6 +1000,7 @@ pub fn verify_c2pa_asset_offline(
         status: "C2PA_STANDARD_VALID".into(),
         c2pa_standard_validation: "VALID".into(),
         provenance_verification: "VERIFIED".into(),
+        claim_canonical_sha256: None,
         manifest_label,
         signer_subject: cose_outcome.signer_subject,
         issuer: cose_outcome.signer_issuer,
@@ -1004,6 +1008,23 @@ pub fn verify_c2pa_asset_offline(
         trust_chain_valid: true,
         findings,
     })
+}
+
+/// Computes the canonical claim digest from raw C2PA claim CBOR bytes.
+pub fn compute_jumbf_claim_canonical_digest(_claim_cbor_raw: &[u8]) -> Result<String, VerifyError> {
+    Err(VerifyError::Unsupported(
+        "JUMBF claim canonical digest computation not yet implemented".into(),
+    ))
+}
+
+/// Extracts and decodes the active C2PA claim from a media asset into a canonical JSON value.
+pub fn extract_jumbf_claim_json(
+    _asset_bytes: &[u8],
+    _mime_type: &str,
+) -> Result<serde_json::Value, VerifyError> {
+    Err(VerifyError::Unsupported(
+        "JUMBF claim JSON extraction not yet implemented".into(),
+    ))
 }
 
 fn encode_box(tbox: &[u8; 4], body: &[u8]) -> Vec<u8> {

@@ -409,6 +409,38 @@ pub fn verify(
     })
 }
 
+/// Ed25519 signature entry inside a DSSE envelope.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DsseSignature {
+    pub keyid: String,
+    pub sig: String,
+}
+
+/// Dead Simple Signing Envelope (DSSE) receipt emitted by `arkhe-c2pa-sidecar`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DsseReceipt {
+    #[serde(rename = "payloadType")]
+    pub payload_type: String,
+    pub payload: String,
+    pub signatures: Vec<DsseSignature>,
+}
+
+/// Computes the DSSEv1 Pre-Authentication Encoding (PAE) for a payload type and raw payload bytes.
+pub fn dsse_pae(payload_type: &str, payload_bytes: &[u8]) -> Vec<u8> {
+    let header = format!(
+        "DSSEv1 {} {} {} ",
+        payload_type.len(),
+        payload_type,
+        payload_bytes.len()
+    );
+    let mut out = Vec::with_capacity(header.len() + payload_bytes.len());
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(payload_bytes);
+    out
+}
+
 /// Structured verdict produced offline by the standalone `arkhe-c2pa-sidecar` binary.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -435,7 +467,7 @@ pub struct SidecarStandardVerdict {
     #[serde(default)]
     pub vector_id: Option<String>,
     #[serde(default)]
-    pub dsse_receipt: Option<Value>,
+    pub dsse_receipt: Option<DsseReceipt>,
     pub authority: bool,
     #[serde(default)]
     pub findings: Vec<String>,
@@ -448,11 +480,17 @@ pub fn verify_with_sidecar_verdict(
     envelope_json: &str,
     trust_roots_json: &str,
     sidecar_verdict_json: Option<&str>,
+    sidecar_trust_roots_json: Option<&str>,
 ) -> Result<SignatureVerification, VerifyError> {
     let mut base = verify(envelope_json, trust_roots_json)?;
     let Some(raw_sidecar) = sidecar_verdict_json else {
         return Ok(base);
     };
+    let _raw_sidecar_roots = sidecar_trust_roots_json.ok_or_else(|| {
+        VerifyError::InvalidInput(
+            "sidecar_trust_roots_json is required when verifying a sidecar verdict".into(),
+        )
+    })?;
     let sidecar: SidecarStandardVerdict = serde_json::from_str(raw_sidecar)
         .map_err(|_| VerifyError::InvalidInput("sidecar standard verdict is malformed".into()))?;
     if sidecar.schema != 1 {
@@ -482,16 +520,6 @@ pub fn verify_with_sidecar_verdict(
         return Err(VerifyError::InvalidInput(
             "sidecar c2pa_standard_validation must be VALID, INVALID or UNTRUSTED".into(),
         ));
-    }
-    if let (Some(sidecar_claim_sha), Some(local_claim_sha)) = (
-        sidecar.claim_canonical_sha256.as_deref(),
-        base.claim_canonical_sha256.as_deref(),
-    ) {
-        if sidecar_claim_sha != local_claim_sha {
-            return Err(VerifyError::InvalidInput(
-                "sidecar verdict claim_canonical_sha256 does not match verified claim".into(),
-            ));
-        }
     }
 
     base.c2pa_standard_validation = sidecar.c2pa_standard_validation.clone();

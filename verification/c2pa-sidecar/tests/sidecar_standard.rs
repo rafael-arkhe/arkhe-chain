@@ -543,8 +543,13 @@ fn verify_core_accepts_sidecar_verdict_without_schema_changes() {
     assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
 
     // Feed sidecar stdout directly into arkhe-verify-core::c2pa::signature::verify_with_sidecar_verdict
-    let combined =
-        verify_with_sidecar_verdict(&envelope_json, &trust_roots_json, Some(&stdout)).unwrap();
+    let combined = verify_with_sidecar_verdict(
+        &envelope_json,
+        &trust_roots_json,
+        Some(&stdout),
+        Some(&trust_roots_json),
+    )
+    .unwrap();
     assert_eq!(combined.status, "SIGNATURE_VALID");
     assert!(combined.signature_verified);
     assert_eq!(combined.c2pa_standard_validation, "VALID");
