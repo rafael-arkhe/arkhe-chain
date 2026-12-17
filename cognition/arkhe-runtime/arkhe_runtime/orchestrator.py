@@ -14,7 +14,7 @@ import math
 from collections import deque
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
 import numpy as np
 
@@ -80,6 +80,18 @@ class ActionGateProtocol(Protocol):
     def execute_action(self, **kwargs: Any) -> ActionGateReceipt | ActionGateExecutionResult: ...
 
 
+class ActionGatePayload(TypedDict):
+    """Contrato de retorno do payload normalizado do ActionGate, incluindo `metadata`."""
+
+    approved: bool
+    reason_code: str
+    receipt_hash: str | None
+    chat_seed: str | None
+    reply_hash: str | None
+    reply: str
+    metadata: dict[str, Any]
+
+
 def _dispatch_action_gate(
     client: ActionGateProtocol | EvmActionGateClient | WormGraphActionGateClient,
     *,
@@ -91,12 +103,16 @@ def _dispatch_action_gate(
     causal_parents: tuple[str, ...] = (),
 ) -> tuple[
     bool,
-    dict[str, Any],
+    ActionGatePayload,
     dict[str, Any],
     ActionGateReceipt | ActionGateExecutionResult,
     ActuationGrant | None,
 ]:
-    """Despacha exatamente uma chamada `execute_action` adaptando clientes EVM e WormGraph."""
+    """Despacha exatamente uma chamada `execute_action` adaptando clientes EVM e WormGraph.
+
+    Retorna `(approved, action_gate_payload, action_gate_receipt_dict, result, actuation_grant)`,
+    em que `action_gate_payload` segue o contrato `ActionGatePayload` (incluindo `metadata`).
+    """
     sig = inspect.signature(client.execute_action)
     params = sig.parameters
     accepts_anchor_state = "anchor_state" in params or "causal_parents" in params
@@ -245,8 +261,10 @@ class AgenticCognitiveCycle:
         ) = None,
         htn_registry: HTNRegistry | None = None,
         strict_onchain_finality: bool = True,
+        allow_simulation_fallback: bool = True,
     ):
         self.encoder_seed = encoder_seed
+        self.allow_simulation_fallback = bool(allow_simulation_fallback)
         self.projector = LifelongProjector(lr=0.08, seed=encoder_seed)
         self.curiosity = DisagreementCuriosity(dim=self.projector.state_dim)
         self.affect = AffectiveController()
@@ -259,7 +277,7 @@ class AgenticCognitiveCycle:
             body
             if body is not None
             else EtherCatHumanoidBody(
-                allow_simulation_fallback=True,
+                allow_simulation_fallback=allow_simulation_fallback,
                 require_actuation_grant=action_gate_client is not None,
             )
         )
