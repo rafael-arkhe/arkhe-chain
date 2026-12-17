@@ -16,16 +16,13 @@
 //!   token verification and the training, runtime, capability and governance
 //!   evidence paths are not implemented, and a profile that cannot be verified
 //!   must not be reported as passing.
-//! * ML-DSA-65 signatures are verified fail-closed via `arkhe-verify-primitives`
-//!   under the registered FIPS 204 domain context `Fips204Context::AidV1`
-//!   (`b"arkhe-aid-v1"`); empty or unregistered contexts are always rejected.
+//! * ML-DSA-65 signatures are verified fail-closed through [`crate::pqc`]
+//!   under the registered FIPS 204 domain context
+//!   [`crate::pqc::Fips204Context::AidV1`] (`b"arkhe-aid-v1"`); empty or
+//!   unregistered contexts are always rejected.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use arkhe_verify_primitives::{
-    verify_ml_dsa_65_with_context_bytes, Fips204Context, SignatureError, ML_DSA_65_PUBLIC_KEY_LEN,
-    ML_DSA_65_SIGNATURE_LEN,
-};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
 use super::jcs::Strict;
@@ -36,6 +33,9 @@ use super::types::{
     DOMAIN_SIG, SCHEMA_VERSION,
 };
 use crate::hash::sha256;
+use crate::pqc::{
+    self, Fips204Context, PqcError, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN,
+};
 
 /// `"sha256:" + hex(SHA-256("ARKHE-AID-v1\0" || JCS(payload)))`.
 pub fn aid_from_canonical(canonical: &[u8]) -> String {
@@ -692,7 +692,63 @@ fn authenticate(
 fn verify_signature(signature: &SignatureEntry, aid: &str) -> Result<(), Stop> {
     match signature.algorithm {
         Algorithm::MlDsa65 => {
-            verify_mldsa65_with_context(signature, aid, Fips204Context::AidV1.as_bytes())
+            let pk_bytes = hex::decode(&signature.public_key).map_err(|_| {
+                Stop::Fail(
+                    FailureStage::SignatureVerification,
+                    "public_key is not valid hex for ML-DSA-65".into(),
+                )
+            })?;
+            if pk_bytes.len() != ML_DSA_65_PUBLIC_KEY_LEN {
+                return Err(Stop::Fail(
+                    FailureStage::SignatureVerification,
+                    format!(
+                        "public_key is not {ML_DSA_65_PUBLIC_KEY_LEN} bytes of hex for ML-DSA-65"
+                    ),
+                ));
+            }
+            let sig_bytes = hex::decode(&signature.signature_bytes).map_err(|_| {
+                Stop::Fail(
+                    FailureStage::SignatureVerification,
+                    "signature_bytes is not valid hex for ML-DSA-65".into(),
+                )
+            })?;
+            if sig_bytes.len() != ML_DSA_65_SIGNATURE_LEN {
+                return Err(Stop::Fail(
+                    FailureStage::SignatureVerification,
+                    format!(
+                        "signature_bytes is not {ML_DSA_65_SIGNATURE_LEN} bytes of hex for ML-DSA-65"
+                    ),
+                ));
+            }
+            pqc::verify_mldsa65(
+                &pk_bytes,
+                &signed_bytes(aid),
+                &sig_bytes,
+                Fips204Context::AidV1,
+            )
+            .map_err(|err| {
+                let msg = match err {
+                    PqcError::InvalidPublicKey => {
+                        "public_key is not a valid ML-DSA-65 key".to_string()
+                    }
+                    PqcError::WrongPublicKeyLength { expected, .. } => {
+                        format!("public_key is not {expected} bytes of hex for ML-DSA-65")
+                    }
+                    PqcError::WrongSignatureLength { expected, .. } => {
+                        format!("signature_bytes is not {expected} bytes of hex for ML-DSA-65")
+                    }
+                    PqcError::UnregisteredContext => {
+                        "FIPS 204 context for AID is not registered".to_string()
+                    }
+                    PqcError::PolicyRejected => {
+                        "ML-DSA-65 rejected by PQC suite policy".to_string()
+                    }
+                    PqcError::InvalidSignature => {
+                        "ML-DSA-65 signature does not verify over the aid".to_string()
+                    }
+                };
+                Stop::Fail(FailureStage::SignatureVerification, msg)
+            })
         }
         Algorithm::Ed25519 => {
             let key: [u8; 32] = hex::decode(&signature.public_key)
@@ -729,65 +785,6 @@ fn verify_signature(signature: &SignatureEntry, aid: &str) -> Result<(), Stop> {
                 })
         }
     }
-}
-
-fn verify_mldsa65_with_context(
-    signature: &SignatureEntry,
-    aid: &str,
-    ctx: &[u8],
-) -> Result<(), Stop> {
-    if !Fips204Context::is_registered(ctx) {
-        return Err(Stop::Fail(
-            FailureStage::SignatureVerification,
-            "unregistered or empty FIPS 204 context".into(),
-        ));
-    }
-    let pk_bytes = hex::decode(&signature.public_key).map_err(|_| {
-        Stop::Fail(
-            FailureStage::SignatureVerification,
-            "public_key is not valid hex".into(),
-        )
-    })?;
-    if pk_bytes.len() != ML_DSA_65_PUBLIC_KEY_LEN {
-        return Err(Stop::Fail(
-            FailureStage::SignatureVerification,
-            format!("public_key is not {ML_DSA_65_PUBLIC_KEY_LEN} bytes of hex"),
-        ));
-    }
-    let sig_bytes = hex::decode(&signature.signature_bytes).map_err(|_| {
-        Stop::Fail(
-            FailureStage::SignatureVerification,
-            "signature_bytes is not valid hex".into(),
-        )
-    })?;
-    if sig_bytes.len() != ML_DSA_65_SIGNATURE_LEN {
-        return Err(Stop::Fail(
-            FailureStage::SignatureVerification,
-            format!("signature_bytes is not {ML_DSA_65_SIGNATURE_LEN} bytes of hex"),
-        ));
-    }
-    verify_ml_dsa_65_with_context_bytes(&signed_bytes(aid), &sig_bytes, &pk_bytes, ctx).map_err(
-        |err| match err {
-            SignatureError::UnregisteredContext => Stop::Fail(
-                FailureStage::SignatureVerification,
-                "unregistered or empty FIPS 204 context".into(),
-            ),
-            SignatureError::WrongPublicKeyLength { expected, actual } => Stop::Fail(
-                FailureStage::SignatureVerification,
-                format!("expected {expected} ML-DSA-65 public key bytes, got {actual}"),
-            ),
-            SignatureError::WrongSignatureLength { expected, actual } => Stop::Fail(
-                FailureStage::SignatureVerification,
-                format!("expected {expected} ML-DSA-65 signature bytes, got {actual}"),
-            ),
-            SignatureError::InvalidPublicKey
-            | SignatureError::WeakPublicKey
-            | SignatureError::InvalidSignature => Stop::Fail(
-                FailureStage::SignatureVerification,
-                "ML-DSA-65 signature does not verify over the aid".into(),
-            ),
-        },
-    )
 }
 
 /// Required dimensions start as not evaluated; the rest are out of scope.

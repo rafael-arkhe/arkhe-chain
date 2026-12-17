@@ -1,15 +1,13 @@
-//! Verificação offline de recibos AFiR v2 assinados com ML-DSA-65 (NIST FIPS 204)
-//! sob o contexto canônico [`Fips204Context::AfirV2`] (`b"arkhe-afir-v2"`).
+//! Verificação determinística offline de recibos AFiR v2 assinados com ML-DSA-65
+//! (NIST FIPS 204) sob o contexto canônico [`Fips204Context::AfirV2`] (`b"arkhe-afir-v2"`).
 //!
-//! Este módulo opera em modo estritamente *fail-closed*: rejeita contextos vazios (`b""`),
-//! contextos não registrados em [`Fips204Context`], contextos divergentes, comprimentos
-//! inválidos de chave pública ou assinatura, versões de protocolo não suportadas e
-//! payloads adulterados.
+//! Toda verificação criptográfica é roteada pela fachada compartilhada [`crate::pqc`]
+//! em modo estritamente *fail-closed*: rejeita contextos vazios (`b""`), contextos não
+//! registrados em [`Fips204Context`], contextos divergentes, comprimentos inválidos de
+//! chave pública ou assinatura, versões de protocolo não suportadas, raízes de confiança
+//! vazias/não confiáveis e payloads adulterados.
 
-use arkhe_verify_primitives::{
-    verify_ml_dsa_65_with_context_bytes, Fips204Context, SignatureError, FIPS204_CTX_AFIR_V2,
-    ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN,
-};
+use crate::pqc::{self, Fips204Context, PqcError, FIPS204_CTX_AFIR_V2};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -25,6 +23,9 @@ pub const AFIR_V2_FIPS204_CONTEXT: &[u8] = FIPS204_CTX_AFIR_V2;
 /// Prefixo de separação de domínio do payload canônico de recibos AFiR v2.
 pub const AFIR_RECEIPT_V2_PREFIX: &[u8] = b"AFIR:RECEIPT:v2:";
 
+/// Alias para o prefixo binário de domínio de recibos AFiR v2.
+pub const AFIR_V2_SIGNING_DOMAIN: &[u8] = AFIR_RECEIPT_V2_PREFIX;
+
 /// Erros tipados *fail-closed* retornados pela verificação offline AFiR v2.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum AfirError {
@@ -36,6 +37,12 @@ pub enum AfirError {
 
     #[error("o campo `{field}` do recibo AFiR excede o comprimento máximo u32")]
     FieldTooLong { field: &'static str },
+
+    #[error("lista de chaves públicas confiáveis AFiR está vazia; falhando de forma fechada")]
+    EmptyTrustRoot,
+
+    #[error("chave pública do assinador AFiR não pertence ao conjunto confiável")]
+    UntrustedSigner,
 
     #[error("contexto FIPS 204 não registrado ou vazio rejeitado em modo fail-closed")]
     UnregisteredContext,
@@ -55,6 +62,23 @@ pub enum AfirError {
 
     #[error("falha na verificação criptográfica da assinatura ML-DSA-65")]
     InvalidSignature,
+}
+
+impl From<PqcError> for AfirError {
+    fn from(err: PqcError) -> Self {
+        match err {
+            PqcError::UnregisteredContext => AfirError::UnregisteredContext,
+            PqcError::WrongPublicKeyLength { expected, actual } => {
+                AfirError::InvalidPublicKeyLength { expected, actual }
+            }
+            PqcError::WrongSignatureLength { expected, actual } => {
+                AfirError::InvalidSignatureLength { expected, actual }
+            }
+            PqcError::PolicyRejected | PqcError::InvalidPublicKey | PqcError::InvalidSignature => {
+                AfirError::InvalidSignature
+            }
+        }
+    }
 }
 
 fn put_length_prefixed(
@@ -85,8 +109,12 @@ pub struct AfirV2Receipt {
     pub signature: Vec<u8>,
 }
 
+/// Alias compatível para [`AfirV2Receipt`].
+pub type AfirReceiptV2 = AfirV2Receipt;
+
 impl AfirV2Receipt {
-    /// Constrói o payload canônico enquadrado (`AFIR:RECEIPT:v2:`) assinado pelo emissor.
+    /// Constrói o payload canônico enquadrado (`AFIR:RECEIPT:v2:`) assinado pelo emissor
+    /// (compatível byte a byte com `arkhe_afir::AfirReceipt::compute_signing_payload`).
     pub fn compute_signing_payload(&self) -> Result<Vec<u8>, AfirError> {
         if self.version != AFIR_RECEIPT_VERSION {
             return Err(AfirError::UnsupportedVersion {
@@ -122,43 +150,49 @@ impl AfirV2Receipt {
     }
 }
 
+/// Verifica uma assinatura ML-DSA-65 bruta sobre um payload AFiR v2 usando
+/// a fachada [`crate::pqc`] com [`Fips204Context::AfirV2`].
+pub fn verify_signature(
+    pk_bytes: &[u8],
+    payload: &[u8],
+    sig_bytes: &[u8],
+) -> Result<(), AfirError> {
+    pqc::verify_mldsa65(pk_bytes, payload, sig_bytes, AFIR_V2_CONTEXT).map_err(AfirError::from)
+}
+
+/// Verifica um [`AfirV2Receipt`] contra um conjunto explícito e não vazio de
+/// chaves públicas ML-DSA-65 confiáveis.
+pub fn verify(receipt: &AfirV2Receipt, trusted_public_keys: &[&[u8]]) -> Result<(), AfirError> {
+    if receipt.version != AFIR_RECEIPT_VERSION {
+        return Err(AfirError::UnsupportedVersion {
+            expected: AFIR_RECEIPT_VERSION,
+            actual: receipt.version,
+        });
+    }
+    if receipt.nonce == [0u8; 16] {
+        return Err(AfirError::ZeroNonce);
+    }
+    if trusted_public_keys.is_empty() {
+        return Err(AfirError::EmptyTrustRoot);
+    }
+    if !trusted_public_keys.contains(&receipt.signer_public_key.as_slice()) {
+        return Err(AfirError::UntrustedSigner);
+    }
+    let payload = receipt.compute_signing_payload()?;
+    verify_signature(&receipt.signer_public_key, &payload, &receipt.signature)
+}
+
 /// Verifica uma assinatura ML-DSA-65 usando um contexto FIPS 204 explicitamente registrado
-/// em [`Fips204Context`]. Rejeita contexto vazio (`b""`) e qualquer contexto não registrado.
+/// em [`Fips204Context`] através da fachada [`crate::pqc`]. Rejeita contexto vazio (`b""`)
+/// e qualquer contexto não registrado.
 pub fn verify_afir_signature_with_context(
     message: &[u8],
     signature: &[u8],
     public_key: &[u8],
     context: &[u8],
 ) -> Result<(), AfirError> {
-    if !Fips204Context::is_registered(context) {
-        return Err(AfirError::UnregisteredContext);
-    }
-    if public_key.len() != ML_DSA_65_PUBLIC_KEY_LEN {
-        return Err(AfirError::InvalidPublicKeyLength {
-            expected: ML_DSA_65_PUBLIC_KEY_LEN,
-            actual: public_key.len(),
-        });
-    }
-    if signature.len() != ML_DSA_65_SIGNATURE_LEN {
-        return Err(AfirError::InvalidSignatureLength {
-            expected: ML_DSA_65_SIGNATURE_LEN,
-            actual: signature.len(),
-        });
-    }
-    verify_ml_dsa_65_with_context_bytes(message, signature, public_key, context).map_err(|err| {
-        match err {
-            SignatureError::UnregisteredContext => AfirError::UnregisteredContext,
-            SignatureError::WrongPublicKeyLength { expected, actual } => {
-                AfirError::InvalidPublicKeyLength { expected, actual }
-            }
-            SignatureError::WrongSignatureLength { expected, actual } => {
-                AfirError::InvalidSignatureLength { expected, actual }
-            }
-            SignatureError::InvalidPublicKey
-            | SignatureError::WeakPublicKey
-            | SignatureError::InvalidSignature => AfirError::InvalidSignature,
-        }
-    })
+    pqc::verify_mldsa65_with_context_bytes(public_key, message, signature, context)
+        .map_err(AfirError::from)
 }
 
 /// Verifica uma assinatura ML-DSA-65 de recibo AFiR v2 exigindo estritamente o contexto
@@ -203,6 +237,81 @@ mod tests {
     use serde_json::Value;
 
     const AFIR_VECTORS_JSON: &str = include_str!("../../../../tests/vectors/afir_mldsa65_v1.json");
+
+    fn signed_receipt(seed: u8, context: &[u8]) -> (AfirReceiptV2, Vec<u8>) {
+        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[seed; 32]);
+        let pk_bytes = pk.into_bytes().to_vec();
+        let mut receipt = AfirReceiptV2 {
+            version: AFIR_RECEIPT_VERSION,
+            session_id: "sess-afir-01".to_string(),
+            sequence_number: 1,
+            timestamp: 1_700_000_000,
+            nonce: [0xAB; 16],
+            model_weights_cid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"
+                .to_string(),
+            input_digest: [0x11; 32],
+            output_digest: [0x22; 32],
+            inference_root: [0x33; 32],
+            signer_public_key: pk_bytes.clone(),
+            signature: Vec::new(),
+        };
+        let payload = receipt.compute_signing_payload().expect("payload");
+        let sig = sk
+            .try_sign_with_seed(&[seed.wrapping_add(1); 32], &payload, context)
+            .expect("sign");
+        receipt.signature = sig.to_vec();
+        (receipt, pk_bytes)
+    }
+
+    #[test]
+    fn verifies_valid_afir_v2_receipt_and_rejects_tampering_or_wrong_context() {
+        let (receipt, pk) = signed_receipt(0x55, AFIR_V2_CONTEXT.as_bytes());
+        assert_eq!(verify(&receipt, &[pk.as_slice()]), Ok(()));
+
+        // Empty trust root fails closed.
+        assert_eq!(verify(&receipt, &[]), Err(AfirError::EmptyTrustRoot));
+
+        // Untrusted key fails closed.
+        let other_pk = vec![0x99u8; pqc::ML_DSA_65_PUBLIC_KEY_LEN];
+        assert_eq!(
+            verify(&receipt, &[other_pk.as_slice()]),
+            Err(AfirError::UntrustedSigner)
+        );
+
+        // Wrong version fails closed.
+        let mut bad_ver = receipt.clone();
+        bad_ver.version = 1;
+        assert_eq!(
+            verify(&bad_ver, &[pk.as_slice()]),
+            Err(AfirError::UnsupportedVersion {
+                expected: AFIR_RECEIPT_VERSION,
+                actual: 1
+            })
+        );
+
+        // Zero nonce fails closed.
+        let mut zero_nonce = receipt.clone();
+        zero_nonce.nonce = [0u8; 16];
+        assert_eq!(
+            verify(&zero_nonce, &[pk.as_slice()]),
+            Err(AfirError::ZeroNonce)
+        );
+
+        // Tampered output digest fails signature verification.
+        let mut tampered = receipt.clone();
+        tampered.output_digest[0] ^= 0xFF;
+        assert_eq!(
+            verify(&tampered, &[pk.as_slice()]),
+            Err(AfirError::InvalidSignature)
+        );
+
+        // Cross-context signature (AidV1 instead of AfirV2) fails verification.
+        let (wrong_ctx, wrong_ctx_pk) = signed_receipt(0x56, Fips204Context::AidV1.as_bytes());
+        assert_eq!(
+            verify(&wrong_ctx, &[wrong_ctx_pk.as_slice()]),
+            Err(AfirError::InvalidSignature)
+        );
+    }
 
     #[test]
     fn afir_golden_vectors_parity_and_tamper_rejection() {

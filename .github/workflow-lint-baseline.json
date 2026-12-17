@@ -2,12 +2,5 @@
   "schema_version": 2,
   "repository": "arkhe-chain",
   "updated_at": "2026-12-17T11:40:00+00:00",
-  "entries": [
-    {
-      "fingerprint": ".github/workflows/ci.yml|missing-working-directory|Step in job 'adversarial-attest' working-directory does not exist: 'adversarial-evidence'.",
-      "owner": "@rafael-arkhe",
-      "reason": "Directory 'adversarial-evidence' is generated dynamically at runtime prior to step execution.",
-      "expires_at": "2027-03-15"
-    }
-  ]
+  "entries": []
 }

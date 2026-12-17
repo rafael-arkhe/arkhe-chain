@@ -32,7 +32,8 @@ jobs:
         with:
           manifests: |
             p2p/crates/common/arkhe-p2p-core/Cargo.toml
-            p2p/crates/l2-provenance/arkhe-spice/Cargo.toml
+            evidence/arkhe-spice/Cargo.toml
+            evidence/arkhe-spice-halo2/Cargo.toml
           extra-paths: |
             .github/workflows/arkhe-spice-zkml.yml
 
@@ -59,28 +60,21 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Format check (arkhe-spice & arkhe-p2p-core)
+      - name: Format check (arkhe-spice, arkhe-spice-halo2 & arkhe-p2p-core)
         run: |
-          cargo fmt -p arkhe-p2p-core -p arkhe-spice -- --check
+          cargo fmt -p arkhe-p2p-core -p arkhe-spice -p arkhe-spice-halo2 -- --check
 
       - name: Test arkhe-spice with default fail-closed features
         run: |
           cargo clippy -p arkhe-spice --all-targets --locked -- -D warnings
           cargo test -p arkhe-spice --locked
 
-      - name: Test arkhe-spice with Halo2-KZG verifier (--features zkml-halo2)
-        run: |
-          cargo clippy -p arkhe-spice --features zkml-halo2 --all-targets --locked -- -D warnings
-          cargo test -p arkhe-spice --features zkml-halo2 --locked
-
       - name: Test arkhe-spice with RISC Zero STARK verifier (--features zkml-risc0)
         run: |
           cargo clippy -p arkhe-spice --features zkml-risc0 --all-targets --locked -- -D warnings
           cargo test -p arkhe-spice --features zkml-risc0 --locked
 
-      - name: Test arkhe-spice with combined ZKML backends (--features zkml-halo2,zkml-risc0 & --all-features)
+      - name: Test arkhe-spice-halo2 (Halo2-KZG v2/v3 & CompositeZkmlBackend)
         run: |
-          cargo clippy -p arkhe-spice --features zkml-halo2,zkml-risc0 --all-targets --locked -- -D warnings
-          cargo test -p arkhe-spice --features zkml-halo2,zkml-risc0 --locked
-          cargo clippy -p arkhe-spice --all-features --all-targets --locked -- -D warnings
-          cargo test -p arkhe-spice --all-features --locked
+          cargo clippy -p arkhe-spice-halo2 --all-targets --locked -- -D warnings
+          cargo test -p arkhe-spice-halo2 --locked

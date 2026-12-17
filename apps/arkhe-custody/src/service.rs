@@ -396,20 +396,25 @@ impl CustodyService {
             .verify(expected_tenant, &mmr_root, None, &self.snapshot_trust)
             .map_err(|e| CustodyError::SnapshotCheckpoint(e.to_string()))?;
 
-        // Fail fast before any network rail call if offline TSA verification is enabled
-        // without pinned TSA trust anchors.
+        // Pre-check TSA trust anchors before launching any external rail request.
         if self.verify_tsa_on_commit && self.tsa_trust_anchors_der.is_empty() {
             return Err(CustodyError::Tsa(
                 "verify_tsa_on_commit is enabled but tsa_trust_anchors_der is empty".into(),
             ));
         }
 
-        // Stage 1: Execute KMS signing concurrently with RFC 3161 TSA sealing,
-        // bounded parallel CRL capture, CRL embedding, and offline TSA/OCSP self-checks.
-        // Stage 2 external ledger writes never start unless Stage 1 succeeds completely.
+        let commitment_digest_hex = hex::encode(commitment);
+        let rekor_started = AtomicBool::new(false);
+        let bitcoin_started = AtomicBool::new(false);
+
+        // 2. Single-wave parallel fan-out across KMS, TSA+CRL+offline checks, Rekor, and Bitcoin.
         let kms_fut = self.kms_signer.sign_commitment(&commitment);
-        let tsa_seal_fut = async {
+
+        let tsa_fut = async {
+            // RFC 3161 TSA timestamping over commitment digest (never raw text).
             let raw_token_der = self.tsa_client.timestamp_digest(&commitment).await?;
+
+            // Capture fresh CRL/OCSP collateral and embed CRLs into CMS SignedData.crls.
             let revocation_collateral = self
                 .revocation_fetcher
                 .fetch_for_cms_token(&raw_token_der)
@@ -417,6 +422,7 @@ impl CustodyService {
             let sealed_token_der =
                 embed_revocation_collateral_into_token(&raw_token_der, &revocation_collateral)?;
 
+            // Verify RFC 3161 token + embedded CRLs offline before accepting the seal.
             if self.verify_tsa_on_commit {
                 let extra_crls = revocation_collateral.decode_crls()?;
                 let verified_tsa = verify_rfc3161_cms_token_with_crls(
@@ -446,38 +452,54 @@ impl CustodyService {
             Ok::<_, CustodyError>((sealed_token_der, revocation_collateral))
         };
 
-        let ((kms_signature_b64, kms_key_id), (sealed_token_der, revocation_collateral)) =
-            tokio::try_join!(kms_fut, tsa_seal_fut)?;
+        let rekor_fut = async {
+            if self.eager_external_anchoring {
+                if let Some(ref rail) = self.rekor_rail {
+                    rekor_started.store(true, Ordering::Relaxed);
+                    return rail.anchor_digest(&commitment).await.map(Some);
+                }
+            }
+            Ok::<_, CustodyError>(None)
+        };
 
-        // Stage 2: Optional eager external anchoring (Rekor + Bitcoin OP_RETURN) concurrently,
-        // strictly after Stage 1 sealing and offline verification pass.
-        let (rekor_witness, bitcoin_anchor) = if self.eager_external_anchoring {
-            let rekor_fut = async {
-                match &self.rekor_rail {
-                    Some(rail) => {
-                        Ok::<_, CustodyError>(Some(rail.anchor_digest(&commitment).await?))
-                    }
-                    None => Ok(None),
+        let bitcoin_fut = async {
+            if self.eager_external_anchoring {
+                if let Some(ref rail) = self.bitcoin_rail {
+                    bitcoin_started.store(true, Ordering::Relaxed);
+                    return rail.anchor_digest(&commitment).await.map(Some);
                 }
-            };
-            let bitcoin_fut = async {
-                match &self.bitcoin_rail {
-                    Some(rail) => {
-                        Ok::<_, CustodyError>(Some(rail.anchor_digest(&commitment).await?))
-                    }
-                    None => Ok(None),
+            }
+            Ok::<_, CustodyError>(None)
+        };
+
+        let (
+            (kms_signature_b64, kms_key_id),
+            (sealed_token_der, revocation_collateral),
+            rekor_witness,
+            bitcoin_anchor,
+        ) = match tokio::try_join!(kms_fut, tsa_fut, rekor_fut, bitcoin_fut) {
+            Ok(results) => results,
+            Err(err) => {
+                let rekor_was_started = rekor_started.load(Ordering::Relaxed);
+                let bitcoin_was_started = bitcoin_started.load(Ordering::Relaxed);
+                if rekor_was_started || bitcoin_was_started {
+                    tracing::warn!(
+                        commitment_digest_hex = %commitment_digest_hex,
+                        rekor_started = rekor_was_started,
+                        bitcoin_started = bitcoin_was_started,
+                        error = %err,
+                        "custody commit aborted during parallel fan-out after external anchoring started; audit for orphaned public ledger writes"
+                    );
                 }
-            };
-            tokio::try_join!(rekor_fut, bitcoin_fut)?
-        } else {
-            (None, None)
+                return Err(err);
+            }
         };
 
         let bundle = MultiRailCustodyBundle {
             version: 1,
             receipt_id: uuid::Uuid::new_v4().to_string(),
             created_at_unix: chrono::Utc::now().timestamp(),
-            commitment_digest_hex: hex::encode(commitment),
+            commitment_digest_hex,
             query_digest_hex: req.query_digest_hex,
             answer_digest_hex: req.answer_digest_hex,
             evidence_ids: req.evidence_ids,
@@ -516,27 +538,50 @@ impl CustodyService {
             .ok_or_else(|| CustodyError::NotFound(receipt_id.to_string()))?;
         let commitment = decode_hex32(&bundle.commitment_digest_hex, "commitment_digest_hex")?;
 
-        let need_rekor = bundle.rekor_witness.is_none();
-        let need_bitcoin = bundle.bitcoin_anchor.is_none();
+        let need_rekor = bundle.rekor_witness.is_none() && self.rekor_rail.is_some();
+        let need_bitcoin = bundle.bitcoin_anchor.is_none() && self.bitcoin_rail.is_some();
+        let rekor_started = AtomicBool::new(false);
+        let bitcoin_started = AtomicBool::new(false);
 
         let rekor_fut = async {
             if need_rekor {
                 if let Some(ref rail) = self.rekor_rail {
-                    return Ok::<_, CustodyError>(Some(rail.anchor_digest(&commitment).await?));
+                    rekor_started.store(true, Ordering::Relaxed);
+                    return rail.anchor_digest(&commitment).await.map(Some);
                 }
             }
-            Ok(None)
+            Ok::<_, CustodyError>(None)
         };
+
         let bitcoin_fut = async {
             if need_bitcoin {
                 if let Some(ref rail) = self.bitcoin_rail {
-                    return Ok::<_, CustodyError>(Some(rail.anchor_digest(&commitment).await?));
+                    bitcoin_started.store(true, Ordering::Relaxed);
+                    return rail.anchor_digest(&commitment).await.map(Some);
                 }
             }
-            Ok(None)
+            Ok::<_, CustodyError>(None)
         };
 
-        let (new_rekor, new_bitcoin) = tokio::try_join!(rekor_fut, bitcoin_fut)?;
+        let (new_rekor, new_bitcoin) = match tokio::try_join!(rekor_fut, bitcoin_fut) {
+            Ok(results) => results,
+            Err(err) => {
+                let rekor_was_started = rekor_started.load(Ordering::Relaxed);
+                let bitcoin_was_started = bitcoin_started.load(Ordering::Relaxed);
+                if rekor_was_started || bitcoin_was_started {
+                    tracing::warn!(
+                        commitment_digest_hex = %bundle.commitment_digest_hex,
+                        receipt_id = %bundle.receipt_id,
+                        rekor_started = rekor_was_started,
+                        bitcoin_started = bitcoin_was_started,
+                        error = %err,
+                        "custody anchor_existing aborted during parallel fan-out after external anchoring started; audit for orphaned public ledger writes"
+                    );
+                }
+                return Err(err);
+            }
+        };
+
         if let Some(witness) = new_rekor {
             bundle.rekor_witness = Some(witness);
         }

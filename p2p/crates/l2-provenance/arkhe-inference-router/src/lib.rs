@@ -211,12 +211,12 @@ impl SemanticInferenceRouter {
     #[cfg(feature = "zkml-halo2")]
     pub fn with_halo2_kzg(
         tee_verifier: impl TeeVerifierBackend + 'static,
-        srs: arkhe_spice::Halo2CeremonySrs,
-        registry: arkhe_spice::Halo2ModelRegistry,
+        srs: arkhe_spice_halo2::Halo2CeremonySrs,
+        registry: arkhe_spice_halo2::Halo2ModelRegistry,
     ) -> Result<Self, ZkmlError> {
         Ok(Self {
             tee_verifier: Arc::new(tee_verifier),
-            zkml_verifier: Arc::new(ZkmlVerifier::halo2_kzg(srs, registry)?),
+            zkml_verifier: Arc::new(arkhe_spice_halo2::halo2_zkml_verifier(srs, registry)?),
             trusted_afir_keys: Arc::from([]),
             clock: Arc::new(system_unix_secs),
             state: Self::new_state(),
@@ -244,13 +244,17 @@ impl SemanticInferenceRouter {
     #[cfg(all(feature = "zkml-halo2", feature = "zkml-risc0"))]
     pub fn with_composite_zkml(
         tee_verifier: impl TeeVerifierBackend + 'static,
-        srs: arkhe_spice::Halo2CeremonySrs,
-        registry: arkhe_spice::Halo2ModelRegistry,
+        srs: arkhe_spice_halo2::Halo2CeremonySrs,
+        registry: arkhe_spice_halo2::Halo2ModelRegistry,
         allowed_image_ids: Vec<Digest32>,
     ) -> Result<Self, ZkmlError> {
         Ok(Self {
             tee_verifier: Arc::new(tee_verifier),
-            zkml_verifier: Arc::new(ZkmlVerifier::composite(srs, registry, allowed_image_ids)?),
+            zkml_verifier: Arc::new(arkhe_spice_halo2::composite_zkml_verifier(
+                srs,
+                registry,
+                allowed_image_ids,
+            )?),
             trusted_afir_keys: Arc::from([]),
             clock: Arc::new(system_unix_secs),
             state: Self::new_state(),
@@ -1155,22 +1159,25 @@ mod tests {
     #[cfg(feature = "zkml-halo2")]
     mod router_halo2_fixture {
         use arkhe_core::Digest32;
-        use arkhe_spice::halo2_axiom::circuit::{Layouter, SimpleFloorPlanner, Value};
-        use arkhe_spice::halo2_axiom::halo2curves::bn256::{Bn256, Fr, G1Affine};
-        use arkhe_spice::halo2_axiom::plonk::{
+        use arkhe_spice::ZkmlProof;
+        use arkhe_spice_halo2::halo2_axiom::circuit::{Layouter, SimpleFloorPlanner, Value};
+        use arkhe_spice_halo2::halo2_axiom::halo2curves::bn256::{Bn256, Fr, G1Affine};
+        use arkhe_spice_halo2::halo2_axiom::plonk::{
             create_proof, keygen_pk, keygen_vk, Advice, Circuit, Column, ConstraintSystem,
             Error as PlonkError, Fixed, Instance, Selector,
         };
-        use arkhe_spice::halo2_axiom::poly::kzg::commitment::{KZGCommitmentScheme, ParamsKZG};
-        use arkhe_spice::halo2_axiom::poly::kzg::multiopen::ProverSHPLONK;
-        use arkhe_spice::halo2_axiom::poly::Rotation;
-        use arkhe_spice::halo2_axiom::transcript::{
+        use arkhe_spice_halo2::halo2_axiom::poly::kzg::commitment::{
+            KZGCommitmentScheme, ParamsKZG,
+        };
+        use arkhe_spice_halo2::halo2_axiom::poly::kzg::multiopen::ProverSHPLONK;
+        use arkhe_spice_halo2::halo2_axiom::poly::Rotation;
+        use arkhe_spice_halo2::halo2_axiom::transcript::{
             Blake2bWrite, Challenge255, TranscriptWriterBuffer,
         };
-        use arkhe_spice::halo2_axiom::SerdeFormat;
-        use arkhe_spice::{
+        use arkhe_spice_halo2::halo2_axiom::SerdeFormat;
+        use arkhe_spice_halo2::{
             encode_halo2_kzg_v3_proof, halo2_public_instances, Halo2CeremonySrs,
-            Halo2ModelArtifact, Halo2ModelRegistry, Halo2VerifiedArtifact, ZkmlProof,
+            Halo2ModelArtifact, Halo2ModelRegistry, Halo2VerifiedArtifact,
         };
         use rand::rngs::StdRng;
         use rand::SeedableRng;
@@ -1458,7 +1465,7 @@ mod tests {
         let empty_registry_router = SemanticInferenceRouter::with_halo2_kzg(
             TestVerifiedTdxBackend,
             srs.clone(),
-            arkhe_spice::Halo2ModelRegistry::empty(),
+            arkhe_spice_halo2::Halo2ModelRegistry::empty(),
         )
         .expect("router vazio inicializa em modo fail-closed");
         assert!(matches!(

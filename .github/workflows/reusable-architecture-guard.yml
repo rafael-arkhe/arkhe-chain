@@ -60,6 +60,7 @@ jobs:
             architecture-registry.toml
             scripts/check_architecture_registry.py
             formal/constitutional_invariants.json
+          sparse-checkout-cone-mode: false
           persist-credentials: false
 
       - name: Instalar compilador solc fixado com verificação SHA-256
