@@ -17,7 +17,9 @@ path = "src/main.rs"
 [dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-mmr.workspace = true
+arkhe-observability = { path = "../../probes/arkhe-observability", default-features = false }
 arkhe-safety-transport.workspace = true
+arkhe-telemetry.workspace = true
 arkhe-wormgraph = { path = "../arkhe-wormgraph" }
 async-trait.workspace = true
 blake3.workspace = true
@@ -30,7 +32,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing.workspace = true
-tracing-subscriber.workspace = true
 
 [dev-dependencies]
 libc = "0.2"
