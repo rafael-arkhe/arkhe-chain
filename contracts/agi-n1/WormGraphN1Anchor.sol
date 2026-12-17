@@ -21,6 +21,7 @@ import {HumanDecisionRecord} from "@agi-n1/AgiN1Types.sol";
 ///      3) O copiloto nunca possui autoridade sobre o efeito final.
 contract WormGraphN1Anchor is IWormGraphN1Anchor {
     error Unauthorized();
+    error UnauthorizedAttendant(address attendant);
     error ZeroAddress();
     error ReceiptNotApproved();
     error ReceiptNotSealedByGate(bytes32 receiptHash);
@@ -46,6 +47,8 @@ contract WormGraphN1Anchor is IWormGraphN1Anchor {
         bytes32 mmrRoot;
         bool anchored;
     }
+
+    event AuthorizedAttendantUpdated(address indexed attendant, bool allowed);
 
     event N1ProposalAnchored(
         bytes32 indexed receiptHash,
@@ -74,9 +77,15 @@ contract WormGraphN1Anchor is IWormGraphN1Anchor {
     ISignatureVerifier public immutable signatureVerifier;
     ISafetyPlane public immutable safetyPlane;
 
+    mapping(address => bool) public authorizedAttendants;
     mapping(bytes32 => N1AnchoredProposal) private _proposals;
     mapping(bytes32 => HumanDecisionRecord) private _humanDecisions;
     mapping(bytes32 => bool) public hasHumanDecision;
+
+    modifier onlyAdmin() {
+        if (msg.sender != admin) revert Unauthorized();
+        _;
+    }
 
     modifier onlyGate() {
         if (msg.sender != address(gateFacade)) revert Unauthorized();
@@ -100,6 +109,13 @@ contract WormGraphN1Anchor is IWormGraphN1Anchor {
         receiptAnchor = receiptAnchor_;
         signatureVerifier = signatureVerifier_;
         safetyPlane = safetyPlane_;
+    }
+
+    /// @notice Autoriza ou revoga um atendente humano na lista de permissão para `recordHumanDecision`.
+    function setAuthorizedAttendant(address attendant, bool allowed) external onlyAdmin {
+        if (attendant == address(0)) revert ZeroAddress();
+        authorizedAttendants[attendant] = allowed;
+        emit AuthorizedAttendantUpdated(attendant, allowed);
     }
 
     /// @inheritdoc IWormGraphN1Anchor
