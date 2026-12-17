@@ -932,6 +932,7 @@ class HierarchicalPlanner:
             "saturation_now": saturation_now,
             "htn_method": htn_method_name,
             "htn_fallback": htn_fallback,
+            "htn_preconditions_trace": htn_trace,
             "anchored_episodes_considered": len(eligible_episodes),
             "htn": {
                 "applied_methods": list(decomposition.applied_methods),
