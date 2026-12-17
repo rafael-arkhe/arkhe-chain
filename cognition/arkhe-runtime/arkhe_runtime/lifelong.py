@@ -48,6 +48,7 @@ from arkhe_runtime.gate import (
 from arkhe_runtime.perception import l2_normalize
 from arkhe_runtime.stylus_gate import (
     StylusGateClient,
+    StylusResponseIntegrityError,
     StylusSubmissionResult,
     StylusTransitionPayload,
     build_signed_stylus_transition,
@@ -904,30 +905,55 @@ class LifelongProjector:
         decision_approved = False
         if not update_encoder:
             allowed, status = False, "HEAD_ONLY"
-        elif self.stylus_client is not None and self.stylus_signing_key is not None:
-            _payload, stylus_result = self.submit_to_stylus_gate(
-                proposal_id=proposal_id,
-                weights_before=weights_before,
-                weights_after=proposed,
-                budget_ratio=budget_ratio,
-                forgetting_estimate=forgetting,
-                model_id_after=model_id_after,
-                target_model_address=target_model_address,
-            )
-            allowed = stylus_result.approved
-            status = stylus_result.status
-            proof_hash = stylus_result.proof_hash_hex
-            model_hash_after = stylus_result.model_hash_after_hex
-        elif self.enforce_gate:
-            decision = self.gate.evaluate_proposal(proposal)
-            decision_approved = bool(decision.approved)
-            allowed = decision_approved
-            status = decision.status
-            proof_hash = decision.proof_hash
-            model_hash_after = decision.model_hash_after
         else:
-            allowed, status = True, "GATE_DISABLED"
-            model_hash_after = compute_weights_hash(proposed)
+            stylus_configured = (
+                self.stylus_client is not None and self.stylus_signing_key is not None
+            )
+            stylus_approved = True
+            allowed = False
+            status = "REJECTED_AUTHORITY_VIOLATION"
+            if stylus_configured:
+                try:
+                    _payload, stylus_result = self.submit_to_stylus_gate(
+                        proposal_id=proposal_id,
+                        weights_before=weights_before,
+                        weights_after=proposed,
+                        budget_ratio=budget_ratio,
+                        forgetting_estimate=forgetting,
+                        model_id_after=model_id_after,
+                        target_model_address=target_model_address,
+                    )
+                except StylusResponseIntegrityError:
+                    stylus_approved = False
+                    allowed = False
+                    status = "REJECTED_UNVERIFIED_STYLUS_RESPONSE"
+                else:
+                    stylus_approved = bool(stylus_result.approved)
+                    allowed = stylus_approved
+                    status = stylus_result.status
+                    proof_hash = stylus_result.proof_hash_hex
+                    model_hash_after = stylus_result.model_hash_after_hex
+
+            if self.enforce_gate and stylus_approved:
+                if self.gate is None:
+                    allowed = False
+                    status = "REJECTED_AUTHORITY_VIOLATION"
+                else:
+                    decision = self.gate.evaluate_proposal(proposal)
+                    decision_approved = bool(decision.approved)
+                    if not decision_approved:
+                        allowed = False
+                        status = decision.status
+                        proof_hash = decision.proof_hash
+                        model_hash_after = decision.model_hash_after
+                    elif not stylus_configured:
+                        allowed = True
+                        status = decision.status
+                        proof_hash = decision.proof_hash
+                        model_hash_after = decision.model_hash_after
+            elif not stylus_configured and not self.enforce_gate:
+                allowed, status = True, "GATE_DISABLED"
+                model_hash_after = compute_weights_hash(proposed)
         if allowed:
             for name in _ENCODER:
                 setattr(self, name, proposed[name])

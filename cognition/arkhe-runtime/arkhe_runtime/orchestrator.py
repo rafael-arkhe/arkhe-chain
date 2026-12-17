@@ -33,7 +33,7 @@ from arkhe_runtime.embodiment import (
     decode_obstacle_map,
     sensory_energy,
 )
-from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX
+from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, keccak256_hex
 from arkhe_runtime.ethics import EthicsModule
 from arkhe_runtime.hierarchy import HierarchicalPlanner, HTNRegistry
 from arkhe_runtime.lifelong import LifelongProjector
@@ -94,6 +94,16 @@ class ActionGatePayload(TypedDict):
     metadata: dict[str, Any]
 
 
+def _is_empty_or_zero_hex(value: Any) -> bool:
+    if not isinstance(value, str):
+        return True
+    cleaned = value.strip()
+    if not cleaned:
+        return True
+    body = cleaned[2:] if cleaned.startswith(("0x", "0X")) else cleaned
+    return not body or set(body) == {"0"}
+
+
 def _dispatch_action_gate(
     client: ActionGateProtocol | EvmActionGateClient | WormGraphActionGateClient,
     *,
@@ -103,6 +113,7 @@ def _dispatch_action_gate(
     telemetry: dict[str, Any],
     step_index: int,
     causal_parents: tuple[str, ...] = (),
+    strict_onchain_finality: bool = True,
 ) -> tuple[
     bool,
     ActionGatePayload,
@@ -141,27 +152,45 @@ def _dispatch_action_gate(
 
     approved = bool(result.approved)
     if approved:
-        # Defesa em profundidade: recibos EVM exigem âncora on-chain (sequence > 0 e mmr_root não nulo).
+        # Defesa em profundidade: recibos EVM exigem âncora on-chain, identidades não nulas e reply_hash válido.
         if isinstance(result, ActionGateReceipt):
+            reply_bytes = (
+                bytes(result.reply)
+                if isinstance(result.reply, (bytes, bytearray))
+                else str(result.reply).encode("utf-8")
+            )
+            expected_reply_hash = keccak256_hex(reply_bytes)
+            actual_reply_hash = (
+                result.reply_hash.strip().lower() if isinstance(result.reply_hash, str) else ""
+            )
             if (
                 not isinstance(result.sequence, int)
                 or isinstance(result.sequence, bool)
                 or result.sequence <= 0
-                or result.mmr_root in (None, "", ZERO_BYTES32_HEX)
+                or _is_empty_or_zero_hex(result.mmr_root)
+                or _is_empty_or_zero_hex(result.chat_seed)
+                or _is_empty_or_zero_hex(result.model_id)
+                or actual_reply_hash != expected_reply_hash
             ):
                 approved = False
         else:
             metadata = getattr(result, "metadata", None)
-            if isinstance(metadata, dict) and ("sequence" in metadata or "mmr_root" in metadata):
-                seq = metadata.get("sequence")
-                mmr_root = metadata.get("mmr_root")
-                if (
-                    not isinstance(seq, int)
-                    or isinstance(seq, bool)
-                    or seq <= 0
-                    or mmr_root in (None, "", ZERO_BYTES32_HEX)
-                ):
+            has_anchor_fields = isinstance(metadata, dict) and (
+                "sequence" in metadata or "mmr_root" in metadata
+            )
+            if strict_onchain_finality or has_anchor_fields:
+                if not isinstance(metadata, dict):
                     approved = False
+                else:
+                    seq = metadata.get("sequence")
+                    mmr_root = metadata.get("mmr_root")
+                    if (
+                        not isinstance(seq, int)
+                        or isinstance(seq, bool)
+                        or seq <= 0
+                        or _is_empty_or_zero_hex(mmr_root)
+                    ):
+                        approved = False
 
     raw_receipt_hash = result.receipt_hash
     actuation_grant: ActuationGrant | None = None
@@ -1113,6 +1142,7 @@ class AgenticCognitiveCycle:
                     telemetry=telemetry,
                     step_index=self.step_index,
                     causal_parents=causal_parents,
+                    strict_onchain_finality=self.strict_onchain_finality,
                 )
             if not actuation_allowed:
                 try:

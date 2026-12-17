@@ -14,7 +14,11 @@ pub mod meter_worker;
 pub mod supervisor;
 pub use api_keys::ApiKeyStore;
 pub use billing_api::{HttpStripeClient, StripeApiClient, StripeSummaryCache};
-pub use cloud::{CloudState, MetricsRegistry, OperatorSigningSeed};
+pub use cloud::{
+    apply_revocation_notification_payload, hydrate_revocations_from_db, spawn_revocation_listener,
+    spawn_revocation_pruner, CloudState, MetricsRegistry, OperatorSigningSeed, PgRevocationBackend,
+    DEFAULT_REVOCATION_PRUNE_INTERVAL, TOKEN_REVOCATION_CHANNEL,
+};
 pub use consumer::MeterEventConsumer;
 pub use meter_worker::{
     LoggingAlertNotifier, MeterSyncWorker, QuotaAlertEvaluator, QuotaAlertStore, RetryPolicy,

@@ -7,6 +7,7 @@ import {ActionGate} from "../src/ActionGate.sol";
 import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {IChatModel} from "../src/IChatModel.sol";
+import {IGuardianHierarchy} from "../src/IGuardianHierarchy.sol";
 import {IOpenACVerifier} from "../src/IOpenACVerifier.sol";
 import {IProofSchemeVerifier} from "../src/IProofSchemeVerifier.sol";
 import {ISafetyPlane} from "../src/ISafetyPlane.sol";
@@ -1368,5 +1369,26 @@ contract ActionGateTest is Test {
         assertTrue(resOk.approved);
         assertEq(resOk.reasonCode, ReasonCodes.APPROVED);
         assertTrue(leanImt.isNullifierConsumed(address(gate), POLICY_ID, nullifierWin));
+    }
+
+    function test_execute_action_short_circuits_on_safety_hold() public {
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+        (bytes memory sig,) = _signAction(SIGNER_PK, PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+
+        safetyPlane.placeProposalHold(PROPOSAL_HASH, ReasonCodes.SAFETY_HOLD);
+        assertEq(
+            uint256(safetyPlane.getProposalHoldState(PROPOSAL_HASH)), uint256(IGuardianHierarchy.ProposalHoldState.HELD)
+        );
+
+        vm.expectCall(address(verifier), abi.encodeWithSelector(ECDSAVerifier.verify.selector), 0);
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+
+        ActionGate.GateResult memory res =
+            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+
+        assertFalse(res.approved, "ActionGate deve bloquear proposta em HOLD");
+        assertEq(res.reasonCode, ReasonCodes.SAFETY_HOLD, "ActionGate deve propagar ReasonCodes.SAFETY_HOLD");
+        assertEq(gate.lastNonce(signerKey), 0, "HOLD nao deve consumir nonce antes da verificacao");
     }
 }
