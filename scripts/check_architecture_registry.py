@@ -1182,7 +1182,7 @@ def _resolve_main_git_ref(
     repo_root: Path,
     default_branch: str | None = None,
 ) -> str | None:
-    """Resolve a referência da branch principal (`default_branch`, `main` ou `refs/remotes/origin/HEAD`)."""
+    """Resolve a referência da branch principal (`default_branch`, `main`, `refs/remotes/origin/HEAD` ou `HEAD`)."""
     candidates: list[str] = []
     if isinstance(default_branch, str) and default_branch.strip():
         branch = default_branch.strip()
@@ -1199,6 +1199,7 @@ def _resolve_main_git_ref(
             "refs/heads/main",
             "refs/remotes/origin/main",
             "refs/remotes/origin/HEAD",
+            "HEAD",
         )
     )
     seen: set[str] = set()
