@@ -9,6 +9,7 @@ use crate::c2pa::cose::{
     encode_cose_sign1, parse_cose_sign1_asset, parse_pem_trust_anchors, verify_cose_and_x509,
     CborValue,
 };
+use crate::cbor::canonical::encode_json;
 use crate::error::VerifyError;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
@@ -50,11 +51,12 @@ pub struct AssetVerificationOutcome {
     pub status: String,
     pub c2pa_standard_validation: String,
     pub provenance_verification: String,
-    pub claim_canonical_sha256: Option<String>,
     pub manifest_label: Option<String>,
     pub signer_subject: Option<String>,
     pub issuer: Option<String>,
     pub signature_algorithm: Option<String>,
+    pub claim_canonical_sha256: Option<String>,
+    pub claim_cbor_sha256: Option<String>,
     pub trust_chain_valid: bool,
     pub findings: Vec<String>,
 }
@@ -71,11 +73,12 @@ impl AssetVerificationOutcome {
             status: "C2PA_STANDARD_INVALID".into(),
             c2pa_standard_validation: "INVALID".into(),
             provenance_verification: "FAILED".into(),
-            claim_canonical_sha256: None,
             manifest_label,
             signer_subject,
             issuer,
             signature_algorithm,
+            claim_canonical_sha256: None,
+            claim_cbor_sha256: None,
             trust_chain_valid: false,
             findings: vec![finding],
         }
@@ -92,11 +95,12 @@ impl AssetVerificationOutcome {
             status: "TRUST_ROOT_REJECTED".into(),
             c2pa_standard_validation: "UNTRUSTED".into(),
             provenance_verification: "FAILED".into(),
-            claim_canonical_sha256: None,
             manifest_label,
             signer_subject,
             issuer,
             signature_algorithm,
+            claim_canonical_sha256: None,
+            claim_cbor_sha256: None,
             trust_chain_valid: false,
             findings,
         }
@@ -992,6 +996,7 @@ pub fn verify_c2pa_asset_offline(
         ));
     }
 
+    let claim_cbor_sha256 = Some(hex::encode(Sha256::digest(claim_cbor_raw)));
     let claim_canonical_sha256 = match compute_jumbf_claim_canonical_digest(claim_cbor_raw) {
         Ok(digest) => digest,
         Err(err) => {
@@ -1013,17 +1018,18 @@ pub fn verify_c2pa_asset_offline(
         status: "C2PA_STANDARD_VALID".into(),
         c2pa_standard_validation: "VALID".into(),
         provenance_verification: "VERIFIED".into(),
-        claim_canonical_sha256: Some(claim_canonical_sha256),
         manifest_label,
         signer_subject: cose_outcome.signer_subject,
         issuer: cose_outcome.signer_issuer,
         signature_algorithm: sig_alg,
+        claim_canonical_sha256: Some(claim_canonical_sha256),
+        claim_cbor_sha256,
         trust_chain_valid: true,
         findings,
     })
 }
 
-fn cbor_value_to_json(val: &CborValue) -> Result<serde_json::Value, VerifyError> {
+pub(crate) fn cbor_value_to_json(val: &CborValue) -> Result<serde_json::Value, VerifyError> {
     match val {
         CborValue::Unsigned(u) => Ok(serde_json::Value::Number((*u).into())),
         CborValue::Negative(n) => Ok(serde_json::Value::Number((*n).into())),
@@ -1067,12 +1073,13 @@ fn cbor_value_to_json(val: &CborValue) -> Result<serde_json::Value, VerifyError>
 ///
 /// The decoded CBOR claim is projected deterministically into JSON (encoding CBOR byte
 /// strings as lowercase hex), canonically CBOR-encoded via `cbor::canonical::encode_json`,
-/// and hashed with BLAKE3-256 to match `c2pa::signature::verify`'s `claim_canonical_sha256`.
+/// and hashed with SHA-256 to match `c2pa::signature::verify_with_c2pa_asset` and
+/// `c2pa::signature::verify_with_sidecar_verdict`.
 pub fn compute_jumbf_claim_canonical_digest(claim_cbor_raw: &[u8]) -> Result<String, VerifyError> {
     let claim_val = decode_cbor_asset(claim_cbor_raw, false)?;
     let claim_json = cbor_value_to_json(&claim_val)?;
-    let canonical = crate::cbor::canonical::encode_json(&claim_json)?;
-    Ok(hex::encode(crate::hash::blake3_256(&canonical)))
+    let canonical = encode_json(&claim_json)?;
+    Ok(hex::encode(Sha256::digest(&canonical)))
 }
 
 /// Extracts and decodes the active C2PA claim from a media asset into a canonical JSON value.
@@ -1183,6 +1190,30 @@ pub fn build_c2pa_signed_jpeg<F>(
     x5chain_der: &[Vec<u8>],
     sign_fn: F,
 ) -> Result<Vec<u8>, VerifyError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, VerifyError>,
+{
+    build_c2pa_signed_jpeg_with_claim(
+        source_jpeg,
+        manifest_label,
+        title,
+        cose_alg,
+        x5chain_der,
+        sign_fn,
+    )
+    .map(|(jpeg, _)| jpeg)
+}
+
+/// Constrói um JPEG assinado C2PA 2.x para fixtures offline e retorna também a
+/// representação JSON canônica do claim JUMBF embutido.
+pub fn build_c2pa_signed_jpeg_with_claim<F>(
+    source_jpeg: &[u8],
+    manifest_label: &str,
+    title: &str,
+    cose_alg: i64,
+    x5chain_der: &[Vec<u8>],
+    sign_fn: F,
+) -> Result<(Vec<u8>, serde_json::Value), VerifyError>
 where
     F: FnOnce(&[u8]) -> Result<Vec<u8>, VerifyError>,
 {
@@ -1394,5 +1425,7 @@ where
     out.extend_from_slice(&source_jpeg[..insert_offset]);
     out.extend_from_slice(&final_app11);
     out.extend_from_slice(&source_jpeg[insert_offset..]);
-    Ok(out)
+    let claim_val = decode_cbor_asset(&claim_cbor, false)?;
+    let claim_json = cbor_value_to_json(&claim_val)?;
+    Ok((out, claim_json))
 }

@@ -120,7 +120,6 @@ fn build_dsse_receipt(
         }],
     }
 }
-
 pub fn verify_request(
     req: &SidecarRequest,
     cli_trust_anchors_pem: Option<&str>,

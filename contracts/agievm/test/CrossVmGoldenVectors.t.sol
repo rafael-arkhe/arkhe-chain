@@ -274,6 +274,128 @@ contract CrossVmGoldenVectorsTest is Test {
                 0x216ac891e5ddf7bff9448f4c5f3fc0b72129b70fab2de17762daaf58e27106a9
             );
         }
+
+        // gv-006 e gv-007: compromissos de vetores de pesos multi-elemento (válido 3-4-5 e pesos sintéticos divergentes).
+        {
+            int64[] memory before2d = new int64[](2);
+            before2d[0] = 0;
+            before2d[1] = 0;
+            int64[] memory after2d = new int64[](2);
+            after2d[0] = 3_000_000;
+            after2d[1] = 4_000_000;
+            int64[] memory syntheticAfter2d = new int64[](2);
+            syntheticAfter2d[0] = 1_000_000;
+            syntheticAfter2d[1] = 0;
+
+            bytes memory wb2d = l2Verifier.packVector(before2d);
+            bytes memory wa2d = l2Verifier.packVector(after2d);
+            bytes memory waSynth = l2Verifier.packVector(syntheticAfter2d);
+            bytes32 hashBefore2d = keccak256(wb2d);
+            bytes32 hashAfter2d = keccak256(wa2d);
+
+            ModelRegistry reg2d = new ModelRegistry();
+            MetacognitiveGate.GatePolicy memory policy2d = MetacognitiveGate.GatePolicy({
+                maxDeltaNorm: 5_000_000,
+                maxBudgetRatio: 800_000,
+                maxForgettingTolerance: 150_000,
+                maxCumulativeDeltaNorm: 10_000_000,
+                deltaTolerance: 1
+            });
+            string[] memory scopes2d = new string[](1);
+            scopes2d[0] = "lifelong_projector.encoder";
+            bytes[] memory signers2d = new bytes[](1);
+            signers2d[0] = SIGNER_PUBKEY;
+            MetacognitiveGate gate2d = new MetacognitiveGate(
+                verifier, l2Verifier, reg2d, policy2d, scopes2d, signers2d, hashBefore2d, daoDao, agentsDao
+            );
+            reg2d.setGateAdapter(address(gate2d));
+
+            // gv-007: pesos sintéticos [1_000_000, 0] com hash comprometido para [3_000_000, 4_000_000] -> REJECTED_FALSIFIED_METRICS
+            {
+                bytes32 pid7 = keccak256("gv-007");
+                bytes32 mid7 = keccak256("model-gv-007");
+                uint64 exp7 = uint64(block.timestamp + 3600);
+                vm.prank(daoDao);
+                gate2d.approveMandateByDaoDao(pid7, mid7, hashAfter2d, exp7);
+                vm.prank(agentsDao);
+                gate2d.approveMandateByAgentsDao(pid7, mid7, hashAfter2d, exp7);
+
+                MetacognitiveGate.Proposal memory p7 = MetacognitiveGate.Proposal({
+                    proposalId: pid7,
+                    newModelId: mid7,
+                    newModelAddress: address(mockModel),
+                    modelHashBefore: hashBefore2d,
+                    modelHashAfter: hashAfter2d,
+                    deltaNorm: 1_000_000,
+                    recomputedDeltaNorm: 1_000_000,
+                    budgetRatio: 250_000,
+                    forgettingEstimate: 50_000,
+                    targetScope: "lifelong_projector.encoder",
+                    weightsBeforePacked: wb2d,
+                    weightsAfterPacked: waSynth
+                });
+                MetacognitiveGate.GateDecision memory d7 =
+                    gate2d.evaluateAndRegister(p7, _signProposal(p7), SIGNER_PUBKEY);
+                assertFalse(d7.approved);
+                assertEq(d7.status, ReasonCodes.REJECTED_FALSIFIED_METRICS);
+                assertEq(d7.recomputedDeltaNorm, 0);
+                assertEq(
+                    _crossVmDigest(
+                        "gv-007",
+                        "lifelong_projector.encoder",
+                        uint64(d7.recomputedDeltaNorm),
+                        250_000,
+                        50_000,
+                        d7.approved,
+                        "REJECTED_FALSIFIED_METRICS"
+                    ),
+                    0x208e1863f2635e994b98287c955f648fe436cf5468a000ca5b7c66177e87c91f
+                );
+            }
+
+            // gv-006: compromisso válido 3-4-5 -> AUTHORIZED_FOR_INTEGRATION
+            {
+                bytes32 pid6 = keccak256("gv-006");
+                bytes32 mid6 = keccak256("model-gv-006");
+                uint64 exp6 = uint64(block.timestamp + 3600);
+                vm.prank(daoDao);
+                gate2d.approveMandateByDaoDao(pid6, mid6, hashAfter2d, exp6);
+                vm.prank(agentsDao);
+                gate2d.approveMandateByAgentsDao(pid6, mid6, hashAfter2d, exp6);
+
+                MetacognitiveGate.Proposal memory p6 = MetacognitiveGate.Proposal({
+                    proposalId: pid6,
+                    newModelId: mid6,
+                    newModelAddress: address(mockModel),
+                    modelHashBefore: hashBefore2d,
+                    modelHashAfter: hashAfter2d,
+                    deltaNorm: 5_000_000,
+                    recomputedDeltaNorm: 5_000_000,
+                    budgetRatio: 500_000,
+                    forgettingEstimate: 50_000,
+                    targetScope: "lifelong_projector.encoder",
+                    weightsBeforePacked: wb2d,
+                    weightsAfterPacked: wa2d
+                });
+                MetacognitiveGate.GateDecision memory d6 =
+                    gate2d.evaluateAndRegister(p6, _signProposal(p6), SIGNER_PUBKEY);
+                assertTrue(d6.approved);
+                assertEq(d6.status, ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
+                assertEq(d6.recomputedDeltaNorm, 5_000_000);
+                assertEq(
+                    _crossVmDigest(
+                        "gv-006",
+                        "lifelong_projector.encoder",
+                        uint64(d6.recomputedDeltaNorm),
+                        500_000,
+                        50_000,
+                        d6.approved,
+                        "AUTHORIZED_FOR_INTEGRATION"
+                    ),
+                    0xc7ed9171a767ce543eb2941271b8a740b6de7bdadb9006bbcb95e7e3bd09b148
+                );
+            }
+        }
     }
 
     /// @notice Verifica IDs canônicos keccak256 e política de ciclo de vida do ProofSchemeRouter.

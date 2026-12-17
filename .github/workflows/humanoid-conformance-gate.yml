@@ -3,38 +3,6 @@ name: Humanoid Conformance Gate
 on:
   merge_group:
   pull_request:
-    paths:
-      - "docs/humanoid/**"
-      - "audits/humanoid/**"
-      - "scripts/conformance_attestation.py"
-      - "scripts/consolidate_humanoid_conformance.py"
-      - "scripts/fetch_oidc_attestations.py"
-      - "scripts/generate_humanoid_conformance_audits.py"
-      - "scripts/generate_live_humanoid_reports.py"
-      - "scripts/orin_trt_vision_worker.py"
-      - "tests/test_humanoid_conformance_gate.py"
-      - "cognition/arkhe-runtime/arkhe_runtime/gate.py"
-      - "cognition/arkhe-runtime/arkhe_runtime/perception.py"
-      - "cognition/arkhe-cognition-sdk/**"
-      - "cognition/arkhe-metacognition/**"
-      - "python/arkhe-native/**"
-      - "python/arkhe-attestation/**"
-      - "cognition/arkhe-perception/**"
-      - "barrier/arkhe-barrier/**"
-      - "evidence/arkhe-wormgraph/**"
-      - "governance/arkhe-governance/**"
-      - "kernel/arkhe-agi-lean-bridge/**"
-      - "kernel/arkhe-core/**"
-      - "kernel/arkhe-gate/**"
-      - "kernel/arkhe-kernel/**"
-      - "kernel/arkhe-safety-core/**"
-      - "firmware/arkhe-safety-mcu/**"
-      - "integration/arkhe-ethercat-bus/**"
-      - "integration/arkhe-mcu-audit-adapter/**"
-      - "storage/sql/crates/arkhe-sql/**"
-      - "verification/crates/arkhe-spdx-eval/**"
-      - "verification/crates/arkhe-verify-core/**"
-      - ".github/workflows/humanoid-conformance-gate.yml"
   push:
     branches:
       - main
@@ -60,12 +28,60 @@ on:
         default: "audits/humanoid/release_manifest.json"
         type: string
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect affected crates and paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      affected: ${{ steps.detect.outputs.affected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve Cargo dependency graph and extra paths
+        id: detect
+        uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
+        with:
+          manifests: |
+            kernel/arkhe-safety-core/Cargo.toml
+            kernel/arkhe-safety-protocol/Cargo.toml
+            firmware/arkhe-safety-mcu/Cargo.toml
+            kernel/arkhe-kernel/Cargo.toml
+            kernel/arkhe-gate/Cargo.toml
+            integration/arkhe-mcu-audit-adapter/Cargo.toml
+            integration/arkhe-ethercat-bus/Cargo.toml
+            integrations/arkhe-python-runtime/bridge/Cargo.toml
+            orchestration/arkhe-safety-daemon/Cargo.toml
+            cognition/arkhe-perception/Cargo.toml
+            python/arkhe-native/Cargo.toml
+          extra-paths: |
+            docs/humanoid/**
+            audits/humanoid/**
+            scripts/conformance_attestation.py
+            scripts/consolidate_humanoid_conformance.py
+            scripts/fetch_oidc_attestations.py
+            scripts/generate_humanoid_conformance_audits.py
+            scripts/generate_live_humanoid_reports.py
+            scripts/orin_trt_vision_worker.py
+            tests/test_humanoid_conformance_gate.py
+            cognition/arkhe-runtime/arkhe_runtime/gate.py
+            cognition/arkhe-runtime/arkhe_runtime/perception.py
+            python/arkhe-attestation/**
+            .github/workflows/humanoid-conformance-gate.yml
+
   humanoid-conformance-unit:
     name: Fast PR & unit conformance checks (ubuntu-latest)
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -104,7 +120,7 @@ jobs:
       - name: Test Rust AuthorizedActionExecutor release suite (AAE-1..AAE-6, p99 <= 100 us)
         run: |
           cargo test --release -p arkhe-kernel --features sqlite-broker --test authorized_action_executor -- --nocapture
-          cargo test --release -p arkhe-kernel --features sqlite-broker,ethercat-dispatch --test ethercat_dispatch -- --nocapture
+          cargo test --locked --release -p arkhe-kernel --features "sqlite-broker ethercat-dispatch test-utils" --test ethercat_dispatch -- --nocapture
 
       - name: Test Rust SafetyPlane Wave 1 blockers and no_std MCU core (CG-2..CG-7)
         run: cargo test -p arkhe-safety-core -p arkhe-safety-mcu -p arkhe-gate -- --nocapture
@@ -112,7 +128,14 @@ jobs:
       - name: Test Safety MCU HIL conformance suite (CG-1..CG-7, EtherCAT, WormGraph)
         run: |
           cargo test -p arkhe-mcu-audit-adapter -- --nocapture
-          cargo test -p arkhe-ethercat-bus --test safety_mcu_hil_conformance -- --nocapture
+          cargo test -p arkhe-ethercat-bus --features sim-test-only --test safety_mcu_hil_conformance -- --nocapture
+
+      - name: Test safety protocol, daemon, Python bridge, and production builds without simulation
+        run: |
+          cargo check -p arkhe-safety-daemon --no-default-features
+          cargo check -p arkhe-ethercat-bus --no-default-features
+          cargo test -p arkhe-safety-protocol -p arkhe-safety-daemon --features arkhe-safety-daemon/sim-test-only -- --nocapture
+          cargo test -p arkhe-python-bridge -- --nocapture
 
       - name: Test Rust dual-tier perception & TensorRT backend contract (PC-1..PC-6)
         run: cargo test -p arkhe-perception -- --nocapture
@@ -244,7 +267,8 @@ jobs:
 
   jetson-orin-hil-vision:
     name: Jetson Orin HIL PC-5 TensorRT YOLOv8 + GPU stereo bench (OIDC Sigstore)
-    if: github.event_name != 'pull_request'
+    needs: changes
+    if: needs.changes.outputs.affected == 'true' && github.event_name != 'pull_request'
     runs-on: [self-hosted, linux, arm64, jetson-orin, hil]
     timeout-minutes: 20
     permissions:
@@ -300,8 +324,8 @@ jobs:
 
   consolidate-and-gate:
     name: Fail-closed multi-repo OIDC Sigstore consolidation & hardware gate
-    if: always() && github.event_name != 'pull_request'
-    needs: [sign-arkhe-chain-attestations, jetson-orin-hil-vision]
+    if: always() && needs.changes.outputs.affected == 'true' && github.event_name != 'pull_request'
+    needs: [changes, sign-arkhe-chain-attestations, jetson-orin-hil-vision]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

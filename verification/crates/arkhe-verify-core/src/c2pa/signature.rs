@@ -12,7 +12,6 @@ use der::Decode;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-#[cfg(feature = "c2pa-standard")]
 use sha2::{Digest, Sha256};
 #[cfg(feature = "c2pa-standard")]
 use x509_cert::Certificate;
@@ -401,12 +400,39 @@ pub fn verify(
         findings: vec![
             "local-only Arkhe Ed25519 profile: signature verified against a pinned Ed25519 trust root"
                 .into(),
-            "standard C2PA/COSE/X.509 validation was not performed locally; supply a c2pa-rs sidecar verdict for standard validation"
+            "standard C2PA/COSE/X.509 validation was not performed locally; call verify_with_c2pa_asset for in-process standard validation"
                 .into(),
             "trust root authenticity, revocation freshness and signer intent remain host obligations"
                 .into(),
         ],
     })
+}
+
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn envelope_claim_canonical_sha256(
+    base: &SignatureVerification,
+    envelope_json: &str,
+) -> Result<String, VerifyError> {
+    if base.profile == STANDARD_PROFILE {
+        base.claim_canonical_sha256.clone().ok_or_else(|| {
+            VerifyError::InvalidInput("verified standard envelope missing claim digest".into())
+        })
+    } else {
+        let envelope: Envelope = serde_json::from_str(envelope_json)
+            .map_err(|_| VerifyError::InvalidInput("signature envelope is malformed".into()))?;
+        let canonical = canonicalize_claim_v2(&envelope.claim)?;
+        Ok(hex::encode(Sha256::digest(&canonical)))
+    }
 }
 
 /// Ed25519 signature entry inside a DSSE envelope.
@@ -794,16 +820,8 @@ pub fn verify_with_sidecar_verdict(
                 "sidecar verdict missing required non-empty claim_canonical_sha256".into(),
             )
         })?;
-    let local_claim_sha = base
-        .claim_canonical_sha256
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| {
-            VerifyError::InvalidInput(
-                "local verification missing claim_canonical_sha256 for sidecar binding".into(),
-            )
-        })?;
-    if sidecar_claim_sha != local_claim_sha {
+    let local_claim_sha = envelope_claim_canonical_sha256(&base, envelope_json)?;
+    if !ct_eq_bytes(sidecar_claim_sha.as_bytes(), local_claim_sha.as_bytes()) {
         return Err(VerifyError::InvalidInput(
             "sidecar verdict claim_canonical_sha256 does not match verified claim".into(),
         ));
@@ -824,6 +842,67 @@ pub fn verify_with_sidecar_verdict(
         };
     }
     base.findings.extend(sidecar.findings);
+    Ok(base)
+}
+
+/// Verifica um envelope de claim Arkhe e vincula em processo um ativo de mídia
+/// C2PA/JUMBF validado offline contra âncoras X.509 PEM explícitas.
+///
+/// Falha de forma fechada (`fail-closed`) caso o resumo do claim JUMBF verificado
+/// não corresponda ao resumo canônico do claim do envelope. Nunca concede
+/// autoridade de execução (`authority: false`) nem realiza chamadas de rede.
+#[cfg(feature = "c2pa-standard")]
+pub fn verify_with_c2pa_asset(
+    envelope_json: &str,
+    trust_roots_json: &str,
+    asset_bytes: &[u8],
+    mime_type: &str,
+    trust_anchors_pem: &str,
+    evaluation_time_unix: u64,
+) -> Result<SignatureVerification, VerifyError> {
+    let mut base = verify(envelope_json, trust_roots_json)?;
+    if !base.signature_verified {
+        return Ok(base);
+    }
+
+    let envelope_claim_sha256 = envelope_claim_canonical_sha256(&base, envelope_json)?;
+
+    let asset = crate::c2pa::jumbf::verify_c2pa_asset_offline(
+        asset_bytes,
+        mime_type,
+        trust_anchors_pem,
+        evaluation_time_unix,
+    )?;
+
+    base.c2pa_standard_validation = asset.c2pa_standard_validation.clone();
+    base.provenance_verification = asset.provenance_verification.clone();
+    base.authority = false;
+    base.findings.extend(asset.findings);
+
+    if asset.c2pa_standard_validation != "VALID" || !asset.trust_chain_valid {
+        base.signature_verified = false;
+        base.status = if asset.c2pa_standard_validation == "UNTRUSTED" {
+            "TRUST_ROOT_REJECTED".into()
+        } else {
+            "C2PA_STANDARD_INVALID".into()
+        };
+        return Ok(base);
+    }
+
+    let Some(asset_claim_sha256) = asset.claim_canonical_sha256.as_deref() else {
+        return Err(VerifyError::InvalidInput(
+            "verified C2PA asset missing JUMBF claim digest".into(),
+        ));
+    };
+    if !ct_eq_bytes(
+        asset_claim_sha256.as_bytes(),
+        envelope_claim_sha256.as_bytes(),
+    ) {
+        return Err(VerifyError::InvalidInput(
+            "C2PA asset JUMBF claim digest does not match verified envelope claim".into(),
+        ));
+    }
+
     Ok(base)
 }
 
@@ -876,8 +955,9 @@ mod tests {
         })
         .unwrap();
 
-        let base = verify(&env_json, &env_roots).unwrap();
-        let claim_sha = base.claim_canonical_sha256.unwrap();
+        let _base = verify(&env_json, &env_roots).unwrap();
+        let canonical = canonicalize_claim_v2(&claim).unwrap();
+        let claim_sha = hex::encode(Sha256::digest(&canonical));
 
         let sidecar_key = SigningKey::from_bytes(&[0x22u8; 32]);
         let sidecar_roots = serde_json::to_string(&TrustRoots {
