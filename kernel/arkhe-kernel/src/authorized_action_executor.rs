@@ -97,6 +97,8 @@ impl fmt::Display for BlockedCode {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActionProposal {
     pub actuator_id: String,
+    /// Índice da junta alvo no barramento de 33 DOF (`0..MCU_DOF_COUNT`).
+    pub joint_index: u8,
     pub proposal_hash: Digest32,
     pub nonce: Digest32,
     pub context_id: Digest32,
@@ -109,10 +111,11 @@ pub struct ActionProposal {
     pub payload: Vec<u8>,
 }
 
-/// Comando validado e limitado pelo [`EmbeddedSafetyPlane`] pré-token.
+/// Comando validado e limitado pela `SafetyPlane` pré-token.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SafeActuatorCommand {
     pub actuator_id: String,
+    pub joint_index: u8,
     pub proposal_hash: Digest32,
     pub nonce: Digest32,
     pub context_id: Digest32,
@@ -135,6 +138,11 @@ pub trait SafetyPlaneClient: Send + Sync {
 
     /// Retorna os limites físicos imutáveis configurados (`CG-3`).
     fn limits(&self) -> Result<SafetyLimits, (BlockedCode, String)>;
+
+    /// Retorna os limites físicos individuais imutáveis de todas as 33 juntas (`0..32`, `CG-3`).
+    fn joint_limits(&self) -> Result<[SafetyLimits; MCU_DOF_COUNT], (BlockedCode, String)> {
+        self.limits().map(|limits| [limits; MCU_DOF_COUNT])
+    }
 
     /// Retorna o estágio atual do watchdog hierárquico (`CG-4`).
     fn watchdog_stage(&self) -> Result<WatchdogStage, (BlockedCode, String)>;
@@ -255,6 +263,7 @@ pub enum McuTransportError {
 pub trait McuTransport: Send + Sync {
     fn health_check(&self) -> Result<(), McuTransportError>;
     fn limits(&self) -> Result<SafetyLimits, McuTransportError>;
+    fn joint_limits(&self) -> Result<[SafetyLimits; MCU_DOF_COUNT], McuTransportError>;
     fn watchdog_stage(&self) -> Result<WatchdogStage, McuTransportError>;
     fn authority_violations(&self) -> Result<u64, McuTransportError>;
     fn clamp_activations(&self) -> Result<u64, McuTransportError>;
@@ -418,6 +427,14 @@ impl McuTransport for LoopbackMcuTransport {
         self.state
             .lock()
             .map(|guard| guard.mcu.joint_limits()[0])
+            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))
+    }
+
+    fn joint_limits(&self) -> Result<[SafetyLimits; MCU_DOF_COUNT], McuTransportError> {
+        self.check_link()?;
+        self.state
+            .lock()
+            .map(|guard| *guard.mcu.joint_limits())
             .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))
     }
 
@@ -635,6 +652,12 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
         self.transport.limits().map_err(Self::map_transport_err)
     }
 
+    fn joint_limits(&self) -> Result<[SafetyLimits; MCU_DOF_COUNT], (BlockedCode, String)> {
+        self.transport
+            .joint_limits()
+            .map_err(Self::map_transport_err)
+    }
+
     fn watchdog_stage(&self) -> Result<WatchdogStage, (BlockedCode, String)> {
         self.transport
             .watchdog_stage()
@@ -732,6 +755,7 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
             } => {
                 let proposal = ActionProposal {
                     actuator_id: "control_channel".into(),
+                    joint_index: 0,
                     proposal_hash: Digest32([0x11u8; 32]),
                     nonce: Digest32([0x22u8; 32]),
                     context_id: Digest32([0x33u8; 32]),
@@ -827,6 +851,7 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
 
         Ok(SafeActuatorCommand {
             actuator_id: proposal.actuator_id.clone(),
+            joint_index: proposal.joint_index,
             proposal_hash: proposal.proposal_hash,
             nonce: proposal.nonce,
             context_id: proposal.context_id,
@@ -1457,6 +1482,7 @@ impl EmbeddedSafetyPlane {
                     || position_rad != proposal.requested_position_rad;
                 Ok(SafeActuatorCommand {
                     actuator_id: proposal.actuator_id.clone(),
+                    joint_index: proposal.joint_index,
                     proposal_hash: proposal.proposal_hash,
                     nonce: proposal.nonce,
                     context_id: proposal.context_id,
@@ -2937,6 +2963,7 @@ mod contract_tests {
         let client: &dyn SafetyPlaneClient = &DeEnergizedStubSafetyClient;
         let proposal = ActionProposal {
             actuator_id: "left_hip_pitch".into(),
+            joint_index: 0,
             proposal_hash: Digest32([1u8; 32]),
             nonce: Digest32([2u8; 32]),
             context_id: Digest32([3u8; 32]),
@@ -2990,6 +3017,7 @@ mod contract_tests {
         let client = McuSafetyPlaneClient::new_loopback_energized_for_test(limits);
         let proposal = ActionProposal {
             actuator_id: "left_hip_pitch".into(),
+            joint_index: 0,
             proposal_hash: Digest32([0x10; 32]),
             nonce: Digest32([0x20; 32]),
             context_id: Digest32([0x30; 32]),

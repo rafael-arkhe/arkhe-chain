@@ -180,6 +180,7 @@ fn operator() -> AuthenticatedOperator {
 fn make_proposal(nonce: Digest32, torque_nm: f64) -> ActionProposal {
     ActionProposal {
         actuator_id: "left_hip_pitch".into(),
+        joint_index: 0,
         proposal_hash: digest(1),
         nonce,
         context_id: digest(2),
@@ -468,6 +469,7 @@ fn aae_4_safety_plane_clamps_torque_velocity_position_before_token_and_enforces_
 
     let over_limit_proposal = ActionProposal {
         actuator_id: "left_hip_pitch".into(),
+        joint_index: 0,
         proposal_hash: digest(1),
         nonce: digest(41),
         context_id: digest(2),

@@ -67,6 +67,7 @@ fn make_joint_proposal(
 ) -> ActionProposal {
     ActionProposal {
         actuator_id: joint.name().to_owned(),
+        joint_index: joint.index() as u8,
         proposal_hash: digest(joint.index() as u8 + 1),
         nonce,
         context_id: digest(99),
