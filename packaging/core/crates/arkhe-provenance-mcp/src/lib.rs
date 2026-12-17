@@ -14,7 +14,11 @@ pub mod meter_worker;
 pub mod supervisor;
 pub use api_keys::ApiKeyStore;
 pub use billing_api::{HttpStripeClient, StripeApiClient, StripeSummaryCache};
-pub use cloud::{CloudState, MetricsRegistry, OperatorSigningSeed};
+pub use cloud::{
+    apply_revocation_notification_payload, hydrate_revocations_from_db, spawn_revocation_listener,
+    spawn_revocation_pruner, CloudState, MetricsRegistry, OperatorSigningSeed, PgRevocationBackend,
+    DEFAULT_REVOCATION_PRUNE_INTERVAL, TOKEN_REVOCATION_CHANNEL,
+};
 pub use consumer::MeterEventConsumer;
 pub use meter_worker::{
     LoggingAlertNotifier, MeterSyncWorker, QuotaAlertEvaluator, QuotaAlertStore, RetryPolicy,
@@ -123,18 +127,13 @@ pub async fn verify_and_record_envelope(
     };
     let canonical_digest = verify_receipt_envelope(envelope, public_key, &policy)
         .map_err(|err| anyhow::anyhow!("receipt envelope verification failed: {err}"))?;
-    let record_hash = Digest32(canonical_digest);
-    let evidence = EvidenceEnvelope {
-        record_hash,
-        kind: format!("receipt-envelope/v{}/{}", envelope.version, envelope.suite),
-        subject: Digest32(envelope.payload_digest),
-        payload_digest: Digest32(envelope.payload_digest),
-        policy_digest: None,
-        causal_parents: envelope
-            .mmr_proof
-            .map(|proof| vec![Digest32(proof.root)])
-            .unwrap_or_default(),
-    };
+    let evidence = WormGraph::build_canonical_envelope(
+        format!("receipt-envelope/v{}/{}", envelope.version, envelope.suite),
+        Digest32(canonical_digest),
+        Digest32(envelope.payload_digest),
+        envelope.mmr_proof.map(|proof| Digest32(proof.root)),
+        Vec::new(),
+    );
     wormgraph
         .append_verified(evidence)
         .await

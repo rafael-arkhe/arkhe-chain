@@ -1,7 +1,7 @@
 # Multi-arch (linux/amd64, linux/arm64) canonical runtime image.
 # Bundles libllm__agi_AGIKernel.so and libleanshared.so in /usr/local/lib/arkhe
 # without requiring `elan` in the production container.
-FROM docker.io/library/rust:1.96-bookworm AS build
+FROM docker.io/library/rust:1.100.1-bookworm AS build
 WORKDIR /src
 ENV CARGO_BUILD_JOBS=2
 COPY . /src

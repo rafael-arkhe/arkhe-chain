@@ -3,12 +3,25 @@
 
 import hashlib
 import json
+import re
 import sys
+import tomllib
 from pathlib import Path
 
 CLOUD_DIR = Path(__file__).resolve().parent
 REPO_ROOT = CLOUD_DIR.parents[3]
 CLOUD_MIGRATIONS_REL = "packaging/core/deploy/cloud/migrations"
+RUST_BUILDER_FROM_RE = re.compile(
+    r"^\s*FROM\s+(?:--\S+\s+)*(?:docker\.io/library/)?rust:([^\s@]+)",
+    re.IGNORECASE,
+)
+CONTAINER_TOOLCHAIN_FILES = (
+    "packaging/core/deploy/Dockerfile",
+    "packaging/sandbox/Containerfile",
+    "ops/solana-swap-firewall/Dockerfile.gateway",
+    "ops/health-agent/Dockerfile",
+    "ops/runtime/Dockerfile",
+)
 
 REQUIRED_MANIFESTS = [
     "kustomization.yaml",
@@ -28,6 +41,48 @@ RETIRED_MANIFESTS = [
     "billing-hpa-pdb.yaml",
     "billing-networkpolicy.yaml",
 ]
+
+
+def check_container_rust_toolchain_parity(repo_root: Path = REPO_ROOT) -> list[str]:
+    """Fail closed if any container Rust builder FROM tag diverges from rust-toolchain.toml."""
+    errors: list[str] = []
+    toolchain_path = repo_root / "rust-toolchain.toml"
+    if not toolchain_path.is_file():
+        return ["missing rust-toolchain.toml"]
+    try:
+        toolchain_data = tomllib.loads(toolchain_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"invalid rust-toolchain.toml: {exc}"]
+
+    channel = toolchain_data.get("toolchain", {}).get("channel")
+    if not isinstance(channel, str) or not channel.strip():
+        return ["rust-toolchain.toml missing non-empty [toolchain].channel"]
+    channel = channel.strip()
+
+    for rel_path in CONTAINER_TOOLCHAIN_FILES:
+        container_path = repo_root / rel_path
+        if not container_path.is_file():
+            errors.append(f"missing container file for rust toolchain parity: {rel_path}")
+            continue
+        found_rust_from = False
+        for lineno, raw_line in enumerate(
+            container_path.read_text(encoding="utf-8").splitlines(),
+            start=1,
+        ):
+            match = RUST_BUILDER_FROM_RE.match(raw_line)
+            if not match:
+                continue
+            found_rust_from = True
+            tag = match.group(1)
+            version_part = tag.split("-", 1)[0]
+            if version_part != channel:
+                errors.append(
+                    f"container rust toolchain drift in {rel_path}:{lineno}: "
+                    f"found rust:{tag}, expected channel {channel} from rust-toolchain.toml"
+                )
+        if not found_rust_from:
+            errors.append(f"no Rust builder FROM line found in {rel_path}")
+    return errors
 
 
 def check_migration_prefixes(migrations_dir: Path) -> list[str]:
@@ -270,6 +325,8 @@ def main() -> int:
         for key in sorted(set(actual_checksums) & set(expected_cloud)):
             if actual_checksums[key] != expected_cloud[key]:
                 errors.append(f"cloud migration checksum drift: {CLOUD_MIGRATIONS_REL}/{key}")
+
+    errors.extend(check_container_rust_toolchain_parity(REPO_ROOT))
 
     if errors:
         for err in errors:

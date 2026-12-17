@@ -16,6 +16,7 @@ extension-module = ["pyo3/extension-module"]
 [dependencies]
 arkhe-ann-spec.workspace = true
 arkhe-core = { package = "arkhe-p2p-core", path = "../../common/arkhe-p2p-core" }
+arkhe-rsi-verifier.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true

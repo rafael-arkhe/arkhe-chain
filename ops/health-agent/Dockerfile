@@ -1,6 +1,6 @@
 # Imagem distroless multi-estagio para o sidecar arkhe-health-agent.
 # Executa sem privilegios (UID 65532), sistema de arquivos raiz somente leitura e consumo < 32 MiB.
-FROM docker.io/library/rust:1.96-bookworm AS build
+FROM docker.io/library/rust:1.100.1-bookworm AS build
 WORKDIR /src
 ENV CARGO_BUILD_JOBS=2
 COPY orchestration/arkhe-health-agent/Cargo.toml orchestration/arkhe-health-agent/Cargo.lock ./
