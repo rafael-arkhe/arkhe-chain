@@ -84,8 +84,10 @@ exporters:
     metric_expiration: 5m
     resource_to_telemetry_conversion:
       enabled: true
-  debug:
-    verbosity: basic
+  otlp/tempo:
+    endpoint: tempo:4317
+    tls:
+      insecure: true
 
 service:
   telemetry:
@@ -101,7 +103,7 @@ service:
     traces:
       receivers: [otlp]
       processors: [memory_limiter, attributes/drop_high_cardinality, batch]
-      exporters: [debug]
+      exporters: [otlp/tempo]
     metrics:
       receivers: [otlp]
       processors: [memory_limiter, transform/drop_high_cardinality_metrics, batch]

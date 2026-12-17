@@ -114,6 +114,27 @@ services:
       prometheus:
         condition: service_started
 
+  tempo:
+    image: docker.io/grafana/tempo:2.7.2
+    container_name: arkhe-jobplan-tempo
+    command: ["-config.file=/etc/tempo/tempo.yml"]
+    volumes:
+      - ../tempo/tempo.yml:/etc/tempo/tempo.yml:ro
+      - tempo-data:/var/tempo
+    ports:
+      - "127.0.0.1:${ARKHE_JOBPLAN_TEMPO_PORT:-53200}:3200"
+
+  alertmanager:
+    image: docker.io/prom/alertmanager:v0.28.1
+    container_name: arkhe-jobplan-alertmanager
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--storage.path=/alertmanager"
+    volumes:
+      - ../prometheus/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    ports:
+      - "127.0.0.1:${ARKHE_JOBPLAN_ALERTMANAGER_PORT:-59093}:9093"
+
   otel-collector:
     image: docker.io/otel/opentelemetry-collector-contrib:0.135.0
     container_name: arkhe-jobplan-otel
@@ -123,6 +144,9 @@ services:
       - ../prometheus/otel-collector.yaml:/etc/otelcol/config.yaml:ro
     ports:
       - "127.0.0.1:${ARKHE_JOBPLAN_OTLP_PORT:-54318}:4318"
+    depends_on:
+      tempo:
+        condition: service_started
 
   prometheus:
     image: docker.io/prom/prometheus:v3.5.0
@@ -137,6 +161,8 @@ services:
       - "127.0.0.1:${ARKHE_JOBPLAN_PROMETHEUS_PORT:-59095}:9090"
     depends_on:
       otel-collector:
+        condition: service_started
+      alertmanager:
         condition: service_started
       ask:
         condition: service_started
@@ -181,3 +207,4 @@ services:
 volumes:
   kafkadata:
   pgdata:
+  tempo-data:
