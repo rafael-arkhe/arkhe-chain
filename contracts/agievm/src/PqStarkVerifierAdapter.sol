@@ -26,6 +26,9 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
     /// @notice Inverso modular de 2 em F_p: (p + 1) / 2.
     uint256 internal constant INV_2 = 0x0400000000000008800000000000000000000000000000000000000000000001;
 
+    /// @notice Piso mínimo de solidez conjecturada em bits exigido para parâmetros FRI.
+    uint256 public constant MIN_SECURITY_BITS = 96;
+
     struct QueryOpening {
         uint256 traceVal;
         bytes32[] traceBranch;
@@ -214,6 +217,26 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
 
     function decodeStarkProof(bytes calldata proofEnvelope) external pure returns (StarkProof memory) {
         return abi.decode(proofEnvelope, (StarkProof));
+    }
+
+    /// @notice Retorna o comprimento máximo permitido para `finalPoly` (número de coeficientes)
+    ///         dado `numLayers`, refletindo o limite estrito de grau `< 2 * traceLength` do
+    ///         polinômio de composição cúbico `H(x)` sem divisão em chunks.
+    /// @dev Retorna 0 quando `numLayers` é inválido ou quando o limite atingiria `finalDomainSize`.
+    function maxFinalPolyLength(uint256 numLayers) public view returns (uint256) {
+        uint256 domainSize = uint256(traceLength) * uint256(blowupFactor);
+        uint256 domainDepth = _log2(domainSize);
+        if (numLayers < minFriLayers || numLayers >= domainDepth) {
+            return 0;
+        }
+        uint256 maxCompositionDegreeBound = 2 * uint256(traceLength);
+        uint256 degreeDepth = _log2(maxCompositionDegreeBound);
+        uint256 maxLen = numLayers >= degreeDepth ? 1 : (maxCompositionDegreeBound >> numLayers);
+        uint256 finalDomainSize = domainSize >> numLayers;
+        if (maxLen == 0 || maxLen >= finalDomainSize) {
+            return 0;
+        }
+        return maxLen;
     }
 
     function _validateStructure(StarkProof memory proof) internal view returns (bool) {

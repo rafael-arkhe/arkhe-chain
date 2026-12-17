@@ -41,9 +41,9 @@
       "file_sha256": "def885030bd837e30843d1653eee0ecc414fd197deaaf057c39f4f6ed189ca2e"
     },
     "PqStarkVerifierAdapter": {
-      "abi_sha256": "db827f5b84f3158cf2f6532fa332d178157c2f551e079bcfba742d97ea0a58ea",
+      "abi_sha256": "4f2972637545352d3bf6da1ca282369eb81377a2d086ed2c614dc9012aa511d9",
       "file": "PqStarkVerifierAdapter.json",
-      "file_sha256": "7042c8caee2772ebe2dd5c241a6d28721669c149fed68a2b63a4cfb980538552"
+      "file_sha256": "a7f5ff9d4388ebdec885c6822db6a4a118d314035077f73ec30f24341ef7ee0f"
     },
     "ProofSchemeRouter": {
       "abi_sha256": "d3133ee5a48dc1d126e62daf13161d71c0978119fd836834cb1ac7fef3030cb5",
