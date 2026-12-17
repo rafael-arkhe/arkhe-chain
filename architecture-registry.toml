@@ -215,13 +215,6 @@ min_rev = "484a096409bc3b242061fd405c623249b563f61a"
 license = "AGPL-3.0-only"
 description = "Adaptador de proveniência do arkhe-os integrado ao arkhe-wormgraph canônico"
 
-[domain_crates.arkhe-os-governance]
-owner_repo = "rafael-arkhe/arkhe-os"
-canonical_path = "crates/arkhe-os-governance"
-min_rev = "484a096409bc3b242061fd405c623249b563f61a"
-license = "AGPL-3.0-only"
-description = "Quórum local de governança do arkhe-os desambiguado de arkhe-governance"
-
 [domain_crates.arkhe-rfc0002-attestation]
 owner_repo = "rafael-arkhe/quadratic-agi"
 canonical_path = "arkhe/crates/arkhe-rfc0002-attestation"
@@ -387,16 +380,6 @@ legacy_paths = [
     { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-memory", target_removal_version = "0.3.0-wave2" },
 ]
 
-[deprecated_duplicates.arkhe-mmr]
-owner_repo = "rafael-arkhe/arkhe"
-canonical_path = "safe-core-monorepo/crates/arkhe-mmr"
-wave = 2
-target_removal_version = "0.3.0-wave2"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe-os", path = "crates/arkhe-mmr", target_removal_version = "0.3.0-wave2" },
-    { repo = "rafael-arkhe/arkhe-solana", path = "crates/arkhe-mmr", target_removal_version = "0.3.0-wave2" },
-]
-
 [deprecated_duplicates.arkhe-network]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "integration/arkhe-network"
@@ -425,15 +408,6 @@ frozen = true
 target_removal_version = "0.3.0-wave2"
 legacy_paths = [
     { repo = "rafael-arkhe/arkhe", path = "arkhe-monorepo/packages/arkhe-p2p", target_removal_version = "0.3.0-wave2" },
-]
-
-[deprecated_duplicates.arkhe-pea]
-owner_repo = "rafael-arkhe/arkhe"
-canonical_path = "safe-core-monorepo/crates/arkhe-pea"
-wave = 2
-target_removal_version = "0.3.0-wave2"
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe-os", path = "crates/arkhe-pea", target_removal_version = "0.3.0-wave2" },
 ]
 
 [deprecated_duplicates.arkhe-provenance-mcp]
