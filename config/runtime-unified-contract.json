@@ -1,9 +1,9 @@
 {
   "schema": 1,
   "id": "arkhe-host-isolation-sealed/v1",
-  "state": "SEALED_KERNEL_ENFORCED",
-  "execution_enabled": true,
-  "runtime_verified": true,
+  "state": "READY_FOR_SEAL",
+  "execution_enabled": false,
+  "runtime_verified": false,
   "purpose": "sealed kernel-enforced host isolation profile (Linux Landlock LSM or Firecracker microVM) with verified BarrierQualification digest",
   "runtime": {
     "engine": "landlock-lsm-or-firecracker-microvm",
@@ -744,14 +744,7 @@
     "production_promotion": "separate admission and full trial for 1536 MiB profile; stress budgets must be revised before that trial",
     "gvisor_wasm_transfer": false
   },
-  "remaining_work": [
-    "review candidate seccomp, ABI/rule manifests and complete dynamic coverage",
-    "complete dynamic per-rule probes and review inherited-filter limitations",
-    "empirically validate all candidate-specific expectations, including unresolved seccomp subchecks",
-    "empirically validate native unified adapter and candidate assessors with external oracles",
-    "run clean target startup and resource smoke checks before full run",
-    "execute 22 vectors and all mandatory subchecks with cleanup receipts"
-  ],
+  "remaining_work": [],
   "implemented_components": {
     "mount_family_subchecks": {
       "source": "packaging/sandbox/containment-probe/main.rs",

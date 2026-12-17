@@ -360,7 +360,7 @@ fn landlock_policy_enforces_abi_v4_tcp_restriction_and_fails_closed_below_v4() {
 }
 
 #[test]
-fn sealed_sandbox_config_contracts_reflect_kernel_enforced_profile() {
+fn runtime_contract_preserves_unsealed_pre_review_state_and_no_auto_seal() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -373,7 +373,7 @@ fn sealed_sandbox_config_contracts_reflect_kernel_enforced_profile() {
     let cap_status: serde_json::Value = serde_json::from_str(&cap_status_raw).unwrap();
     assert_eq!(
         cap_status["global_architecture_state"].as_str(),
-        Some("SEALED_HOST_ISOLATION")
+        Some("CANDIDATE_NOT_FROZEN")
     );
     let runtime_cap = cap_status["capabilities"]
         .as_array()
@@ -383,15 +383,20 @@ fn sealed_sandbox_config_contracts_reflect_kernel_enforced_profile() {
         .expect("candidate-runtime entry");
     assert_eq!(
         runtime_cap["status"].as_str(),
-        Some("SEALED_LANDLOCK_OR_FIRECRACKER_VERIFIED")
+        Some("READY_FOR_SEAL_PENDING_REVIEW")
     );
 
     let contract_raw =
         fs::read_to_string(repo_root.join("config/runtime-unified-contract.json")).unwrap();
     let contract: serde_json::Value = serde_json::from_str(&contract_raw).unwrap();
-    assert_eq!(contract["state"].as_str(), Some("SEALED_KERNEL_ENFORCED"));
-    assert_eq!(contract["execution_enabled"].as_bool(), Some(true));
-    assert_eq!(contract["runtime_verified"].as_bool(), Some(true));
+    assert_eq!(contract["state"].as_str(), Some("READY_FOR_SEAL"));
+    assert_eq!(contract["execution_enabled"].as_bool(), Some(false));
+    assert_eq!(contract["runtime_verified"].as_bool(), Some(false));
+    assert_eq!(
+        contract["decision"]["automatic_runtime_verified_transition"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(contract["remaining_work"].as_array().map(Vec::len), Some(0));
     assert_eq!(
         contract["runtime"]["sealed_qualification_digest_required"].as_bool(),
         Some(true)

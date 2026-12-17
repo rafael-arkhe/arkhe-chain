@@ -915,3 +915,139 @@ async fn drain_background_tasks_bounds_wedged_peer_with_timeout() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn daemon_boots_verified_firecracker_and_enforces_landlock_net() {
+    use arkhe_barrier::{
+        enforce_firecracker_with_kvm_path, enforce_host_isolation,
+        validate_landlock_abi_for_policy, FirecrackerPolicy, HostIsolationPolicy, LandlockPolicy,
+        DEFAULT_KVM_DEVICE_PATH, LANDLOCK_ACCESS_NET_TCP_ALL,
+    };
+
+    let dir = temp_dir("daemon-fc-landlock-net");
+    let uid = current_effective_uid().unwrap();
+    let qual_signer = SigningKey::from_bytes(&[0x33u8; 32]);
+    let now = 1_700_000_000;
+
+    let args_log = dir.join("jailer-args.log");
+    let jailer_bin = dir.join("jailer");
+    let vmm_bin = dir.join("firecracker");
+    fs::write(
+        &jailer_bin,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nexit 0\n",
+            args_log.display()
+        ),
+    )
+    .unwrap();
+    fs::write(&vmm_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&jailer_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&vmm_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let kernel_img = dir.join("vmlinux.bin");
+    let rootfs_img = dir.join("rootfs.ext4");
+    fs::write(&kernel_img, b"arkhe-broker-daemon-vmlinux-v1").unwrap();
+    fs::write(&rootfs_img, b"arkhe-broker-daemon-rootfs-v1").unwrap();
+    let kernel_sha = "sha256:7bdbdf809dd7c1b0cc6f65f5a5dda755017dcb236809ff9faa9dc65a0da1909f";
+    let rootfs_sha = "sha256:e8f591cd83c965250c2867f94266fc2b8c9e45797943f8a17ab4cc5393402d62";
+
+    let mock_kvm = dir.join("mock-kvm");
+    fs::write(&mock_kvm, b"kvm-ready").unwrap();
+
+    let fc_policy = FirecrackerPolicy {
+        jailer_binary: jailer_bin,
+        firecracker_binary: vmm_bin,
+        kernel_image_path: kernel_img.clone(),
+        kernel_image_sha256: kernel_sha.to_owned(),
+        rootfs_path: rootfs_img,
+        rootfs_sha256: rootfs_sha.to_owned(),
+        uid: 10001,
+        gid: 10001,
+        vcpu_count: 1,
+        mem_size_mib: 128,
+        seccomp_strict: true,
+    };
+
+    let mut cfg = build_qualified_config(&dir, StateKind::Journal, &qual_signer, uid, now);
+    let qual_digest = cfg.qualification.as_ref().unwrap().digest();
+    cfg.sealed_qualification_digest_hex = Some(hex::encode(qual_digest));
+    cfg.host_isolation = Some(HostIsolationPolicy::FirecrackerMicroVm(fc_policy.clone()));
+
+    // Verify daemon config startup preconditions (UID, sealed qualification).
+    cfg.verify_process_isolation().unwrap();
+    cfg.verify_sealed_qualification().unwrap();
+
+    let host_policy = cfg.host_isolation.as_ref().unwrap();
+    let policy_digest = host_policy.digest();
+
+    // 1. Kernel digest verification must fail closed when kernel image is tampered.
+    fs::write(&kernel_img, b"tampered-kernel-bytes").unwrap();
+    let tamper_err =
+        enforce_firecracker_with_kvm_path(&fc_policy, &mock_kvm, vec![], policy_digest)
+            .unwrap_err();
+    assert!(
+        tamper_err.contains("FAIL_CLOSED") && tamper_err.contains("SHA-256 digest mismatch"),
+        "tampered kernel must fail closed, got: {tamper_err}"
+    );
+    fs::write(&kernel_img, b"arkhe-broker-daemon-vmlinux-v1").unwrap();
+
+    // 2. /dev/kvm probing must fail closed when KVM device is absent.
+    let missing_kvm = dir.join("missing-kvm");
+    let kvm_err =
+        enforce_firecracker_with_kvm_path(&fc_policy, &missing_kvm, vec![], policy_digest)
+            .unwrap_err();
+    assert!(
+        kvm_err.contains("FAIL_CLOSED") && kvm_err.contains("KVM device"),
+        "missing KVM device must fail closed, got: {kvm_err}"
+    );
+    if !std::path::Path::new(DEFAULT_KVM_DEVICE_PATH).exists() {
+        let host_err = enforce_host_isolation(host_policy).unwrap_err();
+        assert!(
+            host_err.contains("FAIL_CLOSED") && host_err.contains("/dev/kvm"),
+            "enforce_host_isolation must fail closed without /dev/kvm, got: {host_err}"
+        );
+    }
+
+    // 3. Valid Firecracker policy with verified digests + KVM launches jailer with strict flags.
+    let fc_att =
+        enforce_firecracker_with_kvm_path(&fc_policy, &mock_kvm, vec![], policy_digest).unwrap();
+    assert!(fc_att.enforced);
+    assert!(fc_att.kvm_verified);
+    assert!(fc_att.jailer_pid.is_some());
+    assert_eq!(fc_att.verified_kernel_sha256.as_deref(), Some(kernel_sha));
+    assert_eq!(fc_att.verified_rootfs_sha256.as_deref(), Some(rootfs_sha));
+    let recorded_args = fs::read_to_string(&args_log).unwrap();
+    assert!(recorded_args.contains("--seccomp-level\n2"));
+    assert!(recorded_args.contains("memory.max=134217728"));
+    assert!(recorded_args.contains("pids.max=16"));
+
+    // 4. Landlock ABI v4 TCP enforcement must fail closed below ABI 4 and bind handled_access_net at ABI >= 4.
+    let ll_policy = LandlockPolicy {
+        min_abi_version: 1,
+        allowed_read_paths: vec![PathBuf::from("/etc")],
+        allowed_rw_paths: vec![dir.clone()],
+        restrict_network: true,
+    };
+    cfg.host_isolation = Some(HostIsolationPolicy::LandlockLsm(ll_policy.clone()));
+    let ll_err = validate_landlock_abi_for_policy(&ll_policy, 3).unwrap_err();
+    assert!(
+        ll_err.contains("FAIL_CLOSED") && ll_err.contains("ABI 4"),
+        "Landlock ABI 3 must fail closed when restrict_network=true, got: {ll_err}"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let (attr, size) =
+            arkhe_barrier::host_isolation::build_landlock_ruleset_attr(&ll_policy, 4).unwrap();
+        assert_eq!(attr.handled_access_net, LANDLOCK_ACCESS_NET_TCP_ALL);
+        assert_eq!(
+            size,
+            std::mem::size_of::<arkhe_barrier::host_isolation::LandlockRulesetAttr>()
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
