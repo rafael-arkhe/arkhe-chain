@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 library = []
 
 [dependencies]
+arkhe-gate-fp-core = { path = "../arkhe-gate-fp-core" }
 cosmwasm-schema = "2.2"
 cosmwasm-std = "2.2"
 cw-storage-plus = "2.0"

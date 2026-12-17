@@ -80,10 +80,27 @@ impl PgCustodyStore {
             .map_err(|e| CustodyError::Storage(format!("postgres ping failed: {e}")))
     }
 
-    /// Read-only startup readiness probe verifying that `public.custody_records`
+    /// Read-only startup readiness probe verifying that the current database
+    /// role is neither `SUPERUSER` nor `BYPASSRLS`, `public.custody_records`
     /// exists, enforces `ENABLE` + `FORCE ROW LEVEL SECURITY`, and grants
     /// `SELECT, INSERT, UPDATE` to the current database role (zero runtime DDL).
     pub async fn verify_ready(&self) -> Result<(), CustodyError> {
+        let (rolname, rolsuper, rolbypassrls): (String, bool, bool) = sqlx::query_as(
+            "SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| {
+            CustodyError::Storage(format!(
+                "falha ao inspecionar privilégios da role PostgreSQL de custódia: {e}"
+            ))
+        })?;
+        if rolsuper || rolbypassrls {
+            return Err(CustodyError::Storage(format!(
+                "FAIL_CLOSED: conexão PostgreSQL do arkhe-custody não pode usar role com SUPERUSER ou BYPASSRLS (role atual: {rolname})"
+            )));
+        }
+
         let row: Option<(bool, bool)> = sqlx::query_as(
             r#"
             SELECT

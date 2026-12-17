@@ -474,3 +474,112 @@ test('quota alerts reject invalid percentages, cross-tenant payloads, and fire i
   const alerts = billingAlerts();
   assert.equal(alerts.thresholds[0].thresholdPercent, 1);
 });
+
+test('Faturamento /faturamento: catálogo self-serve de planos, Stripe Checkout e proteção do portal', async () => {
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const billingPage = readFileSync(join(root, 'app/faturamento/page.tsx'), 'utf8');
+
+  // Contrato da página /faturamento: consultas owner-gated, catálogo BRL/USD, checkout e proteção 404 do portal.
+  assert.ok(billingPage.includes("api<BillingState>('billing')"), '/faturamento deve consultar GET /api/billing');
+  assert.ok(
+    billingPage.includes("api<BillingPlansResponse>('billing/plans')"),
+    '/faturamento deve consultar GET /api/billing/plans',
+  );
+  assert.ok(
+    billingPage.includes("api<BillingCheckoutResponse>('billing/checkout'"),
+    '/faturamento deve acionar POST /api/billing/checkout',
+  );
+  assert.ok(
+    billingPage.includes("api<BillingPortalResponse>('billing/portal'"),
+    '/faturamento deve acionar POST /api/billing/portal',
+  );
+  assert.ok(billingPage.includes('err instanceof ApiError && err.status === 404'), '/faturamento deve tratar HTTP 404 ao abrir portal Stripe');
+  assert.ok(billingPage.includes("statusParam === 'success'"), '/faturamento deve tratar retorno ?billing=success');
+  assert.ok(billingPage.includes("statusParam === 'canceled'"), '/faturamento deve tratar retorno ?billing=canceled');
+  assert.ok(billingPage.includes("mode === 'offline-bypass'"), '/faturamento deve tratar modo offline-bypass com aviso informativo');
+  assert.ok(billingPage.includes('Escolher plano'), '/faturamento deve oferecer ação Escolher plano quando sem assinatura');
+  assert.ok(billingPage.includes('Ativar assinatura para ancoragem'), '/faturamento deve exibir título do catálogo para contas sem assinatura');
+
+  // Integração HTTP BFF: dono sem conta recebe estado unconfigured, lê catálogo, cria checkout e recebe 404 no portal.
+  const { handle } = await import('../lib/http.mjs');
+  const base = 'http://127.0.0.1:3003';
+  const creds = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
+  const ownerCred = creds.find(row => row.email.startsWith('owner@'));
+  const login = await handle(
+    new Request(`${base}/api/login`, {
+      method: 'POST',
+      headers: { Origin: base, 'Content-Type': 'application/json' },
+      body: JSON.stringify(ownerCred),
+    }),
+    ['login'],
+  );
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    const parsedUrl = new URL(url);
+    const parsedBody = options?.body ? JSON.parse(options.body) : null;
+    if (parsedUrl.pathname === '/v1/billing/account') {
+      return Response.json({ error: 'billing account not found for tenant' }, { status: 404 });
+    }
+    if (parsedUrl.pathname === '/v1/billing/plans') {
+      return Response.json({
+        schema: 'arkhe-billing-plans/v1',
+        plans: [
+          { tier: 'starter', name: 'Verifiable API', description: 'Starter', billing_mode: 'metered', currencies: ['USD', 'BRL'] },
+          { tier: 'pro', name: 'Attested Node', description: 'Pro', billing_mode: 'subscription', currencies: ['USD', 'BRL'] },
+          { tier: 'enterprise', name: 'Sovereign Attestation', description: 'Enterprise', billing_mode: 'subscription', currencies: ['USD', 'BRL'] },
+        ],
+      });
+    }
+    if (parsedUrl.pathname === '/v1/billing/checkout-sessions') {
+      return Response.json({
+        session_id: 'cs_test_selfserve',
+        url: 'https://checkout.stripe.com/c/pay/cs_test_selfserve',
+        plan_tier: parsedBody.plan_tier,
+        tenant_id: 'test-tenant',
+      });
+    }
+    if (parsedUrl.pathname === '/v1/billing/portal-sessions') {
+      return Response.json({ error: 'billing account not found' }, { status: 404 });
+    }
+    return Response.json({ error: 'not found' }, { status: 404 });
+  };
+
+  try {
+    const stateRes = await handle(new Request(`${base}/api/billing`, { headers: { Cookie: cookie } }), ['billing']);
+    assert.equal(stateRes.status, 200);
+    const stateBody = await stateRes.json();
+    assert.equal(stateBody.customerId, null);
+    assert.equal(stateBody.anchoringAllowed, false);
+
+    const plansRes = await handle(new Request(`${base}/api/billing/plans`, { headers: { Cookie: cookie } }), ['billing', 'plans']);
+    assert.equal(plansRes.status, 200);
+    const plansBody = await plansRes.json();
+    assert.equal(plansBody.plans.length, 3);
+
+    const checkoutRes = await handle(
+      new Request(`${base}/api/billing/checkout`, {
+        method: 'POST',
+        headers: { Cookie: cookie, Origin: base, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ plan: 'pro', currency: 'BRL' }),
+      }),
+      ['billing', 'checkout'],
+    );
+    assert.equal(checkoutRes.status, 200);
+    const checkoutBody = await checkoutRes.json();
+    assert.equal(checkoutBody.url, 'https://checkout.stripe.com/c/pay/cs_test_selfserve');
+
+    const portalRes = await handle(
+      new Request(`${base}/api/billing/portal`, {
+        method: 'POST',
+        headers: { Cookie: cookie, Origin: base, 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      }),
+      ['billing', 'portal'],
+    );
+    assert.equal(portalRes.status, 404);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

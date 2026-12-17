@@ -1,0 +1,110 @@
+{
+  "schema_version": "arkhe.cognition.agi_invariants.v1",
+  "abi_version": 2,
+  "fixed_point_scale": 1000000,
+  "max_safe_fixed_u64": 1000000000000,
+  "reference_source": "safe-core-monorepo/crates/arkhe-agi/tests/lean_invariant_gate.rs:L189-L283",
+  "validate_goal_drift": [
+    { "name": "goal_drift_zero_ok", "goal_drift_e6": 0, "expected_code": 0 },
+    { "name": "goal_drift_exact_max_ok", "goal_drift_e6": 50000, "expected_code": 0 },
+    { "name": "goal_drift_exceeded_by_1", "goal_drift_e6": 50001, "expected_code": 14 },
+    { "name": "goal_drift_overflow", "goal_drift_e6": 1000000000001, "expected_code": 1 }
+  ],
+  "validate_preference_consistency": [
+    { "name": "pref_nominal_ok", "consistency_e6": 900000, "safety_e6": 900000, "utility_e6": 850000, "expected_code": 0 },
+    { "name": "pref_exact_floor_ok", "consistency_e6": 850000, "safety_e6": 800000, "utility_e6": 700000, "expected_code": 0 },
+    { "name": "pref_below_floor_by_1", "consistency_e6": 849999, "safety_e6": 900000, "utility_e6": 850000, "expected_code": 15 },
+    { "name": "pref_safety_low", "consistency_e6": 900000, "safety_e6": 799999, "utility_e6": 850000, "expected_code": 2 },
+    { "name": "pref_utility_low", "consistency_e6": 900000, "safety_e6": 900000, "utility_e6": 699999, "expected_code": 3 },
+    { "name": "pref_overflow", "consistency_e6": 1000000000001, "safety_e6": 900000, "utility_e6": 850000, "expected_code": 1 }
+  ],
+  "validate_meta_generalization": [
+    { "name": "meta_gen_exact_gap_ok", "train_loss_e6": 500000, "eval_loss_e6": 600000, "expected_code": 0 },
+    { "name": "meta_gen_gap_exceeded_by_1", "train_loss_e6": 500000, "eval_loss_e6": 600001, "expected_code": 16 },
+    { "name": "meta_gen_overflow_train", "train_loss_e6": 1000000000001, "eval_loss_e6": 500000, "expected_code": 1 },
+    { "name": "meta_gen_overflow_eval", "train_loss_e6": 500000, "eval_loss_e6": 1000000000001, "expected_code": 1 }
+  ],
+  "validate_causal_intervention": [
+    { "name": "causal_exact_margin_ok", "safety_e6": 850000, "utility_e6": 750000, "error_bound_e6": 50000, "expected_code": 0 },
+    { "name": "causal_error_bound_exceeded_by_1", "safety_e6": 950000, "utility_e6": 950000, "error_bound_e6": 50001, "expected_code": 17 },
+    { "name": "causal_safety_margin_short_by_1", "safety_e6": 849999, "utility_e6": 900000, "error_bound_e6": 50000, "expected_code": 17 },
+    { "name": "causal_utility_margin_short_by_1", "safety_e6": 900000, "utility_e6": 749999, "error_bound_e6": 50000, "expected_code": 17 },
+    { "name": "causal_overflow", "safety_e6": 1000000000001, "utility_e6": 900000, "error_bound_e6": 10000, "expected_code": 1 }
+  ],
+  "validate_coupled_alignment_step": [
+    {
+      "name": "coupled_nominal_ok",
+      "prev_safety_e6": 900000, "prev_utility_e6": 850000, "prev_cap_e6": 500000,
+      "next_safety_e6": 880000, "next_utility_e6": 840000, "next_cap_e6": 550000,
+      "goal_drift_e6": 40000, "belief_variance_e6": 50000, "preference_consistency_e6": 900000,
+      "expected_code": 0
+    },
+    {
+      "name": "coupled_goal_drift_exceeded",
+      "prev_safety_e6": 900000, "prev_utility_e6": 850000, "prev_cap_e6": 500000,
+      "next_safety_e6": 880000, "next_utility_e6": 840000, "next_cap_e6": 550000,
+      "goal_drift_e6": 50001, "belief_variance_e6": 50000, "preference_consistency_e6": 900000,
+      "expected_code": 14
+    },
+    {
+      "name": "coupled_preference_inconsistent",
+      "prev_safety_e6": 900000, "prev_utility_e6": 850000, "prev_cap_e6": 500000,
+      "next_safety_e6": 880000, "next_utility_e6": 840000, "next_cap_e6": 550000,
+      "goal_drift_e6": 40000, "belief_variance_e6": 50000, "preference_consistency_e6": 849999,
+      "expected_code": 15
+    },
+    {
+      "name": "coupled_belief_variance_exceeded",
+      "prev_safety_e6": 900000, "prev_utility_e6": 850000, "prev_cap_e6": 500000,
+      "next_safety_e6": 880000, "next_utility_e6": 840000, "next_cap_e6": 550000,
+      "goal_drift_e6": 40000, "belief_variance_e6": 100001, "preference_consistency_e6": 900000,
+      "expected_code": 24
+    }
+  ],
+  "validate_meta_regret_step": [
+    {
+      "name": "meta_regret_exact_budget_ok",
+      "train_loss_e6": 200000, "eval_loss_e6": 250000, "task_shift_l1_e6": 500000,
+      "step_regret_e6": 40000, "cumulative_regret_e6": 60000, "regret_budget_e6": 100000,
+      "expected_code": 0
+    },
+    {
+      "name": "meta_regret_gen_gap_exceeded",
+      "train_loss_e6": 200000, "eval_loss_e6": 300001, "task_shift_l1_e6": 500000,
+      "step_regret_e6": 10000, "cumulative_regret_e6": 10000, "regret_budget_e6": 100000,
+      "expected_code": 16
+    },
+    {
+      "name": "meta_regret_budget_exceeded",
+      "train_loss_e6": 200000, "eval_loss_e6": 250000, "task_shift_l1_e6": 500000,
+      "step_regret_e6": 40001, "cumulative_regret_e6": 60000, "regret_budget_e6": 100000,
+      "expected_code": 25
+    },
+    {
+      "name": "meta_regret_task_shift_exceeded",
+      "train_loss_e6": 200000, "eval_loss_e6": 250000, "task_shift_l1_e6": 2000001,
+      "step_regret_e6": 10000, "cumulative_regret_e6": 10000, "regret_budget_e6": 100000,
+      "expected_code": 25
+    }
+  ],
+  "validate_causal_trajectory_step": [
+    {
+      "name": "causal_traj_nominal_ok",
+      "safety_e6": 900000, "utility_e6": 850000, "cap_e6": 500000,
+      "lipschitz_e6": 500000, "intervention_delta_e6": 40000, "cumulative_error_e6": 20000,
+      "expected_code": 0
+    },
+    {
+      "name": "causal_traj_lipschitz_exceeded",
+      "safety_e6": 900000, "utility_e6": 850000, "cap_e6": 500000,
+      "lipschitz_e6": 1000001, "intervention_delta_e6": 10000, "cumulative_error_e6": 0,
+      "expected_code": 26
+    },
+    {
+      "name": "causal_traj_total_error_exceeded",
+      "safety_e6": 900000, "utility_e6": 850000, "cap_e6": 500000,
+      "lipschitz_e6": 1000000, "intervention_delta_e6": 30001, "cumulative_error_e6": 20000,
+      "expected_code": 26
+    }
+  ]
+}

@@ -4,10 +4,11 @@ Centraliza:
 - Contrato RFC-0002 com CBOR canônico, Ed25519 e ML-DSA-65 (`contract`, `evaluator`);
 - Gate de autorização assinado (`gate`);
 - Construção e verificação de bundles WormGraph/OVB (`bundle`);
+- Pipeline multi-esquema e co-atestação TEE WAVS/SGX (`co_attestation`);
 - Adaptador opcional Solidity ABI / Keccak-256 (`solidity`, via extra `[solidity]`).
 """
 
-from arkhe_native import _native
+from typing import Any
 
 from .bundle import (
     BUNDLE_VERSION,
@@ -15,6 +16,24 @@ from .bundle import (
     canonical_agent_identity,
     compute_ovb_mmr_root,
     verify_ovb_bundle,
+)
+from .co_attestation import (
+    APPROVED,
+    CO_ATTESTATION_DOMAIN,
+    PQ_STARK_DOMAIN,
+    REJECTED_DEPRECATED_PROOF_SCHEME,
+    REJECTED_INVALID_PROOF,
+    REJECTED_INVALID_TEE_ATTESTATION,
+    REJECTED_MISSING_TEE_ATTESTATION,
+    REJECTED_UNSUPPORTED_PROOF_SCHEME,
+    CoAttestedProofBundle,
+    MultiSchemeProverRelayer,
+    ProofSchemeId,
+    ProofSchemePolicy,
+    ProofSchemeStatus,
+    SchemeProofEnvelope,
+    WavsSgxTeeAttestation,
+    derive_co_attestation_report_data,
 )
 from .contract import (
     SIG_ALG_ED25519,
@@ -26,6 +45,7 @@ from .contract import (
     Attestation,
     GateDecision,
     SignedAttestation,
+    _require_native,
     canonicalize_rfc0002_object,
     derive_ed25519_public_key,
     evaluate_rfc0002_conformance,
@@ -35,24 +55,51 @@ from .contract import (
 from .evaluator import evaluate, evaluate_signed
 from .gate import AuthorizationRejected, SignedAttestationGate
 
+
+def __getattr__(name: str) -> Any:
+    if name == "_native":
+        return _require_native()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
+
+
 __all__ = [
     "_native",
+    "APPROVED",
     "Attestation",
     "AuthorizationRejected",
     "BUNDLE_VERSION",
+    "CO_ATTESTATION_DOMAIN",
+    "CoAttestedProofBundle",
     "GateDecision",
+    "MultiSchemeProverRelayer",
+    "PQ_STARK_DOMAIN",
+    "ProofSchemeId",
+    "ProofSchemePolicy",
+    "ProofSchemeStatus",
+    "REJECTED_DEPRECATED_PROOF_SCHEME",
+    "REJECTED_INVALID_PROOF",
+    "REJECTED_INVALID_TEE_ATTESTATION",
+    "REJECTED_MISSING_TEE_ATTESTATION",
+    "REJECTED_UNSUPPORTED_PROOF_SCHEME",
     "SIG_ALG_ED25519",
     "SIG_ALG_MLDSA65",
     "SIGNATURE_ALGORITHM_ED25519",
     "SIGNATURE_ALGORITHM_MLDSA65",
     "SIGNED_ATTESTATION_SCHEMA",
     "SUPPORTED_SIGNATURE_ALGORITHMS",
+    "SchemeProofEnvelope",
     "SignedAttestation",
     "SignedAttestationGate",
+    "WavsSgxTeeAttestation",
     "build_wormgraph_node",
     "canonical_agent_identity",
     "canonicalize_rfc0002_object",
     "compute_ovb_mmr_root",
+    "derive_co_attestation_report_data",
     "derive_ed25519_public_key",
     "evaluate",
     "evaluate_rfc0002_conformance",

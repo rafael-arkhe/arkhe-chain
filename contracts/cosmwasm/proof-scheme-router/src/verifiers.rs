@@ -5,8 +5,7 @@ use ark_ff::{BigInteger, PrimeField};
 use ark_groth16::{prepare_verifying_key, Groth16, Proof, VerifyingKey};
 use ark_serialize::CanonicalDeserialize;
 use arkhe_cw_secp256k1::{validate_compact_low_s_signature, CompactSignatureError};
-use cosmwasm_schema::cw_serde;
-use cosmwasm_std::{Addr, Api, Binary, QuerierWrapper};
+use cosmwasm_std::Api;
 use sha2::{Digest, Sha256};
 use winter_crypto::{hashers::Blake3_256, DefaultRandomCoin, MerkleTree};
 use winter_math::fields::f128::BaseElement;
@@ -21,62 +20,6 @@ use crate::state::{Config, ProofSchemePolicy, VerifierBackend};
 pub use arkhe_cw_secp256k1::{is_low_s, SECP256K1_HALF_N, SECP256K1_N};
 pub use arkhe_tee::co_attestation::CO_ATTESTATION_DOMAIN;
 pub const PQ_STARK_DOMAIN: &[u8] = b"ARKHE-PQ-STARK-HASH-V1";
-
-/// Mensagem padrão de consulta (`WasmQuery::Smart`) enviada a contratos verificadores plugáveis.
-#[cw_serde]
-pub enum VerifierQueryMsg {
-    VerifyProofEnvelope {
-        proof_scheme_id: String,
-        proof_envelope: Binary,
-        public_inputs_hex: Vec<String>,
-    },
-}
-
-/// Resposta padrão retornada por contratos verificadores plugáveis.
-#[cw_serde]
-pub struct VerifyProofEnvelopeResponse {
-    pub valid: bool,
-    pub reason_code: String,
-}
-
-/// Delega a verificação criptográfica de um envelope de prova para o contrato verificador
-/// registrado via `deps.querier.query_wasm_smart`, falhando fechado em qualquer erro ou `valid == false`.
-pub fn verify_proof_via_contract(
-    querier: &QuerierWrapper,
-    verifier_addr: &Addr,
-    proof_scheme_id: &str,
-    proof_envelope: &Binary,
-    public_inputs_hex: &[String],
-) -> Result<(), ContractError> {
-    if proof_envelope.is_empty() {
-        return Err(ContractError::InvalidProof {
-            reason: "envelope de prova vazio".into(),
-        });
-    }
-
-    let query_msg = VerifierQueryMsg::VerifyProofEnvelope {
-        proof_scheme_id: proof_scheme_id.to_string(),
-        proof_envelope: proof_envelope.clone(),
-        public_inputs_hex: public_inputs_hex.to_vec(),
-    };
-
-    let resp: VerifyProofEnvelopeResponse = querier
-        .query_wasm_smart(verifier_addr.as_str(), &query_msg)
-        .map_err(|err| ContractError::InvalidProof {
-            reason: format!("falha ao consultar contrato verificador: {err}"),
-        })?;
-
-    if !resp.valid {
-        let reason = if resp.reason_code.trim().is_empty() {
-            "REJECTED_INVALID_PROOF".to_string()
-        } else {
-            resp.reason_code
-        };
-        return Err(ContractError::InvalidProof { reason });
-    }
-
-    Ok(())
-}
 
 /// Valida os limites da assinatura compacta `r || s` antes de `secp256k1_verify`.
 fn validate_compact_signature_low_s(sig: &[u8], signer: &str) -> Result<(), ContractError> {
@@ -642,6 +585,7 @@ pub fn verify_tee_co_attestation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cosmwasm_std::{Addr, Binary};
 
     #[test]
     fn co_attestation_v2_matches_evm_and_arkhe_tee_golden_vector() {
@@ -661,38 +605,68 @@ mod tests {
     }
 
     #[test]
-    fn verifier_query_seam_wire_format_and_fail_closed_behavior() {
-        let payload = VerifierQueryMsg::VerifyProofEnvelope {
-            proof_scheme_id: "PROOF_SCHEME_BN254_GROTH16".to_string(),
-            proof_envelope: Binary::from(b"{\"a\":{\"x\":\"0x01\",\"y\":\"0x02\"}}".as_slice()),
-            public_inputs_hex: vec!["0x01".to_string(), "0x02".to_string()],
+    fn canonical_backend_dispatch_seam_fails_closed_on_missing_vk_and_malformed_envelopes() {
+        use crate::state::{
+            ProofSchemeStatus, SCHEME_BLS12_381_GROTH16, SCHEME_BN254_GROTH16, SCHEME_PQ_STARK_HASH,
         };
-        let encoded = cosmwasm_std::to_json_binary(&payload).expect("serialização JSON da junta");
-        let decoded: VerifierQueryMsg =
-            cosmwasm_std::from_json(&encoded).expect("desserialização JSON da junta");
-        assert_eq!(decoded, payload);
+        use cosmwasm_std::Binary;
 
-        let deps = cosmwasm_std::testing::mock_dependencies();
-        let verifier = Addr::unchecked("verifier-contract");
-        let empty_err = verify_proof_via_contract(
-            &deps.as_ref().querier,
-            &verifier,
-            "PROOF_SCHEME_BN254_GROTH16",
-            &Binary::default(),
-            &[],
+        // 1. BN254 sem VK fixada por governança deve falhar fechado.
+        let bn254_no_vk = ProofSchemePolicy {
+            scheme_id: SCHEME_BN254_GROTH16.into(),
+            backend: VerifierBackend::Bn254Groth16,
+            status: ProofSchemeStatus::Active,
+            sunset_timestamp: 0,
+            requires_tee_co_attestation: true,
+            pinned_image_id_hex: "00".repeat(32),
+            verifying_key: None,
+            stark_params: None,
+        };
+        let err_bn = verify_proof_by_backend(&bn254_no_vk, &[1u8; 128], &["01".repeat(32)])
+            .unwrap_err();
+        assert!(matches!(err_bn, ContractError::InvalidProof { .. }));
+
+        // 2. BLS12-381 sem VK fixada por governança deve falhar fechado.
+        let bls_no_vk = ProofSchemePolicy {
+            scheme_id: SCHEME_BLS12_381_GROTH16.into(),
+            backend: VerifierBackend::Bls12381Groth16,
+            status: ProofSchemeStatus::Active,
+            sunset_timestamp: 0,
+            requires_tee_co_attestation: true,
+            pinned_image_id_hex: "00".repeat(32),
+            verifying_key: None,
+            stark_params: None,
+        };
+        let err_bls = verify_proof_by_backend(&bls_no_vk, &[1u8; 192], &["01".repeat(32)])
+            .unwrap_err();
+        assert!(matches!(err_bls, ContractError::InvalidProof { .. }));
+
+        // 3. Envelope vazio ou truncado com VK presente deve falhar fechado.
+        let bn254_empty_env = ProofSchemePolicy {
+            verifying_key: Some(Binary::from(vec![1u8; 32])),
+            ..bn254_no_vk
+        };
+        let err_empty = verify_proof_by_backend(&bn254_empty_env, &[], &[]).unwrap_err();
+        assert!(matches!(err_empty, ContractError::InvalidProof { .. }));
+
+        // 4. PQ STARK sem parâmetros AIR/FRI fixados deve falhar fechado.
+        let pq_no_params = ProofSchemePolicy {
+            scheme_id: SCHEME_PQ_STARK_HASH.into(),
+            backend: VerifierBackend::PqHashStark,
+            status: ProofSchemeStatus::Active,
+            sunset_timestamp: 0,
+            requires_tee_co_attestation: true,
+            pinned_image_id_hex: "11".repeat(32),
+            verifying_key: None,
+            stark_params: None,
+        };
+        let err_pq = verify_proof_by_backend(
+            &pq_no_params,
+            &[0u8; 64],
+            &["01".repeat(32), "02".repeat(32)],
         )
         .unwrap_err();
-        assert!(matches!(empty_err, ContractError::InvalidProof { .. }));
-
-        let query_err = verify_proof_via_contract(
-            &deps.as_ref().querier,
-            &verifier,
-            "PROOF_SCHEME_BN254_GROTH16",
-            &Binary::from(vec![1u8, 2, 3]),
-            &["0x01".to_string()],
-        )
-        .unwrap_err();
-        assert!(matches!(query_err, ContractError::InvalidProof { .. }));
+        assert!(matches!(err_pq, ContractError::InvalidProof { .. }));
     }
 
     fn to_high_s_signature(low_s_sig: &Binary) -> Binary {
@@ -849,7 +823,7 @@ mod tests {
         let sk = SigningKey::from_bytes((&[0x33u8; 32]).into()).unwrap();
         let pubkey_hex: String = sk
             .verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -885,7 +859,7 @@ mod tests {
         );
 
         let sig: Signature = sk.sign_prehash(&msg_hash).unwrap();
-        let low_s_sig = Binary::from(sig.normalize_s().unwrap_or(sig).to_bytes().to_vec());
+        let low_s_sig = Binary::from(sig.normalize_s().to_bytes().to_vec());
         let high_s_sig = to_high_s_signature(&low_s_sig);
         assert!(is_low_s(low_s_sig.as_slice()));
         assert!(!is_low_s(high_s_sig.as_slice()));

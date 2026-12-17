@@ -465,7 +465,43 @@ async fn main() -> anyhow::Result<()> {
                 None
             };
             let revocations = if oidc.is_some() || kms_keyring.is_some() || caller_auth.is_some() {
-                Some(std::sync::Arc::new(arkhe_platform::RevocationList::new()))
+                let list = std::sync::Arc::new(arkhe_platform::RevocationList::new());
+                if let Some(pg) = &pool {
+                    let hydrated = arkhe_provenance_mcp::hydrate_revocations_from_db(pg, &list)
+                        .await
+                        .map_err(|err| {
+                            anyhow::anyhow!(
+                                "falha ao hidratar lista de tokens revogados do PostgreSQL na inicialização: {err}"
+                            )
+                        })?;
+                    tracing::info!(
+                        hydrated,
+                        channel = arkhe_provenance_mcp::TOKEN_REVOCATION_CHANNEL,
+                        "lista de revogações hidratada do PostgreSQL na inicialização"
+                    );
+                    supervisor.register(
+                        "revocation_listener",
+                        arkhe_provenance_mcp::spawn_revocation_listener(
+                            pg.clone(),
+                            std::sync::Arc::clone(&list),
+                            shutdown_rx.clone(),
+                        ),
+                    );
+                }
+                let prune_secs: u64 = std::env::var("ARKHE_REVOCATION_PRUNE_INTERVAL_SECS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|&s| s > 0)
+                    .unwrap_or(arkhe_provenance_mcp::DEFAULT_REVOCATION_PRUNE_INTERVAL.as_secs());
+                supervisor.register(
+                    "revocation_pruner",
+                    arkhe_provenance_mcp::spawn_revocation_pruner(
+                        std::sync::Arc::clone(&list),
+                        std::time::Duration::from_secs(prune_secs),
+                        shutdown_rx.clone(),
+                    ),
+                );
+                Some(list)
             } else {
                 None
             };
@@ -613,6 +649,7 @@ async fn main() -> anyhow::Result<()> {
                 .filter(|&n| n > 0)
                 .unwrap_or(arkhe_provenance_mcp::api_keys::DEFAULT_KEY_CACHE_MAX_ENTRIES);
             let api_key_flush_secs: u64 = std::env::var("ARKHE_API_KEY_LAST_USED_FLUSH_SECS")
+                .or_else(|_| std::env::var("ARKHE_API_KEY_LAST_USED_FLUSH_INTERVAL_SECS"))
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .filter(|&s| s > 0)
@@ -637,15 +674,22 @@ async fn main() -> anyhow::Result<()> {
                     std::sync::Arc::clone(&api_keys)
                         .spawn_invalidation_listener(pg.clone(), shutdown_rx.clone()),
                 );
-                supervisor.register(
-                    "api_key_last_used_flusher",
-                    std::sync::Arc::clone(&api_keys).spawn_last_used_flusher(
-                        pg.clone(),
-                        std::time::Duration::from_secs(api_key_flush_secs),
-                        shutdown_rx.clone(),
-                    ),
+            } else {
+                tracing::info!(
+                    cache_ttl_secs = api_key_cache_ttl_secs,
+                    cache_max_entries = api_key_cache_max_entries,
+                    flush_interval_secs = api_key_flush_secs,
+                    "starting background api_keys last_used_at flusher"
                 );
             }
+            supervisor.register(
+                "api_key_last_used_flusher",
+                std::sync::Arc::clone(&api_keys).spawn_last_used_flusher(
+                    pool.clone(),
+                    std::time::Duration::from_secs(api_key_flush_secs),
+                    shutdown_rx.clone(),
+                ),
+            );
             let listener = tokio::net::TcpListener::bind(&bind).await?;
             tracing::info!(%bind, postgres, seats, auth, rosters, "verification endpoint listening");
             axum::serve(

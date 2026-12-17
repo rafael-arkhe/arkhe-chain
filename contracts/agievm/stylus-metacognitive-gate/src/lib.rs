@@ -20,14 +20,15 @@ pub mod fixed_point;
 
 use alloc::vec;
 use alloc::vec::Vec;
-use alloy_primitives::{Address, FixedBytes};
+use alloy_primitives::{Address, FixedBytes, U256};
 use stylus_sdk::abi::Bytes;
 use stylus_sdk::prelude::*;
 
 use crate::fixed_point::{
     compute_proposal_signing_digest, compute_scope_hash_bytes, compute_weights_hash_fp_packed,
-    is_forbidden_scope_bytes, recompute_l2_delta_fp_packed, verify_ed25519_strict,
-    within_tolerance_fp, STATUS_AUTHORIZED_FOR_INTEGRATION, STATUS_REJECTED_AUTHORITY_VIOLATION,
+    is_forbidden_scope_bytes, recompute_l2_delta_fp_packed, validate_gate_policy_thresholds,
+    verify_ed25519_strict, verify_l2_delta_with_commitments_fp_packed, within_tolerance_fp,
+    STATUS_AUTHORIZED_FOR_INTEGRATION, STATUS_REJECTED_AUTHORITY_VIOLATION,
     STATUS_REJECTED_BUDGET_EXHAUSTED, STATUS_REJECTED_CATASTROPHIC_FORGETTING_RISK,
     STATUS_REJECTED_CUMULATIVE_BUDGET_EXCEEDED, STATUS_REJECTED_DELTA_NORM_VIOLATION,
     STATUS_REJECTED_FALSIFIED_METRICS, STATUS_REJECTED_INVALID_METRICS,
@@ -101,8 +102,19 @@ pub fn evaluate_stateless_transition(
         );
     }
 
-    // 2. Validação estrutural básica de identificadores e endereço.
-    if proposal_id.is_zero() || model_id_after.is_zero() || target_model_address.is_zero() {
+    // 2. Validação estrutural básica de identificadores, endereço e política MG-6.
+    if proposal_id.is_zero()
+        || model_id_after.is_zero()
+        || target_model_address.is_zero()
+        || validate_gate_policy_thresholds(
+            max_delta_norm_fp,
+            max_budget_ratio_fp,
+            max_forgetting_tolerance_fp,
+            max_cumulative_delta_norm_fp,
+            delta_tolerance_fp,
+        )
+        .is_err()
+    {
         return (
             false,
             STATUS_REJECTED_INVALID_METRICS,
@@ -244,6 +256,28 @@ pub fn evaluate_stateless_transition(
     )
 }
 
+/// Verifica de forma pura e sem estado os compromissos `CompactHash32` e recomputa a norma L2
+/// em ponto fixo (`FIXED_SCALE = 1_000_000`) sobre vetores `i64` big-endian empacotados.
+///
+/// Falha fechado retornando `(false, U256::ZERO)` quando qualquer buffer está vazio, desalinhado
+/// a 8 bytes, tem comprimento divergente, falha na verificação de compromisso ou sofre overflow.
+pub fn evaluate_l2_delta(
+    model_hash_before: FixedBytes<32>,
+    model_hash_after: FixedBytes<32>,
+    weights_before_raw: &[u8],
+    weights_after_raw: &[u8],
+) -> (bool, U256) {
+    match verify_l2_delta_with_commitments_fp_packed(
+        &model_hash_before.0,
+        &model_hash_after.0,
+        weights_before_raw,
+        weights_after_raw,
+    ) {
+        Some(recomputed_delta_fp) => (true, U256::from(recomputed_delta_fp)),
+        None => (false, U256::ZERO),
+    }
+}
+
 #[public]
 impl StylusMetacognitiveGate {
     /// Interface compatível com `ISignatureVerifier.verify(...)` do `ActionGate.sol` para o esquema `ED25519`.
@@ -301,6 +335,22 @@ impl StylusMetacognitiveGate {
             &weights_after_packed.0,
             signer_pubkey,
             &signature.0,
+        )
+    }
+
+    /// Implementação stateless de produção de `IL2NormVerifier.verifyL2Delta` para `MetacognitiveGate.sol`.
+    pub fn verify_l2_delta(
+        &self,
+        model_hash_before: FixedBytes<32>,
+        model_hash_after: FixedBytes<32>,
+        weights_before_packed: Bytes,
+        weights_after_packed: Bytes,
+    ) -> (bool, U256) {
+        evaluate_l2_delta(
+            model_hash_before,
+            model_hash_after,
+            &weights_before_packed.0,
+            &weights_after_packed.0,
         )
     }
 }
@@ -408,5 +458,86 @@ mod stateless_tests {
         );
         assert!(!ok_cum);
         assert_eq!(status_cum, STATUS_REJECTED_CUMULATIVE_BUDGET_EXCEEDED);
+    }
+
+    #[test]
+    fn verify_l2_delta_matches_parameterized_golden_vectors_and_fails_closed() {
+        let decode32 = |s: &str| -> FixedBytes<32> {
+            let raw = hex::decode(s).expect("hex 32 válido");
+            FixedBytes::from_slice(&raw)
+        };
+
+        // 1. Triângulo 3-4-5 escalado por 1e6 -> delta = 5_000_000
+        let v0_before = pack_i64_be(&[0, 0]);
+        let v0_after = pack_i64_be(&[3_000_000, 4_000_000]);
+        let v0_hb = decode32("9f4e4ede4cc04cf7b4a44220ffc737c553ff0338c8de75b8ea54a3f5df372b3e");
+        let v0_ha = decode32("d41906594a830aa21b1b830821fb1bd061bc0aa2b66601b2e6e504d29010f1aa");
+        assert_eq!(
+            evaluate_l2_delta(v0_hb, v0_ha, &v0_before, &v0_after),
+            (true, U256::from(5_000_000u64))
+        );
+
+        // 2. Pesos negativos e positivos -> delta = 5_000_000
+        let v1_before = pack_i64_be(&[-1_500_000, 2_000_000, -500_000]);
+        let v1_after = pack_i64_be(&[1_500_000, -2_000_000, -500_000]);
+        let v1_hb = decode32("3d4cada5b6449720e8e49e9b25bec9c2217d1c0df69774bfb10cd52d5b201ddc");
+        let v1_ha = decode32("a1a04acd0c8cc3cdf9367fcaef9571e48ba4d2a8ffb29ade11cb02cd75f4a694");
+        assert_eq!(
+            evaluate_l2_delta(v1_hb, v1_ha, &v1_before, &v1_after),
+            (true, U256::from(5_000_000u64))
+        );
+
+        // 3. Delta zero
+        let v2_raw = pack_i64_be(&[1_234_567, -7_654_321]);
+        let v2_h = decode32("a2f9556cd3aedcbe5038f18e750454c123480ea0a76c220a35af4781ee9129e8");
+        assert_eq!(
+            evaluate_l2_delta(v2_h, v2_h, &v2_raw, &v2_raw),
+            (true, U256::ZERO)
+        );
+
+        // 4. Escalar único (0 -> 2.5)
+        let v3_before = pack_i64_be(&[0]);
+        let v3_after = pack_i64_be(&[2_500_000]);
+        let v3_hb = decode32("87614d2f0bc9ec873c6c2db186d1e13ad6f3136cfe8c67bfca4bdf186ffaba23");
+        let v3_ha = decode32("d7fbf118d07a5061ac646c09ebd483b51b567716eb6b1217eff0aa18a6a14298");
+        assert_eq!(
+            evaluate_l2_delta(v3_hb, v3_ha, &v3_before, &v3_after),
+            (true, U256::from(2_500_000u64))
+        );
+
+        // 5. Compromisso CompactHash32 adulterado -> falha fechado (false, 0)
+        let bad_hash = decode32("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
+        assert_eq!(
+            evaluate_l2_delta(v0_hb, bad_hash, &v0_before, &v0_after),
+            (false, U256::ZERO)
+        );
+
+        // 6. Comprimento ímpar / desalinhado a 8 bytes -> falha fechado (false, 0)
+        assert_eq!(
+            evaluate_l2_delta(v0_hb, v0_ha, &[0u8; 7], &[1u8; 7]),
+            (false, U256::ZERO)
+        );
+
+        // 7. Comprimentos divergentes -> falha fechado (false, 0)
+        assert_eq!(
+            evaluate_l2_delta(v3_hb, v0_ha, &v3_before, &v0_after),
+            (false, U256::ZERO)
+        );
+
+        // 8. Buffers vazios -> falha fechado (false, 0)
+        assert_eq!(
+            evaluate_l2_delta(v3_hb, v3_ha, &[], &[]),
+            (false, U256::ZERO)
+        );
+
+        // 9. Overflow de u128 com extremos i64::MIN -> i64::MAX -> falha fechado (false, 0)
+        let ov_before = pack_i64_be(&[i64::MIN, i64::MIN]);
+        let ov_after = pack_i64_be(&[i64::MAX, i64::MAX]);
+        let ov_hb = decode32("35597528a08e9bcc8d3af00d4142204183888e1455226fceff3e83adf5cd9658");
+        let ov_ha = decode32("38333cb81b172480c71baff28ac5cc0dfb2650d840562e2ec86d1a526a8612d2");
+        assert_eq!(
+            evaluate_l2_delta(ov_hb, ov_ha, &ov_before, &ov_after),
+            (false, U256::ZERO)
+        );
     }
 }

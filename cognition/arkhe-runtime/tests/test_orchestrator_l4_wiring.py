@@ -499,3 +499,358 @@ def test_evaluate_l4_gate_readonly_invokes_analyze_profile_once():
     assert result["allowed"] is True
     assert result["action"] == "continue"
     assert analyze_calls == 1
+
+
+def test_shadow_evaluator_interface_contracts():
+    from arkhe_runtime.shadow_evaluator import (
+        SHADOW_EVAL_DIVERGENCE_CODE,
+        ShadowActionRequest,
+        ShadowBackend,
+        ShadowDivergenceReason,
+        ShadowEffectSnapshot,
+        ShadowEvaluator,
+        ShadowVerdict,
+    )
+
+    class _StubBackend:
+        @property
+        def name(self) -> str:
+            return "stub-backend"
+
+        def simulate(self, request: ShadowActionRequest) -> ShadowEffectSnapshot:
+            return request.expected_effect
+
+    class _StubEvaluator:
+        def evaluate(self, request: ShadowActionRequest) -> ShadowVerdict:
+            return ShadowVerdict.converged(
+                shadow_eval_digest="a" * 64,
+                expected_digest=request.expected_effect.digest,
+                simulated_digest=request.expected_effect.digest,
+                backend_name="stub-backend",
+            )
+
+    backend = _StubBackend()
+    evaluator = _StubEvaluator()
+    assert isinstance(backend, ShadowBackend)
+    assert isinstance(evaluator, ShadowEvaluator)
+
+    expected = ShadowEffectSnapshot(
+        action="THROTTLE_INGRESS",
+        digest="b" * 64,
+        modified_targets=("body.telemetry",),
+    )
+    req = ShadowActionRequest(
+        action="THROTTLE_INGRESS",
+        goal="STABILIZE",
+        anchor="NOMINAL",
+        step_index=1,
+        telemetry=dict(NOMINAL),
+        expected_effect=expected,
+    )
+    verdict = evaluator.evaluate(req)
+    assert verdict.is_converged is True
+    assert verdict.status == "Converged"
+    assert verdict.to_dict()["shadow_eval_digest"] == "a" * 64
+
+    diverged = ShadowVerdict.diverged(
+        shadow_eval_digest="c" * 64,
+        expected_digest="b" * 64,
+        simulated_digest="d" * 64,
+        backend_name="stub-backend",
+        reason=ShadowDivergenceReason(
+            code=SHADOW_EVAL_DIVERGENCE_CODE,
+            detail="digest divergente",
+            expected_digest="b" * 64,
+            simulated_digest="d" * 64,
+        ),
+    )
+    assert diverged.is_converged is False
+    assert diverged.status == "Diverged"
+    assert diverged.divergence is not None
+    assert diverged.divergence.code == SHADOW_EVAL_DIVERGENCE_CODE
+
+
+def test_deterministic_shadow_evaluator_converges_and_detects_divergences():
+    from arkhe_runtime.shadow_evaluator import (
+        SHADOW_EVAL_DIVERGENCE_CODE,
+        DeterministicShadowEvaluator,
+        InProcessShadowBackend,
+        ShadowActionRequest,
+        ShadowBackendError,
+        ShadowEffectSnapshot,
+        canonical_effect_digest,
+    )
+
+    metrics = {"cpu_usage": 30.0, "network_latency": 20.0}
+    digest = canonical_effect_digest(
+        action="THROTTLE_INGRESS",
+        modified_targets=("body.telemetry",),
+        safety_invariants_ok=True,
+        metrics=metrics,
+    )
+    expected = ShadowEffectSnapshot(
+        action="THROTTLE_INGRESS",
+        digest=digest,
+        modified_targets=("body.telemetry",),
+        safety_invariants_ok=True,
+        metrics=metrics,
+    )
+    req = ShadowActionRequest(
+        action="THROTTLE_INGRESS",
+        goal="STABILIZE",
+        anchor="NOMINAL",
+        step_index=1,
+        telemetry=dict(NOMINAL),
+        expected_effect=expected,
+    )
+
+    # 1. Backend in-process converge de forma determinística em < 10 ms
+    evaluator = DeterministicShadowEvaluator(InProcessShadowBackend())
+    verdict = evaluator.evaluate(req)
+    assert verdict.is_converged is True
+    assert verdict.elapsed_ms < 10.0
+    assert len(verdict.shadow_eval_digest) == 64
+
+    # 2. Alvo inesperado gera Diverged estruturado
+    unexpected_target_eval = DeterministicShadowEvaluator(
+        InProcessShadowBackend(
+            simulator=lambda r: ShadowEffectSnapshot(
+                action=r.action,
+                digest=r.expected_effect.digest,
+                modified_targets=("body.telemetry", "fs:/etc/passwd"),
+                safety_invariants_ok=True,
+            )
+        )
+    )
+    v_target = unexpected_target_eval.evaluate(req)
+    assert v_target.is_converged is False
+    assert v_target.divergence is not None
+    assert v_target.divergence.code == SHADOW_EVAL_DIVERGENCE_CODE
+    assert "fs:/etc/passwd" in v_target.divergence.unexpected_targets
+
+    # 3. Violação de invariante de segurança gera Diverged
+    invariant_eval = DeterministicShadowEvaluator(
+        InProcessShadowBackend(
+            simulator=lambda r: ShadowEffectSnapshot(
+                action=r.action,
+                digest=r.expected_effect.digest,
+                modified_targets=("body.telemetry",),
+                safety_invariants_ok=False,
+                violated_invariants=("no_external_egress",),
+            )
+        )
+    )
+    v_inv = invariant_eval.evaluate(req)
+    assert v_inv.is_converged is False
+    assert v_inv.divergence is not None
+    assert "no_external_egress" in v_inv.divergence.violated_invariants
+
+    # 4. Erro de backend falha fechado com ShadowBackendError
+    def _boom(_req):
+        raise RuntimeError("falha simulada no backend")
+
+    failing_eval = DeterministicShadowEvaluator(InProcessShadowBackend(simulator=_boom))
+    with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
+        failing_eval.evaluate(req)
+
+
+def test_step_shadow_divergence_latches_halt_and_blocks_actuation():
+    from dataclasses import dataclass
+
+    from arkhe_runtime.shadow_evaluator import (
+        DeterministicShadowEvaluator,
+        InProcessShadowBackend,
+        ShadowEffectSnapshot,
+    )
+
+    @dataclass
+    class _FakeGateReceipt:
+        approved: bool = True
+        reason_code: str = "OK"
+        receipt_hash: str = "0x" + "1" * 64
+        chat_seed: str = "0x" + "2" * 64
+        reply_hash: str = "0x" + "3" * 64
+        reply: str = "ok"
+        metadata: dict = None  # type: ignore[assignment]
+
+        def __post_init__(self) -> None:
+            if self.metadata is None:
+                self.metadata = {}
+
+    class _RecordingActionGate:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def execute_action(self, **kwargs):
+            self.calls.append(kwargs)
+            return _FakeGateReceipt()
+
+    body = _RecordingBody()
+    gate_client = _RecordingActionGate()
+    divergent_backend = InProcessShadowBackend(
+        simulator=lambda req: ShadowEffectSnapshot(
+            action=req.action,
+            digest="f" * 64,
+            modified_targets=("body.telemetry", "fs:/unauthorized"),
+            safety_invariants_ok=True,
+        )
+    )
+    cycle = AgenticCognitiveCycle(
+        body=body,  # type: ignore[arg-type]
+        action_gate_client=gate_client,  # type: ignore[arg-type]
+        shadow_evaluator=DeterministicShadowEvaluator(divergent_backend),
+    )
+
+    step_before = cycle.step_index
+    valence_before = cycle.affect.valence
+    w1_before = cycle.projector.W1.copy()
+
+    report = cycle.step(NOMINAL, peers=[{"id": "p1", "load": 0.8, "action": "CONSUME"}])
+
+    assert report["halted"] is True
+    assert report["actuation_allowed"] is False
+    assert report["l4_gate"]["action"] == "halt"
+    assert report["shadow_evaluation"]["status"] == "Diverged"
+    assert cycle.halted is True
+    assert cycle.halt_reason is not None
+    assert "FAIL_CLOSED" in cycle.halt_reason
+    # Nenhuma atuação nem despacho ao ActionGate pode ter ocorrido
+    assert len(body.apply_calls) == 0
+    assert len(gate_client.calls) == 0
+    # Camadas mutáveis restauradas por rollback
+    assert cycle.step_index == step_before
+    assert cycle.affect.valence == valence_before
+    assert np.array_equal(cycle.projector.W1, w1_before)
+
+
+def test_step_shadow_backend_error_fails_closed_before_action_gate():
+    from arkhe_runtime.shadow_evaluator import (
+        DeterministicShadowEvaluator,
+        InProcessShadowBackend,
+    )
+
+    class _RecordingActionGate:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def execute_action(self, **kwargs):
+            self.calls.append(kwargs)
+            raise AssertionError("ActionGate não deve ser chamado após erro no backend sombra")
+
+    for exc_factory in (
+        lambda: RuntimeError("backend KVM indisponível"),
+        lambda: TimeoutError("timeout na simulação sombra"),
+    ):
+        body = _RecordingBody()
+        gate_client = _RecordingActionGate()
+
+        def _raise_error(_req, _factory=exc_factory):
+            raise _factory()
+
+        cycle = AgenticCognitiveCycle(
+            body=body,  # type: ignore[arg-type]
+            action_gate_client=gate_client,  # type: ignore[arg-type]
+            shadow_evaluator=DeterministicShadowEvaluator(
+                InProcessShadowBackend(simulator=_raise_error)
+            ),
+        )
+        step_before = cycle.step_index
+        w1_before = cycle.projector.W1.copy()
+
+        report = cycle.step(NOMINAL)
+
+        assert report["halted"] is True
+        assert report["actuation_allowed"] is False
+        assert report["l4_gate"]["action"] == "halt"
+        assert cycle.halted is True
+        assert cycle.halt_reason is not None
+        assert "FAIL_CLOSED" in cycle.halt_reason
+        assert len(body.apply_calls) == 0
+        assert len(gate_client.calls) == 0
+        assert cycle.step_index == step_before
+        assert np.array_equal(cycle.projector.W1, w1_before)
+
+
+def test_kvm_virtax_shadow_backend_enforces_airgap_and_fails_closed(tmp_path):
+    import sys
+
+    from arkhe_runtime.shadow_evaluator import (
+        DeterministicShadowEvaluator,
+        KvmVirtaxConfig,
+        KvmVirtaxShadowBackend,
+        ShadowActionRequest,
+        ShadowBackendError,
+        ShadowEffectSnapshot,
+        canonical_effect_digest,
+    )
+
+    fake_disk = tmp_path / "base.qcow2"
+    fake_disk.write_bytes(b"FAKE_QCOW2")
+
+    # Script mock representando vm-boot.py --shadow-snapshot com confirmação de -nic none
+    mock_vm_boot = tmp_path / "vm-boot.py"
+    mock_vm_boot.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "assert '--shadow-snapshot' in args\n"
+        "payload_path = Path(args[args.index('--action-payload') + 1])\n"
+        "result_path = Path(args[args.index('--result-json') + 1])\n"
+        "req = json.loads(payload_path.read_text(encoding='utf-8'))\n"
+        "snap = dict(req['expected_effect'])\n"
+        "snap['network_mode'] = 'airgapped (-nic none)'\n"
+        "result_path.write_text(json.dumps(snap), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    cfg = KvmVirtaxConfig(
+        vm_boot_script=mock_vm_boot,
+        base_disk=fake_disk,
+        timeout_secs=10.0,
+        python_bin=sys.executable,
+    )
+    backend = KvmVirtaxShadowBackend(cfg)
+    evaluator = DeterministicShadowEvaluator(backend)
+
+    digest = canonical_effect_digest(
+        action="THROTTLE_INGRESS",
+        modified_targets=("body.telemetry",),
+        safety_invariants_ok=True,
+    )
+    req = ShadowActionRequest(
+        action="THROTTLE_INGRESS",
+        goal="STABILIZE",
+        anchor="NOMINAL",
+        step_index=1,
+        telemetry=dict(NOMINAL),
+        expected_effect=ShadowEffectSnapshot(
+            action="THROTTLE_INGRESS",
+            digest=digest,
+            modified_targets=("body.telemetry",),
+            safety_invariants_ok=True,
+        ),
+    )
+
+    verdict = evaluator.evaluate(req)
+    assert verdict.is_converged is True
+    assert verdict.backend_name == "kvm-virtax-airgapped"
+
+    # Exigência de -nic none não pode ser desabilitada
+    with pytest.raises(ShadowBackendError, match="-nic none"):
+        KvmVirtaxShadowBackend(
+            KvmVirtaxConfig(
+                vm_boot_script=mock_vm_boot,
+                base_disk=fake_disk,
+                require_airgapped_nic_none=False,
+            )
+        )
+
+    # Disco base inexistente falha fechado
+    missing_backend = KvmVirtaxShadowBackend(
+        KvmVirtaxConfig(
+            vm_boot_script=mock_vm_boot,
+            base_disk=tmp_path / "missing.qcow2",
+        )
+    )
+    with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
+        missing_backend.simulate(req)

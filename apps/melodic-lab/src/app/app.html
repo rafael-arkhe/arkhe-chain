@@ -9,7 +9,7 @@
   <!-- Application Header -->
   <app-header
     (viewScript)="openScriptModal()"
-    (viewReport)="activeTab.set('report')"
+    (viewReport)="selectTab('report')"
   />
 
   <!-- Main Content Container -->
@@ -17,387 +17,518 @@
     <!-- Hero Context Header -->
     <app-case-hero />
 
-    <!-- Navigation Tabs Bar & Tab Panels (Angular Material MatTabsModule) -->
-    <div class="relative">
-      <div class="flex justify-end mb-2 sm:mb-0 sm:absolute sm:right-0 sm:top-1.5 sm:z-10">
-        <!-- Quick Custom Melodic Comparator Button -->
-        <button
-          type="button"
-          aria-label="Abrir Comparador de Entrada Personalizada"
-          (click)="openCustomModal()"
-          class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-800 bg-slate-900 hover:bg-slate-800 text-slate-300 text-xs font-mono transition shrink-0 cursor-pointer"
+    <!-- Native WAI-ARIA Navigation Tabs Bar & Tab Panels -->
+    <div class="space-y-6">
+      <div class="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-2 border-b border-slate-800">
+        <div
+          role="tablist"
+          aria-label="Navegação do laboratório melódico"
+          class="flex items-center gap-1 overflow-x-auto custom-scrollbar -mb-px"
         >
-          <mat-icon class="text-sm text-amber-400" aria-hidden="true" svgIcon="edit_note"></mat-icon>
-          <span class="hidden sm:inline">Comparador Personalizado</span>
-        </button>
+          <button
+            #tabButton
+            type="button"
+            role="tab"
+            id="melodic-tab-workbench"
+            data-testid="melodic-tab-workbench"
+            aria-controls="melodic-tabpanel-workbench"
+            [attr.aria-selected]="activeTab() === 'workbench' ? 'true' : 'false'"
+            [attr.tabindex]="activeTab() === 'workbench' ? 0 : -1"
+            (click)="selectTab('workbench')"
+            (keydown)="onTabKeydown($event, 0)"
+            class="melodic-tab-label h-11 px-3.5 rounded-t-xl border-b-2 text-xs font-mono font-bold transition shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-amber-400"
+            [class]="activeTab() === 'workbench' ? 'border-amber-500 text-amber-300 bg-amber-500/5' : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'"
+          >
+            <mat-icon class="text-base text-amber-400" aria-hidden="true" svgIcon="graphic_eq"></mat-icon>
+            <span>{{ i18n.t('tabs.workbench') }}</span>
+          </button>
+
+          <button
+            #tabButton
+            type="button"
+            role="tab"
+            id="melodic-tab-calibration"
+            data-testid="melodic-tab-calibration"
+            aria-controls="melodic-tabpanel-calibration"
+            [attr.aria-selected]="activeTab() === 'calibration' ? 'true' : 'false'"
+            [attr.tabindex]="activeTab() === 'calibration' ? 0 : -1"
+            (click)="selectTab('calibration')"
+            (keydown)="onTabKeydown($event, 1)"
+            class="melodic-tab-label h-11 px-3.5 rounded-t-xl border-b-2 text-xs font-mono font-bold transition shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-amber-400"
+            [class]="activeTab() === 'calibration' ? 'border-amber-500 text-amber-300 bg-amber-500/5' : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'"
+          >
+            <mat-icon class="text-base text-purple-400" aria-hidden="true" svgIcon="tune"></mat-icon>
+            <span>{{ i18n.t('tabs.calibration') }}</span>
+          </button>
+
+          <button
+            #tabButton
+            type="button"
+            role="tab"
+            id="melodic-tab-report"
+            data-testid="melodic-tab-report"
+            aria-controls="melodic-tabpanel-report"
+            [attr.aria-selected]="activeTab() === 'report' ? 'true' : 'false'"
+            [attr.tabindex]="activeTab() === 'report' ? 0 : -1"
+            (click)="selectTab('report')"
+            (keydown)="onTabKeydown($event, 2)"
+            class="melodic-tab-label h-11 px-3.5 rounded-t-xl border-b-2 text-xs font-mono font-bold transition shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-amber-400"
+            [class]="activeTab() === 'report' ? 'border-amber-500 text-amber-300 bg-amber-500/5' : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'"
+          >
+            <mat-icon class="text-base text-emerald-400" aria-hidden="true" svgIcon="verified"></mat-icon>
+            <span>{{ i18n.t('tabs.report') }}</span>
+          </button>
+
+          <button
+            #tabButton
+            type="button"
+            role="tab"
+            id="melodic-tab-cases"
+            data-testid="melodic-tab-cases"
+            aria-controls="melodic-tabpanel-cases"
+            [attr.aria-selected]="activeTab() === 'cases' ? 'true' : 'false'"
+            [attr.tabindex]="activeTab() === 'cases' ? 0 : -1"
+            (click)="selectTab('cases')"
+            (keydown)="onTabKeydown($event, 3)"
+            class="melodic-tab-label h-11 px-3.5 rounded-t-xl border-b-2 text-xs font-mono font-bold transition shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-amber-400"
+            [class]="activeTab() === 'cases' ? 'border-amber-500 text-amber-300 bg-amber-500/5' : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'"
+          >
+            <mat-icon class="text-base text-sky-400" aria-hidden="true" svgIcon="folder_special"></mat-icon>
+            <span>Biblioteca de Casos</span>
+          </button>
+
+          <button
+            #tabButton
+            type="button"
+            role="tab"
+            id="melodic-tab-youtube"
+            data-testid="melodic-tab-youtube"
+            aria-controls="melodic-tabpanel-youtube"
+            [attr.aria-selected]="activeTab() === 'youtube' ? 'true' : 'false'"
+            [attr.tabindex]="activeTab() === 'youtube' ? 0 : -1"
+            (click)="selectTab('youtube')"
+            (keydown)="onTabKeydown($event, 4)"
+            class="melodic-tab-label h-11 px-3.5 rounded-t-xl border-b-2 text-xs font-mono font-bold transition shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-amber-400"
+            [class]="activeTab() === 'youtube' ? 'border-amber-500 text-amber-300 bg-amber-500/5' : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/60'"
+          >
+            <mat-icon class="text-base text-rose-400" aria-hidden="true" svgIcon="play_circle_filled"></mat-icon>
+            <span>YouTube Music</span>
+          </button>
+        </div>
+
+        <div class="flex justify-end pb-2 sm:pb-1.5 shrink-0">
+          <!-- Quick Custom Melodic Comparator Button -->
+          <button
+            type="button"
+            aria-label="Abrir Comparador de Entrada Personalizada"
+            (click)="openCustomModal()"
+            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-800 bg-slate-900 hover:bg-slate-800 text-slate-300 text-xs font-mono transition shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+          >
+            <mat-icon class="text-sm text-amber-400" aria-hidden="true" svgIcon="edit_note"></mat-icon>
+            <span class="hidden sm:inline">Comparador Personalizado</span>
+          </button>
+        </div>
       </div>
 
-      <mat-tab-group
-        class="melodic-tabs"
-        mat-stretch-tabs="false"
-        animationDuration="0ms"
-        [selectedIndex]="activeTabIndex()"
-        (selectedIndexChange)="onTabIndexChange($event)"
-      >
+      @switch (activeTab()) {
         <!-- Tab 1: Forensic Workbench -->
-        <mat-tab>
-          <ng-template mat-tab-label>
-            <span class="melodic-tab-label" data-testid="melodic-tab-workbench">
-              <mat-icon class="text-base text-amber-400" aria-hidden="true" svgIcon="graphic_eq"></mat-icon>
-              <span>{{ i18n.t('tabs.workbench') }}</span>
-            </span>
-          </ng-template>
-          <ng-template matTabContent>
-            <div class="space-y-6 pt-6">
-        <!-- Stages 1–5 Multi-stage Architecture -->
-        <app-pipeline-stepper />
-
-        <!-- Web Audio Synthesizer Bar -->
-        @defer (on idle) {
-          <app-audio-player-bar />
-        } @placeholder {
-          <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 text-xs font-mono text-slate-400">
-            Carregando sintetizador de áudio forense…
-          </div>
-        }
-
-        <!-- Dual Monophonic Skyline Piano Roll -->
-        @defer (on idle) {
-          <app-piano-roll-view />
-        } @placeholder {
-          <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 text-xs font-mono text-slate-400">
-            Carregando piano roll monofônico…
-          </div>
-        }
-
-        <!-- D3-based Melodic Contour & Skyline Motif Comparator (deferred to split D3 from initial chunk) -->
-        @defer (on idle) {
-          <app-melodic-contour-d3 />
-        } @placeholder {
-          <div class="min-h-96 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 flex flex-col justify-center gap-2 text-xs font-mono text-slate-400">
-            <span>Carregando visualização de contorno melódico…</span>
-          </div>
-        } @loading (minimum 150ms) {
-          <div role="status" aria-live="polite" class="min-h-96 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 space-y-4 animate-pulse">
-            <div class="h-4 w-56 rounded bg-slate-800"></div>
-            <div class="h-3 w-80 max-w-full rounded bg-slate-800/80"></div>
-            <div class="h-60 w-full rounded-xl bg-slate-800/60"></div>
-            <span class="sr-only">Carregando visualização de contorno melódico…</span>
-          </div>
-        } @error {
-          <div role="alert" class="min-h-96 rounded-2xl border border-rose-500/30 bg-rose-950/20 p-6 flex flex-col items-start justify-center gap-3 text-xs font-mono text-rose-300">
-            <div class="flex items-center gap-2 font-bold">
-              <mat-icon class="text-base text-rose-400" aria-hidden="true" svgIcon="info"></mat-icon>
-              <span>Não foi possível carregar a visualização de contorno melódico.</span>
-            </div>
-            <button
-              type="button"
-              (click)="reloadPage()"
-              class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
-            >
-              Recarregar página
-            </button>
-          </div>
-        }
-
-        <!-- Smith-Waterman Dynamic Programming Alignment Matrix -->
-        @defer (on idle) {
-          <app-smith-waterman-view />
-        } @placeholder {
-          <div class="min-h-96 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 flex flex-col justify-center gap-2 text-xs font-mono text-slate-400">
-            <span>Carregando matriz de alinhamento Smith-Waterman…</span>
-          </div>
-        } @loading (minimum 150ms) {
-          <div role="status" aria-live="polite" class="min-h-96 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 space-y-4 animate-pulse">
-            <div class="h-4 w-64 rounded bg-slate-800"></div>
-            <div class="h-3 w-72 max-w-full rounded bg-slate-800/80"></div>
-            <div class="h-60 w-full rounded-xl bg-slate-800/60"></div>
-            <span class="sr-only">Carregando matriz de alinhamento Smith-Waterman…</span>
-          </div>
-        } @error {
-          <div role="alert" class="min-h-96 rounded-2xl border border-rose-500/30 bg-rose-950/20 p-6 flex flex-col items-start justify-center gap-3 text-xs font-mono text-rose-300">
-            <div class="flex items-center gap-2 font-bold">
-              <mat-icon class="text-base text-rose-400" aria-hidden="true" svgIcon="info"></mat-icon>
-              <span>Não foi possível carregar a matriz de alinhamento Smith-Waterman.</span>
-            </div>
-            <button
-              type="button"
-              (click)="reloadPage()"
-              class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
-            >
-              Recarregar página
-            </button>
-          </div>
-        }
-
-        <!-- Aligned Relative Interval Trace -->
-        @defer (on idle) {
-          <app-interval-alignment-view />
-        } @placeholder {
-          <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 text-xs font-mono text-slate-400">
-            Carregando traço de alinhamento de intervalos…
-          </div>
-        }
-
-        <!-- YouTube Music Real Melodies Comparison -->
-        @defer (on viewport) {
-          <app-youtube-music-explorer />
-        } @placeholder {
-          <div class="min-h-80 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 flex flex-col justify-center gap-2 text-xs font-mono text-slate-400">
-            <span>Role para carregar referências comparativas do YouTube Music…</span>
-          </div>
-        } @loading (minimum 150ms) {
-          <div role="status" aria-live="polite" class="min-h-80 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 space-y-4 animate-pulse">
-            <div class="h-4 w-60 rounded bg-slate-800"></div>
-            <div class="h-3 w-72 max-w-full rounded bg-slate-800/80"></div>
-            <div class="h-44 w-full rounded-xl bg-slate-800/60"></div>
-            <span class="sr-only">Carregando referências comparativas do YouTube Music…</span>
-          </div>
-        } @error {
-          <div role="alert" class="min-h-80 rounded-2xl border border-rose-500/30 bg-rose-950/20 p-6 flex flex-col items-start justify-center gap-3 text-xs font-mono text-rose-300">
-            <div class="flex items-center gap-2 font-bold">
-              <mat-icon class="text-base text-rose-400" aria-hidden="true" svgIcon="info"></mat-icon>
-              <span>Não foi possível carregar as referências do YouTube Music.</span>
-            </div>
-            <button
-              type="button"
-              (click)="reloadPage()"
-              class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
-            >
-              Recarregar página
-            </button>
-          </div>
-        }
-            </div>
-          </ng-template>
-        </mat-tab>
-
-        <!-- Tab 2: Conformal Calibration -->
-        <mat-tab>
-          <ng-template mat-tab-label>
-            <span class="melodic-tab-label" data-testid="melodic-tab-calibration">
-              <mat-icon class="text-base text-purple-400" aria-hidden="true" svgIcon="tune"></mat-icon>
-              <span>{{ i18n.t('tabs.calibration') }}</span>
-            </span>
-          </ng-template>
-          <ng-template matTabContent>
-            <div class="space-y-6 pt-6">
-        @defer {
-          <app-calibration-view />
-        } @placeholder {
-          <div class="min-h-96 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 flex flex-col justify-center gap-2 text-xs font-mono text-slate-400">
-            <span>Carregando visualização de calibração conformal…</span>
-          </div>
-        } @loading (minimum 150ms) {
-          <div role="status" aria-live="polite" class="min-h-96 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 space-y-4 animate-pulse">
-            <div class="h-4 w-56 rounded bg-slate-800"></div>
-            <div class="h-3 w-72 max-w-full rounded bg-slate-800/80"></div>
-            <div class="h-60 w-full rounded-xl bg-slate-800/60"></div>
-            <span class="sr-only">Carregando visualização de calibração conformal…</span>
-          </div>
-        } @error {
-          <div role="alert" class="min-h-96 rounded-2xl border border-rose-500/30 bg-rose-950/20 p-6 flex flex-col items-start justify-center gap-3 text-xs font-mono text-rose-300">
-            <div class="flex items-center gap-2 font-bold">
-              <mat-icon class="text-base text-rose-400" aria-hidden="true" svgIcon="info"></mat-icon>
-              <span>Não foi possível carregar a visualização de calibração conformal.</span>
-            </div>
-            <button
-              type="button"
-              (click)="reloadPage()"
-              class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
-            >
-              Recarregar página
-            </button>
-          </div>
-        }
-
-        <!-- Detailed Empirical Dataset Explorer -->
-        <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-5 space-y-4">
-          <div class="flex items-center justify-between border-b border-slate-800 pb-3">
-            <div>
-              <h3 class="text-base font-bold text-white flex items-center gap-2">
-                <mat-icon class="text-amber-400 text-lg" aria-hidden="true" svgIcon="dataset"></mat-icon>
-                Pares Empíricos de Benchmark de Calibração (Positivos e Negativos)
-              </h3>
-              <p class="text-xs text-slate-400">
-                Conjunto de dados de referência usado para estimar a distribuição nula sem assumir distribuições normais.
-              </p>
-            </div>
-            <span class="text-xs font-mono text-purple-400">
-              Limiar: {{ (pipeline.calibrationResult().threshold * 100).toFixed(1) }}%
-            </span>
-          </div>
-
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs font-mono">
-            @for (pair of pipeline.calibrationResult().val_scores; track $index) {
-              <div
-                class="p-3 rounded-xl border flex items-center justify-between transition"
-                [class]="pair.label === 'positive' ? 'bg-rose-950/20 border-rose-500/30' : 'bg-slate-950 border-slate-800'"
-              >
-                <div>
-                  <span class="text-[10px] uppercase font-bold px-1.5 py-0.5 rounded mr-2" [class]="pair.label === 'positive' ? 'bg-rose-500/20 text-rose-300' : 'bg-slate-800 text-slate-400'">
-                    {{ pair.label === 'positive' ? 'positivo' : 'negativo' }}
-                  </span>
-                  <span class="text-slate-200">{{ pair.name || 'Par de Benchmark' }}</span>
+        @case ('workbench') {
+          <div
+            role="tabpanel"
+            id="melodic-tabpanel-workbench"
+            aria-labelledby="melodic-tab-workbench"
+            class="space-y-6"
+          >
+            <!-- Stages 1–5 Multi-stage Architecture -->
+            @defer (on idle) {
+              <app-pipeline-stepper />
+            } @placeholder {
+              <div class="min-h-64 rounded-2xl border border-slate-800 bg-slate-900/40 p-5 flex flex-col justify-between gap-4 text-xs font-mono text-slate-400">
+                <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+                  <span>Carregando etapas do pipeline forense…</span>
+                  <span class="h-5 w-40 rounded bg-slate-800/70"></span>
                 </div>
-                <div class="text-right">
-                  <span class="font-bold text-sm block" [class]="pair.score > pipeline.calibrationResult().threshold ? 'text-rose-400' : 'text-emerald-400'">
-                    {{ (pair.score * 100).toFixed(1) }}%
-                  </span>
-                  <span class="text-[10px] text-[color:var(--arkhe-dark-text-muted)]">
-                    {{ pair.score > pipeline.calibrationResult().threshold ? 'Acima de &tau;' : 'Abaixo de &tau;' }}
-                  </span>
+                <div class="grid grid-cols-2 md:grid-cols-6 gap-2">
+                  <div class="h-20 rounded-xl bg-slate-950/60 border border-slate-800/80"></div>
+                  <div class="h-20 rounded-xl bg-slate-950/60 border border-slate-800/80"></div>
+                  <div class="h-20 rounded-xl bg-slate-950/60 border border-slate-800/80"></div>
+                  <div class="h-20 rounded-xl bg-slate-950/60 border border-slate-800/80"></div>
+                  <div class="h-20 rounded-xl bg-slate-950/60 border border-slate-800/80"></div>
+                  <div class="h-20 rounded-xl bg-slate-950/60 border border-slate-800/80"></div>
                 </div>
+                <div class="h-24 rounded-xl bg-slate-950/50 border border-slate-800/60"></div>
+              </div>
+            }
+
+            <!-- Web Audio Synthesizer Bar -->
+            @defer (on idle) {
+              <app-audio-player-bar />
+            } @placeholder {
+              <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 text-xs font-mono text-slate-400">
+                Carregando sintetizador de áudio forense…
+              </div>
+            }
+
+            <!-- Dual Monophonic Skyline Piano Roll -->
+            @defer (on idle) {
+              <app-piano-roll-view />
+            } @placeholder {
+              <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 text-xs font-mono text-slate-400">
+                Carregando piano roll monofônico…
+              </div>
+            }
+
+            <!-- D3-based Melodic Contour & Skyline Motif Comparator (deferred to split D3 from initial chunk) -->
+            @defer (on idle) {
+              <app-melodic-contour-d3 />
+            } @placeholder {
+              <div class="min-h-96 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 flex flex-col justify-center gap-2 text-xs font-mono text-slate-400">
+                <span>Carregando visualização de contorno melódico…</span>
+              </div>
+            } @loading (minimum 150ms) {
+              <div role="status" aria-live="polite" class="min-h-96 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 space-y-4 animate-pulse">
+                <div class="h-4 w-56 rounded bg-slate-800"></div>
+                <div class="h-3 w-80 max-w-full rounded bg-slate-800/80"></div>
+                <div class="h-60 w-full rounded-xl bg-slate-800/60"></div>
+                <span class="sr-only">Carregando visualização de contorno melódico…</span>
+              </div>
+            } @error {
+              <div role="alert" class="min-h-96 rounded-2xl border border-rose-500/30 bg-rose-950/20 p-6 flex flex-col items-start justify-center gap-3 text-xs font-mono text-rose-300">
+                <div class="flex items-center gap-2 font-bold">
+                  <mat-icon class="text-base text-rose-400" aria-hidden="true" svgIcon="info"></mat-icon>
+                  <span>Não foi possível carregar a visualização de contorno melódico.</span>
+                </div>
+                <button
+                  type="button"
+                  (click)="reloadPage()"
+                  class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
+                >
+                  Recarregar página
+                </button>
+              </div>
+            }
+
+            <!-- Smith-Waterman Dynamic Programming Alignment Matrix -->
+            @defer (on idle) {
+              <app-smith-waterman-view />
+            } @placeholder {
+              <div class="min-h-96 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 flex flex-col justify-center gap-2 text-xs font-mono text-slate-400">
+                <span>Carregando matriz de alinhamento Smith-Waterman…</span>
+              </div>
+            } @loading (minimum 150ms) {
+              <div role="status" aria-live="polite" class="min-h-96 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 space-y-4 animate-pulse">
+                <div class="h-4 w-64 rounded bg-slate-800"></div>
+                <div class="h-3 w-72 max-w-full rounded bg-slate-800/80"></div>
+                <div class="h-60 w-full rounded-xl bg-slate-800/60"></div>
+                <span class="sr-only">Carregando matriz de alinhamento Smith-Waterman…</span>
+              </div>
+            } @error {
+              <div role="alert" class="min-h-96 rounded-2xl border border-rose-500/30 bg-rose-950/20 p-6 flex flex-col items-start justify-center gap-3 text-xs font-mono text-rose-300">
+                <div class="flex items-center gap-2 font-bold">
+                  <mat-icon class="text-base text-rose-400" aria-hidden="true" svgIcon="info"></mat-icon>
+                  <span>Não foi possível carregar a matriz de alinhamento Smith-Waterman.</span>
+                </div>
+                <button
+                  type="button"
+                  (click)="reloadPage()"
+                  class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
+                >
+                  Recarregar página
+                </button>
+              </div>
+            }
+
+            <!-- Aligned Relative Interval Trace -->
+            @defer (on idle) {
+              <app-interval-alignment-view />
+            } @placeholder {
+              <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 text-xs font-mono text-slate-400">
+                Carregando traço de alinhamento de intervalos…
               </div>
             }
           </div>
-        </div>
+        }
+
+        <!-- Tab 2: Conformal Calibration -->
+        @case ('calibration') {
+          <div
+            role="tabpanel"
+            id="melodic-tabpanel-calibration"
+            aria-labelledby="melodic-tab-calibration"
+            class="space-y-6"
+          >
+            @if (pipeline.presetsLoading()) {
+              <div
+                role="status"
+                aria-live="polite"
+                class="rounded-xl border border-purple-500/30 bg-purple-950/20 px-4 py-3 text-xs font-mono text-purple-200"
+              >
+                Carregando conjunto completo de calibração conformal…
+              </div>
+            }
+
+            @defer {
+              <app-calibration-view />
+            } @placeholder {
+              <div class="min-h-96 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 flex flex-col justify-center gap-2 text-xs font-mono text-slate-400">
+                <span>Carregando visualização de calibração conformal…</span>
+              </div>
+            } @loading (minimum 150ms) {
+              <div role="status" aria-live="polite" class="min-h-96 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 space-y-4 animate-pulse">
+                <div class="h-4 w-56 rounded bg-slate-800"></div>
+                <div class="h-3 w-72 max-w-full rounded bg-slate-800/80"></div>
+                <div class="h-60 w-full rounded-xl bg-slate-800/60"></div>
+                <span class="sr-only">Carregando visualização de calibração conformal…</span>
+              </div>
+            } @error {
+              <div role="alert" class="min-h-96 rounded-2xl border border-rose-500/30 bg-rose-950/20 p-6 flex flex-col items-start justify-center gap-3 text-xs font-mono text-rose-300">
+                <div class="flex items-center gap-2 font-bold">
+                  <mat-icon class="text-base text-rose-400" aria-hidden="true" svgIcon="info"></mat-icon>
+                  <span>Não foi possível carregar a visualização de calibração conformal.</span>
+                </div>
+                <button
+                  type="button"
+                  (click)="reloadPage()"
+                  class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
+                >
+                  Recarregar página
+                </button>
+              </div>
+            }
+
+            <!-- Detailed Empirical Dataset Explorer -->
+            <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-5 space-y-4">
+              <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+                <div>
+                  <h3 class="text-base font-bold text-white flex items-center gap-2">
+                    <mat-icon class="text-amber-400 text-lg" aria-hidden="true" svgIcon="dataset"></mat-icon>
+                    Pares Empíricos de Benchmark de Calibração (Positivos e Negativos)
+                  </h3>
+                  <p class="text-xs text-slate-400">
+                    Conjunto de dados de referência usado para estimar a distribuição nula sem assumir distribuições normais.
+                  </p>
+                </div>
+                <span class="text-xs font-mono text-purple-400">
+                  Limiar: {{ (pipeline.calibrationResult().threshold * 100).toFixed(1) }}%
+                </span>
+              </div>
+
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs font-mono">
+                @for (pair of pipeline.calibrationResult().val_scores; track $index) {
+                  <div
+                    class="p-3 rounded-xl border flex items-center justify-between transition"
+                    [class]="pair.label === 'positive' ? 'bg-rose-950/20 border-rose-500/30' : 'bg-slate-950 border-slate-800'"
+                  >
+                    <div>
+                      <span class="text-[10px] uppercase font-bold px-1.5 py-0.5 rounded mr-2" [class]="pair.label === 'positive' ? 'bg-rose-500/20 text-rose-300' : 'bg-slate-800 text-slate-400'">
+                        {{ pair.label === 'positive' ? 'positivo' : 'negativo' }}
+                      </span>
+                      <span class="text-slate-200">{{ pair.name || 'Par de Benchmark' }}</span>
+                    </div>
+                    <div class="text-right">
+                      <span class="font-bold text-sm block" [class]="pair.score > pipeline.calibrationResult().threshold ? 'text-rose-400' : 'text-emerald-400'">
+                        {{ (pair.score * 100).toFixed(1) }}%
+                      </span>
+                      <span class="text-[10px] text-[color:var(--arkhe-dark-text-muted)]">
+                        {{ pair.score > pipeline.calibrationResult().threshold ? 'Acima de τ' : 'Abaixo de τ' }}
+                      </span>
+                    </div>
+                  </div>
+                }
+              </div>
             </div>
-          </ng-template>
-        </mat-tab>
+          </div>
+        }
 
         <!-- Tab 3: Cryptographic Report & Hashes -->
-        <mat-tab>
-          <ng-template mat-tab-label>
-            <span class="melodic-tab-label" data-testid="melodic-tab-report">
-              <mat-icon class="text-base text-emerald-400" aria-hidden="true" svgIcon="verified"></mat-icon>
-              <span>{{ i18n.t('tabs.report') }}</span>
-            </span>
-          </ng-template>
-          <ng-template matTabContent>
-            <div class="space-y-6 pt-6">
-        @defer {
-          <app-report-export-view />
-        } @placeholder {
-          <div class="min-h-[32rem] rounded-2xl border border-slate-800 bg-slate-900/40 p-6 flex flex-col justify-center gap-2 text-xs font-mono text-slate-400">
-            <span>Carregando relatório criptográfico…</span>
-          </div>
-        } @loading (minimum 150ms) {
-          <div role="status" aria-live="polite" class="min-h-[32rem] rounded-2xl border border-slate-800 bg-slate-900/40 p-6 space-y-4 animate-pulse">
-            <div class="h-5 w-64 rounded bg-slate-800"></div>
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <div class="h-16 rounded-xl bg-slate-800/70"></div>
-              <div class="h-16 rounded-xl bg-slate-800/70"></div>
-            </div>
-            <div class="h-64 w-full rounded-xl bg-slate-800/60"></div>
-            <span class="sr-only">Carregando relatório criptográfico…</span>
-          </div>
-        } @error {
-          <div role="alert" class="min-h-[32rem] rounded-2xl border border-rose-500/30 bg-rose-950/20 p-6 flex flex-col items-start justify-center gap-3 text-xs font-mono text-rose-300">
-            <div class="flex items-center gap-2 font-bold">
-              <mat-icon class="text-base text-rose-400" aria-hidden="true" svgIcon="info"></mat-icon>
-              <span>Não foi possível carregar o relatório criptográfico.</span>
-            </div>
-            <button
-              type="button"
-              (click)="reloadPage()"
-              class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
-            >
-              Recarregar página
-            </button>
-          </div>
-        }
-            </div>
-          </ng-template>
-        </mat-tab>
-
-        <!-- Tab 4: Benchmark Case Library -->
-        <mat-tab>
-          <ng-template mat-tab-label>
-            <span class="melodic-tab-label" data-testid="melodic-tab-cases">
-              <mat-icon class="text-base text-sky-400" aria-hidden="true" svgIcon="folder_special"></mat-icon>
-              <span>Biblioteca de Casos</span>
-            </span>
-          </ng-template>
-          <ng-template matTabContent>
-            <div class="space-y-4 pt-6">
-        <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-5 space-y-4">
-          <div>
-            <h3 class="text-base font-bold text-white flex items-center gap-2">
-              <mat-icon class="text-sky-400 text-lg" aria-hidden="true" svgIcon="history_edu"></mat-icon>
-              Precedentes Históricos de Musicologia e Direitos Autorais
-            </h3>
-            <p class="text-xs text-slate-400">
-              Selecione qualquer precedente histórico para inspecionar seu skyline melódico, alinhamento Smith-Waterman e métricas forenses.
-            </p>
-          </div>
-
-          <div class="grid grid-cols-1 md:grid-cols-3 gap-4 font-mono">
-            @for (preset of pipeline.presets(); track preset.id) {
-              <button
-                type="button"
-                (click)="pipeline.selectPreset(preset.id); activeTab.set('workbench')"
-                class="p-4 rounded-xl border text-left transition cursor-pointer flex flex-col justify-between space-y-3 w-full"
-                [class]="pipeline.activePresetId() === preset.id ? 'bg-amber-500/10 border-amber-500/40 ring-1 ring-amber-500/30' : 'bg-slate-950 border-slate-800 hover:border-slate-700'"
-              >
-                <div>
-                  <div class="flex items-center justify-between text-[10px] text-slate-400">
-                    <span>{{ preset.yearA }} &times; {{ preset.yearB }}</span>
-                    @if (pipeline.activePresetId() === preset.id) {
-                      <span class="text-amber-400 font-bold">ATIVO</span>
-                    }
-                  </div>
-                  <h4 class="text-sm font-bold text-white mt-1">{{ preset.name }}</h4>
-                  <p class="text-xs text-slate-400 font-sans mt-1 line-clamp-2">
-                    {{ preset.shortDesc }}
-                  </p>
+        @case ('report') {
+          <div
+            role="tabpanel"
+            id="melodic-tabpanel-report"
+            aria-labelledby="melodic-tab-report"
+            class="space-y-6"
+          >
+            @defer {
+              <app-report-export-view />
+            } @placeholder {
+              <div class="min-h-[32rem] rounded-2xl border border-slate-800 bg-slate-900/40 p-6 flex flex-col justify-center gap-2 text-xs font-mono text-slate-400">
+                <span>Carregando relatório criptográfico…</span>
+              </div>
+            } @loading (minimum 150ms) {
+              <div role="status" aria-live="polite" class="min-h-[32rem] rounded-2xl border border-slate-800 bg-slate-900/40 p-6 space-y-4 animate-pulse">
+                <div class="h-5 w-64 rounded bg-slate-800"></div>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div class="h-16 rounded-xl bg-slate-800/70"></div>
+                  <div class="h-16 rounded-xl bg-slate-800/70"></div>
                 </div>
-
-                <div class="pt-2 border-t border-slate-800/80 text-[11px] text-slate-300 w-full">
-                  <p class="text-[10px] text-slate-400 font-sans italic line-clamp-2">
-                    {{ preset.legalOutcome }}
-                  </p>
+                <div class="h-64 w-full rounded-xl bg-slate-800/60"></div>
+                <span class="sr-only">Carregando relatório criptográfico…</span>
+              </div>
+            } @error {
+              <div role="alert" class="min-h-[32rem] rounded-2xl border border-rose-500/30 bg-rose-950/20 p-6 flex flex-col items-start justify-center gap-3 text-xs font-mono text-rose-300">
+                <div class="flex items-center gap-2 font-bold">
+                  <mat-icon class="text-base text-rose-400" aria-hidden="true" svgIcon="info"></mat-icon>
+                  <span>Não foi possível carregar o relatório criptográfico.</span>
                 </div>
-              </button>
+                <button
+                  type="button"
+                  (click)="reloadPage()"
+                  class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
+                >
+                  Recarregar página
+                </button>
+              </div>
             }
           </div>
-        </div>
-            </div>
-          </ng-template>
-        </mat-tab>
+        }
 
-        <!-- Tab 5: YouTube Music Audio Proof -->
-        <mat-tab>
-          <ng-template mat-tab-label>
-            <span class="melodic-tab-label" data-testid="melodic-tab-youtube">
-              <mat-icon class="text-base text-rose-400" aria-hidden="true" svgIcon="play_circle_filled"></mat-icon>
-              <span>YouTube Music</span>
-            </span>
-          </ng-template>
-          <ng-template matTabContent>
-            <div class="space-y-6 pt-6">
-        @defer {
-          <app-youtube-music-explorer />
-        } @placeholder {
-          <div class="min-h-80 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 flex flex-col justify-center gap-2 text-xs font-mono text-slate-400">
-            <span>Carregando explorador do YouTube Music…</span>
-          </div>
-        } @loading (minimum 150ms) {
-          <div role="status" aria-live="polite" class="min-h-80 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 space-y-4 animate-pulse">
-            <div class="h-4 w-56 rounded bg-slate-800"></div>
-            <div class="h-3 w-72 max-w-full rounded bg-slate-800/80"></div>
-            <div class="h-44 w-full rounded-xl bg-slate-800/60"></div>
-            <span class="sr-only">Carregando explorador do YouTube Music…</span>
-          </div>
-        } @error {
-          <div role="alert" class="min-h-80 rounded-2xl border border-rose-500/30 bg-rose-950/20 p-6 flex flex-col items-start justify-center gap-3 text-xs font-mono text-rose-300">
-            <div class="flex items-center gap-2 font-bold">
-              <mat-icon class="text-base text-rose-400" aria-hidden="true" svgIcon="info"></mat-icon>
-              <span>Não foi possível carregar o explorador do YouTube Music.</span>
+        <!-- Tab 4: Benchmark Case Library -->
+        @case ('cases') {
+          <div
+            role="tabpanel"
+            id="melodic-tabpanel-cases"
+            aria-labelledby="melodic-tab-cases"
+            class="space-y-4"
+          >
+            <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-5 space-y-4">
+              <div>
+                <h3 class="text-base font-bold text-white flex items-center gap-2">
+                  <mat-icon class="text-sky-400 text-lg" aria-hidden="true" svgIcon="history_edu"></mat-icon>
+                  Precedentes Históricos de Musicologia e Direitos Autorais
+                </h3>
+                <p class="text-xs text-slate-400">
+                  Selecione qualquer precedente histórico para inspecionar seu skyline melódico, alinhamento Smith-Waterman e métricas forenses.
+                </p>
+              </div>
+
+              @if (pipeline.presetsLoading()) {
+                <div
+                  role="status"
+                  aria-live="polite"
+                  class="rounded-xl border border-sky-500/30 bg-sky-950/20 px-4 py-3 text-xs font-mono text-sky-200"
+                >
+                  Carregando precedentes históricos adicionais…
+                </div>
+              }
+
+              @if (pipeline.presetsLoadError(); as loadError) {
+                <div
+                  role="alert"
+                  class="rounded-xl border border-rose-500/30 bg-rose-950/20 px-4 py-3 flex items-center justify-between gap-3 text-xs font-mono text-rose-200"
+                >
+                  <span>{{ loadError }}</span>
+                  <button
+                    type="button"
+                    (click)="pipeline.ensureAllPresetsLoaded()"
+                    class="px-3 py-1 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-100 transition cursor-pointer shrink-0"
+                  >
+                    Tentar novamente
+                  </button>
+                </div>
+              }
+
+              <div class="grid grid-cols-1 md:grid-cols-3 gap-4 font-mono">
+                @for (preset of pipeline.presets(); track preset.id) {
+                  <button
+                    type="button"
+                    (click)="selectCasePreset(preset.id)"
+                    class="p-4 rounded-xl border text-left transition cursor-pointer flex flex-col justify-between space-y-3 w-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+                    [class]="!pipeline.isCustomSession() && pipeline.activePresetId() === preset.id ? 'bg-amber-500/10 border-amber-500/40 ring-1 ring-amber-500/30' : 'bg-slate-950 border-slate-800 hover:border-slate-700'"
+                  >
+                    <div>
+                      <div class="flex items-center justify-between text-[10px] text-slate-400">
+                        <span>{{ preset.yearA }} &times; {{ preset.yearB }}</span>
+                        @if (!pipeline.isCustomSession() && pipeline.activePresetId() === preset.id) {
+                          <span class="text-amber-400 font-bold">ATIVO</span>
+                        }
+                      </div>
+                      <h4 class="text-sm font-bold text-white mt-1">{{ preset.name }}</h4>
+                      <p class="text-xs text-slate-400 font-sans mt-1 line-clamp-2">
+                        {{ preset.shortDesc }}
+                      </p>
+                    </div>
+
+                    <div class="pt-2 border-t border-slate-800/80 text-[11px] text-slate-300 w-full">
+                      <p class="text-[10px] text-slate-400 font-sans italic line-clamp-2">
+                        {{ preset.legalOutcome }}
+                      </p>
+                    </div>
+                  </button>
+                }
+              </div>
             </div>
-            <button
-              type="button"
-              (click)="reloadPage()"
-              class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
-            >
-              Recarregar página
-            </button>
           </div>
         }
-            </div>
-          </ng-template>
-        </mat-tab>
-      </mat-tab-group>
+
+        <!-- Tab 5: YouTube Music Audio Proof -->
+        @case ('youtube') {
+          <div
+            role="tabpanel"
+            id="melodic-tabpanel-youtube"
+            aria-labelledby="melodic-tab-youtube"
+            class="space-y-6"
+          >
+            @if (!pipeline.isCustomSession()) {
+              @defer {
+                <app-youtube-music-explorer />
+              } @placeholder {
+                <div class="min-h-80 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 flex flex-col justify-center gap-2 text-xs font-mono text-slate-400">
+                  <span>Carregando explorador do YouTube Music…</span>
+                </div>
+              } @loading (minimum 150ms) {
+                <div role="status" aria-live="polite" class="min-h-80 rounded-2xl border border-slate-800 bg-slate-900/40 p-6 space-y-4 animate-pulse">
+                  <div class="h-4 w-56 rounded bg-slate-800"></div>
+                  <div class="h-3 w-72 max-w-full rounded bg-slate-800/80"></div>
+                  <div class="h-44 w-full rounded-xl bg-slate-800/60"></div>
+                  <span class="sr-only">Carregando explorador do YouTube Music…</span>
+                </div>
+              } @error {
+                <div role="alert" class="min-h-80 rounded-2xl border border-rose-500/30 bg-rose-950/20 p-6 flex flex-col items-start justify-center gap-3 text-xs font-mono text-rose-300">
+                  <div class="flex items-center gap-2 font-bold">
+                    <mat-icon class="text-base text-rose-400" aria-hidden="true" svgIcon="info"></mat-icon>
+                    <span>Não foi possível carregar o explorador do YouTube Music.</span>
+                  </div>
+                  <button
+                    type="button"
+                    (click)="reloadPage()"
+                    class="px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 transition cursor-pointer"
+                  >
+                    Recarregar página
+                  </button>
+                </div>
+              }
+            } @else {
+              <div
+                data-testid="youtube-custom-session-notice"
+                class="rounded-2xl border border-slate-800 bg-slate-900/40 p-6 sm:p-8 flex flex-col items-start gap-4"
+              >
+                <div class="flex items-center gap-3">
+                  <div class="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/25 text-rose-400">
+                    <mat-icon class="text-xl" aria-hidden="true" svgIcon="play_circle_filled"></mat-icon>
+                  </div>
+                  <div>
+                    <h3 class="text-base font-bold text-white">
+                      Provas oficiais do YouTube Music disponíveis apenas para precedentes históricos
+                    </h3>
+                    <p class="text-xs text-slate-400 mt-0.5">
+                      Sessão personalizada ativa ({{ sessionCaseTitle() }}). Para inspecionar referências oficiais de áudio no YouTube Music, selecione um caso na Biblioteca de Casos.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-testid="open-cases-from-youtube-empty-state"
+                  (click)="selectTab('cases')"
+                  class="flex items-center gap-2 px-4 py-2 rounded-lg border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 text-sky-200 text-xs font-mono font-bold transition cursor-pointer"
+                >
+                  <mat-icon class="text-base text-sky-400" aria-hidden="true" svgIcon="folder_special"></mat-icon>
+                  <span>Abrir Biblioteca de Casos</span>
+                </button>
+              </div>
+            }
+          </div>
+        }
+      }
     </div>
   </main>
 
@@ -405,7 +536,7 @@
   <footer class="border-t border-slate-900 bg-slate-950 py-6 text-center text-xs text-[color:var(--arkhe-dark-text-muted)] font-mono">
     <div class="max-w-7xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-2">
       <p>
-        Pipeline Melódico Arkhe v11 &bull; Caso Ativo: {{ pipeline.isCustomSession() ? (pipeline.activeTargetA().title + ' × ' + pipeline.activeTargetB().title) : activePreset().name }} (2026)
+        Pipeline Melódico Arkhe v11 &bull; Caso Ativo: {{ sessionCaseTitle() }} (2026)
       </p>
       <div class="flex items-center space-x-3 text-[11px]">
         <span>JSON com chaves ordenadas</span>

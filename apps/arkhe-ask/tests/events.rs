@@ -274,16 +274,14 @@ async fn kafka_replays_lost_ack_once_and_rehydrates_wormgraph() {
         .fetch_one(journal.pool())
         .await
         .unwrap();
-    let mut qtx = journal.rls_pool().begin_quarantine_worker().await.unwrap();
-    let quarantined: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT kafka_offset, error_reason FROM ask_kafka_quarantine \
-         WHERE topic=$1 ORDER BY kafka_offset ASC",
-    )
+    let quarantined: Vec<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT kafka_offset, error_reason FROM {schema}.ask_kafka_quarantine \
+         WHERE topic=$1 ORDER BY kafka_offset ASC"
+    )))
     .bind(&topic)
-    .fetch_all(qtx.conn())
+    .fetch_all(&admin)
     .await
     .unwrap();
-    qtx.commit().await.unwrap();
     let valid_after_env = valid_after_forged.envelope().unwrap();
     let valid_after_in_graph = restored
         .graph
@@ -623,8 +621,9 @@ fn custody_seal_event_enforces_bounded_timeout_on_hung_kms() {
     use std::time::{Duration, Instant};
 
     struct HungSigner;
+    #[async_trait]
     impl WerSigner for HungSigner {
-        fn sign(&self, _payload: &[u8]) -> Result<[u8; 64], String> {
+        async fn sign(&self, _payload: &[u8]) -> Result<[u8; 64], String> {
             std::thread::sleep(Duration::from_secs(30));
             Ok([0u8; 64])
         }
@@ -637,8 +636,12 @@ fn custody_seal_event_enforces_bounded_timeout_on_hung_kms() {
     }
 
     struct UnusedTsa;
+    #[async_trait]
     impl TimestampProvider for UnusedTsa {
-        fn timestamp_checkpoint(&self, _cp: &SignedCheckpoint) -> Result<TimestampProof, String> {
+        async fn timestamp_checkpoint(
+            &self,
+            _cp: &SignedCheckpoint,
+        ) -> Result<TimestampProof, String> {
             Err("should not reach TSA when KMS times out".into())
         }
     }

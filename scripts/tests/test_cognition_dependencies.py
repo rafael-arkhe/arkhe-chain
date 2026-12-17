@@ -1,10 +1,16 @@
 import copy
+import io
+import subprocess
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cognition_dependencies import audit_cognition_graph
+import check_boundaries
+from cognition_dependencies import audit_cognition_graph, parse_cargo_tree_packages
 
 
 class CognitionDependenciesTests(unittest.TestCase):
@@ -82,3 +88,170 @@ class CognitionDependenciesTests(unittest.TestCase):
         self.assertEqual(self.audit(), [])
         self.metadata["packages"][1]["version"] = "3"
         self.assertIn("unapproved cognition dependency: helper", self.audit())
+
+    def test_check_boundaries_reports_static_signing_and_lockfile_failures_together(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            (tmp_root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["cognition/mock-rag"]\n',
+                encoding="utf-8",
+            )
+            (tmp_root / "cognition/mock-rag/src").mkdir(parents=True)
+            (tmp_root / "cognition/mock-rag/Cargo.toml").write_text(
+                '[package]\nname = "mock-rag"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            (tmp_root / "cognition/mock-rag/src/lib.rs").write_text(
+                "pub fn bad(_: SigningKey) {}\n",
+                encoding="utf-8",
+            )
+            (tmp_root / "work/arkhe-work").mkdir(parents=True)
+            (tmp_root / "work/arkhe-work/Cargo.toml").write_text(
+                '[package]\nname = "arkhe-work"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+
+            err = subprocess.CalledProcessError(
+                101,
+                ["cargo", "metadata", "--format-version", "1", "--locked"],
+                stderr="error: the lock file Cargo.lock needs to be updated but --locked was passed\n",
+            )
+            buf = io.StringIO()
+            with (
+                mock.patch.object(check_boundaries.subprocess, "check_output", side_effect=err),
+                redirect_stdout(buf),
+            ):
+                rc = check_boundaries.main(tmp_root)
+
+            output = buf.getvalue()
+            self.assertEqual(rc, 1)
+            self.assertIn("FAIL mock-rag: signing capability token SigningKey", output)
+            self.assertIn(
+                "FAIL lockfile-integrity: cargo metadata --locked failed (exit 101)", output
+            )
+
+    def test_ignores_non_cognition_dev_dependencies(self):
+        self.metadata["packages"].extend(
+            [
+                {
+                    "id": "non-cog-dev",
+                    "name": "tempfile",
+                    "version": "3.27.0",
+                    "source": "registry+approved",
+                    "manifest_path": "/cache/tempfile/Cargo.toml",
+                },
+                {
+                    "id": "cog-dev",
+                    "name": "cog-dev-tool",
+                    "version": "1",
+                    "source": "registry+approved",
+                    "manifest_path": "/cache/cog-dev-tool/Cargo.toml",
+                },
+            ]
+        )
+        self.metadata["resolve"]["nodes"] = [
+            {
+                "id": "worker",
+                "dependencies": ["helper"],
+                "deps": [
+                    {
+                        "name": "helper",
+                        "pkg": "helper",
+                        "dep_kinds": [{"kind": None, "target": None}],
+                    }
+                ],
+            },
+            {
+                "id": "helper",
+                "dependencies": ["non-cog-dev"],
+                "deps": [
+                    {
+                        "name": "tempfile",
+                        "pkg": "non-cog-dev",
+                        "dep_kinds": [{"kind": "dev", "target": None}],
+                    }
+                ],
+            },
+            {"id": "non-cog-dev", "dependencies": [], "deps": []},
+            {"id": "cog-dev", "dependencies": [], "deps": []},
+        ]
+        # Dev-only edge from a non-cognition crate must be ignored.
+        self.assertEqual(self.audit(), [])
+
+        # Dev-only edge directly on a cognition crate must still be audited.
+        self.metadata["resolve"]["nodes"][0]["dependencies"].append("cog-dev")
+        self.metadata["resolve"]["nodes"][0]["deps"].append(
+            {
+                "name": "cog_dev_tool",
+                "pkg": "cog-dev",
+                "dep_kinds": [{"kind": "dev", "target": None}],
+            }
+        )
+        self.assertIn("unapproved cognition dependency: cog-dev-tool", self.audit())
+
+    def test_filters_workspace_feature_unification_leakage(self):
+        self.metadata["packages"].extend(
+            [
+                {
+                    "id": "leaked-wasm",
+                    "name": "wasm-bindgen",
+                    "version": "0.2.126",
+                    "source": "registry+approved",
+                    "manifest_path": "/cache/wasm-bindgen/Cargo.toml",
+                },
+                {
+                    "id": "active-alias",
+                    "name": "arkhe-agi-lean-bridge",
+                    "version": "0.1.0",
+                    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=37a2638c#37a2638c",
+                    "manifest_path": "/cache/arkhe-agi-lean-bridge/Cargo.toml",
+                },
+            ]
+        )
+        self.metadata["resolve"]["nodes"][1]["dependencies"] = ["leaked-wasm", "active-alias"]
+        self.metadata["resolve"]["nodes"].extend(
+            [
+                {"id": "leaked-wasm", "dependencies": []},
+                {"id": "active-alias", "dependencies": []},
+            ]
+        )
+
+        tree_output = "\n".join(
+            [
+                "worker v1 (/repo/cognition/worker)",
+                "helper v1 (proc-macro)",
+                "helper v1 (*)",
+                "[dev-dependencies]",
+                "arkhe-agi-lean-bridge v0.1.0 (https://github.com/rafael-arkhe/arkhe?rev=37a2638c#37a2638c)",
+                "",
+            ]
+        )
+        active = parse_cargo_tree_packages(tree_output)
+        self.assertEqual(
+            active,
+            {
+                ("worker", "1"),
+                ("helper", "1"),
+                ("arkhe-agi-lean-bridge", "0.1.0"),
+            },
+        )
+
+        errors = audit_cognition_graph(
+            self.metadata, self.approved, self.root, active_packages=active
+        )
+        self.assertNotIn("unapproved cognition dependency: wasm-bindgen", errors)
+        self.assertIn("unapproved cognition dependency: arkhe-agi-lean-bridge", errors)
+
+        # Approving the active package with a mismatched source must still fail.
+        approved_with_wrong_source = copy.deepcopy(self.approved)
+        approved_with_wrong_source["arkhe-agi-lean-bridge"] = {
+            "version": "0.1.0",
+            "source": "git+https://github.com/rafael-arkhe/arkhe?rev=deadbeef#deadbeef",
+        }
+        errors_wrong_source = audit_cognition_graph(
+            self.metadata,
+            approved_with_wrong_source,
+            self.root,
+            active_packages=active,
+        )
+        self.assertIn("unapproved cognition dependency: arkhe-agi-lean-bridge", errors_wrong_source)

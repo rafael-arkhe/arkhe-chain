@@ -507,7 +507,7 @@ contract MetacognitiveGateTest {
     }
 
     /// 7. Seam test: MetacognitiveGate acoplado ao SolidityL2NormVerifier de produção aprova vetor int64 válido
-    ///    e rejeita compromisso keccak256 adulterado ou delta L2 falsificado.
+    ///    e rejeita compromisso keccak256 adulterado, delta L2 falsificado ou buffer malformado.
     function test_seam_metacognitive_gate_with_solidity_l2_norm_verifier() public {
         SolidityL2NormVerifier prodL2 = new SolidityL2NormVerifier();
         ModelRegistry prodRegistry = new ModelRegistry();
@@ -566,7 +566,40 @@ contract MetacognitiveGateTest {
         assert(!dBad.approved);
         assert(dBad.status == ReasonCodes.REJECTED_FALSIFIED_METRICS);
 
-        // 2. Proposta válida com norma L2 3-4-5 = 5_000_000 e mandato dual-DAO é aprovada.
+        // 2. Proposta com deltaNorm falsificado (4_999_998 vs 5_000_000 real) -> REJECTED_FALSIFIED_METRICS.
+        MetacognitiveGate.Proposal memory falsifiedProp = badHashProp;
+        falsifiedProp.proposalId = keccak256("seam-falsified-delta");
+        falsifiedProp.modelHashAfter = hashAfter;
+        falsifiedProp.deltaNorm = 4_999_998;
+        falsifiedProp.recomputedDeltaNorm = 4_999_998;
+        bytes32 falsifiedDigest = prodGate.computeProposalDigest(falsifiedProp);
+        bytes memory falsifiedSig = abi.encodePacked(
+            keccak256(abi.encodePacked("R", falsifiedDigest, TRAINER_PUBKEY)),
+            keccak256(abi.encodePacked("S", falsifiedDigest, TRAINER_PUBKEY))
+        );
+        ed25519Verifier.registerValidSignature(falsifiedDigest, falsifiedSig, TRAINER_PUBKEY);
+        MetacognitiveGate.GateDecision memory dFalsified =
+            prodGate.evaluateAndRegister(falsifiedProp, falsifiedSig, TRAINER_PUBKEY);
+        assert(!dFalsified.approved);
+        assert(dFalsified.status == ReasonCodes.REJECTED_FALSIFIED_METRICS);
+
+        // 3. Buffer malformado (não múltiplo de 8 bytes) -> REJECTED_FALSIFIED_METRICS.
+        MetacognitiveGate.Proposal memory malformedProp = badHashProp;
+        malformedProp.proposalId = keccak256("seam-malformed-bytes");
+        malformedProp.weightsAfterPacked = hex"0102030405";
+        malformedProp.modelHashAfter = keccak256(hex"0102030405");
+        bytes32 malformedDigest = prodGate.computeProposalDigest(malformedProp);
+        bytes memory malformedSig = abi.encodePacked(
+            keccak256(abi.encodePacked("R", malformedDigest, TRAINER_PUBKEY)),
+            keccak256(abi.encodePacked("S", malformedDigest, TRAINER_PUBKEY))
+        );
+        ed25519Verifier.registerValidSignature(malformedDigest, malformedSig, TRAINER_PUBKEY);
+        MetacognitiveGate.GateDecision memory dMalformed =
+            prodGate.evaluateAndRegister(malformedProp, malformedSig, TRAINER_PUBKEY);
+        assert(!dMalformed.approved);
+        assert(dMalformed.status == ReasonCodes.REJECTED_FALSIFIED_METRICS);
+
+        // 4. Proposta válida com norma L2 3-4-5 = 5_000_000 e mandato dual-DAO é aprovada.
         MetacognitiveGate.Proposal memory okProp = MetacognitiveGate.Proposal({
             proposalId: keccak256("seam-valid"),
             newModelId: MODEL_V1_ID,
@@ -597,5 +630,139 @@ contract MetacognitiveGateTest {
         assert(dOk.approved);
         assert(dOk.recomputedDeltaNorm == 5_000_000);
         assert(prodRegistry.activeModelId() == MODEL_V1_ID);
+    }
+
+    /// 8. Construtor rejeita limiares inválidos da política MG-6 revertendo em InvalidGatePolicy().
+    function test_reverts_on_invalid_policy_thresholds() public {
+        string[] memory scopes = new string[](1);
+        scopes[0] = "lifelong_projector.encoder";
+        bytes[] memory signers = new bytes[](1);
+        signers[0] = TRAINER_PUBKEY;
+
+        // maxDeltaNorm == 0
+        MetacognitiveGate.GatePolicy memory zeroMaxDelta = MetacognitiveGate.GatePolicy({
+            maxDeltaNorm: 0,
+            maxBudgetRatio: 800_000,
+            maxForgettingTolerance: 150_000,
+            maxCumulativeDeltaNorm: 10_000_000,
+            deltaTolerance: 0
+        });
+        vm.expectRevert(MetacognitiveGate.InvalidGatePolicy.selector);
+        new MetacognitiveGate(
+            ed25519Verifier,
+            l2Verifier,
+            registry,
+            zeroMaxDelta,
+            scopes,
+            signers,
+            initialModelHash,
+            DAODAO_ADDR,
+            AGENTS_DAO_ADDR
+        );
+
+        // maxCumulativeDeltaNorm < maxDeltaNorm
+        MetacognitiveGate.GatePolicy memory cumBelowMax = MetacognitiveGate.GatePolicy({
+            maxDeltaNorm: 5_000_000,
+            maxBudgetRatio: 800_000,
+            maxForgettingTolerance: 150_000,
+            maxCumulativeDeltaNorm: 4_000_000,
+            deltaTolerance: 1
+        });
+        vm.expectRevert(MetacognitiveGate.InvalidGatePolicy.selector);
+        new MetacognitiveGate(
+            ed25519Verifier,
+            l2Verifier,
+            registry,
+            cumBelowMax,
+            scopes,
+            signers,
+            initialModelHash,
+            DAODAO_ADDR,
+            AGENTS_DAO_ADDR
+        );
+
+        // maxBudgetRatio == 0
+        MetacognitiveGate.GatePolicy memory zeroBudget = MetacognitiveGate.GatePolicy({
+            maxDeltaNorm: 5_000_000,
+            maxBudgetRatio: 0,
+            maxForgettingTolerance: 150_000,
+            maxCumulativeDeltaNorm: 10_000_000,
+            deltaTolerance: 1
+        });
+        vm.expectRevert(MetacognitiveGate.InvalidGatePolicy.selector);
+        new MetacognitiveGate(
+            ed25519Verifier,
+            l2Verifier,
+            registry,
+            zeroBudget,
+            scopes,
+            signers,
+            initialModelHash,
+            DAODAO_ADDR,
+            AGENTS_DAO_ADDR
+        );
+
+        // maxBudgetRatio > FIXED_POINT_SCALE
+        MetacognitiveGate.GatePolicy memory budgetOverScale = MetacognitiveGate.GatePolicy({
+            maxDeltaNorm: 5_000_000,
+            maxBudgetRatio: 1_000_001,
+            maxForgettingTolerance: 150_000,
+            maxCumulativeDeltaNorm: 10_000_000,
+            deltaTolerance: 1
+        });
+        vm.expectRevert(MetacognitiveGate.InvalidGatePolicy.selector);
+        new MetacognitiveGate(
+            ed25519Verifier,
+            l2Verifier,
+            registry,
+            budgetOverScale,
+            scopes,
+            signers,
+            initialModelHash,
+            DAODAO_ADDR,
+            AGENTS_DAO_ADDR
+        );
+
+        // maxForgettingTolerance > FIXED_POINT_SCALE
+        MetacognitiveGate.GatePolicy memory forgettingOverScale = MetacognitiveGate.GatePolicy({
+            maxDeltaNorm: 5_000_000,
+            maxBudgetRatio: 800_000,
+            maxForgettingTolerance: 1_000_001,
+            maxCumulativeDeltaNorm: 10_000_000,
+            deltaTolerance: 1
+        });
+        vm.expectRevert(MetacognitiveGate.InvalidGatePolicy.selector);
+        new MetacognitiveGate(
+            ed25519Verifier,
+            l2Verifier,
+            registry,
+            forgettingOverScale,
+            scopes,
+            signers,
+            initialModelHash,
+            DAODAO_ADDR,
+            AGENTS_DAO_ADDR
+        );
+
+        // deltaTolerance > maxDeltaNorm
+        MetacognitiveGate.GatePolicy memory tolOverMaxDelta = MetacognitiveGate.GatePolicy({
+            maxDeltaNorm: 5_000_000,
+            maxBudgetRatio: 800_000,
+            maxForgettingTolerance: 150_000,
+            maxCumulativeDeltaNorm: 10_000_000,
+            deltaTolerance: 5_000_001
+        });
+        vm.expectRevert(MetacognitiveGate.InvalidGatePolicy.selector);
+        new MetacognitiveGate(
+            ed25519Verifier,
+            l2Verifier,
+            registry,
+            tolOverMaxDelta,
+            scopes,
+            signers,
+            initialModelHash,
+            DAODAO_ADDR,
+            AGENTS_DAO_ADDR
+        );
     }
 }

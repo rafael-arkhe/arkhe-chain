@@ -2,7 +2,6 @@ use arkhe_verify_core::c2pa::jumbf::verify_c2pa_asset_offline;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -22,17 +21,7 @@ pub struct SidecarRequest {
     #[serde(default)]
     pub trust_anchors_pem: Option<String>,
     #[serde(default)]
-    pub expected_claim_canonical_sha256: Option<String>,
-    #[serde(default)]
     pub vector_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DsseReceipt {
-    #[serde(rename = "payloadType")]
-    pub payload_type: String,
-    pub payload: String,
-    pub signatures: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,7 +41,6 @@ pub struct SidecarStandardVerdict {
     pub trust_chain_valid: bool,
     pub ocsp_network_disabled: bool,
     pub vector_id: Option<String>,
-    pub dsse_receipt: DsseReceipt,
     pub authority: bool,
     pub findings: Vec<String>,
 }
@@ -74,41 +62,6 @@ fn read_bounded_stdin(limit: usize) -> Result<Vec<u8>, String> {
         return Err("stdin request is empty".into());
     }
     Ok(buf)
-}
-
-fn build_dsse_receipt(
-    asset_sha256: &str,
-    trust_anchors_sha256: &str,
-    manifest_label: Option<&str>,
-    c2pa_standard_validation: &str,
-    provenance_verification: &str,
-    vector_id: Option<&str>,
-) -> DsseReceipt {
-    let statement = json!({
-        "_type": "https://in-toto.io/Statement/v1",
-        "subject": [
-            {
-                "name": vector_id.unwrap_or("c2pa-asset"),
-                "digest": { "sha256": asset_sha256 }
-            }
-        ],
-        "predicateType": "https://arkhe.dev/attestations/c2pa-sidecar-verdict/v1",
-        "predicate": {
-            "profile": PROFILE,
-            "c2pa_standard_validation": c2pa_standard_validation,
-            "provenance_verification": provenance_verification,
-            "manifest_label": manifest_label,
-            "trust_anchors_sha256": trust_anchors_sha256,
-            "ocsp_network_disabled": true,
-            "authority": false
-        }
-    });
-    let payload_bytes = serde_json::to_vec(&statement).expect("in-toto statement serializes");
-    DsseReceipt {
-        payload_type: "application/vnd.in-toto+json".into(),
-        payload: BASE64.encode(payload_bytes),
-        signatures: Vec::new(),
-    }
 }
 
 pub fn verify_request(
@@ -154,15 +107,6 @@ pub fn verify_request(
     let outcome = verify_c2pa_asset_offline(&asset_bytes, &req.mime_type, trust_pem, now_unix)
         .map_err(|e| format!("invalid offline C2PA verification input: {e}"))?;
 
-    let receipt = build_dsse_receipt(
-        &asset_sha256,
-        &trust_anchors_sha256,
-        outcome.manifest_label.as_deref(),
-        &outcome.c2pa_standard_validation,
-        &outcome.provenance_verification,
-        req.vector_id.as_deref(),
-    );
-
     Ok(SidecarStandardVerdict {
         schema: 1,
         profile: PROFILE.into(),
@@ -171,7 +115,7 @@ pub fn verify_request(
         provenance_verification: outcome.provenance_verification,
         asset_sha256,
         trust_anchors_sha256,
-        claim_canonical_sha256: req.expected_claim_canonical_sha256.clone(),
+        claim_canonical_sha256: outcome.claim_canonical_sha256,
         manifest_label: outcome.manifest_label,
         signer_subject: outcome.signer_subject,
         issuer: outcome.issuer,
@@ -179,7 +123,6 @@ pub fn verify_request(
         trust_chain_valid: outcome.trust_chain_valid,
         ocsp_network_disabled: true,
         vector_id: req.vector_id.clone(),
-        dsse_receipt: receipt,
         authority: false,
         findings: outcome.findings,
     })

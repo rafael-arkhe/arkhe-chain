@@ -370,6 +370,18 @@ async fn main() {
             .await
             .expect("outbox migrations and anchor replay verification");
         let worker_journal = Arc::new(http_journal.with_pool(worker_pool));
+        if auth_mode != "dev-header" {
+            http_journal
+                .rls_pool()
+                .reject_privileged_role()
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+            worker_journal
+                .rls_pool()
+                .reject_privileged_role()
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
         let http_journal = Arc::new(http_journal);
 
         let rekor_submitter: Option<Arc<dyn arkhe_chain::RekorSubmitter>> = if let Ok(rekor_url) =
@@ -464,7 +476,8 @@ async fn main() {
                 .collect();
             let flag = Arc::new(AtomicBool::new(false));
             let driver = PgKafkaOutboxDriver::new(worker_journal.clone(), broker_list, topic)
-                .with_readiness_flag(Arc::clone(&flag));
+                .with_readiness_flag(Arc::clone(&flag))
+                .with_lag_sample_interval(worker_config.lag_sample_interval);
             let poll_interval = worker_config.idle_poll;
             let backoff =
                 BackoffPolicy::new(worker_config.initial_backoff, worker_config.max_backoff);
