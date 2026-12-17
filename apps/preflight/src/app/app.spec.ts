@@ -1,3 +1,4 @@
+import {LiveAnnouncer} from '@angular/cdk/a11y';
 import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
 import {App} from './app';
@@ -1303,12 +1304,16 @@ describe('App (Arkhe Preflight Studio)', () => {
     );
   });
 
-  it('renders Solana errors in <app-toast-host> with role="alert" and caps visible toasts to 3', async () => {
+  it('renders Solana errors in <app-toast-host> with role="region", persists errors, and avoids duplicate live announcements', async () => {
     const fixture = TestBed.createComponent(App);
     const app = fixture.componentInstance;
     fixture.detectChanges();
     await vi.waitFor(() => expect(app.isVerifying()).toBe(false));
 
+    const liveAnnouncer = TestBed.inject(LiveAnnouncer);
+    const announceSpy = vi.spyOn(liveAnnouncer, 'announce').mockResolvedValue(undefined);
+
+    vi.useFakeTimers();
     vi.spyOn(app.solanaService, 'connectInjectedWallet').mockRejectedValueOnce(
       new Error('Falha ao conectar Phantom Wallet'),
     );
@@ -1317,13 +1322,45 @@ describe('App (Arkhe Preflight Studio)', () => {
     fixture.detectChanges();
 
     const el = fixture.nativeElement as HTMLElement;
+    const toastHost = el.querySelector('[data-testid="preflight-toast-host"]');
+    expect(toastHost).toBeTruthy();
+    expect(toastHost?.getAttribute('role')).toBe('region');
+    expect(toastHost?.getAttribute('aria-label')).toBe('Notificações do sistema');
+
     const errorToast = el.querySelector('[data-testid="toast-item-error"]');
     expect(errorToast).toBeTruthy();
-    expect(errorToast?.getAttribute('role')).toBe('alert');
-    expect(errorToast?.getAttribute('aria-live')).toBe('assertive');
+    expect(errorToast?.getAttribute('role')).toBeNull();
+    expect(errorToast?.getAttribute('aria-live')).toBeNull();
+    expect(errorToast?.getAttribute('aria-atomic')).toBeNull();
     expect(errorToast?.textContent).toContain('Falha ao conectar Phantom Wallet');
 
+    // Announced once through ArkheLiveAnnouncerService -> LiveAnnouncer without duplicate DOM live region
+    expect(announceSpy).toHaveBeenCalledTimes(1);
+    expect(announceSpy).toHaveBeenCalledWith('Falha ao conectar Phantom Wallet', 'assertive');
+
+    // Error toast persists beyond the old 6s timeout until manually dismissed
+    vi.advanceTimersByTime(10_000);
+    fixture.detectChanges();
+    expect(el.querySelector('[data-testid="toast-item-error"]')).toBeTruthy();
+    expect(app.notifications.toasts().length).toBe(1);
+
+    // Hover pauses non-critical timed toasts and mouseleave resumes remaining duration
+    app.notifications.warning('Aviso temporário', 2000);
+    fixture.detectChanges();
+    const warningToast = el.querySelector('[data-testid="toast-item-warning"]') as HTMLElement;
+    expect(warningToast).toBeTruthy();
+    warningToast.dispatchEvent(new MouseEvent('mouseenter'));
+    vi.advanceTimersByTime(5000);
+    fixture.detectChanges();
+    expect(el.querySelector('[data-testid="toast-item-warning"]')).toBeTruthy();
+
+    warningToast.dispatchEvent(new MouseEvent('mouseleave'));
+    vi.advanceTimersByTime(2000);
+    fixture.detectChanges();
+    expect(el.querySelector('[data-testid="toast-item-warning"]')).toBeNull();
+
     // Queue 4 more notifications and confirm <app-toast-host> caps simultaneous visible items to 3
+    // while keeping persistent error toasts visible
     app.notifications.warning('Alerta 1');
     app.notifications.info('Info 2');
     app.notifications.success('Sucesso 3');
@@ -1332,6 +1369,7 @@ describe('App (Arkhe Preflight Studio)', () => {
 
     const renderedToasts = el.querySelectorAll('[data-testid="preflight-toast-host"] [data-toast-id]');
     expect(renderedToasts.length).toBe(3);
+    expect(el.querySelectorAll('[data-testid="toast-item-error"]').length).toBe(2);
 
     // Manual dismiss button removes toast
     const dismissBtn = el.querySelector('[data-testid="toast-dismiss-btn"]') as HTMLButtonElement;
