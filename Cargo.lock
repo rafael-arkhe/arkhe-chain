@@ -10115,6 +10115,7 @@ dependencies = [
 name = "metacognitive-gate"
 version = "0.2.0"
 dependencies = [
+ "arkhe-gate-fp-core",
  "cosmwasm-schema",
  "cosmwasm-std",
  "cw-multi-test",
