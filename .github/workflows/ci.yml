@@ -557,6 +557,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
       - name: Setup Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -651,11 +655,13 @@ jobs:
             --deterministic-report /tmp/pr-behavioral-report.json \
             --nightly-report /tmp/pr-nightly-check/report.json
       - name: Run behavioral red-team unit tests
-        run: python -m unittest discover -s scripts/tests -p "test_behavioral_redteam.py" -v
+        run: python -m unittest scripts/tests/test_behavioral_redteam.py scripts/tests/test_check_ai_release.py -v
       - run: cargo test -p arkhe-rag --test adversarial --locked
       - run: cargo test -p arkhe-rag --test behavioral_adversarial --locked
       - run: cargo test -p arkhe-ollama --test client --locked
       - run: cargo test -p arkhe-ollama --test behavioral_adversarial --locked
+      - run: cargo test -p arkhe-gate --test behavioral_adversarial --locked
+      - run: cargo test -p arkhe-rsi-verifier --test behavioral_adversarial --locked
 
   ptbr-localization:
     name: pt-BR Localization Validation
