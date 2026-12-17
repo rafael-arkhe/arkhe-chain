@@ -124,9 +124,9 @@ describe('ReportExportStore', () => {
       message: 'Análise salva. Protocolo: proto-42',
     });
 
-    const otherPreset = pipeline.presets().find((p) => p.id !== pipeline.activePresetId());
+    const otherPreset = pipeline.presetCatalog.find((p) => p.id !== pipeline.activePresetId());
     expect(otherPreset).toBeDefined();
-    pipeline.selectPreset(otherPreset!.id);
+    await pipeline.selectPreset(otherPreset!.id);
     expect(store.exportHash()).toBe('');
   });
 
