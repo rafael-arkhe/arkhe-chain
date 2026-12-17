@@ -37,7 +37,7 @@ sqlite-broker = ["std", "dep:rusqlite", "dep:uuid"]
 sqlite-activation = ["std", "dep:rusqlite"]
 ethercat-dispatch = ["std", "dep:arkhe-ethercat-bus"]
 test-unbound-agi = []
-test-utils = []
+test-utils = ["arkhe-ethercat-bus?/sim-test-only"]
 
 [dev-dependencies]
 arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }

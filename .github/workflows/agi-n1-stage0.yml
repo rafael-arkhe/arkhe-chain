@@ -114,7 +114,7 @@ jobs:
           repositories: quadratic-agi
           permission-contents: read
 
-      - name: Download pinned agi-core wheel from private release (no git clone)
+      - name: Download pinned agi-core wheel from private release (immutable release asset)
         env:
           EPHEMERAL_TOKEN: ${{ steps.agi_core_app_token.outputs.token }}
           AGI_CORE_REPO: rafael-arkhe/quadratic-agi
