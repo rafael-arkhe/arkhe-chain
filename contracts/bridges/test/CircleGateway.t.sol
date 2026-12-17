@@ -19,6 +19,9 @@ contract CircleGatewayTest is Test {
         bytes32(uint256(uint160(address(0x2222222222222222222222222222222222222222))));
     bytes32 private constant TRUSTED_REMOTE_GATEWAY =
         bytes32(uint256(uint160(address(0x7777777777777777777777777777777777777777))));
+    /// @notice Full 256-bit Circle Iris CCTP V2 nonce strictly greater than type(uint64).max.
+    bytes32 private constant HIGH_256BIT_NONCE = bytes32(uint256(type(uint64).max) + 0x1_0000_0001);
+    bytes32 private constant OTHER_256BIT_NONCE = keccak256("circle-iris-v2-nonce-other");
     bytes private constant ATTESTATION = bytes("circle-iris-valid-attestation-v1");
     bytes32 private constant ATTESTATION_HASH = keccak256(ATTESTATION);
 
@@ -54,7 +57,7 @@ contract CircleGatewayTest is Test {
 
     function _buildCctpV2Message(
         uint32 sourceDomain,
-        uint64 nonce,
+        bytes32 nonce,
         address mintRecipientAddress,
         uint256 amount,
         bytes32 messageSender,
@@ -78,7 +81,7 @@ contract CircleGatewayTest is Test {
             uint32(1), // message version = 1
             sourceDomain,
             EVM_DOMAIN,
-            bytes32(uint256(nonce)),
+            nonce,
             bytes32(0), // sender (TokenMessenger)
             bytes32(0), // recipient
             bytes32(0), // destinationCaller
@@ -102,9 +105,9 @@ contract CircleGatewayTest is Test {
             block.chainid, licensee, WORK_ID, PROVENANCE_HASH, amount, SOLANA_DOMAIN, MINT_RECIPIENT, clientNonce
         );
 
-        vm.expectEmit(true, false, false, true, address(tokenMessenger));
+        vm.expectEmit(false, false, false, true, address(tokenMessenger));
         emit MockTokenMessenger.BurnDepositedWithHook(
-            1, amount, SOLANA_DOMAIN, MINT_RECIPIENT, DEST_CALLER, 0, 2000, expectedHookData
+            amount, SOLANA_DOMAIN, MINT_RECIPIENT, DEST_CALLER, 0, 2000, expectedHookData
         );
 
         vm.expectEmit(true, true, true, true, address(gateway));
@@ -117,40 +120,48 @@ contract CircleGatewayTest is Test {
             SOLANA_DOMAIN,
             MINT_RECIPIENT,
             DEST_CALLER,
-            1,
+            clientNonce,
             expectedSplitsHash
         );
 
         vm.prank(licensee);
-        (bytes32 settlementId, uint64 cctpNonce) = gateway.settleRoyaltyViaCCTP(
+        bytes32 settlementId = gateway.settleRoyaltyViaCCTP(
             WORK_ID, PROVENANCE_HASH, amount, SOLANA_DOMAIN, MINT_RECIPIENT, DEST_CALLER, splits, clientNonce
         );
 
         assertEq(settlementId, expectedSettlementId);
-        assertEq(cctpNonce, 1);
+        assertEq(tokenMessenger.burnCount(), 1);
         assertEq(tokenMessenger.totalBurned(), amount);
         assertEq(tokenMessenger.lastHookData(), expectedHookData);
         assertEq(usdc.balanceOf(licensee), 7_500_000);
 
+        // Inbound completion must accept full 256-bit Iris bytes32 nonces > type(uint64).max
         bytes memory cctpMessage = _buildCctpV2Message(
-            SOLANA_DOMAIN, 1, creator, amount, TRUSTED_REMOTE_GATEWAY, WORK_ID, PROVENANCE_HASH, expectedSplitsHash
+            SOLANA_DOMAIN,
+            HIGH_256BIT_NONCE,
+            creator,
+            amount,
+            TRUSTED_REMOTE_GATEWAY,
+            WORK_ID,
+            PROVENANCE_HASH,
+            expectedSplitsHash
         );
         bytes32 sourceTxHash = keccak256("evm-tx-001");
 
-        vm.expectEmit(true, true, true, false, address(gateway));
+        vm.expectEmit(true, true, true, true, address(gateway));
         emit CircleArkheRoyaltyGateway.RoyaltySettlementCompleted(
-            gateway.computeReceiptId(WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, 1, sourceTxHash),
+            gateway.computeReceiptId(WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, HIGH_256BIT_NONCE, sourceTxHash),
             WORK_ID,
             PROVENANCE_HASH,
             SOLANA_DOMAIN,
-            1,
+            HIGH_256BIT_NONCE,
             sourceTxHash,
             relayer
         );
 
         vm.prank(relayer);
         gateway.completeRoyaltySettlement(
-            cctpMessage, ATTESTATION, WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, 1, sourceTxHash
+            cctpMessage, ATTESTATION, WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, HIGH_256BIT_NONCE, sourceTxHash
         );
 
         assertEq(usdc.balanceOf(creator), amount);
@@ -160,7 +171,14 @@ contract CircleGatewayTest is Test {
         uint256 amount = 1_500_000;
         bytes32 sourceTxHash = keccak256("tx-mismatch");
         bytes memory validMsg = _buildCctpV2Message(
-            SOLANA_DOMAIN, 7, creator, amount, TRUSTED_REMOTE_GATEWAY, WORK_ID, PROVENANCE_HASH, SPLITS_HASH
+            SOLANA_DOMAIN,
+            HIGH_256BIT_NONCE,
+            creator,
+            amount,
+            TRUSTED_REMOTE_GATEWAY,
+            WORK_ID,
+            PROVENANCE_HASH,
+            SPLITS_HASH
         );
 
         // Mismatched workId
@@ -176,7 +194,7 @@ contract CircleGatewayTest is Test {
             )
         );
         gateway.completeRoyaltySettlement(
-            validMsg, ATTESTATION, wrongWorkId, PROVENANCE_HASH, SOLANA_DOMAIN, 7, sourceTxHash
+            validMsg, ATTESTATION, wrongWorkId, PROVENANCE_HASH, SOLANA_DOMAIN, HIGH_256BIT_NONCE, sourceTxHash
         );
 
         // Mismatched provenanceHash
@@ -187,7 +205,9 @@ contract CircleGatewayTest is Test {
                 CircleArkheRoyaltyGateway.CctpProvenanceMismatch.selector, WORK_ID, WORK_ID, wrongProv, PROVENANCE_HASH
             )
         );
-        gateway.completeRoyaltySettlement(validMsg, ATTESTATION, WORK_ID, wrongProv, SOLANA_DOMAIN, 7, sourceTxHash);
+        gateway.completeRoyaltySettlement(
+            validMsg, ATTESTATION, WORK_ID, wrongProv, SOLANA_DOMAIN, HIGH_256BIT_NONCE, sourceTxHash
+        );
 
         // Mismatched sourceDomain
         vm.prank(relayer);
@@ -196,21 +216,32 @@ contract CircleGatewayTest is Test {
                 CircleArkheRoyaltyGateway.CctpSourceDomainMismatch.selector, uint32(6), SOLANA_DOMAIN
             )
         );
-        gateway.completeRoyaltySettlement(validMsg, ATTESTATION, WORK_ID, PROVENANCE_HASH, 6, 7, sourceTxHash);
+        gateway.completeRoyaltySettlement(
+            validMsg, ATTESTATION, WORK_ID, PROVENANCE_HASH, 6, HIGH_256BIT_NONCE, sourceTxHash
+        );
 
-        // Mismatched sourceNonce
+        // Mismatched bytes32 sourceNonce
         vm.prank(relayer);
         vm.expectRevert(
-            abi.encodeWithSelector(CircleArkheRoyaltyGateway.CctpNonceMismatch.selector, uint64(99), uint64(7))
+            abi.encodeWithSelector(
+                CircleArkheRoyaltyGateway.CctpNonceMismatch.selector, OTHER_256BIT_NONCE, HIGH_256BIT_NONCE
+            )
         );
         gateway.completeRoyaltySettlement(
-            validMsg, ATTESTATION, WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, 99, sourceTxHash
+            validMsg, ATTESTATION, WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, OTHER_256BIT_NONCE, sourceTxHash
         );
 
         // Untrusted remote gateway sender
         bytes32 untrustedSender = bytes32(uint256(uint160(address(0x9999999999999999999999999999999999999999))));
         bytes memory untrustedMsg = _buildCctpV2Message(
-            SOLANA_DOMAIN, 8, creator, amount, untrustedSender, WORK_ID, PROVENANCE_HASH, SPLITS_HASH
+            SOLANA_DOMAIN,
+            OTHER_256BIT_NONCE,
+            creator,
+            amount,
+            untrustedSender,
+            WORK_ID,
+            PROVENANCE_HASH,
+            SPLITS_HASH
         );
         vm.prank(relayer);
         vm.expectRevert(
@@ -219,7 +250,7 @@ contract CircleGatewayTest is Test {
             )
         );
         gateway.completeRoyaltySettlement(
-            untrustedMsg, ATTESTATION, WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, 8, sourceTxHash
+            untrustedMsg, ATTESTATION, WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, OTHER_256BIT_NONCE, sourceTxHash
         );
 
         // Truncated / malformed message
@@ -231,7 +262,7 @@ contract CircleGatewayTest is Test {
             )
         );
         gateway.completeRoyaltySettlement(
-            hex"1234", ATTESTATION, WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, 7, sourceTxHash
+            hex"1234", ATTESTATION, WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, HIGH_256BIT_NONCE, sourceTxHash
         );
     }
 
@@ -254,33 +285,49 @@ contract CircleGatewayTest is Test {
         );
 
         bytes memory cctpMessage = _buildCctpV2Message(
-            SOLANA_DOMAIN, 1, creator, 1_000_000, TRUSTED_REMOTE_GATEWAY, WORK_ID, PROVENANCE_HASH, SPLITS_HASH
+            SOLANA_DOMAIN,
+            HIGH_256BIT_NONCE,
+            creator,
+            1_000_000,
+            TRUSTED_REMOTE_GATEWAY,
+            WORK_ID,
+            PROVENANCE_HASH,
+            SPLITS_HASH
         );
         bytes32 sourceTxHash = keccak256("tx-replay");
 
         vm.prank(relayer);
         bytes32 receiptId = gateway.completeRoyaltySettlement(
-            cctpMessage, ATTESTATION, WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, 1, sourceTxHash
+            cctpMessage, ATTESTATION, WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, HIGH_256BIT_NONCE, sourceTxHash
         );
 
-        assertEq(receiptId, gateway.computeReceiptId(WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, 1, sourceTxHash));
+        assertEq(
+            receiptId, gateway.computeReceiptId(WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, HIGH_256BIT_NONCE, sourceTxHash)
+        );
 
         vm.prank(relayer);
         vm.expectRevert(abi.encodeWithSelector(CircleArkheRoyaltyGateway.ReceiptAlreadyProcessed.selector, receiptId));
         gateway.completeRoyaltySettlement(
-            cctpMessage, ATTESTATION, WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, 1, sourceTxHash
+            cctpMessage, ATTESTATION, WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, HIGH_256BIT_NONCE, sourceTxHash
         );
     }
 
     function testRejectsUnauthorizedCallersInvalidSplitsDisallowedDomainsAndPausedState() public {
         bytes memory cctpMessage = _buildCctpV2Message(
-            SOLANA_DOMAIN, 1, creator, 1_000_000, TRUSTED_REMOTE_GATEWAY, WORK_ID, PROVENANCE_HASH, SPLITS_HASH
+            SOLANA_DOMAIN,
+            HIGH_256BIT_NONCE,
+            creator,
+            1_000_000,
+            TRUSTED_REMOTE_GATEWAY,
+            WORK_ID,
+            PROVENANCE_HASH,
+            SPLITS_HASH
         );
 
         vm.prank(unauthorized);
         vm.expectRevert();
         gateway.completeRoyaltySettlement(
-            cctpMessage, ATTESTATION, WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, 1, keccak256("tx-unauth")
+            cctpMessage, ATTESTATION, WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, HIGH_256BIT_NONCE, keccak256("tx-unauth")
         );
 
         CircleArkheRoyaltyGateway.RoyaltySplit[] memory badSplits = new CircleArkheRoyaltyGateway.RoyaltySplit[](1);
