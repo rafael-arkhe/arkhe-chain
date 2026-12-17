@@ -185,12 +185,13 @@ describe('CockpitTabComponent', () => {
     );
   });
 
-  it('renders dismissible dropzoneError and backend remediation banners from C2paInspectionStore, dynamic audio labels, and C2PA inspector actions', () => {
+  it('renders single dismissible dropzone and backend remediation banners from C2paAlertBannerComponent without duplicate fallback', () => {
     const store = TestBed.inject(C2paInspectionStore);
     store.dropzoneError.set('Arquivo excede o limite de 25 MB (HTTP 413).');
     store.c2paBackendAvailable.set(false);
     store.c2paBackendMessage.set('Verificador C2PA local indisponível.');
     store.c2paBackendRemediation.set('Execute pip install encypher-c2pa.');
+    const probeSpy = vi.spyOn(store, 'probeBackendStatus').mockResolvedValue();
 
     const fixture = TestBed.createComponent(CockpitTabComponent);
     const customLedger = JSON.parse(JSON.stringify(scenarios[0].ledger));
@@ -233,20 +234,39 @@ describe('CockpitTabComponent', () => {
     fixture.detectChanges();
     expect(playABtn.textContent).toContain('Ouvir master_local.wav');
 
-    // Dropzone error alert banner + dismiss
-    const dropzoneBanner = el.querySelector('[data-testid="cockpit-dropzone-error"]');
-    expect(dropzoneBanner).toBeTruthy();
-    expect(dropzoneBanner?.getAttribute('role')).toBe('alert');
-    expect(dropzoneBanner?.textContent).toContain('HTTP 413');
-    (el.querySelector('[data-testid="cockpit-dismiss-dropzone-error-btn"]') as HTMLButtonElement).click();
+    // Zero duplicate inline fallback banners in Cockpit
+    expect(el.querySelector('[data-testid="cockpit-dropzone-error"]')).toBeNull();
+    expect(el.querySelector('[data-testid="cockpit-c2pa-unavailable-banner"]')).toBeNull();
+
+    // Single canonical dropzone error alert banner + clean dismissal
+    const dropzoneBanners = el.querySelectorAll('[data-testid="c2pa-dropzone-error-banner"]');
+    expect(dropzoneBanners.length).toBe(1);
+    expect(dropzoneBanners[0].getAttribute('role')).toBe('alert');
+    expect(dropzoneBanners[0].textContent).toContain('HTTP 413');
+    (el.querySelector('[data-testid="dismiss-dropzone-error-btn"]') as HTMLButtonElement).click();
     fixture.detectChanges();
     expect(store.dropzoneError()).toBeNull();
+    expect(el.querySelector('[data-testid="c2pa-dropzone-error-banner"]')).toBeNull();
     expect(el.querySelector('[data-testid="cockpit-dropzone-error"]')).toBeNull();
 
-    // Backend remediation banner
-    const backendBanner = el.querySelector('[data-testid="cockpit-c2pa-unavailable-banner"]');
-    expect(backendBanner).toBeTruthy();
-    expect(backendBanner?.textContent).toContain('pip install encypher-c2pa');
+    // Single canonical backend remediation banner with working Verificar novamente and clean dismissal
+    const backendBanners = el.querySelectorAll('[data-testid="c2pa-backend-remediation-banner"]');
+    expect(backendBanners.length).toBe(1);
+    expect(backendBanners[0].getAttribute('role')).toBe('alert');
+    expect(backendBanners[0].textContent).toContain('pip install encypher-c2pa');
+
+    const recheckBtn = el.querySelector('[data-testid="recheck-verifier-btn"]') as HTMLButtonElement;
+    expect(recheckBtn).toBeTruthy();
+    expect(recheckBtn.textContent).toContain('Verificar novamente');
+    recheckBtn.click();
+    expect(probeSpy).toHaveBeenCalledWith({forceRefresh: true});
+
+    (el.querySelector('[data-testid="dismiss-remediation-btn"]') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(store.c2paBackendMessage()).toBeNull();
+    expect(store.c2paBackendRemediation()).toBeNull();
+    expect(el.querySelector('[data-testid="c2pa-backend-remediation-banner"]')).toBeNull();
+    expect(el.querySelector('[data-testid="cockpit-c2pa-unavailable-banner"]')).toBeNull();
 
     // Jump to C2PA inspector buttons
     (el.querySelector('[data-testid="cockpit-inspect-c2pa-A"]') as HTMLButtonElement).click();

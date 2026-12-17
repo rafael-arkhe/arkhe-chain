@@ -252,4 +252,27 @@ describe('C2paInspectionStore', () => {
     expect(store.c2paAVerified().integrity).toBe(beforeIntegrity);
     expect(store.c2paAVerified().trust).toBe(beforeTrust);
   });
+
+  it('tracks expandedTargetDetail via toggleTargetDetail and expandTargetDetail', () => {
+    expect(store.expandedTargetDetail()).toBeNull();
+
+    store.toggleTargetDetail('A');
+    expect(store.activeInspectorTarget()).toBe('A');
+    expect(store.expandedTargetDetail()).toBe('A');
+
+    store.toggleTargetDetail('A');
+    expect(store.expandedTargetDetail()).toBeNull();
+
+    store.toggleTargetDetail('B');
+    expect(store.activeInspectorTarget()).toBe('B');
+    expect(store.expandedTargetDetail()).toBe('B');
+
+    store.expandTargetDetail('B');
+    expect(store.activeInspectorTarget()).toBe('B');
+    expect(store.expandedTargetDetail()).toBe('B');
+
+    store.expandTargetDetail('A');
+    expect(store.activeInspectorTarget()).toBe('A');
+    expect(store.expandedTargetDetail()).toBe('A');
+  });
 });
