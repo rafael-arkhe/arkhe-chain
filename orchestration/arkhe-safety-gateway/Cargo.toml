@@ -31,3 +31,6 @@ tracing-subscriber.workspace = true
 arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-gate = { path = "../../kernel/arkhe-gate" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
+rcgen = "0.14"
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = { version = "0.12", features = ["transport", "tls"] }

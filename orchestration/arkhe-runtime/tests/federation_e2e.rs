@@ -1054,3 +1054,504 @@ async fn multiprocess_cross_repo_binaries_e2e() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantine() {
+    use arkhe_federation_proto::{
+        sign_quarantine_order, verify_quarantine_ack, FederationQuarantineServiceClient,
+        FederationQuarantineServiceServer, NetworkQuarantineOrder,
+    };
+    use tonic::transport::Endpoint;
+
+    struct ToggleVerifierServer {
+        signing_key: SigningKey,
+        trusted_gateway: ed25519_dalek::VerifyingKey,
+        trusted_cognition: ed25519_dalek::VerifyingKey,
+        allowed_peers: Vec<String>,
+        force_reject: Arc<AtomicBool>,
+    }
+
+    #[tonic::async_trait]
+    impl FormalVerificationService for ToggleVerifierServer {
+        async fn verify_proposal(
+            &self,
+            request: Request<VerifyProposalRequest>,
+        ) -> Result<Response<VerifyProposalResponse>, Status> {
+            validate_request_peer_identity(&request, &self.allowed_peers)?;
+            let req = request.into_inner();
+            let intent = req.intent.ok_or_else(|| Status::invalid_argument("missing intent"))?;
+            let proposal = req.proposal.ok_or_else(|| Status::invalid_argument("missing proposal"))?;
+            let intent_digest = verify_work_intent(&intent, &self.trusted_gateway)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let proposal_digest = verify_proposal(&proposal, &self.trusted_cognition)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+
+            let approved = !self.force_reject.load(Ordering::SeqCst);
+            let mut verdict = FormalVerdict {
+                protocol_version: PROTOCOL_VERSION.into(),
+                verdict_id: format!("verdict-toggle-{}", approved),
+                intent_digest: intent_digest.to_vec(),
+                proposal_digest: proposal_digest.to_vec(),
+                verdict_code: if approved {
+                    AgiVerdictCode::Ok as i32
+                } else {
+                    AgiVerdictCode::SafetyLow as i32
+                },
+                approved,
+                kernel_scale: 1_000_000,
+                kernel_mode: "lean4-multi-hub-test".into(),
+                reason: if approved {
+                    "ok".into()
+                } else {
+                    "divergent hub rejected proposal".into()
+                },
+                evaluated_at_unix: 1_735_000_002,
+                canonical_digest: vec![],
+                signer_public_key: vec![],
+                signature: vec![],
+                attestations: vec![],
+            };
+            sign_verdict(&mut verdict, &self.signing_key);
+            Ok(Response::new(VerifyProposalResponse {
+                protocol_version: PROTOCOL_VERSION.into(),
+                verdict: Some(verdict),
+            }))
+        }
+    }
+
+    let pki = TestPki::new();
+    let rt_tls = pki.issue("runtime.arkhe.local");
+    let gw_tls = pki.issue("gateway.arkhe.local");
+    let gateway_key = SigningKey::from_bytes(&[31u8; 32]);
+    let rt_key = SigningKey::from_bytes(&[32u8; 32]);
+    let untrusted_key = SigningKey::from_bytes(&[33u8; 32]);
+
+    let mut hubs = Vec::new();
+    let mut reject_flags = Vec::new();
+    for idx in 0..3u8 {
+        let cog_key = SigningKey::from_bytes(&[40u8 + idx; 32]);
+        let ver_key = SigningKey::from_bytes(&[50u8 + idx; 32]);
+        let cog_domain = format!("cog-hub-{idx}.arkhe.local");
+        let ver_domain = format!("ver-hub-{idx}.arkhe.local");
+        let cog_tls = pki.issue(&cog_domain);
+        let ver_tls = pki.issue(&ver_domain);
+
+        let cog_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cog_addr = cog_listener.local_addr().unwrap();
+        let cog_svc = MockCognitionServer {
+            signing_key: cog_key.clone(),
+            trusted_gateway: gateway_key.verifying_key(),
+            allowed_peers: vec!["runtime.arkhe.local".into()],
+            tamper_signature: Arc::new(AtomicBool::new(false)),
+            unsafe_metrics: Arc::new(AtomicBool::new(false)),
+        };
+        tokio::spawn(async move {
+            Server::builder()
+                .tls_config(cog_tls.server_tls_config())
+                .unwrap()
+                .add_service(CognitionServiceServer::new(cog_svc))
+                .serve_with_incoming(TcpListenerStream::new(cog_listener))
+                .await
+                .unwrap();
+        });
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let ver_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ver_addr = ver_listener.local_addr().unwrap();
+        let ver_svc = ToggleVerifierServer {
+            signing_key: ver_key.clone(),
+            trusted_gateway: gateway_key.verifying_key(),
+            // Hub 0 produces the cognition proposal used across all hubs.
+            trusted_cognition: SigningKey::from_bytes(&[40u8; 32]).verifying_key(),
+            allowed_peers: vec!["runtime.arkhe.local".into()],
+            force_reject: flag.clone(),
+        };
+        tokio::spawn(async move {
+            Server::builder()
+                .tls_config(ver_tls.server_tls_config())
+                .unwrap()
+                .add_service(FormalVerificationServiceServer::new(ver_svc))
+                .serve_with_incoming(TcpListenerStream::new(ver_listener))
+                .await
+                .unwrap();
+        });
+
+        reject_flags.push(flag);
+        hubs.push(RegionalHubEndpoint {
+            hub_id: format!("hub-region-{idx}"),
+            region_id: format!("region-{idx}"),
+            cognition_url: format!("https://{cog_addr}"),
+            cognition_server_domain: cog_domain,
+            cognition_verifying_key: cog_key.verifying_key(),
+            verifier_url: format!("https://{ver_addr}"),
+            verifier_server_domain: ver_domain,
+            verifier_verifying_key: ver_key.verifying_key(),
+            evidence_anchor: None,
+            quarantine_url: None,
+            quarantine_server_domain: None,
+            hub_verifying_key: ver_key.verifying_key(),
+        });
+    }
+
+    // 1. Validate fail-closed FederationConfig invariants (k==0, k>n, duplicate keys).
+    let mut bad_cfg = FederationConfig {
+        instance_id: "rt-quorum-1".into(),
+        region_id: "region-0".into(),
+        regional_hubs: hubs.clone(),
+        quorum_k: 0,
+        quorum_n: 3,
+        trusted_quarantine_signers: vec![gateway_key.verifying_key()],
+        gateway_verifying_key: gateway_key.verifying_key(),
+        runtime_signing_key: rt_key.clone(),
+        mtls: rt_tls.clone(),
+        tenant_id: "tenant-quorum".into(),
+        rpc_timeout: Duration::from_secs(3),
+    };
+    assert!(FederationCoordinator::try_new(bad_cfg.clone()).is_err());
+    bad_cfg.quorum_k = 4;
+    assert!(FederationCoordinator::try_new(bad_cfg.clone()).is_err());
+    bad_cfg.quorum_k = 2;
+    let mut dup_hubs = hubs.clone();
+    dup_hubs[1].verifier_verifying_key = dup_hubs[0].verifier_verifying_key;
+    bad_cfg.regional_hubs = dup_hubs;
+    assert!(FederationCoordinator::try_new(bad_cfg).is_err());
+
+    // 2. Valid 2-of-3 multi-hub coordinator.
+    let cfg = FederationConfig {
+        instance_id: "rt-quorum-1".into(),
+        region_id: "region-0".into(),
+        regional_hubs: hubs,
+        quorum_k: 2,
+        quorum_n: 3,
+        trusted_quarantine_signers: vec![gateway_key.verifying_key()],
+        gateway_verifying_key: gateway_key.verifying_key(),
+        runtime_signing_key: rt_key.clone(),
+        mtls: rt_tls.clone(),
+        tenant_id: "tenant-quorum".into(),
+        rpc_timeout: Duration::from_secs(3),
+    };
+    let coordinator = Arc::new(FederationCoordinator::try_new(cfg).unwrap());
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+
+    // 1 divergent hub (hub 2 rejects), 2 concordant hubs -> 2-of-3 quorum SUCCEEDS.
+    reject_flags[2].store(true, Ordering::SeqCst);
+    let outcome = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            signed_intent(&gateway_key, PROTOCOL_VERSION),
+        )
+        .await
+        .expect("2-of-3 quorum must approve when 2 hubs agree and 1 diverges");
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome.attestations.len(), 2);
+
+    // 2 divergent hubs (hub 1 & hub 2 reject), only 1 approves -> QUORUM_NOT_MET (fail-closed).
+    reject_flags[1].store(true, Ordering::SeqCst);
+    let err = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            signed_intent(&gateway_key, PROTOCOL_VERSION),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        FederationError::QuorumNotMet {
+            required: 2,
+            achieved: 1,
+            ..
+        }
+    ));
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+
+    // Restore hubs so only quarantine can block next.
+    reject_flags[1].store(false, Ordering::SeqCst);
+    reject_flags[2].store(false, Ordering::SeqCst);
+
+    // 3. Expose CoordinatorQuarantineService over mTLS and test untrusted vs trusted quarantine order.
+    let q_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let q_addr = q_listener.local_addr().unwrap();
+    let q_svc = coordinator.quarantine_service(vec!["gateway.arkhe.local".into()]);
+    let q_server_tls = rt_tls.clone();
+    tokio::spawn(async move {
+        Server::builder()
+            .tls_config(q_server_tls.server_tls_config())
+            .unwrap()
+            .add_service(FederationQuarantineServiceServer::new(q_svc))
+            .serve_with_incoming(TcpListenerStream::new(q_listener))
+            .await
+            .unwrap();
+    });
+
+    let channel = Endpoint::from_shared(format!("https://{q_addr}"))
+        .unwrap()
+        .tls_config(gw_tls.client_tls_config("runtime.arkhe.local"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut q_client = FederationQuarantineServiceClient::new(channel);
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+
+    // Untrusted signer must be rejected without mutating coordinator quarantine state.
+    let mut forged_order = NetworkQuarantineOrder {
+        protocol_version: PROTOCOL_VERSION.into(),
+        order_id: "q-forged-1".into(),
+        issuer_hub_id: "rogue-hub".into(),
+        region_id: "region-0".into(),
+        reason: "forged".into(),
+        coherence_score_e6: 200_000,
+        threshold_e6: 750_000,
+        issued_at_unix: now_unix,
+        expires_at_unix: now_unix + 3600,
+        attestations: vec![],
+        canonical_digest: vec![],
+        signer_public_key: vec![],
+        signature: vec![],
+    };
+    sign_quarantine_order(&mut forged_order, &untrusted_key);
+    assert!(q_client.propagate_quarantine(forged_order).await.is_err());
+    assert!(coordinator.active_quarantine(now_unix).is_none());
+
+    // Validly signed NetworkQuarantineOrder must be accepted and quarantine the coordinator.
+    let mut valid_order = NetworkQuarantineOrder {
+        protocol_version: PROTOCOL_VERSION.into(),
+        order_id: "q-real-1".into(),
+        issuer_hub_id: "gateway-us-east".into(),
+        region_id: "region-0".into(),
+        reason: "coherence drop below threshold".into(),
+        coherence_score_e6: 420_000,
+        threshold_e6: 750_000,
+        issued_at_unix: now_unix,
+        expires_at_unix: now_unix + 3600,
+        attestations: vec![],
+        canonical_digest: vec![],
+        signer_public_key: vec![],
+        signature: vec![],
+    };
+    sign_quarantine_order(&mut valid_order, &gateway_key);
+    let ack = q_client
+        .propagate_quarantine(valid_order)
+        .await
+        .expect("trusted quarantine order must be accepted")
+        .into_inner();
+    assert!(ack.quarantine_active);
+    verify_quarantine_ack(&ack, &rt_key.verifying_key()).unwrap();
+    assert!(coordinator.active_quarantine(now_unix).is_some());
+
+    // Subsequent federated work MUST be blocked with NETWORK_QUARANTINED before execution.
+    let err = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            signed_intent(&gateway_key, PROTOCOL_VERSION),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FederationError::NetworkQuarantined { .. }));
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn federated_work_blocks_fail_closed_on_emergent_effect_violation() {
+    use arkhe_federation_proto::{EffectVector, EmergentInvariantVerdict};
+    use arkhe_runtime::emergent_aggregator::{
+        EmergentEffectAggregator, EmergentPolicyBudget, FleetEmergentEffectAggregator,
+    };
+    use arkhe_runtime::federation::EffectProfile;
+
+    struct FailingAggregator;
+    #[async_trait::async_trait]
+    impl EmergentEffectAggregator for FailingAggregator {
+        async fn evaluate_and_reserve(
+            &self,
+            _effect: EffectVector,
+        ) -> Result<EmergentInvariantVerdict, String> {
+            Err("emergent aggregator store unavailable".into())
+        }
+    }
+
+    let (cfg_a, gateway_key, _, _, _, _) = spawn_mesh(false, false).await;
+    let mut cfg_b = cfg_a.clone();
+    cfg_b.instance_id = "runtime-e2e-2".into();
+    cfg_b.region_id = "eu-west-1".into();
+
+    let shared_aggregator = Arc::new(FleetEmergentEffectAggregator::new(EmergentPolicyBudget {
+        max_risk_e6: 1_500_000,
+        max_resource_e6: 1_500_000,
+        max_blast_radius_bps: 6_000,
+        max_clock_skew: 64,
+    }));
+    let heavy_profile = EffectProfile {
+        risk_cost_e6: 900_000,
+        resource_delta_e6: 900_000,
+        blast_radius_bps: 3_500,
+    };
+
+    let coord_a = FederationCoordinator::try_new(cfg_a.clone())
+        .unwrap()
+        .with_emergent_aggregator(shared_aggregator.clone())
+        .with_effect_profile(heavy_profile);
+    let coord_b = FederationCoordinator::try_new(cfg_b)
+        .unwrap()
+        .with_emergent_aggregator(shared_aggregator.clone())
+        .with_effect_profile(heavy_profile);
+
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+
+    // Instance A consumes 900k / 1.5M fleet risk budget -> allowed.
+    let intent_a = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let mut intent_b = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent_b.request_identity = vec![4u8; 32];
+    sign_work_intent(&mut intent_b, &gateway_key);
+    let mut intent_c = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent_c.request_identity = vec![5u8; 32];
+    sign_work_intent(&mut intent_c, &gateway_key);
+
+    coord_a
+        .execute_federated_work(&gate, &store, &executor, &policy, intent_a)
+        .await
+        .expect("first instance within fleet budget must succeed");
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+
+    // Instance B would push combined fleet risk to 1.8M > 1.5M -> blocked BEFORE Layer 5 execute!
+    let err = coord_b
+        .execute_federated_work(&gate, &store, &executor, &policy, intent_b)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, FederationError::EmergentInvariantViolated { .. }),
+        "expected EmergentInvariantViolated, got {err:?}"
+    );
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+
+    // Unavailable aggregator must also fail closed without invoking executor.execute.
+    let coord_unavailable = FederationCoordinator::try_new(cfg_a)
+        .unwrap()
+        .with_emergent_aggregator(Arc::new(FailingAggregator));
+    let err2 = coord_unavailable
+        .execute_federated_work(&gate, &store, &executor, &policy, intent_c)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err2, FederationError::EmergentInvariantViolated { .. }),
+        "expected EmergentInvariantViolated for unavailable aggregator, got {err2:?}"
+    );
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn federated_audit_sink_correlates_multi_instance_records() {
+    use arkhe_runtime::emergent_aggregator::{
+        verify_correlated_audit_log, NdjsonCorrelatedAuditSink,
+    };
+    use std::collections::HashMap;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "arkhe-fed-audit-corr-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let audit_path = tmp_dir.join("federated_correlated_audit.ndjson");
+
+    let (cfg_a, gateway_key, _, _, rt_key_a, _) = spawn_mesh(false, false).await;
+    let rt_key_b = SigningKey::from_bytes(&[29u8; 32]);
+    let mut cfg_b = cfg_a.clone();
+    cfg_b.instance_id = "runtime-e2e-eu-2".into();
+    cfg_b.region_id = "eu-west-1".into();
+    cfg_b.runtime_signing_key = rt_key_b.clone();
+    // Anchor in spawn_mesh checks rt_key_a; disable anchor on instance B so it signs with rt_key_b cleanly.
+    cfg_b.regional_hubs[0].evidence_anchor = None;
+
+    let shared_sink = Arc::new(NdjsonCorrelatedAuditSink::open(audit_path.clone()).unwrap());
+    let coord_a = FederationCoordinator::try_new(cfg_a)
+        .unwrap()
+        .with_audit_sink(shared_sink.clone());
+    let coord_b = FederationCoordinator::try_new(cfg_b)
+        .unwrap()
+        .with_audit_sink(shared_sink);
+
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+
+    let intent_a = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let mut intent_b = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent_b.request_identity = vec![6u8; 32];
+    sign_work_intent(&mut intent_b, &gateway_key);
+
+    coord_a
+        .execute_federated_work(&gate, &store, &executor, &policy, intent_a)
+        .await
+        .expect("instance A must succeed");
+    coord_b
+        .execute_federated_work(&gate, &store, &executor, &policy, intent_b)
+        .await
+        .expect("instance B must succeed");
+
+    let mut trusted_keys = HashMap::new();
+    trusted_keys.insert("runtime-e2e-1".to_string(), rt_key_a.verifying_key());
+    trusted_keys.insert("runtime-e2e-eu-2".to_string(), rt_key_b.verifying_key());
+
+    let verified = verify_correlated_audit_log(&audit_path, &trusted_keys)
+        .expect("offline verification of multi-instance correlated audit log must succeed");
+
+    assert!(verified.len() >= 2);
+    assert!(verified
+        .iter()
+        .any(|r| r.instance_id == "runtime-e2e-1" && r.region_id == "us-east-1"));
+    assert!(verified
+        .iter()
+        .any(|r| r.instance_id == "runtime-e2e-eu-2" && r.region_id == "eu-west-1"));
+    assert!(verified
+        .iter()
+        .all(|r| !r.correlation_id.is_empty() && r.logical_clock >= 1));
+
+    // Tampering persisted NDJSON must fail offline verification fail-closed.
+    let raw = std::fs::read_to_string(&audit_path).unwrap();
+    let tampered_path = tmp_dir.join("tampered_audit.ndjson");
+    std::fs::write(&tampered_path, raw.replacen("eu-west-1", "ap-east-9", 1)).unwrap();
+    assert!(verify_correlated_audit_log(&tampered_path, &trusted_keys).is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
