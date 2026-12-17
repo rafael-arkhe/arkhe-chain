@@ -2,23 +2,86 @@
 
 #[cfg(not(feature = "test-utils"))]
 mod production_excludes_energized_test_constructor {
-    use arkhe_kernel::authorized_action_executor::{McuSafetyPlaneClient, SafetyLimits};
+    use arkhe_kernel::authorized_action_executor::{
+        McuSafetyPlaneClient, McuTransport, McuTransportError, SafetyLimits, WatchdogStage,
+    };
+    use arkhe_safety_mcu::{
+        CanFdIntentFrame, ClampedJointCommand, CycleOutcome, JointActuationCommand,
+        DOF_COUNT as MCU_DOF_COUNT,
+    };
+    use ed25519_dalek::VerifyingKey;
 
-    trait ProbeNoEnergizedCtor {
+    struct DummyProductionTransport;
+
+    impl McuTransport for DummyProductionTransport {
+        fn health_check(&self) -> Result<(), McuTransportError> {
+            Err(McuTransportError::Disconnected("dummy".into()))
+        }
+        fn limits(&self) -> Result<SafetyLimits, McuTransportError> {
+            Err(McuTransportError::Disconnected("dummy".into()))
+        }
+        fn joint_limits(&self) -> Result<[SafetyLimits; MCU_DOF_COUNT], McuTransportError> {
+            Err(McuTransportError::Disconnected("dummy".into()))
+        }
+        fn watchdog_stage(&self) -> Result<WatchdogStage, McuTransportError> {
+            Err(McuTransportError::Disconnected("dummy".into()))
+        }
+        fn authority_violations(&self) -> Result<u64, McuTransportError> {
+            Err(McuTransportError::Disconnected("dummy".into()))
+        }
+        fn clamp_activations(&self) -> Result<u64, McuTransportError> {
+            Err(McuTransportError::Disconnected("dummy".into()))
+        }
+        fn mcu_verifying_key(&self) -> Result<VerifyingKey, McuTransportError> {
+            Err(McuTransportError::Disconnected("dummy".into()))
+        }
+        fn uptime_ms(&self) -> Result<u64, McuTransportError> {
+            Err(McuTransportError::Disconnected("dummy".into()))
+        }
+        fn send_control_frame(
+            &self,
+            _frame: &CanFdIntentFrame,
+            _now_ns: i64,
+        ) -> Result<WatchdogStage, McuTransportError> {
+            Err(McuTransportError::Disconnected("dummy".into()))
+        }
+        fn tick_watchdog(&self, _now_ns: i64) -> Result<WatchdogStage, McuTransportError> {
+            Err(McuTransportError::Disconnected("dummy".into()))
+        }
+        fn execute_actuation_cycle(
+            &self,
+            _frame: &CanFdIntentFrame,
+            _requested: &[JointActuationCommand; MCU_DOF_COUNT],
+            _now_ns: i64,
+        ) -> Result<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT]), McuTransportError>
+        {
+            Err(McuTransportError::Disconnected("dummy".into()))
+        }
+    }
+
+    trait ProbeNoLoopbackCtors {
+        fn new_loopback(_limits: SafetyLimits) -> &'static str {
+            "absent_in_production"
+        }
+
         fn new_loopback_energized_for_test(_limits: SafetyLimits) -> &'static str {
             "absent_in_production"
         }
     }
 
-    impl ProbeNoEnergizedCtor for McuSafetyPlaneClient {}
+    impl ProbeNoLoopbackCtors for McuSafetyPlaneClient<DummyProductionTransport> {}
 
     #[test]
     fn new_loopback_energized_for_test_is_not_exposed_without_test_utils() {
-        // Em builds sem `test-utils`, `McuSafetyPlaneClient::new_loopback_energized_for_test`
-        // não pode existir como método inerente; caso contrário, sombrearia o trait acima
-        // retornando `McuSafetyPlaneClient` em vez de `&'static str` e falharia a compilação.
+        // Em builds sem `test-utils`, nem `new_loopback` nem `new_loopback_energized_for_test`
+        // existem como métodos inerentes; caso contrário, sombreariam o trait acima.
+        let marker_loopback: &'static str =
+            McuSafetyPlaneClient::<DummyProductionTransport>::new_loopback(SafetyLimits::default());
+        assert_eq!(marker_loopback, "absent_in_production");
         let marker: &'static str =
-            McuSafetyPlaneClient::new_loopback_energized_for_test(SafetyLimits::default());
+            McuSafetyPlaneClient::<DummyProductionTransport>::new_loopback_energized_for_test(
+                SafetyLimits::default(),
+            );
         assert_eq!(marker, "absent_in_production");
     }
 }
@@ -29,9 +92,9 @@ use arkhe_core::Digest32;
 use arkhe_kernel::authorized_action_executor::{
     journal_path_for_db, sign_authorization_token, ActionProposal, ActuatorDispatcher,
     AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode, Ed25519AuthorizationStore,
-    ExecutionDecision, HybridNonceWalConfig, InitialKillSwitchMode, McuSafetyPlaneClient,
-    SafeActuatorCommand, SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlaneClient,
-    SafetyRejection, WatchdogStage, REJECTED_AUTHORITY_VIOLATION,
+    ExecutionDecision, HybridNonceWalConfig, InitialKillSwitchMode, LoopbackMcuTransport,
+    McuSafetyPlaneClient, SafeActuatorCommand, SafetyCommand, SafetyDecision, SafetyLimits,
+    SafetyPlaneClient, SafetyRejection, WatchdogStage, REJECTED_AUTHORITY_VIOLATION,
 };
 #[cfg(feature = "test-utils")]
 use ed25519_dalek::SigningKey;
@@ -152,7 +215,7 @@ fn cleanup_db(path: &PathBuf) {
 }
 
 #[cfg(feature = "test-utils")]
-fn default_mcu_client() -> McuSafetyPlaneClient {
+fn default_mcu_client() -> McuSafetyPlaneClient<LoopbackMcuTransport> {
     McuSafetyPlaneClient::new_loopback_energized_for_test(SafetyLimits::default())
 }
 
