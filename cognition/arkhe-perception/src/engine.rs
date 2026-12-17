@@ -42,6 +42,59 @@ const MAX_CATCHUP_PERIODS: u64 = 16;
 /// Capacidade do canal ring buffer entregue ao MCU central (potência de 2).
 pub const MCU_RING_CAPACITY: usize = 1024;
 
+/// Perfil explícito de temporização do loop proprioceptivo de 1 kHz.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PacerProfile {
+    /// Perfil estrito de produção RT/HIL usando `PosixRealTimePacer` (`clock_nanosleep`).
+    #[default]
+    PosixStrictRt,
+    /// Perfil determinístico para hosts Linux não-RT em CI com `yield_now()` cooperativo + spin curto.
+    HybridSpinNonRt,
+}
+
+impl PacerProfile {
+    /// Retorna a identificação canônica serializada no relatório de auditoria.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PosixStrictRt => "POSIX_STRICT_RT",
+            Self::HybridSpinNonRt => "HYBRID_SPIN_NON_RT",
+        }
+    }
+
+    /// Converte uma string de CLI ou variável de ambiente em `PacerProfile`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "POSIX_STRICT_RT" | "POSIX-STRICT-RT" => Ok(Self::PosixStrictRt),
+            "HYBRID_SPIN_NON_RT" | "HYBRID-SPIN-NON-RT" => Ok(Self::HybridSpinNonRt),
+            other => Err(format!(
+                "perfil de temporizador inválido '{other}'; valores aceitos: POSIX_STRICT_RT, HYBRID_SPIN_NON_RT"
+            )),
+        }
+    }
+
+    /// Instancia o `RealTimePacer` correspondente ao perfil selecionado.
+    pub fn build_pacer(self) -> Box<dyn RealTimePacer> {
+        match self {
+            Self::PosixStrictRt => Box::new(PosixRealTimePacer::default()),
+            Self::HybridSpinNonRt => Box::new(HybridSpinPacer),
+        }
+    }
+}
+
+impl std::fmt::Display for PacerProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for PacerProfile {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
 /// Temporizador de tempo real injetável para controle de cadência do loop proprioceptivo de 1 kHz.
 pub trait RealTimePacer: Send {
     /// Configura a thread proprioceptiva antes do início do loop de tempo real
@@ -219,11 +272,18 @@ pub fn default_realtime_pacer() -> Box<dyn RealTimePacer> {
     Box::new(PosixRealTimePacer::default())
 }
 
-/// Temporizador portátil baseado em `std::thread::sleep` + spin curto (fallback não-POSIX).
+/// Temporizador híbrido para hosts Linux não-RT em CI: usa `std::thread::yield_now()`
+/// cooperativo até a janela final de spin e `spin_loop()` nos últimos microssegundos antes
+/// de `deadline_ns`, evitando o timer slack de `clock_nanosleep`/`std::thread::sleep`.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct StdRealTimePacer;
+pub struct HybridSpinPacer;
 
-impl RealTimePacer for StdRealTimePacer {
+impl HybridSpinPacer {
+    /// Janela final (em nanossegundos) dedicada a `spin_loop()` antes do deadline.
+    pub const SPIN_WINDOW_NS: u64 = 50_000;
+}
+
+impl RealTimePacer for HybridSpinPacer {
     #[inline]
     fn sleep_until_ns(
         &mut self,
@@ -231,18 +291,15 @@ impl RealTimePacer for StdRealTimePacer {
         deadline_ns: u64,
         running: &AtomicBool,
     ) -> u64 {
-        let after_ns = clock.now_ns();
-        if deadline_ns > after_ns {
-            let remaining_ns = deadline_ns - after_ns;
-            if remaining_ns > 250_000 {
-                #[cfg(not(target_arch = "wasm32"))]
-                std::thread::sleep(std::time::Duration::from_nanos(remaining_ns - 150_000));
+        while running.load(Ordering::Acquire) {
+            let now_ns = clock.now_ns();
+            if now_ns >= deadline_ns {
+                return now_ns.saturating_sub(deadline_ns);
             }
-            while running.load(Ordering::Acquire) && clock.now_ns() < deadline_ns {
+            if deadline_ns - now_ns > Self::SPIN_WINDOW_NS {
+                std::thread::yield_now();
+            } else {
                 std::hint::spin_loop();
-            }
-            if running.load(Ordering::Acquire) {
-                return clock.now_ns().saturating_sub(deadline_ns);
             }
         }
         0
@@ -379,7 +436,8 @@ impl DualTierPerceptionEngine {
     }
 
     /// Inicia o motor dual-tier com injeção explícita de `ImuFrameSource`, `VisionPipeline`
-    /// e `StereoFrameSource` (costura de integração para sensores reais e gravados).
+    /// e `StereoFrameSource` (costura de integração para sensores reais e gravados),
+    /// utilizando o temporizador de tempo real padrão (`default_realtime_pacer()`).
     pub fn start_with_sources(
         config: DualTierConfig,
         initial_fault: CameraFaultMode,
@@ -629,7 +687,8 @@ fn run_proprioceptive_loop(
         cycles += 1;
 
         // Temporização determinística de 1 kHz via `RealTimePacer` (`clock_nanosleep` e
-        // `timer_slack` reduzido no Linux), com telemetria explícita de overrun/overshoot.
+        // `timer_slack` reduzido no Linux RT ou `HybridSpinPacer` em CI não-RT), com
+        // telemetria explícita de overrun/overshoot sem reset silencioso.
         next_deadline_ns = next_deadline_ns.saturating_add(period_ns);
         let after_ns = shared.clock.now_ns();
         if next_deadline_ns > after_ns {
