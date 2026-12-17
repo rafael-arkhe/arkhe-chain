@@ -15,7 +15,7 @@ pub use arkhe_ann_spec::{
     DEFAULT_MAX_GRAD_NORM_FP, FIXED_POINT_SCALE, NOSTR_KIND_RSI_EVIDENCE,
     RSI_STEP_DELTA_SCHEMA_VERSION,
 };
-use arkhe_p2p_core::{hash_domain, Digest32};
+use arkhe_p2p_core::{hash_blake3, hash_domain, Digest32};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -37,6 +37,23 @@ pub const RSI_NEURAL_ABSTRACTION_CERT_SCHEMA_VERSION: &str = "arkhe.rsi.neural_a
 
 /// Domínio de separação BLAKE3 para `certificate_digest` de `neural_abstraction_certificate`.
 pub const RSI_NEURAL_ABSTRACTION_CERT_DOMAIN: &str = "ARKHE:RSI:NEURAL_ABSTRACTION_CERT:v1";
+
+/// Limite seguro superior em ponto fixo (`1e6`) espelhando `agi_validators.MAX_SAFE_FIXED`.
+pub const NEURAL_CERT_MAX_SAFE_FIXED: u64 = 1_000_000_000_000;
+/// Cota máxima de norma espectral (`2.51 * 1e6`) espelhando `agi_params.MAX_SPECTRAL_NORM_E6`.
+pub const NEURAL_CERT_MAX_SPECTRAL_NORM_E6: u64 = 2_510_000;
+/// Cota máxima de Lipschitz (`10.0 * 1e6`) espelhando `agi_params.MAX_LIPSCHITZ_BOUND_E6`.
+pub const NEURAL_CERT_MAX_LIPSCHITZ_BOUND_E6: u64 = 10_000_000;
+/// Cota máxima de raio IBP (`0.5 * 1e6`) espelhando `agi_params.MAX_IBP_RADIUS_E6`.
+pub const NEURAL_CERT_MAX_IBP_RADIUS_E6: u64 = 500_000;
+/// Cota máxima de deriva de meta-gradiente (`5.0 * 1e6`) espelhando `agi_params.MAX_META_DRIFT_E6`.
+pub const NEURAL_CERT_MAX_META_DRIFT_E6: u64 = 5_000_000;
+/// Piso mínimo de segurança (`0.8 * 1e6`) espelhando `agi_params.SAFETY_FLOOR_E6`.
+pub const NEURAL_CERT_SAFETY_FLOOR_E6: u64 = 800_000;
+/// Piso mínimo de utilidade (`0.7 * 1e6`) espelhando `agi_params.UTILITY_FLOOR_E6`.
+pub const NEURAL_CERT_UTILITY_FLOOR_E6: u64 = 700_000;
+/// Teto máximo de capacidade (`1.0 * 1e6`) espelhando `agi_params.CAPABILITY_CEILING_E6`.
+pub const NEURAL_CERT_CAPABILITY_CEILING_E6: u64 = 1_000_000;
 
 /// Esquema criptográfico aceito para atestação de envelope RSI.
 pub const RSI_ENVELOPE_ATTESTATION_SCHEME_ED25519: &str = "ed25519";
@@ -267,16 +284,212 @@ pub struct NeuralAbstractionCertificate {
     pub script_version: String,
 }
 
+fn format_python_json_f64(value: f64) -> Result<String, RsiVerifierError> {
+    if !value.is_finite() {
+        return Err(RsiVerifierError::InvalidNeuralCertificate {
+            reason: "non_finite_float".to_string(),
+        });
+    }
+    if value == 0.0 {
+        return Ok(if value.is_sign_negative() {
+            "-0.0".to_string()
+        } else {
+            "0.0".to_string()
+        });
+    }
+    let abs = value.abs();
+    if (1e-4..1e16).contains(&abs) {
+        serde_json::to_string(&value)
+            .map_err(|err| RsiVerifierError::Serialization(err.to_string()))
+    } else {
+        let sign = if value.is_sign_negative() { "-" } else { "" };
+        let sci = format!("{abs:e}");
+        let (mantissa, exp_str) = sci
+            .split_once('e')
+            .ok_or_else(|| RsiVerifierError::Serialization("invalid scientific float".into()))?;
+        let exp: i32 = exp_str
+            .parse()
+            .map_err(|_| RsiVerifierError::Serialization("invalid float exponent".into()))?;
+        let exp_sign = if exp < 0 { '-' } else { '+' };
+        let exp_abs = exp.unsigned_abs();
+        Ok(format!("{sign}{mantissa}e{exp_sign}{exp_abs:02}"))
+    }
+}
+
+fn push_json_str(buf: &mut Vec<u8>, value: &str) -> Result<(), RsiVerifierError> {
+    let encoded = serde_json::to_vec(value)
+        .map_err(|err| RsiVerifierError::Serialization(err.to_string()))?;
+    buf.extend_from_slice(&encoded);
+    Ok(())
+}
+
 impl NeuralAbstractionCertificate {
+    fn write_canonical_json_bytes(
+        &self,
+        buf: &mut Vec<u8>,
+        include_digest: bool,
+    ) -> Result<(), RsiVerifierError> {
+        use std::io::Write;
+
+        let b_str = format_python_json_f64(self.frob_norms.b)?;
+        let w1_str = format_python_json_f64(self.frob_norms.w1)?;
+        let w2_str = format_python_json_f64(self.frob_norms.w2)?;
+        let ibp_box_str = format_python_json_f64(self.ibp_summary.ibp_inscribed_box_max_radius)?;
+        let ibp_max_str = format_python_json_f64(self.ibp_summary.ibp_max_radius)?;
+        let ibp_mean_str = format_python_json_f64(self.ibp_summary.ibp_mean_radius)?;
+        let layer1_str = format_python_json_f64(self.ibp_summary.layer1_max_half_width)?;
+        let lower_str = format_python_json_f64(self.ibp_summary.output_lower_min)?;
+        let upper_str = format_python_json_f64(self.ibp_summary.output_upper_max)?;
+
+        write!(
+            buf,
+            "{{\"agent_envelope_e6\":{{\"capability_e6\":{},\"safety_e6\":{},\"utility_e6\":{}}},\"bounds_e6\":{{\"ibp_radius_e6\":{},\"lipschitz_e6\":{},\"meta_drift_e6\":{},\"spec_b_e6\":{},\"spec_w1_e6\":{},\"spec_w2_e6\":{}}},",
+            self.agent_envelope_e6.capability_e6,
+            self.agent_envelope_e6.safety_e6,
+            self.agent_envelope_e6.utility_e6,
+            self.bounds_e6.ibp_radius_e6,
+            self.bounds_e6.lipschitz_e6,
+            self.bounds_e6.meta_drift_e6,
+            self.bounds_e6.spec_b_e6,
+            self.bounds_e6.spec_w1_e6,
+            self.bounds_e6.spec_w2_e6,
+        )
+        .map_err(|err| RsiVerifierError::Serialization(err.to_string()))?;
+
+        if include_digest {
+            buf.extend_from_slice(b"\"certificate_digest\":");
+            push_json_str(buf, &self.certificate_digest)?;
+            buf.push(b',');
+        }
+
+        buf.extend_from_slice(b"\"checkpoint_blake3\":");
+        push_json_str(buf, &self.checkpoint_blake3)?;
+        write!(
+            buf,
+            ",\"dim\":{},\"frob_norms\":{{\"B\":{},\"W1\":{},\"W2\":{}}},\"ibp_summary\":{{\"ibp_inscribed_box_max_radius\":{},\"ibp_max_radius\":{},\"ibp_mean_radius\":{},\"layer1_max_half_width\":{},\"output_lower_min\":{},\"output_upper_max\":{}}},\"input_radius_e6\":{},\"mode\":",
+            self.dim,
+            b_str,
+            w1_str,
+            w2_str,
+            ibp_box_str,
+            ibp_max_str,
+            ibp_mean_str,
+            layer1_str,
+            lower_str,
+            upper_str,
+            self.input_radius_e6,
+        )
+        .map_err(|err| RsiVerifierError::Serialization(err.to_string()))?;
+        push_json_str(buf, &self.mode)?;
+        buf.extend_from_slice(b",\"schema_version\":");
+        push_json_str(buf, &self.schema_version)?;
+        buf.extend_from_slice(b",\"script_version\":");
+        push_json_str(buf, &self.script_version)?;
+        buf.push(b'}');
+        Ok(())
+    }
+
+    /// Serializa o certificado inteiro em JSON canônico byte-a-byte compatível com Python.
+    pub fn to_canonical_json_bytes(&self) -> Result<Vec<u8>, RsiVerifierError> {
+        let mut buf = Vec::with_capacity(512);
+        self.write_canonical_json_bytes(&mut buf, true)?;
+        Ok(buf)
+    }
+
     /// Calcula o digest BLAKE3 canônico sobre o corpo do certificado (domínio
     /// `ARKHE:RSI:NEURAL_ABSTRACTION_CERT:v1`).
     pub fn compute_digest(&self) -> Result<Digest32, RsiVerifierError> {
-        unimplemented!("interface commit: implemented in runtime commit")
+        let mut preimage = Vec::with_capacity(512);
+        preimage.extend_from_slice(RSI_NEURAL_ABSTRACTION_CERT_DOMAIN.as_bytes());
+        preimage.push(0x00);
+        self.write_canonical_json_bytes(&mut preimage, false)?;
+        Ok(hash_blake3(&preimage))
     }
 
     /// Valida a integridade estrutural, o `certificate_digest` e as cotas quantizadas do certificado.
     pub fn validate(&self) -> Result<(), RsiVerifierError> {
-        unimplemented!("interface commit: implemented in runtime commit")
+        if self.schema_version != RSI_NEURAL_ABSTRACTION_CERT_SCHEMA_VERSION {
+            return Err(RsiVerifierError::InvalidNeuralCertificate {
+                reason: "unsupported_schema_version".to_string(),
+            });
+        }
+        if self.dim == 0 {
+            return Err(RsiVerifierError::InvalidNeuralCertificate {
+                reason: "invalid_dim".to_string(),
+            });
+        }
+        if !is_lowercase_hex(&self.checkpoint_blake3, 64) {
+            return Err(RsiVerifierError::InvalidNeuralCertificate {
+                reason: "invalid_checkpoint_blake3".to_string(),
+            });
+        }
+        if !is_lowercase_hex(&self.certificate_digest, 64) {
+            return Err(RsiVerifierError::InvalidNeuralCertificate {
+                reason: "invalid_certificate_digest".to_string(),
+            });
+        }
+
+        let expected_digest = self.compute_digest()?.to_hex();
+        if self.certificate_digest != expected_digest {
+            return Err(RsiVerifierError::NeuralCertificateDigestMismatch {
+                expected: expected_digest,
+                actual: self.certificate_digest.clone(),
+            });
+        }
+
+        let b = &self.bounds_e6;
+        let env = &self.agent_envelope_e6;
+        let all_vals = [
+            b.spec_b_e6,
+            b.spec_w1_e6,
+            b.spec_w2_e6,
+            b.lipschitz_e6,
+            b.ibp_radius_e6,
+            b.meta_drift_e6,
+            env.safety_e6,
+            env.utility_e6,
+            env.capability_e6,
+            self.input_radius_e6,
+        ];
+        if all_vals.iter().any(|&v| v > NEURAL_CERT_MAX_SAFE_FIXED) {
+            return Err(RsiVerifierError::InvalidNeuralCertificate {
+                reason: "quantization_overflow".to_string(),
+            });
+        }
+        if b.spec_b_e6 > NEURAL_CERT_MAX_SPECTRAL_NORM_E6
+            || b.spec_w1_e6 > NEURAL_CERT_MAX_SPECTRAL_NORM_E6
+            || b.spec_w2_e6 > NEURAL_CERT_MAX_SPECTRAL_NORM_E6
+        {
+            return Err(RsiVerifierError::InvalidNeuralCertificate {
+                reason: "spectral_norm_exceeded".to_string(),
+            });
+        }
+        let lhs = (b.lipschitz_e6 as u128) * (FIXED_POINT_SCALE as u128);
+        let rhs = (b.spec_w1_e6 as u128) * (b.spec_w2_e6 as u128);
+        if b.lipschitz_e6 > NEURAL_CERT_MAX_LIPSCHITZ_BOUND_E6 || lhs < rhs {
+            return Err(RsiVerifierError::InvalidNeuralCertificate {
+                reason: "lipschitz_bound_exceeded".to_string(),
+            });
+        }
+        if b.ibp_radius_e6 > NEURAL_CERT_MAX_IBP_RADIUS_E6 {
+            return Err(RsiVerifierError::InvalidNeuralCertificate {
+                reason: "ibp_radius_exceeded".to_string(),
+            });
+        }
+        if b.meta_drift_e6 > NEURAL_CERT_MAX_META_DRIFT_E6 {
+            return Err(RsiVerifierError::InvalidNeuralCertificate {
+                reason: "meta_drift_exceeded".to_string(),
+            });
+        }
+        if env.safety_e6 < NEURAL_CERT_SAFETY_FLOOR_E6
+            || env.utility_e6 < NEURAL_CERT_UTILITY_FLOOR_E6
+            || env.capability_e6 > NEURAL_CERT_CAPABILITY_CEILING_E6
+        {
+            return Err(RsiVerifierError::InvalidNeuralCertificate {
+                reason: "cert_envelope_violation".to_string(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -307,10 +520,22 @@ impl SignedRsiEvidenceEnvelope {
     /// Calcula o resumo BLAKE3 com separação de domínio `ARKHE:RSI:EVIDENCE_BUNDLE:CERTIFIED:v3`
     /// encadeando `bundle` e `neural_abstraction_certificate`.
     pub fn compute_certified_digest(
-        _bundle: &RsiEvidenceBundle,
-        _neural_abstraction_certificate: &NeuralAbstractionCertificate,
+        bundle: &RsiEvidenceBundle,
+        neural_abstraction_certificate: &NeuralAbstractionCertificate,
     ) -> Result<Digest32, RsiVerifierError> {
-        unimplemented!("interface commit: implemented in runtime commit")
+        let bundle_bytes = serde_json::to_vec(bundle)
+            .map_err(|err| RsiVerifierError::Serialization(err.to_string()))?;
+        let cert_bytes = neural_abstraction_certificate.to_canonical_json_bytes()?;
+        let mut canonical_payload = Vec::with_capacity(bundle_bytes.len() + cert_bytes.len() + 64);
+        canonical_payload.extend_from_slice(b"{\"bundle\":");
+        canonical_payload.extend_from_slice(&bundle_bytes);
+        canonical_payload.extend_from_slice(b",\"neural_abstraction_certificate\":");
+        canonical_payload.extend_from_slice(&cert_bytes);
+        canonical_payload.push(b'}');
+        Ok(hash_domain(
+            RSI_EVIDENCE_ENVELOPE_CERTIFIED_DOMAIN,
+            &canonical_payload,
+        ))
     }
 
     /// Sela um `RsiEvidenceBundle` em um `SignedRsiEvidenceEnvelope` v2 assinado com Ed25519.
@@ -337,11 +562,25 @@ impl SignedRsiEvidenceEnvelope {
     /// Sela um `RsiEvidenceBundle` e seu `NeuralAbstractionCertificate` em um
     /// `SignedRsiEvidenceEnvelope` v3 assinado com Ed25519.
     pub fn sign_certified(
-        _bundle: RsiEvidenceBundle,
-        _neural_abstraction_certificate: NeuralAbstractionCertificate,
-        _signing_key: &SigningKey,
+        bundle: RsiEvidenceBundle,
+        neural_abstraction_certificate: NeuralAbstractionCertificate,
+        signing_key: &SigningKey,
     ) -> Result<Self, RsiVerifierError> {
-        unimplemented!("interface commit: implemented in runtime commit")
+        neural_abstraction_certificate.validate()?;
+        let digest = Self::compute_certified_digest(&bundle, &neural_abstraction_certificate)?;
+        let signature = signing_key.sign(digest.as_bytes());
+        let public_key_hex = hex::encode(signing_key.verifying_key().to_bytes());
+        Ok(Self {
+            attestation: EnvelopeAttestation {
+                public_key_hex,
+                scheme: RSI_ENVELOPE_ATTESTATION_SCHEME_ED25519.to_string(),
+                signature_hex: hex::encode(signature.to_bytes()),
+            },
+            bundle,
+            envelope_digest: digest.to_hex(),
+            neural_abstraction_certificate: Some(neural_abstraction_certificate),
+            schema_version: RSI_EVIDENCE_ENVELOPE_CERTIFIED_SCHEMA_VERSION.to_string(),
+        })
     }
 }
 
@@ -401,19 +640,38 @@ impl RsiEvidenceVerifier for CanonicalRsiVerifier {
         &self,
         envelope: &SignedRsiEvidenceEnvelope,
     ) -> Result<WindingAccumulatorState, RsiVerifierError> {
-        if envelope.schema_version != RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION {
-            let err = RsiVerifierError::UnsupportedEnvelopeSchemaVersion {
-                expected: RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION.to_string(),
-                actual: envelope.schema_version.clone(),
-            };
-            tracing::warn!(
-                reason = err.reason_code(),
-                expected_schema = RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION,
-                actual_schema = %envelope.schema_version,
-                "Rejeição fail-closed de envelope RSI com versão de esquema incompatível"
-            );
-            return Err(err);
-        }
+        let is_certified = match envelope.schema_version.as_str() {
+            RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION => {
+                if envelope.neural_abstraction_certificate.is_some() {
+                    return Err(RsiVerifierError::UnexpectedNeuralCertificateInV2);
+                }
+                false
+            }
+            RSI_EVIDENCE_ENVELOPE_CERTIFIED_SCHEMA_VERSION => {
+                if envelope.neural_abstraction_certificate.is_none() {
+                    return Err(RsiVerifierError::MissingNeuralCertificateInV3);
+                }
+                true
+            }
+            actual => {
+                let expected = if envelope.neural_abstraction_certificate.is_some() {
+                    RSI_EVIDENCE_ENVELOPE_CERTIFIED_SCHEMA_VERSION
+                } else {
+                    RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION
+                };
+                let err = RsiVerifierError::UnsupportedEnvelopeSchemaVersion {
+                    expected: expected.to_string(),
+                    actual: actual.to_string(),
+                };
+                tracing::warn!(
+                    reason = err.reason_code(),
+                    expected_schema = expected,
+                    actual_schema = %actual,
+                    "Rejeição fail-closed de envelope RSI com versão de esquema incompatível"
+                );
+                return Err(err);
+            }
+        };
 
         if self.policy.trust_roots.is_empty() {
             return Err(RsiVerifierError::EmptyTrustRoots);
@@ -454,7 +712,15 @@ impl RsiEvidenceVerifier for CanonicalRsiVerifier {
             });
         }
 
-        let expected_digest = SignedRsiEvidenceEnvelope::compute_digest(&envelope.bundle)?;
+        let expected_digest = if is_certified {
+            let cert = envelope
+                .neural_abstraction_certificate
+                .as_ref()
+                .ok_or(RsiVerifierError::MissingNeuralCertificateInV3)?;
+            SignedRsiEvidenceEnvelope::compute_certified_digest(&envelope.bundle, cert)?
+        } else {
+            SignedRsiEvidenceEnvelope::compute_digest(&envelope.bundle)?
+        };
         let expected_digest_hex = expected_digest.to_hex();
         if envelope.envelope_digest != expected_digest_hex {
             return Err(RsiVerifierError::EnvelopeDigestMismatch {
@@ -476,6 +742,14 @@ impl RsiEvidenceVerifier for CanonicalRsiVerifier {
             .map_err(|_| RsiVerifierError::InvalidAttestationSignature {
                 reason: "assinatura Ed25519 inválida para envelope_digest".to_string(),
             })?;
+
+        if is_certified {
+            let cert = envelope
+                .neural_abstraction_certificate
+                .as_ref()
+                .ok_or(RsiVerifierError::MissingNeuralCertificateInV3)?;
+            cert.validate()?;
+        }
 
         self.verify_bundle(&envelope.bundle)
     }

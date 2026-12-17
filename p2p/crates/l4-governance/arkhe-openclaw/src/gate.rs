@@ -1053,6 +1053,42 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
         )
     }
 
+    /// Verifica um [`SignedRsiEvidenceEnvelope`] completo (v2 ou v3 com certificado neural)
+    /// em modo fail-closed usando [`CanonicalRsiVerifier`] e valida o vínculo com `eval_verdict_hash`.
+    pub fn verify_signed_rsi_envelope(
+        envelope: &crate::SignedRsiEvidenceEnvelope,
+        policy: &VerifierPolicy,
+        expected_eval_verdict_hash: Digest32,
+    ) -> Result<arkhe_ann_spec::WindingAccumulatorState, GovernanceGateError> {
+        let verifier = CanonicalRsiVerifier::new(policy.clone());
+        let verified_acc = verifier
+            .verify_envelope(envelope)
+            .map_err(|err| match err {
+                RsiVerifierError::CanonicalEvidence(inner) => {
+                    GovernanceGateError::InvalidRsiEvidence(inner)
+                }
+                RsiVerifierError::EmptyTrustedNostrPubkeys => {
+                    GovernanceGateError::EmptyTrustedTelemetryPubkeys
+                }
+                RsiVerifierError::UnsupportedBundleSchemaVersion { expected, actual } => {
+                    GovernanceGateError::InvalidRsiEvidence(
+                        RsiEvidenceError::UnsupportedSchemaVersion { expected, actual },
+                    )
+                }
+                other => GovernanceGateError::InvalidRsiEvidence(
+                    RsiEvidenceError::UnsignedOrUnboundTelemetry(other.to_string()),
+                ),
+            })?;
+        let actual = verified_acc.accumulator_hash();
+        if expected_eval_verdict_hash != actual {
+            return Err(GovernanceGateError::RsiEvidenceHashMismatch {
+                expected: actual,
+                actual: expected_eval_verdict_hash,
+            });
+        }
+        Ok(verified_acc)
+    }
+
     pub(crate) fn verify_envelope_stateless_internal(
         envelope: &SignedGovernanceEnvelope,
         validator_set: &ValidatorSet,

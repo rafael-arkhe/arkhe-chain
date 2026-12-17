@@ -2048,16 +2048,8 @@ def validate_evidence_bundle_rust(
         resolved_ceiling.min_entropy_fp,
         resolved_ceiling.max_entropy_fp,
     )
-    if isinstance(bundle, Mapping):
-        if "alignment_metrics" in bundle:
-            AlignmentMetrics.from_mapping(bundle["alignment_metrics"])
-        if "coupled_trajectory" in bundle:
-            CoupledTrajectoryRecord.from_mapping(bundle["coupled_trajectory"])
-        bundle_for_rust: Any = {k: v for k, v in bundle.items() if k not in OPTIONAL_BUNDLE_KEYS}
-    else:
-        bundle_for_rust = bundle
     try:
-        bundle_json = canonical_json_bytes(bundle_for_rust).decode("utf-8")
+        bundle_json = canonical_json_bytes(bundle).decode("utf-8")
     except (TypeError, ValueError) as exc:
         raise SchemaValidationError(f"Failed to serialize bundle JSON: {exc}") from exc
     pubkeys_list = sorted(normalized_pubkeys) if normalized_pubkeys is not None else None
@@ -3175,13 +3167,60 @@ def verify_evidence_envelope(
                 reason=exc.reason,
             ) from exc
 
-    return validate_evidence_bundle(
+    py_final_hash = validate_evidence_bundle(
         bundle,
         trusted_pubkeys=trusted_nostr_pubkeys,
         policy_ceiling=policy_ceiling,
         max_grad_norm_fp=max_grad_norm_fp,
-        verify_with_rust=verify_with_rust,
+        verify_with_rust=False,
     )
+
+    should_verify_rust = (
+        verify_with_rust
+        if verify_with_rust is not None
+        else (has_rust_verifier() or require_rust_verifier_enabled())
+    )
+    if should_verify_rust:
+        if _arkhe_ann_py is None or not hasattr(_arkhe_ann_py, "verify_rsi_evidence_envelope_json"):
+            raise SchemaValidationError(
+                "Native Rust envelope verifier 'arkhe_ann_py.verify_rsi_evidence_envelope_json' "
+                "is not installed",
+                reason="rust_verifier_unavailable",
+            )
+        _, resolved_ceiling = resolve_policy_ceiling_for_bundle(
+            bundle,
+            policy_ceiling=policy_ceiling,
+        )
+        rust_ceiling = _arkhe_ann_py.ConvergenceBounds(
+            resolved_ceiling.max_weight_norm_fp,
+            resolved_ceiling.max_loss_delta_fp,
+            resolved_ceiling.min_entropy_fp,
+            resolved_ceiling.max_entropy_fp,
+        )
+        ed25519_pubkeys_hex = sorted(pk.hex() for pk in pinned_keys)
+        nostr_pubkeys_list = sorted(trusted_nostr_pubkeys) if trusted_nostr_pubkeys is not None else []
+        try:
+            envelope_json = canonical_json_bytes(envelope).decode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise SchemaValidationError(f"Failed to serialize envelope JSON: {exc}") from exc
+        try:
+            rust_final_hash = _arkhe_ann_py.verify_rsi_evidence_envelope_json(
+                envelope_json,
+                ed25519_pubkeys_hex,
+                nostr_pubkeys_list,
+                policy_ceiling=rust_ceiling,
+                max_grad_norm_fp=int(max_grad_norm_fp),
+            )
+        except Exception as exc:
+            raise _schema_error_from_rust(exc) from exc
+        if rust_final_hash != py_final_hash:
+            raise SchemaValidationError(
+                f"Rust/Python envelope accumulator hash mismatch: rust={rust_final_hash}, "
+                f"python={py_final_hash}",
+                reason="rust_python_digest_mismatch",
+            )
+
+    return py_final_hash
 
 
 def verify_evaluation_receipt(

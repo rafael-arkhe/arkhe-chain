@@ -749,6 +749,16 @@ pub fn verify_rsi_evidence_bundle_with_policy(
     if bundle.steps.is_empty() {
         return Err(RsiEvidenceError::EmptySteps);
     }
+    if let Some(coupled) = &bundle.coupled_trajectory {
+        if coupled.causal_trajectory_steps.is_empty()
+            || coupled.coupled_alignment_steps.is_empty()
+            || coupled.meta_regret_steps.is_empty()
+        {
+            return Err(RsiEvidenceError::Serialization(
+                "empty_coupled_trajectory_steps".to_string(),
+            ));
+        }
+    }
 
     check_bounds_within_policy(&bundle.convergence_bounds, &policy_ceiling)?;
 
