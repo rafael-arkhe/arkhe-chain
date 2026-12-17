@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import pytest
-import rsi_evidence
-import rsi_provenance
+from arkhe_rsi_jax import rsi_evidence, rsi_provenance
 
 
 @pytest.mark.fast

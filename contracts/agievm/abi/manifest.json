@@ -71,9 +71,9 @@
       "file_sha256": "7ad077b1602b66cce581c2d4c611af22993cd967259b69aa7466207f21503a7f"
     },
     "WavsSgxTeeVerifier": {
-      "abi_sha256": "f6f702e745111efe5bf62c932b944c84aa039009a6eacf7434a4fb363fb68fb7",
+      "abi_sha256": "e16c8a3c6ad7f8a5404f30612cbbc2c0e85c56bbfc78322bbc54c85c724cdd19",
       "file": "WavsSgxTeeVerifier.json",
-      "file_sha256": "b57c6967d1812a9294c11e1ec04057dd9917e3f58cebe9d0b806241c18fab487"
+      "file_sha256": "bb64dd844f1e0b5b01d5dbb553fa47a249de2ed672c018817021257c580ee751"
     }
   },
   "evm_version": "cancun",
