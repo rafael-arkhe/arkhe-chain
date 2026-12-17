@@ -1,0 +1,63 @@
+name: Setup Arkhe Python Environment
+description: Configura Python 3.12, Rust com sccache, instala uv e sincroniza o workspace unificado com uv sync --frozen (incluindo arkhe-native).
+
+inputs:
+  python-version:
+    description: Versão do Python a ser configurada no runner.
+    required: false
+    default: "3.12"
+  rust-toolchain:
+    description: Versão da toolchain Rust a ser configurada via setup-rust-ci.
+    required: false
+    default: "1.100.1"
+  rust-components:
+    description: Componentes adicionais da toolchain Rust (ex. rustfmt, clippy).
+    required: false
+    default: "rustfmt, clippy"
+  uv-sync-args:
+    description: Argumentos adicionais passados para `uv sync --frozen` (ex. `--extra rsi-jax`).
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Rust CI (${{ inputs.rust-toolchain }} + rust-cache + sccache)
+      uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
+      with:
+        toolchain: ${{ inputs.rust-toolchain }}
+        components: ${{ inputs.rust-components }}
+        enable-sccache: "true"
+
+    - name: Setup Python (${{ inputs.python-version }})
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Cache uv packages
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/uv
+        key: ${{ runner.os }}-uv-${{ hashFiles('uv.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-uv-
+
+    - name: Install uv
+      shell: bash
+      run: |
+        set -euo pipefail
+        python -m pip install --no-cache-dir "uv>=0.6,<1.0"
+
+    - name: Sync unified uv workspace and build arkhe-native
+      shell: bash
+      env:
+        UV_SYNC_ARGS: ${{ inputs.uv-sync-args }}
+      run: |
+        set -euo pipefail
+        if [[ -n "${UV_SYNC_ARGS}" ]]; then
+          read -r -a sync_args <<< "${UV_SYNC_ARGS}"
+          uv sync --frozen "${sync_args[@]}"
+        else
+          uv sync --frozen
+        fi
+        echo "UV_FROZEN=1" >> "${GITHUB_ENV}"

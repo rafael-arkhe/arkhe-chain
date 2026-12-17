@@ -2,20 +2,16 @@
 
 import json
 import math
-import os
 import subprocess
 import sys
 
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from arkhe_rsi_jax import interference_transformer as it
+from arkhe_rsi_jax import rsi_evidence
 from jax import random
 from scipy import stats as scipy_stats
-
-sys.path.insert(0, os.path.dirname(__file__))
-
-import interference_transformer as it
-import rsi_evidence
 
 # ==============================================================================
 # 1. Seed parsing and defaults
@@ -342,12 +338,12 @@ def test_suite_definitions_cover_mul_add_and_order_trend():
 def test_cli_all_suite_json_and_text_outputs(tmp_path):
     json_path = tmp_path / "report.json"
     text_path = tmp_path / "report.txt"
-    script = os.path.join(os.path.dirname(__file__), "interference_transformer.py")
 
     proc = subprocess.run(
         [
             sys.executable,
-            script,
+            "-m",
+            "arkhe_rsi_jax.interference_transformer",
             "--suite",
             "all",
             "--steps",
@@ -416,12 +412,12 @@ def test_cli_all_suite_json_and_text_outputs(tmp_path):
 @pytest.mark.slow
 def test_cli_exits_nonzero_with_diagnostic_on_extreme_lr(tmp_path):
     json_path = tmp_path / "fail.json"
-    script = os.path.join(os.path.dirname(__file__), "interference_transformer.py")
 
     proc = subprocess.run(
         [
             sys.executable,
-            script,
+            "-m",
+            "arkhe_rsi_jax.interference_transformer",
             "--suite",
             "stress",
             "--steps",

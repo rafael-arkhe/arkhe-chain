@@ -44,7 +44,8 @@ fn fixture(probabilities: &[(u16, bool)]) -> (Vec<ResolvedPrediction>, Vec<Evide
 #[test]
 fn references_are_not_confidence_or_coverage() {
     for refs in [vec![], vec![cohort()]] {
-        let (assessment, record) = arkhe_metacognition::assess(cohort(), cohort(), refs);
+        let (assessment, record) =
+            arkhe_metacognition::assess_with_snapshot(cohort(), cohort(), refs, None);
         assert_eq!(assessment.confidence_bps, None);
         assert_eq!(assessment.evidence_coverage_bps, None);
         assert_eq!(record.confidence_bps, None);

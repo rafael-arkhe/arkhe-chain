@@ -3,7 +3,7 @@
 //!
 //! Strictly adheres to ADR-001: generated plans are proposals only and carry no
 //! execution or signing authority.
-use crate::{plan, Plan, PlanStep};
+use crate::{build_plan_record, Plan, PlanStep};
 use arkhe_cognition_sdk::{work::WorkIntent, worker::WorkerExecutionRecord};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -141,6 +141,6 @@ impl Planner for TopologicalDagPlanner {
             })
             .collect();
 
-        Ok(plan(intent, steps))
+        Ok(build_plan_record(intent, steps))
     }
 }
