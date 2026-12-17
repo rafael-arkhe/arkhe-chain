@@ -201,4 +201,221 @@ describe('MediaIntakeCard', () => {
     expect(writeTextSpy.mock.calls[0][0]).toContain('full_band_mix.mp3');
     expect(copyBtn?.textContent).toContain('Comando copiado!');
   });
+
+  it('announces discrete stages without percentage ticks, handles repeated CLI copy, and omits conditional role="status"', async () => {
+    const writeTextSpy = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: writeTextSpy },
+      configurable: true,
+    });
+
+    let resolveIngest!: (value: IngestedAudioResult) => void;
+    let capturedOnProgress: ((p: MediaIngestionProgress) => void) | undefined;
+
+    const mockIngestion = {
+      ingestFile: vi.fn((_file: File, options?: MediaIngestionOptions) => {
+        capturedOnProgress = options?.onProgress;
+        return new Promise<IngestedAudioResult>((resolve) => {
+          resolveIngest = resolve;
+        });
+      }),
+      estimateMidiDurationSeconds: vi.fn(() => 0),
+    };
+
+    await TestBed.configureTestingModule({
+      imports: [MediaIntakeCard],
+      providers: [
+        provideMelodicLabIcons(),
+        { provide: MediaIngestionService, useValue: mockIngestion },
+      ],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(MediaIntakeCard);
+    fixture.componentRef.setInput('side', 'A');
+    fixture.componentRef.setInput('accent', 'amber');
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const liveHost = el.querySelector('arkhe-status-region[data-testid="media-intake-status-live"]');
+    expect(liveHost).toBeTruthy();
+    const statusNode = liveHost?.querySelector('[role="status"][aria-live="polite"]');
+    expect(statusNode).toBeTruthy();
+
+    const wavFile = new File([new Uint8Array([1, 2, 3, 4])], 'low_voice.wav', { type: 'audio/wav' });
+    const pending = fixture.componentInstance.handleFile(wavFile);
+    fixture.detectChanges();
+
+    const initialAnnouncement = statusNode?.textContent?.trim() ?? '';
+    expect(initialAnnouncement.length).toBeGreaterThan(0);
+    expect(initialAnnouncement).not.toMatch(/\d+%/);
+
+    // Same-stage numeric progress tick must not inject % into live region
+    capturedOnProgress?.({ stage: 'hashing', progress: 0.9, label: 'Calculando hash SHA-256 (90%)…' });
+    fixture.detectChanges();
+    expect(statusNode?.textContent?.trim()).toBe(initialAnnouncement);
+
+    // Discrete stage transitions update the live region without numeric progress ticks
+    capturedOnProgress?.({ stage: 'decoding', progress: 0.5, label: 'Decodificando áudio localmente…' });
+    fixture.detectChanges();
+    expect(statusNode?.textContent).toContain('Decodificando áudio localmente…');
+    expect(statusNode?.textContent).not.toMatch(/\d+%/);
+
+    capturedOnProgress?.({ stage: 'tracking', progress: 0.8, label: 'Extraindo melodia (YIN)…' });
+    fixture.detectChanges();
+    expect(statusNode?.textContent).toContain('Extraindo melodia (YIN)…');
+    expect(statusNode?.textContent).not.toMatch(/\d+%/);
+
+    resolveIngest(makeAudioResult({ fileName: 'low_voice.wav', voicedFrameRatio: 0.14 }));
+    await pending;
+    fixture.detectChanges();
+
+    // Conditional low-voicing banner must not declare role="status"
+    const fallback = el.querySelector('[data-testid="low-voicing-fallback"]');
+    expect(fallback).toBeTruthy();
+    expect(fallback?.getAttribute('role')).toBeNull();
+    expect(statusNode?.textContent).toContain('14%');
+
+    // Repeated CLI copy clears and re-announces the confirmation
+    const copyBtn = el.querySelector<HTMLButtonElement>('[data-testid="fallback-copy-cli-btn"]');
+    copyBtn?.click();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    const firstCopyText = statusNode?.textContent?.trim() ?? '';
+    expect(firstCopyText).toMatch(/copiado/i);
+
+    copyBtn?.click();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    expect(writeTextSpy).toHaveBeenCalledTimes(2);
+    expect(statusNode?.textContent?.trim()).toBe(firstCopyText);
+  });
+
+  it('restores focus via afterNextRender on openManualEditor, cancelIngestion(true), and clearMedia without stealing focus on restoreFocus=false', async () => {
+    const mockIngestion = {
+      ingestFile: vi.fn((_file: File, options?: MediaIngestionOptions) => {
+        return new Promise<IngestedAudioResult>((_resolve, reject) => {
+          options?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Análise cancelada pelo usuário.', 'AbortError'));
+          });
+        });
+      }),
+      estimateMidiDurationSeconds: vi.fn(() => 0),
+    };
+
+    await TestBed.configureTestingModule({
+      imports: [MediaIntakeCard],
+      providers: [
+        provideMelodicLabIcons(),
+        { provide: MediaIngestionService, useValue: mockIngestion },
+      ],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(MediaIntakeCard);
+    fixture.componentRef.setInput('side', 'B');
+    fixture.componentRef.setInput('accent', 'rose');
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const titleInput = el.querySelector<HTMLInputElement>('#custom-title-b');
+    titleInput?.focus();
+    expect(document.activeElement?.id).toBe('custom-title-b');
+
+    // Programmatic cancelIngestion() defaults to restoreFocus=false and does not steal focus
+    const wavFile = new File([new Uint8Array([1, 2, 3, 4])], 'track_b.wav', { type: 'audio/wav' });
+    const pending1 = fixture.componentInstance.handleFile(wavFile);
+    fixture.detectChanges();
+    fixture.componentInstance.cancelIngestion();
+    await pending1;
+    fixture.detectChanges();
+    await fixture.whenStable();
+    expect(document.activeElement?.id).toBe('custom-title-b');
+
+    // User cancel button invokes cancelIngestion(true) and focuses #custom-midi-b after render
+    const pending2 = fixture.componentInstance.handleFile(wavFile);
+    fixture.detectChanges();
+    const cancelBtn = el.querySelector<HTMLButtonElement>('[data-testid="cancel-ingestion-btn"]');
+    cancelBtn?.click();
+    await pending2;
+    fixture.detectChanges();
+    await fixture.whenStable();
+    expect(document.activeElement?.id).toBe('custom-midi-b');
+
+    // openManualEditor() reveals the hidden panel and focuses #custom-notes-b after render
+    fixture.componentInstance.openManualEditor();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    expect(fixture.componentInstance.showManual()).toBe(true);
+    expect(document.activeElement?.id).toBe('custom-notes-b');
+
+    // clearMedia() resets media and restores focus to #custom-midi-b after render
+    fixture.componentInstance.media.set(makeAudioResult({ fileName: 'loaded_b.wav' }));
+    fixture.detectChanges();
+    const clearBtn = el.querySelector<HTMLButtonElement>('button[aria-label="Remover arquivo do Alvo B"]');
+    clearBtn?.click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    expect(fixture.componentInstance.media()).toBeNull();
+    expect(document.activeElement?.id).toBe('custom-midi-b');
+  });
+
+  it('applies WCAG AA contrast tokens to pending pills, progressbar track, waveform bars, and dropzone', async () => {
+    let resolveIngest!: (value: IngestedAudioResult) => void;
+    const mockIngestion = {
+      ingestFile: vi.fn(
+        () =>
+          new Promise<IngestedAudioResult>((resolve) => {
+            resolveIngest = resolve;
+          }),
+      ),
+      estimateMidiDurationSeconds: vi.fn(() => 0),
+    };
+
+    await TestBed.configureTestingModule({
+      imports: [MediaIntakeCard],
+      providers: [
+        provideMelodicLabIcons(),
+        { provide: MediaIngestionService, useValue: mockIngestion },
+      ],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(MediaIntakeCard);
+    fixture.componentRef.setInput('side', 'B');
+    fixture.componentRef.setInput('accent', 'rose');
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const dropzone = el.querySelector<HTMLLabelElement>('label[for="custom-midi-b"]');
+    expect(dropzone?.classList.contains('arkhe-file-upload-dropzone')).toBe(true);
+    expect(dropzone?.className).not.toContain('border-slate-700');
+
+    fixture.componentInstance.dragOver.set(true);
+    fixture.detectChanges();
+    expect(dropzone?.classList.contains('arkhe-file-upload-dragging')).toBe(true);
+    fixture.componentInstance.dragOver.set(false);
+    fixture.detectChanges();
+
+    const wavFile = new File([new Uint8Array([1, 2, 3, 4])], 'contrast_b.wav', { type: 'audio/wav' });
+    const pending = fixture.componentInstance.handleFile(wavFile);
+    fixture.detectChanges();
+
+    const progressPanel = el.querySelector('[data-testid="ingestion-progress-panel"]');
+    expect(progressPanel?.innerHTML).toContain('text-slate-400');
+    expect(progressPanel?.innerHTML).not.toContain('text-slate-500');
+    const progressBar = progressPanel?.querySelector('[role="progressbar"]');
+    expect(progressBar?.className).toContain('border-slate-500');
+
+    resolveIngest(makeAudioResult({ fileName: 'contrast_b.wav' }));
+    await pending;
+    fixture.detectChanges();
+
+    const roseBar = el.querySelector('[data-testid="waveform-bar"]');
+    expect(roseBar?.getAttribute('fill')).toBe('rgba(251, 113, 133, 0.65)');
+
+    fixture.componentRef.setInput('accent', 'amber');
+    fixture.detectChanges();
+    const amberBar = el.querySelector('[data-testid="waveform-bar"]');
+    expect(amberBar?.getAttribute('fill')).toBe('rgba(251, 191, 36, 0.65)');
+  });
 });
