@@ -8,6 +8,7 @@ import {
 } from "@root-contracts/ArkheValidityBridge.sol";
 import {Groth16Verifier} from "@root-contracts/Groth16Verifier.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
+import {AutomataDcapQuoteAdapter} from "../src/AutomataDcapQuoteAdapter.sol";
 import {IDcapQuoteVerifier} from "../src/IDcapQuoteVerifier.sol";
 import {ActionGate} from "../src/ActionGate.sol";
 import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
@@ -18,6 +19,7 @@ import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {MockAutomataDcapAttestation} from "./mocks/MockAutomataDcapAttestation.sol";
 import {MockDcapQuoteVerifier} from "./mocks/MockDcapQuoteVerifier.sol";
 import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
 
@@ -1229,6 +1231,218 @@ contract DualFactorBn254TeeTest is Test {
             assertTrue(okHvRes.approved);
             assertEq(okHvRes.reasonCode, ReasonCodes.APPROVED);
             assertEq(gate.lastNonce(signerKey), 1);
+        }
+    }
+
+    function _buildSgxV3HighSQuote(bytes32 reportDataHead, bytes32 mrEnclave, bytes32 mrSigner)
+        internal
+        pure
+        returns (bytes memory quote)
+    {
+        // Header (48 bytes) + SGX EnclaveReport (384 bytes) + sigDataLen (4 bytes) + P-256 sig (64 bytes, high-s)
+        quote = new bytes(48 + 384 + 4 + 64);
+        // version = 3 (LE), attKeyType = 2 (LE), teeType = SGX (0)
+        quote[0] = 0x03;
+        quote[2] = 0x02;
+        // qeSvn = 1, pceSvn = 1
+        quote[8] = 0x01;
+        quote[10] = 0x01;
+        // Intel QE Vendor ID (16 bytes em offset 12..28)
+        bytes16 qeVendorId = 0x939a7233f79c4ca9940a0db3957f0607;
+        for (uint256 i = 0; i < 16; i++) {
+            quote[12 + i] = qeVendorId[i];
+        }
+        // EnclaveReport (offset 48): attributes = 0 (DEBUG == 0), mrEnclave em +64, mrSigner em +128, reportData em +320
+        assembly {
+            mstore(add(add(quote, 0x20), 112), mrEnclave)
+            mstore(add(add(quote, 0x20), 176), mrSigner)
+            mstore(add(add(quote, 0x20), 368), reportDataHead)
+            // sigDataLen = 64 (0x40000000 em LE no offset 432)
+            mstore8(add(add(quote, 0x20), 432), 0x40)
+            // Assinatura P-256 com componente `s` high-s (P256_HALF_N < s < P256_N)
+            mstore(add(add(quote, 0x20), 436), 0x4e011b2d17d3fda5bb689a9ba1c8ee22d7ec20447cc6b07ddc9fd922e1e6af6b)
+            mstore(add(add(quote, 0x20), 468), 0xf000000000000000000000000000000000000000000000000000000000000001)
+        }
+    }
+
+    /// 9. Costura end-to-end com `AutomataDcapQuoteAdapter`:
+    ///    Valida que `ActionGate.executeRequestV2` e `ArkheValidityBridge.settleBlockWithCoAttestedProof`
+    ///    aprovam citações Intel DCAP com assinatura P-256 `high-s` via `AutomataDcapQuoteAdapter`
+    ///    e falham fechado (sem consumir nonce, chamar `chat()` ou liquidar bloco) quando a Automata
+    ///    retorna `false` ou reverte.
+    function test_action_gate_and_bridge_verify_dcap_via_automata_adapter() public {
+        Bn254Groth16Adapter bn254Adapter = new Bn254Groth16Adapter(address(zkVerifier));
+        ProofSchemeRouter router = new ProofSchemeRouter(address(this));
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(bn254Adapter));
+
+        registry.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            ModelRegistry.ProofSchemeStatus.ACTIVE,
+            uint64(block.timestamp + 30 days),
+            true
+        );
+        registry.setModelWithScheme(MODEL_ID_V2, address(mockModel), ReasonCodes.PROOF_SCHEME_BN254_GROTH16);
+
+        MockAutomataDcapAttestation automataMock = new MockAutomataDcapAttestation();
+        AutomataDcapQuoteAdapter adapter =
+            new AutomataDcapQuoteAdapter(address(this), address(automataMock), address(0x50CC), 5_000_000, false);
+
+        WavsSgxTeeVerifier automataTee = new WavsSgxTeeVerifier(address(this), 3600);
+        automataTee.setPinnedMeasurement(PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, true);
+        automataTee.setAuthorizedAttestor(wavs1, true);
+        automataTee.setDcapQuoteVerifier(address(adapter), true);
+
+        gate.setProofSchemeRouter(router);
+        gate.setTeeAttestationVerifier(automataTee);
+
+        bridge.setProofSchemeRouter(IBridgeProofSchemeVerifier(address(router)));
+        bridge.setTeeVerifier(address(automataTee));
+        bridge.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            ArkheValidityBridge.ProofSchemeStatus.ACTIVE,
+            uint64(block.timestamp + 30 days),
+            true
+        );
+
+        bytes memory pubkey = abi.encodePacked(agentSigner);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+        uint64 issuedAt = uint64(block.timestamp);
+
+        // Apenas a tentativa válida no ActionGate deve invocar `IChatModel.chat()`.
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 1);
+
+        // 9a. Fluxo ActionGate.executeRequestV2 com citação SGX v3 high-s via AutomataDcapQuoteAdapter.
+        {
+            (ActionGate.ActionRequestV2 memory req, bytes32 msgHash) = _buildDualFactorRequestV2(
+                AGENT_PK,
+                PROPOSAL_HASH,
+                MODEL_ID_V2,
+                1,
+                PROMPT,
+                gate.CAP_PROOF_ENVELOPE(),
+                bytes32(0),
+                bytes32(0),
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16
+            );
+            uint256[2] memory pubInputs = [uint256(msgHash) % BN254_R, uint256(MODEL_ID_V2) % BN254_R];
+            (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) =
+                _makeValidProof(pubInputs[0], pubInputs[1]);
+            bytes memory proofEnvelope = abi.encode(a, b, c);
+            bytes32[] memory proofInputs = new bytes32[](2);
+            proofInputs[0] = bytes32(pubInputs[0]);
+            proofInputs[1] = bytes32(pubInputs[1]);
+
+            bytes32 reportData = automataTee.computeReportDataDigest(
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgHash, keccak256(proofEnvelope)
+            );
+            bytes32 coDigest = automataTee.computeCoAttestationDigest(
+                PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, reportData, issuedAt, TCB_UP_TO_DATE
+            );
+            (uint8 tv, bytes32 tr, bytes32 ts) = vm.sign(WAVS_PK_1, coDigest);
+            bytes memory highSQuote = _buildSgxV3HighSQuote(reportData, PINNED_MR_ENCLAVE, PINNED_MR_SIGNER);
+            bytes memory coTee = abi.encode(
+                WavsSgxTeeVerifier.TeeCoAttestationPayload({
+                    mrEnclave: PINNED_MR_ENCLAVE,
+                    mrSigner: PINNED_MR_SIGNER,
+                    reportDataDigest: reportData,
+                    issuedAt: issuedAt,
+                    tcbStatusHash: TCB_UP_TO_DATE,
+                    signaturesPacked: abi.encodePacked(tr, ts, tv),
+                    rawDcapQuote: highSQuote
+                })
+            );
+
+            req.proofEnvelope = proofEnvelope;
+            req.proofPublicInputs = proofInputs;
+            req.teeAttestation = coTee;
+
+            // Automata retorna false -> fail-closed sem consumir nonce.
+            automataMock.setForceFail(true, bytes("X509_CERT_EXPIRED"));
+            ActionGate.GateResult memory failRes = gate.executeRequestV2(req);
+            assertFalse(failRes.approved);
+            assertEq(failRes.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+            assertEq(gate.lastNonce(signerKey), 0);
+            automataMock.setForceFail(false, "");
+
+            // Automata reverte -> fail-closed sem consumir nonce.
+            automataMock.setShouldRevert(true);
+            ActionGate.GateResult memory revRes = gate.executeRequestV2(req);
+            assertFalse(revRes.approved);
+            assertEq(revRes.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+            assertEq(gate.lastNonce(signerKey), 0);
+            automataMock.setShouldRevert(false);
+
+            // Automata aprova citação high-s -> ActionGate aprova e consome nonce 1.
+            ActionGate.GateResult memory okRes = gate.executeRequestV2(req);
+            assertTrue(okRes.approved);
+            assertEq(okRes.reasonCode, ReasonCodes.APPROVED);
+            assertEq(gate.lastNonce(signerKey), 1);
+        }
+
+        // 9b. Fluxo ArkheValidityBridge.settleBlockWithCoAttestedProof com citação SGX v3 high-s via AutomataDcapQuoteAdapter.
+        {
+            uint256 blockNum = 888;
+            bytes32 stateRoot = keccak256("state-root-automata-adapter-888");
+            bytes32 settlementDigest = bridge.computeSettlementDigest(blockNum, stateRoot);
+            uint256[2] memory pubInputs = [uint256(stateRoot) % BN254_R, blockNum];
+            (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) =
+                _makeValidProof(pubInputs[0], pubInputs[1]);
+            bytes memory proofEnvelope = abi.encode(a, b, c);
+            bytes32[] memory proofInputs = new bytes32[](2);
+            proofInputs[0] = bytes32(pubInputs[0]);
+            proofInputs[1] = bytes32(pubInputs[1]);
+
+            bytes32 reportData = automataTee.computeReportDataDigest(
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, settlementDigest, keccak256(proofEnvelope)
+            );
+            bytes32 coDigest = automataTee.computeCoAttestationDigest(
+                PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, reportData, issuedAt, TCB_UP_TO_DATE
+            );
+            (uint8 tv, bytes32 tr, bytes32 ts) = vm.sign(WAVS_PK_1, coDigest);
+            bytes memory highSQuote = _buildSgxV3HighSQuote(reportData, PINNED_MR_ENCLAVE, PINNED_MR_SIGNER);
+            bytes memory coTee = abi.encode(
+                WavsSgxTeeVerifier.TeeCoAttestationPayload({
+                    mrEnclave: PINNED_MR_ENCLAVE,
+                    mrSigner: PINNED_MR_SIGNER,
+                    reportDataDigest: reportData,
+                    issuedAt: issuedAt,
+                    tcbStatusHash: TCB_UP_TO_DATE,
+                    signaturesPacked: abi.encodePacked(tr, ts, tv),
+                    rawDcapQuote: highSQuote
+                })
+            );
+
+            // Automata retorna false -> bridge rejeita fail-closed.
+            automataMock.setForceFail(true, bytes("PCK_CERT_REVOKED_BY_CRL"));
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    ArkheValidityBridge.SettlementRejected.selector, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION
+                )
+            );
+            bridge.settleBlockWithCoAttestedProof(
+                blockNum, stateRoot, ReasonCodes.PROOF_SCHEME_BN254_GROTH16, proofEnvelope, proofInputs, coTee
+            );
+            assertEq(bridge.settledBlocks(blockNum), bytes32(0));
+            automataMock.setForceFail(false, "");
+
+            // Automata reverte -> bridge rejeita fail-closed.
+            automataMock.setShouldRevert(true);
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    ArkheValidityBridge.SettlementRejected.selector, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION
+                )
+            );
+            bridge.settleBlockWithCoAttestedProof(
+                blockNum, stateRoot, ReasonCodes.PROOF_SCHEME_BN254_GROTH16, proofEnvelope, proofInputs, coTee
+            );
+            assertEq(bridge.settledBlocks(blockNum), bytes32(0));
+            automataMock.setShouldRevert(false);
+
+            // Automata aprova citação high-s -> bridge liquida o bloco.
+            bridge.settleBlockWithCoAttestedProof(
+                blockNum, stateRoot, ReasonCodes.PROOF_SCHEME_BN254_GROTH16, proofEnvelope, proofInputs, coTee
+            );
+            assertEq(bridge.settledBlocks(blockNum), stateRoot);
         }
     }
 }

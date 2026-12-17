@@ -2,12 +2,14 @@
 pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
+import {AutomataDcapQuoteAdapter} from "../src/AutomataDcapQuoteAdapter.sol";
 import {IDcapQuoteVerifier} from "../src/IDcapQuoteVerifier.sol";
 import {INativeDcapCollateralRegistry} from "../src/INativeDcapCollateralRegistry.sol";
 import {IP256StylusVerifier} from "../src/IP256StylusVerifier.sol";
 import {NativeDcapQuoteVerifier} from "../src/NativeDcapQuoteVerifier.sol";
 import {P256Verifier} from "../src/P256Verifier.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {MockAutomataDcapAttestation} from "./mocks/MockAutomataDcapAttestation.sol";
 import {MockDcapQuoteVerifier} from "./mocks/MockDcapQuoteVerifier.sol";
 
 /// @notice Adaptador de teste que expõe `P256Verifier` sob a interface `IP256StylusVerifier`.
@@ -369,5 +371,120 @@ contract NativeDcapQuoteVerifierContractTest is DcapQuoteVerifierContractBase {
 
         vm.expectRevert(INativeDcapCollateralRegistry.ZeroAddress.selector);
         nativeVerifier.setP256Verifiers(address(0), address(stylusAdapter));
+    }
+}
+
+/// @title AutomataDcapQuoteAdapterContractTest
+/// @notice Executa o contrato parametrizado `IDcapQuoteVerifier` contra `AutomataDcapQuoteAdapter`
+///         e valida aceitação de assinaturas `high-s` e bloqueio fail-closed de `DEBUG`, expiração X.509,
+///         revogação CRL, identidade QE inválida e mutações nos 16 bytes finais de `MRTD`/`MRSIGNERSEAM`.
+contract AutomataDcapQuoteAdapterContractTest is DcapQuoteVerifierContractBase {
+    MockAutomataDcapAttestation private automataMock;
+    AutomataDcapQuoteAdapter private adapter;
+
+    function setUp() public {
+        vm.warp(1_800_000_000);
+        automataMock = new MockAutomataDcapAttestation();
+        adapter = new AutomataDcapQuoteAdapter(address(this), address(automataMock), address(0x50CC), 5_000_000, false);
+    }
+
+    function _verifier() internal view override returns (IDcapQuoteVerifier) {
+        return adapter;
+    }
+
+    function _invalidateCollateralOrState() internal override {
+        automataMock.setRejectRevokedCrl(true);
+    }
+
+    /// @notice Critério de aceitação: bloqueia `DEBUG` (SGX e TDX), expiração X.509, CRL, QE inválido
+    ///         e mutação nos 16 bytes finais das medições TDX de 48 bytes (`MRTD` e `MRSIGNERSEAM`),
+    ///         enquanto aceita citações reais com assinatura P-256 `high-s`.
+    function test_automata_adapter_rejects_debug_expired_and_tdx_tail_mutation() public {
+        // 1. Citação SGX v3 com assinatura P-256 high-s deve ser aceita pelo adaptador Automata.
+        (bool highSOk, bytes32 highSTcb) =
+            adapter.verifyQuote(_goldenSgxV3HighSQuote(), GOLDEN_REPORT_DATA_HEAD, GOLDEN_MR_ENCLAVE, GOLDEN_MR_SIGNER);
+        assertTrue(highSOk, "adaptador Automata deve aceitar citacao SGX v3 com assinatura high-s");
+        assertEq(highSTcb, TCB_UP_TO_DATE);
+
+        // 2. Enclave SGX com bit DEBUG (offset 48 + 48 = 96, bit 1 = 0x02) deve falhar fechado.
+        bytes memory sgxDebugQuote = _goldenSgxV3Quote();
+        sgxDebugQuote[96] = bytes1(uint8(sgxDebugQuote[96]) | 0x02);
+        (bool sgxDebugOk, bytes32 sgxDebugTcb) =
+            adapter.verifyQuote(sgxDebugQuote, GOLDEN_REPORT_DATA_HEAD, GOLDEN_MR_ENCLAVE, GOLDEN_MR_SIGNER);
+        assertFalse(sgxDebugOk, "adaptador deve rejeitar enclave SGX com bit DEBUG ativo");
+        assertEq(sgxDebugTcb, bytes32(0));
+
+        // 3. TD TDX v4 com bit DEBUG (offset 48 + 120 = 168, bit 0 = 0x01) deve falhar fechado.
+        bytes memory tdxDebugQuote = _goldenTdxV4Quote();
+        tdxDebugQuote[168] = bytes1(uint8(tdxDebugQuote[168]) | 0x01);
+        (bool tdxDebugOk, bytes32 tdxDebugTcb) =
+            adapter.verifyQuote(tdxDebugQuote, GOLDEN_REPORT_DATA_HEAD, _expectedTdxMrEnclave(), _expectedTdxMrSigner());
+        assertFalse(tdxDebugOk, "adaptador deve rejeitar TD TDX com bit DEBUG ativo");
+        assertEq(tdxDebugTcb, bytes32(0));
+
+        // 4. Mutação de 1 bit nos 16 bytes finais de MRTD (48 bytes em 48 + 136..184 -> byte 231) falha fechado.
+        bytes memory mutatedMrTdTail = _goldenTdxV4Quote();
+        mutatedMrTdTail[48 + 136 + 47] ^= 0x01;
+        (bool mrTdTailOk,) = adapter.verifyQuote(
+            mutatedMrTdTail, GOLDEN_REPORT_DATA_HEAD, _expectedTdxMrEnclave(), _expectedTdxMrSigner()
+        );
+        assertFalse(mrTdTailOk, "mutacao nos 16 bytes finais de MRTD deve falhar fechado");
+
+        // 5. Mutação de 1 bit nos 16 bytes finais de MRSIGNERSEAM (48 bytes em 48 + 64..112 -> byte 159) falha fechado.
+        bytes memory mutatedMrSignerTail = _goldenTdxV4Quote();
+        mutatedMrSignerTail[48 + 64 + 47] ^= 0x01;
+        (bool mrSignerTailOk,) = adapter.verifyQuote(
+            mutatedMrSignerTail, GOLDEN_REPORT_DATA_HEAD, _expectedTdxMrEnclave(), _expectedTdxMrSigner()
+        );
+        assertFalse(mrSignerTailOk, "mutacao nos 16 bytes finais de MRSIGNERSEAM deve falhar fechado");
+
+        // 6. Certificado X.509 expirado na Automata falha fechado.
+        automataMock.setRejectExpiredCert(true);
+        (bool expiredOk,) =
+            adapter.verifyQuote(_goldenSgxV3Quote(), GOLDEN_REPORT_DATA_HEAD, GOLDEN_MR_ENCLAVE, GOLDEN_MR_SIGNER);
+        assertFalse(expiredOk, "certificado X.509 expirado deve falhar fechado");
+        automataMock.setRejectExpiredCert(false);
+
+        // 7. Certificado PCK revogado via CRL na Automata falha fechado.
+        automataMock.setRejectRevokedCrl(true);
+        (bool revokedOk,) =
+            adapter.verifyQuote(_goldenSgxV3Quote(), GOLDEN_REPORT_DATA_HEAD, GOLDEN_MR_ENCLAVE, GOLDEN_MR_SIGNER);
+        assertFalse(revokedOk, "certificado PCK revogado via CRL deve falhar fechado");
+        automataMock.setRejectRevokedCrl(false);
+
+        // 8. Identidade de QE Report inválida na Automata falha fechado.
+        automataMock.setRejectInvalidQeIdentity(true);
+        (bool badQeOk,) =
+            adapter.verifyQuote(_goldenSgxV3Quote(), GOLDEN_REPORT_DATA_HEAD, GOLDEN_MR_ENCLAVE, GOLDEN_MR_SIGNER);
+        assertFalse(badQeOk, "QE Identity invalida deve falhar fechado");
+        automataMock.setRejectInvalidQeIdentity(false);
+
+        // 9. Reversão da Automata e status TCB não reconhecido falham fechado.
+        automataMock.setShouldRevert(true);
+        (bool revOk,) =
+            adapter.verifyQuote(_goldenSgxV3Quote(), GOLDEN_REPORT_DATA_HEAD, GOLDEN_MR_ENCLAVE, GOLDEN_MR_SIGNER);
+        assertFalse(revOk, "reversao da Automata deve falhar fechado");
+        automataMock.setShouldRevert(false);
+
+        automataMock.setTcbStatus(7); // TCB_UNRECOGNIZED
+        (bool unknownTcbOk,) =
+            adapter.verifyQuote(_goldenSgxV3Quote(), GOLDEN_REPORT_DATA_HEAD, GOLDEN_MR_ENCLAVE, GOLDEN_MR_SIGNER);
+        assertFalse(unknownTcbOk, "status TCB nao reconhecido deve falhar fechado");
+        automataMock.setTcbStatus(4); // TCB_OUT_OF_DATE
+        (bool outOfDateOk, bytes32 outOfDateHash) =
+            adapter.verifyQuote(_goldenSgxV3Quote(), GOLDEN_REPORT_DATA_HEAD, GOLDEN_MR_ENCLAVE, GOLDEN_MR_SIGNER);
+        assertTrue(outOfDateOk);
+        assertEq(outOfDateHash, keccak256("OutOfDate"));
+
+        // 10. Guardas de governança rejeitam chamador não autorizado e parâmetros inválidos.
+        vm.prank(address(0xBEEF));
+        vm.expectRevert(AutomataDcapQuoteAdapter.Unauthorized.selector);
+        adapter.setVerifyGasCap(2_000_000);
+
+        vm.expectRevert(AutomataDcapQuoteAdapter.InvalidGasCap.selector);
+        adapter.setVerifyGasCap(50_000);
+
+        vm.expectRevert(AutomataDcapQuoteAdapter.ZeroAddress.selector);
+        adapter.setAutomataAttestation(address(0), true);
     }
 }
