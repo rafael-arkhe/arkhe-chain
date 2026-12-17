@@ -102,8 +102,8 @@ contract ProofSchemeMigrationTest is Test {
         // 2. BLS12-381 Groth16 imutável (SSTORE2) apontando para pré-compilados nativos EIP-2537 (0x0b, 0x0c, 0x0f).
         blsAdapter = _deployBls12381AdapterFromScheme();
 
-        // 3. PQ STARK FRI sobre corpo primo Stark251 (N=16, B=8, L=4, Q=4).
-        pqAdapter = new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 16, 8, 4, 4);
+        // 3. PQ STARK FRI sobre corpo primo Stark251 (N=16, B=16, L=4, Q=32 -> 96 bits).
+        pqAdapter = new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 16, 16, 4, 32);
 
         router = new ProofSchemeRouter(address(this));
         router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(bn254Adapter));
@@ -243,37 +243,56 @@ contract ProofSchemeMigrationTest is Test {
             vm.parseBytes32(string.concat("0x", vectorsJson.readString(".vectors[1].public_inputs_hex[1]")));
     }
 
+    struct JsonQueryOpening {
+        bytes32[] comp_branch;
+        uint256 comp_val;
+        bytes32[][] fri_branches;
+        uint256[] fri_sibling_vals;
+        bytes32[] trace_branch;
+        uint256 trace_val;
+    }
+
+    struct JsonEvmStarkProof {
+        bytes32 comp_root;
+        uint256[] final_poly;
+        uint256 final_state;
+        bytes32[] fri_roots;
+        bytes32 image_id;
+        uint256 ood_comp_z;
+        uint256 ood_trace_gz;
+        uint256 ood_trace_z;
+        JsonQueryOpening[] queries;
+        bytes32 trace_root;
+    }
+
     function _loadRealPqStarkProofStruct()
         internal
         view
         returns (PqStarkVerifierAdapter.StarkProof memory proof, bytes32[] memory publicInputs)
     {
-        string memory base = ".vectors[2].evm_stark_proof";
-        proof.imageId = vectorsJson.readBytes32(string.concat(base, ".image_id"));
-        proof.finalState = vectorsJson.readUint(string.concat(base, ".final_state"));
-        proof.traceRoot = vectorsJson.readBytes32(string.concat(base, ".trace_root"));
-        proof.compRoot = vectorsJson.readBytes32(string.concat(base, ".comp_root"));
-        proof.oodTraceZ = vectorsJson.readUint(string.concat(base, ".ood_trace_z"));
-        proof.oodTraceGz = vectorsJson.readUint(string.concat(base, ".ood_trace_gz"));
-        proof.oodCompZ = vectorsJson.readUint(string.concat(base, ".ood_comp_z"));
-        proof.friRoots = vectorsJson.readBytes32Array(string.concat(base, ".fri_roots"));
-        proof.finalPoly = vectorsJson.readUintArray(string.concat(base, ".final_poly"));
+        JsonEvmStarkProof memory raw =
+            abi.decode(vectorsJson.parseRaw(".vectors[2].evm_stark_proof"), (JsonEvmStarkProof));
+        proof.imageId = raw.image_id;
+        proof.finalState = raw.final_state;
+        proof.traceRoot = raw.trace_root;
+        proof.compRoot = raw.comp_root;
+        proof.oodTraceZ = raw.ood_trace_z;
+        proof.oodTraceGz = raw.ood_trace_gz;
+        proof.oodCompZ = raw.ood_comp_z;
+        proof.friRoots = raw.fri_roots;
+        proof.finalPoly = raw.final_poly;
 
-        proof.queries = new PqStarkVerifierAdapter.QueryOpening[](4);
-        for (uint256 q = 0; q < 4; q++) {
-            string memory qBase = string.concat(base, ".queries[", vm.toString(q), "]");
-            proof.queries[q].traceVal = vectorsJson.readUint(string.concat(qBase, ".trace_val"));
-            proof.queries[q].traceBranch = vectorsJson.readBytes32Array(string.concat(qBase, ".trace_branch"));
-            proof.queries[q].compVal = vectorsJson.readUint(string.concat(qBase, ".comp_val"));
-            proof.queries[q].compBranch = vectorsJson.readBytes32Array(string.concat(qBase, ".comp_branch"));
-            proof.queries[q].friSiblingVals = vectorsJson.readUintArray(string.concat(qBase, ".fri_sibling_vals"));
-
-            bytes32[][] memory friBranches = new bytes32[][](4);
-            for (uint256 l = 0; l < 4; l++) {
-                friBranches[l] =
-                    vectorsJson.readBytes32Array(string.concat(qBase, ".fri_branches[", vm.toString(l), "]"));
-            }
-            proof.queries[q].friBranches = friBranches;
+        uint256 numQueries = raw.queries.length;
+        proof.queries = new PqStarkVerifierAdapter.QueryOpening[](numQueries);
+        for (uint256 q = 0; q < numQueries; q++) {
+            proof.queries[q] = PqStarkVerifierAdapter.QueryOpening({
+                traceVal: raw.queries[q].trace_val,
+                traceBranch: raw.queries[q].trace_branch,
+                compVal: raw.queries[q].comp_val,
+                compBranch: raw.queries[q].comp_branch,
+                friSiblingVals: raw.queries[q].fri_sibling_vals,
+                friBranches: raw.queries[q].fri_branches
+            });
         }
 
         publicInputs = new bytes32[](2);
@@ -427,7 +446,7 @@ contract ProofSchemeMigrationTest is Test {
     }
 
     // -------------------------------------------------------------------------
-    // Fase 1C: PQ STARK FRI real (Stark251) + adversariais + envelope 650k gas
+    // Fase 1C: PQ STARK FRI real (Stark251, 96 bits / 32 consultas) + envelope 2.2M gas
     // -------------------------------------------------------------------------
 
     function test_pq_stark_real_fri_and_adversarial_rejection() public {
@@ -442,7 +461,7 @@ contract ProofSchemeMigrationTest is Test {
 
         assertTrue(ok, "prova PQ STARK FRI real deve passar");
         assertEq(reason, ReasonCodes.APPROVED);
-        assertLt(gasUsed, 650_000, "verificacao PQ STARK excedeu envelope de 650k gas");
+        assertLt(gasUsed, 2_200_000, "verificacao PQ STARK excedeu envelope de 2.2M gas");
 
         // 1. Entrada publica mutada deve falhar fechado.
         bytes32[] memory badInputs = new bytes32[](2);

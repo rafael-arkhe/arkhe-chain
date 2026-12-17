@@ -43,7 +43,7 @@ contract VerifierAdaptersSeamTest is Test {
             icBytes
         );
 
-        pqVerifier = new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 16, 8, 4, 4);
+        pqVerifier = new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 16, 16, 4, 32);
     }
 
     function _encodeBlsEnvelope(bytes32 imageId, Bls12381GoldenVectors.GoldenProof memory p)
@@ -54,32 +54,53 @@ contract VerifierAdaptersSeamTest is Test {
         return abi.encode(imageId, abi.encodePacked(p.a), abi.encodePacked(p.b), abi.encodePacked(p.c));
     }
 
-    function _loadRealPqStarkProof() internal view returns (bytes memory envelope, bytes32[] memory inputs) {
-        string memory base = ".vectors[2].evm_stark_proof";
-        PqStarkVerifierAdapter.StarkProof memory proof;
-        proof.imageId = vectorsJson.readBytes32(string.concat(base, ".image_id"));
-        proof.finalState = vectorsJson.readUint(string.concat(base, ".final_state"));
-        proof.traceRoot = vectorsJson.readBytes32(string.concat(base, ".trace_root"));
-        proof.compRoot = vectorsJson.readBytes32(string.concat(base, ".comp_root"));
-        proof.oodTraceZ = vectorsJson.readUint(string.concat(base, ".ood_trace_z"));
-        proof.oodTraceGz = vectorsJson.readUint(string.concat(base, ".ood_trace_gz"));
-        proof.oodCompZ = vectorsJson.readUint(string.concat(base, ".ood_comp_z"));
-        proof.friRoots = vectorsJson.readBytes32Array(string.concat(base, ".fri_roots"));
-        proof.finalPoly = vectorsJson.readUintArray(string.concat(base, ".final_poly"));
+    struct JsonQueryOpening {
+        bytes32[] comp_branch;
+        uint256 comp_val;
+        bytes32[][] fri_branches;
+        uint256[] fri_sibling_vals;
+        bytes32[] trace_branch;
+        uint256 trace_val;
+    }
 
-        proof.queries = new PqStarkVerifierAdapter.QueryOpening[](4);
-        for (uint256 q = 0; q < 4; q++) {
-            string memory qBase = string.concat(base, ".queries[", vm.toString(q), "]");
-            proof.queries[q].traceVal = vectorsJson.readUint(string.concat(qBase, ".trace_val"));
-            proof.queries[q].traceBranch = vectorsJson.readBytes32Array(string.concat(qBase, ".trace_branch"));
-            proof.queries[q].compVal = vectorsJson.readUint(string.concat(qBase, ".comp_val"));
-            proof.queries[q].compBranch = vectorsJson.readBytes32Array(string.concat(qBase, ".comp_branch"));
-            proof.queries[q].friSiblingVals = vectorsJson.readUintArray(string.concat(qBase, ".fri_sibling_vals"));
-            proof.queries[q].friBranches = new bytes32[][](4);
-            for (uint256 l = 0; l < 4; l++) {
-                proof.queries[q].friBranches[l] =
-                    vectorsJson.readBytes32Array(string.concat(qBase, ".fri_branches[", vm.toString(l), "]"));
-            }
+    struct JsonEvmStarkProof {
+        bytes32 comp_root;
+        uint256[] final_poly;
+        uint256 final_state;
+        bytes32[] fri_roots;
+        bytes32 image_id;
+        uint256 ood_comp_z;
+        uint256 ood_trace_gz;
+        uint256 ood_trace_z;
+        JsonQueryOpening[] queries;
+        bytes32 trace_root;
+    }
+
+    function _loadRealPqStarkProof() internal view returns (bytes memory envelope, bytes32[] memory inputs) {
+        JsonEvmStarkProof memory raw =
+            abi.decode(vectorsJson.parseRaw(".vectors[2].evm_stark_proof"), (JsonEvmStarkProof));
+        PqStarkVerifierAdapter.StarkProof memory proof;
+        proof.imageId = raw.image_id;
+        proof.finalState = raw.final_state;
+        proof.traceRoot = raw.trace_root;
+        proof.compRoot = raw.comp_root;
+        proof.oodTraceZ = raw.ood_trace_z;
+        proof.oodTraceGz = raw.ood_trace_gz;
+        proof.oodCompZ = raw.ood_comp_z;
+        proof.friRoots = raw.fri_roots;
+        proof.finalPoly = raw.final_poly;
+
+        uint256 numQueries = raw.queries.length;
+        proof.queries = new PqStarkVerifierAdapter.QueryOpening[](numQueries);
+        for (uint256 q = 0; q < numQueries; q++) {
+            proof.queries[q] = PqStarkVerifierAdapter.QueryOpening({
+                traceVal: raw.queries[q].trace_val,
+                traceBranch: raw.queries[q].trace_branch,
+                compVal: raw.queries[q].comp_val,
+                compBranch: raw.queries[q].comp_branch,
+                friSiblingVals: raw.queries[q].fri_sibling_vals,
+                friBranches: raw.queries[q].fri_branches
+            });
         }
 
         inputs = new bytes32[](2);
@@ -540,6 +561,6 @@ contract VerifierAdaptersSeamTest is Test {
         );
 
         vm.expectRevert(PqStarkVerifierAdapter.InvalidStarkParameters.selector);
-        new PqStarkVerifierAdapter(address(this), bytes32(0), 16, 8, 4, 4);
+        new PqStarkVerifierAdapter(address(this), bytes32(0), 16, 16, 4, 32);
     }
 }
