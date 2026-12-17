@@ -661,10 +661,12 @@
   gap: 10px;
 }
 .equipe-issued-list {
+  list-style: none;
+  padding: 0;
+  margin: 16px 0 0;
   display: flex;
   flex-direction: column;
   gap: 10px;
-  margin-top: 16px;
 }
 .equipe-issued-item {
   display: flex;

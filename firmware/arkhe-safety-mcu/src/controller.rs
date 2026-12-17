@@ -17,14 +17,100 @@ use crate::protocol::{
 use arkhe_safety_core::{
     BrakeState, ClampedJointCommand, ContainmentEventFrame, ContainmentEventKind,
     DualChannelAdmitReceipt, DualChannelTorqueSample, HardwareEStopState, JointActuationCommand,
-    NonVolatileAuditRing, SafetyCommand, SafetyLayer, SafetyLayerViolation, SafetyLimits,
-    SafetyPlane33Dof, SafetyRejection, SlidingNonceWindow, WatchdogStage, DOF_COUNT,
+    NonceReplayGuard, NonVolatileAuditRing, SafetyCommand, SafetyLayer, SafetyLayerViolation,
+    SafetyLimits, SafetyPlane33Dof, SafetyRejection, SlidingNonceWindow, WatchdogStage, DOF_COUNT,
     REJECTED_AUTHORITY_VIOLATION, REJECTED_HARDWARE_ESTOP,
 };
 use arkhe_safety_mcu_stm32h7_hal::{
     Stm32h7MmioContactorGpio, Stm32h7MmioFlashSector, Stm32h7MmioTim2,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use sha2::{Digest, Sha256};
+
+/// Domínio criptográfico de derivação da chave de sessão autenticada MCU (`CG-1`, `AAE-6`).
+pub const MCU_SESSION_KEY_DOMAIN: &[u8] = b"AKG:MCU:SESSION:KEY:v1\0";
+
+/// Domínio criptográfico de MAC de requisição de ciclo rápido da sessão MCU.
+pub const MCU_SESSION_REQ_MAC_DOMAIN: &[u8] = b"AKG:MCU:SESSION:REQ:v1\0";
+
+/// Domínio criptográfico de MAC de recibo de ciclo rápido da sessão MCU.
+pub const MCU_SESSION_RCPT_MAC_DOMAIN: &[u8] = b"AKG:MCU:SESSION:RCPT:v1\0";
+
+/// Deriva a chave simétrica de 32 bytes da sessão autenticada a partir do handshake Ed25519.
+pub fn derive_mcu_session_key(
+    governance_vk: &VerifyingKey,
+    mcu_vk: &VerifyingKey,
+    session_nonce: [u8; 32],
+    session_id: u64,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(MCU_SESSION_KEY_DOMAIN);
+    hasher.update(governance_vk.as_bytes());
+    hasher.update(mcu_vk.as_bytes());
+    hasher.update(session_nonce);
+    hasher.update(session_id.to_le_bytes());
+    hasher.finalize().into()
+}
+
+/// Calcula o MAC SHA-256 com chave de sessão para uma requisição de atuação de 33 DOF.
+pub fn compute_mcu_session_request_mac(
+    session_key: &[u8; 32],
+    session_id: u64,
+    seq: u64,
+    intent_digest: &[u8; 32],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(MCU_SESSION_REQ_MAC_DOMAIN);
+    hasher.update(session_key);
+    hasher.update(session_id.to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    hasher.update(intent_digest);
+    hasher.finalize().into()
+}
+
+/// Calcula o autenticador de 64 bytes do `EtherCatMailboxReceipt` vinculado à sessão ativa.
+pub fn compute_mcu_session_receipt_mac(
+    session_key: &[u8; 32],
+    session_id: u64,
+    receipt: &EtherCatMailboxReceipt,
+) -> [u8; 64] {
+    let msg = receipt.signing_message();
+    let mut h1 = Sha256::new();
+    h1.update(MCU_SESSION_RCPT_MAC_DOMAIN);
+    h1.update([0x01u8]);
+    h1.update(session_key);
+    h1.update(session_id.to_le_bytes());
+    h1.update(msg);
+    let tag1: [u8; 32] = h1.finalize().into();
+
+    let mut h2 = Sha256::new();
+    h2.update(MCU_SESSION_RCPT_MAC_DOMAIN);
+    h2.update([0x02u8]);
+    h2.update(session_key);
+    h2.update(session_id.to_le_bytes());
+    h2.update(tag1);
+    let tag2: [u8; 32] = h2.finalize().into();
+
+    let mut out = [0u8; 64];
+    out[..32].copy_from_slice(&tag1);
+    out[32..].copy_from_slice(&tag2);
+    out
+}
+
+#[inline]
+fn ct_eq_32_bytes(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+#[derive(Debug, Clone, Copy)]
+struct McuAuthSession {
+    session_id: u64,
+    session_key: [u8; 32],
+}
 
 /// Default fixed capacity of the MCU RAM audit ring buffer (zero heap allocation).
 pub const DEFAULT_AUDIT_RING_CAPACITY: usize = 64;
@@ -81,6 +167,7 @@ pub struct SafetyMcuController<
     last_heartbeat_uptime_ms: u64,
     cycle_seq: u64,
     event_seq: u64,
+    active_session: Option<McuAuthSession>,
 }
 
 impl SafetyMcuController<DEFAULT_AUDIT_RING_CAPACITY, DEFAULT_FLASH_SLOTS> {
@@ -136,6 +223,7 @@ impl<
             last_heartbeat_uptime_ms: now,
             cycle_seq: 0,
             event_seq: 0,
+            active_session: None,
         }
     }
 
@@ -228,6 +316,7 @@ impl<
     /// Immediately opens the safety contactor coil and forces `DeEnergized`,
     /// overriding any in-flight or subsequent host `Proceed` token.
     pub fn on_hardware_estop_trip(&mut self) {
+        self.active_session = None;
         self.contactor.latch_hardware_estop();
         self.plane.core_mut().trip_hardware_estop();
         self.emit_signed_event(
@@ -242,6 +331,7 @@ impl<
 
     /// Physical key-switch reset performed by an external safety operator (never over CAN FD).
     pub fn physical_key_reset_estop(&mut self) {
+        self.active_session = None;
         self.contactor.physical_key_reset();
         self.plane
             .core_mut()
@@ -557,9 +647,160 @@ impl<
         })
     }
 
+    /// Estabelece uma sessão autenticada ancorada em Ed25519 (`ProceedToken` + `EtherCatMailboxReceipt`)
+    /// para laços de controle de 1 kHz sem sacrificar `CG-1`, `CG-4` ou `CG-5`.
+    pub fn establish_authenticated_session(
+        &mut self,
+        frame: &CanFdIntentFrame,
+    ) -> Result<(u64, EtherCatMailboxReceipt), McuCommandError> {
+        let stage = self.handle_can_fd_frame(frame)?;
+        if stage == WatchdogStage::DeEnergized || !self.contactor.is_contactor_energized() {
+            self.active_session = None;
+            return Err(McuCommandError::WatchdogDeEnergized(
+                REJECTED_WATCHDOG_DE_ENERGIZED,
+            ));
+        }
+        self.cycle_seq = self.cycle_seq.saturating_add(1);
+        let session_id = self.cycle_seq;
+        let session_key = derive_mcu_session_key(
+            &self.governance_verifying_key,
+            &self.mcu_signing_key.verifying_key(),
+            frame.intent_digest,
+            session_id,
+        );
+        self.active_session = Some(McuAuthSession {
+            session_id,
+            session_key,
+        });
+        let mut receipt = EtherCatMailboxReceipt {
+            cycle_seq: session_id,
+            mcu_uptime_ms: self.timer.uptime_ms(),
+            intent_digest: frame.intent_digest,
+            stage,
+            estop_tripped: self.contactor.read_estop_input() == HardwareEStopState::Tripped,
+            contactor_energized: self.contactor.is_contactor_energized(),
+            clamped_joints_count: 0,
+            actuation_permitted: true,
+            mcu_signature: [0u8; 64],
+        };
+        receipt.sign_in_place(&self.mcu_signing_key);
+        Ok((session_id, receipt))
+    }
+
+    /// Executa um ciclo rápido de 33 DOF sob sessão autenticada previamente ancorada em Ed25519.
+    ///
+    /// Preserva ordem estrita fail-closed:
+    /// `hardware E-stop -> watchdog DeEnergized -> MAC de sessão + SlidingNonceWindow -> clamps 33 DOF -> recibo autenticado`.
+    pub fn execute_33dof_fast_cycle(
+        &mut self,
+        session_id: u64,
+        seq: u64,
+        intent_digest: [u8; 32],
+        request_mac: &[u8; 32],
+        requested_joints: &[JointActuationCommand; DOF_COUNT],
+        clamped_out: &mut [ClampedJointCommand; DOF_COUNT],
+    ) -> Result<CycleOutcome, McuCommandError> {
+        self.cycle_seq = self.cycle_seq.saturating_add(1);
+
+        if self.contactor.read_estop_input() == HardwareEStopState::Tripped {
+            self.active_session = None;
+            self.contactor.set_contactor_energized(false);
+            self.plane.core_mut().trip_hardware_estop();
+            zero_clamped_outputs(clamped_out, WatchdogStage::DeEnergized);
+            return Err(McuCommandError::HardwareEStopActive(
+                REJECTED_HARDWARE_ESTOP,
+            ));
+        }
+
+        let stage = self.sync_watchdog_and_contactor(intent_digest);
+        if stage == WatchdogStage::DeEnergized || !self.contactor.is_contactor_energized() {
+            self.active_session = None;
+            self.contactor.set_contactor_energized(false);
+            zero_clamped_outputs(clamped_out, WatchdogStage::DeEnergized);
+            return Err(McuCommandError::WatchdogDeEnergized(
+                REJECTED_WATCHDOG_DE_ENERGIZED,
+            ));
+        }
+
+        let Some(session) = self.active_session else {
+            zero_clamped_outputs(clamped_out, stage);
+            return Err(McuCommandError::InvalidProceedToken);
+        };
+        if session.session_id != session_id {
+            zero_clamped_outputs(clamped_out, stage);
+            return Err(McuCommandError::InvalidProceedToken);
+        }
+
+        let expected_mac =
+            compute_mcu_session_request_mac(&session.session_key, session_id, seq, &intent_digest);
+        if !ct_eq_32_bytes(&expected_mac, request_mac) || !self.nonce_guard.check_and_record(seq) {
+            zero_clamped_outputs(clamped_out, stage);
+            return Err(McuCommandError::InvalidProceedToken);
+        }
+
+        let elapsed = self.elapsed_since_heartbeat_ms();
+        let clamp_res = self
+            .plane
+            .clamp_all_joints(requested_joints, elapsed, clamped_out);
+
+        let (clamped_joints_count, actuation_permitted) = match clamp_res {
+            Ok(count) => {
+                let permitted =
+                    self.contactor.is_contactor_energized() && stage != WatchdogStage::DeEnergized;
+                if !permitted {
+                    zero_clamped_outputs(clamped_out, stage);
+                }
+                (count, permitted)
+            }
+            Err(SafetyRejection::HardwareEStopActive) => {
+                self.active_session = None;
+                self.contactor.set_contactor_energized(false);
+                zero_clamped_outputs(clamped_out, WatchdogStage::DeEnergized);
+                return Err(McuCommandError::HardwareEStopActive(
+                    REJECTED_HARDWARE_ESTOP,
+                ));
+            }
+            Err(SafetyRejection::NonFiniteCommand) => {
+                zero_clamped_outputs(clamped_out, self.stage());
+                return Err(McuCommandError::NonFiniteCommand);
+            }
+            Err(SafetyRejection::RejectedAuthorityViolation) => {
+                zero_clamped_outputs(clamped_out, self.stage());
+                return Err(McuCommandError::AuthorityViolation(
+                    REJECTED_AUTHORITY_VIOLATION,
+                ));
+            }
+        };
+
+        let mut receipt = EtherCatMailboxReceipt {
+            cycle_seq: self.cycle_seq,
+            mcu_uptime_ms: self.timer.uptime_ms(),
+            intent_digest,
+            stage: self.stage(),
+            estop_tripped: self.contactor.read_estop_input() == HardwareEStopState::Tripped,
+            contactor_energized: self.contactor.is_contactor_energized(),
+            clamped_joints_count: clamped_joints_count.min(u8::MAX as usize) as u8,
+            actuation_permitted,
+            mcu_signature: [0u8; 64],
+        };
+        receipt.mcu_signature =
+            compute_mcu_session_receipt_mac(&session.session_key, session_id, &receipt);
+
+        Ok(CycleOutcome {
+            cycle_seq: self.cycle_seq,
+            mcu_uptime_ms: self.timer.uptime_ms(),
+            stage: self.stage(),
+            contactor_energized: self.contactor.is_contactor_energized(),
+            clamped_joints_count,
+            actuation_permitted,
+            receipt,
+        })
+    }
+
     fn sync_watchdog_and_contactor(&mut self, intent_digest: [u8; 32]) -> WatchdogStage {
         let prev = self.plane.core().stage();
         if self.contactor.read_estop_input() == HardwareEStopState::Tripped {
+            self.active_session = None;
             self.plane.core_mut().trip_hardware_estop();
             self.contactor.set_contactor_energized(false);
             return WatchdogStage::DeEnergized;
@@ -567,6 +808,7 @@ impl<
         let elapsed = self.elapsed_since_heartbeat_ms();
         let next = self.plane.core_mut().tick_watchdog(elapsed);
         if next == WatchdogStage::DeEnergized {
+            self.active_session = None;
             self.contactor.set_contactor_energized(false);
         }
         if next != prev {

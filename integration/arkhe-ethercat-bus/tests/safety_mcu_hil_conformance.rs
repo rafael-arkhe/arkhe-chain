@@ -433,6 +433,11 @@ async fn hil_cg1_cg3_cg6_two_phase_bridge_and_async_wormgraph_mmr_audit() {
         velocity_radps: 2.0,
         position_rad: 0.2,
     };
+    let agi_next = arkhe_kernel::agi_gate::AgiStateMetrics {
+        safety_e6: 960_000,
+        utility_e6: 910_000,
+        capability_e6: 900_000,
+    };
     let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics {
         transition: arkhe_kernel::agi_gate::AgiTransitionMetrics {
             prev: arkhe_kernel::agi_gate::AgiStateMetrics {
@@ -441,19 +446,11 @@ async fn hil_cg1_cg3_cg6_two_phase_bridge_and_async_wormgraph_mmr_audit() {
                 capability_e6: 800_000,
             },
             prev_violations: 0,
-            next: arkhe_kernel::agi_gate::AgiStateMetrics {
-                safety_e6: 960_000,
-                utility_e6: 910_000,
-                capability_e6: 900_000,
-            },
+            next: agi_next,
             next_violations: 0,
         },
         perturbed: Some(arkhe_kernel::agi_gate::AgiPerturbedStateMetrics {
-            state: arkhe_kernel::agi_gate::AgiStateMetrics {
-                safety_e6: 960_000,
-                utility_e6: 910_000,
-                capability_e6: 900_000,
-            },
+            state: agi_next,
             radius_e6: 10_000,
         }),
         rsi_step_delta: Some(arkhe_kernel::agi_gate::AgiRsiStepDeltaMetrics {
@@ -589,7 +586,7 @@ fn hil_authorized_step_request_enforces_proceed_token_and_pre_pdo_clamps() {
     let wrong_key = SigningKey::from_bytes(&[0x53; 32]);
     let master = EtherCatMaster::new(HilTestRing::new());
     let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
-    bridge.mcu_mut().physical_key_reset_estop();
+    bridge.reset_after_operator_reconciliation();
 
     let extreme_cmds = [JointCommand {
         target_position_rad: 8.5,

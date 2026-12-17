@@ -10,19 +10,17 @@ import types
 from pathlib import Path
 
 import pytest
+from arkhe_validators import agi_validators
 
-RSI_JAX_DIR = Path(__file__).resolve().parents[1]
-VALIDATORS_SRC = RSI_JAX_DIR.parents[1] / "arkhe-validators" / "src"
-for p in (str(RSI_JAX_DIR), str(VALIDATORS_SRC)):
-    if p not in sys.path:
-        sys.path.insert(0, p)
+if (
+    importlib.util.find_spec("jax") is None
+    and "arkhe_rsi_jax.interference_transformer" not in sys.modules
+):
+    sys.modules["arkhe_rsi_jax.interference_transformer"] = types.ModuleType(
+        "arkhe_rsi_jax.interference_transformer"
+    )
 
-if importlib.util.find_spec("jax") is None and "interference_transformer" not in sys.modules:
-    sys.modules["interference_transformer"] = types.ModuleType("interference_transformer")
-
-import rsi_evidence  # noqa: E402
-import validate_rsi_artifacts  # noqa: E402
-from arkhe_validators import agi_validators  # noqa: E402
+from arkhe_rsi_jax import rsi_evidence, validate_rsi_artifacts  # noqa: E402
 
 C_KERNEL_SOURCE = r"""
 #include <stdint.h>
