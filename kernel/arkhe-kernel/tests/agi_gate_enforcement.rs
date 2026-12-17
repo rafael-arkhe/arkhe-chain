@@ -2,8 +2,8 @@
 //! `AgiGateBinding`, métricas explícitas em `authorize_admitted_inner`, fluxo
 //! síncrono `authorize`, e verificador WASM em `authorize_admitted_with_agi_check`.
 
-#[path = "support/safety_test_client.rs"]
-mod safety_test_client;
+#[path = "support/agi_test_gate.rs"]
+mod agi_test_gate;
 
 use arkhe_agi_lean_bridge::{AgiStateMetrics, AgiTransitionMetrics};
 use arkhe_core::{
@@ -216,8 +216,8 @@ fn gate_with_capability(
         },
         EStopState::Nominal,
     )
-    .with_safety_plane_client(Arc::new(safety_test_client::NominalTestSafetyClient::new()))
     .with_telemetry_verifying_key(test_signing_key().verifying_key())
+    .with_safety_plane_client(Arc::new(agi_test_gate::NominalTestSafetyClient::new()))
 }
 
 #[test]
@@ -409,8 +409,8 @@ async fn typed_constructor_wires_agi_gate_and_capability_checker() {
         AgiGateBinding::embedded_wasm(),
         Arc::new(StaticCapabilityChecker(false)),
     )
-    .with_safety_plane_client(Arc::new(safety_test_client::NominalTestSafetyClient::new()))
-    .with_telemetry_verifying_key(sk.verifying_key());
+    .with_telemetry_verifying_key(sk.verifying_key())
+    .with_safety_plane_client(Arc::new(agi_test_gate::NominalTestSafetyClient::new()));
     assert!(matches!(
         deny_gate
             .authorize_admitted_with_host_telemetry(

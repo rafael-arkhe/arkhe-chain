@@ -1,6 +1,6 @@
 """Parâmetros canônicos de segurança AGI (gerado automaticamente).
 
-Bundle: arkhe-formal-bundle v2.0.0 (d7256a8eafd61577b367e99a28e261c6f696d0620dfccdbd0db42bbde17011f6)
+Bundle: arkhe-formal-bundle v2.0.0 (50a5c78aea53ba4adf2ec16ff8e923d038ddd28a88175b12132c3cb4336ee5cf)
 Lockfile canônico: formal/bundle.lock.json
 Gerador: python3 scripts/sync_agi_params.py --generate
 NÃO EDITE MANUALMENTE — altere formal/bundle.lock.json e execute o gerador.
@@ -9,7 +9,7 @@ NÃO EDITE MANUALMENTE — altere formal/bundle.lock.json e execute o gerador.
 from __future__ import annotations
 
 AGI_PARAMS_MANIFEST_REL = "formal/bundle.lock.json"
-FORMAL_BUNDLE_SHA256 = "d7256a8eafd61577b367e99a28e261c6f696d0620dfccdbd0db42bbde17011f6"
+FORMAL_BUNDLE_SHA256 = "50a5c78aea53ba4adf2ec16ff8e923d038ddd28a88175b12132c3cb4336ee5cf"
 AGI_PARAMS_METRIC_SCALE = 1000000
 FIXED_POINT_SCALE: int = AGI_PARAMS_METRIC_SCALE
 

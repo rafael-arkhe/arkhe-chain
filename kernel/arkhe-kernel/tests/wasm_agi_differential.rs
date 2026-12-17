@@ -471,7 +471,7 @@ fn lean_vectors_match_rust_core_and_wasm_bit_for_bit() {
         );
     }
 
-    // Canonical Lean bounds regression assertions (0.90 contraction, 0.05 drops).
+    // Canonical kernel step bounds regression assertions (0.90 contraction, 0.05 drops).
     assert_eq!(
         agi_invariants::validate_contracting_step(0, 100_000),
         agi_invariants::CODE_OK
@@ -486,7 +486,7 @@ fn lean_vectors_match_rust_core_and_wasm_bit_for_bit() {
     );
     assert_eq!(
         verifier
-            .validate_transition_code(900_000, 800_000, 500_000, 0, 850_000, 750_000, 500_000, 0)
+            .validate_transition_code(900_000, 850_000, 500_000, 0, 850_000, 800_000, 500_000, 0)
             .unwrap(),
         0
     );
@@ -575,12 +575,12 @@ fn wasm_verifier_enforces_sha256_fuel_and_fail_closed() {
     };
     assert!(v.verify_agi_check(&check_zero_ok).is_ok());
 
-    let check_zero_rejected = AgiInvariantCheck::ContractingStep {
+    let check_drift_rejected = AgiInvariantCheck::ContractingStep {
         prev_cap_e6: 0,
         next_cap_e6: 99_999,
     };
     assert!(matches!(
-        v.verify_agi_check(&check_zero_rejected),
+        v.verify_agi_check(&check_drift_rejected),
         Err(WasmVerifierError::InvariantViolated { code: 11, .. })
     ));
 

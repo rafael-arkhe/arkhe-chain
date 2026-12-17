@@ -29,7 +29,7 @@
   "imports_allowed": [],
   "params_source": "formal/bundle.lock.json",
   "bundle_version": "v2.0.0",
-  "bundle_sha256": "d7256a8eafd61577b367e99a28e261c6f696d0620dfccdbd0db42bbde17011f6",
+  "bundle_sha256": "50a5c78aea53ba4adf2ec16ff8e923d038ddd28a88175b12132c3cb4336ee5cf",
   "lean_oracle": "lean-llm-agi/AGIKernel.lean",
   "lean_oracle_repo": "rafael-arkhe/arkhe",
   "lean_oracle_rev": "1926e163005888eb5c7a1f80a112ea81c7031960"

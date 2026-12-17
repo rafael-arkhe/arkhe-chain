@@ -6,7 +6,7 @@
   "source_rev": "1926e163005888eb5c7a1f80a112ea81c7031960",
   "download_url": "https://github.com/rafael-arkhe/arkhe/releases/download/formal-bundle-v2.0.0/arkhe-formal-bundle-v2.0.0.tar.gz",
   "cache_path": "formal/vendor/arkhe-formal-bundle-v2.0.0.tar.gz",
-  "bundle_sha256": "d7256a8eafd61577b367e99a28e261c6f696d0620dfccdbd0db42bbde17011f6",
+  "bundle_sha256": "50a5c78aea53ba4adf2ec16ff8e923d038ddd28a88175b12132c3cb4336ee5cf",
   "files": {
     "agi_kernel_abi.json": {
       "sha256": "90d8655524f473a0506c19fb6946b76027d371881c8709680ff69a5c36ff8b98"

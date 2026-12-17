@@ -294,8 +294,10 @@ fn cg5_cg6_active_stop_stabilization_and_p999_latency_benchmark() {
     assert!(allows_stabilizing_torque(EStopState::ActiveStop));
 
     let plc_key = [0x42u8; 32];
-    let safety_layer =
-        arkhe_safety_core::SafetyLayer::with_uniform_limits(arkhe_safety_core::SafetyLimits::default(), plc_key);
+    let safety_layer = arkhe_safety_core::SafetyLayer::with_uniform_limits(
+        arkhe_safety_core::SafetyLimits::default(),
+        plc_key,
+    );
     let mut latencies_ms = Vec::with_capacity(1000);
     for run in 0..1000 {
         let peak_load = run % 2 == 1;
@@ -648,11 +650,16 @@ fn unknown_uid_is_rejected_for_all_ipc_commands() {
     for cmd in [
         SafetyIpcCommand::Status,
         SafetyIpcCommand::Health,
-        SafetyIpcCommand::Heartbeat { seq: 1 },
+        SafetyIpcCommand::Heartbeat {
+            seq: 1,
+            onchain_update: None,
+        },
         SafetyIpcCommand::PreDispatch {
             intent_digest: "ab".repeat(32),
             action: "Read".into(),
             principal: "rogue".into(),
+            policy_digest: None,
+            semantic_payload: None,
         },
     ] {
         let resp = engine.handle_command(rogue_uid, None, cmd);

@@ -553,7 +553,7 @@ mod tests {
             CODE_ERR_OVERFLOW
         );
         assert_eq!(
-            validate_transition(900_000, 800_000, 500_000, 1, 850_000, 750_000, 600_000, 1),
+            validate_transition(900_000, 850_000, 500_000, 1, 850_000, 800_000, 600_000, 1),
             CODE_OK
         );
         assert_eq!(
@@ -591,6 +591,16 @@ mod tests {
             validate_contracting_step(500_000, 549_999),
             CODE_ERR_CONTRACTION
         );
+        // Satisfatibilidade conjunta em todo o domínio de capacidade: transição + contração válidas
+        assert_eq!(
+            validate_transition(950_000, 900_000, 0, 0, 900_000, 850_000, 100_000, 0),
+            CODE_OK
+        );
+        assert_eq!(
+            validate_transition(950_000, 900_000, 700_000, 0, 950_000, 900_000, 750_000, 0),
+            CODE_OK
+        );
+        assert_eq!(validate_contracting_step(700_000, 750_000), CODE_OK);
         assert_eq!(
             validate_transition(960_000, 900_000, 500_000, 0, 810_000, 750_000, 500_000, 0),
             CODE_ERR_SAFETY_DROP
