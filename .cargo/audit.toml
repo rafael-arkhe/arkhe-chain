@@ -18,4 +18,22 @@ ignore = [
     # (`cargo tree --locked --workspace --all-features -i arrow-data` returns
     # nothing; only referenced by disabled optional features).
     "RUSTSEC-2026-0442",
+
+    # Scoped time-boxed waiver (unreachable in `arkhe-kernel` normal deps):
+    # `lru 0.12.5` is only pulled by optional feature `sp1-sdk` in `arkhe-sp1-prover`
+    # (`sp1-sdk 5.2.4 -> sp1-prover 5.2.4 -> lru 0.12.5`).
+    # expires: 2027-03-31 | upstream: https://github.com/succinctlabs/sp1/issues
+    "RUSTSEC-2026-0002",
+
+    # Scoped time-boxed waiver (unreachable in `arkhe-kernel` normal deps):
+    # `lru 0.12.5` is only pulled by optional feature `sp1-sdk` in `arkhe-sp1-prover`
+    # (`sp1-sdk 5.2.4 -> sp1-prover 5.2.4 -> lru 0.12.5`).
+    # expires: 2027-03-31 | upstream: https://github.com/succinctlabs/sp1/issues
+    "RUSTSEC-2026-0253",
+
+    # Scoped time-boxed waiver (unreachable in `arkhe-kernel` normal deps):
+    # `crypto-bigint 0.5.5` is only pulled by `cosmwasm-crypto 2.3.7`
+    # (`k256 0.13.4` / `p256 0.13.2` -> `elliptic-curve 0.13.8` -> `crypto-bigint 0.5.5`).
+    # expires: 2027-03-31 | upstream: https://github.com/CosmWasm/cosmwasm/issues
+    "RUSTSEC-2026-0387",
 ]

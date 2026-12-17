@@ -21,7 +21,7 @@ zkml-halo2 = ["arkhe-spice/zkml-halo2"]
 zkml-risc0 = ["arkhe-spice/zkml-risc0"]
 
 [dev-dependencies]
-arkhe-tee.workspace = true
+arkhe-tee = { workspace = true, features = ["tdx"] }
 async-trait.workspace = true
 dcap-qvl = { version = "0.6.3", default-features = false, features = ["std", "rustcrypto", "default-x509"] }
 rand.workspace = true

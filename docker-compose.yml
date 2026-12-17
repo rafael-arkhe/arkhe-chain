@@ -96,6 +96,25 @@ services:
       timeout: 3s
       retries: 10
       start_period: 10s
+  tempo:
+    image: docker.io/grafana/tempo:2.7.2
+    container_name: arkhe-live-tempo
+    labels: {io.arkhe.environment: live-v1}
+    command: ["-config.file=/etc/tempo/tempo.yml"]
+    volumes:
+      - ./ops/tempo/tempo.yml:/etc/tempo/tempo.yml:ro
+      - tempo-data:/var/tempo
+    ports: ["127.0.0.1:3200:3200"]
+  alertmanager:
+    image: docker.io/prom/alertmanager:v0.28.1
+    container_name: arkhe-live-alertmanager
+    labels: {io.arkhe.environment: live-v1}
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--storage.path=/alertmanager"
+    volumes:
+      - ./ops/prometheus/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    ports: ["127.0.0.1:9093:9093"]
   otel-collector:
     image: docker.io/otel/opentelemetry-collector-contrib:0.135.0
     container_name: arkhe-live-otel-collector
@@ -110,6 +129,9 @@ services:
       - "127.0.0.1:4318:4318"
       - "127.0.0.1:8888:8888"
       - "127.0.0.1:8889:8889"
+    depends_on:
+      tempo:
+        condition: service_started
   edge-proxy:
     image: docker.io/envoyproxy/envoy:v1.32.3
     container_name: arkhe-live-edge-proxy
@@ -139,6 +161,8 @@ services:
     depends_on:
       otel-collector:
         condition: service_started
+      alertmanager:
+        condition: service_started
   grafana:
     image: docker.io/grafana/grafana:11.3.0
     container_name: arkhe-live-grafana
@@ -150,6 +174,11 @@ services:
     volumes:
       - ./ops/grafana/provisioning:/etc/grafana/provisioning:ro
       - grafana-data:/var/lib/grafana
+    depends_on:
+      prometheus:
+        condition: service_started
+      tempo:
+        condition: service_started
 networks:
   default:
     external: true
