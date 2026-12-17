@@ -598,9 +598,7 @@ impl MysticetiConsensusEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::p2p::{
-        send_authenticated_request, AnchorPayload, MmrAnchorCommitment,
-    };
+    use crate::p2p::{send_authenticated_request, AnchorPayload, MmrAnchorCommitment};
     use arkhe_afir::{AfirReceipt, AfirSigner};
     use arkhe_crypto::{GatewayTrustRoot, MlDsa65KeyPair};
     use arkhe_hyperspace_sdk::DagBlock;
@@ -627,11 +625,7 @@ mod tests {
             .expect("recibo AFiR válido")
     }
 
-    fn make_validator_engine_with_peer() -> (
-        MysticetiConsensusEngine,
-        MlDsa65KeyPair,
-        SigningKey,
-    ) {
+    fn make_validator_engine_with_peer() -> (MysticetiConsensusEngine, MlDsa65KeyPair, SigningKey) {
         let validator_kp = MlDsa65KeyPair::generate();
         let mut validators = BTreeMap::new();
         validators.insert("val-1".to_string(), validator_kp.public.clone());
@@ -836,7 +830,12 @@ mod tests {
             Some(&expected_block_hash),
             "anchored_afir_roots deve registrar o block_hash real do DagBlock"
         );
-        assert!(engine.dag.lock().unwrap().blocks.contains_key(&expected_block_hash));
+        assert!(engine
+            .dag
+            .lock()
+            .unwrap()
+            .blocks
+            .contains_key(&expected_block_hash));
     }
 
     #[test]
@@ -886,37 +885,55 @@ mod tests {
 
     #[test]
     fn test_submitter_acl_fails_closed_when_empty_and_enforces_replay_guard() {
-        let engine = MysticetiConsensusEngine::new("node-1".into());
-        let client_sk = SigningKey::generate(&mut OsRng);
-        let client_pk = client_sk.verifying_key().to_bytes();
+        let validator_kp = MlDsa65KeyPair::generate();
+        let mut validators = BTreeMap::new();
+        validators.insert("val-1".to_string(), validator_kp.public.clone());
+        let engine = MysticetiConsensusEngine::with_validators("node-1".into(), validators)
+            .expect("comitê válido");
 
-        // 1. Empty ACL fails closed (rejects all submitters)
-        assert!(!engine.is_authorized_submitter(&client_pk));
+        let afir_kp = MlDsa65KeyPair::generate();
+        engine.add_trusted_afir_key(afir_kp.public.clone());
+        let receipt = make_afir_receipt(afir_kp, "sess-acl", 1, 0x41, b"acl-afir-root");
+        let afir_root = receipt.inference_root;
+        let anchor = AnchorPayload::AfirReceipt(Box::new(receipt));
+        let anchor_bytes = serde_json::to_vec(&anchor).unwrap();
+        let block = DagBlock::new_signed(1, "val-1".into(), vec![], &anchor_bytes, &validator_kp);
+        let expected_block_hash = block.block_hash;
 
-        let msg = HyperspaceMessage::SubmitMmrAnchor {
-            commitment: MmrAnchorCommitment {
-                device_id: "dev-1".into(),
-                checkpoint_seq: 1,
-                bagged_peak_hash: arkhe_core::hash_blake3(b"peak-1"),
-                total_leaves: 4,
-            },
+        let peer_sk = SigningKey::generate(&mut OsRng);
+        let peer_pk = peer_sk.verifying_key().to_bytes();
+
+        // 1. ACL vazia falha fechada (rejeita todos os remetentes)
+        assert!(!engine.is_authorized_submitter(&peer_pk));
+
+        let msg = HyperspaceMessage::DagBlockBroadcast {
+            block,
+            anchor,
+            replay_snapshot: AfirReplaySnapshot::default(),
         };
         let payload = serde_json::to_vec(&msg).unwrap();
-        let frame = sign_frame("client-1", &client_sk, payload, 1_700_000_000);
+        let frame = sign_frame("val-1", &peer_sk, payload, 1_700_000_000);
 
         let unauth_resp = engine.process_authenticated_frame(&frame, 1_700_000_000);
         assert!(matches!(unauth_resp, HyperspaceResponse::Rejected { .. }));
-        assert!(!engine.is_mmr_root_anchored(&arkhe_core::hash_blake3(b"peak-1")));
+        assert!(!engine.is_afir_root_anchored(&afir_root));
 
-        // 2. Allow client explicitly -> first submission succeeds
-        engine.allow_client(client_pk);
-        assert!(engine.is_authorized_submitter(&client_pk));
+        // 2. Autorizar peer explicitamente -> primeira submissão de DagBlockBroadcast sucede
+        engine.add_peer(PeerEndpoint {
+            node_id: "val-1".into(),
+            addr: "127.0.0.1:9001".parse().unwrap(),
+            pubkey: peer_pk,
+        });
+        assert!(engine.is_authorized_submitter(&peer_pk));
 
         let ok_resp = engine.process_authenticated_frame(&frame, 1_700_000_000);
-        assert!(matches!(ok_resp, HyperspaceResponse::Anchored { .. }));
-        assert!(engine.is_mmr_root_anchored(&arkhe_core::hash_blake3(b"peak-1")));
+        assert!(matches!(
+            ok_resp,
+            HyperspaceResponse::Ack { block_hash, round: 1 } if block_hash == expected_block_hash
+        ));
+        assert!(engine.is_afir_root_anchored(&afir_root));
 
-        // 3. Replaying the exact same frame is rejected by AfirReplayGuard
+        // 3. Replay do mesmo frame é rejeitado pela AfirReplayGuard
         let replay_resp = engine.process_authenticated_frame(&frame, 1_700_000_001);
         assert!(matches!(replay_resp, HyperspaceResponse::Rejected { .. }));
     }
