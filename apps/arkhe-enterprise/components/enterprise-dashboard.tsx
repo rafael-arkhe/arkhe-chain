@@ -39,9 +39,18 @@ function EvidenceDialog({
     retry: false,
   });
   useEffect(() => {
+    const previousFocus =
+      window.document.activeElement instanceof HTMLElement
+        ? window.document.activeElement
+        : null;
     const element = dialog.current;
     element?.showModal();
-    return () => element?.close();
+    return () => {
+      element?.close();
+      if (previousFocus?.isConnected) {
+        previousFocus.focus();
+      }
+    };
   }, []);
 
   return (
@@ -337,6 +346,7 @@ export function EnterpriseDashboard() {
                     <button
                       type="button"
                       className="ent-text-link"
+                      aria-label={`Inspecionar evidências de ${doc.title}`}
                       onClick={() => setSelected(doc)}
                     >
                       Inspecionar

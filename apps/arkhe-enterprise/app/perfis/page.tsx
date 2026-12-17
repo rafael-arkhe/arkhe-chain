@@ -32,36 +32,39 @@ export default function ProfilesPage() {
           </h2>
           <span className="ent-label">{available.length} SELECIONADO(S)</span>
         </div>
-        <div className="ent-persona-grid">
-          {data.personas.map(item => (
-            <label
-              className={'ent-choice ' + (available.includes(item.id) ? 'selected' : '')}
-              key={item.id}
-            >
-              <input
-                type="checkbox"
-                checked={available.includes(item.id)}
-                onChange={event =>
-                  setAvailable(values =>
-                    event.target.checked
-                      ? [...values, item.id]
-                      : values.filter(id => id !== item.id),
-                  )
-                }
-              />
-              <div>
-                <strong>
-                  {item.name}
-                  {persona.id === item.id ? <span className="ent-label">ATIVA</span> : null}
-                </strong>
-                <p>{item.description}</p>
-                <small>
-                  Preferência de exportação: {item.preferredExports.join(', ').toUpperCase()}
-                </small>
-              </div>
-            </label>
-          ))}
-        </div>
+        <fieldset className="ent-fieldset">
+          <legend>Selecione os departamentos disponíveis no seu portal</legend>
+          <div className="ent-persona-grid">
+            {data.personas.map(item => (
+              <label
+                className={'ent-choice ' + (available.includes(item.id) ? 'selected' : '')}
+                key={item.id}
+              >
+                <input
+                  type="checkbox"
+                  checked={available.includes(item.id)}
+                  onChange={event =>
+                    setAvailable(values =>
+                      event.target.checked
+                        ? [...values, item.id]
+                        : values.filter(id => id !== item.id),
+                    )
+                  }
+                />
+                <div>
+                  <strong>
+                    {item.name}
+                    {persona.id === item.id ? <span className="ent-label">ATIVA</span> : null}
+                  </strong>
+                  <p>{item.description}</p>
+                  <small>
+                    Preferência de exportação: {item.preferredExports.join(', ').toUpperCase()}
+                  </small>
+                </div>
+              </label>
+            ))}
+          </div>
+        </fieldset>
         <p className="ent-muted">
           Os formatos acima são preferências da persona. A exportação de evidências disponível é
           JSON; o resumo pode ser impresso pelo navegador.
