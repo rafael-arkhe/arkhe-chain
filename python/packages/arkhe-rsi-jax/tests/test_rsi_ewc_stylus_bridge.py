@@ -7,14 +7,14 @@ from pathlib import Path
 
 import jax.numpy as jnp
 import pytest
-from jax import random
-from rsi_core import (
+from arkhe_rsi_jax.rsi_core import (
     EWCConfig,
     ReplayBufferConfig,
     RSIState,
     compute_diagonal_fisher,
     run_training_loop,
 )
+from jax import random
 
 STYLUS_CRATE_DIR = (
     Path(__file__).resolve().parents[3]
@@ -93,7 +93,7 @@ def test_run_training_loop_with_optional_ewc_and_experience_replay():
 
 
 def test_jax_ewc_transition_exports_valid_stylus_proposal_json_and_passes_rust_gate(tmp_path):
-    from arkhe_chain_bridge import (
+    from arkhe_rsi_jax.arkhe_chain_bridge import (
         STYLUS_FIXED_SCALE,
         build_stylus_gate_proposal,
         export_stylus_proposal_json,

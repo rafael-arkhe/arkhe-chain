@@ -20,7 +20,9 @@ pub struct Proposal {
     pub rollback_ref: Digest32,
 }
 
-pub fn propose(p: Proposal) -> WorkerExecutionRecord {
+/// Constrói o registro canônico de proposta apenas para caminhos internos
+/// validados por evidência sombra e rollback em `dream_rsi`.
+pub(crate) fn build_proposal_record(p: Proposal) -> WorkerExecutionRecord {
     let mut b = p.baseline_ref.0.to_vec();
     b.extend_from_slice(&p.candidate_ref.0);
     b.extend_from_slice(&p.evaluation_ref.0);

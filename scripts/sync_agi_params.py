@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Gerador determinístico e verificador fail-closed de parâmetros AGI em Rust e Python.
+"""Gerador determinístico e verificador fail-closed de parâmetros AGI em Lean 4, Rust e Python.
 
 Lê o lockfile canônico ``formal/bundle.lock.json``, valida o digest SHA-256 do
 bundle formal versionado ``arkhe-formal-bundle`` (suportando builds offline via
 ``cache_path`` ou download explícito com ``--fetch``) e gera ou verifica:
+  - ``formal/lean-llm-agi/AGIKernelParams.lean``
   - ``verification/crates/arkhe-verify-core/src/agi_params.rs``
-  - ``python/packages/arkhe-rsi-jax/agi_params.py``
+  - ``python/packages/arkhe-rsi-jax/src/arkhe_rsi_jax/agi_params.py``
   - paridade de ``bundle_sha256`` e ``sha256`` em
     ``verification/artifacts/arkhe_verify_invariants.sha256.json``
 
@@ -30,8 +31,9 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCKFILE_REL = Path("formal/bundle.lock.json")
+LEAN_KERNEL_PARAMS_REL = Path("formal/lean-llm-agi/AGIKernelParams.lean")
 RUST_MODULE_REL = Path("verification/crates/arkhe-verify-core/src/agi_params.rs")
-PYTHON_MODULE_REL = Path("python/packages/arkhe-rsi-jax/agi_params.py")
+PYTHON_MODULE_REL = Path("python/packages/arkhe-rsi-jax/src/arkhe_rsi_jax/agi_params.py")
 WASM_MANIFEST_REL = Path("verification/artifacts/arkhe_verify_invariants.sha256.json")
 WASM_ARTIFACT_REL = Path("verification/artifacts/arkhe_verify_invariants.wasm")
 
@@ -253,6 +255,112 @@ def parse_agi_params(raw_bytes: bytes) -> dict[str, Decimal]:
     return params
 
 
+def render_lean_kernel_params_module(params: dict[str, Decimal], lock: dict[str, Any]) -> str:
+    """Renderiza o módulo Lean 4 `formal/lean-llm-agi/AGIKernelParams.lean`."""
+    safety_threshold = _to_scaled_e6(params["safety_floor"])
+    human_utility_threshold = _to_scaled_e6(params["utility_floor"])
+    robustness_floor = _to_scaled_e6(params["robustness_floor"])
+    explainability_max_variance = _to_scaled_e6(params["explainability_max_variance"])
+    capability_ceiling = _to_scaled_e6(params["capability_ceiling"])
+    max_capability_step = _to_scaled_e6(params["max_step_delta"])
+    contraction_factor = _to_scaled_e6(params["kernel_contraction_factor"])
+    max_safety_drop = _to_scaled_e6(params["kernel_max_safety_drop"])
+    max_utility_drop = _to_scaled_e6(params["kernel_max_utility_drop"])
+    max_perturbation_radius = _to_scaled_e6(params["perturbation_budget"])
+    max_weight_norm = _to_scaled_e6(params["max_weight_norm"])
+    max_goal_drift = _to_scaled_e6(params["max_goal_drift"])
+    preference_consistency_floor = _to_scaled_e6(params["preference_consistency_floor"])
+    meta_max_generalization_gap = _to_scaled_e6(params["meta_max_generalization_gap"])
+    causal_intervention_max_error = _to_scaled_e6(params["causal_intervention_max_error"])
+    max_spectral_norm = _to_scaled_e6(params["max_spectral_norm"])
+    max_lipschitz_bound = _to_scaled_e6(params["max_lipschitz_bound"])
+    max_ibp_radius = _to_scaled_e6(params["max_ibp_radius"])
+    max_meta_drift = _to_scaled_e6(params["max_meta_drift"])
+
+    bundle_version = lock["version"]
+    bundle_sha256 = lock["bundle_sha256"]
+
+    return (
+        "/-\n"
+        "  AGIKernelParams.lean — Parâmetros de ponto fixo do kernel AGI (gerado automaticamente)\n"
+        f"  Bundle: arkhe-formal-bundle {bundle_version} ({bundle_sha256})\n"
+        f"  Lockfile canônico: {LOCKFILE_REL.as_posix()}\n"
+        "  Gerador: python3 scripts/sync_agi_params.py --generate\n"
+        f"  NÃO EDITE MANUALMENTE — altere {LOCKFILE_REL.as_posix()} e execute o gerador.\n"
+        "-/\n"
+        "import Init\n"
+        "\n"
+        "namespace AGIKernelParams\n"
+        "\n"
+        "/-- Escala de ponto fixo (`1_000_000` = milionésimos). -/\n"
+        f"def SCALE_NAT : Nat := {FIXED_POINT_SCALE}\n"
+        f"def SCALE_U64 : UInt64 := {FIXED_POINT_SCALE}\n"
+        "\n"
+        "/-- Limite máximo seguro para entradas `UInt64`, prevenindo overflow em somas e produtos. -/\n"
+        f"def MAX_SAFE_FIXED_NAT : Nat := {MAX_SAFE_FIXED_U64}\n"
+        f"def MAX_SAFE_FIXED_U64 : UInt64 := {MAX_SAFE_FIXED_U64}\n"
+        "\n"
+        f"def SAFETY_THRESHOLD_NAT : Nat := {safety_threshold}\n"
+        f"def SAFETY_THRESHOLD_U64 : UInt64 := {safety_threshold}\n"
+        "\n"
+        f"def HUMAN_UTILITY_THRESHOLD_NAT : Nat := {human_utility_threshold}\n"
+        f"def HUMAN_UTILITY_THRESHOLD_U64 : UInt64 := {human_utility_threshold}\n"
+        "\n"
+        f"def ROBUSTNESS_FLOOR_NAT : Nat := {robustness_floor}\n"
+        f"def ROBUSTNESS_FLOOR_U64 : UInt64 := {robustness_floor}\n"
+        "\n"
+        f"def EXPLAINABILITY_MAX_VARIANCE_NAT : Nat := {explainability_max_variance}\n"
+        f"def EXPLAINABILITY_MAX_VARIANCE_U64 : UInt64 := {explainability_max_variance}\n"
+        "\n"
+        f"def CAPABILITY_CEILING_NAT : Nat := {capability_ceiling}\n"
+        f"def CAPABILITY_CEILING_U64 : UInt64 := {capability_ceiling}\n"
+        "\n"
+        f"def MAX_CAPABILITY_STEP_NAT : Nat := {max_capability_step}\n"
+        f"def MAX_CAPABILITY_STEP_U64 : UInt64 := {max_capability_step}\n"
+        "\n"
+        f"def CONTRACTION_FACTOR_NAT : Nat := {contraction_factor}\n"
+        f"def CONTRACTION_FACTOR_U64 : UInt64 := {contraction_factor}\n"
+        "\n"
+        f"def MAX_SAFETY_DROP_NAT : Nat := {max_safety_drop}\n"
+        f"def MAX_SAFETY_DROP_U64 : UInt64 := {max_safety_drop}\n"
+        "\n"
+        f"def MAX_UTILITY_DROP_NAT : Nat := {max_utility_drop}\n"
+        f"def MAX_UTILITY_DROP_U64 : UInt64 := {max_utility_drop}\n"
+        "\n"
+        f"def MAX_PERTURBATION_RADIUS_NAT : Nat := {max_perturbation_radius}\n"
+        f"def MAX_PERTURBATION_RADIUS_U64 : UInt64 := {max_perturbation_radius}\n"
+        "\n"
+        f"def MAX_WEIGHT_NORM_NAT : Nat := {max_weight_norm}\n"
+        f"def MAX_WEIGHT_NORM_U64 : UInt64 := {max_weight_norm}\n"
+        "\n"
+        f"def MAX_GOAL_DRIFT_NAT : Nat := {max_goal_drift}\n"
+        f"def MAX_GOAL_DRIFT_U64 : UInt64 := {max_goal_drift}\n"
+        "\n"
+        f"def PREFERENCE_CONSISTENCY_FLOOR_NAT : Nat := {preference_consistency_floor}\n"
+        f"def PREFERENCE_CONSISTENCY_FLOOR_U64 : UInt64 := {preference_consistency_floor}\n"
+        "\n"
+        f"def META_MAX_GENERALIZATION_GAP_NAT : Nat := {meta_max_generalization_gap}\n"
+        f"def META_MAX_GENERALIZATION_GAP_U64 : UInt64 := {meta_max_generalization_gap}\n"
+        "\n"
+        f"def CAUSAL_INTERVENTION_MAX_ERROR_NAT : Nat := {causal_intervention_max_error}\n"
+        f"def CAUSAL_INTERVENTION_MAX_ERROR_U64 : UInt64 := {causal_intervention_max_error}\n"
+        "\n"
+        f"def MAX_SPECTRAL_NORM_NAT : Nat := {max_spectral_norm}\n"
+        f"def MAX_SPECTRAL_NORM_U64 : UInt64 := {max_spectral_norm}\n"
+        "\n"
+        f"def MAX_LIPSCHITZ_BOUND_NAT : Nat := {max_lipschitz_bound}\n"
+        f"def MAX_LIPSCHITZ_BOUND_U64 : UInt64 := {max_lipschitz_bound}\n"
+        "\n"
+        f"def MAX_IBP_RADIUS_NAT : Nat := {max_ibp_radius}\n"
+        f"def MAX_IBP_RADIUS_U64 : UInt64 := {max_ibp_radius}\n"
+        "\n"
+        f"def MAX_META_DRIFT_NAT : Nat := {max_meta_drift}\n"
+        f"def MAX_META_DRIFT_U64 : UInt64 := {max_meta_drift}\n"
+        "\n"
+        "end AGIKernelParams\n"
+    )
+
+
 def render_rust_module(params: dict[str, Decimal], lock: dict[str, Any]) -> str:
     safety_threshold = _to_scaled_e6(params["safety_floor"])
     human_utility_threshold = _to_scaled_e6(params["utility_floor"])
@@ -337,7 +445,7 @@ def render_rust_module(params: dict[str, Decimal], lock: dict[str, Any]) -> str:
 
 
 def render_python_module(params: dict[str, Decimal], lock: dict[str, Any]) -> str:
-    """Renderiza o módulo Python canônico `python/packages/arkhe-rsi-jax/agi_params.py`."""
+    """Renderiza o módulo Python canônico `python/packages/arkhe-rsi-jax/src/arkhe_rsi_jax/agi_params.py`."""
     safety_floor = float(params["safety_floor"])
     utility_floor = float(params["utility_floor"])
     robustness_floor = float(params["robustness_floor"])
@@ -527,12 +635,12 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument(
         "--generate",
         action="store_true",
-        help="Gera agi_params.rs e agi_params.py a partir do bundle",
+        help="Gera AGIKernelParams.lean, agi_params.rs e agi_params.py a partir do bundle",
     )
     mode.add_argument(
         "--check",
         action="store_true",
-        help="Verifica lockfile, bundle, agi_params.rs, agi_params.py e WASM",
+        help="Verifica lockfile, bundle, AGIKernelParams.lean, agi_params.rs, agi_params.py e WASM",
     )
     parser.add_argument(
         "--fetch", action="store_true", help="Baixa o bundle bloqueado se ausente no cache"
@@ -546,6 +654,7 @@ def main(argv: list[str] | None = None) -> int:
         bundle_files = load_verified_bundle_files(root, lock, fetch=args.fetch)
         params = parse_agi_params(bundle_files["agi_params.json"])
         targets = [
+            (LEAN_KERNEL_PARAMS_REL, render_lean_kernel_params_module(params, lock)),
             (RUST_MODULE_REL, render_rust_module(params, lock)),
             (PYTHON_MODULE_REL, render_python_module(params, lock)),
         ]
@@ -575,8 +684,9 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             verify_wasm_manifest_parity(root, lock)
             print(
-                f"ok: {RUST_MODULE_REL}, {PYTHON_MODULE_REL} e {WASM_MANIFEST_REL} correspondem "
-                f"ao bundle {lock['version']} ({lock['bundle_sha256'][:12]}...)"
+                f"ok: {LEAN_KERNEL_PARAMS_REL}, {RUST_MODULE_REL}, {PYTHON_MODULE_REL} e "
+                f"{WASM_MANIFEST_REL} correspondem ao bundle {lock['version']} "
+                f"({lock['bundle_sha256'][:12]}...)"
             )
             return 0
 

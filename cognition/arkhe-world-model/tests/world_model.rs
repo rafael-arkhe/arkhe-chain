@@ -6,8 +6,8 @@ use arkhe_world_model::simulator::{
     StateIntervention, StateValue, WorldState,
 };
 use arkhe_world_model::{
-    simulate, CapabilityTier, CausalEdge, CausalGraph, CausalScenario, CausalSimulator, Forecast,
-    Intervention, LinearScmBaselineSimulator, SimulationError,
+    CapabilityTier, CausalEdge, CausalGraph, CausalScenario, CausalSimulator, Intervention,
+    LinearScmBaselineSimulator, SimulationError,
 };
 use std::collections::BTreeMap;
 
@@ -23,31 +23,6 @@ fn admit_candidate(payload: &[u8]) -> (Digest32, EvidenceReader) {
         policy_digest: None,
     };
     host.admit_model_candidate(&candidate, b"", b"").unwrap()
-}
-
-#[test]
-fn reference_simulate_is_deterministic_and_reports_baseline_uncertainty() {
-    let (f1, w1): (Forecast, _) = simulate(b"counterfactual-alpha");
-    let (f2, w2) = simulate(b"counterfactual-alpha");
-    let (f3, w3) = simulate(b"counterfactual-beta");
-
-    assert_eq!(f1.scenario_digest, f2.scenario_digest);
-    assert_eq!(f1.forecast_digest, f2.forecast_digest);
-    assert_eq!(f1.uncertainty_bps, 5000);
-    assert_eq!(w1.digest(), w2.digest());
-
-    assert_ne!(f1.scenario_digest, f1.forecast_digest);
-    assert_ne!(f1.forecast_digest, f3.forecast_digest);
-    assert_ne!(w1.digest(), w3.digest());
-    assert_eq!(w1.module_id, "arkhe-world-model");
-    assert_eq!(w1.confidence_bps, Some(5000));
-    assert_ne!(w1.digest(), Digest32::ZERO);
-    assert_eq!(w1.digest(), w1.object_digest());
-    assert!(w1
-        .uncertainty_note
-        .as_deref()
-        .unwrap_or("")
-        .contains("causal validity not demonstrated"));
 }
 
 #[test]
@@ -383,4 +358,146 @@ fn linear_scm_baseline_propagates_interventions_and_rejects_cycles() {
         sim.simulate_causal(&cyclic).unwrap_err(),
         SimulationError::CycleDetected
     );
+}
+
+#[test]
+fn linear_scm_calibration_derives_empirical_confidence_or_fails_closed_insufficient_history() {
+    use arkhe_cognition_sdk::{CanonicalEncode, EvidenceEnvelope};
+    use arkhe_metacognition::{
+        self_model::{
+            calibrate_history, outcome_payload_digest, prediction_payload_digest, HistoryStatus,
+            ResolvedPrediction, CALIBRATION_REPORT_KIND, OUTCOME_KIND, PREDICTION_KIND,
+        },
+        CalibrationSnapshotContext,
+    };
+    use arkhe_world_model::DEFAULT_MINIMUM_SAMPLES;
+
+    let sim = LinearScmBaselineSimulator::default();
+    let scenario = CausalScenario {
+        graph: CausalGraph {
+            nodes: vec!["x".into(), "y".into()],
+            edges: vec![CausalEdge {
+                from: "x".into(),
+                to: "y".into(),
+                weight_bps: 8_000,
+            }],
+        },
+        initial_values_bps: BTreeMap::from([("x".into(), 10_000)]),
+        interventions: vec![],
+        target_variable: "y".into(),
+        intervention_metrics: None,
+    };
+
+    // 1. Sem instantâneo de calibração: nunca usar 5000 hardcoded; retorna None + InsufficientHistory.
+    let (uncal_out, uncal_wer) = sim.simulate_causal(&scenario).unwrap();
+    assert_eq!(uncal_out.predicted_value_bps, 8_000);
+    assert_eq!(uncal_out.confidence_bps, None);
+    assert_eq!(uncal_out.uncertainty_bps, None);
+    assert_eq!(
+        uncal_out.calibration_status,
+        HistoryStatus::InsufficientHistory
+    );
+    assert_eq!(uncal_wer.confidence_bps, None);
+    assert!(uncal_wer
+        .uncertainty_note
+        .as_deref()
+        .unwrap_or("")
+        .contains("InsufficientHistory"));
+
+    // Helper para construir um relatório de calibração verificado em EvidenceReader.
+    let build_calibrated_reader = |sample_count: u32, observed_true: u32| {
+        let cohort = Digest32::blake3(b"TEST:WORLD:COHORT:v1\0", b"scm-cohort");
+        let mut pairs = Vec::new();
+        let mut envelopes = Vec::new();
+
+        for i in 0..sample_count {
+            let predicted_bps = 8_000u16;
+            let predicted_at = 1_700_000_000i64 + i64::from(i) * 10;
+            let resolved_at = predicted_at + 5;
+            let observed = i < observed_true;
+            let pred_ref = Digest32::blake3(b"TEST:WORLD:PRED:v1\0", format!("p-{i}").as_bytes());
+            let out_ref = Digest32::blake3(b"TEST:WORLD:OUT:v1\0", format!("o-{i}").as_bytes());
+            envelopes.push(EvidenceEnvelope {
+                record_hash: pred_ref,
+                kind: PREDICTION_KIND.into(),
+                subject: cohort,
+                payload_digest: prediction_payload_digest(cohort, predicted_bps, predicted_at)
+                    .unwrap(),
+                policy_digest: None,
+                causal_parents: vec![],
+            });
+            envelopes.push(EvidenceEnvelope {
+                record_hash: out_ref,
+                kind: OUTCOME_KIND.into(),
+                subject: pred_ref,
+                payload_digest: outcome_payload_digest(pred_ref, observed, resolved_at).unwrap(),
+                policy_digest: None,
+                causal_parents: vec![pred_ref],
+            });
+            pairs.push(ResolvedPrediction {
+                prediction_ref: pred_ref,
+                outcome_ref: out_ref,
+                predicted_bps,
+                observed,
+                predicted_at,
+                resolved_at,
+            });
+        }
+
+        let reader_for_cal = EvidenceReader::from_snapshot(envelopes.clone()).unwrap();
+        let (report, _) =
+            calibrate_history(cohort, DEFAULT_MINIMUM_SAMPLES, &pairs, &reader_for_cal).unwrap();
+        let report_digest = report.object_digest();
+        envelopes.push(EvidenceEnvelope {
+            record_hash: report_digest,
+            kind: CALIBRATION_REPORT_KIND.into(),
+            subject: cohort,
+            payload_digest: report_digest,
+            policy_digest: None,
+            causal_parents: vec![],
+        });
+        let reader = EvidenceReader::from_snapshot(envelopes).unwrap();
+        (report, reader)
+    };
+
+    // 2. Coorte abaixo de DEFAULT_MINIMUM_SAMPLES (10 < 20): deve retornar None + InsufficientHistory.
+    let (small_report, small_reader) = build_calibrated_reader(10, 8);
+    let (small_out, small_wer) = sim
+        .simulate_causal_calibrated(
+            &scenario,
+            Some(CalibrationSnapshotContext {
+                report: Some(&small_report),
+                predicted_bps: 8_000,
+                evidence: &small_reader,
+            }),
+        )
+        .unwrap();
+    assert_eq!(small_out.confidence_bps, None);
+    assert_eq!(small_out.uncertainty_bps, None);
+    assert_eq!(
+        small_out.calibration_status,
+        HistoryStatus::InsufficientHistory
+    );
+    assert_eq!(small_wer.confidence_bps, None);
+
+    // 3. Coorte empírica válida (>= 20 amostras, 16/20 acertos = 8000 bps -> incerteza 2000 bps).
+    let (full_report, full_reader) = build_calibrated_reader(DEFAULT_MINIMUM_SAMPLES, 16);
+    let (cal_out, cal_wer) = sim
+        .simulate_causal_calibrated(
+            &scenario,
+            Some(CalibrationSnapshotContext {
+                report: Some(&full_report),
+                predicted_bps: 8_000,
+                evidence: &full_reader,
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        cal_out.calibration_status,
+        HistoryStatus::DescriptiveMetricsAvailable
+    );
+    assert_eq!(cal_out.confidence_bps, Some(8_000));
+    assert_eq!(cal_out.uncertainty_bps, Some(2_000));
+    assert_eq!(cal_wer.confidence_bps, Some(8_000));
+    assert!(cal_wer.evidence_refs.contains(&full_report.object_digest()));
 }
