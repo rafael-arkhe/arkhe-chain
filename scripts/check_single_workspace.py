@@ -16,7 +16,7 @@ from pathlib import Path
 import tomllib
 
 IGNORED_DIRS = {".git", "target", "node_modules", "__pycache__", ".venv", ".lake"}
-ALLOWED_WORKSPACES = ["Cargo.toml"]
+ALLOWED_WORKSPACES = ["Cargo.toml", "contracts/cosmwasm/Cargo.toml"]
 WORKSPACE_RE = re.compile(r"^\s*\[workspace(?:\]|\.)", re.MULTILINE)
 
 

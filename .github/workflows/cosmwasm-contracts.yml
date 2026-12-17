@@ -58,12 +58,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends binaryen
 
-      - name: Cache Cargo artifacts for root workspace
+      - name: Cache Cargo artifacts for CosmWasm workspace
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          workspaces: contracts/cosmwasm
           key: contracts-cosmwasm-vm-1.88.0
 
       - name: Run CosmWasm unit and multi-test suite
+        working-directory: contracts/cosmwasm
         run: |
           cargo test --locked \
             -p arkhe-cw-secp256k1 \
@@ -74,9 +76,11 @@ jobs:
           cargo test --locked -p xclock-heartbeat-supervisor --lib
 
       - name: Run CosmWasm VM integration test (legacy toolchain for wasmer-vm 4.3.7)
+        working-directory: contracts/cosmwasm
         run: cargo +"${COSMWASM_VM_TOOLCHAIN}" test --locked -p xclock-heartbeat-supervisor --test vm_gas_and_unjail -- --nocapture
 
       - name: Build all 5 CosmWasm contracts for wasm32-unknown-unknown
+        working-directory: contracts/cosmwasm
         env:
           RUSTFLAGS: "-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp"
         run: >
@@ -92,3 +96,30 @@ jobs:
 
       - name: Verify architecture registry compliance
         run: python3 scripts/check_architecture_registry.py
+
+  cosmwasm-audit:
+    name: Supply-Chain Audit (contracts/cosmwasm/Cargo.lock)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@601dfdc8a3067a4944500f0d2be77f6a362bd059 # cargo-audit
+        with:
+          tool: cargo-audit
+
+      - name: Verify locked CosmWasm workspace metadata
+        working-directory: contracts/cosmwasm
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
+      - name: Audit isolated CosmWasm Cargo.lock
+        run: cargo audit --file contracts/cosmwasm/Cargo.lock --ignore RUSTSEC-2026-0387

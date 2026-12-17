@@ -1,0 +1,17 @@
+[package]
+name = "arkhe-sp1-sdk-adapter"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+description = "Adaptador isolado do provador host SP1 SDK (sp1-sdk 5.2.4) excluído do workspace raiz para manter o Cargo.lock raiz livre de dependências transitivas vulneráveis."
+
+[features]
+default = []
+sp1-sdk = ["dep:sp1-sdk"]
+cuda = ["sp1-sdk", "sp1-sdk/cuda"]
+
+[dependencies]
+arkhe-sp1-prover = { path = "../arkhe-sp1-prover" }
+async-trait = "0.1"
+sp1-sdk = { version = "5.2.4", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }

@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+  "arkhe-cw-secp256k1",
+  "bn254-groth16-verifier",
+  "metacognitive-gate",
+  "proof-scheme-router",
+  "receipt-anchor",
+  "xclock-heartbeat-supervisor",
+]
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

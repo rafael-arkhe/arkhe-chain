@@ -21,6 +21,7 @@ import tomllib
 
 WORKSPACES: tuple[str, ...] = (
     "Cargo.toml",
+    "contracts/cosmwasm/Cargo.toml",
 )
 
 

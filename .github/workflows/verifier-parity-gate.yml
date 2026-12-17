@@ -97,9 +97,11 @@ jobs:
       - name: Cache Cargo artifacts for CosmWasm parity gate
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          workspaces: contracts/cosmwasm
           key: verifier-parity-cosmwasm
 
       - name: Check CosmWasm verifier workspace crates
+        working-directory: contracts/cosmwasm
         run: >
           cargo check --locked
           -p arkhe-cw-secp256k1
@@ -110,6 +112,7 @@ jobs:
           -p xclock-heartbeat-supervisor
 
       - name: Run CosmWasm verifier unit and multi-test suite
+        working-directory: contracts/cosmwasm
         run: >
           cargo test --locked
           -p arkhe-cw-secp256k1
@@ -119,11 +122,13 @@ jobs:
           -p receipt-anchor
 
       - name: Verify CosmWasm cross-chain golden vector parity
+        working-directory: contracts/cosmwasm
         run: >
           cargo test --locked -p proof-scheme-router
           cosmwasm_verifies_published_cross_chain_test_vectors -- --nocapture
 
       - name: Lint CosmWasm verifier crates with Clippy (-D warnings)
+        working-directory: contracts/cosmwasm
         run: >
           cargo clippy --locked
           -p arkhe-cw-secp256k1
@@ -135,6 +140,7 @@ jobs:
           --all-targets -- -D warnings
 
       - name: Build CosmWasm verifier contracts for wasm32-unknown-unknown
+        working-directory: contracts/cosmwasm
         env:
           RUSTFLAGS: "-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp"
         run: >

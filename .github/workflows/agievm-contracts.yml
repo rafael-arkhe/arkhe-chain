@@ -153,6 +153,7 @@ jobs:
           targets: wasm32-unknown-unknown
 
       - name: Test, lint, and build CosmWasm metacognitive-gate mirror adapter
+        working-directory: contracts/cosmwasm
         run: |
           cargo test --locked -p metacognitive-gate
           cargo clippy --locked -p metacognitive-gate --all-targets -- -D warnings
@@ -160,6 +161,7 @@ jobs:
             cargo build --locked --profile wasm-release --target wasm32-unknown-unknown --lib -p metacognitive-gate
 
       - name: Test, lint, and build CosmWasm proof-scheme-router mirror adapter
+        working-directory: contracts/cosmwasm
         run: |
           cargo test --locked -p proof-scheme-router
           cargo clippy --locked -p proof-scheme-router --all-targets -- -D warnings
