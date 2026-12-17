@@ -737,7 +737,7 @@ pub fn verify_inference_claim(
                 &input.model_weights_cid_hash,
                 &input.proof_digest,
             );
-            if !pk.verify(&payload, &sig_bytes, &[]) {
+            if !pk.verify(&payload, &sig_bytes, AFIR_INFERENCE_FIPS204_CONTEXT) {
                 return Err(GuestError::InvalidInferenceClaim(
                     "assinatura ML-DSA-65 do recibo AFiR falhou".into(),
                 ));
