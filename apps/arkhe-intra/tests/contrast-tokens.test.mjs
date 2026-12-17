@@ -225,6 +225,9 @@ const credentialsRules = parseTopLevelRules(
 const billingRules = parseTopLevelRules(
   readFileSync(join(root, 'app/billing.css'), 'utf8'),
 );
+const developmentRules = parseTopLevelRules(
+  readFileSync(join(root, 'app/development.css'), 'utf8'),
+);
 
 test('vendored @arkhe/ui tokens.css exposes expected light-theme semantic contrast tokens', () => {
   assert.equal(resolveColor('var(--arkhe-on-surface-variant)', lightTokens), '#434655');
