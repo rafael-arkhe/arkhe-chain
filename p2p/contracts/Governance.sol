@@ -26,7 +26,8 @@ contract Governance {
     enum ProposalKind {
         Standard,
         Action,
-        EpochTransition
+        EpochTransition,
+        EmergencySlhDsaRotation
     }
 
     struct Proposal {
@@ -61,12 +62,30 @@ contract Governance {
         bytes32 certificateHash;
     }
 
+    struct SlhDsaEmergencyRotationPublicValues {
+        uint256 chainId;
+        address governanceContract;
+        bytes32 slhDsaQuorumRoot;
+        uint64 currentEpoch;
+        uint64 rotationEpoch;
+        bytes32 proposalId;
+        bytes32 nextValidatorSetHash;
+        uint256 nextTotalWeight;
+        uint256 signedWeight;
+        uint256 totalSlhDsaWeight;
+        bytes32 envelopeHash;
+    }
+
     uint256 public constant QUORUM_NUMERATOR = 2;
     uint256 public constant QUORUM_DENOMINATOR = 3;
     uint256 public constant MIN_TIMELOCK_DELAY = 1 hours;
 
     IZkVerifier public immutable verifier;
     bytes32 public bftProgramVKey;
+
+    bytes32 public slhDsaQuorumRoot;
+    bytes32 public slhDsaEmergencyProgramVKey;
+    bool public slhDsaStarkVerificationEnabled;
 
     bytes32 public validatorSetHash;
     uint64 public epoch;
@@ -75,6 +94,8 @@ contract Governance {
     uint256 public proposalNonce;
 
     mapping(bytes32 => Proposal) public proposals;
+    mapping(uint64 => bool) public consumedEmergencyRotationEpochs;
+    mapping(bytes32 => bool) public consumedEmergencyEnvelopeHashes;
 
     error ZeroAddress();
     error InvalidVKey();
@@ -98,6 +119,13 @@ contract Governance {
     error InvalidProof();
     error ExecutionFailed();
     error OnlySelf();
+    error SlhDsaEmergencyVerificationDisabled();
+    error InvalidSlhDsaQuorumRoot();
+    error SlhDsaQuorumRootMismatch();
+    error InvalidEmergencyProposalKind();
+    error EmergencyEnvelopeAlreadyConsumed();
+    error EmergencyRotationEpochAlreadyConsumed();
+    error EmergencyValidatorSetMismatch();
 
     event ProposalCreated(
         bytes32 indexed proposalId,
@@ -125,6 +153,20 @@ contract Governance {
     );
     event BftProgramVKeyUpdated(bytes32 previousVKey, bytes32 newVKey);
     event TimelockDelayUpdated(uint256 previousDelay, uint256 newDelay);
+    event SlhDsaEmergencyFallbackConfigured(
+        bytes32 slhDsaQuorumRoot,
+        bytes32 slhDsaEmergencyProgramVKey,
+        bool starkVerificationEnabled
+    );
+    event EmergencySlhDsaRotationRatified(
+        bytes32 indexed proposalId,
+        uint64 indexed rotationEpoch,
+        bytes32 slhDsaQuorumRoot,
+        bytes32 nextValidatorSetHash,
+        uint256 nextTotalWeight,
+        bytes32 envelopeHash,
+        uint256 eta
+    );
 
     modifier onlySelf() {
         if (msg.sender != address(this)) revert OnlySelf();

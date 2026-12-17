@@ -1584,7 +1584,7 @@ def make_quantum_agile(runner: FalsifierRunner | None = None) -> Mitigation:
                 value=3,
                 unit="famílias",
                 falsifiers=["nist_pqc_standards"],
-                source="NIST PQC: SLH-DSA, ML-DSA, FN-DSA",
+                source="NIST FIPS 204 / FIPS 205 (arkhe-pqc-core)",
             ),
             Assumption(
                 name="signature_size_overhead",
@@ -1608,12 +1608,12 @@ def make_quantum_agile(runner: FalsifierRunner | None = None) -> Mitigation:
                 value=None,
                 unit="",
                 falsifiers=[],
-                source="Requer extensão do script system",
+                source="Contingência SLH-DSA + STARK (I-WG-06)",
             ),
         ],
         references=[
             "Zenodo (Maio 2026): Quantum-Agile Bitcoin",
-            "NIST PQC: SLH-DSA, ML-DSA, FN-DSA",
+            "NIST FIPS 205 (SLH-DSA-SHA2-128s) via arkhe-pqc-core",
         ],
     )
     verify_mitigation(mitigation, runner=runner)

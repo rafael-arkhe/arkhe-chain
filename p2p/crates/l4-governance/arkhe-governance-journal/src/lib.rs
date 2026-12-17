@@ -29,6 +29,13 @@ pub enum ReplayJournalError {
     #[error("ataque de repetição detectado: final_accumulator_hash já registrado ({0})")]
     DuplicateAccumulatorCheckpoint(String),
     #[error(
+        "ataque de repetição detectado: rotação emergencial SLH-DSA já consumida para chain_id='{chain_id}', rotation_epoch={rotation_epoch}"
+    )]
+    DuplicateSlhDsaRotationEpoch {
+        chain_id: String,
+        rotation_epoch: u64,
+    },
+    #[error(
         "marca d'água temporal não monotônica para publicador {publisher}: created_at ({created_at}) <= watermark ({watermark})"
     )]
     StaleTimestampWatermark {
@@ -49,6 +56,18 @@ pub struct ReplayJournalEntry {
     pub proposal_id: String,
     pub envelope_hash: String,
     pub epoch: u64,
+    pub recorded_at: u64,
+    pub issuer: String,
+}
+
+/// Registro persistido de rotação emergencial constitucional via quórum SLH-DSA (I-WG-06).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlhDsaEmergencyRotationEntry {
+    pub chain_id: String,
+    pub rotation_epoch: u64,
+    pub envelope_hash: String,
+    pub slh_dsa_quorum_root: String,
+    pub new_validator_set_hash: String,
     pub recorded_at: u64,
     pub issuer: String,
 }
@@ -129,6 +148,19 @@ impl GovernanceReplayJournal {
             CREATE TABLE IF NOT EXISTS gateway_publisher_watermarks (
                 publisher_pubkey TEXT PRIMARY KEY,
                 max_created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS slh_dsa_emergency_rotations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chain_id TEXT NOT NULL,
+                rotation_epoch INTEGER NOT NULL,
+                envelope_hash TEXT NOT NULL,
+                slh_dsa_quorum_root TEXT NOT NULL,
+                new_validator_set_hash TEXT NOT NULL,
+                recorded_at INTEGER NOT NULL,
+                issuer TEXT NOT NULL,
+                UNIQUE(envelope_hash),
+                UNIQUE(chain_id, rotation_epoch)
             );
             ",
         )
