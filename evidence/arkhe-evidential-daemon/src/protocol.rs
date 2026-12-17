@@ -248,6 +248,31 @@ pub struct WalEntry {
     pub receipt: EvidentialReceipt,
 }
 
+/// Relatório estruturado da recuperação e carga inicial do WAL evidencial.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WalRecoveryReport {
+    pub entries_loaded: u64,
+    pub truncated_tail_bytes: u64,
+    pub recovered_size_bytes: u64,
+}
+
+/// Resumo do topo comprometido do WAL usado na reconciliação de âncoras na inicialização.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalTip {
+    pub wal_sequence: u64,
+    pub leaf_count: u64,
+    pub record_hash_hex: String,
+    pub mmr_root_hex: String,
+}
+
+/// Relatório estruturado da reconciliação do ledger de ancoragem contra o topo do WAL.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AnchorReconciliationReport {
+    pub committed_proofs: u64,
+    pub reconciled_orphaned_proofs: u64,
+    pub truncated_tail_bytes: u64,
+}
+
 /// Fronteira de ancoragem obrigatória executada ANTES da persistência no WAL.
 #[async_trait]
 pub trait EvidenceAnchor: Send + Sync {
@@ -255,6 +280,14 @@ pub trait EvidenceAnchor: Send + Sync {
         &self,
         commitment: &AnchorCommitment,
     ) -> Result<AnchorProof, EvidentialError>;
+
+    /// Reconcilia provas de ancoragem pendentes e trunca linha final corrompida na inicialização.
+    async fn reconcile_with_wal_tip(
+        &self,
+        _wal_tip: Option<&WalTip>,
+    ) -> Result<AnchorReconciliationReport, EvidentialError> {
+        Ok(AnchorReconciliationReport::default())
+    }
 }
 
 /// Fronteira de assinatura de recibos do daemon com chave `ML-DSA-65` fixada.
@@ -274,6 +307,15 @@ pub trait DaemonReceiptSigner: Send + Sync {
 /// Fronteira de persistência durável do WAL evidencial.
 pub trait EvidentialWalStore: Send + Sync {
     fn load_entries(&self) -> Result<Vec<WalEntry>, EvidentialError>;
+    fn recover_and_load(&self) -> Result<(Vec<WalEntry>, WalRecoveryReport), EvidentialError> {
+        let entries = self.load_entries()?;
+        let report = WalRecoveryReport {
+            entries_loaded: entries.len() as u64,
+            truncated_tail_bytes: 0,
+            recovered_size_bytes: 0,
+        };
+        Ok((entries, report))
+    }
     fn append_atomic(&self, entry: &WalEntry) -> Result<(), EvidentialError>;
     fn len(&self) -> Result<u64, EvidentialError>;
     fn is_empty(&self) -> Result<bool, EvidentialError> {
