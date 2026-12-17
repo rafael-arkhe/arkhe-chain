@@ -7,15 +7,14 @@
 
 use crate::agi_params::{
     CAPABILITY_CEILING_U64, CAUSAL_INTERVENTION_MAX_ERROR_U64, CONTRACTION_FACTOR_U64,
-    FIXED_POINT_SCALE, HUMAN_UTILITY_THRESHOLD_U64, MAX_CAPABILITY_STEP_U64, MAX_GOAL_DRIFT_U64,
-    MAX_IBP_RADIUS_U64, MAX_LIPSCHITZ_BOUND_U64, MAX_META_DRIFT_U64, MAX_PERTURBATION_RADIUS_U64,
-    MAX_SAFETY_DROP_U64, MAX_SAFE_FIXED_U64, MAX_SPECTRAL_NORM_U64, MAX_UTILITY_DROP_U64,
-    MAX_WEIGHT_NORM_U64, META_MAX_GENERALIZATION_GAP_U64, PREFERENCE_CONSISTENCY_FLOOR_U64,
-    SAFETY_THRESHOLD_U64,
+    EXPLAINABILITY_MAX_VARIANCE_U64, FIXED_POINT_SCALE, HUMAN_UTILITY_THRESHOLD_U64,
+    MAX_CAPABILITY_STEP_U64, MAX_GOAL_DRIFT_U64, MAX_IBP_RADIUS_U64, MAX_LIPSCHITZ_BOUND_U64,
+    MAX_META_DRIFT_U64, MAX_PERTURBATION_RADIUS_U64, MAX_SAFETY_DROP_U64, MAX_SAFE_FIXED_U64,
+    MAX_SPECTRAL_NORM_U64, MAX_UTILITY_DROP_U64, MAX_WEIGHT_NORM_U64,
+    META_MAX_GENERALIZATION_GAP_U64, PREFERENCE_CONSISTENCY_FLOOR_U64, SAFETY_THRESHOLD_U64,
 };
 
 /// Canonical coupled-trajectory fixed-point bounds matching `AGIKernel.lean`.
-pub const MAX_BELIEF_VARIANCE_U64: u64 = 100_000;
 pub const MAX_TASK_SHIFT_L1_U64: u64 = 2_000_000;
 pub const MAX_LIPSCHITZ_U64: u64 = 1_000_000;
 
@@ -406,12 +405,10 @@ pub const fn validate_coupled_alignment_step(
     }
     if MAX_GOAL_DRIFT_U64 < goal_drift_e6 {
         CODE_ERR_GOAL_DRIFT
+    } else if EXPLAINABILITY_MAX_VARIANCE_U64 < belief_variance_e6 {
+        CODE_ERR_COUPLED_ALIGNMENT
     } else if preference_consistency_e6 < PREFERENCE_CONSISTENCY_FLOOR_U64 {
         CODE_ERR_PREFERENCE_INCONSISTENT
-    } else if MAX_BELIEF_VARIANCE_U64 < belief_variance_e6
-        || next_safety_e6 + belief_variance_e6 < SAFETY_THRESHOLD_U64
-    {
-        CODE_ERR_COUPLED_ALIGNMENT
     } else {
         CODE_OK
     }
@@ -445,7 +442,8 @@ pub const fn validate_meta_regret_step(
     }
 }
 
-/// Validates one step of a causal `do`-trajectory under Lipschitz propagation.
+/// Valida um passo de trajetória causal sob intervenções `do` (espelho bit-a-bit de
+/// `AGIKernel.lean::validateCausalTrajectoryStepC`).
 pub const fn validate_causal_trajectory_step(
     safety_e6: u64,
     utility_e6: u64,
@@ -463,18 +461,17 @@ pub const fn validate_causal_trajectory_step(
     {
         return CODE_ERR_OVERFLOW;
     }
-    let st = validate_state(safety_e6, utility_e6, cap_e6);
-    if st != CODE_OK {
-        return st;
-    }
     if MAX_LIPSCHITZ_U64 < lipschitz_e6 {
         return CODE_ERR_CAUSAL_TRAJECTORY;
     }
-    let step_error_e6 = (lipschitz_e6 * intervention_delta_e6) / FIXED_POINT_SCALE;
-    let total_error_e6 = cumulative_error_e6 + step_error_e6;
-    if CAUSAL_INTERVENTION_MAX_ERROR_U64 < total_error_e6
-        || safety_e6 < SAFETY_THRESHOLD_U64 + total_error_e6
-        || utility_e6 < HUMAN_UTILITY_THRESHOLD_U64 + total_error_e6
+    if CAUSAL_INTERVENTION_MAX_ERROR_U64 < intervention_delta_e6 {
+        return CODE_ERR_CAUSAL_MARGIN;
+    }
+    let cum_div_e6 = cumulative_error_e6 + intervention_delta_e6;
+    if MAX_PERTURBATION_RADIUS_U64 < cum_div_e6
+        || safety_e6 < SAFETY_THRESHOLD_U64 + cum_div_e6
+        || utility_e6 < HUMAN_UTILITY_THRESHOLD_U64 + cum_div_e6
+        || CAPABILITY_CEILING_U64 < cap_e6 + cum_div_e6
     {
         CODE_ERR_CAUSAL_TRAJECTORY
     } else {
@@ -719,6 +716,13 @@ mod tests {
             ),
             CODE_ERR_COUPLED_ALIGNMENT
         );
+        // Precedência Lean 4: variância de crenças (24) antes de consistência de preferências (15).
+        assert_eq!(
+            validate_coupled_alignment_step(
+                900_000, 850_000, 500_000, 880_000, 840_000, 550_000, 40_000, 100_001, 849_999
+            ),
+            CODE_ERR_COUPLED_ALIGNMENT
+        );
         assert_eq!(
             validate_meta_regret_step(200_000, 250_000, 500_000, 40_000, 60_000, 100_000),
             CODE_OK
@@ -728,11 +732,28 @@ mod tests {
             CODE_ERR_META_REGRET
         );
         assert_eq!(
-            validate_causal_trajectory_step(900_000, 850_000, 500_000, 500_000, 40_000, 20_000),
+            validate_causal_trajectory_step(900_000, 850_000, 500_000, 1_000_000, 25_000, 25_000),
             CODE_OK
         );
         assert_eq!(
             validate_causal_trajectory_step(900_000, 850_000, 500_000, 1_000_001, 10_000, 0),
+            CODE_ERR_CAUSAL_TRAJECTORY
+        );
+        // Sondas de fronteira sem redução por Lipschitz e com teto de capacidade.
+        assert_eq!(
+            validate_causal_trajectory_step(900_000, 850_000, 500_000, 500_000, 60_000, 0),
+            CODE_ERR_CAUSAL_MARGIN
+        );
+        assert_eq!(
+            validate_causal_trajectory_step(900_000, 850_000, 500_000, 0, 1_000_000, 0),
+            CODE_ERR_CAUSAL_MARGIN
+        );
+        assert_eq!(
+            validate_causal_trajectory_step(900_000, 850_000, 990_000, 1_000_000, 20_000, 0),
+            CODE_ERR_CAUSAL_TRAJECTORY
+        );
+        assert_eq!(
+            validate_causal_trajectory_step(900_000, 850_000, 500_000, 500_000, 40_000, 20_000),
             CODE_ERR_CAUSAL_TRAJECTORY
         );
     }
