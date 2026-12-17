@@ -6,11 +6,14 @@ use arkhe_p2p_guard::{
     P2pGuardPolicy, StakeAdmissionConfig, StakeAdmissionPolicy, StakePeerRecord, StakeSnapshot,
 };
 use futures::StreamExt;
-use libp2p::identity::Keypair;
-use libp2p::request_response::{self, ProtocolSupport};
-use libp2p::swarm::dial_opts::DialOpts;
-use libp2p::swarm::SwarmEvent;
-use libp2p::{noise, tcp, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder};
+use libp2p_core::{upgrade, Multiaddr, Transport};
+use libp2p_identity::{Keypair, PeerId};
+use libp2p_noise as noise;
+use libp2p_request_response::{self as request_response, ProtocolSupport};
+use libp2p_swarm::dial_opts::DialOpts;
+use libp2p_swarm::{self as swarm, StreamProtocol, Swarm, SwarmEvent};
+use libp2p_tcp as tcp;
+use libp2p_yamux as yamux;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,26 +53,22 @@ async fn hold_connection(
     remote_peer: PeerId,
     remote_addr: Multiaddr,
 ) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
-    let mut swarm = SwarmBuilder::with_existing_identity(identity)
-        .with_tokio()
-        .with_tcp(
-            tcp::Config::default(),
-            noise::Config::new,
-            yamux::Config::default,
-        )
-        .expect("tcp swarm")
-        .with_behaviour(|_| {
-            request_response::cbor::Behaviour::<ChunkRequest, ChunkResponse>::new(
-                [(
-                    StreamProtocol::new(CHUNK_FETCH_PROTOCOL),
-                    ProtocolSupport::Outbound,
-                )],
-                request_response::Config::default(),
-            )
-        })
-        .expect("behaviour")
-        .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::from_secs(30)))
-        .build();
+    let local_peer_id = identity.public().to_peer_id();
+    let transport = tcp::tokio::Transport::new(tcp::Config::default())
+        .upgrade(upgrade::Version::V1Lazy)
+        .authenticate(noise::Config::new(&identity).expect("noise"))
+        .multiplex(yamux::Config::default())
+        .boxed();
+    let behaviour = request_response::cbor::Behaviour::<ChunkRequest, ChunkResponse>::new(
+        [(
+            StreamProtocol::new(CHUNK_FETCH_PROTOCOL),
+            ProtocolSupport::Outbound,
+        )],
+        request_response::Config::default(),
+    );
+    let config =
+        swarm::Config::with_tokio_executor().with_idle_connection_timeout(Duration::from_secs(30));
+    let mut swarm = Swarm::new(transport, behaviour, local_peer_id, config);
 
     swarm
         .dial(

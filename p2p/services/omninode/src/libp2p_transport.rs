@@ -12,13 +12,15 @@ use std::time::Duration;
 use arkhe_omninode_client::{ChunkRequest, ChunkResponse, CHUNK_FETCH_PROTOCOL};
 use arkhe_p2p_guard::{connection_limits_behaviour, BoundedWorkerPool, TokenBucketRateLimiter};
 use futures::StreamExt;
-use libp2p::identity::Keypair;
-use libp2p::request_response::{self, ProtocolSupport};
-use libp2p::swarm::dial_opts::DialOpts;
-use libp2p::swarm::SwarmEvent;
-use libp2p::{
-    connection_limits, noise, tcp, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder,
-};
+use libp2p_connection_limits as connection_limits;
+use libp2p_core::{upgrade, Multiaddr, Transport};
+use libp2p_identity::{Keypair, PeerId};
+use libp2p_noise as noise;
+use libp2p_request_response::{self as request_response, ProtocolSupport};
+use libp2p_swarm::dial_opts::DialOpts;
+use libp2p_swarm::{self as swarm, NetworkBehaviour, StreamProtocol, Swarm, SwarmEvent};
+use libp2p_tcp as tcp;
+use libp2p_yamux as yamux;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::health::OmniNodeHealthMonitor;
@@ -33,7 +35,8 @@ mod behaviour {
     #![allow(unreachable_code)]
     use super::*;
 
-    #[derive(libp2p::swarm::NetworkBehaviour)]
+    #[derive(NetworkBehaviour)]
+    #[behaviour(prelude = "libp2p_swarm::derive_prelude")]
     pub(super) struct OmniNodeBehaviour {
         pub(super) connection_limits: connection_limits::Behaviour,
         pub(super) rpc: request_response::Behaviour<
@@ -68,6 +71,24 @@ fn bounded_chunk_codec() -> request_response::cbor::codec::Codec<ChunkRequest, C
     request_response::cbor::codec::Codec::<ChunkRequest, ChunkResponse>::default()
         .set_request_size_maximum(MAX_REQUEST_BYTES as u64)
         .set_response_size_maximum(MAX_REQUEST_BYTES as u64)
+}
+
+fn build_tcp_swarm<B: NetworkBehaviour>(
+    identity: Keypair,
+    behaviour: B,
+    idle_connection_timeout: Duration,
+) -> io::Result<Swarm<B>> {
+    let peer_id = identity.public().to_peer_id();
+    let noise_cfg =
+        noise::Config::new(&identity).map_err(|err| io::Error::other(err.to_string()))?;
+    let transport = tcp::tokio::Transport::new(tcp::Config::default())
+        .upgrade(upgrade::Version::V1Lazy)
+        .authenticate(noise_cfg)
+        .multiplex(yamux::Config::default())
+        .boxed();
+    let config =
+        swarm::Config::with_tokio_executor().with_idle_connection_timeout(idle_connection_timeout);
+    Ok(Swarm::new(transport, behaviour, peer_id, config))
 }
 
 /// Carrega uma identidade `libp2p` persistente codificada em protobuf a partir de `path`.
@@ -142,17 +163,10 @@ where
         .max(16);
     let (reply_tx, mut reply_rx) = mpsc::channel::<OutboundReply>(reply_capacity);
 
-    let behaviour_policy = guard_policy.clone();
-    let mut swarm = SwarmBuilder::with_existing_identity(server.identity().clone())
-        .with_tokio()
-        .with_tcp(
-            tcp::Config::default(),
-            noise::Config::new,
-            yamux::Config::default,
-        )
-        .map_err(|err| io::Error::other(err.to_string()))?
-        .with_behaviour(move |_| OmniNodeBehaviour {
-            connection_limits: connection_limits_behaviour(&behaviour_policy),
+    let mut swarm = build_tcp_swarm(
+        server.identity().clone(),
+        OmniNodeBehaviour {
+            connection_limits: connection_limits_behaviour(&guard_policy),
             rpc: request_response::Behaviour::with_codec(
                 bounded_rpc_codec(),
                 [(
@@ -169,10 +183,9 @@ where
                 )],
                 request_response::Config::default(),
             ),
-        })
-        .expect("comportamento libp2p infalível")
-        .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::from_secs(30)))
-        .build();
+        },
+        Duration::from_secs(30),
+    )?;
 
     let local_peer_id = *swarm.local_peer_id();
     swarm
@@ -363,28 +376,18 @@ pub async fn send_request(
     remote_addr: Multiaddr,
     request: &OmniNodeRequest,
 ) -> io::Result<OmniNodeResponse> {
-    let mut swarm = SwarmBuilder::with_existing_identity(client_identity.clone())
-        .with_tokio()
-        .with_tcp(
-            tcp::Config::default(),
-            noise::Config::new,
-            yamux::Config::default,
-        )
-        .map_err(|err| io::Error::other(err.to_string()))?
-        .with_behaviour(|_| {
-            request_response::Behaviour::with_codec(
-                bounded_rpc_codec(),
-                [(
-                    StreamProtocol::new(OMNINODE_RPC_PROTOCOL),
-                    ProtocolSupport::Outbound,
-                )],
-                request_response::Config::default()
-                    .with_request_timeout(DEFAULT_RPC_CLIENT_TIMEOUT),
-            )
-        })
-        .expect("comportamento libp2p cliente infalível")
-        .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(DEFAULT_RPC_CLIENT_TIMEOUT))
-        .build();
+    let mut swarm = build_tcp_swarm(
+        client_identity.clone(),
+        request_response::Behaviour::with_codec(
+            bounded_rpc_codec(),
+            [(
+                StreamProtocol::new(OMNINODE_RPC_PROTOCOL),
+                ProtocolSupport::Outbound,
+            )],
+            request_response::Config::default().with_request_timeout(DEFAULT_RPC_CLIENT_TIMEOUT),
+        ),
+        DEFAULT_RPC_CLIENT_TIMEOUT,
+    )?;
 
     let dial_opts = DialOpts::peer_id(remote_peer_id)
         .addresses(vec![remote_addr])

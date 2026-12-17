@@ -11,5 +11,5 @@ pub use fetcher::{
     BlossomHttpFetcher, ChunkRequest, ChunkResponse, ContentAddressedFetcher, FetchError,
     Libp2pChunkServer, Libp2pContentFetcher, CHUNK_FETCH_PROTOCOL, MAX_CHUNK_FRAME_BYTES,
 };
-pub use libp2p::identity::Keypair as Libp2pKeypair;
-pub use libp2p::PeerId;
+pub use libp2p_identity::Keypair as Libp2pKeypair;
+pub use libp2p_identity::PeerId;

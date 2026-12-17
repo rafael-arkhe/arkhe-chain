@@ -11,7 +11,7 @@ use arkhe_openclaw::reputation::{ReputationStateSnapshot, ValidatorPubkey};
 use arkhe_p2p_guard::{
     peer_id_from_ed25519_pubkey, PeerAdmissionError, PeerAdmissionPolicy, StakeAdmissionConfig,
 };
-use libp2p::PeerId;
+use libp2p_identity::PeerId;
 
 fn current_unix_secs() -> u64 {
     SystemTime::now()
@@ -220,7 +220,7 @@ mod tests {
     use arkhe_consensus_core::EquivocationEvidence;
     use arkhe_openclaw::reputation::AgentReputationTracker;
     use arkhe_p2p_guard::ed25519_pubkey_from_keypair;
-    use libp2p::identity::Keypair;
+    use libp2p_identity::Keypair;
     use std::collections::HashSet;
 
     fn make_keypair_and_pk() -> (Keypair, PeerId, ValidatorPubkey) {

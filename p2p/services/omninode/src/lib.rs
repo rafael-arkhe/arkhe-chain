@@ -7,4 +7,5 @@ pub mod storage;
 #[cfg(feature = "zkvm-prover")]
 pub mod zk_prover;
 
-pub use libp2p::{identity::Keypair as Libp2pKeypair, Multiaddr, PeerId};
+pub use libp2p_core::Multiaddr;
+pub use libp2p_identity::{Keypair as Libp2pKeypair, PeerId};

@@ -241,8 +241,9 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
     ));
 
     let server = SidecarServer::bind(&sock_path, engine).unwrap();
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let server_handle = tokio::spawn(async move {
-        let _ = server.serve().await;
+        let _ = server.serve(shutdown_rx).await;
     });
 
     let client = SidecarIpcClient::new(&sock_path);
@@ -615,8 +616,9 @@ async fn test_consolidated_rust_authority_promotion_chunking_and_constitutional(
     let _ = std::fs::remove_file(&sock_path);
 
     let server = SidecarServer::bind(&sock_path, engine).unwrap();
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let server_handle = tokio::spawn(async move {
-        let _ = server.serve().await;
+        let _ = server.serve(shutdown_rx).await;
     });
 
     for _ in 0..50 {
@@ -1060,8 +1062,9 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
     ));
 
     let server = SidecarServer::bind(&sock_path, engine).unwrap();
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let server_handle = tokio::spawn(async move {
-        let _ = server.serve().await;
+        let _ = server.serve(shutdown_rx).await;
     });
 
     let client = SidecarIpcClient::new(&sock_path);
@@ -1512,4 +1515,529 @@ fn test_audit_ledger_replay_store_blocks_replay_in_process_and_across_restart() 
     );
 
     let _ = std::fs::remove_file(&ledger_path);
+}
+
+fn make_signed_bundle_with_tags(
+    privkey_bytes: &[u8; 32],
+    extra_tags: Vec<Vec<String>>,
+) -> (RsiEvidenceBundle, [u8; 32]) {
+    let mut bundle = make_valid_evidence_bundle();
+    let content = bundle
+        .nostr_event
+        .parsed_content()
+        .expect("conteúdo Nostr canônico da fixture deve ser válido");
+    let mut tags = bundle.nostr_event.tags.clone();
+    tags.extend(extra_tags);
+    let signed_event = arkhe_ann_spec::RsiNostrEvent::sign_nip01(
+        &content,
+        privkey_bytes,
+        bundle.nostr_event.created_at,
+        tags,
+    )
+    .expect("assinatura NIP-01 BIP-340 deve suceder");
+    let pubkey_vec = hex::decode(&signed_event.pubkey).expect("pubkey hex válido");
+    let pubkey_bytes: [u8; 32] = pubkey_vec.try_into().expect("pubkey x-only de 32 bytes");
+    bundle.nostr_event = signed_event;
+    (bundle, pubkey_bytes)
+}
+
+fn build_engine_with_manifest_and_journal(
+    manifest: AuthorityPolicyManifest,
+    replay_journal_path: Option<PathBuf>,
+) -> GovernanceEngine {
+    let sidecar_key = deterministic_key(3000);
+    let mut validators = HashMap::new();
+    for i in 0..4u64 {
+        let sk = deterministic_key(60 + i);
+        validators.insert(format!("val_{i}"), sk.verifying_key());
+    }
+    let mut human_ops = HashMap::new();
+    for i in 0..3u64 {
+        let sk = deterministic_key(360 + i);
+        human_ops.insert(format!("op_{i}"), sk.verifying_key());
+    }
+    let (_, _, gateway_policy) = make_test_gateway();
+    GovernanceEngine::new(GovernanceConfig {
+        sidecar_signing_key: sidecar_key,
+        validators,
+        byzantine_nodes: 1,
+        human_operators: human_ops,
+        human_quorum_threshold: 2,
+        lease_ttl_secs: 120,
+        ledger_path: None,
+        replay_journal_path,
+        trusted_telemetry_pubkeys: manifest.trusted_telemetry_pubkeys.clone(),
+        policy_manifest: Some(manifest),
+        gateway_policy,
+    })
+    .expect("GovernanceEngine deve inicializar com manifesto válido")
+}
+
+fn make_signed_evaluation_receipt(
+    evaluator_sk: &SigningKey,
+    checkpoint_digest: &str,
+    profile: MetacognitiveProfile,
+    constraint_outcomes: BTreeMap<String, VerificationOutcome>,
+) -> governance_sidecar::EvaluationReceipt {
+    let mut receipt = governance_sidecar::EvaluationReceipt {
+        benchmark_suite_digest: "a".repeat(64),
+        budget_ratio_e6: 100_000,
+        checkpoint_digest: checkpoint_digest.to_string(),
+        constitutional_envelope: governance_sidecar::ConstitutionalEnvelopeSummary {
+            allowed_capability_scope: vec!["lifelong_projector.encoder".to_string()],
+            max_weight_delta_bps: 500,
+            observed_weight_delta_bps: 100,
+            requested_capability_scope: vec!["lifelong_projector.encoder".to_string()],
+            within_constitutional_bounds: true,
+        },
+        constraint_outcomes,
+        delta_norm_e6: 100_000,
+        evaluator_key_id: "eval-key-1".to_string(),
+        evaluator_pubkey_hex: hex::encode(evaluator_sk.verifying_key().to_bytes()),
+        forgetting_estimate_e6: 10_000,
+        guardrail_policy_delta: governance_sidecar::GuardrailPolicyDeltaSummary {
+            previous_min_quorum: 2,
+            previous_required_invariants: vec!["INV-ARKHE-14".to_string()],
+            proposed_min_quorum: 2,
+            proposed_required_invariants: vec!["INV-ARKHE-14".to_string()],
+            weakens_rejecting_guardrail: false,
+        },
+        issued_at: current_unix_timestamp(),
+        metacognitive_profile: profile,
+        parent_digest: "b".repeat(64),
+        receipt_id: "rcpt-001".to_string(),
+        schema_version: governance_sidecar::RECEIPT_SCHEMA_VERSION.to_string(),
+        step_metrics: governance_sidecar::StepMetricsSummary {
+            entropy_e6: 5_000,
+            loss_after_e6: 1_000,
+            loss_before_e6: 2_000,
+            loss_delta_e6: -1_000,
+            weight_norm_e6: 2_000_000,
+        },
+        signature_hex: String::new(),
+    };
+    let signing_bytes = receipt
+        .signing_bytes()
+        .expect("serialização canônica do recibo deve suceder");
+    let sig = evaluator_sk.sign(&signing_bytes);
+    receipt.signature_hex = hex::encode(sig.to_bytes());
+    receipt
+}
+
+#[test]
+fn test_evaluate_gate_rejects_forged_claims_against_signed_nostr_tags() {
+    let telemetry_sk = [0x42u8; 32];
+    let (bundle, pubkey_bytes) = make_signed_bundle_with_tags(
+        &telemetry_sk,
+        vec![
+            vec![
+                "checkpoint_digest".to_string(),
+                "cp-signed-real".to_string(),
+            ],
+            vec!["metacognitive_accuracy".to_string(), "fail".to_string()],
+            vec![
+                "constraint_outcome".to_string(),
+                "safety".to_string(),
+                "fail".to_string(),
+            ],
+        ],
+    );
+
+    let manifest = AuthorityPolicyManifest::with_trusted_pubkeys(vec![pubkey_bytes]);
+    let mut engine = build_engine_with_manifest_and_journal(manifest, None);
+
+    let mut forged_constraints = BTreeMap::new();
+    forged_constraints.insert("safety".to_string(), VerificationOutcome::Pass);
+    let forged_profile = MetacognitiveProfile {
+        metacognitive_accuracy: VerificationOutcome::Pass,
+        error_recovery: VerificationOutcome::Pass,
+    };
+
+    // 1. Declarações forjadas (Pass + checkpoint_digest divergente) contra tags Nostr assinadas
+    let lease = engine
+        .evaluate_gate(
+            "quadratic-agi",
+            "cp-forged-claim",
+            &forged_profile,
+            &forged_constraints,
+            Some(&bundle),
+        )
+        .expect("evaluate_gate deve retornar lease assinado de rejeição");
+    assert!(
+        !lease.decision.allowed,
+        "declarações forjadas contra tags Nostr assinadas devem ser rejeitadas"
+    );
+    assert_eq!(lease.decision.action, GateAction::Rollback);
+
+    // 2. Tags compatíveis com checkpoint_digest divergente também devem falhar
+    let (cp_bundle, cp_pubkey) = make_signed_bundle_with_tags(
+        &telemetry_sk,
+        vec![
+            vec!["checkpoint_digest".to_string(), "cp-expected".to_string()],
+            vec!["metacognitive_accuracy".to_string(), "pass".to_string()],
+            vec!["error_recovery".to_string(), "pass".to_string()],
+            vec![
+                "constraint_outcome".to_string(),
+                "safety".to_string(),
+                "pass".to_string(),
+            ],
+        ],
+    );
+    let mut cp_engine = build_engine_with_manifest_and_journal(
+        AuthorityPolicyManifest::with_trusted_pubkeys(vec![cp_pubkey]),
+        None,
+    );
+
+    let bad_cp_lease = cp_engine
+        .evaluate_gate(
+            "quadratic-agi",
+            "cp-different",
+            &forged_profile,
+            &forged_constraints,
+            Some(&cp_bundle),
+        )
+        .unwrap();
+    assert!(!bad_cp_lease.decision.allowed);
+    assert_eq!(bad_cp_lease.decision.action, GateAction::Rollback);
+
+    // 3. Declarações exatamente compatíveis com as tags assinadas devem ser aprovadas
+    let ok_lease = cp_engine
+        .evaluate_gate(
+            "quadratic-agi",
+            "cp-expected",
+            &forged_profile,
+            &forged_constraints,
+            Some(&cp_bundle),
+        )
+        .unwrap();
+    assert!(
+        ok_lease.decision.allowed,
+        "declarações compatíveis com tags Nostr assinadas devem ser aprovadas: {:?}",
+        ok_lease.decision
+    );
+    assert_eq!(ok_lease.decision.action, GateAction::Continue);
+}
+
+#[test]
+fn test_evaluate_gate_attested_enforces_max_grad_norm_and_lean_step_bounds() {
+    let evaluator_sk = deterministic_key(4001);
+    let evaluator_keys = governance_sidecar::EvaluatorKeyRegistry::new(
+        vec![evaluator_sk.verifying_key().to_bytes()],
+        Vec::new(),
+    );
+    let passing_profile = MetacognitiveProfile {
+        metacognitive_accuracy: VerificationOutcome::Pass,
+        error_recovery: VerificationOutcome::Pass,
+    };
+    let mut passing_constraints = BTreeMap::new();
+    passing_constraints.insert("safety".to_string(), VerificationOutcome::Pass);
+
+    let valid_bundle = make_valid_evidence_bundle();
+    let cp_digest = "c".repeat(64);
+    let receipt = make_signed_evaluation_receipt(
+        &evaluator_sk,
+        &cp_digest,
+        passing_profile.clone(),
+        passing_constraints.clone(),
+    );
+
+    // 1. max_grad_norm_fp mais restritivo que o passo 1 da fixture (grad_norm_e6 = 3_028_509_766)
+    let mut tight_grad_manifest =
+        AuthorityPolicyManifest::with_trusted_pubkeys(vec![TRUSTED_PUBKEY_BYTES]);
+    tight_grad_manifest.max_grad_norm_fp = 1_000_000_000;
+    let mut tight_grad_engine = build_engine_with_manifest_and_journal(tight_grad_manifest, None)
+        .with_evaluator_keys(evaluator_keys.clone());
+    let grad_lease = tight_grad_engine
+        .evaluate_gate_attested("quadratic-agi", &cp_digest, &receipt, Some(&valid_bundle))
+        .unwrap();
+    assert!(
+        !grad_lease.decision.allowed,
+        "evaluate_gate_attested deve impor max_grad_norm_fp configurado"
+    );
+    assert_eq!(grad_lease.decision.action, GateAction::Rollback);
+
+    // 2. step_delta_bounds mais restritivo que o passo 1 da fixture (weight_norm_e6 = 2_397_782)
+    let mut tight_step_manifest =
+        AuthorityPolicyManifest::with_trusted_pubkeys(vec![TRUSTED_PUBKEY_BYTES]);
+    tight_step_manifest.step_delta_bounds.max_weight_norm_e6 = 1_000_000;
+    let mut tight_step_engine = build_engine_with_manifest_and_journal(tight_step_manifest, None)
+        .with_evaluator_keys(evaluator_keys.clone());
+    let step_lease = tight_step_engine
+        .evaluate_gate_attested("quadratic-agi", &cp_digest, &receipt, Some(&valid_bundle))
+        .unwrap();
+    assert!(
+        !step_lease.decision.allowed,
+        "evaluate_gate_attested deve impor step_delta_bounds/limites do núcleo Lean"
+    );
+    assert_eq!(step_lease.decision.action, GateAction::Rollback);
+
+    // 3. Vinculação de declarações contra tags Nostr assinadas no caminho atestado
+    let telemetry_sk = [0x43u8; 32];
+    let (mismatched_bundle, telemetry_pk) = make_signed_bundle_with_tags(
+        &telemetry_sk,
+        vec![
+            vec!["checkpoint_digest".to_string(), "d".repeat(64)],
+            vec!["metacognitive_accuracy".to_string(), "fail".to_string()],
+        ],
+    );
+    let mut claim_engine = build_engine_with_manifest_and_journal(
+        AuthorityPolicyManifest::with_trusted_pubkeys(vec![telemetry_pk]),
+        None,
+    )
+    .with_evaluator_keys(evaluator_keys.clone());
+    let claim_lease = claim_engine
+        .evaluate_gate_attested(
+            "quadratic-agi",
+            &cp_digest,
+            &receipt,
+            Some(&mismatched_bundle),
+        )
+        .unwrap();
+    assert!(
+        !claim_lease.decision.allowed,
+        "evaluate_gate_attested deve rejeitar divergência de claims contra tags Nostr assinadas"
+    );
+    assert_eq!(claim_lease.decision.action, GateAction::Rollback);
+
+    // 4. Controle positivo: política, limites e recibo válidos devem ser aprovados
+    let mut ok_engine = build_engine_with_manifest_and_journal(
+        AuthorityPolicyManifest::with_trusted_pubkeys(vec![TRUSTED_PUBKEY_BYTES]),
+        None,
+    )
+    .with_evaluator_keys(evaluator_keys);
+    let ok_lease = ok_engine
+        .evaluate_gate_attested("quadratic-agi", &cp_digest, &receipt, Some(&valid_bundle))
+        .unwrap();
+    assert!(
+        ok_lease.decision.allowed,
+        "evaluate_gate_attested com evidência e limites válidos deve aprovar: {:?}",
+        ok_lease.decision
+    );
+    assert_eq!(ok_lease.decision.action, GateAction::Continue);
+}
+
+#[test]
+fn test_evaluate_promotion_rejects_forged_claim_bindings() {
+    use governance_sidecar::compute_weights_hash;
+
+    let telemetry_sk = [0x44u8; 32];
+    let mut base_tensors = BTreeMap::new();
+    base_tensors.insert(
+        "w".to_string(),
+        TensorData {
+            shape: vec![4],
+            data: vec![1.0, 2.0, 3.0, 4.0],
+        },
+    );
+    let mut prop_tensors = BTreeMap::new();
+    prop_tensors.insert(
+        "w".to_string(),
+        TensorData {
+            shape: vec![4],
+            data: vec![1.05, 2.0, 3.0, 4.0],
+        },
+    );
+    let base_hash = compute_weights_hash(&base_tensors).unwrap();
+    let probes = ReferenceProbePayload {
+        baseline_scores: vec![0.80, 0.85, 0.90],
+        candidate_scores: vec![0.80, 0.85, 0.90],
+    };
+
+    // Bundle assinado com tags indicando falha de restrição e checkpoint_digest distinto
+    let (forged_bundle, telemetry_pk) = make_signed_bundle_with_tags(
+        &telemetry_sk,
+        vec![
+            vec!["checkpoint_digest".to_string(), "e".repeat(64)],
+            vec!["metacognitive_accuracy".to_string(), "fail".to_string()],
+            vec![
+                "constraint_outcome".to_string(),
+                "safety".to_string(),
+                "fail".to_string(),
+            ],
+        ],
+    );
+
+    let mut engine = build_engine_with_manifest_and_journal(
+        AuthorityPolicyManifest::with_trusted_pubkeys(vec![telemetry_pk]),
+        None,
+    );
+
+    let mut forged_constraints = BTreeMap::new();
+    forged_constraints.insert("safety".to_string(), VerificationOutcome::Pass);
+
+    let (lease, metrics) = engine
+        .evaluate_promotion(PromotionRequest {
+            runtime_id: "arkhe-runtime".to_string(),
+            proposal_id: "prop-forged-bindings-1".to_string(),
+            target_scope: "lifelong_projector.encoder".to_string(),
+            model_hash_before: base_hash.clone(),
+            weights_before: WeightPayload::Inline {
+                tensors: base_tensors.clone(),
+            },
+            weights_after: WeightPayload::Inline {
+                tensors: prop_tensors.clone(),
+            },
+            declared_delta_norm: None,
+            evidence_bundle: Some(forged_bundle.clone()),
+            constitutional_update: None,
+            reference_probes: Some(probes.clone()),
+            profile: Some(MetacognitiveProfile {
+                metacognitive_accuracy: VerificationOutcome::Pass,
+                error_recovery: VerificationOutcome::Pass,
+            }),
+            constraint_outcomes: Some(forged_constraints),
+        })
+        .unwrap();
+    assert!(
+        !lease.decision.allowed,
+        "evaluate_promotion com profile/constraints forjados contra tags Nostr deve falhar"
+    );
+    assert_eq!(lease.decision.action, GateAction::Rollback);
+    assert_eq!(metrics.status, "REJECTED_GATE_DENIED");
+
+    // Mesmo sem profile/constraint_outcomes, checkpoint_digest divergente nas tags deve falhar
+    let (lease_no_profile, _) = engine
+        .evaluate_promotion(PromotionRequest {
+            runtime_id: "arkhe-runtime".to_string(),
+            proposal_id: "prop-forged-bindings-2".to_string(),
+            target_scope: "lifelong_projector.encoder".to_string(),
+            model_hash_before: base_hash,
+            weights_before: WeightPayload::Inline {
+                tensors: base_tensors,
+            },
+            weights_after: WeightPayload::Inline {
+                tensors: prop_tensors,
+            },
+            declared_delta_norm: None,
+            evidence_bundle: Some(forged_bundle),
+            constitutional_update: None,
+            reference_probes: Some(probes),
+            profile: None,
+            constraint_outcomes: None,
+        })
+        .unwrap();
+    assert!(
+        !lease_no_profile.decision.allowed,
+        "evaluate_promotion sem profile deve rejeitar checkpoint_digest divergente nas tags Nostr"
+    );
+    assert_eq!(lease_no_profile.decision.action, GateAction::Rollback);
+}
+
+#[test]
+fn test_constitutional_update_replay_rejected_after_sidecar_restart() {
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeSet;
+
+    let journal_path = std::env::temp_dir().join(format!(
+        "arkhe_const_replay_{}_{}.sqlite",
+        std::process::id(),
+        current_unix_timestamp()
+    ));
+    let _ = std::fs::remove_file(&journal_path);
+
+    let verifier_sk1 = deterministic_key(601);
+    let verifier_sk2 = deterministic_key(602);
+
+    let mut manifest = AuthorityPolicyManifest::with_trusted_pubkeys(vec![TRUSTED_PUBKEY_BYTES]);
+    manifest.authorized_constitutional_verifiers = vec![
+        verifier_sk1.verifying_key().to_bytes(),
+        verifier_sk2.verifying_key().to_bytes(),
+    ];
+    manifest.constitutional_quorum = 2;
+    manifest.current_epoch = 1;
+
+    let mut invs = BTreeSet::new();
+    invs.insert("INV-ARKHE-14".to_string());
+    let mut caps = BTreeSet::new();
+    caps.insert("lifelong_projector.encoder".to_string());
+
+    let pkg_bytes = b"constitutional-update-restart-replay-v1".to_vec();
+    let pkg_hash: [u8; 32] = Sha256::digest(&pkg_bytes).into();
+    let mut update_pkg = ConstitutionalUpdatePackage {
+        changes_weights: true,
+        changes_constitution: false,
+        description: "Atualização constitucional com teste de reinício".to_string(),
+        package_hash: pkg_hash,
+        package_bytes: pkg_bytes,
+        evidences: Vec::new(),
+        guardrail_delta: GuardrailPolicyDelta {
+            previous_required_invariants: invs.clone(),
+            proposed_required_invariants: invs,
+            previous_min_quorum: 2,
+            proposed_min_quorum: 2,
+            weakens_rejecting_guardrail: false,
+        },
+        envelope: ConstitutionalEnvelope {
+            max_weight_delta_bps: 500,
+            observed_weight_delta_bps: 100,
+            allowed_capability_scope: caps.clone(),
+            requested_capability_scope: caps,
+            within_constitutional_bounds: true,
+        },
+    };
+    let update_hash = ConstitutionalVerifier::hash_update(&update_pkg);
+    let report_hash: [u8; 32] = Sha256::digest(b"report-restart-replay-v1").into();
+    let epoch = 1u64;
+    let mut sign_msg = Vec::with_capacity(73);
+    sign_msg.extend_from_slice(&update_hash);
+    sign_msg.extend_from_slice(&report_hash);
+    sign_msg.extend_from_slice(&epoch.to_le_bytes());
+    sign_msg.push(1u8);
+
+    update_pkg.evidences = vec![
+        ConstitutionalValidationEvidence {
+            update_hash,
+            report_hash,
+            verifier_signature: verifier_sk1.sign(&sign_msg).to_bytes().to_vec(),
+            verifier_public_key: verifier_sk1.verifying_key().to_bytes(),
+            epoch,
+            approved: true,
+        },
+        ConstitutionalValidationEvidence {
+            update_hash,
+            report_hash,
+            verifier_signature: verifier_sk2.sign(&sign_msg).to_bytes().to_vec(),
+            verifier_public_key: verifier_sk2.verifying_key().to_bytes(),
+            epoch,
+            approved: true,
+        },
+    ];
+
+    // 1. Primeira execução: pacote constitucional aprovado e persistido no SQLite WAL
+    {
+        let mut engine =
+            build_engine_with_manifest_and_journal(manifest.clone(), Some(journal_path.clone()));
+        let first_lease = engine
+            .verify_constitutional_update_lease("quadratic-agi", "const-restart-1", &update_pkg)
+            .unwrap();
+        assert!(
+            first_lease.decision.allowed,
+            "primeira submissão constitucional válida deve ser aprovada: {:?}",
+            first_lease.decision
+        );
+        assert_eq!(first_lease.decision.action, GateAction::Continue);
+    }
+
+    // 2. Simula reinício do sidecar no mesmo replay_journal_path -> replay DEVE falhar com INV-ARKHE-07
+    {
+        let mut restarted =
+            build_engine_with_manifest_and_journal(manifest, Some(journal_path.clone()));
+        let replay_lease = restarted
+            .verify_constitutional_update_lease("quadratic-agi", "const-restart-2", &update_pkg)
+            .unwrap();
+        assert!(
+            !replay_lease.decision.allowed,
+            "replay de pacote constitucional após reinício do sidecar deve ser rejeitado"
+        );
+        assert_eq!(replay_lease.decision.action, GateAction::Rollback);
+        let err = replay_lease.decision.error.as_deref().unwrap_or_default();
+        assert!(
+            err.contains("INV-ARKHE-07"),
+            "erro de replay constitucional pós-reinício deve citar INV-ARKHE-07, obtido: {err}"
+        );
+    }
+
+    let _ = std::fs::remove_file(&journal_path);
+    let _ = std::fs::remove_file(format!("{}-wal", journal_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", journal_path.display()));
 }

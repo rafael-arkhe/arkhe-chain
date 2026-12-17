@@ -162,7 +162,7 @@ mod tests {
         let server = OmniNodeServer::new(
             ChunkStorage::new(),
             "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
-            libp2p::identity::Keypair::generate_ed25519(),
+            libp2p_identity::Keypair::generate_ed25519(),
             Arc::new(arkhe_p2p_guard::DenyAllAdmissionPolicy),
         );
         let monitor =
@@ -232,7 +232,7 @@ mod tests {
         let server = OmniNodeServer::new(
             ChunkStorage::new(),
             "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
-            libp2p::identity::Keypair::generate_ed25519(),
+            libp2p_identity::Keypair::generate_ed25519(),
             Arc::new(arkhe_p2p_guard::DenyAllAdmissionPolicy),
         );
         let monitor =
@@ -270,7 +270,7 @@ mod tests {
         let server = OmniNodeServer::new(
             ChunkStorage::new(),
             "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
-            libp2p::identity::Keypair::generate_ed25519(),
+            libp2p_identity::Keypair::generate_ed25519(),
             Arc::new(arkhe_p2p_guard::DenyAllAdmissionPolicy),
         );
         let monitor = OmniNodeHealthMonitor::new(&server);

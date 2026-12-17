@@ -6,8 +6,9 @@ use arkhe_inference_router::{
     verify_prepared_async, AttestationProof, RoutedInferenceEnvelope, SemanticInferenceRouter,
 };
 use arkhe_p2p_guard::{P2pGuardPolicy, PeerAdmissionPolicy};
-use libp2p::identity::Keypair;
-use libp2p::{Multiaddr, PeerId};
+use libp2p_core::multiaddr::Protocol;
+use libp2p_core::Multiaddr;
+use libp2p_identity::{Keypair, PeerId};
 use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, Semaphore};
@@ -171,7 +172,7 @@ impl OmniNodeServer {
         let port = listen_addr
             .iter()
             .find_map(|proto| match proto {
-                libp2p::multiaddr::Protocol::Tcp(p) => Some(p),
+                Protocol::Tcp(p) => Some(p),
                 _ => None,
             })
             .unwrap_or(0);
@@ -409,7 +410,6 @@ impl OmniNodeServer {
     {
         serve_libp2p_with_health_and_shutdown(self, shutdown, health, None).await
     }
-
     /// Executa o swarm `libp2p` unificado até receber o sinal de encerramento `shutdown`.
     pub async fn run_with_shutdown<F>(
         &self,
