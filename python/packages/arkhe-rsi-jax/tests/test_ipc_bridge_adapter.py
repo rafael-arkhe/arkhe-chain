@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import arkhe_chain_bridge
+from arkhe_rsi_jax import arkhe_chain_bridge
 
 
 def test_propose_from_telemetry_reuses_world_model_and_handoff() -> None:

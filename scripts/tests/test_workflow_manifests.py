@@ -1,0 +1,125 @@
+"""Testes de auditoria para garantir que manifestos Cargo referenciados em workflows existem no disco."""
+
+from __future__ import annotations
+
+import re
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
+ACTIONS_DIR = REPO_ROOT / ".github" / "actions"
+
+MANIFEST_PATH_RE = re.compile(r"""--manifest-path(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s"'\\]+))""")
+STALE_METACOGNITION_RE = re.compile(r"cognition/arkhe-metacognition-py|arkhe_metacognition_py")
+
+
+def iter_workflow_files(repo_root: Path = REPO_ROOT) -> list[Path]:
+    """Retorna todos os arquivos YAML de workflows e composite actions sob `.github/`."""
+    files: list[Path] = []
+    workflows_dir = repo_root / ".github" / "workflows"
+    if workflows_dir.is_dir():
+        files.extend(sorted(workflows_dir.glob("*.yml")))
+        files.extend(sorted(workflows_dir.glob("*.yaml")))
+    actions_dir = repo_root / ".github" / "actions"
+    if actions_dir.is_dir():
+        files.extend(sorted(actions_dir.rglob("action.yml")))
+        files.extend(sorted(actions_dir.rglob("action.yaml")))
+    return files
+
+
+def audit_workflow_manifests(workflow_path: Path, repo_root: Path = REPO_ROOT) -> list[str]:
+    """Audita um arquivo de workflow/action em busca de `--manifest-path` inexistentes ou referências obsoletas."""
+    violations: list[str] = []
+    rel_workflow = (
+        workflow_path.relative_to(repo_root).as_posix()
+        if workflow_path.is_relative_to(repo_root)
+        else str(workflow_path)
+    )
+    text = workflow_path.read_text(encoding="utf-8")
+
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
+
+        if STALE_METACOGNITION_RE.search(line):
+            violations.append(
+                f"{rel_workflow}:{line_no}: referência obsoleta encontrada: {line.strip()}"
+            )
+
+        for match in MANIFEST_PATH_RE.finditer(line):
+            manifest_arg = match.group(1) or match.group(2) or match.group(3)
+            if not manifest_arg or "$" in manifest_arg or "{{" in manifest_arg:
+                continue
+            target = repo_root / manifest_arg
+            if not target.is_file():
+                violations.append(
+                    f"{rel_workflow}:{line_no}: --manifest-path não encontrado no disco: {manifest_arg}"
+                )
+
+    return violations
+
+
+class WorkflowManifestsAuditTests(unittest.TestCase):
+    def test_all_workflow_manifest_paths_exist_and_no_stale_metacognition_refs(self) -> None:
+        workflow_files = iter_workflow_files(REPO_ROOT)
+        self.assertGreater(len(workflow_files), 0, "Nenhum arquivo de workflow encontrado")
+
+        all_violations: list[str] = []
+        for wf_path in workflow_files:
+            all_violations.extend(audit_workflow_manifests(wf_path, REPO_ROOT))
+
+        self.assertEqual(
+            all_violations,
+            [],
+            "Violações de manifesto/referência em workflows:\n" + "\n".join(all_violations),
+        )
+
+    def test_detects_missing_manifest_path_with_exact_value(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            wf = tmp_root / ".github" / "workflows" / "broken.yml"
+            wf.parent.mkdir(parents=True)
+            wf.write_text(
+                "jobs:\n  build:\n    steps:\n"
+                "      - run: cargo test --manifest-path crates/missing/Cargo.toml\n",
+                encoding="utf-8",
+            )
+            violations = audit_workflow_manifests(wf, tmp_root)
+            self.assertEqual(len(violations), 1)
+            self.assertIn("crates/missing/Cargo.toml", violations[0])
+
+    def test_detects_stale_metacognition_py_reference(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            wf = tmp_root / ".github" / "workflows" / "stale.yml"
+            wf.parent.mkdir(parents=True)
+            wf.write_text(
+                "on:\n  pull_request:\n    paths:\n      - 'cognition/arkhe-metacognition-py/**'\n",
+                encoding="utf-8",
+            )
+            violations = audit_workflow_manifests(wf, tmp_root)
+            self.assertEqual(len(violations), 1)
+            self.assertIn("cognition/arkhe-metacognition-py", violations[0])
+
+    def test_ignores_shell_variable_manifest_path_and_accepts_existing_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            manifest = tmp_root / "python" / "arkhe-native" / "Cargo.toml"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text("[package]\nname = 'arkhe-native'\n", encoding="utf-8")
+            wf = tmp_root / ".github" / "workflows" / "valid.yml"
+            wf.parent.mkdir(parents=True)
+            wf.write_text(
+                "jobs:\n  build:\n    steps:\n"
+                '      - run: cargo check --manifest-path "$MANIFEST_PATH"\n'
+                "      - run: maturin build --manifest-path python/arkhe-native/Cargo.toml\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(audit_workflow_manifests(wf, tmp_root), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

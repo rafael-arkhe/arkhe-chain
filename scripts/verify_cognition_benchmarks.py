@@ -74,6 +74,9 @@ def verify_against_baseline(run_a: str, run_b: str, baseline: dict) -> list[str]
         )
 
     seen_ids = set()
+    for forbidden_token in ("IIT Φ", "phenomenal consciousness", "moral status"):
+        if forbidden_token.lower() in run_a.lower():
+            errors.append(f"prohibited claim token found in benchmark output: {forbidden_token!r}")
     for case in cases:
         cid = case.get("case_id", "")
         if not cid or cid in seen_ids:
