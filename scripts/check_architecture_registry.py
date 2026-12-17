@@ -1163,8 +1163,10 @@ def validate_cargo_git_pin_ancestry(
     return errors
 
 
-def _get_repo_default_branch(registry: dict, repo_name: str) -> str | None:
-    """Retorna o campo opcional `default_branch` declarado em `[repositories.<nome>]`."""
+def _get_repo_default_branch(registry: dict | None, repo_name: str) -> str | None:
+    """Retorna `default_branch` declarado em `[repositories.<nome>]` para `repo_name`, se existir."""
+    if not isinstance(registry, dict):
+        return None
     repositories = registry.get("repositories", {})
     if not isinstance(repositories, dict):
         return None
@@ -1176,25 +1178,29 @@ def _get_repo_default_branch(registry: dict, repo_name: str) -> str | None:
     return None
 
 
-def _resolve_main_git_ref(repo_root: Path, default_branch: str | None = None) -> str | None:
-    """Resolve a referência canônica da branch padrão (`default_branch`, `main` ou `origin/HEAD`) em um repositório git."""
+def _resolve_main_git_ref(
+    repo_root: Path,
+    default_branch: str | None = None,
+) -> str | None:
+    """Resolve a referência da branch principal (`default_branch`, `main`, `refs/remotes/origin/HEAD` ou `HEAD`)."""
     candidates: list[str] = []
     if isinstance(default_branch, str) and default_branch.strip():
         branch = default_branch.strip()
         candidates.extend(
-            [
+            (
                 branch,
                 f"refs/heads/{branch}",
                 f"refs/remotes/origin/{branch}",
-            ]
+            )
         )
     candidates.extend(
-        [
+        (
             "main",
             "refs/heads/main",
             "refs/remotes/origin/main",
             "refs/remotes/origin/HEAD",
-        ]
+            "HEAD",
+        )
     )
     seen: set[str] = set()
     for candidate in candidates:
@@ -1226,10 +1232,12 @@ def validate_reserved_crates_on_disk_and_main(
     reserved: dict[str, dict],
     default_branch: str | None = None,
 ) -> list[str]:
-    """Verifica que todo crate reservado local existe em disco e tem `min_rev` alcançável a partir da branch padrão."""
+    """Verifica que todo crate reservado local existe em disco e tem `min_rev` alcançável a partir da branch principal."""
     errors: list[str] = []
     has_git = (repo_root / ".git").exists()
-    main_ref = _resolve_main_git_ref(repo_root, default_branch=default_branch) if has_git else None
+    main_ref = (
+        _resolve_main_git_ref(repo_root, default_branch=default_branch) if has_git else None
+    )
 
     for crate_name, spec in sorted(reserved.items()):
         if spec.get("owner_repo") != repo_name:
@@ -1738,7 +1746,7 @@ def validate_canonical_paths_and_main_reachability(
                     f"{repo_name}:{canonical_path}/Cargo.toml"
                 )
 
-    # 3. Verificar alcançabilidade de todos os `min_rev` pertencentes ao repositório a partir da branch padrão.
+    # 3. Verificar alcançabilidade de todos os `min_rev` pertencentes ao repositório a partir da branch principal.
     if not has_git:
         return errors
 
