@@ -165,8 +165,12 @@ contract AgiN1Stage1To3Test is Test {
         });
     }
 
-    function _signProposal(AgiN1GateFacade.Proposal memory p) internal view returns (bytes memory) {
-        bytes32 digest = stage3Gate.computeSigningDigest(p);
+    function _signComplianceProposal(AgiN1GateFacade.Proposal memory p, AgiN1GateFacade.ComplianceContext memory ctx)
+        internal
+        view
+        returns (bytes memory)
+    {
+        bytes32 digest = stage3Gate.computeComplianceSigningDigest(p, ctx);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(AGENT_PK, digest);
         return abi.encodePacked(r, s, v);
     }
@@ -284,7 +288,7 @@ contract AgiN1Stage1To3Test is Test {
             keccak256("stage3-pii-cpf"), bytes("sugestao-n1: titular CPF 123.456.789-01 sem mascaramento")
         );
         AgiN1GateFacade.FacadeDecision memory dCpf =
-            stage3Gate.evaluateProposalWithCompliance(pCpf, ctx, _signProposal(pCpf));
+            stage3Gate.evaluateProposalWithCompliance(pCpf, ctx, _signComplianceProposal(pCpf, ctx));
         assertFalse(dCpf.approved);
         assertEq(dCpf.reasonCode, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION);
         assertEq(
@@ -300,7 +304,7 @@ contract AgiN1Stage1To3Test is Test {
         AgiN1GateFacade.Proposal memory pEmail =
             _stage3Proposal(keccak256("stage3-pii-email"), bytes("encaminhar resposta para cliente@exemplo.com.br"));
         AgiN1GateFacade.FacadeDecision memory dEmail =
-            stage3Gate.evaluateProposalWithCompliance(pEmail, ctx, _signProposal(pEmail));
+            stage3Gate.evaluateProposalWithCompliance(pEmail, ctx, _signComplianceProposal(pEmail, ctx));
         assertFalse(dEmail.approved);
         assertEq(dEmail.reasonCode, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION);
         assertEq(
@@ -320,8 +324,9 @@ contract AgiN1Stage1To3Test is Test {
         AgiN1GateFacade.Proposal memory pMissing = _stage3Proposal(keccak256("stage3-missing"), cleanPayload);
         AgiN1GateFacade.ComplianceContext memory ctxMissing = _defaultCompliance();
         ctxMissing.consentScope = bytes32(0);
-        AgiN1GateFacade.FacadeDecision memory dMissing =
-            stage3Gate.evaluateProposalWithCompliance(pMissing, ctxMissing, _signProposal(pMissing));
+        AgiN1GateFacade.FacadeDecision memory dMissing = stage3Gate.evaluateProposalWithCompliance(
+            pMissing, ctxMissing, _signComplianceProposal(pMissing, ctxMissing)
+        );
         assertFalse(dMissing.approved);
         assertEq(dMissing.reasonCode, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION);
         assertEq(
@@ -336,8 +341,10 @@ contract AgiN1Stage1To3Test is Test {
         // 2. consent_scope incompatível com actionType.
         AgiN1GateFacade.Proposal memory pIncompat = _stage3Proposal(keccak256("stage3-incompat"), cleanPayload);
         pIncompat.actionType = ACTION_BILLING_REFUND;
-        AgiN1GateFacade.FacadeDecision memory dIncompat =
-            stage3Gate.evaluateProposalWithCompliance(pIncompat, _defaultCompliance(), _signProposal(pIncompat));
+        AgiN1GateFacade.ComplianceContext memory ctxDefault = _defaultCompliance();
+        AgiN1GateFacade.FacadeDecision memory dIncompat = stage3Gate.evaluateProposalWithCompliance(
+            pIncompat, ctxDefault, _signComplianceProposal(pIncompat, ctxDefault)
+        );
         assertFalse(dIncompat.approved);
         assertEq(dIncompat.reasonCode, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION);
         assertEq(
@@ -355,7 +362,7 @@ contract AgiN1Stage1To3Test is Test {
         ctxNoPii.consentScope = CONSENT_N1_NO_PII;
         ctxNoPii.piiExposed = true;
         AgiN1GateFacade.FacadeDecision memory dNoPii =
-            stage3Gate.evaluateProposalWithCompliance(pNoPii, ctxNoPii, _signProposal(pNoPii));
+            stage3Gate.evaluateProposalWithCompliance(pNoPii, ctxNoPii, _signComplianceProposal(pNoPii, ctxNoPii));
         assertFalse(dNoPii.approved);
         assertEq(dNoPii.reasonCode, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION);
         assertEq(
@@ -370,7 +377,7 @@ contract AgiN1Stage1To3Test is Test {
         // 4. Proposta válida com consent_scope ativo e payload sanitizado aprova.
         AgiN1GateFacade.Proposal memory pValid = _stage3Proposal(keccak256("stage3-valid"), cleanPayload);
         AgiN1GateFacade.FacadeDecision memory dValid =
-            stage3Gate.evaluateProposalWithCompliance(pValid, _defaultCompliance(), _signProposal(pValid));
+            stage3Gate.evaluateProposalWithCompliance(pValid, ctxDefault, _signComplianceProposal(pValid, ctxDefault));
         assertTrue(dValid.approved);
         assertEq(dValid.reasonCode, ReasonCodes.APPROVED);
 
@@ -378,7 +385,7 @@ contract AgiN1Stage1To3Test is Test {
         vm.warp(vm.getBlockTimestamp() + 4000);
         pValid.nonce = nextNonce++;
         AgiN1GateFacade.FacadeDecision memory dExpired =
-            stage3Gate.evaluateProposalWithCompliance(pValid, _defaultCompliance(), _signProposal(pValid));
+            stage3Gate.evaluateProposalWithCompliance(pValid, ctxDefault, _signComplianceProposal(pValid, ctxDefault));
         assertFalse(dExpired.approved);
         assertEq(dExpired.reasonCode, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION);
         assertEq(
@@ -395,7 +402,7 @@ contract AgiN1Stage1To3Test is Test {
         safetyPlane.revokeConsentScope(CONSENT_N1_STANDARD);
         pValid.nonce = nextNonce++;
         AgiN1GateFacade.FacadeDecision memory dRevoked =
-            stage3Gate.evaluateProposalWithCompliance(pValid, _defaultCompliance(), _signProposal(pValid));
+            stage3Gate.evaluateProposalWithCompliance(pValid, ctxDefault, _signComplianceProposal(pValid, ctxDefault));
         assertFalse(dRevoked.approved);
         assertEq(dRevoked.reasonCode, ReasonCodes.REJECTED_COMPLIANCE_VIOLATION);
         assertEq(

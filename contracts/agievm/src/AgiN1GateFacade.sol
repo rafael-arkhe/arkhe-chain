@@ -197,6 +197,7 @@ contract AgiN1GateFacade {
     function computeSigningDigest(Proposal calldata proposal) public view returns (bytes32) {
         return keccak256(
             abi.encode(
+                DOMAIN_EVALUATE_PROPOSAL,
                 block.chainid,
                 address(this),
                 policyId,
@@ -224,8 +225,43 @@ contract AgiN1GateFacade {
         view
         returns (bytes32)
     {
-        (proposal, compliance);
-        return bytes32(uint256(uint160(address(this))) & 0);
+        return _computeComplianceSigningDigest(proposal, compliance);
+    }
+
+    function _computeComplianceSigningDigest(Proposal calldata proposal, ComplianceContext memory compliance)
+        private
+        view
+        returns (bytes32)
+    {
+        return keccak256(
+            abi.encode(
+                DOMAIN_EVALUATE_COMPLIANCE,
+                block.chainid,
+                address(this),
+                policyId,
+                proposal.proposalHash,
+                proposal.modelId,
+                keccak256(bytes(proposal.modelName)),
+                keccak256(bytes(proposal.modelVersion)),
+                proposal.contextHash,
+                keccak256(proposal.payload),
+                proposal.actionType,
+                proposal.riskScore,
+                proposal.isWriteAction,
+                keccak256(abi.encodePacked(proposal.evidenceRefs)),
+                proposal.evidenceCoverage,
+                keccak256(proposal.pubkey),
+                proposal.signatureScheme,
+                proposal.nonce,
+                compliance.consentScope,
+                compliance.piiCommitment,
+                compliance.regulatoryTrailHash,
+                compliance.piiExposed,
+                compliance.piiSanitized,
+                compliance.decree13135HumanOversight,
+                compliance.lgpdAnonymizationOpinion
+            )
+        );
     }
 
     /// @notice Executa o pipeline fail-closed G1 -> G2 -> G3 -> G4 sobre a proposta AGI-N1.
@@ -322,7 +358,8 @@ contract AgiN1GateFacade {
             );
         }
 
-        bytes32 digest = computeSigningDigest(proposal);
+        bytes32 digest =
+            enforceCompliance ? _computeComplianceSigningDigest(proposal, compliance) : computeSigningDigest(proposal);
         try signatureVerifier.verify(digest, signature, proposal.pubkey, proposal.signatureScheme) returns (
             bool validSig, bytes32 verifyReason
         ) {

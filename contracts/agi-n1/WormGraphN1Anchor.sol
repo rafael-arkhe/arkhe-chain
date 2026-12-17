@@ -213,6 +213,7 @@ contract WormGraphN1Anchor is IWormGraphN1Anchor {
         bytes calldata attendantSignature
     ) external returns (HumanDecisionRecord memory record) {
         if (attendant == address(0)) revert ZeroAddress();
+        if (!authorizedAttendants[attendant]) revert UnauthorizedAttendant(attendant);
         if (decisionKind == bytes32(0) || finalActionHash == bytes32(0)) {
             revert InvalidDecisionKind();
         }

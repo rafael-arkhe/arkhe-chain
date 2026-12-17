@@ -622,4 +622,48 @@ contract AgiN1GateFacadeTest is Test {
         assertFalse(dUnpinned.approved);
         assertEq(dUnpinned.reasonCode, ReasonCodes.REJECTED_MODEL_NOT_PINNED);
     }
+
+    /// 13. Assinatura emitida para `evaluateProposalWithCompliance` não pode ser reproduzida em `evaluateProposal` (e vice-versa) sem consumir nonce.
+    function test_g1_cross_mode_compliance_signature_replay_blocked() public {
+        AgiN1GateFacade.Proposal memory p = _defaultProposal();
+        AgiN1GateFacade.ComplianceContext memory ctx = AgiN1GateFacade.ComplianceContext({
+            consentScope: keccak256("consent-lgpd-stage0-cross-mode"),
+            piiCommitment: keccak256("pii-commitment-stage0-cross-mode"),
+            regulatoryTrailHash: keccak256("DECRETO_13135_2026_STAGE0"),
+            piiExposed: false,
+            piiSanitized: true,
+            decree13135HumanOversight: true,
+            lgpdAnonymizationOpinion: false
+        });
+
+        bytes32 proposalDigest = facade.computeSigningDigest(p);
+        bytes32 complianceDigest = facade.computeComplianceSigningDigest(p, ctx);
+        assertTrue(proposalDigest != complianceDigest);
+
+        (uint8 vc, bytes32 rc, bytes32 sc) = vm.sign(PROPOSER_PK, complianceDigest);
+        bytes memory complianceSig = abi.encodePacked(rc, sc, vc);
+
+        bytes32 signerKey = facade.computeSignerKey(p.signatureScheme, p.pubkey);
+        uint256 nonceBefore = facade.lastNonce(signerKey);
+
+        // Replay da assinatura de compliance em evaluateProposal (enforceCompliance=false) falha em G1 sem consumir nonce.
+        AgiN1GateFacade.FacadeDecision memory replayInStage0 = facade.evaluateProposal(p, complianceSig);
+        assertFalse(replayInStage0.approved);
+        assertEq(replayInStage0.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
+        assertEq(facade.lastNonce(signerKey), nonceBefore);
+
+        // Replay inverso (assinatura Stage 0 em evaluateProposalWithCompliance) também falha em G1 sem consumir nonce.
+        bytes memory proposalSig = _signProposal(facade, PROPOSER_PK, p);
+        AgiN1GateFacade.FacadeDecision memory replayInCompliance =
+            facade.evaluateProposalWithCompliance(p, ctx, proposalSig);
+        assertFalse(replayInCompliance.approved);
+        assertEq(replayInCompliance.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
+        assertEq(facade.lastNonce(signerKey), nonceBefore);
+
+        // A assinatura Stage 0 original continua válida em evaluateProposal pois o nonce não foi consumido.
+        AgiN1GateFacade.FacadeDecision memory validStage0 = facade.evaluateProposal(p, proposalSig);
+        assertTrue(validStage0.approved);
+        assertEq(validStage0.reasonCode, ReasonCodes.APPROVED);
+        assertEq(facade.lastNonce(signerKey), p.nonce);
+    }
 }

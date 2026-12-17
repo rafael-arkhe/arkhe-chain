@@ -1,9 +1,9 @@
 {
   "contracts": {
     "AgiN1GateFacade": {
-      "abi_sha256": "eaf903f4112d83febeaf7319a2afe5758c45dad1cc3731e5ed2d37a7603a6509",
+      "abi_sha256": "d25a31ab212023d7a32e46170d2fcbd76089b6df986da2b39a946d0d84a87aa3",
       "file": "AgiN1GateFacade.json",
-      "file_sha256": "2122033310058f7638d3ce7928461856e576593ca1edc2a52f5cc9e0432a1b20",
+      "file_sha256": "b543e3bfe3d9cdddd69a8a1408ffdac9a23ad7f51f44aed3c755aaf72b7b6220",
       "source": "contracts/agievm/src/AgiN1GateFacade.sol"
     },
     "ModelRegistry": {

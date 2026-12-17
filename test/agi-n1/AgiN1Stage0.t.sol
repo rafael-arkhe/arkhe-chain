@@ -362,7 +362,9 @@ contract AgiN1Stage0Test is Test {
             decree13135HumanOversight: true,
             lgpdAnonymizationOpinion: false
         });
-        bytes memory sig = _signProposal(gate, SIGNER_PK, p);
+        bytes32 digest = gate.computeComplianceSigningDigest(p, ctx);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
+        bytes memory sig = abi.encodePacked(r, s, v);
 
         AgiN1GateFacade.FacadeDecision memory decision = gate.evaluateProposalWithCompliance(p, ctx, sig);
 
@@ -382,7 +384,9 @@ contract AgiN1Stage0Test is Test {
             decree13135HumanOversight: true,
             lgpdAnonymizationOpinion: false
         });
-        bytes memory sig = _signProposal(gate, SIGNER_PK, p);
+        bytes32 digest = gate.computeComplianceSigningDigest(p, ctx);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
+        bytes memory sig = abi.encodePacked(r, s, v);
 
         AgiN1GateFacade.FacadeDecision memory decision = gate.evaluateProposalWithCompliance(p, ctx, sig);
 
