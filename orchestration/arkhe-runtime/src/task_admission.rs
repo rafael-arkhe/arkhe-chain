@@ -119,11 +119,50 @@ impl Invariant for WasmAgiInvariant {
     }
 }
 
+/// Configuração tipada para montagem do roteador `POST /v1/tasks`.
+#[derive(Clone)]
+pub struct TaskRouterConfig {
+    pub safety_state: EStopState,
+    pub agi_gate: AgiGateBinding,
+    pub telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
+    pub domain_evidence_verifying_key: Option<ed25519_dalek::VerifyingKey>,
+}
+
+impl Default for TaskRouterConfig {
+    fn default() -> Self {
+        Self {
+            safety_state: EStopState::Nominal,
+            agi_gate: AgiGateBinding::from_env_strict(),
+            telemetry_verifying_key: None,
+            domain_evidence_verifying_key: None,
+        }
+    }
+}
+
 struct TaskRouteState<S> {
     endpoint: Arc<TaskEndpoint<S>>,
     safety_state: EStopState,
     agi_gate: AgiGateBinding,
     telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
+    #[allow(dead_code)]
+    domain_evidence_verifying_key: Option<ed25519_dalek::VerifyingKey>,
+}
+
+/// Monta `POST /v1/tasks` a partir de uma configuração tipada com chaves opcionais de
+/// telemetria do host e evidências de domínio.
+pub fn router_with_config<S>(endpoint: Arc<TaskEndpoint<S>>, config: TaskRouterConfig) -> Router
+where
+    S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
+{
+    Router::new()
+        .route("/v1/tasks", post(propose))
+        .with_state(Arc::new(TaskRouteState {
+            endpoint,
+            safety_state: config.safety_state,
+            agi_gate: config.agi_gate,
+            telemetry_verifying_key: config.telemetry_verifying_key,
+            domain_evidence_verifying_key: config.domain_evidence_verifying_key,
+        }))
 }
 
 /// Same bearer token as the other runtime routes.
@@ -145,14 +184,13 @@ pub fn router_with_safety_state<S>(
 where
     S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
 {
-    Router::new()
-        .route("/v1/tasks", post(propose))
-        .with_state(Arc::new(TaskRouteState {
-            endpoint,
+    router_with_config(
+        endpoint,
+        TaskRouterConfig {
             safety_state,
-            agi_gate: AgiGateBinding::from_env_strict(),
-            telemetry_verifying_key: None,
-        }))
+            ..TaskRouterConfig::default()
+        },
+    )
 }
 
 /// Mounts `POST /v1/tasks` with an explicit fail-closed Lean 4 `AgiGateBinding`.
@@ -160,14 +198,13 @@ pub fn router_with_agi_gate<S>(endpoint: Arc<TaskEndpoint<S>>, agi_gate: AgiGate
 where
     S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
 {
-    Router::new()
-        .route("/v1/tasks", post(propose))
-        .with_state(Arc::new(TaskRouteState {
-            endpoint,
-            safety_state: EStopState::Nominal,
+    router_with_config(
+        endpoint,
+        TaskRouterConfig {
             agi_gate,
-            telemetry_verifying_key: None,
-        }))
+            ..TaskRouterConfig::default()
+        },
+    )
 }
 
 /// Monta `POST /v1/tasks` com `AgiGateBinding` e chave pública Ed25519 imutável para
@@ -180,14 +217,14 @@ pub fn router_with_agi_gate_and_telemetry_key<S>(
 where
     S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
 {
-    Router::new()
-        .route("/v1/tasks", post(propose))
-        .with_state(Arc::new(TaskRouteState {
-            endpoint,
-            safety_state: EStopState::Nominal,
+    router_with_config(
+        endpoint,
+        TaskRouterConfig {
             agi_gate,
             telemetry_verifying_key: Some(telemetry_verifying_key),
-        }))
+            ..TaskRouterConfig::default()
+        },
+    )
 }
 
 /// Optional fixed-point (`1_000_000` = 1.0) RSI step-delta metrics supplied by a task proposal.
@@ -284,6 +321,9 @@ pub struct TaskRunReport {
     /// Atestado de telemetria assinado pelo host via Ed25519, vinculado ao `WorkIntent`.
     #[serde(default)]
     pub telemetry_attestation: Option<arkhe_kernel::SignedHostTelemetryBundle>,
+    /// Pacote opcional de evidências tipadas de domínio assinado via Ed25519, vinculado ao `WorkIntent`.
+    #[serde(default)]
+    pub domain_evidence: Option<arkhe_kernel::SignedDomainEvidenceBundle>,
 }
 
 fn digest(value: &str) -> Option<Digest32> {
