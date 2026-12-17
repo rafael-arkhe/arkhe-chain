@@ -17,6 +17,10 @@ use std::path::{Path, PathBuf};
 /// Minimum Linux Landlock ABI version required when Landlock LSM is selected.
 pub const MIN_LANDLOCK_ABI_VERSION: u32 = 1;
 
+/// Minimum Linux Landlock ABI version required for TCP network restriction
+/// (`LANDLOCK_ACCESS_NET_BIND_TCP` / `LANDLOCK_ACCESS_NET_CONNECT_TCP`).
+pub const MIN_LANDLOCK_NET_ABI_VERSION: u32 = 4;
+
 /// Configuration for Linux Landlock LSM process confinement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandlockPolicy {
@@ -79,6 +83,7 @@ pub enum HostIsolationPolicy {
 pub struct HostIsolationAttestation {
     pub backend: String,
     pub enforced: bool,
+    pub network_restricted: bool,
     pub kernel_lsm_list: Vec<String>,
     pub landlock_abi_version: Option<u32>,
     pub policy_digest: [u8; 32],
@@ -245,6 +250,7 @@ pub fn probe_landlock_abi() -> Option<u32> {
 #[repr(C)]
 struct LandlockRulesetAttr {
     handled_access_fs: u64,
+    handled_access_net: u64,
 }
 
 #[cfg(target_os = "linux")]
@@ -284,13 +290,14 @@ fn enforce_landlock_kernel(policy: &LandlockPolicy, abi: u32) -> Result<(), Stri
 
     let attr = LandlockRulesetAttr {
         handled_access_fs: ACCESS_FS_RW,
+        handled_access_net: 0,
     };
-    // SAFETY: `attr` is a valid repr(C) LandlockRulesetAttr struct matching kernel ABI v1.
+    // SAFETY: `attr` is a valid repr(C) LandlockRulesetAttr struct; ABI v1 prefix is 8 bytes.
     let ruleset_fd = unsafe {
         libc::syscall(
             SYS_LANDLOCK_CREATE_RULESET,
             &attr as *const LandlockRulesetAttr,
-            std::mem::size_of::<LandlockRulesetAttr>(),
+            std::mem::size_of::<u64>(),
             0u32,
         )
     };
@@ -413,6 +420,7 @@ pub fn enforce_host_isolation(
             Ok(HostIsolationAttestation {
                 backend: "landlock-lsm".into(),
                 enforced: true,
+                network_restricted: false,
                 kernel_lsm_list: lsms,
                 landlock_abi_version: Some(abi),
                 policy_digest,
@@ -434,6 +442,7 @@ pub fn enforce_host_isolation(
             Ok(HostIsolationAttestation {
                 backend: "firecracker-microvm".into(),
                 enforced: true,
+                network_restricted: false,
                 kernel_lsm_list: lsms,
                 landlock_abi_version: probe_landlock_abi(),
                 policy_digest,
