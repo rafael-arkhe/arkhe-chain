@@ -10,6 +10,7 @@ import {IP256StylusVerifier} from "../src/IP256StylusVerifier.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {IGuardianHierarchy} from "../src/IGuardianHierarchy.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
 import {SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
@@ -177,7 +178,7 @@ contract Stage3VerifiersTest {
             keccak256("policy-stage3-doc")
         );
         aegis = new SafetyPlane(policyRegistry);
-        aegis.setGuardian(GUARDIAN, true);
+        aegis.setGuardianAi(IGuardianHierarchy.GuardianRole.ALPHA, GUARDIAN);
         aegis.setActivePolicy(POLICY_ID, 1);
         aegis.setWindowConfig(60, 100);
         aegis.setModelWindowBudget(MODEL_ID, 100);

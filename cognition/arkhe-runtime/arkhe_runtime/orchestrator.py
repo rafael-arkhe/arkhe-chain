@@ -41,7 +41,7 @@ from arkhe_runtime.embodiment import (
     decode_obstacle_map,
     sensory_energy,
 )
-from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX
+from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX, keccak256_hex
 from arkhe_runtime.ethics import EthicsModule
 from arkhe_runtime.hierarchy import HierarchicalPlanner, HTNRegistry
 from arkhe_runtime.lifelong import LifelongProjector
@@ -64,6 +64,15 @@ from arkhe_runtime.perception import cognitive_anchor, raw_vector
 from arkhe_runtime.planning import LEGAL_ACTIONS
 from arkhe_runtime.registry import Registry
 from arkhe_runtime.self_model import SelfModel
+from arkhe_runtime.shadow_evaluator import (
+    DeterministicShadowEvaluator,
+    InProcessShadowBackend,
+    ShadowActionRequest,
+    ShadowEffectSnapshot,
+    ShadowEvaluator,
+    ShadowVerdict,
+    canonical_effect_digest,
+)
 from arkhe_runtime.social import TheoryOfMind
 from arkhe_runtime.teleology.constraint_engine import (
     ConstraintEngine,
@@ -102,6 +111,16 @@ class ActionGatePayload(TypedDict):
     metadata: dict[str, Any]
 
 
+def _is_empty_or_zero_hex(value: Any) -> bool:
+    if not isinstance(value, str):
+        return True
+    cleaned = value.strip()
+    if not cleaned:
+        return True
+    body = cleaned[2:] if cleaned.startswith(("0x", "0X")) else cleaned
+    return not body or set(body) == {"0"}
+
+
 def _dispatch_action_gate(
     client: ActionGateProtocol | EvmActionGateClient | WormGraphActionGateClient,
     *,
@@ -111,6 +130,7 @@ def _dispatch_action_gate(
     telemetry: dict[str, Any],
     step_index: int,
     causal_parents: tuple[str, ...] = (),
+    strict_onchain_finality: bool = True,
 ) -> tuple[
     bool,
     ActionGatePayload,
@@ -146,43 +166,57 @@ def _dispatch_action_gate(
 
     s3_approved = bool(result.approved)
     if s3_approved:
-        # Defesa em profundidade (S3): recibos EVM exigem âncora on-chain (sequence > 0 e mmr_root não nulo).
+        # Defesa em profundidade (S3): recibos EVM exigem âncora on-chain, identidades não nulas e reply_hash válido.
         if isinstance(result, ActionGateReceipt):
+            reply_bytes = (
+                bytes(result.reply)
+                if isinstance(result.reply, (bytes, bytearray))
+                else str(result.reply).encode("utf-8")
+            )
+            expected_reply_hash = keccak256_hex(reply_bytes)
+            actual_reply_hash = (
+                result.reply_hash.strip().lower() if isinstance(result.reply_hash, str) else ""
+            )
             if (
                 not isinstance(result.sequence, int)
                 or isinstance(result.sequence, bool)
                 or result.sequence <= 0
-                or result.mmr_root in (None, "", ZERO_BYTES32_HEX)
+                or _is_empty_or_zero_hex(result.mmr_root)
+                or _is_empty_or_zero_hex(result.chat_seed)
+                or _is_empty_or_zero_hex(result.model_id)
+                or actual_reply_hash != expected_reply_hash
             ):
                 s3_approved = False
         else:
             metadata = getattr(result, "metadata", None)
-            if isinstance(metadata, dict) and ("sequence" in metadata or "mmr_root" in metadata):
-                seq = metadata.get("sequence")
-                mmr_root = metadata.get("mmr_root")
-                if (
-                    not isinstance(seq, int)
-                    or isinstance(seq, bool)
-                    or seq <= 0
-                    or mmr_root in (None, "", ZERO_BYTES32_HEX)
-                ):
+            has_anchor_fields = isinstance(metadata, dict) and (
+                "sequence" in metadata or "mmr_root" in metadata
+            )
+            if strict_onchain_finality or has_anchor_fields:
+                if not isinstance(metadata, dict):
                     s3_approved = False
+                else:
+                    seq = metadata.get("sequence")
+                    mmr_root = metadata.get("mmr_root")
+                    if (
+                        not isinstance(seq, int)
+                        or isinstance(seq, bool)
+                        or seq <= 0
+                        or _is_empty_or_zero_hex(mmr_root)
+                    ):
+                        s3_approved = False
 
     # Conjunção obrigatória `S3 && S7 -> E_EXEC`: Seam S7 precisa estar explicitamente aprovado.
     if isinstance(result, ActionGateReceipt):
-        seam_s7_approved = bool(result.seam_s7_approved) and result.seam_s7_digest not in (
-            None,
-            "",
-            ZERO_BYTES32_HEX,
+        seam_s7_approved = bool(result.seam_s7_approved) and not _is_empty_or_zero_hex(
+            result.seam_s7_digest
         )
     else:
         raw_meta = getattr(result, "metadata", None)
         if isinstance(raw_meta, dict):
             s7_digest = raw_meta.get("seam_s7_digest")
-            seam_s7_approved = bool(raw_meta.get("seam_s7_approved")) and s7_digest not in (
-                None,
-                "",
-                ZERO_BYTES32_HEX,
+            seam_s7_approved = bool(raw_meta.get("seam_s7_approved")) and not _is_empty_or_zero_hex(
+                s7_digest
             )
         else:
             seam_s7_approved = False
@@ -365,6 +399,7 @@ class AgenticCognitiveCycle:
         action_gate_client: (
             ActionGateProtocol | EvmActionGateClient | WormGraphActionGateClient | None
         ) = None,
+        shadow_evaluator: ShadowEvaluator | None = None,
         htn_registry: HTNRegistry | None = None,
         strict_onchain_finality: bool = True,
         allow_simulation_fallback: bool = True,
@@ -406,6 +441,11 @@ class AgenticCognitiveCycle:
         self.episodic_memory = episodic_memory
         self.wormgraph_client = wormgraph_client
         self.action_gate_client = action_gate_client
+        self.shadow_evaluator: ShadowEvaluator = (
+            shadow_evaluator
+            if shadow_evaluator is not None
+            else DeterministicShadowEvaluator(InProcessShadowBackend())
+        )
         self.strict_onchain_finality = bool(strict_onchain_finality)
 
         effective_gate = l4_gate if l4_gate is not None else metacognitive_gate
@@ -455,6 +495,44 @@ class AgenticCognitiveCycle:
     def _latch_halt(self, reason: str) -> None:
         self._halted = True
         self._halt_reason = reason
+
+    def _build_shadow_action_request(
+        self,
+        *,
+        action: str,
+        goal: str,
+        anchor: str,
+        telemetry: dict[str, Any],
+        step_index: int,
+    ) -> ShadowActionRequest:
+        metrics: dict[str, float] = {}
+        for key in ("cpu_usage", "network_latency", "memory_usage"):
+            val = telemetry.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                metrics[key] = float(val)
+        modified_targets = ("body.telemetry",)
+        digest = canonical_effect_digest(
+            action=action,
+            modified_targets=modified_targets,
+            safety_invariants_ok=True,
+            metrics=metrics,
+        )
+        expected_effect = ShadowEffectSnapshot(
+            action=action,
+            digest=digest,
+            modified_targets=modified_targets,
+            safety_invariants_ok=True,
+            metrics=metrics,
+            metadata={"anchor": anchor, "goal": goal},
+        )
+        return ShadowActionRequest(
+            action=action,
+            goal=goal,
+            anchor=anchor,
+            step_index=step_index,
+            telemetry=dict(telemetry),
+            expected_effect=expected_effect,
+        )
 
     def _check_containment(
         self,
@@ -1131,6 +1209,84 @@ class AgenticCognitiveCycle:
                         checkpoint_handle=pre_step_handle.handle_token,
                     )
 
+            # Portão obrigatório de avaliação sombra pré-execução (substitui despacho direto).
+            shadow_verdict: ShadowVerdict | None = None
+            shadow_eval_payload: dict[str, Any] | None = None
+            action_eligible = (
+                action is not None
+                and action in LEGAL_ACTIONS.get(anchor, ())
+                and ethics["verdict"] != "VETO"
+            )
+            if action_eligible:
+                shadow_req = self._build_shadow_action_request(
+                    action=action,
+                    goal=drive["goal"],
+                    anchor=anchor,
+                    telemetry=telemetry,
+                    step_index=self.step_index,
+                )
+                shadow_halt_reason: str | None = None
+                try:
+                    shadow_verdict = self.shadow_evaluator.evaluate(shadow_req)
+                    if not isinstance(shadow_verdict, ShadowVerdict):
+                        shadow_halt_reason = (
+                            "FAIL_CLOSED: avaliador sombra retornou veredito inválido"
+                        )
+                    else:
+                        shadow_eval_payload = shadow_verdict.to_dict()
+                        if not shadow_verdict.is_converged:
+                            detail = (
+                                shadow_verdict.divergence.detail
+                                if shadow_verdict.divergence is not None
+                                else "divergência sombra sem detalhe"
+                            )
+                            shadow_halt_reason = (
+                                "FAIL_CLOSED: divergência detectada na avaliação sombra "
+                                f"pré-execução ({detail})"
+                            )
+                except Exception as shadow_exc:
+                    shadow_halt_reason = (
+                        f"FAIL_CLOSED: falha no avaliador sombra pré-execução: {shadow_exc}"
+                    )
+
+                if shadow_halt_reason is not None:
+                    restored_cp = None
+                    rollback_err = None
+                    try:
+                        restored_cp = self.rollback_manager.rollback(checkpoint_id)
+                    except Exception as rb_exc:
+                        rollback_err = str(rb_exc)
+                    full_reason = (
+                        shadow_halt_reason
+                        if rollback_err is None
+                        else f"{shadow_halt_reason} (rollback falhou: {rollback_err})"
+                    )
+                    self._latch_halt(full_reason)
+                    halt_payload = self._build_halt_payload(
+                        telemetry=telemetry,
+                        decision=decision,
+                        l4_gate_payload={
+                            "allowed": False,
+                            "action": "halt",
+                            "reason": full_reason,
+                            "error": rollback_err or shadow_halt_reason,
+                            "restored_checkpoint_id": (
+                                restored_cp.state_id if restored_cp is not None else None
+                            ),
+                            "restored_checkpoint_digest": (
+                                restored_cp.digest if restored_cp is not None else None
+                            ),
+                            "restored_handle_token": (
+                                getattr(restored_cp, "handle_token", None)
+                                if restored_cp is not None
+                                else None
+                            ),
+                        },
+                        checkpoint_handle=pre_step_handle.handle_token,
+                    )
+                    halt_payload["shadow_evaluation"] = shadow_eval_payload
+                    return halt_payload
+
             action_gate_payload: dict[str, Any] | None = None
             action_gate_receipt_dict: dict[str, Any] | None = None
             ag_result: ActionGateReceipt | ActionGateExecutionResult | None = None
@@ -1144,11 +1300,7 @@ class AgenticCognitiveCycle:
                     seam_s7_approved=False,
                 )
                 action_gate_receipt_dict = dict(action_gate_payload)
-            elif (
-                action is None
-                or action not in LEGAL_ACTIONS.get(anchor, ())
-                or ethics["verdict"] == "VETO"
-            ):
+            elif not action_eligible:
                 action_gate_payload = build_g_fail_payload(
                     REASON_G_FAIL_HEX,
                     reason="ação ausente, ilegal ou vetada pela ética (curto-circuito G_FAIL)",
@@ -1174,7 +1326,16 @@ class AgenticCognitiveCycle:
                     telemetry=telemetry,
                     step_index=self.step_index,
                     causal_parents=causal_parents,
+                    strict_onchain_finality=self.strict_onchain_finality,
                 )
+                if (
+                    action_gate_payload is not None
+                    and shadow_verdict is not None
+                    and isinstance(action_gate_payload.get("metadata"), dict)
+                ):
+                    action_gate_payload["metadata"]["shadow_eval_digest"] = (
+                        shadow_verdict.shadow_eval_digest
+                    )
             if not actuation_allowed:
                 try:
                     self.rollback_manager.rollback(checkpoint_id)
@@ -1384,6 +1545,10 @@ class AgenticCognitiveCycle:
                 "recalled_receipt_count": len(decision.get("recalled_receipts", ())),
                 "action_gate": action_gate_payload,
                 "action_gate_receipt": action_gate_receipt_dict,
+                "shadow_evaluation": shadow_eval_payload,
+                "shadow_eval_digest": (
+                    shadow_verdict.shadow_eval_digest if shadow_verdict is not None else None
+                ),
                 "episodic_recall": {
                     "episodes_count": len(decision.get("anchored_episodes") or []),
                     "strict_onchain_finality": self.strict_onchain_finality,

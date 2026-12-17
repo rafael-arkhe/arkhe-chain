@@ -34,6 +34,8 @@ REASON_REJECTED_SEAM_S7_FAILED_HEX = keccak256_hex(b"REJECTED_SEAM_S7_FAILED")
 REASON_RECEIPT_UNMINED_HEX = keccak256_hex(b"RECEIPT_UNMINED")
 REASON_TX_REVERTED_HEX = keccak256_hex(b"TX_REVERTED")
 REASON_ANCHOR_LOG_MISSING_HEX = keccak256_hex(b"ANCHOR_LOG_MISSING")
+REASON_RECEIPT_BINDING_MISMATCH_HEX = keccak256_hex(b"RECEIPT_BINDING_MISMATCH")
+REASON_ANCHOR_ADDRESS_UNBOUND_HEX = keccak256_hex(b"ANCHOR_ADDRESS_UNBOUND")
 
 TERMINAL_STATE_E_EXEC = "E_EXEC"
 TERMINAL_STATE_G_FAIL = "G_FAIL"
@@ -42,6 +44,50 @@ _EXECUTE_ACTION_SELECTOR = keccak256(
     b"executeAction(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32)"
 )[:4]
 _COMPUTE_MESSAGE_HASH_SELECTOR = keccak256(b"computeMessageHash(bytes32,bytes32,uint256,bytes)")[:4]
+_RECEIPT_ANCHOR_SELECTOR = keccak256(b"receiptAnchor()")[:4]
+_ZERO_ADDRESS_HEX = "0x" + ("00" * 20)
+
+
+def _normalize_hex(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return ""
+    return cleaned if cleaned.startswith("0x") else "0x" + cleaned
+
+
+def _normalize_nonzero_address(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower()
+    if cleaned.startswith("0x"):
+        cleaned = cleaned[2:]
+    if len(cleaned) != 40:
+        return None
+    try:
+        bytes.fromhex(cleaned)
+    except ValueError:
+        return None
+    addr = "0x" + cleaned
+    return None if addr == _ZERO_ADDRESS_HEX else addr
+
+
+def _decode_abi_address(raw_hex: Any) -> str | None:
+    if not isinstance(raw_hex, str):
+        return None
+    cleaned = raw_hex.strip().lower()
+    if cleaned.startswith("0x"):
+        cleaned = cleaned[2:]
+    if len(cleaned) != 64:
+        return None
+    try:
+        bytes.fromhex(cleaned)
+    except ValueError:
+        return None
+    if cleaned[:24] != "0" * 24:
+        return None
+    return _normalize_nonzero_address("0x" + cleaned[24:])
 
 
 @dataclass(frozen=True)
@@ -276,14 +322,54 @@ class ActionGateClient:
         self.receipt_poll_attempts = max(1, int(receipt_poll_attempts))
         self.receipt_poll_interval_secs = max(0.0, float(receipt_poll_interval_secs))
 
+    def _resolve_anchor_address(self) -> str | None:
+        """Resolve e valida em modo fail-closed o endereço `receiptAnchor()` do `ActionGate`."""
+        if self.anchor_address is not None:
+            return _normalize_nonzero_address(self.anchor_address)
+        if not self.rpc_url or not self.gate_address:
+            return None
+        try:
+            raw_anchor = _json_rpc(
+                self.rpc_url,
+                "eth_call",
+                [
+                    {"to": self.gate_address, "data": "0x" + _RECEIPT_ANCHOR_SELECTOR.hex()},
+                    "latest",
+                ],
+                timeout_secs=self.timeout_secs,
+            )
+        except Exception:
+            return None
+        resolved = _decode_abi_address(raw_anchor)
+        if resolved is None:
+            return None
+        self.anchor_address = resolved
+        return resolved
+
     def _verify_mined_receipt(
         self,
         tx_hash: str,
-    ) -> tuple[bool, str, str, str, str, int, str]:
+        expected_receipt_hash: str,
+        expected_model_id: str,
+        expected_chat_seed: str,
+    ) -> tuple[bool, str, str, str, str, str, int, str]:
         """Consulta e valida o recibo minerado e o evento `ReceiptAnchored` em modo fail-closed.
 
-        Retorna `(verified, reason_code, receipt_hash, parent_hash, chat_seed, sequence, mmr_root)`.
+        Retorna `(verified, reason_code, receipt_hash, parent_hash, model_id, chat_seed, sequence, mmr_root)`.
         """
+        resolved_anchor = self._resolve_anchor_address()
+        if resolved_anchor is None:
+            return (
+                False,
+                REASON_ANCHOR_ADDRESS_UNBOUND_HEX,
+                ZERO_BYTES32_HEX,
+                ZERO_BYTES32_HEX,
+                ZERO_BYTES32_HEX,
+                ZERO_BYTES32_HEX,
+                0,
+                ZERO_BYTES32_HEX,
+            )
+
         tx_receipt: Any = None
         for attempt in range(self.receipt_poll_attempts):
             tx_receipt = _json_rpc(
@@ -304,6 +390,7 @@ class ActionGateClient:
                 ZERO_BYTES32_HEX,
                 ZERO_BYTES32_HEX,
                 ZERO_BYTES32_HEX,
+                ZERO_BYTES32_HEX,
                 0,
                 ZERO_BYTES32_HEX,
             )
@@ -315,21 +402,66 @@ class ActionGateClient:
                 ZERO_BYTES32_HEX,
                 ZERO_BYTES32_HEX,
                 ZERO_BYTES32_HEX,
+                ZERO_BYTES32_HEX,
                 0,
                 ZERO_BYTES32_HEX,
             )
 
+        expected_tx_hash = _normalize_hex(tx_hash)
+        expected_gate = _normalize_nonzero_address(self.gate_address)
+        expected_rh = _normalize_hex(expected_receipt_hash)
+        expected_mid = _normalize_hex(expected_model_id)
+        expected_seed = _normalize_hex(expected_chat_seed)
+
+        receipt_tx_hash = _normalize_hex(tx_receipt.get("transactionHash"))
+        receipt_to = _normalize_nonzero_address(tx_receipt.get("to"))
+        if (
+            not expected_tx_hash
+            or expected_gate is None
+            or receipt_tx_hash != expected_tx_hash
+            or receipt_to != expected_gate
+            or expected_rh in ("", ZERO_BYTES32_HEX)
+            or expected_mid in ("", ZERO_BYTES32_HEX)
+            or expected_seed in ("", ZERO_BYTES32_HEX)
+        ):
+            return (
+                False,
+                REASON_RECEIPT_BINDING_MISMATCH_HEX,
+                ZERO_BYTES32_HEX,
+                ZERO_BYTES32_HEX,
+                ZERO_BYTES32_HEX,
+                ZERO_BYTES32_HEX,
+                0,
+                ZERO_BYTES32_HEX,
+            )
+
+        saw_binding_mismatch = False
         for log in tx_receipt.get("logs") or []:
             if not isinstance(log, dict):
                 continue
             topics = log.get("topics") or []
             if not topics or str(topics[0]).lower() != RECEIPT_ANCHORED_TOPIC0:
                 continue
-            if self.anchor_address and str(log.get("address", "")).lower() != self.anchor_address:
+            if _normalize_nonzero_address(log.get("address")) != resolved_anchor:
+                saw_binding_mismatch = True
+                continue
+            if (
+                log.get("transactionHash") is not None
+                and _normalize_hex(log.get("transactionHash")) != expected_tx_hash
+            ):
+                saw_binding_mismatch = True
                 continue
             try:
                 anchored = decode_receipt_anchored_log(log)
             except Exception:
+                saw_binding_mismatch = True
+                continue
+            if (
+                anchored.receipt_hash != expected_rh
+                or anchored.model_id != expected_mid
+                or anchored.chat_seed != expected_seed
+            ):
+                saw_binding_mismatch = True
                 continue
             if (
                 anchored.sequence > 0
@@ -341,14 +473,19 @@ class ActionGateClient:
                     REASON_APPROVED_HEX,
                     anchored.receipt_hash,
                     anchored.parent_hash,
+                    anchored.model_id,
                     anchored.chat_seed,
                     anchored.sequence,
                     anchored.mmr_root,
                 )
+            saw_binding_mismatch = True
 
         return (
             False,
-            REASON_ANCHOR_LOG_MISSING_HEX,
+            REASON_RECEIPT_BINDING_MISMATCH_HEX
+            if saw_binding_mismatch
+            else REASON_ANCHOR_LOG_MISSING_HEX,
+            ZERO_BYTES32_HEX,
             ZERO_BYTES32_HEX,
             ZERO_BYTES32_HEX,
             ZERO_BYTES32_HEX,
@@ -402,6 +539,25 @@ class ActionGateClient:
         if not self.rpc_url or not self.gate_address or not self.private_key:
             raise RuntimeError(
                 "ActionGateClient requer rpc_url, gate_address e private_key (ou executor customizado)"
+            )
+
+        if self._resolve_anchor_address() is None:
+            return ActionGateReceipt(
+                approved=False,
+                reason_code=REASON_ANCHOR_ADDRESS_UNBOUND_HEX,
+                receipt_hash=ZERO_BYTES32_HEX,
+                parent_hash=ZERO_BYTES32_HEX,
+                model_id=ZERO_BYTES32_HEX,
+                chat_seed=ZERO_BYTES32_HEX,
+                reply_hash=ZERO_BYTES32_HEX,
+                reply=b"",
+                sequence=0,
+                mmr_root=ZERO_BYTES32_HEX,
+                proposal_hash=proposal_hash,
+                nonce=nonce,
+                prompt=prompt,
+                action=action,
+                tx_hash=None,
             )
 
         msg_hash_calldata = encode_compute_message_hash_calldata(
@@ -488,10 +644,16 @@ class ActionGateClient:
             verify_reason,
             anchored_receipt_hash,
             parent_hash,
+            anchored_model_id,
             anchored_chat_seed,
             sequence,
             mmr_root,
-        ) = self._verify_mined_receipt(tx_hash_str)
+        ) = self._verify_mined_receipt(
+            tx_hash_str,
+            expected_receipt_hash=receipt_hash,
+            expected_model_id=self.model_id,
+            expected_chat_seed=chat_seed,
+        )
 
         if not verified:
             return ActionGateReceipt(
@@ -499,7 +661,7 @@ class ActionGateClient:
                 reason_code=verify_reason,
                 receipt_hash=ZERO_BYTES32_HEX,
                 parent_hash=ZERO_BYTES32_HEX,
-                model_id=self.model_id,
+                model_id=ZERO_BYTES32_HEX,
                 chat_seed=ZERO_BYTES32_HEX,
                 reply_hash=ZERO_BYTES32_HEX,
                 reply=b"",
@@ -517,7 +679,7 @@ class ActionGateClient:
             reason_code=reason_code,
             receipt_hash=anchored_receipt_hash,
             parent_hash=parent_hash,
-            model_id=self.model_id,
+            model_id=anchored_model_id,
             chat_seed=anchored_chat_seed,
             reply_hash=reply_hash,
             reply=reply,

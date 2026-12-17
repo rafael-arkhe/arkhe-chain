@@ -563,7 +563,10 @@ def test_agentic_cognitive_cycle_step_rolls_back_and_halts_actuation_on_l4_inter
     }
 
     # 1. Normal step passes L4 gate + S3 && S7 ActionGate and advances step_index
-    cycle = AgenticCognitiveCycle(action_gate_client=LocalActionGateClient())
+    cycle = AgenticCognitiveCycle(
+        action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
+    )
     ok_res = cycle.step(telemetry)
     assert ok_res["halted"] is False
     assert ok_res["actuation_allowed"] is True

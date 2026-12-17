@@ -170,7 +170,7 @@ contract ChatEvmForkTest is Test {
         safetyPlane.setModelAllowed(modelId, true);
         safetyPlane.setWindowConfig(3600, 100);
         safetyPlane.setSignatureVerifier(verifier);
-        safetyPlane.setGuardian(guardian, true);
+        safetyPlane.configureWardenTriumvirate(guardian, address(0x2002), address(0x2003));
 
         AgiN1GateFacade facade =
             new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, policyId, "2026.12.13-m4", 4_000, 7_500, 1);

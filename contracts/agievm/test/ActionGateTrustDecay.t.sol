@@ -68,7 +68,7 @@ contract ActionGateTrustDecayTest is Test {
         safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(verifier);
         safetyPlane.setActivePolicy(POLICY_ID, 1);
-        safetyPlane.setGuardian(guardian, true);
+        safetyPlane.configureWardenTriumvirate(guardian, address(0x2002), address(0x2003));
         safetyPlane.setModelAllowed(MODEL_ID, true);
         safetyPlane.setWindowConfig(1 hours, 10);
 
@@ -199,7 +199,7 @@ contract ActionGateTrustDecayTest is Test {
         // 4b. REJECTED_CIRCUIT_BREAKER bloqueia mesmo com confiança máxima e days == 0.
         bytes32 propCb = keccak256("proposal-cb");
         vm.prank(guardian);
-        safetyPlane.setCircuitBreaker(true);
+        safetyPlane.tripCircuitBreaker();
         bytes memory sigCb = _signAction(propCb, MODEL_ID, 1);
         ActionGate.GateResult memory rCb =
             gate.executeAction(propCb, MODEL_ID, 1, PROMPT, sigCb, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
@@ -207,8 +207,16 @@ contract ActionGateTrustDecayTest is Test {
         assertEq(rCb.reasonCode, ReasonCodes.REJECTED_CIRCUIT_BREAKER);
         assertEq(gate.lastNonce(signerKey), 0);
 
-        // Restaura circuit breaker para testar allowlist e rate limit.
-        safetyPlane.setCircuitBreaker(false);
+        // Restaura circuit breaker sob quórum 2-de-3 para testar allowlist e rate limit.
+        bytes32 disarmHash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_DISARM_CIRCUIT_BREAKER(), bytes32(0), safetyPlane.recoveryNonce()
+        );
+        vm.prank(guardian);
+        safetyPlane.approveRecoveryAction(disarmHash);
+        vm.prank(address(0x2002));
+        safetyPlane.approveRecoveryAction(disarmHash);
+        vm.prank(address(0x2002));
+        safetyPlane.disarmCircuitBreaker();
 
         // 4c. REJECTED_MODEL_NOT_ALLOWED bloqueia mesmo com confiança máxima e days == 0.
         bytes32 propUnlisted = keccak256("proposal-unlisted");

@@ -564,6 +564,74 @@ pub async fn send_daemon_command(
     }
 }
 
+/// Executa o loop de relay da ponte até `shutdown_rx` sinalizar `true`.
+///
+/// Atualiza `heartbeat_file` em ciclos saudáveis para que o `arkhe-health-agent` exponha
+/// `/healthz` e `/readyz` sem embutir `axum` no binário.
+pub async fn run_bridge_loop(
+    bridge: &HeartbeatBridge,
+    poll_interval: Duration,
+    heartbeat_file: Option<&Path>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut interval = tokio::time::interval(poll_interval.max(Duration::from_millis(50)));
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = interval.tick() => {
+                match bridge.relay_once().await {
+                    Ok(RelayOutcome::Relayed {
+                        juno_height,
+                        contract_tx_hash,
+                        daemon_ttl_remaining_ms,
+                        ..
+                    }) => {
+                        tracing::info!(
+                            juno_height,
+                            %contract_tx_hash,
+                            ?daemon_ttl_remaining_ms,
+                            "heartbeat on-chain confirmado e TTL atualizado no daemon"
+                        );
+                        metrics::counter!(
+                            "arkhe_heartbeat_bridge_cycles_total",
+                            "outcome" => "relayed"
+                        )
+                        .increment(1);
+                        if let Some(hb) = heartbeat_file {
+                            let _ = arkhe_observability::touch_heartbeat_file(hb);
+                        }
+                    }
+                    Ok(RelayOutcome::NoNewTick { .. }) => {
+                        metrics::counter!(
+                            "arkhe_heartbeat_bridge_cycles_total",
+                            "outcome" => "no_new_tick"
+                        )
+                        .increment(1);
+                        if let Some(hb) = heartbeat_file {
+                            let _ = arkhe_observability::touch_heartbeat_file(hb);
+                        }
+                    }
+                    Err(err) => {
+                        metrics::counter!(
+                            "arkhe_heartbeat_bridge_cycles_total",
+                            "outcome" => "error"
+                        )
+                        .increment(1);
+                        tracing::error!(
+                            error = %err,
+                            "falha no ciclo de relay de heartbeat (daemon entrará em fail-closed ao vencer o TTL)"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -118,7 +118,7 @@ contract DeployLocalSeamTest is Test {
         SafetyPlane realPlane = SafetyPlane(address(safetyPlane));
         assertFalse(realPlane.IS_STAGE0_STUB(), "DeployLocal deve implantar SafetyPlane real");
         assertEq(realPlane.admin(), anvilDeployer, "admin do SafetyPlane deve ser a conta #0 do Anvil");
-        assertTrue(realPlane.guardians(anvilDeployer), "conta #0 do Anvil deve ser guardiao ativo no SafetyPlane");
+        assertTrue(realPlane.isWarden(anvilDeployer), "conta #0 do Anvil deve ser Warden ativo no SafetyPlane");
         assertEq(realPlane.authorizedGate(), address(gate), "SafetyPlane deve autorizar o ActionGate implantado");
         assertEq(
             address(realPlane.signatureVerifier()),
@@ -158,11 +158,12 @@ contract DeployLocalSeamTest is Test {
         // Não guardião não pode acionar disjuntor.
         vm.prank(nonGuardian);
         vm.expectRevert(SafetyPlane.Unauthorized.selector);
-        realPlane.setCircuitBreaker(true);
+        realPlane.tripCircuitBreaker();
 
-        // Guardião pode acionar e desarmar disjuntor global.
+        // Warden pode acionar disjuntor imediatamente (fail-closed) e desarmar apenas com quórum 2-de-3.
+        address[3] memory wardens = realPlane.getWardenTriumvirate();
         vm.prank(anvilDeployer);
-        realPlane.setCircuitBreaker(true);
+        realPlane.tripCircuitBreaker();
         (bool allowedTripped, bytes32 reasonTripped) = safetyPlane.isActionAllowed(PROPOSAL_OK, modelId);
         assertFalse(allowedTripped, "disjuntor acionado deve bloquear acoes");
         assertEq(
@@ -171,21 +172,34 @@ contract DeployLocalSeamTest is Test {
             "disjuntor acionado deve retornar REJECTED_CIRCUIT_BREAKER"
         );
 
-        vm.prank(anvilDeployer);
-        realPlane.setCircuitBreaker(false);
+        bytes32 disarmHash = realPlane.computeRecoveryActionHash(
+            realPlane.RECOVERY_DISARM_CIRCUIT_BREAKER(), bytes32(0), realPlane.recoveryNonce()
+        );
+        vm.prank(wardens[0]);
+        realPlane.approveRecoveryAction(disarmHash);
+        vm.prank(wardens[1]);
+        realPlane.approveRecoveryAction(disarmHash);
+        vm.prank(wardens[1]);
+        realPlane.disarmCircuitBreaker();
         (bool allowedRestored, bytes32 reasonRestored) = safetyPlane.isActionAllowed(PROPOSAL_OK, modelId);
         assertTrue(allowedRestored, "desarme do disjuntor deve restaurar aprovacao");
         assertEq(reasonRestored, ReasonCodes.APPROVED, "desarme do disjuntor deve retornar APPROVED");
 
-        // Guardião pode pausar e retomar o modelo padrão.
+        // Warden pode pausar imediatamente e retomar o modelo padrão sob quórum 2-de-3.
         vm.prank(anvilDeployer);
-        realPlane.setModelPaused(modelId, true);
+        realPlane.pauseModel(modelId);
         (bool allowedPaused, bytes32 reasonPaused) = safetyPlane.isActionAllowed(PROPOSAL_OK, modelId);
         assertFalse(allowedPaused, "modelo pausado deve ser bloqueado");
         assertEq(reasonPaused, ReasonCodes.REJECTED_SAFETY_PLANE, "modelo pausado deve retornar REJECTED_SAFETY_PLANE");
 
-        vm.prank(anvilDeployer);
-        realPlane.setModelPaused(modelId, false);
+        bytes32 unpauseHash =
+            realPlane.computeRecoveryActionHash(realPlane.RECOVERY_UNPAUSE_MODEL(), modelId, realPlane.recoveryNonce());
+        vm.prank(wardens[0]);
+        realPlane.approveRecoveryAction(unpauseHash);
+        vm.prank(wardens[1]);
+        realPlane.approveRecoveryAction(unpauseHash);
+        vm.prank(wardens[1]);
+        realPlane.unpauseModel(modelId);
         (bool allowedUnpaused, bytes32 reasonUnpaused) = safetyPlane.isActionAllowed(PROPOSAL_OK, modelId);
         assertTrue(allowedUnpaused, "retomada do modelo deve restaurar aprovacao");
         assertEq(reasonUnpaused, ReasonCodes.APPROVED, "retomada do modelo deve retornar APPROVED");
@@ -254,10 +268,10 @@ contract DeployLocalSeamTest is Test {
         assertEq(stored.guardian, anvilDeployer, "guardian deve ser a conta #0 do Anvil");
         assertEq(stored.reasonCode, ReasonCodes.SAFETY_VETO, "reasonCode deve ser SAFETY_VETO");
 
-        // Irreversibilidade no SafetyPlane real: setProposalVeto(false) deve reverter.
+        // Irreversibilidade no SafetyPlane real: releaseProposalHold deve reverter com SignedVetoIrreversible.
         vm.prank(anvilDeployer);
         vm.expectRevert(abi.encodeWithSelector(SafetyPlane.SignedVetoIrreversible.selector, PROPOSAL_VETOED));
-        SafetyPlane(address(safetyPlane)).setProposalVeto(PROPOSAL_VETOED, false);
+        SafetyPlane(address(safetyPlane)).releaseProposalHold(PROPOSAL_VETOED);
 
         // ActionGate deve rejeitar com SAFETY_VETO sem chamar IChatModel.chat().
         bytes memory actionSig = _signAction(PROPOSAL_VETOED, modelId, 1);

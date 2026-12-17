@@ -552,6 +552,13 @@ contract ProofSchemeMigrationTest is Test {
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16, ModelRegistry.ProofSchemeStatus.ACTIVE, initialSunset, false
         );
 
+        gate.setDualFactorVerifiers(address(groth16), address(teeVerifier));
+        bytes32 unboundModel = keccak256("model-unbound-sunset-drill");
+        registry.setModel(unboundModel, address(modelBn254));
+        bridge.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, ArkheValidityBridge.ProofSchemeStatus.ACTIVE, 0, true
+        );
+
         vm.warp(initialSunset);
         (ActionGate.ActionRequestV2 memory expiredReq, bytes32 messageHash) = _buildProofEnvelopeRequestV2(
             MODEL_BN254, 1, ReasonCodes.PROOF_SCHEME_BN254_GROTH16, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
@@ -568,6 +575,60 @@ contract ProofSchemeMigrationTest is Test {
         assertFalse(expiredRes.approved);
         assertEq(expiredRes.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
         assertEq(registry.resolve(MODEL_BN254), address(modelBn254));
+
+        // Caminho legado CAP_DUAL_FACTOR_BN254_TEE em ActionGate também deve respeitar sunsetTimestamp.
+        (ActionGate.ActionRequestV2 memory expiredDfReq,) = _buildProofEnvelopeRequestV2(
+            unboundModel,
+            1,
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            gate.CAP_DUAL_FACTOR_BN254_TEE(),
+            bytes32(0),
+            bytes32(0)
+        );
+        expiredDfReq.dualFactor.teeAttestation = validTee;
+        ActionGate.GateResult memory expiredDfRes = gate.executeRequestV2(expiredDfReq);
+        assertFalse(expiredDfRes.approved);
+        assertEq(expiredDfRes.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
+
+        // Caminho legado settleBlockWithProof em ArkheValidityBridge deve reverter após sunsetTimestamp.
+        uint256[2] memory dummyA;
+        uint256[2][2] memory dummyB;
+        uint256[2] memory dummyC;
+        uint256[2] memory dummyInputs;
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ArkheValidityBridge.DeprecatedProofScheme.selector,
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+                bridge.REJECTED_DEPRECATED_PROOF_SCHEME()
+            )
+        );
+        bridge.settleBlockWithProof(
+            99,
+            keccak256("sunset-state-root"),
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            dummyA,
+            dummyB,
+            dummyC,
+            dummyInputs,
+            validTee
+        );
+
+        // Esquema ativo não-BN254 não pode liquidar via settleBlockWithProof.
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ArkheValidityBridge.SettlementRejected.selector, bridge.REJECTED_UNSUPPORTED_PROOF_SCHEME()
+            )
+        );
+        bridge.settleBlockWithProof(
+            99,
+            keccak256("sunset-state-root"),
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+            dummyA,
+            dummyB,
+            dummyC,
+            dummyInputs,
+            validTee
+        );
     }
 
     // -------------------------------------------------------------------------
