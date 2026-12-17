@@ -249,11 +249,7 @@ exceptions = []
 [workspaces."rafael-arkhe/quadratic-agi"]
 root = "."
 ci_workflows = [".github/workflows/ci.yml"]
-
-[[workspaces."rafael-arkhe/quadratic-agi".exceptions]]
-path = "arkhe-agi-p2p"
-reason = "Workspace P2P L1-L4 (MIT) com 14 crates e 5 serviços coberto por CI dedicado"
-ci_workflow = ".github/workflows/p2p-ci.yml"
+exceptions = []
 
 [workspaces."rafael-arkhe/arkhe-chain"]
 root = "."
