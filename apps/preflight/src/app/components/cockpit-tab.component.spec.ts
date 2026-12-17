@@ -287,6 +287,8 @@ describe('CockpitTabComponent', () => {
     expect(reportJsonBtn).toBeTruthy();
     expect(reportCsvBtn).toBeTruthy();
     expect(ledgerJsonBtn).toBeTruthy();
+    expect(reportJsonBtn.getAttribute('aria-label')).toBe('Relatório JSON: exportar verificação');
+    expect(reportCsvBtn.getAttribute('aria-label')).toBe('Relatório CSV: exportar verificação');
 
     reportJsonBtn.click();
     reportCsvBtn.click();
@@ -295,5 +297,68 @@ describe('CockpitTabComponent', () => {
     expect(jsonSpy).toHaveBeenCalledTimes(1);
     expect(csvSpy).toHaveBeenCalledTimes(1);
     expect(ledgerSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders intake messages inside a persistent status region with severity text and contextual dismiss labels', () => {
+    const store = TestBed.inject(C2paInspectionStore);
+    const fixture = TestBed.createComponent(CockpitTabComponent);
+    fixture.componentRef.setInput('verificationReport', sampleReport);
+    fixture.componentRef.setInput('scenarios', scenarios);
+    fixture.componentRef.setInput('selectedScenarioId', scenarios[0].id);
+    fixture.componentRef.setInput('appVersion', '23');
+    fixture.componentRef.setInput('totalChecksCount', 15);
+    fixture.componentRef.setInput('passCount', 15);
+    fixture.componentRef.setInput('failCount', 0);
+    fixture.componentRef.setInput('warnCount', 0);
+    fixture.componentRef.setInput('currentLedger', scenarios[0].ledger);
+    fixture.componentRef.setInput('audioASizeKb', '128.0');
+    fixture.componentRef.setInput('audioBSizeKb', '128.0');
+    fixture.componentRef.setInput('audioAComputedSha', 'aaa');
+    fixture.componentRef.setInput('audioBComputedSha', 'bbb');
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const statusRegion = el.querySelector('[data-testid="cockpit-intake-messages"]') as HTMLElement;
+    expect(statusRegion).toBeTruthy();
+    expect(statusRegion.getAttribute('role')).toBe('status');
+    expect(statusRegion.getAttribute('aria-live')).toBe('polite');
+    expect(statusRegion.getAttribute('aria-atomic')).toBe('false');
+    expect(statusRegion.querySelectorAll('button').length).toBe(0);
+
+    store.addIntakeMessage('error', 'Arquivo acima do limite', 'Excede 25 MB.');
+    store.addIntakeMessage(
+      'warning',
+      'Limite de 2 arquivos de áudio excedido',
+      'Apenas os dois primeiros arquivos foram considerados.',
+    );
+    store.addIntakeMessage('info', 'Leitura local concluída', 'Metadados carregados.');
+    fixture.detectChanges();
+
+    expect(el.querySelector('[data-testid="cockpit-intake-messages"]')).toBe(statusRegion);
+    expect(statusRegion.textContent).toContain('Erro');
+    expect(statusRegion.textContent).toContain('Aviso');
+    expect(statusRegion.textContent).toContain('Informação');
+
+    const dismissErrorBtn = statusRegion.querySelector(
+      'button[aria-label="Dispensar aviso: Arquivo acima do limite"]',
+    ) as HTMLButtonElement;
+    const dismissWarningBtn = statusRegion.querySelector(
+      'button[aria-label="Dispensar aviso: Limite de 2 arquivos de áudio excedido"]',
+    ) as HTMLButtonElement;
+    const dismissInfoBtn = statusRegion.querySelector(
+      'button[aria-label="Dispensar aviso: Leitura local concluída"]',
+    ) as HTMLButtonElement;
+    expect(dismissErrorBtn).toBeTruthy();
+    expect(dismissWarningBtn).toBeTruthy();
+    expect(dismissInfoBtn).toBeTruthy();
+
+    dismissWarningBtn.click();
+    fixture.detectChanges();
+    expect(
+      statusRegion.querySelector(
+        'button[aria-label="Dispensar aviso: Limite de 2 arquivos de áudio excedido"]',
+      ),
+    ).toBeNull();
+    expect(store.intakeMessages().length).toBe(2);
   });
 });

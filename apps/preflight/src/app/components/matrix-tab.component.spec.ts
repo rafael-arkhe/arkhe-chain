@@ -164,6 +164,8 @@ describe('MatrixTabComponent', () => {
     const csvBtn = el.querySelector('[data-testid="matrix-export-report-csv-btn"]') as HTMLButtonElement;
     expect(jsonBtn).toBeTruthy();
     expect(csvBtn).toBeTruthy();
+    expect(jsonBtn.getAttribute('aria-label')).toBe('Relatório JSON: exportar verificação');
+    expect(csvBtn.getAttribute('aria-label')).toBe('Relatório CSV: exportar verificação');
     expect(jsonBtn.disabled).toBe(false);
     expect(csvBtn.disabled).toBe(false);
 

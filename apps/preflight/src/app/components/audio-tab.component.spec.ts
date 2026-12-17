@@ -119,12 +119,21 @@ describe('AudioTabComponent', () => {
     fixture.componentRef.setInput('audioBSizeKb', '128.0');
     fixture.componentRef.setInput('audioAWaveformPoints', [10, 20, 30]);
     fixture.componentRef.setInput('audioBWaveformPoints', [15, 25, 35]);
-    fixture.componentRef.setInput('audioMetrics', unmeasuredMetrics);
+    fixture.componentRef.setInput('audioMetrics', ledgerMetrics);
     fixture.detectChanges();
 
     const el = fixture.nativeElement as HTMLElement;
-    const banner = el.querySelector('[data-testid="audio-metrics-unmeasured-banner"]');
+    const statusRegion = el.querySelector('[role="status"][aria-live="polite"]') as HTMLElement;
+    expect(statusRegion).toBeTruthy();
+    expect(statusRegion.getAttribute('aria-atomic')).toBe('true');
+    expect(statusRegion.querySelector('[data-testid="audio-metrics-unmeasured-banner"]')).toBeNull();
+
+    fixture.componentRef.setInput('audioMetrics', unmeasuredMetrics);
+    fixture.detectChanges();
+
+    const banner = statusRegion.querySelector('[data-testid="audio-metrics-unmeasured-banner"]');
     expect(banner).toBeTruthy();
+    expect(banner?.getAttribute('role')).toBeNull();
     expect(banner?.textContent).toContain('Métricas comparativas não medidas');
     expect(banner?.textContent).toContain('Áudio local carregado em Deck A');
     expect(el.querySelector('[data-testid="audio-metrics-source-badge"]')?.textContent?.trim()).toBe('Não medido');
