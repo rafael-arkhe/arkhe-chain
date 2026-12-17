@@ -1,0 +1,13 @@
+# Configuração local mínima do Alertmanager para o perfil opcional `local-observability`.
+global:
+  resolve_timeout: 5m
+
+route:
+  group_by: ["alertname", "service", "severity"]
+  group_wait: 10s
+  group_interval: 1m
+  repeat_interval: 1h
+  receiver: arkhe-local-null
+
+receivers:
+  - name: arkhe-local-null

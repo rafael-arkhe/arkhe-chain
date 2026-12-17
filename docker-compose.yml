@@ -102,6 +102,10 @@ services:
     labels: {io.arkhe.environment: live-v1}
     command: ["--config=/etc/otelcol/config.yaml"]
     mem_limit: 320m
+    environment:
+      ARKHE_OTLP_TRACES_ENDPOINT: ${ARKHE_OTLP_TRACES_ENDPOINT:-tempo:4317}
+      ARKHE_OTLP_TRACES_TLS_INSECURE: ${ARKHE_OTLP_TRACES_TLS_INSECURE:-true}
+      ARKHE_OTLP_TRACES_CA_FILE: ${ARKHE_OTLP_TRACES_CA_FILE:-}
     volumes:
       - ./ops/prometheus/otel-collector.yaml:/etc/otelcol/config.yaml:ro
       - /var/lib/docker/containers:/var/lib/docker/containers:ro
@@ -136,6 +140,7 @@ services:
     volumes:
       - "./ops/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"
       - "./ops/prometheus/slo-rules.yml:/etc/prometheus/slo-rules.yml:ro"
+      - "./ops/local:/etc/prometheus/targets:ro"
     depends_on:
       otel-collector:
         condition: service_started
@@ -146,10 +151,32 @@ services:
     environment:
       GF_SECURITY_ADMIN_USER: arkhe-admin
       GF_SECURITY_ADMIN_PASSWORD: ${ARKHE_GRAFANA_PASSWORD:?Run scripts/full_stack.py}
+      ARKHE_TEMPO_URL: ${ARKHE_TEMPO_URL:-http://tempo:3200}
     ports: ["127.0.0.1:3002:3000"]
     volumes:
       - ./ops/grafana/provisioning:/etc/grafana/provisioning:ro
       - grafana-data:/var/lib/grafana
+  tempo:
+    image: docker.io/grafana/tempo:2.7.2
+    container_name: arkhe-live-tempo
+    labels: {io.arkhe.environment: live-v1}
+    profiles: ["local-observability"]
+    command: ["-config.file=/etc/tempo.yaml"]
+    ports: ["127.0.0.1:3200:3200"]
+    volumes:
+      - "./ops/tempo/tempo.yml:/etc/tempo.yaml:ro"
+      - "tempo-data:/var/tempo"
+  alertmanager:
+    image: docker.io/prom/alertmanager:v0.28.1
+    container_name: arkhe-live-alertmanager
+    labels: {io.arkhe.environment: live-v1}
+    profiles: ["local-observability"]
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--storage.path=/alertmanager"
+    ports: ["127.0.0.1:9093:9093"]
+    volumes:
+      - "./ops/prometheus/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro"
 networks:
   default:
     external: true
