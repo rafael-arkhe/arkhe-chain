@@ -168,6 +168,15 @@ describe('MatrixTabComponent', () => {
     const jsonBtn = el.querySelector('[data-testid="matrix-export-report-json-btn"]') as HTMLButtonElement;
     const csvBtn = el.querySelector('[data-testid="matrix-export-report-csv-btn"]') as HTMLButtonElement;
     const printBtn = el.querySelector('[data-testid="matrix-print-report"]') as HTMLButtonElement;
+    expect(jsonBtn).toBeTruthy();
+    expect(csvBtn).toBeTruthy();
+    expect(printBtn).toBeTruthy();
+    expect(jsonBtn.textContent?.trim()).toBe('Relatório JSON');
+    expect(csvBtn.textContent?.trim()).toBe('Relatório CSV');
+    expect(jsonBtn.getAttribute('aria-label')).toBe('Relatório JSON: exportar verificação');
+    expect(csvBtn.getAttribute('aria-label')).toBe('Relatório CSV: exportar verificação');
+    expect(jsonBtn.getAttribute('aria-label')?.startsWith('Relatório JSON')).toBe(true);
+    expect(csvBtn.getAttribute('aria-label')?.startsWith('Relatório CSV')).toBe(true);
     expect(jsonBtn.disabled).toBe(false);
     expect(csvBtn.disabled).toBe(false);
     expect(printBtn.disabled).toBe(false);

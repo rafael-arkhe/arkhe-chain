@@ -1,6 +1,10 @@
-import {ChangeDetectionStrategy, Component, input, output} from '@angular/core';
+import {ChangeDetectionStrategy, Component, computed, input, output} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
-import {ArkheFileUploadComponent, ArkheIconButtonComponent} from '@arkhe/preflight-a11y';
+import {
+  ArkheFileUploadComponent,
+  ArkheIconButtonComponent,
+  ArkheStatusRegionComponent,
+} from '@arkhe/preflight-a11y';
 import {ArkheLedger} from '../models/arkhe.types';
 import {AudioComparativeMetricsView} from '../models/tab-views.types';
 const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
@@ -14,7 +18,12 @@ const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
 @Component({
   selector: 'app-audio-tab',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule, ArkheFileUploadComponent, ArkheIconButtonComponent],
+  imports: [
+    MatIconModule,
+    ArkheFileUploadComponent,
+    ArkheIconButtonComponent,
+    ArkheStatusRegionComponent,
+  ],
   template: `
     <div class="space-y-6">
       <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5">
@@ -298,22 +307,28 @@ const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
           {{ audioMetrics().methodNote }}
         </p>
 
-        @if (audioMetrics().source === 'unmeasured') {
-          <div
-            role="status"
-            data-testid="audio-metrics-unmeasured-banner"
-            class="mb-3 rounded-xl border border-amber-500/40 bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-200 flex items-start gap-2.5">
-            <mat-icon class="text-sm text-amber-400 shrink-0 mt-0.5" aria-hidden="true" svgIcon="warning"></mat-icon>
-            <div class="space-y-0.5 min-w-0">
-              <div class="font-semibold text-amber-200">Métricas comparativas não medidas para o áudio atual</div>
-              @if (audioMetrics().errorDetail; as errDetail) {
-                <p data-testid="audio-metrics-unmeasured-error" class="text-slate-200 leading-relaxed">{{ errDetail }}</p>
-              } @else if (audioMetrics().reason; as reasonText) {
-                <p class="text-slate-200 leading-relaxed">{{ reasonText }}</p>
-              }
+        <arkhe-status-region
+          data-testid="audio-metrics-status-region"
+          ariaLabel="Estado das métricas comparativas de áudio"
+          [announcement]="unmeasuredAnnouncement()">
+          @if (audioMetrics().source === 'unmeasured') {
+            <div
+              data-testid="audio-metrics-unmeasured-banner"
+              class="mb-3 rounded-xl border border-amber-500/40 bg-amber-950/30 px-4 py-3 flex items-start gap-3 text-xs">
+              <mat-icon class="text-amber-400 text-[18px] shrink-0 mt-0.5" aria-hidden="true" svgIcon="warning"></mat-icon>
+              <div class="space-y-0.5 min-w-0">
+                <div class="font-semibold text-amber-200">Métricas comparativas não medidas para o áudio atual</div>
+                @if (audioMetrics().errorDetail; as errDetail) {
+                  <p data-testid="audio-metrics-unmeasured-error" class="text-slate-200 leading-relaxed">{{ errDetail }}</p>
+                } @else {
+                  <p class="text-slate-200 leading-relaxed">
+                    {{ audioMetrics().reason || 'Os bytes locais divergem do ledger assinado. Execute o pipeline forense CLI para recalcular CLAP e contorno melódico.' }}
+                  </p>
+                }
+              </div>
             </div>
-          </div>
-        }
+          }
+        </arkhe-status-region>
 
         <div class="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
           @for (card of audioMetrics().cards; track card.id) {
@@ -351,6 +366,16 @@ export class AudioTabComponent {
   readonly audioAWaveformPoints = input.required<readonly number[]>();
   readonly audioBWaveformPoints = input.required<readonly number[]>();
   readonly audioMetrics = input<AudioComparativeMetricsView>(DEFAULT_UNMEASURED_METRICS);
+
+  readonly unmeasuredAnnouncement = computed<string>(() => {
+    const metrics = this.audioMetrics();
+    if (metrics.source !== 'unmeasured') return '';
+    const reason =
+      metrics.errorDetail ||
+      metrics.reason ||
+      'Os bytes locais divergem do ledger assinado. Execute o pipeline forense CLI para recalcular CLAP e contorno melódico.';
+    return `Métricas comparativas não medidas para o áudio atual. ${reason}`;
+  });
 
   readonly playAudio = output<'A' | 'B'>();
   readonly downloadWav = output<'A' | 'B'>();

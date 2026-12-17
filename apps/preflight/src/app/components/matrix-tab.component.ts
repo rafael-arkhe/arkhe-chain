@@ -7,6 +7,7 @@ import {
 } from '@arkhe/preflight-a11y';
 import {PreflightCheck, PreflightVerificationReport} from '../models/arkhe.types';
 import {AccessibleDialogComponent} from './accessible-dialog.component';
+import {ReportExportActionsComponent} from './report-export-actions.component';
 
 @Component({
   selector: 'app-matrix-tab',
@@ -17,6 +18,7 @@ import {AccessibleDialogComponent} from './accessible-dialog.component';
     ArkheFormFieldComponent,
     ArkheStatusRegionComponent,
     ArkheToggleButtonDirective,
+    ReportExportActionsComponent,
   ],
   template: `
     <div class="space-y-5">
@@ -90,33 +92,19 @@ import {AccessibleDialogComponent} from './accessible-dialog.component';
             </arkhe-form-field>
           </div>
           <div class="flex items-center gap-1.5 text-xs">
-            <button
-              type="button"
-              data-testid="matrix-export-report-json-btn"
-              aria-label="Exportar relatório de verificação em JSON"
+            <app-report-export-actions
+              testIdPrefix="matrix"
+              [compact]="true"
               [disabled]="!verificationReport()"
-              (click)="exportReportJson.emit()"
-              class="px-2.5 py-1.5 rounded-lg bg-cyan-950/60 hover:bg-cyan-900/70 border border-cyan-700/60 text-cyan-200 font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
-              <mat-icon class="text-sm" aria-hidden="true" svgIcon="data_object"></mat-icon>
-              <span>Relatório JSON</span>
-            </button>
-            <button
-              type="button"
-              data-testid="matrix-export-report-csv-btn"
-              aria-label="Exportar relatório de verificação em CSV"
-              [disabled]="!verificationReport()"
-              (click)="exportReportCsv.emit()"
-              class="px-2.5 py-1.5 rounded-lg bg-indigo-950/60 hover:bg-indigo-900/60 border border-indigo-700/60 text-indigo-200 font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
-              <mat-icon class="text-sm" aria-hidden="true" svgIcon="table_chart"></mat-icon>
-              <span>Relatório CSV</span>
-            </button>
+              (exportJson)="exportReportJson.emit()"
+              (exportCsv)="exportReportCsv.emit()" />
             <button
               type="button"
               data-testid="matrix-print-report"
               aria-label="Imprimir relatório de verificação"
               [disabled]="!verificationReport()"
               (click)="printReport.emit()"
-              class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
+              class="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
               <mat-icon class="text-sm" aria-hidden="true" svgIcon="print"></mat-icon>
               <span>Imprimir</span>
             </button>

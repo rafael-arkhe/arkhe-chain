@@ -27,7 +27,16 @@ function selection(value, catalog, label) {
 export function enterpriseState(user) {
   authenticated(user); tables();
   const row = db().prepare('SELECT value FROM enterprise_personas WHERE user_id=?').get(user.id);
-  return { sectors, personas, integrations, profile: profile(), preferences: row ? JSON.parse(row.value) : { available: ['legal'], active: 'legal' }, canConfigure: user.role === 'owner', catalogStatus: 'unsigned-proposal', registryConfigured: cnpjRegistryConfigured(), representationPolicy: representationPolicy() };
+  const currentProfile = profile();
+  let pendingPreview = null;
+  if (user.role === 'owner' && !currentProfile) {
+    const previewRow = db().prepare('SELECT hash, value, expires FROM enterprise_previews WHERE user_id=?').get(user.id);
+    if (previewRow && previewRow.expires > Date.now()) {
+      const configuration = JSON.parse(previewRow.value);
+      pendingPreview = { configuration, previewHash: previewRow.hash, expiresAt: previewRow.expires, suggestedSector: suggestSector(configuration.cnae) };
+    }
+  }
+  return { sectors, personas, integrations, profile: currentProfile, pendingPreview, preferences: row ? JSON.parse(row.value) : { available: ['legal'], active: 'legal' }, canConfigure: user.role === 'owner', catalogStatus: 'unsigned-proposal', registryConfigured: cnpjRegistryConfigured(), representationPolicy: representationPolicy() };
 }
 export function savePersonas(user, input) {
   authenticated(user); tables();

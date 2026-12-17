@@ -1,3 +1,4 @@
+import {LiveAnnouncer} from '@angular/cdk/a11y';
 import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
 import {providePreflightIcons} from '../icons/preflight-icons';
@@ -7,6 +8,7 @@ import {AudioTabComponent} from './audio-tab.component';
 
 describe('AudioTabComponent', () => {
   const scenario = buildSampleScenarios()[0];
+  let announceSpy: ReturnType<typeof vi.fn>;
 
   const ledgerMetrics: AudioComparativeMetricsView = {
     source: 'ledger',
@@ -29,9 +31,13 @@ describe('AudioTabComponent', () => {
   };
 
   beforeEach(async () => {
+    announceSpy = vi.fn().mockResolvedValue(undefined);
     await TestBed.configureTestingModule({
       imports: [AudioTabComponent],
-      providers: [providePreflightIcons()],
+      providers: [
+        providePreflightIcons(),
+        {provide: LiveAnnouncer, useValue: {announce: announceSpy}},
+      ],
     }).compileComponents();
   });
 
@@ -121,6 +127,14 @@ describe('AudioTabComponent', () => {
     fixture.detectChanges();
 
     const el = fixture.nativeElement as HTMLElement;
+    const statusRegion = el.querySelector(
+      'arkhe-status-region[data-testid="audio-metrics-status-region"]',
+    );
+    expect(statusRegion).toBeTruthy();
+    expect(statusRegion?.querySelector('[role="status"][aria-live="polite"]')).toBeTruthy();
+    expect(el.querySelector('[data-testid="audio-metrics-unmeasured-banner"]')).toBeNull();
+    expect(announceSpy).not.toHaveBeenCalled();
+
     const panel = el.querySelector('[data-testid="audio-comparative-metrics-panel"]')!;
     // Fail if any of the 4 legacy hardcoded literals return
     expect(panel.textContent).not.toContain('0.042');
@@ -155,17 +169,29 @@ describe('AudioTabComponent', () => {
     expect(panel.textContent).toContain('0.9812');
 
     // Switch to unmeasured error state
+    fixture.componentRef.setInput('audioAComputedSha', 'deadbeef');
     fixture.componentRef.setInput('audioMetrics', {
       source: 'unmeasured',
       badgeLabel: 'Não Medido',
       methodNote: 'A análise DSP local PCM não pôde ser concluída.',
+      reason: 'Áudio local carregado em Deck A',
       cards: [],
       errorDetail: 'Falha ao decodificar áudio via Web Audio API: formato corrompido.',
     });
     fixture.detectChanges();
 
+    const banner = statusRegion?.querySelector('[data-testid="audio-metrics-unmeasured-banner"]');
     expect(el.querySelector('[data-testid="audio-metrics-source-badge"]')?.textContent?.trim()).toBe('Não Medido');
-    expect(el.querySelector('[data-testid="audio-metrics-unmeasured-banner"]')).toBeTruthy();
+    expect(banner).toBeTruthy();
+    expect(banner?.textContent).toContain('Métricas comparativas não medidas');
     expect(el.querySelector('[data-testid="audio-metrics-unmeasured-error"]')?.textContent).toContain('formato corrompido');
+    expect(announceSpy).toHaveBeenCalledWith(
+      expect.stringContaining('Métricas comparativas não medidas para o áudio atual'),
+      'polite',
+    );
+    expect(announceSpy).toHaveBeenCalledWith(
+      expect.stringContaining('formato corrompido'),
+      'polite',
+    );
   });
 });
