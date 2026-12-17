@@ -21,6 +21,7 @@ KNOWN_WAIVER_RULES = frozenset(
         "work_identity",
         "embedded_assets",
         "migration_prefix",
+        "workspace_membership",
     }
 )
 
@@ -569,11 +570,21 @@ def main():
             "formal",
             "eval",
             "p2p",
+            "contracts",
+            "firmware",
+            "packaging",
+            "python",
         ],
         vendors | excluded_paths,
     )
+    unwaived_discovered = {
+        crate
+        for crate in discovered_crates
+        if crate in workspace["members"]
+        or not has_active_waiver(waivers, rule="workspace_membership", path=crate)
+    }
     check(
-        discovered_crates == set(workspace["members"]),
+        unwaived_discovered == set(workspace["members"]),
         "active Rust crate missing from the unified workspace",
     )
     for component in architecture["components"]:
