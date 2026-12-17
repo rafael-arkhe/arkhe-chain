@@ -528,3 +528,124 @@ async fn anchor_before_wal_rollback_and_restart_durability_out_of_process() {
 
     daemon_rehydrated.stop();
 }
+
+#[tokio::test]
+async fn reconciles_orphaned_anchor_on_restart_out_of_process() {
+    use arkhe_attestation_daemon::{AnchorPersistence, FileAnchorStore};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let my_uid = current_uid(tmp.path());
+    let my_pid = current_pid();
+
+    let att_sock = tmp.path().join("att-rec.sock");
+    let att_db = tmp.path().join("att-rec.sqlite");
+    let att_key = tmp.path().join("att-rec.key");
+    let ev_sock = tmp.path().join("ev-rec.sock");
+    let ev_db = tmp.path().join("ev-rec.sqlite");
+    let ev_key = tmp.path().join("ev-rec.mldsa65");
+    let ev_anchor = tmp.path().join("ev-rec.anchor");
+
+    let daemon1 = EvidentialDaemonGuard::spawn(
+        &att_sock,
+        &att_db,
+        &att_key,
+        &ev_sock,
+        &ev_db,
+        &ev_key,
+        &ev_anchor,
+        &[my_uid],
+        Some(&[my_pid]),
+    );
+    wait_for_socket(&ev_sock).await;
+
+    let pk_resp =
+        send_evidential_ipc_command_pinned(&ev_sock, &EvidentialIpcCommand::GetPublicKey, &[])
+            .await
+            .expect("GetPublicKey");
+    let pinned_pk = hex::decode(pk_resp.mldsa65_public_key_hex.expect("pk")).expect("hex");
+
+    let env1 = WormGraph::build_canonical_envelope(
+        "AnchorReconcileEvent",
+        Digest32::blake3(b"EV:SUBJ", b"reconcile-1"),
+        Digest32::blake3(b"EV:PAY", b"payload-1"),
+        None,
+        vec![],
+    );
+    let r1 = send_evidential_ipc_command_pinned(
+        &ev_sock,
+        &EvidentialIpcCommand::Append {
+            envelope: env1.clone(),
+        },
+        std::slice::from_ref(&pinned_pk),
+    )
+    .await
+    .expect("append inicial");
+    assert!(r1.ok);
+    daemon1.stop();
+
+    // Simula queda entre `FileAnchorStore::persist_anchor` (leaf_index=1) e `tx.commit()` no SQLite WAL.
+    let anchor_store = FileAnchorStore::new(ev_anchor.clone());
+    let orphan_hash = Digest32::blake3(b"EV:ORPHAN", b"uncommitted-leaf-1");
+    let orphan_root = Digest32::blake3(b"EV:ORPHAN-ROOT", b"uncommitted-leaf-1");
+    anchor_store
+        .persist_anchor(orphan_hash, orphan_root, 1)
+        .expect("gravar âncora órfã simulada");
+
+    let before_lines: Vec<String> = std::fs::read_to_string(&ev_anchor)
+        .expect("ler âncora antes do reinício")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(String::from)
+        .collect();
+    assert_eq!(before_lines.len(), 2);
+
+    // Reinicia daemon: deve reconciliar a âncora órfã contra o SQLite WAL comprometido (1 folha).
+    let daemon2 = EvidentialDaemonGuard::spawn(
+        &att_sock,
+        &att_db,
+        &att_key,
+        &ev_sock,
+        &ev_db,
+        &ev_key,
+        &ev_anchor,
+        &[my_uid],
+        Some(&[my_pid]),
+    );
+    wait_for_socket(&ev_sock).await;
+
+    let after_lines: Vec<String> = std::fs::read_to_string(&ev_anchor)
+        .expect("ler âncora após reinício")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        after_lines.len(),
+        1,
+        "reconciliação na inicialização deve remover âncora órfã"
+    );
+    assert!(after_lines[0].contains(&env1.record_hash.to_hex()));
+    assert!(!after_lines[0].contains(&orphan_hash.to_hex()));
+
+    // Novo append após reconciliação deve ter sucesso.
+    let env2 = WormGraph::build_canonical_envelope(
+        "AnchorReconcileEvent",
+        Digest32::blake3(b"EV:SUBJ", b"reconcile-2"),
+        Digest32::blake3(b"EV:PAY", b"payload-2"),
+        None,
+        vec![env1.record_hash],
+    );
+    let r2 = send_evidential_ipc_command_pinned(
+        &ev_sock,
+        &EvidentialIpcCommand::Append {
+            envelope: env2.clone(),
+        },
+        std::slice::from_ref(&pinned_pk),
+    )
+    .await
+    .expect("append após reconciliação");
+    assert!(r2.ok);
+    assert_eq!(r2.receipt.expect("recibo").leaf_index, 1);
+
+    daemon2.stop();
+}

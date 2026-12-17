@@ -11,6 +11,10 @@ use arkhe_ann_spec::{
 use arkhe_core::Digest32;
 use arkhe_crypto::{CryptoError, GatewayTrustRoot, RsiAdmissionCertificate};
 use arkhe_openclaw::{ProposalScope, SelfImprovementProposal};
+use k256::schnorr::{
+    signature::hazmat::{PrehashSigner, PrehashVerifier},
+    Signature, SigningKey, VerifyingKey,
+};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -75,6 +79,10 @@ pub struct WeightArtifactManifest {
     pub parameter_delta_count: u64,
     #[serde(default)]
     pub artifact_payload_digest: Option<String>,
+    #[serde(default)]
+    pub nostr_event_id: Option<String>,
+    #[serde(default)]
+    pub publisher_signature: Option<String>,
 }
 
 impl WeightArtifactManifest {
@@ -128,6 +136,7 @@ impl WeightArtifactManifest {
             modifies_constitution: bool,
             parameter_delta_count: u64,
             artifact_payload_digest: Option<&'a str>,
+            nostr_event_id: Option<&'a str>,
         }
 
         let payload = CanonicalManifestPayload {
@@ -137,11 +146,155 @@ impl WeightArtifactManifest {
             modifies_constitution: self.modifies_constitution,
             parameter_delta_count: self.parameter_delta_count,
             artifact_payload_digest: self.artifact_payload_digest.as_deref(),
+            nostr_event_id: self.nostr_event_id.as_deref(),
         };
         let encoded = arkhe_core::to_canonical_cbor(&payload)
             .map_err(|e| GatewayError::InvalidRequest(format!("erro CBOR do manifesto: {e}")))?;
         Ok(arkhe_core::hash_domain(WEIGHT_MANIFEST_DOMAIN, &encoded))
     }
+
+    /// Assina o resumo canônico do manifesto com BIP-340 Schnorr e preenche `publisher_signature`.
+    pub fn sign_bip340(&mut self, privkey_bytes: &[u8; 32]) -> Result<String, GatewayError> {
+        let digest = self.canonical_digest()?;
+        let signing_key = SigningKey::from_bytes(privkey_bytes.into()).map_err(|err| {
+            GatewayError::Evidence(RsiEvidenceError::UnsignedOrUnboundTelemetry(format!(
+                "manifest_signing_key_invalid: {err}"
+            )))
+        })?;
+        let signature: Signature = signing_key.sign_prehash(digest.as_bytes()).map_err(|err| {
+            GatewayError::Evidence(RsiEvidenceError::UnsignedOrUnboundTelemetry(format!(
+                "manifest_signing_failed: {err}"
+            )))
+        })?;
+        let sig_hex = hex::encode(signature.to_bytes());
+        self.publisher_signature = Some(sig_hex.clone());
+        Ok(sig_hex)
+    }
+
+    /// Verifica a assinatura BIP-340 do publicador e o vínculo exato do manifesto ao bundle RSI.
+    pub fn verify_authenticated(
+        &self,
+        expected_weights_cid: &str,
+        expected_delta_bundle_digest: &Digest32,
+        expected_nostr_event_id: &str,
+        expected_publisher_pubkey: &str,
+        min_parameter_delta_count: u64,
+    ) -> Result<Digest32, GatewayError> {
+        let weights_cid = self.weights_cid.trim();
+        let expected_cid = expected_weights_cid.trim();
+        if weights_cid.is_empty() || weights_cid != expected_cid {
+            return Err(GatewayError::Evidence(
+                RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                    "manifest_weights_cid_mismatch".to_string(),
+                ),
+            ));
+        }
+
+        let expected_digest_hex = expected_delta_bundle_digest.to_hex();
+        let Some(payload_digest) = self.artifact_payload_digest.as_deref() else {
+            return Err(GatewayError::Evidence(
+                RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                    "manifest_payload_digest_missing".to_string(),
+                ),
+            ));
+        };
+        if !is_lowercase_hex(payload_digest, 64) || payload_digest != expected_digest_hex {
+            return Err(GatewayError::Evidence(
+                RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                    "manifest_payload_digest_mismatch".to_string(),
+                ),
+            ));
+        }
+
+        let Some(event_id) = self.nostr_event_id.as_deref() else {
+            return Err(GatewayError::Evidence(
+                RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                    "manifest_nostr_event_id_missing".to_string(),
+                ),
+            ));
+        };
+        if !is_lowercase_hex(event_id, 64) || event_id != expected_nostr_event_id {
+            return Err(GatewayError::Evidence(
+                RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                    "manifest_nostr_event_id_mismatch".to_string(),
+                ),
+            ));
+        }
+
+        if self.parameter_delta_count < min_parameter_delta_count {
+            return Err(GatewayError::Evidence(
+                RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                    "manifest_parameter_delta_count_below_steps".to_string(),
+                ),
+            ));
+        }
+
+        if !is_lowercase_hex(expected_publisher_pubkey, 64) {
+            return Err(GatewayError::Evidence(
+                RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                    "manifest_publisher_pubkey_invalid".to_string(),
+                ),
+            ));
+        }
+        let pk_bytes = hex::decode(expected_publisher_pubkey).map_err(|_| {
+            GatewayError::Evidence(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                "manifest_publisher_pubkey_invalid".to_string(),
+            ))
+        })?;
+        let pk_arr: [u8; 32] = pk_bytes.try_into().map_err(|_| {
+            GatewayError::Evidence(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                "manifest_publisher_pubkey_invalid".to_string(),
+            ))
+        })?;
+        let verifying_key = VerifyingKey::from_bytes((&pk_arr).into()).map_err(|_| {
+            GatewayError::Evidence(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                "manifest_publisher_pubkey_invalid".to_string(),
+            ))
+        })?;
+
+        let Some(sig_hex) = self.publisher_signature.as_deref() else {
+            return Err(GatewayError::Evidence(
+                RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                    "manifest_publisher_signature_missing".to_string(),
+                ),
+            ));
+        };
+        if !is_lowercase_hex(sig_hex, 128) {
+            return Err(GatewayError::Evidence(
+                RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                    "manifest_publisher_signature_invalid".to_string(),
+                ),
+            ));
+        }
+        let sig_bytes = hex::decode(sig_hex).map_err(|_| {
+            GatewayError::Evidence(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                "manifest_publisher_signature_invalid".to_string(),
+            ))
+        })?;
+        let signature = Signature::try_from(sig_bytes.as_slice()).map_err(|_| {
+            GatewayError::Evidence(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                "manifest_publisher_signature_invalid".to_string(),
+            ))
+        })?;
+
+        let digest = self.canonical_digest()?;
+        verifying_key
+            .verify_prehash(digest.as_bytes(), &signature)
+            .map_err(|_| {
+                GatewayError::Evidence(RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                    "manifest_publisher_signature_verification_failed".to_string(),
+                ))
+            })?;
+
+        Ok(digest)
+    }
+}
+
+fn is_lowercase_hex(value: &str, expected_len: usize) -> bool {
+    value.len() == expected_len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -244,13 +397,17 @@ fn verify_and_build_proposal(
     let created_at = req.bundle.nostr_event.created_at;
 
     // 2. Inspeciona o manifesto de pesos e deriva deterministicamente o ProposalScope (fail-closed).
+    //    `req.scope` fornecido pelo chamador é estritamente ignorado; manifestos ausentes falham
+    //    em modo fechado para `ProposalScope::ProtectedWeights`.
     let (derived_scope, manifest_digest) = if let Some(manifest) = &req.artifact_manifest {
-        if manifest.weights_cid.trim() != req.new_weights_cid.trim() {
-            return Err(GatewayError::InvalidRequest(
-                "artifact_manifest.weights_cid diverge de new_weights_cid".to_string(),
-            ));
-        }
-        (manifest.derive_scope(), manifest.canonical_digest()?)
+        let manifest_digest = manifest.verify_authenticated(
+            &req.new_weights_cid,
+            &delta_bundle_digest,
+            &req.bundle.nostr_event.id,
+            &publisher_pubkey,
+            req.bundle.steps.len() as u64,
+        )?;
+        (manifest.derive_scope(), manifest_digest)
     } else {
         let synthetic = WeightArtifactManifest {
             weights_cid: req.new_weights_cid.clone(),
@@ -259,6 +416,8 @@ fn verify_and_build_proposal(
             modifies_constitution: false,
             parameter_delta_count: req.bundle.steps.len() as u64,
             artifact_payload_digest: Some(delta_bundle_digest.to_hex()),
+            nostr_event_id: Some(req.bundle.nostr_event.id.clone()),
+            publisher_signature: None,
         };
         (
             ProposalScope::ProtectedWeights,
