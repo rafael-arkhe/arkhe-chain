@@ -11,7 +11,7 @@ use core::str::FromStr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::report_data::REPORT_DATA_LEN;
+use crate::report_data::{derive_report_data_with_domain, REPORT_DATA_LEN};
 
 /// Prefixo de separação de domínio canônico v1 para co-atestação TEE (`proof_scheme_migration_v1.json`).
 pub const CO_ATTESTATION_DOMAIN_V1: &[u8] = b"ARKHE-TEE-COATTEST-V1";
@@ -173,26 +173,35 @@ impl ProofSchemePolicy {
         sunset_timestamp: u64,
         requires_tee_co_attestation: bool,
     ) -> Result<Self, CoAttestationError> {
-        let _ = (
+        if scheme_id == ProofSchemeId::Bn254Groth16 && !requires_tee_co_attestation {
+            return Err(CoAttestationError::Bn254RequiresTeeCoAttestation);
+        }
+        Ok(Self {
             scheme_id,
             status,
             sunset_timestamp,
             requires_tee_co_attestation,
-        );
-        todo!("implement ProofSchemePolicy::new")
+        })
     }
 
     /// Avalia se a política permite o esquema no instante `now_secs` (segundos Unix).
     pub fn evaluate(&self, now_secs: u64) -> (bool, &'static str) {
-        let _ = now_secs;
-        todo!("implement ProofSchemePolicy::evaluate")
+        if matches!(
+            self.status,
+            ProofSchemeStatus::Deprecated | ProofSchemeStatus::Revoked
+        ) {
+            return (false, REJECTED_DEPRECATED_PROOF_SCHEME);
+        }
+        if self.sunset_timestamp != 0 && now_secs >= self.sunset_timestamp {
+            return (false, REJECTED_DEPRECATED_PROOF_SCHEME);
+        }
+        (true, APPROVED)
     }
 }
 
 /// Calcula o digest BLAKE3 (32 bytes) de uma prova bruta.
 pub fn proof_digest_blake3(proof_bytes: &[u8]) -> [u8; 32] {
-    let _ = proof_bytes;
-    todo!("implement proof_digest_blake3")
+    *blake3::hash(proof_bytes).as_bytes()
 }
 
 /// Deriva `report_data` de 64 bytes usando um prefixo de domínio explícito:
@@ -203,8 +212,13 @@ pub fn derive_co_attestation_report_data_with_domain(
     action_digest: &[u8; 32],
     proof_digest: &[u8; 32],
 ) -> [u8; REPORT_DATA_LEN] {
-    let _ = (domain, scheme_id, action_digest, proof_digest);
-    todo!("implement derive_co_attestation_report_data_with_domain")
+    let scheme_bytes = scheme_id.as_str().as_bytes();
+    let mut payload =
+        Vec::with_capacity(scheme_bytes.len() + action_digest.len() + proof_digest.len());
+    payload.extend_from_slice(scheme_bytes);
+    payload.extend_from_slice(action_digest);
+    payload.extend_from_slice(proof_digest);
+    derive_report_data_with_domain(domain, &payload)
 }
 
 /// Deriva `report_data` de 64 bytes para o domínio padrão `ARKHE-TEE-COATTEST-V1`.
