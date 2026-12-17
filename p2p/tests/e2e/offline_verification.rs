@@ -10,6 +10,8 @@ use arkhe_mobile_wer::{
     build_keymint_attestation_chain, MobileAction, MobileWER, TitanM2AttestationBinding,
     MOBILE_WER_VERSION,
 };
+use arkhe_openclaw::reputation::{AgentReputationTracker, ReputationStateSnapshot};
+use arkhe_p2p_guard::{ed25519_pubkey_from_keypair, StakeAdmissionConfig};
 use arkhe_spice::{
     derive_tdx_report_data, AllowedTdxMeasurement, Digest48, EmbeddedDcapCollateral, TcbPolicy,
     TdxMeasurementAllowlist, TeeQuote, ZkmlBackend, ZkmlError, ZkmlProof, ZkmlVerifier,
@@ -20,9 +22,13 @@ use dcap_qvl::quote::{
     AuthData, AuthDataV4, CertificationData, Data, Header, QEReportCertificationData, Quote,
     Report, TDReport10,
 };
+use omninode_service::admission::{ReputationStakeAdmissionPolicy, ReputationStakeSnapshot};
 use omninode_service::server::{send_request, OmniNodeRequest, OmniNodeResponse, OmniNodeServer};
 use omninode_service::storage::ChunkStorage;
+use omninode_service::Libp2pKeypair;
 use scale::Encode;
+use std::collections::HashSet;
+use std::sync::Arc;
 use tokio::sync::oneshot;
 
 const E2E_NOW: u64 = 1_770_000_050;
@@ -197,26 +203,60 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
     let dev_hash = dev.compute_device_attestation_hash();
     let afir_signer = AfirSigner::new(MlDsa65KeyPair::generate());
 
-    // 1. Start real OmniNodeServer over TCP backed by SemanticInferenceRouter + ReplayPolicy
+    // 1. Start real OmniNodeServer over authenticated libp2p (Noise + Yamux + CBOR)
+    // backed by SemanticInferenceRouter + ReplayPolicy + ReputationStakeAdmissionPolicy
+    let server_identity = Libp2pKeypair::generate_ed25519();
+    let client_identity = Libp2pKeypair::generate_ed25519();
+    let client_pubkey = ed25519_pubkey_from_keypair(&client_identity).expect("ed25519 client key");
+
+    let mut rep_tracker = AgentReputationTracker::with_policy(100_000, 1);
+    rep_tracker
+        .enroll_validator(client_pubkey, 250_000, 1)
+        .expect("inscrever cliente caucionado")
+        .record_successes(10);
+    let rep_snapshot =
+        ReputationStateSnapshot::from_tracker(&rep_tracker, &HashSet::new()).expect("snapshot");
+    let rep_root = rep_snapshot.reputation_state_root();
+    let admission_policy = Arc::new(
+        ReputationStakeAdmissionPolicy::with_snapshot(
+            StakeAdmissionConfig {
+                min_bonded_stake: 100_000,
+                min_reputation_bps: 5_000,
+                max_snapshot_age_secs: 300,
+                current_epoch: 5,
+            },
+            ReputationStakeSnapshot::new(rep_snapshot, None, E2E_NOW, Some(rep_root)),
+        )
+        .with_clock(|| E2E_NOW),
+    );
+
     let router = SemanticInferenceRouter::new()
         .with_trusted_afir_keys(vec![afir_signer.public_key().clone()])
         .with_replay_policy_and_clock(ReplayPolicy::new(32, 32, 60, 10), || E2E_NOW);
-    let server = OmniNodeServer::with_router(ChunkStorage::new(), 0, router);
-    let listener = server.bind_loopback().await.expect("bind loopback");
-    let addr = listener.local_addr().expect("local addr");
+    let server = OmniNodeServer::with_router(
+        ChunkStorage::new(),
+        "/ip4/127.0.0.1/tcp/0".parse().expect("loopback multiaddr"),
+        server_identity,
+        router,
+        admission_policy,
+    );
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (bound_tx, bound_rx) = oneshot::channel();
     let server_handle = tokio::spawn({
         let server = server.clone();
-        async move { server.serve_until(listener, shutdown_rx).await }
+        async move { server.serve_until_with_addr(shutdown_rx, bound_tx).await }
     });
+    let (server_peer_id, addr) = bound_rx.await.expect("omninode libp2p bound");
 
     let input_d = arkhe_core::hash_blake3(b"prompt_clinico_autenticado");
     let output_d = arkhe_core::hash_blake3(b"resposta_verificada_omninode");
 
-    // 2. Preview candidate inference_root over TCP
+    // 2. Preview candidate inference_root over authenticated libp2p
     let candidate_root = match send_request(
-        addr,
+        &client_identity,
+        server_peer_id,
+        addr.clone(),
         &OmniNodeRequest::PreviewNextRoot {
             input_digest: input_d,
             output_digest: output_d,
@@ -250,7 +290,9 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
         .expect("issue receipt");
 
     let envelope = match send_request(
-        addr,
+        &client_identity,
+        server_peer_id,
+        addr.clone(),
         &OmniNodeRequest::RouteInference {
             session_id: "sess-e2e-01".to_string(),
             input_digest: input_d,
@@ -273,7 +315,9 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
 
     // 4. Replay attack with identical receipt/nonce MUST be rejected without mutating InferenceChain
     let replay_resp = send_request(
-        addr,
+        &client_identity,
+        server_peer_id,
+        addr.clone(),
         &OmniNodeRequest::RouteInference {
             session_id: "sess-e2e-01".to_string(),
             input_digest: input_d,
@@ -287,7 +331,9 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
 
     // 5. Expired timestamp receipt MUST be rejected without mutating InferenceChain
     let next_root = match send_request(
-        addr,
+        &client_identity,
+        server_peer_id,
+        addr.clone(),
         &OmniNodeRequest::PreviewNextRoot {
             input_digest: input_d,
             output_digest: output_d,
@@ -318,7 +364,9 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
         )
         .expect("issue expired receipt");
     let expired_resp = send_request(
-        addr,
+        &client_identity,
+        server_peer_id,
+        addr.clone(),
         &OmniNodeRequest::RouteInference {
             session_id: "sess-e2e-01".to_string(),
             input_digest: input_d,
@@ -344,7 +392,9 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
         ),
     };
     let forged_tee_resp = send_request(
-        addr,
+        &client_identity,
+        server_peer_id,
+        addr.clone(),
         &OmniNodeRequest::RouteInference {
             session_id: "sess-e2e-tee".to_string(),
             input_digest: input_d,
@@ -356,7 +406,23 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
     .expect("forged tee");
     assert!(matches!(forged_tee_resp, OmniNodeResponse::Error { .. }));
 
-    // Verify InferenceChain stayed at length 1
+    // Verify ChainStatus over authenticated libp2p and InferenceChain stayed at length 1
+    let chain_status = send_request(
+        &client_identity,
+        server_peer_id,
+        addr,
+        &OmniNodeRequest::ChainStatus,
+    )
+    .await
+    .expect("chain status");
+    assert!(matches!(
+        chain_status,
+        OmniNodeResponse::ChainStatus {
+            inference_root,
+            chain_len: 1
+        } if inference_root == candidate_root
+    ));
+
     let (snap_root, snap_len) = server.router_snapshot().await;
     assert_eq!(snap_len, 1);
     assert_eq!(snap_root, candidate_root);
@@ -512,4 +578,151 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
     );
     assert!(pluggable_zkml.overall_valid);
     assert!(pluggable_zkml.zkml_proof_valid);
+}
+
+#[tokio::test]
+async fn test_e2e_omninode_rejects_peer_below_stake_and_reputation_threshold() {
+    let afir_signer = AfirSigner::new(MlDsa65KeyPair::generate());
+    let server_identity = Libp2pKeypair::generate_ed25519();
+
+    let admitted_kp = Libp2pKeypair::generate_ed25519();
+    let unstaked_kp = Libp2pKeypair::generate_ed25519();
+    let slashed_kp = Libp2pKeypair::generate_ed25519();
+
+    let admitted_pk = ed25519_pubkey_from_keypair(&admitted_kp).expect("admitted pk");
+    let slashed_pk = ed25519_pubkey_from_keypair(&slashed_kp).expect("slashed pk");
+
+    let mut tracker = AgentReputationTracker::with_policy(100_000, 1);
+    tracker
+        .enroll_validator(admitted_pk, 250_000, 1)
+        .expect("inscrever par admitido")
+        .record_successes(10);
+    let slashed_entry = tracker
+        .enroll_validator(slashed_pk, 250_000, 1)
+        .expect("inscrever par cortado");
+    slashed_entry.record_successes(10);
+    slashed_entry.slash_equivocation(); // corta reputation_bps e stake abaixo do limiar
+    slashed_entry.slash_equivocation();
+
+    let rep_snapshot =
+        ReputationStateSnapshot::from_tracker(&tracker, &HashSet::new()).expect("snapshot");
+    let rep_root = rep_snapshot.reputation_state_root();
+
+    let admission_policy = Arc::new(
+        ReputationStakeAdmissionPolicy::with_snapshot(
+            StakeAdmissionConfig {
+                min_bonded_stake: 100_000,
+                min_reputation_bps: 5_000,
+                max_snapshot_age_secs: 300,
+                current_epoch: 5,
+            },
+            ReputationStakeSnapshot::new(rep_snapshot, None, E2E_NOW, Some(rep_root)),
+        )
+        .with_clock(|| E2E_NOW),
+    );
+
+    let router = SemanticInferenceRouter::new()
+        .with_trusted_afir_keys(vec![afir_signer.public_key().clone()])
+        .with_replay_policy_and_clock(ReplayPolicy::new(32, 32, 60, 10), || E2E_NOW);
+
+    let server = OmniNodeServer::with_router(
+        ChunkStorage::new(),
+        "/ip4/127.0.0.1/tcp/0".parse().expect("loopback multiaddr"),
+        server_identity,
+        router,
+        admission_policy,
+    );
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (bound_tx, bound_rx) = oneshot::channel();
+    let server_handle = tokio::spawn({
+        let server = server.clone();
+        async move { server.serve_until_with_addr(shutdown_rx, bound_tx).await }
+    });
+    let (server_peer_id, addr) = bound_rx.await.expect("omninode libp2p bound");
+
+    let input_d = arkhe_core::hash_blake3(b"prompt_rejeitado_sem_stake");
+    let output_d = arkhe_core::hash_blake3(b"resposta_rejeitada_sem_stake");
+
+    // Consulta a raiz candidata com par admitido apenas para construir um recibo AFiR válido
+    let candidate_root = match send_request(
+        &admitted_kp,
+        server_peer_id,
+        addr.clone(),
+        &OmniNodeRequest::PreviewNextRoot {
+            input_digest: input_d,
+            output_digest: output_d,
+        },
+    )
+    .await
+    .expect("preview com par admitido")
+    {
+        OmniNodeResponse::NextRoot {
+            inference_root,
+            chain_len,
+        } => {
+            assert_eq!(chain_len, 0);
+            inference_root
+        }
+        other => panic!("esperava NextRoot, obtido {other:?}"),
+    };
+
+    let valid_receipt = afir_signer
+        .issue_receipt(
+            "sess-reject-01",
+            1,
+            E2E_NOW,
+            [0x42; 16],
+            "bafk2-blake3-llama3-8b",
+            input_d,
+            output_d,
+            candidate_root,
+        )
+        .expect("recibo válido");
+
+    // 1. Par sem stake mínimo é desconectado sem mutar a InferenceChain
+    let unstaked_res = send_request(
+        &unstaked_kp,
+        server_peer_id,
+        addr.clone(),
+        &OmniNodeRequest::RouteInference {
+            session_id: "sess-reject-01".to_string(),
+            input_digest: input_d,
+            output_digest: output_d,
+            proof: AttestationProof::Afir(valid_receipt.clone()),
+        },
+    )
+    .await;
+    assert!(
+        unstaked_res.is_err(),
+        "par sem stake mínimo deve ser desconectado pela política de admissão"
+    );
+
+    // 2. Par com reputation_bps cortado abaixo do limiar é desconectado sem mutar a InferenceChain
+    let slashed_res = send_request(
+        &slashed_kp,
+        server_peer_id,
+        addr.clone(),
+        &OmniNodeRequest::RouteInference {
+            session_id: "sess-reject-01".to_string(),
+            input_digest: input_d,
+            output_digest: output_d,
+            proof: AttestationProof::Afir(valid_receipt),
+        },
+    )
+    .await;
+    assert!(
+        slashed_res.is_err(),
+        "par com reputation_bps cortado deve ser desconectado pela política de admissão"
+    );
+
+    // 3. A InferenceChain permanece intacta (comprimento 0)
+    let (_root, chain_len) = server.router_snapshot().await;
+    assert_eq!(
+        chain_len, 0,
+        "pares rejeitados não devem mutar a InferenceChain"
+    );
+
+    let _ = shutdown_tx.send(());
+    server_handle.await.expect("join").expect("clean shutdown");
 }

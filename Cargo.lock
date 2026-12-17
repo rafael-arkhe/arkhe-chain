@@ -2993,6 +2993,7 @@ dependencies = [
  "arkhe-omninode-client",
  "arkhe-openclaw",
  "arkhe-p2p-core",
+ "arkhe-p2p-guard",
  "arkhe-petals-adapter",
  "arkhe-spice",
  "arkhe-test-utils",
