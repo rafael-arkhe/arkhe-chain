@@ -498,13 +498,13 @@ contract Stage3IntegrationTest {
         assert(!stubVeto.active && stubVeto.vetoHash == bytes32(0));
     }
 
-    /// 4. Roteador rejeita esquemas não suportados (ED25519 e desconhecidos) sem invocar chat().
+    /// 4. Roteador rejeita esquemas não suportados (ex.: FN-DSA adiado) sem invocar chat().
     function test_router_rejects_unsupported_schemes() public {
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
 
-        ActionGate.GateResult memory res = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, hex"deadbeef", hex"1234", ReasonCodes.SCHEME_ED25519
-        );
+        bytes32 unsupportedScheme = keccak256("SCHEME_FN_DSA_DEFERRED");
+        ActionGate.GateResult memory res =
+            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, hex"deadbeef", hex"1234", unsupportedScheme);
 
         assert(!res.approved);
         assert(res.reasonCode == ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
@@ -699,7 +699,6 @@ contract Stage3IntegrationTest {
         assert(okValid);
         assert(okReason == ReasonCodes.APPROVED);
 
-        gate.setVerifier(ReasonCodes.SCHEME_ED25519, address(router));
         vm.recordLogs();
         ActionGate.GateResult memory res =
             gate.executeAction(PROPOSAL_HASH, MODEL_ID, 42, PROMPT, sig, ed25519Pubkey, ReasonCodes.SCHEME_ED25519);

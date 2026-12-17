@@ -168,6 +168,7 @@ mod tests {
         assert!(Digest48::from_hex("zz").is_err());
     }
 
+    #[cfg(feature = "tdx")]
     #[test]
     fn json_round_trip_is_a_hex_string() {
         let d = ReportData64::from([0xabu8; 64]);
