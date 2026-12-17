@@ -936,6 +936,7 @@ pub struct AsyncCapabilityBroker<
     journal: J,
     executor: X,
     agi_metrics: Option<crate::agi_gate::AgiAuthorizationMetrics>,
+    constitutional_attestation: Option<crate::SignedConstitutionalAttestation>,
 }
 
 impl<R: PolicyResolver, J: AsyncDispatchJournal, X: AsyncCapabilityExecutor>
@@ -947,11 +948,20 @@ impl<R: PolicyResolver, J: AsyncDispatchJournal, X: AsyncCapabilityExecutor>
             journal,
             executor,
             agi_metrics: None,
+            constitutional_attestation: None,
         }
     }
 
     pub fn with_agi_metrics(mut self, metrics: crate::agi_gate::AgiAuthorizationMetrics) -> Self {
         self.agi_metrics = Some(metrics);
+        self
+    }
+
+    pub fn with_constitutional_attestation(
+        mut self,
+        attestation: crate::SignedConstitutionalAttestation,
+    ) -> Self {
+        self.constitutional_attestation = Some(attestation);
         self
     }
 
@@ -962,6 +972,23 @@ impl<R: PolicyResolver, J: AsyncDispatchJournal, X: AsyncCapabilityExecutor>
         policy: &PolicyBinding,
         evidence: &E,
     ) -> AuthorizationDecision {
+        if let Some(attestation) = &self.constitutional_attestation {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            return self
+                .gate
+                .authorize_admitted_with_attestation(
+                    intent,
+                    worker,
+                    policy,
+                    evidence,
+                    attestation,
+                    now,
+                )
+                .await;
+        }
         match &self.agi_metrics {
             Some(metrics) => {
                 self.gate

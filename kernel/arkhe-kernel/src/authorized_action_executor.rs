@@ -21,6 +21,18 @@ pub use crate::broker_sqlite::{
     AuthenticatedOperator, GlobalKillSwitchState, InitialKillSwitchMode,
 };
 use crate::kill_switch_model::{evaluate_kill_switch, ObservedKillSwitch};
+pub use crate::kill_switch_shm::{
+    disengage_kill_switch_external, engage_kill_switch_external, kill_switch_shm_path_for_db,
+    KillSwitchShm, KillSwitchShmSnapshot, KILL_SWITCH_SHM_BYTES,
+};
+#[cfg(unix)]
+pub use crate::mcu_unix_transport::UnixSocketMcuServer;
+pub use crate::mcu_unix_transport::{
+    UnixSocketMcuTransport, MCU_GOVERNANCE_SIGNING_KEY_FILE_ENV,
+    MCU_GOVERNANCE_SIGNING_KEY_HEX_ENV, MCU_SERVER_GOVERNANCE_VERIFYING_KEY_FILE_ENV,
+    MCU_SERVER_GOVERNANCE_VERIFYING_KEY_HEX_ENV, MCU_SERVER_SIGNING_KEY_FILE_ENV,
+    MCU_SERVER_SIGNING_KEY_HEX_ENV, MCU_VERIFYING_KEY_FILE_ENV, MCU_VERIFYING_KEY_HEX_ENV,
+};
 use arkhe_core::Digest32;
 #[cfg(feature = "ethercat-dispatch")]
 use arkhe_ethercat_bus::{JointCommand, JointId, NonBlockingBusMailbox, OperationMode, DOF_COUNT};
@@ -41,8 +53,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 /// Separação de domínio BLAKE3 para o vínculo canônico `(proposal_hash, state_hash, nonce, context_id)`.
@@ -58,9 +70,9 @@ const AAE_TOKEN_SIGNING_PAYLOAD_LEN: usize = AAE_TOKEN_SIGNATURE_DOMAIN.len() + 
 const NONCE_SHARDS: usize = 64;
 
 /// Estado atômico espelhado do kill switch global.
-const KS_DISENGAGED: u8 = 0;
-const KS_ENGAGED: u8 = 1;
-const KS_UNAVAILABLE: u8 = 2;
+pub(crate) const KS_DISENGAGED: u8 = 0;
+pub(crate) const KS_ENGAGED: u8 = 1;
+pub(crate) const KS_UNAVAILABLE: u8 = 2;
 
 /// Códigos normativos de bloqueio retornados pelo `AuthorizedActionExecutor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -540,12 +552,14 @@ impl McuTransport for LoopbackMcuTransport {
 
 /// Cliente de produção da `SafetyPlane` sobre o protocolo binário de `arkhe-safety-mcu`
 /// (`CanFdIntentFrame`, `ProceedToken` e `EtherCatMailboxReceipt`) atendendo `CG-7`.
-pub struct McuSafetyPlaneClient<T: McuTransport> {
+pub struct McuSafetyPlaneClient<T: McuTransport = UnixSocketMcuTransport> {
     transport: Arc<T>,
     governance_signing_key: SigningKey,
     mcu_verifying_key: VerifyingKey,
     policy_digest: [u8; 32],
     sequence: AtomicU64,
+    cached_uptime_ms: AtomicU64,
+    last_sync_now_ns: AtomicI64,
     dispatch_lock: Mutex<()>,
     token_ttl_ms: u64,
 }
@@ -596,6 +610,8 @@ impl<T: McuTransport> McuSafetyPlaneClient<T> {
             mcu_verifying_key,
             policy_digest,
             sequence: AtomicU64::new(0),
+            cached_uptime_ms: AtomicU64::new(0),
+            last_sync_now_ns: AtomicI64::new(i64::MIN),
             dispatch_lock: Mutex::new(()),
             token_ttl_ms: token_ttl_ms.max(100),
         }
@@ -838,10 +854,20 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
                 )
             })?;
             let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
-            let uptime_ms = self
-                .transport
-                .uptime_ms()
-                .map_err(Self::map_transport_err)?;
+            let last_sync = self.last_sync_now_ns.load(Ordering::Acquire);
+            let half_ttl_ns = ((self.token_ttl_ms / 2).max(1) as i64).saturating_mul(1_000_000);
+            let uptime_ms =
+                if last_sync == i64::MIN || now_ns.saturating_sub(last_sync).abs() >= half_ttl_ns {
+                    let fresh = self
+                        .transport
+                        .uptime_ms()
+                        .map_err(Self::map_transport_err)?;
+                    self.cached_uptime_ms.store(fresh, Ordering::Release);
+                    self.last_sync_now_ns.store(now_ns, Ordering::Release);
+                    fresh
+                } else {
+                    self.cached_uptime_ms.load(Ordering::Acquire)
+                };
             let token = self.get_or_sign_proceed_token(intent_digest, seq, uptime_ms);
             let frame = CanFdIntentFrame {
                 kind: CanFdCommandKind::Actuate33Dof,
@@ -849,9 +875,14 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
                 intent_digest,
                 proceed_token: Some(token),
             };
-            self.transport
+            let result = self
+                .transport
                 .execute_actuation_cycle(&frame, &requested, now_ns)
-                .map_err(Self::map_transport_err)?
+                .map_err(Self::map_transport_err)?;
+            self.cached_uptime_ms
+                .store(result.0.mcu_uptime_ms, Ordering::Release);
+            self.last_sync_now_ns.store(now_ns, Ordering::Release);
+            result
         };
 
         verify_mcu_receipt(&outcome.receipt, &self.mcu_verifying_key, &intent_digest)?;
@@ -1098,10 +1129,25 @@ struct MmapJournalInner {
     entries: HashMap<[u8; 32], DurableNonceEntry>,
 }
 
-/// Journal binário append-only pré-alocado com CRC32C e `fdatasync` síncrono pré-despacho (`AAE-2`, `AAE-3`).
+type GroupCommitWaiter = Arc<(Mutex<Option<Result<(), String>>>, Condvar)>;
+
+struct PendingJournalWrite {
+    entry: DurableNonceEntry,
+    sync_data: bool,
+    waiter: GroupCommitWaiter,
+}
+
+struct GroupCommitQueue {
+    flushing: bool,
+    pending: Vec<PendingJournalWrite>,
+}
+
+/// Journal binário append-only pré-alocado com CRC32C e group commit em lote
+/// preservando `fdatasync` síncrono pré-despacho (`AAE-2`, `AAE-3`).
 pub struct MmapNonceJournal {
     path: PathBuf,
     inner: Mutex<MmapJournalInner>,
+    queue: Mutex<GroupCommitQueue>,
     healthy: AtomicBool,
 }
 
@@ -1183,6 +1229,10 @@ impl MmapNonceJournal {
                 next_sequence,
                 entries,
             }),
+            queue: Mutex::new(GroupCommitQueue {
+                flushing: false,
+                pending: Vec::with_capacity(32),
+            }),
             healthy: AtomicBool::new(true),
         })
     }
@@ -1191,17 +1241,19 @@ impl MmapNonceJournal {
         &self.path
     }
 
-    fn append_entry(&self, entry: &DurableNonceEntry, sync_data: bool) -> Result<(), String> {
-        if !self.healthy.load(Ordering::Acquire) {
-            return Err("journal mmap indisponível".into());
-        }
+    fn flush_batch(&self, batch: &[PendingJournalWrite]) -> Result<(), String> {
         let mut guard = self.inner.lock().map_err(|_| {
             self.healthy.store(false, Ordering::Release);
             "lock do journal mmap envenenado".to_owned()
         })?;
 
-        if guard.next_sequence >= guard.capacity_entries {
-            let new_cap = guard.capacity_entries.saturating_add(16_384);
+        let batch_len = batch.len() as u64;
+        let required_end = guard.next_sequence.saturating_add(batch_len);
+        if required_end > guard.capacity_entries {
+            let growth = required_end
+                .saturating_sub(guard.capacity_entries)
+                .max(16_384);
+            let new_cap = guard.capacity_entries.saturating_add(growth);
             let new_len = (JOURNAL_HEADER_BYTES as u64) + new_cap * (JOURNAL_ENTRY_BYTES as u64);
             guard.file.set_len(new_len).map_err(|e| {
                 self.healthy.store(false, Ordering::Release);
@@ -1215,22 +1267,103 @@ impl MmapNonceJournal {
             guard.capacity_entries = new_cap;
         }
 
-        let seq = guard.next_sequence;
-        let offset = (JOURNAL_HEADER_BYTES as u64) + seq * (JOURNAL_ENTRY_BYTES as u64);
-        let encoded = encode_journal_entry(seq, entry);
-        write_exact_at(&guard.file, &encoded, offset).map_err(|e| {
+        let start_seq = guard.next_sequence;
+        let start_offset = (JOURNAL_HEADER_BYTES as u64) + start_seq * (JOURNAL_ENTRY_BYTES as u64);
+        let mut batch_buf = Vec::with_capacity(batch.len() * JOURNAL_ENTRY_BYTES);
+        let mut needs_sync = false;
+        for (idx, item) in batch.iter().enumerate() {
+            let seq = start_seq + idx as u64;
+            let encoded = encode_journal_entry(seq, &item.entry);
+            batch_buf.extend_from_slice(&encoded);
+            if item.sync_data {
+                needs_sync = true;
+            }
+        }
+
+        write_exact_at(&guard.file, &batch_buf, start_offset).map_err(|e| {
             self.healthy.store(false, Ordering::Release);
-            format!("falha ao gravar entrada {seq} no journal mmap: {e}")
+            format!(
+                "falha ao gravar lote (seq {start_seq}..{}) no journal mmap: {e}",
+                start_seq + batch_len
+            )
         })?;
-        if sync_data {
+        if needs_sync {
             guard.file.sync_data().map_err(|e| {
                 self.healthy.store(false, Ordering::Release);
-                format!("falha no fdatasync da entrada {seq} do journal mmap: {e}")
+                format!(
+                    "falha no fdatasync do lote (seq {start_seq}..{}) do journal mmap: {e}",
+                    start_seq + batch_len
+                )
             })?;
         }
-        guard.next_sequence = seq + 1;
-        guard.entries.insert(entry.nonce.0, *entry);
+        guard.next_sequence = start_seq + batch_len;
+        for item in batch {
+            guard.entries.insert(item.entry.nonce.0, item.entry);
+        }
         Ok(())
+    }
+
+    fn append_entry(&self, entry: &DurableNonceEntry, sync_data: bool) -> Result<(), String> {
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err("journal mmap indisponível".into());
+        }
+        let waiter = Arc::new((Mutex::new(None), Condvar::new()));
+        let is_leader = {
+            let mut q = self.queue.lock().map_err(|_| {
+                self.healthy.store(false, Ordering::Release);
+                "fila de group commit do journal mmap envenenada".to_owned()
+            })?;
+            q.pending.push(PendingJournalWrite {
+                entry: *entry,
+                sync_data,
+                waiter: Arc::clone(&waiter),
+            });
+            if !q.flushing {
+                q.flushing = true;
+                true
+            } else {
+                false
+            }
+        };
+
+        if is_leader {
+            loop {
+                let batch = {
+                    let mut q = self.queue.lock().map_err(|_| {
+                        self.healthy.store(false, Ordering::Release);
+                        "fila de group commit do journal mmap envenenada".to_owned()
+                    })?;
+                    if q.pending.is_empty() {
+                        q.flushing = false;
+                        break;
+                    }
+                    std::mem::take(&mut q.pending)
+                };
+
+                let res = self.flush_batch(&batch);
+                for item in batch {
+                    let (lock, cvar) = &*item.waiter;
+                    if let Ok(mut slot) = lock.lock() {
+                        *slot = Some(res.clone());
+                        cvar.notify_one();
+                    }
+                }
+            }
+        }
+
+        let (lock, cvar) = &*waiter;
+        let mut slot = lock.lock().map_err(|_| {
+            self.healthy.store(false, Ordering::Release);
+            "condvar de group commit do journal mmap envenenada".to_owned()
+        })?;
+        while slot.is_none() {
+            slot = cvar.wait(slot).map_err(|_| {
+                self.healthy.store(false, Ordering::Release);
+                "falha aguardando group commit do journal mmap".to_owned()
+            })?;
+        }
+        slot.take()
+            .unwrap_or_else(|| Err("resultado ausente no group commit".into()))
     }
 }
 
@@ -1941,7 +2074,7 @@ impl HybridNonceWalConfig {
 fn open_and_initialize_sqlite(
     path: &Path,
     initial_mode: InitialKillSwitchMode,
-) -> Result<(Connection, Vec<Digest32>, u8), String> {
+) -> Result<(Connection, Vec<Digest32>, u8, u64, i64), String> {
     if path == Path::new(":memory:") || path.as_os_str().is_empty() {
         return Err("nonce_db_path requer arquivo durável em disco".into());
     }
@@ -2057,7 +2190,18 @@ fn open_and_initialize_sqlite(
     tx.commit()
         .map_err(|e| format!("falha ao confirmar inicialização do kill switch: {e}"))?;
 
-    let ks_state = read_kill_switch_code(&conn);
+    let (ks_state, ks_epoch, ks_updated_at_ns) = match read_kill_switch_state(&conn) {
+        Ok(state) => (
+            if state.engaged {
+                KS_ENGAGED
+            } else {
+                KS_DISENGAGED
+            },
+            state.epoch,
+            state.updated_at_ns,
+        ),
+        Err(_) => (KS_UNAVAILABLE, 0, 0),
+    };
 
     // Hidrata tabela de nonces em memória a partir do banco persistido.
     let mut nonces = Vec::new();
@@ -2077,7 +2221,7 @@ fn open_and_initialize_sqlite(
         }
     }
 
-    Ok((conn, nonces, ks_state))
+    Ok((conn, nonces, ks_state, ks_epoch, ks_updated_at_ns))
 }
 
 fn read_kill_switch_code(conn: &Connection) -> u8 {
@@ -2264,7 +2408,7 @@ fn query_uncertain_from_sqlite(conn: &Connection) -> Result<Vec<UncertainActionR
 pub struct AuthorizedActionExecutor<
     A: AuthorizationStore,
     D: ActuatorDispatcher,
-    S: SafetyPlaneClient,
+    S: SafetyPlaneClient = McuSafetyPlaneClient,
     J: DurableNonceJournal = MmapNonceJournal,
 > {
     safety_plane: S,
@@ -2275,6 +2419,7 @@ pub struct AuthorizedActionExecutor<
     sqlite_conn: Mutex<Option<Connection>>,
     nonce_db_healthy: Arc<AtomicBool>,
     kill_switch_state: Arc<AtomicU8>,
+    kill_switch_shm: KillSwitchShm,
     nonce_db_path: PathBuf,
     journal_path: PathBuf,
 }
@@ -2343,8 +2488,12 @@ impl<
             .health_check()
             .map_err(|(_, e)| format!("BLOCKED_DEPENDENCY_UNAVAILABLE: {e}"))?;
 
-        let (mut conn, hydrated_sqlite_nonces, ks_code) =
+        let (mut conn, hydrated_sqlite_nonces, ks_code, ks_epoch, ks_updated_at_ns) =
             open_and_initialize_sqlite(&config.nonce_db_path, config.initial_kill_switch_mode)?;
+
+        let shm_path = kill_switch_shm_path_for_db(&config.nonce_db_path);
+        let kill_switch_shm =
+            KillSwitchShm::open_or_init(&shm_path, ks_code, ks_epoch, ks_updated_at_ns)?;
 
         // Reproduz todas as entradas verificadas por CRC32C do journal mmap e projeta no SQLite.
         let replayed_entries = journal.replay_entries()?;
@@ -2379,6 +2528,7 @@ impl<
             sqlite_conn: Mutex::new(Some(conn)),
             nonce_db_healthy,
             kill_switch_state,
+            kill_switch_shm,
             nonce_db_path: config.nonce_db_path,
             journal_path,
         })
@@ -2474,18 +2624,26 @@ impl<
         let res = toggle_kill_switch_in_conn(conn, engage, operator.as_str(), reason, now_ns);
         match &res {
             Ok(state) => {
-                self.kill_switch_state.store(
-                    if state.engaged {
-                        KS_ENGAGED
-                    } else {
-                        KS_DISENGAGED
-                    },
-                    Ordering::Release,
-                );
+                let code = if state.engaged {
+                    KS_ENGAGED
+                } else {
+                    KS_DISENGAGED
+                };
+                self.kill_switch_state.store(code, Ordering::Release);
+                if let Err(shm_err) =
+                    self.kill_switch_shm
+                        .write_state(code, state.epoch, state.updated_at_ns)
+                {
+                    self.kill_switch_state
+                        .store(KS_UNAVAILABLE, Ordering::Release);
+                    self.nonce_db_healthy.store(false, Ordering::Release);
+                    return Err(shm_err);
+                }
             }
             Err(err) if err.contains("kill_switch_state_") => {
                 self.kill_switch_state
                     .store(KS_UNAVAILABLE, Ordering::Release);
+                let _ = self.kill_switch_shm.write_state(KS_UNAVAILABLE, 0, now_ns);
                 self.nonce_db_healthy.store(false, Ordering::Release);
             }
             Err(_) => {}
@@ -2505,14 +2663,15 @@ impl<
         };
         let res = read_kill_switch_state(conn);
         if let Ok(state) = &res {
-            self.kill_switch_state.store(
-                if state.engaged {
-                    KS_ENGAGED
-                } else {
-                    KS_DISENGAGED
-                },
-                Ordering::Release,
-            );
+            let code = if state.engaged {
+                KS_ENGAGED
+            } else {
+                KS_DISENGAGED
+            };
+            self.kill_switch_state.store(code, Ordering::Release);
+            let _ = self
+                .kill_switch_shm
+                .write_state(code, state.epoch, state.updated_at_ns);
         } else {
             self.kill_switch_state
                 .store(KS_UNAVAILABLE, Ordering::Release);
@@ -2583,20 +2742,21 @@ impl<
         }
         let ks = read_kill_switch_code(conn);
         self.kill_switch_state.store(ks, Ordering::Release);
-        match ks {
-            KS_DISENGAGED => Ok(()),
-            KS_ENGAGED => Err((
+        let shm_ks = self.kill_switch_shm.read_state_code();
+        if ks == KS_UNAVAILABLE || shm_ks == KS_UNAVAILABLE {
+            self.nonce_db_healthy.store(false, Ordering::Release);
+            return Err((
+                BlockedCode::BlockedDependencyUnavailable,
+                "estado do kill switch indisponível ou corrompido".into(),
+            ));
+        }
+        if ks == KS_ENGAGED || shm_ks == KS_ENGAGED {
+            return Err((
                 BlockedCode::BlockedKillSwitch,
                 "kill switch global engajado".into(),
-            )),
-            _ => {
-                self.nonce_db_healthy.store(false, Ordering::Release);
-                Err((
-                    BlockedCode::BlockedDependencyUnavailable,
-                    "estado do kill switch indisponível ou corrompido".into(),
-                ))
-            }
+            ));
         }
+        Ok(())
     }
 
     /// Sincroniza o journal mmap (`fdatasync`), projeta registros no SQLite e executa checkpoint `TRUNCATE`.
@@ -2653,16 +2813,26 @@ impl<
         observed_state_hash: Digest32,
         now_ns: i64,
     ) -> ExecutionDecision {
-        // Gate 0: Fail-closed kill switch e watchdog de dependências críticas (AAE-5).
-        match self.kill_switch_state.load(Ordering::Acquire) {
+        // Gate 0: Fail-closed kill switch cross-process (página compartilhada de 64 bytes)
+        // e watchdog de dependências críticas (AAE-5).
+        if self.kill_switch_state.load(Ordering::Acquire) == KS_UNAVAILABLE {
+            return ExecutionDecision::Blocked {
+                code: BlockedCode::BlockedDependencyUnavailable,
+                reason: "estado do kill switch indisponível ou corrompido".into(),
+            };
+        }
+        match self.kill_switch_shm.read_state_code() {
             KS_DISENGAGED => {}
             KS_ENGAGED => {
+                self.kill_switch_state.store(KS_ENGAGED, Ordering::Release);
                 return ExecutionDecision::Blocked {
                     code: BlockedCode::BlockedKillSwitch,
                     reason: "kill switch global engajado".into(),
                 };
             }
             _ => {
+                self.kill_switch_state
+                    .store(KS_UNAVAILABLE, Ordering::Release);
                 return ExecutionDecision::Blocked {
                     code: BlockedCode::BlockedDependencyUnavailable,
                     reason: "estado do kill switch indisponível ou corrompido".into(),
