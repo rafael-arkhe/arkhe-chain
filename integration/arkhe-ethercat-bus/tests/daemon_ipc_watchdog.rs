@@ -4,39 +4,39 @@
 //! - autorização com qualificação assinada externamente + verificação de permissões `0o600`
 //! - watchdog STO em desconexão abrupta do cliente e em stall de heartbeat
 //! - reconciliação explícita pós-preempção
-//! - bloqueio de injeção de falha em builds de produção (sem feature `dev-sim`)
+//! - bloqueio de injeção de falha em builds de produção (sem feature `sim-test-only`)
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use arkhe_barrier::container::{ContainerIsolationSpec, IpcMediation};
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, QUALIFICATION_VECTORS};
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use arkhe_ethercat_bus::{
     AuthorizationRequest, AuthorizedStepRequest, Cia402State, EtherCatMaster,
     InMemoryRedundantRing, IpcRequest, IpcResponse, JointCommand, OperationMode, SafeStopMode,
     DOF_COUNT, EXPECTED_RING_WKC, MAX_IPC_COMMANDS_PER_TICK, MAX_RECONCILIATION_LOG_CAPACITY,
 };
 use arkhe_ethercat_bus::{DaemonConfig, DaemonError, EtherCatDaemonHandle, TransportMode};
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use arkhe_safety_mcu::ProceedToken;
 use ed25519_dalek::SigningKey;
 use std::alloc::{GlobalAlloc, Layout, System};
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use std::collections::BTreeMap;
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use std::io::{BufRead, BufReader, Write};
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use std::os::unix::fs::PermissionsExt;
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use std::os::unix::net::UnixStream;
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use std::sync::{Arc, Barrier, Mutex, MutexGuard};
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use std::thread;
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use std::time::{Duration, Instant};
 
 struct CountingRtAllocator;
@@ -44,7 +44,7 @@ struct CountingRtAllocator;
 static RT_ALLOC_TRACKING: AtomicBool = AtomicBool::new(false);
 static RT_TRACKED_TID: AtomicU64 = AtomicU64::new(0);
 static RT_ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 static RT_ALLOC_LOCK: Mutex<()> = Mutex::new(());
 
 #[inline]
@@ -93,12 +93,12 @@ unsafe impl GlobalAlloc for CountingRtAllocator {
 #[global_allocator]
 static GLOBAL_ALLOCATOR: CountingRtAllocator = CountingRtAllocator;
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 struct RtAllocGuard {
     _lock: MutexGuard<'static, ()>,
 }
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 impl RtAllocGuard {
     fn for_thread(tid: u64) -> Self {
         assert_ne!(
@@ -117,7 +117,7 @@ impl RtAllocGuard {
     }
 }
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 impl Drop for RtAllocGuard {
     fn drop(&mut self) {
         RT_ALLOC_TRACKING.store(false, Ordering::SeqCst);
@@ -125,7 +125,7 @@ impl Drop for RtAllocGuard {
     }
 }
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 fn build_signed_auth(
     socket_path: &Path,
     signing_key: &SigningKey,
@@ -178,7 +178,7 @@ fn build_signed_auth(
     }
 }
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 fn send_raw_json(stream: &mut UnixStream, raw: &str) -> IpcResponse {
     stream.write_all(raw.as_bytes()).unwrap();
     stream.write_all(b"\n").unwrap();
@@ -190,13 +190,13 @@ fn send_raw_json(stream: &mut UnixStream, raw: &str) -> IpcResponse {
     serde_json::from_str(&line).expect("resposta JSON válida do daemon")
 }
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 fn send_req(stream: &mut UnixStream, req: &IpcRequest) -> IpcResponse {
     let payload = serde_json::to_string(req).unwrap();
     send_raw_json(stream, &payload)
 }
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 #[test]
 fn simulation_daemon_starts_deenergized_and_rejects_unsigned_or_expired_qualification() {
     let dir = tempfile::tempdir().unwrap();
@@ -262,19 +262,19 @@ fn simulation_daemon_starts_deenergized_and_rejects_unsigned_or_expired_qualific
         other => panic!("qualificação com chave errada deve ser rejeitada, obtido {other:?}"),
     }
 
-    // 5. Em build de produção (sem `dev-sim`), injeção de falha de cabo é rejeitada
-    #[cfg(not(feature = "dev-sim"))]
+    // 5. Em build de produção (sem `sim-test-only`), injeção de falha de cabo é rejeitada
+    #[cfg(not(feature = "sim-test-only"))]
     {
         match send_raw_json(&mut client, r#"{"op":"inject_cable_break","segment":18}"#) {
             IpcResponse::Error { code, .. } => assert_eq!(code, "invalid_request"),
-            other => panic!("injeção de falha não deve existir sem dev-sim: {other:?}"),
+            other => panic!("injeção de falha não deve existir sem sim-test-only: {other:?}"),
         }
     }
 
     daemon.shutdown();
 }
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 #[test]
 fn client_disconnect_triggers_watchdog_sto_and_requires_reconciliation() {
     let dir = tempfile::tempdir().unwrap();
@@ -376,7 +376,7 @@ fn client_disconnect_triggers_watchdog_sto_and_requires_reconciliation() {
     daemon.shutdown();
 }
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 #[test]
 fn client_heartbeat_stall_triggers_watchdog_sto() {
     let dir = tempfile::tempdir().unwrap();
@@ -449,7 +449,7 @@ fn client_heartbeat_stall_triggers_watchdog_sto() {
     daemon.shutdown();
 }
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 #[test]
 fn realtime_scheduling_fails_closed_without_privileges() {
     if unsafe { libc::geteuid() } == 0 {
@@ -476,7 +476,7 @@ fn realtime_scheduling_fails_closed_without_privileges() {
     );
 }
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 #[test]
 fn step_action_requires_signed_authorized_request_and_applies_pre_pwm_clamps() {
     let dir = tempfile::tempdir().unwrap();
@@ -624,7 +624,7 @@ fn authorize_does_not_run_inline_pdo_cycles_and_hardware_metadata_reports_connec
     assert_eq!(hw_snap.transport_mode, TransportMode::EtherCrabHardware);
 
     // 2. Verifica que `Authorize` NÃO executa 4 ciclos PDO inline (a rampa CiA 402 ocorre no laço 1 kHz)
-    #[cfg(feature = "dev-sim")]
+    #[cfg(feature = "sim-test-only")]
     {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("no_inline_pdo.sock");
@@ -680,7 +680,7 @@ fn authorize_does_not_run_inline_pdo_cycles_and_hardware_metadata_reports_connec
     }
 }
 
-#[cfg(not(feature = "dev-sim"))]
+#[cfg(not(feature = "sim-test-only"))]
 #[test]
 fn production_build_rejects_simulation_mode_fail_closed() {
     let dir = tempfile::tempdir().unwrap();
@@ -702,7 +702,7 @@ fn production_build_rejects_simulation_mode_fail_closed() {
     let err = match EtherCatDaemonHandle::spawn(cfg) {
         Ok(handle) => {
             handle.shutdown();
-            panic!("modo simulação deve ser rejeitado em build de produção sem dev-sim");
+            panic!("modo simulação deve ser rejeitado em build de produção sem sim-test-only");
         }
         Err(err) => err,
     };
@@ -712,7 +712,7 @@ fn production_build_rejects_simulation_mode_fail_closed() {
     );
 }
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 #[test]
 fn rt_loop_performs_zero_heap_allocations_for_step_heartbeat_and_snapshot() {
     let dir = tempfile::tempdir().unwrap();
@@ -846,7 +846,7 @@ fn rt_loop_performs_zero_heap_allocations_for_step_heartbeat_and_snapshot() {
     daemon.shutdown();
 }
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 #[test]
 fn rt_loop_bounds_ipc_draining_under_64_command_burst() {
     let dir = tempfile::tempdir().unwrap();
@@ -963,7 +963,7 @@ fn rt_loop_bounds_ipc_draining_under_64_command_burst() {
     daemon.shutdown();
 }
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 #[test]
 fn reconciliation_counter_is_o1_after_1000_preemptions_and_resets_on_ack() {
     let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());

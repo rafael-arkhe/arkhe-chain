@@ -1,8 +1,8 @@
 use arkhe_barrier::{
     container::{ContainerIsolationSpec, NetworkMediation},
-    enforce_host_isolation, parse_sealed_digest_hex, verify_sealed_qualification_digest,
-    BarrierQualification, FirecrackerPolicy, HoldReason, HostIsolationPolicy, LandlockPolicy,
-    QUALIFICATION_VECTORS,
+    enforce_host_isolation, parse_sealed_digest_hex, validate_landlock_abi,
+    verify_sealed_qualification_digest, BarrierQualification, FirecrackerPolicy, HoldReason,
+    HostIsolationPolicy, LandlockPolicy, MIN_LANDLOCK_NET_ABI_VERSION, QUALIFICATION_VECTORS,
 };
 use ed25519_dalek::SigningKey;
 use std::{collections::BTreeMap, fs, path::PathBuf};
@@ -286,14 +286,14 @@ fn landlock_policy_enforces_abi_v4_tcp_restriction_and_fails_closed_below_v4() {
     let valid = HostIsolationPolicy::LandlockLsm(net_restricted.clone());
     assert!(valid.validate().is_ok());
 
-    // Landlock ABI below 4 MUST fail closed when restrict_network is true.
-    for abi in 1..=3 {
-        let err =
-            arkhe_barrier::validate_landlock_abi_for_policy(&net_restricted, abi).unwrap_err();
+    // Landlock ABI below 4 MUST fail closed when restrict_network is true (no fail-open fallback).
+    for abi in 1..MIN_LANDLOCK_NET_ABI_VERSION {
+        let err = validate_landlock_abi(&net_restricted, abi).unwrap_err();
         assert!(
             err.contains("FAIL_CLOSED") && err.contains("ABI 4"),
             "ABI {abi} should fail closed for restrict_network, got: {err}"
         );
+        assert!(arkhe_barrier::validate_landlock_abi_for_policy(&net_restricted, abi).is_err());
         #[cfg(target_os = "linux")]
         assert!(
             arkhe_barrier::host_isolation::build_landlock_ruleset_attr(&net_restricted, abi)
@@ -302,11 +302,14 @@ fn landlock_policy_enforces_abi_v4_tcp_restriction_and_fails_closed_below_v4() {
     }
 
     // Landlock ABI >= 4 sets handled_access_net = BIND_TCP | CONNECT_TCP.
-    arkhe_barrier::validate_landlock_abi_for_policy(&net_restricted, 4).unwrap();
+    validate_landlock_abi(&net_restricted, MIN_LANDLOCK_NET_ABI_VERSION).unwrap();
     #[cfg(target_os = "linux")]
     {
-        let (attr, size) =
-            arkhe_barrier::host_isolation::build_landlock_ruleset_attr(&net_restricted, 4).unwrap();
+        let (attr, size) = arkhe_barrier::host_isolation::build_landlock_ruleset_attr(
+            &net_restricted,
+            MIN_LANDLOCK_NET_ABI_VERSION,
+        )
+        .unwrap();
         assert_eq!(
             attr.handled_access_net,
             arkhe_barrier::LANDLOCK_ACCESS_NET_TCP_ALL
@@ -317,46 +320,115 @@ fn landlock_policy_enforces_abi_v4_tcp_restriction_and_fails_closed_below_v4() {
         );
     }
 
-    // When the host kernel does not expose Landlock LSM (or ABI < 4), enforcement MUST fail closed.
-    match arkhe_barrier::host_isolation::probe_landlock_abi() {
-        None => {
-            let err = enforce_host_isolation(&valid).unwrap_err();
-            assert!(err.contains("FAIL_CLOSED"), "unexpected error: {err}");
-        }
-        Some(abi) if abi < 4 => {
-            let err = enforce_host_isolation(&valid).unwrap_err();
-            assert!(
-                err.contains("FAIL_CLOSED") && err.contains("ABI 4"),
-                "unexpected error on ABI {abi}: {err}"
-            );
-        }
-        Some(_) => {
-            // Live kernel Landlock ABI >= 4 test in an isolated forked child process so
-            // TCP restrictions do not affect other tests in this process.
-            #[cfg(target_os = "linux")]
-            {
-                use std::net::{TcpListener, TcpStream};
-                let host_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-                let target_addr = host_listener.local_addr().unwrap();
-
-                // SAFETY: Single-action fork in test verifying kernel Landlock TCP denial.
-                let pid = unsafe { libc::fork() };
-                assert!(pid >= 0, "fork failed");
-                if pid == 0 {
-                    let ok = enforce_host_isolation(&valid).is_ok()
-                        && TcpListener::bind("127.0.0.1:0").is_err()
-                        && TcpStream::connect(target_addr).is_err();
-                    unsafe { libc::_exit(if ok { 0 } else { 1 }) };
-                }
-                let mut status: libc::c_int = 0;
-                unsafe { libc::waitpid(pid, &mut status, 0) };
-                assert!(
-                    libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
-                    "Landlock ABI v4 child process failed to deny TCP bind and connect"
-                );
-            }
-        }
+    // Explicit restrict_network=false remains compatible with ABI 1..=3.
+    let mut ll_fs_only = net_restricted.clone();
+    ll_fs_only.restrict_network = false;
+    for abi in 1..MIN_LANDLOCK_NET_ABI_VERSION {
+        assert!(validate_landlock_abi(&ll_fs_only, abi).is_ok());
     }
+
+    // If the host kernel lacks Landlock or ABI v4, enforcement MUST fail closed.
+    if arkhe_barrier::host_isolation::probe_landlock_abi()
+        .is_none_or(|abi| abi < MIN_LANDLOCK_NET_ABI_VERSION)
+    {
+        let err = enforce_host_isolation(&valid).unwrap_err();
+        assert!(err.contains("FAIL_CLOSED"), "unexpected error: {err}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn landlock_v4_child_process_denies_tcp_bind_and_connect_with_eacces() {
+    use std::net::{TcpListener, TcpStream};
+    use std::process::Command;
+
+    const CHILD_ENV: &str = "ARKHE_TEST_LANDLOCK_NET_CHILD";
+    const PORT_ENV: &str = "ARKHE_TEST_LANDLOCK_TARGET_PORT";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let target_port: u16 = std::env::var(PORT_ENV)
+            .expect("target port env")
+            .parse()
+            .expect("valid u16 port");
+        let policy = HostIsolationPolicy::LandlockLsm(LandlockPolicy {
+            min_abi_version: MIN_LANDLOCK_NET_ABI_VERSION,
+            allowed_read_paths: vec![PathBuf::from("/etc")],
+            allowed_rw_paths: vec![PathBuf::from("/tmp")],
+            restrict_network: true,
+        });
+        let attestation =
+            enforce_host_isolation(&policy).expect("Landlock ABI >= 4 enforcement in child");
+        assert!(attestation.enforced);
+        assert!(attestation.network_restricted);
+        assert!(attestation.landlock_abi_version >= Some(MIN_LANDLOCK_NET_ABI_VERSION));
+
+        let bind_err = TcpListener::bind("127.0.0.1:0")
+            .expect_err("TCP bind MUST fail with EACCES under Landlock v4 restrict_network");
+        assert_eq!(
+            bind_err.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "expected PermissionDenied (EACCES) on bind, got: {bind_err:?}"
+        );
+        assert_eq!(bind_err.raw_os_error(), Some(libc::EACCES));
+
+        let connect_err = TcpStream::connect(("127.0.0.1", target_port))
+            .expect_err("TCP connect MUST fail with EACCES under Landlock v4 restrict_network");
+        assert_eq!(
+            connect_err.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "expected PermissionDenied (EACCES) on connect, got: {connect_err:?}"
+        );
+        assert_eq!(connect_err.raw_os_error(), Some(libc::EACCES));
+        return;
+    }
+
+    let Some(abi) = arkhe_barrier::host_isolation::probe_landlock_abi() else {
+        // Host kernel lacks Landlock LSM: verify enforce_host_isolation fails closed.
+        let policy = HostIsolationPolicy::LandlockLsm(LandlockPolicy {
+            min_abi_version: MIN_LANDLOCK_NET_ABI_VERSION,
+            allowed_read_paths: vec![PathBuf::from("/etc")],
+            allowed_rw_paths: vec![PathBuf::from("/tmp")],
+            restrict_network: true,
+        });
+        let err = enforce_host_isolation(&policy).unwrap_err();
+        assert!(err.contains("FAIL_CLOSED"), "unexpected error: {err}");
+        return;
+    };
+
+    if abi < MIN_LANDLOCK_NET_ABI_VERSION {
+        let policy = HostIsolationPolicy::LandlockLsm(LandlockPolicy {
+            min_abi_version: 1,
+            allowed_read_paths: vec![PathBuf::from("/etc")],
+            allowed_rw_paths: vec![PathBuf::from("/tmp")],
+            restrict_network: true,
+        });
+        let err = enforce_host_isolation(&policy).unwrap_err();
+        assert!(err.contains("FAIL_CLOSED"), "unexpected error: {err}");
+        return;
+    }
+
+    // Host supports Landlock ABI >= 4: run confinement in an isolated child process.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind parent loopback listener");
+    let target_port = listener.local_addr().unwrap().port();
+    let exe = std::env::current_exe().expect("current test binary");
+    let output = Command::new(exe)
+        .args([
+            "--exact",
+            "landlock_v4_child_process_denies_tcp_bind_and_connect_with_eacces",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .env(PORT_ENV, target_port.to_string())
+        .output()
+        .expect("spawn child test process");
+    drop(listener);
+    assert!(
+        output.status.success(),
+        "Landlock v4 child process test failed (status={:?}):\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -401,4 +473,17 @@ fn runtime_contract_preserves_unsealed_pre_review_state_and_no_auto_seal() {
         contract["runtime"]["sealed_qualification_digest_required"].as_bool(),
         Some(true)
     );
+
+    let backlog_raw =
+        fs::read_to_string(repo_root.join("config/implementation-backlog.json")).unwrap();
+    let backlog: serde_json::Value = serde_json::from_str(&backlog_raw).unwrap();
+    assert_eq!(backlog["runtime_verified"].as_bool(), Some(false));
+    let a01 = backlog["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"].as_str() == Some("A01"))
+        .expect("backlog item A01");
+    assert_eq!(a01["state"].as_str(), Some("OBSERVATIONS_COMPLETE"));
+    assert_eq!(a01["execution_authority"].as_bool(), Some(false));
 }

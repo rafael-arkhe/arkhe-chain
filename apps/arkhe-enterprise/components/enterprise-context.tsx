@@ -12,6 +12,7 @@ import {
 import { api } from '@intra/lib/client';
 import type { EnterpriseState, Persona, Preferences } from '@intra/lib/enterprise-types';
 import type { User } from '@intra/lib/types';
+import { clearOnboardingDraft } from '@/lib/onboarding-draft';
 
 type Context = {
   data: EnterpriseState;
@@ -161,6 +162,7 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
         onClick={async () => {
           try {
             await api('logout', {});
+            clearOnboardingDraft();
             queryClient.clear();
             window.location.href = `${urls.core}/login?next=${encodeURIComponent(urls.enterprise)}`;
           } catch {
@@ -191,7 +193,7 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
           rightSlot={rightSlot}
           surfaceUrls={urls}
         />
-        <main id="conteudo" className="ent-workspace">
+        <main id="conteudo" className="ent-workspace" tabIndex={-1}>
           {logoutError ? (
             <p className="ent-alert" role="alert">
               {logoutError}

@@ -21,7 +21,8 @@ use std::process::Command;
 /// Minimum Linux Landlock ABI version required when Landlock LSM is selected.
 pub const MIN_LANDLOCK_ABI_VERSION: u32 = 1;
 
-/// Minimum Linux Landlock ABI version required when `restrict_network` TCP confinement is enabled.
+/// Minimum Linux Landlock ABI version required when `restrict_network` TCP confinement is enabled
+/// (`LANDLOCK_ACCESS_NET_BIND_TCP` / `LANDLOCK_ACCESS_NET_CONNECT_TCP`).
 pub const MIN_LANDLOCK_NET_ABI_VERSION: u32 = 4;
 
 /// Cgroup v2 `cpu.max` limit matching `config/runtime-unified-contract.json` (`cpu_quota: 0.5`).
@@ -45,7 +46,6 @@ pub const LANDLOCK_ACCESS_NET_TCP_ALL: u64 =
 
 /// Default KVM character device path on Linux hosts.
 pub const DEFAULT_KVM_DEVICE_PATH: &str = "/dev/kvm";
-
 /// Configuration for Linux Landlock LSM process confinement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandlockPolicy {
@@ -295,9 +295,10 @@ pub fn probe_landlock_abi() -> Option<u32> {
     None
 }
 
-/// Validate that the host Landlock ABI satisfies both `min_abi_version` and
-/// ABI v4 requirements when `restrict_network` is enabled (fail-closed).
-pub fn validate_landlock_abi_for_policy(policy: &LandlockPolicy, abi: u32) -> Result<(), String> {
+/// Validate that a detected host Landlock ABI version satisfies the policy's
+/// minimum ABI requirement and ABI v4 TCP network confinement requirement.
+/// Never downgrades `restrict_network: true` to filesystem-only Landlock.
+pub fn validate_landlock_abi(policy: &LandlockPolicy, abi: u32) -> Result<(), String> {
     if abi < policy.min_abi_version {
         return Err(format!(
             "FAIL_CLOSED: host Landlock ABI {abi} is below required minimum {}",
@@ -306,11 +307,15 @@ pub fn validate_landlock_abi_for_policy(policy: &LandlockPolicy, abi: u32) -> Re
     }
     if policy.restrict_network && abi < MIN_LANDLOCK_NET_ABI_VERSION {
         return Err(format!(
-            "FAIL_CLOSED: host Landlock ABI {abi} is below ABI {} required for restrict_network TCP confinement",
-            MIN_LANDLOCK_NET_ABI_VERSION
+            "FAIL_CLOSED: host Landlock ABI {abi} is below ABI {MIN_LANDLOCK_NET_ABI_VERSION} required for restrict_network TCP confinement"
         ));
     }
     Ok(())
+}
+
+/// Alias for [`validate_landlock_abi`] preserving compatibility with callers.
+pub fn validate_landlock_abi_for_policy(policy: &LandlockPolicy, abi: u32) -> Result<(), String> {
+    validate_landlock_abi(policy, abi)
 }
 
 /// Landlock ABI v1 filesystem read access rights (bits 0, 2, 3).
@@ -351,7 +356,7 @@ pub fn build_landlock_ruleset_attr(
     policy: &LandlockPolicy,
     abi: u32,
 ) -> Result<(LandlockRulesetAttr, usize), String> {
-    validate_landlock_abi_for_policy(policy, abi)?;
+    validate_landlock_abi(policy, abi)?;
     let handled_access_net = if policy.restrict_network {
         LANDLOCK_ACCESS_NET_TCP_ALL
     } else {
@@ -387,8 +392,8 @@ fn enforce_landlock_kernel(policy: &LandlockPolicy, abi: u32) -> Result<(), Stri
     const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
 
     let (attr, attr_size) = build_landlock_ruleset_attr(policy, abi)?;
-    // SAFETY: `attr` is a valid repr(C) LandlockRulesetAttr matching kernel ABI v1..=v4
-    // and `attr_size` is bounded by `size_of::<LandlockRulesetAttr>()`.
+    // SAFETY: `attr` is a valid repr(C) LandlockRulesetAttr struct and `attr_size`
+    // matches the detected kernel Landlock ABI (8 bytes for ABI 1..=3, 16 bytes for ABI >= 4).
     let ruleset_fd = unsafe {
         libc::syscall(
             SYS_LANDLOCK_CREATE_RULESET,
@@ -681,7 +686,7 @@ pub fn enforce_host_isolation(
                     lsms
                 )
             })?;
-            validate_landlock_abi_for_policy(ll, abi)?;
+            validate_landlock_abi(ll, abi)?;
             #[cfg(target_os = "linux")]
             enforce_landlock_kernel(ll, abi)?;
             Ok(HostIsolationAttestation {
@@ -703,5 +708,87 @@ pub fn enforce_host_isolation(
             lsms,
             policy_digest,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_landlock_abi_rejects_below_v4_when_restrict_network_enabled() {
+        let policy = LandlockPolicy {
+            min_abi_version: 1,
+            allowed_read_paths: vec![PathBuf::from("/etc")],
+            allowed_rw_paths: vec![],
+            restrict_network: true,
+        };
+        for abi in 1..MIN_LANDLOCK_NET_ABI_VERSION {
+            let err = validate_landlock_abi(&policy, abi).unwrap_err();
+            assert!(
+                err.contains("FAIL_CLOSED"),
+                "expected FAIL_CLOSED for ABI {abi}, got: {err}"
+            );
+        }
+        assert!(validate_landlock_abi(&policy, 4).is_ok());
+        assert!(validate_landlock_abi(&policy, 5).is_ok());
+    }
+
+    #[test]
+    fn validate_landlock_abi_allows_v1_to_v3_when_restrict_network_disabled() {
+        let policy = LandlockPolicy {
+            min_abi_version: 1,
+            allowed_read_paths: vec![PathBuf::from("/etc")],
+            allowed_rw_paths: vec![],
+            restrict_network: false,
+        };
+        for abi in 1..=6 {
+            assert!(validate_landlock_abi(&policy, abi).is_ok());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn build_landlock_ruleset_attr_matches_abi_size_and_net_flags() {
+        assert_eq!(std::mem::size_of::<LandlockRulesetAttr>(), 16);
+        assert_eq!(
+            std::mem::offset_of!(LandlockRulesetAttr, handled_access_net),
+            8
+        );
+
+        let net_policy = LandlockPolicy {
+            min_abi_version: 1,
+            allowed_read_paths: vec![],
+            allowed_rw_paths: vec![],
+            restrict_network: true,
+        };
+        for abi in 1..=3 {
+            let err = build_landlock_ruleset_attr(&net_policy, abi).unwrap_err();
+            assert!(err.contains("FAIL_CLOSED"));
+        }
+        let (attr_v4, size_v4) = build_landlock_ruleset_attr(&net_policy, 4).unwrap();
+        assert_eq!(size_v4, 16);
+        assert_eq!(attr_v4.handled_access_fs, ACCESS_FS_RW);
+        assert_eq!(
+            attr_v4.handled_access_net,
+            LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP
+        );
+
+        let fs_only_policy = LandlockPolicy {
+            min_abi_version: 1,
+            allowed_read_paths: vec![],
+            allowed_rw_paths: vec![],
+            restrict_network: false,
+        };
+        for abi in 1..=3 {
+            let (attr, size) = build_landlock_ruleset_attr(&fs_only_policy, abi).unwrap();
+            assert_eq!(size, 8);
+            assert_eq!(attr.handled_access_fs, ACCESS_FS_RW);
+            assert_eq!(attr.handled_access_net, 0);
+        }
+        let (attr_v4_no_net, size_v4_no_net) =
+            build_landlock_ruleset_attr(&fs_only_policy, 4).unwrap();
+        assert_eq!(size_v4_no_net, 16);
+        assert_eq!(attr_v4_no_net.handled_access_net, 0);
     }
 }

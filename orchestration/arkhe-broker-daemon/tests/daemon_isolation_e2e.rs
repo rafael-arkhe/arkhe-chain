@@ -920,9 +920,39 @@ async fn drain_background_tasks_bounds_wedged_peer_with_timeout() {
 async fn daemon_boots_verified_firecracker_and_enforces_landlock_net() {
     use arkhe_barrier::{
         enforce_firecracker_with_kvm_path, enforce_host_isolation,
+        host_isolation::probe_landlock_abi, validate_landlock_abi,
         validate_landlock_abi_for_policy, FirecrackerPolicy, HostIsolationPolicy, LandlockPolicy,
-        DEFAULT_KVM_DEVICE_PATH, LANDLOCK_ACCESS_NET_TCP_ALL,
+        DEFAULT_KVM_DEVICE_PATH, LANDLOCK_ACCESS_NET_TCP_ALL, MIN_LANDLOCK_NET_ABI_VERSION,
     };
+    use std::net::TcpListener;
+    use std::process::Command;
+
+    const CHILD_ENV: &str = "ARKHE_DAEMON_LANDLOCK_NET_CHILD";
+    const CHILD_DIR_ENV: &str = "ARKHE_DAEMON_LANDLOCK_NET_DIR";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let dir = PathBuf::from(std::env::var(CHILD_DIR_ENV).expect("child dir env"));
+        let uid = current_effective_uid().unwrap();
+        let now = 1_700_000_000i64;
+        let qual_signer = SigningKey::from_bytes(&[44u8; 32]);
+        let mut cfg = build_qualified_config(&dir, StateKind::Atomic, &qual_signer, uid, now);
+        cfg.host_isolation = Some(HostIsolationPolicy::LandlockLsm(LandlockPolicy {
+            min_abi_version: MIN_LANDLOCK_NET_ABI_VERSION,
+            allowed_read_paths: vec![PathBuf::from("/etc")],
+            allowed_rw_paths: vec![dir],
+            restrict_network: true,
+        }));
+        let att = cfg
+            .enforce_host_isolation()
+            .expect("Landlock v4 enforcement in broker daemon child");
+        assert!(att.enforced);
+        assert!(att.network_restricted);
+        let bind_err = TcpListener::bind("127.0.0.1:0").expect_err(
+            "TCP bind MUST fail with EACCES after broker daemon Landlock v4 confinement",
+        );
+        assert_eq!(bind_err.kind(), std::io::ErrorKind::PermissionDenied);
+        return;
+    }
 
     let dir = temp_dir("daemon-fc-landlock-net");
     let uid = current_effective_uid().unwrap();
@@ -984,7 +1014,8 @@ async fn daemon_boots_verified_firecracker_and_enforces_landlock_net() {
     let host_policy = cfg.host_isolation.as_ref().unwrap();
     let policy_digest = host_policy.digest();
 
-    // 1. Kernel digest verification must fail closed when kernel image is tampered.
+    // 1. Kernel digest verification must fail closed when kernel image is tampered,
+    //    both directly and when invoked via the real arkhe-broker-daemon binary.
     fs::write(&kernel_img, b"tampered-kernel-bytes").unwrap();
     let tamper_err =
         enforce_firecracker_with_kvm_path(&fc_policy, &mock_kvm, vec![], policy_digest)
@@ -992,6 +1023,28 @@ async fn daemon_boots_verified_firecracker_and_enforces_landlock_net() {
     assert!(
         tamper_err.contains("FAIL_CLOSED") && tamper_err.contains("SHA-256 digest mismatch"),
         "tampered kernel must fail closed, got: {tamper_err}"
+    );
+    let cfg_path = dir.join("firecracker-tampered-daemon-config.json");
+    fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    let daemon_bin = env!("CARGO_BIN_EXE_arkhe-broker-daemon");
+    let out = Command::new(daemon_bin)
+        .args(["--config", cfg_path.to_str().unwrap()])
+        .env_remove("ARKHE_BROKER_KMS_URL")
+        .env_remove("ARKHE_BROKER_DATABASE_URL")
+        .output()
+        .expect("spawn arkhe-broker-daemon binary");
+    assert!(
+        !out.status.success(),
+        "arkhe-broker-daemon must exit non-zero on tampered Firecracker kernel"
+    );
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        combined.contains("FAIL_CLOSED") && combined.contains("SHA-256 digest mismatch"),
+        "daemon must fail closed at Firecracker digest check, output:\n{combined}"
     );
     fs::write(&kernel_img, b"arkhe-broker-daemon-vmlinux-v1").unwrap();
 
@@ -1032,12 +1085,14 @@ async fn daemon_boots_verified_firecracker_and_enforces_landlock_net() {
         allowed_rw_paths: vec![dir.clone()],
         restrict_network: true,
     };
-    cfg.host_isolation = Some(HostIsolationPolicy::LandlockLsm(ll_policy.clone()));
-    let ll_err = validate_landlock_abi_for_policy(&ll_policy, 3).unwrap_err();
-    assert!(
-        ll_err.contains("FAIL_CLOSED") && ll_err.contains("ABI 4"),
-        "Landlock ABI 3 must fail closed when restrict_network=true, got: {ll_err}"
-    );
+    for abi in 1..MIN_LANDLOCK_NET_ABI_VERSION {
+        let err = validate_landlock_abi(&ll_policy, abi).unwrap_err();
+        assert!(
+            err.contains("FAIL_CLOSED") && err.contains("ABI 4"),
+            "expected FAIL_CLOSED for Landlock ABI {abi}, got: {err}"
+        );
+        assert!(validate_landlock_abi_for_policy(&ll_policy, abi).is_err());
+    }
     #[cfg(target_os = "linux")]
     {
         let (attr, size) =
@@ -1047,6 +1102,35 @@ async fn daemon_boots_verified_firecracker_and_enforces_landlock_net() {
             size,
             std::mem::size_of::<arkhe_barrier::host_isolation::LandlockRulesetAttr>()
         );
+    }
+
+    cfg.host_isolation = Some(HostIsolationPolicy::LandlockLsm(ll_policy));
+    match probe_landlock_abi() {
+        Some(abi) if abi >= MIN_LANDLOCK_NET_ABI_VERSION => {
+            let exe = std::env::current_exe().expect("current test binary");
+            let child_out = Command::new(exe)
+                .args([
+                    "--exact",
+                    "daemon_boots_verified_firecracker_and_enforces_landlock_net",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .env(CHILD_DIR_ENV, &dir)
+                .output()
+                .expect("spawn child test process");
+            assert!(
+                child_out.status.success(),
+                "Landlock v4 daemon child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&child_out.stdout),
+                String::from_utf8_lossy(&child_out.stderr)
+            );
+        }
+        _ => {
+            let err = cfg.enforce_host_isolation().expect_err(
+                "Landlock with restrict_network=true must fail closed without ABI >= 4",
+            );
+            assert!(err.contains("FAIL_CLOSED"), "unexpected error: {err}");
+        }
     }
 
     let _ = fs::remove_dir_all(&dir);

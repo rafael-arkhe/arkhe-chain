@@ -3,11 +3,12 @@
 
 use arkhe_evidential_daemon::{
     protocol::EvidentialPeerPolicy, serve_unix_socket, EvidentialDaemonEngine,
-    FileLedgerEvidenceAnchor, MlDsa65DaemonSigner,
+    FileLedgerEvidenceAnchor, MlDsa65DaemonSigner, DEFAULT_DRAIN_TIMEOUT, DEFAULT_IPC_READ_TIMEOUT,
 };
 use clap::Parser;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::watch;
 
 #[derive(Debug, Parser)]
@@ -55,20 +56,42 @@ struct Cli {
     /// Identificador da autoridade de ancoragem.
     #[arg(long, default_value = "arkhe-evidential-anchor-v1")]
     anchor_id: String,
+
+    /// Caminho opcional do arquivo de heartbeat atualizado periodicamente para o `arkhe-health-agent`.
+    #[arg(long)]
+    heartbeat_file: Option<PathBuf>,
+
+    /// Endereço loopback opcional (ex.: `127.0.0.1:9104`) para expor `/metrics` síncrono sem `axum`.
+    #[arg(long)]
+    metrics_addr: Option<String>,
 }
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .json()
-        .init();
+    let telemetry = match arkhe_telemetry::init(
+        "arkhe-evidential-daemon",
+        "info,arkhe_evidential_daemon=info",
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err(err) => {
+            eprintln!("arkhe-evidential-daemon (telemetry init failed): {err}");
+            std::process::exit(1);
+        }
+    };
 
-    if let Err(err) = run().await {
+    let result = run().await;
+    if let Err(err) = &result {
+        tracing::error!(
+            service = "arkhe-evidential-daemon",
+            error = %err,
+            "arkhe-evidential-daemon encerrou com erro (fail-closed)"
+        );
         eprintln!("arkhe-evidential-daemon (fail-closed): {err}");
+    }
+    arkhe_telemetry::shutdown(telemetry).await;
+    if result.is_err() {
         std::process::exit(1);
     }
 }
@@ -140,35 +163,65 @@ async fn run() -> Result<(), String> {
         .map_err(|e| e.to_string())?,
     );
 
+    let metrics_handle = if let Some(ref addr) = cli.metrics_addr {
+        Some(
+            arkhe_observability::spawn_loopback_sync_metrics_server(
+                addr,
+                "arkhe-evidential-daemon",
+            )
+            .map_err(|e| format!("falha ao iniciar servidor /metrics em {addr}: {e}"))?,
+        )
+    } else {
+        None
+    };
+
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let server_handle = serve_unix_socket(&cli.socket, engine, shutdown_rx)
-        .await
-        .map_err(|e| e.to_string())?;
+    let server_handle = serve_unix_socket(
+        &cli.socket,
+        engine,
+        shutdown_rx.clone(),
+        DEFAULT_IPC_READ_TIMEOUT,
+        DEFAULT_DRAIN_TIMEOUT,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let heartbeat_handle = cli.heartbeat_file.clone().map(|hb_path| {
+        let mut hb_shutdown = shutdown_rx.clone();
+        let _ = arkhe_observability::touch_heartbeat_file(&hb_path);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tokio::select! {
+                    _ = hb_shutdown.changed() => {
+                        if *hb_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        let _ = arkhe_observability::touch_heartbeat_file(&hb_path);
+                    }
+                }
+            }
+        })
+    });
 
     tracing::info!(
         socket = %cli.socket.display(),
         wal = %cli.wal_path.display(),
+        metrics_addr = ?metrics_handle.as_ref().map(|h| h.local_addr().to_string()),
         "arkhe-evidential-daemon iniciado com sucesso"
     );
 
-    wait_for_shutdown_signal().await;
+    arkhe_telemetry::shutdown_signal().await;
+    tracing::info!("arkhe-evidential-daemon iniciando drenagem graciosa");
     let _ = shutdown_tx.send(true);
     let _ = server_handle.await;
+    if let Some(handle) = heartbeat_handle {
+        let _ = handle.await;
+    }
+    if let Some(handle) = metrics_handle {
+        handle.shutdown();
+    }
     Ok(())
-}
-
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("registrar handler SIGTERM");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = sigterm.recv() => {}
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }

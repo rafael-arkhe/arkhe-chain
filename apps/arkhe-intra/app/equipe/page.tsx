@@ -484,11 +484,11 @@ export default function EquipePage() {
         ) : null}
 
         {issuedInvites.length > 0 ? (
-          <div className="equipe-issued-list" aria-label="Códigos de convite emitidos">
+          <div className="equipe-issued-list" role="list" aria-label="Códigos de convite emitidos">
             {issuedInvites.map(item => {
               const visible = Boolean(revealedTokens[item.id]);
               return (
-                <div className="equipe-issued-item" key={item.id}>
+                <div className="equipe-issued-item" role="listitem" key={item.id}>
                   <div>
                     <strong>{item.email}</strong>{' '}
                     <span className={`equipe-role-badge role-${item.role}`}>
