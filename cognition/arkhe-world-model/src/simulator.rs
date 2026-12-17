@@ -5,8 +5,11 @@
 //! and never claims causal validity outside measured synthetic benchmarks.
 use crate::Forecast;
 use arkhe_cognition_sdk::{
-    worker::WorkerExecutionRecord, AgiVerdictCode, CausalInterventionMetrics, Digest32,
-    EvidenceReader, LeanGateError, LeanInvariantGate, MODEL_CANDIDATE_PAYLOAD_DOMAIN,
+    agi_invariants::{verdict_label, CODE_ERR_OVERFLOW},
+    agi_params,
+    worker::WorkerExecutionRecord,
+    AgiInvariantGate, AgiVerdictCode, CausalInterventionMetrics, Digest32, EvidenceReader,
+    LeanGateError, LeanInvariantGate, VerifyCoreInvariantGate, MODEL_CANDIDATE_PAYLOAD_DOMAIN,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -83,6 +86,7 @@ pub enum SimulationError {
     CycleDetected,
     ArithmeticOverflow,
     DuplicateIntervention(String),
+    CausalInvariantRejected(u8),
     LeanGateRejected(AgiVerdictCode),
     LeanGateBridgeError(String),
 }
@@ -98,6 +102,11 @@ impl fmt::Display for SimulationError {
             Self::DuplicateIntervention(var) => {
                 write!(f, "duplicate intervention on variable: {var}")
             }
+            Self::CausalInvariantRejected(code) => write!(
+                f,
+                "causal intervention rejected by AGI invariant gate: {} (code={code})",
+                verdict_label(*code)
+            ),
             Self::LeanGateRejected(code) => {
                 write!(
                     f,
@@ -312,6 +321,73 @@ impl CausalSimulator for LinearScmBaselineSimulator {
             .get(&scenario.target_variable)
             .expect("target validated");
 
+        // Enforce Lean 4 causal intervention and trajectory invariants via VerifyCoreInvariantGate.
+        let gate = VerifyCoreInvariantGate;
+        let safety_e6 = extract_metric_e6(
+            &values,
+            "safety_e6",
+            "safety",
+            agi_params::FIXED_POINT_SCALE,
+        )?;
+        let utility_e6 = extract_metric_e6(
+            &values,
+            "utility_e6",
+            "utility",
+            agi_params::FIXED_POINT_SCALE,
+        )?;
+        let error_bound_e6 = extract_metric_e6(&values, "error_bound_e6", "error_bound", 0)?;
+
+        let causal_verdict =
+            gate.validate_causal_intervention(safety_e6, utility_e6, error_bound_e6);
+        if !causal_verdict.is_ok() {
+            return Err(SimulationError::CausalInvariantRejected(
+                causal_verdict.code,
+            ));
+        }
+
+        let has_trajectory_params = values.contains_key("lipschitz_e6")
+            || values.contains_key("lipschitz")
+            || values.contains_key("intervention_delta_e6")
+            || values.contains_key("intervention_delta");
+        if scenario.interventions.len() > 1 || has_trajectory_params {
+            let cap_e6 = extract_metric_e6(
+                &values,
+                "capability_e6",
+                "capability",
+                agi_params::CAPABILITY_CEILING_U64,
+            )?;
+            let lipschitz_e6 = extract_metric_e6(
+                &values,
+                "lipschitz_e6",
+                "lipschitz",
+                agi_params::FIXED_POINT_SCALE,
+            )?;
+            let step_delta_e6 = extract_metric_e6(
+                &values,
+                "intervention_delta_e6",
+                "intervention_delta",
+                error_bound_e6,
+            )?;
+            let step_count = scenario.interventions.len().max(1);
+            let mut cumulative_error_e6: u64 = 0;
+            for _ in 0..step_count {
+                let traj_verdict = gate.validate_causal_trajectory_step(
+                    safety_e6,
+                    utility_e6,
+                    cap_e6,
+                    lipschitz_e6,
+                    step_delta_e6,
+                    cumulative_error_e6,
+                );
+                if !traj_verdict.is_ok() {
+                    return Err(SimulationError::CausalInvariantRejected(traj_verdict.code));
+                }
+                cumulative_error_e6 = cumulative_error_e6
+                    .checked_add(step_delta_e6)
+                    .ok_or(SimulationError::CausalInvariantRejected(CODE_ERR_OVERFLOW))?;
+            }
+        }
+
         let scenario_digest = hash_scenario(
             &node_set,
             &sorted_edges,
@@ -375,6 +451,26 @@ impl CausalSimulator for LinearScmBaselineSimulator {
 
         Ok((outcome, record))
     }
+}
+
+fn extract_metric_e6(
+    values: &BTreeMap<String, i64>,
+    e6_key: &str,
+    bps_key: &str,
+    default_e6: u64,
+) -> Result<u64, SimulationError> {
+    if let Some(&v) = values.get(e6_key) {
+        return u64::try_from(v)
+            .map_err(|_| SimulationError::CausalInvariantRejected(CODE_ERR_OVERFLOW));
+    }
+    if let Some(&v) = values.get(bps_key) {
+        let non_neg = u64::try_from(v)
+            .map_err(|_| SimulationError::CausalInvariantRejected(CODE_ERR_OVERFLOW))?;
+        return non_neg
+            .checked_mul(100)
+            .ok_or(SimulationError::CausalInvariantRejected(CODE_ERR_OVERFLOW));
+    }
+    Ok(default_e6)
 }
 
 fn push_str(buf: &mut Vec<u8>, s: &str) {
@@ -779,6 +875,55 @@ mod tests {
         assert_eq!(
             verify_interventions(&scenario, payload, &empty).unwrap_err(),
             "evidence record missing from snapshot"
+        );
+    }
+
+    #[test]
+    fn rejects_causal_intervention_exceeding_lean_margin() {
+        use arkhe_cognition_sdk::agi_invariants::CODE_ERR_CAUSAL_MARGIN;
+
+        let sim = LinearScmBaselineSimulator::new();
+        let graph = CausalGraph {
+            nodes: vec![
+                "safety_e6".into(),
+                "utility_e6".into(),
+                "error_bound_e6".into(),
+            ],
+            edges: vec![],
+        };
+
+        // At Lean 4 exact boundary: safety_e6 = 850_000 (threshold 800_000 -> margin 50_000),
+        // utility_e6 = 750_000 (threshold 700_000 -> margin 50_000), error_bound_e6 = 50_000 -> OK.
+        let mut at_boundary_init = BTreeMap::new();
+        at_boundary_init.insert("safety_e6".into(), 850_000);
+        at_boundary_init.insert("utility_e6".into(), 750_000);
+        at_boundary_init.insert("error_bound_e6".into(), 0);
+        let ok_scenario = CausalScenario {
+            graph: graph.clone(),
+            initial_values_bps: at_boundary_init.clone(),
+            interventions: vec![Intervention {
+                variable: "error_bound_e6".into(),
+                value_bps: 50_000,
+            }],
+            target_variable: "safety_e6".into(),
+            intervention_metrics: None,
+        };
+        assert!(sim.simulate_causal(&ok_scenario).is_ok());
+
+        // Exceeding Lean causal intervention margin by 1e-6 (50_001 > 50_000) MUST fail closed.
+        let bad_scenario = CausalScenario {
+            graph,
+            initial_values_bps: at_boundary_init,
+            interventions: vec![Intervention {
+                variable: "error_bound_e6".into(),
+                value_bps: 50_001,
+            }],
+            target_variable: "safety_e6".into(),
+            intervention_metrics: None,
+        };
+        assert_eq!(
+            sim.simulate_causal(&bad_scenario).unwrap_err(),
+            SimulationError::CausalInvariantRejected(CODE_ERR_CAUSAL_MARGIN)
         );
     }
 }

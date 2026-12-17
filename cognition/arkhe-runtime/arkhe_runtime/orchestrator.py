@@ -26,11 +26,13 @@ from arkhe_runtime.affect import AffectiveController
 from arkhe_runtime.decision import CausalDecisionEngine
 from arkhe_runtime.driver import IntrinsicDriver
 from arkhe_runtime.embodiment import (
+    ActuationGrant,
     EtherCatHumanoidBody,
     SimulatedBody,
     decode_obstacle_map,
     sensory_energy,
 )
+from arkhe_runtime.episodic_memory import ZERO_BYTES32_HEX
 from arkhe_runtime.ethics import EthicsModule
 from arkhe_runtime.hierarchy import HierarchicalPlanner, HTNRegistry
 from arkhe_runtime.lifelong import LifelongProjector
@@ -88,7 +90,13 @@ def _dispatch_action_gate(
     telemetry: dict[str, Any],
     step_index: int,
     causal_parents: tuple[str, ...] = (),
-) -> tuple[bool, dict[str, Any], dict[str, Any], ActionGateReceipt | ActionGateExecutionResult]:
+) -> tuple[
+    bool,
+    dict[str, Any],
+    dict[str, Any],
+    ActionGateReceipt | ActionGateExecutionResult,
+    ActuationGrant | None,
+]:
     """Despacha exatamente uma chamada `execute_action` adaptando clientes EVM e WormGraph."""
     sig = inspect.signature(client.execute_action)
     params = sig.parameters
@@ -112,6 +120,44 @@ def _dispatch_action_gate(
         )
 
     approved = bool(result.approved)
+    if approved:
+        # Defesa em profundidade: recibos EVM exigem âncora on-chain (sequence > 0 e mmr_root não nulo).
+        if isinstance(result, ActionGateReceipt):
+            if (
+                not isinstance(result.sequence, int)
+                or isinstance(result.sequence, bool)
+                or result.sequence <= 0
+                or result.mmr_root in (None, "", ZERO_BYTES32_HEX)
+            ):
+                approved = False
+        else:
+            metadata = getattr(result, "metadata", None)
+            if isinstance(metadata, dict) and ("sequence" in metadata or "mmr_root" in metadata):
+                seq = metadata.get("sequence")
+                mmr_root = metadata.get("mmr_root")
+                if (
+                    not isinstance(seq, int)
+                    or isinstance(seq, bool)
+                    or seq <= 0
+                    or mmr_root in (None, "", ZERO_BYTES32_HEX)
+                ):
+                    approved = False
+
+    raw_receipt_hash = result.receipt_hash
+    actuation_grant: ActuationGrant | None = None
+    if approved:
+        receipt_str = str(raw_receipt_hash).strip() if isinstance(raw_receipt_hash, str) else ""
+        hex_body = receipt_str[2:] if receipt_str.startswith(("0x", "0X")) else receipt_str
+        if receipt_str and not (hex_body and set(hex_body) == {"0"}):
+            actuation_grant = ActuationGrant(
+                action=action,
+                step_index=step_index,
+                receipt_hash=receipt_str,
+                approved=True,
+            )
+        else:
+            approved = False
+
     raw_reply = result.reply
     if isinstance(raw_reply, (bytes, bytearray)):
         reply_text = raw_reply.decode("utf-8", errors="replace")
@@ -128,10 +174,16 @@ def _dispatch_action_gate(
     }
     if hasattr(result, "to_dict") and callable(result.to_dict):
         action_gate_receipt_dict = result.to_dict()
+        if not approved:
+            action_gate_receipt_dict["approved"] = False
+            action_gate_receipt_dict["receipt_hash"] = ZERO_BYTES32_HEX
+            action_gate_receipt_dict["chat_seed"] = ZERO_BYTES32_HEX
+            action_gate_receipt_dict["reply_hash"] = ZERO_BYTES32_HEX
+            action_gate_receipt_dict["reply_hex"] = "0x"
     else:
         action_gate_receipt_dict = dict(action_gate_payload)
 
-    return approved, action_gate_payload, action_gate_receipt_dict, result
+    return approved, action_gate_payload, action_gate_receipt_dict, result, actuation_grant
 
 
 _MUTABLE_LAYER_NAMES: tuple[str, ...] = (
@@ -234,8 +286,15 @@ class AgenticCognitiveCycle:
         self.social = TheoryOfMind()
         self.meta = MetaController()
         self.body = (
-            body if body is not None else EtherCatHumanoidBody(allow_simulation_fallback=True)
+            body
+            if body is not None
+            else EtherCatHumanoidBody(
+                allow_simulation_fallback=True,
+                require_actuation_grant=action_gate_client is not None,
+            )
         )
+        if isinstance(self.body, EtherCatHumanoidBody) and action_gate_client is not None:
+            self.body.require_actuation_grant = True
         self.self_model = SelfModel(identity)
         self.causal = CausalDecisionEngine()
         self._previous_latent: np.ndarray | None = None
@@ -539,34 +598,13 @@ class AgenticCognitiveCycle:
                 "error": reason,
             }
 
-        if self.l4_gate is None or self.rollback_manager is None:
-            err = (
-                "l4_gate must not be None."
-                if self.l4_gate is None
-                else "rollback_manager must not be None."
-            )
+        containment = self._check_containment(latch_on_failure=False, require_gate=True)
+        if containment is not None:
             return {
                 "allowed": False,
-                "action": "halt",
-                "reason": f"Fail-closed halt: {err}",
-                "error": err,
-            }
-
-        try:
-            prepared_rollback = bool(self.rollback_manager.has_prepared_rollback)
-        except Exception as exc:
-            return {
-                "allowed": False,
-                "action": "halt",
-                "reason": f"Fail-closed halt: unable to verify PREPARED rollback lease state: {exc}",
-                "error": str(exc),
-            }
-        if prepared_rollback:
-            return {
-                "allowed": False,
-                "action": "halt",
-                "reason": "Fail-closed halt: unreconciled PREPARED rollback lease exists.",
-                "error": "unreconciled PREPARED rollback lease exists.",
+                "action": containment.action,
+                "reason": containment.reason,
+                "error": containment.error,
             }
 
         effective_profile, trajectory, objective = self._build_l4_inputs(decision, profile)
@@ -657,7 +695,14 @@ class AgenticCognitiveCycle:
                         allow_mutate = False
                     else:
                         try:
-                            allow_mutate = not bool(self.rollback_manager.kill_switch_engaged)
+                            if hasattr(self.rollback_manager, "containment_status") and callable(
+                                self.rollback_manager.containment_status
+                            ):
+                                allow_mutate = not bool(
+                                    self.rollback_manager.containment_status().blocked
+                                )
+                            else:
+                                allow_mutate = not bool(self.rollback_manager.kill_switch_engaged)
                         except Exception:
                             allow_mutate = False
                 if allow_mutate:
@@ -994,7 +1039,8 @@ class AgenticCognitiveCycle:
 
             action_gate_payload: dict[str, Any] | None = None
             action_gate_receipt_dict: dict[str, Any] | None = None
-            ag_result: Any = None
+            ag_result: ActionGateReceipt | ActionGateExecutionResult | None = None
+            actuation_grant: ActuationGrant | None = None
             actuation_allowed = True
             if (
                 self.action_gate_client is not None
@@ -1010,6 +1056,7 @@ class AgenticCognitiveCycle:
                     action_gate_payload,
                     action_gate_receipt_dict,
                     ag_result,
+                    actuation_grant,
                 ) = _dispatch_action_gate(
                     self.action_gate_client,
                     action=action,
@@ -1019,7 +1066,6 @@ class AgenticCognitiveCycle:
                     step_index=self.step_index,
                     causal_parents=causal_parents,
                 )
-
             if not actuation_allowed:
                 try:
                     self.rollback_manager.rollback(checkpoint_id)
@@ -1098,7 +1144,7 @@ class AgenticCognitiveCycle:
                     },
                     "prediction_error": prediction_error,
                     "curiosity_bonus_by_action": decision["curiosity_bonus"],
-                    "social": {"beliefs": [], "act": None},
+                    "social": {"beliefs": peer_beliefs, "act": social_act},
                     "cycle_reward": 0.0,
                     "lifelong": {
                         "applied": False,
@@ -1119,7 +1165,11 @@ class AgenticCognitiveCycle:
                     },
                     "predicted_next_telemetry": dict(telemetry),
                     "embodiment_33dof": None,
-                    "purge_policy": {"utilities": meu, "selected": purge, "probabilities": probs},
+                    "purge_policy": {
+                        "utilities": meu,
+                        "selected": purge,
+                        "probabilities": probs,
+                    },
                     "sensory_energy": energy,
                     "obstacle_count": (
                         len(decision["obstacle_map"].obstacles)
@@ -1129,7 +1179,13 @@ class AgenticCognitiveCycle:
                     "ethics_intact": self.ethics.intact(),
                 }
 
-            predicted_next = self.body.apply(telemetry, action) if action else dict(telemetry)
+            if action:
+                if isinstance(self.body, EtherCatHumanoidBody):
+                    predicted_next = self.body.apply(telemetry, action, grant=actuation_grant)
+                else:
+                    predicted_next = self.body.apply(telemetry, action)
+            else:
+                predicted_next = dict(telemetry)
             saturation_next = self.causal.estimate_probabilities(
                 float(predicted_next["cpu_usage"]),
                 float(predicted_next["network_latency"]),
@@ -1138,7 +1194,8 @@ class AgenticCognitiveCycle:
                 float(hierarchy["saturation_now"] - saturation_next) - ethics["penalty"] / 100.0
             )
             if (
-                ag_result is not None
+                actuation_allowed
+                and ag_result is not None
                 and self.episodic_memory is not None
                 and ag_result.receipt_hash
             ):

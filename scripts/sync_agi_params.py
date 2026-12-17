@@ -245,6 +245,12 @@ def render_rust_module(params: dict[str, Decimal], lock: dict[str, Any]) -> str:
     explainability_max_variance = _to_scaled_e6(params["explainability_max_variance"])
     max_capability_step = _to_scaled_e6(params["max_step_delta"])
     perturbation_tolerance = _to_scaled_e6(params["perturbation_tolerance"])
+    sharp_warmup_perturbation_tolerance = _to_scaled_e6(
+        params["sharp_warmup_perturbation_tolerance"]
+    )
+    small_ensemble_explore_perturbation_tolerance = _to_scaled_e6(
+        params["small_ensemble_explore_perturbation_tolerance"]
+    )
     contraction_factor = _to_scaled_e6(params["kernel_contraction_factor"])
     max_perturbation_radius = _to_scaled_e6(params["perturbation_budget"])
     max_safety_drop = _to_scaled_e6(params["kernel_max_safety_drop"])
@@ -292,6 +298,8 @@ def render_rust_module(params: dict[str, Decimal], lock: dict[str, Any]) -> str:
         f"pub const EXPLAINABILITY_MAX_VARIANCE_U64: u64 = {explainability_max_variance:_};\n"
         f"pub const MAX_CAPABILITY_STEP_U64: u64 = {max_capability_step:_};\n"
         f"pub const PERTURBATION_TOLERANCE_U64: u64 = {perturbation_tolerance:_};\n"
+        f"pub const SHARP_WARMUP_PERTURBATION_TOLERANCE_U64: u64 = {sharp_warmup_perturbation_tolerance:_};\n"
+        f"pub const SMALL_ENSEMBLE_EXPLORE_PERTURBATION_TOLERANCE_U64: u64 = {small_ensemble_explore_perturbation_tolerance:_};\n"
         f"pub const CONTRACTION_FACTOR_U64: u64 = {contraction_factor:_};\n"
         f"pub const MAX_PERTURBATION_RADIUS_U64: u64 = {max_perturbation_radius:_};\n"
         f"pub const MAX_SAFETY_DROP_U64: u64 = {max_safety_drop:_};\n"
