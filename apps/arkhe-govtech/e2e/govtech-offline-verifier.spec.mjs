@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { credentialFor, loadFixture, privateKeyPath } from './helpers.mjs';
 
 function parseRgb(color) {
-  const match = String(color).match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+  const match = /rgba?\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)/.exec(String(color));
   if (!match) throw new Error(`Unsupported color format: ${color}`);
   return [Number(match[1]), Number(match[2]), Number(match[3])];
 }
