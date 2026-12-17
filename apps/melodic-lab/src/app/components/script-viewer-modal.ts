@@ -182,6 +182,13 @@ export class ScriptViewerModal {
     );
   }
 
+  sessionCaseTitle(): string {
+    if (this.pipeline.isCustomSession()) {
+      return `${this.pipeline.activeTargetA().title} × ${this.pipeline.activeTargetB().title}`;
+    }
+    return this.activePreset().name;
+  }
+
   readonly pythonCode = signal('');
   readonly loadError = signal<string | null>(null);
   readonly codeLines = computed(() => (this.pythonCode() ? this.pythonCode().split(/\r?\n/) : []));
