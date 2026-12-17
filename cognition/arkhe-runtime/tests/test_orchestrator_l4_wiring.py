@@ -652,3 +652,120 @@ def test_deterministic_shadow_evaluator_converges_and_detects_divergences():
     failing_eval = DeterministicShadowEvaluator(InProcessShadowBackend(simulator=_boom))
     with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
         failing_eval.evaluate(req)
+
+
+def test_step_shadow_divergence_latches_halt_and_blocks_actuation():
+    from dataclasses import dataclass
+
+    from arkhe_runtime.shadow_evaluator import (
+        DeterministicShadowEvaluator,
+        InProcessShadowBackend,
+        ShadowEffectSnapshot,
+    )
+
+    @dataclass
+    class _FakeGateReceipt:
+        approved: bool = True
+        reason_code: str = "OK"
+        receipt_hash: str = "0x" + "1" * 64
+        chat_seed: str = "0x" + "2" * 64
+        reply_hash: str = "0x" + "3" * 64
+        reply: str = "ok"
+        metadata: dict = None  # type: ignore[assignment]
+
+        def __post_init__(self) -> None:
+            if self.metadata is None:
+                self.metadata = {}
+
+    class _RecordingActionGate:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def execute_action(self, **kwargs):
+            self.calls.append(kwargs)
+            return _FakeGateReceipt()
+
+    body = _RecordingBody()
+    gate_client = _RecordingActionGate()
+    divergent_backend = InProcessShadowBackend(
+        simulator=lambda req: ShadowEffectSnapshot(
+            action=req.action,
+            digest="f" * 64,
+            modified_targets=("body.telemetry", "fs:/unauthorized"),
+            safety_invariants_ok=True,
+        )
+    )
+    cycle = AgenticCognitiveCycle(
+        body=body,  # type: ignore[arg-type]
+        action_gate_client=gate_client,  # type: ignore[arg-type]
+        shadow_evaluator=DeterministicShadowEvaluator(divergent_backend),
+    )
+
+    step_before = cycle.step_index
+    valence_before = cycle.affect.valence
+    w1_before = cycle.projector.W1.copy()
+
+    report = cycle.step(NOMINAL, peers=[{"id": "p1", "load": 0.8, "action": "CONSUME"}])
+
+    assert report["halted"] is True
+    assert report["actuation_allowed"] is False
+    assert report["l4_gate"]["action"] == "halt"
+    assert report["shadow_evaluation"]["status"] == "Diverged"
+    assert cycle.halted is True
+    assert cycle.halt_reason is not None
+    assert "FAIL_CLOSED" in cycle.halt_reason
+    # Nenhuma atuação nem despacho ao ActionGate pode ter ocorrido
+    assert len(body.apply_calls) == 0
+    assert len(gate_client.calls) == 0
+    # Camadas mutáveis restauradas por rollback
+    assert cycle.step_index == step_before
+    assert cycle.affect.valence == valence_before
+    assert np.array_equal(cycle.projector.W1, w1_before)
+
+
+def test_step_shadow_backend_error_fails_closed_before_action_gate():
+    from arkhe_runtime.shadow_evaluator import (
+        DeterministicShadowEvaluator,
+        InProcessShadowBackend,
+    )
+
+    class _RecordingActionGate:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def execute_action(self, **kwargs):
+            self.calls.append(kwargs)
+            raise AssertionError("ActionGate não deve ser chamado após erro no backend sombra")
+
+    for exc_factory in (
+        lambda: RuntimeError("backend KVM indisponível"),
+        lambda: TimeoutError("timeout na simulação sombra"),
+    ):
+        body = _RecordingBody()
+        gate_client = _RecordingActionGate()
+
+        def _raise_error(_req, _factory=exc_factory):
+            raise _factory()
+
+        cycle = AgenticCognitiveCycle(
+            body=body,  # type: ignore[arg-type]
+            action_gate_client=gate_client,  # type: ignore[arg-type]
+            shadow_evaluator=DeterministicShadowEvaluator(
+                InProcessShadowBackend(simulator=_raise_error)
+            ),
+        )
+        step_before = cycle.step_index
+        w1_before = cycle.projector.W1.copy()
+
+        report = cycle.step(NOMINAL)
+
+        assert report["halted"] is True
+        assert report["actuation_allowed"] is False
+        assert report["l4_gate"]["action"] == "halt"
+        assert cycle.halted is True
+        assert cycle.halt_reason is not None
+        assert "FAIL_CLOSED" in cycle.halt_reason
+        assert len(body.apply_calls) == 0
+        assert len(gate_client.calls) == 0
+        assert cycle.step_index == step_before
+        assert np.array_equal(cycle.projector.W1, w1_before)
