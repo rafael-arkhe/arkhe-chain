@@ -50,12 +50,6 @@
       "owner": "@rafael-arkhe",
       "reason": "Legacy shellcheck SC2153 info warning deferred for follow-up cleanup.",
       "expires_at": "2027-03-15"
-    },
-    {
-      "fingerprint": ".github/workflows/sync-architecture-registry.yml|missing-script|Job 'sync-consumer-repos' references missing local script 'source/scripts/check_architecture_registry.py'.",
-      "owner": "@rafael-arkhe",
-      "reason": "Script 'source/scripts/check_architecture_registry.py' is checked out into 'source/' during workflow execution.",
-      "expires_at": "2027-03-15"
     }
   ]
 }

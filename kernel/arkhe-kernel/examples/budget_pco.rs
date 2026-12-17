@@ -144,13 +144,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             prev: arkhe_kernel::agi_gate::AgiStateMetrics {
                 safety_e6: 950_000,
                 utility_e6: 900_000,
-                capability_e6: 700_000,
+                capability_e6: 840_000,
             },
             prev_violations: 0,
             next: arkhe_kernel::agi_gate::AgiStateMetrics {
                 safety_e6: 960_000,
                 utility_e6: 910_000,
-                capability_e6: 750_000,
+                capability_e6: 920_000,
             },
             next_violations: 0,
         },
