@@ -33,7 +33,7 @@ export default function ProfilesPage() {
           <span className="ent-label">{available.length} SELECIONADO(S)</span>
         </div>
         <fieldset className="ent-fieldset">
-          <legend>Selecione os departamentos disponíveis no seu portal</legend>
+          <legend>Selecionar departamentos</legend>
           <div className="ent-persona-grid">
             {data.personas.map(item => (
               <label

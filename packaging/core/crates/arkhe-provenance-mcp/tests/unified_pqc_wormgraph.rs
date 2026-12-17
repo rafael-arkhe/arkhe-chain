@@ -1,6 +1,7 @@
-use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader};
+use arkhe_core::evidence::{EvidenceCommitter, EvidenceReader};
 use arkhe_provenance_mcp::{verify_pqc_envelope, AppState, PqcProofEnvelope};
 use arkhe_verify_core::mmr::InclusionProof;
+use arkhe_wormgraph::WormGraph;
 use serde_json::Value;
 
 const VECTORS_JSON: &str = include_str!("../../../../../tests/vectors/akg_unified_v1.json");
@@ -53,22 +54,16 @@ async fn provenance_mcp_verifies_unified_mldsa65_mmr_v2_and_persists_in_wormgrap
 
     let digest = verify_pqc_envelope(&envelope).expect("valid unified PQC envelope must pass");
     let state = AppState::default();
-    let ev = EvidenceEnvelope {
-        record_hash: digest,
-        kind: "arkhe-receipt/v1".to_string(),
-        subject: digest,
-        payload_digest: digest,
-        policy_digest: None,
-        causal_parents: Vec::new(),
-    };
+    let ev =
+        WormGraph::build_canonical_envelope("arkhe-receipt/v1", digest, digest, None, Vec::new());
     let committed = state
         .wormgraph
         .append_verified(ev.clone())
         .await
         .expect("wormgraph append");
-    assert_eq!(committed, digest);
+    assert_eq!(committed, ev.record_hash);
     assert_eq!(
-        state.wormgraph.get(digest).await.expect("wormgraph get"),
+        state.wormgraph.get(committed).await.expect("wormgraph get"),
         Some(ev)
     );
 

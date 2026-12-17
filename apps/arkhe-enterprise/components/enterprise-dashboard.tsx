@@ -32,6 +32,7 @@ function EvidenceDialog({
   close: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const triggerRef = useRef<HTMLElement | null>(null);
   const [technical, setTechnical] = useState(false);
   const query = useQuery({
     queryKey: ['enterprise-proof', document.id],
@@ -39,7 +40,7 @@ function EvidenceDialog({
     retry: false,
   });
   useEffect(() => {
-    const previousFocus =
+    triggerRef.current =
       window.document.activeElement instanceof HTMLElement
         ? window.document.activeElement
         : null;
@@ -47,8 +48,8 @@ function EvidenceDialog({
     element?.showModal();
     return () => {
       element?.close();
-      if (previousFocus?.isConnected) {
-        previousFocus.focus();
+      if (triggerRef.current?.isConnected) {
+        triggerRef.current.focus();
       }
     };
   }, []);

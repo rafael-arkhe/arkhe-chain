@@ -8,11 +8,16 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 from arkhe_runtime import stylus_gate as stylus_gate_module
+from arkhe_runtime.gate import GateProfile
 from arkhe_runtime.lifelong import LifelongProjector, _keccak256
 from arkhe_runtime.stylus_gate import (
     DEFAULT_STYLUS_POLICY_FP,
@@ -20,8 +25,10 @@ from arkhe_runtime.stylus_gate import (
     VERIFY_TRANSITION_INVARIANTS_SELECTOR,
     VERIFY_TRANSITION_INVARIANTS_SIGNATURE,
     StylusGateClient,
+    StylusResponseIntegrityError,
     StylusSubmissionResult,
     StylusTransitionPayload,
+    decode_verify_transition_invariants_return,
     pack_i64_be,
     recompute_l2_delta_fp,
 )
@@ -150,6 +157,7 @@ def test_lifelong_projector_submits_signed_ewc_and_replay_transitions_to_stylus_
         lr=0.05,
         ewc_lambda=10.0,
         replay_capacity=16,
+        gate_profile=GateProfile.LOCAL_LAB,
         stylus_client=client,
         stylus_signing_key=signing_key,
         target_model_address="0x2222222222222222222222222222222222222222",
@@ -280,6 +288,7 @@ def test_lifelong_projector_rejects_and_halves_lr_when_stylus_gate_rejects():
     )
     projector = LifelongProjector(
         lr=0.08,
+        gate_profile=GateProfile.LOCAL_LAB,
         stylus_client=client,
         stylus_signing_key=signing_key,
         seed=11,
@@ -298,13 +307,20 @@ def test_lifelong_projector_rejects_and_halves_lr_when_stylus_gate_rejects():
 
 def test_stylus_gate_client_eth_call_decodes_verify_transition_invariants_return():
     signing_key = Ed25519PrivateKey.from_private_bytes(bytes([0x55] * 32))
-    expected_hash_after = bytes([0xAA] * 32)
-    expected_proof_hash = bytes([0xBB] * 32)
-    encoded_return = abi_encode(
-        ["bool", "uint8", "uint64", "bytes32", "bytes32"],
-        [True, 0, 1_234_567, expected_hash_after, expected_proof_hash],
-    )
     seen_requests: list[dict] = []
+
+    client = StylusGateClient(
+        contract_address="0x1111111111111111111111111111111111111111",
+        rpc_url="http://127.0.0.1:8547",
+        policy_fp=(5_000_000, 800_000, 150_000, 10_000_000, 1),
+    )
+    projector = LifelongProjector(
+        lr=0.05,
+        gate_profile=GateProfile.LOCAL_LAB,
+        stylus_client=client,
+        stylus_signing_key=signing_key,
+        seed=19,
+    )
 
     class _FakeResp:
         def __enter__(self):
@@ -314,6 +330,18 @@ def test_stylus_gate_client_eth_call_decodes_verify_transition_invariants_return
             return False
 
         def read(self) -> bytes:
+            payload = projector.last_stylus_payload
+            assert payload is not None
+            encoded_return = abi_encode(
+                ["bool", "uint8", "uint64", "bytes32", "bytes32"],
+                [
+                    True,
+                    0,
+                    payload.declared_delta_norm_fp,
+                    payload.model_hash_after,
+                    payload.signing_digest,
+                ],
+            )
             return json.dumps(
                 {"jsonrpc": "2.0", "id": 1, "result": "0x" + encoded_return.hex()}
             ).encode("utf-8")
@@ -322,17 +350,6 @@ def test_stylus_gate_client_eth_call_decodes_verify_transition_invariants_return
         seen_requests.append(json.loads(req.data.decode("utf-8")))
         return _FakeResp()
 
-    client = StylusGateClient(
-        contract_address="0x1111111111111111111111111111111111111111",
-        rpc_url="http://127.0.0.1:8547",
-        policy_fp=(5_000_000, 800_000, 150_000, 10_000_000, 1),
-    )
-    projector = LifelongProjector(
-        lr=0.05,
-        stylus_client=client,
-        stylus_signing_key=signing_key,
-        seed=19,
-    )
     with patch("arkhe_runtime.stylus_gate.urllib_request.urlopen", side_effect=_fake_urlopen):
         res = projector.propose_and_apply(
             np.array([0.2, 0.3, 0.4, 0.5]), proposal_id="eth-call-step", reward=0.5
@@ -341,8 +358,223 @@ def test_stylus_gate_client_eth_call_decodes_verify_transition_invariants_return
     assert res["applied"] is True
     assert res["status"] == "AUTHORIZED_FOR_INTEGRATION"
     assert res["stylus_status_code"] == 0
+    assert projector.last_stylus_payload is not None
+    assert res["model_hash_after"] == projector.last_stylus_payload.model_hash_after.hex()
+    assert res["proof_hash"] == projector.last_stylus_payload.signing_digest.hex()
     assert len(seen_requests) == 1
     assert seen_requests[0]["method"] == "eth_call"
     call_data_hex = seen_requests[0]["params"][0]["data"]
     assert call_data_hex.startswith("0x" + VERIFY_TRANSITION_INVARIANTS_SELECTOR.hex())
     assert not call_data_hex.startswith("0x" + LEGACY_SUBMIT_TRANSITION_SELECTOR.hex())
+
+
+@contextmanager
+def _local_jsonrpc_server(result_provider):
+    """Sobe um servidor HTTP JSON-RPC local efêmero para testar `StylusGateClient` via `eth_call`."""
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            encoded_bytes = result_provider(body)
+            response = json.dumps(
+                {"jsonrpc": "2.0", "id": body.get("id", 1), "result": "0x" + encoded_bytes.hex()}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address
+        yield f"http://{host}:{port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_lifelong_projector_blocks_weight_mutation_on_contradictory_stylus_rpc_response():
+    signing_key = Ed25519PrivateKey.from_private_bytes(bytes([0x61] * 32))
+    projector_ref: list[LifelongProjector] = []
+
+    def _contradictory_rpc(_body: dict) -> bytes:
+        payload = projector_ref[0].last_stylus_payload
+        assert payload is not None
+        return abi_encode(
+            ["bool", "uint8", "uint64", "bytes32", "bytes32"],
+            [
+                True,
+                1,  # REJECTED_INVALID_SIGNATURE contradizendo approved=True
+                payload.declared_delta_norm_fp,
+                payload.model_hash_after,
+                payload.signing_digest,
+            ],
+        )
+
+    with _local_jsonrpc_server(_contradictory_rpc) as rpc_url:
+        client = StylusGateClient(
+            contract_address="0x1111111111111111111111111111111111111111",
+            rpc_url=rpc_url,
+            policy_fp=DEFAULT_STYLUS_POLICY_FP,
+        )
+        projector = LifelongProjector(
+            lr=0.08,
+            gate_profile=GateProfile.LOCAL_LAB,
+            stylus_client=client,
+            stylus_signing_key=signing_key,
+            seed=23,
+        )
+        projector_ref.append(projector)
+        before = {name: getattr(projector, name).copy() for name in ("W1", "b1", "W2", "b2")}
+
+        res = projector.propose_and_apply(
+            np.array([0.3, 0.4, 0.2, 0.5]),
+            proposal_id="contradictory-rpc-step",
+            reward=0.4,
+        )
+
+    assert res["applied"] is False
+    assert res["status"] == "REJECTED_UNVERIFIED_STYLUS_RESPONSE"
+    assert projector.last_status == "REJECTED_UNVERIFIED_STYLUS_RESPONSE"
+    assert projector.lr == 0.04
+    for name, expected in before.items():
+        assert np.array_equal(getattr(projector, name), expected)
+
+
+def test_lifelong_projector_blocks_weight_mutation_on_forged_stylus_digests():
+    signing_key = Ed25519PrivateKey.from_private_bytes(bytes([0x62] * 32))
+    cases = [
+        ("forged-model-hash-after", bytes([0xAA] * 32), None),
+        ("forged-signing-digest", None, bytes([0xBB] * 32)),
+    ]
+
+    for proposal_id, forged_hash_after, forged_digest in cases:
+        projector_ref: list[LifelongProjector] = []
+
+        def _forged_rpc(
+            _body: dict,
+            _ref: list[LifelongProjector] = projector_ref,
+            _hash_after: bytes | None = forged_hash_after,
+            _digest: bytes | None = forged_digest,
+        ) -> bytes:
+            payload = _ref[0].last_stylus_payload
+            assert payload is not None
+            return abi_encode(
+                ["bool", "uint8", "uint64", "bytes32", "bytes32"],
+                [
+                    True,
+                    0,
+                    payload.declared_delta_norm_fp,
+                    _hash_after if _hash_after is not None else payload.model_hash_after,
+                    _digest if _digest is not None else payload.signing_digest,
+                ],
+            )
+
+        with _local_jsonrpc_server(_forged_rpc) as rpc_url:
+            client = StylusGateClient(
+                contract_address="0x1111111111111111111111111111111111111111",
+                rpc_url=rpc_url,
+                policy_fp=DEFAULT_STYLUS_POLICY_FP,
+            )
+            projector = LifelongProjector(
+                lr=0.08,
+                gate_profile=GateProfile.LOCAL_LAB,
+                stylus_client=client,
+                stylus_signing_key=signing_key,
+                seed=29,
+            )
+            projector_ref.append(projector)
+            before = {name: getattr(projector, name).copy() for name in ("W1", "b1", "W2", "b2")}
+
+            res = projector.propose_and_apply(
+                np.array([0.4, 0.2, 0.5, 0.1]),
+                proposal_id=proposal_id,
+                reward=0.6,
+            )
+
+        assert res["applied"] is False
+        assert res["status"] == "REJECTED_UNVERIFIED_STYLUS_RESPONSE"
+        assert projector.last_status == "REJECTED_UNVERIFIED_STYLUS_RESPONSE"
+        assert projector.lr == 0.04
+        for name, expected in before.items():
+            assert np.array_equal(getattr(projector, name), expected)
+
+
+def test_lifelong_projector_enforces_local_gate_alongside_stylus_client():
+    signing_key = Ed25519PrivateKey.from_private_bytes(bytes([0x63] * 32))
+
+    def _valid_stylus_transport(
+        _addr: str, calldata: bytes, payload: StylusTransitionPayload
+    ) -> StylusSubmissionResult:
+        return StylusSubmissionResult(
+            approved=True,
+            status_code=0,
+            status="AUTHORIZED_FOR_INTEGRATION",
+            recomputed_delta_norm_fp=payload.declared_delta_norm_fp,
+            model_hash_after_hex=payload.model_hash_after.hex(),
+            proof_hash_hex=payload.signing_digest.hex(),
+            calldata_hex="0x" + calldata.hex(),
+        )
+
+    client = StylusGateClient(
+        contract_address="0x1111111111111111111111111111111111111111",
+        transport=_valid_stylus_transport,
+    )
+    # Perfil PRODUCTION sem authority_client força o MetacognitiveGate local a rejeitar em modo fail-closed.
+    projector = LifelongProjector(
+        lr=0.08,
+        enforce_gate=True,
+        gate_profile=GateProfile.PRODUCTION,
+        stylus_client=client,
+        stylus_signing_key=signing_key,
+        seed=31,
+    )
+    before = {name: getattr(projector, name).copy() for name in ("W1", "b1", "W2", "b2")}
+
+    res = projector.propose_and_apply(
+        np.array([0.2, 0.5, 0.3, 0.4]),
+        proposal_id="dual-gate-local-reject",
+        reward=0.5,
+    )
+
+    assert res["applied"] is False
+    assert res["status"] != "AUTHORIZED_FOR_INTEGRATION"
+    assert projector.lr == 0.04
+    for name, expected in before.items():
+        assert np.array_equal(getattr(projector, name), expected)
+
+
+def test_decode_verify_transition_invariants_rejects_malformed_abi():
+    valid = abi_encode(
+        ["bool", "uint8", "uint64", "bytes32", "bytes32"],
+        [True, 0, 123_456, bytes([0x11] * 32), bytes([0x22] * 32)],
+    )
+    assert len(valid) == 160
+
+    # Comprimento truncado ou com bytes excedentes (trailing bytes)
+    for bad_len in (b"", valid[:159], valid + b"\x00", valid + b"\x00" * 32):
+        with pytest.raises(StylusResponseIntegrityError):
+            decode_verify_transition_invariants_return(bad_len)
+
+    # bool não canônico (> 1)
+    non_canonical_bool = (2).to_bytes(32, "big") + valid[32:]
+    with pytest.raises(StylusResponseIntegrityError):
+        decode_verify_transition_invariants_return(non_canonical_bool)
+
+    # uint8 fora da faixa (> 255)
+    bad_uint8 = valid[:32] + (256).to_bytes(32, "big") + valid[64:]
+    with pytest.raises(StylusResponseIntegrityError):
+        decode_verify_transition_invariants_return(bad_uint8)
+
+    # uint64 fora da faixa (>= 2**64)
+    bad_uint64 = valid[:64] + (1 << 64).to_bytes(32, "big") + valid[96:]
+    with pytest.raises(StylusResponseIntegrityError):
+        decode_verify_transition_invariants_return(bad_uint64)
