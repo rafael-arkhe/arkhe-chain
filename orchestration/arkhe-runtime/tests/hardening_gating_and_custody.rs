@@ -99,6 +99,7 @@ fn sample_worker(input_digest: Digest32, output_digest: Digest32) -> WorkerExecu
         confidence_bps: Some(9500),
         uncertainty_note: None,
         execution_id: "exec-hardening-1".into(),
+        formal_invariant_proof: None,
     }
 }
 

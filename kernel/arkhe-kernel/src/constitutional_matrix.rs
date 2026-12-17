@@ -1188,6 +1188,7 @@ mod tests {
                 confidence_bps: Some(9_500),
                 uncertainty_note: None,
                 execution_id: "exec-fc".into(),
+                formal_invariant_proof: None,
             };
             let ctx = ConstitutionalContext {
                 operation_class: op_class,

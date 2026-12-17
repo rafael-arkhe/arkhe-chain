@@ -297,6 +297,7 @@ fn make_test_worker(input_digest: Digest32, id: u32, tag: &str) -> WorkerExecuti
         confidence_bps: Some(9_900),
         uncertainty_note: None,
         execution_id: format!("{tag}-{id}"),
+        formal_invariant_proof: None,
     }
 }
 
