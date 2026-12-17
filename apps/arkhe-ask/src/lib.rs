@@ -372,14 +372,7 @@ pub fn router_with_journal_and_snapshot_trust(
     journal: Arc<dyn events::ProofJournal>,
     snapshot_trust: providers::invariant::SnapshotCheckpointTrust,
 ) -> Router {
-    let app = routes(
-        store,
-        llm,
-        Some(journal),
-        None,
-        None,
-        Some(snapshot_trust),
-    );
+    let app = routes(store, llm, Some(journal), None, None, Some(snapshot_trust));
     let app = if let Some(auth) = auth {
         app.route_layer(middleware::from_fn_with_state(auth, auth::authenticate))
     } else {
