@@ -81,7 +81,8 @@
         "20261215000007_cloud_billing_role.sql": "d01bef706c30d039ca808b006eb4265709b90f2c335d138ff2b7853292d1bde8",
         "20261215000008_api_key_lookup_by_hash.sql": "21a85735ff007f2f8f2260f4ea0e8183e89450462abdc6385968d2b173fde0d6",
         "20261216000008_revoke_public_definer_execute.sql": "c172f3660b699dba6cfe16534569177aa4a074162d80bb56f764f638e356f619",
-        "20261216000009_revoked_tokens_tenant_pk.sql": "7c393db68b9908985d4ffbb29e4ce675a34021361ebafe2d8c476b901c77a300"
+        "20261216000009_revoked_tokens_tenant_pk.sql": "7c393db68b9908985d4ffbb29e4ce675a34021361ebafe2d8c476b901c77a300",
+        "20261216000010_batch_billing_helpers.sql": "1712dfb2692568de3769c934017fcce0e18862f03c6b5018488bd566858f9ccc"
       }
     },
     "storage-sql": {
