@@ -24,8 +24,8 @@ use arkhe_safety_gateway::{
     daemon_client::SafetyDaemonClient,
     jules_bridge::{serve_jules_bridge, JulesBridge},
     jules_wire::{
-        read_frame, write_frame, ContentHash, Did, RequestIdentity, SafetyClearance,
-        SidecarEvalRequest, SidecarEvalResponse, Timestamp, WorkIntent, WorkIntentType,
+        read_frame, write_frame, ContentHash, Did, JulesWorkIntent, RequestIdentity,
+        SafetyClearance, SidecarEvalRequest, SidecarEvalResponse, Timestamp, WorkIntentType,
         MAX_IPC_FRAME_BYTES,
     },
     relayer::{
@@ -63,7 +63,7 @@ fn current_uid() -> u32 {
 
 fn sample_jules_request(prompt: &str) -> SidecarEvalRequest {
     SidecarEvalRequest {
-        intent: WorkIntent {
+        intent: JulesWorkIntent {
             requested_by: Did("did:arkhe:jules-agent".into()),
             intent_type: WorkIntentType::RunJulesSession,
             target: ContentHash::hash(b"rafael-arkhe/quadratic-agi"),

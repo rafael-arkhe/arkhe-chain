@@ -6,6 +6,7 @@ members = [
   "kernel/arkhe-l10n",
   "kernel/arkhe-gate",
   "kernel/arkhe-safety-core",
+  "kernel/arkhe-safety-protocol",
   "kernel/arkhe-safety-transport",
   "kernel/arkhe-kernel",
   "firmware/arkhe-safety-mcu-stm32h7-hal",
@@ -52,6 +53,7 @@ members = [
   "orchestration/arkhe-health",
   "orchestration/arkhe-telemetry",
   "orchestration/arkhe-runtime",
+  "orchestration/arkhe-runtime-client",
   "orchestration/arkhe-runtime/onchain-client",
   "orchestration/arkhe-runtime/evm-governance-hub",
   "orchestration/arkhe-supervisor",
@@ -59,6 +61,7 @@ members = [
   "orchestration/arkhe-safety-daemon",
   "orchestration/arkhe-lease-distributor",
   "orchestration/arkhe-safety-gateway",
+  "orchestration/arkhe-heartbeat-bridge",
   "orchestration/arkhe-health-agent",
   "orchestration/arkhe-host-dispatch",
 

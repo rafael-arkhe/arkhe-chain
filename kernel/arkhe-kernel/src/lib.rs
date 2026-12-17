@@ -1286,11 +1286,19 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                         reason: format!("safety plane post-execution receipt failed: {err}"),
                     };
                 }
-                AuthorizationDecision::Allow {
-                    authorization_ref: receipt.authorization_ref,
-                }
+                Self::authorize_checked_with_proof(receipt)
             }
             Err(reject) => reject,
+        }
+    }
+
+    /// Único construtor verificado de [`AuthorizationDecision::Allow`], exigindo um
+    /// [`ConstitutionalAuthorizationReceipt`] já validado pelo núcleo.
+    fn authorize_checked_with_proof(
+        receipt: ConstitutionalAuthorizationReceipt,
+    ) -> AuthorizationDecision {
+        AuthorizationDecision::Allow {
+            authorization_ref: receipt.authorization_ref,
         }
     }
 
@@ -1304,9 +1312,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         metrics: &agi_gate::AgiAuthorizationMetrics,
     ) -> AuthorizationDecision {
         match self.authorize_with_receipt(intent, worker_record, policy, metrics) {
-            Ok(receipt) => AuthorizationDecision::Allow {
-                authorization_ref: receipt.authorization_ref,
-            },
+            Ok(receipt) => Self::authorize_checked_with_proof(receipt),
             Err(reject) => reject,
         }
     }
@@ -1499,9 +1505,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             .authorize_admitted_with_receipt(intent, worker, policy, evidence, metrics)
             .await
         {
-            Ok(receipt) => AuthorizationDecision::Allow {
-                authorization_ref: receipt.authorization_ref,
-            },
+            Ok(receipt) => Self::authorize_checked_with_proof(receipt),
             Err(reject) => reject,
         }
     }
@@ -1570,9 +1574,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             )
             .await
         {
-            Ok(receipt) => AuthorizationDecision::Allow {
-                authorization_ref: receipt.authorization_ref,
-            },
+            Ok(receipt) => Self::authorize_checked_with_proof(receipt),
             Err(reject) => reject,
         }
     }
@@ -1687,9 +1689,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             )
             .await
         {
-            Ok(receipt) => AuthorizationDecision::Allow {
-                authorization_ref: receipt.authorization_ref,
-            },
+            Ok(receipt) => Self::authorize_checked_with_proof(receipt),
             Err(reject) => reject,
         }
     }
@@ -1907,9 +1907,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             )
             .await
         {
-            Ok(receipt) => AuthorizationDecision::Allow {
-                authorization_ref: receipt.authorization_ref,
-            },
+            Ok(receipt) => Self::authorize_checked_with_proof(receipt),
             Err(reject) => reject,
         }
     }
@@ -2018,9 +2016,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             )
             .await
         {
-            Ok(receipt) => AuthorizationDecision::Allow {
-                authorization_ref: receipt.authorization_ref,
-            },
+            Ok(receipt) => Self::authorize_checked_with_proof(receipt),
             Err(reject) => reject,
         }
     }
@@ -2140,9 +2136,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             )
             .await
         {
-            Ok(receipt) => AuthorizationDecision::Allow {
-                authorization_ref: receipt.authorization_ref,
-            },
+            Ok(receipt) => Self::authorize_checked_with_proof(receipt),
             Err(reject) => reject,
         }
     }
@@ -2255,9 +2249,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             )
             .await
         {
-            Ok(receipt) => AuthorizationDecision::Allow {
-                authorization_ref: receipt.authorization_ref,
-            },
+            Ok(receipt) => Self::authorize_checked_with_proof(receipt),
             Err(reject) => reject,
         }
     }
@@ -3026,8 +3018,8 @@ mod agi_gate_containment_tests {
         });
         let allowed = gate.authorize_with_metrics(&intent, Some(&worker), &policy, &metrics);
         assert!(
-            matches!(allowed, AuthorizationDecision::Allow { .. }),
-            "expected Allow with explicit AgiAuthorizationMetrics, got {allowed:?}"
+            allowed.into_authorization_ref().is_ok(),
+            "expected Allow with explicit AgiAuthorizationMetrics"
         );
     }
 }

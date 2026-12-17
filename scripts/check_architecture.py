@@ -402,6 +402,10 @@ def main():
             "formal",
             "eval",
             "p2p",
+            "contracts",
+            "firmware",
+            "packaging",
+            "python",
         ],
         vendors | excluded_paths,
     )
