@@ -103,13 +103,13 @@
     "version": "0.1.0"
   },
   "arkhe-agi-invariant-plane": {
-    "version": "0.1.0",
+    "manifest": "cognition/arkhe-agi-invariant-plane/Cargo.toml",
     "source": null,
-    "manifest": "cognition/arkhe-agi-invariant-plane/Cargo.toml"
+    "version": "0.1.0"
   },
   "arkhe-agi-lean-bridge": {
-    "version": "0.1.0",
-    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=37a2638c314a9b3fd75c7a930ce3b08aca9f1803#37a2638c314a9b3fd75c7a930ce3b08aca9f1803"
+    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=37a2638c314a9b3fd75c7a930ce3b08aca9f1803#37a2638c314a9b3fd75c7a930ce3b08aca9f1803",
+    "version": "0.1.0"
   },
   "arkhe-cognition-bridge": {
     "manifest": "cognition/arkhe-cognition-bridge/Cargo.toml",
@@ -155,16 +155,10 @@
     "source": null,
     "version": "0.1.0"
   },
-  "arkhe-pqc-core": [
-    {
-      "version": "0.1.0",
-      "source": "git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb#598d2d0e07026c1dd8366a9ded7a108b904367fb"
-    },
-    {
-      "source": "git+https://github.com/rafael-arkhe/arkhe?rev=934f8e423171fa5f884268a0bfdeed3be430bcae#934f8e423171fa5f884268a0bfdeed3be430bcae",
-      "version": "0.1.0"
-    }
-  ],
+  "arkhe-pqc-core": {
+    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb#598d2d0e07026c1dd8366a9ded7a108b904367fb",
+    "version": "0.1.0"
+  },
   "arkhe-rag": {
     "manifest": "cognition/arkhe-rag/Cargo.toml",
     "source": null,
@@ -185,16 +179,10 @@
     "source": null,
     "version": "0.1.0"
   },
-  "arkhe-verify-primitives": [
-    {
-      "version": "0.1.0",
-      "source": "git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb#598d2d0e07026c1dd8366a9ded7a108b904367fb"
-    },
-    {
-      "source": "git+https://github.com/rafael-arkhe/arkhe?rev=934f8e423171fa5f884268a0bfdeed3be430bcae#934f8e423171fa5f884268a0bfdeed3be430bcae",
-      "version": "0.1.0"
-    }
-  ],
+  "arkhe-verify-primitives": {
+    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb#598d2d0e07026c1dd8366a9ded7a108b904367fb",
+    "version": "0.1.0"
+  },
   "arkhe-world-model": {
     "manifest": "cognition/arkhe-world-model/Cargo.toml",
     "source": null,
