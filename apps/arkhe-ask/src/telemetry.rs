@@ -31,6 +31,10 @@ fn describe_ask_metrics() {
             "arkhe_ask_worker_retries_total",
             "Total Kafka outbox worker retry attempts by phase"
         );
+        metrics::describe_counter!(
+            "arkhe_outbox_lag_sample_retries_total",
+            "Total background Kafka partition lag sampling retry attempts"
+        );
         metrics::describe_gauge!(
             "arkhe_kafka_consumer_offset_lag",
             "Aggregate Kafka consumer offset lag across all partitions"
@@ -85,6 +89,15 @@ pub fn record_outbox_worker_retry(stage: &'static str) {
         .with_description("Total Kafka outbox worker retry attempts by stage")
         .build()
         .add(1, &[KeyValue::new("stage", stage)]);
+}
+
+pub fn record_outbox_lag_sample_retry() {
+    metrics::counter!("arkhe_outbox_lag_sample_retries_total").increment(1);
+    arkhe_telemetry::meter("arkhe-ask")
+        .u64_counter("arkhe.outbox.lag_sample_retries")
+        .with_description("Total background Kafka partition lag sampling retry attempts")
+        .build()
+        .add(1, &[]);
 }
 
 pub fn record_kafka_consumer_offset_lag(lag: u64) {

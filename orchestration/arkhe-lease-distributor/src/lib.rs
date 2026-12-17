@@ -538,6 +538,84 @@ pub fn default_single_signer_config(
     }
 }
 
+/// Runs the distributor polling loop until `shutdown_rx` signals `true`.
+///
+/// Updates `heartbeat_file` on healthy publish cycles so `arkhe-health-agent` can expose
+/// `/healthz` and `/readyz` without embedding an async HTTP framework in the daemon.
+pub async fn run_distributor_loop(
+    distributor: &LeaseDistributor,
+    poll_interval: std::time::Duration,
+    heartbeat_file: Option<&std::path::Path>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut interval =
+        tokio::time::interval(poll_interval.max(std::time::Duration::from_millis(50)));
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = interval.tick() => {
+                match distributor.publish_once().await {
+                    Ok(PublishOutcome::PublishedNominal { lease, relayed_on_chain }) => {
+                        tracing::info!(
+                            epoch_id = lease.epoch_id,
+                            height = lease.juno_block_height,
+                            relayed_on_chain,
+                            "published nominal SafetyEpochLease"
+                        );
+                        metrics::counter!(
+                            "arkhe_lease_distributor_cycles_total",
+                            "outcome" => "nominal"
+                        )
+                        .increment(1);
+                        if let Some(hb) = heartbeat_file {
+                            let _ = arkhe_observability::touch_heartbeat_file(hb);
+                        }
+                    }
+                    Ok(PublishOutcome::PublishedRevocation { lease, reason }) => {
+                        tracing::warn!(
+                            epoch_id = lease.epoch_id,
+                            reason = %reason,
+                            "published global E-stop/veto SafetyEpochLease revocation"
+                        );
+                        metrics::counter!(
+                            "arkhe_lease_distributor_cycles_total",
+                            "outcome" => "revocation"
+                        )
+                        .increment(1);
+                        if let Some(hb) = heartbeat_file {
+                            let _ = arkhe_observability::touch_heartbeat_file(hb);
+                        }
+                    }
+                    Ok(PublishOutcome::RenewalHaltedStalled { last_height, stalled_for_secs }) => {
+                        metrics::counter!(
+                            "arkhe_lease_distributor_cycles_total",
+                            "outcome" => "stalled"
+                        )
+                        .increment(1);
+                        tracing::error!(
+                            last_height,
+                            stalled_for_secs,
+                            "xclock-heartbeat-supervisor stalled; halting lease renewals for fail-closed expiry"
+                        );
+                    }
+                    Err(err) => {
+                        metrics::counter!(
+                            "arkhe_lease_distributor_cycles_total",
+                            "outcome" => "error"
+                        )
+                        .increment(1);
+                        tracing::error!(error = %err, "lease distributor cycle failed; fail-closed TTL will expire");
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,5 +783,115 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn daemon_updates_heartbeat_file_and_serves_sync_metrics() {
+        use std::io::{Read, Write};
+
+        let key = SigningKey::from_bytes(&[0x7Bu8; 32]);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let lease_path = std::env::temp_dir().join(format!(
+            "arkhe-distributor-hb-lease-{}-{nanos}.json",
+            std::process::id()
+        ));
+        let hb_file = std::env::temp_dir().join(format!(
+            "arkhe-distributor-hb-{}-{nanos}.hb",
+            std::process::id()
+        ));
+        let bus = SharedMemoryLeaseBus::new(&lease_path);
+
+        let xclock = Arc::new(MockXClock {
+            state: Mutex::new(XClockHeartbeatState {
+                tick_count: 1,
+                last_block_height: 500,
+                last_block_time: 1_700_000_500,
+                last_hash: "blockhash500".into(),
+                unjail_count: 0,
+                last_unjail_height: 0,
+                last_unjail_time: 0,
+            }),
+        });
+        let evm = Arc::new(MockEvm {
+            state: Mutex::new(EvmSafetyPlaneState {
+                circuit_breaker_tripped: false,
+                safety_veto_active: false,
+                heartbeat_enforced: true,
+                heartbeat_ttl_seconds: 30,
+                last_heartbeat_block_height: 499,
+                is_heartbeat_fresh: true,
+            }),
+            recorded: Mutex::new(Vec::new()),
+        });
+
+        let cfg = default_single_signer_config("dist-hb-v1", key, 15);
+        let distributor =
+            Arc::new(LeaseDistributor::new(xclock, evm, bus, cfg).expect("create distributor"));
+
+        // Reject non-loopback metrics bind address fail-closed.
+        assert!(
+            arkhe_observability::spawn_loopback_sync_metrics_server(
+                "0.0.0.0:0",
+                "arkhe-lease-distributor"
+            )
+            .is_err(),
+            "non-loopback metrics address must be rejected"
+        );
+
+        let metrics_handle = arkhe_observability::spawn_loopback_sync_metrics_server(
+            "127.0.0.1:0",
+            "arkhe-lease-distributor",
+        )
+        .expect("spawn loopback metrics server");
+        let metrics_addr = metrics_handle.local_addr();
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let dist_clone = Arc::clone(&distributor);
+        let hb_clone = hb_file.clone();
+        let loop_handle = tokio::spawn(async move {
+            run_distributor_loop(
+                &dist_clone,
+                std::time::Duration::from_millis(50),
+                Some(&hb_clone),
+                shutdown_rx,
+            )
+            .await;
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let raw_hb = std::fs::read_to_string(&hb_file)
+            .expect("heartbeat file must be written on healthy distributor cycles");
+        let ts: u64 = raw_hb
+            .trim()
+            .parse()
+            .expect("heartbeat file must contain unix timestamp");
+        assert!(ts > 0);
+
+        let mut stream = std::net::TcpStream::connect(metrics_addr).expect("connect metrics");
+        stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK from /metrics, got: {response}"
+        );
+        assert!(
+            response.contains("http_requests_total"),
+            "expected Prometheus metrics exposition, got: {response}"
+        );
+
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(std::time::Duration::from_secs(2), loop_handle)
+            .await
+            .expect("run_distributor_loop must stop on shutdown")
+            .expect("loop join");
+        metrics_handle.shutdown();
+        let _ = std::fs::remove_file(&lease_path);
+        let _ = std::fs::remove_file(&hb_file);
     }
 }

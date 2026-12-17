@@ -1,6 +1,6 @@
 # Build this image only from a public source snapshot produced by sourceSnapshot.
 # Network is allowed during dependency preparation, never during generated tests.
-FROM docker.io/library/rust:1.96-bookworm
+FROM docker.io/library/rust:1.100.1-bookworm
 ENV CARGO_HOME=/opt/cargo
 COPY . /build
 WORKDIR /build
