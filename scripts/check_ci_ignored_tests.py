@@ -77,6 +77,11 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
         "lib",
         "zk_spdx_proving_and_verification_succeeds_without_disclosing_sbom",
     ): "Full RISC Zero STARK proof generation is compute-intensive; not a PostgreSQL integration test",
+    (
+        "omninode-service",
+        "lib",
+        "bench_concurrent_route_inference_and_chain_status",
+    ): "Manual concurrent routing throughput benchmark in omninode-service; not a PostgreSQL integration test",
 }
 
 IGNORE_ATTR_RE = re.compile(r"^\s*#\[ignore(?:\s*=\s*\"[^\"]*\")?\s*\]\s*$")

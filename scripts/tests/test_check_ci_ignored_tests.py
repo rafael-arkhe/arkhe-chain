@@ -37,7 +37,7 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
             ),
             {t.key for t in covered},
         )
-        self.assertEqual(len(allowlisted), 8)
+        self.assertEqual(len(allowlisted), 9)
         self.assertEqual(
             {t.function for t in allowlisted},
             {
@@ -46,6 +46,7 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
                 "process_crash_child",
                 "tdx_hardware_e2e_confidential_spdx_admitted_by_kernel",
                 "bench_16_writers_16_readers_solana_swap_gateway",
+                "bench_concurrent_route_inference_and_chain_status",
                 "postgres_concurrent_enqueue_and_work_status_e2e",
                 "zk_spdx_proving_and_verification_succeeds_without_disclosing_sbom",
             },
@@ -68,7 +69,7 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
                 workflow_path=tmp_workflow
             )
             self.assertEqual(stale, [])
-            self.assertEqual(len(allowlisted), 8)
+            self.assertEqual(len(allowlisted), 9)
             self.assertGreaterEqual(len(covered), 41)
             self.assertEqual(
                 [(t.package, t.target, t.function) for t in uncovered],
