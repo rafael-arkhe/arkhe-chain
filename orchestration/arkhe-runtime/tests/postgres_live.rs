@@ -23,7 +23,14 @@ fn intent() -> WorkIntent {
     }
 }
 fn worker(i: &WorkIntent) -> WorkerExecutionRecord {
-    arkhe_agent::plan(i, vec![]).1
+    use arkhe_agent::{Planner, PlanningTask, TopologicalDagPlanner};
+    let task = PlanningTask {
+        task_id: "postgres-live-simulate".into(),
+        nodes: vec!["simulate".into()],
+        dependencies: vec![],
+        protected_nodes: std::collections::BTreeSet::new(),
+    };
+    TopologicalDagPlanner.plan_task(i, &task).unwrap().1
 }
 fn policy() -> PolicyBinding {
     PolicyBinding {

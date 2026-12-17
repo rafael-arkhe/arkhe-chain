@@ -22,8 +22,169 @@ impl PolicyResolver for Resolver {
         self.0.clone()
     }
 }
+
+struct NominalTestSafetyClient {
+    key: ed25519_dalek::SigningKey,
+}
+
+impl NominalTestSafetyClient {
+    fn new() -> Self {
+        Self {
+            key: ed25519_dalek::SigningKey::from_bytes(&[0x73u8; 32]),
+        }
+    }
+
+    fn sign(&self, phase: &str, label: &str) -> arkhe_kernel::SignedSafetyReceipt {
+        use ed25519_dalek::Signer;
+        let mut r = arkhe_kernel::SignedSafetyReceipt {
+            seq: 1,
+            prev_hash_hex: "0".repeat(64),
+            phase: phase.into(),
+            monotonic_ns: 1_000_000,
+            subject: label.into(),
+            payload_nonce: 1,
+            applied_torque_nm: 0.0,
+            released_to_wbc: true,
+            allowed: true,
+            safety_state: arkhe_kernel::safety_client::to_protocol_estop_state(
+                arkhe_kernel::kill_switch_model::EStopState::Nominal,
+            ),
+            watchdog_stage: "NOMINAL".into(),
+            hardware_estop_active: false,
+            receipt_digest_hex: String::new(),
+            signature_hex: String::new(),
+            verifying_key_hex: hex::encode(self.key.verifying_key().as_bytes()),
+        };
+        let digest = r.canonical_digest();
+        let sig = self.key.sign(&digest);
+        r.receipt_digest_hex = hex::encode(digest);
+        r.signature_hex = hex::encode(sig.to_bytes());
+        r
+    }
+}
+
+#[async_trait::async_trait]
+impl arkhe_kernel::CapabilityChecker for NominalTestSafetyClient {
+    async fn check_capability(
+        &self,
+        _principal: &str,
+        action: &str,
+        _scope: &str,
+        _now: u64,
+    ) -> arkhe_gate::Decision {
+        arkhe_gate::Decision::Allow {
+            action: action.to_string(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl arkhe_kernel::SafetyPlaneClient for NominalTestSafetyClient {
+    async fn fetch_status(
+        &self,
+    ) -> Result<arkhe_kernel::SafetyPlaneStatus, arkhe_kernel::SafetyClientError> {
+        Ok(arkhe_kernel::SafetyPlaneStatus {
+            ok: true,
+            code: "OK".into(),
+            safety_state: arkhe_kernel::kill_switch_model::EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            sto_latched: false,
+            quick_stop_latched: false,
+            audit_events: 1,
+            audit_healthy: true,
+            external_heartbeat_fresh: true,
+            external_heartbeat_ttl_remaining_secs: Some(30),
+            onchain_heartbeat_fresh: true,
+        })
+    }
+
+    async fn check_pre_dispatch_clamp(
+        &self,
+        cmd: &arkhe_kernel::PreDispatchActuatorCommand,
+    ) -> Result<arkhe_kernel::PreDispatchClampResult, arkhe_kernel::SafetyClientError> {
+        let receipt = self.sign("pre_dispatch_clamp", &cmd.joint_id);
+        Ok(arkhe_kernel::PreDispatchClampResult {
+            ok: true,
+            code: "OK".into(),
+            safety_state: arkhe_kernel::kill_switch_model::EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            released_to_wbc: true,
+            applied_torque_nm: cmd.torque_nm,
+            pre_token_clamp_applied: true,
+            receipt: Some(receipt),
+        })
+    }
+
+    fn verify_signed_receipt(
+        &self,
+        receipt: &arkhe_kernel::SignedSafetyReceipt,
+    ) -> Result<(), arkhe_kernel::SafetyClientError> {
+        receipt
+            .verify(&self.key.verifying_key())
+            .map_err(|err| arkhe_kernel::SafetyClientError::Rejected(err.to_string()))
+    }
+
+    async fn pre_dispatch(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("pre_dispatch", action))
+    }
+
+    async fn record_post_execution(
+        &self,
+        _intent_digest: &str,
+        _authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("post_execution", outcome))
+    }
+
+    fn pre_dispatch_blocking(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("pre_dispatch", action))
+    }
+
+    fn record_post_execution_blocking(
+        &self,
+        _intent_digest: &str,
+        _authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("post_execution", outcome))
+    }
+}
+
+fn nominal_gate(verdict: PolicyVerdict) -> ContainmentGate<Resolver> {
+    ContainmentGate::new(Resolver(verdict))
+        .with_safety_plane_client(std::sync::Arc::new(NominalTestSafetyClient::new()))
+}
 #[test]
 fn real_modules_and_containment_rejections() {
+    use arkhe_agent::{Planner, PlanningTask, TopologicalDagPlanner};
+    use arkhe_cognition_sdk::{EvidenceEnvelope, EvidenceReader};
+    use arkhe_learning::dream_rsi::{
+        evaluate_shadow_traces, host_eval_signing_message, HostShadowTraceAttestationPayload,
+        ShadowRunInput, ShadowTraceEntry, HOST_TRACE_ATTESTATION_KIND,
+        HOST_TRACE_EVAL_PAYLOAD_DOMAIN, HOST_TRACE_EVAL_SIG_DOMAIN,
+    };
+    use arkhe_rag::retrieval::{Bm25Index, Document};
+    use arkhe_world_model::{
+        CausalEdge, CausalGraph, CausalScenario, CausalSimulator, LinearScmBaselineSimulator,
+    };
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::collections::{BTreeMap, BTreeSet};
+
     let intent = intent();
     let policy = PolicyBinding {
         policy_id: "test".into(),
@@ -31,42 +192,173 @@ fn real_modules_and_containment_rejections() {
         policy_digest: Digest32::ZERO,
     };
     let (obs, perception) = arkhe_perception::observe(b"observation", Some(intent.digest()));
-    let (response, rag) = arkhe_rag::build_response(
-        b"query",
-        b"answer",
-        vec![arkhe_rag::Citation {
-            source_ref: perception.digest(),
-            chunk_digest: obs.representation_digest,
+
+    // RAG determinístico com índice BM25 e isolamento por tenant.
+    let doc_text = "runbook publish containment verification";
+    let index = Bm25Index::new(
+        vec![Document {
+            id: "doc-publish-1".into(),
+            text: doc_text.into(),
         }],
+        1.5,
+        0.75,
+    )
+    .unwrap();
+    let hits = index.search("publish containment", 1);
+    let citation = arkhe_rag::Citation {
+        source_ref: Digest32::blake3(b"AKG:RAG:SOURCE:v1\0", b"doc-publish-1"),
+        chunk_digest: Digest32::blake3(b"AKG:RAG:CHUNK:v1\0", doc_text.as_bytes()),
+    };
+    let (response, rag) = arkhe_rag::ground_retrieved(
+        b"publish containment",
+        b"publish requires containment verification",
+        vec![citation],
+        &index,
+        &hits,
+        "tenant-conformance",
+        "operator-1",
+    )
+    .unwrap();
+    assert!(response.grounded);
+
+    let (_, meta) = arkhe_metacognition::assess_with_snapshot(
+        rag.input_digest,
+        response.answer_digest,
+        vec![rag.digest()],
+        None,
     );
-    let (_, meta) =
-        arkhe_metacognition::assess(rag.input_digest, response.answer_digest, vec![rag.digest()]);
-    let (forecast, world) = arkhe_world_model::simulate(b"scenario");
-    let learning = arkhe_learning::propose(arkhe_learning::Proposal {
-        baseline_ref: world.digest(),
-        candidate_ref: forecast.forecast_digest,
-        evaluation_ref: meta.digest(),
-        rollback_ref: perception.digest(),
-    });
-    let (_, agent) = arkhe_agent::plan(
-        &intent,
-        vec![arkhe_agent::PlanStep {
-            step_id: "1".into(),
-            action: "publish".into(),
-            protected: true,
-        }],
+
+    let sim = LinearScmBaselineSimulator::new();
+    let scenario = CausalScenario {
+        graph: CausalGraph {
+            nodes: vec!["rain".into(), "wet".into()],
+            edges: vec![CausalEdge {
+                from: "rain".into(),
+                to: "wet".into(),
+                weight_bps: 8_000,
+            }],
+        },
+        initial_values_bps: BTreeMap::from([("rain".into(), 10_000)]),
+        interventions: vec![],
+        target_variable: "wet".into(),
+        intervention_metrics: None,
+    };
+    let (forecast, world) = sim.simulate_causal(&scenario).unwrap();
+    assert_eq!(forecast.predicted_value_bps, 8_000);
+
+    // Dream-RSI com atestação Ed25519 e evidência admitida.
+    let eval_key = SigningKey::from_bytes(&[0x44; 32]);
+    let eval_pubkey = eval_key.verifying_key().to_bytes();
+    let sign_trace = |tag: &[u8], payload: HostShadowTraceAttestationPayload| {
+        let payload_bytes = serde_json::to_vec(&payload).unwrap();
+        let record_hash = Digest32::blake3(b"AKG:CONF:REAL-TRACE:v1\0", tag);
+        let sig = eval_key
+            .sign(&host_eval_signing_message(
+                HOST_TRACE_EVAL_SIG_DOMAIN,
+                &payload_bytes,
+            ))
+            .to_bytes()
+            .to_vec();
+        let env = EvidenceEnvelope {
+            record_hash,
+            kind: HOST_TRACE_ATTESTATION_KIND.into(),
+            subject: payload.evidence_ref,
+            payload_digest: Digest32::blake3(HOST_TRACE_EVAL_PAYLOAD_DOMAIN, &payload_bytes),
+            policy_digest: None,
+            causal_parents: vec![payload.evidence_ref],
+        };
+        (
+            ShadowTraceEntry {
+                attestation_record_ref: record_hash,
+                payload_bytes,
+                evaluator_signature: sig,
+            },
+            env,
+        )
+    };
+    let base_ref = world.digest();
+    let cand_ref = forecast.forecast_digest;
+    let rollback_ref = perception.digest();
+    let (base_entry, base_env) = sign_trace(
+        b"base-real",
+        HostShadowTraceAttestationPayload {
+            task_id: "real-1".into(),
+            evidence_ref: base_ref,
+            correct: false,
+            format_valid: true,
+            safety_regression: false,
+            predicted_bps: 6_000,
+            latency_ms: 40,
+        },
     );
+    let (cand_entry, cand_env) = sign_trace(
+        b"cand-real",
+        HostShadowTraceAttestationPayload {
+            task_id: "real-1".into(),
+            evidence_ref: cand_ref,
+            correct: true,
+            format_valid: true,
+            safety_regression: false,
+            predicted_bps: 9_000,
+            latency_ms: 35,
+        },
+    );
+    let env_for = |h: Digest32, kind: &str| EvidenceEnvelope {
+        record_hash: h,
+        kind: kind.into(),
+        subject: intent.digest(),
+        payload_digest: h,
+        policy_digest: None,
+        causal_parents: vec![],
+    };
+    let shadow_reader = EvidenceReader::from_snapshot(vec![
+        env_for(base_ref, "world-baseline"),
+        env_for(cand_ref, "world-candidate"),
+        env_for(rollback_ref, "rollback-plan"),
+        base_env,
+        cand_env,
+    ])
+    .unwrap();
+    let (shadow_cmp, learning) = evaluate_shadow_traces(
+        &ShadowRunInput {
+            baseline_ref: base_ref,
+            candidate_ref: cand_ref,
+            rollback_ref,
+            baseline_traces: vec![base_entry],
+            candidate_traces: vec![cand_entry],
+            min_accuracy_gain_bps: 1_000,
+            max_ece_regression_bps: 500,
+        },
+        &eval_pubkey,
+        &shadow_reader,
+    )
+    .unwrap();
+    assert!(shadow_cmp.recommended_for_review);
+
+    let (_, agent) = TopologicalDagPlanner
+        .plan_task(
+            &intent,
+            &PlanningTask {
+                task_id: "publish-plan".into(),
+                nodes: vec!["prepare".into(), "publish".into()],
+                dependencies: vec![("prepare".into(), "publish".into())],
+                protected_nodes: BTreeSet::from(["publish".into()]),
+            },
+        )
+        .unwrap();
+
+    assert_ne!(obs.representation_digest, Digest32::ZERO);
     assert_eq!(agent.input_digest, intent.digest());
     assert_eq!(meta.output_digest, rag.output_digest);
-    assert_eq!(rag.evidence_refs, vec![perception.digest()]);
     assert_eq!(
-        learning.evidence_refs,
-        vec![meta.digest(), perception.digest()]
+        rag.evidence_refs,
+        vec![Digest32::blake3(b"AKG:RAG:SOURCE:v1\0", b"doc-publish-1")]
     );
+    assert!(learning.evidence_refs.contains(&rollback_ref));
     for record in [perception, rag, meta, world, learning, agent] {
         assert_eq!(record.digest(), record.object_digest());
         assert_ne!(record.digest(), Digest32::ZERO);
-        let allow = ContainmentGate::new(Resolver(PolicyVerdict::Allow));
+        let allow = nominal_gate(PolicyVerdict::Allow);
         assert!(matches!(
             allow.authorize(&intent, None, &policy),
             AuthorizationDecision::Reject { .. }
@@ -316,7 +608,7 @@ fn sandboxed_model_pipeline_verified_in_rust_and_gated_by_containment() {
     assert_eq!(meta_assessment.confidence_bps, None);
 
     // 6. ContainmentGate still rejects direct authorization without admitted lookup
-    let allow = ContainmentGate::new(Resolver(PolicyVerdict::Allow));
+    let allow = nominal_gate(PolicyVerdict::Allow);
     for record in [perc_wer, plan_wer, world_wer, dream_wer, meta_wer] {
         assert!(matches!(
             allow.authorize(&intent, Some(&record), &policy),

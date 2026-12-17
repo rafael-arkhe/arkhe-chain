@@ -14,7 +14,9 @@
 //!   (`n = 32` seeds determinísticas, acoplado vs. `lesion_metacognition()`),
 //!   e **não** como **CONFIRMADO** em runtime neural/motor ou hardware real.
 
-use arkhe_agent::{broadcast_plan_to_metacognition, plan, Plan, PlanStep};
+use arkhe_agent::{
+    broadcast_plan_to_metacognition, Plan, Planner, PlanningTask, TopologicalDagPlanner,
+};
 use arkhe_cognition_sdk::{
     work::{RequestIdentity, WorkIntent, WorkIntentType},
     Digest32,
@@ -25,6 +27,7 @@ use arkhe_metacognition::{
     NoiseThresholdBaselineReport, NoiseThresholdCalibrator, TauEpistemicStatus, MIN_BASELINE_SEEDS,
     NOISE_THRESHOLD,
 };
+use std::collections::BTreeSet;
 
 fn build_sample_plan(seed: u8) -> Plan {
     let intent = WorkIntent {
@@ -37,19 +40,15 @@ fn build_sample_plan(seed: u8) -> Plan {
         request_identity: RequestIdentity(Digest32([seed.wrapping_add(2); 32])),
         claimed_created_at: 1_700_000_000,
     };
-    let steps = vec![
-        PlanStep {
-            step_id: format!("s-{seed}-1"),
-            action: "draft".into(),
-            protected: false,
-        },
-        PlanStep {
-            step_id: format!("s-{seed}-2"),
-            action: "verify".into(),
-            protected: true,
-        },
-    ];
-    let (generated_plan, _record) = plan(&intent, steps);
+    let task = PlanningTask {
+        task_id: format!("acal-pr1-{seed}"),
+        nodes: vec![format!("draft-{seed}"), format!("verify-{seed}")],
+        dependencies: vec![(format!("draft-{seed}"), format!("verify-{seed}"))],
+        protected_nodes: BTreeSet::from([format!("verify-{seed}")]),
+    };
+    let (generated_plan, _record) = TopologicalDagPlanner
+        .plan_task(&intent, &task)
+        .expect("plano ACAL determinístico válido");
     generated_plan
 }
 

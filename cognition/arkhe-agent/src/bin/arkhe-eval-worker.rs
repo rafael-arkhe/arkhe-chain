@@ -6,9 +6,9 @@
 
 use arkhe_agent::verified_plan::{plan_schema_digest, plan_verified, PLAN_CANDIDATE_KIND};
 use arkhe_agent::{
-    broadcast_plan_to_metacognition, eval_learning, execute_attention_process_step, plan,
+    broadcast_plan_to_metacognition, eval_learning, execute_attention_process_step,
     tau_status_label, AcalBenchmarkCase, AcalCaseReport, AcalLesionTarget, AcalProtocolKind, Plan,
-    PlanStep, Planner, PlanningTask, TopologicalDagPlanner, ACAL_BENCH_SCHEMA_VERSION,
+    Planner, PlanningTask, TopologicalDagPlanner, ACAL_BENCH_SCHEMA_VERSION,
 };
 use arkhe_cognition_sdk::{
     work::{RequestIdentity, WorkIntent, WorkIntentType},
@@ -1050,19 +1050,15 @@ fn acal_sample_plan(seed: u64) -> Plan {
         request_identity: RequestIdentity(Digest32([s.wrapping_add(2); 32])),
         claimed_created_at: 1_700_000_000,
     };
-    let steps = vec![
-        PlanStep {
-            step_id: format!("acal-{seed}-1"),
-            action: "draft".into(),
-            protected: false,
-        },
-        PlanStep {
-            step_id: format!("acal-{seed}-2"),
-            action: "verify".into(),
-            protected: true,
-        },
-    ];
-    let (generated_plan, _record) = plan(&intent, steps);
+    let task = PlanningTask {
+        task_id: format!("acal-{seed}"),
+        nodes: vec![format!("draft-{seed}"), format!("verify-{seed}")],
+        dependencies: vec![(format!("draft-{seed}"), format!("verify-{seed}"))],
+        protected_nodes: BTreeSet::from([format!("verify-{seed}")]),
+    };
+    let (generated_plan, _record) = TopologicalDagPlanner
+        .plan_task(&intent, &task)
+        .expect("plano ACAL determinístico válido");
     generated_plan
 }
 

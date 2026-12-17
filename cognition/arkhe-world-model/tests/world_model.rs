@@ -6,8 +6,8 @@ use arkhe_world_model::simulator::{
     StateIntervention, StateValue, WorldState,
 };
 use arkhe_world_model::{
-    simulate, CapabilityTier, CausalEdge, CausalGraph, CausalScenario, CausalSimulator, Forecast,
-    Intervention, LinearScmBaselineSimulator, SimulationError,
+    CapabilityTier, CausalEdge, CausalGraph, CausalScenario, CausalSimulator, Intervention,
+    LinearScmBaselineSimulator, SimulationError,
 };
 use std::collections::BTreeMap;
 
@@ -23,31 +23,6 @@ fn admit_candidate(payload: &[u8]) -> (Digest32, EvidenceReader) {
         policy_digest: None,
     };
     host.admit_model_candidate(&candidate, b"", b"").unwrap()
-}
-
-#[test]
-fn reference_simulate_is_deterministic_and_reports_baseline_uncertainty() {
-    let (f1, w1): (Forecast, _) = simulate(b"counterfactual-alpha");
-    let (f2, w2) = simulate(b"counterfactual-alpha");
-    let (f3, w3) = simulate(b"counterfactual-beta");
-
-    assert_eq!(f1.scenario_digest, f2.scenario_digest);
-    assert_eq!(f1.forecast_digest, f2.forecast_digest);
-    assert_eq!(f1.uncertainty_bps, 5000);
-    assert_eq!(w1.digest(), w2.digest());
-
-    assert_ne!(f1.scenario_digest, f1.forecast_digest);
-    assert_ne!(f1.forecast_digest, f3.forecast_digest);
-    assert_ne!(w1.digest(), w3.digest());
-    assert_eq!(w1.module_id, "arkhe-world-model");
-    assert_eq!(w1.confidence_bps, Some(5000));
-    assert_ne!(w1.digest(), Digest32::ZERO);
-    assert_eq!(w1.digest(), w1.object_digest());
-    assert!(w1
-        .uncertainty_note
-        .as_deref()
-        .unwrap_or("")
-        .contains("causal validity not demonstrated"));
 }
 
 #[test]
