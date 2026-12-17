@@ -5,7 +5,9 @@ import {Test} from "forge-std/Test.sol";
 import {Vm} from "forge-std/Vm.sol";
 import {ActionGate} from "../src/ActionGate.sol";
 import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
+import {BitLlmReceiptValidator} from "../src/BitLlmReceiptValidator.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
+import {IBitLlmReceiptValidator} from "../src/IBitLlmReceiptValidator.sol";
 import {IChatModel} from "../src/IChatModel.sol";
 import {IProofSchemeVerifier} from "../src/IProofSchemeVerifier.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
@@ -13,6 +15,7 @@ import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
+import {WormGraphReceiptAnchor} from "../src/WormGraphReceiptAnchor.sol";
 import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
 
 contract RevertingAegisPolicyRegistry {
@@ -782,5 +785,125 @@ contract ActionGateTest is Test {
         assertFalse(res.approved);
         assertEq(res.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
         assertEq(gate.lastNonce(signerKey), 0);
+    }
+
+    function _buildBitLlmReceipt(
+        BitLlmReceiptValidator bitLlmValidator,
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 weightsClaim,
+        bytes memory responseBytes,
+        uint64 promptTokens,
+        uint64 completionTokens
+    ) internal pure returns (IBitLlmReceiptValidator.BitLlmInferenceReceipt memory receipt) {
+        uint256 clientPk = 0xC11E17;
+        uint256 serverPk = 0x5E20E2;
+        address clientSigner = vm.addr(clientPk);
+        address serverSigner = vm.addr(serverPk);
+        bytes32 responseSha = sha256(responseBytes);
+        uint64 accountedTokens = uint64((uint256(promptTokens) / 4) + uint256(completionTokens));
+        bytes32 digest = bitLlmValidator.computeReceiptDigest(
+            proposalHash,
+            modelId,
+            weightsClaim,
+            responseSha,
+            promptTokens,
+            completionTokens,
+            accountedTokens,
+            clientSigner,
+            serverSigner
+        );
+        (uint8 cv, bytes32 cr, bytes32 cs) = vm.sign(clientPk, digest);
+        (uint8 sv, bytes32 sr, bytes32 ss) = vm.sign(serverPk, digest);
+
+        receipt = IBitLlmReceiptValidator.BitLlmInferenceReceipt({
+            weights: weightsClaim,
+            responseBytes: responseBytes,
+            responseSha256: responseSha,
+            promptTokens: promptTokens,
+            completionTokens: completionTokens,
+            accountedTokens: accountedTokens,
+            clientSigner: clientSigner,
+            serverSigner: serverSigner,
+            clientSig: abi.encodePacked(cr, cs, cv),
+            serverSig: abi.encodePacked(sr, ss, sv)
+        });
+    }
+
+    /// 18. BitLLM Fase 0 no ActionGate: recibo válido passa por G4 e ancora no WormGraphReceiptAnchor canônico.
+    function test_bitllm_g4_valid_receipt_approves_and_anchors_in_receipt_anchor() public {
+        BitLlmReceiptValidator bitLlmValidator = new BitLlmReceiptValidator();
+        WormGraphReceiptAnchor anchor = new WormGraphReceiptAnchor(address(gate));
+        bytes32 canonicalWeights = sha256("bitllm-chatevm-weights-v0");
+
+        registry.bindModelWeightsHash(MODEL_ID, canonicalWeights);
+        gate.setBitLlmReceiptValidator(bitLlmValidator);
+        gate.setReceiptAnchor(anchor);
+
+        bytes memory responseBytes = bytes("resposta inferencia bitllm fase 0");
+        IBitLlmReceiptValidator.BitLlmInferenceReceipt memory receipt =
+            _buildBitLlmReceipt(bitLlmValidator, PROPOSAL_HASH, MODEL_ID, canonicalWeights, responseBytes, 80, 25);
+
+        (bytes memory actionSig,) = _signAction(SIGNER_PK, PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+        ActionGate.GateResult memory res = gate.executeActionWithBitLlmReceipt(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, actionSig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1, receipt
+        );
+
+        assertTrue(res.approved);
+        assertEq(res.reasonCode, ReasonCodes.APPROVED);
+        assertEq(res.replyHash, sha256(responseBytes));
+        assertEq(res.reply, responseBytes);
+        assertEq(gate.lastNonce(signerKey), 1);
+
+        assertEq(anchor.sequence(), 1);
+        WormGraphReceiptAnchor.AnchoredReceipt memory anchored = anchor.getReceipt(1);
+        assertEq(anchored.receiptHash, res.receiptHash);
+        assertEq(anchored.modelId, MODEL_ID);
+        assertEq(anchored.chatSeed, res.chatSeed);
+        assertTrue(anchored.mmrRoot != bytes32(0));
+    }
+
+    /// 19. BitLLM Fase 0 no ActionGate: recibo inválido ou `weights` divergente rejeita fail-closed sem mutar nonce
+    ///     nem ancorar no WormGraphReceiptAnchor.
+    function test_bitllm_g4_invalid_receipt_and_weights_mismatch_reject_without_nonce_or_anchor() public {
+        BitLlmReceiptValidator bitLlmValidator = new BitLlmReceiptValidator();
+        WormGraphReceiptAnchor anchor = new WormGraphReceiptAnchor(address(gate));
+        bytes32 canonicalWeights = sha256("bitllm-chatevm-weights-v0");
+
+        registry.bindModelWeightsHash(MODEL_ID, canonicalWeights);
+        gate.setBitLlmReceiptValidator(bitLlmValidator);
+        gate.setReceiptAnchor(anchor);
+
+        (bytes memory actionSig,) = _signAction(SIGNER_PK, PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+
+        // A. Fórmula de tokens inconsistente -> REJECTED_INVALID_INFERENCE_RECEIPT
+        IBitLlmReceiptValidator.BitLlmInferenceReceipt memory badTokens =
+            _buildBitLlmReceipt(bitLlmValidator, PROPOSAL_HASH, MODEL_ID, canonicalWeights, bytes("ok-tokens"), 80, 25);
+        badTokens.accountedTokens = 999;
+        ActionGate.GateResult memory resBadTokens = gate.executeActionWithBitLlmReceipt(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, actionSig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1, badTokens
+        );
+        assertFalse(resBadTokens.approved);
+        assertEq(resBadTokens.reasonCode, ReasonCodes.REJECTED_INVALID_INFERENCE_RECEIPT);
+        assertEq(gate.lastNonce(signerKey), 0);
+        assertEq(anchor.sequence(), 0);
+
+        // B. `weights` (*claim, not a proof*) divergente do ModelRegistry -> REJECTED_MODEL_WEIGHTS_MISMATCH
+        IBitLlmReceiptValidator.BitLlmInferenceReceipt memory badWeights = _buildBitLlmReceipt(
+            bitLlmValidator, PROPOSAL_HASH, MODEL_ID, sha256("bitllm-forged-weights-claim"), bytes("ok-weights"), 80, 25
+        );
+        ActionGate.GateResult memory resBadWeights = gate.executeActionWithBitLlmReceipt(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, actionSig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1, badWeights
+        );
+        assertFalse(resBadWeights.approved);
+        assertEq(resBadWeights.reasonCode, ReasonCodes.REJECTED_MODEL_WEIGHTS_MISMATCH);
+        assertEq(gate.lastNonce(signerKey), 0);
+        assertEq(anchor.sequence(), 0);
     }
 }

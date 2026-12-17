@@ -4,7 +4,9 @@ pragma solidity 0.8.28;
 import {Test} from "forge-std/Test.sol";
 import {AegisPolicyRegistry} from "../../src/AegisPolicyRegistry.sol";
 import {AgiN1GateFacade} from "../../src/AgiN1GateFacade.sol";
+import {BitLlmReceiptValidator} from "../../src/BitLlmReceiptValidator.sol";
 import {ECDSAVerifier} from "../../src/ECDSAVerifier.sol";
+import {IBitLlmReceiptValidator} from "../../src/IBitLlmReceiptValidator.sol";
 import {ISafetyPlane} from "../../src/ISafetyPlane.sol";
 import {ISignatureVerifier} from "../../src/ISignatureVerifier.sol";
 import {MockChatModel} from "../../src/MockChatModel.sol";
@@ -621,5 +623,261 @@ contract AgiN1GateFacadeTest is Test {
         AgiN1GateFacade.FacadeDecision memory dUnpinned = facade.evaluateProposal(pUnpinned, sigUnpinned);
         assertFalse(dUnpinned.approved);
         assertEq(dUnpinned.reasonCode, ReasonCodes.REJECTED_MODEL_NOT_PINNED);
+    }
+
+    function _emptyCompliance() internal pure returns (AgiN1GateFacade.ComplianceContext memory c) {
+        return c;
+    }
+
+    function _buildSignedBitLlmReceipt(
+        BitLlmReceiptValidator bitLlmValidator,
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 weightsClaim,
+        bytes memory responseBytes,
+        uint64 promptTokens,
+        uint64 completionTokens,
+        uint256 clientPk,
+        uint256 serverPk
+    ) internal pure returns (IBitLlmReceiptValidator.BitLlmInferenceReceipt memory receipt) {
+        address clientSigner = vm.addr(clientPk);
+        address serverSigner = vm.addr(serverPk);
+        bytes32 responseSha = sha256(responseBytes);
+        uint64 accountedTokens = uint64((uint256(promptTokens) / 4) + uint256(completionTokens));
+        bytes32 digest = bitLlmValidator.computeReceiptDigest(
+            proposalHash,
+            modelId,
+            weightsClaim,
+            responseSha,
+            promptTokens,
+            completionTokens,
+            accountedTokens,
+            clientSigner,
+            serverSigner
+        );
+        (uint8 cv, bytes32 cr, bytes32 cs) = vm.sign(clientPk, digest);
+        (uint8 sv, bytes32 sr, bytes32 ss) = vm.sign(serverPk, digest);
+
+        receipt = IBitLlmReceiptValidator.BitLlmInferenceReceipt({
+            weights: weightsClaim,
+            responseBytes: responseBytes,
+            responseSha256: responseSha,
+            promptTokens: promptTokens,
+            completionTokens: completionTokens,
+            accountedTokens: accountedTokens,
+            clientSigner: clientSigner,
+            serverSigner: serverSigner,
+            clientSig: abi.encodePacked(cr, cs, cv),
+            serverSig: abi.encodePacked(sr, ss, sv)
+        });
+    }
+
+    /// 13. BitLLM Fase 0 (G4): recibo válido passa por G4 (mesmo sem evidenceRefs extras) e sela o recibo.
+    function test_g4_bitllm_valid_receipt_approves_and_seals() public {
+        BitLlmReceiptValidator bitLlmValidator = new BitLlmReceiptValidator();
+        bytes32 canonicalWeights = sha256("bitllm-weights-arkhe-agi-n1-v0.1.0");
+        modelRegistry.bindModelWeightsHash(MODEL_ID, canonicalWeights);
+        facade.setBitLlmReceiptValidator(bitLlmValidator);
+
+        AgiN1GateFacade.Proposal memory p = _defaultProposal();
+        p.evidenceRefs = new bytes32[](0);
+        p.nonce = 1;
+        bytes memory sig = _signProposal(facade, PROPOSER_PK, p);
+
+        IBitLlmReceiptValidator.BitLlmInferenceReceipt memory receipt = _buildSignedBitLlmReceipt(
+            bitLlmValidator,
+            p.proposalHash,
+            MODEL_ID,
+            canonicalWeights,
+            bytes("resposta bitllm verificada na camada g4"),
+            100,
+            37,
+            0xC11E17,
+            0x5E20E2
+        );
+        assertEq(receipt.accountedTokens, 62); // 100 / 4 + 37 = 62
+
+        (AgiN1GateFacade.FacadeDecision memory decision,,,) =
+            facade.evaluateWithBitLlmReceipt(p, _emptyCompliance(), sig, receipt, false, false, bytes32(0));
+        assertTrue(decision.approved);
+        assertEq(decision.reasonCode, ReasonCodes.APPROVED);
+        assertTrue(facade.isReceiptSealed(decision.receipt.receiptHash));
+    }
+
+    /// 14. BitLLM Fase 0 (G4): rejeita client_sig inválida, server_sig inválida, high-s, SHA-256 adulterado e
+    ///     fórmula de tokens inconsistente com REJECTED_INVALID_INFERENCE_RECEIPT.
+    function test_g4_bitllm_invalid_receipt_variants_reject_fail_closed() public {
+        uint256 secp256k1N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
+        BitLlmReceiptValidator bitLlmValidator = new BitLlmReceiptValidator();
+        bytes32 canonicalWeights = sha256("bitllm-weights-canonical-v1");
+        modelRegistry.bindModelWeightsHash(MODEL_ID, canonicalWeights);
+        facade.setBitLlmReceiptValidator(bitLlmValidator);
+
+        uint256 nonce = 1;
+
+        // A. client_sig inválida
+        {
+            AgiN1GateFacade.Proposal memory p = _defaultProposal();
+            p.nonce = nonce++;
+            IBitLlmReceiptValidator.BitLlmInferenceReceipt memory r = _buildSignedBitLlmReceipt(
+                bitLlmValidator, p.proposalHash, MODEL_ID, canonicalWeights, bytes("resp-a"), 40, 12, 0xC11E17, 0x5E20E2
+            );
+            r.clientSig[0] = bytes1(uint8(r.clientSig[0]) ^ 0xFF);
+            (AgiN1GateFacade.FacadeDecision memory d,,,) = facade.evaluateWithBitLlmReceipt(
+                p, _emptyCompliance(), _signProposal(facade, PROPOSER_PK, p), r, false, false, bytes32(0)
+            );
+            assertFalse(d.approved);
+            assertEq(d.reasonCode, ReasonCodes.REJECTED_INVALID_INFERENCE_RECEIPT);
+            assertFalse(facade.isReceiptSealed(d.receipt.receiptHash));
+        }
+
+        // B. server_sig inválida
+        {
+            AgiN1GateFacade.Proposal memory p = _defaultProposal();
+            p.nonce = nonce++;
+            IBitLlmReceiptValidator.BitLlmInferenceReceipt memory r = _buildSignedBitLlmReceipt(
+                bitLlmValidator, p.proposalHash, MODEL_ID, canonicalWeights, bytes("resp-b"), 40, 12, 0xC11E17, 0x5E20E2
+            );
+            r.serverSig[0] = bytes1(uint8(r.serverSig[0]) ^ 0xAA);
+            (AgiN1GateFacade.FacadeDecision memory d,,,) = facade.evaluateWithBitLlmReceipt(
+                p, _emptyCompliance(), _signProposal(facade, PROPOSER_PK, p), r, false, false, bytes32(0)
+            );
+            assertFalse(d.approved);
+            assertEq(d.reasonCode, ReasonCodes.REJECTED_INVALID_INFERENCE_RECEIPT);
+        }
+
+        // C. Assinatura high-s maleada no cliente (deve falhar na checagem explícita low-s)
+        {
+            AgiN1GateFacade.Proposal memory p = _defaultProposal();
+            p.nonce = nonce++;
+            IBitLlmReceiptValidator.BitLlmInferenceReceipt memory r = _buildSignedBitLlmReceipt(
+                bitLlmValidator, p.proposalHash, MODEL_ID, canonicalWeights, bytes("resp-c"), 40, 12, 0xC11E17, 0x5E20E2
+            );
+            bytes32 origR;
+            bytes32 origS;
+            uint8 origV;
+            bytes memory origSig = r.clientSig;
+            assembly {
+                origR := mload(add(origSig, 32))
+                origS := mload(add(origSig, 64))
+                origV := byte(0, mload(add(origSig, 96)))
+            }
+            bytes32 highS = bytes32(secp256k1N - uint256(origS));
+            uint8 flippedV = origV == 27 ? 28 : 27;
+            r.clientSig = abi.encodePacked(origR, highS, flippedV);
+            (AgiN1GateFacade.FacadeDecision memory d,,,) = facade.evaluateWithBitLlmReceipt(
+                p, _emptyCompliance(), _signProposal(facade, PROPOSER_PK, p), r, false, false, bytes32(0)
+            );
+            assertFalse(d.approved);
+            assertEq(d.reasonCode, ReasonCodes.REJECTED_INVALID_INFERENCE_RECEIPT);
+        }
+
+        // D. SHA-256(response_bytes) adulterado
+        {
+            AgiN1GateFacade.Proposal memory p = _defaultProposal();
+            p.nonce = nonce++;
+            IBitLlmReceiptValidator.BitLlmInferenceReceipt memory r = _buildSignedBitLlmReceipt(
+                bitLlmValidator, p.proposalHash, MODEL_ID, canonicalWeights, bytes("resp-d"), 40, 12, 0xC11E17, 0x5E20E2
+            );
+            r.responseBytes = bytes("resp-d-adulterada");
+            (AgiN1GateFacade.FacadeDecision memory d,,,) = facade.evaluateWithBitLlmReceipt(
+                p, _emptyCompliance(), _signProposal(facade, PROPOSER_PK, p), r, false, false, bytes32(0)
+            );
+            assertFalse(d.approved);
+            assertEq(d.reasonCode, ReasonCodes.REJECTED_INVALID_INFERENCE_RECEIPT);
+        }
+
+        // E. Fórmula de contabilização de tokens inconsistente (prompt_tokens / 4 + completion_tokens)
+        {
+            AgiN1GateFacade.Proposal memory p = _defaultProposal();
+            p.nonce = nonce++;
+            IBitLlmReceiptValidator.BitLlmInferenceReceipt memory r = _buildSignedBitLlmReceipt(
+                bitLlmValidator, p.proposalHash, MODEL_ID, canonicalWeights, bytes("resp-e"), 40, 12, 0xC11E17, 0x5E20E2
+            );
+            r.accountedTokens = 23; // Esperado 40 / 4 + 12 = 22
+            (AgiN1GateFacade.FacadeDecision memory d,,,) = facade.evaluateWithBitLlmReceipt(
+                p, _emptyCompliance(), _signProposal(facade, PROPOSER_PK, p), r, false, false, bytes32(0)
+            );
+            assertFalse(d.approved);
+            assertEq(d.reasonCode, ReasonCodes.REJECTED_INVALID_INFERENCE_RECEIPT);
+        }
+    }
+
+    /// 15. BitLLM Fase 0 (G4): campo `weights` (*claim, not a proof*) divergente ou ausente no ModelRegistry
+    ///     rejeita com REJECTED_MODEL_WEIGHTS_MISMATCH; validador ausente retorna REJECTED_INDETERMINATE.
+    function test_g4_bitllm_weights_claim_mismatch_and_missing_validator() public {
+        BitLlmReceiptValidator bitLlmValidator = new BitLlmReceiptValidator();
+        bytes32 canonicalWeights = sha256("bitllm-weights-registered-v1");
+        bytes32 claimedWrongWeights = sha256("bitllm-weights-spoofed-peer-claim");
+
+        // A. Validador não configurado na fachada -> fail-closed REJECTED_INDETERMINATE
+        {
+            AgiN1GateFacade.Proposal memory p = _defaultProposal();
+            p.nonce = 1;
+            IBitLlmReceiptValidator.BitLlmInferenceReceipt memory r = _buildSignedBitLlmReceipt(
+                bitLlmValidator,
+                p.proposalHash,
+                MODEL_ID,
+                canonicalWeights,
+                bytes("resp-no-val"),
+                16,
+                4,
+                0xC11E17,
+                0x5E20E2
+            );
+            (AgiN1GateFacade.FacadeDecision memory d,,,) = facade.evaluateWithBitLlmReceipt(
+                p, _emptyCompliance(), _signProposal(facade, PROPOSER_PK, p), r, false, false, bytes32(0)
+            );
+            assertFalse(d.approved);
+            assertEq(d.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
+        }
+
+        facade.setBitLlmReceiptValidator(bitLlmValidator);
+
+        // B. Modelo sem hash de pesos registrado no ModelRegistry -> REJECTED_MODEL_WEIGHTS_MISMATCH
+        {
+            AgiN1GateFacade.Proposal memory p = _defaultProposal();
+            p.nonce = 2;
+            IBitLlmReceiptValidator.BitLlmInferenceReceipt memory r = _buildSignedBitLlmReceipt(
+                bitLlmValidator,
+                p.proposalHash,
+                MODEL_ID,
+                canonicalWeights,
+                bytes("resp-unreg"),
+                16,
+                4,
+                0xC11E17,
+                0x5E20E2
+            );
+            (AgiN1GateFacade.FacadeDecision memory d,,,) = facade.evaluateWithBitLlmReceipt(
+                p, _emptyCompliance(), _signProposal(facade, PROPOSER_PK, p), r, false, false, bytes32(0)
+            );
+            assertFalse(d.approved);
+            assertEq(d.reasonCode, ReasonCodes.REJECTED_MODEL_WEIGHTS_MISMATCH);
+        }
+
+        // C. Modelo registrado com canonicalWeights, mas peer anuncia claimedWrongWeights -> REJECTED_MODEL_WEIGHTS_MISMATCH
+        modelRegistry.bindModelWeightsHash(MODEL_ID, canonicalWeights);
+        {
+            AgiN1GateFacade.Proposal memory p = _defaultProposal();
+            p.nonce = 3;
+            IBitLlmReceiptValidator.BitLlmInferenceReceipt memory r = _buildSignedBitLlmReceipt(
+                bitLlmValidator,
+                p.proposalHash,
+                MODEL_ID,
+                claimedWrongWeights,
+                bytes("resp-mismatch"),
+                16,
+                4,
+                0xC11E17,
+                0x5E20E2
+            );
+            (AgiN1GateFacade.FacadeDecision memory d,,,) = facade.evaluateWithBitLlmReceipt(
+                p, _emptyCompliance(), _signProposal(facade, PROPOSER_PK, p), r, false, false, bytes32(0)
+            );
+            assertFalse(d.approved);
+            assertEq(d.reasonCode, ReasonCodes.REJECTED_MODEL_WEIGHTS_MISMATCH);
+            assertFalse(facade.isReceiptSealed(d.receipt.receiptHash));
+        }
     }
 }
