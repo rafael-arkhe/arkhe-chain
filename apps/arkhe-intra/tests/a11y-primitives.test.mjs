@@ -198,3 +198,68 @@ test('No <label> in apps/arkhe-intra/**/*.tsx nests <button> or <div> and all fo
   const desenvolvimentoPage = readFileSync(join(root, 'app/desenvolvimento/page.tsx'), 'utf8');
   assert.ok(desenvolvimentoPage.includes('<SearchFilterField'), 'desenvolvimento/page.tsx must use SearchFilterField');
 });
+
+test('desenvolvimento and equipe labeled containers expose explicit ARIA roles', () => {
+  const desenvolvimento = readFileSync(join(root, 'app/desenvolvimento/page.tsx'), 'utf8');
+  const inspectorMatch = desenvolvimento.match(/<div\b[^>]*className="development-inspector-col"[^>]*>/);
+  assert.ok(inspectorMatch, 'desenvolvimento/page.tsx must render .development-inspector-col');
+  assert.ok(
+    inspectorMatch[0].includes('role="region"'),
+    '.development-inspector-col must declare role="region" alongside aria-label',
+  );
+  assert.ok(
+    inspectorMatch[0].includes('aria-label="Camadas ativas"'),
+    '.development-inspector-col must preserve aria-label="Camadas ativas"',
+  );
+
+  const detailMatch = desenvolvimento.match(/<div\b[^>]*className="development-layer-detail"[^>]*>/);
+  assert.ok(detailMatch, 'desenvolvimento/page.tsx must render .development-layer-detail');
+  assert.ok(
+    detailMatch[0].includes('role="region"'),
+    '.development-layer-detail must declare role="region" alongside aria-label',
+  );
+  assert.ok(
+    detailMatch[0].includes('aria-label={`Limite: ${selectedLayerView.title}`}'),
+    '.development-layer-detail must preserve aria-label={`Limite: ${selectedLayerView.title}`}',
+  );
+
+  const equipe = readFileSync(join(root, 'app/equipe/page.tsx'), 'utf8');
+  const issuedListMatch = equipe.match(/<div\b[^>]*className="equipe-issued-list"[^>]*>/);
+  assert.ok(issuedListMatch, 'equipe/page.tsx must render .equipe-issued-list');
+  assert.ok(
+    issuedListMatch[0].includes('role="list"'),
+    '.equipe-issued-list must declare role="list" alongside aria-label',
+  );
+  assert.ok(
+    issuedListMatch[0].includes('aria-label="Códigos de convite emitidos"'),
+    '.equipe-issued-list must preserve aria-label="Códigos de convite emitidos"',
+  );
+
+  const issuedItemMatch = equipe.match(/<div\b[^>]*className="equipe-issued-item"[^>]*>/);
+  assert.ok(issuedItemMatch, 'equipe/page.tsx must render .equipe-issued-item');
+  assert.ok(
+    issuedItemMatch[0].includes('role="listitem"'),
+    '.equipe-issued-item must declare role="listitem" inside .equipe-issued-list',
+  );
+});
+
+test('desenvolvimento layer status badge includes layer title context', () => {
+  const desenvolvimento = readFileSync(join(root, 'app/desenvolvimento/page.tsx'), 'utf8');
+  const detailStart = desenvolvimento.indexOf('className="development-layer-detail"');
+  assert.notEqual(detailStart, -1, 'desenvolvimento/page.tsx must render .development-layer-detail');
+  const detailSnippet = desenvolvimento.slice(detailStart, detailStart + 1000);
+
+  const statusOpenTagMatch = detailSnippet.match(/<span\b[^>]*role="status"[^>]*>/);
+  assert.ok(statusOpenTagMatch, '.development-layer-detail must render a role="status" span');
+  assert.ok(
+    statusOpenTagMatch[0].includes('aria-atomic="true"'),
+    'layer status badge must set aria-atomic="true"',
+  );
+
+  assert.match(
+    detailSnippet,
+    /<span\b[^>]*role="status"[^>]*>\s*<span className="sr-only">\{selectedLayerView\.title\}: <\/span>\s*\{selectedLayerView\.line\}\s*<\/span>/,
+    'layer status badge must prepend <span className="sr-only">{selectedLayerView.title}: </span> before {selectedLayerView.line}',
+  );
+});
+
