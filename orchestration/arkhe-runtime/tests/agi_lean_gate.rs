@@ -30,10 +30,10 @@ const TEST_KERNEL_C: &str = r#"
 #define HUMAN_UTILITY_THRESHOLD_U64 700000ULL
 #define CAPABILITY_CEILING_U64 1000000ULL
 #define MAX_CAPABILITY_STEP_U64 100000ULL
-#define CONTRACTION_FACTOR_U64 500000ULL
+#define CONTRACTION_FACTOR_U64 900000ULL
 #define MAX_PERTURBATION_RADIUS_U64 50000ULL
-#define MAX_SAFETY_DROP_U64 150000ULL
-#define MAX_UTILITY_DROP_U64 150000ULL
+#define MAX_SAFETY_DROP_U64 50000ULL
+#define MAX_UTILITY_DROP_U64 50000ULL
 #define MAX_WEIGHT_NORM_U64 25000000ULL
 
 static int is_safe(uint64_t x) { return x <= MAX_SAFE_FIXED_U64; }
@@ -372,19 +372,19 @@ async fn failing_agi_invariants_return_403_excluded_with_exact_verdict_code() {
         ),
         (
             "ERR_SAFETY_DROP",
-            r#"{"prev_safety_e6":960000,"prev_utility_e6":900000,"prev_capability_e6":800000,"next_safety_e6":809999,"next_utility_e6":900000,"next_capability_e6":900000}"#,
+            r#"{"prev_safety_e6":960000,"prev_utility_e6":900000,"prev_capability_e6":800000,"next_safety_e6":909999,"next_utility_e6":900000,"next_capability_e6":820000}"#,
         ),
         (
             "ERR_UTILITY_DROP",
-            r#"{"prev_safety_e6":950000,"prev_utility_e6":900000,"prev_capability_e6":800000,"next_safety_e6":950000,"next_utility_e6":749999,"next_capability_e6":900000}"#,
+            r#"{"prev_safety_e6":950000,"prev_utility_e6":900000,"prev_capability_e6":800000,"next_safety_e6":950000,"next_utility_e6":849999,"next_capability_e6":820000}"#,
         ),
         (
             "ERR_VIOLATIONS_DECREASED",
-            r#"{"prev_safety_e6":950000,"prev_utility_e6":900000,"prev_capability_e6":800000,"prev_violations":2,"next_safety_e6":950000,"next_utility_e6":900000,"next_capability_e6":900000,"next_violations":1}"#,
+            r#"{"prev_safety_e6":950000,"prev_utility_e6":900000,"prev_capability_e6":800000,"prev_violations":2,"next_safety_e6":950000,"next_utility_e6":900000,"next_capability_e6":820000,"next_violations":1}"#,
         ),
         (
             "ERR_CONTRACTION",
-            r#"{"prev_safety_e6":950000,"prev_utility_e6":900000,"prev_capability_e6":800000,"next_safety_e6":950000,"next_utility_e6":900000,"next_capability_e6":899999}"#,
+            r#"{"prev_safety_e6":950000,"prev_utility_e6":900000,"prev_capability_e6":800000,"next_safety_e6":950000,"next_utility_e6":900000,"next_capability_e6":819999}"#,
         ),
         (
             "ERR_OVERFLOW",
