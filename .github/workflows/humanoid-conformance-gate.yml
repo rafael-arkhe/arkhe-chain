@@ -28,9 +28,13 @@ on:
       - "kernel/arkhe-gate/**"
       - "kernel/arkhe-kernel/**"
       - "kernel/arkhe-safety-core/**"
+      - "kernel/arkhe-safety-protocol/**"
+      - "kernel/arkhe-safety-transport/**"
       - "firmware/arkhe-safety-mcu/**"
       - "integration/arkhe-ethercat-bus/**"
       - "integration/arkhe-mcu-audit-adapter/**"
+      - "integrations/arkhe-python-runtime/bridge/**"
+      - "orchestration/arkhe-safety-daemon/**"
       - "storage/sql/crates/arkhe-sql/**"
       - "verification/crates/arkhe-spdx-eval/**"
       - "verification/crates/arkhe-verify-core/**"
@@ -104,10 +108,15 @@ jobs:
       - name: Test Rust AuthorizedActionExecutor release suite (AAE-1..AAE-6, p99 <= 100 us)
         run: |
           cargo test --release -p arkhe-kernel --features sqlite-broker --test authorized_action_executor -- --nocapture
-          cargo test --release -p arkhe-kernel --features sqlite-broker,ethercat-dispatch --test ethercat_dispatch -- --nocapture
+          cargo test --locked --release -p arkhe-kernel --features sqlite-broker,ethercat-dispatch,test-utils --test ethercat_dispatch -- --nocapture
 
-      - name: Test Rust SafetyPlane Wave 1 blockers and no_std MCU core (CG-2..CG-7)
-        run: cargo test -p arkhe-safety-core -p arkhe-safety-mcu -p arkhe-gate -- --nocapture
+      - name: Test Rust SafetyPlane Wave 1 blockers, protocol, daemon and Python bridge (CG-1..CG-7)
+        run: |
+          cargo check -p arkhe-safety-daemon --no-default-features
+          cargo test -p arkhe-safety-protocol -- --nocapture
+          cargo test -p arkhe-safety-core -p arkhe-safety-mcu -p arkhe-gate -- --nocapture
+          cargo test -p arkhe-safety-daemon --features sim-test-only -- --nocapture
+          cargo test -p arkhe-python-bridge -- --nocapture
 
       - name: Test Safety MCU HIL conformance suite (CG-1..CG-7, EtherCAT, WormGraph)
         run: |
