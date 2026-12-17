@@ -126,6 +126,7 @@
     "p2p/arkhe-p2p-test",
     "p2p/tests",
     "contracts/cosmwasm/arkhe-cw-secp256k1",
+    "contracts/cosmwasm/arkhe-gate-fp-core",
     "contracts/cosmwasm/bn254-groth16-verifier",
     "contracts/cosmwasm/metacognitive-gate",
     "contracts/cosmwasm/proof-scheme-router",
