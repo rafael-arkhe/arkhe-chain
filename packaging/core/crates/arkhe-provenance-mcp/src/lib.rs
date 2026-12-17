@@ -1127,7 +1127,7 @@ pub(crate) async fn authenticate_request(
                     .cloud
                     .revocations
                     .as_ref()
-                    .is_some_and(|r| r.is_revoked(&claims.jti, now_unix))
+                    .is_some_and(|r| r.is_revoked_for_tenant(&claims.tenant, &claims.jti, now_unix))
                 {
                     state
                         .cloud
@@ -1182,7 +1182,7 @@ pub(crate) async fn authenticate_request(
         .cloud
         .revocations
         .as_ref()
-        .is_some_and(|r| r.is_revoked(&token.nonce, now_unix))
+        .is_some_and(|r| r.is_revoked_for_tenant(&token.seat, &token.nonce, now_unix))
     {
         state
             .cloud
@@ -5763,5 +5763,316 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), listener_handle).await;
+    }
+
+    #[tokio::test]
+    async fn tenant_keys_manage_cannot_revoke_other_tenant_token() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("arkhe-tenant-scoped-revoke-{stamp}"));
+        emit_gate0(&dir).unwrap();
+
+        let idp_seed = [0x61u8; 32];
+        let idp_pub = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&idp_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let caller_seed = [0x62u8; 32];
+        let caller_pub = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&caller_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+
+        let oidc = arkhe_platform::OidcConfig {
+            schema: arkhe_platform::OIDC_CONFIG_SCHEMA.into(),
+            issuer: "https://idp.arkhe.cloud".into(),
+            audience: "arkhe-verify-api".into(),
+            clock_skew_seconds: 30,
+            jwks: vec![arkhe_platform::JwkEd25519 {
+                kid: "idp-1".into(),
+                public_key_hex: idp_pub,
+                active: true,
+            }],
+        };
+
+        let api_keys = Arc::new(ApiKeyStore::new());
+        let tenant_a_km = api_keys
+            .create(
+                None,
+                "tenant-a",
+                "tenant-a",
+                &api_keys::CreateApiKeyRequest {
+                    name: "tenant-a-keys-manage".into(),
+                    seat: Some("tenant-a".into()),
+                    scopes: Some(vec!["keys:manage".into(), "verify:read".into()]),
+                    environment: Some("test".into()),
+                    expires_in_days: Some(30),
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        let tenant_a_km_bearer = format!("Bearer {}", tenant_a_km.secret);
+
+        let state = AppState {
+            caller_auth: Some(arkhe_platform::CallerAuthKey {
+                schema: arkhe_platform::CALLER_AUTH_KEY_SCHEMA.into(),
+                public_key_hex: caller_pub,
+            }),
+            cloud: CloudState {
+                oidc: Some(oidc.clone()),
+                revocations: Some(Arc::new(arkhe_platform::RevocationList::new())),
+                api_keys,
+                ..CloudState::default()
+            },
+            ..AppState::default()
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router_with(state)).await.unwrap();
+        });
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        let claims_a = arkhe_platform::OidcClaims {
+            iss: oidc.issuer.clone(),
+            aud: oidc.audience.clone(),
+            sub: "svc-tenant-a".into(),
+            jti: "jti-tenant-a-1".into(),
+            iat: now - 10,
+            nbf: Some(now - 10),
+            exp: now + 600,
+            tenant: "tenant-a".into(),
+            seat: "tenant-a".into(),
+            roles: vec!["verifier".into()],
+        };
+        let claims_b = arkhe_platform::OidcClaims {
+            sub: "svc-tenant-b".into(),
+            jti: "jti-tenant-b-1".into(),
+            tenant: "tenant-b".into(),
+            seat: "tenant-b".into(),
+            ..claims_a.clone()
+        };
+        let claims_op = arkhe_platform::OidcClaims {
+            sub: "svc-operator".into(),
+            jti: "jti-operator-1".into(),
+            roles: vec!["operator".into()],
+            ..claims_a.clone()
+        };
+        let jwt_a = format!(
+            "Bearer {}",
+            arkhe_platform::sign_oidc_jwt("idp-1", &claims_a, idp_seed).unwrap()
+        );
+        let jwt_b = format!(
+            "Bearer {}",
+            arkhe_platform::sign_oidc_jwt("idp-1", &claims_b, idp_seed).unwrap()
+        );
+        let jwt_op = format!(
+            "Bearer {}",
+            arkhe_platform::sign_oidc_jwt("idp-1", &claims_op, idp_seed).unwrap()
+        );
+
+        let ct_a = arkhe_platform::sign_caller_token_with_scopes(
+            "tenant-a",
+            "svc-a",
+            now - 10,
+            now + 600,
+            "nonce-tenant-a-1",
+            &["verify:read".to_string()],
+            caller_seed,
+        )
+        .unwrap();
+        let ct_a_bearer = format!(
+            "Bearer {}",
+            arkhe_platform::encode_caller_token_bearer(&ct_a).unwrap()
+        );
+        let ct_b = arkhe_platform::sign_caller_token_with_scopes(
+            "tenant-b",
+            "svc-b",
+            now - 10,
+            now + 600,
+            "nonce-tenant-b-1",
+            &["verify:read".to_string()],
+            caller_seed,
+        )
+        .unwrap();
+        let ct_b_bearer = format!(
+            "Bearer {}",
+            arkhe_platform::encode_caller_token_bearer(&ct_b).unwrap()
+        );
+
+        let receipt: Value = arkhe_flow::read_json(&dir.join("admission.json")).unwrap();
+        let trust: Value = arkhe_flow::read_json(&dir.join("trust.json")).unwrap();
+        let verify_payload = serde_json::to_vec(&json!({
+            "receipt": receipt,
+            "trust": trust,
+            "expect_purpose": GATE0_PURPOSE,
+            "subject_sha256": sha256_hex(GATE0_SUBJECT),
+            "policy_sha256": sha256_hex(&policy_bytes()),
+        }))
+        .unwrap();
+
+        // Tenant A with keys:manage attempts to revoke Tenant B's JWT jti and CallerToken nonce.
+        for target_id in ["jti-tenant-b-1", "nonce-tenant-b-1"] {
+            let body = serde_json::to_vec(&json!({
+                "token_id": target_id,
+                "expires_at": now + 600,
+            }))
+            .unwrap();
+            let (st, raw) = raw_http_request(
+                addr,
+                "POST",
+                "/v1/auth/revoke",
+                &[("Authorization", &tenant_a_km_bearer)],
+                &body,
+            )
+            .await;
+            assert_eq!(st, 200, "{raw}");
+        }
+
+        // Tenant B's JWT and CallerToken MUST still succeed with HTTP 200 on /v1/verify.
+        let (st_b_jwt, raw_b_jwt) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[("Authorization", &jwt_b)],
+            &verify_payload,
+        )
+        .await;
+        assert_eq!(
+            st_b_jwt, 200,
+            "Tenant B JWT was revoked by Tenant A: {raw_b_jwt}"
+        );
+
+        let (st_b_ct, raw_b_ct) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/verify",
+            &[("Authorization", &ct_b_bearer)],
+            &verify_payload,
+        )
+        .await;
+        assert_eq!(
+            st_b_ct, 200,
+            "Tenant B CallerToken was revoked by Tenant A: {raw_b_ct}"
+        );
+
+        // Non-operator Tenant A cannot create permanent (expires_at <= 0) revocation entries.
+        let bad_exp_body = serde_json::to_vec(&json!({
+            "token_id": "jti-tenant-a-1",
+            "expires_at": 0,
+        }))
+        .unwrap();
+        let (st_bad_exp, raw_bad_exp) = raw_http_request(
+            addr,
+            "POST",
+            "/v1/auth/revoke",
+            &[("Authorization", &tenant_a_km_bearer)],
+            &bad_exp_body,
+        )
+        .await;
+        assert_eq!(st_bad_exp, 400, "{raw_bad_exp}");
+        assert!(raw_bad_exp.contains("INVALID_EXPIRES_AT"), "{raw_bad_exp}");
+
+        // Tenant A CAN revoke its own JWT and CallerToken.
+        for own_id in ["jti-tenant-a-1", "nonce-tenant-a-1"] {
+            let body = serde_json::to_vec(&json!({
+                "token_id": own_id,
+                "expires_at": now + 600,
+            }))
+            .unwrap();
+            let (st, raw) = raw_http_request(
+                addr,
+                "POST",
+                "/v1/auth/revoke",
+                &[("Authorization", &tenant_a_km_bearer)],
+                &body,
+            )
+            .await;
+            assert_eq!(st, 200, "{raw}");
+        }
+        for bearer in [&jwt_a, &ct_a_bearer] {
+            let (st, raw) = raw_http_request(
+                addr,
+                "POST",
+                "/v1/verify",
+                &[("Authorization", bearer)],
+                &verify_payload,
+            )
+            .await;
+            assert_eq!(st, 401, "{raw}");
+            assert!(raw.contains("TOKEN_REVOKED"), "{raw}");
+        }
+
+        // OIDC operator CAN revoke Tenant B's JWT and CallerToken globally.
+        for target_id in ["jti-tenant-b-1", "nonce-tenant-b-1"] {
+            let body = serde_json::to_vec(&json!({
+                "token_id": target_id,
+                "expires_at": now + 600,
+            }))
+            .unwrap();
+            let (st, raw) = raw_http_request(
+                addr,
+                "POST",
+                "/v1/auth/revoke",
+                &[("Authorization", &jwt_op)],
+                &body,
+            )
+            .await;
+            assert_eq!(st, 200, "{raw}");
+        }
+        for bearer in [&jwt_b, &ct_b_bearer] {
+            let (st, raw) = raw_http_request(
+                addr,
+                "POST",
+                "/v1/verify",
+                &[("Authorization", bearer)],
+                &verify_payload,
+            )
+            .await;
+            assert_eq!(st, 401, "{raw}");
+            assert!(raw.contains("TOKEN_REVOKED"), "{raw}");
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn revoke_endpoint_fails_closed_when_revocations_enabled_without_auth_provider() {
+        let state = AppState {
+            cloud: CloudState {
+                revocations: Some(Arc::new(arkhe_platform::RevocationList::new())),
+                ..CloudState::default()
+            },
+            ..AppState::default()
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router_with(state)).await.unwrap();
+        });
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let body = serde_json::to_vec(&json!({
+            "token_id": "jti-unauth-1",
+            "expires_at": now + 600,
+        }))
+        .unwrap();
+        let (st, raw) = raw_http_request(addr, "POST", "/v1/auth/revoke", &[], &body).await;
+        assert_eq!(st, 401, "{raw}");
+        assert!(raw.contains("AUTH_REQUIRED"), "{raw}");
     }
 }
