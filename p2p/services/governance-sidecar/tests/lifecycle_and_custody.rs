@@ -86,6 +86,7 @@ async fn sidecar_exits_on_sigterm_exposes_metrics_and_rejects_ephemeral_default(
     let replay_journal_path = dir.join("replay.jsonl");
     let key_path = dir.join("sidecar_ed25519.hex");
     let config_path = dir.join("sidecar.json");
+    let missing_journals_config_path = dir.join("sidecar_no_journals.json");
 
     // 1. Sem --config deve falhar fechado (sem build_default_config efêmero).
     let no_config = Command::new(bin)
@@ -130,6 +131,20 @@ async fn sidecar_exits_on_sigterm_exposes_metrics_and_rejects_ephemeral_default(
     )
     .unwrap();
 
+    let cfg_no_journals_json = serde_json::json!({
+        "socket_path": socket_path,
+        "sidecar_signing_key_file": key_path,
+        "validators": { "validator_0": validator_pk },
+        "human_operators": { "operator_0": operator_pk },
+        "human_quorum_threshold": 1,
+        "trusted_telemetry_pubkeys": [validator_pk]
+    });
+    fs::write(
+        &missing_journals_config_path,
+        serde_json::to_string_pretty(&cfg_no_journals_json).unwrap(),
+    )
+    .unwrap();
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -148,7 +163,20 @@ async fn sidecar_exits_on_sigterm_exposes_metrics_and_rejects_ephemeral_default(
         fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
-    // 3. Execução 1 com chave 0600 + caminhos persistentes: expõe /metrics, responde IPC e limpa socket em SIGTERM.
+    // 3. Config válida + chave 0600 sem --ledger e --replay-journal deve falhar fechado.
+    let missing_journals = Command::new(bin)
+        .arg("--config")
+        .arg(&missing_journals_config_path)
+        .arg("--metrics-addr")
+        .arg(reserve_loopback_addr().to_string())
+        .output()
+        .expect("executar sidecar sem ledger/replay-journal");
+    assert!(
+        !missing_journals.status.success(),
+        "governance-sidecar deveria exigir --ledger e --replay-journal fora de --ephemeral-dev"
+    );
+
+    // 4. Execução 1 com chave 0600 + caminhos persistentes: expõe /metrics, responde IPC e limpa socket em SIGTERM.
     let metrics_addr1 = reserve_loopback_addr();
     let mut child1 = Command::new(bin)
         .arg("--config")
@@ -196,7 +224,7 @@ async fn sidecar_exits_on_sigterm_exposes_metrics_and_rejects_ephemeral_default(
         "socket Unix deveria ser removido após encerramento gracioso por SIGTERM"
     );
 
-    // 4. Execução 2 preserva a mesma identidade de assinatura (sem rotação silenciosa).
+    // 5. Execução 2 preserva a mesma identidade de assinatura (sem rotação silenciosa).
     let metrics_addr2 = reserve_loopback_addr();
     let mut child2 = Command::new(bin)
         .arg("--config")
