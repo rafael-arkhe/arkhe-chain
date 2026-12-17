@@ -30,7 +30,7 @@ interface ITokenMessenger {
         uint256 maxFee,
         uint32 minFinalityThreshold,
         bytes calldata hookData
-    ) external returns (uint64 nonce);
+    ) external;
 }
 
 /// @notice Minimal Circle CCTP MessageTransmitter interface for attestation-verified minting.
@@ -83,7 +83,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         uint32 destinationDomain;
         bytes32 mintRecipient;
         bytes32 destinationCaller;
-        uint64 cctpNonce;
+        bytes32 clientNonce;
         bytes32 splitsHash;
         uint64 timestamp;
     }
@@ -94,7 +94,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         bytes32 provenanceHash;
         bytes32 sourceTxHash;
         uint32 sourceDomain;
-        uint64 sourceNonce;
+        bytes32 sourceNonce;
         address relayer;
         uint64 settledAt;
     }
@@ -128,7 +128,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
     error CctpMessageReceiveFailed();
     error InvalidCctpMessage(string reason);
     error CctpSourceDomainMismatch(uint32 expected, uint32 actual);
-    error CctpNonceMismatch(uint64 expected, uint64 actual);
+    error CctpNonceMismatch(bytes32 expected, bytes32 actual);
     error CctpProvenanceMismatch(
         bytes32 expectedWorkId, bytes32 actualWorkId, bytes32 expectedProvenanceHash, bytes32 actualProvenanceHash
     );
@@ -143,7 +143,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         uint32 destinationDomain,
         bytes32 mintRecipient,
         bytes32 destinationCaller,
-        uint64 cctpNonce,
+        bytes32 clientNonce,
         bytes32 splitsHash
     );
 
@@ -152,7 +152,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         bytes32 indexed workId,
         bytes32 indexed provenanceHash,
         uint32 sourceDomain,
-        uint64 sourceNonce,
+        bytes32 sourceNonce,
         bytes32 sourceTxHash,
         address relayer
     );

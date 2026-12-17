@@ -20,7 +20,12 @@ interface INttManager {
 
     function getCurrentOutboundCapacity() external view returns (uint256);
 
-    function completeInboundTransfer(bytes32 vaaHash, address recipient, uint256 amount) external;
+    function completeInboundQueuedTransfer(bytes32 digest) external;
+}
+
+/// @notice Minimal Wormhole NTT Transceiver interface for canonical VAA delivery.
+interface IWormholeTransceiver {
+    function receiveMessage(bytes calldata encodedMessage) external;
 }
 
 /// @notice Minimal Wormhole Core Bridge interface for VAA verification.
@@ -58,6 +63,12 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
     /// @notice Wormhole chain ID for Solana (chain 1).
     uint16 public constant SOLANA_WORMHOLE_CHAIN_ID = 1;
 
+    /// @notice Domain-separated tag identifying the canonical binary ARKHE_NTT_PAYLOAD_V1 format.
+    bytes32 public constant ARKHE_NTT_PAYLOAD_V1_TAG = keccak256("ARKHE_NTT_PAYLOAD_V1");
+
+    /// @notice Exact byte length of an ABI-encoded ARKHE_NTT_PAYLOAD_V1 envelope (7 x 32-byte words).
+    uint256 public constant ARKHE_NTT_PAYLOAD_V1_LEN = 224;
+
     enum NttMode {
         LOCKING,
         BURNING
@@ -92,6 +103,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
     IERC20 public immutable royaltyToken;
     INttManager public nttManager;
     IWormholeCore public wormhole;
+    IWormholeTransceiver public wormholeTransceiver;
     NttMode public nttMode;
 
     mapping(uint16 => bool) public allowedChains;
@@ -115,7 +127,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
     error UntrustedEmitter(uint16 emitterChainId, bytes32 emitterAddress);
     error VaaAlreadyConsumed(bytes32 vaaHash);
     error ProvenanceBindingMismatch(bytes32 expectedWorkId, bytes32 expectedProvenanceHash);
-    error InsufficientGatewayBalance(uint256 requested, uint256 available);
+    error InvalidNttPayload(string reason);
     error TokenDeliveryFailed(address recipient, uint256 expected, uint256 actual);
 
     event RoyaltyTokensBridged(
@@ -145,6 +157,48 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
     event TrustedEmitterUpdated(uint16 indexed chainId, bytes32 emitterAddress);
     event ChainAllowedUpdated(uint16 indexed chainId, bool allowed);
     event NttModeUpdated(NttMode previousMode, NttMode newMode);
+    event WormholeTransceiverUpdated(address indexed previousTransceiver, address indexed newTransceiver);
+
+    /// @notice Encodes the canonical 224-byte ARKHE_NTT_PAYLOAD_V1 binary payload shared with arkhe-solana.
+    function encodeNttPayload(
+        bytes32 workId,
+        bytes32 provenanceHash,
+        uint256 amount,
+        bytes32 recipient,
+        NttMode mode,
+        bytes32 clientNonce
+    ) public pure returns (bytes memory) {
+        return abi.encode(ARKHE_NTT_PAYLOAD_V1_TAG, workId, provenanceHash, amount, recipient, uint8(mode), clientNonce);
+    }
+
+    /// @notice Decodes and validates the canonical 224-byte ARKHE_NTT_PAYLOAD_V1 binary payload.
+    function decodeNttPayload(bytes memory payload)
+        public
+        pure
+        returns (
+            bytes32 workId,
+            bytes32 provenanceHash,
+            uint256 amount,
+            bytes32 recipient,
+            NttMode mode,
+            bytes32 clientNonce
+        )
+    {
+        if (payload.length != ARKHE_NTT_PAYLOAD_V1_LEN) {
+            revert InvalidNttPayload("invalid ARKHE_NTT_PAYLOAD_V1 length");
+        }
+        bytes32 tag;
+        uint256 rawMode;
+        (tag, workId, provenanceHash, amount, recipient, rawMode, clientNonce) =
+            abi.decode(payload, (bytes32, bytes32, bytes32, uint256, bytes32, uint256, bytes32));
+        if (tag != ARKHE_NTT_PAYLOAD_V1_TAG) {
+            revert InvalidNttPayload("invalid ARKHE_NTT_PAYLOAD_V1 tag");
+        }
+        if (rawMode > uint256(NttMode.BURNING)) {
+            revert InvalidNttPayload("invalid NTT mode");
+        }
+        mode = NttMode(uint8(rawMode));
+    }
 
     constructor(address admin, address token, address manager, address wormholeCore, NttMode initialMode) {
         if (admin == address(0) || token == address(0) || manager == address(0) || wormholeCore == address(0)) {
