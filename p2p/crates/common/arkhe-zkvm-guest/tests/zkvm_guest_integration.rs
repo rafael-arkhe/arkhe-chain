@@ -1,10 +1,13 @@
 use arkhe_zkvm_guest::{
     afir_claim_payload, compute_quorum_certificate_hash, compute_validator_set_hash,
     compute_vote_signing_digest, execute_guest_request, hash_blake3, settlement_canonical_payload,
-    verify_inference_claim, verify_mldsa65_settlement_batch, verify_openclaw_bft_quorum,
-    BftQuorumInput, GuestBftVote, GuestError, GuestProvenanceRoute, GuestQuorumCertificate,
-    GuestRequest, GuestValidatorSet, InferenceClaimInput, SettlementBatchInput, SettlementVoucher,
-    SETTLEMENT_FIPS204_CONTEXT,
+    tdx_report_data_commitment, verify_inference_claim, verify_mldsa65_settlement_batch,
+    verify_openclaw_bft_quorum, zkml_public_inputs_commitment, BftQuorumInput, GuestBftVote,
+    GuestError, GuestProvenanceRoute, GuestQuorumCertificate, GuestRequest, GuestValidatorSet,
+    InferenceClaimInput, SettlementBatchInput, SettlementVoucher, TdxQuoteCollateralInput,
+    ZkmlVerificationInput, SETTLEMENT_FIPS204_CONTEXT, TDX_DCAP_ATT_KEY_TYPE_ECDSA_P256,
+    TDX_DCAP_MIN_QUOTE_LEN, TDX_DCAP_MRTD_OFFSET, TDX_DCAP_QUOTE_VERSION_4,
+    TDX_DCAP_REPORT_DATA_OFFSET, TDX_DCAP_TEE_TYPE_TDX,
 };
 use ed25519_dalek::{Signer as Ed25519Signer, SigningKey};
 use fips204::ml_dsa_65;
@@ -240,7 +243,7 @@ fn test_guest_verifies_real_openclaw_bft_quorum_certificate_and_rejects_attacks(
 }
 
 #[test]
-fn test_guest_verifies_inference_claims_across_all_routes() {
+fn test_guest_verifies_afir_inference_claim() {
     let (pk, sk) = ml_dsa_65::KG::try_keygen().expect("ML-DSA-65 keygen must succeed");
     let chain_id = 31337u64;
     let contract = [0x77u8; 20];
@@ -261,35 +264,215 @@ fn test_guest_verifies_inference_claims_across_all_routes() {
         measurement_digest: [0u8; 32],
         prover_pubkey: pk.into_bytes().to_vec(),
         signature_or_evidence: sig,
+        tdx_collateral: None,
+        zkml_input: None,
     };
     let afir_pv = verify_inference_claim(&afir).expect("valid AFiR claim must verify");
     assert_eq!(afir_pv.abi_encode().len(), 256);
+}
 
-    let quote = b"intel-tdx-dcap-quote-v4".to_vec();
-    let tdx = InferenceClaimInput {
+fn make_synthetic_tdx_v4_quote(mrtd: &[u8; 48], report_data: &[u8; 64]) -> Vec<u8> {
+    let mut quote = vec![0u8; TDX_DCAP_MIN_QUOTE_LEN + 4 + 64];
+    quote[0..2].copy_from_slice(&TDX_DCAP_QUOTE_VERSION_4.to_le_bytes());
+    quote[2..4].copy_from_slice(&TDX_DCAP_ATT_KEY_TYPE_ECDSA_P256.to_le_bytes());
+    quote[4..8].copy_from_slice(&TDX_DCAP_TEE_TYPE_TDX.to_le_bytes());
+    quote[TDX_DCAP_MRTD_OFFSET..TDX_DCAP_MRTD_OFFSET + 48].copy_from_slice(mrtd);
+    quote[TDX_DCAP_REPORT_DATA_OFFSET..TDX_DCAP_REPORT_DATA_OFFSET + 64]
+        .copy_from_slice(report_data);
+    quote[TDX_DCAP_MIN_QUOTE_LEN..TDX_DCAP_MIN_QUOTE_LEN + 4]
+        .copy_from_slice(&(64u32).to_le_bytes());
+    quote
+}
+
+fn make_fresh_tdx_collateral() -> TdxQuoteCollateralInput {
+    TdxQuoteCollateralInput {
+        pck_certificate_chain: b"pck-cert-chain-pem".to_vec(),
+        tcb_info: b"{\"tcbInfo\":{}}".to_vec(),
+        tcb_info_signature: vec![0x11u8; 64],
+        qe_identity: b"{\"enclaveIdentity\":{}}".to_vec(),
+        qe_identity_signature: vec![0x22u8; 64],
+        root_ca_crl: b"root-ca-crl".to_vec(),
+        pck_crl: b"pck-crl".to_vec(),
+        pinned_intel_root_ca_digest: hash_blake3(b"intel-sgx-root-ca"),
+        collateral_not_after_unix_secs: 2_000_000_000,
+        reference_time_unix_secs: 1_900_000_000,
+    }
+}
+
+#[test]
+fn verify_rejects_forged_tee_and_zkml_evidence() {
+    let chain_id = 31337u64;
+    let contract = [0x77u8; 20];
+    let root = hash_blake3(b"spice-inference-root");
+    let cid_hash = hash_blake3(b"bafk2-llama3-weights");
+
+    // 1. Forged payload with matching BLAKE3 digest MUST fail closed for both TDX and ZKML.
+    let payload = b"inert-unverified-payload".to_vec();
+    let digest = hash_blake3(&payload);
+
+    let forged_tdx = InferenceClaimInput {
         chain_id,
         verifying_contract: contract,
         inference_root: root,
         model_weights_cid_hash: cid_hash,
         provenance_route: GuestProvenanceRoute::TeeAccelerated,
-        proof_digest: hash_blake3(&quote),
+        proof_digest: digest,
         measurement_digest: hash_blake3(b"tdx-mrtd"),
         prover_pubkey: b"tdx-enclave-key".to_vec(),
-        signature_or_evidence: quote,
+        signature_or_evidence: payload.clone(),
+        tdx_collateral: None,
+        zkml_input: None,
     };
-    assert!(verify_inference_claim(&tdx).is_ok());
+    assert!(matches!(
+        verify_inference_claim(&forged_tdx),
+        Err(GuestError::InvalidTdxQuote(_))
+    ));
 
-    let zkml_bytes = b"ezkl-halo2-proof".to_vec();
-    let zkml = InferenceClaimInput {
+    let forged_zkml = InferenceClaimInput {
         chain_id,
         verifying_contract: contract,
         inference_root: root,
         model_weights_cid_hash: cid_hash,
         provenance_route: GuestProvenanceRoute::ZkmlCertified,
-        proof_digest: hash_blake3(&zkml_bytes),
+        proof_digest: digest,
         measurement_digest: [0u8; 32],
         prover_pubkey: b"zkml-prover".to_vec(),
-        signature_or_evidence: zkml_bytes,
+        signature_or_evidence: payload,
+        tdx_collateral: None,
+        zkml_input: None,
     };
-    assert!(verify_inference_claim(&zkml).is_ok());
+    assert!(matches!(
+        verify_inference_claim(&forged_zkml),
+        Err(GuestError::InvalidZkmlProof(_))
+    ));
+
+    // 2. TDX edge cases: zero measurement_digest, expired/unpinned collateral, truncated header,
+    //    cross-chain report_data replay, and fail-closed rejection even when structurally valid.
+    let mrtd = [0x42u8; 48];
+    let report_data = tdx_report_data_commitment(chain_id, &contract, &root, &cid_hash);
+    let valid_shape_quote = make_synthetic_tdx_v4_quote(&mrtd, &report_data);
+
+    let base_tdx = InferenceClaimInput {
+        chain_id,
+        verifying_contract: contract,
+        inference_root: root,
+        model_weights_cid_hash: cid_hash,
+        provenance_route: GuestProvenanceRoute::TeeAccelerated,
+        proof_digest: hash_blake3(&valid_shape_quote),
+        measurement_digest: hash_blake3(&mrtd),
+        prover_pubkey: b"tdx-enclave-key".to_vec(),
+        signature_or_evidence: valid_shape_quote,
+        tdx_collateral: Some(make_fresh_tdx_collateral()),
+        zkml_input: None,
+    };
+
+    // Zero measurement_digest
+    let mut zero_mrtd = base_tdx.clone();
+    zero_mrtd.measurement_digest = [0u8; 32];
+    assert!(matches!(
+        verify_inference_claim(&zero_mrtd),
+        Err(GuestError::InvalidTdxQuote(_))
+    ));
+
+    // Expired TCB collateral
+    let mut expired_collateral = base_tdx.clone();
+    expired_collateral
+        .tdx_collateral
+        .as_mut()
+        .unwrap()
+        .reference_time_unix_secs = 2_000_000_000;
+    assert!(matches!(
+        verify_inference_claim(&expired_collateral),
+        Err(GuestError::InvalidTdxQuote(_))
+    ));
+
+    // Unpinned Intel Root CA
+    let mut unpinned_root = base_tdx.clone();
+    unpinned_root
+        .tdx_collateral
+        .as_mut()
+        .unwrap()
+        .pinned_intel_root_ca_digest = [0u8; 32];
+    assert!(matches!(
+        verify_inference_claim(&unpinned_root),
+        Err(GuestError::InvalidTdxQuote(_))
+    ));
+
+    // Truncated DCAP header
+    let truncated = b"intel-tdx-dcap-quote-v4".to_vec();
+    let mut truncated_tdx = base_tdx.clone();
+    truncated_tdx.proof_digest = hash_blake3(&truncated);
+    truncated_tdx.signature_or_evidence = truncated;
+    assert!(matches!(
+        verify_inference_claim(&truncated_tdx),
+        Err(GuestError::InvalidTdxQuote(_))
+    ));
+
+    // Cross-chain replay: report_data bound to a different chain_id
+    let wrong_chain_rd = tdx_report_data_commitment(chain_id + 1, &contract, &root, &cid_hash);
+    let wrong_chain_quote = make_synthetic_tdx_v4_quote(&mrtd, &wrong_chain_rd);
+    let mut cross_chain_tdx = base_tdx.clone();
+    cross_chain_tdx.proof_digest = hash_blake3(&wrong_chain_quote);
+    cross_chain_tdx.signature_or_evidence = wrong_chain_quote;
+    assert!(matches!(
+        verify_inference_claim(&cross_chain_tdx),
+        Err(GuestError::InvalidTdxQuote(_))
+    ));
+
+    // Even a structurally valid TDX v4 quote + fresh collateral MUST fail closed unconditionally
+    // until full in-guest ECDSA/PCK verification passes live hardware validation.
+    assert!(matches!(
+        verify_inference_claim(&base_tdx),
+        Err(GuestError::UnsupportedProvenanceRoute {
+            route: GuestProvenanceRoute::TeeAccelerated,
+            ..
+        })
+    ));
+
+    // 3. ZKML edge cases: cross-chain public_inputs_commitment and fail-closed rejection.
+    let vk_bytes = b"pinned-halo2-vk".to_vec();
+    let zkml_proof = b"halo2-shplonk-proof".to_vec();
+    let base_zkml = InferenceClaimInput {
+        chain_id,
+        verifying_contract: contract,
+        inference_root: root,
+        model_weights_cid_hash: cid_hash,
+        provenance_route: GuestProvenanceRoute::ZkmlCertified,
+        proof_digest: hash_blake3(&zkml_proof),
+        measurement_digest: [0u8; 32],
+        prover_pubkey: b"zkml-prover".to_vec(),
+        signature_or_evidence: zkml_proof,
+        tdx_collateral: None,
+        zkml_input: Some(ZkmlVerificationInput {
+            proof_system: "Halo2-KZG".into(),
+            verifying_key_digest: hash_blake3(&vk_bytes),
+            verifying_key_bytes: vk_bytes,
+            public_inputs_commitment: zkml_public_inputs_commitment(
+                chain_id, &contract, &root, &cid_hash,
+            ),
+        }),
+    };
+
+    // Wrong verifying_contract binding
+    let mut wrong_contract_zkml = base_zkml.clone();
+    wrong_contract_zkml
+        .zkml_input
+        .as_mut()
+        .unwrap()
+        .public_inputs_commitment =
+        zkml_public_inputs_commitment(chain_id, &[0x88u8; 20], &root, &cid_hash);
+    assert!(matches!(
+        verify_inference_claim(&wrong_contract_zkml),
+        Err(GuestError::InvalidZkmlProof(_))
+    ));
+
+    // Even a structurally valid ZKML claim MUST fail closed unconditionally until an audited
+    // in-guest SNARK/STARK verifier is enabled.
+    assert!(matches!(
+        verify_inference_claim(&base_zkml),
+        Err(GuestError::UnsupportedProvenanceRoute {
+            route: GuestProvenanceRoute::ZkmlCertified,
+            ..
+        })
+    ));
 }

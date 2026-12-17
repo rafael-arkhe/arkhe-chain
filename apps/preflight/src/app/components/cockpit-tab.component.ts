@@ -7,10 +7,18 @@ import {
   ArkheToggleButtonDirective,
 } from '@arkhe/preflight-a11y';
 import {ArkheLedger, PreflightVerificationReport} from '../models/arkhe.types';
-import {C2paVerifiedStatus, IntakeMessage, LocalJumbfNotice} from '../models/tab-views.types';
+import {
+  C2paVerifiedStatus,
+  INTAKE_SEVERITY_ICONS,
+  INTAKE_SEVERITY_LABELS,
+  IntakeMessage,
+  IntakeMessageLevel,
+  LocalJumbfNotice,
+} from '../models/tab-views.types';
 import {C2paInspectionStore} from '../services/c2pa-inspection.store';
 import {SampleScenario} from '../services/sample-ledgers';
 import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
+import {ReportExportActionsComponent} from './report-export-actions.component';
 
 @Component({
   selector: 'app-cockpit-tab',
@@ -22,6 +30,7 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
     ArkheStatusRegionComponent,
     ArkheToggleButtonDirective,
     C2paAlertBannerComponent,
+    ReportExportActionsComponent,
   ],
   template: `
     <div class="space-y-6">
@@ -101,52 +110,62 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
       }
 
       <!-- Intake Messages (from C2paInspectionStore) -->
-      <div
-        role="status"
-        aria-live="polite"
-        aria-atomic="false"
-        data-testid="cockpit-intake-messages"
-        class="space-y-2">
+      <arkhe-status-region
+        data-testid="cockpit-intake-status-region"
+        ariaLabel="Avisos de importação"
+        [politeness]="intakeMessagesPoliteness()"
+        [announcement]="intakeMessagesAnnouncement()">
         @if (c2paStore.intakeMessages().length > 0) {
-          @for (msg of c2paStore.intakeMessages(); track msg.id) {
-            <div
-              class="rounded-xl border px-4 py-2.5 flex items-start justify-between gap-3 text-xs"
-              [class.border-rose-500/40]="msg.level === 'error'"
-              [class.bg-rose-950/30]="msg.level === 'error'"
-              [class.border-amber-500/40]="msg.level === 'warning'"
-              [class.bg-amber-950/25]="msg.level === 'warning'"
-              [class.border-cyan-500/40]="msg.level === 'info'"
-              [class.bg-cyan-950/25]="msg.level === 'info'">
-              <div class="min-w-0 space-y-0.5">
-                <div class="font-semibold text-slate-100 flex flex-wrap items-center gap-1.5">
-                  <span
-                    class="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded border shrink-0"
-                    [class.bg-rose-900/60]="msg.level === 'error'"
-                    [class.text-rose-200]="msg.level === 'error'"
-                    [class.border-rose-500/40]="msg.level === 'error'"
-                    [class.bg-amber-900/60]="msg.level === 'warning'"
-                    [class.text-amber-200]="msg.level === 'warning'"
-                    [class.border-amber-500/40]="msg.level === 'warning'"
-                    [class.bg-cyan-900/60]="msg.level === 'info'"
-                    [class.text-cyan-200]="msg.level === 'info'"
-                    [class.border-cyan-500/40]="msg.level === 'info'">
-                    {{ intakeSeverityLabel(msg.level) }}
-                  </span>
-                  <span>{{ msg.title }}</span>
+          <div data-testid="cockpit-intake-messages" class="space-y-2">
+            @for (msg of c2paStore.intakeMessages(); track msg.id) {
+              <div
+                class="rounded-xl border px-4 py-2.5 flex items-start justify-between gap-3 text-xs"
+                [class.border-rose-500/40]="msg.level === 'error'"
+                [class.bg-rose-950/30]="msg.level === 'error'"
+                [class.border-amber-500/40]="msg.level === 'warning'"
+                [class.bg-amber-950/25]="msg.level === 'warning'"
+                [class.border-cyan-500/40]="msg.level === 'info'"
+                [class.bg-cyan-950/25]="msg.level === 'info'">
+                <div class="flex items-start gap-2.5 min-w-0">
+                  <mat-icon
+                    class="text-[18px] mt-0.5 shrink-0"
+                    [class.text-rose-400]="msg.level === 'error'"
+                    [class.text-amber-400]="msg.level === 'warning'"
+                    [class.text-cyan-400]="msg.level === 'info'"
+                    aria-hidden="true"
+                    [svgIcon]="intakeSeverityIcon(msg.level)"></mat-icon>
+                  <div class="min-w-0 space-y-0.5">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span
+                        data-testid="intake-severity-badge"
+                        class="text-[10px] font-mono font-semibold uppercase px-1.5 py-0.5 rounded border"
+                        [class.bg-rose-950/80]="msg.level === 'error'"
+                        [class.border-rose-700/60]="msg.level === 'error'"
+                        [class.text-rose-200]="msg.level === 'error'"
+                        [class.bg-amber-950/80]="msg.level === 'warning'"
+                        [class.border-amber-700/60]="msg.level === 'warning'"
+                        [class.text-amber-200]="msg.level === 'warning'"
+                        [class.bg-cyan-950/80]="msg.level === 'info'"
+                        [class.border-cyan-700/60]="msg.level === 'info'"
+                        [class.text-cyan-200]="msg.level === 'info'">
+                        {{ intakeSeverityLabel(msg.level) }}
+                      </span>
+                      <span class="font-semibold text-slate-100">{{ msg.title }}</span>
+                    </div>
+                    <p class="text-slate-300 break-words">{{ msg.detail }}</p>
+                  </div>
                 </div>
-                <p class="text-slate-300 break-words">{{ msg.detail }}</p>
+                <arkhe-icon-button
+                  [ariaLabel]="'Dispensar aviso: ' + msg.title"
+                  buttonClass="w-6 h-6 rounded-md text-slate-300 hover:text-white hover:bg-slate-800/70 transition-colors shrink-0"
+                  (pressed)="c2paStore.dismissIntakeMessage(msg.id)">
+                  <mat-icon class="text-sm" aria-hidden="true" svgIcon="close"></mat-icon>
+                </arkhe-icon-button>
               </div>
-              <button
-                type="button"
-                [attr.aria-label]="'Dispensar aviso: ' + msg.title"
-                (click)="c2paStore.dismissIntakeMessage(msg.id)"
-                class="w-6 h-6 rounded-md flex items-center justify-center text-slate-300 hover:text-white hover:bg-slate-800/70 transition-colors shrink-0 cursor-pointer">
-                <mat-icon class="text-sm" aria-hidden="true" svgIcon="close"></mat-icon>
-              </button>
-            </div>
-          }
+            }
+          </div>
         }
-      </div>
+      </arkhe-status-region>
 
       <!-- JUMBF Structural Notice Bar(s) for Locally Uploaded Audio -->
       <arkhe-status-region
@@ -293,24 +312,10 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="content_copy"></mat-icon>
                   <span>Copiar Saída CLI</span>
                 </button>
-                <button
-                  type="button"
-                  data-testid="cockpit-export-report-json-btn"
-                  aria-label="Relatório JSON: exportar verificação"
-                  (click)="exportReportJson.emit()"
-                  class="px-3.5 py-2 rounded-xl bg-cyan-950/60 hover:bg-cyan-900/60 border border-cyan-700/60 text-cyan-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer">
-                  <mat-icon class="text-sm" aria-hidden="true" svgIcon="data_object"></mat-icon>
-                  <span>Relatório JSON</span>
-                </button>
-                <button
-                  type="button"
-                  data-testid="cockpit-export-report-csv-btn"
-                  aria-label="Relatório CSV: exportar verificação"
-                  (click)="exportReportCsv.emit()"
-                  class="px-3.5 py-2 rounded-xl bg-indigo-950/60 hover:bg-indigo-900/60 border border-indigo-700/60 text-indigo-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer">
-                  <mat-icon class="text-sm" aria-hidden="true" svgIcon="description"></mat-icon>
-                  <span>Relatório CSV</span>
-                </button>
+                <app-report-export-actions
+                  testIdPrefix="cockpit"
+                  (exportJson)="exportReportJson.emit()"
+                  (exportCsv)="exportReportCsv.emit()" />
                 <button
                   type="button"
                   data-testid="cockpit-download-ledger-btn"
@@ -658,17 +663,6 @@ export class CockpitTabComponent {
     return this.currentLedger().target_b.title || fileName || 'Alvo B';
   });
 
-  intakeSeverityLabel(level: IntakeMessage['level']): string {
-    switch (level) {
-      case 'error':
-        return 'Erro';
-      case 'warning':
-        return 'Aviso';
-      case 'info':
-        return 'Informação';
-    }
-  }
-
   recheckVerifier(): void {
     void this.c2paStore.probeBackendStatus({forceRefresh: true});
   }
@@ -676,6 +670,26 @@ export class CockpitTabComponent {
   onDismissDropzoneError(): void {
     this.c2paStore.dismissDropzoneError();
     this.dismissDropzoneError.emit();
+  }
+
+  readonly intakeMessagesPoliteness = computed<'polite' | 'assertive'>(() =>
+    this.c2paStore.intakeMessages().some(msg => msg.level === 'error') ? 'assertive' : 'polite',
+  );
+
+  readonly intakeMessagesAnnouncement = computed<string>(() => {
+    const messages = this.c2paStore.intakeMessages();
+    if (messages.length === 0) return '';
+    const latest = messages[messages.length - 1];
+    const severity = INTAKE_SEVERITY_LABELS[latest.level];
+    return `${severity}: ${latest.title}. ${latest.detail}`;
+  });
+
+  intakeSeverityLabel(level: IntakeMessageLevel): string {
+    return INTAKE_SEVERITY_LABELS[level];
+  }
+
+  intakeSeverityIcon(level: IntakeMessageLevel): 'error' | 'warning' | 'info' {
+    return INTAKE_SEVERITY_ICONS[level];
   }
 
   readonly jumbfNoticeAnnouncement = computed(() => {

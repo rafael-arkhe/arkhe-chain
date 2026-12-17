@@ -287,8 +287,13 @@ describe('CockpitTabComponent', () => {
     expect(reportJsonBtn).toBeTruthy();
     expect(reportCsvBtn).toBeTruthy();
     expect(ledgerJsonBtn).toBeTruthy();
+
+    expect(reportJsonBtn.textContent?.trim()).toBe('Relatório JSON');
+    expect(reportCsvBtn.textContent?.trim()).toBe('Relatório CSV');
     expect(reportJsonBtn.getAttribute('aria-label')).toBe('Relatório JSON: exportar verificação');
     expect(reportCsvBtn.getAttribute('aria-label')).toBe('Relatório CSV: exportar verificação');
+    expect(reportJsonBtn.getAttribute('aria-label')?.startsWith('Relatório JSON')).toBe(true);
+    expect(reportCsvBtn.getAttribute('aria-label')?.startsWith('Relatório CSV')).toBe(true);
 
     reportJsonBtn.click();
     reportCsvBtn.click();
@@ -299,8 +304,10 @@ describe('CockpitTabComponent', () => {
     expect(ledgerSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('renders intake messages inside a persistent status region with severity text and contextual dismiss labels', () => {
+  it('announces intake messages via persistent arkhe-status-region with severity text badges and contextual dismiss labels', () => {
     const store = TestBed.inject(C2paInspectionStore);
+    store.clearIntakeMessages();
+
     const fixture = TestBed.createComponent(CockpitTabComponent);
     fixture.componentRef.setInput('verificationReport', sampleReport);
     fixture.componentRef.setInput('scenarios', scenarios);
@@ -318,47 +325,85 @@ describe('CockpitTabComponent', () => {
     fixture.detectChanges();
 
     const el = fixture.nativeElement as HTMLElement;
-    const statusRegion = el.querySelector('[data-testid="cockpit-intake-messages"]') as HTMLElement;
-    expect(statusRegion).toBeTruthy();
-    expect(statusRegion.getAttribute('role')).toBe('status');
-    expect(statusRegion.getAttribute('aria-live')).toBe('polite');
-    expect(statusRegion.getAttribute('aria-atomic')).toBe('false');
-    expect(statusRegion.querySelectorAll('button').length).toBe(0);
+    const intakeRegion = el.querySelector(
+      'arkhe-status-region[data-testid="cockpit-intake-status-region"]',
+    );
+    expect(intakeRegion).toBeTruthy();
+    expect(intakeRegion?.querySelector('[role="status"][aria-live="polite"]')).toBeTruthy();
+    expect(el.querySelector('[data-testid="cockpit-intake-messages"]')).toBeNull();
 
-    store.addIntakeMessage('error', 'Arquivo acima do limite', 'Excede 25 MB.');
+    announceSpy.mockClear();
+
     store.addIntakeMessage(
       'warning',
       'Limite de 2 arquivos de áudio excedido',
-      'Apenas os dois primeiros arquivos foram considerados.',
+      'Apenas os dois primeiros arquivos foram carregados nos Decks A e B.',
     );
-    store.addIntakeMessage('info', 'Leitura local concluída', 'Metadados carregados.');
     fixture.detectChanges();
 
-    expect(el.querySelector('[data-testid="cockpit-intake-messages"]')).toBe(statusRegion);
-    expect(statusRegion.textContent).toContain('Erro');
-    expect(statusRegion.textContent).toContain('Aviso');
-    expect(statusRegion.textContent).toContain('Informação');
+    expect(announceSpy).toHaveBeenCalledWith(
+      expect.stringContaining('Aviso: Limite de 2 arquivos de áudio excedido'),
+      'polite',
+    );
 
-    const dismissErrorBtn = statusRegion.querySelector(
-      'button[aria-label="Dispensar aviso: Arquivo acima do limite"]',
-    ) as HTMLButtonElement;
-    const dismissWarningBtn = statusRegion.querySelector(
-      'button[aria-label="Dispensar aviso: Limite de 2 arquivos de áudio excedido"]',
-    ) as HTMLButtonElement;
-    const dismissInfoBtn = statusRegion.querySelector(
-      'button[aria-label="Dispensar aviso: Leitura local concluída"]',
-    ) as HTMLButtonElement;
-    expect(dismissErrorBtn).toBeTruthy();
-    expect(dismissWarningBtn).toBeTruthy();
-    expect(dismissInfoBtn).toBeTruthy();
-
-    dismissWarningBtn.click();
+    store.addIntakeMessage(
+      'info',
+      'Ledger local importado',
+      'Metadados de verificação atualizados com sucesso.',
+    );
     fixture.detectChanges();
+
+    expect(announceSpy).toHaveBeenCalledWith(
+      expect.stringContaining('Informação: Ledger local importado'),
+      'polite',
+    );
+
+    store.addIntakeMessage(
+      'error',
+      'Alvo A: arquivo acima do limite',
+      'Arquivo excede 25 MB (HTTP 413).',
+    );
+    fixture.detectChanges();
+
+    expect(intakeRegion?.querySelector('[role="alert"][aria-live="assertive"]')).toBeTruthy();
+    expect(announceSpy).toHaveBeenCalledWith(
+      expect.stringContaining('Erro: Alvo A: arquivo acima do limite'),
+      'assertive',
+    );
+
+    const messagesContainer = intakeRegion?.querySelector('[data-testid="cockpit-intake-messages"]');
+    expect(messagesContainer).toBeTruthy();
+
+    const badges = Array.from(
+      messagesContainer!.querySelectorAll('[data-testid="intake-severity-badge"]'),
+    ).map(node => node.textContent?.trim());
+    expect(badges).toEqual(['Aviso', 'Informação', 'Erro']);
+
+    const severityIcons = Array.from(
+      messagesContainer!.querySelectorAll('mat-icon'),
+    );
+    expect(severityIcons.length).toBeGreaterThanOrEqual(6);
+    for (const icon of severityIcons) {
+      expect(icon.getAttribute('aria-hidden')).toBe('true');
+    }
+
+    const dismissButtons = Array.from(
+      messagesContainer!.querySelectorAll('arkhe-icon-button button'),
+    ) as HTMLButtonElement[];
+    expect(dismissButtons.map(btn => btn.getAttribute('aria-label'))).toEqual([
+      'Dispensar aviso: Limite de 2 arquivos de áudio excedido',
+      'Dispensar aviso: Ledger local importado',
+      'Dispensar aviso: Alvo A: arquivo acima do limite',
+    ]);
+
+    dismissButtons[0].click();
+    fixture.detectChanges();
+
+    expect(store.intakeMessages().length).toBe(2);
     expect(
-      statusRegion.querySelector(
+      messagesContainer?.querySelector(
         'button[aria-label="Dispensar aviso: Limite de 2 arquivos de áudio excedido"]',
       ),
     ).toBeNull();
-    expect(store.intakeMessages().length).toBe(2);
   });
 });

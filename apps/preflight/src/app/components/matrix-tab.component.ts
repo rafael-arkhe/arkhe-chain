@@ -7,6 +7,7 @@ import {
 } from '@arkhe/preflight-a11y';
 import {PreflightCheck, PreflightVerificationReport} from '../models/arkhe.types';
 import {AccessibleDialogComponent} from './accessible-dialog.component';
+import {ReportExportActionsComponent} from './report-export-actions.component';
 
 @Component({
   selector: 'app-matrix-tab',
@@ -17,6 +18,7 @@ import {AccessibleDialogComponent} from './accessible-dialog.component';
     ArkheFormFieldComponent,
     ArkheStatusRegionComponent,
     ArkheToggleButtonDirective,
+    ReportExportActionsComponent,
   ],
   template: `
     <div class="space-y-5">
@@ -89,26 +91,12 @@ import {AccessibleDialogComponent} from './accessible-dialog.component';
                 svgIcon="search"></mat-icon>
             </arkhe-form-field>
           </div>
-          <button
-            type="button"
-            data-testid="matrix-export-report-json-btn"
-            aria-label="Relatório JSON: exportar verificação"
+          <app-report-export-actions
+            testIdPrefix="matrix"
+            [compact]="true"
             [disabled]="!verificationReport()"
-            (click)="exportReportJson.emit()"
-            class="px-3 py-1.5 rounded-xl bg-cyan-950/60 hover:bg-cyan-900/60 border border-cyan-700/60 text-cyan-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
-            <mat-icon class="text-sm" aria-hidden="true" svgIcon="data_object"></mat-icon>
-            <span>Relatório JSON</span>
-          </button>
-          <button
-            type="button"
-            data-testid="matrix-export-report-csv-btn"
-            aria-label="Relatório CSV: exportar verificação"
-            [disabled]="!verificationReport()"
-            (click)="exportReportCsv.emit()"
-            class="px-3 py-1.5 rounded-xl bg-indigo-950/60 hover:bg-indigo-900/60 border border-indigo-700/60 text-indigo-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
-            <mat-icon class="text-sm" aria-hidden="true" svgIcon="description"></mat-icon>
-            <span>Relatório CSV</span>
-          </button>
+            (exportJson)="exportReportJson.emit()"
+            (exportCsv)="exportReportCsv.emit()" />
         </div>
       </div>
 

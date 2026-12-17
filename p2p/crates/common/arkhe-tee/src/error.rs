@@ -182,6 +182,7 @@ pub enum TeeError {
     NestedRuntime,
 
     /// JSON (de)serialization failed.
+    #[cfg(feature = "tdx")]
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
 

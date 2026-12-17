@@ -1,3 +1,4 @@
+import {LiveAnnouncer} from '@angular/cdk/a11y';
 import {TestBed} from '@angular/core/testing';
 import {vi} from 'vitest';
 import {providePreflightIcons} from '../icons/preflight-icons';
@@ -7,6 +8,7 @@ import {AudioTabComponent} from './audio-tab.component';
 
 describe('AudioTabComponent', () => {
   const scenario = buildSampleScenarios()[0];
+  let announceSpy: ReturnType<typeof vi.fn>;
 
   const ledgerMetrics: AudioComparativeMetricsView = {
     source: 'ledger',
@@ -31,9 +33,13 @@ describe('AudioTabComponent', () => {
   };
 
   beforeEach(async () => {
+    announceSpy = vi.fn().mockResolvedValue(undefined);
     await TestBed.configureTestingModule({
       imports: [AudioTabComponent],
-      providers: [providePreflightIcons()],
+      providers: [
+        providePreflightIcons(),
+        {provide: LiveAnnouncer, useValue: {announce: announceSpy}},
+      ],
     }).compileComponents();
   });
 
@@ -113,7 +119,7 @@ describe('AudioTabComponent', () => {
     fixture.componentRef.setInput('currentlyPlaying', null);
     fixture.componentRef.setInput('audioPlayProgress', 0);
     fixture.componentRef.setInput('currentLedger', scenario.ledger);
-    fixture.componentRef.setInput('audioAComputedSha', 'deadbeef');
+    fixture.componentRef.setInput('audioAComputedSha', scenario.ledger.target_a.sha256);
     fixture.componentRef.setInput('audioBComputedSha', scenario.ledger.target_b.sha256);
     fixture.componentRef.setInput('audioASizeKb', '128.0');
     fixture.componentRef.setInput('audioBSizeKb', '128.0');
@@ -123,19 +129,30 @@ describe('AudioTabComponent', () => {
     fixture.detectChanges();
 
     const el = fixture.nativeElement as HTMLElement;
-    const statusRegion = el.querySelector('[role="status"][aria-live="polite"]') as HTMLElement;
+    const statusRegion = el.querySelector(
+      'arkhe-status-region[data-testid="audio-metrics-status-region"]',
+    );
     expect(statusRegion).toBeTruthy();
-    expect(statusRegion.getAttribute('aria-atomic')).toBe('true');
-    expect(statusRegion.querySelector('[data-testid="audio-metrics-unmeasured-banner"]')).toBeNull();
+    expect(statusRegion?.querySelector('[role="status"][aria-live="polite"]')).toBeTruthy();
+    expect(el.querySelector('[data-testid="audio-metrics-unmeasured-banner"]')).toBeNull();
+    expect(announceSpy).not.toHaveBeenCalled();
 
+    fixture.componentRef.setInput('audioAComputedSha', 'deadbeef');
     fixture.componentRef.setInput('audioMetrics', unmeasuredMetrics);
     fixture.detectChanges();
 
-    const banner = statusRegion.querySelector('[data-testid="audio-metrics-unmeasured-banner"]');
+    const banner = statusRegion?.querySelector('[data-testid="audio-metrics-unmeasured-banner"]');
     expect(banner).toBeTruthy();
-    expect(banner?.getAttribute('role')).toBeNull();
     expect(banner?.textContent).toContain('Métricas comparativas não medidas');
     expect(banner?.textContent).toContain('Áudio local carregado em Deck A');
+    expect(announceSpy).toHaveBeenCalledWith(
+      expect.stringContaining('Métricas comparativas não medidas para o áudio atual'),
+      'polite',
+    );
+    expect(announceSpy).toHaveBeenCalledWith(
+      expect.stringContaining('Áudio local carregado em Deck A'),
+      'polite',
+    );
     expect(el.querySelector('[data-testid="audio-metrics-source-badge"]')?.textContent?.trim()).toBe('Não medido');
     expect(el.querySelector('[data-testid="metric-clap-cosine"]')?.textContent?.trim()).toBe('Não medido');
     expect(el.querySelector('[data-testid="metric-pitch-contour"]')?.textContent?.trim()).toBe('Não medido');
