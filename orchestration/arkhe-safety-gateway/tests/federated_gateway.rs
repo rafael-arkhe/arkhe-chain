@@ -250,12 +250,26 @@ async fn federated_gateway_enforces_nominal_estop_and_fail_closed_crash_behavior
         "gateway-1",
         ContentHash::hash(b"gateway-model"),
     ));
-    let gateway_handle = serve_jules_bridge(&gateway_sock, bridge).await.unwrap();
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let gateway_handle = serve_jules_bridge(
+        &gateway_sock,
+        bridge,
+        shutdown_rx.clone(),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
 
     let admin_ep = Arc::new(AdminEndpoint::new(daemon_client.clone(), vec![uid]));
-    let admin_handle = serve_admin_socket(&admin_sock, admin_ep.clone())
-        .await
-        .unwrap();
+    let admin_handle = serve_admin_socket(
+        &admin_sock,
+        admin_ep.clone(),
+        shutdown_rx,
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
 
     // 1. Nominal: daemon nominal + sidecar aprova -> Cleared.
     let req = sample_jules_request("fix bug in parser");
@@ -399,9 +413,25 @@ async fn relayer_syncs_heartbeat_and_triggers_global_estop_on_ttl_expiry() {
         "gateway-relayer",
         ContentHash::hash(b"gateway-model"),
     ));
-    let gateway_handle = serve_jules_bridge(&gateway_sock, bridge).await.unwrap();
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let gateway_handle = serve_jules_bridge(
+        &gateway_sock,
+        bridge,
+        shutdown_rx.clone(),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
     let admin_ep = Arc::new(AdminEndpoint::new(daemon_client.clone(), vec![uid]));
-    let admin_handle = serve_admin_socket(&admin_sock, admin_ep).await.unwrap();
+    let admin_handle = serve_admin_socket(
+        &admin_sock,
+        admin_ep,
+        shutdown_rx,
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
 
     let supervisor = Arc::new(MockXClockSupervisor {
         state: Mutex::new(Ok(HeartbeatStateResponse {
@@ -484,6 +514,175 @@ async fn relayer_syncs_heartbeat_and_triggers_global_estop_on_ttl_expiry() {
     gateway_handle.abort();
     admin_handle.abort();
     sidecar_handle.abort();
+    daemon_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gateway_rejects_startup_without_signing_key() {
+    let dir = unique_dir("missing-key");
+    let bin = env!("CARGO_BIN_EXE_arkhe-safety-gateway");
+    let output = std::process::Command::new(bin)
+        .env_remove("ARKHE_SAFETY_GATEWAY_SIGNING_KEY_HEX")
+        .env_remove("ARKHE_SAFETY_GATEWAY_SIGNING_KEY_FILE")
+        .arg("--daemon-socket")
+        .arg(dir.join("daemon.sock"))
+        .arg("--gateway-socket")
+        .arg(dir.join("gateway.sock"))
+        .arg("--sidecar-socket")
+        .arg(dir.join("sidecar.sock"))
+        .arg("--admin-socket")
+        .arg(dir.join("admin.sock"))
+        .output()
+        .expect("executar arkhe-safety-gateway sem chave");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        !output.status.success(),
+        "arkhe-safety-gateway deve falhar fechado quando nenhuma chave Ed25519 é configurada"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("ARKHE_SAFETY_GATEWAY_SIGNING_KEY_HEX")
+            || stderr.contains("chave")
+            || stderr.contains("signing"),
+        "mensagem de erro deve orientar sobre chave obrigatória, obtido: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn gateway_drains_inflight_estop_and_times_out_stalled_admin_peer() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let dir = unique_dir("drain-timeout");
+    let daemon_sock = dir.join("daemon.sock");
+    let sidecar_sock = dir.join("sidecar.sock");
+    let gateway_sock = dir.join("gateway.sock");
+    let admin_sock = dir.join("admin.sock");
+
+    let uid = current_uid();
+    let clock = Arc::new(MockMonotonicClock::new(2_000_000_000));
+    let daemon_key = SigningKey::from_bytes(&[0x63u8; 32]);
+    let (daemon_journal, _daemon_writer) =
+        arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+            dir.join("daemon-drain-audit.ndjson"),
+            daemon_key.clone(),
+            arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+        )
+        .unwrap();
+    let engine = Arc::new(
+        SafetyPlaneEngine::new(
+            SafetyPlaneConfig {
+                arkhe_uids: vec![uid],
+                operator_uids: vec![uid],
+                limits: HashMap::new(),
+                initial_joints: vec![],
+                verifying_key: None,
+                watchdog_thresholds: WatchdogThresholds::default(),
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: None,
+                capabilities: vec![],
+            },
+            clock,
+            daemon_key,
+            daemon_journal,
+        )
+        .unwrap(),
+    );
+    let daemon_handle = serve_unix_socket(&daemon_sock, engine.clone())
+        .await
+        .unwrap();
+
+    let daemon_client = SafetyDaemonClient::new(&daemon_sock, Duration::from_millis(500));
+    let gateway_key = SigningKey::from_bytes(&[0x55u8; 32]);
+    let bridge = Arc::new(JulesBridge::new(
+        daemon_client.clone(),
+        &sidecar_sock,
+        Duration::from_millis(300),
+        gateway_key,
+        "gateway-drain",
+        ContentHash::hash(b"gateway-drain-model"),
+    ));
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let read_timeout = Duration::from_millis(150);
+    let drain_timeout = Duration::from_secs(2);
+    let gateway_handle =
+        serve_jules_bridge(&gateway_sock, bridge, shutdown_rx.clone(), drain_timeout)
+            .await
+            .unwrap();
+    let admin_ep = Arc::new(AdminEndpoint::new(daemon_client, vec![uid]));
+    let admin_handle = serve_admin_socket(
+        &admin_sock,
+        admin_ep,
+        shutdown_rx,
+        read_timeout,
+        drain_timeout,
+    )
+    .await
+    .unwrap();
+
+    // 1. Peer admin ocioso que conecta e não envia nada deve ser desconectado após read_timeout.
+    let mut stalled_peer = UnixStream::connect(&admin_sock).await.unwrap();
+    let mut probe_buf = [0u8; 16];
+    let read_res = tokio::time::timeout(
+        Duration::from_millis(800),
+        stalled_peer.read(&mut probe_buf),
+    )
+    .await
+    .expect("peer admin ocioso deve ser fechado pelo servidor após read_timeout")
+    .expect("leitura do peer ocioso deve concluir com EOF");
+    assert_eq!(
+        read_res, 0,
+        "servidor deve encerrar conexão do peer ocioso com EOF"
+    );
+
+    // 2. Peer admin ativo em andamento deve concluir TriggerEStop durante o drain de shutdown.
+    let mut active_stream = UnixStream::connect(&admin_sock).await.unwrap();
+    let mut payload = serde_json::to_vec(&GatewayAdminCommand::TriggerEStop {
+        reason: "graceful_drain_estop".into(),
+    })
+    .unwrap();
+    payload.push(b'\n');
+
+    // Mantém também um segundo peer ocioso para provar que não bloqueia o shutdown.
+    let _stalled_during_shutdown = UnixStream::connect(&admin_sock).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Dispara shutdown e envia o E-stop na conexão já aceita.
+    let _ = shutdown_tx.send(true);
+    active_stream.write_all(&payload).await.unwrap();
+    active_stream.flush().await.unwrap();
+
+    let mut reader = BufReader::new(active_stream);
+    let mut line = String::new();
+    let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+        .await
+        .expect("E-stop em andamento deve concluir durante drenagem")
+        .unwrap();
+    assert!(n > 0, "resposta de E-stop em andamento não pode ser vazia");
+    let resp: arkhe_safety_gateway::admin_socket::GatewayAdminResponse =
+        serde_json::from_str(line.trim()).unwrap();
+    assert!(resp.estop_active);
+
+    // Ambos servidores devem encerrar dentro do prazo de drenagem e remover seus sockets.
+    tokio::time::timeout(Duration::from_secs(2), gateway_handle)
+        .await
+        .expect("serve_jules_bridge deve drenar e encerrar no shutdown")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), admin_handle)
+        .await
+        .expect("serve_admin_socket deve drenar e encerrar no shutdown")
+        .unwrap();
+    assert!(
+        !gateway_sock.exists(),
+        "gateway_socket deve ser removido após drenagem"
+    );
+    assert!(
+        !admin_sock.exists(),
+        "admin_socket deve ser removido após drenagem"
+    );
+
     daemon_handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -141,9 +141,15 @@ async fn run() -> Result<(), String> {
     );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let server_handle = serve_unix_socket(&cli.socket, engine, shutdown_rx)
-        .await
-        .map_err(|e| e.to_string())?;
+    let server_handle = serve_unix_socket(
+        &cli.socket,
+        engine,
+        shutdown_rx,
+        arkhe_evidential_daemon::server::DEFAULT_PEER_READ_TIMEOUT,
+        arkhe_evidential_daemon::server::DEFAULT_DRAIN_TIMEOUT,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
 
     tracing::info!(
         socket = %cli.socket.display(),

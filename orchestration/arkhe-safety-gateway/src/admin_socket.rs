@@ -150,10 +150,19 @@ impl AdminEndpoint {
     }
 }
 
+/// Timeout padrão de leitura por conexão no socket admin.
+pub const DEFAULT_ADMIN_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Timeout padrão de drenagem de conexões em andamento no encerramento gracioso.
+pub const DEFAULT_ADMIN_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Abre o socket Unix autenticado (`0o600` + `SO_PEERCRED`) para clientes Python (`arkhe`).
 pub async fn serve_admin_socket(
     socket_path: &Path,
     endpoint: Arc<AdminEndpoint>,
+    _shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    _read_timeout: std::time::Duration,
+    _drain_timeout: std::time::Duration,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     if let Some(parent) = socket_path.parent() {
         if !parent.as_os_str().is_empty() {

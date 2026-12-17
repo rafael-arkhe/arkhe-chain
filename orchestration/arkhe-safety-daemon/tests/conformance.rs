@@ -648,11 +648,16 @@ fn unknown_uid_is_rejected_for_all_ipc_commands() {
     for cmd in [
         SafetyIpcCommand::Status,
         SafetyIpcCommand::Health,
-        SafetyIpcCommand::Heartbeat { seq: 1 },
+        SafetyIpcCommand::Heartbeat {
+            seq: 1,
+            onchain_update: None,
+        },
         SafetyIpcCommand::PreDispatch {
             intent_digest: "ab".repeat(32),
             action: "Read".into(),
             principal: "rogue".into(),
+            policy_digest: None,
+            semantic_payload: None,
         },
     ] {
         let resp = engine.handle_command(rogue_uid, None, cmd);

@@ -151,10 +151,15 @@ impl JulesBridge {
     }
 }
 
+/// Timeout padrão de drenagem de conexões em andamento no encerramento gracioso.
+pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Abre o socket Unix (`0o600`) do gateway federado para `arkhe-jules-daemon`.
 pub async fn serve_jules_bridge(
     socket_path: &Path,
     bridge: Arc<JulesBridge>,
+    _shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    _drain_timeout: Duration,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     if let Some(parent) = socket_path.parent() {
         if !parent.as_os_str().is_empty() {

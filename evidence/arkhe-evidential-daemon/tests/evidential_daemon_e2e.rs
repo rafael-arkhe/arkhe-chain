@@ -482,3 +482,128 @@ async fn default_build_rejects_forgeable_zero_or_unverified_anchor_proof() {
     let wal_after = std::fs::read(&wal_path).unwrap_or_default();
     assert_eq!(wal_before, wal_after);
 }
+
+struct DelayedEvidenceAnchor {
+    inner: Arc<arkhe_evidential_daemon::FileLedgerEvidenceAnchor>,
+    delay: Duration,
+    entered: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl EvidenceAnchor for DelayedEvidenceAnchor {
+    async fn anchor_commitment(
+        &self,
+        commitment: &AnchorCommitment,
+    ) -> Result<AnchorProof, EvidentialError> {
+        self.entered.notify_one();
+        tokio::time::sleep(self.delay).await;
+        self.inner.anchor_commitment(commitment).await
+    }
+}
+
+#[tokio::test]
+async fn evidential_daemon_drains_inflight_append_and_times_out_idle_peer() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::UnixStream;
+
+    let tmp = TempDir::new().unwrap();
+    let uid = current_uid();
+    let pid = std::process::id() as i32;
+
+    let daemon_seed = [0x81u8; 32];
+    let daemon_pk_hex = ml_dsa_65_pk_hex_for_seed(daemon_seed);
+    let anchor_seed = [0x82u8; 32];
+    let anchor_pk_hex = ml_dsa_65_pk_hex_for_seed(anchor_seed);
+
+    let daemon_signer = Arc::new(
+        MlDsa65DaemonSigner::from_seed_hex_with_pinned_pk(
+            &hex::encode(daemon_seed),
+            &daemon_pk_hex,
+        )
+        .unwrap(),
+    );
+    let anchor_signer = MlDsa65DaemonSigner::from_seed_hex_with_pinned_pk(
+        &hex::encode(anchor_seed),
+        &anchor_pk_hex,
+    )
+    .unwrap();
+    let base_anchor = Arc::new(arkhe_evidential_daemon::FileLedgerEvidenceAnchor::new(
+        "delayed-anchor-v1",
+        tmp.path().join("delayed-anchor.ndjson"),
+        anchor_signer,
+    ));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let delayed_anchor = Arc::new(DelayedEvidenceAnchor {
+        inner: base_anchor,
+        delay: Duration::from_millis(180),
+        entered: Arc::clone(&entered),
+    });
+
+    let policy = EvidentialPeerPolicy::new(vec![uid], Some(vec![pid])).unwrap();
+    let engine = Arc::new(
+        EvidentialDaemonEngine::open(
+            &tmp.path().join("drain-wal.ndjson"),
+            policy,
+            daemon_signer,
+            delayed_anchor,
+            anchor_pk_hex,
+        )
+        .await
+        .unwrap(),
+    );
+
+    let sock = tmp.path().join("drain-evidential.sock");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let read_timeout = Duration::from_millis(150);
+    let drain_timeout = Duration::from_secs(2);
+    let server_handle = arkhe_evidential_daemon::serve_unix_socket(
+        &sock,
+        engine,
+        shutdown_rx,
+        read_timeout,
+        drain_timeout,
+    )
+    .await
+    .unwrap();
+
+    // 1. Peer ocioso que conecta sem enviar linha deve ser fechado após read_timeout.
+    let mut idle_peer = UnixStream::connect(&sock).await.unwrap();
+    let mut buf = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_millis(800), idle_peer.read(&mut buf))
+        .await
+        .expect("peer ocioso deve ser desconectado após read_timeout")
+        .expect("leitura do peer ocioso deve terminar com EOF");
+    assert_eq!(n, 0, "servidor evidencial deve encerrar peer ocioso com EOF");
+
+    // 2. AppendEvidence em andamento deve drenar e devolver recibo assinado antes do unlink do socket.
+    let client = EvidentialDaemonClient::new(&sock, &daemon_pk_hex).unwrap();
+    let env = sample_envelope(b"drain-rec-1", b"inflight-payload", vec![]);
+    let append_task = tokio::spawn(async move { client.append_evidence(env).await });
+
+    // Aguarda a âncora iniciar para garantir que o pedido está realmente em andamento.
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("append deve entrar na fase de ancoragem");
+
+    // Sinaliza shutdown enquanto AppendEvidence ainda está executando.
+    let _ = shutdown_tx.send(true);
+
+    // O servidor deve aguardar o append em andamento concluir antes de encerrar e remover o socket.
+    let resp = tokio::time::timeout(Duration::from_secs(2), append_task)
+        .await
+        .expect("append em andamento deve concluir durante drenagem")
+        .unwrap()
+        .expect("append em andamento deve retornar recibo ML-DSA-65 válido");
+    assert!(resp.ok);
+    assert_eq!(resp.code, CODE_OK);
+    assert_eq!(resp.wal_len, 1);
+
+    tokio::time::timeout(Duration::from_secs(2), server_handle)
+        .await
+        .expect("serve_unix_socket deve encerrar após drenar conexões")
+        .unwrap();
+    assert!(
+        !sock.exists(),
+        "socket evidencial deve ser removido após drenagem"
+    );
+}

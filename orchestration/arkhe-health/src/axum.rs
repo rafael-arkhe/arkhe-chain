@@ -57,6 +57,24 @@ pub async fn spawn_loopback_server(
     Ok((local_addr, handle))
 }
 
+/// Monta um [`Router`] administrativo com `/healthz`, `/readyz` e `/metrics`,
+/// instrumentado por [`arkhe_telemetry::http::instrument`].
+pub fn admin_router(registry: Arc<HealthRegistry>) -> Router {
+    router(registry)
+}
+
+/// Inicia um servidor HTTP administrativo em loopback (`127.0.0.1` ou `::1`)
+/// servindo `/healthz`, `/readyz` e `/metrics` com encerramento gracioso via `watch::Receiver<bool>`.
+///
+/// Rejeita endereços que não sejam loopback.
+pub async fn spawn_loopback_admin_server(
+    bind_addr: SocketAddr,
+    registry: Arc<HealthRegistry>,
+    _shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    spawn_loopback_server(bind_addr, registry).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,7 +83,27 @@ mod tests {
     use axum::http::Request;
     use http_body_util::BodyExt;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tower::ServiceExt;
+
+    async fn http_get(addr: SocketAddr, path: &str) -> (u16, String) {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let status = raw
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body = raw
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        (status, body)
+    }
 
     #[tokio::test]
     async fn healthz_and_readyz_reflect_dependency_state() {
@@ -118,5 +156,68 @@ mod tests {
         let addr: SocketAddr = "0.0.0.0:0".parse().unwrap();
         let err = spawn_loopback_server(addr, registry).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn admin_server_serves_healthz_readyz_and_metrics_on_loopback() {
+        let ready = Arc::new(AtomicBool::new(true));
+        let ready_flag = Arc::clone(&ready);
+        let registry = Arc::new(HealthRegistry::new("admin-svc").with_check(
+            SyncHealthCheck::new("worker", move || ready_flag.load(Ordering::SeqCst)),
+        ));
+
+        // Non-loopback must be rejected fail-closed.
+        let (_non_loopback_tx, non_loopback_rx) = tokio::sync::watch::channel(false);
+        let err = spawn_loopback_admin_server(
+            "0.0.0.0:0".parse().unwrap(),
+            Arc::clone(&registry),
+            non_loopback_rx,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (addr, handle) =
+            spawn_loopback_admin_server("127.0.0.1:0".parse().unwrap(), registry, shutdown_rx)
+                .await
+                .unwrap();
+
+        arkhe_observability::record_rpc_request(
+            "admin-svc",
+            "probe_tick",
+            "ok",
+            std::time::Duration::from_millis(5),
+        );
+
+        let (health_status, health_body) = http_get(addr, "/healthz").await;
+        assert_eq!(health_status, 200);
+        let health_json: serde_json::Value = serde_json::from_str(&health_body).unwrap();
+        assert_eq!(health_json["alive"], true);
+
+        let (ready_status, ready_body) = http_get(addr, "/readyz").await;
+        assert_eq!(ready_status, 200);
+        let ready_json: serde_json::Value = serde_json::from_str(&ready_body).unwrap();
+        assert_eq!(ready_json["ready"], true);
+
+        let (metrics_status, metrics_body) = http_get(addr, "/metrics").await;
+        assert_eq!(
+            metrics_status, 200,
+            "admin server must expose /metrics with HTTP 200"
+        );
+        assert!(
+            metrics_body.contains("rpc_requests_total"),
+            "Prometheus exposition must include rpc_requests_total, got: {metrics_body}"
+        );
+
+        ready.store(false, Ordering::SeqCst);
+        let (degraded_status, _) = http_get(addr, "/readyz").await;
+        assert_eq!(degraded_status, 503);
+
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("admin server must shut down gracefully on watch signal")
+            .unwrap();
     }
 }

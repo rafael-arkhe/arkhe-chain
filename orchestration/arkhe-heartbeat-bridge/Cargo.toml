@@ -6,6 +6,8 @@ license.workspace = true
 description = "Separate-process heartbeat bridge reading ClockEndBlock ticks from xclock-heartbeat-supervisor, invoking recordHeartbeat on SafetyPlane.sol, and pushing Ed25519-signed TTL updates to arkhe-safety-daemon via SO_PEERCRED."
 
 [dependencies]
+arkhe-health = { workspace = true, features = ["axum"] }
+arkhe-observability.workspace = true
 arkhe-safety-protocol.workspace = true
 async-trait.workspace = true
 base64.workspace = true

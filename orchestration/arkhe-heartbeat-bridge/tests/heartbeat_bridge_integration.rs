@@ -37,6 +37,13 @@ async fn bridge_updates_safety_plane_sol_and_relayer_stop_triggers_daemon_fail_c
     let bridge_key = SigningKey::from_bytes(&[0x71u8; 32]);
     let receipt_key = SigningKey::from_bytes(&[0x72u8; 32]);
     let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
+    let (daemon_journal, _daemon_writer) =
+        arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+            dir.join("daemon-hb-audit.ndjson"),
+            receipt_key.clone(),
+            arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+        )
+        .unwrap();
 
     let engine = Arc::new(
         SafetyPlaneEngine::new(
@@ -56,8 +63,10 @@ async fn bridge_updates_safety_plane_sol_and_relayer_stop_triggers_daemon_fail_c
                 capabilities: vec![],
             },
             clock.clone(),
+            receipt_key.clone(),
+            daemon_journal,
         )
-        .with_receipt_signing_key(receipt_key.clone())
+        .unwrap()
         .with_heartbeat_bridge(vec![uid], bridge_key.verifying_key(), Some(5_000)),
     );
 
@@ -161,7 +170,16 @@ fn restricted_heartbeat_bridge_uid_cannot_disable_safety_or_modify_limits() {
     let operator_uid = 2_000;
 
     let bridge_key = SigningKey::from_bytes(&[0x73u8; 32]);
+    let receipt_key = SigningKey::from_bytes(&[0x74u8; 32]);
     let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
+    let dir = unique_dir("arkhe-hb-restricted");
+    let (daemon_journal, _daemon_writer) =
+        arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+            dir.join("daemon-hb-restricted.ndjson"),
+            receipt_key.clone(),
+            arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+        )
+        .unwrap();
 
     let engine = SafetyPlaneEngine::new(
         SafetyPlaneConfig {
@@ -176,7 +194,10 @@ fn restricted_heartbeat_bridge_uid_cannot_disable_safety_or_modify_limits() {
             capabilities: vec![],
         },
         clock,
+        receipt_key,
+        daemon_journal,
     )
+    .unwrap()
     .with_heartbeat_bridge(vec![bridge_uid], bridge_key.verifying_key(), Some(5_000));
 
     let disable_resp = engine.handle_command(
@@ -199,4 +220,57 @@ fn restricted_heartbeat_bridge_uid_cannot_disable_safety_or_modify_limits() {
     );
     assert!(!modify_resp.ok);
     assert_eq!(modify_resp.code, REJECTED_AUTHORITY_VIOLATION);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn heartbeat_bridge_admin_server_serves_probes_and_metrics_on_loopback() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let registry = Arc::new(
+        arkhe_health::HealthRegistry::new("arkhe-heartbeat-bridge").with_check(
+            arkhe_health::SyncHealthCheck::new("heartbeat_relay", || true),
+        ),
+    );
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (addr, handle) = arkhe_health::axum::spawn_loopback_admin_server(
+        "127.0.0.1:0".parse().unwrap(),
+        registry,
+        shutdown_rx,
+    )
+    .await
+    .unwrap();
+
+    arkhe_observability::record_rpc_request(
+        "arkhe-heartbeat-bridge",
+        "relay_once",
+        "ok",
+        Duration::from_millis(3),
+    );
+
+    for (path, expected_substr) in [
+        ("/healthz", "\"alive\":true"),
+        ("/readyz", "\"ready\":true"),
+        ("/metrics", "rpc_requests_total"),
+    ] {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        assert!(
+            raw.starts_with("HTTP/1.1 200"),
+            "rota {path} deve responder HTTP 200, obtido: {raw}"
+        );
+        assert!(
+            raw.contains(expected_substr),
+            "rota {path} deve conter {expected_substr}, obtido: {raw}"
+        );
+    }
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("admin server do heartbeat-bridge deve encerrar graciosamente")
+        .unwrap();
 }

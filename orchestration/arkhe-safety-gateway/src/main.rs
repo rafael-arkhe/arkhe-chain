@@ -114,8 +114,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let admin = Arc::new(AdminEndpoint::new(daemon, allowed_uids));
 
-    let jules_handle = serve_jules_bridge(&cli.gateway_socket, bridge).await?;
-    let admin_handle = serve_admin_socket(&cli.admin_socket, admin).await?;
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let jules_handle = serve_jules_bridge(
+        &cli.gateway_socket,
+        bridge,
+        shutdown_rx.clone(),
+        arkhe_safety_gateway::jules_bridge::DEFAULT_DRAIN_TIMEOUT,
+    )
+    .await?;
+    let admin_handle = serve_admin_socket(
+        &cli.admin_socket,
+        admin,
+        shutdown_rx,
+        arkhe_safety_gateway::admin_socket::DEFAULT_ADMIN_READ_TIMEOUT,
+        arkhe_safety_gateway::admin_socket::DEFAULT_ADMIN_DRAIN_TIMEOUT,
+    )
+    .await?;
 
     tracing::info!(
         gateway_socket = %cli.gateway_socket.display(),

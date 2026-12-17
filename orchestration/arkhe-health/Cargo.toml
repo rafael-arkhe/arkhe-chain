@@ -7,11 +7,13 @@ description = "Crate compartilhado leve de sondas de vivacidade e prontidão com
 
 [features]
 default = []
-axum = ["dep:axum", "tokio/net"]
+axum = ["dep:axum", "dep:arkhe-observability", "dep:arkhe-telemetry", "tokio/net"]
 ipc = []
 heartbeat = []
 
 [dependencies]
+arkhe-observability = { workspace = true, optional = true }
+arkhe-telemetry = { workspace = true, features = ["http"], optional = true }
 async-trait.workspace = true
 axum = { workspace = true, optional = true }
 serde.workspace = true

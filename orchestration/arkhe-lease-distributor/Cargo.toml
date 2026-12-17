@@ -7,7 +7,9 @@ description = "Off-chain publisher observing Juno xclock-heartbeat-supervisor an
 
 [dependencies]
 anyhow.workspace = true
+arkhe-health = { workspace = true, features = ["axum"] }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
+arkhe-observability.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 clap.workspace = true
