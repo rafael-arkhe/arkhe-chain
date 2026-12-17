@@ -6,29 +6,7 @@ name: cognition-lean-ffi
 on:
   push:
     branches: [main]
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "formal/agi_params.json"
-      - "scripts/sync_agi_params.py"
-      - "cognition/arkhe-cognition-sdk/**"
-      - "cognition/arkhe-cognition-bridge/**"
-      - "cognition/arkhe-world-model/**"
-      - "cognition/arkhe-learning/**"
-      - "cognition/arkhe-metacognition/**"
-      - ".github/workflows/cognition-lean-ffi.yml"
   pull_request:
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "formal/agi_params.json"
-      - "scripts/sync_agi_params.py"
-      - "cognition/arkhe-cognition-sdk/**"
-      - "cognition/arkhe-cognition-bridge/**"
-      - "cognition/arkhe-world-model/**"
-      - "cognition/arkhe-learning/**"
-      - "cognition/arkhe-metacognition/**"
-      - ".github/workflows/cognition-lean-ffi.yml"
   workflow_dispatch:
 
 concurrency:
@@ -39,8 +17,35 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect affected crates and paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      affected: ${{ steps.detect.outputs.affected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve Cargo dependency graph and extra paths
+        id: detect
+        uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
+        with:
+          manifests: |
+            cognition/arkhe-cognition-sdk/Cargo.toml
+            cognition/arkhe-cognition-bridge/Cargo.toml
+            cognition/arkhe-world-model/Cargo.toml
+            cognition/arkhe-learning/Cargo.toml
+            cognition/arkhe-metacognition/Cargo.toml
+          extra-paths: |
+            scripts/sync_agi_params.py
+            .github/workflows/cognition-lean-ffi.yml
+
   cognition-lean-ffi-tests:
     name: Cognition Lean 4 FFI Gate (libllm__agi_AGIKernel)
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

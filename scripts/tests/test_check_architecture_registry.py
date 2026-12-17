@@ -343,6 +343,113 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 [],
             )
 
+    def test_resolves_custom_default_branch_for_min_rev(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            custom_branch = "init-arkhe-repo-structure-12616459070799208584"
+            crate_dir = root / "crates/arkhe-solana-billing"
+            crate_dir.mkdir(parents=True)
+            (crate_dir / "Cargo.toml").write_text(
+                '[package]\nname = "arkhe-solana-billing"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            git_env = {
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.run(
+                ["git", "-C", str(root), "init", "-b", custom_branch],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(root), "commit", "-m", "initial"],
+                check=True,
+                capture_output=True,
+                env=git_env,
+            )
+            head_sha = subprocess.check_output(
+                ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            # 1. Explicit default_branch in [repositories.<name>] resolves min_rev reachability.
+            registry_with_default = {
+                "repositories": {
+                    "arkhe-solana": {
+                        "repo": "rafael-arkhe/arkhe-solana",
+                        "default_branch": custom_branch,
+                        "min_rev": head_sha,
+                    }
+                },
+                "domain_crates": {
+                    "arkhe-solana-billing": {
+                        "owner_repo": "rafael-arkhe/arkhe-solana",
+                        "canonical_path": "crates/arkhe-solana-billing",
+                        "min_rev": head_sha,
+                    }
+                },
+            }
+            self.assertEqual(
+                check_architecture_registry.validate_canonical_paths_and_main_reachability(
+                    root, "rafael-arkhe/arkhe-solana", registry_with_default
+                ),
+                [],
+            )
+
+            # 2. Without default_branch or origin/HEAD (and no main), validation fails closed.
+            registry_without_default = {
+                "repositories": {
+                    "arkhe-solana": {
+                        "repo": "rafael-arkhe/arkhe-solana",
+                        "min_rev": head_sha,
+                    }
+                },
+            }
+            fail_errors = (
+                check_architecture_registry.validate_canonical_paths_and_main_reachability(
+                    root, "rafael-arkhe/arkhe-solana", registry_without_default
+                )
+            )
+            self.assertTrue(
+                any("Não foi possível resolver a branch principal" in err for err in fail_errors),
+                msg=fail_errors,
+            )
+
+            # 3. Fallback to refs/remotes/origin/HEAD succeeds when configured.
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(root),
+                    "update-ref",
+                    f"refs/remotes/origin/{custom_branch}",
+                    head_sha,
+                ],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(root),
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    f"refs/remotes/origin/{custom_branch}",
+                ],
+                check=True,
+                capture_output=True,
+            )
+            self.assertEqual(
+                check_architecture_registry.validate_canonical_paths_and_main_reachability(
+                    root, "rafael-arkhe/arkhe-solana", registry_without_default
+                ),
+                [],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
