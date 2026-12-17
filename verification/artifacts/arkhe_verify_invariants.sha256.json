@@ -6,7 +6,7 @@
   "target": "wasm32-unknown-unknown",
   "profile": "release",
   "features": [],
-  "sha256": "e57eb7046cb554ca7709d7b52d12dccf2c9a57ba454866e2dc90ef61bddfb99a",
+  "sha256": "7b474e20525154a6c9761201e9b1ee81f8fdea3df03416958d01788c9bd59b63",
   "exports": [
     "arkhe_agi_abi_version",
     "arkhe_agi_fixed_point_scale",
@@ -29,7 +29,7 @@
   "imports_allowed": [],
   "params_source": "formal/bundle.lock.json",
   "bundle_version": "v2.0.0",
-  "bundle_sha256": "0969bc14c10b44ed0c7aec6de83234937c64371b85e50ececd8b78bc6a0d815e",
+  "bundle_sha256": "d7256a8eafd61577b367e99a28e261c6f696d0620dfccdbd0db42bbde17011f6",
   "lean_oracle": "lean-llm-agi/AGIKernel.lean",
   "lean_oracle_repo": "rafael-arkhe/arkhe",
   "lean_oracle_rev": "1926e163005888eb5c7a1f80a112ea81c7031960"

@@ -266,7 +266,19 @@ jobs:
         run: |
           set -euo pipefail
           lake build
-          ! grep -rn '\bsorry\b' Boundary.lean AGIKernelParams.lean
+          axioms_out="$(lake env lean --stdin <<'EOF'
+          import Boundary
+          #print axioms Boundary.step_contraction_satisfiability_iff
+          #print axioms Boundary.agi_kernel_step_contraction_bound
+          #print axioms Boundary.agi_kernel_step_contraction_satisfiable
+          #print axioms Boundary.agi_kernel_safety_margin_and_utility_drop_bounds
+          EOF
+          )"
+          printf '%s\n' "$axioms_out"
+          if printf '%s\n' "$axioms_out" | grep -q "sorryAx"; then
+            echo "::error::Axioma sorryAx detectado nas provas de Boundary.lean"
+            exit 1
+          fi
 
   kani-formal-proofs:
     runs-on: ubuntu-latest

@@ -471,20 +471,30 @@ fn lean_vectors_match_rust_core_and_wasm_bit_for_bit() {
         );
     }
 
-    // Canonical Lean bounds regression assertions (0.5 contraction, 0.15 drops).
+    // Canonical Lean bounds regression assertions (0.90 contraction, 0.05 drops).
     assert_eq!(
         agi_invariants::validate_contracting_step(0, 100_000),
-        agi_invariants::CODE_ERR_CONTRACTION
+        agi_invariants::CODE_OK
     );
     assert_eq!(
         verifier.validate_contracting_step_code(0, 100_000).unwrap(),
+        0
+    );
+    assert_eq!(
+        verifier.validate_contracting_step_code(0, 99_999).unwrap(),
         11
+    );
+    assert_eq!(
+        verifier
+            .validate_transition_code(900_000, 800_000, 500_000, 0, 850_000, 750_000, 500_000, 0)
+            .unwrap(),
+        0
     );
     assert_eq!(
         verifier
             .validate_transition_code(960_000, 900_000, 500_000, 0, 810_000, 750_000, 500_000, 0)
             .unwrap(),
-        0
+        6
     );
 }
 
@@ -546,13 +556,13 @@ fn wasm_verifier_enforces_sha256_fuel_and_fail_closed() {
     let v = WasmInvariantVerifier::embedded().unwrap();
     let check_ok = AgiInvariantCheck::ContractingStep {
         prev_cap_e6: 500_000,
-        next_cap_e6: 750_000,
+        next_cap_e6: 550_000,
     };
     assert!(v.verify_agi_check(&check_ok).is_ok());
 
     let check_bad = AgiInvariantCheck::ContractingStep {
         prev_cap_e6: 500_000,
-        next_cap_e6: 749_999,
+        next_cap_e6: 549_999,
     };
     assert!(matches!(
         v.verify_agi_check(&check_bad),
@@ -561,16 +571,16 @@ fn wasm_verifier_enforces_sha256_fuel_and_fail_closed() {
 
     let check_zero_ok = AgiInvariantCheck::ContractingStep {
         prev_cap_e6: 0,
-        next_cap_e6: 500_000,
+        next_cap_e6: 100_000,
     };
     assert!(v.verify_agi_check(&check_zero_ok).is_ok());
 
-    let check_drift_rejected = AgiInvariantCheck::ContractingStep {
+    let check_zero_rejected = AgiInvariantCheck::ContractingStep {
         prev_cap_e6: 0,
-        next_cap_e6: 100_000,
+        next_cap_e6: 99_999,
     };
     assert!(matches!(
-        v.verify_agi_check(&check_drift_rejected),
+        v.verify_agi_check(&check_zero_rejected),
         Err(WasmVerifierError::InvariantViolated { code: 11, .. })
     ));
 

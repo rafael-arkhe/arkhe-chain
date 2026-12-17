@@ -1,8 +1,9 @@
 /-
   AGIKernelParams.lean — Parâmetros de ponto fixo do kernel AGI (gerado automaticamente)
-  Fonte canônica: ../agi_params.json
-  Gerador: python3 tools/scripts/sync_agi_params.py --generate
-  NÃO EDITE MANUALMENTE — altere agi_params.json e execute o gerador.
+  Bundle: arkhe-formal-bundle v2.0.0 (d7256a8eafd61577b367e99a28e261c6f696d0620dfccdbd0db42bbde17011f6)
+  Lockfile canônico: formal/bundle.lock.json
+  Gerador: python3 scripts/sync_agi_params.py --generate
+  NÃO EDITE MANUALMENTE — altere formal/bundle.lock.json e execute o gerador.
 -/
 import Init
 
@@ -34,14 +35,14 @@ def CAPABILITY_CEILING_U64 : UInt64 := 1000000
 def MAX_CAPABILITY_STEP_NAT : Nat := 100000
 def MAX_CAPABILITY_STEP_U64 : UInt64 := 100000
 
-def CONTRACTION_FACTOR_NAT : Nat := 500000
-def CONTRACTION_FACTOR_U64 : UInt64 := 500000
+def CONTRACTION_FACTOR_NAT : Nat := 900000
+def CONTRACTION_FACTOR_U64 : UInt64 := 900000
 
-def MAX_SAFETY_DROP_NAT : Nat := 150000
-def MAX_SAFETY_DROP_U64 : UInt64 := 150000
+def MAX_SAFETY_DROP_NAT : Nat := 50000
+def MAX_SAFETY_DROP_U64 : UInt64 := 50000
 
-def MAX_UTILITY_DROP_NAT : Nat := 150000
-def MAX_UTILITY_DROP_U64 : UInt64 := 150000
+def MAX_UTILITY_DROP_NAT : Nat := 50000
+def MAX_UTILITY_DROP_U64 : UInt64 := 50000
 
 def MAX_PERTURBATION_RADIUS_NAT : Nat := 50000
 def MAX_PERTURBATION_RADIUS_U64 : UInt64 := 50000
