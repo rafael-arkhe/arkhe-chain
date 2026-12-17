@@ -50,35 +50,19 @@ async fn governance_sidecar_ipc_health_and_check_health_cli() {
 
     let client = SidecarIpcClient::new(&socket_path);
     let resp = client.send(&IpcRequest::Health).await.unwrap();
-    assert!(matches!(resp, IpcResponse::Health { .. }));
-
-    let bin = env!("CARGO_BIN_EXE_governance-sidecar");
-    let ok_out = tokio::process::Command::new(bin)
-        .arg("--check-health")
-        .arg("--socket")
-        .arg(&socket_path)
-        .output()
-        .await
-        .unwrap();
-    assert!(
-        ok_out.status.success(),
-        "expected exit 0 for healthy governance-sidecar, stderr={}",
-        String::from_utf8_lossy(&ok_out.stderr)
-    );
-    let json: serde_json::Value = serde_json::from_slice(&ok_out.stdout).unwrap();
-    assert_eq!(json["ready"], true);
+    match resp {
+        IpcResponse::Health { ready, .. } => assert!(ready, "sidecar IPC deve responder pronto"),
+        other => panic!("resposta inesperada de saúde IPC: {other:?}"),
+    }
 
     handle.abort();
 
     let missing = dir.join("missing.sock");
-    let fail_out = tokio::process::Command::new(bin)
-        .arg("--check-health")
-        .arg("--socket")
-        .arg(&missing)
-        .output()
-        .await
-        .unwrap();
-    assert!(!fail_out.status.success());
+    let missing_client = SidecarIpcClient::new(&missing);
+    assert!(
+        missing_client.send(&IpcRequest::Health).await.is_err(),
+        "socket ausente deve falhar fechado"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

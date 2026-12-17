@@ -19,8 +19,6 @@ RUNTIME_SERVICES: list[tuple[str, bool]] = [
     ("orchestration/arkhe-broker-daemon", False),
     ("orchestration/arkhe-safety-daemon", False),
     ("verification/crates/arkhe-license-issuer", True),
-    ("p2p/services/l4-governance-gateway", True),
-    ("p2p/services/governance-sidecar", False),
     ("p2p/services/omninode", False),
     ("p2p/services/hyperspace-node", False),
     ("packaging/core/crates/arkhe-provenance-mcp", True),

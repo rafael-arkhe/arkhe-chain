@@ -303,6 +303,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "sqlite-activation"))]
     let _ = api_token_for_mount;
 
+    let app = match arkhe_runtime::l4_governance::build_router_from_env(&api_token_for_mount)
+        .map_err(std::io::Error::other)?
+    {
+        Some((l4_state, l4_router)) => {
+            tracing::info!(
+                gateway_id = %l4_state.trust_root().gateway_id,
+                "mounted consolidated L4 governance routes (/v1/trust-root, /v2/rsi/ingest, /v3/rsi/ingest, /v1/governance/*)"
+            );
+            app.merge(l4_router)
+        }
+        None => app,
+    };
+
     let app = arkhe_telemetry::http::trace_layer(app);
     let listener = tokio::net::TcpListener::bind(
         env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8788".into()),

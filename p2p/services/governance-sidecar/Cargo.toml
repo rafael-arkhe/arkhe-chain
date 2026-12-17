@@ -18,7 +18,6 @@ arkhe-crypto.workspace = true
 arkhe-governance-journal.workspace = true
 arkhe-health = { workspace = true, features = ["ipc", "heartbeat"] }
 arkhe-metacognition = { path = "../../../cognition/arkhe-metacognition" }
-arkhe-observability = { workspace = true, features = ["tokio-server"] }
 arkhe-openclaw.workspace = true
 arkhe-sp1-prover.workspace = true
 arkhe-telemetry.workspace = true
