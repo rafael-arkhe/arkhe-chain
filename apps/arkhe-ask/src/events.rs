@@ -43,6 +43,10 @@ pub const DEFAULT_WORKER_PG_MAX_CONNECTIONS: u32 = 3;
 pub const DEFAULT_EXTERNAL_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default lease duration held by an outbox relay worker while publishing to Kafka.
 pub const DEFAULT_OUTBOX_LEASE_DURATION: Duration = Duration::from_secs(30);
+/// Default maximum concurrent per-partition Kafka `OffsetAt::Latest` RPCs during lag checks.
+pub const DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY: usize = 16;
+/// Default per-partition timeout for Kafka `OffsetAt::Latest` RPCs during lag checks.
+pub const DEFAULT_KAFKA_OFFSET_LAG_TIMEOUT: Duration = Duration::from_secs(10);
 
 const MAX_ANCHOR_COMMIT_RETRIES: usize = 5;
 
@@ -1745,6 +1749,74 @@ impl PgProofJournal {
         }
         Ok(total_lag)
     }
+}
+
+/// Cursor lookup seam for computing Kafka consumer offset lag.
+#[async_trait]
+pub trait KafkaCursorStore: Send + Sync {
+    /// Fetch all durable `(partition, next_offset)` cursors for `topic` in a single query.
+    async fn fetch_topic_cursors(&self, topic: &str) -> Result<HashMap<i32, i64>, String>;
+}
+
+/// Per-partition Kafka high-watermark lookup seam for lag calculation.
+#[async_trait]
+pub trait KafkaPartitionOffsetClient: Send + Sync {
+    /// Fetch the latest high-watermark offset (`OffsetAt::Latest`) for this partition.
+    async fn latest_offset(&self) -> Result<i64, String>;
+}
+
+#[async_trait]
+impl KafkaCursorStore for PgProofJournal {
+    async fn fetch_topic_cursors(&self, topic: &str) -> Result<HashMap<i32, i64>, String> {
+        let mut tx = self.pool.begin_system().await?;
+        let rows: Vec<(i32, i64)> = sqlx::query_as(
+            "SELECT partition, next_offset FROM ask_kafka_cursors WHERE topic = $1",
+        )
+        .bind(topic)
+        .fetch_all(tx.conn())
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await?;
+        Ok(rows.into_iter().collect())
+    }
+}
+
+#[async_trait]
+impl KafkaPartitionOffsetClient for PartitionClient {
+    async fn latest_offset(&self) -> Result<i64, String> {
+        self.get_offset(OffsetAt::Latest)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Compute aggregate and per-partition non-negative Kafka offset lag for `topic`.
+pub async fn compute_kafka_offset_lag<C, P>(
+    cursor_store: &C,
+    topic: &str,
+    partitions: &BTreeMap<i32, Arc<P>>,
+    rpc_timeout: Duration,
+    _max_concurrency: usize,
+) -> Result<u64, String>
+where
+    C: KafkaCursorStore + ?Sized,
+    P: KafkaPartitionOffsetClient + 'static,
+{
+    if partitions.is_empty() {
+        return Ok(0);
+    }
+    let mut total_lag = 0u64;
+    for (&partition_id, partition_client) in partitions {
+        let cursors = cursor_store.fetch_topic_cursors(topic).await?;
+        let next_offset = cursors.get(&partition_id).copied().unwrap_or(0);
+        let latest = tokio::time::timeout(rpc_timeout, partition_client.latest_offset())
+            .await
+            .map_err(|_| "Kafka latest offset timed out")??;
+        let lag = latest.saturating_sub(next_offset).max(0) as u64;
+        crate::telemetry::record_kafka_partition_offset_lag(partition_id, lag);
+        total_lag = total_lag.saturating_add(lag);
+    }
+    Ok(total_lag)
 }
 
 /// Low-cardinality lag snapshot emitted after each successful outbox worker tick.
