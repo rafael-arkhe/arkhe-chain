@@ -15,6 +15,11 @@
       "file": "AgiN1GateFacade.json",
       "file_sha256": "9f739bbd80bd560c7901e3920eae88e39c061cc964154702494a722f44401b0f"
     },
+    "AutomataDcapQuoteAdapter": {
+      "abi_sha256": "054544b6d3c0b0235be75591ec4ca12bd541da74df45a833119b5021234784ba",
+      "file": "AutomataDcapQuoteAdapter.json",
+      "file_sha256": "36faff83a2f832c0bdfd086952f2719d5c0b260f167202f28a7a5e573b0be20c"
+    },
     "Bls12381VerifierAdapter": {
       "abi_sha256": "7e70f94f698e9d8d2a382e0b05bd416a4bde05df89cf915166e4133e0b92c73e",
       "file": "Bls12381VerifierAdapter.json",

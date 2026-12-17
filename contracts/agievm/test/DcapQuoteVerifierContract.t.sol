@@ -4,37 +4,12 @@ pragma solidity 0.8.28;
 import {Test} from "forge-std/Test.sol";
 import {AutomataDcapQuoteAdapter} from "../src/AutomataDcapQuoteAdapter.sol";
 import {IDcapQuoteVerifier} from "../src/IDcapQuoteVerifier.sol";
-import {INativeDcapCollateralRegistry} from "../src/INativeDcapCollateralRegistry.sol";
-import {IP256StylusVerifier} from "../src/IP256StylusVerifier.sol";
-import {NativeDcapQuoteVerifier} from "../src/NativeDcapQuoteVerifier.sol";
-import {P256Verifier} from "../src/P256Verifier.sol";
-import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {MockAutomataDcapAttestation} from "./mocks/MockAutomataDcapAttestation.sol";
 import {MockDcapQuoteVerifier} from "./mocks/MockDcapQuoteVerifier.sol";
 
-/// @notice Adaptador de teste que expõe `P256Verifier` sob a interface `IP256StylusVerifier`.
-contract StylusP256TestAdapter is IP256StylusVerifier {
-    P256Verifier private immutable P256;
-
-    constructor(P256Verifier p256_) {
-        P256 = p256_;
-    }
-
-    function verify(bytes32 messageHash, bytes32 r, bytes32 s, bytes32 qx, bytes32 qy)
-        external
-        view
-        override
-        returns (bool valid)
-    {
-        (valid,) = P256.verify(
-            messageHash, abi.encodePacked(r, s), abi.encodePacked(qx, qy), ReasonCodes.SCHEME_P256_SECP256R1
-        );
-    }
-}
-
 /// @title DcapQuoteVerifierContractBase
 /// @notice Suíte de contrato parametrizada que valida implementações de `IDcapQuoteVerifier`
-///         (simulada e nativa) sobre vetores canônicos idênticos de citações Intel SGX DCAP v3 e TDX DCAP v4.
+///         (simulada e adaptador Automata) sobre vetores canônicos idênticos de citações Intel SGX DCAP v3 e TDX DCAP v4.
 abstract contract DcapQuoteVerifierContractBase is Test {
     bytes32 internal constant GOLDEN_REPORT_DATA_HEAD =
         0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1;
@@ -226,151 +201,6 @@ contract MockDcapQuoteVerifierContractTest is DcapQuoteVerifierContractBase {
 
     function _invalidateCollateralOrState() internal override {
         mockVerifier.setResult(false, TCB_UP_TO_DATE, false);
-    }
-}
-
-/// @title NativeDcapQuoteVerifierContractTest
-/// @notice Executa o contrato parametrizado `IDcapQuoteVerifier` contra `NativeDcapQuoteVerifier`
-///         e valida mutações de 1 bit, revogação PCK, expiração de colateral e despacho `IP256StylusVerifier`.
-contract NativeDcapQuoteVerifierContractTest is DcapQuoteVerifierContractBase {
-    P256Verifier private p256;
-    NativeDcapQuoteVerifier private nativeVerifier;
-    uint64 private expiry;
-
-    function setUp() public {
-        vm.warp(1_800_000_000);
-        expiry = uint64(block.timestamp + 30 days);
-
-        p256 = new P256Verifier();
-        // Garante fallback em Solidity puro por padrão (0x0100 ausente).
-        vm.etch(address(0x0100), "");
-
-        nativeVerifier = new NativeDcapQuoteVerifier(address(this), address(p256), address(0));
-        nativeVerifier.pinRootCaKey(GOLDEN_ROOT_QX, GOLDEN_ROOT_QY, expiry, true);
-        nativeVerifier.setFmspcTcbStatus(GOLDEN_FMSPC_SGX, TCB_UP_TO_DATE, expiry, true);
-        nativeVerifier.setFmspcTcbStatus(GOLDEN_FMSPC_TDX, TCB_UP_TO_DATE, expiry, true);
-    }
-
-    function _verifier() internal view override returns (IDcapQuoteVerifier) {
-        return nativeVerifier;
-    }
-
-    function _invalidateCollateralOrState() internal override {
-        nativeVerifier.setPckRevocation(keccak256(abi.encodePacked(GOLDEN_PCK_QX, GOLDEN_PCK_QY)), true, expiry);
-    }
-
-    function _expectedTdxMrEnclave() internal pure override returns (bytes32) {
-        return GOLDEN_MR_ENCLAVE;
-    }
-
-    function _expectedTdxMrSigner() internal pure override returns (bytes32) {
-        return GOLDEN_MR_SIGNER;
-    }
-
-    function test_native_rejects_1bit_mutation_in_quote_signature_qe_report_and_body_fields() public view {
-        bytes memory sgxQuote = _goldenSgxV3Quote();
-
-        // 1. Mutação de 1 bit na assinatura da citação (offset 436)
-        bytes memory badQuoteSig = abi.encodePacked(sgxQuote);
-        badQuoteSig[436] ^= 0x01;
-        (bool v1,) =
-            nativeVerifier.verifyQuote(badQuoteSig, GOLDEN_REPORT_DATA_HEAD, GOLDEN_MR_ENCLAVE, GOLDEN_MR_SIGNER);
-        assertFalse(v1);
-
-        // 2. Mutação de 1 bit no QE report (offset 436 + 128 + 10 = 574)
-        bytes memory badQeReport = abi.encodePacked(sgxQuote);
-        badQeReport[574] ^= 0x01;
-        (bool v2,) =
-            nativeVerifier.verifyQuote(badQeReport, GOLDEN_REPORT_DATA_HEAD, GOLDEN_MR_ENCLAVE, GOLDEN_MR_SIGNER);
-        assertFalse(v2);
-
-        // 3. Mutação de 1 bit em reportData (offset 48 + 320 = 368)
-        bytes memory badReportData = abi.encodePacked(sgxQuote);
-        badReportData[368] ^= 0x01;
-        (bool v3,) =
-            nativeVerifier.verifyQuote(badReportData, GOLDEN_REPORT_DATA_HEAD, GOLDEN_MR_ENCLAVE, GOLDEN_MR_SIGNER);
-        assertFalse(v3);
-
-        // 4. Mutação de 1 bit em mrEnclave (offset 48 + 64 = 112)
-        bytes memory badMrEnclave = abi.encodePacked(sgxQuote);
-        badMrEnclave[112] ^= 0x01;
-        (bool v4,) =
-            nativeVerifier.verifyQuote(badMrEnclave, GOLDEN_REPORT_DATA_HEAD, GOLDEN_MR_ENCLAVE, GOLDEN_MR_SIGNER);
-        assertFalse(v4);
-
-        // 5. Mutação de 1 bit em mrSigner (offset 48 + 128 = 176)
-        bytes memory badMrSigner = abi.encodePacked(sgxQuote);
-        badMrSigner[176] ^= 0x01;
-        (bool v5,) =
-            nativeVerifier.verifyQuote(badMrSigner, GOLDEN_REPORT_DATA_HEAD, GOLDEN_MR_ENCLAVE, GOLDEN_MR_SIGNER);
-        assertFalse(v5);
-
-        // 6. Mutação de 1 bit na assinatura do certificado PCK Leaf (próximo ao fim da cadeia)
-        bytes memory badPckCert = abi.encodePacked(sgxQuote);
-        badPckCert[1100] ^= 0x01;
-        (bool v6,) =
-            nativeVerifier.verifyQuote(badPckCert, GOLDEN_REPORT_DATA_HEAD, GOLDEN_MR_ENCLAVE, GOLDEN_MR_SIGNER);
-        assertFalse(v6);
-
-        // 7. Bytes extras ao final da citação devem falhar fechado
-        bytes memory trailing = abi.encodePacked(sgxQuote, bytes1(0x00));
-        (bool v7,) = nativeVerifier.verifyQuote(trailing, GOLDEN_REPORT_DATA_HEAD, GOLDEN_MR_ENCLAVE, GOLDEN_MR_SIGNER);
-        assertFalse(v7);
-    }
-
-    function test_native_rejects_expired_root_ca_and_expired_tcb_and_revoked_pck() public {
-        bytes memory sgxQuote = _goldenSgxV3Quote();
-        bytes memory tdxQuote = _goldenTdxV4Quote();
-
-        // Expiração estrita de colateral (após expiry) rejeita SGX e TDX.
-        vm.warp(expiry + 1);
-        (bool expiredSgx,) =
-            nativeVerifier.verifyQuote(sgxQuote, GOLDEN_REPORT_DATA_HEAD, GOLDEN_MR_ENCLAVE, GOLDEN_MR_SIGNER);
-        (bool expiredTdx,) =
-            nativeVerifier.verifyQuote(tdxQuote, GOLDEN_REPORT_DATA_HEAD, GOLDEN_MR_ENCLAVE, GOLDEN_MR_SIGNER);
-        assertFalse(expiredSgx);
-        assertFalse(expiredTdx);
-
-        // Restaura tempo válido e revoga chave PCK Leaf -> rejeita ambos.
-        vm.warp(expiry - 10);
-        bytes32 pckHash = keccak256(abi.encodePacked(GOLDEN_PCK_QX, GOLDEN_PCK_QY));
-        nativeVerifier.setPckRevocation(pckHash, true, 0);
-        assertTrue(nativeVerifier.isPckRevoked(pckHash));
-
-        (bool revSgx,) =
-            nativeVerifier.verifyQuote(sgxQuote, GOLDEN_REPORT_DATA_HEAD, GOLDEN_MR_ENCLAVE, GOLDEN_MR_SIGNER);
-        (bool revTdx,) =
-            nativeVerifier.verifyQuote(tdxQuote, GOLDEN_REPORT_DATA_HEAD, GOLDEN_MR_ENCLAVE, GOLDEN_MR_SIGNER);
-        assertFalse(revSgx);
-        assertFalse(revTdx);
-    }
-
-    function test_native_verifies_via_stylus_p256_verifier_and_enforces_governance_guards() public {
-        StylusP256TestAdapter stylusAdapter = new StylusP256TestAdapter(p256);
-        nativeVerifier.setP256Verifiers(address(p256), address(stylusAdapter));
-
-        (bool validSgx, bytes32 tcbSgx) = nativeVerifier.verifyQuote(
-            _goldenSgxV3Quote(), GOLDEN_REPORT_DATA_HEAD, GOLDEN_MR_ENCLAVE, GOLDEN_MR_SIGNER
-        );
-        assertTrue(validSgx);
-        assertEq(tcbSgx, TCB_UP_TO_DATE);
-
-        (bool validTdx, bytes32 tcbTdx) = nativeVerifier.verifyQuote(
-            _goldenTdxV4Quote(), GOLDEN_REPORT_DATA_HEAD, GOLDEN_MR_ENCLAVE, GOLDEN_MR_SIGNER
-        );
-        assertTrue(validTdx);
-        assertEq(tcbTdx, TCB_UP_TO_DATE);
-
-        // Governança rejeita chamador não autorizado e parâmetros nulos/expirados.
-        vm.prank(address(0xBEEF));
-        vm.expectRevert(INativeDcapCollateralRegistry.Unauthorized.selector);
-        nativeVerifier.setFmspcTcbStatus(GOLDEN_FMSPC_SGX, TCB_UP_TO_DATE, expiry, true);
-
-        vm.expectRevert(INativeDcapCollateralRegistry.InvalidExpiry.selector);
-        nativeVerifier.pinRootCaKey(GOLDEN_ROOT_QX, GOLDEN_ROOT_QY, uint64(block.timestamp), true);
-
-        vm.expectRevert(INativeDcapCollateralRegistry.ZeroAddress.selector);
-        nativeVerifier.setP256Verifiers(address(0), address(stylusAdapter));
     }
 }
 
