@@ -500,14 +500,14 @@ mod tests {
         let next = crate::agi_gate::AgiStateMetrics {
             safety_e6: 960_000,
             utility_e6: 910_000,
-            capability_e6: 750_000,
+            capability_e6: 920_000,
         };
         let metrics = crate::AgiAuthorizationMetrics {
             transition: crate::agi_gate::AgiTransitionMetrics {
                 prev: crate::agi_gate::AgiStateMetrics {
                     safety_e6: 950_000,
                     utility_e6: 900_000,
-                    capability_e6: 700_000,
+                    capability_e6: 840_000,
                 },
                 prev_violations: 0,
                 next,
@@ -563,14 +563,14 @@ mod tests {
         let next = crate::agi_gate::AgiStateMetrics {
             safety_e6: 960_000,
             utility_e6: 910_000,
-            capability_e6: 750_000,
+            capability_e6: 920_000,
         };
         let metrics = crate::AgiAuthorizationMetrics {
             transition: crate::agi_gate::AgiTransitionMetrics {
                 prev: crate::agi_gate::AgiStateMetrics {
                     safety_e6: 950_000,
                     utility_e6: 900_000,
-                    capability_e6: 700_000,
+                    capability_e6: 840_000,
                 },
                 prev_violations: 0,
                 next,

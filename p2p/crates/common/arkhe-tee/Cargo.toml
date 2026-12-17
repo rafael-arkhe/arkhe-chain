@@ -15,30 +15,34 @@ publish = false
 # would need a cross C toolchain. `rustcrypto` is pure Rust, so the crate pins the
 # rustcrypto-only feature set. With `ring` unenabled, dcap-qvl's top-level
 # `verify::verify` resolves to the rustcrypto backend.
-dcap-qvl = { version = "0.6.3", default-features = false, features = [
+dcap-qvl = { version = "0.6.3", default-features = false, optional = true, features = [
     "std",
     "rustcrypto",
     "default-x509",
 ] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", optional = true }
 thiserror = "1"
 blake3 = "1"
 sha2 = "0.10"
 hex = "0.4"
-chrono = { version = "0.4", features = ["serde"] }
-tokio = { version = "1", features = ["rt", "time", "net"] }
+chrono = { version = "0.4", features = ["serde"], optional = true }
+tokio = { version = "1", features = ["rt", "time", "net"], optional = true }
 
 [features]
-default = ["pccs"]
+default = ["tdx", "pccs"]
+# Módulo leve de co-atestação TEE (`ARKHE-TEE-COATTEST-V2` via SHA-256), compatível com CosmWasm/WASM.
+co-attestation = []
+# Verificação de quotes TDX/SGX DCAP, cache de colateral e driver RTMR.
+tdx = ["dep:dcap-qvl", "dep:serde_json", "dep:chrono", "dep:tokio"]
 # The live PCCS collateral client (`dcap_qvl::collateral::CollateralClient`).
 # This is the only thing in the dependency graph that pulls a TLS stack:
 # dcap-qvl's `report` feature -> reqwest -> rustls -> `aws-lc-sys`, a C library
 # that needs a target C compiler. Disabling this feature therefore yields a
 # cache-only, offline verifier that builds for any target with no C toolchain
-# (`cargo check --target x86_64-unknown-linux-gnu --no-default-features`), while
+# (`cargo check --target x86_64-unknown-linux-gnu --no-default-features --features tdx`), while
 # quote verification itself stays fully available.
-pccs = ["dcap-qvl/report"]
+pccs = ["tdx", "dcap-qvl/report"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
