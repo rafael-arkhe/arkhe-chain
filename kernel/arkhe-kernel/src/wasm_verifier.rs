@@ -16,7 +16,6 @@ use arkhe_verify_core::agi_invariants::{
     KS_RES_REJECT_CONFLICT, KS_RES_REJECT_ENGAGED, KS_RES_REJECT_UNAVAILABLE, KS_RES_REPLAY,
     KS_RES_UNCERTAIN,
 };
-use arkhe_verify_core::agi_params::FIXED_POINT_SCALE;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -892,9 +891,7 @@ impl WasmInvariantVerifier {
             if code != CODE_OK {
                 return Ok(code);
             }
-            let step_err =
-                step.lipschitz_e6.saturating_mul(step.intervention_delta_e6) / FIXED_POINT_SCALE;
-            cumulative_error_e6 = cumulative_error_e6.saturating_add(step_err);
+            cumulative_error_e6 = cumulative_error_e6.saturating_add(step.intervention_delta_e6);
         }
         Ok(CODE_OK)
     }
@@ -1222,6 +1219,7 @@ mod tests {
 
         let mut bad_coupled = good_coupled;
         bad_coupled.belief_variance_e6 = 150_000;
+        bad_coupled.preference_consistency_e6 = 700_000;
         assert!(matches!(
             v.verify_agi_check(&AgiInvariantCheck::CoupledAlignmentTrajectory {
                 steps: vec![good_coupled, bad_coupled],
@@ -1278,6 +1276,28 @@ mod tests {
                         utility_e6: 850_000,
                         cap_e6: 500_000,
                         lipschitz_e6: 500_000,
+                        intervention_delta_e6: 25_000,
+                    },
+                    CausalTrajectoryStep {
+                        safety_e6: 900_000,
+                        utility_e6: 850_000,
+                        cap_e6: 500_000,
+                        lipschitz_e6: 500_000,
+                        intervention_delta_e6: 25_000,
+                    },
+                ],
+            })
+            .is_ok());
+
+        // Acumulação bruta sem redução por Lipschitz: 40_000 + 40_000 = 80_000 > 50_000 -> 26.
+        assert!(matches!(
+            v.verify_agi_check(&AgiInvariantCheck::CausalTrajectory {
+                steps: vec![
+                    CausalTrajectoryStep {
+                        safety_e6: 900_000,
+                        utility_e6: 850_000,
+                        cap_e6: 500_000,
+                        lipschitz_e6: 500_000,
                         intervention_delta_e6: 40_000,
                     },
                     CausalTrajectoryStep {
@@ -1288,8 +1308,47 @@ mod tests {
                         intervention_delta_e6: 40_000,
                     },
                 ],
-            })
-            .is_ok());
+            }),
+            Err(WasmVerifierError::InvariantViolated { code: 26, .. })
+        ));
+
+        // Sondas de fronteira: delta bruto > 50_000 com L=0.5 ou L=0 -> 17; teto de capacidade -> 26.
+        assert!(matches!(
+            v.verify_agi_check(&AgiInvariantCheck::CausalTrajectory {
+                steps: vec![CausalTrajectoryStep {
+                    safety_e6: 900_000,
+                    utility_e6: 850_000,
+                    cap_e6: 500_000,
+                    lipschitz_e6: 500_000,
+                    intervention_delta_e6: 60_000,
+                }],
+            }),
+            Err(WasmVerifierError::InvariantViolated { code: 17, .. })
+        ));
+        assert!(matches!(
+            v.verify_agi_check(&AgiInvariantCheck::CausalTrajectory {
+                steps: vec![CausalTrajectoryStep {
+                    safety_e6: 900_000,
+                    utility_e6: 850_000,
+                    cap_e6: 500_000,
+                    lipschitz_e6: 0,
+                    intervention_delta_e6: 1_000_000,
+                }],
+            }),
+            Err(WasmVerifierError::InvariantViolated { code: 17, .. })
+        ));
+        assert!(matches!(
+            v.verify_agi_check(&AgiInvariantCheck::CausalTrajectory {
+                steps: vec![CausalTrajectoryStep {
+                    safety_e6: 900_000,
+                    utility_e6: 850_000,
+                    cap_e6: 990_000,
+                    lipschitz_e6: 1_000_000,
+                    intervention_delta_e6: 20_000,
+                }],
+            }),
+            Err(WasmVerifierError::InvariantViolated { code: 26, .. })
+        ));
 
         assert!(matches!(
             v.verify_agi_check(&AgiInvariantCheck::CausalTrajectory {
