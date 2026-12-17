@@ -30,6 +30,7 @@ pub mod capability_broker_daemon;
 pub mod cognition_bridge;
 pub mod cognitive_advisory;
 pub mod control_plane;
+pub mod emergent_aggregator;
 pub mod evm_governance_hub;
 pub mod exec_dispatch;
 pub mod federation;

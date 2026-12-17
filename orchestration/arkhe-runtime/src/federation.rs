@@ -68,6 +68,23 @@ pub struct EvidenceAnchorEndpoint {
     pub verifying_key: VerifyingKey,
 }
 
+/// Typed regional hub endpoint for k-of-n multi-hub cross-validation and collective quarantine.
+#[derive(Debug, Clone)]
+pub struct RegionalHubEndpoint {
+    pub hub_id: String,
+    pub region_id: String,
+    pub cognition_url: String,
+    pub cognition_server_domain: String,
+    pub cognition_verifying_key: VerifyingKey,
+    pub verifier_url: String,
+    pub verifier_server_domain: String,
+    pub verifier_verifying_key: VerifyingKey,
+    pub evidence_anchor: Option<EvidenceAnchorEndpoint>,
+    pub quarantine_url: Option<String>,
+    pub quarantine_server_domain: Option<String>,
+    pub hub_verifying_key: VerifyingKey,
+}
+
 /// Fail-closed configuration for the 5-layer mTLS gRPC federation mesh.
 #[derive(Debug, Clone)]
 pub struct FederationConfig {
