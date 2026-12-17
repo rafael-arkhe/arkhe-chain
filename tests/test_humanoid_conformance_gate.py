@@ -710,14 +710,19 @@ class KeylessOidcHumanoidConformanceTests(unittest.TestCase):
         )
 
 
+def _is_ci_environment() -> bool:
+    return os.environ.get("CI", "").strip().lower() not in ("", "0", "false")
+
+
 class Wave1ReleaseBlockersTests(unittest.TestCase):
     def test_mg6_metacognitive_gate_rejects_self_modification_and_freezes_thresholds(self) -> None:
         if not _HAS_ARKHE_RUNTIME_GATE:
-            if os.environ.get("CI", "").strip().lower() in {"1", "true", "yes"}:
+            if _is_ci_environment():
                 self.fail(
-                    "FAIL_CLOSED: arkhe_native PyO3 wheel obrigatório não instalado sob CI=true"
+                    "FAIL_CLOSED: arkhe_native (PyO3) obrigatório em CI para validar MG-6, "
+                    "mas não está instalado neste ambiente"
                 )
-            self.skipTest("arkhe_native PyO3 wheel não instalado neste ambiente")
+            self.skipTest("arkhe_native (PyO3) não instalado neste ambiente")
         gate = MetacognitiveGate(
             max_delta_norm=5.0, max_budget_ratio=0.8, max_forgetting_tolerance=0.15
         )

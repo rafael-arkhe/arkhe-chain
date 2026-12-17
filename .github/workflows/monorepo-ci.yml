@@ -31,7 +31,11 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Validar cargo metadata --no-deps e unicidade de pacotes
+      - name: Validar manifestos Cargo, caminhos de workflows e integridade de Cargo.lock
+        run: |
+          python3 scripts/check_cargo_manifests.py
+          python3 -B -m unittest scripts/tests/test_cargo_lock_integrity.py -v
+      - name: Validar cargo metadata --no-deps --locked e unicidade de pacotes
         run: |
           python3 - <<'PY'
           import json
@@ -39,7 +43,7 @@ jobs:
           import sys
 
           proc = subprocess.run(
-              ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+              ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"],
               capture_output=True,
               text=True,
           )
