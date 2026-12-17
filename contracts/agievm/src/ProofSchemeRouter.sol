@@ -157,11 +157,9 @@ contract ProofSchemeRouter is IProofSchemeVerifier {
         if (proofSchemeId == bytes32(0)) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
         }
-        if (_policies[proofSchemeId].status != ProofSchemeStatus.UNREGISTERED) {
-            (bool policyActive, bytes32 policyReason,) = evaluateSchemePolicy(proofSchemeId);
-            if (!policyActive) {
-                return (false, policyReason);
-            }
+        (bool policyActive, bytes32 policyReason,) = evaluateSchemePolicy(proofSchemeId);
+        if (!policyActive) {
+            return (false, policyReason);
         }
         address verifier = _verifiers[proofSchemeId];
         if (verifier == address(0) || verifier.code.length == 0) {

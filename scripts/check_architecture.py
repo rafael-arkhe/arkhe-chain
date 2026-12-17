@@ -1,16 +1,159 @@
 """Fail closed on layout drift, duplicate active crates, outside dependencies or changed migrations."""
 
+import datetime
 import hashlib
 import json
 import os
 import re
-from pathlib import Path
-
 import tomllib
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PREFLIGHT_VERSION_RE = re.compile(r"Arkhe Preflight v(\d+)")
 VERSIONED_PREFLIGHT_SCRIPT_RE = re.compile(r"^arkhe_preflight_v\d+\.py$")
+ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+REQUIRED_WAIVER_FIELDS = ("id", "path", "owner", "reason", "expires_on")
+KNOWN_WAIVER_RULES = frozenset(
+    {
+        "dependency_wall",
+        "authorization_allow",
+        "pure_verifier",
+        "work_identity",
+        "embedded_assets",
+        "migration_prefix",
+        "workspace_membership",
+    }
+)
+
+
+def _waiver_today(today=None):
+    """Return reference UTC date for waiver expiration checks (supports env override for tests)."""
+    if today is not None:
+        if isinstance(today, str):
+            return datetime.date.fromisoformat(today)
+        return today
+    override = os.environ.get("ARKHE_WAIVER_TODAY", "").strip()
+    if override:
+        if not ISO_DATE_RE.match(override):
+            raise ValueError(f"invalid ARKHE_WAIVER_TODAY date format: {override!r}")
+        return datetime.date.fromisoformat(override)
+    return datetime.datetime.now(datetime.UTC).date()
+
+
+def parse_boundary_waivers(architecture, today=None):
+    """Parse and validate time-boxed boundary_waivers; fail closed on missing/malformed/expired entries."""
+    errors = []
+    raw_waivers = architecture.get("boundary_waivers", [])
+    if not isinstance(raw_waivers, list):
+        return [], ["boundary_waivers must be a JSON list"]
+    try:
+        ref_date = _waiver_today(today)
+    except ValueError as error:
+        return [], [str(error)]
+
+    valid = []
+    seen_ids = set()
+    for index, entry in enumerate(raw_waivers):
+        label = f"boundary_waivers[{index}]"
+        if not isinstance(entry, dict):
+            errors.append(f"{label}: waiver entry must be an object")
+            continue
+
+        entry_errors = []
+        for field in REQUIRED_WAIVER_FIELDS:
+            value = entry.get(field)
+            if not isinstance(value, str) or not value.strip():
+                entry_errors.append(f"{label}: missing or empty mandatory field '{field}'")
+
+        waiver_id = entry.get("id", "").strip() if isinstance(entry.get("id"), str) else ""
+        if waiver_id:
+            if waiver_id in seen_ids:
+                entry_errors.append(f"{label}: duplicate boundary waiver id '{waiver_id}'")
+            seen_ids.add(waiver_id)
+
+        raw_path = entry.get("path", "").strip() if isinstance(entry.get("path"), str) else ""
+        norm_path = ""
+        if raw_path:
+            rel = Path(raw_path)
+            if rel.is_absolute() or ".." in rel.parts or raw_path.startswith("/"):
+                entry_errors.append(
+                    f"{label} ({waiver_id or 'unknown'}): invalid relative path '{raw_path}'"
+                )
+            else:
+                norm_path = rel.as_posix().rstrip("/")
+
+        rule = entry.get("rule")
+        if rule is not None:
+            if not isinstance(rule, str) or rule.strip() not in KNOWN_WAIVER_RULES:
+                entry_errors.append(
+                    f"{label} ({waiver_id or 'unknown'}): unknown waiver rule {rule!r}"
+                )
+            else:
+                rule = rule.strip()
+
+        detail = entry.get("detail")
+        if detail is not None:
+            if not isinstance(detail, str) or not detail.strip():
+                entry_errors.append(
+                    f"{label} ({waiver_id or 'unknown'}): optional field 'detail' must be a non-empty string"
+                )
+            else:
+                detail = detail.strip()
+
+        raw_expires = (
+            entry.get("expires_on", "").strip() if isinstance(entry.get("expires_on"), str) else ""
+        )
+        if raw_expires:
+            if not ISO_DATE_RE.match(raw_expires):
+                entry_errors.append(
+                    f"{label} ({waiver_id or 'unknown'}): expires_on must be YYYY-MM-DD, got {raw_expires!r}"
+                )
+            else:
+                try:
+                    expires_date = datetime.date.fromisoformat(raw_expires)
+                except ValueError:
+                    entry_errors.append(
+                        f"{label} ({waiver_id or 'unknown'}): invalid expires_on calendar date {raw_expires!r}"
+                    )
+                else:
+                    if ref_date > expires_date:
+                        entry_errors.append(
+                            f"expired boundary waiver '{waiver_id or label}' ({norm_path or raw_path}): "
+                            f"expired on {raw_expires} (current date {ref_date.isoformat()})"
+                        )
+
+        if entry_errors:
+            errors.extend(entry_errors)
+            continue
+
+        valid.append(
+            {
+                "id": waiver_id,
+                "path": norm_path,
+                "owner": entry["owner"].strip(),
+                "reason": entry["reason"].strip(),
+                "expires_on": raw_expires,
+                "rule": rule,
+                "detail": detail,
+            }
+        )
+    return valid, errors
+
+
+def has_active_waiver(waivers, *, rule, path, detail=None):
+    """Return True if an active, validated waiver matches the given rule, path, and optional detail."""
+    norm_path = Path(path).as_posix().rstrip("/")
+    for waiver in waivers or ():
+        if waiver.get("path") != norm_path:
+            continue
+        waiver_rule = waiver.get("rule")
+        if waiver_rule is not None and waiver_rule != rule:
+            continue
+        waiver_detail = waiver.get("detail")
+        if detail is not None and waiver_detail is not None and waiver_detail != detail:
+            continue
+        return True
+    return False
 
 
 def check_migration_prefixes(migrations_dir, require_timestamp=False):
@@ -76,9 +219,20 @@ def discover_migration_dirs(root, excluded=None):
     return sorted(found)
 
 
-def check_migration_manifest(root, ignored_roots=None):
+def check_migration_manifest(root, ignored_roots=None, waivers=None):
     """Validate versioned multi-suite config/migrations.lock.json and reject unregistered SQL migration directories."""
     errors = []
+    if waivers is None:
+        arch_path = root / "config/architecture.json"
+        if arch_path.is_file():
+            try:
+                arch_data = json.loads(arch_path.read_text(encoding="utf-8"))
+                waivers, waiver_errors = parse_boundary_waivers(arch_data)
+                errors.extend(waiver_errors)
+            except Exception:
+                waivers = []
+        else:
+            waivers = []
     manifest_path = root / "config/migrations.lock.json"
     if not manifest_path.is_file():
         return ["missing unified migration manifest: config/migrations.lock.json"], 0
@@ -116,7 +270,8 @@ def check_migration_manifest(root, ignored_roots=None):
             errors.append(
                 f"published migration files differ from locked source identities in suite {suite_name} ({rel_dir})"
             )
-        for err in check_migration_prefixes(suite_dir, require_timestamp=True):
+        require_ts = not has_active_waiver(waivers, rule="migration_prefix", path=rel_dir)
+        for err in check_migration_prefixes(suite_dir, require_timestamp=require_ts):
             errors.append(f"[{suite_name}] {err}")
         total_migrations += len(expected)
     # Exclude unregistered independent_workspaces (e.g. isolated experiments with their own lockfiles),
@@ -325,6 +480,8 @@ def main():
     architecture = json.loads((ROOT / "config/architecture.json").read_text())
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
     errors = []
+    waivers, waiver_errors = parse_boundary_waivers(architecture)
+    errors.extend(waiver_errors)
 
     def check(ok, message):
         if not ok:
@@ -346,7 +503,18 @@ def main():
     from check_embedded_assets import audit_workspace
 
     asset_errors, _ = audit_workspace(ROOT)
-    errors.extend(asset_errors)
+    for asset_err in asset_errors:
+        prefix, _, _rest = asset_err.partition(":")
+        rel_asset_path = None
+        try:
+            rel_asset_path = Path(prefix).resolve().relative_to(ROOT.resolve()).as_posix()
+        except ValueError:
+            rel_asset_path = None
+        if rel_asset_path and has_active_waiver(
+            waivers, rule="embedded_assets", path=rel_asset_path
+        ):
+            continue
+        errors.append(asset_err)
     names = []
     parsed_manifests = {}
     for member in workspace["members"]:
@@ -402,11 +570,21 @@ def main():
             "formal",
             "eval",
             "p2p",
+            "contracts",
+            "firmware",
+            "packaging",
+            "python",
         ],
         vendors | excluded_paths,
     )
+    unwaived_discovered = {
+        crate
+        for crate in discovered_crates
+        if crate in workspace["members"]
+        or not has_active_waiver(waivers, rule="workspace_membership", path=crate)
+    }
     check(
-        discovered_crates == set(workspace["members"]),
+        unwaived_discovered == set(workspace["members"]),
         "active Rust crate missing from the unified workspace",
     )
     for component in architecture["components"]:
@@ -476,7 +654,16 @@ def main():
             manifest = parsed_manifests.get(member)
             if manifest is None:
                 continue
-            crossed = dependency_names(manifest, groups).intersection(wall["forbids"])
+            crossed = {
+                dep
+                for dep in dependency_names(manifest, groups).intersection(wall["forbids"])
+                if not has_active_waiver(
+                    waivers,
+                    rule="dependency_wall",
+                    path=f"{member}/Cargo.toml",
+                    detail=dep,
+                )
+            }
             check(
                 not crossed, member + " crosses " + wall["id"] + ": " + ", ".join(sorted(crossed))
             )
@@ -550,10 +737,13 @@ def main():
     allow = architecture["authorization_allow"]
     allow_text = (ROOT / allow["file"]).read_text(encoding="utf-8")
     allow_body = function_body(allow_text, allow["function"])
-    check(
+    allow_ok = (
         allow_body is not None
         and allow_text.count(allow["construct"]) == 1
-        and allow["construct"] in (allow_body or ""),
+        and allow["construct"] in (allow_body or "")
+    )
+    check(
+        allow_ok or has_active_waiver(waivers, rule="authorization_allow", path=allow["file"]),
         "authorization Allow is no longer a single checked construction",
     )
     stop = architecture["emergency_stop"]
@@ -605,10 +795,15 @@ def main():
         for name in files:
             if not name.endswith(".rs"):
                 continue
-            text = (Path(directory) / name).read_text(encoding="utf-8")
+            file_path = Path(directory) / name
+            rel_pure_path = file_path.relative_to(ROOT).as_posix()
+            text = file_path.read_text(encoding="utf-8")
             for token in pure["src_forbids"]:
                 check(
-                    token not in text,
+                    token not in text
+                    or has_active_waiver(
+                        waivers, rule="pure_verifier", path=rel_pure_path, detail=token
+                    ),
                     "pure verifier source left its boundary: " + token + " in " + name,
                 )
     spec = architecture["formal_spec"]
@@ -687,9 +882,16 @@ def main():
                     if "pub struct " + type_name in text:
                         found.setdefault(type_name, []).append(relative)
     for type_name, path in identity["types"].items():
+        actual_paths = found.get(type_name, [])
+        unwaived_paths = [
+            p
+            for p in actual_paths
+            if p == path
+            or not has_active_waiver(waivers, rule="work_identity", path=p, detail=type_name)
+        ]
         check(
-            found.get(type_name) == [path],
-            "work identity type moved: " + type_name + " -> " + ", ".join(found.get(type_name, [])),
+            unwaived_paths == [path],
+            "work identity type moved: " + type_name + " -> " + ", ".join(actual_paths),
         )
     for path in identity["operational"]:
         check((ROOT / path).is_file(), "operational authority missing: " + path)
@@ -746,7 +948,9 @@ def main():
         "apps/melodic-lab/bun.lock",
     ]:
         check(not (ROOT / path).exists(), "obsolete active lockfile " + path)
-    migration_errors, total_migrations = check_migration_manifest(ROOT, ignored_roots=vendors)
+    migration_errors, total_migrations = check_migration_manifest(
+        ROOT, ignored_roots=vendors, waivers=waivers
+    )
     errors.extend(migration_errors)
     # Packaged plugin remains an isolated frozen artifact, not a root workspace dependency.
     for path in [

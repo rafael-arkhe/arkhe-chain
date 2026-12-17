@@ -1,6 +1,5 @@
-import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, ElementRef, computed, inject, signal, viewChildren } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
-import { MatTabsModule } from '@angular/material/tabs';
 import { Header } from './components/header';
 import { CaseHero } from './components/case-hero';
 import { PipelineStepper } from './components/pipeline-stepper';
@@ -16,6 +15,8 @@ import { PipelineService } from './services/pipeline.service';
 import { I18nService } from './services/i18n.service';
 import { NativeDialogRef, NativeDialogService } from './shared/accessible-dialog';
 
+export type MelodicTabKey = 'workbench' | 'calibration' | 'report' | 'cases' | 'youtube';
+
 export type DeferredPanelKey =
   | 'contour'
   | 'smith-waterman'
@@ -29,7 +30,6 @@ export type DeferredPanelKey =
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
     MatIconModule,
-    MatTabsModule,
     Header,
     CaseHero,
     PipelineStepper,
@@ -49,9 +49,10 @@ export class App {
   readonly pipeline = inject(PipelineService);
   readonly i18n = inject(I18nService);
   private readonly dialog = inject(NativeDialogService);
+  private readonly tabButtons = viewChildren<ElementRef<HTMLButtonElement>>('tabButton');
 
-  readonly tabOrder = ['workbench', 'calibration', 'report', 'cases', 'youtube'] as const;
-  readonly activeTab = signal<'workbench' | 'calibration' | 'report' | 'cases' | 'youtube'>('workbench');
+  readonly tabOrder: readonly MelodicTabKey[] = ['workbench', 'calibration', 'report', 'cases', 'youtube'];
+  readonly activeTab = signal<MelodicTabKey>('workbench');
   readonly activeTabIndex = computed(() => this.tabOrder.indexOf(this.activeTab()));
   private readonly deferRetryAttempts = signal<Record<DeferredPanelKey, number>>({
     contour: 0,
@@ -73,11 +74,46 @@ export class App {
     }));
   }
 
+  selectTab(tab: MelodicTabKey): void {
+    this.activeTab.set(tab);
+    if (tab === 'cases' || tab === 'calibration') {
+      void this.pipeline.ensureAllPresetsLoaded();
+    }
+  }
+
   onTabIndexChange(index: number): void {
     const nextTab = this.tabOrder[index];
     if (nextTab) {
-      this.activeTab.set(nextTab);
+      this.selectTab(nextTab);
     }
+  }
+
+  onTabKeydown(event: KeyboardEvent, currentIndex: number): void {
+    const count = this.tabOrder.length;
+    let nextIndex: number | null = null;
+
+    if (event.key === 'ArrowRight') {
+      nextIndex = (currentIndex + 1) % count;
+    } else if (event.key === 'ArrowLeft') {
+      nextIndex = (currentIndex - 1 + count) % count;
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = count - 1;
+    }
+
+    if (nextIndex === null) {
+      return;
+    }
+
+    event.preventDefault();
+    this.selectTab(this.tabOrder[nextIndex]);
+    this.tabButtons()[nextIndex]?.nativeElement.focus();
+  }
+
+  selectCasePreset(presetId: string): void {
+    void this.pipeline.selectPreset(presetId);
+    this.selectTab('workbench');
   }
 
   async openScriptModal(): Promise<NativeDialogRef<void>> {
@@ -115,5 +151,12 @@ export class App {
       this.pipeline.presets().find((p) => p.id === this.pipeline.activePresetId()) ||
       this.pipeline.presets()[0]
     );
+  }
+
+  sessionCaseTitle(): string {
+    if (this.pipeline.isCustomSession()) {
+      return `${this.pipeline.activeTargetA().title} × ${this.pipeline.activeTargetB().title}`;
+    }
+    return this.activePreset().name;
   }
 }

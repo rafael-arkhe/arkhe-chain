@@ -1163,9 +1163,50 @@ def validate_cargo_git_pin_ancestry(
     return errors
 
 
-def _resolve_main_git_ref(repo_root: Path) -> str | None:
-    """Resolve a referência canônica `main` (ou `origin/main`) em um repositório git."""
-    for candidate in ("main", "refs/heads/main", "refs/remotes/origin/main"):
+def _get_repo_default_branch(registry: dict | None, repo_name: str) -> str | None:
+    """Retorna `default_branch` declarado em `[repositories.<nome>]` para `repo_name`, se existir."""
+    if not isinstance(registry, dict):
+        return None
+    repositories = registry.get("repositories", {})
+    if not isinstance(repositories, dict):
+        return None
+    for spec in repositories.values():
+        if isinstance(spec, dict) and spec.get("repo") == repo_name:
+            branch = spec.get("default_branch")
+            if isinstance(branch, str) and branch.strip():
+                return branch.strip()
+    return None
+
+
+def _resolve_main_git_ref(
+    repo_root: Path,
+    default_branch: str | None = None,
+) -> str | None:
+    """Resolve a referência da branch principal (`default_branch`, `main`, `refs/remotes/origin/HEAD` ou `HEAD`)."""
+    candidates: list[str] = []
+    if isinstance(default_branch, str) and default_branch.strip():
+        branch = default_branch.strip()
+        candidates.extend(
+            (
+                branch,
+                f"refs/heads/{branch}",
+                f"refs/remotes/origin/{branch}",
+            )
+        )
+    candidates.extend(
+        (
+            "main",
+            "refs/heads/main",
+            "refs/remotes/origin/main",
+            "refs/remotes/origin/HEAD",
+            "HEAD",
+        )
+    )
+    seen: set[str] = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
         proc = subprocess.run(
             [
                 "git",
@@ -1189,11 +1230,14 @@ def validate_reserved_crates_on_disk_and_main(
     repo_root: Path,
     repo_name: str,
     reserved: dict[str, dict],
+    default_branch: str | None = None,
 ) -> list[str]:
-    """Verifica que todo crate reservado local existe em disco e tem `min_rev` alcançável a partir de `main`."""
+    """Verifica que todo crate reservado local existe em disco e tem `min_rev` alcançável a partir da branch principal."""
     errors: list[str] = []
     has_git = (repo_root / ".git").exists()
-    main_ref = _resolve_main_git_ref(repo_root) if has_git else None
+    main_ref = (
+        _resolve_main_git_ref(repo_root, default_branch=default_branch) if has_git else None
+    )
 
     for crate_name, spec in sorted(reserved.items()):
         if spec.get("owner_repo") != repo_name:
@@ -1449,7 +1493,14 @@ def validate_repository(
                 f"Crate canônico {crate_name!r} ausente em {repo_name}:{spec['canonical_path']}/Cargo.toml"
             )
 
-    errors.extend(validate_reserved_crates_on_disk_and_main(repo_root, repo_name, reserved))
+    errors.extend(
+        validate_reserved_crates_on_disk_and_main(
+            repo_root,
+            repo_name,
+            reserved,
+            default_branch=_get_repo_default_branch(registry, repo_name),
+        )
+    )
 
     # 1b. Validar todos os [transversal_crates].
     seen_transversal: set[str] = set()
@@ -1695,11 +1746,12 @@ def validate_canonical_paths_and_main_reachability(
                     f"{repo_name}:{canonical_path}/Cargo.toml"
                 )
 
-    # 3. Verificar alcançabilidade de todos os `min_rev` pertencentes ao repositório a partir de `main`.
+    # 3. Verificar alcançabilidade de todos os `min_rev` pertencentes ao repositório a partir da branch principal.
     if not has_git:
         return errors
 
-    main_ref = _resolve_main_git_ref(repo_root)
+    default_branch = _get_repo_default_branch(registry, repo_name)
+    main_ref = _resolve_main_git_ref(repo_root, default_branch=default_branch)
     if main_ref is None:
         errors.append(
             f"Não foi possível resolver a branch principal (main/origin/main/HEAD) em {repo_root} "
