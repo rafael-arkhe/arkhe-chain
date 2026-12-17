@@ -409,6 +409,7 @@ pub struct LiveState {
     pub cognition_bridge: Option<PythonCognitionBridge>,
     pub formal_verifier: Option<Arc<dyn FormalKernelVerifier>>,
     pub telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
+    pub domain_evidence_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     pub latest_formal_state: Arc<std::sync::Mutex<Option<CommittedFormalState>>>,
     pub federation: Option<Arc<FederationCoordinator>>,
 }
@@ -1994,26 +1995,35 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
         token: state.token.clone(),
         actor: state.actor.clone(),
     }));
-    let tasks = task_admission::router(Arc::new(TaskEndpoint {
-        store: state.store.clone(),
-        token: state.token.clone(),
-        actor: state.actor.clone(),
-        registry: Registry::new().with(Box::new(NoDirectIdentifier)),
-        profile: InvariantProfile {
-            policy_id: "exec-adapter-dev-v1".into(),
-            version: 1,
-            allowed: vec![(
-                WorkIntentType::Publish,
-                "invariant.no-direct-identifier".into(),
-            )],
+    let tasks = task_admission::router_with_config(
+        Arc::new(TaskEndpoint {
+            store: state.store.clone(),
+            token: state.token.clone(),
+            actor: state.actor.clone(),
+            registry: Registry::new().with(Box::new(NoDirectIdentifier)),
+            profile: InvariantProfile {
+                policy_id: "exec-adapter-dev-v1".into(),
+                version: 1,
+                allowed: vec![(
+                    WorkIntentType::Publish,
+                    "invariant.no-direct-identifier".into(),
+                )],
+            },
+            capability_gate: arkhe_kernel::CapabilityGate {
+                capabilities: Vec::new(),
+            },
+            capability_checker: Some(Arc::new(
+                arkhe_kernel::UnixSocketCapabilityChecker::from_env(),
+            )),
+        }),
+        task_admission::TaskRouterConfig {
+            safety_state: arkhe_kernel::kill_switch_model::EStopState::Nominal,
+            agi_gate: state.runtime.gate.agi_gate().clone(),
+            telemetry_verifying_key: state.telemetry_verifying_key,
+            domain_evidence_verifying_key: state.domain_evidence_verifying_key,
+            safety_plane_client: None,
         },
-        capability_gate: arkhe_kernel::CapabilityGate {
-            capabilities: Vec::new(),
-        },
-        capability_checker: Some(Arc::new(
-            arkhe_kernel::UnixSocketCapabilityChecker::from_env(),
-        )),
-    }));
+    );
     let health_store = state.store.clone();
     let health_registry =
         Arc::new(
@@ -2453,6 +2463,7 @@ mod probe_tests {
             cognition_bridge: None,
             formal_verifier: None,
             telemetry_verifying_key: None,
+            domain_evidence_verifying_key: None,
             latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
             federation,
         })
@@ -2799,4 +2810,5 @@ mod probe_tests {
             serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(body["code"], "AUTH_REQUIRED");
     }
+
 }

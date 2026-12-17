@@ -126,6 +126,7 @@ pub struct TaskRouterConfig {
     pub agi_gate: AgiGateBinding,
     pub telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     pub domain_evidence_verifying_key: Option<ed25519_dalek::VerifyingKey>,
+    pub safety_plane_client: Option<Arc<dyn arkhe_kernel::SafetyPlaneClient>>,
 }
 
 impl Default for TaskRouterConfig {
@@ -135,6 +136,7 @@ impl Default for TaskRouterConfig {
             agi_gate: AgiGateBinding::from_env_strict(),
             telemetry_verifying_key: None,
             domain_evidence_verifying_key: None,
+            safety_plane_client: None,
         }
     }
 }
@@ -144,8 +146,8 @@ struct TaskRouteState<S> {
     safety_state: EStopState,
     agi_gate: AgiGateBinding,
     telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
-    #[allow(dead_code)]
     domain_evidence_verifying_key: Option<ed25519_dalek::VerifyingKey>,
+    safety_plane_client: Option<Arc<dyn arkhe_kernel::SafetyPlaneClient>>,
 }
 
 /// Monta `POST /v1/tasks` a partir de uma configuração tipada com chaves opcionais de
@@ -162,6 +164,7 @@ where
             agi_gate: config.agi_gate,
             telemetry_verifying_key: config.telemetry_verifying_key,
             domain_evidence_verifying_key: config.domain_evidence_verifying_key,
+            safety_plane_client: config.safety_plane_client,
         }))
 }
 
@@ -414,6 +417,18 @@ where
         return Err(agi_gate_error_to_http(err, locale));
     }
 
+    // Fail-closed: quando a chave de verificação de telemetria está configurada no roteador,
+    // nenhuma intenção (protegida ou não protegida) pode prosseguir sem atestação Ed25519 assinada.
+    if state.telemetry_verifying_key.is_some() && report.telemetry_attestation.is_none() {
+        return Err(HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "TELEMETRY_ATTESTATION_REQUIRED",
+            "http.error.TELEMETRY_ATTESTATION_REQUIRED",
+        )
+        .with_decision("EXCLUDED"));
+    }
+
     let spec = TaskSpec {
         requested_by: e.actor.clone(),
         intent_type: report.intent_type.clone(),
@@ -470,27 +485,64 @@ where
     if let Some(checker) = &e.capability_checker {
         gate = gate.with_capability_checker(Arc::clone(checker));
     }
+    if let Some(client) = &state.safety_plane_client {
+        gate = gate.with_safety_plane_client(Arc::clone(client));
+    } else {
+        gate = gate.with_safety_plane_client(Arc::new(
+            arkhe_kernel::UnixSocketSafetyPlaneClient::from_env(),
+        ));
+    }
     if let Some(vk) = state.telemetry_verifying_key {
         gate = gate.with_telemetry_verifying_key(vk);
     }
-    let receipt_result = if let Some(attestation) = report.telemetry_attestation.as_ref() {
-        gate.authorize_admitted_with_host_telemetry_and_receipt(
-            &admission.intent,
-            &admission.analysis,
-            &binding,
-            e.store.as_ref(),
-            attestation,
-        )
-        .await
-    } else {
-        gate.authorize_admitted_with_receipt(
-            &admission.intent,
-            &admission.analysis,
-            &binding,
-            e.store.as_ref(),
-            &agi_metrics,
-        )
-        .await
+    if let Some(domain_vk) = state.domain_evidence_verifying_key {
+        gate = gate.with_domain_evidence_verifying_key(domain_vk);
+    }
+    let receipt_result = match (
+        state.telemetry_verifying_key.is_some(),
+        report.telemetry_attestation.as_ref(),
+        report.domain_evidence.as_ref(),
+    ) {
+        (_, Some(attestation), Some(domain_evidence)) => {
+            gate.authorize_admitted_with_host_telemetry_domain_evidence_and_receipt(
+                &admission.intent,
+                &admission.analysis,
+                &binding,
+                e.store.as_ref(),
+                attestation,
+                domain_evidence,
+            )
+            .await
+        }
+        (_, Some(attestation), None) => {
+            gate.authorize_admitted_with_host_telemetry_and_receipt(
+                &admission.intent,
+                &admission.analysis,
+                &binding,
+                e.store.as_ref(),
+                attestation,
+            )
+            .await
+        }
+        (true, None, _) => {
+            return Err(HttpApiError::new(
+                StatusCode::FORBIDDEN,
+                locale,
+                "TELEMETRY_ATTESTATION_REQUIRED",
+                "http.error.TELEMETRY_ATTESTATION_REQUIRED",
+            )
+            .with_decision("EXCLUDED"));
+        }
+        (false, None, _) => {
+            gate.authorize_admitted_with_receipt(
+                &admission.intent,
+                &admission.analysis,
+                &binding,
+                e.store.as_ref(),
+                &agi_metrics,
+            )
+            .await
+        }
     };
     match receipt_result {
         Ok(receipt) => Ok(Json(json!({
