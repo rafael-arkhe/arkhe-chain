@@ -581,8 +581,57 @@ impl PreemptionDriver for EtherCatPreemptionDriver {
     }
 }
 
-/// Capacidade máxima fixa do log histórico de reconciliações de preempção (evita crescimento ilimitado).
-pub const MAX_RECONCILIATION_LOG_CAPACITY: usize = 64;
+/// Capacidade fixa do buffer circular de registros de reconciliação (evita crescimento ilimitado no heap).
+pub const RECONCILIATION_RING_CAPACITY: usize = 64;
+
+/// Buffer circular estático de registros de reconciliação de preempção da barreira.
+struct FixedReconciliationRing {
+    entries: [Option<ReconciliationRecord>; RECONCILIATION_RING_CAPACITY],
+    write_pos: usize,
+    total_recorded: usize,
+}
+
+impl FixedReconciliationRing {
+    fn new() -> Self {
+        Self {
+            entries: core::array::from_fn(|_| None),
+            write_pos: 0,
+            total_recorded: 0,
+        }
+    }
+
+    fn push(&mut self, record: ReconciliationRecord) {
+        self.entries[self.write_pos] = Some(record);
+        self.write_pos = (self.write_pos + 1) % RECONCILIATION_RING_CAPACITY;
+        self.total_recorded = self.total_recorded.saturating_add(1);
+    }
+
+    fn total_recorded(&self) -> usize {
+        self.total_recorded
+    }
+
+    fn len(&self) -> usize {
+        self.total_recorded.min(RECONCILIATION_RING_CAPACITY)
+    }
+
+    fn records(&self) -> Vec<ReconciliationRecord> {
+        let mut out = Vec::with_capacity(self.len());
+        if self.total_recorded < RECONCILIATION_RING_CAPACITY {
+            for rec in self.entries[..self.write_pos].iter().flatten() {
+                out.push(rec.clone());
+            }
+        } else {
+            for rec in self.entries[self.write_pos..]
+                .iter()
+                .chain(self.entries[..self.write_pos].iter())
+                .flatten()
+            {
+                out.push(rec.clone());
+            }
+        }
+        out
+    }
+}
 
 /// Supervisor de barreira que governa a energização e a preempção dos 33 atuadores via FSoE/PLC.
 pub struct BarrierSupervisor {
@@ -591,7 +640,7 @@ pub struct BarrierSupervisor {
     safety_layer: SafetyLayer,
     watchdog_stage: WatchdogEscalationStage,
     last_preemption: Option<Preemption>,
-    reconciliation_log: Vec<ReconciliationRecord>,
+    reconciliation_ring: FixedReconciliationRing,
     pending_reconciliations: usize,
 }
 
@@ -605,7 +654,10 @@ impl std::fmt::Debug for BarrierSupervisor {
                 "quick_stop_confirmed",
                 &self.fsoe_bridge.is_quick_stop_confirmed(),
             )
-            .field("reconciliation_count", &self.reconciliation_log.len())
+            .field(
+                "reconciliation_count",
+                &self.reconciliation_ring.total_recorded(),
+            )
             .field("pending_reconciliations", &self.pending_reconciliations)
             .finish()
     }
@@ -646,7 +698,7 @@ impl BarrierSupervisor {
             safety_layer,
             watchdog_stage: WatchdogEscalationStage::Nominal,
             last_preemption: None,
-            reconciliation_log: Vec::with_capacity(MAX_RECONCILIATION_LOG_CAPACITY),
+            reconciliation_ring: FixedReconciliationRing::new(),
             pending_reconciliations: 0,
         }
     }
@@ -706,9 +758,19 @@ impl BarrierSupervisor {
         self.last_preemption.as_ref()
     }
 
-    /// Histórico de registros de reconciliação gerados após preempções (capacidade limitada).
-    pub fn reconciliation_log(&self) -> &[ReconciliationRecord] {
-        &self.reconciliation_log
+    /// Retorna em O(1) o número de preempções pendentes de reconciliação.
+    pub fn pending_reconciliations(&self) -> usize {
+        self.pending_reconciliations
+    }
+
+    /// Retorna em O(1) o total acumulado de preempções registradas desde o início.
+    pub fn total_reconciliations(&self) -> usize {
+        self.reconciliation_ring.total_recorded()
+    }
+
+    /// Histórico limitado (até [`RECONCILIATION_RING_CAPACITY`]) de registros de reconciliação.
+    pub fn reconciliation_log(&self) -> Vec<ReconciliationRecord> {
+        self.reconciliation_ring.records()
     }
 
     /// Contagem em O(1) de preempções pendentes de reconciliação explícita de operador.
@@ -796,10 +858,7 @@ impl BarrierSupervisor {
             self.pending_reconciliations = self.pending_reconciliations.saturating_add(1);
         }
 
-        if self.reconciliation_log.len() >= MAX_RECONCILIATION_LOG_CAPACITY {
-            self.reconciliation_log.remove(0);
-        }
-        self.reconciliation_log.push(ReconciliationRecord {
+        self.reconciliation_ring.push(ReconciliationRecord {
             cycle_seq,
             target_id: target_id_str,
             stop_mode: mode,
@@ -870,5 +929,37 @@ mod tests {
             supervisor.verify_fsoe_actuation(now_us + 100),
             Err(BarrierError::FsoeLinkFault(_))
         ));
+    }
+
+    #[test]
+    fn reconciliation_ring_caps_capacity_and_tracks_pending_count_o1() {
+        let mut supervisor = BarrierSupervisor::new();
+        assert_eq!(supervisor.pending_reconciliations(), 0);
+        assert_eq!(supervisor.total_reconciliations(), 0);
+        assert!(supervisor.reconciliation_log().is_empty());
+
+        for i in 1..=1_000u64 {
+            let outcome = supervisor.preempt_in_flight(
+                i,
+                "stress-preempt",
+                SafeStopMode::QuickStop,
+                "teste-ring-capacidade",
+            );
+            assert!(outcome.requires_reconciliation());
+        }
+
+        assert_eq!(supervisor.total_reconciliations(), 1_000);
+        assert_eq!(supervisor.pending_reconciliations(), 1_000);
+        let records = supervisor.reconciliation_log();
+        assert_eq!(records.len(), RECONCILIATION_RING_CAPACITY);
+        assert_eq!(
+            records.first().unwrap().cycle_seq,
+            1_000 - (RECONCILIATION_RING_CAPACITY as u64) + 1
+        );
+        assert_eq!(records.last().unwrap().cycle_seq, 1_000);
+
+        supervisor.acknowledge_reconciliation();
+        assert_eq!(supervisor.pending_reconciliations(), 0);
+        assert_eq!(supervisor.total_reconciliations(), 1_000);
     }
 }

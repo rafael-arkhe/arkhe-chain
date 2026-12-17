@@ -21,6 +21,8 @@ contract DeployStage3 {
 
     // Chave padrão da conta #0 do Anvil (uso exclusivo em desenvolvimento local).
     uint256 internal constant ANVIL_DEFAULT_PK = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
+    address internal constant ANVIL_WARDEN_2 = 0x70997970C51812dc3A010C7d01b50e0d17dc79C8;
+    address internal constant ANVIL_WARDEN_3 = 0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC;
 
     bytes32 public constant DEFAULT_GATE_VERSION = keccak256("agievm-stage3-v0.3.0");
     bytes32 public constant DEFAULT_POLICY_ID = keccak256("policy-aegis-stage3-default");
@@ -56,7 +58,7 @@ contract DeployStage3 {
         safetyPlane = new SafetyPlane(policyRegistry);
         verifier = new ECDSAVerifier();
         safetyPlane.setSignatureVerifier(verifier);
-        safetyPlane.setGuardian(guardian, true);
+        safetyPlane.configureWardenTriumvirate(guardian, ANVIL_WARDEN_2, ANVIL_WARDEN_3);
         safetyPlane.setActivePolicy(DEFAULT_POLICY_ID, policyVersion);
         safetyPlane.setWindowConfig(60, 1_000);
         safetyPlane.setModelWindowBudget(DEFAULT_MODEL_ID, 500);

@@ -42,9 +42,10 @@ describe('ReportExportView', () => {
     );
     expect(initialPreflight).not.toContain('data/audio/taj_mahal_1972.wav');
 
+    await pipeline.ensureAllPresetsLoaded();
     const secondPreset = pipeline.presets().find((p) => p.id !== pipeline.activePresetId());
     expect(secondPreset).toBeDefined();
-    pipeline.selectPreset(secondPreset!.id);
+    await pipeline.selectPreset(secondPreset!.id);
     fixture.detectChanges();
 
     const updatedReport = pipeline.generatedReport();
@@ -278,6 +279,11 @@ describe('ReportExportView', () => {
     fixture.detectChanges();
 
     const el = fixture.nativeElement as HTMLElement;
+    const hashTable = el.querySelector<HTMLElement>('[data-testid="provenance-hash-table"]');
+    expect(hashTable).toBeTruthy();
+    const tableText = hashTable?.textContent ?? '';
+    expect(tableText.split(shaA).length - 1).toBe(1);
+    expect(tableText.split(shaB).length - 1).toBe(1);
     expect(el.textContent).toContain(shaA);
     expect(el.textContent).toContain(shaB);
 
@@ -296,12 +302,6 @@ describe('ReportExportView', () => {
     expect(preflightCli).toContain('--audio-b "data/tema_b.wav"');
     expect(preflightCli).not.toContain('_null.wav');
     expect(preflightCli).not.toContain('1972');
-
-    const cardLabels = Array.from(el.querySelectorAll('span')).map((span) => span.textContent?.trim());
-    expect(cardLabels.filter((label) => label === 'SHA-256 DO ÁUDIO ALVO A')).toHaveLength(1);
-    expect(cardLabels.filter((label) => label === 'SHA-256 DO ÁUDIO ALVO B')).toHaveLength(1);
-    expect(cardLabels.filter((label) => label === 'SHA-256 DO MIDI ALVO A')).toHaveLength(1);
-    expect(cardLabels.filter((label) => label === 'SHA-256 DO MIDI ALVO B')).toHaveLength(1);
   });
 
   it('renders verified preflight badge and emerald check pills when audio hashes, anchor, and valid C2PA are present', async () => {
