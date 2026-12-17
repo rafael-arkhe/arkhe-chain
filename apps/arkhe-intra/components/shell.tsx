@@ -21,7 +21,7 @@ import {
   ReceiptText,
   Users,
 } from 'lucide-react';
-import { AppLauncher, resolveSurfaceUrls } from '@arkhe/ui';
+import { AppLauncher, resolveSurfaceUrls, type SurfaceUrlOverrides } from '@arkhe/ui';
 import { api } from '@/lib/client';
 import { useUi } from '@/lib/ui-store';
 import type { User, Dashboard } from '@/lib/types';
@@ -50,6 +50,17 @@ const sections = [
     ],
   },
 ] as const;
+
+function getConfiguredSurfaceUrls(): SurfaceUrlOverrides {
+  const configured: SurfaceUrlOverrides = {};
+  const core = process.env.NEXT_PUBLIC_ARKHE_CORE_URL?.trim();
+  const enterprise = process.env.NEXT_PUBLIC_ARKHE_ENTERPRISE_URL?.trim();
+  const govtech = process.env.NEXT_PUBLIC_ARKHE_GOVTECH_URL?.trim();
+  if (core) configured.core = core;
+  if (enterprise) configured.enterprise = enterprise;
+  if (govtech) configured.govtech = govtech;
+  return configured;
+}
 
 function initials(name: string): string {
   return name
@@ -144,6 +155,9 @@ export function Shell({ children }: { children: React.ReactNode }) {
       </main>
     );
 
+  const configuredSurfaceUrls = getConfiguredSurfaceUrls();
+  const hasConfiguredSurfaces = Object.keys(configuredSurfaceUrls).length > 0;
+
   return (
     <>
       <a className="skip" href="#conteudo">
@@ -161,7 +175,9 @@ export function Shell({ children }: { children: React.ReactNode }) {
         >
           {menuOpen ? <X size={20} /> : <Menu size={20} />}
         </button>
-        <AppLauncher current="core" urls={resolveSurfaceUrls()} />
+        {hasConfiguredSurfaces ? (
+          <AppLauncher current="core" urls={resolveSurfaceUrls(configuredSurfaceUrls)} />
+        ) : null}
         <Link className="brand" href="/">
           <span>
             <ShieldCheck size={26} />

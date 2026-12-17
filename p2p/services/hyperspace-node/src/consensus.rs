@@ -1,12 +1,12 @@
 use crate::health::HyperspaceHealthMonitor;
 use crate::p2p::{
-    read_frame, sign_frame, write_frame, AfirReplaySnapshot, HyperspaceMessage, HyperspaceResponse,
-    P2pError, SignedP2pFrame,
+    read_frame, sign_frame, write_frame, AfirReplaySnapshot, AnchorPayload, HyperspaceMessage,
+    HyperspaceResponse, P2pError, SignedP2pFrame,
 };
+use arkhe_afir::AfirVerifier;
 use arkhe_core::Digest32;
 use arkhe_crypto::{
-    CryptoError, GatewayTrustPolicy, MlDsa65KeyPair, MlDsa65PublicKey, ProposalScope,
-    RsiAdmissionCertificate,
+    CryptoError, GatewayTrustPolicy, MlDsa65PublicKey, ProposalScope, RsiAdmissionCertificate,
 };
 use arkhe_hyperspace_sdk::{ConsensusError, MysticetiDagState};
 use arkhe_p2p_guard::{
@@ -120,6 +120,8 @@ pub enum ConsensusAdmissionError {
     ReplayRejected(#[from] ReplayError),
     #[error("limite de taxa excedido para o remetente")]
     RateLimited,
+    #[error("mutex envenenado em '{0}'")]
+    LockPoisoned(&'static str),
 }
 
 /// Authenticated peer endpoint in the Mysticeti DAG cluster.
@@ -162,11 +164,7 @@ impl MysticetiConsensusEngine {
         replay_policy: AfirReplayPolicy,
     ) -> Self {
         let guard_policy = P2pGuardPolicy::default();
-        let block_keypair = MlDsa65KeyPair::generate();
-        let mut committee = BTreeMap::new();
-        committee.insert(node_id.clone(), block_keypair.public.clone());
-        let dag = MysticetiDagState::from_committee(committee)
-            .unwrap_or_else(|_| MysticetiDagState::new());
+        let dag = MysticetiDagState::new();
         Self {
             node_id,
             signing_key: Arc::new(signing_key),
@@ -202,53 +200,87 @@ impl MysticetiConsensusEngine {
         self.signing_key.verifying_key().to_bytes()
     }
 
-    pub fn add_peer(&self, peer: PeerEndpoint) {
+    pub fn add_peer(&self, peer: PeerEndpoint) -> Result<(), ConsensusAdmissionError> {
         self.submitter_acl.allow_peer(peer.pubkey);
-        let mut peers = self.peers.lock().unwrap();
+        let mut peers = self
+            .peers
+            .lock()
+            .map_err(|_| ConsensusAdmissionError::LockPoisoned("peers"))?;
         if !peers.iter().any(|p| p.pubkey == peer.pubkey) {
             peers.push(peer);
         }
+        Ok(())
     }
 
     pub fn allow_client(&self, pubkey: [u8; 32]) {
         self.submitter_acl.allow_client(pubkey);
     }
 
-    pub fn add_trusted_afir_key(&self, key: MlDsa65PublicKey) {
-        let mut keys = self.trusted_afir_keys.lock().unwrap();
+    pub fn add_trusted_afir_key(
+        &self,
+        key: MlDsa65PublicKey,
+    ) -> Result<(), ConsensusAdmissionError> {
+        let mut keys = self
+            .trusted_afir_keys
+            .lock()
+            .map_err(|_| ConsensusAdmissionError::LockPoisoned("trusted_afir_keys"))?;
         if !keys.contains(&key) {
             keys.push(key);
         }
+        Ok(())
     }
 
-    pub fn is_block_finalized(&self, block_hash: &Digest32) -> bool {
+    pub fn is_block_finalized(
+        &self,
+        block_hash: &Digest32,
+    ) -> Result<bool, ConsensusAdmissionError> {
         use arkhe_hyperspace_sdk::DagConsensusReader;
-        self.dag.lock().unwrap().is_finalized(block_hash)
-    }
-
-    pub fn is_afir_root_anchored(&self, inference_root: &Digest32) -> bool {
-        self.anchored_afir_roots
+        let dag = self
+            .dag
             .lock()
-            .unwrap()
-            .contains_key(inference_root)
+            .map_err(|_| ConsensusAdmissionError::LockPoisoned("dag"))?;
+        Ok(dag.is_finalized(block_hash))
     }
 
-    pub fn is_mmr_root_anchored(&self, bagged_peak_hash: &Digest32) -> bool {
-        self.anchored_mmr_roots
+    pub fn is_afir_root_anchored(
+        &self,
+        inference_root: &Digest32,
+    ) -> Result<bool, ConsensusAdmissionError> {
+        let roots = self
+            .anchored_afir_roots
             .lock()
-            .unwrap()
-            .contains_key(bagged_peak_hash)
+            .map_err(|_| ConsensusAdmissionError::LockPoisoned("anchored_afir_roots"))?;
+        Ok(roots.contains_key(inference_root))
     }
 
-    pub fn current_round(&self) -> u64 {
+    pub fn is_mmr_root_anchored(
+        &self,
+        bagged_peak_hash: &Digest32,
+    ) -> Result<bool, ConsensusAdmissionError> {
+        let roots = self
+            .anchored_mmr_roots
+            .lock()
+            .map_err(|_| ConsensusAdmissionError::LockPoisoned("anchored_mmr_roots"))?;
+        Ok(roots.contains_key(bagged_peak_hash))
+    }
+
+    pub fn current_round(&self) -> Result<u64, ConsensusAdmissionError> {
         use arkhe_hyperspace_sdk::DagConsensusReader;
-        self.dag.lock().unwrap().get_round()
+        let dag = self
+            .dag
+            .lock()
+            .map_err(|_| ConsensusAdmissionError::LockPoisoned("dag"))?;
+        Ok(dag.get_round())
     }
 
-    pub fn replay_snapshot(&self) -> AfirReplaySnapshot {
-        AfirReplaySnapshot {
-            tracked_entries: self.replay_guard.lock().unwrap().len(),
-        }
+    pub fn replay_snapshot(&self) -> Result<AfirReplaySnapshot, ConsensusAdmissionError> {
+        let guard = self
+            .replay_guard
+            .lock()
+            .map_err(|_| ConsensusAdmissionError::LockPoisoned("replay_guard"))?;
+        Ok(AfirReplaySnapshot {
+            tracked_entries: guard.len(),
+        })
     }
 
     /// Verifica se o estado DAG Mysticeti está acessível (mutex não envenenado).
@@ -270,6 +302,14 @@ impl MysticetiConsensusEngine {
                 let _ = guard.len();
             })
             .is_ok()
+    }
+
+    /// Verifica se os demais mutexes de estado de consenso estão acessíveis (não envenenados).
+    pub fn is_consensus_locks_healthy(&self) -> bool {
+        self.peers.lock().is_ok()
+            && self.trusted_afir_keys.lock().is_ok()
+            && self.anchored_afir_roots.lock().is_ok()
+            && self.anchored_mmr_roots.lock().is_ok()
     }
 
     fn now_unix_secs() -> u64 {
@@ -304,12 +344,10 @@ impl MysticetiConsensusEngine {
             return Err(ConsensusAdmissionError::RateLimited);
         }
         let msg_id = AfirReplayGuard::message_id(SUBMITTER_REPLAY_DOMAIN, &frame.payload);
-        self.replay_guard.lock().unwrap().validate_and_record(
-            frame.sender_pubkey,
-            msg_id,
-            timestamp_secs,
-            now_secs,
-        )?;
+        self.replay_guard
+            .lock()
+            .map_err(|_| ConsensusAdmissionError::LockPoisoned("replay_guard"))?
+            .validate_and_record(frame.sender_pubkey, msg_id, timestamp_secs, now_secs)?;
         Ok(msg_id)
     }
 
@@ -318,7 +356,7 @@ impl MysticetiConsensusEngine {
         let now = Self::now_unix_secs();
         let response = self.process_authenticated_frame(&frame, now);
         let payload = serde_json::to_vec(&response)?;
-        let resp_frame = sign_frame(&self.node_id, &self.signing_key, payload);
+        let resp_frame = sign_frame(&self.node_id, &self.signing_key, payload, now);
         write_frame(&mut stream, &resp_frame).await
     }
 
@@ -356,70 +394,160 @@ impl MysticetiConsensusEngine {
                         reason: "unauthorized submitter".into(),
                     }
                 } else {
-                    HyperspaceResponse::Status {
-                        node_id: self.node_id.clone(),
-                        current_round: self.current_round(),
-                        finalized_blocks: self.dag.lock().unwrap().blocks.len(),
-                        anchored_afir_roots: self.anchored_afir_roots.lock().unwrap().len(),
-                        anchored_mmr_roots: self.anchored_mmr_roots.lock().unwrap().len(),
-                    }
-                }
-            }
-            HyperspaceMessage::SubmitAfirAnchor { receipt } => {
-                if let Err(err) = self.validate_submitter_frame(frame, now_secs, now_secs) {
-                    HyperspaceResponse::Rejected {
-                        reason: err.to_string(),
-                    }
-                } else {
-                    let root = receipt.inference_root;
-                    let block_hash = arkhe_core::hash_blake3(root.as_bytes());
-                    self.anchored_afir_roots
-                        .lock()
-                        .unwrap()
-                        .insert(root, block_hash);
-                    HyperspaceResponse::Anchored {
-                        block_hash,
-                        round: self.current_round(),
-                        peer_acks: 0,
-                    }
-                }
-            }
-            HyperspaceMessage::SubmitMmrAnchor { commitment } => {
-                if let Err(err) = self.validate_submitter_frame(frame, now_secs, now_secs) {
-                    HyperspaceResponse::Rejected {
-                        reason: err.to_string(),
-                    }
-                } else {
-                    let root = commitment.bagged_peak_hash;
-                    let block_hash = arkhe_core::hash_blake3(root.as_bytes());
-                    self.anchored_mmr_roots
-                        .lock()
-                        .unwrap()
-                        .insert(root, block_hash);
-                    HyperspaceResponse::Anchored {
-                        block_hash,
-                        round: self.current_round(),
-                        peer_acks: 0,
-                    }
-                }
-            }
-            HyperspaceMessage::DagBlockBroadcast { block, .. } => {
-                if !self.is_authorized_peer(&frame.sender_pubkey) {
-                    HyperspaceResponse::Rejected {
-                        reason: "unauthorized peer".into(),
-                    }
-                } else if let Err(err) = self.validate_submitter_frame(frame, now_secs, now_secs) {
-                    HyperspaceResponse::Rejected {
-                        reason: err.to_string(),
-                    }
-                } else {
-                    let block_hash = block.block_hash;
-                    let round = block.round;
-                    match self.dag.lock().unwrap().insert_block(block) {
-                        Ok(()) => HyperspaceResponse::Ack { block_hash, round },
+                    let status_result: Result<HyperspaceResponse, ConsensusAdmissionError> =
+                        (|| {
+                            let current_round = self.current_round()?;
+                            let finalized_blocks = self
+                                .dag
+                                .lock()
+                                .map_err(|_| ConsensusAdmissionError::LockPoisoned("dag"))?
+                                .blocks
+                                .len();
+                            let anchored_afir_roots = self
+                                .anchored_afir_roots
+                                .lock()
+                                .map_err(|_| {
+                                    ConsensusAdmissionError::LockPoisoned("anchored_afir_roots")
+                                })?
+                                .len();
+                            let anchored_mmr_roots = self
+                                .anchored_mmr_roots
+                                .lock()
+                                .map_err(|_| {
+                                    ConsensusAdmissionError::LockPoisoned("anchored_mmr_roots")
+                                })?
+                                .len();
+                            Ok(HyperspaceResponse::Status {
+                                node_id: self.node_id.clone(),
+                                current_round,
+                                finalized_blocks,
+                                anchored_afir_roots,
+                                anchored_mmr_roots,
+                            })
+                        })();
+                    match status_result {
+                        Ok(resp) => resp,
                         Err(err) => HyperspaceResponse::Rejected {
                             reason: err.to_string(),
                         },
+                    }
+                }
+            }
+            HyperspaceMessage::SubmitAfirAnchor { .. } => {
+                if let Err(err) =
+                    self.validate_submitter_frame(frame, frame.timestamp_secs, now_secs)
+                {
+                    HyperspaceResponse::Rejected {
+                        reason: err.to_string(),
+                    }
+                } else {
+                    HyperspaceResponse::Rejected {
+                        reason: "submissão direta de âncora AFiR desabilitada (fail-closed): envie um DagBlockBroadcast assinado por validador do comitê".into(),
+                    }
+                }
+            }
+            HyperspaceMessage::SubmitMmrAnchor { .. } => {
+                if let Err(err) =
+                    self.validate_submitter_frame(frame, frame.timestamp_secs, now_secs)
+                {
+                    HyperspaceResponse::Rejected {
+                        reason: err.to_string(),
+                    }
+                } else {
+                    HyperspaceResponse::Rejected {
+                        reason: "submissão direta de âncora MMR desabilitada (fail-closed): envie um DagBlockBroadcast assinado por validador do comitê".into(),
+                    }
+                }
+            }
+            HyperspaceMessage::DagBlockBroadcast { block, anchor, .. } => {
+                if !self.is_authorized_peer(&frame.sender_pubkey) {
+                    HyperspaceResponse::Rejected {
+                        reason: "peer não autorizado na ACL fail-closed".into(),
+                    }
+                } else if let Err(err) =
+                    self.validate_submitter_frame(frame, frame.timestamp_secs, now_secs)
+                {
+                    HyperspaceResponse::Rejected {
+                        reason: err.to_string(),
+                    }
+                } else {
+                    match serde_json::to_vec(&anchor) {
+                        Err(err) => HyperspaceResponse::Rejected {
+                            reason: format!("falha ao serializar AnchorPayload: {err}"),
+                        },
+                        Ok(serialized_anchor) => {
+                            let expected_digest = arkhe_core::hash_blake3(&serialized_anchor);
+                            if block.payload_digest != expected_digest {
+                                HyperspaceResponse::Rejected {
+                                    reason: "payload_digest do DagBlock não corresponde ao AnchorPayload serializado".into(),
+                                }
+                            } else {
+                                let afir_root_result = match &anchor {
+                                    AnchorPayload::AfirReceipt(receipt) => match self
+                                        .trusted_afir_keys
+                                        .lock()
+                                        .map_err(|_| {
+                                            ConsensusAdmissionError::LockPoisoned(
+                                                "trusted_afir_keys",
+                                            )
+                                        }) {
+                                        Ok(trusted_keys) => AfirVerifier::verify_with_trusted_keys(
+                                            receipt,
+                                            &trusted_keys,
+                                        )
+                                        .map(|()| receipt.inference_root)
+                                        .map_err(|err| {
+                                            format!(
+                                                "recibo AFiR inválido no DagBlockBroadcast: {err}"
+                                            )
+                                        }),
+                                        Err(err) => Err(err.to_string()),
+                                    },
+                                    AnchorPayload::MmrRoot(_) => Err(
+                                        "AnchorPayload::MmrRoot rejeitado (fail-closed): MmrAnchorCommitment não possui assinatura criptográfica verificável".into(),
+                                    ),
+                                };
+
+                                match afir_root_result {
+                                    Err(reason) => HyperspaceResponse::Rejected { reason },
+                                    Ok(inference_root) => {
+                                        let block_hash = block.block_hash;
+                                        let round = block.round;
+                                        match self.dag.lock().map_err(|_| {
+                                            ConsensusAdmissionError::LockPoisoned("dag")
+                                        }) {
+                                            Ok(mut dag) => match dag.insert_block(block) {
+                                                Ok(()) => match self
+                                                    .anchored_afir_roots
+                                                    .lock()
+                                                    .map_err(|_| {
+                                                        ConsensusAdmissionError::LockPoisoned(
+                                                            "anchored_afir_roots",
+                                                        )
+                                                    }) {
+                                                    Ok(mut roots) => {
+                                                        roots.insert(inference_root, block_hash);
+                                                        HyperspaceResponse::Ack {
+                                                            block_hash,
+                                                            round,
+                                                        }
+                                                    }
+                                                    Err(err) => HyperspaceResponse::Rejected {
+                                                        reason: err.to_string(),
+                                                    },
+                                                },
+                                                Err(err) => HyperspaceResponse::Rejected {
+                                                    reason: err.to_string(),
+                                                },
+                                            },
+                                            Err(err) => HyperspaceResponse::Rejected {
+                                                reason: err.to_string(),
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -457,6 +585,20 @@ impl MysticetiConsensusEngine {
         bind_addr: SocketAddr,
         health: &HyperspaceHealthMonitor,
     ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), P2pError> {
+        self.bind_and_serve_with_health_and_shutdown(bind_addr, health, std::future::pending())
+            .await
+    }
+
+    /// Vincula o listener TCP e inicia o loop de aceite P2P autenticado até receber o sinal `shutdown`.
+    pub async fn bind_and_serve_with_health_and_shutdown<F>(
+        &self,
+        bind_addr: SocketAddr,
+        health: &HyperspaceHealthMonitor,
+        shutdown: F,
+    ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), P2pError>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
         let listener = TcpListener::bind(bind_addr).await?;
         let local_addr = listener.local_addr()?;
         let engine = self.clone();
@@ -469,9 +611,13 @@ impl MysticetiConsensusEngine {
             let _guard = exit_guard;
             let mut heartbeat_ticker = tokio::time::interval(health.heartbeat_interval());
             heartbeat_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tokio::pin!(shutdown);
 
             loop {
                 tokio::select! {
+                    _ = &mut shutdown => {
+                        break;
+                    }
                     _ = heartbeat_ticker.tick() => {
                         health.beat();
                     }
@@ -545,13 +691,30 @@ impl MysticetiConsensusEngine {
         let health = HyperspaceHealthMonitor::new(self);
         self.start_with_health(bind_addr, &health).await
     }
-    /// Inicia o listener TCP autenticado do Hyperspace Node atualizando o [`HyperspaceHealthMonitor`].
+    /// Inicia o listener TCP autenticado do Hyperspace Node atualizando o [`HyperspaceHealthMonitor`]
+    /// e encerrando de forma limpa ao receber `SIGTERM`/`SIGINT`.
     pub async fn start_with_health(
         &self,
         bind_addr: SocketAddr,
         health: &HyperspaceHealthMonitor,
     ) -> Result<(), P2pError> {
-        let (local_addr, handle) = self.bind_and_serve_with_health(bind_addr, health).await?;
+        self.start_with_health_and_shutdown(bind_addr, health, arkhe_telemetry::shutdown_signal())
+            .await
+    }
+
+    /// Inicia o listener TCP autenticado do Hyperspace Node até concluir o futuro `shutdown`.
+    pub async fn start_with_health_and_shutdown<F>(
+        &self,
+        bind_addr: SocketAddr,
+        health: &HyperspaceHealthMonitor,
+        shutdown: F,
+    ) -> Result<(), P2pError>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let (local_addr, handle) = self
+            .bind_and_serve_with_health_and_shutdown(bind_addr, health, shutdown)
+            .await?;
         tracing::info!(
             service = "hyperspace-node",
             node_id = %self.node_id,
@@ -567,8 +730,282 @@ impl MysticetiConsensusEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::p2p::{send_authenticated_request, MmrAnchorCommitment};
+    use crate::p2p::{send_authenticated_request, AnchorPayload, MmrAnchorCommitment};
+    use arkhe_afir::{AfirReceipt, AfirSigner};
     use arkhe_crypto::{GatewayTrustRoot, MlDsa65KeyPair};
+    use arkhe_hyperspace_sdk::DagBlock;
+
+    fn make_afir_receipt(
+        keypair: MlDsa65KeyPair,
+        session_id: &str,
+        sequence_number: u64,
+        nonce_byte: u8,
+        root_label: &[u8],
+    ) -> AfirReceipt {
+        let signer = AfirSigner::new(keypair);
+        signer
+            .issue_receipt(
+                session_id,
+                sequence_number,
+                1_700_000_000,
+                [nonce_byte; 16],
+                "bafk2-blake3-model-weights",
+                arkhe_core::hash_blake3(b"input"),
+                arkhe_core::hash_blake3(b"output"),
+                arkhe_core::hash_blake3(root_label),
+            )
+            .expect("recibo AFiR válido")
+    }
+
+    fn make_validator_engine_with_peer() -> (MysticetiConsensusEngine, MlDsa65KeyPair, SigningKey) {
+        let validator_kp = MlDsa65KeyPair::generate();
+        let mut validators = BTreeMap::new();
+        validators.insert("val-1".to_string(), validator_kp.public.clone());
+        let engine = MysticetiConsensusEngine::with_validators("node-1".into(), validators)
+            .expect("comitê válido");
+
+        let peer_sk = SigningKey::generate(&mut OsRng);
+        engine
+            .add_peer(PeerEndpoint {
+                node_id: "val-1".into(),
+                addr: "127.0.0.1:9001".parse().unwrap(),
+                pubkey: peer_sk.verifying_key().to_bytes(),
+            })
+            .unwrap();
+
+        (engine, validator_kp, peer_sk)
+    }
+
+    #[test]
+    fn test_submit_afir_and_mmr_anchors_fail_closed_without_fabricated_receipts() {
+        let engine = MysticetiConsensusEngine::new("node-1".into());
+        let client_sk = SigningKey::generate(&mut OsRng);
+        engine.allow_client(client_sk.verifying_key().to_bytes());
+
+        let afir_kp = MlDsa65KeyPair::generate();
+        engine.add_trusted_afir_key(afir_kp.public.clone()).unwrap();
+        let receipt = make_afir_receipt(afir_kp, "sess-legacy", 1, 0x11, b"legacy-afir-root");
+        let afir_root = receipt.inference_root;
+
+        let afir_msg = HyperspaceMessage::SubmitAfirAnchor {
+            receipt: Box::new(receipt),
+        };
+        let afir_frame = sign_frame(
+            "client-1",
+            &client_sk,
+            serde_json::to_vec(&afir_msg).unwrap(),
+            1_700_000_000,
+        );
+        let afir_resp = engine.process_authenticated_frame(&afir_frame, 1_700_000_000);
+        assert!(
+            matches!(afir_resp, HyperspaceResponse::Rejected { .. }),
+            "SubmitAfirAnchor deve falhar fechado em vez de fabricar Anchored: {afir_resp:?}"
+        );
+        assert!(
+            !engine.is_afir_root_anchored(&afir_root).unwrap(),
+            "SubmitAfirAnchor não pode marcar raiz AFiR como ancorada sem inserção no DAG"
+        );
+
+        let mmr_root = arkhe_core::hash_blake3(b"legacy-mmr-peak");
+        let mmr_msg = HyperspaceMessage::SubmitMmrAnchor {
+            commitment: MmrAnchorCommitment {
+                device_id: "dev-legacy".into(),
+                checkpoint_seq: 1,
+                bagged_peak_hash: mmr_root,
+                total_leaves: 8,
+            },
+        };
+        let mmr_frame = sign_frame(
+            "client-1",
+            &client_sk,
+            serde_json::to_vec(&mmr_msg).unwrap(),
+            1_700_000_000,
+        );
+        let mmr_resp = engine.process_authenticated_frame(&mmr_frame, 1_700_000_000);
+        assert!(
+            matches!(mmr_resp, HyperspaceResponse::Rejected { .. }),
+            "SubmitMmrAnchor deve falhar fechado em vez de fabricar Anchored: {mmr_resp:?}"
+        );
+        assert!(
+            !engine.is_mmr_root_anchored(&mmr_root).unwrap(),
+            "SubmitMmrAnchor não pode marcar raiz MMR como ancorada sem inserção no DAG"
+        );
+    }
+
+    #[test]
+    fn test_dag_block_broadcast_verifies_anchor_payload_and_trusted_afir_keys() {
+        let (engine, validator_kp, peer_sk) = make_validator_engine_with_peer();
+        let now = 1_700_000_000;
+
+        // 1. Recibo AFiR assinado por chave ausente em trusted_afir_keys deve ser rejeitado
+        let untrusted_kp = MlDsa65KeyPair::generate();
+        let untrusted_receipt =
+            make_afir_receipt(untrusted_kp, "sess-untrusted", 1, 0x21, b"untrusted-root");
+        let untrusted_root = untrusted_receipt.inference_root;
+        let untrusted_anchor = AnchorPayload::AfirReceipt(Box::new(untrusted_receipt));
+        let untrusted_bytes = serde_json::to_vec(&untrusted_anchor).unwrap();
+        let untrusted_block =
+            DagBlock::new_signed(1, "val-1".into(), vec![], &untrusted_bytes, &validator_kp);
+        let untrusted_msg = HyperspaceMessage::DagBlockBroadcast {
+            block: untrusted_block,
+            anchor: untrusted_anchor,
+            replay_snapshot: AfirReplaySnapshot::default(),
+        };
+        let untrusted_frame = sign_frame(
+            "val-1",
+            &peer_sk,
+            serde_json::to_vec(&untrusted_msg).unwrap(),
+            now,
+        );
+        let untrusted_resp = engine.process_authenticated_frame(&untrusted_frame, now);
+        assert!(
+            matches!(untrusted_resp, HyperspaceResponse::Rejected { .. }),
+            "DagBlockBroadcast deve rejeitar AfirReceipt com chave fora de trusted_afir_keys: {untrusted_resp:?}"
+        );
+        assert!(!engine.is_afir_root_anchored(&untrusted_root).unwrap());
+        assert!(engine.dag.lock().unwrap().blocks.is_empty());
+
+        // 2. Bloco com payload_digest divergente do AnchorPayload serializado deve ser rejeitado
+        let trusted_kp = MlDsa65KeyPair::generate();
+        let trusted_pk = trusted_kp.public.clone();
+        engine.add_trusted_afir_key(trusted_pk).unwrap();
+        let mismatch_receipt =
+            make_afir_receipt(trusted_kp, "sess-mismatch", 1, 0x22, b"mismatch-root");
+        let mismatch_root = mismatch_receipt.inference_root;
+        let mismatch_anchor = AnchorPayload::AfirReceipt(Box::new(mismatch_receipt));
+        let mismatched_block = DagBlock::new_signed(
+            1,
+            "val-1".into(),
+            vec![],
+            b"payload-divergente",
+            &validator_kp,
+        );
+        let mismatch_msg = HyperspaceMessage::DagBlockBroadcast {
+            block: mismatched_block,
+            anchor: mismatch_anchor,
+            replay_snapshot: AfirReplaySnapshot::default(),
+        };
+        let mismatch_frame = sign_frame(
+            "val-1",
+            &peer_sk,
+            serde_json::to_vec(&mismatch_msg).unwrap(),
+            now,
+        );
+        let mismatch_resp = engine.process_authenticated_frame(&mismatch_frame, now);
+        assert!(
+            matches!(mismatch_resp, HyperspaceResponse::Rejected { .. }),
+            "DagBlockBroadcast deve rejeitar payload_digest divergente: {mismatch_resp:?}"
+        );
+        assert!(!engine.is_afir_root_anchored(&mismatch_root).unwrap());
+        assert!(engine.dag.lock().unwrap().blocks.is_empty());
+
+        // 3. AnchorPayload::MmrRoot sem assinatura verificável deve ser rejeitado fail-closed
+        let mmr_root = arkhe_core::hash_blake3(b"unsigned-mmr-peak");
+        let mmr_anchor = AnchorPayload::MmrRoot(MmrAnchorCommitment {
+            device_id: "dev-1".into(),
+            checkpoint_seq: 1,
+            bagged_peak_hash: mmr_root,
+            total_leaves: 4,
+        });
+        let mmr_bytes = serde_json::to_vec(&mmr_anchor).unwrap();
+        let mmr_block = DagBlock::new_signed(1, "val-1".into(), vec![], &mmr_bytes, &validator_kp);
+        let mmr_msg = HyperspaceMessage::DagBlockBroadcast {
+            block: mmr_block,
+            anchor: mmr_anchor,
+            replay_snapshot: AfirReplaySnapshot::default(),
+        };
+        let mmr_frame = sign_frame(
+            "val-1",
+            &peer_sk,
+            serde_json::to_vec(&mmr_msg).unwrap(),
+            now,
+        );
+        let mmr_resp = engine.process_authenticated_frame(&mmr_frame, now);
+        assert!(
+            matches!(mmr_resp, HyperspaceResponse::Rejected { .. }),
+            "DagBlockBroadcast deve rejeitar MmrRoot sem assinatura criptográfica: {mmr_resp:?}"
+        );
+        assert!(!engine.is_mmr_root_anchored(&mmr_root).unwrap());
+        assert!(engine.dag.lock().unwrap().blocks.is_empty());
+
+        // 4. DagBlock válido com AfirReceipt de chave confiável é inserido no DAG e grava block_hash real
+        let valid_afir_kp = MlDsa65KeyPair::generate();
+        engine
+            .add_trusted_afir_key(valid_afir_kp.public.clone())
+            .unwrap();
+        let valid_receipt =
+            make_afir_receipt(valid_afir_kp, "sess-valid", 1, 0x23, b"valid-afir-root");
+        let valid_root = valid_receipt.inference_root;
+        let valid_anchor = AnchorPayload::AfirReceipt(Box::new(valid_receipt));
+        let valid_bytes = serde_json::to_vec(&valid_anchor).unwrap();
+        let valid_block =
+            DagBlock::new_signed(1, "val-1".into(), vec![], &valid_bytes, &validator_kp);
+        let expected_block_hash = valid_block.block_hash;
+        let valid_msg = HyperspaceMessage::DagBlockBroadcast {
+            block: valid_block,
+            anchor: valid_anchor,
+            replay_snapshot: AfirReplaySnapshot::default(),
+        };
+        let valid_frame = sign_frame(
+            "val-1",
+            &peer_sk,
+            serde_json::to_vec(&valid_msg).unwrap(),
+            now,
+        );
+        let valid_resp = engine.process_authenticated_frame(&valid_frame, now);
+        assert!(
+            matches!(
+                valid_resp,
+                HyperspaceResponse::Ack { block_hash, round: 1 } if block_hash == expected_block_hash
+            ),
+            "DagBlockBroadcast válido deve retornar Ack com block_hash real: {valid_resp:?}"
+        );
+        assert!(engine.is_afir_root_anchored(&valid_root).unwrap());
+        assert_eq!(
+            engine.anchored_afir_roots.lock().unwrap().get(&valid_root),
+            Some(&expected_block_hash),
+            "anchored_afir_roots deve registrar o block_hash real do DagBlock"
+        );
+        assert!(engine
+            .dag
+            .lock()
+            .unwrap()
+            .blocks
+            .contains_key(&expected_block_hash));
+    }
+
+    #[test]
+    fn test_submitter_frame_rejects_expired_signed_timestamp() {
+        let (engine, validator_kp, peer_sk) = make_validator_engine_with_peer();
+        let afir_kp = MlDsa65KeyPair::generate();
+        engine.add_trusted_afir_key(afir_kp.public.clone()).unwrap();
+
+        let receipt = make_afir_receipt(afir_kp, "sess-expired", 1, 0x31, b"expired-root");
+        let anchor = AnchorPayload::AfirReceipt(Box::new(receipt));
+        let anchor_bytes = serde_json::to_vec(&anchor).unwrap();
+        let block = DagBlock::new_signed(1, "val-1".into(), vec![], &anchor_bytes, &validator_kp);
+        let msg = HyperspaceMessage::DagBlockBroadcast {
+            block,
+            anchor,
+            replay_snapshot: AfirReplaySnapshot::default(),
+        };
+
+        let stale_timestamp = 1_700_000_000;
+        let now_secs = stale_timestamp + AfirReplayPolicy::default().max_age_secs + 60;
+        let frame = sign_frame(
+            "val-1",
+            &peer_sk,
+            serde_json::to_vec(&msg).unwrap(),
+            stale_timestamp,
+        );
+
+        let resp = engine.process_authenticated_frame(&frame, now_secs);
+        assert!(
+            matches!(resp, HyperspaceResponse::Rejected { .. }),
+            "frame com timestamp_secs expirado deve ser rejeitado pela guarda de replay: {resp:?}"
+        );
+        assert!(engine.dag.lock().unwrap().blocks.is_empty());
+    }
 
     fn make_gateway() -> (MlDsa65KeyPair, SigningKey, GatewayTrustRoot) {
         let pqc = MlDsa65KeyPair::generate();
@@ -584,37 +1021,57 @@ mod tests {
 
     #[test]
     fn test_submitter_acl_fails_closed_when_empty_and_enforces_replay_guard() {
-        let engine = MysticetiConsensusEngine::new("node-1".into());
-        let client_sk = SigningKey::generate(&mut OsRng);
-        let client_pk = client_sk.verifying_key().to_bytes();
+        let validator_kp = MlDsa65KeyPair::generate();
+        let mut validators = BTreeMap::new();
+        validators.insert("val-1".to_string(), validator_kp.public.clone());
+        let engine = MysticetiConsensusEngine::with_validators("node-1".into(), validators)
+            .expect("comitê válido");
 
-        // 1. Empty ACL fails closed (rejects all submitters)
-        assert!(!engine.is_authorized_submitter(&client_pk));
+        let afir_kp = MlDsa65KeyPair::generate();
+        engine.add_trusted_afir_key(afir_kp.public.clone()).unwrap();
+        let receipt = make_afir_receipt(afir_kp, "sess-acl", 1, 0x41, b"acl-afir-root");
+        let afir_root = receipt.inference_root;
+        let anchor = AnchorPayload::AfirReceipt(Box::new(receipt));
+        let anchor_bytes = serde_json::to_vec(&anchor).unwrap();
+        let block = DagBlock::new_signed(1, "val-1".into(), vec![], &anchor_bytes, &validator_kp);
+        let expected_block_hash = block.block_hash;
 
-        let msg = HyperspaceMessage::SubmitMmrAnchor {
-            commitment: MmrAnchorCommitment {
-                device_id: "dev-1".into(),
-                checkpoint_seq: 1,
-                bagged_peak_hash: arkhe_core::hash_blake3(b"peak-1"),
-                total_leaves: 4,
-            },
+        let peer_sk = SigningKey::generate(&mut OsRng);
+        let peer_pk = peer_sk.verifying_key().to_bytes();
+
+        // 1. ACL vazia falha fechada (rejeita todos os remetentes)
+        assert!(!engine.is_authorized_submitter(&peer_pk));
+
+        let msg = HyperspaceMessage::DagBlockBroadcast {
+            block,
+            anchor,
+            replay_snapshot: AfirReplaySnapshot::default(),
         };
         let payload = serde_json::to_vec(&msg).unwrap();
-        let frame = sign_frame("client-1", &client_sk, payload);
+        let frame = sign_frame("val-1", &peer_sk, payload, 1_700_000_000);
 
         let unauth_resp = engine.process_authenticated_frame(&frame, 1_700_000_000);
         assert!(matches!(unauth_resp, HyperspaceResponse::Rejected { .. }));
-        assert!(!engine.is_mmr_root_anchored(&arkhe_core::hash_blake3(b"peak-1")));
+        assert!(!engine.is_afir_root_anchored(&afir_root).unwrap());
 
-        // 2. Allow client explicitly -> first submission succeeds
-        engine.allow_client(client_pk);
-        assert!(engine.is_authorized_submitter(&client_pk));
+        // 2. Autorizar peer explicitamente -> primeira submissão de DagBlockBroadcast sucede
+        engine
+            .add_peer(PeerEndpoint {
+                node_id: "val-1".into(),
+                addr: "127.0.0.1:9001".parse().unwrap(),
+                pubkey: peer_pk,
+            })
+            .unwrap();
+        assert!(engine.is_authorized_submitter(&peer_pk));
 
         let ok_resp = engine.process_authenticated_frame(&frame, 1_700_000_000);
-        assert!(matches!(ok_resp, HyperspaceResponse::Anchored { .. }));
-        assert!(engine.is_mmr_root_anchored(&arkhe_core::hash_blake3(b"peak-1")));
+        assert!(matches!(
+            ok_resp,
+            HyperspaceResponse::Ack { block_hash, round: 1 } if block_hash == expected_block_hash
+        ));
+        assert!(engine.is_afir_root_anchored(&afir_root).unwrap());
 
-        // 3. Replaying the exact same frame is rejected by AfirReplayGuard
+        // 3. Replay do mesmo frame é rejeitado pela AfirReplayGuard
         let replay_resp = engine.process_authenticated_frame(&frame, 1_700_000_001);
         assert!(matches!(replay_resp, HyperspaceResponse::Rejected { .. }));
     }
