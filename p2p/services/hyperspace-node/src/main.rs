@@ -3,15 +3,33 @@ use hyperspace_node_service::health::{spawn_loopback_health_server, HyperspaceHe
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+fn parse_allow_volatile_flag() -> Result<bool, String> {
+    let mut allow_volatile = false;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--allow-volatile-state" => allow_volatile = true,
+            other => return Err(format!("argumento desconhecido: {other}")),
+        }
+    }
+    Ok(allow_volatile)
+}
+
 #[tokio::main]
 async fn main() {
     let telemetry = arkhe_telemetry::init("hyperspace-node", "info,hyperspace_node_service=info")
         .await
         .expect("falha ao inicializar telemetria do Hyperspace Node");
-    tracing::info!(
-        service = "hyperspace-node",
-        "Iniciando serviço Arkhe Hyperspace Node"
-    );
+
+    let allow_volatile = match parse_allow_volatile_flag() {
+        Ok(flag) => flag,
+        Err(err) => {
+            tracing::error!(service = "hyperspace-node", error = %err, "Argumento CLI inválido");
+            eprintln!("Erro de CLI no Hyperspace Node: {err}");
+            telemetry.shutdown().await;
+            std::process::exit(2);
+        }
+    };
+
     let node_id =
         std::env::var("HYPERSPACE_NODE_ID").unwrap_or_else(|_| "node_hyperspace_1".into());
     let bind_addr: SocketAddr = std::env::var("HYPERSPACE_BIND_ADDR")
@@ -22,30 +40,51 @@ async fn main() {
         .unwrap_or_else(|_| "127.0.0.1:9101".into())
         .parse()
         .expect("HYPERSPACE_HEALTH_ADDR deve ser um SocketAddr válido");
-    let state_path: PathBuf = std::env::var("HYPERSPACE_STATE_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/var/lib/arkhe/hyperspace_state.db"));
+    let state_path: Option<PathBuf> = std::env::var("HYPERSPACE_STATE_PATH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
 
-    let engine = match MysticetiConsensusEngine::open(node_id.clone(), &state_path) {
-        Ok(engine) => engine,
-        Err(err) => {
-            tracing::error!(
-                service = "hyperspace-node",
-                state_path = %state_path.display(),
-                error = %err,
-                "Falha ao abrir armazenamento SQLite WAL do motor de consenso"
-            );
-            telemetry.shutdown().await;
-            std::process::exit(1);
+    let engine = if let Some(ref path) = state_path {
+        match MysticetiConsensusEngine::open(node_id.clone(), path) {
+            Ok(engine) => engine,
+            Err(err) => {
+                tracing::error!(
+                    service = "hyperspace-node",
+                    state_path = %path.display(),
+                    error = %err,
+                    "Falha ao abrir armazenamento SQLite WAL do motor de consenso"
+                );
+                eprintln!(
+                    "Falha ao abrir armazenamento SQLite WAL do Hyperspace Node '{}': {err}",
+                    path.display()
+                );
+                telemetry.shutdown().await;
+                std::process::exit(1);
+            }
         }
+    } else if allow_volatile {
+        tracing::warn!(
+            service = "hyperspace-node",
+            "Iniciando serviço Arkhe Hyperspace Node em modo volátil explícito (--allow-volatile-state); defina HYPERSPACE_STATE_PATH para persistência durável SQLite WAL"
+        );
+        MysticetiConsensusEngine::new(node_id.clone())
+    } else {
+        let msg = "Inicialização bloqueada (fail-closed): defina HYPERSPACE_STATE_PATH para persistência durável SQLite WAL ou passe --allow-volatile-state explicitamente para autorizar execução volátil.";
+        tracing::error!(service = "hyperspace-node", "{msg}");
+        eprintln!("{msg}");
+        telemetry.shutdown().await;
+        std::process::exit(1);
     };
+
     let health = HyperspaceHealthMonitor::new(&engine);
     let health_task = match spawn_loopback_health_server(health_addr, health.registry()).await {
         Ok((addr, handle)) => {
             tracing::info!(
                 service = "hyperspace-node",
                 health_addr = %addr,
-                "Sondas HTTP e métricas do Hyperspace escutando em /healthz, /readyz e /metrics"
+                "Sondas HTTP e métricas do Hyperspace Node escutando em /healthz, /readyz e /metrics"
             );
             handle
         }
@@ -54,7 +93,7 @@ async fn main() {
                 service = "hyperspace-node",
                 health_addr = %health_addr,
                 error = %err,
-                "Erro ao iniciar servidor de saúde e métricas do Hyperspace"
+                "Erro ao iniciar servidor de saúde e métricas do Hyperspace Node"
             );
             telemetry.shutdown().await;
             std::process::exit(1);
@@ -65,28 +104,20 @@ async fn main() {
         service = "hyperspace-node",
         node_id = %node_id,
         %bind_addr,
-        state_path = %state_path.display(),
-        "Motor de consenso Mysticeti DAG inicializado com SQLite WAL"
+        state_path = ?state_path,
+        "Motor de consenso Mysticeti DAG inicializado"
     );
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    let health_for_shutdown = health.clone();
-    tokio::spawn(async move {
-        arkhe_telemetry::shutdown_signal().await;
-        health_for_shutdown.mark_unhealthy();
-        let _ = shutdown_tx.send(());
-    });
-
     let exit_code = if let Err(err) = engine
-        .start_with_health(bind_addr, &health, shutdown_rx)
+        .start_with_health_and_shutdown(bind_addr, &health, arkhe_telemetry::shutdown_signal())
         .await
     {
         health.mark_unhealthy();
-        tracing::error!(service = "hyperspace-node", error = %err, "Erro no nó Hyperspace");
+        tracing::error!(service = "hyperspace-node", error = %err, "Erro no Hyperspace Node");
         1
     } else {
         tracing::info!(
             service = "hyperspace-node",
-            "Hyperspace Node encerrado de forma limpa"
+            "Sinal de encerramento recebido; finalizando Hyperspace Node com segurança"
         );
         0
     };

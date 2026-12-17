@@ -35,8 +35,7 @@ pub async fn readyz_handler(State(registry): State<Arc<HealthRegistry>>) -> Resp
 }
 
 /// Inicia um servidor HTTP administrativo em loopback (`127.0.0.1` ou `::1`)
-/// servindo um [`Router`] arbitrário (por exemplo, `router(registry)` instrumentado
-/// com `arkhe_observability::instrument_router`).
+/// servindo um [`Router`] já montado (por exemplo, instrumentado com `/metrics`).
 ///
 /// Rejeita endereços que não sejam loopback para preservar o isolamento de nós P2P.
 pub async fn spawn_loopback_router(

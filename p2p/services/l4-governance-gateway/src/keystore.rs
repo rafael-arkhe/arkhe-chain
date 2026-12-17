@@ -83,6 +83,8 @@ impl IsolatedGatewayKeystore {
 
     /// Carrega as chaves híbridas Ed25519 e ML-DSA-65 a partir de arquivos locais
     /// provisionados pelo operador com permissão estrita `0600` (`mode & 0o077 == 0`).
+    /// Aceita arquivo ML-DSA-65 em formato `sk` (`MLDSA65_SECRET_KEY_LEN` bytes) ou
+    /// `pk || sk` (`MLDSA65_PUBLIC_KEY_LEN + MLDSA65_SECRET_KEY_LEN` bytes) em hexadecimal.
     pub fn from_key_files(
         gateway_id: impl Into<String>,
         ed25519_key_path: &Path,
@@ -109,24 +111,45 @@ impl IsolatedGatewayKeystore {
                 label: "ml-dsa-65",
                 reason: format!("hex inválido: {e}"),
             })?;
-        let pqc_sk: [u8; MLDSA65_SECRET_KEY_LEN] =
-            pqc_bytes
+        let combined_len = arkhe_crypto::MLDSA65_PUBLIC_KEY_LEN + MLDSA65_SECRET_KEY_LEN;
+        let pqc_key = if pqc_bytes.len() == MLDSA65_SECRET_KEY_LEN {
+            let pqc_sk: [u8; MLDSA65_SECRET_KEY_LEN] = pqc_bytes
                 .try_into()
-                .map_err(|v: Vec<u8>| KeyCustodyError::InvalidKeyMaterial {
+                .expect("comprimento já validado como MLDSA65_SECRET_KEY_LEN");
+            MlDsa65KeyPair::from_private_bytes(pqc_sk).map_err(|e| {
+                KeyCustodyError::InvalidKeyMaterial {
                     label: "ml-dsa-65",
-                    reason: format!(
-                        "esperado {MLDSA65_SECRET_KEY_LEN} bytes, obtido {} bytes",
-                        v.len()
-                    ),
-                })?;
-        let pqc_key = MlDsa65KeyPair::from_private_bytes(pqc_sk).map_err(|e| {
-            KeyCustodyError::InvalidKeyMaterial {
+                    reason: e.to_string(),
+                }
+            })?
+        } else if pqc_bytes.len() == combined_len {
+            let (pk_bytes, sk_bytes) = pqc_bytes.split_at(arkhe_crypto::MLDSA65_PUBLIC_KEY_LEN);
+            MlDsa65KeyPair::from_bytes(pk_bytes, sk_bytes).map_err(|e| {
+                KeyCustodyError::InvalidKeyMaterial {
+                    label: "ml-dsa-65",
+                    reason: e.to_string(),
+                }
+            })?
+        } else {
+            return Err(KeyCustodyError::InvalidKeyMaterial {
                 label: "ml-dsa-65",
-                reason: e.to_string(),
-            }
-        })?;
+                reason: format!(
+                    "esperado {MLDSA65_SECRET_KEY_LEN} ou {combined_len} bytes, obtido {} bytes",
+                    pqc_bytes.len()
+                ),
+            });
+        };
 
         Ok(Self::from_isolated_keys(gateway_id, pqc_key, ed_key))
+    }
+
+    /// Carrega as chaves híbridas Ed25519 e ML-DSA-65 a partir de arquivos locais `0600` (fail-closed).
+    pub fn load_from_files(
+        gateway_id: impl Into<String>,
+        ed25519_key_path: &std::path::Path,
+        pqc_key_path: &std::path::Path,
+    ) -> Result<Self, String> {
+        Self::from_key_files(gateway_id, ed25519_key_path, pqc_key_path).map_err(|e| e.to_string())
     }
 }
 

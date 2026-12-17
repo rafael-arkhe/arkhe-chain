@@ -470,29 +470,49 @@ impl SidecarServer {
 
     /// Executa o loop de aceite IPC até receber o sinal de encerramento `shutdown`,
     /// removendo o arquivo de socket Unix na saída limpa.
-    pub async fn serve(
-        self,
-        mut shutdown: tokio::sync::oneshot::Receiver<()>,
-    ) -> std::io::Result<()> {
-        loop {
+    pub async fn serve(self, shutdown: tokio::sync::oneshot::Receiver<()>) -> std::io::Result<()> {
+        self.serve_with_shutdown(async move {
+            let _ = shutdown.await;
+        })
+        .await
+    }
+
+    /// Executa o loop de aceite IPC até concluir o futuro `shutdown`, removendo o socket Unix ao sair.
+    pub async fn serve_with_shutdown<F>(self, shutdown: F) -> std::io::Result<()>
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        let Self {
+            socket_path,
+            listener,
+            engine,
+        } = self;
+        tokio::pin!(shutdown);
+
+        let result = loop {
             tokio::select! {
                 _ = &mut shutdown => {
-                    break;
+                    break Ok(());
                 }
-                accepted = self.listener.accept() => {
-                    let (stream, _) = accepted?;
-                    let engine = Arc::clone(&self.engine);
-                    tokio::spawn(async move {
-                        let _ = handle_connection(stream, engine).await;
-                    });
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, _)) => {
+                            let engine = Arc::clone(&engine);
+                            tokio::spawn(async move {
+                                let _ = handle_connection(stream, engine).await;
+                            });
+                        }
+                        Err(err) => break Err(err),
+                    }
                 }
             }
+        };
+
+        drop(listener);
+        if socket_path.exists() {
+            let _ = std::fs::remove_file(&socket_path);
         }
-        drop(self.listener);
-        if self.socket_path.exists() {
-            let _ = std::fs::remove_file(&self.socket_path);
-        }
-        Ok(())
+        result
     }
 }
 

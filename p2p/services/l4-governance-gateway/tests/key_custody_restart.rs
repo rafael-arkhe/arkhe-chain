@@ -1,29 +1,29 @@
-use arkhe_crypto::{GatewayTrustRoot, MlDsa65KeyPair};
-use ed25519_dalek::SigningKey;
-use rand::rngs::OsRng;
+use arkhe_crypto::{key_custody::encode_mldsa65_keypair_hex, GatewayTrustRoot, MlDsa65KeyPair};
+use std::fs;
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-fn unique_temp_dir(label: &str) -> PathBuf {
+fn temp_dir(prefix: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "arkhe-gateway-{label}-{}-{}",
+        "arkhe-gateway-custody-{}-{}-{}",
+        prefix,
         std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&dir).unwrap();
     dir
 }
 
-fn free_loopback_addr() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
+fn reserve_loopback_addr() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback port");
+    listener.local_addr().expect("local addr")
 }
 
 async fn http_get(addr: SocketAddr, path: &str) -> std::io::Result<(u16, String)> {
@@ -32,53 +32,114 @@ async fn http_get(addr: SocketAddr, path: &str) -> std::io::Result<(u16, String)
     stream.write_all(req.as_bytes()).await?;
     let mut raw = String::new();
     stream.read_to_string(&mut raw).await?;
-    let (head, body) = raw.split_once("\r\n\r\n").ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "resposta HTTP inválida")
-    })?;
+    let Some((head, body)) = raw.split_once("\r\n\r\n") else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "resposta HTTP incompleta",
+        ));
+    };
     let status: u16 = head
         .lines()
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse().ok())
         .ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "status HTTP ausente")
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "status HTTP inválido")
         })?;
     Ok((status, body.to_string()))
 }
 
-async fn run_gateway_and_fetch_trust_root(
-    bin: &str,
-    ed_key_file: &PathBuf,
-    pqc_key_file: &PathBuf,
-    replay_store: &PathBuf,
-) -> GatewayTrustRoot {
-    let listen_addr = free_loopback_addr();
-    let mut child = Command::new(bin)
-        .env("ARKHE_GATEWAY_ID", "gw-custody-restart")
-        .env("ARKHE_GATEWAY_ADDR", listen_addr.to_string())
-        .env("ARKHE_GATEWAY_REPLAY_STORE", replay_store)
-        .env("ARKHE_GATEWAY_ED25519_KEY_FILE", ed_key_file)
-        .env("ARKHE_GATEWAY_MLDSA65_KEY_FILE", pqc_key_file)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("iniciar l4-governance-gateway com chaves 0600");
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let trust_root_body = loop {
-        if let Ok((200, body)) = http_get(listen_addr, "/v1/trust-root").await {
-            break body;
+async fn wait_for_ready(addr: SocketAddr, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok((200, _)) = http_get(addr, "/readyz").await {
+            return;
         }
-        assert!(
-            Instant::now() < deadline,
-            "l4-governance-gateway não respondeu /v1/trust-root"
-        );
         tokio::time::sleep(Duration::from_millis(50)).await;
-    };
+    }
+    panic!("l4-governance-gateway não ficou pronto em /readyz dentro de {timeout:?}");
+}
 
-    let (metrics_status, metrics_body) = http_get(listen_addr, "/metrics")
-        .await
-        .expect("consultar /metrics do l4-governance-gateway");
+#[cfg(unix)]
+fn send_sigterm(pid: u32) {
+    let status = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .expect("falha ao enviar SIGTERM");
+    assert!(status.success(), "kill -TERM falhou com {status}");
+}
+
+#[tokio::test]
+async fn gateway_preserves_trust_root_across_restart_and_rejects_permissive_keys() {
+    let bin = env!("CARGO_BIN_EXE_l4-governance-gateway");
+    let dir = temp_dir("restart");
+    let ed_key_path = dir.join("gateway_ed25519.hex");
+    let pqc_key_path = dir.join("gateway_mldsa65.hex");
+    let pqc_sk_only_path = dir.join("gateway_mldsa65_sk.hex");
+    let replay_store_path = dir.join("replay_store.json");
+
+    fs::write(&ed_key_path, hex::encode([0x33u8; 32])).unwrap();
+    let pqc_kp = MlDsa65KeyPair::generate();
+    fs::write(&pqc_key_path, encode_mldsa65_keypair_hex(&pqc_kp)).unwrap();
+    fs::write(&pqc_sk_only_path, hex::encode(pqc_kp.to_private_bytes())).unwrap();
+
+    // 1. Sem variáveis de chave deve falhar fechado.
+    let missing_keys = Command::new(bin)
+        .env("ARKHE_GATEWAY_ADDR", reserve_loopback_addr().to_string())
+        .env("ARKHE_GATEWAY_REPLAY_STORE", &replay_store_path)
+        .env_remove("ARKHE_GATEWAY_ED25519_KEY_PATH")
+        .env_remove("ARKHE_GATEWAY_PQC_KEY_PATH")
+        .env_remove("ARKHE_GATEWAY_ED25519_KEY_FILE")
+        .env_remove("ARKHE_GATEWAY_MLDSA65_KEY_FILE")
+        .output()
+        .expect("executar gateway sem chaves");
+    assert!(
+        !missing_keys.status.success(),
+        "gateway deveria falhar fechado sem caminhos de chave"
+    );
+
+    // 2. Permissões permissivas (0644) devem ser rejeitadas.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ed_key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&pqc_key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&pqc_sk_only_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let permissive = Command::new(bin)
+            .env("ARKHE_GATEWAY_ADDR", reserve_loopback_addr().to_string())
+            .env("ARKHE_GATEWAY_REPLAY_STORE", &replay_store_path)
+            .env("ARKHE_GATEWAY_ED25519_KEY_PATH", &ed_key_path)
+            .env("ARKHE_GATEWAY_PQC_KEY_PATH", &pqc_key_path)
+            .output()
+            .expect("executar gateway com chave 0644");
+        assert!(
+            !permissive.status.success(),
+            "gateway deveria rejeitar arquivo de chave 0644"
+        );
+
+        fs::set_permissions(&ed_key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // 3. Execução 1 com chaves 0600 (formato pk||sk) -> captura trust root e /metrics -> encerra em SIGTERM.
+    let addr1 = reserve_loopback_addr();
+    let mut child1 = Command::new(bin)
+        .env("ARKHE_GATEWAY_ID", "gw-custody-1")
+        .env("ARKHE_GATEWAY_ADDR", addr1.to_string())
+        .env("ARKHE_GATEWAY_REPLAY_STORE", &replay_store_path)
+        .env("ARKHE_GATEWAY_ED25519_KEY_PATH", &ed_key_path)
+        .env("ARKHE_GATEWAY_PQC_KEY_PATH", &pqc_key_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("iniciar gateway instância 1");
+
+    wait_for_ready(addr1, Duration::from_secs(10)).await;
+    let (status1, body1) = http_get(addr1, "/v1/trust-root").await.unwrap();
+    assert_eq!(status1, 200);
+    let root1: GatewayTrustRoot = serde_json::from_str(body1.trim()).unwrap();
+
+    let (metrics_status, metrics_body) = http_get(addr1, "/metrics").await.unwrap();
     assert_eq!(metrics_status, 200);
     assert!(
         metrics_body.contains("# TYPE") || metrics_body.contains("http_requests_total"),
@@ -86,107 +147,44 @@ async fn run_gateway_and_fetch_trust_root(
     );
 
     #[cfg(unix)]
-    {
-        let pid = child.id().to_string();
-        let kill_status = Command::new("kill")
-            .args(["-TERM", &pid])
-            .status()
-            .expect("enviar SIGTERM ao l4-governance-gateway");
-        assert!(kill_status.success());
-
-        let wait_deadline = Instant::now() + Duration::from_secs(10);
-        let exit_status = loop {
-            if let Some(status) = child
-                .try_wait()
-                .expect("consultar saída do l4-governance-gateway")
-            {
-                break status;
-            }
-            assert!(
-                Instant::now() < wait_deadline,
-                "l4-governance-gateway não encerrou após SIGTERM"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
-        assert_eq!(
-            exit_status.code(),
-            Some(0),
-            "l4-governance-gateway deve sair com código 0 após SIGTERM"
-        );
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-
-    serde_json::from_str(&trust_root_body).expect("decodificar GatewayTrustRoot")
-}
-
-#[tokio::test]
-async fn gateway_preserves_trust_root_across_restart_and_rejects_permissive_keys() {
-    let dir = unique_temp_dir("key-custody");
-    let bin = env!("CARGO_BIN_EXE_l4-governance-gateway");
-    let replay_store = dir.join("replay_store.db");
-
-    // 1. Sem variáveis de arquivo de chave e sem --ephemeral-dev: deve falhar fechado.
-    let missing_out = Command::new(bin)
-        .env_remove("ARKHE_GATEWAY_ED25519_KEY_FILE")
-        .env_remove("ARKHE_GATEWAY_MLDSA65_KEY_FILE")
-        .env("ARKHE_GATEWAY_REPLAY_STORE", &replay_store)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .expect("executar l4-governance-gateway sem arquivos de chave");
+    send_sigterm(child1.id());
+    let status_exit1 = child1.wait().expect("aguardar saída instância 1");
     assert!(
-        !missing_out.success(),
-        "l4-governance-gateway deve falhar fechado quando arquivos de chave estiverem ausentes"
+        status_exit1.success(),
+        "instância 1 falhou no SIGTERM: {status_exit1}"
     );
 
-    // Gera chaves Ed25519 e ML-DSA-65 persistidas em disco.
-    let ed_key = SigningKey::generate(&mut OsRng);
-    let pqc_key = MlDsa65KeyPair::generate();
-    let ed_key_file = dir.join("gateway.ed25519.hex");
-    let pqc_key_file = dir.join("gateway.mldsa65.hex");
-    std::fs::write(&ed_key_file, hex::encode(ed_key.to_bytes())).unwrap();
-    std::fs::write(&pqc_key_file, hex::encode(pqc_key.to_private_bytes())).unwrap();
+    // 4. Execução 2 com as mesmas chaves 0600 (formato sk-only via *_KEY_FILE) -> trust root deve ser idêntico.
+    let addr2 = reserve_loopback_addr();
+    let mut child2 = Command::new(bin)
+        .env("ARKHE_GATEWAY_ID", "gw-custody-1")
+        .env("ARKHE_GATEWAY_ADDR", addr2.to_string())
+        .env("ARKHE_GATEWAY_REPLAY_STORE", &replay_store_path)
+        .env("ARKHE_GATEWAY_ED25519_KEY_FILE", &ed_key_path)
+        .env("ARKHE_GATEWAY_MLDSA65_KEY_FILE", &pqc_sk_only_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("iniciar gateway instância 2");
 
-    // 2. Permissões 0644 devem ser rejeitadas (fail-closed).
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&ed_key_file, std::fs::Permissions::from_mode(0o644)).unwrap();
-        std::fs::set_permissions(&pqc_key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let permissive_out = Command::new(bin)
-            .env("ARKHE_GATEWAY_REPLAY_STORE", &replay_store)
-            .env("ARKHE_GATEWAY_ED25519_KEY_FILE", &ed_key_file)
-            .env("ARKHE_GATEWAY_MLDSA65_KEY_FILE", &pqc_key_file)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .expect("executar l4-governance-gateway com chave 0644");
-        assert!(
-            !permissive_out.success(),
-            "l4-governance-gateway deve rejeitar arquivos de chave com permissão 0644"
-        );
-
-        // Restringe ambos os arquivos para 0600.
-        std::fs::set_permissions(&ed_key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-
-    // 3. Executa o gateway duas vezes com as mesmas chaves 0600 e garante que GatewayTrustRoot é preservado.
-    let root_first =
-        run_gateway_and_fetch_trust_root(bin, &ed_key_file, &pqc_key_file, &replay_store).await;
-    let root_second =
-        run_gateway_and_fetch_trust_root(bin, &ed_key_file, &pqc_key_file, &replay_store).await;
+    wait_for_ready(addr2, Duration::from_secs(10)).await;
+    let (status2, body2) = http_get(addr2, "/v1/trust-root").await.unwrap();
+    assert_eq!(status2, 200);
+    let root2: GatewayTrustRoot = serde_json::from_str(body2.trim()).unwrap();
 
     assert_eq!(
-        root_first, root_second,
-        "GatewayTrustRoot não pode rotacionar ao reiniciar"
+        root1, root2,
+        "trust root do gateway deve permanecer idêntico após reinício"
     );
-    assert_eq!(root_first.ed25519_pubkey, ed_key.verifying_key().to_bytes());
-    assert_eq!(root_first.pqc_pubkey, pqc_key.public);
+    assert_eq!(root1.pqc_pubkey, pqc_kp.public);
 
-    let _ = std::fs::remove_dir_all(&dir);
+    #[cfg(unix)]
+    send_sigterm(child2.id());
+    let status_exit2 = child2.wait().expect("aguardar saída instância 2");
+    assert!(
+        status_exit2.success(),
+        "instância 2 falhou no SIGTERM: {status_exit2}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

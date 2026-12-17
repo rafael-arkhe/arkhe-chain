@@ -21,6 +21,7 @@ arkhe-afir.workspace = true
 arkhe-spice.workspace = true
 arkhe-inference-router.workspace = true
 arkhe-omninode-client.workspace = true
+arkhe-p2p-guard.workspace = true
 arkhe-sp1-prover.workspace = true
 arkhe-zkvm-prover = { workspace = true, optional = true }
 opentelemetry.workspace = true

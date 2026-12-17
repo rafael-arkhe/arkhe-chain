@@ -6,6 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
 
+/// Alias de compatibilidade para erros de armazenamento local de chunks do OmniNode.
+pub type StorageError = ChunkStorageError;
+
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 
 /// Erros tipados do armazenamento durável de chunks do OmniNode.
@@ -188,5 +191,37 @@ impl ChunkStorage {
     /// Verifica se o armazenamento local de chunks SQLite WAL está saudável e acessível.
     pub fn is_healthy(&self) -> bool {
         self.store.health_check().is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poisoned_chunk_storage_returns_error_and_marks_unhealthy() {
+        let sqlite_store = Arc::new(SqliteChunkStore::in_memory().expect("in-memory sqlite"));
+        let storage = ChunkStorage::with_store(sqlite_store.clone());
+        assert!(storage.is_healthy());
+
+        let poison_store = Arc::clone(&sqlite_store);
+        let _ = std::thread::spawn(move || {
+            if let Ok(_guard) = poison_store.conn.lock() {
+                panic!("envenenamento intencional para teste");
+            }
+        })
+        .join();
+
+        assert!(!storage.is_healthy());
+        let cid = CidV1::from_bytes(b"hello");
+        assert_eq!(
+            storage.put(cid.clone(), b"hello".to_vec()),
+            Err(ChunkStorageError::LockPoisoned)
+        );
+        assert_eq!(storage.get(&cid), Err(ChunkStorageError::LockPoisoned));
+        assert_eq!(
+            storage.get_by_cid_str(&cid.to_string_repr()),
+            Err(ChunkStorageError::LockPoisoned)
+        );
     }
 }

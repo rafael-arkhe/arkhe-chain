@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'contracts/cosmwasm/**'
+      - 'p2p/crates/common/arkhe-tee/**'
       - 'architecture-registry.toml'
       - 'scripts/check_architecture_registry.py'
       - '.github/workflows/cosmwasm-contracts.yml'
@@ -13,6 +14,7 @@ on:
       - main
     paths:
       - 'contracts/cosmwasm/**'
+      - 'p2p/crates/common/arkhe-tee/**'
       - 'architecture-registry.toml'
       - 'scripts/check_architecture_registry.py'
       - '.github/workflows/cosmwasm-contracts.yml'

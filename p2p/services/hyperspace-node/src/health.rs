@@ -52,6 +52,7 @@ impl HyperspaceHealthMonitor {
         let dag_engine = engine.clone();
         let replay_engine = engine.clone();
         let store_engine = engine.clone();
+        let locks_engine = engine.clone();
 
         let registry = Arc::new(
             HealthRegistry::new("hyperspace-node")
@@ -70,6 +71,9 @@ impl HyperspaceHealthMonitor {
                 }))
                 .with_check(SyncHealthCheck::new("state_store", move || {
                     store_engine.is_state_store_healthy()
+                }))
+                .with_check(SyncHealthCheck::new("consensus_locks", move || {
+                    locks_engine.is_consensus_locks_healthy()
                 })),
         );
 

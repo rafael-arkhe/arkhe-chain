@@ -1,29 +1,30 @@
 use ed25519_dalek::SigningKey;
 use governance_sidecar::{IpcRequest, IpcResponse, SidecarIpcClient};
-use rand::rngs::OsRng;
+use std::fs;
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-fn unique_temp_dir(label: &str) -> PathBuf {
+fn temp_dir(prefix: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "arkhe-sidecar-{label}-{}-{}",
+        "arkhe-sidecar-lifecycle-{}-{}-{}",
+        prefix,
         std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&dir).unwrap();
     dir
 }
 
-fn free_loopback_addr() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
+fn reserve_loopback_addr() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback port");
+    listener.local_addr().expect("local addr")
 }
 
 async fn http_get(addr: SocketAddr, path: &str) -> std::io::Result<(u16, String)> {
@@ -32,197 +33,222 @@ async fn http_get(addr: SocketAddr, path: &str) -> std::io::Result<(u16, String)
     stream.write_all(req.as_bytes()).await?;
     let mut raw = String::new();
     stream.read_to_string(&mut raw).await?;
-    let (head, body) = raw.split_once("\r\n\r\n").ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "resposta HTTP inválida")
-    })?;
+    let Some((head, body)) = raw.split_once("\r\n\r\n") else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "resposta HTTP incompleta",
+        ));
+    };
     let status: u16 = head
         .lines()
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse().ok())
         .ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "status HTTP ausente")
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "status HTTP inválido")
         })?;
     Ok((status, body.to_string()))
 }
 
-#[tokio::test]
-async fn sidecar_exits_on_sigterm_exposes_metrics_and_rejects_ephemeral_default() {
-    let dir = unique_temp_dir("lifecycle-custody");
-    let bin = env!("CARGO_BIN_EXE_governance-sidecar");
-
-    // 1. Sem argumentos (padrão sem --ephemeral-dev): deve falhar fechado (código != 0).
-    let default_out = Command::new(bin)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .expect("executar governance-sidecar sem argumentos");
-    assert!(
-        !default_out.success(),
-        "governance-sidecar não pode iniciar em modo efêmero silencioso sem --config/--ephemeral-dev"
-    );
-
-    // Prepara chaves e configuração válida.
-    let mut rng = OsRng;
-    let sidecar_sk = SigningKey::generate(&mut rng);
-    let validator_sk = SigningKey::generate(&mut rng);
-    let operator_sk = SigningKey::generate(&mut rng);
-
-    let key_file = dir.join("sidecar.key.hex");
-    std::fs::write(&key_file, hex::encode(sidecar_sk.to_bytes())).unwrap();
-
-    let cfg_path = dir.join("sidecar-config.json");
-    let cfg_json = serde_json::json!({
-        "sidecar_signing_key_file": key_file,
-        "validators": {
-            "validator_0": hex::encode(validator_sk.verifying_key().to_bytes())
-        },
-        "human_operators": {
-            "operator_0": hex::encode(operator_sk.verifying_key().to_bytes())
-        },
-        "human_quorum_threshold": 1,
-        "trusted_telemetry_pubkeys": [
-            hex::encode(validator_sk.verifying_key().to_bytes())
-        ]
-    });
-    std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg_json).unwrap()).unwrap();
-
-    let socket_path = dir.join("sidecar.sock");
-    let ledger_path = dir.join("audit_ledger.jsonl");
-    let replay_journal_path = dir.join("replay_journal.db");
-    let metrics_addr = free_loopback_addr();
-
-    // 2. Permissões 0644 no arquivo de chave devem ser rejeitadas (fail-closed).
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let permissive_out = Command::new(bin)
-            .args([
-                "--config",
-                cfg_path.to_str().unwrap(),
-                "--socket",
-                socket_path.to_str().unwrap(),
-                "--ledger",
-                ledger_path.to_str().unwrap(),
-                "--replay-journal",
-                replay_journal_path.to_str().unwrap(),
-                "--metrics-addr",
-                &metrics_addr.to_string(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .expect("executar governance-sidecar com chave 0644");
-        assert!(
-            !permissive_out.success(),
-            "governance-sidecar deve rejeitar arquivo de chave com permissão 0644"
-        );
-
-        // Restringe para 0600.
-        std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-
-    // 3. Config válida + chave 0600 mas sem --ledger e --replay-journal deve falhar fechado.
-    let missing_journals_out = Command::new(bin)
-        .args([
-            "--config",
-            cfg_path.to_str().unwrap(),
-            "--socket",
-            socket_path.to_str().unwrap(),
-            "--metrics-addr",
-            &metrics_addr.to_string(),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .expect("executar governance-sidecar sem ledger/replay-journal");
-    assert!(
-        !missing_journals_out.success(),
-        "governance-sidecar deve exigir --ledger e --replay-journal fora de --ephemeral-dev"
-    );
-
-    // 4. Inicia com chave 0600, --ledger, --replay-journal e --metrics-addr loopback.
-    let mut child = Command::new(bin)
-        .args([
-            "--config",
-            cfg_path.to_str().unwrap(),
-            "--socket",
-            socket_path.to_str().unwrap(),
-            "--ledger",
-            ledger_path.to_str().unwrap(),
-            "--replay-journal",
-            replay_journal_path.to_str().unwrap(),
-            "--metrics-addr",
-            &metrics_addr.to_string(),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("iniciar governance-sidecar endurecido");
-
-    let client = SidecarIpcClient::new(&socket_path);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut ipc_ready = false;
+async fn wait_for_ipc_health(socket_path: &std::path::Path, timeout: Duration) -> String {
+    let client = SidecarIpcClient::new(socket_path);
+    let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if let Ok(IpcResponse::Health { .. }) = client.send(&IpcRequest::Health).await {
-            ipc_ready = true;
-            break;
+        if let Ok(IpcResponse::Health {
+            sidecar_pubkey_hex, ..
+        }) = client.send(&IpcRequest::Health).await
+        {
+            return sidecar_pubkey_hex;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(ipc_ready, "governance-sidecar não respondeu Health via IPC");
+    panic!(
+        "governance-sidecar não respondeu Health em '{}' dentro de {timeout:?}",
+        socket_path.display()
+    );
+}
 
-    // Verifica GET /metrics em formato Prometheus.
-    let (metrics_status, metrics_body) = http_get(metrics_addr, "/metrics")
-        .await
-        .expect("consultar /metrics do governance-sidecar");
-    assert_eq!(metrics_status, 200);
+#[cfg(unix)]
+fn send_sigterm(pid: u32) {
+    let status = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .expect("falha ao enviar SIGTERM");
+    assert!(status.success(), "kill -TERM falhou com {status}");
+}
+
+#[tokio::test]
+async fn sidecar_exits_on_sigterm_exposes_metrics_and_rejects_ephemeral_default() {
+    let bin = env!("CARGO_BIN_EXE_governance-sidecar");
+    let dir = temp_dir("custody");
+    let socket_path = dir.join("sidecar.sock");
+    let ledger_path = dir.join("ledger.jsonl");
+    let replay_journal_path = dir.join("replay.jsonl");
+    let key_path = dir.join("sidecar_ed25519.hex");
+    let config_path = dir.join("sidecar.json");
+    let missing_journals_config_path = dir.join("sidecar_no_journals.json");
+
+    // 1. Sem --config deve falhar fechado (sem build_default_config efêmero).
+    let no_config = Command::new(bin)
+        .arg("--socket")
+        .arg(&socket_path)
+        .output()
+        .expect("executar sidecar sem --config");
     assert!(
-        metrics_body.contains("# TYPE") || metrics_body.contains("http_requests_total"),
-        "esperado texto Prometheus em /metrics, obtido: {metrics_body}"
+        !no_config.status.success(),
+        "governance-sidecar deveria rejeitar inicialização sem --config"
     );
 
-    // Envia SIGTERM e verifica saída limpa (código 0) e remoção do socket Unix.
+    let sidecar_sk = SigningKey::from_bytes(&[0x55u8; 32]);
+    let expected_pubkey_hex = hex::encode(sidecar_sk.verifying_key().to_bytes());
+    let validator_pk = hex::encode(
+        SigningKey::from_bytes(&[0x11u8; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    let operator_pk = hex::encode(
+        SigningKey::from_bytes(&[0x22u8; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+
+    fs::write(&key_path, hex::encode(sidecar_sk.to_bytes())).unwrap();
+
+    // 2. Config com arquivo de chave permissivo (0644) deve falhar fechado.
+    let cfg_json = serde_json::json!({
+        "socket_path": socket_path,
+        "ledger_path": ledger_path,
+        "replay_journal_path": replay_journal_path,
+        "sidecar_signing_key_path": key_path,
+        "validators": { "validator_0": validator_pk },
+        "human_operators": { "operator_0": operator_pk },
+        "human_quorum_threshold": 1,
+        "trusted_telemetry_pubkeys": [validator_pk]
+    });
+    fs::write(
+        &config_path,
+        serde_json::to_string_pretty(&cfg_json).unwrap(),
+    )
+    .unwrap();
+
+    let cfg_no_journals_json = serde_json::json!({
+        "socket_path": socket_path,
+        "sidecar_signing_key_file": key_path,
+        "validators": { "validator_0": validator_pk },
+        "human_operators": { "operator_0": operator_pk },
+        "human_quorum_threshold": 1,
+        "trusted_telemetry_pubkeys": [validator_pk]
+    });
+    fs::write(
+        &missing_journals_config_path,
+        serde_json::to_string_pretty(&cfg_no_journals_json).unwrap(),
+    )
+    .unwrap();
+
     #[cfg(unix)]
     {
-        let pid = child.id().to_string();
-        let kill_status = Command::new("kill")
-            .args(["-TERM", &pid])
-            .status()
-            .expect("enviar SIGTERM ao governance-sidecar");
-        assert!(kill_status.success());
-
-        let wait_deadline = Instant::now() + Duration::from_secs(10);
-        let exit_status = loop {
-            if let Some(status) = child
-                .try_wait()
-                .expect("consultar saída do governance-sidecar")
-            {
-                break status;
-            }
-            assert!(
-                Instant::now() < wait_deadline,
-                "governance-sidecar não encerrou após SIGTERM"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
-        assert_eq!(
-            exit_status.code(),
-            Some(0),
-            "governance-sidecar deve sair com código 0 após SIGTERM"
-        );
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let permissive = Command::new(bin)
+            .arg("--config")
+            .arg(&config_path)
+            .arg("--metrics-addr")
+            .arg(reserve_loopback_addr().to_string())
+            .output()
+            .expect("executar sidecar com chave 0644");
         assert!(
-            !socket_path.exists(),
-            "socket Unix deve ser removido na saída limpa do governance-sidecar"
+            !permissive.status.success(),
+            "governance-sidecar deveria rejeitar arquivo de chave 0644"
         );
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
-    #[cfg(not(unix))]
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+    // 3. Config válida + chave 0600 sem --ledger e --replay-journal deve falhar fechado.
+    let missing_journals = Command::new(bin)
+        .arg("--config")
+        .arg(&missing_journals_config_path)
+        .arg("--metrics-addr")
+        .arg(reserve_loopback_addr().to_string())
+        .output()
+        .expect("executar sidecar sem ledger/replay-journal");
+    assert!(
+        !missing_journals.status.success(),
+        "governance-sidecar deveria exigir --ledger e --replay-journal fora de --ephemeral-dev"
+    );
 
-    let _ = std::fs::remove_dir_all(&dir);
+    // 4. Execução 1 com chave 0600 + caminhos persistentes: expõe /metrics, responde IPC e limpa socket em SIGTERM.
+    let metrics_addr1 = reserve_loopback_addr();
+    let mut child1 = Command::new(bin)
+        .arg("--config")
+        .arg(&config_path)
+        .arg("--metrics-addr")
+        .arg(metrics_addr1.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("iniciar governance-sidecar instância 1");
+
+    let pubkey1 = wait_for_ipc_health(&socket_path, Duration::from_secs(10)).await;
+    assert_eq!(pubkey1, expected_pubkey_hex);
+
+    let (metrics_status, metrics_body) = http_get(metrics_addr1, "/metrics")
+        .await
+        .expect("GET /metrics no governance-sidecar");
+    assert_eq!(metrics_status, 200);
+    assert!(
+        metrics_body.contains("arkhe_http_requests_total")
+            || metrics_body.contains("# TYPE")
+            || metrics_body.contains("http_requests_total"),
+        "corpo de /metrics inesperado: {metrics_body}"
+    );
+
+    #[cfg(unix)]
+    send_sigterm(child1.id());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status1 = loop {
+        if let Some(status) = child1.try_wait().expect("aguardar saída instância 1") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child1.kill();
+            panic!("governance-sidecar ignorou SIGTERM e não encerrou em 10s");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(
+        status1.success(),
+        "governance-sidecar deveria encerrar com código 0 em SIGTERM, obtido: {status1}"
+    );
+    assert!(
+        !socket_path.exists(),
+        "socket Unix deveria ser removido após encerramento gracioso por SIGTERM"
+    );
+
+    // 5. Execução 2 preserva a mesma identidade de assinatura (sem rotação silenciosa).
+    let metrics_addr2 = reserve_loopback_addr();
+    let mut child2 = Command::new(bin)
+        .arg("--config")
+        .arg(&config_path)
+        .arg("--metrics-addr")
+        .arg(metrics_addr2.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("iniciar governance-sidecar instância 2");
+
+    let pubkey2 = wait_for_ipc_health(&socket_path, Duration::from_secs(10)).await;
+    assert_eq!(
+        pubkey1, pubkey2,
+        "chave pública do sidecar deve permanecer estável após reinício"
+    );
+
+    #[cfg(unix)]
+    send_sigterm(child2.id());
+    let status2 = child2.wait().expect("aguardar saída instância 2");
+    assert!(
+        status2.success(),
+        "instância 2 falhou no SIGTERM: {status2}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

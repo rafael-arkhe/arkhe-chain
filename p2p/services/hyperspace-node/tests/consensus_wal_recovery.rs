@@ -202,12 +202,14 @@ async fn hyperspace_persists_dag_replay_and_anchors_across_restart() {
 
         assert!(reopened.is_state_store_healthy());
         assert_eq!(
-            reopened.current_round(),
+            reopened.current_round().expect("current_round"),
             1,
             "rodada do DAG deve ser recuperada após reinício"
         );
         assert!(
-            reopened.is_afir_root_anchored(&expected_afir_root),
+            reopened
+                .is_afir_root_anchored(&expected_afir_root)
+                .expect("is_afir_root_anchored"),
             "raiz AFiR ancorada deve sobreviver ao reinício"
         );
         assert!(
@@ -215,7 +217,11 @@ async fn hyperspace_persists_dag_replay_and_anchors_across_restart() {
             "proposta RSI admitida deve sobreviver ao reinício"
         );
         assert!(
-            reopened.replay_snapshot().tracked_entries >= 2,
+            reopened
+                .replay_snapshot()
+                .expect("replay_snapshot")
+                .tracked_entries
+                >= 2,
             "entradas da guarda de replay devem ser restauradas"
         );
 
@@ -235,8 +241,8 @@ async fn hyperspace_persists_dag_replay_and_anchors_across_restart() {
         .join();
 
         assert!(!reopened.is_dag_healthy());
-        assert_eq!(reopened.current_round(), 0);
-        assert!(!reopened.is_block_finalized(&Digest32::default()));
+        assert!(reopened.current_round().is_err());
+        assert!(reopened.is_block_finalized(&Digest32::default()).is_err());
         let query_frame = sign_frame(
             "client-wal",
             &client_sk,
