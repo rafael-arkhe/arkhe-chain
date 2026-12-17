@@ -36,7 +36,7 @@ import { PipelineService } from '../services/pipeline.service';
       <div class="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 flex items-start space-x-3 text-xs text-slate-300">
         <mat-icon class="text-sky-400 shrink-0 mt-0.5 text-base" svgIcon="lightbulb"></mat-icon>
         <p class="leading-relaxed">
-          <strong class="text-white">Invariância à Transposição Melódica:</strong> Mesmo quando uma composição é transposta para outra tonalidade (ex.: {{ targetA().originalKey }} em {{ targetA().title }} &times; {{ targetB().originalKey }} em {{ targetB().title }}), os números absolutos de altura MIDI mudam, mas os intervalos relativos em semitons permanecem idênticos. O algoritmo de programação dinâmica Smith-Waterman detecta o contorno melódico invariante independentemente de mudanças de tom.
+          <strong class="text-white">Invariância à Transposição Melódica:</strong> Mesmo quando uma composição é transposta para outra tonalidade@if (targetA().originalKey && targetB().originalKey) { (ex.: {{ targetA().originalKey }} em {{ targetA().title }} &times; {{ targetB().originalKey }} em {{ targetB().title }})}, os números absolutos de altura MIDI mudam, mas os intervalos relativos em semitons permanecem idênticos. O algoritmo de programação dinâmica Smith-Waterman detecta o contorno melódico invariante independentemente de mudanças de tom.
         </p>
       </div>
 
@@ -57,13 +57,13 @@ import { PipelineService } from '../services/pipeline.service';
                 <div class="flex justify-between items-center text-[11px]">
                   <span class="text-amber-400">A:</span>
                   <span class="font-bold text-white">
-                    {{ step.valA !== null ? (step.valA > 0 ? '+' : '') + step.valA : '&mdash;' }}
+                    {{ step.valA !== null ? (step.valA > 0 ? '+' : '') + step.valA : '—' }}
                   </span>
                 </div>
                 <div class="flex justify-between items-center text-[11px]">
                   <span class="text-rose-400">B:</span>
                   <span class="font-bold text-white">
-                    {{ step.valB !== null ? (step.valB > 0 ? '+' : '') + step.valB : '&mdash;' }}
+                    {{ step.valB !== null ? (step.valB > 0 ? '+' : '') + step.valB : '—' }}
                   </span>
                 </div>
               </div>

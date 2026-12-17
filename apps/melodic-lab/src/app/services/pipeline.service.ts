@@ -1,5 +1,6 @@
 import { Injectable, signal, computed } from '@angular/core';
 import {
+  ActiveSessionView,
   CasePreset,
   MelodicNote,
   MelodicSimilarityResult,
@@ -47,6 +48,28 @@ export class PipelineService {
   readonly activeTargetA = signal<TargetMetadata>(this.presets()[0].targetA);
   readonly activeTargetB = signal<TargetMetadata>(this.presets()[0].targetB);
   readonly activeClapCosine = signal<number>(this.presets()[0].clapCosine);
+
+  readonly activeSession = computed<ActiveSessionView>(() => {
+    const targetA = this.activeTargetA();
+    const targetB = this.activeTargetB();
+    if (this.isCustomSession()) {
+      return {
+        kind: 'custom',
+        label: `${targetA.title} × ${targetB.title}`,
+        targetA,
+        targetB,
+      };
+    }
+    const preset =
+      this.presets().find((p) => p.id === this.activePresetId()) || this.presets()[0];
+    return {
+      kind: 'preset',
+      preset,
+      label: preset.name,
+      targetA,
+      targetB,
+    };
+  });
 
   // Pipeline stage execution controls
   readonly activeStage = signal<number>(5); // 1 to 5

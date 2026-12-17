@@ -251,7 +251,7 @@
                     {{ (pair.score * 100).toFixed(1) }}%
                   </span>
                   <span class="text-[10px] text-[color:var(--arkhe-dark-text-muted)]">
-                    {{ pair.score > pipeline.calibrationResult().threshold ? 'Acima de &tau;' : 'Abaixo de &tau;' }}
+                    {{ pair.score > pipeline.calibrationResult().threshold ? 'Acima de τ' : 'Abaixo de τ' }}
                   </span>
                 </div>
               </div>
@@ -334,12 +334,12 @@
                 type="button"
                 (click)="pipeline.selectPreset(preset.id); activeTab.set('workbench')"
                 class="p-4 rounded-xl border text-left transition cursor-pointer flex flex-col justify-between space-y-3 w-full"
-                [class]="pipeline.activePresetId() === preset.id ? 'bg-amber-500/10 border-amber-500/40 ring-1 ring-amber-500/30' : 'bg-slate-950 border-slate-800 hover:border-slate-700'"
+                [class]="!pipeline.isCustomSession() && pipeline.activePresetId() === preset.id ? 'bg-amber-500/10 border-amber-500/40 ring-1 ring-amber-500/30' : 'bg-slate-950 border-slate-800 hover:border-slate-700'"
               >
                 <div>
                   <div class="flex items-center justify-between text-[10px] text-slate-400">
                     <span>{{ preset.yearA }} &times; {{ preset.yearB }}</span>
-                    @if (pipeline.activePresetId() === preset.id) {
+                    @if (!pipeline.isCustomSession() && pipeline.activePresetId() === preset.id) {
                       <span class="text-amber-400 font-bold">ATIVO</span>
                     }
                   </div>

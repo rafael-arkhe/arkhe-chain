@@ -112,12 +112,12 @@ export interface ContourTableRow {
           <div class="flex items-center space-x-2">
             <span class="w-3.5 h-1.5 rounded bg-amber-400 inline-block shadow-sm shadow-amber-500"></span>
             <span class="text-amber-300 font-bold">Alvo A: {{ targetA().title }}</span>
-            <span class="text-slate-400">({{ targetA().artist }}, {{ targetA().year }})</span>
+            <span class="text-slate-400">({{ targetA().artist }}@if (targetA().year !== null) {, {{ targetA().year }}})</span>
           </div>
           <div class="flex items-center space-x-2">
             <span class="w-3.5 h-1.5 rounded bg-rose-400 inline-block shadow-sm shadow-rose-500"></span>
             <span class="text-rose-300 font-bold">Alvo B: {{ targetB().title }}</span>
-            <span class="text-slate-400">({{ targetB().artist }}, {{ targetB().year }})</span>
+            <span class="text-slate-400">({{ targetB().artist }}@if (targetB().year !== null) {, {{ targetB().year }}})</span>
           </div>
         </div>
 
@@ -153,11 +153,11 @@ export interface ContourTableRow {
             <div class="text-slate-400 text-[10px] mb-1">TEMPO {{ hoveredData()!.beat.toFixed(2) }}</div>
             <div class="flex items-center space-x-2">
               <span class="text-amber-400 font-bold">A ({{ targetA().title }}):</span>
-              <span>{{ hoveredData()!.pitchA !== null ? pitchToName(hoveredData()!.pitchA!) + ' (' + hoveredData()!.pitchA + ')' : '&mdash;' }}</span>
+              <span>{{ hoveredData()!.pitchA !== null ? pitchToName(hoveredData()!.pitchA!) + ' (' + hoveredData()!.pitchA + ')' : '—' }}</span>
             </div>
             <div class="flex items-center space-x-2">
               <span class="text-rose-400 font-bold">B ({{ targetB().title }}):</span>
-              <span>{{ hoveredData()!.pitchB !== null ? pitchToName(hoveredData()!.pitchB!) + ' (' + hoveredData()!.pitchB + ')' : '&mdash;' }}</span>
+              <span>{{ hoveredData()!.pitchB !== null ? pitchToName(hoveredData()!.pitchB!) + ' (' + hoveredData()!.pitchB + ')' : '—' }}</span>
             </div>
             <div class="mt-1 pt-1 border-t border-slate-800 text-[10px] font-bold">
               @if (hoveredData()!.pitchA !== null && hoveredData()!.pitchB !== null) {
@@ -211,7 +211,28 @@ export interface ContourTableRow {
 
       <!-- Visual Motif Explanation Footer -->
       <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs font-mono text-slate-300">
-        @if (pipeline.activePresetId() === 'benjor-stewart') {
+        @if (pipeline.activeSession().kind === 'custom') {
+          <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
+            <span class="text-amber-400 font-bold block">1. Alvo A: {{ targetA().title }}</span>
+            <p class="text-slate-400 text-[11px] leading-relaxed">
+              {{ targetA().artist }} · {{ targetA().notes.length }} notas analisadas em {{ targetA().bpm }} BPM na sessão personalizada atual.
+            </p>
+          </div>
+
+          <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
+            <span class="text-rose-400 font-bold block">2. Alvo B: {{ targetB().title }}</span>
+            <p class="text-slate-400 text-[11px] leading-relaxed">
+              {{ targetB().artist }} · {{ targetB().notes.length }} notas analisadas em {{ targetB().bpm }} BPM para comparação de contorno relativo.
+            </p>
+          </div>
+
+          <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
+            <span class="text-emerald-400 font-bold block">3. Alinhamento Personalizado</span>
+            <p class="text-slate-400 text-[11px] leading-relaxed">
+              Alinhamento Smith-Waterman de {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}% com {{ pipeline.similarityResult().alignedLength }} intervalos alinhados (limiar conformal τ = {{ (pipeline.calibrationResult().threshold * 100).toFixed(1) }}%).
+            </p>
+          </div>
+        } @else if (pipeline.activePresetId() === 'benjor-stewart') {
           <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
             <span class="text-amber-400 font-bold block">1. Descida Inicial do Gancho (Compasso 1)</span>
             <p class="text-slate-400 text-[11px] leading-relaxed">

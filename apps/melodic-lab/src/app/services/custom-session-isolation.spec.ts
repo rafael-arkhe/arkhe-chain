@@ -1,9 +1,14 @@
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
 import { CaseHero } from '../components/case-hero';
+import { IntervalAlignmentView } from '../components/interval-alignment-view';
+import { MelodicContourD3 } from '../components/melodic-contour-d3';
 import { PipelineStepper } from '../components/pipeline-stepper';
 import { ReportExportView } from '../components/report-export-view';
+import { ScriptViewerModal } from '../components/script-viewer-modal';
+import { YoutubeMusicExplorer } from '../components/youtube-music-explorer';
 import { provideMelodicLabIcons } from '../icons/melodic-lab-icons';
+import { NativeDialogRef } from '../shared/accessible-dialog';
 import { PipelineService } from './pipeline.service';
 
 describe('Clean custom session isolation across PipelineService and workbench views', () => {
@@ -180,5 +185,135 @@ describe('Clean custom session isolation across PipelineService and workbench vi
     expect(reportText).not.toContain('_1978.wav');
     expect(reportText).toContain('--audio-a "data/demo_vocal_a.wav"');
     expect(reportText).toContain('--audio-b "data/riff_b.wav"');
+  });
+
+  it('renders YoutubeMusicExplorer, IntervalAlignmentView, MelodicContourD3, and ScriptViewerModal without preset leakage, null URLs, or literal HTML entities', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response('# arkhe_melodic_pipeline.py\ndef smith_waterman(a, b):\n    return 1.0\n', {
+        status: 200,
+        headers: { 'Content-Type': 'text/plain' },
+      }),
+    );
+
+    await TestBed.configureTestingModule({
+      imports: [YoutubeMusicExplorer, IntervalAlignmentView, MelodicContourD3, ScriptViewerModal],
+      providers: [
+        provideMelodicLabIcons(),
+        { provide: NativeDialogRef, useValue: { close: vi.fn() } },
+      ],
+    }).compileComponents();
+
+    const pipeline = TestBed.inject(PipelineService);
+    pipeline.selectPreset('benjor-stewart');
+    expect(pipeline.activeSession().kind).toBe('preset');
+
+    // Craft custom notes that produce a Smith-Waterman gap (valA === null) and a beat rest (onset 1.5 only in B)
+    pipeline.applyCustomTargets(
+      pipeline.createCustomTarget({
+        id: 'A',
+        title: 'Demo Vocal A',
+        artist: 'Compositor A',
+        notes: [
+          { pitch: 60, pitchName: 'C4', onset: 0, duration: 0.5 },
+          { pitch: 62, pitchName: 'D4', onset: 1, duration: 0.5 },
+          { pitch: 64, pitchName: 'E4', onset: 2, duration: 0.5 },
+          { pitch: 65, pitchName: 'F4', onset: 3, duration: 0.5 },
+          { pitch: 67, pitchName: 'G4', onset: 4, duration: 0.5 },
+        ],
+        bpm: 120,
+        inputMode: 'audio',
+      }),
+      pipeline.createCustomTarget({
+        id: 'B',
+        title: 'Riff B',
+        artist: 'Compositor B',
+        notes: [
+          { pitch: 60, pitchName: 'C4', onset: 0, duration: 0.5 },
+          { pitch: 62, pitchName: 'D4', onset: 1, duration: 0.5 },
+          { pitch: 64, pitchName: 'E4', onset: 1.5, duration: 0.5 },
+          { pitch: 71, pitchName: 'B4', onset: 2, duration: 0.5 },
+          { pitch: 72, pitchName: 'C5', onset: 3, duration: 0.5 },
+          { pitch: 74, pitchName: 'D5', onset: 4, duration: 0.5 },
+        ],
+        bpm: 124,
+        inputMode: 'midi',
+      }),
+    );
+
+    expect(pipeline.activeSession().kind).toBe('custom');
+    expect(pipeline.activeSession().label).toBe('Demo Vocal A × Riff B');
+
+    // 1. YoutubeMusicExplorer: no forensic labels, no empty (), no trailing commas, no null URLs
+    const ytFixture = TestBed.createComponent(YoutubeMusicExplorer);
+    ytFixture.detectChanges();
+    const ytEl = ytFixture.nativeElement as HTMLElement;
+    const ytText = ytEl.textContent ?? '';
+    expect(ytText).toContain('Demo Vocal A');
+    expect(ytText).toContain('Riff B');
+    expect(ytText).toContain('Compositor A');
+    expect(ytText).toContain('Compositor B');
+    expect(ytText).toContain('FAIXA PERSONALIZADA');
+    expect(ytText).not.toContain('OBRA ORIGINAL');
+    expect(ytText).not.toContain('SUPOSTA DERIVAÇÃO');
+    expect(ytText).not.toContain('Suposta Infração');
+    expect(ytText).not.toContain('()');
+    expect(ytText).not.toContain(', )');
+    expect(ytText).not.toContain('Tonalidade:');
+
+    const ytLinks = Array.from(ytEl.querySelectorAll<HTMLAnchorElement>('a[href]')).map((a) =>
+      a.getAttribute('href') ?? '',
+    );
+    expect(ytLinks.length).toBeGreaterThanOrEqual(4);
+    for (const href of ytLinks) {
+      expect(href.toLowerCase()).not.toContain('null');
+    }
+    expect(ytLinks.some((href) => href.includes('Compositor%20A%20Demo%20Vocal%20A'))).toBe(true);
+    expect(ytLinks.some((href) => href.includes('Compositor%20B%20Riff%20B'))).toBe(true);
+
+    // 2. IntervalAlignmentView: omits empty key example and renders Unicode — on gap step cards
+    const alignFixture = TestBed.createComponent(IntervalAlignmentView);
+    alignFixture.detectChanges();
+    const alignText = (alignFixture.nativeElement as HTMLElement).textContent ?? '';
+    expect(alignText).not.toContain('(ex.:');
+    expect(alignText).toContain('—');
+    expect(alignText).not.toContain('&mdash;');
+
+    // 3. MelodicContourD3: omits null year commas, renders Unicode — in rest tooltip, shows custom footer
+    const contourFixture = TestBed.createComponent(MelodicContourD3);
+    contourFixture.detectChanges();
+    contourFixture.componentInstance.hoveredData.set({ beat: 1.5, pitchA: null, pitchB: 64 });
+    contourFixture.detectChanges();
+    const contourText = (contourFixture.nativeElement as HTMLElement).textContent ?? '';
+    expect(contourText).toContain('(Compositor A)');
+    expect(contourText).toContain('(Compositor B)');
+    expect(contourText).not.toContain('(Compositor A, )');
+    expect(contourText).not.toContain('(Compositor B, )');
+    expect(contourText).toContain('—');
+    expect(contourText).not.toContain('&mdash;');
+    expect(contourText).toContain('Alinhamento Personalizado');
+    expect(contourText).not.toContain('Jorge Ben');
+    expect(contourText).not.toContain('Rod Stewart');
+    expect(contourText).not.toContain('Ronnie Mack');
+
+    // 4. ScriptViewerModal: shows custom pair label instead of stale preset name
+    const scriptFixture = TestBed.createComponent(ScriptViewerModal);
+    scriptFixture.detectChanges();
+    const scriptText = (scriptFixture.nativeElement as HTMLElement).textContent ?? '';
+    expect(scriptText).toContain('Caso Ativo: Demo Vocal A × Riff B');
+    expect(scriptText).not.toContain('Jorge Ben × Rod Stewart');
+
+    // Switching back to a preset restores forensic metadata and preset labels
+    pipeline.selectPreset('benjor-stewart');
+    ytFixture.detectChanges();
+    alignFixture.detectChanges();
+    contourFixture.detectChanges();
+    scriptFixture.detectChanges();
+
+    expect((ytFixture.nativeElement as HTMLElement).textContent ?? '').toContain('OBRA ORIGINAL');
+    expect((alignFixture.nativeElement as HTMLElement).textContent ?? '').toContain('(ex.:');
+    expect((contourFixture.nativeElement as HTMLElement).textContent ?? '').toContain('Jorge Ben');
+    expect((scriptFixture.nativeElement as HTMLElement).textContent ?? '').toContain(
+      'Caso Ativo: Jorge Ben × Rod Stewart',
+    );
   });
 });
