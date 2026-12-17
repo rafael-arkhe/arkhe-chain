@@ -58,6 +58,7 @@ jobs:
   detect-changes:
     name: Detectar camadas alteradas
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       rust_core: ${{ steps.filter.outputs.rust_core }}
       rust_p2p: ${{ steps.filter.outputs.rust_p2p }}
@@ -75,12 +76,14 @@ jobs:
         shell: bash
         run: |
           if [ "${{ github.event_name }}" != "pull_request" ]; then
-            echo "rust_core=true" >> "$GITHUB_OUTPUT"
-            echo "rust_p2p=true" >> "$GITHUB_OUTPUT"
-            echo "rust_os=true" >> "$GITHUB_OUTPUT"
-            echo "rust_isolated=true" >> "$GITHUB_OUTPUT"
-            echo "lean_formal=true" >> "$GITHUB_OUTPUT"
-            echo "python_runtime=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "rust_core=true"
+              echo "rust_p2p=true"
+              echo "rust_os=true"
+              echo "rust_isolated=true"
+              echo "lean_formal=true"
+              echo "python_runtime=true"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -94,12 +97,14 @@ jobs:
             fi
           }
 
-          echo "rust_core=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|kernel/|governance/|p2p/crates/l4-governance/|verification/|evidence/|cognition/|orchestration/|storage/|work/|barrier/|state/|probes/|config/architecture\.json)')" >> "$GITHUB_OUTPUT"
-          echo "rust_p2p=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|p2p/|integration/arkhe-p2p/)')" >> "$GITHUB_OUTPUT"
-          echo "rust_os=$(check_match '^(\.gitmodules|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|os$|os/|evidence/arkhe-wormgraph/)')" >> "$GITHUB_OUTPUT"
-          echo "rust_isolated=$(check_match '^(apps/arkhe-shmup/backend/|integration/arkhe-kya/|integration/arkhe-ritual/|integrations/superapp-pilot/|verification/c2pa-sidecar/|verification/crates/arkhe-verify-core/|kernel/|governance/|evidence/|.github/workflows/monorepo-ci\.yml)')" >> "$GITHUB_OUTPUT"
-          echo "lean_formal=$(check_match '^formal/lean-llm-agi/')" >> "$GITHUB_OUTPUT"
-          echo "python_runtime=$(check_match '^(cognition/arkhe-runtime/|cognition/arkhe-metacognition/|python/arkhe-native/|python/arkhe-attestation/|scripts/|tools/)')" >> "$GITHUB_OUTPUT"
+          {
+            echo "rust_core=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|kernel/|governance/|p2p/crates/l4-governance/|verification/|evidence/|cognition/|orchestration/|storage/|work/|barrier/|state/|probes/|config/architecture\.json)')"
+            echo "rust_p2p=$(check_match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|p2p/|integration/arkhe-p2p/)')"
+            echo "rust_os=$(check_match '^(\.gitmodules|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|os$|os/|evidence/arkhe-wormgraph/)')"
+            echo "rust_isolated=$(check_match '^(apps/arkhe-shmup/backend/|integration/arkhe-kya/|integration/arkhe-ritual/|integrations/superapp-pilot/|verification/c2pa-sidecar/|verification/crates/arkhe-verify-core/|kernel/|governance/|evidence/|.github/workflows/monorepo-ci\.yml)')"
+            echo "lean_formal=$(check_match '^formal/lean-llm-agi/')"
+            echo "python_runtime=$(check_match '^(cognition/arkhe-runtime/|cognition/arkhe-metacognition/|python/arkhe-native/|python/arkhe-attestation/|scripts/|tools/)')"
+          } >> "$GITHUB_OUTPUT"
 
   rust-core:
     name: Rust — Núcleo, Governança, Verificação, Evidência e Runtime
