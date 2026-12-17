@@ -17,15 +17,26 @@ import time
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
+from arkhe_runtime import action_gate_client as agc_mod
 from arkhe_runtime.action_gate_client import (
+    REASON_ANCHOR_LOG_MISSING_HEX,
+    REASON_APPROVED_HEX,
+    REASON_RECEIPT_UNMINED_HEX,
+    REASON_TX_REVERTED_HEX,
     ActionGateClient,
+    ActionGateReceipt,
     EvmActionGateAdapter,
     LocalActionGateSimulator,
+    _encode_bytes32,
+    _encode_dynamic_bytes,
+    _encode_uint256,
 )
 from arkhe_runtime.embodiment import SimulatedBody
 from arkhe_runtime.episodic_memory import (
+    RECEIPT_ANCHORED_TOPIC0,
     ZERO_BYTES32_HEX,
     AnchoredReceipt,
     EpisodicMemoryAdapter,
@@ -40,9 +51,9 @@ from arkhe_runtime.hierarchy import (
     HTNMethod,
     HTNPrecondition,
 )
-from arkhe_runtime.orchestrator import AgenticCognitiveCycle
+from arkhe_runtime.orchestrator import AgenticCognitiveCycle, _dispatch_action_gate
 from arkhe_runtime.planning import PlanningCore, compute_receipt_utility_adjustment
-from arkhe_runtime.wormgraph_client import AnchoredEpisode
+from arkhe_runtime.wormgraph_client import ActionGateExecutionResult, AnchoredEpisode
 
 NOMINAL = {
     "cpu_usage": 35.0,
@@ -94,6 +105,27 @@ def _wait_for_rpc(rpc_url: str, timeout_secs: float = 10.0) -> None:
         except Exception:
             time.sleep(0.1)
     raise RuntimeError(f"Anvil RPC não respondeu em {rpc_url}")
+
+
+def _encode_gate_result_hex(
+    *,
+    approved: bool,
+    reason_code: str,
+    receipt_hash: str,
+    chat_seed: str,
+    reply_hash: str,
+    reply: bytes,
+) -> str:
+    struct_head = (
+        _encode_uint256(1 if approved else 0)
+        + _encode_bytes32(reason_code)
+        + _encode_bytes32(receipt_hash)
+        + _encode_bytes32(chat_seed)
+        + _encode_bytes32(reply_hash)
+        + _encode_uint256(32 * 6)
+    )
+    struct_tail = _encode_dynamic_bytes(reply)
+    return "0x" + (_encode_uint256(32) + struct_head + struct_tail).hex()
 
 
 class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
@@ -302,6 +334,265 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
         self.assertFalse(report["action_gate"]["approved"])
         self.assertIsNone(report["action_gate"]["receipt_hash"])
         self.assertEqual(len(memory.recall_for_planning()), 0)
+
+    def test_unverified_tx_receipt_blocks_actuation_and_memory(self):
+        gate_addr = "0x000000000000000000000000000000000000beef"
+        anchor_addr = "0x000000000000000000000000000000000000a11c"
+        model_id = keccak256_hex(b"chatevm-mock-v0")
+        preflight_receipt_hash = keccak256_hex(b"preflight-receipt")
+        preflight_chat_seed = keccak256_hex(b"preflight-seed")
+        preflight_reply = b"preflight-reply"
+        preflight_reply_hash = keccak256_hex(preflight_reply)
+        tx_hash = keccak256_hex(b"tx-unverified")
+        rejected_reason = keccak256_hex(b"REJECTED_SAFETY_PLANE")
+
+        approved_call_hex = _encode_gate_result_hex(
+            approved=True,
+            reason_code=REASON_APPROVED_HEX,
+            receipt_hash=preflight_receipt_hash,
+            chat_seed=preflight_chat_seed,
+            reply_hash=preflight_reply_hash,
+            reply=preflight_reply,
+        )
+        rejected_call_hex = _encode_gate_result_hex(
+            approved=False,
+            reason_code=rejected_reason,
+            receipt_hash=ZERO_BYTES32_HEX,
+            chat_seed=ZERO_BYTES32_HEX,
+            reply_hash=ZERO_BYTES32_HEX,
+            reply=b"",
+        )
+
+        cases = [
+            ("tx_receipt_none", True, None, REASON_RECEIPT_UNMINED_HEX),
+            ("tx_reverted", True, {"status": "0x0", "logs": []}, REASON_TX_REVERTED_HEX),
+            (
+                "tx_missing_anchor_log",
+                True,
+                {"status": "0x1", "logs": []},
+                REASON_ANCHOR_LOG_MISSING_HEX,
+            ),
+            ("preflight_rejected", False, None, rejected_reason),
+        ]
+
+        for case_name, preflight_approved, receipt_response, expected_reason in cases:
+            with self.subTest(case=case_name):
+                rpc_methods: list[str] = []
+
+                def _mock_json_rpc(
+                    _rpc_url: str,
+                    method: str,
+                    params: list[object],
+                    timeout_secs: float = 10.0,
+                ) -> object:
+                    del params, timeout_secs
+                    rpc_methods.append(method)
+                    if method == "eth_call":
+                        eth_call_count = sum(1 for m in rpc_methods if m == "eth_call")
+                        if eth_call_count == 1:
+                            return keccak256_hex(b"digest-" + case_name.encode())
+                        return approved_call_hex if preflight_approved else rejected_call_hex
+                    if method == "eth_sendTransaction":
+                        return tx_hash
+                    if method == "eth_getTransactionReceipt":
+                        return receipt_response
+                    raise AssertionError(f"método JSON-RPC inesperado: {method}")
+
+                memory = EpisodicMemoryAdapter(transport=lambda _m, _p: [])
+                wormgraph = EpisodicMemoryWormGraphAdapter(memory)
+                raw_client = ActionGateClient(
+                    rpc_url="http://127.0.0.1:8545",
+                    gate_address=gate_addr,
+                    anchor_address=anchor_addr,
+                    model_id=model_id,
+                    private_key=ANVIL_DEFAULT_PK,
+                    sender_address=ANVIL_DEFAULT_ADDR,
+                    receipt_poll_attempts=3,
+                    receipt_poll_interval_secs=0.0,
+                )
+                gate_adapter = EvmActionGateAdapter(raw_client, episodic_memory=memory)
+                body = SimulatedBody()
+                cycle = AgenticCognitiveCycle(
+                    body=body,
+                    wormgraph_client=wormgraph,
+                    action_gate_client=gate_adapter,
+                    strict_onchain_finality=True,
+                )
+
+                with (
+                    mock.patch.object(agc_mod, "_json_rpc", side_effect=_mock_json_rpc),
+                    mock.patch.object(
+                        agc_mod,
+                        "_sign_digest_secp256k1",
+                        return_value=(b"\x01" * 65, b"\x02" * 20),
+                    ),
+                    mock.patch.object(body, "apply", wraps=body.apply) as apply_spy,
+                ):
+                    report = cycle.step(NOMINAL, external_goal="COMPETENCE")
+
+                self.assertFalse(report["actuation_allowed"])
+                self.assertEqual(apply_spy.call_count, 0)
+                self.assertEqual(report["predicted_next_telemetry"], NOMINAL)
+                self.assertIsNotNone(report["action_gate"])
+                self.assertFalse(report["action_gate"]["approved"])
+                self.assertEqual(report["action_gate"]["reason_code"], expected_reason)
+                self.assertIsNone(report["action_gate"]["receipt_hash"])
+                self.assertEqual(len(memory.recall_for_planning()), 0)
+                self.assertEqual(len(memory._local_metadata), 0)
+
+                if not preflight_approved:
+                    self.assertNotIn("eth_sendTransaction", rpc_methods)
+                    self.assertNotIn("eth_getTransactionReceipt", rpc_methods)
+                elif receipt_response is None:
+                    self.assertEqual(rpc_methods.count("eth_getTransactionReceipt"), 3)
+
+    def test_delayed_tx_receipt_polling_succeeds_when_mined_within_budget(self):
+        gate_addr = "0x000000000000000000000000000000000000beef"
+        anchor_addr = "0x000000000000000000000000000000000000a11c"
+        model_id = keccak256_hex(b"chatevm-mock-v0")
+        receipt_hash = keccak256_hex(b"anchored-delayed-receipt")
+        chat_seed = keccak256_hex(b"anchored-delayed-seed")
+        reply = b"delayed-ok"
+        reply_hash = keccak256_hex(reply)
+        mmr_root = compute_mmr_root([receipt_hash])
+        tx_hash = keccak256_hex(b"tx-delayed")
+
+        approved_call_hex = _encode_gate_result_hex(
+            approved=True,
+            reason_code=REASON_APPROVED_HEX,
+            receipt_hash=receipt_hash,
+            chat_seed=chat_seed,
+            reply_hash=reply_hash,
+            reply=reply,
+        )
+        anchor_log = {
+            "address": anchor_addr,
+            "blockNumber": "0x1",
+            "transactionHash": tx_hash,
+            "topics": [RECEIPT_ANCHORED_TOPIC0, receipt_hash, ZERO_BYTES32_HEX, model_id],
+            "data": "0x"
+            + (_encode_bytes32(chat_seed) + _encode_uint256(1) + _encode_bytes32(mmr_root)).hex(),
+        }
+
+        rpc_calls: list[str] = []
+        receipt_responses: list[object] = [None, {"status": "0x1", "logs": [anchor_log]}]
+
+        def _mock_json_rpc(
+            _rpc_url: str,
+            method: str,
+            params: list[object],
+            timeout_secs: float = 10.0,
+        ) -> object:
+            del params, timeout_secs
+            rpc_calls.append(method)
+            if method == "eth_call":
+                return (
+                    keccak256_hex(b"digest-delayed")
+                    if rpc_calls.count("eth_call") == 1
+                    else approved_call_hex
+                )
+            if method == "eth_sendTransaction":
+                return tx_hash
+            if method == "eth_getTransactionReceipt":
+                return receipt_responses.pop(0)
+            raise AssertionError(f"método JSON-RPC inesperado: {method}")
+
+        memory = EpisodicMemoryAdapter(transport=lambda _m, _p: [anchor_log])
+        wormgraph = EpisodicMemoryWormGraphAdapter(memory)
+        raw_client = ActionGateClient(
+            rpc_url="http://127.0.0.1:8545",
+            gate_address=gate_addr,
+            anchor_address=anchor_addr,
+            model_id=model_id,
+            private_key=ANVIL_DEFAULT_PK,
+            sender_address=ANVIL_DEFAULT_ADDR,
+            receipt_poll_attempts=3,
+            receipt_poll_interval_secs=0.0,
+        )
+        gate_adapter = EvmActionGateAdapter(raw_client, episodic_memory=memory)
+        body = SimulatedBody()
+        cycle = AgenticCognitiveCycle(
+            body=body,
+            wormgraph_client=wormgraph,
+            action_gate_client=gate_adapter,
+            strict_onchain_finality=True,
+        )
+
+        with (
+            mock.patch.object(agc_mod, "_json_rpc", side_effect=_mock_json_rpc),
+            mock.patch.object(
+                agc_mod,
+                "_sign_digest_secp256k1",
+                return_value=(b"\x01" * 65, b"\x02" * 20),
+            ),
+            mock.patch.object(body, "apply", wraps=body.apply) as apply_spy,
+        ):
+            report = cycle.step(NOMINAL, external_goal="COMPETENCE")
+
+        self.assertTrue(report["actuation_allowed"])
+        self.assertEqual(apply_spy.call_count, 1)
+        self.assertEqual(rpc_calls.count("eth_getTransactionReceipt"), 2)
+        self.assertTrue(report["action_gate"]["approved"])
+        self.assertEqual(report["action_gate"]["receipt_hash"], receipt_hash)
+        self.assertEqual(len(gate_adapter.history), 1)
+        self.assertEqual(gate_adapter.history[0].sequence, 1)
+        self.assertEqual(gate_adapter.history[0].mmr_root, mmr_root)
+
+    def test_dispatch_action_gate_defense_in_depth_rejects_unanchored_evm_receipt(self):
+        unanchored_receipt = ActionGateReceipt(
+            approved=True,
+            reason_code=REASON_APPROVED_HEX,
+            receipt_hash=keccak256_hex(b"unanchored"),
+            parent_hash=ZERO_BYTES32_HEX,
+            model_id=keccak256_hex(b"m"),
+            chat_seed=keccak256_hex(b"s"),
+            reply_hash=keccak256_hex(b"r"),
+            reply=b"reply",
+            sequence=0,
+            mmr_root=ZERO_BYTES32_HEX,
+            proposal_hash=keccak256_hex(b"p"),
+            nonce=1,
+            prompt=b"{}",
+            action="COLLECT_METRICS",
+        )
+
+        class _RawClient:
+            def execute_action(self, **kwargs):
+                del kwargs
+                return unanchored_receipt
+
+        class _AdapterClient:
+            def execute_action(
+                self, *, goal, anchor_state, action, telemetry, step_index, causal_parents=()
+            ):
+                del goal, anchor_state, action, telemetry, step_index, causal_parents
+                return ActionGateExecutionResult(
+                    approved=True,
+                    reason_code=REASON_APPROVED_HEX,
+                    receipt_hash=unanchored_receipt.receipt_hash,
+                    chat_seed=unanchored_receipt.chat_seed,
+                    reply_hash=unanchored_receipt.reply_hash,
+                    reply="0x7265706c79",
+                    metadata=unanchored_receipt.to_dict(),
+                )
+
+        for fake_client in (_RawClient(), _AdapterClient()):
+            approved, payload, receipt_dict, _res, grant = _dispatch_action_gate(
+                fake_client,
+                action="COLLECT_METRICS",
+                goal="COMPETENCE",
+                anchor="NOMINAL_ACTIVE",
+                telemetry=NOMINAL,
+                step_index=1,
+            )
+            self.assertFalse(approved)
+            self.assertIsNone(grant)
+            self.assertFalse(payload["approved"])
+            self.assertIsNone(payload["receipt_hash"])
+            self.assertIsNone(payload["chat_seed"])
+            self.assertIsNone(payload["reply_hash"])
+            self.assertEqual(payload["reply"], "")
+            self.assertFalse(receipt_dict["approved"])
 
     def test_end_to_end_live_anvil_two_cycles_and_external_verify_receipt(self):
         anvil_bin = _find_binary("anvil")

@@ -24,6 +24,59 @@ const FAULT_OFFLINE: u8 = 2;
 /// Capacidade do canal ring buffer entregue ao MCU central (potência de 2).
 pub const MCU_RING_CAPACITY: usize = 1024;
 
+/// Perfil explícito de temporização do loop proprioceptivo de 1 kHz.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PacerProfile {
+    /// Perfil estrito de produção RT/HIL usando `PosixRealTimePacer` (`clock_nanosleep`).
+    #[default]
+    PosixStrictRt,
+    /// Perfil determinístico para hosts Linux não-RT em CI com `yield_now()` cooperativo + spin curto.
+    HybridSpinNonRt,
+}
+
+impl PacerProfile {
+    /// Retorna a identificação canônica serializada no relatório de auditoria.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PosixStrictRt => "POSIX_STRICT_RT",
+            Self::HybridSpinNonRt => "HYBRID_SPIN_NON_RT",
+        }
+    }
+
+    /// Converte uma string de CLI ou variável de ambiente em `PacerProfile`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "POSIX_STRICT_RT" | "POSIX-STRICT-RT" => Ok(Self::PosixStrictRt),
+            "HYBRID_SPIN_NON_RT" | "HYBRID-SPIN-NON-RT" => Ok(Self::HybridSpinNonRt),
+            other => Err(format!(
+                "perfil de temporizador inválido '{other}'; valores aceitos: POSIX_STRICT_RT, HYBRID_SPIN_NON_RT"
+            )),
+        }
+    }
+
+    /// Instancia o `RealTimePacer` correspondente ao perfil selecionado.
+    pub fn build_pacer(self) -> Box<dyn RealTimePacer> {
+        match self {
+            Self::PosixStrictRt => Box::new(PosixRealTimePacer),
+            Self::HybridSpinNonRt => Box::new(HybridSpinPacer),
+        }
+    }
+}
+
+impl std::fmt::Display for PacerProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for PacerProfile {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
 /// Temporizador de tempo real injetável para controle de cadência do loop proprioceptivo de 1 kHz.
 pub trait RealTimePacer: Send {
     /// Aguarda até `deadline_ns` no relógio monotônico comum, interrompendo imediatamente se `running` for falso.
@@ -59,21 +112,28 @@ pub fn default_realtime_pacer() -> Box<dyn RealTimePacer> {
     Box::new(PosixRealTimePacer)
 }
 
-/// Temporizador portátil baseado em `std::thread::sleep` + spin curto (fallback não-POSIX).
+/// Temporizador híbrido para hosts Linux não-RT em CI: usa `std::thread::yield_now()`
+/// cooperativo até a janela final de spin e `spin_loop()` nos últimos microssegundos antes
+/// de `deadline_ns`, evitando o timer slack de `clock_nanosleep`/`std::thread::sleep`.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct StdRealTimePacer;
+pub struct HybridSpinPacer;
 
-impl RealTimePacer for StdRealTimePacer {
+impl HybridSpinPacer {
+    /// Janela final (em nanossegundos) dedicada a `spin_loop()` antes do deadline.
+    pub const SPIN_WINDOW_NS: u64 = 50_000;
+}
+
+impl RealTimePacer for HybridSpinPacer {
     #[inline]
     fn sleep_until_ns(&mut self, clock: &MonotonicClock, deadline_ns: u64, running: &AtomicBool) {
-        let after_ns = clock.now_ns();
-        if deadline_ns > after_ns {
-            let remaining_ns = deadline_ns - after_ns;
-            if remaining_ns > 250_000 {
-                #[cfg(not(target_arch = "wasm32"))]
-                std::thread::sleep(std::time::Duration::from_nanos(remaining_ns - 150_000));
+        while running.load(Ordering::Acquire) {
+            let now_ns = clock.now_ns();
+            if now_ns >= deadline_ns {
+                break;
             }
-            while running.load(Ordering::Acquire) && clock.now_ns() < deadline_ns {
+            if deadline_ns - now_ns > Self::SPIN_WINDOW_NS {
+                std::thread::yield_now();
+            } else {
                 std::hint::spin_loop();
             }
         }
@@ -127,6 +187,7 @@ pub struct EngineRunMetrics {
     pub duration_ns: u64,
     pub ekf_cycles: u64,
     pub ekf_effective_hz: f64,
+    pub deadline_overruns: u64,
     pub vision_frames_processed: u64,
     pub mcu_packets_produced: u64,
     pub mcu_packets_overwritten: u64,
@@ -164,6 +225,7 @@ pub struct DualTierPerceptionEngine {
 #[cfg(not(target_arch = "wasm32"))]
 struct ProprioThreadReport {
     cycles: u64,
+    deadline_overruns: u64,
     capture_to_timestamp_ns: Vec<u64>,
     cycle_latencies_ns: Vec<u64>,
 }
@@ -206,13 +268,34 @@ impl DualTierPerceptionEngine {
     }
 
     /// Inicia o motor dual-tier com injeção explícita de `ImuFrameSource`, `VisionPipeline`
-    /// e `StereoFrameSource` (costura de integração para sensores reais e gravados).
+    /// e `StereoFrameSource` (costura de integração para sensores reais e gravados),
+    /// utilizando o temporizador de tempo real padrão (`default_realtime_pacer()`).
     pub fn start_with_sources(
         config: DualTierConfig,
         initial_fault: CameraFaultMode,
         pipeline: VisionPipeline,
         frame_source: Box<dyn StereoFrameSource>,
         imu_source: Box<dyn ImuFrameSource>,
+    ) -> Self {
+        Self::start_with_pacer(
+            config,
+            initial_fault,
+            pipeline,
+            frame_source,
+            imu_source,
+            default_realtime_pacer(),
+        )
+    }
+
+    /// Inicia o motor dual-tier com injeção explícita de `RealTimePacer`, `ImuFrameSource`,
+    /// `VisionPipeline` e `StereoFrameSource`.
+    pub fn start_with_pacer(
+        config: DualTierConfig,
+        initial_fault: CameraFaultMode,
+        pipeline: VisionPipeline,
+        frame_source: Box<dyn StereoFrameSource>,
+        imu_source: Box<dyn ImuFrameSource>,
+        pacer: Box<dyn RealTimePacer>,
     ) -> Self {
         let (mode_code, delay_ms) = encode_fault_mode(initial_fault);
         let shared = Arc::new(SharedBusState {
@@ -232,7 +315,6 @@ impl DualTierPerceptionEngine {
         // Thread dedicada do tier proprioceptivo (1 kHz): ZERO locks compartilhados, ZERO alocação por ciclo,
         // ZERO transferências GPU ou sincronização de stream CUDA.
         let proprio_shared = Arc::clone(&shared);
-        let pacer = default_realtime_pacer();
         let proprio_handle = std::thread::Builder::new()
             .name("arkhe-perception-proprio-1khz".into())
             .spawn(move || run_proprioceptive_loop(proprio_shared, config, pacer, imu_source))
@@ -338,6 +420,7 @@ impl DualTierPerceptionEngine {
             duration_ns,
             ekf_cycles: proprio.cycles,
             ekf_effective_hz,
+            deadline_overruns: proprio.deadline_overruns,
             vision_frames_processed: vision.frames_processed,
             mcu_packets_produced: self.shared.mcu_ring.produced_count(),
             mcu_packets_overwritten: self.shared.mcu_ring.overwritten_count(),
@@ -391,6 +474,7 @@ fn run_proprioceptive_loop(
     let mut next_deadline_ns = shared.clock.now_ns();
     let mut prev_imu_ns: Option<u64> = None;
     let mut cycles = 0u64;
+    let mut deadline_overruns = 0u64;
 
     while shared.running.load(Ordering::Acquire) {
         let cycle_start_ns = shared.clock.now_ns();
@@ -431,18 +515,20 @@ fn run_proprioceptive_loop(
         }
         cycles += 1;
 
-        // Temporização determinística de 1 kHz via `RealTimePacer` (`clock_nanosleep` em Linux).
+        // Temporização determinística de 1 kHz via `RealTimePacer` (`clock_nanosleep` em Linux RT
+        // ou `HybridSpinPacer` em CI não-RT), registrando estouros de deadline sem reset silencioso.
         next_deadline_ns = next_deadline_ns.saturating_add(period_ns);
         let after_ns = shared.clock.now_ns();
         if next_deadline_ns > after_ns {
             pacer.sleep_until_ns(&shared.clock, next_deadline_ns, &shared.running);
-        } else if after_ns.saturating_sub(next_deadline_ns) > period_ns * 4 {
-            next_deadline_ns = after_ns;
+        } else {
+            deadline_overruns = deadline_overruns.saturating_add(1);
         }
     }
 
     ProprioThreadReport {
         cycles,
+        deadline_overruns,
         capture_to_timestamp_ns,
         cycle_latencies_ns,
     }
