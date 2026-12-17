@@ -873,11 +873,34 @@ contract ActionGate {
         }
 
         if (hasDualFactor) {
+            bytes32 boundScheme = modelRegistry.proofSchemeOf(req.modelId);
+            if (
+                boundScheme != bytes32(0) && boundScheme != ReasonCodes.PROOF_SCHEME_BN254_GROTH16
+                    && boundScheme != ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+            ) {
+                return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME, bytes32(0));
+            }
             if (req.proofSchemeId != bytes32(0)) {
-                bytes32 boundScheme = modelRegistry.proofSchemeOf(req.modelId);
+                if (
+                    req.proofSchemeId != ReasonCodes.PROOF_SCHEME_BN254_GROTH16
+                        && req.proofSchemeId != ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+                ) {
+                    return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME, bytes32(0));
+                }
                 if (boundScheme != bytes32(0) && boundScheme != req.proofSchemeId) {
                     return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME, bytes32(0));
                 }
+            }
+            bytes32 bn254SchemeId = req.proofSchemeId != bytes32(0)
+                ? req.proofSchemeId
+                : (boundScheme != bytes32(0) ? boundScheme : ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
+            (bool bn254Active, bytes32 bn254Reason,) = modelRegistry.evaluateProofScheme(bn254SchemeId);
+            if (!bn254Active) {
+                return (
+                    false,
+                    bn254Reason == bytes32(0) ? ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME : bn254Reason,
+                    bytes32(0)
+                );
             }
             (bool dfOk, bytes32 dfReason) = _verifyDualFactor(messageHash, req.modelId, req.dualFactor);
             if (!dfOk) {
