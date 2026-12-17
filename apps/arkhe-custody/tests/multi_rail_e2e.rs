@@ -14,8 +14,9 @@ use arkhe_custody::service::{
 };
 use arkhe_custody::store::InMemoryCustodyStore;
 use arkhe_verify_core::rfc3161::{
-    build_p256_crl_der, build_p256_tsa_chain_with_cdp_from_seeds, build_rfc3161_cms_resp_der,
-    build_rfc3161_cms_token_from_seed,
+    build_p256_crl_der, build_p256_ocsp_response_der,
+    build_p256_tsa_chain_with_cdp_and_ocsp_from_seeds, build_p256_tsa_chain_with_cdp_from_seeds,
+    build_rfc3161_cms_resp_der, build_rfc3161_cms_token_from_seed, OcspTestCertStatus,
 };
 use arkhe_verify_core::snapshot_checkpoint::{
     SignedSnapshotCheckpoint, SnapshotCheckpointTrust, SNAPSHOT_CHECKPOINT_VERSION,
@@ -613,7 +614,7 @@ async fn full_multi_rail_custody_commit_and_offline_verification_without_network
     bad_btc.bitcoin_anchor.as_mut().unwrap().broadcast = false;
     assert!(verify_custody_bundle_offline(&bad_btc, &trust).is_err());
 
-    // Non-empty ocsp_responses_der_b64 must be rejected fail-closed with unsupported-collateral error.
+    // Malformed ocsp_responses_der_b64 must be rejected fail-closed via verify_cms_ocsp_responses_offline.
     let mut with_ocsp = bundle.clone();
     with_ocsp
         .revocation_collateral
@@ -622,10 +623,10 @@ async fn full_multi_rail_custody_commit_and_offline_verification_without_network
             0x30, 0x09, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
         ]));
     let ocsp_err = verify_custody_bundle_offline(&with_ocsp, &trust)
-        .expect_err("offline verification must reject non-empty ocsp_responses_der_b64");
+        .expect_err("offline verification must reject malformed ocsp_responses_der_b64");
     assert!(
         ocsp_err.to_string().to_lowercase().contains("ocsp"),
-        "expected unsupported OCSP collateral error, got: {ocsp_err}"
+        "expected OCSP verification error, got: {ocsp_err}"
     );
 }
 
@@ -1497,4 +1498,336 @@ async fn stage1_kms_or_tsa_failure_triggers_zero_rekor_or_bitcoin_calls() {
     assert_eq!(tsa_calls.load(Ordering::SeqCst), 0);
     assert_eq!(rekor_calls.load(Ordering::SeqCst), 0);
     assert_eq!(btc_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn ocsp_only_tsa_commits_and_verifies_offline() {
+    let snapshot_sk = SigningKey::from_bytes(&[0x91; 32]);
+    let snapshot_trust =
+        SnapshotCheckpointTrust::single_key("snap-key-1", snapshot_sk.verifying_key().to_bytes());
+    let kms_sk = SigningKey::from_bytes(&[0x92; 32]);
+    let kms_vk = kms_sk.verifying_key().to_bytes();
+
+    let kms_sk_srv = kms_sk.clone();
+    let kms_router = Router::new().route(
+        "/v1/sign",
+        post(move |Json(body): Json<Value>| {
+            let sk = kms_sk_srv.clone();
+            async move {
+                let digest = STANDARD
+                    .decode(body["digest_b64"].as_str().unwrap())
+                    .unwrap();
+                let sig = sk.sign(&digest);
+                Json(json!({
+                    "signature_b64": STANDARD.encode(sig.to_bytes()),
+                    "key_id": "kms-key-ocsp-01"
+                }))
+            }
+        }),
+    );
+    let (kms_base, kms_handle) = spawn_axum(kms_router).await;
+
+    let root_seed = [0x93u8; 32];
+    let leaf_seed = [0x94u8; 32];
+    let not_before = 1_760_000_000u64;
+    let not_after = 1_800_000_000u64;
+    let gen_time = 1_770_000_000u64;
+
+    let ocsp_bytes_holder: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let ocsp_holder_srv = Arc::clone(&ocsp_bytes_holder);
+    let ocsp_router = Router::new().route(
+        "/ocsp",
+        post(move |headers: HeaderMap, body: Bytes| {
+            let holder = Arc::clone(&ocsp_holder_srv);
+            async move {
+                assert_eq!(
+                    headers
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("application/ocsp-request")
+                );
+                assert_eq!(body.first(), Some(&0x30));
+                let bytes = holder.lock().unwrap().clone();
+                ([(header::CONTENT_TYPE, "application/ocsp-response")], bytes)
+            }
+        }),
+    );
+    let (ocsp_base, ocsp_handle) = spawn_axum(ocsp_router).await;
+    let ocsp_url = format!("{ocsp_base}/ocsp");
+
+    let (root_cert_der, leaf_cert_der) = build_p256_tsa_chain_with_cdp_and_ocsp_from_seeds(
+        &root_seed,
+        &leaf_seed,
+        not_before,
+        not_after,
+        None,
+        Some(&ocsp_url),
+    )
+    .unwrap();
+    let good_ocsp_der = build_p256_ocsp_response_der(
+        &leaf_cert_der,
+        &root_cert_der,
+        &root_seed,
+        None,
+        OcspTestCertStatus::Good,
+        gen_time,
+        gen_time - 60,
+        Some(gen_time + 3_600),
+    )
+    .unwrap();
+    *ocsp_bytes_holder.lock().unwrap() = good_ocsp_der;
+
+    let root_for_tsa = root_cert_der.clone();
+    let leaf_for_tsa = leaf_cert_der.clone();
+    let tsa_router = Router::new().route(
+        "/tsa",
+        post(move |body: Bytes| {
+            let root = root_for_tsa.clone();
+            let leaf = leaf_for_tsa.clone();
+            async move {
+                let imprint = extract_tsq_imprint(&body);
+                let token_der = build_rfc3161_cms_token_from_seed(
+                    &imprint,
+                    11,
+                    gen_time,
+                    &leaf_seed,
+                    &[leaf, root],
+                )
+                .unwrap();
+                let resp_der = build_rfc3161_cms_resp_der(&token_der);
+                (
+                    [(header::CONTENT_TYPE, "application/timestamp-reply")],
+                    resp_der,
+                )
+            }
+        }),
+    );
+    let (tsa_base, tsa_handle) = spawn_axum(tsa_router).await;
+
+    let service = CustodyService::new(
+        Arc::new(InMemoryCustodyStore::default()),
+        snapshot_trust.clone(),
+        Arc::new(
+            HttpKmsCheckpointSigner::new(
+                format!("{kms_base}/v1/sign"),
+                "tok",
+                "kms-key-ocsp-01",
+                Duration::from_secs(5),
+            )
+            .unwrap(),
+        ),
+        Arc::new(
+            HttpTsaClient::new(format!("{tsa_base}/tsa"), None, Duration::from_secs(5)).unwrap(),
+        ),
+        vec![root_cert_der.clone()],
+        Arc::new(
+            HttpRevocationFetcher::new(Duration::from_secs(5), true)
+                .unwrap()
+                .with_trust_anchors(vec![root_cert_der.clone()]),
+        ),
+        None,
+        None,
+    );
+
+    let bundle = service
+        .commit(make_signed_commit_request(&snapshot_sk))
+        .await
+        .expect("OCSP-only TSA commit must succeed when require_collateral is true");
+    assert!(bundle.revocation_collateral.crls_der_b64.is_empty());
+    assert_eq!(bundle.revocation_collateral.ocsp_responses_der_b64.len(), 1);
+    assert_eq!(bundle.revocation_collateral.source_urls, vec![ocsp_url]);
+
+    // Drop all mock servers and verify offline with zero network access.
+    kms_handle.abort();
+    ocsp_handle.abort();
+    tsa_handle.abort();
+
+    let trust = OfflineCustodyTrust {
+        snapshot_trust,
+        kms_verifying_key: kms_vk,
+        tsa_trust_anchors_der: vec![root_cert_der],
+        rekor_trusted_root_json: None,
+        require_rekor: false,
+        require_bitcoin: false,
+        min_bitcoin_confirmations: 0,
+        bitcoin_chain_policy: None,
+    };
+    let report = verify_custody_bundle_offline(&bundle, &trust)
+        .expect("OCSP-only custody bundle must verify offline");
+    assert_eq!(
+        hex::encode(report.commitment_digest),
+        bundle.commitment_digest_hex
+    );
+}
+
+#[tokio::test]
+async fn revoked_tsa_leaf_in_ocsp_is_rejected_at_seal_and_offline() {
+    let snapshot_sk = SigningKey::from_bytes(&[0xa1; 32]);
+    let snapshot_trust =
+        SnapshotCheckpointTrust::single_key("snap-key-1", snapshot_sk.verifying_key().to_bytes());
+    let kms_sk = SigningKey::from_bytes(&[0xa2; 32]);
+    let kms_vk = kms_sk.verifying_key().to_bytes();
+
+    let kms_sk_srv = kms_sk.clone();
+    let kms_router = Router::new().route(
+        "/v1/sign",
+        post(move |Json(body): Json<Value>| {
+            let sk = kms_sk_srv.clone();
+            async move {
+                let digest = STANDARD
+                    .decode(body["digest_b64"].as_str().unwrap())
+                    .unwrap();
+                let sig = sk.sign(&digest);
+                Json(json!({
+                    "signature_b64": STANDARD.encode(sig.to_bytes()),
+                    "key_id": "kms-key-ocsp-revoked"
+                }))
+            }
+        }),
+    );
+    let (kms_base, kms_handle) = spawn_axum(kms_router).await;
+
+    let root_seed = [0xa3u8; 32];
+    let leaf_seed = [0xa4u8; 32];
+    let not_before = 1_760_000_000u64;
+    let not_after = 1_800_000_000u64;
+    let gen_time = 1_770_000_000u64;
+
+    let ocsp_bytes_holder: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let ocsp_holder_srv = Arc::clone(&ocsp_bytes_holder);
+    let ocsp_router = Router::new().route(
+        "/ocsp",
+        post(move || {
+            let holder = Arc::clone(&ocsp_holder_srv);
+            async move {
+                let bytes = holder.lock().unwrap().clone();
+                ([(header::CONTENT_TYPE, "application/ocsp-response")], bytes)
+            }
+        }),
+    );
+    let (ocsp_base, ocsp_handle) = spawn_axum(ocsp_router).await;
+    let ocsp_url = format!("{ocsp_base}/ocsp");
+
+    let (root_cert_der, leaf_cert_der) = build_p256_tsa_chain_with_cdp_and_ocsp_from_seeds(
+        &root_seed,
+        &leaf_seed,
+        not_before,
+        not_after,
+        None,
+        Some(&ocsp_url),
+    )
+    .unwrap();
+    let revoked_ocsp_der = build_p256_ocsp_response_der(
+        &leaf_cert_der,
+        &root_cert_der,
+        &root_seed,
+        None,
+        OcspTestCertStatus::Revoked(gen_time - 100),
+        gen_time,
+        gen_time - 3_600,
+        Some(gen_time + 3_600),
+    )
+    .unwrap();
+    *ocsp_bytes_holder.lock().unwrap() = revoked_ocsp_der.clone();
+
+    let root_for_tsa = root_cert_der.clone();
+    let leaf_for_tsa = leaf_cert_der.clone();
+    let tsa_router = Router::new().route(
+        "/tsa",
+        post(move |body: Bytes| {
+            let root = root_for_tsa.clone();
+            let leaf = leaf_for_tsa.clone();
+            async move {
+                let imprint = extract_tsq_imprint(&body);
+                let token_der = build_rfc3161_cms_token_from_seed(
+                    &imprint,
+                    12,
+                    gen_time,
+                    &leaf_seed,
+                    &[leaf, root],
+                )
+                .unwrap();
+                let resp_der = build_rfc3161_cms_resp_der(&token_der);
+                (
+                    [(header::CONTENT_TYPE, "application/timestamp-reply")],
+                    resp_der,
+                )
+            }
+        }),
+    );
+    let (tsa_base, tsa_handle) = spawn_axum(tsa_router).await;
+
+    let service = CustodyService::new(
+        Arc::new(InMemoryCustodyStore::default()),
+        snapshot_trust.clone(),
+        Arc::new(
+            HttpKmsCheckpointSigner::new(
+                format!("{kms_base}/v1/sign"),
+                "tok",
+                "kms-key-ocsp-revoked",
+                Duration::from_secs(5),
+            )
+            .unwrap(),
+        ),
+        Arc::new(
+            HttpTsaClient::new(format!("{tsa_base}/tsa"), None, Duration::from_secs(5)).unwrap(),
+        ),
+        vec![root_cert_der.clone()],
+        Arc::new(HttpRevocationFetcher::new(Duration::from_secs(5), true).unwrap()),
+        None,
+        None,
+    );
+
+    // 1. Seal-time self-check must reject the revoked OCSP response fail-closed.
+    let err = service
+        .commit(make_signed_commit_request(&snapshot_sk))
+        .await
+        .expect_err("revoked TSA leaf in OCSP must be rejected fail-closed at seal time");
+    assert!(
+        err.to_string().to_lowercase().contains("ocsp")
+            || err.to_string().to_lowercase().contains("revoked"),
+        "expected OCSP revocation error, got: {err}"
+    );
+
+    // 2. Offline bundle verification must also reject a bundle carrying the revoked OCSP response.
+    let good_ocsp_der = build_p256_ocsp_response_der(
+        &leaf_cert_der,
+        &root_cert_der,
+        &root_seed,
+        None,
+        OcspTestCertStatus::Good,
+        gen_time,
+        gen_time - 60,
+        Some(gen_time + 3_600),
+    )
+    .unwrap();
+    *ocsp_bytes_holder.lock().unwrap() = good_ocsp_der;
+
+    let mut bundle = service
+        .commit(make_signed_commit_request(&snapshot_sk))
+        .await
+        .expect("commit with good OCSP response must succeed");
+    bundle.revocation_collateral.ocsp_responses_der_b64 = vec![STANDARD.encode(&revoked_ocsp_der)];
+
+    kms_handle.abort();
+    ocsp_handle.abort();
+    tsa_handle.abort();
+
+    let trust = OfflineCustodyTrust {
+        snapshot_trust,
+        kms_verifying_key: kms_vk,
+        tsa_trust_anchors_der: vec![root_cert_der],
+        rekor_trusted_root_json: None,
+        require_rekor: false,
+        require_bitcoin: false,
+        min_bitcoin_confirmations: 0,
+        bitcoin_chain_policy: None,
+    };
+    let offline_err = verify_custody_bundle_offline(&bundle, &trust)
+        .expect_err("revoked OCSP response must be rejected offline");
+    assert!(
+        offline_err.to_string().to_lowercase().contains("ocsp")
+            || offline_err.to_string().to_lowercase().contains("revoked"),
+        "expected offline OCSP revocation error, got: {offline_err}"
+    );
 }

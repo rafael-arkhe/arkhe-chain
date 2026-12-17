@@ -15,6 +15,11 @@ test('standalone GovTech shell uses shared design system topbar and preserves of
   assert.match(layout, /@arkhe\/ui\/tokens\.css/);
   assert.match(layout, /@arkhe\/ui\/styles\/base\.css/);
   assert.match(layout, /@arkhe\/ui\/styles\/govtech\.css/);
+  assert.match(layout, /\.\/govtech-a11y\.css/);
+  assert.ok(
+    layout.indexOf('@arkhe/ui/styles/govtech.css') < layout.indexOf('./govtech-a11y.css'),
+    'govtech-a11y.css must be imported after @arkhe/ui/styles/govtech.css',
+  );
   assert.match(shell, /ArkheTopbar/);
   assert.match(shell, /currentSurface="govtech"/);
   assert.doesNotMatch(shell, /gov-account-bar/);

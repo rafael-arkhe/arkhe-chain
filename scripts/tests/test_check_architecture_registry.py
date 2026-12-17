@@ -355,6 +355,12 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             tmp_path = Path(tmp)
             upstream = tmp_path / "upstream"
             upstream.mkdir()
+            crate_dir = upstream / "crates/arkhe-solana-billing"
+            crate_dir.mkdir(parents=True)
+            (crate_dir / "Cargo.toml").write_text(
+                '[package]\nname = "arkhe-solana-billing"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
             subprocess.run(
                 ["git", "-C", str(upstream), "init", "-b", custom_branch],
                 check=True,
@@ -362,7 +368,7 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             )
             (upstream / "README.md").write_text("# arkhe-solana\n", encoding="utf-8")
             subprocess.run(
-                ["git", "-C", str(upstream), "add", "README.md"],
+                ["git", "-C", str(upstream), "add", "."],
                 check=True,
                 capture_output=True,
             )
@@ -407,7 +413,14 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                         "default_branch": custom_branch,
                         "min_rev": base_sha,
                     }
-                }
+                },
+                "domain_crates": {
+                    "arkhe-solana-billing": {
+                        "owner_repo": "rafael-arkhe/arkhe-solana",
+                        "canonical_path": "crates/arkhe-solana-billing",
+                        "min_rev": base_sha,
+                    }
+                },
             }
             errors = check_architecture_registry.validate_canonical_paths_and_main_reachability(
                 ci_checkout, "rafael-arkhe/arkhe-solana", registry_with_default_branch
@@ -452,6 +465,24 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             self.assertTrue(
                 any("Revisão mínima inacessível na branch" in err for err in bad_errors),
                 msg=bad_errors,
+            )
+
+            # 4. Repositório sem nenhuma referência resolvível (sem commits/HEAD) falha fechado.
+            empty_repo = tmp_path / "empty-repo"
+            empty_repo.mkdir()
+            subprocess.run(
+                ["git", "-C", str(empty_repo), "init", "-b", custom_branch],
+                check=True,
+                capture_output=True,
+            )
+            empty_errors = (
+                check_architecture_registry.validate_canonical_paths_and_main_reachability(
+                    empty_repo, "rafael-arkhe/arkhe-solana", registry_without_default_branch
+                )
+            )
+            self.assertTrue(
+                any("Não foi possível resolver a branch principal" in err for err in empty_errors),
+                msg=empty_errors,
             )
 
     def test_resolves_head_fallback_in_single_ref_ci_checkout(self) -> None:
