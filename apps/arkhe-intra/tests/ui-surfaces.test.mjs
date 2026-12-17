@@ -140,7 +140,7 @@ test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher me
 
   const billingPage = readFileSync(join(root, 'app/faturamento/page.tsx'), 'utf8');
   assert.ok(billingPage.includes("api<BillingState>('billing')"), '/faturamento must load GET /api/billing');
-  assert.ok(billingPage.includes("billing/customer"), '/faturamento must wire POST /api/billing/customer');
+  assert.ok(billingPage.includes("billing/plans"), '/faturamento must load GET /api/billing/plans');
   assert.ok(billingPage.includes("billing/checkout"), '/faturamento must wire POST /api/billing/checkout');
   assert.ok(billingPage.includes("billing/portal"), '/faturamento must wire POST /api/billing/portal');
 
