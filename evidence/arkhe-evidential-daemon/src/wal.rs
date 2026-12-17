@@ -1,20 +1,39 @@
 //! WAL evidencial append-only com `fsync` e rollback atômico por truncamento em erro de escrita.
 
 use crate::protocol::{EvidentialError, EvidentialWalStore, WalEntry};
+use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+
+/// Metadados sidecar atômicos do WAL (`<wal_path>.meta.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalSidecarMeta {
+    pub entry_count: u64,
+    pub byte_len: u64,
+}
+
+/// Retorna o caminho canônico do arquivo de metadados sidecar (`<wal_path>.meta.json`).
+pub fn sidecar_meta_path(wal_path: &Path) -> PathBuf {
+    let mut os = wal_path.as_os_str().to_os_string();
+    os.push(".meta.json");
+    PathBuf::from(os)
+}
 
 /// Armazenamento WAL durável em NDJSON com escrita atômica e recuperação fail-closed.
 pub struct FileEvidentialWal {
     path: PathBuf,
+    meta_path: PathBuf,
     write_lock: Mutex<()>,
+    full_scan_count: AtomicU64,
 }
 
 impl FileEvidentialWal {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, EvidentialError> {
         let path = path.as_ref().to_path_buf();
+        let meta_path = sidecar_meta_path(&path);
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| {
@@ -38,12 +57,23 @@ impl FileEvidentialWal {
         }
         Ok(Self {
             path,
+            meta_path,
             write_lock: Mutex::new(()),
+            full_scan_count: AtomicU64::new(0),
         })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn meta_path(&self) -> &Path {
+        &self.meta_path
+    }
+
+    /// Contador diagnóstico de varreduras completas do arquivo NDJSON do WAL.
+    pub fn full_scan_count(&self) -> u64 {
+        self.full_scan_count.load(Ordering::Acquire)
     }
 }
 
@@ -53,6 +83,7 @@ impl EvidentialWalStore for FileEvidentialWal {
             .write_lock
             .lock()
             .map_err(|_| EvidentialError::Wal("lock do WAL envenenado".into()))?;
+        self.full_scan_count.fetch_add(1, Ordering::AcqRel);
         let file = File::open(&self.path).map_err(|e| {
             EvidentialError::Wal(format!("falha ao abrir WAL {}: {e}", self.path.display()))
         })?;

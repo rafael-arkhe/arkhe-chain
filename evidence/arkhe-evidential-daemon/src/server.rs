@@ -28,7 +28,7 @@ use tokio::sync::{watch, Mutex};
 /// assinatura `ML-DSA-65` fixada e ordenação estrita âncora-antes-do-WAL.
 pub struct EvidentialDaemonEngine {
     graph: WormGraph,
-    wal: Arc<dyn EvidentialWalStore>,
+    wal: Arc<FileEvidentialWal>,
     peer_policy: EvidentialPeerPolicy,
     signer: Arc<dyn DaemonReceiptSigner>,
     anchor: Arc<dyn EvidenceAnchor>,
@@ -71,6 +71,11 @@ impl EvidentialDaemonEngine {
             receipts: Mutex::new(receipts),
             append_gate: Mutex::new(()),
         })
+    }
+
+    /// Retorna o número de varreduras completas executadas no arquivo NDJSON do WAL.
+    pub fn wal_full_scan_count(&self) -> u64 {
+        self.wal.full_scan_count()
     }
 
     async fn snapshot_meta(&self) -> (String, usize, u64) {

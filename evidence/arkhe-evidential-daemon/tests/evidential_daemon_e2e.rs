@@ -482,3 +482,325 @@ async fn default_build_rejects_forgeable_zero_or_unverified_anchor_proof() {
     let wal_after = std::fs::read(&wal_path).unwrap_or_default();
     assert_eq!(wal_before, wal_after);
 }
+
+struct SwitchableAnchor {
+    inner: arkhe_evidential_daemon::FileLedgerEvidenceAnchor,
+    fail_next: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl EvidenceAnchor for SwitchableAnchor {
+    async fn anchor_commitment(
+        &self,
+        commitment: &AnchorCommitment,
+    ) -> Result<AnchorProof, EvidentialError> {
+        if self.fail_next.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(EvidentialError::AnchorFailed(
+                "falha simulada de ancoragem".into(),
+            ));
+        }
+        self.inner.anchor_commitment(commitment).await
+    }
+}
+
+#[tokio::test]
+async fn evidential_daemon_sidecar_wal_and_cached_peaks_parity() {
+    use arkhe_evidential_daemon::wal::{sidecar_meta_path, WalSidecarMeta};
+    use arkhe_evidential_daemon::FileLedgerEvidenceAnchor;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = TempDir::new().unwrap();
+    let wal_path = tmp.path().join("sidecar-wal.ndjson");
+    let meta_path = sidecar_meta_path(&wal_path);
+    let anchor_ledger = tmp.path().join("sidecar-anchor.ndjson");
+
+    let uid = current_uid();
+    let pid = std::process::id() as i32;
+    let creds = EvidentialPeerCredentials {
+        uid,
+        gid: uid,
+        pid: Some(pid),
+    };
+
+    let daemon_seed = [0x81u8; 32];
+    let anchor_seed = [0x82u8; 32];
+    let anchor_pk_hex = ml_dsa_65_pk_hex_for_seed(anchor_seed);
+
+    let signer = Arc::new(MlDsa65DaemonSigner::from_seed_hex(&hex::encode(daemon_seed)).unwrap());
+    let anchor_signer = MlDsa65DaemonSigner::from_seed_hex(&hex::encode(anchor_seed)).unwrap();
+    let switchable_anchor = Arc::new(SwitchableAnchor {
+        inner: FileLedgerEvidenceAnchor::new("sidecar-test-anchor", &anchor_ledger, anchor_signer),
+        fail_next: AtomicBool::new(false),
+    });
+    let policy = EvidentialPeerPolicy::new(vec![uid], Some(vec![pid])).unwrap();
+
+    let engine = EvidentialDaemonEngine::open(
+        &wal_path,
+        policy.clone(),
+        Arc::clone(&signer) as Arc<dyn arkhe_evidential_daemon::protocol::DaemonReceiptSigner>,
+        Arc::clone(&switchable_anchor) as Arc<dyn EvidenceAnchor>,
+        anchor_pk_hex.clone(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        engine.wal_full_scan_count(),
+        1,
+        "startup deve executar exatamente uma varredura completa do WAL"
+    );
+
+    // Sondas iniciais (Status, Health, GetEvidence) não devem disparar varredura do WAL.
+    let status = engine
+        .handle_command(creds, EvidentialIpcCommand::Status)
+        .await;
+    assert!(status.ok);
+    assert_eq!(status.wal_len, 0);
+    let health = engine
+        .handle_command(creds, EvidentialIpcCommand::Health)
+        .await;
+    assert!(health.ok);
+    assert_eq!(health.wal_len, 0);
+    let missing = engine
+        .handle_command(
+            creds,
+            EvidentialIpcCommand::GetEvidence {
+                record_hash_hex: Digest32([0xAAu8; 32]).to_hex(),
+            },
+        )
+        .await;
+    assert!(missing.ok);
+    assert!(missing.envelope.is_none());
+    assert_eq!(
+        engine.wal_full_scan_count(),
+        1,
+        "Status, Health e GetEvidence devem usar contador O(1) sem reler o WAL"
+    );
+
+    // 512 AppendEvidence consecutivos com verificação bit a bit contra rebuild().
+    let mut record_hashes = Vec::with_capacity(514);
+    let mut prev_hash: Option<Digest32> = None;
+    for i in 0..512u64 {
+        let parents = prev_hash.into_iter().collect();
+        let env = sample_envelope(
+            format!("sidecar-rec-{i}").as_bytes(),
+            format!("sidecar-payload-{i}").as_bytes(),
+            parents,
+        );
+        let hash = env.record_hash;
+        let resp = engine
+            .handle_command(
+                creds,
+                EvidentialIpcCommand::AppendEvidence { envelope: env },
+            )
+            .await;
+        assert!(resp.ok, "append #{i} falhou: {:?}", resp.error);
+        assert_eq!(resp.code, CODE_OK);
+        assert_eq!(resp.wal_len, i + 1);
+        assert_eq!(resp.mmr_len, (i + 1) as usize);
+        record_hashes.push(hash);
+        prev_hash = Some(hash);
+
+        if i < 16 || i == 255 || i == 511 {
+            let rebuilt = arkhe_wormgraph::regenerate::rebuild(&record_hashes)
+                .expect("rebuild deve calcular snapshot canônico");
+            assert_eq!(
+                resp.mmr_root_hex,
+                rebuilt.root.to_hex(),
+                "raiz MMR em cache divergiu de rebuild() no registro {}",
+                i + 1
+            );
+        }
+    }
+
+    // Mais sondas após 512 commits: ainda zero varreduras adicionais.
+    let status_512 = engine
+        .handle_command(creds, EvidentialIpcCommand::Status)
+        .await;
+    assert!(status_512.ok);
+    assert_eq!(status_512.wal_len, 512);
+    assert_eq!(status_512.mmr_len, 512);
+    let get_last = engine
+        .handle_command(
+            creds,
+            EvidentialIpcCommand::GetEvidence {
+                record_hash_hex: record_hashes.last().unwrap().to_hex(),
+            },
+        )
+        .await;
+    assert!(get_last.ok);
+    assert!(get_last.envelope.is_some());
+    assert_eq!(
+        engine.wal_full_scan_count(),
+        1,
+        "full_scan_count deve permanecer 1 após Status, Health, GetEvidence e 512 AppendEvidence"
+    );
+
+    // Verifica que o sidecar <wal_path>.meta.json corresponde exatamente ao WAL em disco.
+    let actual_wal_len = std::fs::metadata(&wal_path).unwrap().len();
+    let sidecar_bytes_before = std::fs::read(&meta_path)
+        .expect("arquivo sidecar <wal_path>.meta.json deve existir após commits");
+    let sidecar_meta: WalSidecarMeta =
+        serde_json::from_slice(&sidecar_bytes_before).expect("sidecar deve ser JSON válido");
+    assert_eq!(
+        sidecar_meta,
+        WalSidecarMeta {
+            entry_count: 512,
+            byte_len: actual_wal_len,
+        }
+    );
+
+    // Falha de ancoragem não pode mutar WAL, sidecar nem cache de picos MMR.
+    let wal_bytes_before_fail = std::fs::read(&wal_path).unwrap();
+    switchable_anchor.fail_next.store(true, Ordering::Release);
+    let failed_env = sample_envelope(
+        b"sidecar-rec-fail",
+        b"must-rollback",
+        vec![prev_hash.unwrap()],
+    );
+    let failed_resp = engine
+        .handle_command(
+            creds,
+            EvidentialIpcCommand::AppendEvidence {
+                envelope: failed_env,
+            },
+        )
+        .await;
+    assert!(!failed_resp.ok);
+    assert_eq!(failed_resp.code, CODE_ANCHOR_FAILED_WAL_ROLLED_BACK);
+    assert_eq!(failed_resp.wal_len, 512);
+    assert_eq!(failed_resp.mmr_len, 512);
+    assert_eq!(failed_resp.mmr_root_hex, status_512.mmr_root_hex);
+    assert_eq!(std::fs::read(&wal_path).unwrap(), wal_bytes_before_fail);
+    assert_eq!(std::fs::read(&meta_path).unwrap(), sidecar_bytes_before);
+    assert_eq!(engine.wal_full_scan_count(), 1);
+
+    // Commit #513 após rollback mantém paridade exata com rebuild().
+    switchable_anchor.fail_next.store(false, Ordering::Release);
+    let env_513 = sample_envelope(b"sidecar-rec-513", b"payload-513", vec![prev_hash.unwrap()]);
+    let hash_513 = env_513.record_hash;
+    let resp_513 = engine
+        .handle_command(
+            creds,
+            EvidentialIpcCommand::AppendEvidence { envelope: env_513 },
+        )
+        .await;
+    assert!(resp_513.ok);
+    assert_eq!(resp_513.wal_len, 513);
+    assert_eq!(resp_513.mmr_len, 513);
+    record_hashes.push(hash_513);
+    prev_hash = Some(hash_513);
+    let rebuilt_513 = arkhe_wormgraph::regenerate::rebuild(&record_hashes).unwrap();
+    assert_eq!(resp_513.mmr_root_hex, rebuilt_513.root.to_hex());
+    assert_eq!(engine.wal_full_scan_count(), 1);
+    drop(engine);
+
+    // Recuperação fail-closed 1: sidecar deletado antes da reinicialização.
+    std::fs::remove_file(&meta_path).unwrap();
+    let engine_reopened_deleted = EvidentialDaemonEngine::open(
+        &wal_path,
+        policy.clone(),
+        Arc::clone(&signer) as Arc<dyn arkhe_evidential_daemon::protocol::DaemonReceiptSigner>,
+        Arc::clone(&switchable_anchor) as Arc<dyn EvidenceAnchor>,
+        anchor_pk_hex.clone(),
+    )
+    .await
+    .unwrap();
+    let scans_after_reopen = engine_reopened_deleted.wal_full_scan_count();
+    let status_recovered = engine_reopened_deleted
+        .handle_command(creds, EvidentialIpcCommand::Status)
+        .await;
+    assert!(status_recovered.ok);
+    assert_eq!(status_recovered.wal_len, 513);
+    assert_eq!(status_recovered.mmr_len, 513);
+    assert_eq!(status_recovered.mmr_root_hex, rebuilt_513.root.to_hex());
+    let recreated_meta: WalSidecarMeta =
+        serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+    assert_eq!(
+        recreated_meta,
+        WalSidecarMeta {
+            entry_count: 513,
+            byte_len: std::fs::metadata(&wal_path).unwrap().len(),
+        }
+    );
+
+    // Commit #514 após recuperação não dispara novas varreduras e mantém paridade MMR.
+    let env_514 = sample_envelope(b"sidecar-rec-514", b"payload-514", vec![prev_hash.unwrap()]);
+    let hash_514 = env_514.record_hash;
+    let resp_514 = engine_reopened_deleted
+        .handle_command(
+            creds,
+            EvidentialIpcCommand::AppendEvidence { envelope: env_514 },
+        )
+        .await;
+    assert!(resp_514.ok);
+    assert_eq!(resp_514.wal_len, 514);
+    assert_eq!(resp_514.mmr_len, 514);
+    record_hashes.push(hash_514);
+    let rebuilt_514 = arkhe_wormgraph::regenerate::rebuild(&record_hashes).unwrap();
+    assert_eq!(resp_514.mmr_root_hex, rebuilt_514.root.to_hex());
+    assert_eq!(
+        engine_reopened_deleted.wal_full_scan_count(),
+        scans_after_reopen
+    );
+    drop(engine_reopened_deleted);
+
+    // Recuperação fail-closed 2: sidecar obsoleto (byte_len/entry_count divergentes).
+    let stale_meta = serde_json::to_vec(&WalSidecarMeta {
+        entry_count: 1,
+        byte_len: 12,
+    })
+    .unwrap();
+    std::fs::write(&meta_path, stale_meta).unwrap();
+    let engine_reopened_stale = EvidentialDaemonEngine::open(
+        &wal_path,
+        policy.clone(),
+        Arc::clone(&signer) as Arc<dyn arkhe_evidential_daemon::protocol::DaemonReceiptSigner>,
+        Arc::clone(&switchable_anchor) as Arc<dyn EvidenceAnchor>,
+        anchor_pk_hex.clone(),
+    )
+    .await
+    .unwrap();
+    let status_stale_recovered = engine_reopened_stale
+        .handle_command(creds, EvidentialIpcCommand::Status)
+        .await;
+    assert!(status_stale_recovered.ok);
+    assert_eq!(status_stale_recovered.wal_len, 514);
+    assert_eq!(status_stale_recovered.mmr_len, 514);
+    assert_eq!(
+        status_stale_recovered.mmr_root_hex,
+        rebuilt_514.root.to_hex()
+    );
+    let repaired_meta: WalSidecarMeta =
+        serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+    assert_eq!(
+        repaired_meta,
+        WalSidecarMeta {
+            entry_count: 514,
+            byte_len: std::fs::metadata(&wal_path).unwrap().len(),
+        }
+    );
+    drop(engine_reopened_stale);
+
+    // Recuperação fail-closed 3: sidecar corrompido (JSON inválido).
+    std::fs::write(&meta_path, b"{corrupted-sidecar").unwrap();
+    let engine_reopened_corrupt = EvidentialDaemonEngine::open(
+        &wal_path,
+        policy,
+        Arc::clone(&signer) as Arc<dyn arkhe_evidential_daemon::protocol::DaemonReceiptSigner>,
+        Arc::clone(&switchable_anchor) as Arc<dyn EvidenceAnchor>,
+        anchor_pk_hex,
+    )
+    .await
+    .unwrap();
+    let status_corrupt_recovered = engine_reopened_corrupt
+        .handle_command(creds, EvidentialIpcCommand::Status)
+        .await;
+    assert!(status_corrupt_recovered.ok);
+    assert_eq!(status_corrupt_recovered.wal_len, 514);
+    assert_eq!(status_corrupt_recovered.mmr_len, 514);
+    assert_eq!(
+        status_corrupt_recovered.mmr_root_hex,
+        rebuilt_514.root.to_hex()
+    );
+}
