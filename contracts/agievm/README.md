@@ -26,7 +26,7 @@ Subárvore Foundry isolada do **Stage 0** do `AGIEVM` em `rafael-arkhe/arkhe-cha
     2. Skill revogado por governança ou revogação emergencial com timelock de 48 horas atingido → **`REJECTED_REVOKED_SKILL`**.
     3. Skill pinado com hash divergente → **`REJECTED_SKILL_HASH_MISMATCH`**.
 - **Exportação determinística de ABIs para `quadratic-agi`:**
-  - `scripts/export_abis.py`: gera arquivos JSON versionados em `contracts/agievm/abi/` para os 13 contratos canônicos (`IChatModel.json`, `ActionGate.json`, `SafetyPlane.json`, `AgiN1GateFacade.json`, `AegisPolicyRegistry.json`, `ModelRegistry.json`, `WavsSgxTeeVerifier.json`, `Uni7BridgeReceiver.json`, `MetacognitiveGate.json`, `ProofSchemeRouter.json`, `Bn254Groth16Adapter.json`, `Bls12381VerifierAdapter.json`, `PqStarkVerifierAdapter.json` e `manifest.json`) a partir de `forge inspect`, além de sincronizar e validar a tabela de hashes ABI em `contracts/agievm/README.md` e o manifesto `contracts/agievm/m4-fork-config.json`, evitando duplicação de código Solidity em `quadratic-agi` (`test_gate_path.py` e `verify_receipt.py`).
+  - `scripts/export_abis.py`: gera arquivos JSON versionados em `contracts/agievm/abi/` para os 15 contratos canônicos (`IChatModel.json`, `ActionGate.json`, `SafetyPlane.json`, `AgiN1GateFacade.json`, `AegisPolicyRegistry.json`, `ModelRegistry.json`, `WavsSgxTeeVerifier.json`, `Uni7BridgeReceiver.json`, `MetacognitiveGate.json`, `ProofSchemeRouter.json`, `Bn254Groth16Adapter.json`, `Bls12381VerifierAdapter.json`, `PqStarkVerifierAdapter.json`, `IOpenACVerifier.json`, `LeanIMTPlus.json` e `manifest.json`) a partir de `forge inspect`, além de sincronizar e validar a tabela de hashes ABI em `contracts/agievm/README.md` e o manifesto `contracts/agievm/m4-fork-config.json`, evitando duplicação de código Solidity em `quadratic-agi` (`test_gate_path.py` e `verify_receipt.py`).
 - **M4 (Harness fork em Arbitrum Sepolia):**
   - `m4-fork-config.json`: manifesto canônico da Arbitrum Sepolia (`chain_id = 421614`, `pinned_block = 338031689`, `chatevm_address = 0x3165Ad535cFde975687fcB1999a7b6F8E9b1C6D0`) consumido por padrão pelos workflows M4 (`.github/workflows/agievm-contracts.yml` e `.github/workflows/agi-n1-stage0.yml`).
   - `test/fork/ChatEvmFork.t.sol`: executa `vm.createSelectFork(RPC_URL, PINNED_BLOCK)` em modo fail-closed contra o contrato ChatEVM (`0x3165Ad535cFde975687fcB1999a7b6F8E9b1C6D0`) na Arbitrum Sepolia (`chainId = 421614`) para validar compatibilidade direta de `IChatModel.replay()`, execução ponta a ponta do `ActionGate` com verificação de `ReceiptAnchored` + `replay()` e fachada `AgiN1GateFacade` com resolução no `ModelRegistry` e verificação de `IChatModel.replay()`, com job agendado noturno e `workflow_dispatch` em `.github/workflows/agievm-contracts.yml`.
@@ -106,12 +106,12 @@ O script `script/DeployLocal.s.sol` implanta os 8 contratos abaixo com o `Safety
 
 ## Hashes de ABI (`SHA-256`)
 
-Os hashes abaixo correspondem aos 13 contratos exportados em `contracts/agievm/abi/manifest.json` (`abi_sha256` calculado sobre `json.dumps(abi, separators=(",", ":"), sort_keys=True)` em UTF-8 e `file_sha256` sobre o arquivo JSON versionado). Esta tabela é mantida e validada automaticamente por `python3 contracts/agievm/scripts/export_abis.py`:
+Os hashes abaixo correspondem aos 15 contratos exportados em `contracts/agievm/abi/manifest.json` (`abi_sha256` calculado sobre `json.dumps(abi, separators=(",", ":"), sort_keys=True)` em UTF-8 e `file_sha256` sobre o arquivo JSON versionado). Esta tabela é mantida e validada automaticamente por `python3 contracts/agievm/scripts/export_abis.py`:
 
 <!-- BEGIN:AGIEVM_ABI_HASHES -->
 | Contrato / Interface | Arquivo ABI | `abi_sha256` | `file_sha256` |
 | --- | --- | --- | --- |
-| `ActionGate` | `ActionGate.json` | `47e5e80608c5286274aeca4c387f64f0128587c774cfc1378665f84ea56a4843` | `36109499178d83e7a438ffc3282bacd23e1a819d5561284f4a560b73ebea6a17` |
+| `ActionGate` | `ActionGate.json` | `cb760352c8d56369401ba9643655a6f7d954d2f7a9e8c6f6554bd4fba911c6d5` | `7246dff89d50de050f7410a80c70a7cade8c6cd1d5614580c10319dfd250d22a` |
 | `AegisPolicyRegistry` | `AegisPolicyRegistry.json` | `183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece` | `45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1` |
 | `AgiN1GateFacade` | `AgiN1GateFacade.json` | `eaf903f4112d83febeaf7319a2afe5758c45dad1cc3731e5ed2d37a7603a6509` | `9f739bbd80bd560c7901e3920eae88e39c061cc964154702494a722f44401b0f` |
 | `Bls12381VerifierAdapter` | `Bls12381VerifierAdapter.json` | `7e70f94f698e9d8d2a382e0b05bd416a4bde05df89cf915166e4133e0b92c73e` | `2fc35828b716760980f33c64f4ccc8de01602a07c101d30e184f15416c0596b8` |
