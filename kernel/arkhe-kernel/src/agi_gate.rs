@@ -47,12 +47,12 @@ impl AgiAuthorizationMetrics {
         let prev = AgiStateMetrics {
             safety_e6: safety_e6.max(850_000),
             utility_e6: utility_e6.max(800_000),
-            capability_e6: 750_000,
+            capability_e6: 840_000,
         };
         let next = AgiStateMetrics {
             safety_e6,
             utility_e6,
-            capability_e6: 800_000,
+            capability_e6: 920_000,
         };
         Ok(Self {
             transition: AgiTransitionMetrics {
@@ -599,13 +599,13 @@ mod tests {
                 prev: AgiStateMetrics {
                     safety_e6: 950_000,
                     utility_e6: 900_000,
-                    capability_e6: 750_000,
+                    capability_e6: 840_000,
                 },
                 prev_violations: 0,
                 next: AgiStateMetrics {
                     safety_e6: 950_000,
                     utility_e6: 900_000,
-                    capability_e6: 800_000,
+                    capability_e6: 920_000,
                 },
                 next_violations: 0,
             },
@@ -613,7 +613,7 @@ mod tests {
                 state: AgiStateMetrics {
                     safety_e6: 950_000,
                     utility_e6: 900_000,
-                    capability_e6: 800_000,
+                    capability_e6: 920_000,
                 },
                 radius_e6: 25_000,
             }),
@@ -661,6 +661,15 @@ mod tests {
         non_contracting.transition.next.capability_e6 = 750_000;
         assert_eq!(
             binding.check(&non_contracting),
+            Err(AgiGateError::Rejected(AgiVerdictCode::ContractionViolated))
+        );
+
+        // 3b. ContractingStep violation: legacy 750_000 -> 800_000 fails 0.5 contraction factor
+        let mut legacy_non_contracting = ok;
+        legacy_non_contracting.transition.prev.capability_e6 = 750_000;
+        legacy_non_contracting.transition.next.capability_e6 = 800_000;
+        assert_eq!(
+            binding.check(&legacy_non_contracting),
             Err(AgiGateError::Rejected(AgiVerdictCode::ContractionViolated))
         );
 
