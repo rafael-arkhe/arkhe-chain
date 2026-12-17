@@ -75,6 +75,7 @@ jobs:
             architecture-registry.toml
             scripts/check_architecture_registry.py
             formal/constitutional_invariants.json
+          sparse-checkout-cone-mode: false
           persist-credentials: false
 
       - name: Verificar paridade SHA-256 do registro e do validador canônico
@@ -117,7 +118,8 @@ jobs:
             --repo "${TARGET_REPO}" \
             --registry "${TOOL_ROOT}/architecture-registry.toml" \
             --constitutional-manifest "${TOOL_ROOT}/formal/constitutional_invariants.json" \
-            --check-git-pin-ancestry
+            --check-git-pin-ancestry \
+            ${extra_args[@]+"${extra_args[@]}"}
 
       - name: Executar testes unitários do guarda do registro arquitetural
         if: steps.gov.outputs.use_local == 'true'
@@ -138,6 +140,8 @@ jobs:
       - name: Checkout de rafael-arkhe/arkhe-chain
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          path: arkhe-chain
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Checkout de rafael-arkhe/arkhe para validação cruzada
@@ -145,15 +149,16 @@ jobs:
         with:
           repository: rafael-arkhe/arkhe
           ref: main
-          path: .cross-repo-arkhe
+          path: arkhe
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Comparar registro arquitetural e crates entre arkhe-chain e arkhe
         run: |
           set -euo pipefail
-          python3 scripts/check_architecture_registry.py \
-            --repo-root "." \
+          python3 arkhe-chain/scripts/check_architecture_registry.py \
+            --repo-root "arkhe-chain" \
             --repo "rafael-arkhe/arkhe-chain" \
-            --compare-repo "rafael-arkhe/arkhe=.cross-repo-arkhe" \
-            --registry "architecture-registry.toml" \
-            --constitutional-manifest "formal/constitutional_invariants.json"
+            --compare-repo "rafael-arkhe/arkhe=arkhe" \
+            --registry "arkhe-chain/architecture-registry.toml" \
+            --constitutional-manifest "arkhe-chain/formal/constitutional_invariants.json"

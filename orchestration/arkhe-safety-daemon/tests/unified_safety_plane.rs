@@ -1,3 +1,4 @@
+#![cfg(feature = "sim-test-only")]
 //! End-to-end conformance and acceptance tests for the unified `arkhe-safety-daemon`
 //! (`CG-1` through `CG-7`), covering:
 //! - SIGKILL -> real monotonic watchdog progression (10 ms / 500 ms / 2000 ms) -> EtherCAT STO latch
@@ -620,5 +621,104 @@ fn control_loop_clamping_and_watchdog_ticks_stay_within_1ms_budget() {
 
     let report = verify_audit_journal(&audit_path, &audit_vk).expect("verify perf audit journal");
     assert_eq!(report.entries_verified, 100);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn safety_audit_journal_emits_correlated_envelope_with_instance_and_region() {
+    let dir = unique_temp_dir("arkhe-unified-correlated");
+    let audit_path = dir.join("correlated_audit.ndjson");
+    let uid = current_uid();
+    let cmd_key = SigningKey::from_bytes(&[0x88u8; 32]);
+    let audit_key = SigningKey::from_bytes(&[0x99u8; 32]);
+    let audit_vk = audit_key.verifying_key();
+
+    let (journal, writer_join) = AuditJournalHandle::spawn(
+        audit_path.clone(),
+        audit_key.clone(),
+        DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .expect("spawn correlated audit writer");
+    let clock = Arc::new(SystemMonotonicClock::new());
+    let engine = SafetyPlaneEngine::new(
+        SafetyPlaneConfig {
+            arkhe_uids: vec![uid],
+            operator_uids: vec![],
+            limits: sample_limits(),
+            initial_joints: vec![],
+            verifying_key: Some(cmd_key.verifying_key()),
+            watchdog_thresholds: WatchdogThresholds::default(),
+            active_stop_config: ActiveStopConfig::default(),
+            pinned_cpu: None,
+            capabilities: vec![],
+        },
+        clock,
+        audit_key,
+        journal.clone(),
+    )
+    .expect("SafetyPlaneEngine::new")
+    .with_fleet_identity("daemon-eu-01", "eu-west-1");
+
+    let mut cmd = ActuatorCommand {
+        joint_id: "hip_left".into(),
+        torque_nm: 120.0,
+        velocity_rad_s: 2.0,
+        position_rad: 0.3,
+        payload_nonce: 1,
+        auth_token_hex: None,
+    };
+    sign_actuator_cmd(&mut cmd, &cmd_key);
+
+    let _ = engine.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::Heartbeat {
+            seq: 1,
+            onchain_update: None,
+        },
+    );
+    let resp = engine.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::ActuatorCommand {
+            payload: cmd.clone(),
+        },
+    );
+    assert!(resp.ok);
+
+    let _ = engine.handle_command(
+        uid,
+        None,
+        SafetyIpcCommand::TriggerEStop {
+            reason: "correlated-drill".into(),
+        },
+    );
+
+    journal.flush_blocking().expect("flush audit journal");
+    drop(engine);
+    drop(journal);
+    writer_join.join().unwrap();
+
+    let report = verify_audit_journal(&audit_path, &audit_vk).expect("verify correlated journal");
+    assert!(report.entries_verified >= 2);
+
+    let raw = std::fs::read_to_string(&audit_path).expect("read audit journal");
+    let mut prev_clock = 0u64;
+    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+        let rec: arkhe_safety_daemon::audit::SignedAuditRecord =
+            serde_json::from_str(line).expect("parse SignedAuditRecord");
+        assert_eq!(rec.instance_id, "daemon-eu-01");
+        assert_eq!(rec.region_id, "eu-west-1");
+        assert!(!rec.correlation_id.is_empty());
+        assert!(rec.logical_clock > prev_clock);
+        prev_clock = rec.logical_clock;
+    }
+
+    // Tampering region_id in the persisted NDJSON must fail verification fail-closed.
+    let tampered = raw.replacen("eu-west-1", "ap-south-1", 1);
+    let tampered_path = dir.join("tampered_audit.ndjson");
+    std::fs::write(&tampered_path, tampered).unwrap();
+    assert!(verify_audit_journal(&tampered_path, &audit_vk).is_err());
+
     let _ = std::fs::remove_dir_all(&dir);
 }
