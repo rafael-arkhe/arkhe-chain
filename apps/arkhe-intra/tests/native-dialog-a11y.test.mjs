@@ -91,3 +91,58 @@ test('.nav-section uses --arkhe-sidebar-muted for >= 4.5:1 contrast on #112247',
   );
   assert.ok(devCss.includes('.sr-only{'), 'development.css must define .sr-only for visually-hidden status spans');
 });
+
+test('api-keys-tab guards revoke and rotate with native modal <dialog>, selectable grace window, and curl quickstart snippet', () => {
+  const apiKeysTab = readFileSync(join(root, 'components/api-keys-tab.tsx'), 'utf8');
+
+  // Direct single-click destructive/rotation handlers must not be wired to row buttons
+  assert.equal(
+    apiKeysTab.includes('onClick={() => void handleRevoke(item)}'),
+    false,
+    'api-keys-tab must not call handleRevoke(item) directly from row buttons',
+  );
+  assert.equal(
+    apiKeysTab.includes('onClick={() => void handleRotate(item)}'),
+    false,
+    'api-keys-tab must not call handleRotate(item) directly from row buttons',
+  );
+
+  // Native modal <dialog> with showModal(), onCancel, aria-labelledby, and focus restoration
+  assert.ok(apiKeysTab.includes('<dialog'), 'api-keys-tab must render a native <dialog>');
+  assert.ok(apiKeysTab.includes('element.showModal()'), 'api-keys-tab dialog must open via showModal()');
+  assert.ok(apiKeysTab.includes('onCancel={event => {'), 'api-keys-tab dialog must handle Escape via onCancel');
+  assert.ok(
+    apiKeysTab.includes('aria-labelledby="api-key-action-dialog-title"'),
+    'api-keys-tab dialog must expose aria-labelledby',
+  );
+  assert.ok(apiKeysTab.includes('previous.focus()'), 'api-keys-tab dialog must restore focus on close');
+
+  // Selectable grace presets up to 7 days (604800s) in pt-BR
+  for (const preset of [
+    'value: 0',
+    'Expirar imediatamente',
+    'value: 900',
+    '15 minutos',
+    'value: 3600',
+    '1 hora',
+    'value: 86400',
+    '24 horas',
+    'value: 259200',
+    '3 dias',
+    'value: 604800',
+    '7 dias',
+  ]) {
+    assert.ok(apiKeysTab.includes(preset), `api-keys-tab must define grace window preset: ${preset}`);
+  }
+
+  // Copyable curl quickstart snippet inside api-key-reveal-banner + visually-hidden status live region
+  assert.ok(apiKeysTab.includes('POST /v1/verify'), 'api-keys-tab must show POST /v1/verify guidance');
+  assert.ok(apiKeysTab.includes('Authorization: Bearer'), 'api-keys-tab must include Authorization: Bearer curl snippet');
+  assert.ok(apiKeysTab.includes('className="mono"'), 'api-keys-tab must render monospace curl preview');
+  assert.ok(apiKeysTab.includes('Copiar curl'), 'api-keys-tab must provide a Copiar curl button');
+  assert.match(
+    apiKeysTab,
+    /<span[\s\S]*?className="sr-only"[\s\S]*?role="status"[\s\S]*?aria-live="polite"/,
+    'api-keys-tab must mount a visually-hidden role="status" span for copy feedback',
+  );
+});

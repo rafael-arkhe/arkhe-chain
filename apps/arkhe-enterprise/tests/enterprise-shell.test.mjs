@@ -31,3 +31,120 @@ test('Arkhe Enterprise ships App Router error, not-found, and loading boundaries
   assert.match(notFoundFile, /homeHref="\/"/);
   assert.match(loadingFile, /ArkheLoadingSkeleton/);
 });
+
+test('Arkhe Enterprise imports local enterprise-a11y.css after @arkhe/ui/styles/enterprise.css with token-only contrast overrides', () => {
+  const layout = readFileSync(join(root, 'app/layout.tsx'), 'utf8');
+  const enterpriseCssIdx = layout.indexOf("import '@arkhe/ui/styles/enterprise.css'");
+  const a11yCssIdx = layout.indexOf("import './enterprise-a11y.css'");
+  assert.ok(enterpriseCssIdx !== -1, 'layout.tsx must import @arkhe/ui/styles/enterprise.css');
+  assert.ok(a11yCssIdx !== -1, 'layout.tsx must import ./enterprise-a11y.css');
+  assert.ok(
+    a11yCssIdx > enterpriseCssIdx,
+    'layout.tsx must import ./enterprise-a11y.css after @arkhe/ui/styles/enterprise.css',
+  );
+
+  const a11yCssPath = join(root, 'app/enterprise-a11y.css');
+  assert.ok(existsSync(a11yCssPath), 'apps/arkhe-enterprise/app/enterprise-a11y.css must exist');
+  const a11yCss = readFileSync(a11yCssPath, 'utf8');
+
+  assert.match(
+    a11yCss,
+    /\.ent-choice\s+small\s*\{[^}]*color:\s*var\(--arkhe-on-surface-variant\)/s,
+    '.ent-choice small must override color with var(--arkhe-on-surface-variant)',
+  );
+  assert.match(
+    a11yCss,
+    /\.ent-choice[\s\S]*border-color:\s*var\(--arkhe-input-border\)/,
+    '.ent-choice must override border-color with var(--arkhe-input-border)',
+  );
+  assert.match(
+    a11yCss,
+    /\.ent-focus-row[\s\S]*border-color:\s*var\(--arkhe-input-border\)/,
+    '.ent-focus-row must override border-color with var(--arkhe-input-border)',
+  );
+  assert.match(
+    a11yCss,
+    /\.ent-fieldset\s*\{[^}]*border:\s*0/s,
+    'enterprise-a11y.css must define .ent-fieldset reset rules',
+  );
+  assert.match(
+    a11yCss,
+    /\.ent-fieldset\s*>\s*legend\s*\{/s,
+    'enterprise-a11y.css must define .ent-fieldset > legend styling',
+  );
+  assert.equal(
+    /#[0-9a-fA-F]{3,8}\b/.test(a11yCss),
+    false,
+    'enterprise-a11y.css must reuse @arkhe/tokens variables with zero raw hex values',
+  );
+});
+
+test('Arkhe Enterprise skip link targets a focusable main#conteudo landmark', () => {
+  const ctx = readFileSync(join(root, 'components/enterprise-context.tsx'), 'utf8');
+  assert.match(
+    ctx,
+    /<a\s+className="skip"\s+href="#conteudo">/,
+    'EnterpriseProvider must render the skip link targeting #conteudo',
+  );
+  assert.match(
+    ctx,
+    /<main\s+id="conteudo"\s+className="ent-workspace"\s+tabIndex=\{-1\}>/,
+    'main#conteudo must accept programmatic focus via tabIndex={-1}',
+  );
+});
+
+test('Arkhe Enterprise onboarding and profile choice groups use native fieldset and legend', () => {
+  const onboarding = readFileSync(join(root, 'components/enterprise-onboarding.tsx'), 'utf8');
+  const step1 = onboarding.match(/\{step === 1 \?[^\n]*/)?.[0] ?? '';
+  const step3 = onboarding.match(/\{step === 3 \?[^\n]*/)?.[0] ?? '';
+  const step4 = onboarding.match(/\{step === 4 \?[^\n]*/)?.[0] ?? '';
+
+  for (const [name, block] of [
+    ['step 1 (sector radios)', step1],
+    ['step 3 (department checkboxes)', step3],
+    ['step 4 (integration checkboxes)', step4],
+  ]) {
+    assert.match(
+      block,
+      /<fieldset\s+className="ent-fieldset">\s*<legend>[^<]+<\/legend>/,
+      `enterprise-onboarding.tsx ${name} must wrap inputs in <fieldset className="ent-fieldset"> with <legend>`,
+    );
+  }
+
+  const perfis = readFileSync(join(root, 'app/perfis/page.tsx'), 'utf8');
+  assert.match(
+    perfis,
+    /<fieldset\s+className="ent-fieldset">\s*<legend>[^<]+<\/legend>\s*<div\s+className="ent-persona-grid">/,
+    'app/perfis/page.tsx must wrap department checkboxes in <fieldset className="ent-fieldset"> with <legend>',
+  );
+});
+
+test('Arkhe Enterprise EvidenceDialog restores trigger focus and Inspecionar buttons include document titles', () => {
+  const dashboard = readFileSync(join(root, 'components/enterprise-dashboard.tsx'), 'utf8');
+  const dialogSection = dashboard.slice(
+    dashboard.indexOf('function EvidenceDialog'),
+    dashboard.indexOf('export function EnterpriseDashboard'),
+  );
+
+  assert.match(
+    dialogSection,
+    /document\.activeElement/,
+    'EvidenceDialog must capture document.activeElement before opening the modal',
+  );
+  assert.match(
+    dialogSection,
+    /showModal\(\)/,
+    'EvidenceDialog must open the native dialog with showModal()',
+  );
+  assert.match(
+    dialogSection,
+    /\.focus\(\)/,
+    'EvidenceDialog must restore focus to the triggering element on close/unmount',
+  );
+
+  assert.match(
+    dashboard,
+    /aria-label=\{`Inspecionar evidências de \$\{doc\.title\}`\}/,
+    'Each Inspecionar button must expose a document-specific aria-label',
+  );
+});
