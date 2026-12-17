@@ -5,13 +5,30 @@
 //! exclusivamente neste módulo, preservando `#![deny(unsafe_code)]` em `lib.rs` e
 //! `#![forbid(unsafe_code)]` em `arkhe-safety-transport`.
 
+#![allow(unsafe_code)]
+
+use crate::authorized_action_executor::{McuTransport, McuTransportError};
 use arkhe_gate::{SafetyLimits, WatchdogStage};
 use arkhe_safety_mcu::{
-    CanFdCommandKind, CanFdIntentFrame, ClampedJointCommand, EtherCatMailboxReceipt,
-    JointActuationCommand, ProceedToken, DOF_COUNT as MCU_DOF_COUNT,
+    CanFdCommandKind, CanFdIntentFrame, ClampedJointCommand, CycleOutcome, EtherCatMailboxReceipt,
+    JointActuationCommand, McuCommandError, ProceedToken, SafetyMcuController,
+    DOF_COUNT as MCU_DOF_COUNT, REJECTED_WATCHDOG_DE_ENERGIZED,
 };
+use arkhe_safety_transport::{
+    bind_restricted_unix_listener, parse_verifying_key_hex, read_peer_credentials, PeerCredentials,
+    PeerUidPolicy,
+};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, AtomicU8};
+use std::ffi::CString;
+use std::io::{BufRead, BufReader, Write};
+use std::mem::size_of;
+use std::os::unix::net::UnixStream as StdUnixStream;
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Magic canônico do cabeçalho da região SHM do canal MCU.
 pub const SHM_MAGIC: [u8; 8] = *b"ARKHMCU1";
@@ -528,122 +545,1176 @@ pub fn handshake_signing_message(
     msg
 }
 
-/// Transporte lock-free sobre memória compartilhada POSIX (`0o600`) com anel SPSC (`CG-7`).
-///
-/// A implementação completa do canal POSIX SHM e handshake `SO_PEERCRED` é conectada no Commit 3.
-pub struct SharedMemoryMcuTransport {
-    _private: (),
+struct ShmMapping {
+    ptr: *mut ShmRingRegion,
+    len: usize,
+    fd: libc::c_int,
+    shm_name: String,
+    c_name: CString,
+    unlink_on_drop: bool,
 }
 
-impl crate::authorized_action_executor::McuTransport for SharedMemoryMcuTransport {
-    fn health_check(&self) -> Result<(), crate::authorized_action_executor::McuTransportError> {
-        Err(
-            crate::authorized_action_executor::McuTransportError::Disconnected(
-                "canal SHM MCU ainda não conectado".into(),
-            ),
-        )
+// SAFETY: acessos cross-process à região SHM utilizam exclusivamente operações atômicas
+// (`Acquire`/`Release`) e protocolo SPSC com propriedade exclusiva de slot por índice.
+unsafe impl Send for ShmMapping {}
+unsafe impl Sync for ShmMapping {}
+
+impl ShmMapping {
+    fn validate_name(shm_name: &str) -> Result<CString, McuTransportError> {
+        if !shm_name.starts_with('/') || shm_name.len() < 2 || shm_name[1..].contains('/') {
+            return Err(McuTransportError::BusError(format!(
+                "nome POSIX shm inválido (deve iniciar com '/' sem subdiretórios): {shm_name}"
+            )));
+        }
+        CString::new(shm_name)
+            .map_err(|_| McuTransportError::BusError("nome POSIX shm contém byte nulo".to_owned()))
     }
 
-    fn joint_limits(
-        &self,
-    ) -> Result<[SafetyLimits; MCU_DOF_COUNT], crate::authorized_action_executor::McuTransportError>
-    {
-        Err(
-            crate::authorized_action_executor::McuTransportError::Disconnected(
-                "canal SHM MCU ainda não conectado".into(),
-            ),
-        )
+    fn create(shm_name: &str) -> Result<Self, McuTransportError> {
+        let c_name = Self::validate_name(shm_name)?;
+        let len = size_of::<ShmRingRegion>();
+
+        // SAFETY: `c_name` é um CString válido; permissões estritas `0o600` são verificadas via `fstat`.
+        let fd = unsafe {
+            libc::shm_open(
+                c_name.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+                0o600 as libc::mode_t,
+            )
+        };
+        if fd < 0 {
+            return Err(McuTransportError::BusError(format!(
+                "falha em shm_open(O_CREAT) para {shm_name}: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        let chmod_rc = unsafe { libc::fchmod(fd, 0o600 as libc::mode_t) };
+        if chmod_rc != 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(fd);
+                libc::shm_unlink(c_name.as_ptr());
+            }
+            return Err(McuTransportError::BusError(format!(
+                "falha ao aplicar fchmod(0o600) em {shm_name}: {err}"
+            )));
+        }
+
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        let stat_rc = unsafe { libc::fstat(fd, &mut stat) };
+        if stat_rc != 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(fd);
+                libc::shm_unlink(c_name.as_ptr());
+            }
+            return Err(McuTransportError::BusError(format!(
+                "falha ao verificar fstat em {shm_name}: {err}"
+            )));
+        }
+        let mode = (stat.st_mode as u32) & 0o777;
+        if mode != 0o600 {
+            unsafe {
+                libc::close(fd);
+                libc::shm_unlink(c_name.as_ptr());
+            }
+            return Err(McuTransportError::BusError(format!(
+                "permissões inseguras na região SHM {shm_name}: esperado 0o600, obtido 0o{mode:03o}"
+            )));
+        }
+
+        let trunc_rc = unsafe { libc::ftruncate(fd, len as libc::off_t) };
+        if trunc_rc != 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(fd);
+                libc::shm_unlink(c_name.as_ptr());
+            }
+            return Err(McuTransportError::BusError(format!(
+                "falha em ftruncate({len}) para {shm_name}: {err}"
+            )));
+        }
+
+        let ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(fd);
+                libc::shm_unlink(c_name.as_ptr());
+            }
+            return Err(McuTransportError::BusError(format!(
+                "falha em mmap(MAP_SHARED) para {shm_name}: {err}"
+            )));
+        }
+
+        unsafe {
+            ptr::write_bytes(ptr as *mut u8, 0, len);
+        }
+
+        Ok(Self {
+            ptr: ptr as *mut ShmRingRegion,
+            len,
+            fd,
+            shm_name: shm_name.to_owned(),
+            c_name,
+            unlink_on_drop: true,
+        })
     }
 
-    fn watchdog_stage(
-        &self,
-    ) -> Result<WatchdogStage, crate::authorized_action_executor::McuTransportError> {
-        Err(
-            crate::authorized_action_executor::McuTransportError::Disconnected(
-                "canal SHM MCU ainda não conectado".into(),
-            ),
-        )
+    fn open_existing(shm_name: &str) -> Result<Self, McuTransportError> {
+        let c_name = Self::validate_name(shm_name)?;
+        let len = size_of::<ShmRingRegion>();
+
+        let fd = unsafe { libc::shm_open(c_name.as_ptr(), libc::O_RDWR, 0) };
+        if fd < 0 {
+            return Err(McuTransportError::Disconnected(format!(
+                "falha em shm_open para {shm_name}: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        let stat_rc = unsafe { libc::fstat(fd, &mut stat) };
+        if stat_rc != 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(fd);
+            }
+            return Err(McuTransportError::BusError(format!(
+                "falha em fstat para {shm_name}: {err}"
+            )));
+        }
+        let mode = (stat.st_mode as u32) & 0o777;
+        if mode != 0o600 {
+            unsafe {
+                libc::close(fd);
+            }
+            return Err(McuTransportError::BusError(format!(
+                "permissões inseguras na região SHM {shm_name}: esperado 0o600, obtido 0o{mode:03o}"
+            )));
+        }
+        if (stat.st_size as usize) < len {
+            unsafe {
+                libc::close(fd);
+            }
+            return Err(McuTransportError::BusError(format!(
+                "região SHM {shm_name} truncada: {} < {len}",
+                stat.st_size
+            )));
+        }
+
+        let ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(fd);
+            }
+            return Err(McuTransportError::BusError(format!(
+                "falha em mmap(MAP_SHARED) para {shm_name}: {err}"
+            )));
+        }
+
+        let mapping = Self {
+            ptr: ptr as *mut ShmRingRegion,
+            len,
+            fd,
+            shm_name: shm_name.to_owned(),
+            c_name,
+            unlink_on_drop: false,
+        };
+
+        let header = &mapping.region().header;
+        if header.magic != SHM_MAGIC
+            || header.version != SHM_PROTOCOL_VERSION
+            || header.dof_count != MCU_DOF_COUNT as u32
+            || header.ring_capacity != SHM_RING_CAPACITY as u32
+        {
+            return Err(McuTransportError::BusError(
+                "cabeçalho binário SHM incompatível ou corrompido".to_owned(),
+            ));
+        }
+
+        Ok(mapping)
     }
 
-    fn authority_violations(
-        &self,
-    ) -> Result<u64, crate::authorized_action_executor::McuTransportError> {
-        Err(
-            crate::authorized_action_executor::McuTransportError::Disconnected(
-                "canal SHM MCU ainda não conectado".into(),
-            ),
-        )
+    #[inline]
+    fn region(&self) -> &ShmRingRegion {
+        // SAFETY: `self.ptr` aponta para um `ShmRingRegion` válido e alinhado em página.
+        unsafe { &*self.ptr }
     }
 
-    fn clamp_activations(
-        &self,
-    ) -> Result<u64, crate::authorized_action_executor::McuTransportError> {
-        Err(
-            crate::authorized_action_executor::McuTransportError::Disconnected(
-                "canal SHM MCU ainda não conectado".into(),
-            ),
-        )
+    #[inline]
+    fn req_slot_ptr(&self, idx: usize) -> *mut ShmRequestSlot {
+        // SAFETY: `idx < SHM_RING_CAPACITY` é garantido por máscara de potência de 2.
+        unsafe { ptr::addr_of_mut!((*self.ptr).req_slots[idx]) }
     }
 
-    fn mcu_verifying_key(
-        &self,
-    ) -> Result<ed25519_dalek::VerifyingKey, crate::authorized_action_executor::McuTransportError>
-    {
-        Err(
-            crate::authorized_action_executor::McuTransportError::Disconnected(
-                "canal SHM MCU ainda não conectado".into(),
-            ),
-        )
+    #[inline]
+    fn resp_slot_ptr(&self, idx: usize) -> *mut ShmResponseSlot {
+        // SAFETY: `idx < SHM_RING_CAPACITY` é garantido por máscara de potência de 2.
+        unsafe { ptr::addr_of_mut!((*self.ptr).resp_slots[idx]) }
+    }
+}
+
+impl Drop for ShmMapping {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.ptr.is_null() {
+                libc::munmap(self.ptr as *mut libc::c_void, self.len);
+            }
+            if self.fd >= 0 {
+                libc::close(self.fd);
+            }
+            if self.unlink_on_drop {
+                libc::shm_unlink(self.c_name.as_ptr());
+            }
+        }
+    }
+}
+
+/// Handle leve para leitura e atualização atômica do kill switch no cabeçalho SHM.
+///
+/// Compartilhado entre processo supervisor externo, processo MCU isolado e Gate 0 do
+/// `AuthorizedActionExecutor`.
+#[derive(Clone)]
+pub struct SharedKillSwitchHandle {
+    mapping: Arc<ShmMapping>,
+}
+
+impl SharedKillSwitchHandle {
+    /// Abre uma região SHM existente (`0o600` verificado) para observar ou acionar o kill switch global.
+    pub fn open(shm_name: &str) -> Result<Self, McuTransportError> {
+        let mapping = Arc::new(ShmMapping::open_existing(shm_name)?);
+        Ok(Self { mapping })
     }
 
-    fn uptime_ms(&self) -> Result<u64, crate::authorized_action_executor::McuTransportError> {
-        Err(
-            crate::authorized_action_executor::McuTransportError::Disconnected(
-                "canal SHM MCU ainda não conectado".into(),
-            ),
-        )
+    fn from_mapping(mapping: Arc<ShmMapping>) -> Self {
+        Self { mapping }
+    }
+
+    pub fn shm_name(&self) -> &str {
+        &self.mapping.shm_name
+    }
+
+    /// Leitura atômica única (`Ordering::Acquire`) consumida diretamente pelo Gate 0 em `execute()`.
+    #[inline]
+    pub fn load_state(&self) -> u8 {
+        self.mapping
+            .region()
+            .header
+            .kill_switch_state
+            .load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn load_epoch(&self) -> u64 {
+        self.mapping
+            .region()
+            .header
+            .kill_switch_epoch
+            .load(Ordering::Acquire)
+    }
+
+    /// Atualiza atomicamente o registrador do kill switch no cabeçalho SHM.
+    #[inline]
+    pub fn store_state(&self, state: u8, epoch: u64) {
+        let header = &self.mapping.region().header;
+        header.kill_switch_epoch.store(epoch, Ordering::Release);
+        header.kill_switch_state.store(state, Ordering::Release);
+    }
+
+    /// Engaja o kill switch global atomicamente no cabeçalho SHM.
+    #[inline]
+    pub fn engage(&self, epoch: u64) {
+        self.store_state(SHM_KS_ENGAGED, epoch);
+    }
+
+    /// Desengaja o kill switch global atomicamente no cabeçalho SHM.
+    #[inline]
+    pub fn disengage(&self, epoch: u64) {
+        self.store_state(SHM_KS_DISENGAGED, epoch);
+    }
+
+    /// Marca o kill switch como indisponível (fail-closed) no cabeçalho SHM.
+    #[inline]
+    pub fn mark_unavailable(&self) {
+        self.mapping
+            .region()
+            .header
+            .kill_switch_state
+            .store(SHM_KS_UNAVAILABLE, Ordering::Release);
+    }
+}
+
+/// Servidor da MCU isolada operando em processo separado sobre anel SPSC em memória compartilhada.
+pub struct SharedMemoryMcuServer {
+    mapping: Arc<ShmMapping>,
+    handshake_socket_path: PathBuf,
+    mcu: SafetyMcuController,
+    mcu_signing_key: SigningKey,
+    governance_verifying_key: VerifyingKey,
+    peer_uid_policy: PeerUidPolicy,
+    last_now_ns: i64,
+}
+
+impl SharedMemoryMcuServer {
+    /// Cria a região POSIX SHM (`0o600` verificado), inicializa os limites por junta no cabeçalho
+    /// e prepara o servidor MCU isolado (iniciando fail-closed em `DeEnergized`).
+    pub fn create(
+        shm_name: &str,
+        handshake_socket_path: impl Into<PathBuf>,
+        joint_limits: [SafetyLimits; MCU_DOF_COUNT],
+        mcu_signing_key: SigningKey,
+        governance_verifying_key: VerifyingKey,
+        peer_uid_policy: PeerUidPolicy,
+        initial_now_ns: i64,
+    ) -> Result<Self, McuTransportError> {
+        let mapping = Arc::new(ShmMapping::create(shm_name)?);
+        let mcu = SafetyMcuController::new_stm32h7(
+            joint_limits,
+            mcu_signing_key.clone(),
+            governance_verifying_key,
+        );
+
+        // SAFETY: inicialização exclusiva antes de anunciar o canal no handshake.
+        unsafe {
+            let region = &mut *mapping.ptr;
+            region.header.magic = SHM_MAGIC;
+            region.header.version = SHM_PROTOCOL_VERSION;
+            region.header.dof_count = MCU_DOF_COUNT as u32;
+            region.header.ring_capacity = SHM_RING_CAPACITY as u32;
+            region
+                .header
+                .kill_switch_state
+                .store(SHM_KS_ENGAGED, Ordering::Release);
+            region.header.kill_switch_epoch.store(0, Ordering::Release);
+            region
+                .header
+                .watchdog_stage
+                .store(mcu.stage().as_u8(), Ordering::Release);
+            region
+                .header
+                .contactor_energized
+                .store(u8::from(mcu.is_contactor_energized()), Ordering::Release);
+            region
+                .header
+                .uptime_ms
+                .store(mcu.uptime_ms(), Ordering::Release);
+            region
+                .header
+                .authority_violations
+                .store(mcu.authority_violations(), Ordering::Release);
+            region
+                .header
+                .clamp_activations
+                .store(mcu.clamp_activations(), Ordering::Release);
+            region.header.mcu_verifying_key = mcu_signing_key.verifying_key().to_bytes();
+            for (dst, src) in region
+                .header
+                .joint_limits
+                .iter_mut()
+                .zip(joint_limits.iter())
+            {
+                *dst = (*src).into();
+            }
+            region.header.mcu_ready.store(1, Ordering::Release);
+        }
+
+        Ok(Self {
+            mapping,
+            handshake_socket_path: handshake_socket_path.into(),
+            mcu,
+            mcu_signing_key,
+            governance_verifying_key,
+            peer_uid_policy,
+            last_now_ns: initial_now_ns,
+        })
+    }
+
+    pub fn shm_name(&self) -> &str {
+        &self.mapping.shm_name
+    }
+
+    pub fn kill_switch_handle(&self) -> SharedKillSwitchHandle {
+        SharedKillSwitchHandle::from_mapping(Arc::clone(&self.mapping))
+    }
+
+    /// Rearma o contator físico da MCU (chave física externa de bancada/operador).
+    pub fn physical_key_reset_estop(&mut self) {
+        self.mcu.physical_key_reset_estop();
+        self.drain_audit_and_publish_header();
+    }
+
+    /// Executa o handshake inicial autenticado via `arkhe-safety-transport` (`0o600` + `SO_PEERCRED`
+    /// + verificação Ed25519) e encerra o socket Unix antes de iniciar o laço SPSC SHM.
+    pub fn accept_authenticated_handshake(&self) -> Result<PeerCredentials, McuTransportError> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| {
+                McuTransportError::BusError(format!("falha ao criar runtime handshake: {e}"))
+            })?;
+
+        rt.block_on(async {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+
+            let listener =
+                bind_restricted_unix_listener(&self.handshake_socket_path).map_err(|e| {
+                    McuTransportError::BusError(format!("falha no socket de handshake: {e}"))
+                })?;
+
+            let (stream, _) = listener.accept().await.map_err(|e| {
+                McuTransportError::BusError(format!("falha ao aceitar cliente de handshake: {e}"))
+            })?;
+
+            let creds = read_peer_credentials(&stream).map_err(|e| {
+                McuTransportError::BusError(format!("falha ao ler SO_PEERCRED: {e}"))
+            })?;
+            self.peer_uid_policy.classify(creds.uid).map_err(|e| {
+                McuTransportError::BusError(format!("peer não autorizado via SO_PEERCRED: {e}"))
+            })?;
+
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = TokioBufReader::new(read_half);
+            let mut line = String::new();
+            let read_len = reader.read_line(&mut line).await.map_err(|e| {
+                McuTransportError::BusError(format!("falha ao ler requisição de handshake: {e}"))
+            })?;
+            if read_len == 0 {
+                return Err(McuTransportError::Disconnected(
+                    "conexão de handshake encerrada antes da requisição".into(),
+                ));
+            }
+
+            let req: ShmHandshakeRequest = serde_json::from_str(line.trim()).map_err(|e| {
+                McuTransportError::BusError(format!("JSON inválido no handshake SHM: {e}"))
+            })?;
+
+            let expected_gov_vk = self.governance_verifying_key;
+            let client_gov_vk = parse_verifying_key_hex(&req.governance_verifying_key_hex)
+                .map_err(|e| {
+                    McuTransportError::BusError(format!(
+                        "chave pública de governança inválida no handshake: {e}"
+                    ))
+                })?;
+
+            let nonce_bytes = hex::decode(req.client_nonce_hex.trim()).map_err(|e| {
+                McuTransportError::BusError(format!("client_nonce hex inválido: {e}"))
+            })?;
+            let client_nonce: [u8; 32] = nonce_bytes.try_into().map_err(|_| {
+                McuTransportError::BusError("client_nonce deve possuir 32 bytes".into())
+            })?;
+
+            let resp = if req.protocol_version != SHM_PROTOCOL_VERSION
+                || req.dof_count != MCU_DOF_COUNT as u32
+                || client_gov_vk != expected_gov_vk
+            {
+                ShmHandshakeResponse {
+                    ok: false,
+                    protocol_version: SHM_PROTOCOL_VERSION,
+                    dof_count: MCU_DOF_COUNT as u32,
+                    shm_name: String::new(),
+                    mcu_verifying_key_hex: String::new(),
+                    signature_hex: String::new(),
+                    error: Some("incompatibilidade de versão, DOF ou chave de governança".into()),
+                }
+            } else {
+                let msg = handshake_signing_message(
+                    SHM_PROTOCOL_VERSION,
+                    MCU_DOF_COUNT as u32,
+                    &self.mapping.shm_name,
+                    &client_nonce,
+                );
+                let sig = self.mcu_signing_key.sign(&msg).to_bytes();
+                ShmHandshakeResponse {
+                    ok: true,
+                    protocol_version: SHM_PROTOCOL_VERSION,
+                    dof_count: MCU_DOF_COUNT as u32,
+                    shm_name: self.mapping.shm_name.clone(),
+                    mcu_verifying_key_hex: hex::encode(
+                        self.mcu_signing_key.verifying_key().as_bytes(),
+                    ),
+                    signature_hex: hex::encode(sig),
+                    error: None,
+                }
+            };
+
+            let mut out = serde_json::to_vec(&resp).map_err(|e| {
+                McuTransportError::BusError(format!("falha ao serializar resposta handshake: {e}"))
+            })?;
+            out.push(b'\n');
+            write_half.write_all(&out).await.map_err(|e| {
+                McuTransportError::BusError(format!("falha ao enviar resposta handshake: {e}"))
+            })?;
+            let _ = write_half.shutdown().await;
+            let _ = std::fs::remove_file(&self.handshake_socket_path);
+
+            if !resp.ok {
+                return Err(McuTransportError::BusError(
+                    resp.error.unwrap_or_else(|| "handshake rejeitado".into()),
+                ));
+            }
+            Ok(creds)
+        })
+    }
+
+    /// Consome o anel SPSC SHM em loop até receber `ShmRequestOp::Shutdown`.
+    pub fn serve_until_shutdown(&mut self) {
+        let mask = (SHM_RING_CAPACITY - 1) as u64;
+        let mut idle_spins = 0u32;
+
+        loop {
+            let region = self.mapping.region();
+            let head = region.req_head.value.load(Ordering::Acquire);
+            let tail = region.req_tail.value.load(Ordering::Relaxed);
+            if head == tail {
+                idle_spins = idle_spins.saturating_add(1);
+                if idle_spins < 512 {
+                    std::hint::spin_loop();
+                } else if idle_spins < 1024 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+                continue;
+            }
+            idle_spins = 0;
+
+            let req_idx = (tail & mask) as usize;
+            // SAFETY: `head > tail` com `Acquire` garante que o produtor concluiu a escrita deste slot.
+            let req = unsafe { ptr::read(self.mapping.req_slot_ptr(req_idx)) };
+            region
+                .req_tail
+                .value
+                .store(tail.wrapping_add(1), Ordering::Release);
+
+            let (resp, should_shutdown) = self.process_request(&req);
+
+            let region = self.mapping.region();
+            loop {
+                let r_head = region.resp_head.value.load(Ordering::Relaxed);
+                let r_tail = region.resp_tail.value.load(Ordering::Acquire);
+                if r_head.wrapping_sub(r_tail) < SHM_RING_CAPACITY as u64 {
+                    let resp_idx = (r_head & mask) as usize;
+                    // SAFETY: slot livre no anel SPSC de resposta sob propriedade exclusiva da MCU.
+                    unsafe {
+                        ptr::write(self.mapping.resp_slot_ptr(resp_idx), resp);
+                    }
+                    region
+                        .resp_head
+                        .value
+                        .store(r_head.wrapping_add(1), Ordering::Release);
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+
+            if should_shutdown {
+                self.mapping
+                    .region()
+                    .header
+                    .mcu_ready
+                    .store(0, Ordering::Release);
+                break;
+            }
+        }
+    }
+
+    fn sync_clock(&mut self, now_ns: i64) {
+        let delta_ns = now_ns.saturating_sub(self.last_now_ns);
+        if delta_ns > 0 {
+            let delta_ms = (delta_ns as u64) / 1_000_000;
+            if delta_ms > 0 {
+                let bounded = delta_ms.min(2_005);
+                self.mcu.advance_hardware_timer_ms(bounded);
+                self.last_now_ns = now_ns;
+                self.drain_audit_and_publish_header();
+            }
+        }
+    }
+
+    fn drain_audit_and_publish_header(&mut self) {
+        while self.mcu.drain_next_audit_frame().is_some() {}
+        let header = &self.mapping.region().header;
+        header
+            .watchdog_stage
+            .store(self.mcu.stage().as_u8(), Ordering::Release);
+        header.contactor_energized.store(
+            u8::from(self.mcu.is_contactor_energized()),
+            Ordering::Release,
+        );
+        header
+            .uptime_ms
+            .store(self.mcu.uptime_ms(), Ordering::Release);
+        header
+            .authority_violations
+            .store(self.mcu.authority_violations(), Ordering::Release);
+        header
+            .clamp_activations
+            .store(self.mcu.clamp_activations(), Ordering::Release);
+    }
+
+    fn process_request(&mut self, req: &ShmRequestSlot) -> (ShmResponseSlot, bool) {
+        let mut resp = ShmResponseSlot {
+            req_id: req.req_id,
+            status: ShmResponseStatus::Ok as u8,
+            ..ShmResponseSlot::default()
+        };
+
+        let Some(op) = ShmRequestOp::from_u8(req.op) else {
+            resp.status = ShmResponseStatus::BusError as u8;
+            return (resp, false);
+        };
+
+        match op {
+            ShmRequestOp::Shutdown => {
+                self.drain_audit_and_publish_header();
+                resp.stage = self.mcu.stage().as_u8();
+                resp.contactor_energized = u8::from(self.mcu.is_contactor_energized());
+                resp.mcu_uptime_ms = self.mcu.uptime_ms();
+                return (resp, true);
+            }
+            ShmRequestOp::PhysicalKeyResetEstop => {
+                self.mcu.physical_key_reset_estop();
+                self.drain_audit_and_publish_header();
+                resp.stage = self.mcu.stage().as_u8();
+                resp.contactor_energized = u8::from(self.mcu.is_contactor_energized());
+                resp.mcu_uptime_ms = self.mcu.uptime_ms();
+                return (resp, false);
+            }
+            ShmRequestOp::TripHardwareEstop => {
+                self.mcu.on_hardware_estop_trip();
+                self.drain_audit_and_publish_header();
+                resp.stage = self.mcu.stage().as_u8();
+                resp.contactor_energized = u8::from(self.mcu.is_contactor_energized());
+                resp.mcu_uptime_ms = self.mcu.uptime_ms();
+                return (resp, false);
+            }
+            ShmRequestOp::AdvanceTimerMs => {
+                let stage = self.mcu.advance_hardware_timer_ms(req.timer_ticks_ms);
+                self.drain_audit_and_publish_header();
+                resp.stage = stage.as_u8();
+                resp.contactor_energized = u8::from(self.mcu.is_contactor_energized());
+                resp.mcu_uptime_ms = self.mcu.uptime_ms();
+                return (resp, false);
+            }
+            ShmRequestOp::TickWatchdog => {
+                self.sync_clock(req.now_ns);
+                self.drain_audit_and_publish_header();
+                resp.stage = self.mcu.stage().as_u8();
+                resp.contactor_energized = u8::from(self.mcu.is_contactor_energized());
+                resp.mcu_uptime_ms = self.mcu.uptime_ms();
+                return (resp, false);
+            }
+            ShmRequestOp::SendControlFrame => {
+                let Some(frame) = req.to_can_fd_frame() else {
+                    resp.status = ShmResponseStatus::BusError as u8;
+                    return (resp, false);
+                };
+                self.sync_clock(req.now_ns);
+                match self.mcu.handle_can_fd_frame(&frame) {
+                    Ok(stage) => {
+                        resp.stage = stage.as_u8();
+                    }
+                    Err(err) => {
+                        resp.status = encode_mcu_error(err) as u8;
+                    }
+                }
+                self.drain_audit_and_publish_header();
+                resp.contactor_energized = u8::from(self.mcu.is_contactor_energized());
+                resp.mcu_uptime_ms = self.mcu.uptime_ms();
+                return (resp, false);
+            }
+            ShmRequestOp::ExecuteActuationCycle => {
+                let Some(frame) = req.to_can_fd_frame() else {
+                    resp.status = ShmResponseStatus::BusError as u8;
+                    return (resp, false);
+                };
+                self.sync_clock(req.now_ns);
+                let requested: [JointActuationCommand; MCU_DOF_COUNT] =
+                    std::array::from_fn(|i| req.requested[i].into());
+                let mut clamped_out = [ClampedJointCommand::default(); MCU_DOF_COUNT];
+                match self
+                    .mcu
+                    .execute_33dof_cycle(Some(&frame), &requested, &mut clamped_out)
+                {
+                    Ok(outcome) => {
+                        resp.status = ShmResponseStatus::Ok as u8;
+                        resp.cycle_seq = outcome.cycle_seq;
+                        resp.mcu_uptime_ms = outcome.mcu_uptime_ms;
+                        resp.stage = outcome.stage.as_u8();
+                        resp.contactor_energized = u8::from(outcome.contactor_energized);
+                        resp.actuation_permitted = u8::from(outcome.actuation_permitted);
+                        resp.clamped_joints_count = outcome.clamped_joints_count as u8;
+                        resp.receipt = outcome.receipt.into();
+                        for (dst, src) in resp.clamped.iter_mut().zip(clamped_out.iter()) {
+                            *dst = (*src).into();
+                        }
+                    }
+                    Err(err) => {
+                        resp.status = encode_mcu_error(err) as u8;
+                        resp.stage = self.mcu.stage().as_u8();
+                        resp.contactor_energized = u8::from(self.mcu.is_contactor_energized());
+                        resp.mcu_uptime_ms = self.mcu.uptime_ms();
+                    }
+                }
+                self.drain_audit_and_publish_header();
+                return (resp, false);
+            }
+        }
+    }
+}
+
+impl Drop for SharedMemoryMcuServer {
+    fn drop(&mut self) {
+        self.mapping
+            .region()
+            .header
+            .mcu_ready
+            .store(0, Ordering::Release);
+        let _ = std::fs::remove_file(&self.handshake_socket_path);
+    }
+}
+
+fn encode_mcu_error(err: McuCommandError) -> ShmResponseStatus {
+    match err {
+        McuCommandError::AuthorityViolation(_) => ShmResponseStatus::AuthorityViolation,
+        McuCommandError::HardwareEStopActive(_) => ShmResponseStatus::HardwareEStopActive,
+        McuCommandError::WatchdogDeEnergized(_) => ShmResponseStatus::WatchdogDeEnergized,
+        McuCommandError::InvalidProceedToken => ShmResponseStatus::InvalidProceedToken,
+        McuCommandError::NonFiniteCommand => ShmResponseStatus::NonFiniteCommand,
+        McuCommandError::DualChannelTorqueRejected(_) => ShmResponseStatus::BusError,
+    }
+}
+
+fn decode_mcu_error(status: ShmResponseStatus) -> McuTransportError {
+    match status {
+        ShmResponseStatus::AuthorityViolation => McuTransportError::McuRejected(
+            McuCommandError::AuthorityViolation(arkhe_gate::REJECTED_AUTHORITY_VIOLATION),
+        ),
+        ShmResponseStatus::HardwareEStopActive => McuTransportError::McuRejected(
+            McuCommandError::HardwareEStopActive(arkhe_safety_mcu::REJECTED_HARDWARE_ESTOP),
+        ),
+        ShmResponseStatus::WatchdogDeEnergized => McuTransportError::McuRejected(
+            McuCommandError::WatchdogDeEnergized(REJECTED_WATCHDOG_DE_ENERGIZED),
+        ),
+        ShmResponseStatus::InvalidProceedToken => {
+            McuTransportError::McuRejected(McuCommandError::InvalidProceedToken)
+        }
+        ShmResponseStatus::NonFiniteCommand => {
+            McuTransportError::McuRejected(McuCommandError::NonFiniteCommand)
+        }
+        ShmResponseStatus::BusError | ShmResponseStatus::Ok => {
+            McuTransportError::BusError("erro de protocolo no canal SHM MCU".into())
+        }
+    }
+}
+
+/// Transporte lock-free de produção sobre memória compartilhada POSIX (`0o600`) com anel SPSC
+/// e handshake inicial autenticado via `SO_PEERCRED` (`arkhe-safety-transport`, `CG-7`).
+pub struct SharedMemoryMcuTransport {
+    mapping: Arc<ShmMapping>,
+    kill_switch: Arc<SharedKillSwitchHandle>,
+    mcu_verifying_key: VerifyingKey,
+    timeout: Duration,
+    next_req_id: AtomicU64,
+    ring_producer_lock: Mutex<()>,
+}
+
+impl SharedMemoryMcuTransport {
+    /// Executa handshake autenticado por `SO_PEERCRED` e Ed25519 via socket Unix restrito (`0o600`),
+    /// mapeia a região POSIX SHM e encerra o socket Unix antes de operar no caminho quente lock-free.
+    pub fn connect(
+        handshake_socket_path: &Path,
+        governance_verifying_key: VerifyingKey,
+        expected_mcu_verifying_key: VerifyingKey,
+        timeout: Duration,
+    ) -> Result<Self, McuTransportError> {
+        let deadline = Instant::now() + timeout;
+        let mut stream = loop {
+            match StdUnixStream::connect(handshake_socket_path) {
+                Ok(s) => break s,
+                Err(err) => {
+                    if Instant::now() >= deadline {
+                        return Err(McuTransportError::Disconnected(format!(
+                            "falha ao conectar ao socket de handshake MCU {}: {err}",
+                            handshake_socket_path.display()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+
+        let client_nonce = *uuid::Uuid::new_v4().as_bytes();
+        let mut nonce32 = [0u8; 32];
+        nonce32[0..16].copy_from_slice(&client_nonce);
+        nonce32[16..32].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+
+        let req = ShmHandshakeRequest {
+            protocol_version: SHM_PROTOCOL_VERSION,
+            dof_count: MCU_DOF_COUNT as u32,
+            governance_verifying_key_hex: hex::encode(governance_verifying_key.as_bytes()),
+            client_nonce_hex: hex::encode(nonce32),
+        };
+        let mut payload = serde_json::to_vec(&req).map_err(|e| {
+            McuTransportError::BusError(format!("falha ao serializar handshake SHM: {e}"))
+        })?;
+        payload.push(b'\n');
+        stream.write_all(&payload).map_err(|e| {
+            McuTransportError::Disconnected(format!("falha ao enviar handshake SHM: {e}"))
+        })?;
+
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let read_len = reader.read_line(&mut line).map_err(|e| {
+            McuTransportError::Disconnected(format!("falha ao ler resposta de handshake SHM: {e}"))
+        })?;
+        if read_len == 0 {
+            return Err(McuTransportError::Disconnected(
+                "servidor MCU encerrou handshake sem resposta".into(),
+            ));
+        }
+
+        let resp: ShmHandshakeResponse = serde_json::from_str(line.trim()).map_err(|e| {
+            McuTransportError::BusError(format!("resposta JSON inválida no handshake SHM: {e}"))
+        })?;
+        if !resp.ok {
+            return Err(McuTransportError::BusError(
+                resp.error
+                    .unwrap_or_else(|| "handshake SHM rejeitado pela MCU".into()),
+            ));
+        }
+        if resp.protocol_version != SHM_PROTOCOL_VERSION || resp.dof_count != MCU_DOF_COUNT as u32 {
+            return Err(McuTransportError::BusError(
+                "versão ou DOF incompatível na resposta de handshake SHM".into(),
+            ));
+        }
+
+        let server_vk = parse_verifying_key_hex(&resp.mcu_verifying_key_hex).map_err(|e| {
+            McuTransportError::BusError(format!("chave pública MCU inválida no handshake: {e}"))
+        })?;
+        if server_vk != expected_mcu_verifying_key {
+            return Err(McuTransportError::BusError(
+                "chave pública Ed25519 da MCU diverge da chave esperada".into(),
+            ));
+        }
+
+        let sig_bytes = hex::decode(resp.signature_hex.trim()).map_err(|e| {
+            McuTransportError::BusError(format!("assinatura hex inválida no handshake: {e}"))
+        })?;
+        let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| {
+            McuTransportError::BusError("assinatura de handshake deve possuir 64 bytes".into())
+        })?;
+        let sig = Signature::from_bytes(&sig_arr);
+        let msg = handshake_signing_message(
+            resp.protocol_version,
+            resp.dof_count,
+            &resp.shm_name,
+            &nonce32,
+        );
+        expected_mcu_verifying_key.verify(&msg, &sig).map_err(|_| {
+            McuTransportError::BusError("assinatura Ed25519 do handshake SHM inválida".into())
+        })?;
+
+        // Fecha o socket Unix antes de abrir a região SHM.
+        drop(reader);
+
+        let mapping = Arc::new(ShmMapping::open_existing(&resp.shm_name)?);
+        if mapping.region().header.mcu_verifying_key != expected_mcu_verifying_key.to_bytes() {
+            return Err(McuTransportError::BusError(
+                "chave pública no cabeçalho SHM diverge da chave autenticada no handshake".into(),
+            ));
+        }
+        let kill_switch = Arc::new(SharedKillSwitchHandle::from_mapping(Arc::clone(&mapping)));
+
+        Ok(Self {
+            mapping,
+            kill_switch,
+            mcu_verifying_key: expected_mcu_verifying_key,
+            timeout,
+            next_req_id: AtomicU64::new(1),
+            ring_producer_lock: Mutex::new(()),
+        })
+    }
+
+    pub fn shm_name(&self) -> &str {
+        &self.mapping.shm_name
+    }
+
+    pub fn kill_switch_handle(&self) -> Arc<SharedKillSwitchHandle> {
+        Arc::clone(&self.kill_switch)
+    }
+
+    pub fn physical_key_reset_estop(&self) -> Result<WatchdogStage, McuTransportError> {
+        let req = ShmRequestSlot {
+            req_id: self.next_req_id.fetch_add(1, Ordering::Relaxed),
+            op: ShmRequestOp::PhysicalKeyResetEstop as u8,
+            ..ShmRequestSlot::default()
+        };
+        let resp = self.exchange(req)?;
+        Ok(decode_watchdog_stage(resp.stage))
+    }
+
+    pub fn trip_hardware_estop(&self) -> Result<WatchdogStage, McuTransportError> {
+        let req = ShmRequestSlot {
+            req_id: self.next_req_id.fetch_add(1, Ordering::Relaxed),
+            op: ShmRequestOp::TripHardwareEstop as u8,
+            ..ShmRequestSlot::default()
+        };
+        let resp = self.exchange(req)?;
+        Ok(decode_watchdog_stage(resp.stage))
+    }
+
+    pub fn shutdown_server(&self) -> Result<(), McuTransportError> {
+        let req = ShmRequestSlot {
+            req_id: self.next_req_id.fetch_add(1, Ordering::Relaxed),
+            op: ShmRequestOp::Shutdown as u8,
+            ..ShmRequestSlot::default()
+        };
+        let _ = self.exchange(req)?;
+        Ok(())
+    }
+
+    fn ensure_ready(&self) -> Result<(), McuTransportError> {
+        if self
+            .mapping
+            .region()
+            .header
+            .mcu_ready
+            .load(Ordering::Acquire)
+            == 0
+        {
+            return Err(McuTransportError::Disconnected(
+                "processo MCU isolado desconectado do canal SHM".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn exchange(&self, req: ShmRequestSlot) -> Result<ShmResponseSlot, McuTransportError> {
+        self.ensure_ready()?;
+        let _guard = self.ring_producer_lock.lock().map_err(|_| {
+            McuTransportError::BusError("lock produtor do anel SPSC SHM envenenado".into())
+        })?;
+        let mask = (SHM_RING_CAPACITY - 1) as u64;
+        let region = self.mapping.region();
+        let deadline = Instant::now() + self.timeout;
+
+        loop {
+            self.ensure_ready()?;
+            let head = region.req_head.value.load(Ordering::Relaxed);
+            let tail = region.req_tail.value.load(Ordering::Acquire);
+            if head.wrapping_sub(tail) < SHM_RING_CAPACITY as u64 {
+                let idx = (head & mask) as usize;
+                // SAFETY: slot livre sob propriedade exclusiva do produtor SPSC.
+                unsafe {
+                    ptr::write(self.mapping.req_slot_ptr(idx), req);
+                }
+                region
+                    .req_head
+                    .value
+                    .store(head.wrapping_add(1), Ordering::Release);
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(McuTransportError::Timeout(
+                    "timeout aguardando slot livre no anel SPSC SHM".into(),
+                ));
+            }
+            std::hint::spin_loop();
+        }
+
+        let mut spins = 0u32;
+        loop {
+            let r_head = region.resp_head.value.load(Ordering::Acquire);
+            let r_tail = region.resp_tail.value.load(Ordering::Relaxed);
+            if r_head != r_tail {
+                let idx = (r_tail & mask) as usize;
+                // SAFETY: `r_head > r_tail` com `Acquire` garante escrita completa pela MCU.
+                let resp = unsafe { ptr::read(self.mapping.resp_slot_ptr(idx)) };
+                region
+                    .resp_tail
+                    .value
+                    .store(r_tail.wrapping_add(1), Ordering::Release);
+                if resp.req_id != req.req_id {
+                    return Err(McuTransportError::BusError(format!(
+                        "dessincronização de req_id no anel SPSC SHM: esperado {}, obtido {}",
+                        req.req_id, resp.req_id
+                    )));
+                }
+                return Ok(resp);
+            }
+            if region.header.mcu_ready.load(Ordering::Acquire) == 0 {
+                return Err(McuTransportError::Disconnected(
+                    "processo MCU isolado encerrou durante operação SHM".into(),
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(McuTransportError::Timeout(
+                    "timeout aguardando EtherCatMailboxReceipt no anel SPSC SHM".into(),
+                ));
+            }
+            spins = spins.saturating_add(1);
+            if spins < 512 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+impl McuTransport for SharedMemoryMcuTransport {
+    fn health_check(&self) -> Result<(), McuTransportError> {
+        self.ensure_ready()
+    }
+
+    fn joint_limits(&self) -> Result<[SafetyLimits; MCU_DOF_COUNT], McuTransportError> {
+        self.ensure_ready()?;
+        let header = &self.mapping.region().header;
+        Ok(std::array::from_fn(|i| header.joint_limits[i].into()))
+    }
+
+    fn watchdog_stage(&self) -> Result<WatchdogStage, McuTransportError> {
+        self.ensure_ready()?;
+        let raw = self
+            .mapping
+            .region()
+            .header
+            .watchdog_stage
+            .load(Ordering::Acquire);
+        Ok(decode_watchdog_stage(raw))
+    }
+
+    fn authority_violations(&self) -> Result<u64, McuTransportError> {
+        self.ensure_ready()?;
+        Ok(self
+            .mapping
+            .region()
+            .header
+            .authority_violations
+            .load(Ordering::Acquire))
+    }
+
+    fn clamp_activations(&self) -> Result<u64, McuTransportError> {
+        self.ensure_ready()?;
+        Ok(self
+            .mapping
+            .region()
+            .header
+            .clamp_activations
+            .load(Ordering::Acquire))
+    }
+
+    fn mcu_verifying_key(&self) -> Result<VerifyingKey, McuTransportError> {
+        self.ensure_ready()?;
+        Ok(self.mcu_verifying_key)
+    }
+
+    fn uptime_ms(&self) -> Result<u64, McuTransportError> {
+        self.ensure_ready()?;
+        Ok(self
+            .mapping
+            .region()
+            .header
+            .uptime_ms
+            .load(Ordering::Acquire))
     }
 
     fn send_control_frame(
         &self,
-        _frame: &CanFdIntentFrame,
-        _now_ns: i64,
-    ) -> Result<WatchdogStage, crate::authorized_action_executor::McuTransportError> {
-        Err(
-            crate::authorized_action_executor::McuTransportError::Disconnected(
-                "canal SHM MCU ainda não conectado".into(),
-            ),
-        )
+        frame: &CanFdIntentFrame,
+        now_ns: i64,
+    ) -> Result<WatchdogStage, McuTransportError> {
+        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let slot = ShmRequestSlot::from_can_fd_frame(
+            req_id,
+            ShmRequestOp::SendControlFrame,
+            frame,
+            None,
+            now_ns,
+        );
+        let resp = self.exchange(slot)?;
+        let status = ShmResponseStatus::from_u8(resp.status).unwrap_or(ShmResponseStatus::BusError);
+        if status != ShmResponseStatus::Ok {
+            return Err(decode_mcu_error(status));
+        }
+        Ok(decode_watchdog_stage(resp.stage))
     }
 
-    fn tick_watchdog(
-        &self,
-        _now_ns: i64,
-    ) -> Result<WatchdogStage, crate::authorized_action_executor::McuTransportError> {
-        Err(
-            crate::authorized_action_executor::McuTransportError::Disconnected(
-                "canal SHM MCU ainda não conectado".into(),
-            ),
-        )
+    fn tick_watchdog(&self, now_ns: i64) -> Result<WatchdogStage, McuTransportError> {
+        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let slot = ShmRequestSlot {
+            req_id,
+            now_ns,
+            op: ShmRequestOp::TickWatchdog as u8,
+            ..ShmRequestSlot::default()
+        };
+        let resp = self.exchange(slot)?;
+        let status = ShmResponseStatus::from_u8(resp.status).unwrap_or(ShmResponseStatus::BusError);
+        if status != ShmResponseStatus::Ok {
+            return Err(decode_mcu_error(status));
+        }
+        Ok(decode_watchdog_stage(resp.stage))
     }
 
     fn execute_actuation_cycle(
         &self,
-        _frame: &CanFdIntentFrame,
-        _requested: &[JointActuationCommand; MCU_DOF_COUNT],
-        _now_ns: i64,
-    ) -> Result<
-        (
-            arkhe_safety_mcu::CycleOutcome,
-            [ClampedJointCommand; MCU_DOF_COUNT],
-        ),
-        crate::authorized_action_executor::McuTransportError,
-    > {
-        Err(
-            crate::authorized_action_executor::McuTransportError::Disconnected(
-                "canal SHM MCU ainda não conectado".into(),
-            ),
-        )
+        frame: &CanFdIntentFrame,
+        requested: &[JointActuationCommand; MCU_DOF_COUNT],
+        now_ns: i64,
+    ) -> Result<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT]), McuTransportError> {
+        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let slot = ShmRequestSlot::from_can_fd_frame(
+            req_id,
+            ShmRequestOp::ExecuteActuationCycle,
+            frame,
+            Some(requested),
+            now_ns,
+        );
+        let resp = self.exchange(slot)?;
+        let status = ShmResponseStatus::from_u8(resp.status).unwrap_or(ShmResponseStatus::BusError);
+        if status != ShmResponseStatus::Ok {
+            return Err(decode_mcu_error(status));
+        }
+        let outcome = CycleOutcome {
+            cycle_seq: resp.cycle_seq,
+            mcu_uptime_ms: resp.mcu_uptime_ms,
+            stage: decode_watchdog_stage(resp.stage),
+            contactor_energized: resp.contactor_energized != 0,
+            clamped_joints_count: resp.clamped_joints_count as usize,
+            actuation_permitted: resp.actuation_permitted != 0,
+            receipt: resp.receipt.into(),
+        };
+        let clamped: [ClampedJointCommand; MCU_DOF_COUNT] =
+            std::array::from_fn(|i| resp.clamped[i].into_clamped());
+        Ok((outcome, clamped))
+    }
+
+    fn shared_kill_switch(&self) -> Option<Arc<SharedKillSwitchHandle>> {
+        Some(Arc::clone(&self.kill_switch))
     }
 }
 

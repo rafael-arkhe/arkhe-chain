@@ -1824,6 +1824,7 @@ dependencies = [
  "blake3",
  "ed25519-dalek",
  "hex",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",

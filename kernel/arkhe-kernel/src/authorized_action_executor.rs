@@ -21,7 +21,9 @@ pub use crate::broker_sqlite::{
     AuthenticatedOperator, GlobalKillSwitchState, InitialKillSwitchMode,
 };
 use crate::kill_switch_model::{evaluate_kill_switch, ObservedKillSwitch};
-use crate::mcu_shm_transport::SharedMemoryMcuTransport;
+use crate::mcu_shm_transport::{SharedKillSwitchHandle, SharedMemoryMcuTransport};
+#[cfg(target_os = "linux")]
+use crate::uring_mmap_journal::UringMmapJournal;
 use arkhe_core::Digest32;
 #[cfg(feature = "ethercat-dispatch")]
 use arkhe_ethercat_bus::{JointCommand, JointId, NonBlockingBusMailbox, OperationMode, DOF_COUNT};
@@ -38,8 +40,11 @@ use arkhe_safety_mcu::{
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+#[cfg(not(target_os = "linux"))]
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt;
+#[cfg(any(test, not(target_os = "linux")))]
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -173,6 +178,11 @@ pub trait SafetyPlaneClient: Send + Sync {
         proposal: &ActionProposal,
         now_ns: i64,
     ) -> Result<SafeActuatorCommand, (BlockedCode, String)>;
+
+    /// Retorna handle opcional para o registrador atômico de kill switch no cabeçalho SHM.
+    fn shared_kill_switch(&self) -> Option<Arc<SharedKillSwitchHandle>> {
+        None
+    }
 }
 
 /// Estado durável de uma reserva de nonce no journal binário (`AAE-2`, `AAE-3`).
@@ -288,6 +298,11 @@ pub trait McuTransport: Send + Sync {
         requested: &[JointActuationCommand; MCU_DOF_COUNT],
         now_ns: i64,
     ) -> Result<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT]), McuTransportError>;
+
+    /// Retorna handle opcional para o registrador atômico de kill switch no cabeçalho SHM.
+    fn shared_kill_switch(&self) -> Option<Arc<SharedKillSwitchHandle>> {
+        None
+    }
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -317,7 +332,12 @@ impl LoopbackMcuTransport {
         mcu_signing_key: SigningKey,
         governance_verifying_key: VerifyingKey,
     ) -> Self {
-        Self::with_joint_limits([limits; MCU_DOF_COUNT], mcu_signing_key, governance_verifying_key, 0)
+        Self::with_joint_limits(
+            [limits; MCU_DOF_COUNT],
+            mcu_signing_key,
+            governance_verifying_key,
+            0,
+        )
     }
 
     pub fn with_initial_clock(
@@ -911,6 +931,10 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
             payload: proposal.payload.clone(),
         })
     }
+
+    fn shared_kill_switch(&self) -> Option<Arc<SharedKillSwitchHandle>> {
+        self.transport.shared_kill_switch()
+    }
 }
 
 fn verify_mcu_receipt(
@@ -938,13 +962,13 @@ const JOURNAL_HEADER_MAGIC: &[u8; 8] = b"ARKHAAE1";
 /// Versão canônica do esquema binário do journal.
 const JOURNAL_SCHEMA_VERSION: u32 = 1;
 /// Tamanho fixo do cabeçalho do journal em bytes.
-const JOURNAL_HEADER_BYTES: usize = 64;
+pub(crate) const JOURNAL_HEADER_BYTES: usize = 64;
 /// Magic de cada registro append-only do journal.
 const JOURNAL_ENTRY_MAGIC: &[u8; 4] = b"AAER";
 /// Tamanho fixo de cada registro do journal em bytes.
-const JOURNAL_ENTRY_BYTES: usize = 160;
+pub(crate) const JOURNAL_ENTRY_BYTES: usize = 160;
 /// Capacidade inicial pré-alocada de registros no arquivo binário.
-const DEFAULT_JOURNAL_CAPACITY_ENTRIES: u64 = 32_768;
+pub(crate) const DEFAULT_JOURNAL_CAPACITY_ENTRIES: u64 = 32_768;
 
 const CRC32C_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
@@ -982,7 +1006,7 @@ pub fn journal_path_for_db(db_path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.mmap-journal", db_path.display()))
 }
 
-fn encode_journal_header(capacity_entries: u64) -> [u8; JOURNAL_HEADER_BYTES] {
+pub(crate) fn encode_journal_header(capacity_entries: u64) -> [u8; JOURNAL_HEADER_BYTES] {
     let mut buf = [0u8; JOURNAL_HEADER_BYTES];
     buf[0..8].copy_from_slice(JOURNAL_HEADER_MAGIC);
     buf[8..12].copy_from_slice(&JOURNAL_SCHEMA_VERSION.to_le_bytes());
@@ -993,7 +1017,7 @@ fn encode_journal_header(capacity_entries: u64) -> [u8; JOURNAL_HEADER_BYTES] {
     buf
 }
 
-fn decode_journal_header(buf: &[u8; JOURNAL_HEADER_BYTES]) -> Result<u64, String> {
+pub(crate) fn decode_journal_header(buf: &[u8; JOURNAL_HEADER_BYTES]) -> Result<u64, String> {
     if &buf[0..8] != JOURNAL_HEADER_MAGIC {
         return Err("magic inválido no cabeçalho do journal mmap".into());
     }
@@ -1017,7 +1041,10 @@ fn decode_journal_header(buf: &[u8; JOURNAL_HEADER_BYTES]) -> Result<u64, String
     Ok(u64::from_le_bytes(buf[16..24].try_into().unwrap()))
 }
 
-fn encode_journal_entry(sequence: u64, entry: &DurableNonceEntry) -> [u8; JOURNAL_ENTRY_BYTES] {
+pub(crate) fn encode_journal_entry(
+    sequence: u64,
+    entry: &DurableNonceEntry,
+) -> [u8; JOURNAL_ENTRY_BYTES] {
     let mut buf = [0u8; JOURNAL_ENTRY_BYTES];
     buf[0..4].copy_from_slice(JOURNAL_ENTRY_MAGIC);
     buf[4..6].copy_from_slice(&(JOURNAL_SCHEMA_VERSION as u16).to_le_bytes());
@@ -1034,7 +1061,7 @@ fn encode_journal_entry(sequence: u64, entry: &DurableNonceEntry) -> [u8; JOURNA
     buf
 }
 
-fn decode_journal_entry(
+pub(crate) fn decode_journal_entry(
     expected_sequence: u64,
     buf: &[u8; JOURNAL_ENTRY_BYTES],
 ) -> Result<DurableNonceEntry, String> {
@@ -1087,13 +1114,13 @@ fn decode_journal_entry(
     })
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, any(test, not(target_os = "linux"))))]
 fn write_exact_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.write_all_at(buf, offset)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, any(test, not(target_os = "linux"))))]
 fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.read_exact_at(buf, offset)
@@ -1113,6 +1140,70 @@ fn read_exact_at(mut file: &File, buf: &mut [u8], offset: u64) -> std::io::Resul
     file.read_exact(buf)
 }
 
+/// Journal binário append-only pré-alocado em `mmap` (`MAP_SHARED`) com reserva atômica
+/// `AtomicU64::fetch_add`, CRC32C e barreira durável pré-despacho operada por worker `io_uring`
+/// em lote (`AAE-2`, `AAE-3`).
+#[cfg(target_os = "linux")]
+pub struct MmapNonceJournal {
+    inner: UringMmapJournal,
+}
+
+#[cfg(target_os = "linux")]
+impl MmapNonceJournal {
+    /// Abre ou inicializa o journal binário pré-alocado sobre `mmap` + `io_uring`, validando
+    /// todos os checksums CRC32C fail-closed.
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, String> {
+        Ok(Self {
+            inner: UringMmapJournal::open(path)?,
+        })
+    }
+
+    pub fn open_with_capacity(
+        path: impl Into<PathBuf>,
+        initial_capacity: u64,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            inner: UringMmapJournal::open_with_capacity(path, initial_capacity)?,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        self.inner.path()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl DurableNonceJournal for MmapNonceJournal {
+    fn health_check(&self) -> Result<(), (BlockedCode, String)> {
+        self.inner.health_check()
+    }
+
+    fn reserve_uncertain(&self, entry: &DurableNonceEntry) -> Result<(), String> {
+        self.inner.reserve_uncertain(entry)
+    }
+
+    fn mark_completed(&self, entry: &DurableNonceEntry) -> Result<(), String> {
+        self.inner.mark_completed(entry)
+    }
+
+    fn replay_entries(&self) -> Result<Vec<DurableNonceEntry>, String> {
+        self.inner.replay_entries()
+    }
+
+    fn list_uncertain(&self) -> Result<Vec<UncertainActionRecord>, String> {
+        self.inner.list_uncertain()
+    }
+
+    fn sync_all(&self) -> Result<(), String> {
+        self.inner.sync_all()
+    }
+
+    fn abort_handle(&self) {
+        self.inner.abort_handle()
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 struct MmapJournalInner {
     file: File,
     capacity_entries: u64,
@@ -1120,13 +1211,15 @@ struct MmapJournalInner {
     entries: HashMap<[u8; 32], DurableNonceEntry>,
 }
 
-/// Journal binário append-only pré-alocado com CRC32C e `fdatasync` síncrono pré-despacho (`AAE-2`, `AAE-3`).
+/// Fallback portátil (fora de Linux) do journal binário pré-alocado (`AAE-2`, `AAE-3`).
+#[cfg(not(target_os = "linux"))]
 pub struct MmapNonceJournal {
     path: PathBuf,
     inner: Mutex<MmapJournalInner>,
     healthy: AtomicBool,
 }
 
+#[cfg(not(target_os = "linux"))]
 impl MmapNonceJournal {
     /// Abre ou inicializa o journal binário pré-alocado, validando todos os checksums CRC32C fail-closed.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, String> {
@@ -1256,6 +1349,7 @@ impl MmapNonceJournal {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 impl DurableNonceJournal for MmapNonceJournal {
     fn health_check(&self) -> Result<(), (BlockedCode, String)> {
         if !self.healthy.load(Ordering::Acquire) {
@@ -2298,6 +2392,7 @@ pub struct AuthorizedActionExecutor<
     sqlite_conn: Mutex<Option<Connection>>,
     nonce_db_healthy: Arc<AtomicBool>,
     kill_switch_state: Arc<AtomicU8>,
+    shared_kill_switch: Option<Arc<SharedKillSwitchHandle>>,
     nonce_db_path: PathBuf,
     journal_path: PathBuf,
 }
@@ -2392,6 +2487,11 @@ impl<
 
         let nonce_db_healthy = Arc::new(AtomicBool::new(ks_code != KS_UNAVAILABLE));
         let kill_switch_state = Arc::new(AtomicU8::new(ks_code));
+        let shared_kill_switch = safety_plane.shared_kill_switch();
+        if let Some(ref shm_ks) = shared_kill_switch {
+            let epoch = read_kill_switch_state(&conn).map(|s| s.epoch).unwrap_or(0);
+            shm_ks.store_state(ks_code, epoch);
+        }
 
         Ok(Self {
             safety_plane,
@@ -2402,9 +2502,25 @@ impl<
             sqlite_conn: Mutex::new(Some(conn)),
             nonce_db_healthy,
             kill_switch_state,
+            shared_kill_switch,
             nonce_db_path: config.nonce_db_path,
             journal_path,
         })
+    }
+
+    /// Anexa um handle compartilhado de kill switch no cabeçalho SHM para observação em Gate 0.
+    pub fn with_shared_kill_switch(mut self, handle: Arc<SharedKillSwitchHandle>) -> Self {
+        let ks_code = self.kill_switch_state.load(Ordering::Acquire);
+        let epoch = self
+            .sqlite_conn
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|c| read_kill_switch_state(c).ok()))
+            .map(|s| s.epoch)
+            .unwrap_or(0);
+        handle.store_state(ks_code, epoch);
+        self.shared_kill_switch = Some(handle);
+        self
     }
 
     pub fn nonce_db_path(&self) -> &Path {
@@ -2497,18 +2613,22 @@ impl<
         let res = toggle_kill_switch_in_conn(conn, engage, operator.as_str(), reason, now_ns);
         match &res {
             Ok(state) => {
-                self.kill_switch_state.store(
-                    if state.engaged {
-                        KS_ENGAGED
-                    } else {
-                        KS_DISENGAGED
-                    },
-                    Ordering::Release,
-                );
+                let code = if state.engaged {
+                    KS_ENGAGED
+                } else {
+                    KS_DISENGAGED
+                };
+                self.kill_switch_state.store(code, Ordering::Release);
+                if let Some(ref shm_ks) = self.shared_kill_switch {
+                    shm_ks.store_state(code, state.epoch);
+                }
             }
             Err(err) if err.contains("kill_switch_state_") => {
                 self.kill_switch_state
                     .store(KS_UNAVAILABLE, Ordering::Release);
+                if let Some(ref shm_ks) = self.shared_kill_switch {
+                    shm_ks.mark_unavailable();
+                }
                 self.nonce_db_healthy.store(false, Ordering::Release);
             }
             Err(_) => {}
@@ -2528,17 +2648,21 @@ impl<
         };
         let res = read_kill_switch_state(conn);
         if let Ok(state) = &res {
-            self.kill_switch_state.store(
-                if state.engaged {
-                    KS_ENGAGED
-                } else {
-                    KS_DISENGAGED
-                },
-                Ordering::Release,
-            );
+            let code = if state.engaged {
+                KS_ENGAGED
+            } else {
+                KS_DISENGAGED
+            };
+            self.kill_switch_state.store(code, Ordering::Release);
+            if let Some(ref shm_ks) = self.shared_kill_switch {
+                shm_ks.store_state(code, state.epoch);
+            }
         } else {
             self.kill_switch_state
                 .store(KS_UNAVAILABLE, Ordering::Release);
+            if let Some(ref shm_ks) = self.shared_kill_switch {
+                shm_ks.mark_unavailable();
+            }
             self.nonce_db_healthy.store(false, Ordering::Release);
         }
         res
@@ -2676,8 +2800,12 @@ impl<
         observed_state_hash: Digest32,
         now_ns: i64,
     ) -> ExecutionDecision {
-        // Gate 0: Fail-closed kill switch e watchdog de dependências críticas (AAE-5).
-        match self.kill_switch_state.load(Ordering::Acquire) {
+        // Gate 0: Fail-closed kill switch (registrador atômico SHM unificado ou local) e watchdog (AAE-5).
+        let ks_code = match &self.shared_kill_switch {
+            Some(shm_ks) => shm_ks.load_state(),
+            None => self.kill_switch_state.load(Ordering::Acquire),
+        };
+        match ks_code {
             KS_DISENGAGED => {}
             KS_ENGAGED => {
                 return ExecutionDecision::Blocked {

@@ -2794,8 +2794,6 @@ pub mod agi_gate;
 pub mod authenticated_transport;
 #[cfg(feature = "sqlite-broker")]
 pub mod authorized_action_executor;
-#[cfg(feature = "sqlite-broker")]
-pub mod mcu_shm_transport;
 pub mod broker;
 #[cfg(feature = "sqlite-broker")]
 pub mod broker_sqlite;
@@ -2804,10 +2802,14 @@ pub mod constitutional_matrix;
 pub mod governed_execution;
 pub mod host_telemetry;
 pub mod kill_switch_model;
+#[cfg(feature = "sqlite-broker")]
+pub mod mcu_shm_transport;
 pub mod safety_client;
 pub mod safety_lease;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_sqlite;
+#[cfg(all(feature = "sqlite-broker", target_os = "linux"))]
+pub mod uring_mmap_journal;
 pub mod wasm_verifier;
 
 #[cfg(test)]
