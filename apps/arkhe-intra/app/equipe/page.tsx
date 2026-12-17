@@ -482,11 +482,11 @@ export default function EquipePage() {
         ) : null}
 
         {issuedInvites.length > 0 ? (
-          <div className="equipe-issued-list" role="list" aria-label="Códigos de convite emitidos">
+          <ul className="equipe-issued-list" aria-label="Códigos de convite emitidos">
             {issuedInvites.map(item => {
               const visible = Boolean(revealedTokens[item.id]);
               return (
-                <div className="equipe-issued-item" role="listitem" key={item.id}>
+                <li className="equipe-issued-item" key={item.id}>
                   <div>
                     <strong>{item.email}</strong>{' '}
                     <span className={`equipe-role-badge role-${item.role}`}>
@@ -528,10 +528,10 @@ export default function EquipePage() {
                       }
                     />
                   </div>
-                </div>
+                </li>
               );
             })}
-          </div>
+          </ul>
         ) : null}
       </SlideOverDialog>
 

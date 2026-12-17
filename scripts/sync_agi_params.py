@@ -8,7 +8,7 @@ BLAKE3 canônico sobre as 26 chaves de ``agi_params.json`` e gera ou verifica:
   - ``formal/lean-llm-agi/AGIKernelParams.lean``
   - ``verification/crates/arkhe-verify-core/src/agi_params.rs``
   - ``kernel/arkhe-core/src/agi_params_digest.rs``
-  - ``python/packages/arkhe-rsi-jax/agi_params.py``
+  - ``python/packages/arkhe-rsi-jax/src/arkhe_rsi_jax/agi_params.py``
   - paridade de ``bundle_sha256`` e ``sha256`` em
     ``verification/artifacts/arkhe_verify_invariants.sha256.json``
 
@@ -38,7 +38,7 @@ LOCKFILE_REL = Path("formal/bundle.lock.json")
 LEAN_KERNEL_PARAMS_REL = Path("formal/lean-llm-agi/AGIKernelParams.lean")
 RUST_MODULE_REL = Path("verification/crates/arkhe-verify-core/src/agi_params.rs")
 CORE_DIGEST_MODULE_REL = Path("kernel/arkhe-core/src/agi_params_digest.rs")
-PYTHON_MODULE_REL = Path("python/packages/arkhe-rsi-jax/agi_params.py")
+PYTHON_MODULE_REL = Path("python/packages/arkhe-rsi-jax/src/arkhe_rsi_jax/agi_params.py")
 WASM_MANIFEST_REL = Path("verification/artifacts/arkhe_verify_invariants.sha256.json")
 WASM_ARTIFACT_REL = Path("verification/artifacts/arkhe_verify_invariants.wasm")
 
@@ -695,7 +695,7 @@ def render_core_digest_module(digest: bytes) -> str:
 
 
 def render_python_module(params: dict[str, Decimal], lock: dict[str, Any]) -> str:
-    """Renderiza o módulo Python canônico `python/packages/arkhe-rsi-jax/agi_params.py`."""
+    """Renderiza o módulo Python canônico `python/packages/arkhe-rsi-jax/src/arkhe_rsi_jax/agi_params.py`."""
     safety_floor = float(params["safety_floor"])
     utility_floor = float(params["utility_floor"])
     robustness_floor = float(params["robustness_floor"])

@@ -24,7 +24,8 @@ from typing import Any
 
 import blake3
 import numpy as np
-import rsi_evidence
+
+from arkhe_rsi_jax import rsi_evidence
 
 DEFAULT_MODULE_ID = "arkhe-learning"
 DEFAULT_MODULE_VERSION = "3.3.0"
