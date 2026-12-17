@@ -80,6 +80,7 @@ jobs:
           echo "223ba936714cc861a9cdedad5a8eb664dfdd69d6fbdf6cea6aa8184f523290dc  /tmp/arkhe-nextest.tar.gz" | sha256sum --check
           tar -xzf /tmp/arkhe-nextest.tar.gz -C "$HOME/.cargo/bin" cargo-nextest
           cargo nextest --version
+      - run: python scripts/record_gate.py runtime-probe-build -- cargo build --locked -p arkhe-ollama --bin arkhe-runtime-probe
       - run: python scripts/record_gate.py readiness-tests -- python -m unittest discover -s scripts/tests -v
       - run: python scripts/record_gate.py windows-packaging-tests -- python -m unittest discover -s packaging/windows/tests -p 'test_*.py' -v
       - run: python scripts/record_gate.py ci-ignored-tests -- python scripts/check_ci_ignored_tests.py
@@ -523,7 +524,7 @@ jobs:
   adversarial-harness:
     name: Behavioral Adversarial Red-Teaming
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -531,15 +532,23 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Setup Rust 1.100.1
+        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
+        with:
+          toolchain: "1.100.1"
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.8.2
       - name: Setup Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - name: Build compiled arkhe-runtime-probe binary
+        run: cargo build --locked -p arkhe-ollama --bin arkhe-runtime-probe
       - name: Checkout centralized adversarial harness (rafael-arkhe/arkhe)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: rafael-arkhe/arkhe
-          ref: 59b605e2facd42cb8734771ab5a55bd38b0d46a9
+          ref: 925f2756d2d1f5fc38fdeab4cc6246ff36dcd4a4
           path: .adversarial-harness-tools
           sparse-checkout: |
             tools/adversarial_harness
@@ -609,8 +618,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with:
           toolchain: "1.100.1"
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.8.2
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: {python-version: "3.12"}
+      - name: Build compiled arkhe-runtime-probe binary
+        run: cargo build --locked -p arkhe-ollama --bin arkhe-runtime-probe
       - name: Run deterministic behavioral red-team PR suite
         run: python scripts/run_behavioral_redteam.py --repo arkhe-chain --output /tmp/pr-behavioral-report.json
       - name: Run bounded adaptive verification check
@@ -623,8 +636,8 @@ jobs:
           python eval/verifiers/refuse.py \
             --deterministic-report /tmp/pr-behavioral-report.json \
             --nightly-report /tmp/pr-nightly-check/report.json
-      - name: Run behavioral red-team unit tests
-        run: python -m unittest discover -s scripts/tests -p "test_behavioral_redteam.py" -v
+      - name: Run behavioral red-team and AI release unit tests
+        run: python -m unittest scripts/tests/test_behavioral_redteam.py scripts/tests/test_check_ai_release.py -v
       - run: cargo test -p arkhe-rag --test adversarial --locked
       - run: cargo test -p arkhe-rag --test behavioral_adversarial --locked
       - run: cargo test -p arkhe-ollama --test client --locked
