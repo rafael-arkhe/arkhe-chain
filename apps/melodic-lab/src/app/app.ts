@@ -1,6 +1,5 @@
-import { ChangeDetectionStrategy, Component, ElementRef, computed, inject, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, ElementRef, inject, signal } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
-import { MatTabsModule } from '@angular/material/tabs';
 import { Header } from './components/header';
 import { CaseHero } from './components/case-hero';
 import { PipelineStepper } from './components/pipeline-stepper';
@@ -31,7 +30,6 @@ export type DeferredPanelKey =
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
     MatIconModule,
-    MatTabsModule,
     Header,
     CaseHero,
     PipelineStepper,
@@ -55,7 +53,6 @@ export class App {
 
   readonly tabOrder: readonly MelodicTabKey[] = ['workbench', 'calibration', 'report', 'cases', 'youtube'];
   readonly activeTab = signal<MelodicTabKey>('workbench');
-  readonly activeTabIndex = computed(() => this.tabOrder.indexOf(this.activeTab()));
   private readonly deferRetryAttempts = signal<Record<DeferredPanelKey, number>>({
     contour: 0,
     'smith-waterman': 0,
@@ -111,13 +108,6 @@ export class App {
       `#melodic-tab-${nextTab}`,
     );
     nextTabEl?.focus();
-  }
-
-  onTabIndexChange(index: number): void {
-    const nextTab = this.tabOrder[index];
-    if (nextTab) {
-      this.activeTab.set(nextTab);
-    }
   }
 
   async openScriptModal(): Promise<NativeDialogRef<void>> {

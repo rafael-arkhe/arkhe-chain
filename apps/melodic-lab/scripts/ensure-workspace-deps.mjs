@@ -3,6 +3,11 @@ import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const SKIP_ENV_VAR = 'ARKHE_SKIP_WORKSPACE_PREBUILD';
+if (process.env[SKIP_ENV_VAR] === '1') {
+  process.exit(0);
+}
+
 const appDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = resolve(appDir, '..', '..');
 const packagesDir = join(repoRoot, 'packages');
@@ -55,7 +60,21 @@ const requiredPackages = [
       join(packagesDir, 'preflight-a11y', 'dist', 'fesm2022', 'arkhe-preflight-a11y.mjs'),
       join(packagesDir, 'preflight-a11y', 'dist', 'types', 'arkhe-preflight-a11y.d.ts'),
     ],
-    build() {
+    build(dir) {
+      const ngPackagrBin = join(
+        dir,
+        'node_modules',
+        '.bin',
+        process.platform === 'win32' ? 'ng-packagr.cmd' : 'ng-packagr',
+      );
+      if (!existsSync(ngPackagrBin)) {
+        console.error(
+          '[ensure-workspace-deps] Dependência de build "ng-packagr" ausente em packages/preflight-a11y. ' +
+            'Execute a instalação filtrada com as dependências do workspace:\n' +
+            '  pnpm install --frozen-lockfile --filter @arkhe/melodic-lab...',
+        );
+        process.exit(1);
+      }
       runPnpm(['--dir', 'packages/preflight-a11y', 'run', 'build'], repoRoot);
     },
   },
