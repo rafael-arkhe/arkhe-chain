@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-import rsi_evidence
+from arkhe_rsi_jax import rsi_evidence
 
 PROVENANCE_SCHEMA_VERSION = rsi_evidence.PROVENANCE_SCHEMA_VERSION
 

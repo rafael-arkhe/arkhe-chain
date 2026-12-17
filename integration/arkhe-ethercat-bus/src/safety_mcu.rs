@@ -127,9 +127,8 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
         self.master.set_watchdog_stage(self.mcu.stage());
     }
 
-    /// Executa um passo já decodificado `(CanFdIntentFrame, [JointCommand; DOF_COUNT])`
-    /// sem decodificação hexadecimal nem alocações no heap, preservando estritamente
-    /// `safety -> token -> execution`.
+    /// Executa um passo autorizado já decodificado (`CanFdIntentFrame` + 33 comandos)
+    /// seguindo estritamente `safety -> token -> execution` com zero alocações no heap.
     pub fn execute_decoded_step(
         &mut self,
         frame: &CanFdIntentFrame,
@@ -416,7 +415,7 @@ mod tests {
         let gov_key = SigningKey::from_bytes(&[0x52; 32]);
         let master = EtherCatMaster::new(InMemoryRedundantRing::new());
         let mut bridge = SafetyMcuEtherCatBridge::new(master, mcu_key, gov_key.verifying_key());
-        bridge.mcu_mut().physical_key_reset_estop();
+        bridge.reset_after_operator_reconciliation();
 
         let intent_digest = [0x99; 32];
         let token = ProceedToken::sign(&gov_key, intent_digest, [0x77; 32], 1, 0, 10_000);
