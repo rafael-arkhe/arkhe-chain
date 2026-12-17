@@ -18,7 +18,6 @@ use sha2::{Digest, Sha256};
 use x509_cert::Certificate;
 
 pub const PROFILE: &str = "arkhe-c2pa-claim-signature-v1";
-pub const SIDECAR_PROFILE: &str = "arkhe-c2pa-sidecar-standard-v1";
 pub const STANDARD_PROFILE: &str = "c2pa-cose-sign1-x509-v1";
 pub const DOMAIN: &[u8] = b"AKG:C2PA-CLAIM-SIG:v1\0";
 pub const MAX_STANDARD_INPUT_BYTES: usize = 256 * 1024;
@@ -401,7 +400,7 @@ pub fn verify(
         findings: vec![
             "local-only Arkhe Ed25519 profile: signature verified against a pinned Ed25519 trust root"
                 .into(),
-            "standard C2PA/COSE/X.509 validation was not performed locally; supply a c2pa-rs sidecar verdict for standard validation"
+            "standard C2PA/COSE/X.509 validation was not performed locally; call verify_with_c2pa_asset for in-process standard validation"
                 .into(),
             "trust root authenticity, revocation freshness and signer intent remain host obligations"
                 .into(),
@@ -409,104 +408,85 @@ pub fn verify(
     })
 }
 
-/// Structured verdict produced offline by the standalone `arkhe-c2pa-sidecar` binary.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SidecarStandardVerdict {
-    pub schema: u32,
-    pub profile: String,
-    pub status: String,
-    pub c2pa_standard_validation: String,
-    pub provenance_verification: String,
-    pub asset_sha256: String,
-    pub trust_anchors_sha256: String,
-    #[serde(default)]
-    pub claim_canonical_sha256: Option<String>,
-    #[serde(default)]
-    pub manifest_label: Option<String>,
-    #[serde(default)]
-    pub signer_subject: Option<String>,
-    #[serde(default)]
-    pub issuer: Option<String>,
-    #[serde(default)]
-    pub signature_algorithm: Option<String>,
-    pub trust_chain_valid: bool,
-    pub ocsp_network_disabled: bool,
-    #[serde(default)]
-    pub vector_id: Option<String>,
-    #[serde(default)]
-    pub dsse_receipt: Option<Value>,
-    pub authority: bool,
-    #[serde(default)]
-    pub findings: Vec<String>,
+#[cfg(feature = "c2pa-standard")]
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
-/// Verify an Arkhe Ed25519 claim envelope and optionally bind a standard C2PA
-/// COSE_Sign1/X.509/JUMBF verdict produced offline by the `arkhe-c2pa-sidecar` binary.
-/// When `sidecar_verdict_json` is `None`, returns the local-only Ed25519 verdict.
-pub fn verify_with_sidecar_verdict(
+/// Verifica um envelope de claim Arkhe e vincula em processo um ativo de mídia
+/// C2PA/JUMBF validado offline contra âncoras X.509 PEM explícitas.
+///
+/// Falha de forma fechada (`fail-closed`) caso o resumo do claim JUMBF verificado
+/// não corresponda ao resumo canônico do claim do envelope. Nunca concede
+/// autoridade de execução (`authority: false`) nem realiza chamadas de rede.
+#[cfg(feature = "c2pa-standard")]
+pub fn verify_with_c2pa_asset(
     envelope_json: &str,
     trust_roots_json: &str,
-    sidecar_verdict_json: Option<&str>,
+    asset_bytes: &[u8],
+    mime_type: &str,
+    trust_anchors_pem: &str,
+    evaluation_time_unix: u64,
 ) -> Result<SignatureVerification, VerifyError> {
     let mut base = verify(envelope_json, trust_roots_json)?;
-    let Some(raw_sidecar) = sidecar_verdict_json else {
+    if !base.signature_verified {
         return Ok(base);
+    }
+
+    let envelope_claim_sha256 = if base.profile == STANDARD_PROFILE {
+        base.claim_canonical_sha256.clone().ok_or_else(|| {
+            VerifyError::InvalidInput("verified standard envelope missing claim digest".into())
+        })?
+    } else {
+        let envelope: Envelope = serde_json::from_str(envelope_json)
+            .map_err(|_| VerifyError::InvalidInput("signature envelope is malformed".into()))?;
+        let canonical = canonicalize_claim_v2(&envelope.claim)?;
+        hex::encode(Sha256::digest(&canonical))
     };
-    let sidecar: SidecarStandardVerdict = serde_json::from_str(raw_sidecar)
-        .map_err(|_| VerifyError::InvalidInput("sidecar standard verdict is malformed".into()))?;
-    if sidecar.schema != 1 {
-        return Err(VerifyError::InvalidInput(
-            "sidecar verdict requires schema 1".into(),
-        ));
-    }
-    if sidecar.profile != SIDECAR_PROFILE {
-        return Err(VerifyError::Unsupported(format!(
-            "sidecar verdict profile must be {SIDECAR_PROFILE}"
-        )));
-    }
-    if !sidecar.ocsp_network_disabled {
-        return Err(VerifyError::InvalidInput(
-            "sidecar verdict must confirm offline execution with OCSP/network disabled".into(),
-        ));
-    }
-    if sidecar.authority {
-        return Err(VerifyError::InvalidInput(
-            "sidecar verdict must not claim execution authority".into(),
-        ));
-    }
-    if !matches!(
-        sidecar.c2pa_standard_validation.as_str(),
-        "VALID" | "INVALID" | "UNTRUSTED"
-    ) {
-        return Err(VerifyError::InvalidInput(
-            "sidecar c2pa_standard_validation must be VALID, INVALID or UNTRUSTED".into(),
-        ));
-    }
-    if let (Some(sidecar_claim_sha), Some(local_claim_sha)) = (
-        sidecar.claim_canonical_sha256.as_deref(),
-        base.claim_canonical_sha256.as_deref(),
-    ) {
-        if sidecar_claim_sha != local_claim_sha {
-            return Err(VerifyError::InvalidInput(
-                "sidecar verdict claim_canonical_sha256 does not match verified claim".into(),
-            ));
-        }
-    }
 
-    base.c2pa_standard_validation = sidecar.c2pa_standard_validation.clone();
-    base.provenance_verification = sidecar.provenance_verification.clone();
+    let asset = crate::c2pa::jumbf::verify_c2pa_asset_offline(
+        asset_bytes,
+        mime_type,
+        trust_anchors_pem,
+        evaluation_time_unix,
+    )?;
+
+    base.c2pa_standard_validation = asset.c2pa_standard_validation.clone();
+    base.provenance_verification = asset.provenance_verification.clone();
     base.authority = false;
+    base.findings.extend(asset.findings);
 
-    if sidecar.c2pa_standard_validation != "VALID" || !sidecar.trust_chain_valid {
+    if asset.c2pa_standard_validation != "VALID" || !asset.trust_chain_valid {
         base.signature_verified = false;
-        base.status = if sidecar.c2pa_standard_validation == "UNTRUSTED" {
+        base.status = if asset.c2pa_standard_validation == "UNTRUSTED" {
             "TRUST_ROOT_REJECTED".into()
         } else {
             "C2PA_STANDARD_INVALID".into()
         };
+        return Ok(base);
     }
-    base.findings.extend(sidecar.findings);
+
+    let Some(asset_claim_sha256) = asset.claim_canonical_sha256.as_deref() else {
+        return Err(VerifyError::InvalidInput(
+            "verified C2PA asset missing JUMBF claim digest".into(),
+        ));
+    };
+    if !ct_eq_bytes(
+        asset_claim_sha256.as_bytes(),
+        envelope_claim_sha256.as_bytes(),
+    ) {
+        return Err(VerifyError::InvalidInput(
+            "C2PA asset JUMBF claim digest does not match verified envelope claim".into(),
+        ));
+    }
+
     Ok(base)
 }
 

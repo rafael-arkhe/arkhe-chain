@@ -16,11 +16,13 @@ mod local;
 pub use arkhe_zkvm_guest::{
     afir_claim_payload, compute_quorum_certificate_hash, compute_validator_set_hash,
     compute_vote_signing_digest, execute_guest_request, hash_blake3, settlement_canonical_payload,
-    verify_inference_claim, verify_mldsa65_settlement_batch, verify_openclaw_bft_quorum,
-    BftQuorumInput, BftQuorumPublicValues, GuestBftVote, GuestError, GuestProvenanceRoute,
-    GuestQuorumCertificate, GuestRequest, GuestValidatorSet, InferenceClaimInput,
-    InferencePublicValues, SettlementBatchInput, SettlementPublicValues, SettlementVoucher,
-    AFIR_INFERENCE_FIPS204_CONTEXT, SETTLEMENT_DOMAIN, SETTLEMENT_FIPS204_CONTEXT,
+    tdx_report_data_commitment, verify_inference_claim, verify_mldsa65_settlement_batch,
+    verify_openclaw_bft_quorum, zkml_public_inputs_commitment, BftQuorumInput,
+    BftQuorumPublicValues, GuestBftVote, GuestError, GuestProvenanceRoute, GuestQuorumCertificate,
+    GuestRequest, GuestValidatorSet, InferenceClaimInput, InferencePublicValues,
+    SettlementBatchInput, SettlementPublicValues, SettlementVoucher, TdxQuoteCollateralInput,
+    ZkmlVerificationInput, AFIR_INFERENCE_FIPS204_CONTEXT, SETTLEMENT_DOMAIN,
+    SETTLEMENT_FIPS204_CONTEXT,
 };
 
 use serde::{Deserialize, Serialize};
