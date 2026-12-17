@@ -9,16 +9,13 @@ use crate::protocol::{
     CODE_INVALID_REQUEST, CODE_OK, CODE_PEER_CRED_UNAVAILABLE, CODE_SIGNING_FAILED,
     CODE_UNAUTHORIZED_PEER_PID, CODE_UNAUTHORIZED_PEER_UID, CODE_WAL_PERSIST_FAILED,
 };
-use crate::wal::FileEvidentialWal;
+use crate::wal::SqliteEvidentialWal;
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader},
     Digest32,
 };
 use arkhe_safety_transport::{bind_restricted_unix_listener, read_peer_credentials};
-use arkhe_wormgraph::{
-    regenerate::{advance_peaks, MmrSnapshot},
-    WormGraph,
-};
+use arkhe_wormgraph::WormGraph;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,13 +27,12 @@ use tokio::sync::{watch, Mutex};
 /// assinatura `ML-DSA-65` fixada e ordenação estrita âncora-antes-do-WAL.
 pub struct EvidentialDaemonEngine {
     graph: WormGraph,
-    wal: Arc<FileEvidentialWal>,
+    wal: Arc<SqliteEvidentialWal>,
     peer_policy: EvidentialPeerPolicy,
     signer: Arc<dyn DaemonReceiptSigner>,
     anchor: Arc<dyn EvidenceAnchor>,
     pinned_anchor_pk_hex: String,
     receipts: Mutex<HashMap<Digest32, EvidentialReceipt>>,
-    mmr_peaks: Mutex<(u64, Vec<Digest32>)>,
     append_gate: Mutex<()>,
 }
 
@@ -50,43 +46,23 @@ impl EvidentialDaemonEngine {
         pinned_anchor_pk_hex: String,
     ) -> Result<Self, EvidentialError> {
         let _ = parse_ml_dsa_65_public_key_hex(&pinned_anchor_pk_hex)?;
-        let wal = Arc::new(FileEvidentialWal::open(wal_path)?);
+        let (wal, entries) = SqliteEvidentialWal::open_and_load(wal_path)?;
+        let wal = Arc::new(wal);
         let graph = WormGraph::new();
         let mut receipts = HashMap::new();
-        let mut leaf_count = 0u64;
-        let mut peaks: Vec<Digest32> = Vec::new();
-        let mut last_root: Option<Digest32> = None;
 
-        for entry in wal.load_entries()? {
+        for entry in entries {
             graph
                 .append_verified(entry.envelope.clone())
                 .await
                 .map_err(|e| {
                     EvidentialError::Wal(format!("falha no replay do WAL no WormGraph: {e}"))
                 })?;
-            let snapshot = advance_peaks(leaf_count, &peaks, entry.envelope.record_hash).map_err(
-                |status| {
-                    EvidentialError::Wal(format!(
-                        "falha ao avançar picos MMR no replay do WAL: {status:?}"
-                    ))
-                },
-            )?;
-            leaf_count = snapshot.leaf_count;
-            peaks = snapshot.peaks;
-            last_root = Some(snapshot.root);
             receipts.insert(entry.envelope.record_hash, entry.receipt);
         }
 
-        if let Some(cached_root) = last_root {
-            let graph_root = graph.mmr_root().await;
-            if cached_root != graph_root {
-                return Err(EvidentialError::Wal(format!(
-                    "divergência fail-closed no replay do WAL: raiz MMR em cache ({}) != WormGraph ({})",
-                    cached_root.to_hex(),
-                    graph_root.to_hex()
-                )));
-            }
-        }
+        let wal_tip = wal.wal_tip()?;
+        let _reconciliation = anchor.reconcile_with_wal_tip(&wal_tip).await?;
 
         Ok(Self {
             graph,
@@ -96,12 +72,11 @@ impl EvidentialDaemonEngine {
             anchor,
             pinned_anchor_pk_hex: pinned_anchor_pk_hex.trim().to_ascii_lowercase(),
             receipts: Mutex::new(receipts),
-            mmr_peaks: Mutex::new((leaf_count, peaks)),
             append_gate: Mutex::new(()),
         })
     }
 
-    /// Retorna o número de varreduras completas executadas no arquivo NDJSON do WAL.
+    /// Retorna quantas varreduras completas do WAL ocorreram desde a abertura do motor.
     pub fn wal_full_scan_count(&self) -> u64 {
         self.wal.full_scan_count()
     }
@@ -190,16 +165,14 @@ impl EvidentialDaemonEngine {
     async fn compute_prospective_mmr(
         &self,
         new_record_hash: Digest32,
-    ) -> Result<MmrSnapshot, EvidentialError> {
-        let (leaf_count, peaks) = {
-            let guard = self.mmr_peaks.lock().await;
-            (guard.0, guard.1.clone())
-        };
-        advance_peaks(leaf_count, &peaks, new_record_hash).map_err(|status| {
-            EvidentialError::Protocol(format!(
-                "falha ao computar raiz MMR prospectiva em O(log N): {status:?}"
-            ))
-        })
+    ) -> Result<(Digest32, u64), String> {
+        let (leaf_count, peaks) = self.graph.mmr_peaks_snapshot().await;
+        let snapshot =
+            arkhe_wormgraph::regenerate::advance_peaks(leaf_count, &peaks, new_record_hash)
+                .map_err(|status| {
+                    format!("falha ao avançar picos MMR prospectivos (fail-closed): {status:?}")
+                })?;
+        Ok((snapshot.root, snapshot.leaf_count))
     }
 
     pub async fn handle_command(
@@ -319,13 +292,28 @@ impl EvidentialDaemonEngine {
                     }
                 }
 
-                // 1. Calcula o compromisso MMR prospectivo em O(log N) SEM mutar WormGraph, WAL nem cache.
-                let prospective = match self.compute_prospective_mmr(envelope.record_hash).await {
-                    Ok(snapshot) => snapshot,
+                // 1. Calcula o compromisso MMR prospectivo SEM mutar WormGraph nem WAL.
+                let (prospective_mmr_root, prospective_leaf_count) =
+                    match self.compute_prospective_mmr(envelope.record_hash).await {
+                        Ok(prospective) => prospective,
+                        Err(err) => {
+                            let (root, mmr_len, wal_len) = self.snapshot_meta().await;
+                            return Self::error_response(
+                                CODE_ENVELOPE_REJECTED,
+                                Some(creds),
+                                root,
+                                mmr_len,
+                                wal_len,
+                                err,
+                            );
+                        }
+                    };
+                let wal_sequence = match self.wal.len() {
+                    Ok(len) => len.saturating_add(1),
                     Err(err) => {
                         let (root, mmr_len, wal_len) = self.snapshot_meta().await;
                         return Self::error_response(
-                            CODE_ENVELOPE_REJECTED,
+                            CODE_WAL_PERSIST_FAILED,
                             Some(creds),
                             root,
                             mmr_len,
@@ -334,9 +322,6 @@ impl EvidentialDaemonEngine {
                         );
                     }
                 };
-                let prospective_mmr_root = prospective.root;
-                let prospective_leaf_count = prospective.leaf_count;
-                let wal_sequence = self.wal.len().unwrap_or(0).saturating_add(1);
                 let commitment = AnchorCommitment {
                     record_hash: envelope.record_hash,
                     prospective_mmr_root,
@@ -397,7 +382,7 @@ impl EvidentialDaemonEngine {
                     }
                 };
 
-                // 4. Persiste atomicamente no WAL (com rollback por truncamento se a escrita falhar).
+                // 4. Persiste atomicamente no SQLite WAL em transação durável.
                 let wal_entry = WalEntry {
                     wal_sequence,
                     envelope: envelope.clone(),
@@ -428,26 +413,6 @@ impl EvidentialDaemonEngine {
                         err,
                     );
                 }
-                let graph_mmr_root = self.graph.mmr_root().await;
-                if prospective_mmr_root != graph_mmr_root {
-                    let (root, mmr_len, wal_len) = self.snapshot_meta().await;
-                    return Self::error_response(
-                        CODE_ENVELOPE_REJECTED,
-                        Some(creds),
-                        root,
-                        mmr_len,
-                        wal_len,
-                        format!(
-                            "divergência fail-closed entre raiz MMR em cache ({}) e WormGraph ({})",
-                            prospective_mmr_root.to_hex(),
-                            graph_mmr_root.to_hex()
-                        ),
-                    );
-                }
-                {
-                    let mut cache = self.mmr_peaks.lock().await;
-                    *cache = (prospective.leaf_count, prospective.peaks);
-                }
                 self.receipts
                     .lock()
                     .await
@@ -471,21 +436,28 @@ impl EvidentialDaemonEngine {
     }
 }
 
+pub const DEFAULT_IPC_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub const DEFAULT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Inicia o servidor de socket Unix restrito (`0o600`) com autenticação `SO_PEERCRED`.
 pub async fn serve_unix_socket(
     socket_path: &Path,
     engine: Arc<EvidentialDaemonEngine>,
     mut shutdown_rx: watch::Receiver<bool>,
+    read_timeout: std::time::Duration,
+    drain_timeout: std::time::Duration,
 ) -> Result<tokio::task::JoinHandle<()>, EvidentialError> {
     let listener = bind_restricted_unix_listener(socket_path)
         .map_err(|e| EvidentialError::Io(e.to_string()))?;
     let sock_cleanup = socket_path.to_path_buf();
 
     let handle = tokio::spawn(async move {
+        let mut tasks = tokio::task::JoinSet::new();
         loop {
+            while tasks.try_join_next().is_some() {}
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
@@ -493,8 +465,9 @@ pub async fn serve_unix_socket(
                     match accepted {
                         Ok((stream, _)) => {
                             let eng = Arc::clone(&engine);
-                            tokio::spawn(async move {
-                                handle_connection(stream, eng).await;
+                            let conn_shutdown = shutdown_rx.clone();
+                            tasks.spawn(async move {
+                                handle_connection(stream, eng, read_timeout, conn_shutdown).await;
                             });
                         }
                         Err(e) => {
@@ -504,13 +477,25 @@ pub async fn serve_unix_socket(
                 }
             }
         }
+        drop(listener);
+        let _ = tokio::time::timeout(drain_timeout, async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
         let _ = std::fs::remove_file(&sock_cleanup);
     });
 
     Ok(handle)
 }
 
-async fn handle_connection(stream: UnixStream, engine: Arc<EvidentialDaemonEngine>) {
+async fn handle_connection(
+    stream: UnixStream,
+    engine: Arc<EvidentialDaemonEngine>,
+    read_timeout: std::time::Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
     let peer_creds = match read_peer_credentials(&stream) {
         Ok(c) => EvidentialPeerCredentials {
             uid: c.uid,
@@ -540,7 +525,23 @@ async fn handle_connection(stream: UnixStream, engine: Arc<EvidentialDaemonEngin
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
 
-    while let Ok(Some(line)) = lines.next_line().await {
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let next_line = tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = tokio::time::timeout(read_timeout, lines.next_line()) => res,
+        };
+        let line = match next_line {
+            Ok(Ok(Some(line))) => line,
+            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
+        };
         if line.trim().is_empty() {
             continue;
         }

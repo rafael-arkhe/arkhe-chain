@@ -465,7 +465,43 @@ async fn main() -> anyhow::Result<()> {
                 None
             };
             let revocations = if oidc.is_some() || kms_keyring.is_some() || caller_auth.is_some() {
-                Some(std::sync::Arc::new(arkhe_platform::RevocationList::new()))
+                let list = std::sync::Arc::new(arkhe_platform::RevocationList::new());
+                if let Some(pg) = &pool {
+                    let hydrated = arkhe_provenance_mcp::hydrate_revocations_from_db(pg, &list)
+                        .await
+                        .map_err(|err| {
+                            anyhow::anyhow!(
+                                "falha ao hidratar lista de tokens revogados do PostgreSQL na inicialização: {err}"
+                            )
+                        })?;
+                    tracing::info!(
+                        hydrated,
+                        channel = arkhe_provenance_mcp::TOKEN_REVOCATION_CHANNEL,
+                        "lista de revogações hidratada do PostgreSQL na inicialização"
+                    );
+                    supervisor.register(
+                        "revocation_listener",
+                        arkhe_provenance_mcp::spawn_revocation_listener(
+                            pg.clone(),
+                            std::sync::Arc::clone(&list),
+                            shutdown_rx.clone(),
+                        ),
+                    );
+                }
+                let prune_secs: u64 = std::env::var("ARKHE_REVOCATION_PRUNE_INTERVAL_SECS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|&s| s > 0)
+                    .unwrap_or(arkhe_provenance_mcp::DEFAULT_REVOCATION_PRUNE_INTERVAL.as_secs());
+                supervisor.register(
+                    "revocation_pruner",
+                    arkhe_provenance_mcp::spawn_revocation_pruner(
+                        std::sync::Arc::clone(&list),
+                        std::time::Duration::from_secs(prune_secs),
+                        shutdown_rx.clone(),
+                    ),
+                );
+                Some(list)
             } else {
                 None
             };

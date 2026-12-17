@@ -5,10 +5,10 @@
 use crate::actuators::{
     ActuatorGroup, ActuatorMap, JointId, DOF_COUNT, LOWER_DOF_COUNT, UPPER_DOF_COUNT,
 };
-#[cfg(any(test, feature = "dev-sim"))]
+#[cfg(any(test, feature = "sim-test-only"))]
 use crate::cia402::Cia402State;
 use crate::cia402::{RxPdo, TxPdo, RX_PDO_BYTES, TX_PDO_BYTES};
-#[cfg(any(test, feature = "dev-sim"))]
+#[cfg(any(test, feature = "sim-test-only"))]
 use crate::sdo::SdoAddress;
 use crate::sdo::{coe_index, SdoError, SdoOperation, SdoRequest, SdoResponse, SdoValue};
 use ethercrab::std::{ethercat_now, tx_rx_task};
@@ -29,7 +29,7 @@ use thiserror::Error;
 pub enum TransportMode {
     /// Hardware real via `ethercrab` sobre quatro interfaces Ethernet Linux em dois anéis redundantes.
     EtherCrabHardware,
-    /// Simulação determinística em memória (requer opt-in explícito `--simulate` + `dev-sim`).
+    /// Simulação determinística em memória (requer opt-in explícito `--simulate` + `sim-test-only`).
     InMemorySimulation,
 }
 
@@ -1138,7 +1138,7 @@ impl RedundantRingTransport for EtherCrabRedundantRing {
 }
 
 /// Estado interno de um servo-drive CiA 402 virtual no simulador de anel em memória.
-#[cfg(any(test, feature = "dev-sim"))]
+#[cfg(any(test, feature = "sim-test-only"))]
 #[derive(Debug, Clone)]
 struct VirtualCia402Drive {
     joint: JointId,
@@ -1153,7 +1153,7 @@ struct VirtualCia402Drive {
     operational_al_state: bool,
 }
 
-#[cfg(any(test, feature = "dev-sim"))]
+#[cfg(any(test, feature = "sim-test-only"))]
 impl VirtualCia402Drive {
     fn new(joint: JointId) -> Self {
         Self {
@@ -1220,7 +1220,7 @@ impl VirtualCia402Drive {
 /// Simulador determinístico em memória de dois anéis redundantes EtherCAT independentes:
 /// - Grupo superior (`ActuatorGroup::UpperBody`): 18 drives (station aliases `1..=18`, 19 segmentos `0..=18`)
 /// - Grupo inferior (`ActuatorGroup::LowerBody`): 15 drives (station aliases `19..=33`, 16 segmentos `0..=15`)
-#[cfg(any(test, feature = "dev-sim"))]
+#[cfg(any(test, feature = "sim-test-only"))]
 pub struct InMemoryRedundantRing {
     drives: [VirtualCia402Drive; DOF_COUNT],
     /// Station aliases configurados nos 18 drives do grupo superior (`1..=18`).
@@ -1240,14 +1240,14 @@ pub struct InMemoryRedundantRing {
     actuator_map: ActuatorMap,
 }
 
-#[cfg(any(test, feature = "dev-sim"))]
+#[cfg(any(test, feature = "sim-test-only"))]
 impl Default for InMemoryRedundantRing {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg(any(test, feature = "dev-sim"))]
+#[cfg(any(test, feature = "sim-test-only"))]
 impl InMemoryRedundantRing {
     /// Cria dois anéis redundantes simulados (18 DOF superior + 15 DOF inferior) íntegros.
     pub fn new() -> Self {
@@ -1473,7 +1473,7 @@ impl InMemoryRedundantRing {
     }
 }
 
-#[cfg(any(test, feature = "dev-sim"))]
+#[cfg(any(test, feature = "sim-test-only"))]
 impl RedundantRingTransport for InMemoryRedundantRing {
     fn exchange_pdo_ring(
         &mut self,
