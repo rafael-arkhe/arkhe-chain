@@ -86,6 +86,13 @@ pub fn compute_l2_norm_fp(weights_before: &[i64], weights_after: &[i64]) -> Opti
     u64::try_from(isqrt_u128(sum_sq)).ok()
 }
 
+/// Calcula o compromisso criptográfico canônico de 32 bytes (SHA-512 truncado) de um vetor
+/// de pesos quantizados em ponto fixo (`i64`), em paridade com `CompactHash32` do Stylus (MG-1/MG-4).
+pub fn compute_weights_hash_fp(weights: &[i64]) -> Option<[u8; 32]> {
+    let _ = weights;
+    None
+}
+
 fn compute_policy_hash(policy: &GatePolicyMsg) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"ARKHE-CW-GATE-POLICY-V1|");

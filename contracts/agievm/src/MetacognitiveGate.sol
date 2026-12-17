@@ -40,6 +40,7 @@ contract MetacognitiveGate {
     error ModelVersionRegistryNotSet();
     error EmptyAllowedScopes();
     error ForbiddenScope(string scope);
+    error InvalidGatePolicy();
     error InvalidSignerPubkey();
     error EmptyAuthorizedSigners();
 
