@@ -1,10 +1,11 @@
 use arkhe_heartbeat_bridge::{
-    CosmWasmRpcXClockSource, EvmRpcSafetyPlaneSink, HeartbeatBridge, RelayOutcome,
+    run_bridge_loop, CosmWasmRpcXClockSource, EvmRpcSafetyPlaneSink, HeartbeatBridge,
 };
 use arkhe_safety_protocol::DEFAULT_SAFETY_DAEMON_SOCKET;
 use clap::Parser;
 use ed25519_dalek::SigningKey;
 use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::watch;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -51,6 +52,14 @@ struct Args {
     /// Intervalo de sondagem em milissegundos.
     #[arg(long, default_value_t = 1_000)]
     poll_interval_ms: u64,
+
+    /// Caminho opcional do arquivo de heartbeat atualizado a cada ciclo saudável para o arkhe-health-agent.
+    #[arg(long)]
+    heartbeat_file: Option<PathBuf>,
+
+    /// Endereço loopback opcional (ex.: `127.0.0.1:9103`) para expor `/metrics` síncrono sem `axum`.
+    #[arg(long)]
+    metrics_addr: Option<String>,
 }
 
 fn load_signing_key(hex_arg: Option<&String>) -> Result<SigningKey, String> {
@@ -69,13 +78,47 @@ fn load_signing_key(hex_arg: Option<&String>) -> Result<SigningKey, String> {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), String> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+async fn main() {
+    let telemetry = match arkhe_telemetry::init(
+        "arkhe-heartbeat-bridge",
+        "info,arkhe_heartbeat_bridge=info",
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err(err) => {
+            eprintln!("arkhe-heartbeat-bridge (telemetry init failed): {err}");
+            std::process::exit(1);
+        }
+    };
 
+    let result = run().await;
+    if let Err(err) = &result {
+        tracing::error!(
+            service = "arkhe-heartbeat-bridge",
+            error = %err,
+            "arkhe-heartbeat-bridge encerrou com erro"
+        );
+        eprintln!("arkhe-heartbeat-bridge: {err}");
+    }
+    arkhe_telemetry::shutdown(telemetry).await;
+    if result.is_err() {
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), String> {
     let args = Args::parse();
     let signing_key = load_signing_key(args.signing_key_hex.as_ref())?;
+    let metrics_handle = if let Some(ref addr) = args.metrics_addr {
+        Some(
+            arkhe_observability::spawn_loopback_sync_metrics_server(addr, "arkhe-heartbeat-bridge")
+                .map_err(|e| format!("falha ao iniciar servidor /metrics em {addr}: {e}"))?,
+        )
+    } else {
+        None
+    };
+
     let xclock = Arc::new(CosmWasmRpcXClockSource::new(
         args.juno_lcd_url,
         args.xclock_contract,
@@ -94,30 +137,24 @@ async fn main() -> Result<(), String> {
         contract,
     );
 
-    let mut interval = tokio::time::interval(Duration::from_millis(args.poll_interval_ms.max(50)));
-    loop {
-        tokio::select! {
-            _ = interval.tick() => {
-                match bridge.relay_once().await {
-                    Ok(RelayOutcome::Relayed { juno_height, contract_tx_hash, daemon_ttl_remaining_ms, .. }) => {
-                        tracing::info!(
-                            juno_height,
-                            %contract_tx_hash,
-                            ?daemon_ttl_remaining_ms,
-                            "heartbeat on-chain confirmado e TTL atualizado no daemon"
-                        );
-                    }
-                    Ok(RelayOutcome::NoNewTick { .. }) => {}
-                    Err(err) => {
-                        tracing::error!(error = %err, "falha no ciclo de relay de heartbeat (daemon entrará em fail-closed ao vencer o TTL)");
-                    }
-                }
-            }
-            _ = tokio::signal::ctrl_c() => {
-                tracing::info!("encerrando arkhe-heartbeat-bridge");
-                break;
-            }
-        }
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let signal_task = tokio::spawn(async move {
+        arkhe_telemetry::shutdown_signal().await;
+        tracing::info!("encerrando arkhe-heartbeat-bridge");
+        let _ = shutdown_tx.send(true);
+    });
+
+    run_bridge_loop(
+        &bridge,
+        Duration::from_millis(args.poll_interval_ms.max(50)),
+        args.heartbeat_file.as_deref(),
+        shutdown_rx,
+    )
+    .await;
+
+    signal_task.abort();
+    if let Some(handle) = metrics_handle {
+        handle.shutdown();
     }
     Ok(())
 }

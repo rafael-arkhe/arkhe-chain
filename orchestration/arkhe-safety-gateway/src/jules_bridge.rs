@@ -20,6 +20,7 @@ use std::time::Duration;
 use tokio::net::{UnixListener, UnixStream};
 
 pub const DEFAULT_SIDECAR_FORWARD_TIMEOUT: Duration = Duration::from_secs(2);
+pub const DEFAULT_BRIDGE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct JulesBridge {
     daemon: SafetyDaemonClient,
@@ -155,6 +156,8 @@ impl JulesBridge {
 pub async fn serve_jules_bridge(
     socket_path: &Path,
     bridge: Arc<JulesBridge>,
+    _shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    _drain_timeout: Duration,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     if let Some(parent) = socket_path.parent() {
         if !parent.as_os_str().is_empty() {

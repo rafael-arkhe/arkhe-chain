@@ -38,6 +38,13 @@ async fn bridge_updates_safety_plane_sol_and_relayer_stop_triggers_daemon_fail_c
     let receipt_key = SigningKey::from_bytes(&[0x72u8; 32]);
     let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
 
+    let (daemon_journal, _daemon_writer) =
+        arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+            dir.join("daemon-audit.ndjson"),
+            receipt_key.clone(),
+            arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+        )
+        .unwrap();
     let engine = Arc::new(
         SafetyPlaneEngine::new(
             SafetyPlaneConfig {
@@ -56,8 +63,10 @@ async fn bridge_updates_safety_plane_sol_and_relayer_stop_triggers_daemon_fail_c
                 capabilities: vec![],
             },
             clock.clone(),
+            receipt_key.clone(),
+            daemon_journal,
         )
-        .with_receipt_signing_key(receipt_key.clone())
+        .unwrap()
         .with_heartbeat_bridge(vec![uid], bridge_key.verifying_key(), Some(5_000)),
     );
 
@@ -163,6 +172,15 @@ fn restricted_heartbeat_bridge_uid_cannot_disable_safety_or_modify_limits() {
     let bridge_key = SigningKey::from_bytes(&[0x73u8; 32]);
     let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
 
+    let dir = unique_dir("arkhe-hb-restricted");
+    let receipt_key = SigningKey::from_bytes(&[0x74u8; 32]);
+    let (daemon_journal, _daemon_writer) =
+        arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+            dir.join("restricted-audit.ndjson"),
+            receipt_key.clone(),
+            arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+        )
+        .unwrap();
     let engine = SafetyPlaneEngine::new(
         SafetyPlaneConfig {
             arkhe_uids: vec![arkhe_uid],
@@ -176,7 +194,10 @@ fn restricted_heartbeat_bridge_uid_cannot_disable_safety_or_modify_limits() {
             capabilities: vec![],
         },
         clock,
+        receipt_key,
+        daemon_journal,
     )
+    .unwrap()
     .with_heartbeat_bridge(vec![bridge_uid], bridge_key.verifying_key(), Some(5_000));
 
     let disable_resp = engine.handle_command(
@@ -199,4 +220,130 @@ fn restricted_heartbeat_bridge_uid_cannot_disable_safety_or_modify_limits() {
     );
     assert!(!modify_resp.ok);
     assert_eq!(modify_resp.code, REJECTED_AUTHORITY_VIOLATION);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn daemon_updates_heartbeat_file_and_serves_sync_metrics() {
+    use std::io::{Read, Write};
+
+    let dir = unique_dir("arkhe-hb-probe");
+    let sock = dir.join("safety.sock");
+    let hb_file = dir.join("heartbeat-bridge.hb");
+    let uid = unsafe { libc::geteuid() };
+
+    let bridge_key = SigningKey::from_bytes(&[0x75u8; 32]);
+    let receipt_key = SigningKey::from_bytes(&[0x76u8; 32]);
+    let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
+    let (daemon_journal, _daemon_writer) =
+        arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+            dir.join("probe-audit.ndjson"),
+            receipt_key.clone(),
+            arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+        )
+        .unwrap();
+    let engine = Arc::new(
+        SafetyPlaneEngine::new(
+            SafetyPlaneConfig {
+                arkhe_uids: vec![uid],
+                operator_uids: vec![uid.saturating_add(1)],
+                limits: HashMap::new(),
+                initial_joints: vec![],
+                verifying_key: None,
+                watchdog_thresholds: WatchdogThresholds::default(),
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: None,
+                capabilities: vec![],
+            },
+            clock,
+            receipt_key,
+            daemon_journal,
+        )
+        .unwrap()
+        .with_heartbeat_bridge(vec![uid], bridge_key.verifying_key(), Some(5_000)),
+    );
+    let server = serve_unix_socket(&sock, engine).await.unwrap();
+
+    let xclock = Arc::new(InMemoryXClockSource::new());
+    xclock
+        .push_clock_end_block(201, 1_700_000_200, "block-hash-201")
+        .unwrap();
+    let contract = Arc::new(SimulatedSafetyPlaneContract::new(
+        "0x2222222222222222222222222222222222222222",
+        10,
+        1_700_000_200,
+    ));
+    let bridge = Arc::new(HeartbeatBridge::new(
+        "arkhe-heartbeat-bridge-probe",
+        bridge_key,
+        &sock,
+        5_000,
+        xclock,
+        contract,
+    ));
+
+    // Reject non-loopback metrics bind address fail-closed.
+    assert!(
+        arkhe_observability::spawn_loopback_sync_metrics_server(
+            "0.0.0.0:0",
+            "arkhe-heartbeat-bridge"
+        )
+        .is_err(),
+        "non-loopback metrics address must be rejected"
+    );
+
+    let metrics_handle = arkhe_observability::spawn_loopback_sync_metrics_server(
+        "127.0.0.1:0",
+        "arkhe-heartbeat-bridge",
+    )
+    .expect("spawn loopback metrics server");
+    let metrics_addr = metrics_handle.local_addr();
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let hb_clone = hb_file.clone();
+    let bridge_clone = Arc::clone(&bridge);
+    let loop_handle = tokio::spawn(async move {
+        arkhe_heartbeat_bridge::run_bridge_loop(
+            &bridge_clone,
+            Duration::from_millis(50),
+            Some(&hb_clone),
+            shutdown_rx,
+        )
+        .await;
+    });
+
+    // Wait for at least one healthy cycle to write the heartbeat file.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let raw_hb = std::fs::read_to_string(&hb_file)
+        .expect("heartbeat file must be written on healthy bridge cycles");
+    let ts: u64 = raw_hb
+        .trim()
+        .parse()
+        .expect("heartbeat file must contain unix timestamp");
+    assert!(ts > 0);
+
+    // Scrape /metrics over synchronous loopback listener.
+    let mut stream = std::net::TcpStream::connect(metrics_addr).expect("connect metrics");
+    stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(
+        response.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK from /metrics, got: {response}"
+    );
+    assert!(
+        response.contains("http_requests_total"),
+        "expected Prometheus metrics exposition, got: {response}"
+    );
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), loop_handle)
+        .await
+        .expect("run_bridge_loop must stop on shutdown")
+        .expect("loop join");
+    metrics_handle.shutdown();
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
 }

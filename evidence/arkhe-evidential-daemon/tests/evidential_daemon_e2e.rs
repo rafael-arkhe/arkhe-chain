@@ -482,3 +482,133 @@ async fn default_build_rejects_forgeable_zero_or_unverified_anchor_proof() {
     let wal_after = std::fs::read(&wal_path).unwrap_or_default();
     assert_eq!(wal_before, wal_after);
 }
+
+struct DelayedSignedAnchor {
+    signer: MlDsa65DaemonSigner,
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl EvidenceAnchor for DelayedSignedAnchor {
+    async fn anchor_commitment(
+        &self,
+        commitment: &AnchorCommitment,
+    ) -> Result<AnchorProof, EvidentialError> {
+        use arkhe_evidential_daemon::protocol::DaemonReceiptSigner;
+
+        self.started.notify_one();
+        self.release.notified().await;
+        let proof_digest_hex = blake3::hash(commitment.record_hash.as_bytes())
+            .to_hex()
+            .to_string();
+        let mut proof = AnchorProof {
+            anchor_id: "delayed-drain-anchor".into(),
+            record_hash_hex: commitment.record_hash.to_hex(),
+            mmr_root_hex: commitment.prospective_mmr_root.to_hex(),
+            leaf_count: commitment.prospective_leaf_count,
+            proof_digest_hex,
+            authority_public_key_hex: self.signer.public_key_hex(),
+            fips204_context_hex: hex::encode(
+                arkhe_evidential_daemon::protocol::FIPS204_ANCHOR_CONTEXT,
+            ),
+            authority_signature_hex: String::new(),
+        };
+        let payload = proof.signing_payload();
+        proof.authority_signature_hex = self.signer.sign_raw_with_context(
+            &payload,
+            arkhe_evidential_daemon::protocol::FIPS204_ANCHOR_CONTEXT,
+        )?;
+        Ok(proof)
+    }
+}
+
+#[tokio::test]
+async fn evidential_daemon_drains_inflight_append_and_times_out_idle_peer() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::UnixStream;
+
+    let tmp = TempDir::new().unwrap();
+    let wal_path = tmp.path().join("drain-wal.ndjson");
+    let sock = tmp.path().join("drain.sock");
+    let uid = current_uid();
+    let pid = std::process::id() as i32;
+
+    let daemon_seed = [0x81u8; 32];
+    let anchor_seed = [0x82u8; 32];
+    let daemon_pk_hex = ml_dsa_65_pk_hex_for_seed(daemon_seed);
+    let anchor_pk_hex = ml_dsa_65_pk_hex_for_seed(anchor_seed);
+
+    let daemon_signer =
+        Arc::new(MlDsa65DaemonSigner::from_seed_hex(&hex::encode(daemon_seed)).unwrap());
+    let anchor_signer =
+        MlDsa65DaemonSigner::from_seed_hex(&hex::encode(anchor_seed)).unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let anchor = Arc::new(DelayedSignedAnchor {
+        signer: anchor_signer,
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+    });
+
+    let policy = EvidentialPeerPolicy::new(vec![uid], Some(vec![pid])).unwrap();
+    let engine = Arc::new(
+        EvidentialDaemonEngine::open(&wal_path, policy, daemon_signer, anchor, anchor_pk_hex)
+            .await
+            .unwrap(),
+    );
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let server_handle = arkhe_evidential_daemon::serve_unix_socket(
+        &sock,
+        engine,
+        shutdown_rx,
+        Duration::from_millis(120),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+
+    // 1. Idle peer sends nothing -> server closes the connection on read timeout.
+    let mut idle_peer = UnixStream::connect(&sock).await.unwrap();
+    let mut buf = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_secs(1), idle_peer.read(&mut buf))
+        .await
+        .expect("idle peer must be closed on read timeout, not hang forever")
+        .expect("read from idle peer");
+    assert_eq!(n, 0, "idle peer must observe EOF after read timeout");
+
+    // 2. Start an in-flight append, signal shutdown while anchor is in progress, then release ->
+    //    server drains the in-flight append cleanly before exiting.
+    let client = EvidentialDaemonClient::new(&sock, &daemon_pk_hex).unwrap();
+    let env = sample_envelope(b"drain-rec-1", b"drain-payload", vec![]);
+    let append_task = tokio::spawn(async move { client.append_evidence(env).await });
+
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("append must reach anchor_commitment");
+
+    let _ = shutdown_tx.send(true);
+    // Give the accept loop a moment to observe shutdown before releasing the anchor.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !server_handle.is_finished(),
+        "server_handle must wait for in-flight append to drain instead of exiting immediately"
+    );
+
+    release.notify_one();
+
+    let resp = tokio::time::timeout(Duration::from_secs(2), append_task)
+        .await
+        .expect("in-flight append must finish during drain")
+        .expect("append task join")
+        .expect("in-flight append must return valid response");
+    assert!(resp.ok);
+    assert_eq!(resp.code, CODE_OK);
+    assert_eq!(resp.wal_len, 1);
+
+    tokio::time::timeout(Duration::from_secs(2), server_handle)
+        .await
+        .expect("serve_unix_socket must exit cleanly after draining")
+        .expect("server_handle join");
+}

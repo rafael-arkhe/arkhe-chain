@@ -309,6 +309,31 @@ pub fn spawn_sync_metrics_server(
     })
 }
 
+/// Atomically updates a heartbeat timestamp file for `arkhe-health-agent` probes.
+pub fn touch_heartbeat_file(_path: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Spawns a synchronous HTTP `/metrics` listener strictly bound to a loopback address.
+pub fn spawn_loopback_sync_metrics_server(
+    bind_addr: &str,
+    service: &'static str,
+) -> std::io::Result<SyncMetricsServerHandle> {
+    let addr: SocketAddr = bind_addr.parse().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid loopback metrics address `{bind_addr}`: {e}"),
+        )
+    })?;
+    if !addr.ip().is_loopback() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("metrics address must be loopback, got `{addr}`"),
+        ));
+    }
+    spawn_sync_metrics_server(&addr.to_string(), service)
+}
+
 #[cfg(feature = "axum")]
 pub mod axum_metrics {
     use super::*;

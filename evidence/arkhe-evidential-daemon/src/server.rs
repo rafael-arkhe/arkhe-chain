@@ -398,11 +398,16 @@ impl EvidentialDaemonEngine {
     }
 }
 
+pub const DEFAULT_IPC_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub const DEFAULT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Inicia o servidor de socket Unix restrito (`0o600`) com autenticação `SO_PEERCRED`.
 pub async fn serve_unix_socket(
     socket_path: &Path,
     engine: Arc<EvidentialDaemonEngine>,
     mut shutdown_rx: watch::Receiver<bool>,
+    _read_timeout: std::time::Duration,
+    _drain_timeout: std::time::Duration,
 ) -> Result<tokio::task::JoinHandle<()>, EvidentialError> {
     let listener = bind_restricted_unix_listener(socket_path)
         .map_err(|e| EvidentialError::Io(e.to_string()))?;

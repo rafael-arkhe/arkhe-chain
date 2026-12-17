@@ -17,6 +17,7 @@ arkhe-health = { workspace = true, features = ["ipc", "heartbeat"] }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
 arkhe-safety-core = { path = "../../kernel/arkhe-safety-core" }
 arkhe-safety-protocol.workspace = true
+arkhe-safety-transport.workspace = true
 arkhe-telemetry.workspace = true
 blake3.workspace = true
 clap.workspace = true

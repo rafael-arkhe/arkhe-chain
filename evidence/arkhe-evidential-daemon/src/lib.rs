@@ -17,5 +17,8 @@ pub use crypto::{
     keygen_ml_dsa_65_from_seed_hex, parse_ml_dsa_65_public_key_hex, MlDsa65DaemonSigner,
     PinnedMlDsa65Verifier,
 };
-pub use server::{serve_unix_socket, EvidentialDaemonClient, EvidentialDaemonEngine};
+pub use server::{
+    serve_unix_socket, EvidentialDaemonClient, EvidentialDaemonEngine, DEFAULT_DRAIN_TIMEOUT,
+    DEFAULT_IPC_READ_TIMEOUT,
+};
 pub use wal::FileEvidentialWal;
