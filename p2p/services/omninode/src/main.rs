@@ -17,6 +17,31 @@ async fn main() {
 
     let storage = ChunkStorage::new();
     let server = OmniNodeServer::new(storage, 9001);
+    if let Ok(raw_clients) = std::env::var("OMNINODE_ALLOWED_CLIENTS") {
+        for entry in raw_clients
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match hex::decode(entry)
+                .ok()
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            {
+                Some(pubkey) => server.allow_client(pubkey),
+                None => tracing::warn!(
+                    service = "omninode",
+                    entry,
+                    "Ignorando chave pública inválida em OMNINODE_ALLOWED_CLIENTS"
+                ),
+            }
+        }
+    }
+    if server.submitter_acl().is_empty() {
+        tracing::warn!(
+            service = "omninode",
+            "SubmitterAcl do OmniNode está vazia (fail-closed): todas as requisições TCP remotas serão rejeitadas até configurar OMNINODE_ALLOWED_CLIENTS"
+        );
+    }
     let health = OmniNodeHealthMonitor::new(&server);
 
     let _health_task = match spawn_loopback_health_server(health_addr, health.registry()).await {

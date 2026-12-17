@@ -1,11 +1,14 @@
 use crate::cid::CidV1;
 use arkhe_p2p::{EndpointPolicy, Limits};
+use arkhe_p2p_guard::{P2pGuardPolicy, TokenBucketRateLimiter};
 use futures::StreamExt;
+use libp2p::connection_limits::{self, ConnectionLimits};
+use libp2p::identity::Keypair;
 use libp2p::request_response::{self, ProtocolSupport};
-use libp2p::swarm::SwarmEvent;
+use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
 use libp2p::{noise, tcp, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -153,8 +156,22 @@ struct ChunkResponse {
     data: Option<Vec<u8>>,
 }
 
+mod chunk_server_behaviour {
+    #![allow(unreachable_code)]
+    use super::*;
+
+    #[derive(NetworkBehaviour)]
+    pub(super) struct ChunkServerBehaviour {
+        pub(super) connection_limits: connection_limits::Behaviour,
+        pub(super) request_response: request_response::cbor::Behaviour<ChunkRequest, ChunkResponse>,
+    }
+}
+
+use chunk_server_behaviour::{ChunkServerBehaviour, ChunkServerBehaviourEvent};
+
 /// Servidor leve sobre `libp2p` (TCP + Noise + Yamux + request-response CBOR)
-/// que serve chunks endereçados por `CidV1`.
+/// blindado com `connection_limits::Behaviour`, identidade persistente, allowlist fail-closed
+/// de `PeerId` e `TokenBucketRateLimiter<PeerId>`.
 pub struct Libp2pChunkServer {
     peer_id: PeerId,
     listen_addr: Multiaddr,
@@ -164,9 +181,25 @@ pub struct Libp2pChunkServer {
 }
 
 impl Libp2pChunkServer {
-    /// Inicia um nó provedor `libp2p` escutando em `listen_addr` (ex.: `/ip4/127.0.0.1/tcp/0`).
-    pub async fn start(listen_addr: Multiaddr) -> Result<Self, FetchError> {
-        let mut swarm = SwarmBuilder::with_new_identity()
+    /// Inicia um nó provedor `libp2p` escutando em `listen_addr` (ex.: `/ip4/127.0.0.1/tcp/0`)
+    /// com identidade persistente `identity`, política `P2pGuardPolicy` e allowlist fail-closed de `PeerId`.
+    pub async fn start(
+        listen_addr: Multiaddr,
+        identity: Keypair,
+        policy: P2pGuardPolicy,
+        allowed_peers: impl IntoIterator<Item = PeerId>,
+    ) -> Result<Self, FetchError> {
+        let allowed_peers: HashSet<PeerId> = allowed_peers.into_iter().collect();
+        let rate_limiter = TokenBucketRateLimiter::<PeerId>::from_policy(&policy);
+        let conn_limits = ConnectionLimits::default()
+            .with_max_established_incoming(Some(policy.max_established_incoming))
+            .with_max_established_outgoing(Some(policy.max_established_outgoing))
+            .with_max_established(Some(policy.max_established_total))
+            .with_max_established_per_peer(Some(policy.max_established_per_peer))
+            .with_max_pending_incoming(Some(policy.max_pending_incoming))
+            .with_max_pending_outgoing(Some(policy.max_pending_outgoing));
+
+        let mut swarm = SwarmBuilder::with_existing_identity(identity)
             .with_tokio()
             .with_tcp(
                 tcp::Config::default(),
@@ -174,14 +207,16 @@ impl Libp2pChunkServer {
                 yamux::Config::default,
             )
             .map_err(|e| FetchError::Transport(e.to_string()))?
-            .with_behaviour(|_| {
-                request_response::cbor::Behaviour::<ChunkRequest, ChunkResponse>::new(
-                    [(
-                        StreamProtocol::new(CHUNK_FETCH_PROTOCOL),
-                        ProtocolSupport::Full,
-                    )],
-                    request_response::Config::default(),
-                )
+            .with_behaviour(move |_| ChunkServerBehaviour {
+                connection_limits: connection_limits::Behaviour::new(conn_limits),
+                request_response:
+                    request_response::cbor::Behaviour::<ChunkRequest, ChunkResponse>::new(
+                        [(
+                            StreamProtocol::new(CHUNK_FETCH_PROTOCOL),
+                            ProtocolSupport::Full,
+                        )],
+                        request_response::Config::default(),
+                    ),
             })
             .expect("infallible behaviour")
             .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::from_secs(30)))
@@ -207,21 +242,35 @@ impl Libp2pChunkServer {
                 tokio::select! {
                     _ = &mut shutdown_rx => break,
                     event = swarm.select_next_some() => {
-                        if let SwarmEvent::Behaviour(request_response::Event::Message {
-                            message: request_response::Message::Request {
-                                request,
-                                channel,
+                        if let SwarmEvent::Behaviour(ChunkServerBehaviourEvent::RequestResponse(
+                            request_response::Event::Message {
+                                peer,
+                                message: request_response::Message::Request {
+                                    request,
+                                    channel,
+                                    ..
+                                },
                                 ..
                             },
-                            ..
-                        }) = event
+                        )) = event
                         {
+                            // Fail-closed: allowlist vazia ou PeerId não autorizado rejeita sem consultar storage
+                            if allowed_peers.is_empty() || !allowed_peers.contains(&peer) {
+                                drop(channel);
+                                let _ = swarm.disconnect_peer_id(peer);
+                                continue;
+                            }
+                            if !rate_limiter.check_and_consume(&peer) {
+                                drop(channel);
+                                continue;
+                            }
                             let data = task_storage
                                 .read()
                                 .ok()
                                 .and_then(|map| map.get(&request.cid).cloned());
                             let _ = swarm
                                 .behaviour_mut()
+                                .request_response
                                 .send_response(channel, ChunkResponse { data });
                         }
                     }
@@ -285,6 +334,7 @@ impl Drop for Libp2pChunkServer {
 #[derive(Clone, Debug)]
 pub struct Libp2pContentFetcher {
     peers: Vec<(PeerId, Multiaddr)>,
+    identity: Keypair,
     timeout: Duration,
 }
 
@@ -292,8 +342,20 @@ impl Libp2pContentFetcher {
     pub fn new(peers: Vec<(PeerId, Multiaddr)>) -> Self {
         Self {
             peers,
+            identity: Keypair::generate_ed25519(),
             timeout: DEFAULT_FETCH_TIMEOUT,
         }
+    }
+
+    /// Define uma identidade `libp2p` persistente para autenticação do cliente perante a allowlist.
+    pub fn with_identity(mut self, identity: Keypair) -> Self {
+        self.identity = identity;
+        self
+    }
+
+    /// Retorna o `PeerId` associado à identidade deste cliente.
+    pub fn peer_id(&self) -> PeerId {
+        self.identity.public().to_peer_id()
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -336,7 +398,7 @@ impl Libp2pContentFetcher {
         addr: Multiaddr,
         cid: &CidV1,
     ) -> Result<Vec<u8>, FetchError> {
-        let mut swarm = SwarmBuilder::with_new_identity()
+        let mut swarm = SwarmBuilder::with_existing_identity(self.identity.clone())
             .with_tokio()
             .with_tcp(
                 tcp::Config::default(),
