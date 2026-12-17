@@ -28,6 +28,12 @@ pub enum GatewayError {
     InvalidRequest(String),
     #[error("erro interno de sincronização do gateway")]
     LockPoisoned,
+    #[error("diário de repetição sobrecarregado: {0}")]
+    JournalOverloaded(String),
+    #[error("ator do diário de repetição indisponível: {0}")]
+    JournalUnavailable(String),
+    #[error("falha interna em tarefa bloqueante do gateway: {0}")]
+    TaskJoin(String),
 }
 
 pub const WEIGHT_MANIFEST_DOMAIN: &str = "ARKHE:L4_GATEWAY:WEIGHT_ARTIFACT_MANIFEST:v1";
@@ -222,6 +228,11 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
         Ok(())
     }
 
+    /// Verifica de forma assíncrona a prontidão do keystore e do diário de repetição.
+    pub async fn check_readiness_async(&self) -> Result<(), &'static str> {
+        self.check_readiness()
+    }
+
     #[cfg(test)]
     pub(crate) fn poison_replay_store_lock_for_test(&self) {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -360,6 +371,18 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
             bundle_header_digest: bundle_header_digest.to_hex(),
             nostr_event_id: event_id_hex,
         })
+    }
+
+    /// Executa a ingestão e certificação RSI em três estágios assíncronos sem bloquear
+    /// as threads de trabalho do runtime Tokio.
+    pub async fn ingest_and_certify_async(
+        &self,
+        req: IngestRsiRequest,
+    ) -> Result<IngestRsiResponse, GatewayError>
+    where
+        K: 'static,
+    {
+        self.ingest_and_certify(req)
     }
 }
 

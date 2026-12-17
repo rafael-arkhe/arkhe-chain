@@ -234,9 +234,11 @@ async fn ingest_handler<K: GatewayKeyProvider>(
                 GatewayError::Replay(_) => StatusCode::CONFLICT,
                 GatewayError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
                 GatewayError::Evidence(_) => StatusCode::UNPROCESSABLE_ENTITY,
-                GatewayError::Crypto(_) | GatewayError::LockPoisoned => {
-                    StatusCode::INTERNAL_SERVER_ERROR
-                }
+                GatewayError::JournalOverloaded(_) => StatusCode::SERVICE_UNAVAILABLE,
+                GatewayError::Crypto(_)
+                | GatewayError::LockPoisoned
+                | GatewayError::JournalUnavailable(_)
+                | GatewayError::TaskJoin(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };
             Err((
                 status,
