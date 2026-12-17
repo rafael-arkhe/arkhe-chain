@@ -1,0 +1,38 @@
+name: Bridge Contracts (Foundry)
+
+on:
+  pull_request:
+    paths:
+      - 'contracts/bridges/**'
+      - '.gitmodules'
+      - '.github/workflows/bridge-contracts.yml'
+      - '.github/workflows/reusable-foundry-ci.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'contracts/bridges/**'
+      - '.gitmodules'
+      - '.github/workflows/bridge-contracts.yml'
+      - '.github/workflows/reusable-foundry-ci.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  bridge-contracts-foundry:
+    name: Foundry (contracts/bridges)
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-foundry-lint-and-test.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
+    with:
+      working_directory: contracts/bridges
+      submodules: recursive
+      setup_foundry_mode: registry
+      validate_architecture_registry: true
+      forge_build_args: "--force"
+      forge_test_args: "-vv"
+      timeout_minutes: 15
