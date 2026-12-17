@@ -17,6 +17,18 @@ use std::path::{Path, PathBuf};
 /// Minimum Linux Landlock ABI version required when Landlock LSM is selected.
 pub const MIN_LANDLOCK_ABI_VERSION: u32 = 1;
 
+/// Minimum Linux Landlock ABI version required when `restrict_network` TCP confinement is enabled.
+pub const MIN_LANDLOCK_NET_ABI_VERSION: u32 = 4;
+
+/// Cgroup v2 `cpu.max` limit matching `config/runtime-unified-contract.json` (`cpu_quota: 0.5`).
+pub const FIRECRACKER_CGROUP_CPU_MAX: &str = "50000 100000";
+
+/// Cgroup v2 `pids.max` limit matching `config/runtime-unified-contract.json`.
+pub const FIRECRACKER_CGROUP_PIDS_MAX: u32 = 16;
+
+/// Cgroup v2 `memory.swap.max` limit matching `config/runtime-unified-contract.json`.
+pub const FIRECRACKER_CGROUP_SWAP_MAX: u64 = 0;
+
 /// Configuration for Linux Landlock LSM process confinement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandlockPolicy {
@@ -49,8 +61,12 @@ pub struct FirecrackerPolicy {
     pub jailer_binary: PathBuf,
     /// Absolute path to the Firecracker VMM binary.
     pub firecracker_binary: PathBuf,
+    /// Absolute path to the guest kernel image verified before launch.
+    pub kernel_image_path: PathBuf,
     /// Immutable SHA-256 digest (`sha256:<64 lowercase hex>`) of the guest kernel image.
     pub kernel_image_sha256: String,
+    /// Absolute path to the read-only guest rootfs image verified before launch.
+    pub rootfs_path: PathBuf,
     /// Immutable SHA-256 digest (`sha256:<64 lowercase hex>`) of the read-only guest rootfs.
     pub rootfs_sha256: String,
     /// Dedicated non-root UID used by the jailer.
@@ -82,6 +98,21 @@ pub struct HostIsolationAttestation {
     pub kernel_lsm_list: Vec<String>,
     pub landlock_abi_version: Option<u32>,
     pub policy_digest: [u8; 32],
+    /// Whether TCP network confinement is enforced (Landlock ABI v4 or Firecracker microVM).
+    #[serde(default)]
+    pub network_restricted: bool,
+    /// PID of the spawned Firecracker `jailer` process when Firecracker backend is active.
+    #[serde(default)]
+    pub jailer_pid: Option<u32>,
+    /// Verified `sha256:<hex>` digest of the guest kernel image when Firecracker backend is active.
+    #[serde(default)]
+    pub verified_kernel_sha256: Option<String>,
+    /// Verified `sha256:<hex>` digest of the guest rootfs image when Firecracker backend is active.
+    #[serde(default)]
+    pub verified_rootfs_sha256: Option<String>,
+    /// Whether `/dev/kvm` availability was verified before microVM launch.
+    #[serde(default)]
+    pub kvm_verified: bool,
 }
 
 impl HostIsolationPolicy {
@@ -122,6 +153,12 @@ impl HostIsolationPolicy {
                 if !policy.jailer_binary.is_absolute() || !policy.firecracker_binary.is_absolute() {
                     return Err(
                         "FAIL_CLOSED: firecracker jailer_binary and firecracker_binary must be absolute paths"
+                            .into(),
+                    );
+                }
+                if !policy.kernel_image_path.is_absolute() || !policy.rootfs_path.is_absolute() {
+                    return Err(
+                        "FAIL_CLOSED: firecracker kernel_image_path and rootfs_path must be absolute paths"
                             .into(),
                     );
                 }
@@ -416,6 +453,11 @@ pub fn enforce_host_isolation(
                 kernel_lsm_list: lsms,
                 landlock_abi_version: Some(abi),
                 policy_digest,
+                network_restricted: ll.restrict_network,
+                jailer_pid: None,
+                verified_kernel_sha256: None,
+                verified_rootfs_sha256: None,
+                kvm_verified: false,
             })
         }
         HostIsolationPolicy::FirecrackerMicroVm(fc) => {
@@ -437,6 +479,11 @@ pub fn enforce_host_isolation(
                 kernel_lsm_list: lsms,
                 landlock_abi_version: probe_landlock_abi(),
                 policy_digest,
+                network_restricted: true,
+                jailer_pid: None,
+                verified_kernel_sha256: None,
+                verified_rootfs_sha256: None,
+                kvm_verified: false,
             })
         }
     }

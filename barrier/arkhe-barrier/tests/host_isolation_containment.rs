@@ -75,10 +75,17 @@ fn firecracker_policy_validates_digests_and_enforces_binary_presence() {
     fs::write(&jailer, b"#!/bin/sh\n").unwrap();
     fs::write(&vmm, b"#!/bin/sh\n").unwrap();
 
+    let kernel_img = tmp.join("vmlinux.bin");
+    let rootfs_img = tmp.join("rootfs.ext4");
+    fs::write(&kernel_img, b"mock-kernel").unwrap();
+    fs::write(&rootfs_img, b"mock-rootfs").unwrap();
+
     let valid = HostIsolationPolicy::FirecrackerMicroVm(FirecrackerPolicy {
         jailer_binary: jailer.clone(),
         firecracker_binary: vmm.clone(),
+        kernel_image_path: kernel_img,
         kernel_image_sha256: format!("sha256:{}", "1".repeat(64)),
+        rootfs_path: rootfs_img,
         rootfs_sha256: format!("sha256:{}", "2".repeat(64)),
         uid: 10001,
         gid: 10001,
