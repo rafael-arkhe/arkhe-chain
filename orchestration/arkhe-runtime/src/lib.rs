@@ -28,6 +28,8 @@ pub mod canonical_submission;
 #[cfg(feature = "sqlite-dispatch")]
 pub mod capability_broker_daemon;
 pub mod cognition_bridge;
+#[cfg(feature = "cognition-full")]
+pub mod cognition_orchestrator;
 pub mod cognitive_advisory;
 pub mod control_plane;
 pub mod evm_governance_hub;
