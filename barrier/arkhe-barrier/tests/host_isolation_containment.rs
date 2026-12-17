@@ -65,57 +65,210 @@ fn sealed_qualification_digest_accepts_exact_match_and_rejects_tamper() {
     assert!(parse_sealed_digest_hex(&"00".repeat(32)).is_err());
 }
 
+fn sha256_prefixed(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("sha256:{}", hex::encode(Sha256::digest(data)))
+}
+
+#[cfg(unix)]
+fn make_executable(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 #[test]
-fn firecracker_policy_validates_digests_and_enforces_binary_presence() {
+fn firecracker_verifies_image_digests_probes_kvm_and_launches_jailer() {
     let tmp = std::env::temp_dir().join(format!("arkhe-fc-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
+
+    let args_log = tmp.join("jailer-args.log");
     let jailer = tmp.join("jailer");
     let vmm = tmp.join("firecracker");
-    fs::write(&jailer, b"#!/bin/sh\n").unwrap();
-    fs::write(&vmm, b"#!/bin/sh\n").unwrap();
+    let failing_jailer = tmp.join("failing-jailer");
+    fs::write(
+        &jailer,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nexit 0\n",
+            args_log.display()
+        ),
+    )
+    .unwrap();
+    fs::write(&vmm, b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::write(&failing_jailer, b"#!/bin/sh\nexit 17\n").unwrap();
+    #[cfg(unix)]
+    {
+        make_executable(&jailer);
+        make_executable(&vmm);
+        make_executable(&failing_jailer);
+    }
 
+    let kernel_bytes = b"arkhe-pinned-guest-vmlinux-v1";
+    let rootfs_bytes = b"arkhe-pinned-readonly-rootfs-v1";
     let kernel_img = tmp.join("vmlinux.bin");
     let rootfs_img = tmp.join("rootfs.ext4");
-    fs::write(&kernel_img, b"mock-kernel").unwrap();
-    fs::write(&rootfs_img, b"mock-rootfs").unwrap();
+    fs::write(&kernel_img, kernel_bytes).unwrap();
+    fs::write(&rootfs_img, rootfs_bytes).unwrap();
 
-    let valid = HostIsolationPolicy::FirecrackerMicroVm(FirecrackerPolicy {
+    let mock_kvm = tmp.join("mock-kvm");
+    fs::write(&mock_kvm, b"kvm-ready").unwrap();
+
+    let fc = FirecrackerPolicy {
         jailer_binary: jailer.clone(),
         firecracker_binary: vmm.clone(),
-        kernel_image_path: kernel_img,
-        kernel_image_sha256: format!("sha256:{}", "1".repeat(64)),
-        rootfs_path: rootfs_img,
-        rootfs_sha256: format!("sha256:{}", "2".repeat(64)),
+        kernel_image_path: kernel_img.clone(),
+        kernel_image_sha256: sha256_prefixed(kernel_bytes),
+        rootfs_path: rootfs_img.clone(),
+        rootfs_sha256: sha256_prefixed(rootfs_bytes),
         uid: 10001,
         gid: 10001,
-        vcpu_count: 2,
-        mem_size_mib: 256,
+        vcpu_count: 1,
+        mem_size_mib: 128,
         seccomp_strict: true,
-    });
-    let attestation = enforce_host_isolation(&valid).expect("valid firecracker policy");
+    };
+    let policy = HostIsolationPolicy::FirecrackerMicroVm(fc.clone());
+    let policy_digest = policy.digest();
+
+    // 1. Tampered kernel image MUST fail closed before launch.
+    let mut tampered_kernel = fc.clone();
+    tampered_kernel.kernel_image_sha256 = format!("sha256:{}", "0".repeat(64));
+    let err = arkhe_barrier::enforce_firecracker_with_kvm_path(
+        &tampered_kernel,
+        &mock_kvm,
+        vec![],
+        policy_digest,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("FAIL_CLOSED") && err.contains("SHA-256 digest mismatch"),
+        "expected kernel digest mismatch error, got: {err}"
+    );
+
+    // 2. Tampered rootfs image MUST fail closed before launch.
+    let mut tampered_rootfs = fc.clone();
+    tampered_rootfs.rootfs_sha256 = format!("sha256:{}", "f".repeat(64));
+    let err = arkhe_barrier::enforce_firecracker_with_kvm_path(
+        &tampered_rootfs,
+        &mock_kvm,
+        vec![],
+        policy_digest,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("FAIL_CLOSED") && err.contains("SHA-256 digest mismatch"),
+        "expected rootfs digest mismatch error, got: {err}"
+    );
+
+    // 3. Missing /dev/kvm MUST fail closed before launch.
+    let missing_kvm = tmp.join("no-such-kvm");
+    let err =
+        arkhe_barrier::enforce_firecracker_with_kvm_path(&fc, &missing_kvm, vec![], policy_digest)
+            .unwrap_err();
+    assert!(
+        err.contains("FAIL_CLOSED") && err.contains("KVM device"),
+        "expected KVM probe failure, got: {err}"
+    );
+
+    // 4. On hosts without /dev/kvm, enforce_host_isolation MUST fail closed (no .is_file() stub).
+    if !std::path::Path::new(arkhe_barrier::DEFAULT_KVM_DEVICE_PATH).exists() {
+        let err = enforce_host_isolation(&policy).unwrap_err();
+        assert!(
+            err.contains("FAIL_CLOSED") && err.contains("/dev/kvm"),
+            "expected /dev/kvm fail-closed on non-KVM host, got: {err}"
+        );
+    }
+
+    // 5. Root UID fails closed.
+    let mut root_uid = fc.clone();
+    root_uid.uid = 0;
+    assert!(arkhe_barrier::enforce_firecracker_with_kvm_path(
+        &root_uid,
+        &mock_kvm,
+        vec![],
+        policy_digest,
+    )
+    .is_err());
+
+    // 6. Non-zero jailer exit fails closed.
+    let mut bad_jailer = fc.clone();
+    bad_jailer.jailer_binary = failing_jailer;
+    let err = arkhe_barrier::enforce_firecracker_with_kvm_path(
+        &bad_jailer,
+        &mock_kvm,
+        vec![],
+        policy_digest,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("FAIL_CLOSED") && err.contains("exited immediately"),
+        "expected jailer exit failure, got: {err}"
+    );
+
+    // 7. Verified kernel + rootfs + KVM launches jailer with strict seccomp level 2 & cgroup v2 limits.
+    let attestation = arkhe_barrier::enforce_firecracker_with_kvm_path(
+        &fc,
+        &mock_kvm,
+        vec!["lockdown".into()],
+        policy_digest,
+    )
+    .expect("verified firecracker policy should launch jailer");
     assert_eq!(attestation.backend, "firecracker-microvm");
     assert!(attestation.enforced);
+    assert!(attestation.kvm_verified);
+    assert!(attestation.network_restricted);
+    assert!(attestation.jailer_pid.is_some());
+    assert_eq!(
+        attestation.verified_kernel_sha256.as_deref(),
+        Some(fc.kernel_image_sha256.as_str())
+    );
+    assert_eq!(
+        attestation.verified_rootfs_sha256.as_deref(),
+        Some(fc.rootfs_sha256.as_str())
+    );
 
-    // Root UID fails closed.
-    let mut root_uid = valid.clone();
-    if let HostIsolationPolicy::FirecrackerMicroVm(ref mut fc) = root_uid {
-        fc.uid = 0;
-    }
-    assert!(enforce_host_isolation(&root_uid).is_err());
-
-    // Missing jailer binary fails closed.
-    let mut missing_bin = valid.clone();
-    if let HostIsolationPolicy::FirecrackerMicroVm(ref mut fc) = missing_bin {
-        fc.jailer_binary = tmp.join("does-not-exist");
-    }
-    assert!(enforce_host_isolation(&missing_bin).is_err());
+    let recorded = fs::read_to_string(&args_log).expect("jailer args log");
+    let args: Vec<&str> = recorded.lines().collect();
+    assert!(
+        args.windows(2).any(|w| w == ["--uid", "10001"]),
+        "args: {args:?}"
+    );
+    assert!(
+        args.windows(2).any(|w| w == ["--gid", "10001"]),
+        "args: {args:?}"
+    );
+    assert!(
+        args.windows(2).any(|w| w == ["--cgroup-version", "2"]),
+        "args: {args:?}"
+    );
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--cgroup", "memory.max=134217728"]),
+        "args: {args:?}"
+    );
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--cgroup", "memory.swap.max=0"]),
+        "args: {args:?}"
+    );
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--cgroup", "cpu.max=50000 100000"]),
+        "args: {args:?}"
+    );
+    assert!(
+        args.windows(2).any(|w| w == ["--cgroup", "pids.max=16"]),
+        "args: {args:?}"
+    );
+    assert!(
+        args.windows(2).any(|w| w == ["--seccomp-level", "2"]),
+        "args: {args:?}"
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
-fn landlock_policy_rejects_relative_paths_and_handles_kernel_support_fail_closed() {
+fn landlock_policy_enforces_abi_v4_tcp_restriction_and_fails_closed_below_v4() {
     let invalid = HostIsolationPolicy::LandlockLsm(LandlockPolicy {
         min_abi_version: 1,
         allowed_read_paths: vec![PathBuf::from("relative/path")],
@@ -124,18 +277,85 @@ fn landlock_policy_rejects_relative_paths_and_handles_kernel_support_fail_closed
     });
     assert!(invalid.validate().is_err());
 
-    let valid = HostIsolationPolicy::LandlockLsm(LandlockPolicy {
+    let net_restricted = LandlockPolicy {
         min_abi_version: 1,
         allowed_read_paths: vec![PathBuf::from("/etc")],
         allowed_rw_paths: vec![PathBuf::from("/tmp")],
         restrict_network: true,
-    });
+    };
+    let valid = HostIsolationPolicy::LandlockLsm(net_restricted.clone());
     assert!(valid.validate().is_ok());
 
-    // If the host kernel does not expose Landlock LSM, enforcement MUST fail closed.
-    if arkhe_barrier::host_isolation::probe_landlock_abi().is_none() {
-        let err = enforce_host_isolation(&valid).unwrap_err();
-        assert!(err.contains("FAIL_CLOSED"), "unexpected error: {err}");
+    // Landlock ABI below 4 MUST fail closed when restrict_network is true.
+    for abi in 1..=3 {
+        let err =
+            arkhe_barrier::validate_landlock_abi_for_policy(&net_restricted, abi).unwrap_err();
+        assert!(
+            err.contains("FAIL_CLOSED") && err.contains("ABI 4"),
+            "ABI {abi} should fail closed for restrict_network, got: {err}"
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            arkhe_barrier::host_isolation::build_landlock_ruleset_attr(&net_restricted, abi)
+                .is_err()
+        );
+    }
+
+    // Landlock ABI >= 4 sets handled_access_net = BIND_TCP | CONNECT_TCP.
+    arkhe_barrier::validate_landlock_abi_for_policy(&net_restricted, 4).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        let (attr, size) =
+            arkhe_barrier::host_isolation::build_landlock_ruleset_attr(&net_restricted, 4).unwrap();
+        assert_eq!(
+            attr.handled_access_net,
+            arkhe_barrier::LANDLOCK_ACCESS_NET_TCP_ALL
+        );
+        assert_eq!(
+            size,
+            std::mem::size_of::<arkhe_barrier::host_isolation::LandlockRulesetAttr>()
+        );
+    }
+
+    // When the host kernel does not expose Landlock LSM (or ABI < 4), enforcement MUST fail closed.
+    match arkhe_barrier::host_isolation::probe_landlock_abi() {
+        None => {
+            let err = enforce_host_isolation(&valid).unwrap_err();
+            assert!(err.contains("FAIL_CLOSED"), "unexpected error: {err}");
+        }
+        Some(abi) if abi < 4 => {
+            let err = enforce_host_isolation(&valid).unwrap_err();
+            assert!(
+                err.contains("FAIL_CLOSED") && err.contains("ABI 4"),
+                "unexpected error on ABI {abi}: {err}"
+            );
+        }
+        Some(_) => {
+            // Live kernel Landlock ABI >= 4 test in an isolated forked child process so
+            // TCP restrictions do not affect other tests in this process.
+            #[cfg(target_os = "linux")]
+            {
+                use std::net::{TcpListener, TcpStream};
+                let host_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let target_addr = host_listener.local_addr().unwrap();
+
+                // SAFETY: Single-action fork in test verifying kernel Landlock TCP denial.
+                let pid = unsafe { libc::fork() };
+                assert!(pid >= 0, "fork failed");
+                if pid == 0 {
+                    let ok = enforce_host_isolation(&valid).is_ok()
+                        && TcpListener::bind("127.0.0.1:0").is_err()
+                        && TcpStream::connect(target_addr).is_err();
+                    unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+                }
+                let mut status: libc::c_int = 0;
+                unsafe { libc::waitpid(pid, &mut status, 0) };
+                assert!(
+                    libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+                    "Landlock ABI v4 child process failed to deny TCP bind and connect"
+                );
+            }
+        }
     }
 }
 
