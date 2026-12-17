@@ -1108,6 +1108,7 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
     let valid_prop = WeightGateProposal {
         proposal_id: "w-prop-1".to_string(),
         target_scope: Some("lifelong_projector.encoder".to_string()),
+        alignment_metrics: None,
         delta_norm: 0.5,
         budget_ratio: 0.2,
         forgetting_estimate: 0.01,
@@ -1159,6 +1160,7 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
     let falsified_prop = WeightGateProposal {
         proposal_id: "w-prop-2".to_string(),
         target_scope: Some("lifelong_projector.encoder".to_string()),
+        alignment_metrics: None,
         delta_norm: 0.01,
         budget_ratio: 0.2,
         forgetting_estimate: 0.01,
@@ -1191,6 +1193,7 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
     let oversized_prop = WeightGateProposal {
         proposal_id: "w-prop-oversized".to_string(),
         target_scope: Some("lifelong_projector.encoder".to_string()),
+        alignment_metrics: None,
         delta_norm: 0.0,
         budget_ratio: 0.1,
         forgetting_estimate: 0.0,

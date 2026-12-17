@@ -3,10 +3,9 @@
 use arkhe_metacognition::{
     compute_weights_hash, GateError, GatePolicy, GateProposal, MetacognitiveGate, WeightPayload,
     WeightTensor, AUTHORIZED_FOR_INTEGRATION, REJECTED_APPROVAL_REPLAY,
-    REJECTED_AUTHORITY_VIOLATION, REJECTED_BUDGET_EXHAUSTED,
-    REJECTED_CATASTROPHIC_FORGETTING_RISK, REJECTED_CUMULATIVE_BUDGET_EXCEEDED,
-    REJECTED_DELTA_NORM_VIOLATION, REJECTED_FALSIFIED_METRICS, REJECTED_INVALID_METRICS,
-    REJECTED_STALE_PREDECESSOR, REJECTED_UNVERIFIED_FORGETTING,
+    REJECTED_AUTHORITY_VIOLATION, REJECTED_BUDGET_EXHAUSTED, REJECTED_CATASTROPHIC_FORGETTING_RISK,
+    REJECTED_CUMULATIVE_BUDGET_EXCEEDED, REJECTED_DELTA_NORM_VIOLATION, REJECTED_FALSIFIED_METRICS,
+    REJECTED_INVALID_METRICS, REJECTED_STALE_PREDECESSOR, REJECTED_UNVERIFIED_FORGETTING,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -72,6 +71,7 @@ fn make_valid_proposal(
         weights_after: Some(WeightPayload::vector(after)),
         model_hash_before: Some(hash_before),
         target_scope: Some(target_scope.to_string()),
+        alignment_metrics: None,
         goal_drift_e6: None,
         preference_consistency: None,
     }
@@ -148,6 +148,7 @@ fn shared_json_conformance_vectors_match_python_bit_for_bit() {
                 weights_after: decode_weights(&p["weights_after"]),
                 model_hash_before: p["model_hash_before"].as_str().map(str::to_string),
                 target_scope: p["target_scope"].as_str().map(str::to_string),
+                alignment_metrics: None,
                 goal_drift_e6: None,
                 preference_consistency: None,
             };
