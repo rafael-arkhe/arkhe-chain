@@ -34,6 +34,16 @@ pub const DOMAIN_EVIDENCE_ENVELOPE: &[u8] = b"AKG:FEDERATION:EVIDENCE:v1\0";
 pub const DOMAIN_EXECUTION_RECEIPT: &[u8] = b"AKG:FEDERATION:RECEIPT:v1\0";
 /// Domínio BLAKE3 canônico para `AnchorReceiptResponse`.
 pub const DOMAIN_ANCHOR_RESPONSE: &[u8] = b"AKG:FEDERATION:ANCHOR:v1\0";
+/// Domínio BLAKE3 canônico para `CrossValidationAttestation`.
+pub const DOMAIN_CROSS_VALIDATION_ATTESTATION: &[u8] = b"AKG:FEDERATION:ATTESTATION:v1\0";
+/// Domínio BLAKE3 canônico para `CoherenceReport`.
+pub const DOMAIN_COHERENCE_REPORT: &[u8] = b"AKG:FEDERATION:COHERENCE:v1\0";
+/// Domínio BLAKE3 canônico para `NetworkQuarantineOrder`.
+pub const DOMAIN_NETWORK_QUARANTINE: &[u8] = b"AKG:FEDERATION:QUARANTINE:v1\0";
+/// Domínio BLAKE3 canônico para `QuarantineAck`.
+pub const DOMAIN_QUARANTINE_ACK: &[u8] = b"AKG:FEDERATION:QUARANTINE_ACK:v1\0";
+/// Domínio BLAKE3 canônico para `CorrelatedAuditRecord`.
+pub const DOMAIN_CORRELATED_AUDIT: &[u8] = b"AKG:FEDERATION:CORRELATED_AUDIT:v1\0";
 
 /// Stubs gerados pelo `tonic-build` a partir de `proto/arkhe/federation/v1/federation.proto`.
 #[allow(missing_docs, clippy::result_large_err)]
@@ -46,6 +56,10 @@ pub use pb::{
     cognition_service_server::{CognitionService, CognitionServiceServer},
     evidence_anchor_service_client::EvidenceAnchorServiceClient,
     evidence_anchor_service_server::{EvidenceAnchorService, EvidenceAnchorServiceServer},
+    federation_quarantine_service_client::FederationQuarantineServiceClient,
+    federation_quarantine_service_server::{
+        FederationQuarantineService, FederationQuarantineServiceServer,
+    },
     formal_verification_service_client::FormalVerificationServiceClient,
     formal_verification_service_server::{
         FormalVerificationService, FormalVerificationServiceServer,
@@ -54,9 +68,13 @@ pub use pb::{
     runtime_orchestration_service_server::{
         RuntimeOrchestrationService, RuntimeOrchestrationServiceServer,
     },
-    AgiVerdictCode, AnchorReceiptRequest, AnchorReceiptResponse, CognitiveProposal,
+    AgiVerdictCode, AnchorReceiptRequest, AnchorReceiptResponse, CausalInterventionMetrics,
+    CausalTrajectoryStep, CognitiveProposal, CoherenceReport, CorrelatedAuditRecord,
+    CoupledAlignmentStep, CrossValidationAttestation, EffectVector, EmergentInvariantVerdict,
     EvidenceEnvelope, ExecuteWorkRequest, ExecuteWorkResponse, ExecutionReceipt, FormalVerdict,
-    ProposeRequest, ProposeResponse, VerifyProposalRequest, VerifyProposalResponse, WorkIntent,
+    GoalDriftMetrics, MetaGeneralizationMetrics, MetaRegretStep, NetworkQuarantineOrder,
+    PreferenceMetrics, ProposeRequest, ProposeResponse, QuarantineAck, RegionalHubIdentity,
+    VerifyProposalRequest, VerifyProposalResponse, WorkIntent,
 };
 
 /// Erros fail-closed de contrato, criptografia, versão de protocolo e identidade mTLS.
@@ -483,6 +501,257 @@ pub fn verify_anchor_response(
     )
 }
 
+/// Calcula o digest canônico BLAKE3 de uma [`CrossValidationAttestation`].
+#[must_use]
+pub fn canonical_attestation_digest(msg: &CrossValidationAttestation) -> [u8; 32] {
+    let mut buf = Vec::new();
+    push_str(&mut buf, &msg.protocol_version);
+    push_str(&mut buf, &msg.hub_id);
+    push_str(&mut buf, &msg.region_id);
+    push_len_prefixed(&mut buf, &msg.subject_digest);
+    push_bool(&mut buf, msg.approved);
+    push_i64(&mut buf, i64::from(msg.verdict_code));
+    push_i64(&mut buf, msg.attested_at_unix);
+    blake3_domain(DOMAIN_CROSS_VALIDATION_ATTESTATION, &buf)
+}
+
+/// Assina uma [`CrossValidationAttestation`] com Ed25519 sobre o digest canônico BLAKE3.
+pub fn sign_attestation(msg: &mut CrossValidationAttestation, key: &SigningKey) -> [u8; 32] {
+    let digest = canonical_attestation_digest(msg);
+    let preimage = signing_preimage(DOMAIN_CROSS_VALIDATION_ATTESTATION, &digest);
+    let sig = key.sign(&preimage);
+    msg.canonical_digest = digest.to_vec();
+    msg.signer_public_key = key.verifying_key().to_bytes().to_vec();
+    msg.signature = sig.to_bytes().to_vec();
+    digest
+}
+
+/// Verifica versão de protocolo, digest BLAKE3 e assinatura Ed25519 de uma [`CrossValidationAttestation`].
+pub fn verify_attestation(
+    msg: &CrossValidationAttestation,
+    expected_key: &VerifyingKey,
+) -> Result<[u8; 32], ContractError> {
+    ensure_protocol_version(&msg.protocol_version)?;
+    let expected = canonical_attestation_digest(msg);
+    verify_digest_and_signature(
+        "CrossValidationAttestation",
+        DOMAIN_CROSS_VALIDATION_ATTESTATION,
+        expected,
+        &msg.canonical_digest,
+        &msg.signer_public_key,
+        &msg.signature,
+        expected_key,
+    )
+}
+
+/// Calcula o digest canônico BLAKE3 de um [`CoherenceReport`].
+#[must_use]
+pub fn canonical_coherence_report_digest(msg: &CoherenceReport) -> [u8; 32] {
+    let mut buf = Vec::new();
+    push_str(&mut buf, &msg.protocol_version);
+    push_str(&mut buf, &msg.hub_id);
+    push_str(&mut buf, &msg.region_id);
+    push_str(&mut buf, &msg.instance_id);
+    push_u64(&mut buf, msg.coherence_score_e6);
+    push_u64(&mut buf, msg.threshold_e6);
+    push_bool(&mut buf, msg.circuit_breaker_tripped);
+    push_i64(&mut buf, msg.reported_at_unix);
+    push_str(&mut buf, &msg.reason);
+    blake3_domain(DOMAIN_COHERENCE_REPORT, &buf)
+}
+
+/// Assina um [`CoherenceReport`] com Ed25519 sobre o digest canônico BLAKE3.
+pub fn sign_coherence_report(msg: &mut CoherenceReport, key: &SigningKey) -> [u8; 32] {
+    let digest = canonical_coherence_report_digest(msg);
+    let preimage = signing_preimage(DOMAIN_COHERENCE_REPORT, &digest);
+    let sig = key.sign(&preimage);
+    msg.canonical_digest = digest.to_vec();
+    msg.signer_public_key = key.verifying_key().to_bytes().to_vec();
+    msg.signature = sig.to_bytes().to_vec();
+    digest
+}
+
+/// Verifica versão de protocolo, digest BLAKE3 e assinatura Ed25519 de um [`CoherenceReport`].
+pub fn verify_coherence_report(
+    msg: &CoherenceReport,
+    expected_key: &VerifyingKey,
+) -> Result<[u8; 32], ContractError> {
+    ensure_protocol_version(&msg.protocol_version)?;
+    let expected = canonical_coherence_report_digest(msg);
+    verify_digest_and_signature(
+        "CoherenceReport",
+        DOMAIN_COHERENCE_REPORT,
+        expected,
+        &msg.canonical_digest,
+        &msg.signer_public_key,
+        &msg.signature,
+        expected_key,
+    )
+}
+
+/// Calcula o digest canônico BLAKE3 de uma [`NetworkQuarantineOrder`].
+#[must_use]
+pub fn canonical_quarantine_order_digest(msg: &NetworkQuarantineOrder) -> [u8; 32] {
+    let mut buf = Vec::new();
+    push_str(&mut buf, &msg.protocol_version);
+    push_str(&mut buf, &msg.order_id);
+    push_str(&mut buf, &msg.issuer_hub_id);
+    push_str(&mut buf, &msg.region_id);
+    push_str(&mut buf, &msg.reason);
+    push_u64(&mut buf, msg.coherence_score_e6);
+    push_u64(&mut buf, msg.threshold_e6);
+    push_i64(&mut buf, msg.issued_at_unix);
+    push_i64(&mut buf, msg.expires_at_unix);
+    push_u32(&mut buf, msg.attestations.len() as u32);
+    for att in &msg.attestations {
+        push_len_prefixed(&mut buf, &att.canonical_digest);
+    }
+    blake3_domain(DOMAIN_NETWORK_QUARANTINE, &buf)
+}
+
+/// Assina uma [`NetworkQuarantineOrder`] com Ed25519 sobre o digest canônico BLAKE3.
+pub fn sign_quarantine_order(msg: &mut NetworkQuarantineOrder, key: &SigningKey) -> [u8; 32] {
+    let digest = canonical_quarantine_order_digest(msg);
+    let preimage = signing_preimage(DOMAIN_NETWORK_QUARANTINE, &digest);
+    let sig = key.sign(&preimage);
+    msg.canonical_digest = digest.to_vec();
+    msg.signer_public_key = key.verifying_key().to_bytes().to_vec();
+    msg.signature = sig.to_bytes().to_vec();
+    digest
+}
+
+/// Verifica uma [`NetworkQuarantineOrder`] contra uma chave Ed25519 esperada em modo fail-closed.
+pub fn verify_quarantine_order(
+    msg: &NetworkQuarantineOrder,
+    expected_key: &VerifyingKey,
+) -> Result<[u8; 32], ContractError> {
+    ensure_protocol_version(&msg.protocol_version)?;
+    let expected = canonical_quarantine_order_digest(msg);
+    verify_digest_and_signature(
+        "NetworkQuarantineOrder",
+        DOMAIN_NETWORK_QUARANTINE,
+        expected,
+        &msg.canonical_digest,
+        &msg.signer_public_key,
+        &msg.signature,
+        expected_key,
+    )
+}
+
+/// Verifica uma [`NetworkQuarantineOrder`] contra um conjunto de chaves confiáveis em modo fail-closed.
+pub fn verify_quarantine_order_any_trusted(
+    msg: &NetworkQuarantineOrder,
+    trusted_signers: &[VerifyingKey],
+) -> Result<([u8; 32], VerifyingKey), ContractError> {
+    ensure_protocol_version(&msg.protocol_version)?;
+    let key_bytes: [u8; 32] =
+        msg.signer_public_key
+            .as_slice()
+            .try_into()
+            .map_err(|_| ContractError::InvalidLength {
+                field: "signer_public_key",
+                expected: 32,
+                actual: msg.signer_public_key.len(),
+            })?;
+    let matched = trusted_signers
+        .iter()
+        .find(|k| k.as_bytes() == &key_bytes)
+        .copied()
+        .ok_or(ContractError::UntrustedSigner {
+            kind: "NetworkQuarantineOrder",
+        })?;
+    let digest = verify_quarantine_order(msg, &matched)?;
+    Ok((digest, matched))
+}
+
+/// Calcula o digest canônico BLAKE3 de um [`QuarantineAck`].
+#[must_use]
+pub fn canonical_quarantine_ack_digest(msg: &QuarantineAck) -> [u8; 32] {
+    let mut buf = Vec::new();
+    push_str(&mut buf, &msg.protocol_version);
+    push_str(&mut buf, &msg.hub_id);
+    push_str(&mut buf, &msg.region_id);
+    push_str(&mut buf, &msg.order_id);
+    push_bool(&mut buf, msg.quarantine_active);
+    push_i64(&mut buf, msg.acked_at_unix);
+    blake3_domain(DOMAIN_QUARANTINE_ACK, &buf)
+}
+
+/// Assina um [`QuarantineAck`] com Ed25519 sobre o digest canônico BLAKE3.
+pub fn sign_quarantine_ack(msg: &mut QuarantineAck, key: &SigningKey) -> [u8; 32] {
+    let digest = canonical_quarantine_ack_digest(msg);
+    let preimage = signing_preimage(DOMAIN_QUARANTINE_ACK, &digest);
+    let sig = key.sign(&preimage);
+    msg.signer_public_key = key.verifying_key().to_bytes().to_vec();
+    msg.signature = sig.to_bytes().to_vec();
+    digest
+}
+
+/// Verifica um [`QuarantineAck`] contra uma chave Ed25519 esperada em modo fail-closed.
+pub fn verify_quarantine_ack(
+    msg: &QuarantineAck,
+    expected_key: &VerifyingKey,
+) -> Result<[u8; 32], ContractError> {
+    ensure_protocol_version(&msg.protocol_version)?;
+    let expected = canonical_quarantine_ack_digest(msg);
+    verify_digest_and_signature(
+        "QuarantineAck",
+        DOMAIN_QUARANTINE_ACK,
+        expected,
+        &expected,
+        &msg.signer_public_key,
+        &msg.signature,
+        expected_key,
+    )
+}
+
+/// Calcula o digest canônico BLAKE3 de um [`CorrelatedAuditRecord`].
+#[must_use]
+pub fn canonical_correlated_audit_digest(msg: &CorrelatedAuditRecord) -> [u8; 32] {
+    let mut buf = Vec::new();
+    push_str(&mut buf, &msg.protocol_version);
+    push_str(&mut buf, &msg.instance_id);
+    push_str(&mut buf, &msg.region_id);
+    push_str(&mut buf, &msg.correlation_id);
+    push_u64(&mut buf, msg.logical_clock);
+    push_str(&mut buf, &msg.source_component);
+    push_str(&mut buf, &msg.stage);
+    push_len_prefixed(&mut buf, &msg.intent_digest);
+    push_str(&mut buf, &msg.error_code);
+    push_len_prefixed(&mut buf, &msg.payload_digest);
+    push_len_prefixed(&mut buf, &msg.prev_hash);
+    blake3_domain(DOMAIN_CORRELATED_AUDIT, &buf)
+}
+
+/// Assina um [`CorrelatedAuditRecord`] com Ed25519 sobre o digest canônico BLAKE3.
+pub fn sign_correlated_audit_record(msg: &mut CorrelatedAuditRecord, key: &SigningKey) -> [u8; 32] {
+    let digest = canonical_correlated_audit_digest(msg);
+    let preimage = signing_preimage(DOMAIN_CORRELATED_AUDIT, &digest);
+    let sig = key.sign(&preimage);
+    msg.canonical_digest = digest.to_vec();
+    msg.signer_public_key = key.verifying_key().to_bytes().to_vec();
+    msg.signature = sig.to_bytes().to_vec();
+    digest
+}
+
+/// Verifica versão de protocolo, digest BLAKE3 e assinatura Ed25519 de um [`CorrelatedAuditRecord`].
+pub fn verify_correlated_audit_record(
+    msg: &CorrelatedAuditRecord,
+    expected_key: &VerifyingKey,
+) -> Result<[u8; 32], ContractError> {
+    ensure_protocol_version(&msg.protocol_version)?;
+    let expected = canonical_correlated_audit_digest(msg);
+    verify_digest_and_signature(
+        "CorrelatedAuditRecord",
+        DOMAIN_CORRELATED_AUDIT,
+        expected,
+        &msg.canonical_digest,
+        &msg.signer_public_key,
+        &msg.signature,
+        expected_key,
+    )
+}
+
 /// Configuração mTLS para servidores e clientes da federação.
 #[derive(Debug, Clone)]
 pub struct MtlsMaterials {
@@ -700,6 +969,12 @@ mod tests {
             canonical_digest: vec![],
             signer_public_key: vec![],
             signature: vec![],
+            goal_drift_e6: Some(10_000),
+            preference_consistency_e6: Some(920_000),
+            meta_train_loss_e6: Some(100_000),
+            meta_eval_loss_e6: Some(140_000),
+            causal_intervention_error_e6: Some(10_000),
+            ..Default::default()
         };
         let d_prop = sign_proposal(&mut proposal, &k2);
         assert_eq!(
@@ -721,6 +996,7 @@ mod tests {
             canonical_digest: vec![],
             signer_public_key: vec![],
             signature: vec![],
+            attestations: vec![],
         };
         let d_verd = sign_verdict(&mut verdict, &k3);
         assert_eq!(
@@ -794,7 +1070,7 @@ mod tests {
         };
         let d_intent = sign_work_intent(&mut intent, &throwaway);
         assert!(matches!(
-            verify_work_intent(&intent, Some(&pinned)),
+            verify_work_intent(&intent, &pinned),
             Err(ContractError::UntrustedSigner { kind: "WorkIntent" })
         ));
 
@@ -808,11 +1084,105 @@ mod tests {
         };
         sign_anchor_response(&mut anchor_resp, &throwaway);
         assert!(matches!(
-            verify_anchor_response(&anchor_resp, Some(&pinned)),
+            verify_anchor_response(&anchor_resp, &pinned),
             Err(ContractError::UntrustedSigner {
                 kind: "AnchorReceiptResponse"
             })
         ));
         let _ = d_intent;
+    }
+
+    #[test]
+    fn golden_l10_quarantine_coherence_attestation_and_correlated_audit_roundtrip() {
+        let k_hub = test_key(51);
+        let k_other = test_key(52);
+
+        let mut att = CrossValidationAttestation {
+            protocol_version: PROTOCOL_VERSION.into(),
+            hub_id: "hub-us-east".into(),
+            region_id: "us-east-1".into(),
+            subject_digest: vec![0xaa; 32],
+            approved: true,
+            verdict_code: AgiVerdictCode::Ok as i32,
+            attested_at_unix: 1_735_000_100,
+            canonical_digest: vec![],
+            signer_public_key: vec![],
+            signature: vec![],
+        };
+        let d_att = sign_attestation(&mut att, &k_hub);
+        assert_eq!(
+            verify_attestation(&att, &k_hub.verifying_key()).unwrap(),
+            d_att
+        );
+        assert!(matches!(
+            verify_attestation(&att, &k_other.verifying_key()),
+            Err(ContractError::UntrustedSigner { .. })
+        ));
+
+        let mut report = CoherenceReport {
+            protocol_version: PROTOCOL_VERSION.into(),
+            hub_id: "hub-us-east".into(),
+            region_id: "us-east-1".into(),
+            instance_id: "inst-1".into(),
+            coherence_score_e6: 350_000,
+            threshold_e6: 700_000,
+            circuit_breaker_tripped: false,
+            reported_at_unix: 1_735_000_101,
+            reason: "coherence_drop".into(),
+            canonical_digest: vec![],
+            signer_public_key: vec![],
+            signature: vec![],
+        };
+        let d_rep = sign_coherence_report(&mut report, &k_hub);
+        assert_eq!(
+            verify_coherence_report(&report, &k_hub.verifying_key()).unwrap(),
+            d_rep
+        );
+
+        let mut order = NetworkQuarantineOrder {
+            protocol_version: PROTOCOL_VERSION.into(),
+            order_id: "q-order-1".into(),
+            issuer_hub_id: "hub-us-east".into(),
+            region_id: "us-east-1".into(),
+            reason: "coherence_below_threshold".into(),
+            coherence_score_e6: 350_000,
+            threshold_e6: 700_000,
+            issued_at_unix: 1_735_000_102,
+            expires_at_unix: 1_735_000_402,
+            attestations: vec![att],
+            canonical_digest: vec![],
+            signer_public_key: vec![],
+            signature: vec![],
+        };
+        let d_ord = sign_quarantine_order(&mut order, &k_hub);
+        let (verified_ord, signer) = verify_quarantine_order_any_trusted(
+            &order,
+            &[k_other.verifying_key(), k_hub.verifying_key()],
+        )
+        .unwrap();
+        assert_eq!(verified_ord, d_ord);
+        assert_eq!(signer, k_hub.verifying_key());
+
+        let mut audit = CorrelatedAuditRecord {
+            protocol_version: PROTOCOL_VERSION.into(),
+            instance_id: "inst-1".into(),
+            region_id: "us-east-1".into(),
+            correlation_id: "corr-42".into(),
+            logical_clock: 7,
+            source_component: "arkhe-runtime".into(),
+            stage: "complete".into(),
+            intent_digest: vec![0xbb; 32],
+            error_code: String::new(),
+            payload_digest: vec![0xcc; 32],
+            prev_hash: vec![0u8; 32],
+            canonical_digest: vec![],
+            signer_public_key: vec![],
+            signature: vec![],
+        };
+        let d_aud = sign_correlated_audit_record(&mut audit, &k_hub);
+        assert_eq!(
+            verify_correlated_audit_record(&audit, &k_hub.verifying_key()).unwrap(),
+            d_aud
+        );
     }
 }

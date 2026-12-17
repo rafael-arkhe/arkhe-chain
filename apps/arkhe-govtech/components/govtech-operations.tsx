@@ -12,24 +12,25 @@ export function GovCopyCode({ label, value }: { label?: string; value: string })
 export function GovDialog({ title, children, close, busy = false, icon, className = 'gov-dialog-wide', closeLabel = 'Fechar modal' }: { title: string; children: ReactNode; close: () => void; busy?: boolean; icon?: ReactNode; className?: string; closeLabel?: string }) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
+  const handleClose = () => { if (!busy) close(); };
   useEffect(() => {
     const dialog = ref.current;
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    dialog?.showModal();
+    if (dialog && !dialog.open) dialog.showModal();
     return () => {
       if (dialog?.open) dialog.close();
       if (previousFocus && previousFocus.isConnected && !previousFocus.hasAttribute('disabled')) {
         previousFocus.focus();
-        return;
+        if (document.activeElement === previousFocus) return;
       }
-      const fallback = document.querySelector<HTMLElement>('.gov-message[role="alert"], .gov-message[role="status"], main h1, #conteudo');
+      const fallback = document.querySelector<HTMLElement>('.gov-message[role="alert"], .gov-message[role="status"], .gov-message, main h1, .gov-app h1, #conteudo, h1');
       if (fallback) {
         if (!fallback.hasAttribute('tabindex')) fallback.setAttribute('tabindex', '-1');
         fallback.focus();
       }
     };
   }, []);
-  return <dialog ref={ref} className={['gov-modal', className].filter(Boolean).join(' ')} aria-labelledby={titleId} onCancel={e => { e.preventDefault(); if (!busy) close(); }} onClick={e => { if (e.target === e.currentTarget && !busy) close(); }}><button type="button" className="gov-icon gov-modal-close" disabled={busy} aria-label={closeLabel} onClick={close}><X size={18} /></button>{icon ?? <Fingerprint size={28} />}<h2 id={titleId}>{title}</h2>{children}</dialog>;
+  return <dialog ref={ref} className={['gov-modal', className].filter(Boolean).join(' ')} aria-labelledby={titleId} onCancel={e => { e.preventDefault(); handleClose(); }} onClick={e => { if (e.target === e.currentTarget) handleClose(); }}><button type="button" className="gov-icon gov-modal-close" disabled={busy} aria-label={closeLabel} onClick={handleClose}><X size={18} /></button>{icon ?? <Fingerprint size={28} />}<h2 id={titleId}>{title}</h2>{children}</dialog>;
 }
 
 export function GovConfirm({ title, description, busy, error, close, confirm }: { title: string; description: string; busy: boolean; error?: string; close: () => void; confirm: () => void }) {
