@@ -9,9 +9,7 @@ use arkhe_safety_daemon::{
     },
     watchdog::{SystemMonotonicClock, WatchdogThresholds},
 };
-use arkhe_safety_transport::{
-    load_required_signing_key, parse_verifying_key_hex,
-};
+use arkhe_safety_transport::{load_required_signing_key, parse_verifying_key_hex};
 use clap::Parser;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::{
@@ -90,6 +88,14 @@ struct Args {
     /// Chave pública Ed25519 (32 bytes hex) para verificar `SafetyEpochLease`.
     #[arg(long)]
     lease_verifying_key_hex: Option<String>,
+
+    /// Caminho opcional do pino GPIO sysfs de E-stop de hardware.
+    #[arg(long)]
+    estop_gpio: Option<PathBuf>,
+
+    /// Caminho opcional de arquivo de E-stop de hardware para integração local.
+    #[arg(long)]
+    estop_file: Option<PathBuf>,
 }
 
 fn touch_heartbeat(path: &Path) {
@@ -360,7 +366,7 @@ fn main() -> Result<(), String> {
                 .or_else(|| std::env::var("ARKHE_SAFETY_LEASE_VERIFYING_KEY_HEX").ok())
                 .filter(|s| !s.trim().is_empty());
             let lease_vk = if let Some(vk_hex) = lease_vk_hex.as_deref() {
-                parse_verifying_key_hex(vk_hex)?
+                parse_verifying_key_hex(vk_hex).map_err(|e| e.to_string())?
             } else {
                 command_verifying_key
             };

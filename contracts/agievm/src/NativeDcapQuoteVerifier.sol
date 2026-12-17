@@ -10,13 +10,14 @@ import {ReasonCodes} from "./ReasonCodes.sol";
 /// @title NativeDcapQuoteVerifier
 /// @notice Verificador nativo on-chain de citações Intel SGX/TDX DCAP (v3 e v4) usando `P256Verifier` / `IP256StylusVerifier`.
 /// @dev Elimina a dependência de implantações externas da Automata em redes AGIEVM customizadas:
-///      1. Analisa cabeçalhos DCAP v3 (SGX) e v4 (SGX/TDX), corpos de relatório (`reportData`, `mrEnclave`, `mrSigner`)
-///         e vínculo criptográfico do `qeReport` (`sha256(attKey || qeAuthData)`);
-///      2. Verifica todas as assinaturas ECDSA-P256 (low-s estrito) via `IP256StylusVerifier` (quando configurado)
-///         ou `P256Verifier` (pré-compilado RIP-7212 `0x0100` com fallback em Solidity puro);
-///      3. Valida cadeia X.509 DER (2 ou 3 certificados: PCK Leaf -> [CA Intermediária] -> Intel Root CA),
-///         extrai FMSPC da extensão Intel SGX (`1.2.840.113741.1.13.1.4`) e impõe colateral sob governança
-///         com expiração estrita (Root CA fixada, revogação de chave PCK e mapeamento FMSPC -> status TCB).
+///      1. Analisa cabeçalhos DCAP v3 (SGX) e v4 (SGX/TDX), bloqueia modo DEBUG, valida medições
+///         (`MRENCLAVE`/`MRSIGNER` em SGX; `keccak256` sobre 48 bytes de `MRTD`/`MRSIGNERSEAM` em TDX),
+///         identidade do `qeReport` sob governança e vínculo criptográfico (`sha256(attKey || qeAuthData)`);
+///      2. Normaliza assinaturas ECDSA-P256 (`0 < s < P256_N` -> `low-s`) antes de invocar `IP256StylusVerifier`
+///         ou `P256Verifier` (mantendo `low-s` estrito nos verificadores subjacentes);
+///      3. Valida cadeia X.509 DER (2 ou 3 certificados: PCK Leaf -> [CA Intermediária] -> Intel Root CA)
+///         incluindo `issuer`/`subject`, janela `validity` (`UTCTime`/`GeneralizedTime`) e `BasicConstraints`,
+///         extrai FMSPC da extensão Intel SGX (`1.2.840.113741.1.13.1.4`) e impõe colateral sob governança.
 contract NativeDcapQuoteVerifier is IDcapQuoteVerifier, INativeDcapCollateralRegistry {
     uint16 internal constant QUOTE_VERSION_3 = 3;
     uint16 internal constant QUOTE_VERSION_4 = 4;
@@ -38,8 +39,13 @@ contract NativeDcapQuoteVerifier is IDcapQuoteVerifier, INativeDcapCollateralReg
 
     // TLV DER do OID Intel SGX FMSPC: 1.2.840.113741.1.13.1.4 (06 0a 2a 86 48 86 f8 4d 01 0d 01 04)
     bytes12 internal constant INTEL_SGX_FMSPC_OID_TLV = 0x060a2a864886f84d010d0104;
+    // Valor DER do OID BasicConstraints: 2.5.29.19 (55 1d 13)
+    bytes3 internal constant BASIC_CONSTRAINTS_OID_VAL = 0x551d13;
+    uint8 internal constant SGX_FLAGS_DEBUG_MASK = 0x02;
+    uint8 internal constant TDX_ATTR_DEBUG_MASK = 0x01;
 
     struct ParsedQuote {
+        uint32 teeType;
         uint256 bodyEnd;
         uint256 sigDataOffset;
         uint256 qeReportOffset;
@@ -57,6 +63,11 @@ contract NativeDcapQuoteVerifier is IDcapQuoteVerifier, INativeDcapCollateralReg
         bytes32 pubQy;
         bytes32 sigR;
         bytes32 sigS;
+        bytes32 issuerHash;
+        bytes32 subjectHash;
+        uint64 notBefore;
+        uint64 notAfter;
+        bool isCa;
         uint256 nextOffset;
     }
 
@@ -67,6 +78,7 @@ contract NativeDcapQuoteVerifier is IDcapQuoteVerifier, INativeDcapCollateralReg
     mapping(bytes32 => RootCaKey) private _rootCaKeys;
     mapping(bytes32 => RevocationRecord) private _pckRevocations;
     mapping(bytes6 => TcbRecord) private _fmspcTcbRecords;
+    mapping(uint32 => QeIdentityPolicy) private _qeIdentityPolicies;
 
     modifier onlyGovernance() {
         if (msg.sender != governance) revert Unauthorized();
@@ -165,6 +177,40 @@ contract NativeDcapQuoteVerifier is IDcapQuoteVerifier, INativeDcapCollateralReg
         return (true, rec.tcbStatusHash, rec.expiresAt);
     }
 
+    /// @inheritdoc INativeDcapCollateralRegistry
+    function setQeIdentityPolicy(
+        uint32 teeType,
+        bytes32 mrsigner,
+        uint16 isvprodid,
+        uint16 minIsvsvn,
+        uint64 expiresAt,
+        bool active
+    ) external override onlyGovernance {
+        if (teeType != TEE_TYPE_SGX && teeType != TEE_TYPE_TDX) revert InvalidTeeType();
+        if (active) {
+            if (mrsigner == bytes32(0)) revert InvalidQeIdentity();
+            if (expiresAt <= block.timestamp) revert InvalidExpiry();
+        }
+        _qeIdentityPolicies[teeType] = QeIdentityPolicy({
+            mrsigner: mrsigner, isvprodid: isvprodid, minIsvsvn: minIsvsvn, expiresAt: expiresAt, active: active
+        });
+        emit QeIdentityPolicyUpdated(teeType, mrsigner, isvprodid, minIsvsvn, expiresAt, active);
+    }
+
+    /// @inheritdoc INativeDcapCollateralRegistry
+    function getQeIdentityPolicy(uint32 teeType)
+        public
+        view
+        override
+        returns (bool valid, bytes32 mrsigner, uint16 isvprodid, uint16 minIsvsvn, uint64 expiresAt)
+    {
+        QeIdentityPolicy storage rec = _qeIdentityPolicies[teeType];
+        if (!rec.active || rec.mrsigner == bytes32(0) || block.timestamp > rec.expiresAt) {
+            return (false, bytes32(0), 0, 0, rec.expiresAt);
+        }
+        return (true, rec.mrsigner, rec.isvprodid, rec.minIsvsvn, rec.expiresAt);
+    }
+
     /// @inheritdoc IDcapQuoteVerifier
     function verifyQuote(
         bytes calldata rawQuote,
@@ -201,6 +247,11 @@ contract NativeDcapQuoteVerifier is IDcapQuoteVerifier, INativeDcapCollateralReg
         bytes32 qeReportDataHead = _readBytes32(rawQuote, q.qeReportOffset + 320);
         bytes32 qeReportDataTail = _readBytes32(rawQuote, q.qeReportOffset + 352);
         if (qeReportDataHead != expectedQeReportDataHead || qeReportDataTail != bytes32(0)) {
+            return (false, bytes32(0));
+        }
+
+        // 2b. Valida identidade do QE Report contra política sob governança (MRSIGNER, ISVPRODID, ISVSVN, non-DEBUG).
+        if (!_verifyQeIdentity(rawQuote, q.teeType, q.qeReportOffset)) {
             return (false, bytes32(0));
         }
 
@@ -263,13 +314,18 @@ contract NativeDcapQuoteVerifier is IDcapQuoteVerifier, INativeDcapCollateralReg
         } else {
             return (false, q);
         }
+        q.teeType = teeType;
 
         if (rawQuote.length < q.bodyEnd + 4) {
             return (false, q);
         }
 
-        // Verifica medições do enclave/TD e reportData[0..32].
+        // Verifica bit DEBUG, medições do enclave/TD e reportData[0..32].
         if (teeType == TEE_TYPE_SGX) {
+            // Rejeita enclave SGX compilado em modo DEBUG (attributes em HEADER_LEN + 48, bit 1 = 0x02).
+            if ((uint8(rawQuote[HEADER_LEN + 48]) & SGX_FLAGS_DEBUG_MASK) != 0) {
+                return (false, q);
+            }
             if (
                 _readBytes32(rawQuote, HEADER_LEN + 64) != expectedMrEnclave
                     || _readBytes32(rawQuote, HEADER_LEN + 128) != expectedMrSigner
@@ -278,10 +334,14 @@ contract NativeDcapQuoteVerifier is IDcapQuoteVerifier, INativeDcapCollateralReg
                 return (false, q);
             }
         } else {
-            // TDX 1.0: mrSignerSeam[0..32] em +64, mrTd[0..32] em +136, reportData[0..32] em +520.
+            // Rejeita TD TDX em modo DEBUG (td_attributes em HEADER_LEN + 120, bit 0 = 0x01).
+            if ((uint8(rawQuote[HEADER_LEN + 120]) & TDX_ATTR_DEBUG_MASK) != 0) {
+                return (false, q);
+            }
+            // TDX 1.0: preserva os 48 bytes integrais de MRTD (+136..+184) e MRSIGNERSEAM (+64..+112) via keccak256.
             if (
-                _readBytes32(rawQuote, HEADER_LEN + 136) != expectedMrEnclave
-                    || _readBytes32(rawQuote, HEADER_LEN + 64) != expectedMrSigner
+                keccak256(rawQuote[HEADER_LEN + 136:HEADER_LEN + 184]) != expectedMrEnclave
+                    || keccak256(rawQuote[HEADER_LEN + 64:HEADER_LEN + 112]) != expectedMrSigner
                     || _readBytes32(rawQuote, HEADER_LEN + 520) != expectedReportDataHead
             ) {
                 return (false, q);
@@ -330,6 +390,31 @@ contract NativeDcapQuoteVerifier is IDcapQuoteVerifier, INativeDcapCollateralReg
         return (true, q);
     }
 
+    function _verifyQeIdentity(bytes calldata rawQuote, uint32 teeType, uint256 qeReportOffset)
+        internal
+        view
+        returns (bool)
+    {
+        (bool policyValid, bytes32 expectedMrSigner, uint16 expectedIsvProdId, uint16 minIsvSvn,) =
+            getQeIdentityPolicy(teeType);
+        if (!policyValid) {
+            return false;
+        }
+        if ((uint8(rawQuote[qeReportOffset + 48]) & SGX_FLAGS_DEBUG_MASK) != 0) {
+            return false;
+        }
+        if (_readBytes32(rawQuote, qeReportOffset + 128) != expectedMrSigner) {
+            return false;
+        }
+        if (_readUint16LE(rawQuote, qeReportOffset + 256) != expectedIsvProdId) {
+            return false;
+        }
+        if (_readUint16LE(rawQuote, qeReportOffset + 258) < minIsvSvn) {
+            return false;
+        }
+        return true;
+    }
+
     function _verifyCertChainAndExtractFmspc(bytes calldata rawQuote, uint256 certDataOffset, uint256 certDataLen)
         internal
         view
@@ -340,6 +425,10 @@ contract NativeDcapQuoteVerifier is IDcapQuoteVerifier, INativeDcapCollateralReg
         if (!c1Ok || leaf.nextOffset >= certEnd) {
             return (false, bytes32(0), bytes32(0), bytes6(0));
         }
+        // Certificado PCK folha não pode possuir CA:TRUE e deve estar vigente.
+        if (leaf.isCa || block.timestamp < leaf.notBefore || block.timestamp > leaf.notAfter) {
+            return (false, bytes32(0), bytes32(0), bytes6(0));
+        }
 
         (bool fmspcOk, bytes6 extractedFmspc) = _extractFmspc(rawQuote, leaf.tbsOffset, leaf.tbsLen);
         if (!fmspcOk || extractedFmspc == bytes6(0)) {
@@ -348,6 +437,13 @@ contract NativeDcapQuoteVerifier is IDcapQuoteVerifier, INativeDcapCollateralReg
 
         (bool c2Ok, ParsedCert memory second) = _parseDerX509Cert(rawQuote, leaf.nextOffset, certEnd);
         if (!c2Ok) {
+            return (false, bytes32(0), bytes32(0), bytes6(0));
+        }
+        // Emissor da folha deve possuir CA:TRUE, subject == leaf.issuer e estar vigente.
+        if (
+            !second.isCa || leaf.issuerHash != second.subjectHash || block.timestamp < second.notBefore
+                || block.timestamp > second.notAfter
+        ) {
             return (false, bytes32(0), bytes32(0), bytes6(0));
         }
 
@@ -371,6 +467,12 @@ contract NativeDcapQuoteVerifier is IDcapQuoteVerifier, INativeDcapCollateralReg
         // Cadeia de 3 certificados: PCK Leaf -> CA Intermediária -> Intel Root CA.
         (bool c3Ok, ParsedCert memory root) = _parseDerX509Cert(rawQuote, second.nextOffset, certEnd);
         if (!c3Ok || root.nextOffset != certEnd) {
+            return (false, bytes32(0), bytes32(0), bytes6(0));
+        }
+        if (
+            !root.isCa || second.issuerHash != root.subjectHash || block.timestamp < root.notBefore
+                || block.timestamp > root.notAfter
+        ) {
             return (false, bytes32(0), bytes32(0), bytes6(0));
         }
         if (!isRootCaKeyValid(root.pubQx, root.pubQy)) {
@@ -420,13 +522,10 @@ contract NativeDcapQuoteVerifier is IDcapQuoteVerifier, INativeDcapCollateralReg
         cert.tbsOffset = certValOff;
         cert.tbsLen = afterTbs - certValOff;
 
-        // Extrai chave pública P-256 não comprimida do subjectPublicKeyInfo dentro de tbsCertificate.
-        (bool pubOk, bytes32 qx, bytes32 qy) = _extractP256PubKeyFromTbs(data, tbsValOff, tbsValOff + tbsValLen);
-        if (!pubOk) {
+        // Extrai chave pública P-256, issuer, subject, validity e BasicConstraints de tbsCertificate.
+        if (!_extractP256PubKeyFromTbs(data, tbsValOff, tbsValOff + tbsValLen, cert)) {
             return (false, cert);
         }
-        cert.pubQx = qx;
-        cert.pubQy = qy;
 
         // 2. signatureAlgorithm (SEQUENCE)
         (bool algOk,,, uint256 afterAlg) = _readDerTlv(data, afterTbs, certEnd, 0x30);
@@ -450,44 +549,268 @@ contract NativeDcapQuoteVerifier is IDcapQuoteVerifier, INativeDcapCollateralReg
         return (true, cert);
     }
 
-    function _extractP256PubKeyFromTbs(bytes calldata data, uint256 offset, uint256 end)
+    function _extractP256PubKeyFromTbs(bytes calldata data, uint256 offset, uint256 end, ParsedCert memory cert)
         internal
         pure
-        returns (bool ok, bytes32 qx, bytes32 qy)
+        returns (bool ok)
     {
         uint256 cursor = offset;
         // [0] version opcional (tag 0xA0)
         if (cursor < end && data[cursor] == 0xA0) {
             (bool vOk,,, uint256 nextV) = _readDerTlv(data, cursor, end, 0xA0);
-            if (!vOk) return (false, bytes32(0), bytes32(0));
+            if (!vOk) return false;
             cursor = nextV;
         }
-        // Pula: serialNumber(0x02), signature(0x30), issuer(0x30), validity(0x30), subject(0x30)
-        uint8[5] memory tags = [uint8(0x02), uint8(0x30), uint8(0x30), uint8(0x30), uint8(0x30)];
-        for (uint256 i = 0; i < 5; i++) {
-            (bool skipOk,,, uint256 nextOff) = _readDerTlv(data, cursor, end, tags[i]);
-            if (!skipOk) return (false, bytes32(0), bytes32(0));
-            cursor = nextOff;
-        }
+        // serialNumber (INTEGER 0x02)
+        (bool serOk,,, uint256 afterSer) = _readDerTlv(data, cursor, end, 0x02);
+        if (!serOk) return false;
+        cursor = afterSer;
+
+        // signature (AlgorithmIdentifier SEQUENCE 0x30)
+        (bool sigAlgOk,,, uint256 afterSigAlg) = _readDerTlv(data, cursor, end, 0x30);
+        if (!sigAlgOk) return false;
+        cursor = afterSigAlg;
+
+        // issuer (Name SEQUENCE 0x30)
+        (bool issOk,,, uint256 afterIss) = _readDerTlv(data, cursor, end, 0x30);
+        if (!issOk) return false;
+        cert.issuerHash = keccak256(data[cursor:afterIss]);
+        cursor = afterIss;
+
+        // validity (Validity SEQUENCE { notBefore Time, notAfter Time })
+        (bool valOk, uint256 valOff, uint256 valLen, uint256 afterVal) = _readDerTlv(data, cursor, end, 0x30);
+        if (!valOk) return false;
+        (bool timeOk, uint64 notBefore, uint64 notAfter) = _parseValidity(data, valOff, valOff + valLen);
+        if (!timeOk) return false;
+        cert.notBefore = notBefore;
+        cert.notAfter = notAfter;
+        cursor = afterVal;
+
+        // subject (Name SEQUENCE 0x30)
+        (bool subOk,,, uint256 afterSub) = _readDerTlv(data, cursor, end, 0x30);
+        if (!subOk) return false;
+        cert.subjectHash = keccak256(data[cursor:afterSub]);
+        cursor = afterSub;
 
         // subjectPublicKeyInfo (SEQUENCE { algorithm SEQUENCE, subjectPublicKey BIT STRING })
-        (bool spkiOk, uint256 spkiValOff, uint256 spkiValLen,) = _readDerTlv(data, cursor, end, 0x30);
-        if (!spkiOk) return (false, bytes32(0), bytes32(0));
+        (bool spkiOk, uint256 spkiValOff, uint256 spkiValLen, uint256 afterSpki) = _readDerTlv(data, cursor, end, 0x30);
+        if (!spkiOk) return false;
         uint256 spkiEnd = spkiValOff + spkiValLen;
 
         (bool spkiAlgOk,,, uint256 afterSpkiAlg) = _readDerTlv(data, spkiValOff, spkiEnd, 0x30);
-        if (!spkiAlgOk) return (false, bytes32(0), bytes32(0));
+        if (!spkiAlgOk) return false;
 
         (bool pkBitOk, uint256 pkBitOff, uint256 pkBitLen, uint256 afterPkBit) =
             _readDerTlv(data, afterSpkiAlg, spkiEnd, 0x03);
         if (!pkBitOk || afterPkBit != spkiEnd || pkBitLen != 66) {
-            return (false, bytes32(0), bytes32(0));
+            return false;
         }
         // BIT STRING: 0x00 (0 unused bits) || 0x04 (uncompressed point) || qx(32) || qy(32)
         if (data[pkBitOff] != 0x00 || data[pkBitOff + 1] != 0x04) {
-            return (false, bytes32(0), bytes32(0));
+            return false;
         }
-        return (true, _readBytes32(data, pkBitOff + 2), _readBytes32(data, pkBitOff + 34));
+        cert.pubQx = _readBytes32(data, pkBitOff + 2);
+        cert.pubQy = _readBytes32(data, pkBitOff + 34);
+        cursor = afterSpki;
+
+        // Campos opcionais de TBSCertificate: [1] issuerUniqueID (0x81), [2] subjectUniqueID (0x82), [3] extensions (0xA3)
+        if (cursor < end && data[cursor] == 0x81) {
+            (bool u1Ok,,, uint256 nextU1) = _readDerTlv(data, cursor, end, 0x81);
+            if (!u1Ok) return false;
+            cursor = nextU1;
+        }
+        if (cursor < end && data[cursor] == 0x82) {
+            (bool u2Ok,,, uint256 nextU2) = _readDerTlv(data, cursor, end, 0x82);
+            if (!u2Ok) return false;
+            cursor = nextU2;
+        }
+        if (cursor < end && data[cursor] == 0xA3) {
+            (bool extWrapOk, uint256 extWrapOff, uint256 extWrapLen, uint256 nextExtWrap) =
+                _readDerTlv(data, cursor, end, 0xA3);
+            if (!extWrapOk) return false;
+            (bool bcOk, bool isCa) = _parseExtensionsBasicConstraints(data, extWrapOff, extWrapOff + extWrapLen);
+            if (!bcOk) return false;
+            cert.isCa = isCa;
+            cursor = nextExtWrap;
+        }
+
+        return cursor == end;
+    }
+
+    function _parseValidity(bytes calldata data, uint256 offset, uint256 end)
+        internal
+        pure
+        returns (bool ok, uint64 notBefore, uint64 notAfter)
+    {
+        (bool nbOk, uint64 nb, uint256 afterNb) = _parseAsn1Time(data, offset, end);
+        if (!nbOk) return (false, 0, 0);
+        (bool naOk, uint64 na, uint256 afterNa) = _parseAsn1Time(data, afterNb, end);
+        if (!naOk || afterNa != end || nb > na) return (false, 0, 0);
+        return (true, nb, na);
+    }
+
+    function _parseAsn1Time(bytes calldata data, uint256 offset, uint256 limit)
+        internal
+        pure
+        returns (bool ok, uint64 timestamp, uint256 nextOffset)
+    {
+        if (offset + 2 > limit) return (false, 0, 0);
+        uint8 tag = uint8(data[offset]);
+        uint256 valOff;
+        uint256 valLen;
+        if (tag == 0x17) {
+            // UTCTime: YYMMDDHHMMSSZ (13 bytes)
+            (ok, valOff, valLen, nextOffset) = _readDerTlv(data, offset, limit, 0x17);
+            if (!ok || valLen != 13 || data[valOff + 12] != 0x5A) return (false, 0, 0);
+            (bool yOk, uint256 yy) = _parseTwoDigits(data, valOff);
+            if (!yOk) return (false, 0, 0);
+            uint256 year = yy >= 50 ? 1900 + yy : 2000 + yy;
+            return _parseCalendarTail(data, valOff + 2, year, nextOffset);
+        } else if (tag == 0x18) {
+            // GeneralizedTime: YYYYMMDDHHMMSSZ (15 bytes)
+            (ok, valOff, valLen, nextOffset) = _readDerTlv(data, offset, limit, 0x18);
+            if (!ok || valLen != 15 || data[valOff + 14] != 0x5A) return (false, 0, 0);
+            (bool yHiOk, uint256 yHi) = _parseTwoDigits(data, valOff);
+            (bool yLoOk, uint256 yLo) = _parseTwoDigits(data, valOff + 2);
+            if (!yHiOk || !yLoOk) return (false, 0, 0);
+            uint256 year = yHi * 100 + yLo;
+            return _parseCalendarTail(data, valOff + 4, year, nextOffset);
+        }
+        return (false, 0, 0);
+    }
+
+    function _parseCalendarTail(bytes calldata data, uint256 offset, uint256 year, uint256 nextOffset)
+        internal
+        pure
+        returns (bool ok, uint64 timestamp, uint256 outNext)
+    {
+        if (year < 1970) return (false, 0, 0);
+        (bool mOk, uint256 month) = _parseTwoDigits(data, offset);
+        (bool dOk, uint256 day) = _parseTwoDigits(data, offset + 2);
+        (bool hOk, uint256 hour) = _parseTwoDigits(data, offset + 4);
+        (bool minOk, uint256 minute) = _parseTwoDigits(data, offset + 6);
+        (bool sOk, uint256 second) = _parseTwoDigits(data, offset + 8);
+        if (!mOk || !dOk || !hOk || !minOk || !sOk) return (false, 0, 0);
+        if (month == 0 || month > 12 || hour > 23 || minute > 59 || second > 59) return (false, 0, 0);
+        uint256 maxDay = _daysInMonth(year, month);
+        if (day == 0 || day > maxDay) return (false, 0, 0);
+
+        // Conversão exata de data civil para dias desde 1970-01-01 (algoritmo de Howard Hinnant).
+        uint256 yAdj = month <= 2 ? year - 1 : year;
+        uint256 era = yAdj / 400;
+        uint256 yoe = yAdj % 400;
+        uint256 mAdj = month > 2 ? month - 3 : month + 9;
+        uint256 doy = (153 * mAdj + 2) / 5 + day - 1;
+        uint256 doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        // forge-lint: disable-next-line(divide-before-multiply)
+        uint256 daysSinceEpoch = era * 146097 + doe - 719468;
+        uint256 ts = daysSinceEpoch * 86400 + hour * 3600 + minute * 60 + second;
+        if (ts > type(uint64).max) return (false, 0, 0);
+        // Conversão segura para uint64 garantida pela verificação de limite acima.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        return (true, uint64(ts), nextOffset);
+    }
+
+    function _parseTwoDigits(bytes calldata data, uint256 offset) internal pure returns (bool ok, uint256 val) {
+        uint8 d0 = uint8(data[offset]);
+        uint8 d1 = uint8(data[offset + 1]);
+        if (d0 < 0x30 || d0 > 0x39 || d1 < 0x30 || d1 > 0x39) {
+            return (false, 0);
+        }
+        return (true, uint256(d0 - 0x30) * 10 + uint256(d1 - 0x30));
+    }
+
+    function _daysInMonth(uint256 year, uint256 month) internal pure returns (uint256) {
+        if (month == 2) {
+            bool isLeap = (year % 4 == 0) && ((year % 100 != 0) || (year % 400 == 0));
+            return isLeap ? 29 : 28;
+        }
+        if (month == 4 || month == 6 || month == 9 || month == 11) {
+            return 30;
+        }
+        return 31;
+    }
+
+    function _parseExtensionsBasicConstraints(bytes calldata data, uint256 offset, uint256 end)
+        internal
+        pure
+        returns (bool ok, bool isCa)
+    {
+        (bool seqOk, uint256 seqOff, uint256 seqLen, uint256 seqNext) = _readDerTlv(data, offset, end, 0x30);
+        if (!seqOk || seqNext != end) return (false, false);
+
+        uint256 cursor = seqOff;
+        uint256 seqEnd = seqOff + seqLen;
+        bool seenBasicConstraints = false;
+
+        while (cursor < seqEnd) {
+            (bool extOk, uint256 extOff, uint256 extLen, uint256 nextExt) = _readDerTlv(data, cursor, seqEnd, 0x30);
+            if (!extOk) return (false, false);
+            uint256 extEnd = extOff + extLen;
+
+            (bool oidOk, uint256 oidOff, uint256 oidLen, uint256 extCursor) = _readDerTlv(data, extOff, extEnd, 0x06);
+            if (!oidOk) return (false, false);
+
+            // Campo `critical BOOLEAN DEFAULT FALSE` opcional (tag 0x01)
+            if (extCursor < extEnd && data[extCursor] == 0x01) {
+                (bool critOk,, uint256 critLen, uint256 afterCrit) = _readDerTlv(data, extCursor, extEnd, 0x01);
+                if (!critOk || critLen != 1) return (false, false);
+                extCursor = afterCrit;
+            }
+
+            (bool valOk, uint256 valOff, uint256 valLen, uint256 afterVal) = _readDerTlv(data, extCursor, extEnd, 0x04);
+            if (!valOk || afterVal != extEnd) return (false, false);
+
+            if (oidLen == 3 && bytes3(data[oidOff:oidOff + 3]) == BASIC_CONSTRAINTS_OID_VAL) {
+                if (seenBasicConstraints) return (false, false);
+                seenBasicConstraints = true;
+                (bool bcOk, bool parsedCa) = _parseBasicConstraintsValue(data, valOff, valOff + valLen);
+                if (!bcOk) return (false, false);
+                isCa = parsedCa;
+            }
+
+            cursor = nextExt;
+        }
+
+        return (true, isCa);
+    }
+
+    function _parseBasicConstraintsValue(bytes calldata data, uint256 offset, uint256 end)
+        internal
+        pure
+        returns (bool ok, bool isCa)
+    {
+        // BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER (0..MAX) OPTIONAL }
+        (bool seqOk, uint256 seqOff, uint256 seqLen, uint256 seqNext) = _readDerTlv(data, offset, end, 0x30);
+        if (!seqOk || seqNext != end) return (false, false);
+
+        uint256 cursor = seqOff;
+        uint256 seqEnd = seqOff + seqLen;
+        if (cursor == seqEnd) {
+            return (true, false);
+        }
+
+        if (data[cursor] == 0x01) {
+            (bool boolOk, uint256 boolOff, uint256 boolLen, uint256 afterBool) = _readDerTlv(data, cursor, seqEnd, 0x01);
+            if (!boolOk || boolLen != 1) return (false, false);
+            uint8 rawBool = uint8(data[boolOff]);
+            if (rawBool == 0xFF) {
+                isCa = true;
+            } else if (rawBool == 0x00) {
+                isCa = false;
+            } else {
+                return (false, false);
+            }
+            cursor = afterBool;
+        }
+
+        if (cursor < seqEnd) {
+            // pathLenConstraint opcional (INTEGER 0x02)
+            (bool pathOk,,, uint256 afterPath) = _readDerTlv(data, cursor, seqEnd, 0x02);
+            if (!pathOk || afterPath != seqEnd) return (false, false);
+        }
+
+        return (true, isCa);
     }
 
     function _parseDerEcdsaSignature(bytes calldata data, uint256 offset, uint256 end)
@@ -542,9 +865,11 @@ contract NativeDcapQuoteVerifier is IDcapQuoteVerifier, INativeDcapCollateralReg
     {
         uint256 rVal = uint256(r);
         uint256 sVal = uint256(s);
-        if (rVal == 0 || rVal >= P256_N || sVal == 0 || sVal > P256_HALF_N) {
+        if (rVal == 0 || rVal >= P256_N || sVal == 0 || sVal >= P256_N) {
             return false;
         }
+        // Normaliza high-s de hardware Intel DCAP para low-s antes de invocar P256Verifier / IP256StylusVerifier.
+        bytes32 sNorm = bytes32(sVal > P256_HALF_N ? P256_N - sVal : sVal);
 
         address stylus = stylusP256Verifier;
         if (stylus != address(0)) {
@@ -552,7 +877,7 @@ contract NativeDcapQuoteVerifier is IDcapQuoteVerifier, INativeDcapCollateralReg
                 return false;
             }
             bytes memory stylusCalldata =
-                abi.encodeWithSelector(IP256StylusVerifier.verify.selector, messageHash, r, s, qx, qy);
+                abi.encodeWithSelector(IP256StylusVerifier.verify.selector, messageHash, r, sNorm, qx, qy);
             bool stylusOk;
             uint256 retSize;
             uint256 word = 0;
@@ -579,7 +904,7 @@ contract NativeDcapQuoteVerifier is IDcapQuoteVerifier, INativeDcapCollateralReg
         }
         try ISignatureVerifier(verifier)
             .verify(
-                messageHash, abi.encodePacked(r, s), abi.encodePacked(qx, qy), ReasonCodes.SCHEME_P256_SECP256R1
+                messageHash, abi.encodePacked(r, sNorm), abi.encodePacked(qx, qy), ReasonCodes.SCHEME_P256_SECP256R1
             ) returns (
             bool valid, bytes32
         ) {

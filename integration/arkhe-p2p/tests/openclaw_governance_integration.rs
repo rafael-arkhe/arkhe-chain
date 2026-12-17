@@ -58,7 +58,9 @@ fn build_verified_rsi_bundle() -> (RsiEvidenceBundle, String, Digest32, Digest32
     let tags: Vec<Vec<String>> = Vec::new();
 
     let mut bundle = RsiEvidenceBundle {
+        alignment_metrics: None,
         convergence_bounds: bounds,
+        coupled_trajectory: None,
         dim: 16,
         final_accumulator_hash: final_hash.clone(),
         mode: "sharp".into(),

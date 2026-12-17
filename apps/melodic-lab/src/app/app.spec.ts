@@ -42,7 +42,7 @@ describe('App', () => {
     expect(el.querySelectorAll('app-youtube-music-explorer').length).toBe(1);
   });
 
-  it('renders Unicode tau on calibration benchmark cards and clears preset ATIVO badge in custom sessions', () => {
+  it('renders Unicode tau on calibration benchmark cards and clears preset ATIVO badge in custom sessions', async () => {
     const fixture = TestBed.createComponent(App);
     const pipeline = TestBed.inject(PipelineService);
 
@@ -88,9 +88,67 @@ describe('App', () => {
     expect(el.querySelector('button.ring-amber-500\\/30')).toBeNull();
 
     // Selecting a preset restores the ATIVO badge
-    pipeline.selectPreset('benjor-stewart');
+    await pipeline.selectPreset('benjor-stewart');
     fixture.detectChanges();
     expect(el.textContent ?? '').toContain('ATIVO');
+  });
+
+  it('hydrates secondary presets and full calibration benchmarks idempotently via PipelineService.ensureAllPresetsLoaded()', async () => {
+    const pipeline = TestBed.inject(PipelineService);
+
+    expect(pipeline.activePresetId()).toBe('benjor-stewart');
+    expect(pipeline.presets().map((p) => p.id)).toEqual(['benjor-stewart']);
+    expect(pipeline.allPresetsLoaded()).toBe(false);
+    expect(pipeline.presetsLoading()).toBe(false);
+    expect(pipeline.presetCatalog.length).toBe(5);
+    expect(pipeline.calibrationResult().n_negatives).toBe(6);
+    expect(pipeline.calibrationResult().alpha_guaranteed).toBe(false);
+
+    // Concurrent calls share the same in-flight hydration and resolve idempotently
+    await Promise.all([
+      pipeline.ensureAllPresetsLoaded(),
+      pipeline.ensureAllPresetsLoaded(),
+    ]);
+
+    expect(pipeline.allPresetsLoaded()).toBe(true);
+    expect(pipeline.presetsLoading()).toBe(false);
+    expect(pipeline.presetsLoadError()).toBeNull();
+    expect(pipeline.presets().map((p) => p.id)).toEqual([
+      'benjor-stewart',
+      'chiffons-harrison',
+      'queen-vanillaice',
+      'spirit-ledzeppelin',
+      'control-negative',
+    ]);
+    expect(pipeline.calibrationResult().n_negatives).toBe(40);
+    expect(pipeline.calibrationResult().calibration_valid).toBe(true);
+    expect(pipeline.calibrationResult().alpha_guaranteed).toBe(true);
+
+    await pipeline.selectPreset('chiffons-harrison');
+    expect(pipeline.activePresetId()).toBe('chiffons-harrison');
+    expect(pipeline.activeTargetA().title).toBe("He's So Fine");
+    expect(pipeline.activeTargetB().title).toBe('My Sweet Lord');
+  });
+
+  it('triggers lazy preset hydration when switching to the cases tab or selecting a non-default preset', async () => {
+    const fixture = TestBed.createComponent(App);
+    const pipeline = TestBed.inject(PipelineService);
+    fixture.detectChanges();
+
+    expect(pipeline.presets().length).toBe(1);
+
+    const el = fixture.nativeElement as HTMLElement;
+    const casesTabBtn = el.querySelector<HTMLButtonElement>('#melodic-tab-cases');
+    expect(casesTabBtn).toBeTruthy();
+    casesTabBtn!.click();
+    fixture.detectChanges();
+    await pipeline.ensureAllPresetsLoaded();
+    fixture.detectChanges();
+
+    expect(fixture.componentInstance.activeTab()).toBe('cases');
+    expect(pipeline.allPresetsLoaded()).toBe(true);
+    expect(pipeline.presets().length).toBe(5);
+    expect(el.textContent).toContain('The Chiffons × George Harrison');
   });
 
   it('hides YoutubeMusicExplorer in custom sessions and renders Unicode tau on calibration cards', async () => {
@@ -158,7 +216,7 @@ describe('App', () => {
     expect(fixture.componentInstance.activeTab()).toBe('cases');
 
     // Selecting a historical preset restores ATIVO badge and remounts YoutubeMusicExplorer in Tab 5
-    pipeline.selectPreset('benjor-stewart');
+    await pipeline.selectPreset('benjor-stewart');
     fixture.detectChanges();
     expect(el.textContent ?? '').toContain('ATIVO');
 

@@ -51,6 +51,15 @@ impl From<ReplayJournalError> for ReplayError {
                 created_at,
                 watermark,
             },
+            ReplayJournalError::DuplicateSlhDsaRotationEpoch {
+                chain_id,
+                rotation_epoch,
+            } => Self::Persistence(format!(
+                "época de rotação SLH-DSA já consumida para chain_id='{chain_id}', rotation_epoch={rotation_epoch}"
+            )),
+            ReplayJournalError::InvalidSlhDsaEnvelope(msg) => {
+                Self::Persistence(format!("envelope SLH-DSA inválido: {msg}"))
+            }
             ReplayJournalError::InvalidInput(field) => {
                 Self::Persistence(format!("campo obrigatório inválido: {field}"))
             }

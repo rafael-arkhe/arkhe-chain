@@ -39,8 +39,9 @@ pub use broker::{
 };
 pub use cloud_auth::{
     b64url_decode, b64url_encode, sign_oidc_jwt, verify_oidc_jwt, JwkEd25519, KmsKeyRing,
-    KmsKeyStatus, KmsKeyVersion, OidcClaims, OidcConfig, RateLimitDecision, RevocationList,
-    TenantRateLimiter, KMS_KEYRING_SCHEMA, OIDC_CONFIG_SCHEMA,
+    KmsKeyStatus, KmsKeyVersion, OidcClaims, OidcConfig, RateLimitDecision, RevocationBoxFuture,
+    RevocationEntry, RevocationList, RevocationSyncBackend, TenantRateLimiter, KMS_KEYRING_SCHEMA,
+    OIDC_CONFIG_SCHEMA,
 };
 pub use customer_sla::{
     CustomerSlaReport, CustomerSlaSpec, CUSTOMER_SLA_REPORT_SCHEMA, CUSTOMER_SLA_SPEC_SCHEMA,

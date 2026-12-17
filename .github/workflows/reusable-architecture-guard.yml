@@ -26,6 +26,7 @@ jobs:
       - name: Checkout do repositório alvo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Resolver revisão canônica do registro arquitetural
@@ -59,6 +60,7 @@ jobs:
             architecture-registry.toml
             scripts/check_architecture_registry.py
             formal/constitutional_invariants.json
+          sparse-checkout-cone-mode: false
           persist-credentials: false
 
       - name: Instalar compilador solc fixado com verificação SHA-256
