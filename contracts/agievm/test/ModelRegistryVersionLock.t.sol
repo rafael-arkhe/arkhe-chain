@@ -111,12 +111,108 @@ contract ModelRegistryVersionLockTest is Test {
 
     function test_register_model_version_is_idempotent_before_gate_and_never_overwrites() public {
         bytes32 firstId = registry.registerModelVersion("arkhe-idemp", "1.0.0", address(modelV1));
-        bytes32 secondId = registry.registerModelVersion("arkhe-idemp", "1.0.0", address(modelV2));
+        bytes32 secondId = registry.registerModelVersion("arkhe-idemp", "1.0.0", address(modelV1));
 
         assertEq(firstId, secondId);
         assertEq(registry.resolve(firstId), address(modelV1));
         assertEq(registry.versionHistoryCount("arkhe-idemp"), 1);
         assertEq(registry.activeModelId(), bytes32(0));
+    }
+
+    function test_register_model_version_reverts_on_address_mismatch() public {
+        // 1. Re-registro via registerModelVersion com endereço divergente reverte com ModelAddressMismatch.
+        bytes32 v1Id = registry.registerModelVersion("arkhe-mismatch", "1.0.0", address(modelV1));
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ModelRegistry.ModelAddressMismatch.selector, v1Id, address(modelV1), address(modelV2)
+            )
+        );
+        registry.registerModelVersion("arkhe-mismatch", "1.0.0", address(modelV2));
+
+        // 2. Modelo pré-registrado via setModel rejeita registerModelVersion e registerModelVersionWithScheme
+        //    com endereço divergente antes de mutar _modelProofSchemes ou _versionRecords.
+        bytes32 preRegId = registry.computeModelId("arkhe-prereg", "1.0.0");
+        registry.setModel(preRegId, address(modelV1));
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ModelRegistry.ModelAddressMismatch.selector, preRegId, address(modelV1), address(modelV2)
+            )
+        );
+        registry.registerModelVersion("arkhe-prereg", "1.0.0", address(modelV2));
+        assertFalse(registry.getVersionRecord("arkhe-prereg", "1.0.0").registered);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ModelRegistry.ModelAddressMismatch.selector, preRegId, address(modelV1), address(modelV2)
+            )
+        );
+        registry.registerModelVersionWithScheme(
+            "arkhe-prereg", "1.0.0", address(modelV2), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+        );
+        assertEq(registry.proofSchemeOf(preRegId), bytes32(0));
+        assertFalse(registry.getVersionRecord("arkhe-prereg", "1.0.0").registered);
+
+        // 3. Chamada com o endereço canônico conclui e emite ModelVersionRegistered com _models[modelId].
+        vm.expectEmit(true, true, false, true, address(registry));
+        emit ModelRegistry.ModelVersionRegistered(preRegId, "arkhe-prereg", "1.0.0", address(modelV1));
+        bytes32 resolvedId = registry.registerModelVersionWithScheme(
+            "arkhe-prereg", "1.0.0", address(modelV1), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+        );
+        assertEq(resolvedId, preRegId);
+        assertEq(registry.resolve(preRegId), address(modelV1));
+        assertEq(registry.proofSchemeOf(preRegId), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
+        assertTrue(registry.getVersionRecord("arkhe-prereg", "1.0.0").registered);
+    }
+
+    function test_record_and_promote_reverts_on_address_mismatch() public {
+        bytes32 v1Id = registry.computeModelId("arkhe-promote", "1.0.0");
+        registry.setModel(v1Id, address(modelV1));
+        registry.setRequirePinBeforePromote(true);
+        registry.setGateAdapter(address(this));
+
+        // registerAndPromote com endereço divergente reverte antes de alterar estado.
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ModelRegistry.ModelAddressMismatch.selector, v1Id, address(modelV1), address(modelV2)
+            )
+        );
+        registry.registerAndPromote("arkhe-promote", "1.0.0", address(modelV2));
+        assertFalse(registry.getVersionRecord("arkhe-promote", "1.0.0").registered);
+        assertFalse(registry.isPinned("arkhe-promote", "1.0.0"));
+
+        // recordAndPromoteFromBridge com endereço divergente também reverte com ModelAddressMismatch.
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ModelRegistry.ModelAddressMismatch.selector, v1Id, address(modelV1), address(modelV2)
+            )
+        );
+        registry.recordAndPromoteFromBridge("arkhe-promote", "1.0.0", address(modelV2), true);
+        assertFalse(registry.getVersionRecord("arkhe-promote", "1.0.0").registered);
+        assertFalse(registry.isPinned("arkhe-promote", "1.0.0"));
+
+        // Com o endereço canônico e requirePinBeforePromote ativo, registerAndPromote aplica pin atômico
+        // e emite exclusivamente o endereço canônico em todos os eventos.
+        vm.expectEmit(true, true, false, true, address(registry));
+        emit ModelRegistry.ModelVersionRegistered(v1Id, "arkhe-promote", "1.0.0", address(modelV1));
+        vm.expectEmit(true, true, false, true, address(registry));
+        emit ModelRegistry.ModelVersionPinned(v1Id, "arkhe-promote", "1.0.0", address(modelV1));
+        vm.expectEmit(true, true, true, true, address(registry));
+        emit ModelRegistry.ActiveModelUpdated(v1Id, v1Id, address(modelV1));
+        vm.expectEmit(true, true, false, true, address(registry));
+        emit ModelRegistry.ModelVersionPromoted(v1Id, "arkhe-promote", "1.0.0", address(modelV1));
+
+        bytes32 promotedV1 = registry.registerAndPromote("arkhe-promote", "1.0.0", address(modelV1));
+        assertEq(promotedV1, v1Id);
+        assertTrue(registry.isPinned("arkhe-promote", "1.0.0"));
+        assertEq(registry.activeModelId(), v1Id);
+
+        // Promoção subsequente remove o pin anterior e pina a nova versão atomicamente.
+        bytes32 v2Id = registry.registerAndPromote("arkhe-promote", "2.0.0", address(modelV2));
+        assertFalse(registry.isPinned("arkhe-promote", "1.0.0"));
+        assertTrue(registry.isPinned("arkhe-promote", "2.0.0"));
+        assertEq(registry.pinnedVersion("arkhe-promote"), "2.0.0");
+        assertEq(registry.activeModelId(), v2Id);
     }
 
     function test_register_model_version_with_scheme_validates_scheme_and_enforces_action_gate_checks() public {
