@@ -1191,7 +1191,7 @@ impl SharedMemoryMcuServer {
                 resp.stage = self.mcu.stage().as_u8();
                 resp.contactor_energized = u8::from(self.mcu.is_contactor_energized());
                 resp.mcu_uptime_ms = self.mcu.uptime_ms();
-                return (resp, true);
+                (resp, true)
             }
             ShmRequestOp::PhysicalKeyResetEstop => {
                 self.mcu.physical_key_reset_estop();
@@ -1199,7 +1199,7 @@ impl SharedMemoryMcuServer {
                 resp.stage = self.mcu.stage().as_u8();
                 resp.contactor_energized = u8::from(self.mcu.is_contactor_energized());
                 resp.mcu_uptime_ms = self.mcu.uptime_ms();
-                return (resp, false);
+                (resp, false)
             }
             ShmRequestOp::TripHardwareEstop => {
                 self.mcu.on_hardware_estop_trip();
@@ -1207,7 +1207,7 @@ impl SharedMemoryMcuServer {
                 resp.stage = self.mcu.stage().as_u8();
                 resp.contactor_energized = u8::from(self.mcu.is_contactor_energized());
                 resp.mcu_uptime_ms = self.mcu.uptime_ms();
-                return (resp, false);
+                (resp, false)
             }
             ShmRequestOp::AdvanceTimerMs => {
                 let stage = self.mcu.advance_hardware_timer_ms(req.timer_ticks_ms);
@@ -1215,7 +1215,7 @@ impl SharedMemoryMcuServer {
                 resp.stage = stage.as_u8();
                 resp.contactor_energized = u8::from(self.mcu.is_contactor_energized());
                 resp.mcu_uptime_ms = self.mcu.uptime_ms();
-                return (resp, false);
+                (resp, false)
             }
             ShmRequestOp::TickWatchdog => {
                 self.sync_clock(req.now_ns);
@@ -1223,7 +1223,7 @@ impl SharedMemoryMcuServer {
                 resp.stage = self.mcu.stage().as_u8();
                 resp.contactor_energized = u8::from(self.mcu.is_contactor_energized());
                 resp.mcu_uptime_ms = self.mcu.uptime_ms();
-                return (resp, false);
+                (resp, false)
             }
             ShmRequestOp::SendControlFrame => {
                 let Some(frame) = req.to_can_fd_frame() else {
@@ -1242,7 +1242,7 @@ impl SharedMemoryMcuServer {
                 self.drain_audit_and_publish_header();
                 resp.contactor_energized = u8::from(self.mcu.is_contactor_energized());
                 resp.mcu_uptime_ms = self.mcu.uptime_ms();
-                return (resp, false);
+                (resp, false)
             }
             ShmRequestOp::ExecuteActuationCycle => {
                 let Some(frame) = req.to_can_fd_frame() else {
@@ -1278,7 +1278,7 @@ impl SharedMemoryMcuServer {
                     }
                 }
                 self.drain_audit_and_publish_header();
-                return (resp, false);
+                (resp, false)
             }
         }
     }

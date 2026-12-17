@@ -744,3 +744,153 @@ async fn local_effect_receipt_and_nonce_commit_atomically_and_replay() {
         1
     );
 }
+
+#[test]
+fn benchmark_sync_baseline_vs_async_worker() {
+    use arkhe_kernel::authorized_action_executor::{
+        DurableNonceEntry, DurableNonceJournal, MmapNonceJournal, NonceRecordState,
+    };
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    let threads = 8usize;
+    let ops_per_thread = 64usize;
+    let total_ops = threads * ops_per_thread;
+
+    let shm_dir = PathBuf::from("/dev/shm");
+    let base_dir = if shm_dir.is_dir() {
+        shm_dir
+    } else {
+        std::env::temp_dir()
+    };
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let sync_db_path = base_dir.join(format!("arkhe-bench-sync-{tag}.sqlite"));
+    let async_journal_path = base_dir.join(format!("arkhe-bench-async-{tag}.journal"));
+
+    // 1. Linha de base síncrona: escrita serializada sob Mutex em SQLite com synchronous = FULL.
+    let sync_conn = rusqlite::Connection::open(&sync_db_path).expect("abrir SQLite baseline");
+    sync_conn
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA locking_mode = NORMAL;
+             CREATE TABLE bench_nonces(
+                 nonce BLOB PRIMARY KEY NOT NULL,
+                 proposal_hash BLOB NOT NULL,
+                 state_hash BLOB NOT NULL,
+                 context_id BLOB NOT NULL,
+                 consumed_at_ns INTEGER NOT NULL
+             );",
+        )
+        .expect("inicializar tabela baseline");
+    let sync_conn = Arc::new(Mutex::new(sync_conn));
+    let sync_barrier = Arc::new(Barrier::new(threads));
+    let mut sync_handles = Vec::with_capacity(threads);
+    let sync_start_all = Instant::now();
+    for t in 0..threads {
+        let conn = Arc::clone(&sync_conn);
+        let bar = Arc::clone(&sync_barrier);
+        sync_handles.push(std::thread::spawn(move || {
+            let mut lats = Vec::with_capacity(ops_per_thread);
+            bar.wait();
+            for i in 0..ops_per_thread {
+                let id = ((t * ops_per_thread + i) as u64) + 1;
+                let mut nonce = [0u8; 32];
+                nonce[..8].copy_from_slice(&id.to_le_bytes());
+                let t0 = Instant::now();
+                let guard = conn.lock().expect("lock baseline");
+                guard
+                    .execute(
+                        "INSERT INTO bench_nonces(nonce, proposal_hash, state_hash, context_id, consumed_at_ns)
+                         VALUES(?1, ?2, ?3, ?4, ?5)",
+                        rusqlite::params![&nonce[..], &nonce[..], &nonce[..], &nonce[..], 1_000i64],
+                    )
+                    .expect("insert baseline");
+                drop(guard);
+                lats.push(t0.elapsed().as_nanos());
+            }
+            lats
+        }));
+    }
+    let mut sync_lats = Vec::with_capacity(total_ops);
+    for h in sync_handles {
+        sync_lats.extend(h.join().expect("join baseline"));
+    }
+    let sync_wall_ms = sync_start_all.elapsed().as_secs_f64() * 1_000.0;
+    sync_lats.sort_unstable();
+
+    // 2. Worker assíncrono em lote: MmapNonceJournal (reserva lock-free + barreira io_uring no Linux).
+    let async_journal = Arc::new(
+        MmapNonceJournal::open(&async_journal_path).expect("abrir MmapNonceJournal assíncrono"),
+    );
+    let async_barrier = Arc::new(Barrier::new(threads));
+    let mut async_handles = Vec::with_capacity(threads);
+    let async_start_all = Instant::now();
+    for t in 0..threads {
+        let journal = Arc::clone(&async_journal);
+        let bar = Arc::clone(&async_barrier);
+        async_handles.push(std::thread::spawn(move || {
+            let mut lats = Vec::with_capacity(ops_per_thread);
+            bar.wait();
+            for i in 0..ops_per_thread {
+                let id = ((t * ops_per_thread + i) as u64) + 1;
+                let mut nonce = [0u8; 32];
+                nonce[..8].copy_from_slice(&id.to_le_bytes());
+                let entry = DurableNonceEntry {
+                    nonce: Digest32(nonce),
+                    proposal_hash: Digest32(nonce),
+                    state_hash: Digest32(nonce),
+                    context_id: Digest32(nonce),
+                    consumed_at_ns: 1_000,
+                    state: NonceRecordState::Uncertain,
+                };
+                let t0 = Instant::now();
+                journal
+                    .reserve_uncertain(&entry)
+                    .expect("reserve_uncertain assíncrono");
+                journal
+                    .mark_completed(&entry)
+                    .expect("mark_completed assíncrono");
+                lats.push(t0.elapsed().as_nanos());
+            }
+            lats
+        }));
+    }
+    let mut async_lats = Vec::with_capacity(total_ops);
+    for h in async_handles {
+        async_lats.extend(h.join().expect("join async worker"));
+    }
+    let async_wall_ms = async_start_all.elapsed().as_secs_f64() * 1_000.0;
+    async_lats.sort_unstable();
+
+    let pct_us = |sorted: &[u128], q: f64| -> f64 {
+        let idx = (((sorted.len() - 1) as f64) * q).round() as usize;
+        (sorted[idx] as f64) / 1_000.0
+    };
+    let sync_p50 = pct_us(&sync_lats, 0.50);
+    let sync_p99 = pct_us(&sync_lats, 0.99);
+    let async_p50 = pct_us(&async_lats, 0.50);
+    let async_p99 = pct_us(&async_lats, 0.99);
+
+    println!(
+        "=== benchmark_sync_baseline_vs_async_worker ({total_ops} ops, {threads} threads) === \
+         sync_sqlite: p50={sync_p50:.2}us p99={sync_p99:.2}us wall={sync_wall_ms:.2}ms | \
+         async_uring_mmap: p50={async_p50:.2}us p99={async_p99:.2}us wall={async_wall_ms:.2}ms"
+    );
+
+    assert_eq!(
+        async_journal.replay_entries().expect("replay").len(),
+        total_ops
+    );
+    assert!(
+        async_wall_ms < sync_wall_ms,
+        "worker assíncrono io_uring ({async_wall_ms:.2} ms) deveria superar a linha de base SQLite síncrona ({sync_wall_ms:.2} ms)"
+    );
+
+    drop(async_journal);
+    drop(sync_conn);
+    let _ = std::fs::remove_file(&sync_db_path);
+    let _ = std::fs::remove_file(format!("{}-wal", sync_db_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", sync_db_path.display()));
+    let _ = std::fs::remove_file(&async_journal_path);
+}
