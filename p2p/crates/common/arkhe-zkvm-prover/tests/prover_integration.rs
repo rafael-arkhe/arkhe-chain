@@ -154,6 +154,8 @@ fn build_inference_claim_input() -> InferenceClaimInput {
         measurement_digest: [0u8; 32],
         prover_pubkey: pk.into_bytes().to_vec(),
         signature_or_evidence: sig,
+        tdx_collateral: None,
+        zkml_input: None,
     }
 }
 

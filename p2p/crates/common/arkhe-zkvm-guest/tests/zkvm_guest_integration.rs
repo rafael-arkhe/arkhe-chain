@@ -261,6 +261,8 @@ fn test_guest_verifies_inference_claims_across_all_routes() {
         measurement_digest: [0u8; 32],
         prover_pubkey: pk.into_bytes().to_vec(),
         signature_or_evidence: sig,
+        tdx_collateral: None,
+        zkml_input: None,
     };
     let afir_pv = verify_inference_claim(&afir).expect("valid AFiR claim must verify");
     assert_eq!(afir_pv.abi_encode().len(), 256);
@@ -276,6 +278,8 @@ fn test_guest_verifies_inference_claims_across_all_routes() {
         measurement_digest: hash_blake3(b"tdx-mrtd"),
         prover_pubkey: b"tdx-enclave-key".to_vec(),
         signature_or_evidence: quote,
+        tdx_collateral: None,
+        zkml_input: None,
     };
     assert!(verify_inference_claim(&tdx).is_ok());
 
@@ -290,6 +294,8 @@ fn test_guest_verifies_inference_claims_across_all_routes() {
         measurement_digest: [0u8; 32],
         prover_pubkey: b"zkml-prover".to_vec(),
         signature_or_evidence: zkml_bytes,
+        tdx_collateral: None,
+        zkml_input: None,
     };
     assert!(verify_inference_claim(&zkml).is_ok());
 }

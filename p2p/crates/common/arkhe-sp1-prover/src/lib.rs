@@ -10,11 +10,12 @@ pub use convert::{
     bft_quorum_from_openclaw, inference_claim_from_envelope, settlement_batch_from_sdk,
 };
 pub use types::{
-    encode_guest_request_cbor, parse_vkey_hex, strip_sp1_proof_prefix, BftQuorumInput,
-    GuestBftVote, GuestProvenanceRoute, GuestQuorumCertificate, GuestRequest, GuestValidatorSet,
-    InferenceClaimInput, SettlementBatchInput, SettlementVoucher, Sp1Groth16Proof,
-    GROTH16_PROOF_LEN, SETTLEMENT_DOMAIN, SP1_PREFIXED_GROTH16_PROOF_LEN,
-    SP1_VERIFIER_SELECTOR_LEN,
+    encode_guest_request_cbor, parse_vkey_hex, strip_sp1_proof_prefix, tdx_report_data_commitment,
+    zkml_public_inputs_commitment, BftQuorumInput, GuestBftVote, GuestProvenanceRoute,
+    GuestQuorumCertificate, GuestRequest, GuestValidatorSet, InferenceClaimInput,
+    SettlementBatchInput, SettlementVoucher, Sp1Groth16Proof, TdxQuoteCollateralInput,
+    ZkmlVerificationInput, GROTH16_PROOF_LEN, SETTLEMENT_DOMAIN, SP1_PREFIXED_GROTH16_PROOF_LEN,
+    SP1_VERIFIER_SELECTOR_LEN, TDX_REPORT_DATA_DOMAIN, ZKML_PUBLIC_INPUTS_DOMAIN,
 };
 pub use worker::{Sp1ProofJobId, Sp1ProverHandle, Sp1ProverWorker};
 
@@ -213,6 +214,8 @@ mod tests {
             measurement_digest: [0u8; 32],
             prover_pubkey: b"zkml".to_vec(),
             signature_or_evidence: b"proof".to_vec(),
+            tdx_collateral: None,
+            zkml_input: None,
         });
         let inf_proof = handle.prove(inference_req).await.expect("inference proof");
         assert_eq!(inf_proof.proof_bytes.len(), 256);

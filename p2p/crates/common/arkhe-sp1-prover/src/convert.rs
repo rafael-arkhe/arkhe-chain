@@ -129,6 +129,8 @@ pub fn inference_claim_from_envelope(
                 measurement_digest: [0u8; 32],
                 prover_pubkey: receipt.signer_public_key.key_bytes.clone(),
                 signature_or_evidence: evidence,
+                tdx_collateral: None,
+                zkml_input: None,
             })
         }
         (ProvenanceRoute::TeeAccelerated, VerifiedProofArtifact::Tee(tee)) => {
@@ -146,6 +148,8 @@ pub fn inference_claim_from_envelope(
                 measurement_digest,
                 prover_pubkey,
                 signature_or_evidence: evidence,
+                tdx_collateral: None,
+                zkml_input: None,
             })
         }
         (ProvenanceRoute::ZkmlCertified, VerifiedProofArtifact::Zkml(zkml))
@@ -163,6 +167,8 @@ pub fn inference_claim_from_envelope(
                 measurement_digest: [0u8; 32],
                 prover_pubkey,
                 signature_or_evidence: evidence,
+                tdx_collateral: None,
+                zkml_input: None,
             })
         }
         _ => Err(Sp1ProverError::UnsupportedInferenceRoute),

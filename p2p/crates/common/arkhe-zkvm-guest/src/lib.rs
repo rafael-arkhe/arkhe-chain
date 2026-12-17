@@ -10,6 +10,19 @@ pub const VALIDATOR_SET_DOMAIN: &str = "ARKHE:OPENCLAW:VALIDATOR_SET:v1";
 pub const BFT_VOTE_DOMAIN: &str = "ARKHE:OPENCLAW:BFT_VOTE:v2";
 pub const QUORUM_CERTIFICATE_DOMAIN: &str = "ARKHE:OPENCLAW:QUORUM_CERTIFICATE:v1";
 pub const AFIR_RECEIPT_DOMAIN: &[u8] = b"ARKHE:AFIR:INFERENCE_CLAIM:v1";
+pub const TDX_REPORT_DATA_DOMAIN: &[u8] = b"ARKHE:TDX:INFERENCE_CLAIM:v1";
+pub const ZKML_PUBLIC_INPUTS_DOMAIN: &[u8] = b"ARKHE:ZKML:INFERENCE_CLAIM:v1";
+
+pub const TDX_DCAP_QUOTE_VERSION_4: u16 = 4;
+pub const TDX_DCAP_ATT_KEY_TYPE_ECDSA_P256: u16 = 2;
+pub const TDX_DCAP_TEE_TYPE_TDX: u32 = 0x0000_0081;
+pub const TDX_DCAP_HEADER_LEN: usize = 48;
+pub const TDX_DCAP_TD10_BODY_LEN: usize = 584;
+pub const TDX_DCAP_MIN_QUOTE_LEN: usize = TDX_DCAP_HEADER_LEN + TDX_DCAP_TD10_BODY_LEN;
+pub const TDX_DCAP_MRTD_OFFSET: usize = TDX_DCAP_HEADER_LEN + 136;
+pub const TDX_DCAP_MRTD_LEN: usize = 48;
+pub const TDX_DCAP_REPORT_DATA_OFFSET: usize = TDX_DCAP_HEADER_LEN + 520;
+pub const TDX_DCAP_REPORT_DATA_LEN: usize = 64;
 
 pub const MLDSA65_PK_LEN: usize = 1952;
 pub const MLDSA65_SIG_LEN: usize = 3309;
@@ -46,6 +59,15 @@ pub enum GuestError {
     CertificateHashMismatch,
     #[error("Reivindicação de inferência inválida: {0}")]
     InvalidInferenceClaim(String),
+    #[error("Rota de proveniência {route:?} não suportada ou desabilitada no guest zkVM (fail-closed): {reason}")]
+    UnsupportedProvenanceRoute {
+        route: GuestProvenanceRoute,
+        reason: String,
+    },
+    #[error("Cotação Intel TDX DCAP inválida: {0}")]
+    InvalidTdxQuote(String),
+    #[error("Prova ZKML inválida: {0}")]
+    InvalidZkmlProof(String),
     #[error("Erro de serialização CBOR canônica: {0}")]
     Serialization(String),
 }
@@ -632,6 +654,44 @@ pub enum GuestProvenanceRoute {
     ZkmlCertified = 2,
 }
 
+/// Colateral Intel TDX DCAP estruturado exigido para validação criptográfica em guest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TdxQuoteCollateralInput {
+    /// Cadeia de certificados PCK (PEM ou DER) vinculada ao Intel Root CA fixado.
+    pub pck_certificate_chain: Vec<u8>,
+    /// Payload JSON de TCB Info assinado pela Intel.
+    pub tcb_info: Vec<u8>,
+    /// Assinatura criptográfica sobre `tcb_info`.
+    pub tcb_info_signature: Vec<u8>,
+    /// Payload JSON de QE Identity assinado pela Intel.
+    pub qe_identity: Vec<u8>,
+    /// Assinatura criptográfica sobre `qe_identity`.
+    pub qe_identity_signature: Vec<u8>,
+    /// Lista de revogação (CRL) do Root CA Intel.
+    pub root_ca_crl: Vec<u8>,
+    /// Lista de revogação (CRL) dos certificados PCK.
+    pub pck_crl: Vec<u8>,
+    /// Resumo BLAKE3 do certificado Intel Root CA fixado pela governança.
+    pub pinned_intel_root_ca_digest: [u8; 32],
+    /// Timestamp UNIX (segundos) de expiração do colateral TCB.
+    pub collateral_not_after_unix_secs: u64,
+    /// Timestamp UNIX (segundos) de referência para verificação de frescor do colateral.
+    pub reference_time_unix_secs: u64,
+}
+
+/// Entrada estruturada de verificação ZKML com chave de verificação fixada e compromisso público.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZkmlVerificationInput {
+    /// Identificador do sistema de prova (ex.: `"Halo2-KZG"`, `"RISC0-STARK"`).
+    pub proof_system: String,
+    /// Resumo BLAKE3 da chave de verificação fixada do circuito ZKML.
+    pub verifying_key_digest: [u8; 32],
+    /// Bytes serializados da chave de verificação do circuito ZKML.
+    pub verifying_key_bytes: Vec<u8>,
+    /// Compromisso canônico das entradas públicas vinculadas a `(chain_id, verifying_contract, inference_root, model_weights_cid_hash)`.
+    pub public_inputs_commitment: [u8; 32],
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InferenceClaimInput {
     pub chain_id: u64,
@@ -643,6 +703,10 @@ pub struct InferenceClaimInput {
     pub measurement_digest: [u8; 32],
     pub prover_pubkey: Vec<u8>,
     pub signature_or_evidence: Vec<u8>,
+    #[serde(default)]
+    pub tdx_collateral: Option<TdxQuoteCollateralInput>,
+    #[serde(default)]
+    pub zkml_input: Option<ZkmlVerificationInput>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -688,6 +752,43 @@ pub fn afir_claim_payload(
     payload.extend_from_slice(model_weights_cid_hash);
     payload.extend_from_slice(proof_digest);
     payload
+}
+
+/// Deriva o `report_data` canônico de 64 bytes esperado em cotações Intel TDX DCAP,
+/// vinculando `(chain_id, verifying_contract, inference_root, model_weights_cid_hash)`
+/// para impedir ataques de replay entre cadeias ou contratos.
+pub fn tdx_report_data_commitment(
+    chain_id: u64,
+    verifying_contract: &[u8; 20],
+    inference_root: &[u8; 32],
+    model_weights_cid_hash: &[u8; 32],
+) -> [u8; 64] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(TDX_REPORT_DATA_DOMAIN);
+    hasher.update(&chain_id.to_be_bytes());
+    hasher.update(verifying_contract);
+    hasher.update(inference_root);
+    hasher.update(model_weights_cid_hash);
+    let mut out = [0u8; 64];
+    hasher.finalize_xof().fill(&mut out);
+    out
+}
+
+/// Deriva o compromisso canônico de 32 bytes das entradas públicas ZKML,
+/// vinculando `(chain_id, verifying_contract, inference_root, model_weights_cid_hash)`.
+pub fn zkml_public_inputs_commitment(
+    chain_id: u64,
+    verifying_contract: &[u8; 20],
+    inference_root: &[u8; 32],
+    model_weights_cid_hash: &[u8; 32],
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(ZKML_PUBLIC_INPUTS_DOMAIN);
+    hasher.update(&chain_id.to_be_bytes());
+    hasher.update(verifying_contract);
+    hasher.update(inference_root);
+    hasher.update(model_weights_cid_hash);
+    *hasher.finalize().as_bytes()
 }
 
 pub fn verify_inference_claim(
