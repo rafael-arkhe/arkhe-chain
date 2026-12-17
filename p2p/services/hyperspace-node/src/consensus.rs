@@ -1,12 +1,12 @@
 use crate::health::HyperspaceHealthMonitor;
 use crate::p2p::{
-    read_frame, sign_frame, write_frame, AfirReplaySnapshot, HyperspaceMessage, HyperspaceResponse,
-    P2pError, SignedP2pFrame,
+    read_frame, sign_frame, write_frame, AfirReplaySnapshot, AnchorPayload, HyperspaceMessage,
+    HyperspaceResponse, P2pError, SignedP2pFrame,
 };
+use arkhe_afir::AfirVerifier;
 use arkhe_core::Digest32;
 use arkhe_crypto::{
-    CryptoError, GatewayTrustPolicy, MlDsa65KeyPair, MlDsa65PublicKey, ProposalScope,
-    RsiAdmissionCertificate,
+    CryptoError, GatewayTrustPolicy, MlDsa65PublicKey, ProposalScope, RsiAdmissionCertificate,
 };
 use arkhe_hyperspace_sdk::{ConsensusError, MysticetiDagState};
 use arkhe_p2p_guard::{
@@ -162,11 +162,7 @@ impl MysticetiConsensusEngine {
         replay_policy: AfirReplayPolicy,
     ) -> Self {
         let guard_policy = P2pGuardPolicy::default();
-        let block_keypair = MlDsa65KeyPair::generate();
-        let mut committee = BTreeMap::new();
-        committee.insert(node_id.clone(), block_keypair.public.clone());
-        let dag = MysticetiDagState::from_committee(committee)
-            .unwrap_or_else(|_| MysticetiDagState::new());
+        let dag = MysticetiDagState::new();
         Self {
             node_id,
             signing_key: Arc::new(signing_key),
@@ -365,61 +361,96 @@ impl MysticetiConsensusEngine {
                     }
                 }
             }
-            HyperspaceMessage::SubmitAfirAnchor { receipt } => {
-                if let Err(err) = self.validate_submitter_frame(frame, now_secs, now_secs) {
+            HyperspaceMessage::SubmitAfirAnchor { .. } => {
+                if let Err(err) =
+                    self.validate_submitter_frame(frame, frame.timestamp_secs, now_secs)
+                {
                     HyperspaceResponse::Rejected {
                         reason: err.to_string(),
                     }
                 } else {
-                    let root = receipt.inference_root;
-                    let block_hash = arkhe_core::hash_blake3(root.as_bytes());
-                    self.anchored_afir_roots
-                        .lock()
-                        .unwrap()
-                        .insert(root, block_hash);
-                    HyperspaceResponse::Anchored {
-                        block_hash,
-                        round: self.current_round(),
-                        peer_acks: 0,
+                    HyperspaceResponse::Rejected {
+                        reason: "submissão direta de âncora AFiR desabilitada (fail-closed): envie um DagBlockBroadcast assinado por validador do comitê".into(),
                     }
                 }
             }
-            HyperspaceMessage::SubmitMmrAnchor { commitment } => {
-                if let Err(err) = self.validate_submitter_frame(frame, now_secs, now_secs) {
+            HyperspaceMessage::SubmitMmrAnchor { .. } => {
+                if let Err(err) =
+                    self.validate_submitter_frame(frame, frame.timestamp_secs, now_secs)
+                {
                     HyperspaceResponse::Rejected {
                         reason: err.to_string(),
                     }
                 } else {
-                    let root = commitment.bagged_peak_hash;
-                    let block_hash = arkhe_core::hash_blake3(root.as_bytes());
-                    self.anchored_mmr_roots
-                        .lock()
-                        .unwrap()
-                        .insert(root, block_hash);
-                    HyperspaceResponse::Anchored {
-                        block_hash,
-                        round: self.current_round(),
-                        peer_acks: 0,
+                    HyperspaceResponse::Rejected {
+                        reason: "submissão direta de âncora MMR desabilitada (fail-closed): envie um DagBlockBroadcast assinado por validador do comitê".into(),
                     }
                 }
             }
-            HyperspaceMessage::DagBlockBroadcast { block, .. } => {
+            HyperspaceMessage::DagBlockBroadcast { block, anchor, .. } => {
                 if !self.is_authorized_peer(&frame.sender_pubkey) {
                     HyperspaceResponse::Rejected {
-                        reason: "unauthorized peer".into(),
+                        reason: "peer não autorizado na ACL fail-closed".into(),
                     }
-                } else if let Err(err) = self.validate_submitter_frame(frame, now_secs, now_secs) {
+                } else if let Err(err) =
+                    self.validate_submitter_frame(frame, frame.timestamp_secs, now_secs)
+                {
                     HyperspaceResponse::Rejected {
                         reason: err.to_string(),
                     }
                 } else {
-                    let block_hash = block.block_hash;
-                    let round = block.round;
-                    match self.dag.lock().unwrap().insert_block(block) {
-                        Ok(()) => HyperspaceResponse::Ack { block_hash, round },
+                    match serde_json::to_vec(&anchor) {
                         Err(err) => HyperspaceResponse::Rejected {
-                            reason: err.to_string(),
+                            reason: format!("falha ao serializar AnchorPayload: {err}"),
                         },
+                        Ok(serialized_anchor) => {
+                            let expected_digest = arkhe_core::hash_blake3(&serialized_anchor);
+                            if block.payload_digest != expected_digest {
+                                HyperspaceResponse::Rejected {
+                                    reason: "payload_digest do DagBlock não corresponde ao AnchorPayload serializado".into(),
+                                }
+                            } else {
+                                let afir_root_result = match &anchor {
+                                    AnchorPayload::AfirReceipt(receipt) => {
+                                        let trusted_keys =
+                                            self.trusted_afir_keys.lock().unwrap();
+                                        AfirVerifier::verify_with_trusted_keys(
+                                            receipt,
+                                            &trusted_keys,
+                                        )
+                                        .map(|()| receipt.inference_root)
+                                        .map_err(|err| {
+                                            format!(
+                                                "recibo AFiR inválido no DagBlockBroadcast: {err}"
+                                            )
+                                        })
+                                    }
+                                    AnchorPayload::MmrRoot(_) => Err(
+                                        "AnchorPayload::MmrRoot rejeitado (fail-closed): MmrAnchorCommitment não possui assinatura criptográfica verificável".into(),
+                                    ),
+                                };
+
+                                match afir_root_result {
+                                    Err(reason) => HyperspaceResponse::Rejected { reason },
+                                    Ok(inference_root) => {
+                                        let block_hash = block.block_hash;
+                                        let round = block.round;
+                                        match self.dag.lock().unwrap().insert_block(block) {
+                                            Ok(()) => {
+                                                self.anchored_afir_roots
+                                                    .lock()
+                                                    .unwrap()
+                                                    .insert(inference_root, block_hash);
+                                                HyperspaceResponse::Ack { block_hash, round }
+                                            }
+                                            Err(err) => HyperspaceResponse::Rejected {
+                                                reason: err.to_string(),
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
