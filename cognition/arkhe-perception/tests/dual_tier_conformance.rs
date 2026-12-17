@@ -1,13 +1,16 @@
 //! Suíte de testes determinísticos de conformidade dual-tier (`PC-1` a `PC-6`).
 
 use arkhe_cognition_sdk::{CanonicalEncode, Digest32};
-use arkhe_perception::audit::{percentile_ms, run_conformance_audit, write_audit_artifacts};
+use arkhe_perception::audit::{
+    percentile_ms, run_conformance_audit_with_options, try_run_conformance_audit_with_options,
+    validate_audit_options, write_audit_artifacts, AuditOptions, PacerProfile,
+};
 use arkhe_perception::{
     fuse_proprioceptive_and_vision, observe_captured, AtomicSnapshotBus, CameraFaultMode,
-    DualTierConfig, DualTierPerceptionEngine, FixedWords, ImuCaptureAdapter, McuStateRing,
-    MonotonicClock, ProprioceptiveEkf, StereoCameraCaptureAdapter, TemporalAlignmentValidator,
-    VisionPipeline, DEFAULT_MAX_SKEW_NS, DEFAULT_VISION_STALE_THRESHOLD_NS,
-    MAX_CAPTURE_TO_TIMESTAMP_NS,
+    DualTierConfig, DualTierPerceptionEngine, FixedWords, HybridSpinPacer, ImuCaptureAdapter,
+    McuStateRing, MonotonicClock, ProprioceptiveEkf, RealTimePacer, RecordedImuFrameSource,
+    StereoCameraCaptureAdapter, TemporalAlignmentValidator, VisionPipeline, DEFAULT_MAX_SKEW_NS,
+    DEFAULT_VISION_STALE_THRESHOLD_NS, MAX_CAPTURE_TO_TIMESTAMP_NS,
 };
 use std::path::PathBuf;
 use std::time::Duration;
@@ -120,8 +123,20 @@ fn pc2_timestamp_no_ponto_de_captura_dentro_de_0_2_ms_e_propagado_ao_observation
 #[test]
 fn pc3_atraso_de_500ms_na_camera_nao_bloqueia_loop_ekf_de_1khz() {
     let config = DualTierConfig::default();
-    let engine =
-        DualTierPerceptionEngine::start(config, CameraFaultMode::Delayed { delay_ms: 500 });
+    let camera = Box::new(StereoCameraCaptureAdapter::new(
+        config.frame_width,
+        config.frame_height,
+        0.12,
+        320.0,
+    ));
+    let engine = DualTierPerceptionEngine::start_with_pacer(
+        config,
+        CameraFaultMode::Delayed { delay_ms: 500 },
+        VisionPipeline::default(),
+        camera,
+        Box::new(RecordedImuFrameSource::calibrated_stationary()),
+        Box::new(HybridSpinPacer),
+    );
     std::thread::sleep(Duration::from_millis(600));
     let metrics = engine.stop();
 
@@ -140,7 +155,20 @@ fn pc3_atraso_de_500ms_na_camera_nao_bloqueia_loop_ekf_de_1khz() {
 #[test]
 fn pc4_e_pc5_respeitam_orcamentos_de_latencia_por_tier() {
     let config = DualTierConfig::default();
-    let engine = DualTierPerceptionEngine::start(config, CameraFaultMode::Nominal);
+    let camera = Box::new(StereoCameraCaptureAdapter::new(
+        config.frame_width,
+        config.frame_height,
+        0.12,
+        320.0,
+    ));
+    let engine = DualTierPerceptionEngine::start_with_pacer(
+        config,
+        CameraFaultMode::Nominal,
+        VisionPipeline::default(),
+        camera,
+        Box::new(RecordedImuFrameSource::calibrated_stationary()),
+        Box::new(HybridSpinPacer),
+    );
     std::thread::sleep(Duration::from_millis(250));
     let snapshot = engine
         .latest_fused_snapshot()
@@ -243,8 +271,13 @@ fn pc6_camera_offline_mantem_entrega_ao_mcu_e_registra_worker_execution_record()
 
 #[test]
 fn auditoria_gera_artefatos_com_metadados_ao_vivo_e_modo_pc5() {
-    let report = run_conformance_audit();
+    let options = AuditOptions {
+        pacer_profile: PacerProfile::HybridSpinNonRt,
+        ..AuditOptions::from_env()
+    };
+    let report = run_conformance_audit_with_options(&options);
     assert_eq!(report.total_invariants, 6);
+    assert_eq!(report.pacer_profile, "HYBRID_SPIN_NON_RT");
     assert_eq!(report.target.commit_sha.len(), 40);
     assert!(report
         .target
@@ -315,8 +348,14 @@ fn auditoria_gera_artefatos_com_metadados_ao_vivo_e_modo_pc5() {
 
     let tmp_dir = PathBuf::from("/tmp/arkhe-perception-audit-test");
     write_audit_artifacts(&report, &tmp_dir).expect("escrita de artefatos");
-    assert!(tmp_dir.join("perception_conformance_report.json").is_file());
+    let json_path = tmp_dir.join("perception_conformance_report.json");
+    assert!(json_path.is_file());
     assert!(tmp_dir.join("perception_latency_breakdown.csv").is_file());
+    let written_json = std::fs::read_to_string(&json_path).expect("leitura do JSON de auditoria");
+    assert!(
+        written_json.contains("\"pacer_profile\": \"HYBRID_SPIN_NON_RT\""),
+        "JSON de auditoria deve registrar explicitamente pacer_profile=HYBRID_SPIN_NON_RT"
+    );
 }
 
 #[cfg(feature = "real-vision")]
@@ -943,6 +982,7 @@ finally:
     };
 
     let report = run_conformance_audit_with_options(&options);
+    assert_eq!(report.pacer_profile, "POSIX_STRICT_RT");
     assert!(
         report.hardware_accelerated,
         "HIL deve reportar hardware_accelerated=true (invariants={:?})",
@@ -954,6 +994,80 @@ finally:
         report.invariants
     );
     assert_eq!(report.passed_invariants, 6);
+}
+
+#[test]
+fn auditoria_hil_orin_rejeita_hybrid_spin_non_rt_fail_closed() {
+    let invalid_options = AuditOptions {
+        hil_orin: true,
+        pacer_profile: PacerProfile::HybridSpinNonRt,
+        ..AuditOptions::default()
+    };
+
+    let err = validate_audit_options(&invalid_options)
+        .expect_err("hil_orin com HybridSpinNonRt deve falhar fechado");
+    assert!(
+        err.contains("FAIL_CLOSED") && err.contains("HYBRID_SPIN_NON_RT"),
+        "erro fail-closed inesperado: {err}"
+    );
+
+    let try_err = try_run_conformance_audit_with_options(&invalid_options).expect_err(
+        "try_run_conformance_audit_with_options deve bloquear hil_orin + HybridSpinNonRt",
+    );
+    assert!(try_err.contains("FAIL_CLOSED"));
+
+    let report = run_conformance_audit_with_options(&invalid_options);
+    assert_eq!(report.pacer_profile, "HYBRID_SPIN_NON_RT");
+    assert_eq!(report.overall_status, "FAIL");
+    assert_eq!(report.passed_invariants, 0);
+    assert!(
+        report.invariants.iter().all(|inv| inv.status == "FAIL"),
+        "todas as invariantes devem falhar fechadas para combinação proibida"
+    );
+}
+
+#[test]
+fn loop_proprioceptivo_reporta_deadline_overruns_sem_reset_silencioso() {
+    use std::sync::atomic::AtomicBool;
+
+    struct SlowTestPacer {
+        extra_sleep_ms: u64,
+    }
+
+    impl RealTimePacer for SlowTestPacer {
+        fn sleep_until_ns(
+            &mut self,
+            _clock: &MonotonicClock,
+            _deadline_ns: u64,
+            _running: &AtomicBool,
+        ) {
+            std::thread::sleep(Duration::from_millis(self.extra_sleep_ms));
+        }
+    }
+
+    let config = DualTierConfig::default();
+    let camera = Box::new(StereoCameraCaptureAdapter::new(
+        config.frame_width,
+        config.frame_height,
+        0.12,
+        320.0,
+    ));
+    let engine = DualTierPerceptionEngine::start_with_pacer(
+        config,
+        CameraFaultMode::Nominal,
+        VisionPipeline::default(),
+        camera,
+        Box::new(RecordedImuFrameSource::calibrated_stationary()),
+        Box::new(SlowTestPacer { extra_sleep_ms: 8 }),
+    );
+    std::thread::sleep(Duration::from_millis(60));
+    let metrics = engine.stop();
+
+    assert!(
+        metrics.deadline_overruns > 0,
+        "estouros de deadline devem ser contabilizados explicitamente em EngineRunMetrics::deadline_overruns (obtido {})",
+        metrics.deadline_overruns
+    );
 }
 
 #[test]

@@ -89,6 +89,7 @@ cosmwasm_contract_ownership = false
 repo = "rafael-arkhe/arkhe-solana"
 license = "Apache-2.0 OR MIT"
 role = "Integração Solana e faturamento Stripe Connect (arkhe-solana-billing; sem propriedade de contratos Solidity ou CosmWasm)"
+default_branch = "init-arkhe-repo-structure-12616459070799208584"
 min_rev = "eed05f6adb137d0f6e90915d34e31574a86f9a7c"
 solidity_contract_ownership = false
 cosmwasm_contract_ownership = false
@@ -243,11 +244,7 @@ exceptions = []
 [workspaces."rafael-arkhe/arkhe-solana"]
 root = "."
 ci_workflows = [".github/workflows/ci.yml"]
-
-[[workspaces."rafael-arkhe/arkhe-solana".exceptions]]
-path = "programs/arkhe-verify"
-reason = "Programa Solana Anchor 0.30.1 incompatível com a árvore de dependências do workspace raiz"
-ci_workflow = ".github/workflows/ci.yml"
+exceptions = []
 
 [workspaces."rafael-arkhe/quadratic-agi"]
 root = "."
@@ -550,6 +547,13 @@ solc_version = "0.8.30"
 evm_version = "cancun"
 solc_override_reason = "ArkheCheckpointAnchor.sol fixa pragma solidity 0.8.30 com bytecode determinístico (bytecode_hash = 'none', cbor_metadata = false)"
 description = "Contratos de ancoragem determinística de checkpoint RBB"
+
+[reserved_solidity_subtrees.bridges]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "contracts/bridges"
+solc_version = "0.8.28"
+evm_version = "cancun"
+description = "Contratos Solidity canônicos de bridge cross-chain de royalties (Circle CCTP e Wormhole NTT)"
 
 [reserved_solidity_contracts.IChatModel]
 owner_repo = "rafael-arkhe/arkhe-chain"

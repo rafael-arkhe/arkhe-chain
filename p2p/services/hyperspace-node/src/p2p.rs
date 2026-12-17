@@ -72,12 +72,19 @@ fn frame_signing_bytes(
     buf
 }
 
-/// Cria um frame P2P assinado com Ed25519 incluindo `timestamp_secs` autenticado.
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Cria um frame P2P assinado com Ed25519 vinculando `timestamp_secs` ao payload.
 pub fn sign_frame(
     sender_id: &str,
     signing_key: &SigningKey,
-    timestamp_secs: u64,
     payload: Vec<u8>,
+    timestamp_secs: u64,
 ) -> SignedP2pFrame {
     let sender_pubkey = signing_key.verifying_key().to_bytes();
     let msg = frame_signing_bytes(sender_id, &sender_pubkey, timestamp_secs, &payload);
@@ -91,7 +98,7 @@ pub fn sign_frame(
     }
 }
 
-/// Verifica a assinatura Ed25519 sobre um [`SignedP2pFrame`].
+/// Verifica a assinatura Ed25519 sobre um [`SignedP2pFrame`], incluindo `timestamp_secs`.
 pub fn verify_frame(frame: &SignedP2pFrame) -> Result<(), P2pError> {
     let verifying_key =
         VerifyingKey::from_bytes(&frame.sender_pubkey).map_err(|_| P2pError::InvalidPublicKey)?;
@@ -163,11 +170,7 @@ where
 {
     let mut stream = TcpStream::connect(addr).await?;
     let payload = serde_json::to_vec(request)?;
-    let timestamp_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let frame = sign_frame(sender_id, signing_key, timestamp_secs, payload);
+    let frame = sign_frame(sender_id, signing_key, payload, now_unix_secs());
     write_frame(&mut stream, &frame).await?;
 
     let resp_frame = read_frame(&mut stream).await?;
@@ -294,4 +297,23 @@ pub enum HyperspaceResponse {
     Rejected {
         reason: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::rngs::OsRng;
+
+    #[test]
+    fn test_signed_p2p_frame_binds_timestamp_secs() {
+        let sk = SigningKey::generate(&mut OsRng);
+        let mut frame = sign_frame("peer-1", &sk, b"payload-teste".to_vec(), 1_700_000_000);
+        assert!(verify_frame(&frame).is_ok());
+
+        frame.timestamp_secs += 1;
+        assert!(matches!(
+            verify_frame(&frame),
+            Err(P2pError::InvalidSignature)
+        ));
+    }
 }
