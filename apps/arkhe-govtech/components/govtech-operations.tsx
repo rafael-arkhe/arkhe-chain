@@ -9,10 +9,10 @@ export function GovCopyCode({ label, value }: { label?: string; value: string })
   return <div className="gov-field">{label ? <span>{label}</span> : null}<div className="gov-code-row"><code>{value}</code><button type="button" className="gov-copy-btn" aria-label={copied ? `${label || 'Valor'} copiado` : `Copiar ${label || 'valor'}`} onBlur={() => setCopied(false)} onClick={async () => { try { await navigator.clipboard.writeText(value); setCopied(true); } catch { setCopied(false); } }}>{copied ? <Check size={14} /> : <Copy size={14} />}<span aria-live="polite">{copied ? 'Copiado' : 'Copiar'}</span></button></div></div>;
 }
 
-export function GovDialog({ title, children, close }: { title: string; children: ReactNode; close: () => void }) {
+export function GovDialog({ title, children, close, busy = false, icon, className = 'gov-dialog-wide', closeLabel = 'Fechar modal' }: { title: string; children: ReactNode; close: () => void; busy?: boolean; icon?: ReactNode; className?: string; closeLabel?: string }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => { const dialog = ref.current; dialog?.showModal(); return () => dialog?.close(); }, []);
-  return <dialog ref={ref} className="gov-modal gov-dialog-wide" aria-labelledby="gov-dialog-title" onCancel={e => { e.preventDefault(); close(); }} onClick={e => { if (e.target === e.currentTarget) close(); }}><button type="button" className="gov-icon gov-modal-close" aria-label="Fechar modal" onClick={close}><X size={18} /></button><Fingerprint size={28} /><h2 id="gov-dialog-title">{title}</h2>{children}</dialog>;
+  return <dialog ref={ref} className={['gov-modal', className].filter(Boolean).join(' ')} aria-labelledby="gov-dialog-title" onCancel={e => { e.preventDefault(); if (!busy) close(); }} onClick={e => { if (e.target === e.currentTarget && !busy) close(); }}><button type="button" className="gov-icon gov-modal-close" disabled={busy} aria-label={closeLabel} onClick={close}><X size={18} /></button>{icon ?? <Fingerprint size={28} />}<h2 id="gov-dialog-title">{title}</h2>{children}</dialog>;
 }
 
 export function GovConfirm({ title, description, busy, error, close, confirm }: { title: string; description: string; busy: boolean; error?: string; close: () => void; confirm: () => void }) {
