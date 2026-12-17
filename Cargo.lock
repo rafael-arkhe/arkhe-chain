@@ -1628,6 +1628,7 @@ dependencies = [
  "fips204",
  "hex",
  "libc",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
