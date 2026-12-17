@@ -23,10 +23,8 @@ contract DeployProofSchemeAdapters is Script {
     struct PqStarkConfig {
         address governance;
         bytes32 pinnedImageId;
-        uint32 traceLength;
-        uint32 blowupFactor;
-        uint8 minFriLayers;
-        uint8 minQueries;
+        uint32 minSecurityBits;
+        address externalVerifier;
     }
 
     function run(ProofSchemeRouter router, Bls12381VkConfig calldata blsVk, PqStarkConfig calldata pqCfg)
@@ -39,17 +37,14 @@ contract DeployProofSchemeAdapters is Script {
             blsVk.pinnedImageId, blsVk.alpha1, blsVk.beta2, blsVk.gamma2, blsVk.delta2, blsVk.ic
         );
         pqAdapter = new PqStarkVerifierAdapter(
-            pqCfg.governance,
-            pqCfg.pinnedImageId,
-            pqCfg.traceLength,
-            pqCfg.blowupFactor,
-            pqCfg.minFriLayers,
-            pqCfg.minQueries
+            pqCfg.governance, pqCfg.pinnedImageId, pqCfg.minSecurityBits, pqCfg.externalVerifier
         );
 
         if (address(router) != address(0)) {
             router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(blsAdapter));
-            router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
+            if (pqCfg.externalVerifier != address(0)) {
+                router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
+            }
         }
 
         vm.stopBroadcast();

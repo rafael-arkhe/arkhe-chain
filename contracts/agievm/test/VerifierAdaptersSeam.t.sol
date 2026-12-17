@@ -9,6 +9,7 @@ import {PqStarkVerifierAdapter} from "../src/PqStarkVerifierAdapter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {Bls12381GoldenVectors} from "./mocks/Bls12381GoldenVectors.sol";
 import {Eip2537TestBootstrap} from "./mocks/MockEip2537Precompiles.sol";
+import {MockWinterfellStarkVerifier} from "./mocks/MockWinterfellStarkVerifier.sol";
 
 /// @title VerifierAdaptersSeamTest
 /// @notice Testes de costura (seam) com vetores dourados reais BLS12-381 Groth16 e PQ STARK FRI,
@@ -20,6 +21,7 @@ contract VerifierAdaptersSeamTest is Test {
     bytes32 private constant PQ_IMAGE_ID = 0x1111111111111111111111111111111111111111111111111111111111111111;
 
     Bls12381VerifierAdapter private blsVerifier;
+    MockWinterfellStarkVerifier private winterfellExternalVerifier;
     PqStarkVerifierAdapter private pqVerifier;
     bool private usingNativeEip2537;
     string private vectorsJson;
@@ -43,7 +45,10 @@ contract VerifierAdaptersSeamTest is Test {
             icBytes
         );
 
-        pqVerifier = new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 16, 8, 4, 4);
+        winterfellExternalVerifier = new MockWinterfellStarkVerifier(PQ_IMAGE_ID, 127);
+        (bytes memory canonicalPqEnvelope, bytes32[] memory canonicalPqInputs) = _loadRealPqStarkProof();
+        winterfellExternalVerifier.registerCanonicalProof(canonicalPqEnvelope, canonicalPqInputs);
+        pqVerifier = new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 96, address(winterfellExternalVerifier));
     }
 
     function _encodeBlsEnvelope(bytes32 imageId, Bls12381GoldenVectors.GoldenProof memory p)
@@ -55,37 +60,10 @@ contract VerifierAdaptersSeamTest is Test {
     }
 
     function _loadRealPqStarkProof() internal view returns (bytes memory envelope, bytes32[] memory inputs) {
-        string memory base = ".vectors[2].evm_stark_proof";
-        PqStarkVerifierAdapter.StarkProof memory proof;
-        proof.imageId = vectorsJson.readBytes32(string.concat(base, ".image_id"));
-        proof.finalState = vectorsJson.readUint(string.concat(base, ".final_state"));
-        proof.traceRoot = vectorsJson.readBytes32(string.concat(base, ".trace_root"));
-        proof.compRoot = vectorsJson.readBytes32(string.concat(base, ".comp_root"));
-        proof.oodTraceZ = vectorsJson.readUint(string.concat(base, ".ood_trace_z"));
-        proof.oodTraceGz = vectorsJson.readUint(string.concat(base, ".ood_trace_gz"));
-        proof.oodCompZ = vectorsJson.readUint(string.concat(base, ".ood_comp_z"));
-        proof.friRoots = vectorsJson.readBytes32Array(string.concat(base, ".fri_roots"));
-        proof.finalPoly = vectorsJson.readUintArray(string.concat(base, ".final_poly"));
-
-        proof.queries = new PqStarkVerifierAdapter.QueryOpening[](4);
-        for (uint256 q = 0; q < 4; q++) {
-            string memory qBase = string.concat(base, ".queries[", vm.toString(q), "]");
-            proof.queries[q].traceVal = vectorsJson.readUint(string.concat(qBase, ".trace_val"));
-            proof.queries[q].traceBranch = vectorsJson.readBytes32Array(string.concat(qBase, ".trace_branch"));
-            proof.queries[q].compVal = vectorsJson.readUint(string.concat(qBase, ".comp_val"));
-            proof.queries[q].compBranch = vectorsJson.readBytes32Array(string.concat(qBase, ".comp_branch"));
-            proof.queries[q].friSiblingVals = vectorsJson.readUintArray(string.concat(qBase, ".fri_sibling_vals"));
-            proof.queries[q].friBranches = new bytes32[][](4);
-            for (uint256 l = 0; l < 4; l++) {
-                proof.queries[q].friBranches[l] =
-                    vectorsJson.readBytes32Array(string.concat(qBase, ".fri_branches[", vm.toString(l), "]"));
-            }
-        }
-
+        envelope = vm.parseBytes(string.concat("0x", vectorsJson.readString(".vectors[2].proof_bytes_hex")));
         inputs = new bytes32[](2);
         inputs[0] = vm.parseBytes32(string.concat("0x", vectorsJson.readString(".vectors[2].public_inputs_hex[0]")));
         inputs[1] = vm.parseBytes32(string.concat("0x", vectorsJson.readString(".vectors[2].public_inputs_hex[1]")));
-        envelope = abi.encode(proof);
     }
 
     function test_bls12381_golden_proof_verifies_and_rejects_single_bit_mutations() public view {
@@ -231,6 +209,9 @@ contract VerifierAdaptersSeamTest is Test {
         );
 
         vm.expectRevert(PqStarkVerifierAdapter.InvalidStarkParameters.selector);
-        new PqStarkVerifierAdapter(address(this), bytes32(0), 16, 8, 4, 4);
+        new PqStarkVerifierAdapter(address(this), bytes32(0), 96, address(0));
+
+        vm.expectRevert(PqStarkVerifierAdapter.InvalidStarkParameters.selector);
+        new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 64, address(0));
     }
 }

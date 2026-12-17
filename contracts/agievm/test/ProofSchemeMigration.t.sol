@@ -9,6 +9,7 @@ import {Bls12381VerifierAdapter} from "../src/Bls12381VerifierAdapter.sol";
 import {Bn254Groth16Adapter} from "../src/Bn254Groth16Adapter.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
+import {MockWinterfellStarkVerifier} from "./mocks/MockWinterfellStarkVerifier.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {PqStarkVerifierAdapter} from "../src/PqStarkVerifierAdapter.sol";
 import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
@@ -59,6 +60,7 @@ contract ProofSchemeMigrationTest is Test {
     Groth16Verifier private groth16;
     Bn254Groth16Adapter private bn254Adapter;
     Bls12381VerifierAdapter private blsAdapter;
+    MockWinterfellStarkVerifier private winterfellExternalVerifier;
     PqStarkVerifierAdapter private pqAdapter;
     ProofSchemeRouter private router;
     WavsSgxTeeVerifier private teeVerifier;
@@ -103,8 +105,11 @@ contract ProofSchemeMigrationTest is Test {
         // 2. BLS12-381 Groth16 imutável (SSTORE2) apontando para pré-compilados nativos EIP-2537 (0x0b, 0x0c, 0x0f).
         blsAdapter = _deployBls12381AdapterFromScheme();
 
-        // 3. PQ STARK FRI sobre corpo primo Stark251 (N=16, B=8, L=4, Q=4).
-        pqAdapter = new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 16, 8, 4, 4);
+        // 3. PQ STARK Winterfell externo (127 bits) atrás do adaptador fail-closed.
+        winterfellExternalVerifier = new MockWinterfellStarkVerifier(PQ_IMAGE_ID, 127);
+        (bytes memory canonicalPqEnvelope, bytes32[] memory canonicalPqInputs) = _loadRealPqStarkProof();
+        winterfellExternalVerifier.registerCanonicalProof(canonicalPqEnvelope, canonicalPqInputs);
+        pqAdapter = new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 96, address(winterfellExternalVerifier));
 
         router = new ProofSchemeRouter(address(this));
         router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(bn254Adapter));
@@ -244,39 +249,8 @@ contract ProofSchemeMigrationTest is Test {
             vm.parseBytes32(string.concat("0x", vectorsJson.readString(".vectors[1].public_inputs_hex[1]")));
     }
 
-    function _loadRealPqStarkProofStruct()
-        internal
-        view
-        returns (PqStarkVerifierAdapter.StarkProof memory proof, bytes32[] memory publicInputs)
-    {
-        string memory base = ".vectors[2].evm_stark_proof";
-        proof.imageId = vectorsJson.readBytes32(string.concat(base, ".image_id"));
-        proof.finalState = vectorsJson.readUint(string.concat(base, ".final_state"));
-        proof.traceRoot = vectorsJson.readBytes32(string.concat(base, ".trace_root"));
-        proof.compRoot = vectorsJson.readBytes32(string.concat(base, ".comp_root"));
-        proof.oodTraceZ = vectorsJson.readUint(string.concat(base, ".ood_trace_z"));
-        proof.oodTraceGz = vectorsJson.readUint(string.concat(base, ".ood_trace_gz"));
-        proof.oodCompZ = vectorsJson.readUint(string.concat(base, ".ood_comp_z"));
-        proof.friRoots = vectorsJson.readBytes32Array(string.concat(base, ".fri_roots"));
-        proof.finalPoly = vectorsJson.readUintArray(string.concat(base, ".final_poly"));
-
-        proof.queries = new PqStarkVerifierAdapter.QueryOpening[](4);
-        for (uint256 q = 0; q < 4; q++) {
-            string memory qBase = string.concat(base, ".queries[", vm.toString(q), "]");
-            proof.queries[q].traceVal = vectorsJson.readUint(string.concat(qBase, ".trace_val"));
-            proof.queries[q].traceBranch = vectorsJson.readBytes32Array(string.concat(qBase, ".trace_branch"));
-            proof.queries[q].compVal = vectorsJson.readUint(string.concat(qBase, ".comp_val"));
-            proof.queries[q].compBranch = vectorsJson.readBytes32Array(string.concat(qBase, ".comp_branch"));
-            proof.queries[q].friSiblingVals = vectorsJson.readUintArray(string.concat(qBase, ".fri_sibling_vals"));
-
-            bytes32[][] memory friBranches = new bytes32[][](4);
-            for (uint256 l = 0; l < 4; l++) {
-                friBranches[l] =
-                    vectorsJson.readBytes32Array(string.concat(qBase, ".fri_branches[", vm.toString(l), "]"));
-            }
-            proof.queries[q].friBranches = friBranches;
-        }
-
+    function _loadRealPqStarkProof() internal view returns (bytes memory proofEnvelope, bytes32[] memory publicInputs) {
+        proofEnvelope = vm.parseBytes(string.concat("0x", vectorsJson.readString(".vectors[2].proof_bytes_hex")));
         publicInputs = new bytes32[](2);
         publicInputs[0] =
             vm.parseBytes32(string.concat("0x", vectorsJson.readString(".vectors[2].public_inputs_hex[0]")));
@@ -428,20 +402,19 @@ contract ProofSchemeMigrationTest is Test {
     }
 
     // -------------------------------------------------------------------------
-    // Fase 1C: PQ STARK FRI real (Stark251) + adversariais + envelope 650k gas
+    // Fase 1C: PQ STARK Winterfell externo + adversariais + envelope 650k gas
     // -------------------------------------------------------------------------
 
     function test_pq_stark_real_fri_and_adversarial_rejection() public {
         router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
-        (PqStarkVerifierAdapter.StarkProof memory proof, bytes32[] memory publicInputs) = _loadRealPqStarkProofStruct();
-        bytes memory validEnvelope = abi.encode(proof);
+        (bytes memory validEnvelope, bytes32[] memory publicInputs) = _loadRealPqStarkProof();
 
         uint256 gasBefore = gasleft();
         (bool ok, bytes32 reason) =
             router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, validEnvelope, publicInputs);
         uint256 gasUsed = gasBefore - gasleft();
 
-        assertTrue(ok, "prova PQ STARK FRI real deve passar");
+        assertTrue(ok, "prova PQ STARK Winterfell canonica deve passar");
         assertEq(reason, ReasonCodes.APPROVED);
         assertLt(gasUsed, 650_000, "verificacao PQ STARK excedeu envelope de 650k gas");
 
@@ -454,43 +427,19 @@ contract ProofSchemeMigrationTest is Test {
         assertFalse(okBadInp);
         assertEq(rBadInp, ReasonCodes.REJECTED_INVALID_PROOF);
 
-        // 2. Avaliacao OOD adulterada deve falhar fechado.
-        (PqStarkVerifierAdapter.StarkProof memory badOod,) = _loadRealPqStarkProofStruct();
-        badOod.oodCompZ = (badOod.oodCompZ + 1) % pqAdapter.STARK_P();
-        (bool okOod, bytes32 rOod) =
-            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, abi.encode(badOod), publicInputs);
-        assertFalse(okOod);
-        assertEq(rOod, ReasonCodes.REJECTED_INVALID_PROOF);
+        // 2. Mutacao de 1 bit no payload Winterfell deve falhar fechado.
+        bytes memory badPayload = abi.encodePacked(validEnvelope);
+        badPayload[48] ^= 0x01;
+        (bool okPayload, bytes32 rPayload) =
+            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, badPayload, publicInputs);
+        assertFalse(okPayload);
+        assertEq(rPayload, ReasonCodes.REJECTED_INVALID_PROOF);
 
-        // 3. Abertura Merkle do trace adulterada deve falhar fechado.
-        (PqStarkVerifierAdapter.StarkProof memory badTrace,) = _loadRealPqStarkProofStruct();
-        badTrace.queries[0].traceBranch[0] ^= bytes32(uint256(1));
-        (bool okTrace, bytes32 rTrace) =
-            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, abi.encode(badTrace), publicInputs);
-        assertFalse(okTrace);
-        assertEq(rTrace, ReasonCodes.REJECTED_INVALID_PROOF);
-
-        // 4. Valor irmao FRI adulterado deve falhar fechado.
-        (PqStarkVerifierAdapter.StarkProof memory badFri,) = _loadRealPqStarkProofStruct();
-        badFri.queries[0].friSiblingVals[0] = (badFri.queries[0].friSiblingVals[0] + 1) % pqAdapter.STARK_P();
-        (bool okFri, bytes32 rFri) =
-            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, abi.encode(badFri), publicInputs);
-        assertFalse(okFri);
-        assertEq(rFri, ReasonCodes.REJECTED_INVALID_PROOF);
-
-        // 5. Polinomio remanescente final adulterado deve falhar fechado.
-        (PqStarkVerifierAdapter.StarkProof memory badFinal,) = _loadRealPqStarkProofStruct();
-        badFinal.finalPoly[0] = (badFinal.finalPoly[0] + 1) % pqAdapter.STARK_P();
-        (bool okFinal, bytes32 rFinal) =
-            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, abi.encode(badFinal), publicInputs);
-        assertFalse(okFinal);
-        assertEq(rFinal, ReasonCodes.REJECTED_INVALID_PROOF);
-
-        // 6. imageId divergente deve falhar fechado.
-        (PqStarkVerifierAdapter.StarkProof memory badImg,) = _loadRealPqStarkProofStruct();
-        badImg.imageId = keccak256("wrong-pq-image");
+        // 3. imageId divergente deve falhar fechado.
+        bytes memory badImg = abi.encodePacked(validEnvelope);
+        badImg[0] ^= 0x01;
         (bool okImg, bytes32 rImg) =
-            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, abi.encode(badImg), publicInputs);
+            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, badImg, publicInputs);
         assertFalse(okImg);
         assertEq(rImg, ReasonCodes.REJECTED_INVALID_PROOF);
     }
@@ -601,12 +550,11 @@ contract ProofSchemeMigrationTest is Test {
         assertTrue(blsRes.approved);
         assertEq(blsRes.reasonCode, ReasonCodes.APPROVED);
 
-        // 2. Modelo PQ STARK executa com prova FRI real + co-atestacao TEE.
+        // 2. Modelo PQ STARK executa com prova Winterfell canonica + co-atestacao TEE.
         (ActionGate.ActionRequestV2 memory pqReq, bytes32 msgPq) = _buildProofEnvelopeRequestV2(
             MODEL_PQ, 2, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
         );
-        (PqStarkVerifierAdapter.StarkProof memory pqProof, bytes32[] memory pqInputs) = _loadRealPqStarkProofStruct();
-        bytes memory pqEnvelope = abi.encode(pqProof);
+        (bytes memory pqEnvelope, bytes32[] memory pqInputs) = _loadRealPqStarkProof();
         bytes memory pqTee = _makeTeeAttestation(
             ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPq, keccak256(pqEnvelope), uint64(block.timestamp)
         );
