@@ -3,8 +3,9 @@ use arkhe_inference_router::{ProvenanceRoute, RoutedInferenceEnvelope, VerifiedP
 use arkhe_openclaw::{QuorumCertificate, ValidatorSet};
 
 use crate::types::{
-    BftQuorumInput, GuestBftVote, GuestProvenanceRoute, GuestQuorumCertificate, GuestValidatorSet,
-    InferenceClaimInput, SettlementBatchInput, SettlementVoucher,
+    zkml_public_inputs_commitment, BftQuorumInput, GuestBftVote, GuestProvenanceRoute,
+    GuestQuorumCertificate, GuestValidatorSet, InferenceClaimInput, SettlementBatchInput,
+    SettlementVoucher, TdxQuoteCollateralInput, ZkmlVerificationInput,
 };
 use crate::Sp1ProverError;
 
@@ -133,44 +134,96 @@ pub fn inference_claim_from_envelope(
                 zkml_input: None,
             })
         }
-        (ProvenanceRoute::TeeAccelerated, VerifiedProofArtifact::Tee(tee)) => {
-            let evidence = tee.quote_digest.as_bytes().to_vec();
-            let proof_digest = *blake3::hash(&evidence).as_bytes();
-            let prover_pubkey = tee.vendor.as_bytes().to_vec();
-            let measurement_digest = *blake3::hash(tee.mr_td.as_bytes()).as_bytes();
-            Ok(InferenceClaimInput {
-                chain_id,
-                verifying_contract,
-                inference_root,
-                model_weights_cid_hash,
-                provenance_route: GuestProvenanceRoute::TeeAccelerated,
-                proof_digest,
-                measurement_digest,
-                prover_pubkey,
-                signature_or_evidence: evidence,
-                tdx_collateral: None,
-                zkml_input: None,
-            })
+        (ProvenanceRoute::TeeAccelerated, VerifiedProofArtifact::Tee(_)) => {
+            // VerifiedTeeAttestation contém apenas `quote_digest` (não a cotação DCAP completa nem o colateral).
+            // Falha fechada: utilize `inference_claim_from_tdx_quote` com a cotação DCAP v4 completa e colateral.
+            Err(Sp1ProverError::MissingTdxQuoteCollateral)
         }
-        (ProvenanceRoute::ZkmlCertified, VerifiedProofArtifact::Zkml(zkml))
-        | (ProvenanceRoute::DualTeeZkml, VerifiedProofArtifact::DualTeeZkml { zkml, .. }) => {
-            let evidence = zkml.proof_bytes.clone();
-            let proof_digest = *blake3::hash(&evidence).as_bytes();
-            let prover_pubkey = zkml.model_commitment.as_bytes().to_vec();
-            Ok(InferenceClaimInput {
-                chain_id,
-                verifying_contract,
-                inference_root,
-                model_weights_cid_hash,
-                provenance_route: GuestProvenanceRoute::ZkmlCertified,
-                proof_digest,
-                measurement_digest: [0u8; 32],
-                prover_pubkey,
-                signature_or_evidence: evidence,
-                tdx_collateral: None,
-                zkml_input: None,
-            })
+        (ProvenanceRoute::ZkmlCertified, VerifiedProofArtifact::Zkml(_))
+        | (ProvenanceRoute::DualTeeZkml, VerifiedProofArtifact::DualTeeZkml { .. }) => {
+            // ZkmlProof não carrega a chave de verificação fixada nem o compromisso vinculado à cadeia.
+            // Falha fechada: utilize `inference_claim_from_zkml_proof` com VK e entradas públicas vinculadas.
+            Err(Sp1ProverError::MissingZkmlVerifyingKey)
         }
         _ => Err(Sp1ProverError::UnsupportedInferenceRoute),
     }
+}
+
+/// Constrói um [`InferenceClaimInput`] para a rota `TeeAccelerated` empacotando a cotação
+/// Intel TDX DCAP completa e o colateral estruturado (nunca apenas o digest da cotação).
+#[allow(clippy::too_many_arguments)]
+pub fn inference_claim_from_tdx_quote(
+    chain_id: u64,
+    verifying_contract: [u8; 20],
+    inference_root: [u8; 32],
+    model_weights_cid: &str,
+    measurement_digest: [u8; 32],
+    prover_pubkey: Vec<u8>,
+    raw_dcap_quote: Vec<u8>,
+    collateral: TdxQuoteCollateralInput,
+) -> Result<InferenceClaimInput, Sp1ProverError> {
+    if raw_dcap_quote.is_empty() {
+        return Err(Sp1ProverError::MissingTdxQuoteCollateral);
+    }
+    let model_weights_cid_hash = *blake3::hash(model_weights_cid.as_bytes()).as_bytes();
+    let proof_digest = *blake3::hash(&raw_dcap_quote).as_bytes();
+    Ok(InferenceClaimInput {
+        chain_id,
+        verifying_contract,
+        inference_root,
+        model_weights_cid_hash,
+        provenance_route: GuestProvenanceRoute::TeeAccelerated,
+        proof_digest,
+        measurement_digest,
+        prover_pubkey,
+        signature_or_evidence: raw_dcap_quote,
+        tdx_collateral: Some(collateral),
+        zkml_input: None,
+    })
+}
+
+/// Constrói um [`InferenceClaimInput`] para a rota `ZkmlCertified` empacotando a prova ZKML
+/// completa, a chave de verificação fixada e o compromisso das entradas públicas vinculado a
+/// `(chain_id, verifying_contract, inference_root, model_weights_cid_hash)`.
+#[allow(clippy::too_many_arguments)]
+pub fn inference_claim_from_zkml_proof(
+    chain_id: u64,
+    verifying_contract: [u8; 20],
+    inference_root: [u8; 32],
+    model_weights_cid: &str,
+    prover_pubkey: Vec<u8>,
+    proof_system: impl Into<String>,
+    verifying_key_bytes: Vec<u8>,
+    proof_bytes: Vec<u8>,
+) -> Result<InferenceClaimInput, Sp1ProverError> {
+    if verifying_key_bytes.is_empty() || proof_bytes.is_empty() {
+        return Err(Sp1ProverError::MissingZkmlVerifyingKey);
+    }
+    let model_weights_cid_hash = *blake3::hash(model_weights_cid.as_bytes()).as_bytes();
+    let proof_digest = *blake3::hash(&proof_bytes).as_bytes();
+    let verifying_key_digest = *blake3::hash(&verifying_key_bytes).as_bytes();
+    let public_inputs_commitment = zkml_public_inputs_commitment(
+        chain_id,
+        &verifying_contract,
+        &inference_root,
+        &model_weights_cid_hash,
+    );
+    Ok(InferenceClaimInput {
+        chain_id,
+        verifying_contract,
+        inference_root,
+        model_weights_cid_hash,
+        provenance_route: GuestProvenanceRoute::ZkmlCertified,
+        proof_digest,
+        measurement_digest: [0u8; 32],
+        prover_pubkey,
+        signature_or_evidence: proof_bytes,
+        tdx_collateral: None,
+        zkml_input: Some(ZkmlVerificationInput {
+            proof_system: proof_system.into(),
+            verifying_key_digest,
+            verifying_key_bytes,
+            public_inputs_commitment,
+        }),
+    })
 }

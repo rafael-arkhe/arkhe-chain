@@ -7,7 +7,8 @@ pub mod worker;
 pub use backend::{Sp1Groth16Backend, Sp1SdkProverBackend};
 pub use config::{Sp1ProverConfig, Sp1ProverMode};
 pub use convert::{
-    bft_quorum_from_openclaw, inference_claim_from_envelope, settlement_batch_from_sdk,
+    bft_quorum_from_openclaw, inference_claim_from_envelope, inference_claim_from_tdx_quote,
+    inference_claim_from_zkml_proof, settlement_batch_from_sdk,
 };
 pub use types::{
     encode_guest_request_cbor, parse_vkey_hex, strip_sp1_proof_prefix, tdx_report_data_commitment,
@@ -60,6 +61,10 @@ pub enum Sp1ProverError {
     InconsistentSettlementBatch,
     #[error("Rota de proveniência de inferência incompatível com o artefato verificado")]
     UnsupportedInferenceRoute,
+    #[error("Cotação Intel TDX DCAP completa e colateral estruturado são obrigatórios para a rota TeeAccelerated")]
+    MissingTdxQuoteCollateral,
+    #[error("Chave de verificação fixada e compromisso de entradas públicas são obrigatórios para a rota ZkmlCertified")]
+    MissingZkmlVerifyingKey,
 }
 
 #[cfg(test)]
@@ -222,5 +227,114 @@ mod tests {
 
         drop(handle);
         worker.await.expect("worker clean shutdown");
+    }
+
+    #[test]
+    fn inference_claim_from_envelope_rejects_vkless_zkml_and_mismatched_routes() {
+        use arkhe_inference_router::RoutedInferenceEnvelope;
+        use serde::Serialize;
+
+        #[derive(Serialize)]
+        struct TestZkmlProof {
+            proof_system: String,
+            model_commitment: arkhe_core::Digest32,
+            proof_bytes: Vec<u8>,
+        }
+
+        #[derive(Serialize)]
+        enum TestProofArtifact {
+            Zkml(TestZkmlProof),
+        }
+
+        #[derive(Serialize)]
+        struct TestEnvelope {
+            route: arkhe_inference_router::ProvenanceRoute,
+            session_id: String,
+            inference_root: arkhe_core::Digest32,
+            proof: TestProofArtifact,
+        }
+
+        let raw_envelope = TestEnvelope {
+            route: arkhe_inference_router::ProvenanceRoute::ZkmlCertified,
+            session_id: "sess-zkml".into(),
+            inference_root: arkhe_core::Digest32::from_bytes(&[0x11u8; 32]).unwrap(),
+            proof: TestProofArtifact::Zkml(TestZkmlProof {
+                proof_system: "Halo2-KZG".into(),
+                model_commitment: arkhe_core::Digest32::from_bytes(&[0x22u8; 32]).unwrap(),
+                proof_bytes: b"raw-proof".to_vec(),
+            }),
+        };
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&raw_envelope, &mut cbor).expect("encode test envelope");
+        let zkml_envelope: RoutedInferenceEnvelope =
+            ciborium::from_reader(cbor.as_slice()).expect("decode test envelope");
+
+        assert_eq!(
+            inference_claim_from_envelope(31_337, [0x77u8; 20], &zkml_envelope, "bafk2-weights"),
+            Err(Sp1ProverError::MissingZkmlVerifyingKey)
+        );
+    }
+
+    #[test]
+    fn typed_tdx_and_zkml_builders_pack_full_evidence_and_commitments() {
+        let chain_id = 31_337u64;
+        let contract = [0x77u8; 20];
+        let root = [0x33u8; 32];
+        let model_cid = "bafk2-llama3-weights";
+        let cid_hash = *blake3::hash(model_cid.as_bytes()).as_bytes();
+
+        let raw_quote = vec![0xAAu8; 700];
+        let collateral = TdxQuoteCollateralInput {
+            pck_certificate_chain: b"pck-pem".to_vec(),
+            tcb_info: b"tcb-json".to_vec(),
+            tcb_info_signature: b"tcb-sig".to_vec(),
+            qe_identity: b"qe-json".to_vec(),
+            qe_identity_signature: b"qe-sig".to_vec(),
+            root_ca_crl: b"root-crl".to_vec(),
+            pck_crl: b"pck-crl".to_vec(),
+            pinned_intel_root_ca_digest: [0x99u8; 32],
+            collateral_not_after_unix_secs: 2_000_000_000,
+            reference_time_unix_secs: 1_900_000_000,
+        };
+        let tdx_claim = inference_claim_from_tdx_quote(
+            chain_id,
+            contract,
+            root,
+            model_cid,
+            [0x44u8; 32],
+            b"tdx-enclave-pk".to_vec(),
+            raw_quote.clone(),
+            collateral.clone(),
+        )
+        .expect("tdx builder must pack full quote and collateral");
+        assert_eq!(tdx_claim.signature_or_evidence, raw_quote);
+        assert_eq!(tdx_claim.proof_digest, *blake3::hash(&raw_quote).as_bytes());
+        assert_eq!(tdx_claim.tdx_collateral, Some(collateral));
+        assert_eq!(tdx_claim.model_weights_cid_hash, cid_hash);
+
+        let vk_bytes = b"pinned-halo2-vk".to_vec();
+        let proof_bytes = b"halo2-shplonk-proof".to_vec();
+        let zkml_claim = inference_claim_from_zkml_proof(
+            chain_id,
+            contract,
+            root,
+            model_cid,
+            b"zkml-prover".to_vec(),
+            "Halo2-KZG",
+            vk_bytes.clone(),
+            proof_bytes.clone(),
+        )
+        .expect("zkml builder must pack full proof, vk, and commitment");
+        assert_eq!(zkml_claim.signature_or_evidence, proof_bytes);
+        let zkml_input = zkml_claim.zkml_input.expect("zkml_input must be present");
+        assert_eq!(zkml_input.verifying_key_bytes, vk_bytes);
+        assert_eq!(
+            zkml_input.verifying_key_digest,
+            *blake3::hash(&vk_bytes).as_bytes()
+        );
+        assert_eq!(
+            zkml_input.public_inputs_commitment,
+            zkml_public_inputs_commitment(chain_id, &contract, &root, &cid_hash)
+        );
     }
 }
