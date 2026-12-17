@@ -10,16 +10,6 @@ on:
       - "v*"
       - "intra-v*"
       - "arkhe-verify-v*"
-    paths:
-      - "integration/arkhe-crm-bridge/salesforce/**"
-      - "integration/arkhe-crm-bridge/Cargo.toml"
-      - "integration/arkhe-crm-bridge/src/**"
-      - "integration/arkhe-crm-bridge/tests/**"
-      - "kernel/arkhe-core/**"
-      - "p2p/crates/common/arkhe-tee/**"
-      - "verification/crates/arkhe-spdx-eval/**"
-      - "verification/crates/arkhe-verify-core/**"
-      - ".github/workflows/salesforce-crm-bridge-release.yml"
   schedule:
     - cron: "0 6 * * 1"
   workflow_dispatch:
@@ -45,7 +35,30 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  changes:
+    name: Detect affected crates and paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      affected: ${{ steps.detect.outputs.affected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve Cargo dependency graph and extra paths
+        id: detect
+        uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
+        with:
+          manifests: |
+            integration/arkhe-crm-bridge/Cargo.toml
+          extra-paths: |
+            integration/arkhe-crm-bridge/salesforce/**
+            .github/workflows/salesforce-crm-bridge-release.yml
+
   offline:
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:

@@ -3,51 +3,11 @@ name: Verified Arkhe WASM and policy release
 on:
   push:
     branches: ['main']
-    paths:
-      - 'barrier/arkhe-barrier/**'
-      - 'cognition/arkhe-cognition-sdk/**'
-      - 'evidence/arkhe-wormgraph/**'
-      - 'firmware/arkhe-safety-mcu/**'
-      - 'firmware/arkhe-safety-mcu-stm32h7-hal/**'
-      - 'governance/arkhe-governance/**'
-      - 'integration/arkhe-ethercat-bus/**'
-      - 'integration/arkhe-mcu-audit-adapter/**'
-      - 'integration/auth-md/**'
-      - 'kernel/arkhe-core/**'
-      - 'kernel/arkhe-gate/**'
-      - 'kernel/arkhe-kernel/**'
-      - 'kernel/arkhe-safety-core/**'
-      - 'kernel/arkhe-safety-protocol/**'
-      - 'kernel/arkhe-safety-transport/**'
-      - 'p2p/crates/common/arkhe-tee/**'
-      - 'storage/sql/crates/arkhe-sql/**'
-      - 'verification/**'
-      - '.github/workflows/build-verify-wasm.yml'
     tags:
       - 'v*'
       - 'wasm-v*'
   pull_request:
     branches: ['main']
-    paths:
-      - 'barrier/arkhe-barrier/**'
-      - 'cognition/arkhe-cognition-sdk/**'
-      - 'evidence/arkhe-wormgraph/**'
-      - 'firmware/arkhe-safety-mcu/**'
-      - 'firmware/arkhe-safety-mcu-stm32h7-hal/**'
-      - 'governance/arkhe-governance/**'
-      - 'integration/arkhe-ethercat-bus/**'
-      - 'integration/arkhe-mcu-audit-adapter/**'
-      - 'integration/auth-md/**'
-      - 'kernel/arkhe-core/**'
-      - 'kernel/arkhe-gate/**'
-      - 'kernel/arkhe-kernel/**'
-      - 'kernel/arkhe-safety-core/**'
-      - 'kernel/arkhe-safety-protocol/**'
-      - 'kernel/arkhe-safety-transport/**'
-      - 'p2p/crates/common/arkhe-tee/**'
-      - 'storage/sql/crates/arkhe-sql/**'
-      - 'verification/**'
-      - '.github/workflows/build-verify-wasm.yml'
   workflow_dispatch:
 
 concurrency:
@@ -58,7 +18,33 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect affected crates and paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      affected: ${{ steps.detect.outputs.affected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve Cargo dependency graph and extra paths
+        id: detect
+        uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
+        with:
+          manifests: |
+            verification/crates/arkhe-verify-core/Cargo.toml
+            verification/crates/arkhe-host-dispatch/Cargo.toml
+            verification/crates/arkhe-policy-verify-wasm/Cargo.toml
+          extra-paths: |
+            verification/**
+            integration/auth-md/**
+            .github/workflows/build-verify-wasm.yml
+
   build-and-test:
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
