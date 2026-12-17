@@ -7,16 +7,45 @@
 //! (`WorkerExecutionRecord`) e toda saída protegida exige admissão explícita
 //! pelo `ContainmentGate`.
 
-use arkhe_cognition_sdk::{Digest32, EvidenceEnvelope};
-use arkhe_core::{work::WorkIntent, worker::WorkerExecutionRecord};
-use arkhe_governance::PolicyBinding;
-use arkhe_learning::dream_rsi::{
-    ShadowComparisonConfig, ShadowTraceEntry, SignedShadowReportAttestation,
+use crate::{
+    calibration::{cohort_digest_for_id, CalibrationProjectionService},
+    http_auth::verify_bearer_token,
+    http_error::{resolve_locale, HttpApiError},
+    http_routes,
 };
-use arkhe_metacognition::self_model::HistoryStatus;
-use arkhe_world_model::{CapabilityTier, CausalScenario};
+use arkhe_agent::{verified_plan::plan_verified, Planner, PlanningTask, TopologicalDagPlanner};
+use arkhe_cognition_sdk::{Digest32, EvidenceEnvelope, EvidenceReader as SnapshotEvidenceReader};
+use arkhe_core::{
+    evidence::{EvidenceCommitter, EvidenceReader as CoreEvidenceReader},
+    work::WorkIntent,
+    worker::WorkerExecutionRecord,
+};
+use arkhe_governance::{PolicyBinding, PolicyResolver};
+use arkhe_kernel::{classify, AuthorizationDecision, Classification, ContainmentGate};
+use arkhe_l10n::Locale;
+use arkhe_learning::dream_rsi::{evaluate_shadow_traces, ShadowRunInput, ShadowTraceEntry};
+use arkhe_metacognition::{
+    assess_with_snapshot,
+    self_model::{CalibrationReport, HistoryStatus},
+    CalibrationSnapshotContext,
+};
+use arkhe_rag::{
+    ground_retrieved,
+    retrieval::{Bm25Index, Document},
+    Citation,
+};
+use arkhe_world_model::{CapabilityTier, CausalScenario, LinearScmBaselineSimulator};
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    routing::post,
+    Json, Router,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// Decisão serializável de contenção aplicada pelo `ContainmentGate` sobre saídas protegidas.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +107,9 @@ pub struct CausalSimulationRequest {
     pub scenario: CausalScenario,
     #[serde(default)]
     pub cohort_id: Option<String>,
+    /// Confiança nominal prevista em pontos-base (0..=10000) para consulta de calibração empírica.
+    #[serde(default)]
+    pub predicted_bps: Option<u16>,
     #[serde(default)]
     pub evidence_refs: Vec<Digest32>,
     #[serde(default)]
@@ -117,11 +149,13 @@ pub struct PlanStepSummary {
 pub struct ConstrainedPlanRequest {
     pub intent: WorkIntent,
     #[serde(default)]
-    pub task: Option<arkhe_agent::PlanningTask>,
+    pub task: Option<PlanningTask>,
     #[serde(default)]
     pub candidate_plan_json: Option<String>,
     #[serde(default)]
     pub candidate_evidence_ref: Option<Digest32>,
+    #[serde(default)]
+    pub initial_facts: Vec<String>,
     #[serde(default)]
     pub evidence_refs: Vec<Digest32>,
     #[serde(default)]
@@ -143,18 +177,19 @@ pub struct ConstrainedPlanResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShadowRsiRequest {
-    pub base_model_digest: Digest32,
-    pub candidate_model_digest: Digest32,
-    pub rollback_plan_ref: Digest32,
-    pub shadow_eval_ref: Digest32,
-    pub signed_report: Option<SignedShadowReportAttestation>,
-    pub trace_attestations: Vec<ShadowTraceEntry>,
+    pub baseline_ref: Digest32,
+    pub candidate_ref: Digest32,
+    pub rollback_ref: Digest32,
+    pub baseline_traces: Vec<ShadowTraceEntry>,
+    pub candidate_traces: Vec<ShadowTraceEntry>,
     /// Chave pública Ed25519 do avaliador isolado do host (hex de 32 bytes).
     pub evaluator_public_key_hex: String,
     #[serde(default)]
-    pub evidence_refs: Vec<Digest32>,
+    pub min_accuracy_gain_bps: i32,
     #[serde(default)]
-    pub config: Option<ShadowComparisonConfig>,
+    pub max_ece_regression_bps: i32,
+    #[serde(default)]
+    pub evidence_refs: Vec<Digest32>,
     #[serde(default)]
     pub protected_intent: Option<WorkIntent>,
     #[serde(default)]
@@ -165,9 +200,11 @@ pub struct ShadowRsiRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShadowRsiResponse {
     pub proposal_digest: Digest32,
-    pub report_digest: Digest32,
+    pub accuracy_delta_bps: i32,
+    pub ece_delta_bps: i32,
     pub candidate_recommended: bool,
     pub cases_evaluated: u32,
+    pub uncertainty_bps: u16,
     pub worker_record: WorkerExecutionRecord,
     pub persisted_record_hash: Digest32,
     pub containment_decision: Option<ContainmentDecisionSummary>,
@@ -248,4 +285,734 @@ pub trait CognitiveOrchestrationEngine: Send + Sync {
         &self,
         request: RagGroundRequest,
     ) -> Result<RagGroundResponse, CognitiveOrchestrationError>;
+}
+
+const WORLD_MODEL_ENVELOPE_KIND: &str = "arkhe/world-model-forecast/v1";
+const AGENT_PLAN_ENVELOPE_KIND: &str = "arkhe/agent-plan-proposal/v1";
+const SHADOW_RSI_ENVELOPE_KIND: &str = "arkhe/dream-rsi-shadow-proposal/v1";
+const RAG_GROUNDING_ENVELOPE_KIND: &str = "arkhe/rag-grounding/v1";
+
+impl HydratedEvidenceSnapshot {
+    /// Constrói um `EvidenceReader` imutável da camada cognitiva a partir dos envelopes hidratados.
+    pub fn to_evidence_reader(
+        &self,
+        extra_envelopes: &[EvidenceEnvelope],
+    ) -> Result<SnapshotEvidenceReader, CognitiveOrchestrationError> {
+        let mut combined: BTreeMap<Digest32, EvidenceEnvelope> = self.envelopes.clone();
+        for env in extra_envelopes {
+            combined.insert(env.record_hash, env.clone());
+        }
+        SnapshotEvidenceReader::from_snapshot(combined.into_values().collect())
+            .map_err(|e| CognitiveOrchestrationError::EvidenceNotFound(e.to_string()))
+    }
+}
+
+async fn hydrate_from_core_reader<E: CoreEvidenceReader>(
+    reader: &E,
+    evidence_refs: &[Digest32],
+) -> Result<HydratedEvidenceSnapshot, CognitiveOrchestrationError> {
+    let mut snapshot = HydratedEvidenceSnapshot::default();
+    let mut seen = BTreeSet::new();
+    for &digest in evidence_refs {
+        if !seen.insert(digest) {
+            continue;
+        }
+        if digest == Digest32::ZERO {
+            return Err(CognitiveOrchestrationError::InvalidInput(
+                "referência de evidência não pode ser Digest32::ZERO".into(),
+            ));
+        }
+        let envelope = reader
+            .get(digest)
+            .await
+            .map_err(CognitiveOrchestrationError::Storage)?
+            .ok_or_else(|| {
+                CognitiveOrchestrationError::EvidenceNotFound(format!(
+                    "envelope {} ausente no armazenamento de evidências",
+                    digest.to_hex()
+                ))
+            })?;
+        snapshot.envelopes.insert(digest, envelope);
+    }
+    Ok(snapshot)
+}
+
+async fn persist_via_committer<E: CoreEvidenceReader + EvidenceCommitter>(
+    store: &E,
+    record: &WorkerExecutionRecord,
+    kind: &str,
+    subject: Digest32,
+    policy_digest: Option<Digest32>,
+) -> Result<Digest32, CognitiveOrchestrationError> {
+    let payload_digest = record.digest();
+    let mut causal_parents = Vec::new();
+    for &parent in &record.evidence_refs {
+        if store
+            .get(parent)
+            .await
+            .map_err(CognitiveOrchestrationError::Storage)?
+            .is_some()
+            && !causal_parents.contains(&parent)
+        {
+            causal_parents.push(parent);
+        }
+    }
+    let mut envelope = EvidenceEnvelope {
+        record_hash: Digest32::ZERO,
+        kind: kind.to_string(),
+        subject,
+        payload_digest,
+        policy_digest,
+        causal_parents,
+    };
+    envelope.record_hash = arkhe_wormgraph::WormGraph::compute_record_hash(&envelope);
+    store
+        .append_verified(envelope)
+        .await
+        .map_err(CognitiveOrchestrationError::Storage)
+}
+
+#[async_trait::async_trait]
+impl CognitiveEvidenceStore for arkhe_wormgraph::WormGraph {
+    async fn hydrate_snapshot(
+        &self,
+        evidence_refs: &[Digest32],
+    ) -> Result<HydratedEvidenceSnapshot, CognitiveOrchestrationError> {
+        hydrate_from_core_reader(self, evidence_refs).await
+    }
+
+    async fn persist_worker_record(
+        &self,
+        record: &WorkerExecutionRecord,
+        kind: &str,
+        subject: Digest32,
+        policy_digest: Option<Digest32>,
+    ) -> Result<Digest32, CognitiveOrchestrationError> {
+        persist_via_committer(self, record, kind, subject, policy_digest).await
+    }
+}
+
+#[async_trait::async_trait]
+impl CognitiveEvidenceStore for arkhe_wormgraph::postgres::PgWormGraph {
+    async fn hydrate_snapshot(
+        &self,
+        evidence_refs: &[Digest32],
+    ) -> Result<HydratedEvidenceSnapshot, CognitiveOrchestrationError> {
+        hydrate_from_core_reader(self, evidence_refs).await
+    }
+
+    async fn persist_worker_record(
+        &self,
+        record: &WorkerExecutionRecord,
+        kind: &str,
+        subject: Digest32,
+        policy_digest: Option<Digest32>,
+    ) -> Result<Digest32, CognitiveOrchestrationError> {
+        persist_via_committer(self, record, kind, subject, policy_digest).await
+    }
+}
+
+/// Provedor assíncrono de instantâneos de calibração empírica de coorte para `arkhe-world-model`.
+#[async_trait::async_trait]
+pub trait CohortCalibrationProvider: Send + Sync {
+    async fn latest_cohort_snapshot(
+        &self,
+        cohort_id: &str,
+    ) -> Result<Option<(CalibrationReport, Vec<EvidenceEnvelope>)>, CognitiveOrchestrationError>;
+}
+
+#[async_trait::async_trait]
+impl CohortCalibrationProvider for CalibrationProjectionService {
+    async fn latest_cohort_snapshot(
+        &self,
+        cohort_id: &str,
+    ) -> Result<Option<(CalibrationReport, Vec<EvidenceEnvelope>)>, CognitiveOrchestrationError>
+    {
+        let cohort_digest =
+            cohort_digest_for_id(cohort_id).map_err(CognitiveOrchestrationError::InvalidInput)?;
+        let Some((_summary, report, report_envelope)) =
+            self.latest_snapshot(cohort_digest)
+                .await
+                .map_err(|e| CognitiveOrchestrationError::Storage(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((report, vec![report_envelope])))
+    }
+}
+
+/// Provedor em memória de instantâneos de calibração verificados (para testes e runtimes embarcados).
+#[derive(Debug, Default)]
+pub struct InMemoryCalibrationProvider {
+    cohorts: BTreeMap<String, (CalibrationReport, Vec<EvidenceEnvelope>)>,
+}
+
+impl InMemoryCalibrationProvider {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(
+        &mut self,
+        cohort_id: impl Into<String>,
+        report: CalibrationReport,
+        envelopes: Vec<EvidenceEnvelope>,
+    ) {
+        self.cohorts.insert(cohort_id.into(), (report, envelopes));
+    }
+}
+
+#[async_trait::async_trait]
+impl CohortCalibrationProvider for InMemoryCalibrationProvider {
+    async fn latest_cohort_snapshot(
+        &self,
+        cohort_id: &str,
+    ) -> Result<Option<(CalibrationReport, Vec<EvidenceEnvelope>)>, CognitiveOrchestrationError>
+    {
+        Ok(self.cohorts.get(cohort_id).cloned())
+    }
+}
+
+/// Serviço concreto de orquestração cognitiva determinística do `arkhe-runtime`.
+///
+/// Hidrata instantâneos imutáveis de evidências, executa `arkhe-perception`,
+/// `arkhe-rag::ground_retrieved`, `LinearScmBaselineSimulator`, `TopologicalDagPlanner`,
+/// `verified_plan::plan_verified`, `dream_rsi::evaluate_shadow_traces` e
+/// `arkhe-metacognition::assess_with_snapshot`, persiste todos os `WorkerExecutionRecord`s
+/// e aplica `ContainmentGate` de forma fail-closed em toda saída protegida.
+pub struct DeterministicCognitiveOrchestrator<R, S>
+where
+    R: PolicyResolver + Send + Sync,
+    S: CognitiveEvidenceStore + Send + Sync,
+{
+    gate: ContainmentGate<R>,
+    store: Arc<S>,
+    simulator: LinearScmBaselineSimulator,
+    planner: TopologicalDagPlanner,
+    calibration: Option<Arc<dyn CohortCalibrationProvider>>,
+}
+
+impl<R, S> DeterministicCognitiveOrchestrator<R, S>
+where
+    R: PolicyResolver + Send + Sync,
+    S: CognitiveEvidenceStore + Send + Sync,
+{
+    pub fn new(gate: ContainmentGate<R>, store: Arc<S>) -> Self {
+        Self {
+            gate,
+            store,
+            simulator: LinearScmBaselineSimulator::new(),
+            planner: TopologicalDagPlanner,
+            calibration: None,
+        }
+    }
+
+    pub fn with_simulator(mut self, simulator: LinearScmBaselineSimulator) -> Self {
+        self.simulator = simulator;
+        self
+    }
+
+    pub fn with_calibration_provider(
+        mut self,
+        provider: Arc<dyn CohortCalibrationProvider>,
+    ) -> Self {
+        self.calibration = Some(provider);
+        self
+    }
+
+    fn enforce_containment(
+        &self,
+        intent: &WorkIntent,
+        policy: Option<&PolicyBinding>,
+        record: &WorkerExecutionRecord,
+    ) -> Result<ContainmentDecisionSummary, CognitiveOrchestrationError> {
+        let Some(policy) = policy else {
+            return Err(CognitiveOrchestrationError::ContainmentRejected(
+                "política obrigatória ausente para autorização no ContainmentGate".into(),
+            ));
+        };
+        match self.gate.authorize(intent, Some(record), policy) {
+            AuthorizationDecision::Allow { authorization_ref } => {
+                Ok(ContainmentDecisionSummary::Allow { authorization_ref })
+            }
+            AuthorizationDecision::Reject { reason } => {
+                Err(CognitiveOrchestrationError::ContainmentRejected(reason))
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl<R, S> CognitiveOrchestrationEngine for DeterministicCognitiveOrchestrator<R, S>
+where
+    R: PolicyResolver + Send + Sync,
+    S: CognitiveEvidenceStore + Send + Sync,
+{
+    async fn simulate_causal(
+        &self,
+        request: CausalSimulationRequest,
+    ) -> Result<CausalSimulationResponse, CognitiveOrchestrationError> {
+        let scenario_bytes = serde_json::to_vec(&request.scenario).map_err(|e| {
+            CognitiveOrchestrationError::InvalidInput(format!("cenário causal inválido: {e}"))
+        })?;
+        // Observação determinística da entrada via arkhe-perception antes da propagação SCM.
+        let _ = arkhe_perception::observe(&scenario_bytes, None);
+
+        let hydrated = self.store.hydrate_snapshot(&request.evidence_refs).await?;
+        let calibration_bundle = match (&request.cohort_id, &self.calibration) {
+            (Some(cohort_id), Some(provider)) => provider.latest_cohort_snapshot(cohort_id).await?,
+            _ => None,
+        };
+
+        let (outcome, record) = if let Some((ref report, ref cal_envelopes)) = calibration_bundle {
+            let reader = hydrated.to_evidence_reader(cal_envelopes)?;
+            let predicted_bps = request.predicted_bps.unwrap_or(8_000);
+            self.simulator
+                .simulate_causal_calibrated(
+                    &request.scenario,
+                    Some(CalibrationSnapshotContext {
+                        report: Some(report),
+                        predicted_bps,
+                        evidence: &reader,
+                    }),
+                )
+                .map_err(|e| CognitiveOrchestrationError::EngineRejected(e.to_string()))?
+        } else {
+            self.simulator
+                .simulate_causal_calibrated(&request.scenario, None)
+                .map_err(|e| CognitiveOrchestrationError::EngineRejected(e.to_string()))?
+        };
+
+        let policy_digest = request.policy.as_ref().map(|p| p.policy_digest);
+        let persisted_record_hash = self
+            .store
+            .persist_worker_record(
+                &record,
+                WORLD_MODEL_ENVELOPE_KIND,
+                outcome.scenario_digest,
+                policy_digest,
+            )
+            .await?;
+
+        let containment_decision = if let Some(ref intent) = request.protected_intent {
+            Some(self.enforce_containment(intent, request.policy.as_ref(), &record)?)
+        } else {
+            None
+        };
+
+        Ok(CausalSimulationResponse {
+            target_variable: outcome.target_variable,
+            predicted_value_bps: outcome.predicted_value_bps,
+            node_values_bps: outcome.node_values_bps,
+            topological_order: outcome.topological_order,
+            uncertainty_bps: outcome.uncertainty_bps,
+            confidence_bps: outcome.confidence_bps,
+            calibration_status: outcome.calibration_status,
+            capability_tier: outcome.capability_tier,
+            scenario_digest: outcome.scenario_digest,
+            forecast_digest: outcome.forecast_digest,
+            worker_record: record,
+            persisted_record_hash,
+            containment_decision,
+        })
+    }
+
+    async fn plan_constrained(
+        &self,
+        request: ConstrainedPlanRequest,
+    ) -> Result<ConstrainedPlanResponse, CognitiveOrchestrationError> {
+        let mut refs = request.evidence_refs.clone();
+        if let Some(cand_ref) = request.candidate_evidence_ref {
+            refs.push(cand_ref);
+        }
+        let hydrated = self.store.hydrate_snapshot(&refs).await?;
+
+        let (plan, record) = if let (Some(cand_json), Some(cand_ref)) = (
+            request.candidate_plan_json.as_deref(),
+            request.candidate_evidence_ref,
+        ) {
+            let reader = hydrated.to_evidence_reader(&[])?;
+            plan_verified(
+                &request.intent,
+                cand_ref,
+                cand_json.as_bytes(),
+                &request.initial_facts,
+                &reader,
+            )
+            .map_err(|e| CognitiveOrchestrationError::EngineRejected(e.to_string()))?
+        } else if let Some(ref task) = request.task {
+            self.planner
+                .plan_task(&request.intent, task)
+                .map_err(|e| CognitiveOrchestrationError::EngineRejected(e.to_string()))?
+        } else {
+            return Err(CognitiveOrchestrationError::InvalidInput(
+                    "informe 'task' (DAG determinístico) ou ('candidate_plan_json' + 'candidate_evidence_ref')"
+                        .into(),
+                ));
+        };
+
+        let has_protected_step = plan.steps.iter().any(|s| s.protected);
+        let requires_containment = has_protected_step
+            || classify(&request.intent.intent_type) == Classification::Protected;
+
+        let policy_digest = request.policy.as_ref().map(|p| p.policy_digest);
+        let persisted_record_hash = self
+            .store
+            .persist_worker_record(
+                &record,
+                AGENT_PLAN_ENVELOPE_KIND,
+                request.intent.digest(),
+                policy_digest,
+            )
+            .await?;
+
+        let containment_decision = if requires_containment {
+            Some(self.enforce_containment(&request.intent, request.policy.as_ref(), &record)?)
+        } else {
+            None
+        };
+
+        let steps = plan
+            .steps
+            .into_iter()
+            .map(|s| PlanStepSummary {
+                action: s.action,
+                protected: s.protected,
+            })
+            .collect();
+
+        Ok(ConstrainedPlanResponse {
+            plan_digest: plan.plan_digest,
+            steps,
+            requires_containment,
+            worker_record: record,
+            persisted_record_hash,
+            containment_decision,
+        })
+    }
+
+    async fn evaluate_shadow_rsi(
+        &self,
+        request: ShadowRsiRequest,
+    ) -> Result<ShadowRsiResponse, CognitiveOrchestrationError> {
+        let pk_bytes = hex::decode(request.evaluator_public_key_hex.trim()).map_err(|_| {
+            CognitiveOrchestrationError::InvalidInput(
+                "evaluator_public_key_hex inválido (hex esperado)".into(),
+            )
+        })?;
+        let evaluator_pk: [u8; 32] = pk_bytes.try_into().map_err(|_| {
+            CognitiveOrchestrationError::InvalidInput(
+                "evaluator_public_key_hex deve conter exatamente 32 bytes".into(),
+            )
+        })?;
+
+        let mut all_refs = request.evidence_refs.clone();
+        all_refs.push(request.baseline_ref);
+        all_refs.push(request.candidate_ref);
+        all_refs.push(request.rollback_ref);
+        for trace in request
+            .baseline_traces
+            .iter()
+            .chain(request.candidate_traces.iter())
+        {
+            all_refs.push(trace.attestation_record_ref);
+        }
+
+        let hydrated = self.store.hydrate_snapshot(&all_refs).await?;
+        let reader = hydrated.to_evidence_reader(&[])?;
+
+        let shadow_input = ShadowRunInput {
+            baseline_ref: request.baseline_ref,
+            candidate_ref: request.candidate_ref,
+            rollback_ref: request.rollback_ref,
+            baseline_traces: request.baseline_traces,
+            candidate_traces: request.candidate_traces,
+            min_accuracy_gain_bps: request.min_accuracy_gain_bps,
+            max_ece_regression_bps: request.max_ece_regression_bps,
+        };
+
+        let (comparison, record) = evaluate_shadow_traces(&shadow_input, &evaluator_pk, &reader)
+            .map_err(|e| CognitiveOrchestrationError::EngineRejected(e.to_string()))?;
+
+        // Avaliação metacognitiva unificada sobre as evidências verificadas do shadow run.
+        let _ = assess_with_snapshot(
+            record.input_digest,
+            record.output_digest,
+            record.evidence_refs.clone(),
+            None,
+        );
+
+        let proposal_digest = record.output_digest;
+        let policy_digest = request.policy.as_ref().map(|p| p.policy_digest);
+        let persisted_record_hash = self
+            .store
+            .persist_worker_record(
+                &record,
+                SHADOW_RSI_ENVELOPE_KIND,
+                proposal_digest,
+                policy_digest,
+            )
+            .await?;
+
+        let containment_decision = if let Some(ref intent) = request.protected_intent {
+            Some(self.enforce_containment(intent, request.policy.as_ref(), &record)?)
+        } else {
+            None
+        };
+
+        Ok(ShadowRsiResponse {
+            proposal_digest,
+            accuracy_delta_bps: comparison.accuracy_delta_bps,
+            ece_delta_bps: comparison.ece_delta_bps,
+            candidate_recommended: comparison.recommended_for_review,
+            cases_evaluated: comparison.candidate.total_tasks,
+            uncertainty_bps: comparison.uncertainty_bps,
+            worker_record: record,
+            persisted_record_hash,
+            containment_decision,
+        })
+    }
+
+    async fn ground_rag(
+        &self,
+        request: RagGroundRequest,
+    ) -> Result<RagGroundResponse, CognitiveOrchestrationError> {
+        if request.tenant.trim().is_empty() || request.tenant != request.tenant.trim() {
+            return Err(CognitiveOrchestrationError::InvalidInput(
+                "tenant deve ser não vazio e sem espaços nas extremidades".into(),
+            ));
+        }
+        if request.subject.trim().is_empty() || request.subject != request.subject.trim() {
+            return Err(CognitiveOrchestrationError::InvalidInput(
+                "subject deve ser não vazio e sem espaços nas extremidades".into(),
+            ));
+        }
+        if request.documents.is_empty() {
+            return Err(CognitiveOrchestrationError::InvalidInput(
+                "ao menos um documento é obrigatório para indexação determinística".into(),
+            ));
+        }
+
+        // Isolamento estrito de tenant (fail-closed): rejeita qualquer documento de outro tenant.
+        for doc in &request.documents {
+            if doc.tenant != request.tenant {
+                return Err(CognitiveOrchestrationError::TenantViolation(format!(
+                    "documento '{}' pertence ao tenant '{}', mas a consulta exige '{}'",
+                    doc.id, doc.tenant, request.tenant
+                )));
+            }
+        }
+
+        // Hidrata referências auxiliares quando fornecidas e observa consulta via arkhe-perception.
+        let _hydrated = self.store.hydrate_snapshot(&request.evidence_refs).await?;
+        let _ = arkhe_perception::observe(request.query.as_bytes(), None);
+
+        let docs: Vec<Document> = request
+            .documents
+            .iter()
+            .map(|d| Document {
+                id: d.id.clone(),
+                text: d.text.clone(),
+            })
+            .collect();
+        let index =
+            Bm25Index::new(docs, 1.5, 0.75).map_err(CognitiveOrchestrationError::EngineRejected)?;
+
+        let top_k = request.top_k.unwrap_or(5).max(1);
+        let hits = index.search(&request.query, top_k);
+
+        let mut citations = Vec::with_capacity(hits.len());
+        let mut citation_summaries = Vec::with_capacity(hits.len());
+        let mut retrieved_doc_ids = Vec::with_capacity(hits.len());
+        for hit in &hits {
+            if let Some(doc) = index.document(&hit.id) {
+                let source_ref = Digest32::blake3(b"AKG:RAG:SOURCE:v1\0", doc.id.as_bytes());
+                let chunk_digest = Digest32::blake3(b"AKG:RAG:CHUNK:v1\0", doc.text.as_bytes());
+                citations.push(Citation {
+                    source_ref,
+                    chunk_digest,
+                });
+                citation_summaries.push(RagCitationSummary {
+                    source_ref,
+                    chunk_digest,
+                    document_id: doc.id.clone(),
+                });
+                retrieved_doc_ids.push(doc.id.clone());
+            }
+        }
+
+        let (rag_response, record) = ground_retrieved(
+            request.query.as_bytes(),
+            request.answer.as_bytes(),
+            citations,
+            &index,
+            &hits,
+            &request.tenant,
+            &request.subject,
+        )
+        .map_err(|e| CognitiveOrchestrationError::EngineRejected(e.to_string()))?;
+
+        let policy_digest = request.policy.as_ref().map(|p| p.policy_digest);
+        let persisted_record_hash = self
+            .store
+            .persist_worker_record(
+                &record,
+                RAG_GROUNDING_ENVELOPE_KIND,
+                rag_response.answer_digest,
+                policy_digest,
+            )
+            .await?;
+
+        let containment_decision = if let Some(ref intent) = request.protected_intent {
+            Some(self.enforce_containment(intent, request.policy.as_ref(), &record)?)
+        } else {
+            None
+        };
+
+        Ok(RagGroundResponse {
+            answer_digest: rag_response.answer_digest,
+            grounded: rag_response.grounded,
+            tenant: request.tenant,
+            citations: citation_summaries,
+            retrieved_doc_ids,
+            worker_record: record,
+            persisted_record_hash,
+            containment_decision,
+        })
+    }
+}
+
+/// Endpoint HTTP autenticado dos motores cognitivos determinísticos do `arkhe-runtime`.
+pub struct CognitiveEndpoint {
+    pub engine: Arc<dyn CognitiveOrchestrationEngine>,
+    pub token: String,
+}
+
+impl CognitiveEndpoint {
+    pub fn new(engine: Arc<dyn CognitiveOrchestrationEngine>, token: impl Into<String>) -> Self {
+        Self {
+            engine,
+            token: token.into(),
+        }
+    }
+}
+
+fn authenticate(
+    headers: &HeaderMap,
+    endpoint: &CognitiveEndpoint,
+    locale: Locale,
+) -> Result<(), HttpApiError> {
+    if verify_bearer_token(headers, &endpoint.token) {
+        Ok(())
+    } else {
+        Err(HttpApiError::new(
+            StatusCode::UNAUTHORIZED,
+            locale,
+            "UNAUTHORIZED",
+            "http.unauthorized",
+        ))
+    }
+}
+
+fn map_http_error(err: CognitiveOrchestrationError, locale: Locale) -> HttpApiError {
+    let (status, code) = match &err {
+        CognitiveOrchestrationError::InvalidInput(_) => {
+            (StatusCode::BAD_REQUEST, "COGNITION_INVALID_INPUT")
+        }
+        CognitiveOrchestrationError::TenantViolation(_) => {
+            (StatusCode::FORBIDDEN, "COGNITION_TENANT_VIOLATION")
+        }
+        CognitiveOrchestrationError::ContainmentRejected(_) => {
+            (StatusCode::FORBIDDEN, "COGNITION_CONTAINMENT_REJECTED")
+        }
+        CognitiveOrchestrationError::EvidenceNotFound(_) => {
+            (StatusCode::NOT_FOUND, "COGNITION_EVIDENCE_NOT_FOUND")
+        }
+        CognitiveOrchestrationError::EngineRejected(_) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "COGNITION_ENGINE_REJECTED",
+        ),
+        CognitiveOrchestrationError::Storage(_) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, "COGNITION_STORAGE_ERROR")
+        }
+    };
+    HttpApiError {
+        status,
+        locale,
+        code,
+        message: err.to_string(),
+        extra: serde_json::Map::new(),
+        extra_headers: Vec::new(),
+    }
+}
+
+async fn simulate_handler(
+    State(ep): State<Arc<CognitiveEndpoint>>,
+    headers: HeaderMap,
+    Json(req): Json<CausalSimulationRequest>,
+) -> Result<Json<CausalSimulationResponse>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &ep, locale)?;
+    let resp = ep
+        .engine
+        .simulate_causal(req)
+        .await
+        .map_err(|e| map_http_error(e, locale))?;
+    Ok(Json(resp))
+}
+
+async fn plan_handler(
+    State(ep): State<Arc<CognitiveEndpoint>>,
+    headers: HeaderMap,
+    Json(req): Json<ConstrainedPlanRequest>,
+) -> Result<Json<ConstrainedPlanResponse>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &ep, locale)?;
+    let resp = ep
+        .engine
+        .plan_constrained(req)
+        .await
+        .map_err(|e| map_http_error(e, locale))?;
+    Ok(Json(resp))
+}
+
+async fn shadow_rsi_handler(
+    State(ep): State<Arc<CognitiveEndpoint>>,
+    headers: HeaderMap,
+    Json(req): Json<ShadowRsiRequest>,
+) -> Result<Json<ShadowRsiResponse>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &ep, locale)?;
+    let resp = ep
+        .engine
+        .evaluate_shadow_rsi(req)
+        .await
+        .map_err(|e| map_http_error(e, locale))?;
+    Ok(Json(resp))
+}
+
+async fn rag_ground_handler(
+    State(ep): State<Arc<CognitiveEndpoint>>,
+    headers: HeaderMap,
+    Json(req): Json<RagGroundRequest>,
+) -> Result<Json<RagGroundResponse>, HttpApiError> {
+    let locale = resolve_locale(&headers);
+    authenticate(&headers, &ep, locale)?;
+    let resp = ep
+        .engine
+        .ground_rag(req)
+        .await
+        .map_err(|e| map_http_error(e, locale))?;
+    Ok(Json(resp))
+}
+
+/// Monta o roteador Axum autenticado das rotas `/v1/cognition/*`.
+pub fn router(endpoint: Arc<CognitiveEndpoint>) -> Router {
+    http_routes::cognition_routes(
+        post(simulate_handler),
+        post(plan_handler),
+        post(shadow_rsi_handler),
+        post(rag_ground_handler),
+    )
+    .with_state(endpoint)
 }

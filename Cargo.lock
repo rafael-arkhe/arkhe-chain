@@ -3161,6 +3161,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-cognition-bridge",
  "arkhe-cognition-sdk",
+ "arkhe-metacognition",
  "serde",
  "serde_json",
 ]

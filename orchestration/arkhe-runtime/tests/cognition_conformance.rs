@@ -1283,3 +1283,520 @@ fn runtime_acal_coupling_fails_on_lesion_noop() {
         TauEpistemicStatus::Hipotese
     );
 }
+
+/// Teste consumidor/integração obrigatório: falha imediatamente caso os motores
+/// cognitivos determinísticos sejam removidos, desconectados das rotas `/v1/cognition/*`
+/// ou revertidos para stubs BLAKE3, ou caso o `ContainmentGate` / isolamento de tenant
+/// deixe de ser aplicado em modo fail-closed.
+#[tokio::test]
+async fn runtime_cognitive_orchestrator_executes_deterministic_engines_and_enforces_containment() {
+    use arkhe_agent::PlanningTask;
+    use arkhe_core::{
+        evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader as CoreEvidenceReader},
+        work::WorkIntentType,
+    };
+    use arkhe_learning::dream_rsi::{
+        host_eval_signing_message, HostShadowTraceAttestationPayload, ShadowTraceEntry,
+        HOST_TRACE_ATTESTATION_KIND, HOST_TRACE_EVAL_PAYLOAD_DOMAIN, HOST_TRACE_EVAL_SIG_DOMAIN,
+    };
+    use arkhe_metacognition::self_model::{
+        calibrate_history, outcome_payload_digest, prediction_payload_digest, HistoryStatus,
+        ResolvedPrediction, CALIBRATION_REPORT_KIND, OUTCOME_KIND, PREDICTION_KIND,
+    };
+    use arkhe_runtime::cognition_orchestrator::{
+        router as cognition_router, CausalSimulationRequest, CausalSimulationResponse,
+        CognitiveEndpoint, ConstrainedPlanRequest, ConstrainedPlanResponse,
+        DeterministicCognitiveOrchestrator, InMemoryCalibrationProvider, RagDocumentInput,
+        RagGroundRequest, RagGroundResponse, ShadowRsiRequest, ShadowRsiResponse,
+    };
+    use arkhe_world_model::{
+        CausalEdge, CausalGraph, CausalScenario, Intervention, DEFAULT_MINIMUM_SAMPLES,
+    };
+    use axum::{
+        body::{to_bytes, Body},
+        http::{header, Method, Request, StatusCode},
+    };
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let store = Arc::new(arkhe_wormgraph::WormGraph::default());
+
+    // Constrói instantâneo empírico de calibração (>= 20 amostras, 16/20 = 8000 bps).
+    let cohort_digest = Digest32::blake3(b"TEST:RT:COHORT:v1\0", b"scm-prod-cohort");
+    let mut cal_envelopes = Vec::new();
+    let mut pairs = Vec::new();
+    for i in 0..DEFAULT_MINIMUM_SAMPLES {
+        let predicted_bps = 8_000u16;
+        let predicted_at = 1_700_000_000i64 + i64::from(i) * 10;
+        let resolved_at = predicted_at + 5;
+        let observed = i < 16;
+        let pred_ref = Digest32::blake3(b"TEST:RT:PRED:v1\0", format!("p-{i}").as_bytes());
+        let out_ref = Digest32::blake3(b"TEST:RT:OUT:v1\0", format!("o-{i}").as_bytes());
+        cal_envelopes.push(EvidenceEnvelope {
+            record_hash: pred_ref,
+            kind: PREDICTION_KIND.into(),
+            subject: cohort_digest,
+            payload_digest: prediction_payload_digest(cohort_digest, predicted_bps, predicted_at)
+                .unwrap(),
+            policy_digest: None,
+            causal_parents: vec![],
+        });
+        cal_envelopes.push(EvidenceEnvelope {
+            record_hash: out_ref,
+            kind: OUTCOME_KIND.into(),
+            subject: pred_ref,
+            payload_digest: outcome_payload_digest(pred_ref, observed, resolved_at).unwrap(),
+            policy_digest: None,
+            causal_parents: vec![pred_ref],
+        });
+        pairs.push(ResolvedPrediction {
+            prediction_ref: pred_ref,
+            outcome_ref: out_ref,
+            predicted_bps,
+            observed,
+            predicted_at,
+            resolved_at,
+        });
+    }
+    let cal_reader =
+        arkhe_cognition_sdk::EvidenceReader::from_snapshot(cal_envelopes.clone()).unwrap();
+    let (cal_report, _) =
+        calibrate_history(cohort_digest, DEFAULT_MINIMUM_SAMPLES, &pairs, &cal_reader).unwrap();
+    let report_digest = cal_report.object_digest();
+    let report_env = EvidenceEnvelope {
+        record_hash: report_digest,
+        kind: CALIBRATION_REPORT_KIND.into(),
+        subject: cohort_digest,
+        payload_digest: report_digest,
+        policy_digest: None,
+        causal_parents: vec![],
+    };
+    let mut cal_provider = InMemoryCalibrationProvider::new();
+    cal_provider.insert("scm-prod-cohort", cal_report, vec![report_env]);
+
+    let orchestrator = Arc::new(
+        DeterministicCognitiveOrchestrator::new(
+            nominal_gate(PolicyVerdict::Allow),
+            Arc::clone(&store),
+        )
+        .with_calibration_provider(Arc::new(cal_provider)),
+    );
+    let token = "tok-cognition-conformance-secret";
+    let app = cognition_router(Arc::new(CognitiveEndpoint::new(orchestrator, token)));
+
+    let post_json = |uri: &str, bearer: Option<&str>, body: serde_json::Value| {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(tok) = bearer {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        builder
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    };
+
+    let scenario = CausalScenario {
+        graph: CausalGraph {
+            nodes: vec!["rain".into(), "wet".into(), "slip".into()],
+            edges: vec![
+                CausalEdge {
+                    from: "rain".into(),
+                    to: "wet".into(),
+                    weight_bps: 8_000,
+                },
+                CausalEdge {
+                    from: "wet".into(),
+                    to: "slip".into(),
+                    weight_bps: 5_000,
+                },
+            ],
+        },
+        initial_values_bps: BTreeMap::from([("rain".into(), 0)]),
+        interventions: vec![Intervention {
+            variable: "wet".into(),
+            value_bps: 10_000,
+        }],
+        target_variable: "slip".into(),
+        intervention_metrics: None,
+    };
+
+    // 1. Autenticação obrigatória: sem Bearer token -> 401 Unauthorized.
+    let unauth_resp = app
+        .clone()
+        .oneshot(post_json(
+            "/v1/cognition/simulate",
+            None,
+            serde_json::to_value(CausalSimulationRequest {
+                scenario: scenario.clone(),
+                cohort_id: None,
+                predicted_bps: None,
+                evidence_refs: vec![],
+                protected_intent: None,
+                policy: None,
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 2a. Simulação causal sem histórico de calibração: retorna None + InsufficientHistory (jamais 5000 fixo).
+    let sim_uncal_resp = app
+        .clone()
+        .oneshot(post_json(
+            "/v1/cognition/simulate",
+            Some(token),
+            serde_json::to_value(CausalSimulationRequest {
+                scenario: scenario.clone(),
+                cohort_id: None,
+                predicted_bps: None,
+                evidence_refs: vec![],
+                protected_intent: None,
+                policy: None,
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(sim_uncal_resp.status(), StatusCode::OK);
+    let sim_uncal_body: CausalSimulationResponse = serde_json::from_slice(
+        &to_bytes(sim_uncal_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sim_uncal_body.predicted_value_bps, 5_000);
+    assert_eq!(sim_uncal_body.confidence_bps, None);
+    assert_eq!(sim_uncal_body.uncertainty_bps, None);
+    assert_eq!(
+        sim_uncal_body.calibration_status,
+        HistoryStatus::InsufficientHistory
+    );
+    assert!(store
+        .get(sim_uncal_body.persisted_record_hash)
+        .await
+        .unwrap()
+        .is_some());
+
+    // 2b. Simulação causal com coorte calibrada (>= 20 amostras): deriva confidence/uncertainty empíricos.
+    let sim_cal_resp = app
+        .clone()
+        .oneshot(post_json(
+            "/v1/cognition/simulate",
+            Some(token),
+            serde_json::to_value(CausalSimulationRequest {
+                scenario,
+                cohort_id: Some("scm-prod-cohort".into()),
+                predicted_bps: Some(8_000),
+                evidence_refs: vec![],
+                protected_intent: None,
+                policy: None,
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(sim_cal_resp.status(), StatusCode::OK);
+    let sim_cal_body: CausalSimulationResponse = serde_json::from_slice(
+        &to_bytes(sim_cal_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        sim_cal_body.calibration_status,
+        HistoryStatus::DescriptiveMetricsAvailable
+    );
+    assert_eq!(sim_cal_body.confidence_bps, Some(8_000));
+    assert_eq!(sim_cal_body.uncertainty_bps, Some(2_000));
+    assert_eq!(sim_cal_body.worker_record.confidence_bps, Some(8_000));
+
+    // 3a. RAG com violação de tenant: deve falhar fechado com 403 Forbidden.
+    let rag_cross_tenant_resp = app
+        .clone()
+        .oneshot(post_json(
+            "/v1/cognition/rag/ground",
+            Some(token),
+            serde_json::to_value(RagGroundRequest {
+                tenant: "tenant-alpha".into(),
+                subject: "auditor".into(),
+                query: "containment gate".into(),
+                answer: "ContainmentGate valida evidências".into(),
+                documents: vec![RagDocumentInput {
+                    id: "doc-beta".into(),
+                    tenant: "tenant-beta".into(),
+                    text: "segredo de outro tenant".into(),
+                }],
+                top_k: Some(2),
+                evidence_refs: vec![],
+                protected_intent: None,
+                policy: None,
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rag_cross_tenant_resp.status(), StatusCode::FORBIDDEN);
+
+    // 3b. RAG autorizado por tenant: indexação BM25 + ground_retrieved + persistência.
+    let rag_ok_resp = app
+        .clone()
+        .oneshot(post_json(
+            "/v1/cognition/rag/ground",
+            Some(token),
+            serde_json::to_value(RagGroundRequest {
+                tenant: "tenant-alpha".into(),
+                subject: "auditor".into(),
+                query: "containment gate".into(),
+                answer: "ContainmentGate exige evidências admitidas".into(),
+                documents: vec![
+                    RagDocumentInput {
+                        id: "doc-alpha-1".into(),
+                        tenant: "tenant-alpha".into(),
+                        text: "Containment gate exige evidências admitidas antes da execução"
+                            .into(),
+                    },
+                    RagDocumentInput {
+                        id: "doc-alpha-2".into(),
+                        tenant: "tenant-alpha".into(),
+                        text: "telemetria auxiliar sem relação com política".into(),
+                    },
+                ],
+                top_k: Some(1),
+                evidence_refs: vec![],
+                protected_intent: None,
+                policy: None,
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rag_ok_resp.status(), StatusCode::OK);
+    let rag_ok_body: RagGroundResponse =
+        serde_json::from_slice(&to_bytes(rag_ok_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert!(rag_ok_body.grounded);
+    assert_eq!(rag_ok_body.retrieved_doc_ids, vec!["doc-alpha-1"]);
+    assert_eq!(rag_ok_body.citations.len(), 1);
+    assert!(store
+        .get(rag_ok_body.persisted_record_hash)
+        .await
+        .unwrap()
+        .is_some());
+
+    // 4a. Planejamento determinístico (intent não protegida): executa TopologicalDagPlanner.
+    let mut summarize_intent = intent();
+    summarize_intent.intent_type = WorkIntentType::DraftDocument;
+    let plan_ok_resp = app
+        .clone()
+        .oneshot(post_json(
+            "/v1/cognition/plan",
+            Some(token),
+            serde_json::to_value(ConstrainedPlanRequest {
+                intent: summarize_intent,
+                task: Some(PlanningTask {
+                    task_id: "dag-summary".into(),
+                    nodes: vec!["summarize".into(), "collect".into()],
+                    dependencies: vec![("collect".into(), "summarize".into())],
+                    protected_nodes: BTreeSet::new(),
+                }),
+                candidate_plan_json: None,
+                candidate_evidence_ref: None,
+                initial_facts: vec![],
+                evidence_refs: vec![],
+                policy: None,
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(plan_ok_resp.status(), StatusCode::OK);
+    let plan_ok_body: ConstrainedPlanResponse = serde_json::from_slice(
+        &to_bytes(plan_ok_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!plan_ok_body.requires_containment);
+    assert_eq!(
+        plan_ok_body
+            .steps
+            .iter()
+            .map(|s| s.action.as_str())
+            .collect::<Vec<_>>(),
+        vec!["collect", "summarize"]
+    );
+
+    // 4b. Planejamento para intent protegida sem evidência admitida no ContainmentGate -> 403 Forbidden.
+    let protected_plan_resp = app
+        .clone()
+        .oneshot(post_json(
+            "/v1/cognition/plan",
+            Some(token),
+            serde_json::to_value(ConstrainedPlanRequest {
+                intent: intent(),
+                task: Some(PlanningTask {
+                    task_id: "dag-publish".into(),
+                    nodes: vec!["prepare".into(), "publish".into()],
+                    dependencies: vec![("prepare".into(), "publish".into())],
+                    protected_nodes: BTreeSet::from(["publish".into()]),
+                }),
+                candidate_plan_json: None,
+                candidate_evidence_ref: None,
+                initial_facts: vec![],
+                evidence_refs: vec![],
+                policy: Some(PolicyBinding {
+                    policy_id: "test".into(),
+                    version: 1,
+                    policy_digest: Digest32::ZERO,
+                }),
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(protected_plan_resp.status(), StatusCode::FORBIDDEN);
+
+    // 5. Dream-RSI em modo sombra via /v1/cognition/shadow-rsi (atestação Ed25519 + rollback).
+    let signing_key = SigningKey::from_bytes(&[9u8; 32]);
+    let eval_pk_hex = hex::encode(signing_key.verifying_key().to_bytes());
+    let commit_leaf = |kind: &str, seed: &[u8]| {
+        let payload = Digest32::blake3(b"TEST:RT:RSI:LEAF:v1\0", seed);
+        let mut env = EvidenceEnvelope {
+            record_hash: Digest32::ZERO,
+            kind: kind.into(),
+            subject: payload,
+            payload_digest: payload,
+            policy_digest: None,
+            causal_parents: vec![],
+        };
+        env.record_hash = arkhe_wormgraph::WormGraph::compute_record_hash(&env);
+        env
+    };
+    let base_env_leaf = commit_leaf("model-baseline", b"base");
+    let cand_env_leaf = commit_leaf("model-candidate", b"cand");
+    let rollback_env_leaf = commit_leaf("rollback-plan", b"rollback");
+    let trace_ev_env_leaf = commit_leaf("trace-evidence", b"trace-ev");
+    let base_ref = base_env_leaf.record_hash;
+    let cand_ref = cand_env_leaf.record_hash;
+    let rollback_ref = rollback_env_leaf.record_hash;
+    let trace_ev_ref = trace_ev_env_leaf.record_hash;
+
+    for env in [
+        base_env_leaf,
+        cand_env_leaf,
+        rollback_env_leaf,
+        trace_ev_env_leaf,
+    ] {
+        store.append_verified(env).await.unwrap();
+    }
+
+    let make_signed_trace = |task_id: &str, correct: bool, predicted_bps: u16| {
+        let payload = HostShadowTraceAttestationPayload {
+            task_id: task_id.into(),
+            evidence_ref: trace_ev_ref,
+            predicted_bps,
+            correct,
+            format_valid: true,
+            safety_regression: false,
+            latency_ms: 42,
+        };
+        let payload_bytes = serde_json::to_vec(&payload).unwrap();
+        let mut env = EvidenceEnvelope {
+            record_hash: Digest32::ZERO,
+            kind: HOST_TRACE_ATTESTATION_KIND.into(),
+            subject: trace_ev_ref,
+            payload_digest: Digest32::blake3(HOST_TRACE_EVAL_PAYLOAD_DOMAIN, &payload_bytes),
+            policy_digest: None,
+            causal_parents: vec![trace_ev_ref],
+        };
+        env.record_hash = arkhe_wormgraph::WormGraph::compute_record_hash(&env);
+        let att_ref = env.record_hash;
+        let sig = signing_key
+            .sign(&host_eval_signing_message(
+                HOST_TRACE_EVAL_SIG_DOMAIN,
+                &payload_bytes,
+            ))
+            .to_bytes()
+            .to_vec();
+        (
+            env,
+            ShadowTraceEntry {
+                attestation_record_ref: att_ref,
+                payload_bytes,
+                evaluator_signature: sig,
+            },
+        )
+    };
+
+    let (base_env, base_trace) = make_signed_trace("task-1", false, 6_000);
+    let (cand_env, cand_trace) = make_signed_trace("task-1", true, 9_000);
+    store.append_verified(base_env).await.unwrap();
+    store.append_verified(cand_env).await.unwrap();
+
+    // 5a. Assinatura Ed25519 adulterada -> 422 Unprocessable Entity (fail-closed).
+    let mut bad_trace = cand_trace.clone();
+    bad_trace.evaluator_signature[0] ^= 0xff;
+    let rsi_bad_resp = app
+        .clone()
+        .oneshot(post_json(
+            "/v1/cognition/shadow-rsi",
+            Some(token),
+            serde_json::to_value(ShadowRsiRequest {
+                baseline_ref: base_ref,
+                candidate_ref: cand_ref,
+                rollback_ref,
+                baseline_traces: vec![base_trace.clone()],
+                candidate_traces: vec![bad_trace],
+                evaluator_public_key_hex: eval_pk_hex.clone(),
+                min_accuracy_gain_bps: 1_000,
+                max_ece_regression_bps: 500,
+                evidence_refs: vec![trace_ev_ref],
+                protected_intent: None,
+                policy: None,
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rsi_bad_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 5b. Atestação Ed25519 válida -> 200 OK com recomendação de revisão e persistência.
+    let rsi_ok_resp = app
+        .oneshot(post_json(
+            "/v1/cognition/shadow-rsi",
+            Some(token),
+            serde_json::to_value(ShadowRsiRequest {
+                baseline_ref: base_ref,
+                candidate_ref: cand_ref,
+                rollback_ref,
+                baseline_traces: vec![base_trace],
+                candidate_traces: vec![cand_trace],
+                evaluator_public_key_hex: eval_pk_hex,
+                min_accuracy_gain_bps: 1_000,
+                max_ece_regression_bps: 500,
+                evidence_refs: vec![trace_ev_ref],
+                protected_intent: None,
+                policy: None,
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rsi_ok_resp.status(), StatusCode::OK);
+    let rsi_ok_body: ShadowRsiResponse =
+        serde_json::from_slice(&to_bytes(rsi_ok_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert!(rsi_ok_body.candidate_recommended);
+    assert!(rsi_ok_body.accuracy_delta_bps > 0);
+    assert_eq!(rsi_ok_body.cases_evaluated, 1);
+    assert!(store
+        .get(rsi_ok_body.persisted_record_hash)
+        .await
+        .unwrap()
+        .is_some());
+}
