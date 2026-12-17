@@ -136,11 +136,14 @@ pub struct PeerEndpoint {
 pub struct MysticetiConsensusEngine {
     pub node_id: String,
     signing_key: Arc<SigningKey>,
+    block_keypair: Arc<MlDsa65KeyPair>,
     peers: Arc<Mutex<Vec<PeerEndpoint>>>,
     submitter_acl: SubmitterAcl,
     rate_limiter: TokenBucketRateLimiter<[u8; 32]>,
     worker_pool: BoundedWorkerPool,
     trusted_afir_keys: Arc<Mutex<Vec<MlDsa65PublicKey>>>,
+    trusted_mmr_pqc_keys: Arc<Mutex<Vec<MlDsa65PublicKey>>>,
+    trusted_mmr_ed25519_keys: Arc<Mutex<Vec<[u8; 32]>>>,
     pub dag: Arc<Mutex<MysticetiDagState>>,
     replay_guard: Arc<Mutex<AfirReplayGuard>>,
     anchored_afir_roots: Arc<Mutex<HashMap<Digest32, Digest32>>>,
@@ -170,11 +173,14 @@ impl MysticetiConsensusEngine {
         Self {
             node_id,
             signing_key: Arc::new(signing_key),
+            block_keypair: Arc::new(block_keypair),
             peers: Arc::new(Mutex::new(Vec::new())),
             submitter_acl: SubmitterAcl::empty(),
             rate_limiter: TokenBucketRateLimiter::from_policy(&guard_policy),
             worker_pool: BoundedWorkerPool::from_policy(&guard_policy),
             trusted_afir_keys: Arc::new(Mutex::new(Vec::new())),
+            trusted_mmr_pqc_keys: Arc::new(Mutex::new(Vec::new())),
+            trusted_mmr_ed25519_keys: Arc::new(Mutex::new(Vec::new())),
             dag: Arc::new(Mutex::new(dag)),
             replay_guard: Arc::new(Mutex::new(AfirReplayGuard::new(replay_policy))),
             anchored_afir_roots: Arc::new(Mutex::new(HashMap::new())),
@@ -187,15 +193,24 @@ impl MysticetiConsensusEngine {
         }
     }
 
-    /// Initializes the consensus engine with pinned L1 validators and empty fail-closed policies.
+    /// Inicializa o motor de consenso com validadores L1 fixados e par de chaves ML-DSA-65 do nó.
     pub fn with_validators(
         node_id: String,
+        block_keypair: MlDsa65KeyPair,
         validators: BTreeMap<String, MlDsa65PublicKey>,
     ) -> Result<Self, ConsensusError> {
+        if validators.get(&node_id) != Some(&block_keypair.public) {
+            return Err(ConsensusError::InvalidCommittee);
+        }
         let dag = MysticetiDagState::from_committee(validators)?;
         let mut engine = Self::new(node_id);
+        engine.block_keypair = Arc::new(block_keypair);
         engine.dag = Arc::new(Mutex::new(dag));
         Ok(engine)
+    }
+
+    pub fn block_public_key(&self) -> &MlDsa65PublicKey {
+        &self.block_keypair.public
     }
 
     pub fn public_key_bytes(&self) -> [u8; 32] {
@@ -218,6 +233,18 @@ impl MysticetiConsensusEngine {
         let mut keys = self.trusted_afir_keys.lock().unwrap();
         if !keys.contains(&key) {
             keys.push(key);
+        }
+    }
+
+    /// Registra o par de chaves confiáveis (ML-DSA-65 StrongBox + Ed25519 TEE) para compromissos MMR.
+    pub fn add_trusted_mmr_keys(&self, pqc_key: MlDsa65PublicKey, ed25519_key: [u8; 32]) {
+        let mut pqc_keys = self.trusted_mmr_pqc_keys.lock().unwrap();
+        if !pqc_keys.contains(&pqc_key) {
+            pqc_keys.push(pqc_key);
+        }
+        let mut ed_keys = self.trusted_mmr_ed25519_keys.lock().unwrap();
+        if !ed_keys.contains(&ed25519_key) {
+            ed_keys.push(ed25519_key);
         }
     }
 
@@ -316,13 +343,18 @@ impl MysticetiConsensusEngine {
     async fn handle_connection(&self, mut stream: TcpStream) -> Result<(), P2pError> {
         let frame = read_frame(&mut stream).await?;
         let now = Self::now_unix_secs();
-        let response = self.process_authenticated_frame(&frame, now);
+        let response = self.process_authenticated_frame(&frame, now).await;
         let payload = serde_json::to_vec(&response)?;
-        let resp_frame = sign_frame(&self.node_id, &self.signing_key, payload);
+        let resp_frame = sign_frame(
+            &self.node_id,
+            &self.signing_key,
+            Self::now_unix_secs(),
+            payload,
+        );
         write_frame(&mut stream, &resp_frame).await
     }
 
-    pub fn process_authenticated_frame(
+    pub async fn process_authenticated_frame(
         &self,
         frame: &SignedP2pFrame,
         now_secs: u64,
@@ -582,27 +614,33 @@ mod tests {
         (pqc, ed, root)
     }
 
-    #[test]
-    fn test_submitter_acl_fails_closed_when_empty_and_enforces_replay_guard() {
+    #[tokio::test]
+    async fn test_submitter_acl_fails_closed_when_empty_and_enforces_replay_guard() {
         let engine = MysticetiConsensusEngine::new("node-1".into());
         let client_sk = SigningKey::generate(&mut OsRng);
         let client_pk = client_sk.verifying_key().to_bytes();
+        let mmr_pqc = MlDsa65KeyPair::generate();
+        let mmr_ed = SigningKey::generate(&mut OsRng);
 
         // 1. Empty ACL fails closed (rejects all submitters)
         assert!(!engine.is_authorized_submitter(&client_pk));
 
         let msg = HyperspaceMessage::SubmitMmrAnchor {
-            commitment: MmrAnchorCommitment {
-                device_id: "dev-1".into(),
-                checkpoint_seq: 1,
-                bagged_peak_hash: arkhe_core::hash_blake3(b"peak-1"),
-                total_leaves: 4,
-            },
+            commitment: MmrAnchorCommitment::new_signed(
+                "dev-1".into(),
+                1,
+                arkhe_core::hash_blake3(b"peak-1"),
+                4,
+                &mmr_pqc,
+                &mmr_ed,
+            ),
         };
         let payload = serde_json::to_vec(&msg).unwrap();
-        let frame = sign_frame("client-1", &client_sk, payload);
+        let frame = sign_frame("client-1", &client_sk, 1_700_000_000, payload);
 
-        let unauth_resp = engine.process_authenticated_frame(&frame, 1_700_000_000);
+        let unauth_resp = engine
+            .process_authenticated_frame(&frame, 1_700_000_000)
+            .await;
         assert!(matches!(unauth_resp, HyperspaceResponse::Rejected { .. }));
         assert!(!engine.is_mmr_root_anchored(&arkhe_core::hash_blake3(b"peak-1")));
 
@@ -610,12 +648,16 @@ mod tests {
         engine.allow_client(client_pk);
         assert!(engine.is_authorized_submitter(&client_pk));
 
-        let ok_resp = engine.process_authenticated_frame(&frame, 1_700_000_000);
+        let ok_resp = engine
+            .process_authenticated_frame(&frame, 1_700_000_000)
+            .await;
         assert!(matches!(ok_resp, HyperspaceResponse::Anchored { .. }));
         assert!(engine.is_mmr_root_anchored(&arkhe_core::hash_blake3(b"peak-1")));
 
         // 3. Replaying the exact same frame is rejected by AfirReplayGuard
-        let replay_resp = engine.process_authenticated_frame(&frame, 1_700_000_001);
+        let replay_resp = engine
+            .process_authenticated_frame(&frame, 1_700_000_001)
+            .await;
         assert!(matches!(replay_resp, HyperspaceResponse::Rejected { .. }));
     }
 
