@@ -9,7 +9,8 @@
 //!   Ed25519; tampering with any single byte causes `verify_audit_journal` to fail closed.
 
 use crate::ipc::SafetyAuditEvent;
-use arkhe_kernel::{kill_switch_model::EStopState, safety_client::SignedSafetyReceipt};
+use arkhe_kernel::safety_client::SignedSafetyReceipt;
+use arkhe_safety_protocol::SafetyReceiptInput;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -479,45 +480,21 @@ pub fn verify_audit_journal(
     })
 }
 
-/// Signs a BLAKE3-chained [`SignedSafetyReceipt`] (`CanonicalSafetyReceipt`) for
-/// pre-dispatch, post-execution, or E-stop verification (`CG-1`, `CG-5`).
-#[allow(clippy::too_many_arguments)]
+/// Assina um [`SignedSafetyReceipt`] (`CanonicalSafetyReceipt`) encadeado em BLAKE3
+/// a partir dos parâmetros nomeados de [`SafetyReceiptInput`] (`CG-1`, `CG-5`).
 pub fn sign_safety_receipt(
     signing_key: &SigningKey,
-    seq: u64,
-    prev_hash_hex: &str,
-    phase: &str,
-    monotonic_ns: u64,
-    subject: &str,
-    payload_nonce: u64,
-    applied_torque_nm: f64,
-    released_to_wbc: bool,
-    allowed: bool,
-    safety_state: EStopState,
-    watchdog_stage: &str,
-    hardware_estop_active: bool,
+    input: SafetyReceiptInput,
 ) -> SignedSafetyReceipt {
-    SignedSafetyReceipt::seal(
-        signing_key,
-        seq,
-        prev_hash_hex,
-        phase,
-        monotonic_ns,
-        subject,
-        payload_nonce,
-        applied_torque_nm,
-        released_to_wbc,
-        allowed,
-        arkhe_kernel::to_protocol_estop_state(safety_state),
-        watchdog_stage,
-        hardware_estop_active,
-    )
+    SignedSafetyReceipt::seal_input(signing_key, input)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arkhe_kernel::kill_switch_model::{SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION};
+    use arkhe_kernel::kill_switch_model::{
+        EStopState, SafetyCallerRole, REJECTED_AUTHORITY_VIOLATION,
+    };
 
     fn sample_event(ns: u64, action: &str) -> SafetyAuditEvent {
         SafetyAuditEvent {
