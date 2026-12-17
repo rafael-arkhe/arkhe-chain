@@ -2,7 +2,7 @@
 pragma solidity 0.8.28;
 
 import {AegisPolicyRegistry} from "./AegisPolicyRegistry.sol";
-import {ISafetyPlane} from "./ISafetyPlane.sol";
+import {ISafetyPlane, ISafetyPlaneV2} from "./ISafetyPlane.sol";
 import {ISignatureVerifier} from "./ISignatureVerifier.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
@@ -11,7 +11,7 @@ import {ReasonCodes} from "./ReasonCodes.sol";
 /// @dev Totalmente desacoplado dos grampos de atuadores robóticos off-chain em kernel/arkhe-gate.
 ///      Avalia vetos assinados irreversíveis (SAFETY_VETO), disjuntor de guardiões, vetos legados,
 ///      versão ativa de política Aegis, lista de permissão de modelos e orçamento de ações por janela.
-contract SafetyPlane is ISafetyPlane {
+contract SafetyPlane is ISafetyPlaneV2 {
     error Unauthorized();
     error ZeroAddress();
     error PolicyNotActive(bytes32 reasonCode);
@@ -33,6 +33,8 @@ contract SafetyPlane is ISafetyPlane {
     event ModelAllowlistUpdated(bytes32 indexed modelId, bool allowed);
     event WindowConfigUpdated(uint64 windowDuration, uint256 defaultWindowBudget);
     event ModelWindowBudgetUpdated(bytes32 indexed modelId, uint256 budget);
+    event DefaultMaxGasUpdated(uint256 defaultMaxGas);
+    event ModelMaxGasUpdated(bytes32 indexed modelId, uint256 maxGas);
     event HeartbeatConfigUpdated(bool enforced, uint64 ttlSeconds);
     event HeartbeatRelayerUpdated(address indexed previousRelayer, address indexed newRelayer);
     event HeartbeatRecorded(
@@ -103,6 +105,9 @@ contract SafetyPlane is ISafetyPlane {
     uint256 public defaultWindowBudget;
     mapping(bytes32 => uint256) public modelWindowBudget;
     mapping(bytes32 => mapping(uint256 => uint256)) public windowActionCount;
+
+    uint256 public defaultMaxGas;
+    mapping(bytes32 => uint256) public modelMaxGas;
 
     // Supervisão de liveness fail-closed (Juno x/clock v2 heartbeat TTL — ADR-020).
     uint64 public constant MAX_HEARTBEAT_FUTURE_SKEW_SECONDS = 30;
@@ -287,6 +292,24 @@ contract SafetyPlane is ISafetyPlane {
         emit ModelWindowBudgetUpdated(modelId, budget);
     }
 
+    /// @notice Configura o limite padrão de gás (`defaultMaxGas`) imposto na invocação de `IChatModel.chat`.
+    function setDefaultMaxGas(uint256 maxGas) external onlyAdmin {
+        defaultMaxGas = maxGas;
+        emit DefaultMaxGasUpdated(maxGas);
+    }
+
+    /// @notice Configura o limite específico de gás (`modelMaxGas[modelId]`) para um modelo (0 usa `defaultMaxGas`).
+    function setModelMaxGas(bytes32 modelId, uint256 maxGas) external onlyAdmin {
+        modelMaxGas[modelId] = maxGas;
+        emit ModelMaxGasUpdated(modelId, maxGas);
+    }
+
+    /// @inheritdoc ISafetyPlaneV2
+    function effectiveMaxGas(bytes32 modelId) public view override returns (uint256) {
+        uint256 specific = modelMaxGas[modelId];
+        return specific > 0 ? specific : defaultMaxGas;
+    }
+
     /// @notice Habilita ou desabilita a exigência fail-closed de heartbeat Juno x/clock v2 e seu TTL em segundos.
     /// @dev Quando `enforced == true` e `ttlSeconds == 0`, `isActionAllowed` falha fechado com `REJECTED_INDETERMINATE`.
     function setHeartbeatConfig(bool enforced, uint64 ttlSeconds) external onlyAdmin {
@@ -360,6 +383,25 @@ contract SafetyPlane is ISafetyPlane {
         override
         returns (bool allowed, bytes32 reasonCode)
     {
+        return _isActionAllowed(proposalHash, modelId, bytes32(0), false);
+    }
+
+    /// @inheritdoc ISafetyPlaneV2
+    /// @dev Avalia somente-leitura impondo conformidade estrita de `actionScope` contra `PolicyRecord.actionScope`.
+    function isActionAllowed(bytes32 proposalHash, bytes32 modelId, bytes32 actionScope)
+        public
+        view
+        override
+        returns (bool allowed, bytes32 reasonCode)
+    {
+        return _isActionAllowed(proposalHash, modelId, actionScope, true);
+    }
+
+    function _isActionAllowed(bytes32 proposalHash, bytes32 modelId, bytes32 actionScope, bool enforceScope)
+        internal
+        view
+        returns (bool allowed, bytes32 reasonCode)
+    {
         // 0. Veto assinado irreversível (SAFETY_VETO) — prioridade máxima, imune a setProposalVeto
         if (permanentSafetyVeto[proposalHash]) {
             return (false, ReasonCodes.SAFETY_VETO);
@@ -380,7 +422,7 @@ contract SafetyPlane is ISafetyPlane {
             return (false, ReasonCodes.REJECTED_SAFETY_PLANE);
         }
 
-        // 3. Política Aegis ativa, não expirada, não revogada e compatível com modelId
+        // 3. Política Aegis ativa, não expirada, não revogada e compatível com modelId e actionScope
         bytes32 policyId = activePolicyId;
         uint256 policyVersion = activePolicyVersion;
         (bool policyActive, bytes32 policyReason) = policyRegistry.isPolicyVersionActive(policyId, policyVersion);
@@ -391,6 +433,9 @@ contract SafetyPlane is ISafetyPlane {
         AegisPolicyRegistry.PolicyRecord memory record = policyRegistry.getPolicyVersion(policyId, policyVersion);
         if (record.modelId != bytes32(0) && record.modelId != modelId) {
             return (false, ReasonCodes.REJECTED_POLICY_MODEL_MISMATCH);
+        }
+        if (enforceScope && (actionScope == bytes32(0) || record.actionScope != actionScope)) {
+            return (false, ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH);
         }
 
         // 4. Gancho opcional de alegações tipadas AEGIS (fail-closed quando habilitado)
@@ -423,12 +468,29 @@ contract SafetyPlane is ISafetyPlane {
 
     /// @inheritdoc ISafetyPlane
     /// @dev Emite SafetyVetoRecorded em caso de rejeição e contabiliza orçamento quando aprovada.
-    function evaluateAction(bytes32 proposalHash, bytes32 modelId, bytes32)
+    function evaluateAction(bytes32 proposalHash, bytes32 modelId, bytes32 signerKey)
         external
         override
         returns (bool allowed, bytes32 reasonCode)
     {
-        (allowed, reasonCode) = isActionAllowed(proposalHash, modelId);
+        return _evaluateAction(proposalHash, modelId, signerKey, bytes32(0), false);
+    }
+
+    /// @inheritdoc ISafetyPlaneV2
+    /// @dev Emite SafetyVetoRecorded em caso de rejeição (incluindo divergência de `actionScope`) e contabiliza orçamento.
+    function evaluateAction(bytes32 proposalHash, bytes32 modelId, bytes32 signerKey, bytes32 actionScope)
+        external
+        override
+        returns (bool allowed, bytes32 reasonCode)
+    {
+        return _evaluateAction(proposalHash, modelId, signerKey, actionScope, true);
+    }
+
+    function _evaluateAction(bytes32 proposalHash, bytes32 modelId, bytes32, bytes32 actionScope, bool enforceScope)
+        internal
+        returns (bool allowed, bytes32 reasonCode)
+    {
+        (allowed, reasonCode) = _isActionAllowed(proposalHash, modelId, actionScope, enforceScope);
         if (!allowed) {
             emit SafetyVetoRecorded(proposalHash, modelId, activePolicyId, activePolicyVersion, reasonCode);
             return (false, reasonCode);

@@ -325,7 +325,39 @@
     },
     {
       "inputs": [],
+      "name": "defaultMaxGas",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "defaultWindowBudget",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "effectiveMaxGas",
       "outputs": [
         {
           "internalType": "uint256",
@@ -350,7 +382,46 @@
         },
         {
           "internalType": "bytes32",
-          "name": "",
+          "name": "signerKey",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "actionScope",
+          "type": "bytes32"
+        }
+      ],
+      "name": "evaluateAction",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "allowed",
+          "type": "bool"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "reasonCode",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "signerKey",
           "type": "bytes32"
         }
       ],
@@ -696,6 +767,40 @@
       "inputs": [
         {
           "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "actionScope",
+          "type": "bytes32"
+        }
+      ],
+      "name": "isActionAllowed",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "allowed",
+          "type": "bool"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "reasonCode",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
           "name": "scope",
           "type": "bytes32"
         }
@@ -758,6 +863,25 @@
           "internalType": "uint64",
           "name": "",
           "type": "uint64"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "modelMaxGas",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
         }
       ],
       "stateMutability": "view",
@@ -1015,6 +1139,19 @@
     {
       "inputs": [
         {
+          "internalType": "uint256",
+          "name": "maxGas",
+          "type": "uint256"
+        }
+      ],
+      "name": "setDefaultMaxGas",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "address",
           "name": "guardian",
           "type": "address"
@@ -1075,6 +1212,24 @@
         }
       ],
       "name": "setModelAllowed",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint256",
+          "name": "maxGas",
+          "type": "uint256"
+        }
+      ],
+      "name": "setModelMaxGas",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -1401,6 +1556,19 @@
       "anonymous": false,
       "inputs": [
         {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "defaultMaxGas",
+          "type": "uint256"
+        }
+      ],
+      "name": "DefaultMaxGasUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
           "indexed": true,
           "internalType": "address",
           "name": "guardian",
@@ -1508,6 +1676,25 @@
         }
       ],
       "name": "ModelAllowlistUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "maxGas",
+          "type": "uint256"
+        }
+      ],
+      "name": "ModelMaxGasUpdated",
       "type": "event"
     },
     {
@@ -1826,7 +2013,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "183b94c9e702f74c4b618747071f88aee439cb5115ce6062d8184d6562badde9",
+  "abi_sha256": "26f92f92cfeadeb8d443bde8c017b1ca7cf639b8dc1f8eb202fe71c77eebe01c",
   "contract": "SafetyPlane",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

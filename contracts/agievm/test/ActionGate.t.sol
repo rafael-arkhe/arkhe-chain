@@ -752,7 +752,11 @@ contract ActionGateTest is Test {
             proofEnvelope: "",
             proofPublicInputs: new bytes32[](0),
             teeAttestation: "",
-            dualFactor: emptyDualFactor
+            dualFactor: emptyDualFactor,
+            actionScope: bytes32(0),
+            planId: bytes32(0),
+            stepIndex: 0,
+            parentReceiptHash: bytes32(0)
         });
         bytes32 messageHash = gate.computeRequestV2MessageHash(req);
         (uint8 sv, bytes32 sr, bytes32 ss) = vm.sign(SIGNER_PK, messageHash);

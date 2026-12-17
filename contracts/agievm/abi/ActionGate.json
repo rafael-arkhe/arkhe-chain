@@ -46,6 +46,19 @@
     },
     {
       "inputs": [],
+      "name": "CAP_HTN_STEP",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "CAP_PROOF_ENVELOPE",
       "outputs": [
         {
@@ -303,6 +316,26 @@
               "internalType": "struct ActionGate.DualFactorProof",
               "name": "dualFactor",
               "type": "tuple"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "actionScope",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "planId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "stepIndex",
+              "type": "uint256"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "parentReceiptHash",
+              "type": "bytes32"
             }
           ],
           "internalType": "struct ActionGate.ActionRequestV2",
@@ -345,6 +378,19 @@
         }
       ],
       "name": "computeTrustAttestationDigest",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "defaultActionScope",
       "outputs": [
         {
           "internalType": "bytes32",
@@ -564,6 +610,26 @@
               "internalType": "struct ActionGate.DualFactorProof",
               "name": "dualFactor",
               "type": "tuple"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "actionScope",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "planId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "stepIndex",
+              "type": "uint256"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "parentReceiptHash",
+              "type": "bytes32"
             }
           ],
           "internalType": "struct ActionGate.ActionRequestV2",
@@ -671,6 +737,19 @@
       "outputs": [
         {
           "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "htnStepVerifier",
+      "outputs": [
+        {
+          "internalType": "contract IHTNStepVerifier",
           "name": "",
           "type": "address"
         }
@@ -853,6 +932,19 @@
     {
       "inputs": [
         {
+          "internalType": "bytes32",
+          "name": "scope",
+          "type": "bytes32"
+        }
+      ],
+      "name": "setDefaultActionScope",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "address",
           "name": "zkVerifier_",
           "type": "address"
@@ -877,6 +969,19 @@
         }
       ],
       "name": "setGovernance",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "contract IHTNStepVerifier",
+          "name": "verifier_",
+          "type": "address"
+        }
+      ],
+      "name": "setHtnStepVerifier",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -1256,6 +1361,25 @@
       "inputs": [
         {
           "indexed": true,
+          "internalType": "bytes32",
+          "name": "previousScope",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "newScope",
+          "type": "bytes32"
+        }
+      ],
+      "name": "DefaultActionScopeUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
           "internalType": "address",
           "name": "zkVerifier",
           "type": "address"
@@ -1318,6 +1442,25 @@
         }
       ],
       "name": "HighValueActionVerified",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "previousVerifier",
+          "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "newVerifier",
+          "type": "address"
+        }
+      ],
+      "name": "HtnStepVerifierUpdated",
       "type": "event"
     },
     {
@@ -1571,7 +1714,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "47e5e80608c5286274aeca4c387f64f0128587c774cfc1378665f84ea56a4843",
+  "abi_sha256": "e20625b2b0e2bd0b6f1ceb8372890ea231350a6620417eb97bccf0a5dc2cc7a1",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

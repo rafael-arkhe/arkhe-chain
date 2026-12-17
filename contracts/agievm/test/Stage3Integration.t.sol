@@ -5,9 +5,11 @@ import {ActionGate} from "../src/ActionGate.sol";
 import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {EIP1271Verifier} from "../src/EIP1271Verifier.sol";
+import {HtnStepVerifier} from "../src/HtnStepVerifier.sol";
 import {IChatModel} from "../src/IChatModel.sol";
 import {IEd25519Verifier} from "../src/IEd25519Verifier.sol";
 import {IERC1271} from "../src/IERC1271.sol";
+import {IHTNStepVerifier} from "../src/IHTNStepVerifier.sol";
 import {ISafetyPlane} from "../src/ISafetyPlane.sol";
 import {ISignatureVerifier} from "../src/ISignatureVerifier.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
@@ -17,6 +19,7 @@ import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
 import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
 import {SignatureVerifierRouter} from "../src/SignatureVerifierRouter.sol";
+import {WormGraphReceiptAnchor} from "../src/WormGraphReceiptAnchor.sol";
 
 interface Vm {
     struct Log {
@@ -113,6 +116,31 @@ contract MockEd25519ForStage3 is IEd25519Verifier {
 
     function supportedScheme() external pure override returns (bytes32) {
         return ReasonCodes.SCHEME_ED25519;
+    }
+}
+
+/// @notice Modelo de teste que consome gás configurável para validar o teto `maxGas` em `ActionGate`.
+contract GasHeavyChatModel is IChatModel {
+    uint256 public immutable iterations;
+
+    constructor(uint256 iterations_) {
+        iterations = iterations_;
+    }
+
+    function card() external pure override returns (string memory) {
+        return "gas-heavy-chat-model";
+    }
+
+    function chat(bytes calldata prompt) external view override returns (Answer memory answer) {
+        bytes32 acc = keccak256(prompt);
+        for (uint256 i = 0; i < iterations; i++) {
+            acc = keccak256(abi.encode(acc, i));
+        }
+        return Answer({read: prompt, reply: abi.encodePacked(acc), seed: acc});
+    }
+
+    function replay(bytes calldata prompt, bytes32 seed) external pure override returns (Answer memory answer) {
+        return Answer({read: prompt, reply: prompt, seed: seed});
     }
 }
 
@@ -677,5 +705,187 @@ contract Stage3IntegrationTest {
         ActionGate.GateResult memory res =
             gate.executeAction(PROPOSAL_HASH, MODEL_ID, 42, PROMPT, sig, ed25519Pubkey, ReasonCodes.SCHEME_ED25519);
         _assertValidS3Receipt(res, PROPOSAL_HASH, MODEL_ID, 42, ReasonCodes.SCHEME_ED25519, vm.getRecordedLogs());
+    }
+
+    function _buildSignedV2Request(
+        uint256 nonce,
+        bytes32 actionScope,
+        uint256 capabilityFlags,
+        bytes32 planId,
+        uint256 stepIndex,
+        bytes32 parentReceiptHash
+    ) internal returns (ActionGate.ActionRequestV2 memory req) {
+        req.proposalHash = keccak256(abi.encode(PROPOSAL_HASH, nonce, planId, stepIndex));
+        req.modelId = MODEL_ID;
+        req.nonce = nonce;
+        req.prompt = PROMPT;
+        req.pubkey = abi.encodePacked(eoaSigner);
+        req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+        req.capabilityFlags = capabilityFlags;
+        req.actionScope = actionScope;
+        req.planId = planId;
+        req.stepIndex = stepIndex;
+        req.parentReceiptHash = parentReceiptHash;
+        bytes32 digest = gate.computeRequestV2MessageHash(req);
+        req.signature = _signEcdsa(EOA_PK, digest);
+    }
+
+    /// 8. Enforcement on-chain de `PolicyRecord.actionScope`: escopo divergente falha fechado com REJECTED_POLICY_SCOPE_MISMATCH.
+    function testStage3RejectsPolicyActionScopeMismatch() public {
+        bytes32 validScope = keccak256("scope:chat:governed");
+        bytes32 wrongScope = keccak256("scope:tool:unapproved");
+        bytes memory pubkey = abi.encodePacked(eoaSigner);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+
+        // Inspeção somente leitura no SafetyPlane rejeita escopo divergente ou zerado.
+        (bool allowedWrong, bytes32 reasonWrong) = safetyPlane.isActionAllowed(PROPOSAL_HASH, MODEL_ID, wrongScope);
+        assert(!allowedWrong);
+        assert(reasonWrong == ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH);
+
+        (bool allowedZero, bytes32 reasonZero) = safetyPlane.isActionAllowed(PROPOSAL_HASH, MODEL_ID, bytes32(0));
+        assert(!allowedZero);
+        assert(reasonZero == ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH);
+
+        // Execução via ActionGate.executeRequestV2 com escopo divergente falha fechado antes de chat() e sem mutar lastNonce.
+        // Ao todo o teste deve invocar mockModel.chat exatamente 1 vez (apenas no caso aprovado abaixo).
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
+        ActionGate.ActionRequestV2 memory badReq = _buildSignedV2Request(1, wrongScope, 0, bytes32(0), 0, bytes32(0));
+        ActionGate.GateResult memory badRes = gate.executeRequestV2(badReq);
+        assert(!badRes.approved);
+        assert(badRes.reasonCode == ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH);
+        assert(gate.lastNonce(signerKey) == 0);
+
+        // Escopo compatível com PolicyRecord.actionScope aprova e avança o nonce.
+        ActionGate.ActionRequestV2 memory okReq = _buildSignedV2Request(1, validScope, 0, bytes32(0), 0, bytes32(0));
+        ActionGate.GateResult memory okRes = gate.executeRequestV2(okReq);
+        assert(okRes.approved);
+        assert(okRes.reasonCode == ReasonCodes.APPROVED);
+        assert(gate.lastNonce(signerKey) == 1);
+    }
+
+    /// 9. Enforcement on-chain do teto `maxGas` em `IChatModel.chat`: falha fechada sem mutar `lastNonce` nem ancorar recibo.
+    function testStage3EnforcesChatModelMaxGasCap() public {
+        bytes32 validScope = keccak256("scope:chat:governed");
+        bytes32 heavyModelId = keccak256("chatevm-gas-heavy-stage3");
+        bytes memory pubkey = abi.encodePacked(eoaSigner);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+
+        WormGraphReceiptAnchor anchor = new WormGraphReceiptAnchor(address(gate));
+        gate.setReceiptAnchor(anchor);
+
+        GasHeavyChatModel heavyModel = new GasHeavyChatModel(2_000);
+        modelRegistry.setModel(heavyModelId, address(heavyModel));
+        safetyPlane.setModelAllowed(heavyModelId, true);
+        uint256 heavyPolicyVer = policyRegistry.registerPolicy(
+            POLICY_ID,
+            heavyModelId,
+            AegisPolicyRegistry.RiskLevel.MEDIUM,
+            validScope,
+            uint64(block.timestamp + 1 days),
+            keccak256("aegis-policy-doc-heavy")
+        );
+        safetyPlane.setActivePolicy(POLICY_ID, heavyPolicyVer);
+
+        // Teto restrito de gás (modelMaxGas) faz chat{gas: maxGas} exceder o orçamento e falhar fechado.
+        safetyPlane.setDefaultMaxGas(500_000);
+        safetyPlane.setModelMaxGas(heavyModelId, 25_000);
+        assert(safetyPlane.effectiveMaxGas(heavyModelId) == 25_000);
+
+        ActionGate.ActionRequestV2 memory req;
+        req.proposalHash = keccak256(abi.encode(PROPOSAL_HASH, heavyModelId, uint256(1)));
+        req.modelId = heavyModelId;
+        req.nonce = 1;
+        req.prompt = PROMPT;
+        req.pubkey = pubkey;
+        req.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+        req.actionScope = validScope;
+        req.signature = _signEcdsa(EOA_PK, gate.computeRequestV2MessageHash(req));
+
+        ActionGate.GateResult memory exceededRes = gate.executeRequestV2(req);
+        assert(!exceededRes.approved);
+        assert(exceededRes.reasonCode == ReasonCodes.REJECTED_GAS_LIMIT_EXCEEDED);
+        assert(exceededRes.receiptHash == bytes32(0));
+        assert(gate.lastNonce(signerKey) == 0);
+        assert(anchor.sequence() == 0);
+
+        // Aumentar o teto acima do consumo real permite a execução com o mesmo nonce (que não foi consumido).
+        safetyPlane.setModelMaxGas(heavyModelId, 1_500_000);
+        ActionGate.GateResult memory okRes = gate.executeRequestV2(req);
+        assert(okRes.approved);
+        assert(okRes.reasonCode == ReasonCodes.APPROVED);
+        assert(gate.lastNonce(signerKey) == 1);
+        assert(anchor.sequence() == 1);
+    }
+
+    /// 10. Enforcement on-chain de passos HTN (`CAP_HTN_STEP`): aprova cadeia causal válida e rejeita passo fora de ordem ou pai inexistente.
+    function testStage3RejectsOutOfOrderHtnStep() public {
+        bytes32 validScope = keccak256("scope:chat:governed");
+        bytes32 planId = keccak256("htn-plan-stage3-001");
+        bytes memory pubkey = abi.encodePacked(eoaSigner);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+
+        WormGraphReceiptAnchor anchor = new WormGraphReceiptAnchor(address(gate));
+        gate.setReceiptAnchor(anchor);
+
+        // Ao todo, apenas os 2 passos válidos (passo 1 e passo 2) podem invocar mockModel.chat();
+        // todas as 4 tentativas rejeitadas devem bloquear antes da execução do modelo.
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 2);
+
+        // Sem HtnStepVerifier vinculado, CAP_HTN_STEP falha fechado com REJECTED_HTN_VERIFIER_UNSET.
+        ActionGate.ActionRequestV2 memory unsetReq =
+            _buildSignedV2Request(1, validScope, gate.CAP_HTN_STEP(), planId, 1, bytes32(0));
+        ActionGate.GateResult memory unsetRes = gate.executeRequestV2(unsetReq);
+        assert(!unsetRes.approved);
+        assert(unsetRes.reasonCode == ReasonCodes.REJECTED_HTN_VERIFIER_UNSET);
+        assert(gate.lastNonce(signerKey) == 0);
+
+        HtnStepVerifier htnVerifier = new HtnStepVerifier(address(gate), anchor);
+        gate.setHtnStepVerifier(htnVerifier);
+
+        // Passo inicial fora de ordem (stepIndex == 2 antes do 1) deve falhar fechado sem chamar chat() nem avançar nonce.
+        ActionGate.ActionRequestV2 memory jumpReq =
+            _buildSignedV2Request(1, validScope, gate.CAP_HTN_STEP(), planId, 2, bytes32(0));
+        ActionGate.GateResult memory jumpRes = gate.executeRequestV2(jumpReq);
+        assert(!jumpRes.approved);
+        assert(jumpRes.reasonCode == ReasonCodes.REJECTED_HTN_STEP_OUT_OF_ORDER);
+        assert(gate.lastNonce(signerKey) == 0);
+
+        // Passo 1 válido (raiz do plano) aprova, ancora recibo e atualiza progresso do plano.
+        ActionGate.ActionRequestV2 memory step1Req =
+            _buildSignedV2Request(1, validScope, gate.CAP_HTN_STEP(), planId, 1, bytes32(0));
+        ActionGate.GateResult memory step1Res = gate.executeRequestV2(step1Req);
+        assert(step1Res.approved);
+        assert(step1Res.reasonCode == ReasonCodes.APPROVED);
+        assert(anchor.sequence() == 1);
+        assert(anchor.sequenceByReceiptHash(step1Res.receiptHash) == 1);
+        IHTNStepVerifier.PlanProgress memory prog1 = htnVerifier.getPlanProgress(planId);
+        assert(prog1.initialized && prog1.lastStepIndex == 1 && prog1.lastReceiptHash == step1Res.receiptHash);
+
+        // Passo 2 com parentReceiptHash inexistente no WormGraphReceiptAnchor falha fechado com REJECTED_HTN_PARENT_NOT_ANCHORED.
+        ActionGate.ActionRequestV2 memory badParentReq = _buildSignedV2Request(
+            2, validScope, gate.CAP_HTN_STEP(), planId, 2, keccak256("unanchored-parent-receipt")
+        );
+        ActionGate.GateResult memory badParentRes = gate.executeRequestV2(badParentReq);
+        assert(!badParentRes.approved);
+        assert(badParentRes.reasonCode == ReasonCodes.REJECTED_HTN_PARENT_NOT_ANCHORED);
+        assert(gate.lastNonce(signerKey) == 1);
+
+        // Passo 3 pulando passo 2 falha fechado com REJECTED_HTN_STEP_OUT_OF_ORDER.
+        ActionGate.ActionRequestV2 memory skipReq =
+            _buildSignedV2Request(2, validScope, gate.CAP_HTN_STEP(), planId, 3, step1Res.receiptHash);
+        ActionGate.GateResult memory skipRes = gate.executeRequestV2(skipReq);
+        assert(!skipRes.approved);
+        assert(skipRes.reasonCode == ReasonCodes.REJECTED_HTN_STEP_OUT_OF_ORDER);
+        assert(gate.lastNonce(signerKey) == 1);
+
+        // Passo 2 encadeado ao parentReceiptHash ancorado do passo 1 aprova e avança o plano.
+        ActionGate.ActionRequestV2 memory step2Req =
+            _buildSignedV2Request(2, validScope, gate.CAP_HTN_STEP(), planId, 2, step1Res.receiptHash);
+        ActionGate.GateResult memory step2Res = gate.executeRequestV2(step2Req);
+        assert(step2Res.approved);
+        assert(step2Res.reasonCode == ReasonCodes.APPROVED);
+        assert(anchor.sequence() == 2);
+        IHTNStepVerifier.PlanProgress memory prog2 = htnVerifier.getPlanProgress(planId);
+        assert(prog2.initialized && prog2.lastStepIndex == 2 && prog2.lastReceiptHash == step2Res.receiptHash);
     }
 }
