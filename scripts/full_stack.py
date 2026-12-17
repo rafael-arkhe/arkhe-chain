@@ -32,10 +32,75 @@ def run(command):
     )
 
 
-def request(url, headers=None):
+def request(url, headers=None, data=None, method=None):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(urllib.request.Request(url, headers=headers or {}), timeout=10) as response:
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+    with opener.open(req, timeout=10) as response:
         return response.read().decode()
+
+
+def build_synthetic_otlp_trace(trace_id, span_id, span_name="arkhe.verify.synthetic"):
+    start_ns = time.time_ns()
+    end_ns = start_ns + 1_000_000
+    return {
+        "resourceSpans": [
+            {
+                "resource": {
+                    "attributes": [
+                        {
+                            "key": "service.name",
+                            "value": {"stringValue": "arkhe-full-stack-verify"},
+                        }
+                    ]
+                },
+                "scopeSpans": [
+                    {
+                        "scope": {"name": "arkhe.full_stack.verify"},
+                        "spans": [
+                            {
+                                "traceId": trace_id,
+                                "spanId": span_id,
+                                "name": span_name,
+                                "kind": 1,
+                                "startTimeUnixNano": str(start_ns),
+                                "endTimeUnixNano": str(end_ns),
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+
+
+def verify_otlp_trace_roundtrip(
+    otlp_url="http://127.0.0.1:4318/v1/traces",
+    tempo_base="http://127.0.0.1:3200",
+    attempts=30,
+    delay=2,
+):
+    trace_id = secrets.token_hex(16)
+    span_id = secrets.token_hex(8)
+    span_name = "arkhe.verify.synthetic"
+    payload = json.dumps(build_synthetic_otlp_trace(trace_id, span_id, span_name)).encode()
+    request(
+        otlp_url,
+        headers={"Content-Type": "application/json"},
+        data=payload,
+        method="POST",
+    )
+    query_url = f"{tempo_base}/api/traces/{trace_id}"
+    for attempt in range(attempts):
+        try:
+            body = request(query_url)
+            parsed = json.loads(body)
+            assert parsed and span_name in body, f"Synthetic span {span_name} missing in Tempo"
+            return trace_id
+        except Exception:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(delay)
+    return trace_id
 
 
 def verify(cfg):
@@ -44,6 +109,8 @@ def verify(cfg):
         (8787, "/health"),
         (9090, "/-/ready"),
         (3002, "/api/health"),
+        (3200, "/ready"),
+        (9093, "/-/ready"),
     ]:
         for attempt in range(90):
             try:
@@ -74,17 +141,29 @@ def verify(cfg):
             url = "http://127.0.0.1:9090/api/v1/query?query=up%7Bjob%3D%22arkhe%22%7D"
             result = json.loads(request(url))["data"]["result"]
             assert result and all(row["value"][1] == "1" for row in result)
+            am_data = json.loads(request("http://127.0.0.1:9090/api/v1/alertmanagers"))["data"]
+            active_ams = [am.get("url", "") for am in am_data.get("activeAlertmanagers", [])]
+            assert any("alertmanager:9093" in am_url for am_url in active_ams), (
+                f"Prometheus activeAlertmanagers missing alertmanager:9093: {active_ams}"
+            )
             proxy = "http://127.0.0.1:3002/api/datasources/proxy/uid/arkhe-prometheus/api/v1/query?query=up"
             assert (
                 json.loads(request(proxy, {"Authorization": "Basic " + auth}))["status"]
                 == "success"
             )
+            tempo_proxy = "http://127.0.0.1:3002/api/datasources/proxy/uid/arkhe-tempo/ready"
+            assert "ready" in request(tempo_proxy, {"Authorization": "Basic " + auth}).lower()
             break
         except Exception:
             if attempt == 29:
                 raise
             time.sleep(2)
-    print("PASS Redis PING; Prometheus scraped MCP; Grafana datasource proxy queried Prometheus")
+    trace_id = verify_otlp_trace_roundtrip()
+    print(
+        f"PASS Redis PING; Prometheus scraped MCP & Alertmanager; "
+        f"Grafana proxies (arkhe-prometheus, arkhe-tempo) ready; "
+        f"OTLP synthetic trace {trace_id} retrieved from Tempo"
+    )
     run(
         [sys.executable, "scripts/live_http_conformance.py", "--engine", ENGINE[0]]
         + (["--connection", ENGINE[2]] if ENGINE[0] == "podman" else [])
