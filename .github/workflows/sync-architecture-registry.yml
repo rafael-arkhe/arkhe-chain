@@ -95,38 +95,85 @@ jobs:
             exit 1
           fi
 
+          if [[ -f "target/${GUARD_WORKFLOW_PATH}" ]]; then
+            python3 - "target/${GUARD_WORKFLOW_PATH}" "${SOURCE_SHA}" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          wf_path = Path(sys.argv[1])
+          source_sha = sys.argv[2]
+          content = wf_path.read_text(encoding="utf-8")
+
+          updated, uses_count = re.subn(
+              r"(rafael-arkhe/arkhe-chain/\.github/workflows/[A-Za-z0-9_.-]+\.yml@)[0-9a-f]{40}",
+              rf"\g<1>{source_sha}",
+              content,
+          )
+          updated, ref_count = re.subn(
+              r"(\bregistry_ref:\s*)[0-9a-f]{40}",
+              rf"\g<1>{source_sha}",
+              updated,
+          )
+          if uses_count == 0 or ref_count == 0:
+              raise SystemExit(
+                  f"Falha ao atualizar pinos em {wf_path}: uses={uses_count}, registry_ref={ref_count}"
+              )
+          wf_path.write_text(updated, encoding="utf-8")
+          PY
+          fi
+
+          set +e
           python3 target/scripts/check_architecture_registry.py \
             --repo-root target \
-            --repo "${TARGET_REPO}"
+            --repo "${TARGET_REPO}" > "${DRIFT_REPORT_FILE}" 2>&1
+          validation_rc=$?
+          set -e
+
+          if [[ "${validation_rc}" -eq 0 ]]; then
+            validation_summary="- \`python3 scripts/check_architecture_registry.py --repo ${TARGET_REPO}\` executado com sucesso (código de saída \`0\`)."
+            drift_section=""
+          else
+            validation_summary="- \`python3 scripts/check_architecture_registry.py --repo ${TARGET_REPO}\` detectou drift pré-existente (código de saída \`${validation_rc}\`, política \`${DRIFT_POLICY}\`). O PR foi aberto para atualizar os pinos e expor o diagnóstico abaixo."
+            drift_excerpt="$(head -n 80 "${DRIFT_REPORT_FILE}" | cut -c1-4000)"
+            drift_section="$(printf '\n### Diagnóstico de drift detectado\n\n```text\n%s\n```\n' "${drift_excerpt}")"
+          fi
 
           cd target
-          if git diff --quiet -- architecture-registry.toml scripts/check_architecture_registry.py; then
-            echo "Nenhuma alteração necessária em ${TARGET_REPO} (hashes já sincronizados)."
+          sync_paths=(architecture-registry.toml scripts/check_architecture_registry.py)
+          if [[ -f "${GUARD_WORKFLOW_PATH}" ]]; then
+            sync_paths+=("${GUARD_WORKFLOW_PATH}")
+          fi
+
+          if git diff --quiet -- "${sync_paths[@]}"; then
+            echo "Nenhuma alteração necessária em ${TARGET_REPO} (hashes e pinos já sincronizados)."
             exit 0
           fi
 
           git config user.name "arkhe-registry-sync[bot]"
           git config user.email "arkhe-registry-sync[bot]@users.noreply.github.com"
           git checkout -B "${SYNC_BRANCH}"
-          git add architecture-registry.toml scripts/check_architecture_registry.py
-          git commit -m "chore(architecture): sincronizar registro e validador canônico (${SOURCE_SHA:0:12})"
+          git add "${sync_paths[@]}"
+          git commit -m "chore(architecture): sincronizar registro, validador e pino de guarda (${SOURCE_SHA:0:12})"
 
           # Nunca faz push direto na branch principal; envia apenas para a branch de PR dedicada.
           git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${TARGET_REPO}.git"
           git push --force-with-lease origin "HEAD:refs/heads/${SYNC_BRANCH}"
 
-          pr_title="chore(architecture): sincronizar registro arquitetural e validador canônico"
+          pr_title="chore(architecture): sincronizar registro arquitetural, validador e pino de guarda"
           pr_body="$(cat <<EOF
           Sincronização automática a partir de \`rafael-arkhe/arkhe-chain@${SOURCE_SHA}\`.
 
-          ## Hashes SHA-256 esperados
+          ## Hashes SHA-256 e pinos esperados
 
           - \`architecture-registry.toml\`: \`${REGISTRY_SHA}\`
           - \`scripts/check_architecture_registry.py\`: \`${VALIDATOR_SHA}\`
+          - \`${GUARD_WORKFLOW_PATH}\` (\`uses:\` e \`registry_ref:\`): \`${SOURCE_SHA}\`
 
           ## Validação local
 
-          - \`python3 scripts/check_architecture_registry.py --repo ${TARGET_REPO}\` executado com sucesso (código de saída \`0\`).
+          ${validation_summary}
+          ${drift_section}
           EOF
           )"
 
