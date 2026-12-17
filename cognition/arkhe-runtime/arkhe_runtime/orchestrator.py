@@ -19,9 +19,17 @@ from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 import numpy as np
 
 from arkhe_runtime.action_gate_client import (
+    REASON_G_FAIL_HEX,
+    REASON_REJECTED_SEAM_S7_FAILED_HEX,
+    REASON_REJECTED_SEAM_S7_MISSING_HEX,
+    TERMINAL_STATE_E_EXEC,
+    TERMINAL_STATE_G_FAIL,
+    ActionGateReceipt,
+    build_g_fail_payload,
+)
+from arkhe_runtime.action_gate_client import (
     ActionGateClient as EvmActionGateClient,
 )
-from arkhe_runtime.action_gate_client import ActionGateReceipt
 from arkhe_runtime.affect import AffectiveController
 from arkhe_runtime.decision import CausalDecisionEngine
 from arkhe_runtime.driver import IntrinsicDriver
@@ -136,9 +144,9 @@ def _dispatch_action_gate(
             step_index=step_index,
         )
 
-    approved = bool(result.approved)
-    if approved:
-        # Defesa em profundidade: recibos EVM exigem âncora on-chain (sequence > 0 e mmr_root não nulo).
+    s3_approved = bool(result.approved)
+    if s3_approved:
+        # Defesa em profundidade (S3): recibos EVM exigem âncora on-chain (sequence > 0 e mmr_root não nulo).
         if isinstance(result, ActionGateReceipt):
             if (
                 not isinstance(result.sequence, int)
@@ -146,7 +154,7 @@ def _dispatch_action_gate(
                 or result.sequence <= 0
                 or result.mmr_root in (None, "", ZERO_BYTES32_HEX)
             ):
-                approved = False
+                s3_approved = False
         else:
             metadata = getattr(result, "metadata", None)
             if isinstance(metadata, dict) and ("sequence" in metadata or "mmr_root" in metadata):
@@ -158,7 +166,28 @@ def _dispatch_action_gate(
                     or seq <= 0
                     or mmr_root in (None, "", ZERO_BYTES32_HEX)
                 ):
-                    approved = False
+                    s3_approved = False
+
+    # Conjunção obrigatória `S3 && S7 -> E_EXEC`: Seam S7 precisa estar explicitamente aprovado.
+    if isinstance(result, ActionGateReceipt):
+        seam_s7_approved = bool(result.seam_s7_approved) and result.seam_s7_digest not in (
+            None,
+            "",
+            ZERO_BYTES32_HEX,
+        )
+    else:
+        raw_meta = getattr(result, "metadata", None)
+        if isinstance(raw_meta, dict):
+            s7_digest = raw_meta.get("seam_s7_digest")
+            seam_s7_approved = bool(raw_meta.get("seam_s7_approved")) and s7_digest not in (
+                None,
+                "",
+                ZERO_BYTES32_HEX,
+            )
+        else:
+            seam_s7_approved = False
+
+    approved = s3_approved and seam_s7_approved
 
     raw_receipt_hash = result.receipt_hash
     actuation_grant: ActuationGrant | None = None
@@ -189,9 +218,24 @@ def _dispatch_action_gate(
     else:
         action_gate_metadata = {}
 
+    terminal_state = TERMINAL_STATE_E_EXEC if approved else TERMINAL_STATE_G_FAIL
+    cause_code = (
+        result.reason_code
+        if approved
+        else (
+            REASON_REJECTED_SEAM_S7_FAILED_HEX
+            if (s3_approved and not seam_s7_approved)
+            else result.reason_code
+        )
+    )
+    action_gate_metadata["terminal_state"] = terminal_state
+    action_gate_metadata["s3_approved"] = s3_approved
+    action_gate_metadata["seam_s7_approved"] = seam_s7_approved
+    action_gate_metadata["cause_code"] = cause_code
+
     action_gate_payload: ActionGatePayload = {
         "approved": approved,
-        "reason_code": result.reason_code,
+        "reason_code": cause_code,
         "receipt_hash": result.receipt_hash if approved else None,
         "chat_seed": result.chat_seed if approved else None,
         "reply_hash": result.reply_hash if approved else None,
@@ -200,8 +244,13 @@ def _dispatch_action_gate(
     }
     if hasattr(result, "to_dict") and callable(result.to_dict):
         action_gate_receipt_dict = result.to_dict()
+        action_gate_receipt_dict["terminal_state"] = terminal_state
+        action_gate_receipt_dict["s3_approved"] = s3_approved
+        action_gate_receipt_dict["seam_s7_approved"] = seam_s7_approved
+        action_gate_receipt_dict["cause_code"] = cause_code
         if not approved:
             action_gate_receipt_dict["approved"] = False
+            action_gate_receipt_dict["reason_code"] = cause_code
             action_gate_receipt_dict["receipt_hash"] = ZERO_BYTES32_HEX
             action_gate_receipt_dict["chat_seed"] = ZERO_BYTES32_HEX
             action_gate_receipt_dict["reply_hash"] = ZERO_BYTES32_HEX
@@ -1086,13 +1135,28 @@ class AgenticCognitiveCycle:
             action_gate_receipt_dict: dict[str, Any] | None = None
             ag_result: ActionGateReceipt | ActionGateExecutionResult | None = None
             actuation_grant: ActuationGrant | None = None
-            actuation_allowed = True
-            if (
-                self.action_gate_client is not None
-                and action is not None
-                and action in LEGAL_ACTIONS.get(anchor, ())
-                and ethics["verdict"] != "VETO"
+            actuation_allowed = False
+            if self.action_gate_client is None:
+                action_gate_payload = build_g_fail_payload(
+                    REASON_REJECTED_SEAM_S7_MISSING_HEX,
+                    reason="action_gate_client ausente (fail-closed para G_FAIL)",
+                    s3_approved=False,
+                    seam_s7_approved=False,
+                )
+                action_gate_receipt_dict = dict(action_gate_payload)
+            elif (
+                action is None
+                or action not in LEGAL_ACTIONS.get(anchor, ())
+                or ethics["verdict"] == "VETO"
             ):
+                action_gate_payload = build_g_fail_payload(
+                    REASON_G_FAIL_HEX,
+                    reason="ação ausente, ilegal ou vetada pela ética (curto-circuito G_FAIL)",
+                    s3_approved=False,
+                    seam_s7_approved=False,
+                )
+                action_gate_receipt_dict = dict(action_gate_payload)
+            else:
                 causal_parents = tuple(
                     ep.record_hash for ep in (decision.get("anchored_episodes") or [])[:4]
                 )
@@ -1131,6 +1195,7 @@ class AgenticCognitiveCycle:
                         },
                         checkpoint_handle=pre_step_handle.handle_token,
                     )
+                    halt_payload["terminal_state"] = TERMINAL_STATE_G_FAIL
                     halt_payload["action_gate"] = action_gate_payload
                     halt_payload["action_gate_receipt"] = action_gate_receipt_dict
                     return halt_payload
@@ -1143,6 +1208,7 @@ class AgenticCognitiveCycle:
                 return {
                     "halted": False,
                     "actuation_allowed": False,
+                    "terminal_state": TERMINAL_STATE_G_FAIL,
                     "l4_gate": serialized_gate,
                     "metacognitive_gate": serialized_gate,
                     "checkpoint_handle": pre_step_handle.handle_token,
@@ -1289,6 +1355,7 @@ class AgenticCognitiveCycle:
             return {
                 "halted": False,
                 "actuation_allowed": actuation_allowed,
+                "terminal_state": TERMINAL_STATE_E_EXEC,
                 "l4_gate": serialized_gate,
                 "metacognitive_gate": serialized_gate,
                 "checkpoint_handle": pre_step_handle.handle_token,
