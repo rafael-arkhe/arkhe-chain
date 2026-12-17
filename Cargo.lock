@@ -2737,6 +2737,7 @@ name = "arkhe-safety-gateway"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "arkhe-federation-proto",
  "arkhe-gate",
  "arkhe-governance",
  "arkhe-kernel",
@@ -2753,11 +2754,14 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "libc",
+ "rcgen",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
+ "tonic",
  "tracing",
 ]
 
