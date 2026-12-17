@@ -97,6 +97,8 @@ impl fmt::Display for BlockedCode {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActionProposal {
     pub actuator_id: String,
+    /// Índice físico da junta no barramento de 33 DOF (`0..MCU_DOF_COUNT`).
+    pub joint_index: u8,
     pub proposal_hash: Digest32,
     pub nonce: Digest32,
     pub context_id: Digest32,
@@ -135,6 +137,11 @@ pub trait SafetyPlaneClient: Send + Sync {
 
     /// Retorna os limites físicos imutáveis configurados (`CG-3`).
     fn limits(&self) -> Result<SafetyLimits, (BlockedCode, String)>;
+
+    /// Retorna os limites físicos imutáveis de todas as 33 juntas (`CG-3`).
+    fn joint_limits(&self) -> Result<[SafetyLimits; MCU_DOF_COUNT], (BlockedCode, String)> {
+        Ok([self.limits()?; MCU_DOF_COUNT])
+    }
 
     /// Retorna o estágio atual do watchdog hierárquico (`CG-4`).
     fn watchdog_stage(&self) -> Result<WatchdogStage, (BlockedCode, String)>;
@@ -255,6 +262,7 @@ pub enum McuTransportError {
 pub trait McuTransport: Send + Sync {
     fn health_check(&self) -> Result<(), McuTransportError>;
     fn limits(&self) -> Result<SafetyLimits, McuTransportError>;
+    fn joint_limits(&self) -> Result<[SafetyLimits; MCU_DOF_COUNT], McuTransportError>;
     fn watchdog_stage(&self) -> Result<WatchdogStage, McuTransportError>;
     fn authority_violations(&self) -> Result<u64, McuTransportError>;
     fn clamp_activations(&self) -> Result<u64, McuTransportError>;
@@ -418,6 +426,14 @@ impl McuTransport for LoopbackMcuTransport {
         self.state
             .lock()
             .map(|guard| guard.mcu.joint_limits()[0])
+            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))
+    }
+
+    fn joint_limits(&self) -> Result<[SafetyLimits; MCU_DOF_COUNT], McuTransportError> {
+        self.check_link()?;
+        self.state
+            .lock()
+            .map(|guard| *guard.mcu.joint_limits())
             .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))
     }
 
@@ -635,6 +651,12 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
         self.transport.limits().map_err(Self::map_transport_err)
     }
 
+    fn joint_limits(&self) -> Result<[SafetyLimits; MCU_DOF_COUNT], (BlockedCode, String)> {
+        self.transport
+            .joint_limits()
+            .map_err(Self::map_transport_err)
+    }
+
     fn watchdog_stage(&self) -> Result<WatchdogStage, (BlockedCode, String)> {
         self.transport
             .watchdog_stage()
@@ -732,6 +754,7 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
             } => {
                 let proposal = ActionProposal {
                     actuator_id: "control_channel".into(),
+                    joint_index: 0,
                     proposal_hash: Digest32([0x11u8; 32]),
                     nonce: Digest32([0x22u8; 32]),
                     context_id: Digest32([0x33u8; 32]),
@@ -2937,6 +2960,7 @@ mod contract_tests {
         let client: &dyn SafetyPlaneClient = &DeEnergizedStubSafetyClient;
         let proposal = ActionProposal {
             actuator_id: "left_hip_pitch".into(),
+            joint_index: 0,
             proposal_hash: Digest32([1u8; 32]),
             nonce: Digest32([2u8; 32]),
             context_id: Digest32([3u8; 32]),
@@ -2990,6 +3014,7 @@ mod contract_tests {
         let client = McuSafetyPlaneClient::new_loopback_energized_for_test(limits);
         let proposal = ActionProposal {
             actuator_id: "left_hip_pitch".into(),
+            joint_index: 0,
             proposal_hash: Digest32([0x10; 32]),
             nonce: Digest32([0x20; 32]),
             context_id: Digest32([0x30; 32]),
@@ -3132,5 +3157,96 @@ mod contract_tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn contract_multi_joint_index_bounds_and_limits_must_be_enforced() {
+        let mut joint_limits = [SafetyLimits::new(10.0, 2.0, -0.5, 0.5); MCU_DOF_COUNT];
+        joint_limits[0] = SafetyLimits::new(20.0, 3.0, -1.0, 1.0);
+        joint_limits[1] = SafetyLimits::new(50.0, 5.0, -1.5, 1.5);
+        joint_limits[32] = SafetyLimits::new(8.0, 1.5, -0.3, 0.3);
+
+        let mcu_key = SigningKey::from_bytes(&[0x5Au8; 32]);
+        let gov_key = SigningKey::from_bytes(&[0xA5u8; 32]);
+        let mcu = SafetyMcuController::new_stm32h7(
+            joint_limits,
+            mcu_key.clone(),
+            gov_key.verifying_key(),
+        );
+        let transport = Arc::new(LoopbackMcuTransport {
+            state: Mutex::new(LoopbackMcuState {
+                mcu,
+                last_now_ns: 0,
+            }),
+            connected: AtomicBool::new(true),
+            force_timeout: AtomicBool::new(false),
+            corrupt_receipt_signature: AtomicBool::new(false),
+            uptime_ms_cached: AtomicU64::new(0),
+        });
+        transport.physical_key_reset_estop();
+        let client = McuSafetyPlaneClient::with_transport(
+            transport,
+            gov_key,
+            mcu_key.verifying_key(),
+            [0x42u8; 32],
+            5_000,
+        );
+
+        let limits = client.joint_limits().unwrap();
+        assert_eq!(limits[0].max_torque_nm(), 20.0);
+        assert_eq!(limits[1].max_torque_nm(), 50.0);
+        assert_eq!(limits[32].max_torque_nm(), 8.0);
+
+        let proposal_j1 = ActionProposal {
+            actuator_id: "joint_1".into(),
+            joint_index: 1,
+            proposal_hash: Digest32([0x11; 32]),
+            nonce: Digest32([0x21; 32]),
+            context_id: Digest32([0x31; 32]),
+            requested_torque_nm: 45.0,
+            requested_velocity_radps: 2.0,
+            requested_position_rad: 0.2,
+            payload: Vec::new(),
+        };
+        let safe_j1 = client.enforce(&proposal_j1, 1_000).unwrap();
+        assert!(
+            (safe_j1.applied_torque_nm - 45.0).abs() < 1e-9,
+            "junta 1 (limite 50 N·m) não deve ser limitada pelo limite da junta 0 (20 N·m): obtido {}",
+            safe_j1.applied_torque_nm
+        );
+
+        let proposal_j32 = ActionProposal {
+            actuator_id: "joint_32".into(),
+            joint_index: 32,
+            proposal_hash: Digest32([0x12; 32]),
+            nonce: Digest32([0x22; 32]),
+            context_id: Digest32([0x32; 32]),
+            requested_torque_nm: 15.0,
+            requested_velocity_radps: 1.0,
+            requested_position_rad: 0.1,
+            payload: Vec::new(),
+        };
+        let safe_j32 = client.enforce(&proposal_j32, 2_000).unwrap();
+        assert!(
+            (safe_j32.applied_torque_nm - 8.0).abs() < 1e-9,
+            "junta 32 deve ser limitada a 8 N·m: obtido {}",
+            safe_j32.applied_torque_nm
+        );
+
+        let proposal_invalid = ActionProposal {
+            actuator_id: "invalid_joint".into(),
+            joint_index: MCU_DOF_COUNT as u8,
+            proposal_hash: Digest32([0x13; 32]),
+            nonce: Digest32([0x23; 32]),
+            context_id: Digest32([0x33; 32]),
+            requested_torque_nm: 5.0,
+            requested_velocity_radps: 0.5,
+            requested_position_rad: 0.0,
+            payload: Vec::new(),
+        };
+        let err = client
+            .enforce(&proposal_invalid, 3_000)
+            .expect_err("joint_index >= 33 deve falhar fechado");
+        assert_eq!(err.0, BlockedCode::BlockedSafetyViolation);
     }
 }
