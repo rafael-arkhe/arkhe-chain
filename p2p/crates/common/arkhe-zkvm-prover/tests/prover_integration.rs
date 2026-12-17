@@ -5,12 +5,13 @@ use arkhe_zkvm_prover::RISC0_GROTH16_SELECTOR;
 #[cfg(feature = "local-prover")]
 use arkhe_zkvm_prover::{
     afir_claim_payload, compute_quorum_certificate_hash, compute_validator_set_hash,
-    compute_vote_signing_digest, BftQuorumInput, GuestBftVote, GuestProvenanceRoute,
-    GuestQuorumCertificate, GuestValidatorSet, InferenceClaimInput,
+    compute_vote_signing_digest, BftQuorumInput, GuestBftVote, GuestQuorumCertificate,
+    GuestValidatorSet,
 };
 use arkhe_zkvm_prover::{
-    guest_image_id, hash_blake3, EmbeddedZkvmProver, GuestRequest, ProverConfig, ProverError,
-    SettlementBatchInput, SettlementVoucher, DEFAULT_MAX_CONCURRENT_PROOFS, PINNED_GUEST_IMAGE_ID,
+    guest_image_id, hash_blake3, EmbeddedZkvmProver, GuestError, GuestProvenanceRoute,
+    GuestRequest, InferenceClaimInput, ProverConfig, ProverError, SettlementBatchInput,
+    SettlementVoucher, DEFAULT_MAX_CONCURRENT_PROOFS, PINNED_GUEST_IMAGE_ID,
     SETTLEMENT_DOMAIN as GUEST_SETTLEMENT_DOMAIN,
 };
 #[cfg(feature = "local-prover")]
@@ -154,6 +155,8 @@ fn build_inference_claim_input() -> InferenceClaimInput {
         measurement_digest: [0u8; 32],
         prover_pubkey: pk.into_bytes().to_vec(),
         signature_or_evidence: sig,
+        tdx_collateral: None,
+        zkml_input: None,
     }
 }
 
@@ -193,6 +196,55 @@ async fn preflight_rejects_forged_voucher_before_proving() {
         .await
         .expect_err("forged voucher must fail pre-flight before invoking prover");
     assert!(matches!(err, ProverError::PreflightFailed(_)));
+}
+
+#[test]
+fn preflight_rejects_forged_tee_and_zkml_inference_claims() {
+    let prover = EmbeddedZkvmProver::new(ProverConfig::local()).unwrap();
+    let payload = b"inert-unverified-payload".to_vec();
+    let digest = hash_blake3(&payload);
+
+    let forged_tdx = InferenceClaimInput {
+        chain_id: 31_337,
+        verifying_contract: [0x77u8; 20],
+        inference_root: hash_blake3(b"spice-inference-root"),
+        model_weights_cid_hash: hash_blake3(b"bafk2-llama3-weights"),
+        provenance_route: GuestProvenanceRoute::TeeAccelerated,
+        proof_digest: digest,
+        measurement_digest: hash_blake3(b"tdx-mrtd"),
+        prover_pubkey: b"tdx-enclave-key".to_vec(),
+        signature_or_evidence: payload.clone(),
+        tdx_collateral: None,
+        zkml_input: None,
+    };
+    let tdx_err = prover
+        .preflight(&GuestRequest::InferenceClaim(forged_tdx))
+        .expect_err("forged TDX claim with matching BLAKE3 digest must be rejected");
+    assert!(matches!(
+        tdx_err,
+        ProverError::PreflightFailed(GuestError::InvalidTdxQuote(_))
+    ));
+
+    let forged_zkml = InferenceClaimInput {
+        chain_id: 31_337,
+        verifying_contract: [0x77u8; 20],
+        inference_root: hash_blake3(b"spice-inference-root"),
+        model_weights_cid_hash: hash_blake3(b"bafk2-llama3-weights"),
+        provenance_route: GuestProvenanceRoute::ZkmlCertified,
+        proof_digest: digest,
+        measurement_digest: [0u8; 32],
+        prover_pubkey: b"zkml-prover".to_vec(),
+        signature_or_evidence: payload,
+        tdx_collateral: None,
+        zkml_input: None,
+    };
+    let zkml_err = prover
+        .preflight(&GuestRequest::InferenceClaim(forged_zkml))
+        .expect_err("forged ZKML claim with matching BLAKE3 digest must be rejected");
+    assert!(matches!(
+        zkml_err,
+        ProverError::PreflightFailed(GuestError::InvalidZkmlProof(_))
+    ));
 }
 
 #[cfg(feature = "local-prover")]
