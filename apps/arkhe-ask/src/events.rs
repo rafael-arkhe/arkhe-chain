@@ -43,6 +43,10 @@ pub const DEFAULT_WORKER_PG_MAX_CONNECTIONS: u32 = 3;
 pub const DEFAULT_EXTERNAL_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default lease duration held by an outbox relay worker while publishing to Kafka.
 pub const DEFAULT_OUTBOX_LEASE_DURATION: Duration = Duration::from_secs(30);
+/// Default cadence for background Kafka partition lag sampling.
+pub const DEFAULT_OUTBOX_LAG_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
+/// Default maximum concurrency for per-partition `OffsetAt::Latest` RPC fan-out.
+pub const DEFAULT_LAG_SAMPLE_CONCURRENCY: usize = 8;
 
 const MAX_ANCHOR_COMMIT_RETRIES: usize = 5;
 
@@ -1718,32 +1722,203 @@ impl PgProofJournal {
     }
 
     /// Compute aggregate and per-partition non-negative offset lag across all partitions.
+    ///
+    /// Reads all durable topic cursors in a single `ask_kafka_cursors` transaction and
+    /// fans out per-partition `OffsetAt::Latest` RPCs concurrently with bounded concurrency.
     pub async fn kafka_offset_lag(&self, bus: &KafkaBus) -> Result<u64, String> {
+        let mut tx = self.pool.begin_system().await?;
+        let rows: Vec<(i32, i64)> = sqlx::query_as(
+            "SELECT partition, next_offset FROM ask_kafka_cursors WHERE topic = $1",
+        )
+        .bind(&bus.topic)
+        .fetch_all(tx.conn())
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await?;
+        let cursors: HashMap<i32, i64> = rows.into_iter().collect();
+
+        let partitions = Arc::new(bus.partitions.clone());
+        let partition_ids: Vec<i32> = bus.partitions.keys().copied().collect();
+        let per_partition = sample_partition_lags(
+            partition_ids,
+            &cursors,
+            DEFAULT_LAG_SAMPLE_CONCURRENCY,
+            move |partition_id| {
+                let partitions = Arc::clone(&partitions);
+                async move {
+                    let partition_client = partitions
+                        .get(&partition_id)
+                        .ok_or_else(|| format!("unknown Kafka partition {partition_id}"))?;
+                    tokio::time::timeout(
+                        Duration::from_secs(10),
+                        partition_client.get_offset(OffsetAt::Latest),
+                    )
+                    .await
+                    .map_err(|_| "Kafka latest offset timed out")?
+                    .map_err(|e| e.to_string())
+                }
+            },
+        )
+        .await?;
+
         let mut total_lag = 0u64;
-        for (&partition_id, partition_client) in &bus.partitions {
-            let mut tx = self.pool.begin_system().await?;
-            let cursor: Option<(i64,)> = sqlx::query_as(
-                "SELECT next_offset FROM ask_kafka_cursors WHERE topic=$1 AND partition=$2",
-            )
-            .bind(&bus.topic)
-            .bind(partition_id)
-            .fetch_optional(tx.conn())
-            .await
-            .map_err(|e| e.to_string())?;
-            tx.commit().await?;
-            let next_offset = cursor.map(|(offset,)| offset).unwrap_or(0);
-            let latest = tokio::time::timeout(
-                Duration::from_secs(10),
-                partition_client.get_offset(OffsetAt::Latest),
-            )
-            .await
-            .map_err(|_| "Kafka latest offset timed out")?
-            .map_err(|e| e.to_string())?;
-            let lag = latest.saturating_sub(next_offset).max(0) as u64;
+        for (partition_id, lag) in per_partition {
             crate::telemetry::record_kafka_partition_offset_lag(partition_id, lag);
             total_lag = total_lag.saturating_add(lag);
         }
         Ok(total_lag)
+    }
+}
+
+/// Fan out per-partition `OffsetAt::Latest` fetches with bounded concurrency and compute
+/// non-negative lag against durable `cursors`.
+pub async fn sample_partition_lags<F, Fut>(
+    partitions: impl IntoIterator<Item = i32>,
+    cursors: &HashMap<i32, i64>,
+    max_concurrency: usize,
+    fetch_latest: F,
+) -> Result<Vec<(i32, u64)>, String>
+where
+    F: Fn(i32) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<i64, String>> + Send + 'static,
+{
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrency.max(1)));
+    let fetch_latest = Arc::new(fetch_latest);
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for partition_id in partitions {
+        let next_offset = cursors.get(&partition_id).copied().unwrap_or(0);
+        let sem = Arc::clone(&semaphore);
+        let fetch = Arc::clone(&fetch_latest);
+        join_set.spawn(async move {
+            let _permit = sem
+                .acquire_owned()
+                .await
+                .map_err(|_| "lag sampler semaphore closed".to_string())?;
+            let latest = fetch(partition_id).await?;
+            let lag = latest.saturating_sub(next_offset).max(0) as u64;
+            Ok::<(i32, u64), String>((partition_id, lag))
+        });
+    }
+
+    let mut results = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        let (partition_id, lag) = joined.map_err(|e| format!("lag sampler task failed: {e}"))??;
+        results.push((partition_id, lag));
+    }
+    results.sort_unstable_by_key(|(partition_id, _)| *partition_id);
+    Ok(results)
+}
+
+/// Lock-free aggregate Kafka offset lag snapshot shared between the outbox relay tick
+/// and the background cadence lag sampler.
+#[derive(Clone, Debug, Default)]
+pub struct LagSnapshot {
+    latest: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl LagSnapshot {
+    pub fn new(initial: u64) -> Self {
+        Self {
+            latest: Arc::new(std::sync::atomic::AtomicU64::new(initial)),
+        }
+    }
+
+    pub fn load(&self) -> u64 {
+        self.latest.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn store(&self, lag: u64) {
+        self.latest.store(lag, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn as_atomic(&self) -> &Arc<std::sync::atomic::AtomicU64> {
+        &self.latest
+    }
+}
+
+/// Scoped handle for a session-bound background Kafka partition lag sampler task.
+///
+/// Cancels and awaits the task deterministically on [`Self::stop`] and aborts it on
+/// [`Drop`] so no sampler task can outlive its connected session or worker shutdown.
+pub struct LagSamplerHandle {
+    cancel: arkhe_supervisor::ShutdownTrigger,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl LagSamplerHandle {
+    /// Spawns a scoped background lag sampler running `sample_fn` on `interval`.
+    ///
+    /// Sampler failures are logged with `tracing::warn!` and counted via
+    /// `arkhe_outbox_lag_sample_retries_total` without affecting readiness or the
+    /// active relay session.
+    pub fn spawn<F, Fut>(
+        interval: Duration,
+        parent_shutdown: arkhe_supervisor::ShutdownToken,
+        snapshot: LagSnapshot,
+        sample_fn: F,
+    ) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<u64, String>> + Send + 'static,
+    {
+        let (cancel, session_shutdown) = arkhe_supervisor::ShutdownToken::pair();
+        let sleep_interval = interval.max(Duration::from_millis(1));
+        let task = tokio::spawn(async move {
+            loop {
+                if session_shutdown.is_cancelled() || parent_shutdown.is_cancelled() {
+                    break;
+                }
+                let sample_result = tokio::select! {
+                    biased;
+                    _ = session_shutdown.cancelled() => break,
+                    _ = parent_shutdown.cancelled() => break,
+                    res = sample_fn() => res,
+                };
+                match sample_result {
+                    Ok(lag) => {
+                        snapshot.store(lag);
+                        crate::telemetry::record_kafka_consumer_offset_lag(lag);
+                    }
+                    Err(err) => {
+                        crate::telemetry::record_outbox_lag_sample_retry();
+                        tracing::warn!(
+                            worker = "proof_outbox",
+                            phase = "lag_sample",
+                            error = %err,
+                            "partition lag sample failed; keeping cached lag snapshot and relay session active"
+                        );
+                    }
+                }
+                tokio::select! {
+                    biased;
+                    _ = session_shutdown.cancelled() => break,
+                    _ = parent_shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(sleep_interval) => {}
+                }
+            }
+        });
+        Self {
+            cancel,
+            task: Some(task),
+        }
+    }
+
+    /// Deterministically cancels and awaits completion of the background sampler task.
+    pub async fn stop(mut self) {
+        self.cancel.trigger();
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for LagSamplerHandle {
+    fn drop(&mut self) {
+        self.cancel.trigger();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -1770,6 +1945,16 @@ pub trait OutboxWorkerDriver: Send + Sync {
         self.tick(session)
             .await
             .map_err(OutboxCycleError::from_message)
+    }
+
+    /// Optional session-scoped background lag sampler started when a session connects
+    /// and deterministically stopped before session drop, reconnect, or shutdown.
+    fn spawn_lag_sampler(
+        &self,
+        _session: &Self::Session,
+        _shutdown: arkhe_supervisor::ShutdownToken,
+    ) -> Option<LagSamplerHandle> {
+        None
     }
 }
 
@@ -2543,6 +2728,7 @@ pub struct OutboxWorkerConfig {
     pub max_backoff: Duration,
     pub idle_poll: Duration,
     pub drain_timeout: Duration,
+    pub lag_sample_interval: Duration,
 }
 
 impl Default for OutboxWorkerConfig {
@@ -2552,17 +2738,29 @@ impl Default for OutboxWorkerConfig {
             max_backoff: Duration::from_secs(30),
             idle_poll: Duration::from_millis(250),
             drain_timeout: Duration::from_secs(10),
+            lag_sample_interval: DEFAULT_OUTBOX_LAG_SAMPLE_INTERVAL,
         }
     }
 }
 
 impl OutboxWorkerConfig {
     pub fn from_env() -> Self {
+        Self::from_env_lookup(|name| std::env::var(name).ok())
+    }
+
+    fn from_env_lookup(mut lookup: impl FnMut(&str) -> Option<String>) -> Self {
         let mut cfg = Self::default();
-        if let Ok(ms) = std::env::var("ARKHE_OUTBOX_DRAIN_TIMEOUT_MS") {
+        if let Some(ms) = lookup("ARKHE_OUTBOX_DRAIN_TIMEOUT_MS") {
             if let Ok(parsed) = ms.trim().parse::<u64>() {
                 if parsed > 0 {
                     cfg.drain_timeout = Duration::from_millis(parsed);
+                }
+            }
+        }
+        if let Some(ms) = lookup("ARKHE_OUTBOX_LAG_SAMPLE_INTERVAL_MS") {
+            if let Ok(parsed) = ms.trim().parse::<u64>() {
+                if parsed > 0 {
+                    cfg.lag_sample_interval = Duration::from_millis(parsed);
                 }
             }
         }

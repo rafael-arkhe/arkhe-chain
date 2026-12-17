@@ -167,6 +167,7 @@ async fn outbox_worker_retries_with_backoff_logs_via_tracing_updates_metrics_and
         max_backoff: Duration::from_millis(80),
         idle_poll: Duration::from_millis(20),
         drain_timeout: Duration::from_secs(2),
+        ..OutboxWorkerConfig::default()
     };
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -254,6 +255,7 @@ async fn drain_outbox_worker_bounds_wedged_worker_with_timeout() {
         max_backoff: Duration::from_millis(50),
         idle_poll: Duration::from_millis(10),
         drain_timeout: Duration::from_millis(80),
+        ..OutboxWorkerConfig::default()
     };
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let handle = spawn_outbox_worker(backend, config, shutdown_rx);
@@ -324,6 +326,7 @@ async fn outbox_worker_latches_halted_on_poison_pill_updates_metrics_and_stops_r
         max_backoff: Duration::from_millis(20),
         idle_poll: Duration::from_millis(10),
         drain_timeout: Duration::from_secs(2),
+        ..OutboxWorkerConfig::default()
     };
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
