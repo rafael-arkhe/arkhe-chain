@@ -28,6 +28,7 @@ from arkhe_runtime.driver import IntrinsicDriver
 from arkhe_runtime.embodiment import (
     ActuationGrant,
     EtherCatHumanoidBody,
+    EtherCatTransportError,
     SimulatedBody,
     decode_obstacle_map,
     sensory_energy,
@@ -156,13 +157,22 @@ def _dispatch_action_gate(
     else:
         reply_text = str(raw_reply)
 
-    action_gate_payload: dict[str, Any] = {
+    raw_metadata = getattr(result, "metadata", None)
+    if isinstance(raw_metadata, dict):
+        action_gate_metadata: dict[str, Any] = dict(raw_metadata)
+    elif hasattr(result, "to_dict") and callable(result.to_dict):
+        action_gate_metadata = dict(result.to_dict())
+    else:
+        action_gate_metadata = {}
+
+    action_gate_payload: ActionGatePayload = {
         "approved": approved,
         "reason_code": result.reason_code,
         "receipt_hash": result.receipt_hash if approved else None,
         "chat_seed": result.chat_seed if approved else None,
         "reply_hash": result.reply_hash if approved else None,
         "reply": reply_text if approved else "",
+        "metadata": action_gate_metadata,
     }
     if hasattr(result, "to_dict") and callable(result.to_dict):
         action_gate_receipt_dict = result.to_dict()
@@ -170,6 +180,23 @@ def _dispatch_action_gate(
         action_gate_receipt_dict = dict(action_gate_payload)
 
     return approved, action_gate_payload, action_gate_receipt_dict, result, actuation_grant
+
+
+def _build_default_body(
+    *,
+    allow_simulation_fallback: bool,
+    require_actuation_grant: bool,
+) -> EtherCatHumanoidBody | SimulatedBody:
+    """Inicializa o corpo EtherCAT padrão, com fallback explícito para `SimulatedBody` se autorizado."""
+    try:
+        return EtherCatHumanoidBody(
+            allow_simulation_fallback=allow_simulation_fallback,
+            require_actuation_grant=require_actuation_grant,
+        )
+    except EtherCatTransportError:
+        if not allow_simulation_fallback:
+            raise
+        return SimulatedBody()
 
 
 _MUTABLE_LAYER_NAMES: tuple[str, ...] = (
@@ -276,7 +303,7 @@ class AgenticCognitiveCycle:
         self.body = (
             body
             if body is not None
-            else EtherCatHumanoidBody(
+            else _build_default_body(
                 allow_simulation_fallback=allow_simulation_fallback,
                 require_actuation_grant=action_gate_client is not None,
             )
