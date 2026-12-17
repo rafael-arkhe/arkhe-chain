@@ -936,7 +936,7 @@ def test_signed_evidence_envelope_verify_and_fail_closed(tmp_path):
 
 def test_rust_verifier_accepts_real_v3_3_envelope():
     """Teste consumidor cross-language: verifica envelope v3 real de arkhe_rsi_v3_3.py via arkhe_ann_py."""
-    import neural_certificate
+    from arkhe_rsi_jax import neural_certificate
 
     root = random.PRNGKey(42)
     k_init, k_train, k_eval, k_nostr = random.split(root, 4)
