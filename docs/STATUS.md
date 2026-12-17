@@ -18,7 +18,7 @@
 
 ## Endurecimento de portões de CI e trilhas de release em camadas (`Technical Preview` vs `Commercial GA`) — 13/12/2026
 
-- **Fingerprint de atualidade dos portões e workflows de release**: `release-status-fingerprint: 2fb330ecd321750c (validado automaticamente por `scripts/check_release_gates.py --check` sempre que `config/release-gates.json` ou os workflows de release em `.github/workflows/` forem alterados).
+- **Fingerprint de atualidade dos portões e workflows de release**: `release-status-fingerprint: a17442087286983f` (validado automaticamente por `scripts/check_release_gates.py --check` sempre que `config/release-gates.json` ou os workflows de release em `.github/workflows/` forem alterados).
 - **Normalização de erros do wrapper Gate 0 (`scripts/check_gate0_report.py`)**: corrigido `_format_legacy_error` para traduzir as mensagens em português de `packaging/core/scripts/verify_gate0_report.py`, restaurando os **17/17** testes verdes em `scripts/tests/test_check_gate0_report.py` e `scripts/tests/test_gate0_report_verify.py` (executados em [`.github/workflows/gate0-report-verify.yml`](../.github/workflows/gate0-report-verify.yml)).
 - **Workflows Windows fixados por commit SHA e atestação Cosign OIDC**: fixadas todas as ações externas em [`.github/workflows/windows-release.yml`](../.github/workflows/windows-release.yml) (`Swatinem/rust-cache` e `taiki-e/install-action`) e [`.github/workflows/windows-msi.yml`](../.github/workflows/windows-msi.yml) (`taiki-e/install-action`) em commit SHAs imutáveis de 40 caracteres. Adicionado o job `sign-and-attest-windows` sem checkout em `windows-release.yml` para assinar `SHA256SUMS.json` via Cosign OIDC keyless e emitir atestações Sigstore OIDC para `SHA256SUMS.json` e instaladores Windows; artefatos de `windows-msi.yml` agora são marcados explicitamente como builds de preview não assinados (`unsigned preview`).
 - **Salesforce CRM Bridge fail-closed em tags de release e execuções manuais**: atualizado [`.github/workflows/salesforce-crm-bridge.yml`](../.github/workflows/salesforce-crm-bridge.yml) para encerrar com erro (fail-closed) quando os segredos de `validation-qa` estiverem ausentes em tags de release, `workflow_dispatch` ou `schedule`, mantendo a validação offline não bloqueante em pull requests e preservando intactas as proteções de revisores obrigatórios dos ambientes `integration-qa` e `production`.
@@ -146,7 +146,7 @@ governança de produção, validade factual de modelos e conformidade AGI não s
 | Builds de aplicações | PASS: builds Angular browser/server de `preflight` e `melodic-lab` |
 | Verificador WASM e MCP | PASS: build wasm32 + build do adaptador TypeScript realocado + 3 testes Node do verificador + 1 teste HTTP de health |
 | Testes recursivos Node | PASS: todos os quatro pacotes executaram testes; seis casos no total |
-| Conformidade de cognição real | PASS: seis módulos e casos de rejeição do `ContainmentGate` |
+| Conformidade de cognição real | PASS: seis módulos determinísticos conectados ao `arkhe-runtime` (`/v1/cognition/{simulate,plan,shadow-rsi,rag/ground}`), stubs BLAKE3 removidos e casos de rejeição do `ContainmentGate` |
 | Identidade WorkIntent / WER | READY: `AKG-CBOR-v1`, 17 vetores Python independentes verificados por Rust |
 | Persistência PostgreSQL | PASS: oito migrações reais `arkhe-sql` rastreadas pelo SQLx |
 | Suíte de segurança SQL | PASS: 13 gates, `FORCE RLS` em todas as nove tabelas multi-tenant |
@@ -154,12 +154,12 @@ governança de produção, validade factual de modelos e conformidade AGI não s
 | WormGraph ativo | PASS: registros persistentes de autorização, objetos canônicos e links de pai via HTTP |
 | Runtime de contêiner | RUNNING: Podman/WSL rootless `arkhe-runtime`; imagem Linux compilada com sucesso |
 | Papel de BD do runtime | Login restrito; runtime recusa credenciais de superuser/RLS-bypass/admin |
-| WorkerExecutionRecord | Identidade canônica validada; semântica dos módulos permanece de referência |
-| ContainmentGate | Política de desenvolvimento; todas as intenções protegidas rejeitadas pelo serviço ativo |
-| Memória | IMPLEMENTAÇÃO DE REFERÊNCIA |
-| Percepção/RAG/Metacognição/Mundo/Aprendizado/Agente | MOTORES DETERMINÍSTICOS RUST (`simulator.rs`, `dream_rsi.rs`, `self_model.rs`, `planner.rs`, `observe`/`assess` estruturados; suíte `arkhe-eval-worker --benchmark` verificada por BLAKE3; sem autoridade de execução — ADR-001) |
-| Eficácia Dream-RSI | AVALIAÇÃO SOMBRA OFFLINE VERIFICADA (`dream_rsi.rs` com validação de rollback sobre `EvidenceReader`; eficácia geral em produção permanece não demonstrada) |
-| Validade do modelo causal de mundo | SIMULADOR CAUSAL ESTRUTURAL DETERMINÍSTICO (`simulator.rs` sobre DAGs discretos com incerteza empírica; validade causal aberta em mundo real permanece não demonstrada) |
+| WorkerExecutionRecord | Identidade canônica validada; `WorkerExecutionRecord`s persistidos pelo orquestrador cognitivo determinístico com contenção fail-closed |
+| ContainmentGate | Política de desenvolvimento; todas as intenções protegidas rejeitadas pelo serviço ativo sem evidência admitida |
+| Memória | RECUPERAÇÃO DETERMINÍSTICA INTEGRADA AO RUNTIME (`arkhe-rag::ground_retrieved` + índice BM25 com isolamento estrito por tenant em `/v1/cognition/rag/ground`; validade factual semântica externa permanece fora de escopo) |
+| Percepção/RAG/Metacognição/Mundo/Aprendizado/Agente | MOTORES DETERMINÍSTICOS RUST CONECTADOS AO RUNTIME (`DeterministicCognitiveOrchestrator` sobre `simulator.rs`, `dream_rsi.rs`, `self_model.rs`, `planner.rs`, `verified_plan.rs`, `arkhe-rag`, `arkhe-perception`; suíte `cognition-bench/v2` via `arkhe-eval-worker --benchmark` verificada por BLAKE3; sem autoridade de execução — ADR-001) |
+| Eficácia Dream-RSI | AVALIAÇÃO SOMBRA OFFLINE VERIFICADA E EXPOSTA NO RUNTIME (`dream_rsi.rs` em `/v1/cognition/shadow-rsi` com atestações Ed25519 e validação de rollback sobre `EvidenceReader`; eficácia geral em produção permanece não demonstrada) |
+| Validade do modelo causal de mundo | SIMULADOR CAUSAL ESTRUTURAL DETERMINÍSTICO COM CALIBRAÇÃO EMPÍRICA (`simulator.rs` em `/v1/cognition/simulate` derivando confiança/incerteza de coortes `arkhe-metacognition` ou retornando `InsufficientHistory` abaixo de 20 amostras; validade causal em mundo aberto permanece não demonstrada) |
 | Alegação de AGI | PENDENTE / NÃO DEMONSTRADA |
 
 ## Validação executada

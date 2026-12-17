@@ -150,10 +150,16 @@ impl AdminEndpoint {
     }
 }
 
+pub const DEFAULT_ADMIN_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub const DEFAULT_ADMIN_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Abre o socket Unix autenticado (`0o600` + `SO_PEERCRED`) para clientes Python (`arkhe`).
 pub async fn serve_admin_socket(
     socket_path: &Path,
     endpoint: Arc<AdminEndpoint>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    read_timeout: std::time::Duration,
+    drain_timeout: std::time::Duration,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     if let Some(parent) = socket_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -173,22 +179,46 @@ pub async fn serve_admin_socket(
     std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("falha ao restringir permissões do socket admin: {e}"))?;
 
+    let sock_cleanup = socket_path.to_path_buf();
     let handle = tokio::spawn(async move {
+        let mut tasks = tokio::task::JoinSet::new();
         loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let ep = Arc::clone(&endpoint);
-            tokio::spawn(async move {
-                let _ = handle_admin_peer(stream, &ep).await;
-            });
+            while tasks.try_join_next().is_some() {}
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        break;
+                    };
+                    let ep = Arc::clone(&endpoint);
+                    tasks.spawn(async move {
+                        let _ = handle_admin_peer(stream, &ep, read_timeout).await;
+                    });
+                }
+            }
         }
+        drop(listener);
+        let _ = tokio::time::timeout(drain_timeout, async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        let _ = std::fs::remove_file(&sock_cleanup);
     });
 
     Ok(handle)
 }
 
-async fn handle_admin_peer(mut stream: UnixStream, endpoint: &AdminEndpoint) -> Result<(), String> {
+async fn handle_admin_peer(
+    mut stream: UnixStream,
+    endpoint: &AdminEndpoint,
+    read_timeout: std::time::Duration,
+) -> Result<(), String> {
     let cred = stream
         .peer_cred()
         .map_err(|e| format!("falha ao ler SO_PEERCRED: {e}"))?;
@@ -197,9 +227,9 @@ async fn handle_admin_peer(mut stream: UnixStream, endpoint: &AdminEndpoint) -> 
     let (reader_half, mut writer_half) = stream.split();
     let mut reader = BufReader::new(reader_half);
     let mut line = String::new();
-    let read_bytes = reader
-        .read_line(&mut line)
+    let read_bytes = tokio::time::timeout(read_timeout, reader.read_line(&mut line))
         .await
+        .map_err(|_| "admin_peer_read_timeout".to_string())?
         .map_err(|e| e.to_string())?;
     if read_bytes == 0 {
         return Ok(());
