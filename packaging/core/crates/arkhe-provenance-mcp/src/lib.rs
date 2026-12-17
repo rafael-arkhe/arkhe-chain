@@ -5580,6 +5580,191 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires DATABASE_URL with cloud billing RLS migrations applied"]
+    async fn scoped_caller_and_authenticate_request_postgres_single_rtt_read_path() {
+        use sqlx::Row;
+
+        let url = std::env::var("DATABASE_URL")
+            .expect("DATABASE_URL must be set for ignored PostgreSQL tests");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(8)
+            .connect(&url)
+            .await
+            .expect("connect to postgres");
+
+        let suffix = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let tenant_id = format!("tenant-scoped-pg-{suffix}");
+        let writer_store = ApiKeyStore::new();
+        let keys_key = writer_store
+            .create(
+                Some(&pool),
+                &tenant_id,
+                "seat-pg",
+                &api_keys::CreateApiKeyRequest {
+                    name: "pg-scoped-keys-manage".into(),
+                    seat: Some("seat-pg".into()),
+                    scopes: Some(vec!["keys:manage".into()]),
+                    environment: Some("live".into()),
+                    expires_in_days: Some(30),
+                    expires_at: None,
+                },
+            )
+            .await
+            .expect("create keys_manage key");
+        let verify_only_key = writer_store
+            .create(
+                Some(&pool),
+                &tenant_id,
+                "seat-pg",
+                &api_keys::CreateApiKeyRequest {
+                    name: "pg-scoped-verify-only".into(),
+                    seat: Some("seat-pg".into()),
+                    scopes: Some(vec!["verify:read".into()]),
+                    environment: Some("live".into()),
+                    expires_in_days: Some(30),
+                    expires_at: None,
+                },
+            )
+            .await
+            .expect("create verify_only key");
+
+        // Fresh ApiKeyStore::new() simulates a pod with zero warm in-memory state.
+        let idp_pub = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&[0x77u8; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        let oidc = arkhe_platform::OidcConfig {
+            schema: arkhe_platform::OIDC_CONFIG_SCHEMA.into(),
+            issuer: "https://idp.arkhe.example".into(),
+            audience: "arkhe-cloud".into(),
+            clock_skew_seconds: 60,
+            jwks: vec![arkhe_platform::JwkEd25519 {
+                kid: "idp-pg-single-rtt".into(),
+                public_key_hex: idp_pub,
+                active: true,
+            }],
+        };
+        let fresh_store = Arc::new(ApiKeyStore::new());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let listener_handle =
+            Arc::clone(&fresh_store).spawn_invalidation_listener(pool.clone(), shutdown_rx);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        let metrics = Arc::new(MetricsRegistry::default());
+        let state = AppState {
+            pool: Some(pool.clone()),
+            cloud: CloudState {
+                oidc: Some(oidc),
+                api_keys: Arc::clone(&fresh_store),
+                metrics: Arc::clone(&metrics),
+                ..CloudState::default()
+            },
+            ..AppState::default()
+        };
+
+        // 1. Direct authenticate_request regression check WITHOUT x-arkhe-tenant header.
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", keys_key.secret).parse().unwrap(),
+        );
+        let caller = authenticate_request(&state, &headers)
+            .await
+            .expect("authenticate_request must succeed via single-RTT lookup")
+            .expect("caller must be present");
+        assert_eq!(caller.tenant.as_deref(), Some(tenant_id.as_str()));
+        assert_eq!(caller.seat, "seat-pg");
+        assert_eq!(caller.scopes, vec!["keys:manage".to_string()]);
+        assert_eq!(fresh_store.pending_last_used_count(), 1);
+
+        // Regression assertion: fails immediately if synchronous UPDATE returns.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+            .bind(&tenant_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let last_used: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query("SELECT last_used_at FROM api_keys WHERE id = $1")
+                .bind(&keys_key.key.id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap()
+                .get("last_used_at");
+        tx.commit().await.unwrap();
+        assert_eq!(
+            last_used, None,
+            "authenticate_request must use read-only single-RTT lookup without synchronous UPDATE"
+        );
+
+        // 2. End-to-end ScopedCaller<KeysManage> HTTP route check WITHOUT x-arkhe-tenant.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router_with(state)).await;
+        });
+
+        let keys_bearer = format!("Bearer {}", keys_key.secret);
+        let verify_bearer = format!("Bearer {}", verify_only_key.secret);
+
+        let (st_ok, raw_ok) = raw_http_request(
+            addr,
+            "GET",
+            "/v1/auth/keys",
+            &[("Authorization", &keys_bearer)],
+            b"",
+        )
+        .await;
+        assert_eq!(st_ok, 200, "{raw_ok}");
+        assert!(raw_ok.contains(&keys_key.key.id), "{raw_ok}");
+
+        let (st_forbidden, raw_forbidden) = raw_http_request(
+            addr,
+            "GET",
+            "/v1/auth/keys",
+            &[("Authorization", &verify_bearer)],
+            b"",
+        )
+        .await;
+        assert_eq!(st_forbidden, 403, "{raw_forbidden}");
+        assert!(
+            raw_forbidden.contains("INSUFFICIENT_SCOPE"),
+            "{raw_forbidden}"
+        );
+
+        // 3. Immediate revocation enforcement via LISTEN/NOTIFY -> uniform HTTP 401 + auth_rejected_revoked metric.
+        let cached_before_revoke = fresh_store.cached_entry_count();
+        writer_store
+            .revoke(Some(&pool), &tenant_id, &keys_key.key.id)
+            .await
+            .expect("revoke keys_key");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while fresh_store.cached_entry_count() >= cached_before_revoke
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let (st_revoked, raw_revoked) = raw_http_request(
+            addr,
+            "GET",
+            "/v1/auth/keys",
+            &[("Authorization", &keys_bearer)],
+            b"",
+        )
+        .await;
+        assert_eq!(st_revoked, 401, "{raw_revoked}");
+        assert!(
+            raw_revoked.contains("CALLER_CREDENTIAL_INVALID"),
+            "{raw_revoked}"
+        );
+        assert_eq!(metrics.auth_rejected_revoked.load(Ordering::Relaxed), 1);
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), listener_handle).await;
+    }
+
+    #[tokio::test]
     async fn tenant_keys_manage_cannot_revoke_other_tenant_token() {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)

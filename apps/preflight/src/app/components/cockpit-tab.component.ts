@@ -52,63 +52,6 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
         <mat-icon arkheUploadIcon class="text-sm text-cyan-400" aria-hidden="true" svgIcon="upload_file"></mat-icon>
       </arkhe-file-upload>
 
-      <!-- Proactive Local C2PA Verifier Status Banner (from C2paInspectionStore) -->
-      @if (!c2paStore.c2paBackendAvailable()) {
-        <section
-          aria-label="Aviso de verificador C2PA indisponível"
-          data-testid="cockpit-c2pa-unavailable-banner"
-          class="rounded-2xl border border-amber-500/40 bg-amber-950/30 backdrop-blur-md px-5 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <div class="flex items-start gap-3 min-w-0">
-            <mat-icon class="text-[20px] text-amber-400 mt-0.5 shrink-0" aria-hidden="true" svgIcon="warning"></mat-icon>
-            <div class="space-y-0.5 min-w-0">
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="text-xs font-semibold text-amber-200">Verificador C2PA indisponível</span>
-                @if (c2paStore.c2paBackendMessage()) {
-                  <span class="text-xs text-slate-300">{{ c2paStore.c2paBackendMessage() }}</span>
-                }
-              </div>
-              <p class="text-xs text-slate-200 leading-relaxed">
-                {{ c2paStore.c2paBackendRemediation() || 'Instale com pip install encypher-c2pa ou instale c2patool no PATH.' }}
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            data-testid="cockpit-recheck-verifier-btn"
-            [disabled]="c2paStore.isProbingStatus()"
-            (click)="recheckVerifier()"
-            class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-100 text-xs font-medium flex items-center gap-1.5 transition-colors shrink-0 cursor-pointer disabled:opacity-50">
-            <mat-icon
-              class="text-sm text-amber-300"
-              [class.animate-spin]="c2paStore.isProbingStatus()"
-              aria-hidden="true"
-              svgIcon="refresh"></mat-icon>
-            <span>Verificar novamente</span>
-          </button>
-        </section>
-      }
-
-      <!-- Dropzone Error Banner (from C2paInspectionStore) -->
-      @if (c2paStore.dropzoneError(); as dzError) {
-        <div
-          role="alert"
-          data-testid="cockpit-dropzone-error"
-          class="rounded-2xl border border-rose-500/50 bg-rose-950/40 px-4 py-3 flex items-center justify-between gap-3">
-          <div class="flex items-center gap-2.5 min-w-0">
-            <mat-icon class="text-rose-400 text-[18px] shrink-0" aria-hidden="true" svgIcon="error"></mat-icon>
-            <span class="text-xs text-rose-100 break-words">{{ dzError }}</span>
-          </div>
-          <button
-            type="button"
-            data-testid="cockpit-dismiss-dropzone-error-btn"
-            aria-label="Dispensar erro de importação"
-            (click)="onDismissDropzoneError()"
-            class="w-7 h-7 rounded-lg flex items-center justify-center text-rose-200 hover:text-white hover:bg-rose-900/60 transition-colors shrink-0 cursor-pointer">
-            <mat-icon class="text-base" aria-hidden="true" svgIcon="close"></mat-icon>
-          </button>
-        </div>
-      }
-
       <!-- Intake Messages (from C2paInspectionStore) -->
       <arkhe-status-region
         data-testid="cockpit-intake-status-region"
@@ -671,15 +614,6 @@ export class CockpitTabComponent {
     if (notice?.fileName) return notice.fileName;
     return this.currentLedger().target_b.title || fileName || 'Alvo B';
   });
-
-  recheckVerifier(): void {
-    void this.c2paStore.probeBackendStatus({forceRefresh: true});
-  }
-
-  onDismissDropzoneError(): void {
-    this.c2paStore.dismissDropzoneError();
-    this.dismissDropzoneError.emit();
-  }
 
   readonly intakeMessagesPoliteness = computed<'polite' | 'assertive'>(() =>
     this.c2paStore.intakeMessages().some(msg => msg.level === 'error') ? 'assertive' : 'polite',

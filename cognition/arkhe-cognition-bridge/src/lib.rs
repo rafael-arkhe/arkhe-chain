@@ -6,7 +6,14 @@
 //! authorization authority until validated by `ContainmentGate`.
 #![forbid(unsafe_code)]
 
+pub mod acal;
 pub mod invariant_gate;
+
+pub use acal::{
+    AcalBridgeAdapter, AcalBridgeIngestReport, AcalBroadcastEventIpc, AcalCompetingSignalIpc,
+    AcalLesionMode, AcalProcessObservationIpc, AcalSchemaError, AcalSelfReportIpc, AcalTauLabel,
+    AcalTelemetryIpc, ACAL_IPC_SCHEMA_VERSION,
+};
 pub use arkhe_agi_lean_bridge::{
     default_library_path, AgiBridgeError, AgiCausalInterventionMetrics,
     AgiMetaGeneralizationMetrics, AgiNeuralCertificateMetrics, AgiPerturbedStateMetrics,
@@ -180,6 +187,8 @@ struct WorkerRequest<'a> {
     backend: &'static str,
     telemetry: &'a TelemetryInput,
     external_goal: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    acal_lesion: Option<AcalLesionMode>,
 }
 
 #[derive(Debug, Serialize)]
@@ -209,6 +218,8 @@ struct WorkerResponse {
     goal: String,
     prediction_error: f64,
     horizon: u32,
+    #[serde(default)]
+    acal_telemetry: Option<AcalTelemetryIpc>,
     #[serde(default)]
     env_keys_seen: Vec<String>,
 }
@@ -301,6 +312,8 @@ pub struct CognitiveProposal {
     pub fallback_used: bool,
     pub fallback_reason: Option<String>,
     pub env_keys_seen: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_telemetry: Option<AcalTelemetryIpc>,
     pub proposal_digest: Digest32,
 }
 
@@ -573,10 +586,27 @@ impl PythonCognitionBridge {
         intent: &WorkIntent,
         telemetry: &TelemetryInput,
     ) -> Result<(CognitiveProposal, WorkerExecutionRecord), BridgeError> {
+        self.propose_with_lesion(intent, telemetry, None)
+    }
+
+    /// Variant of [`Self::propose`] that requests an explicit read-only ACAL lesion
+    /// mode inside the isolated Python worker and validates returned ACAL telemetry
+    /// in fail-closed mode.
+    pub fn propose_with_lesion(
+        &self,
+        intent: &WorkIntent,
+        telemetry: &TelemetryInput,
+        acal_lesion: Option<AcalLesionMode>,
+    ) -> Result<(CognitiveProposal, WorkerExecutionRecord), BridgeError> {
+        let effective_lesion = match acal_lesion {
+            Some(AcalLesionMode::None) | None => None,
+            other => other,
+        };
         let request = WorkerRequest {
             backend: self.config.cognition_backend.as_str(),
             telemetry,
             external_goal: telemetry.external_goal.as_deref(),
+            acal_lesion: effective_lesion,
         };
         let payload = serde_json::to_vec(&request)
             .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
@@ -599,6 +629,11 @@ impl PythonCognitionBridge {
             ));
         }
 
+        if let Some(ref acal) = parsed.acal_telemetry {
+            acal.validate()
+                .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
+        }
+
         let proposal = build_proposal(
             parsed.anchor,
             parsed.action,
@@ -609,6 +644,7 @@ impl PythonCognitionBridge {
             false,
             None,
             parsed.env_keys_seen,
+            parsed.acal_telemetry,
         );
         let record = build_record(intent, &proposal);
         Ok((proposal, record))
@@ -704,7 +740,18 @@ impl PythonCognitionBridge {
         intent: &WorkIntent,
         telemetry: &TelemetryInput,
     ) -> (CognitiveProposal, WorkerExecutionRecord) {
-        match self.propose(intent, telemetry) {
+        self.propose_or_fallback_with_lesion(intent, telemetry, None)
+    }
+
+    /// Variant of [`Self::propose_or_fallback`] forwarding an explicit read-only ACAL
+    /// lesion mode to the isolated Python worker.
+    pub fn propose_or_fallback_with_lesion(
+        &self,
+        intent: &WorkIntent,
+        telemetry: &TelemetryInput,
+        acal_lesion: Option<AcalLesionMode>,
+    ) -> (CognitiveProposal, WorkerExecutionRecord) {
+        match self.propose_with_lesion(intent, telemetry, acal_lesion) {
             Ok(result) => result,
             Err(err) => {
                 let proposal = build_proposal(
@@ -721,6 +768,7 @@ impl PythonCognitionBridge {
                     true,
                     Some(err.to_string()),
                     Vec::new(),
+                    None,
                 );
                 let record = build_record(intent, &proposal);
                 (proposal, record)
@@ -740,6 +788,7 @@ fn build_proposal(
     fallback_used: bool,
     fallback_reason: Option<String>,
     env_keys_seen: Vec<String>,
+    acal_telemetry: Option<AcalTelemetryIpc>,
 ) -> CognitiveProposal {
     let repr = format!(
         "{anchor}|{action}|{saturation:.6}|{goal}|{prediction_error:.6}|{horizon}|{fallback_used}"
@@ -755,6 +804,7 @@ fn build_proposal(
         fallback_used,
         fallback_reason,
         env_keys_seen,
+        acal_telemetry,
         proposal_digest,
     }
 }

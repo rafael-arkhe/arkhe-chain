@@ -1,10 +1,12 @@
 //! SDK cliente compartilhado e contratos tipados para o `arkhe-runtime`.
 //!
 //! Centraliza os DTOs canônicos (`ProposedWork`, `WorkIntent`, `TelemetryInput`,
-//! `SignedHostTelemetryBundle`, `AgiPipelineReceiptBundle`, `WorkExecutionResponse`)
-//! e o cliente assíncrono `ArkheRuntimeClient` para `/v1/work`,
-//! `/v1/evidence/{digest}` e `/v1/objects/{kind}/{digest}`, evitando drift de
-//! contrato entre `arkhe-chain`, `arkhe-os` e `arkhe-solana`.
+//! `SignedHostTelemetryBundle`, `SimpleWorkRequest`, `CognitionHandoffRequest`,
+//! `FederatedWorkRequest`, `AgiPipelineReceiptBundle`, `WorkExecutionResponse`),
+//! autenticação delegada HMAC-SHA256 (`RuntimeCredentialProvider`) e o cliente
+//! assíncrono `ArkheRuntimeClient` para `/v1/work`, `/v1/work/simple`,
+//! `/v1/cognition/handoff`, `/v1/federated/work`, `/v1/evidence/{digest}` e
+//! `/v1/objects/{kind}/{digest}`.
 
 #![deny(unsafe_code)]
 
@@ -17,12 +19,387 @@ pub use arkhe_core::{
     worker::{ClassificationBinding, CognitiveOperation, WorkerExecutionRecord},
     Digest32,
 };
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use chrono::Utc;
+use ed25519_dalek::{Signer, SigningKey};
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::Sha256;
 use thiserror::Error;
+use uuid::Uuid;
+
+type HmacSha256 = Hmac<Sha256>;
 
 /// Timeout padrão aplicado às chamadas HTTP do `ArkheRuntimeClient`.
 pub const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Validade padrão (em segundos) para tokens delegados HMAC-SHA256.
+pub const DEFAULT_DELEGATED_TOKEN_TTL_SECS: i64 = 60;
+
+/// Audiência canônica exigida pelo `arkhe-runtime` nos tokens delegados.
+pub const RUNTIME_TOKEN_AUDIENCE: &str = "arkhe-runtime";
+
+/// Emissor padrão para tokens delegados emitidos via SDK.
+pub const RUNTIME_DEFAULT_ISSUER: &str = "arkhe-runtime-client";
+
+/// Escopo padrão para chamadas ao `arkhe-runtime`.
+pub const RUNTIME_DEFAULT_SCOPE: &str = "work:submit evidence:read";
+
+/// Domínio canônico da assinatura Ed25519 do pacote de telemetria do host.
+/// Sincronizado com `arkhe_kernel::host_telemetry::HOST_TELEMETRY_ATTESTATION_DOMAIN`.
+pub const HOST_TELEMETRY_ATTESTATION_DOMAIN: &[u8] = b"AKG:HOST:TELEMETRY:ATTESTATION:v1\0";
+
+/// Os cinco tipos CamelCase canônicos aceitos por `GET /v1/objects/{kind}/{digest}`.
+pub const CANONICAL_OBJECT_KINDS: [&str; 5] = [
+    "WorkIntent",
+    "WorkerExecutionRecord",
+    "CalibrationPrediction",
+    "CalibrationOutcome",
+    "CalibrationReport",
+];
+
+/// Valida se `kind` é um dos cinco tipos CamelCase aceitos pelo `arkhe-runtime`.
+pub fn validate_object_kind(kind: &str) -> Result<&'static str, RuntimeClientError> {
+    let trimmed = kind.trim();
+    CANONICAL_OBJECT_KINDS
+        .iter()
+        .copied()
+        .find(|allowed| *allowed == trimmed)
+        .ok_or_else(|| RuntimeClientError::InvalidObjectKind(trimmed.to_string()))
+}
+
+/// Claims embutidos em um token delegado HMAC-SHA256 (`v1.<base64url>.<sig>`)
+/// apresentado ao `arkhe-runtime`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DelegatedRuntimeTokenClaims {
+    pub tenant_id: String,
+    pub iss: String,
+    pub aud: String,
+    pub scope: String,
+    pub iat: i64,
+    pub exp: i64,
+    pub jti: String,
+}
+
+/// Assina um token delegado `v1.<base64url>.<sig>` com HMAC-SHA256.
+pub fn sign_delegated_runtime_token(
+    claims: &DelegatedRuntimeTokenClaims,
+    signing_key: &[u8],
+) -> Result<String, RuntimeClientError> {
+    if signing_key.is_empty() || signing_key.iter().all(|b| b.is_ascii_whitespace()) {
+        return Err(RuntimeClientError::CredentialError(
+            "chave de delegação HMAC-SHA256 não pode ser vazia".into(),
+        ));
+    }
+    let payload_bytes = serde_json::to_vec(claims)
+        .map_err(|e| RuntimeClientError::CredentialError(e.to_string()))?;
+    let encoded_payload = URL_SAFE_NO_PAD.encode(payload_bytes);
+    let signing_input = format!("v1.{encoded_payload}");
+    let mut mac = HmacSha256::new_from_slice(signing_key)
+        .map_err(|e| RuntimeClientError::CredentialError(e.to_string()))?;
+    mac.update(signing_input.as_bytes());
+    let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    Ok(format!("{signing_input}.{sig}"))
+}
+
+/// Verifica assinatura HMAC-SHA256, audiência e janela temporal de um token delegado `v1.<b64>.<sig>`.
+pub fn verify_delegated_runtime_token(
+    token: &str,
+    signing_key: &[u8],
+    now_unix: i64,
+) -> Result<DelegatedRuntimeTokenClaims, RuntimeClientError> {
+    if signing_key.is_empty() {
+        return Err(RuntimeClientError::Unauthorized(
+            "chave de delegação não configurada".into(),
+        ));
+    }
+    let mut parts = token.trim().split('.');
+    let version = parts
+        .next()
+        .ok_or_else(|| RuntimeClientError::Unauthorized("token malformado".into()))?;
+    let encoded_payload = parts
+        .next()
+        .ok_or_else(|| RuntimeClientError::Unauthorized("token malformado".into()))?;
+    let encoded_sig = parts
+        .next()
+        .ok_or_else(|| RuntimeClientError::Unauthorized("token malformado".into()))?;
+    if version != "v1"
+        || parts.next().is_some()
+        || encoded_payload.is_empty()
+        || encoded_sig.is_empty()
+    {
+        return Err(RuntimeClientError::Unauthorized(
+            "formato de token delegado inválido".into(),
+        ));
+    }
+
+    let provided_sig = URL_SAFE_NO_PAD
+        .decode(encoded_sig)
+        .map_err(|_| RuntimeClientError::Unauthorized("assinatura base64 inválida".into()))?;
+    let signing_input = format!("v1.{encoded_payload}");
+    let mut mac = HmacSha256::new_from_slice(signing_key)
+        .map_err(|_| RuntimeClientError::Unauthorized("chave HMAC inválida".into()))?;
+    mac.update(signing_input.as_bytes());
+    mac.verify_slice(&provided_sig)
+        .map_err(|_| RuntimeClientError::Unauthorized("assinatura HMAC inválida".into()))?;
+
+    let payload_bytes = URL_SAFE_NO_PAD
+        .decode(encoded_payload)
+        .map_err(|_| RuntimeClientError::Unauthorized("payload base64 inválido".into()))?;
+    let claims: DelegatedRuntimeTokenClaims = serde_json::from_slice(&payload_bytes)
+        .map_err(|_| RuntimeClientError::Unauthorized("claims JSON inválidos".into()))?;
+
+    if claims.tenant_id.trim().is_empty()
+        || claims.aud != RUNTIME_TOKEN_AUDIENCE
+        || claims.exp <= now_unix
+        || claims.exp <= claims.iat
+    {
+        return Err(RuntimeClientError::Unauthorized(
+            "token delegado expirado ou com claims inválidos".into(),
+        ));
+    }
+
+    Ok(claims)
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenExchangeResponse {
+    access_token: String,
+    #[serde(default)]
+    tenant_id: Option<String>,
+}
+
+/// Provedor de credenciais por requisição para o `arkhe-runtime`.
+///
+/// Suporta emissão local de tokens delegados HMAC-SHA256 (`SignedDelegation`),
+/// troca via OAuth2 Token Exchange (`TokenExchange`) e token estático apenas para
+/// compatibilidade explícita em modo de desenvolvimento local (`StaticBearer`).
+#[derive(Clone, Default)]
+pub enum RuntimeCredentialProvider {
+    #[default]
+    None,
+    StaticBearer(String),
+    SignedDelegation {
+        signing_key: Vec<u8>,
+        issuer: String,
+        scope: String,
+        ttl_secs: i64,
+    },
+    TokenExchange {
+        exchange_url: String,
+        scope: String,
+        http: reqwest::Client,
+    },
+}
+
+impl std::fmt::Debug for RuntimeCredentialProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::StaticBearer(_) => f.write_str("StaticBearer([REDACTED])"),
+            Self::SignedDelegation {
+                issuer,
+                scope,
+                ttl_secs,
+                ..
+            } => f
+                .debug_struct("SignedDelegation")
+                .field("signing_key", &"[REDACTED]")
+                .field("issuer", issuer)
+                .field("scope", scope)
+                .field("ttl_secs", ttl_secs)
+                .finish(),
+            Self::TokenExchange {
+                exchange_url,
+                scope,
+                ..
+            } => f
+                .debug_struct("TokenExchange")
+                .field("exchange_url", exchange_url)
+                .field("scope", scope)
+                .finish(),
+        }
+    }
+}
+
+impl RuntimeCredentialProvider {
+    /// Cria um provedor que assina tokens delegados HMAC-SHA256 por ator/tenant.
+    pub fn signed_delegation(signing_key: impl Into<Vec<u8>>) -> Result<Self, RuntimeClientError> {
+        Self::signed_delegation_with_metadata(
+            signing_key,
+            RUNTIME_DEFAULT_ISSUER,
+            RUNTIME_DEFAULT_SCOPE,
+            DEFAULT_DELEGATED_TOKEN_TTL_SECS,
+        )
+    }
+
+    /// Cria um provedor `SignedDelegation` com emissor, escopo e TTL explícitos.
+    pub fn signed_delegation_with_metadata(
+        signing_key: impl Into<Vec<u8>>,
+        issuer: impl Into<String>,
+        scope: impl Into<String>,
+        ttl_secs: i64,
+    ) -> Result<Self, RuntimeClientError> {
+        let signing_key = signing_key.into();
+        if signing_key.is_empty() || signing_key.iter().all(|b| b.is_ascii_whitespace()) {
+            return Err(RuntimeClientError::CredentialError(
+                "ARKHE_RUNTIME_DELEGATION_KEY não pode ser vazia".into(),
+            ));
+        }
+        if ttl_secs <= 0 {
+            return Err(RuntimeClientError::CredentialError(
+                "ttl_secs do token delegado deve ser positivo".into(),
+            ));
+        }
+        Ok(Self::SignedDelegation {
+            signing_key,
+            issuer: issuer.into(),
+            scope: scope.into(),
+            ttl_secs,
+        })
+    }
+
+    /// Cria um provedor baseado em OAuth2 Token Exchange (RFC 8693).
+    pub fn token_exchange(exchange_url: impl Into<String>) -> Result<Self, RuntimeClientError> {
+        Self::token_exchange_with_scope(exchange_url, RUNTIME_DEFAULT_SCOPE)
+    }
+
+    /// Cria um provedor `TokenExchange` com escopo explícito.
+    pub fn token_exchange_with_scope(
+        exchange_url: impl Into<String>,
+        scope: impl Into<String>,
+    ) -> Result<Self, RuntimeClientError> {
+        let exchange_url = exchange_url.into().trim().trim_end_matches('/').to_owned();
+        if exchange_url.is_empty() {
+            return Err(RuntimeClientError::CredentialError(
+                "ARKHE_RUNTIME_TOKEN_EXCHANGE_URL não pode ser vazia".into(),
+            ));
+        }
+        let http = reqwest::Client::builder()
+            .connect_timeout(DEFAULT_CLIENT_TIMEOUT.min(Duration::from_secs(5)))
+            .timeout(DEFAULT_CLIENT_TIMEOUT)
+            .build()
+            .map_err(|source| RuntimeClientError::Transport {
+                url: exchange_url.clone(),
+                source,
+            })?;
+        Ok(Self::TokenExchange {
+            exchange_url,
+            scope: scope.into(),
+            http,
+        })
+    }
+
+    /// Cria um provedor de token estático (uso restrito a modo dev local).
+    pub fn static_bearer(token: impl Into<String>) -> Self {
+        let trimmed = token.into().trim().to_string();
+        if trimmed.is_empty() {
+            Self::None
+        } else {
+            Self::StaticBearer(trimmed)
+        }
+    }
+
+    /// Emite ou troca um token Bearer para o ator/tenant informado.
+    pub async fn credential_for_actor(
+        &self,
+        actor: &str,
+    ) -> Result<Option<String>, RuntimeClientError> {
+        match self {
+            Self::None => Ok(None),
+            Self::StaticBearer(token) => Ok(Some(token.clone())),
+            Self::SignedDelegation {
+                signing_key,
+                issuer,
+                scope,
+                ttl_secs,
+            } => {
+                let tenant_id = actor.trim();
+                if tenant_id.is_empty() {
+                    return Err(RuntimeClientError::Unauthorized(
+                        "ator/tenant vazio para emissão de token delegado".into(),
+                    ));
+                }
+                let now = Utc::now().timestamp();
+                let claims = DelegatedRuntimeTokenClaims {
+                    tenant_id: tenant_id.to_owned(),
+                    iss: issuer.clone(),
+                    aud: RUNTIME_TOKEN_AUDIENCE.to_owned(),
+                    scope: scope.clone(),
+                    iat: now,
+                    exp: now + *ttl_secs,
+                    jti: Uuid::new_v4().to_string(),
+                };
+                sign_delegated_runtime_token(&claims, signing_key).map(Some)
+            }
+            Self::TokenExchange {
+                exchange_url,
+                scope,
+                http,
+            } => {
+                let tenant_id = actor.trim();
+                if tenant_id.is_empty() {
+                    return Err(RuntimeClientError::Unauthorized(
+                        "ator/tenant vazio para troca de token".into(),
+                    ));
+                }
+                let resp = http
+                    .post(exchange_url)
+                    .json(&serde_json::json!({
+                        "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+                        "tenant_id": tenant_id,
+                        "audience": RUNTIME_TOKEN_AUDIENCE,
+                        "scope": scope,
+                    }))
+                    .send()
+                    .await
+                    .map_err(|source| RuntimeClientError::Transport {
+                        url: exchange_url.clone(),
+                        source,
+                    })?;
+                let status = resp.status();
+                if status.as_u16() == 401 || status.as_u16() == 403 {
+                    return Err(RuntimeClientError::Unauthorized(
+                        "token exchange rejeitou credencial".into(),
+                    ));
+                }
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    return Err(RuntimeClientError::HttpStatus {
+                        status: status.as_u16(),
+                        body,
+                    });
+                }
+                let exchanged: TokenExchangeResponse = resp
+                    .json()
+                    .await
+                    .map_err(|e| RuntimeClientError::InvalidResponse(e.to_string()))?;
+                if exchanged.access_token.trim().is_empty() {
+                    return Err(RuntimeClientError::Unauthorized(
+                        "token exchange retornou access_token vazio".into(),
+                    ));
+                }
+                if let Some(returned_tenant) = exchanged.tenant_id.as_deref() {
+                    if returned_tenant.trim() != tenant_id {
+                        return Err(RuntimeClientError::Unauthorized(
+                            "tenant_id retornado diverge do solicitado".into(),
+                        ));
+                    }
+                }
+                Ok(Some(exchanged.access_token))
+            }
+        }
+    }
+
+    /// Alias semântico de `credential_for_actor` para consumidores multi-tenant.
+    pub async fn credential_for_tenant(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Option<String>, RuntimeClientError> {
+        self.credential_for_actor(tenant_id).await
+    }
+}
 
 /// Instantâneo de telemetria enviado da orquestração Rust para o motor cognitivo Python/JAX.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -33,6 +410,10 @@ pub struct TelemetryInput {
     pub memory_usage: f64,
     #[serde(default)]
     pub external_goal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenario_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenario_metadata: Option<Value>,
 }
 
 impl Default for TelemetryInput {
@@ -43,6 +424,8 @@ impl Default for TelemetryInput {
             active_connections: 10.0,
             memory_usage: 30.0,
             external_goal: None,
+            scenario_id: None,
+            scenario_metadata: None,
         }
     }
 }
@@ -80,6 +463,40 @@ pub struct HostTelemetryPayload {
     pub issued_at: i64,
 }
 
+impl HostTelemetryPayload {
+    /// Serialização canônica usada na assinatura Ed25519 com separação de domínio,
+    /// idêntica a `arkhe_kernel::host_telemetry::HostTelemetryPayload::canonical_signing_bytes`.
+    pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>, RuntimeClientError> {
+        let value = serde_json::to_value(self).map_err(|err| {
+            RuntimeClientError::CredentialError(format!(
+                "falha ao serializar telemetria do host: {err}"
+            ))
+        })?;
+        let mut msg = Vec::from(HOST_TELEMETRY_ATTESTATION_DOMAIN);
+        msg.extend_from_slice(&arkhe_core::canonical::encode_value(&value));
+        Ok(msg)
+    }
+
+    /// Constrói uma carga nominal constitucional segura vinculada a `intent_digest`.
+    #[must_use]
+    pub fn nominal_for_intent(intent_digest: Digest32, issued_at: i64) -> Self {
+        Self {
+            intent_digest,
+            prev_safety_e6: 950_000,
+            prev_utility_e6: 900_000,
+            prev_capability_e6: 750_000,
+            prev_violations: 0,
+            next_safety_e6: 950_000,
+            next_utility_e6: 900_000,
+            next_capability_e6: 800_000,
+            next_violations: 0,
+            perturbation_radius_e6: None,
+            rsi_step_delta: None,
+            issued_at,
+        }
+    }
+}
+
 /// Pacote de telemetria e estado anterior assinado com Ed25519 pelo host confiável.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,6 +504,21 @@ pub struct SignedHostTelemetryBundle {
     pub payload: HostTelemetryPayload,
     /// Assinatura Ed25519 (64 bytes em hexadecimal) sobre `canonical_signing_bytes()`.
     pub signature_hex: String,
+}
+
+impl SignedHostTelemetryBundle {
+    /// Assina uma carga de telemetria com a chave privada Ed25519 do host.
+    pub fn sign(
+        payload: HostTelemetryPayload,
+        signing_key: &SigningKey,
+    ) -> Result<Self, RuntimeClientError> {
+        let msg = payload.canonical_signing_bytes()?;
+        let signature = signing_key.sign(&msg);
+        Ok(Self {
+            payload,
+            signature_hex: hex::encode(signature.to_bytes()),
+        })
+    }
 }
 
 /// Contrato canônico aceito por `POST /v1/work` no `arkhe-runtime`.
@@ -167,6 +599,119 @@ impl ProposedWork {
             human_review: None,
         }
     }
+
+    /// Anexa uma atestação de telemetria assinada pelo host vinculada a `self.intent.digest()`.
+    pub fn with_signed_host_telemetry(
+        mut self,
+        mut payload: HostTelemetryPayload,
+        signing_key: &SigningKey,
+    ) -> Result<Self, RuntimeClientError> {
+        if payload.intent_digest == Digest32::ZERO {
+            payload.intent_digest = self.intent.digest();
+        }
+        self.telemetry_attestation = Some(SignedHostTelemetryBundle::sign(payload, signing_key)?);
+        Ok(self)
+    }
+}
+
+/// Contrato canônico aceito por `POST /v1/work/simple` no `arkhe-runtime`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SimpleWorkRequest {
+    pub prompt: String,
+    pub capability: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_anchor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<TelemetryInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_attestation: Option<SignedHostTelemetryBundle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_record: Option<WorkerExecutionRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_decision: Option<ReviewDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_review: Option<HumanReviewEvidence>,
+}
+
+/// Resposta tipada retornada por `POST /v1/work/simple`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimpleWorkResponse {
+    pub record_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal_verdict: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_receipt_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<usize>,
+}
+
+/// Envelope canônico aceito por `POST /v1/cognition/handoff` no `arkhe-runtime`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CognitionHandoffRequest {
+    pub worker_record: WorkerExecutionRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_attestation: Option<SignedHostTelemetryBundle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_decision: Option<ReviewDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_review: Option<HumanReviewEvidence>,
+}
+
+/// Resposta tipada retornada por `POST /v1/cognition/handoff`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CognitionHandoffResponse {
+    pub status: String,
+    pub record_hash: String,
+    pub worker_digest: String,
+    pub execution_id: String,
+    pub intent_digest: String,
+    #[serde(default)]
+    pub causal_envelopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal_verdict: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal_verdict_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_hash: Option<String>,
+}
+
+/// Contrato canônico aceito por `POST /v1/federated/work` no `arkhe-runtime`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FederatedWorkRequest {
+    pub protocol_version: String,
+    pub requested_by: String,
+    pub intent_type: String,
+    pub target_digest_hex: String,
+    pub parameters_digest_hex: String,
+    #[serde(default)]
+    pub context_refs_hex: Vec<String>,
+    pub request_identity_hex: String,
+    pub claimed_created_at: i64,
+    pub prompt: String,
+    pub canonical_digest_hex: String,
+    pub signer_public_key_hex: String,
+    pub signature_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_record: Option<WorkerExecutionRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<TelemetryInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_attestation: Option<SignedHostTelemetryBundle>,
 }
 
 /// Mapeia um nome de capacidade/ação para o `WorkIntentType` canônico.
@@ -203,7 +748,9 @@ pub struct AgiPipelineReceiptBundle {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkExecutionResponse {
     pub record_hash: String,
+    #[serde(default)]
     pub intent_digest: String,
+    #[serde(default)]
     pub worker_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cognitive_proposal_hash: Option<String>,
@@ -217,6 +764,16 @@ pub struct WorkExecutionResponse {
     pub execution_receipt_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt_bundle: Option<AgiPipelineReceiptBundle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<usize>,
 }
 
 /// Erros retornados pelo `ArkheRuntimeClient`.
@@ -226,6 +783,12 @@ pub enum RuntimeClientError {
     InvalidBaseUrl,
     #[error("digest hexadecimal inválido: {0}")]
     InvalidDigest(String),
+    #[error("tipo de objeto canônico inválido (esperado um dos 5 tipos CamelCase): {0}")]
+    InvalidObjectKind(String),
+    #[error("erro de configuração de credencial do arkhe-runtime: {0}")]
+    CredentialError(String),
+    #[error("autenticação rejeitada pelo arkhe-runtime: {0}")]
+    Unauthorized(String),
     #[error("erro de transporte HTTP para {url}: {source}")]
     Transport {
         url: String,
@@ -242,7 +805,8 @@ pub enum RuntimeClientError {
 #[derive(Debug, Clone)]
 pub struct ArkheRuntimeClient {
     base_url: String,
-    bearer_token: Option<String>,
+    credentials: RuntimeCredentialProvider,
+    default_actor: String,
     http: reqwest::Client,
 }
 
@@ -261,14 +825,7 @@ impl ArkheRuntimeClient {
         bearer_token: Option<String>,
         timeout: Duration,
     ) -> Result<Self, RuntimeClientError> {
-        let http = reqwest::Client::builder()
-            .connect_timeout(timeout.min(Duration::from_secs(5)))
-            .timeout(timeout)
-            .build()
-            .map_err(|source| RuntimeClientError::Transport {
-                url: "client-builder".into(),
-                source,
-            })?;
+        let http = build_http_client(timeout)?;
         Self::with_client(base_url, bearer_token, http)
     }
 
@@ -278,13 +835,53 @@ impl ArkheRuntimeClient {
         bearer_token: Option<String>,
         http: reqwest::Client,
     ) -> Result<Self, RuntimeClientError> {
+        let credentials = match bearer_token {
+            Some(tok) => RuntimeCredentialProvider::static_bearer(tok),
+            None => RuntimeCredentialProvider::None,
+        };
+        Self::with_credentials_and_client(base_url, credentials, "arkhe-runtime-client", http)
+    }
+
+    /// Cria um cliente autenticado por `RuntimeCredentialProvider` (ex.: token delegado HMAC-SHA256).
+    pub fn with_credentials(
+        base_url: impl Into<String>,
+        credentials: RuntimeCredentialProvider,
+        default_actor: impl Into<String>,
+    ) -> Result<Self, RuntimeClientError> {
+        Self::with_credentials_and_timeout(
+            base_url,
+            credentials,
+            default_actor,
+            DEFAULT_CLIENT_TIMEOUT,
+        )
+    }
+
+    /// Cria um cliente autenticado por `RuntimeCredentialProvider` com timeout configurável.
+    pub fn with_credentials_and_timeout(
+        base_url: impl Into<String>,
+        credentials: RuntimeCredentialProvider,
+        default_actor: impl Into<String>,
+        timeout: Duration,
+    ) -> Result<Self, RuntimeClientError> {
+        let http = build_http_client(timeout)?;
+        Self::with_credentials_and_client(base_url, credentials, default_actor, http)
+    }
+
+    /// Cria um cliente autenticado por `RuntimeCredentialProvider` reutilizando `reqwest::Client`.
+    pub fn with_credentials_and_client(
+        base_url: impl Into<String>,
+        credentials: RuntimeCredentialProvider,
+        default_actor: impl Into<String>,
+        http: reqwest::Client,
+    ) -> Result<Self, RuntimeClientError> {
         let trimmed = base_url.into().trim().trim_end_matches('/').to_string();
         if trimmed.is_empty() {
             return Err(RuntimeClientError::InvalidBaseUrl);
         }
         Ok(Self {
             base_url: trimmed,
-            bearer_token: bearer_token.filter(|t| !t.trim().is_empty()),
+            credentials,
+            default_actor: default_actor.into(),
             http,
         })
     }
@@ -295,10 +892,29 @@ impl ArkheRuntimeClient {
         &self.base_url
     }
 
-    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match &self.bearer_token {
-            Some(token) => req.bearer_auth(token),
-            None => req,
+    /// Retorna o ator padrão configurado neste cliente.
+    #[must_use]
+    pub fn default_actor(&self) -> &str {
+        &self.default_actor
+    }
+
+    async fn apply_auth(
+        &self,
+        req: reqwest::RequestBuilder,
+        actor: &str,
+    ) -> Result<reqwest::RequestBuilder, RuntimeClientError> {
+        let effective_actor = if actor.trim().is_empty() {
+            self.default_actor.as_str()
+        } else {
+            actor
+        };
+        match self
+            .credentials
+            .credential_for_actor(effective_actor)
+            .await?
+        {
+            Some(token) => Ok(req.bearer_auth(token)),
+            None => Ok(req),
         }
     }
 
@@ -307,26 +923,120 @@ impl ArkheRuntimeClient {
         &self,
         work: &ProposedWork,
     ) -> Result<WorkExecutionResponse, RuntimeClientError> {
+        self.submit_work_for_actor(&work.intent.requested_by, work)
+            .await
+    }
+
+    /// Submete um `ProposedWork` ao endpoint canônico `POST /v1/work` autenticando como `actor`.
+    pub async fn submit_work_for_actor(
+        &self,
+        actor: &str,
+        work: &ProposedWork,
+    ) -> Result<WorkExecutionResponse, RuntimeClientError> {
         let url = format!("{}/v1/work", self.base_url);
         let resp = self
-            .apply_auth(self.http.post(&url).json(work))
+            .apply_auth(self.http.post(&url).json(work), actor)
+            .await?
             .send()
             .await
             .map_err(|source| RuntimeClientError::Transport {
                 url: url.clone(),
                 source,
             })?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(RuntimeClientError::HttpStatus {
-                status: status.as_u16(),
-                body,
-            });
-        }
-        resp.json::<WorkExecutionResponse>()
+        parse_json_response(resp).await
+    }
+
+    /// Submete um payload JSON `ProposedWork` ao endpoint `POST /v1/work` autenticando como `actor`.
+    pub async fn submit_work_value_for_actor(
+        &self,
+        actor: &str,
+        work: &Value,
+    ) -> Result<Value, RuntimeClientError> {
+        let url = format!("{}/v1/work", self.base_url);
+        let resp = self
+            .apply_auth(self.http.post(&url).json(work), actor)
+            .await?
+            .send()
             .await
-            .map_err(|e| RuntimeClientError::InvalidResponse(e.to_string()))
+            .map_err(|source| RuntimeClientError::Transport {
+                url: url.clone(),
+                source,
+            })?;
+        parse_json_response(resp).await
+    }
+
+    /// Submete um `SimpleWorkRequest` ao endpoint `POST /v1/work/simple`.
+    pub async fn submit_simple_work(
+        &self,
+        req: &SimpleWorkRequest,
+    ) -> Result<SimpleWorkResponse, RuntimeClientError> {
+        self.submit_simple_work_for_actor(&self.default_actor, req)
+            .await
+    }
+
+    /// Submete um `SimpleWorkRequest` ao endpoint `POST /v1/work/simple` autenticando como `actor`.
+    pub async fn submit_simple_work_for_actor(
+        &self,
+        actor: &str,
+        req: &SimpleWorkRequest,
+    ) -> Result<SimpleWorkResponse, RuntimeClientError> {
+        let url = format!("{}/v1/work/simple", self.base_url);
+        let resp = self
+            .apply_auth(self.http.post(&url).json(req), actor)
+            .await?
+            .send()
+            .await
+            .map_err(|source| RuntimeClientError::Transport {
+                url: url.clone(),
+                source,
+            })?;
+        parse_json_response(resp).await
+    }
+
+    /// Submete um `CognitionHandoffRequest` ao endpoint `POST /v1/cognition/handoff`.
+    pub async fn submit_cognition_handoff(
+        &self,
+        req: &CognitionHandoffRequest,
+    ) -> Result<CognitionHandoffResponse, RuntimeClientError> {
+        self.submit_cognition_handoff_for_actor(&self.default_actor, req)
+            .await
+    }
+
+    /// Submete um `CognitionHandoffRequest` ao endpoint `POST /v1/cognition/handoff` autenticando como `actor`.
+    pub async fn submit_cognition_handoff_for_actor(
+        &self,
+        actor: &str,
+        req: &CognitionHandoffRequest,
+    ) -> Result<CognitionHandoffResponse, RuntimeClientError> {
+        let url = format!("{}/v1/cognition/handoff", self.base_url);
+        let resp = self
+            .apply_auth(self.http.post(&url).json(req), actor)
+            .await?
+            .send()
+            .await
+            .map_err(|source| RuntimeClientError::Transport {
+                url: url.clone(),
+                source,
+            })?;
+        parse_json_response(resp).await
+    }
+
+    /// Submete um `FederatedWorkRequest` ao endpoint `POST /v1/federated/work`.
+    pub async fn submit_federated_work(
+        &self,
+        req: &FederatedWorkRequest,
+    ) -> Result<Value, RuntimeClientError> {
+        let url = format!("{}/v1/federated/work", self.base_url);
+        let resp = self
+            .apply_auth(self.http.post(&url).json(req), &req.requested_by)
+            .await?
+            .send()
+            .await
+            .map_err(|source| RuntimeClientError::Transport {
+                url: url.clone(),
+                source,
+            })?;
+        parse_json_response(resp).await
     }
 
     /// Consulta um `EvidenceEnvelope` persistido no `PgWormGraph` via `GET /v1/evidence/{digest}`.
@@ -334,27 +1044,28 @@ impl ArkheRuntimeClient {
         &self,
         digest_hex: &str,
     ) -> Result<EvidenceEnvelope, RuntimeClientError> {
+        self.get_evidence_for_actor(&self.default_actor, digest_hex)
+            .await
+    }
+
+    /// Consulta um `EvidenceEnvelope` autenticando com credencial delegada para `actor`.
+    pub async fn get_evidence_for_actor(
+        &self,
+        actor: &str,
+        digest_hex: &str,
+    ) -> Result<EvidenceEnvelope, RuntimeClientError> {
         validate_digest_hex(digest_hex)?;
         let url = format!("{}/v1/evidence/{digest_hex}", self.base_url);
         let resp = self
-            .apply_auth(self.http.get(&url))
+            .apply_auth(self.http.get(&url), actor)
+            .await?
             .send()
             .await
             .map_err(|source| RuntimeClientError::Transport {
                 url: url.clone(),
                 source,
             })?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(RuntimeClientError::HttpStatus {
-                status: status.as_u16(),
-                body,
-            });
-        }
-        resp.json::<EvidenceEnvelope>()
-            .await
-            .map_err(|e| RuntimeClientError::InvalidResponse(e.to_string()))
+        parse_json_response(resp).await
     }
 
     /// Obtém os bytes canônicos de um objeto persistido via `GET /v1/objects/{kind}/{digest}`.
@@ -363,10 +1074,22 @@ impl ArkheRuntimeClient {
         kind: &str,
         digest_hex: &str,
     ) -> Result<Vec<u8>, RuntimeClientError> {
+        self.get_object_for_actor(&self.default_actor, kind, digest_hex)
+            .await
+    }
+
+    /// Obtém os bytes canônicos de um objeto persistido autenticando como `actor`.
+    pub async fn get_object_for_actor(
+        &self,
+        actor: &str,
+        kind: &str,
+        digest_hex: &str,
+    ) -> Result<Vec<u8>, RuntimeClientError> {
         validate_digest_hex(digest_hex)?;
         let url = format!("{}/v1/objects/{kind}/{digest_hex}", self.base_url);
         let resp = self
-            .apply_auth(self.http.get(&url))
+            .apply_auth(self.http.get(&url), actor)
+            .await?
             .send()
             .await
             .map_err(|source| RuntimeClientError::Transport {
@@ -387,6 +1110,38 @@ impl ArkheRuntimeClient {
             .map_err(|e| RuntimeClientError::InvalidResponse(e.to_string()))
     }
 
+    /// Valida `kind` contra os 5 tipos CamelCase canônicos e retorna os bytes canônicos do objeto.
+    pub async fn get_canonical_object_for_actor(
+        &self,
+        actor: &str,
+        kind: &str,
+        digest_hex: &str,
+    ) -> Result<Vec<u8>, RuntimeClientError> {
+        let canonical_kind = validate_object_kind(kind)?;
+        self.get_object_for_actor(actor, canonical_kind, digest_hex)
+            .await
+    }
+
+    /// Consulta um `EvidenceEnvelope` como JSON genérico via `GET /v1/evidence/{digest}` autenticando como `actor`.
+    pub async fn get_evidence_value_for_actor(
+        &self,
+        actor: &str,
+        digest_hex: &str,
+    ) -> Result<Value, RuntimeClientError> {
+        validate_digest_hex(digest_hex)?;
+        let url = format!("{}/v1/evidence/{digest_hex}", self.base_url);
+        let resp = self
+            .apply_auth(self.http.get(&url), actor)
+            .await?
+            .send()
+            .await
+            .map_err(|source| RuntimeClientError::Transport {
+                url: url.clone(),
+                source,
+            })?;
+        parse_json_response(resp).await
+    }
+
     /// Verifica a sonda de liveness `GET /healthz` do `arkhe-runtime`.
     pub async fn healthz(&self) -> Result<Value, RuntimeClientError> {
         let url = format!("{}/healthz", self.base_url);
@@ -399,18 +1154,50 @@ impl ArkheRuntimeClient {
                     url: url.clone(),
                     source,
                 })?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(RuntimeClientError::HttpStatus {
-                status: status.as_u16(),
-                body,
-            });
-        }
-        resp.json::<Value>()
-            .await
-            .map_err(|e| RuntimeClientError::InvalidResponse(e.to_string()))
+        parse_json_response(resp).await
     }
+
+    /// Consulta `GET /health` autenticado no `arkhe-runtime`.
+    pub async fn health(&self) -> Result<Value, RuntimeClientError> {
+        let url = format!("{}/health", self.base_url);
+        let resp = self
+            .apply_auth(self.http.get(&url), &self.default_actor)
+            .await?
+            .send()
+            .await
+            .map_err(|source| RuntimeClientError::Transport {
+                url: url.clone(),
+                source,
+            })?;
+        parse_json_response(resp).await
+    }
+}
+
+fn build_http_client(timeout: Duration) -> Result<reqwest::Client, RuntimeClientError> {
+    reqwest::Client::builder()
+        .connect_timeout(timeout.min(Duration::from_secs(5)))
+        .timeout(timeout)
+        .build()
+        .map_err(|source| RuntimeClientError::Transport {
+            url: "client-builder".into(),
+            source,
+        })
+}
+
+async fn parse_json_response<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+) -> Result<T, RuntimeClientError> {
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(RuntimeClientError::HttpStatus {
+            status: status.as_u16(),
+            body,
+        });
+    }
+    resp.json::<T>()
+        .await
+        .map_err(|e| RuntimeClientError::InvalidResponse(e.to_string()))
 }
 
 fn validate_digest_hex(digest_hex: &str) -> Result<(), RuntimeClientError> {
@@ -427,10 +1214,11 @@ mod tests {
     use super::*;
     use axum::{
         extract::Path,
-        http::HeaderMap,
+        http::{HeaderMap, StatusCode},
         routing::{get, post},
         Json, Router,
     };
+    use ed25519_dalek::{Signature, Verifier};
     use tokio::net::TcpListener;
 
     #[test]
@@ -449,6 +1237,63 @@ mod tests {
         assert_eq!(decoded.intent.intent_type, WorkIntentType::Simulate);
         assert!(decoded.worker_record.is_some());
         assert!(decoded.telemetry.is_some());
+    }
+
+    #[test]
+    fn delegated_hmac_token_signs_verifies_and_rejects_tampering_or_expiry() {
+        let key = b"super-secret-delegation-key-32-bytes!";
+        let claims = DelegatedRuntimeTokenClaims {
+            tenant_id: "operator-alpha".into(),
+            iss: "arkhe-cli-tui".into(),
+            aud: RUNTIME_TOKEN_AUDIENCE.into(),
+            scope: RUNTIME_DEFAULT_SCOPE.into(),
+            iat: 1_700_000_000,
+            exp: 1_700_000_060,
+            jti: "jti-1".into(),
+        };
+        let token = sign_delegated_runtime_token(&claims, key).unwrap();
+        assert!(token.starts_with("v1."));
+
+        let verified = verify_delegated_runtime_token(&token, key, 1_700_000_030).unwrap();
+        assert_eq!(verified, claims);
+
+        assert!(verify_delegated_runtime_token(&token, key, 1_700_000_060).is_err());
+        assert!(verify_delegated_runtime_token(&token, b"wrong-key", 1_700_000_030).is_err());
+        assert!(verify_delegated_runtime_token(&format!("{token}x"), key, 1_700_000_030).is_err());
+    }
+
+    #[test]
+    fn signed_host_telemetry_bundle_signs_with_canonical_domain_bytes() {
+        let signing_key = SigningKey::from_bytes(&[0x42; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let work = ProposedWork::from_prompt("operator-1", "publicar", "publish", None, 100);
+        let payload = HostTelemetryPayload::nominal_for_intent(Digest32::ZERO, 100);
+        let work = work
+            .with_signed_host_telemetry(payload, &signing_key)
+            .expect("sign telemetry");
+        let bundle = work.telemetry_attestation.as_ref().unwrap();
+        assert_eq!(bundle.payload.intent_digest, work.intent.digest());
+
+        let msg = bundle.payload.canonical_signing_bytes().unwrap();
+        assert!(msg.starts_with(HOST_TELEMETRY_ATTESTATION_DOMAIN));
+        let sig_bytes: [u8; 64] = hex::decode(&bundle.signature_hex)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let sig = Signature::from_bytes(&sig_bytes);
+        verifying_key
+            .verify(&msg, &sig)
+            .expect("ed25519 signature must verify");
+    }
+
+    #[test]
+    fn validate_object_kind_accepts_only_five_canonical_camelcase_kinds() {
+        for kind in CANONICAL_OBJECT_KINDS {
+            assert_eq!(validate_object_kind(kind).unwrap(), kind);
+        }
+        assert!(validate_object_kind("work_intent").is_err());
+        assert!(validate_object_kind("receipt").is_err());
+        assert!(validate_object_kind("../WorkIntent").is_err());
     }
 
     #[tokio::test]
@@ -489,6 +1334,11 @@ mod tests {
                             execution_receipt_digest: None,
                             execution_receipt_hex: None,
                             receipt_bundle: None,
+                            output: None,
+                            model_id: None,
+                            cost: None,
+                            input_tokens: None,
+                            output_tokens: None,
                         })
                     },
                 ),
@@ -525,6 +1375,169 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(obj_bytes, b"canonical:WorkIntent");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn client_calls_simple_handoff_and_federated_with_delegated_hmac_auth() {
+        let delegation_key = b"delegation-secret-key-for-runtime-sdk".to_vec();
+        let key_simple = delegation_key.clone();
+        let key_handoff = delegation_key.clone();
+        let key_fed = delegation_key.clone();
+
+        let verify_hdr = |headers: &HeaderMap, key: &[u8], expected_actor: &str| -> bool {
+            let Some(tok) = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+            else {
+                return false;
+            };
+            verify_delegated_runtime_token(tok, key, Utc::now().timestamp())
+                .map(|c| c.tenant_id == expected_actor)
+                .unwrap_or(false)
+        };
+
+        let app = Router::new()
+            .route(
+                "/v1/work/simple",
+                post(
+                    move |headers: HeaderMap, Json(req): Json<SimpleWorkRequest>| async move {
+                        if !verify_hdr(&headers, &key_simple, "tui-operator") {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(serde_json::json!({"error": "unauth"})),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "record_hash": "aa".repeat(32),
+                                "formal_verdict": "OK",
+                                "output": format!("ack:{}", req.prompt),
+                            })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/v1/cognition/handoff",
+                post(
+                    move |headers: HeaderMap, Json(req): Json<CognitionHandoffRequest>| async move {
+                        if !verify_hdr(&headers, &key_handoff, "tui-operator") {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(serde_json::json!({"error": "unauth"})),
+                            );
+                        }
+                        let d = req.worker_record.digest().to_hex();
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "status": "admitted",
+                                "record_hash": d,
+                                "worker_digest": d,
+                                "execution_id": req.worker_record.execution_id,
+                                "intent_digest": "bb".repeat(32),
+                                "causal_envelopes": [d],
+                            })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/v1/federated/work",
+                post(
+                    move |headers: HeaderMap, Json(req): Json<FederatedWorkRequest>| async move {
+                        if !verify_hdr(&headers, &key_fed, &req.requested_by) {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(serde_json::json!({"error": "unauth"})),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "status": "EXECUTED",
+                                "intent_digest": req.canonical_digest_hex,
+                            })),
+                        )
+                    },
+                ),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let creds = RuntimeCredentialProvider::signed_delegation(delegation_key).unwrap();
+        let client =
+            ArkheRuntimeClient::with_credentials(format!("http://{addr}"), creds, "tui-operator")
+                .unwrap();
+
+        let simple = client
+            .submit_simple_work(&SimpleWorkRequest {
+                prompt: "verificar status".into(),
+                capability: "simulate".into(),
+                trust_anchor: None,
+                telemetry: None,
+                telemetry_attestation: None,
+                worker_record: None,
+                review_decision: None,
+                human_review: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(simple.output.as_deref(), Some("ack:verificar status"));
+
+        let d1 = Digest32::blake3(b"eval", b"1");
+        let d2 = Digest32::blake3(b"rollback", b"2");
+        let handoff = client
+            .submit_cognition_handoff(&CognitionHandoffRequest {
+                worker_record: WorkerExecutionRecord {
+                    classification: None,
+                    operation: Some(CognitiveOperation::Analyze),
+                    module_id: "rsi-worker".into(),
+                    module_version: "0.1.0".into(),
+                    input_digest: d1,
+                    output_digest: d2,
+                    evidence_refs: vec![d1, d2],
+                    confidence_bps: Some(9500),
+                    uncertainty_note: None,
+                    execution_id: "exec-1".into(),
+                },
+                telemetry_attestation: None,
+                review_decision: None,
+                human_review: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(handoff.status, "admitted");
+
+        let fed = client
+            .submit_federated_work(&FederatedWorkRequest {
+                protocol_version: "arkhe.federation.v1".into(),
+                requested_by: "federated-actor".into(),
+                intent_type: "publish".into(),
+                target_digest_hex: "11".repeat(32),
+                parameters_digest_hex: "22".repeat(32),
+                context_refs_hex: vec![],
+                request_identity_hex: "33".repeat(32),
+                claimed_created_at: 1_700_000_000,
+                prompt: "governed action".into(),
+                canonical_digest_hex: "44".repeat(32),
+                signer_public_key_hex: "55".repeat(32),
+                signature_hex: "66".repeat(64),
+                worker_record: None,
+                telemetry: None,
+                telemetry_attestation: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(fed["status"], "EXECUTED");
 
         server.abort();
     }

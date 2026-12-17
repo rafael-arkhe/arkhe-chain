@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import io
 import json
-import sys
 import tempfile
 import threading
 import unittest
@@ -13,11 +12,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
-RSI_DIR = Path(__file__).resolve().parents[1]
-if str(RSI_DIR) not in sys.path:
-    sys.path.insert(0, str(RSI_DIR))
-
-import arkhe_chain_handoff  # noqa: E402
+from arkhe_rsi_jax import arkhe_chain_handoff
 
 
 def _sample_record() -> dict[str, Any]:
