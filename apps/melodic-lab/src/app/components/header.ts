@@ -109,7 +109,7 @@ export class Header {
   readonly viewReport = output<void>();
 
   readonly presetOptions = computed(() =>
-    this.pipeline.presets().map((preset) => ({
+    this.pipeline.presetCatalog.map((preset) => ({
       value: preset.id,
       label: preset.name,
     })),
@@ -123,6 +123,6 @@ export class Header {
   }
 
   onPresetChange(val: string): void {
-    this.pipeline.selectPreset(val);
+    void this.pipeline.selectPreset(val);
   }
 }
