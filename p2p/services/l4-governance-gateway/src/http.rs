@@ -251,7 +251,7 @@ fn verify_bearer_token(headers: &HeaderMap, expected_token: &str) -> bool {
         && bool::from(provided.as_bytes().ct_eq(expected_token.as_bytes()))
 }
 
-async fn ingest_handler<K: GatewayKeyProvider>(
+async fn ingest_handler<K: GatewayKeyProvider + 'static>(
     State(state): State<HttpGatewayState<K>>,
     headers: HeaderMap,
     Json(payload): Json<IngestRsiRequest>,
@@ -265,9 +265,42 @@ async fn ingest_handler<K: GatewayKeyProvider>(
         ));
     }
 
-    match state.service.ingest_and_certify(payload) {
-        Ok(resp) => Ok(Json(resp)),
-        Err(err) => {
+    let permit = match tokio::time::timeout(
+        state.ingest_permit_timeout,
+        Arc::clone(&state.ingest_semaphore).acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse {
+                    error: "fila de ingestão indisponível no momento".to_string(),
+                }),
+            ));
+        }
+        Err(_) => {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse {
+                    error: "capacidade de ingestão temporariamente esgotada; tente novamente mais tarde"
+                        .to_string(),
+                }),
+            ));
+        }
+    };
+
+    let service = Arc::clone(&state.service);
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        service.ingest_and_certify(payload)
+    })
+    .await;
+
+    match result {
+        Ok(Ok(resp)) => Ok(Json(resp)),
+        Ok(Err(err)) => {
             let status = match &err {
                 GatewayError::Evidence(RsiEvidenceError::UnsignedOrUnboundTelemetry(msg))
                     if msg.contains("untrusted") || msg.contains("empty_trusted_pubkeys") =>
@@ -288,6 +321,15 @@ async fn ingest_handler<K: GatewayKeyProvider>(
                 status,
                 Json(ErrorResponse {
                     error: err.to_string(),
+                }),
+            ))
+        }
+        Err(join_err) => {
+            tracing::error!(error = %join_err, "falha na tarefa bloqueante de ingestão RSI");
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "erro interno ao processar ingestão RSI".to_string(),
                 }),
             ))
         }
