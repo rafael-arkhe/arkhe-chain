@@ -198,8 +198,7 @@ pub fn verify_afir_v2_signature_with_context(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fips204::ml_dsa_65;
-    use fips204::traits::{KeyGen, SerDes, Signer};
+    use arkhe_pqc_core::ml_dsa_65::keygen_ml_dsa_65_from_seed as ml_dsa_65_keygen_from_seed;
     use serde_json::Value;
 
     const AFIR_VECTORS_JSON: &str = include_str!("../../../../tests/vectors/afir_mldsa65_v1.json");
@@ -301,8 +300,8 @@ mod tests {
 
     #[test]
     fn afir_v2_receipt_offline_roundtrip_and_tamper_rejection() {
-        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[0x5Au8; 32]);
-        let pk_bytes = pk.into_bytes().to_vec();
+        let (pk, sk) = ml_dsa_65_keygen_from_seed(&[0x5Au8; 32]);
+        let pk_bytes = pk.to_bytes().to_vec();
 
         let mut receipt = AfirV2Receipt {
             version: AFIR_RECEIPT_VERSION,
@@ -321,7 +320,7 @@ mod tests {
 
         let payload = receipt.compute_signing_payload().expect("payload");
         let sig = sk
-            .try_sign_with_seed(&[0u8; 32], &payload, AFIR_V2_FIPS204_CONTEXT)
+            .sign_with_seed(&[0u8; 32], &payload, AFIR_V2_FIPS204_CONTEXT)
             .expect("sign afir-v2");
         receipt.signature = sig.to_vec();
 
@@ -338,7 +337,7 @@ mod tests {
         // Assinatura gerada com contexto vazio deve falhar.
         let mut empty_ctx_receipt = receipt.clone();
         let empty_ctx_sig = sk
-            .try_sign_with_seed(&[0u8; 32], &payload, b"")
+            .sign_deterministic_legacy_empty_context(&payload)
             .expect("sign empty ctx");
         empty_ctx_receipt.signature = empty_ctx_sig.to_vec();
         assert_eq!(
@@ -349,7 +348,7 @@ mod tests {
         // Assinatura gerada sob outro contexto registrado deve falhar.
         let mut wrong_ctx_receipt = receipt.clone();
         let wrong_ctx_sig = sk
-            .try_sign_with_seed(&[0u8; 32], &payload, Fips204Context::AidV1.as_bytes())
+            .sign_with_seed(&[0u8; 32], &payload, Fips204Context::AidV1.as_bytes())
             .expect("sign wrong ctx");
         wrong_ctx_receipt.signature = wrong_ctx_sig.to_vec();
         assert_eq!(

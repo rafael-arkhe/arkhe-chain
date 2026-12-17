@@ -526,8 +526,7 @@ mod js_bindings {
         trust_root_json: &str,
         context: &[u8],
     ) -> bool {
-        use fips204::ml_dsa_65;
-        use fips204::traits::{SerDes, Verifier};
+        use arkhe_pqc_core::ml_dsa_65::{verify_ml_dsa_65, ML_DSA_65_PK_LEN, ML_DSA_65_SIG_LEN};
 
         if context.is_empty() || !REGISTERED_FIPS204_CONTEXTS.contains(&context) {
             return false;
@@ -535,12 +534,9 @@ mod js_bindings {
         let Some(pk_bytes) = decode_hex_strict(public_key_hex) else {
             return false;
         };
-        let Ok(pk_arr): Result<[u8; ml_dsa_65::PK_LEN], _> = pk_bytes.as_slice().try_into() else {
+        if pk_bytes.len() != ML_DSA_65_PK_LEN || signature.len() != ML_DSA_65_SIG_LEN {
             return false;
-        };
-        let Ok(sig_arr): Result<[u8; ml_dsa_65::SIG_LEN], _> = signature.try_into() else {
-            return false;
-        };
+        }
         let Ok(trust_entries) = serde_json::from_str::<Vec<String>>(trust_root_json) else {
             return false;
         };
@@ -556,10 +552,7 @@ mod js_bindings {
         if !trusted {
             return false;
         }
-        let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) else {
-            return false;
-        };
-        pk.verify(message, &sig_arr, context)
+        verify_ml_dsa_65(&pk_bytes, message, signature, context).is_ok()
     }
 
     /// Confere uma prova de inclusão MMR BLAKE3 (`AKG-MMR-v2`, JSON em `proof`).

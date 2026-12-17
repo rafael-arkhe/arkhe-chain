@@ -34,6 +34,6 @@ risc0-zkvm = { version = "3.1.0", default-features = false, features = ["prove",
 [dev-dependencies]
 arkhe-crypto.workspace = true
 arkhe-hyperspace-sdk.workspace = true
+arkhe-pqc-core = { workspace = true, features = ["sign"] }
 ed25519-dalek.workspace = true
-fips204 = "=0.4.6"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }

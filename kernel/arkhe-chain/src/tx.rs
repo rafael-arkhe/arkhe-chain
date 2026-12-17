@@ -119,8 +119,7 @@ impl Transaction {
         seed: &[u8; 32],
         mmr_proof: Option<MmrProofRef>,
     ) -> Result<(ReceiptEnvelope, [u8; MLDSA65_PK_LEN]), ChainError> {
-        use fips204::traits::{KeyGen, SerDes, Signer};
-        let (public, secret) = fips204::ml_dsa_65::KG::keygen_from_seed(seed);
+        let (public, secret) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(seed);
         let mut envelope = ReceiptEnvelope::new_ml_dsa_65(
             Fips204Context::ChainMldsa65V1,
             self.record(),
@@ -129,10 +128,10 @@ impl Transaction {
         );
         let digest = envelope.canonical_digest();
         let sig = secret
-            .try_sign_with_seed(&[0u8; 32], &digest, envelope.context.as_bytes())
+            .sign_deterministic(&digest, envelope.context.as_bytes())
             .map_err(|_| ChainError::UnverifiedSignature)?;
         envelope.signature = sig.to_vec();
-        Ok((envelope, public.into_bytes()))
+        Ok((envelope, public.to_bytes()))
     }
 
     /// Verifies a versioned [`ReceiptEnvelope`] under the fail-closed
@@ -164,7 +163,6 @@ pub fn sign_mldsa(
     tx: &mut Transaction,
     seed: &[u8; 32],
 ) -> Result<[u8; MLDSA65_PK_LEN], ChainError> {
-    use fips204::traits::{KeyGen, SerDes, Signer};
     use std::collections::HashMap;
     use std::sync::Mutex;
 
@@ -176,27 +174,23 @@ pub fn sign_mldsa(
     let mut cache = CACHE.lock().unwrap_or_else(|poison| poison.into_inner());
     let pairs = cache.get_or_insert_with(HashMap::new);
     if !pairs.contains_key(seed) {
-        let (public, secret) = fips204::ml_dsa_65::KG::keygen_from_seed(seed);
+        let (public, secret) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(seed);
         pairs.insert(
             *seed,
             Pair {
-                public: public.into_bytes(),
-                secret: secret.into_bytes().to_vec(),
+                public: public.to_bytes(),
+                secret: secret.to_bytes().to_vec(),
             },
         );
     }
     let pair = pairs.get(seed).expect("keypair");
     let public = pair.public;
-    let secret_bytes: [u8; 4032] = pair
-        .secret
-        .as_slice()
-        .try_into()
-        .map_err(|_| ChainError::UnverifiedSignature)?;
+    let secret_bytes = pair.secret.clone();
     drop(cache);
-    let secret = fips204::ml_dsa_65::PrivateKey::try_from_bytes(secret_bytes)
+    let secret = arkhe_pqc_core::MlDsa65PrivateKey::from_bytes(&secret_bytes)
         .map_err(|_| ChainError::UnverifiedSignature)?;
     let signature = secret
-        .try_sign_with_seed(&[0x77; 32], &mldsa_message(tx), MLDSA65_CONTEXT)
+        .sign_with_seed(&[0x77; 32], &mldsa_message(tx), MLDSA65_CONTEXT)
         .map_err(|_| ChainError::UnverifiedSignature)?;
     tx.signature_mldsa = signature.to_vec();
     Ok(public)

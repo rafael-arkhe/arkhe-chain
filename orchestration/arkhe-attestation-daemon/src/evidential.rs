@@ -18,9 +18,11 @@ use arkhe_core::{
     Digest32,
 };
 use arkhe_mmr::Mmr;
+use arkhe_pqc_core::{
+    generate_ml_dsa_65_keypair, MlDsa65PrivateKey, MlDsa65PublicKey, ML_DSA_65_PK_LEN,
+    ML_DSA_65_SIG_LEN, ML_DSA_65_SK_LEN,
+};
 use arkhe_wormgraph::WormGraph;
-use fips204::ml_dsa_65;
-use fips204::traits::{SerDes, Signer as MlDsaSigner, Verifier as MlDsaVerifier};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -38,13 +40,13 @@ pub const EVIDENTIAL_MLDSA65_CONTEXT: &[u8] = b"AKG:EVIDENTIAL-IPC:RECEIPT:v1";
 pub const MAX_EVIDENTIAL_IPC_LINE_BYTES: usize = 1_048_576;
 
 /// Tamanho canônico da chave pública ML-DSA-65 (FIPS 204): 1952 bytes.
-pub const EVIDENTIAL_MLDSA65_PK_LEN: usize = ml_dsa_65::PK_LEN;
+pub const EVIDENTIAL_MLDSA65_PK_LEN: usize = ML_DSA_65_PK_LEN;
 
 /// Tamanho canônico da chave privada ML-DSA-65 (FIPS 204): 4032 bytes.
-pub const EVIDENTIAL_MLDSA65_SK_LEN: usize = ml_dsa_65::SK_LEN;
+pub const EVIDENTIAL_MLDSA65_SK_LEN: usize = ML_DSA_65_SK_LEN;
 
 /// Tamanho canônico da assinatura ML-DSA-65 (FIPS 204): 3309 bytes.
-pub const EVIDENTIAL_MLDSA65_SIG_LEN: usize = ml_dsa_65::SIG_LEN;
+pub const EVIDENTIAL_MLDSA65_SIG_LEN: usize = ML_DSA_65_SIG_LEN;
 
 /// Política de autenticação de pares OS via `SO_PEERCRED` (UID e PID obrigatórios).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,28 +217,31 @@ impl SignedEvidentialReceipt {
         if !pinned_public_keys.iter().any(|pinned| pinned == &pk_bytes) {
             return Err(EvidentialError::UntrustedPublicKey);
         }
-        let pk_arr: [u8; EVIDENTIAL_MLDSA65_PK_LEN] = pk_bytes.try_into().map_err(|_| {
-            EvidentialError::InvalidSignature(
+        if pk_bytes.len() != EVIDENTIAL_MLDSA65_PK_LEN {
+            return Err(EvidentialError::InvalidSignature(
                 "comprimento inválido da chave pública ML-DSA-65".into(),
-            )
-        })?;
-        let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr).map_err(|e| {
+            ));
+        }
+        let pk = MlDsa65PublicKey::from_bytes(&pk_bytes).map_err(|e| {
             EvidentialError::InvalidSignature(format!("chave pública ML-DSA-65 inválida: {e}"))
         })?;
 
         let sig_bytes = hex::decode(&self.signature_hex).map_err(|e| {
             EvidentialError::InvalidSignature(format!("signature_hex inválido: {e}"))
         })?;
-        let sig_arr: [u8; EVIDENTIAL_MLDSA65_SIG_LEN] = sig_bytes.try_into().map_err(|_| {
-            EvidentialError::InvalidSignature("comprimento inválido da assinatura ML-DSA-65".into())
-        })?;
-
-        let msg = self.canonical_signing_bytes();
-        if !pk.verify(&msg, &sig_arr, EVIDENTIAL_MLDSA65_CONTEXT) {
+        if sig_bytes.len() != EVIDENTIAL_MLDSA65_SIG_LEN {
             return Err(EvidentialError::InvalidSignature(
-                "assinatura ML-DSA-65 rejeitada na verificação FIPS 204".into(),
+                "comprimento inválido da assinatura ML-DSA-65".into(),
             ));
         }
+
+        let msg = self.canonical_signing_bytes();
+        pk.verify(&msg, &sig_bytes, EVIDENTIAL_MLDSA65_CONTEXT)
+            .map_err(|_| {
+                EvidentialError::InvalidSignature(
+                    "assinatura ML-DSA-65 rejeitada na verificação FIPS 204".into(),
+                )
+            })?;
         Ok(())
     }
 }
@@ -277,14 +282,14 @@ struct PersistedMlDsa65KeyFile {
 
 /// Par de chaves `ML-DSA-65` (FIPS 204) exclusivo do servidor evidencial.
 pub struct EvidentialSigningKey {
-    public_key: ml_dsa_65::PublicKey,
-    private_key: ml_dsa_65::PrivateKey,
+    public_key: MlDsa65PublicKey,
+    private_key: MlDsa65PrivateKey,
 }
 
 impl EvidentialSigningKey {
     /// Gera novo par de chaves `ML-DSA-65`.
     pub fn generate() -> Result<Self, EvidentialError> {
-        let (public_key, private_key) = ml_dsa_65::try_keygen()
+        let (public_key, private_key) = generate_ml_dsa_65_keypair()
             .map_err(|e| EvidentialError::InvalidKeyMaterial(e.to_string()))?;
         Ok(Self {
             public_key,
@@ -314,19 +319,19 @@ impl EvidentialSigningKey {
             let sk_bytes = hex::decode(parsed.private_key_hex.trim()).map_err(|e| {
                 EvidentialError::InvalidKeyMaterial(format!("sk hex inválido: {e}"))
             })?;
-            let pk_arr: [u8; EVIDENTIAL_MLDSA65_PK_LEN] = pk_bytes.try_into().map_err(|_| {
-                EvidentialError::InvalidKeyMaterial(
+            if pk_bytes.len() != EVIDENTIAL_MLDSA65_PK_LEN {
+                return Err(EvidentialError::InvalidKeyMaterial(
                     "comprimento inválido da chave pública ML-DSA-65".into(),
-                )
-            })?;
-            let sk_arr: [u8; EVIDENTIAL_MLDSA65_SK_LEN] = sk_bytes.try_into().map_err(|_| {
-                EvidentialError::InvalidKeyMaterial(
+                ));
+            }
+            if sk_bytes.len() != EVIDENTIAL_MLDSA65_SK_LEN {
+                return Err(EvidentialError::InvalidKeyMaterial(
                     "comprimento inválido da chave privada ML-DSA-65".into(),
-                )
-            })?;
-            let public_key = ml_dsa_65::PublicKey::try_from_bytes(pk_arr)
+                ));
+            }
+            let public_key = MlDsa65PublicKey::from_bytes(&pk_bytes)
                 .map_err(|e| EvidentialError::InvalidKeyMaterial(e.to_string()))?;
-            let private_key = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr)
+            let private_key = MlDsa65PrivateKey::from_bytes(&sk_bytes)
                 .map_err(|e| EvidentialError::InvalidKeyMaterial(e.to_string()))?;
             return Ok(Self {
                 public_key,
@@ -346,8 +351,8 @@ impl EvidentialSigningKey {
         }
         let generated = Self::generate()?;
         let persisted = PersistedMlDsa65KeyFile {
-            public_key_hex: hex::encode(generated.public_key.clone().into_bytes()),
-            private_key_hex: hex::encode(generated.private_key.clone().into_bytes()),
+            public_key_hex: hex::encode(generated.public_key.to_bytes()),
+            private_key_hex: hex::encode(generated.private_key.to_bytes()),
         };
         let encoded = serde_json::to_string(&persisted)
             .map_err(|e| EvidentialError::InvalidKeyMaterial(e.to_string()))?;
@@ -373,14 +378,14 @@ impl EvidentialSigningKey {
 
     /// Bytes canônicos da chave pública `ML-DSA-65` (1952 bytes).
     pub fn public_key_bytes(&self) -> Vec<u8> {
-        self.public_key.clone().into_bytes().to_vec()
+        self.public_key.to_bytes().to_vec()
     }
 
     /// Assina `message` com `ML-DSA-65` sob [`EVIDENTIAL_MLDSA65_CONTEXT`].
     pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, EvidentialError> {
         let sig = self
             .private_key
-            .try_sign(message, EVIDENTIAL_MLDSA65_CONTEXT)
+            .sign(message, EVIDENTIAL_MLDSA65_CONTEXT)
             .map_err(|e| EvidentialError::InvalidSignature(e.to_string()))?;
         Ok(sig.to_vec())
     }

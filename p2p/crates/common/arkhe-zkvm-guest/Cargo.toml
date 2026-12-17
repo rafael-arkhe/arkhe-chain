@@ -11,10 +11,10 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
+arkhe-pqc-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "b6d3ccf70b906e6e71aa6d334594067bf2ee2056", default-features = false, features = ["verify-only", "ml-dsa-65"] }
 blake3 = "1.5"
 ciborium = "0.2"
 ed25519-dalek = { version = "2.1", default-features = false, features = ["alloc"] }
-fips204 = "=0.4.6"
 serde = { version = "1.0", features = ["derive"] }
 sp1-zkvm = "5.2.4"
 thiserror = "2.0"
@@ -24,6 +24,7 @@ getrandom = { version = "0.2", features = ["custom"] }
 risc0-zkvm = { version = "3.1.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+arkhe-pqc-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "b6d3ccf70b906e6e71aa6d334594067bf2ee2056", default-features = false, features = ["std", "verify-only", "ml-dsa-65", "sign"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 rand = "0.8"
 

@@ -7,9 +7,10 @@ license.workspace = true
 [dependencies]
 arkhe-core = { path = "../../../kernel/arkhe-core", optional = true }
 arkhe-mmr = { workspace = true, optional = true }
+arkhe-pqc-core = { workspace = true, features = ["ml-dsa-44", "ml-dsa-65", "sign"], optional = true }
 arkhe-spdx-eval = { path = "../arkhe-spdx-eval", optional = true }
 arkhe-tee = { workspace = true, optional = true }
-arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "598d2d0e07026c1dd8366a9ded7a108b904367fb", features = ["ml-dsa-65"], optional = true }
+arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "b6d3ccf70b906e6e71aa6d334594067bf2ee2056", features = ["ml-dsa-65"], optional = true }
 blake3 = { workspace = true, optional = true }
 const-oid = { version = "0.9.6", optional = true }
 dcap-qvl = { version = "0.6.6", optional = true }
@@ -42,8 +43,8 @@ risc0-zkvm = { version = "3.1.0", default-features = false, features = ["disable
 risc0-zkvm = { version = "3.1.0", default-features = false, features = ["disable-dev-mode"], optional = true }
 
 [dev-dependencies]
+arkhe-pqc-core = { workspace = true, features = ["ml-dsa-44", "ml-dsa-65", "sign", "legacy-fips204-context-audit"] }
 proptest = "=1.9.0"
-fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-44", "ml-dsa-65"] }
 rand.workspace = true
 
 [features]
@@ -93,8 +94,8 @@ full = [
     "wasm-verifier",
     "kernel-verifier",
     "c2pa-standard",
+    "dep:arkhe-pqc-core",
     "dep:arkhe-verify-primitives",
-    "dep:fips204",
     "dep:getrandom",
     "dep:p384",
     "dep:postcard",
@@ -104,14 +105,8 @@ full = [
     "dep:spdx",
 ]
 tee-tdx = ["kernel-verifier", "dep:arkhe-tee", "dep:dcap-qvl"]
-rbb-pqc = ["full", "dep:fips204"]
+rbb-pqc = ["full", "dep:arkhe-pqc-core"]
 # Modo de auditoria opt-in para registros RFC-0002 pré-migração assinados sob `&[]`.
 # NUNCA habilitar em `default`, `full` ou `wasm-verifier`.
 # Sunset: 2027-06-30 (ticket: ARKHE-FIPS204-LEGACY-SUNSET).
-legacy-fips204-context-audit = []
-
-[dependencies.fips204]
-version = "=0.4.6"
-optional = true
-default-features = false
-features = ["ml-dsa-44", "ml-dsa-65"]
+legacy-fips204-context-audit = ["arkhe-pqc-core?/legacy-fips204-context-audit"]

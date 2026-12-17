@@ -14,14 +14,13 @@ arkhe-platform = { path = "../arkhe-platform", features = ["http"] }
 arkhe-flow = { path = "../arkhe-flow" }
 arkhe-telemetry = { workspace = true, features = ["http"] }
 arkhe-verify-core = { path = "../../../../verification/crates/arkhe-verify-core", features = ["full"] }
-arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "598d2d0e07026c1dd8366a9ded7a108b904367fb", features = ["ml-dsa-65", "ed25519-legacy"] }
+arkhe-verify-primitives = { git = "https://github.com/rafael-arkhe/arkhe", rev = "b6d3ccf70b906e6e71aa6d334594067bf2ee2056", features = ["ml-dsa-65", "ed25519-legacy"] }
 arkhe-wormgraph = { path = "../../../../evidence/arkhe-wormgraph" }
 axum.workspace = true
 blake3.workspace = true
 chrono.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
-fips204.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 reqwest.workspace = true
@@ -34,8 +33,8 @@ tracing.workspace = true
 
 [dev-dependencies]
 arkhe-anonymize = { path = "../arkhe-anonymize" }
+arkhe-pqc-core = { workspace = true, features = ["sign"] }
 ed25519-dalek.workspace = true
-fips204 = { version = "=0.4.6", default-features = false, features = ["ml-dsa-65"] }
 
 [[bin]]
 name = "arkhe-provenance-mcp"

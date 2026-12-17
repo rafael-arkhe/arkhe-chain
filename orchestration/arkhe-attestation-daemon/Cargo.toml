@@ -13,12 +13,12 @@ arkhe-governance = { path = "../../governance/arkhe-governance" }
 arkhe-health = { workspace = true, features = ["ipc"] }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
 arkhe-mmr.workspace = true
+arkhe-pqc-core = { workspace = true, features = ["sign"] }
 arkhe-supervisor = { workspace = true, features = ["unix-ipc"] }
 arkhe-telemetry = { workspace = true }
 arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph" }
 clap.workspace = true
 ed25519-dalek.workspace = true
-fips204.workspace = true
 hex.workspace = true
 rand.workspace = true
 rusqlite = { version = "0.43", features = ["bundled"] }

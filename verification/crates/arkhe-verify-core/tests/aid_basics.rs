@@ -145,19 +145,20 @@ fn v01_and_v04_show_that_authorization_is_not_in_the_bundle() {
 
 #[test]
 fn mldsa65_genesis_passes_and_rejects_tampered_signature_or_wrong_context() {
+    use arkhe_pqc_core::ml_dsa_65::{
+        keygen_ml_dsa_65_from_seed as ml_dsa_65_keygen_from_seed, ML_DSA_65_PK_LEN,
+    };
     use arkhe_verify_primitives::Fips204Context;
-    use fips204::ml_dsa_65;
-    use fips204::traits::{KeyGen, SerDes, Signer};
 
     let mut v01 = vector(V01);
     let aid_text = v01["envelope"]["aid"].as_str().unwrap().to_string();
     let msg = aid::signed_bytes(&aid_text);
 
-    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[0x42u8; 32]);
-    let pk_hex = hex::encode(pk.into_bytes());
+    let (pk, sk) = ml_dsa_65_keygen_from_seed(&[0x42u8; 32]);
+    let pk_hex = hex::encode(pk.to_bytes());
 
     let valid_sig = sk
-        .try_sign_with_seed(&[0u8; 32], &msg, Fips204Context::AidV1.as_bytes())
+        .sign_with_seed(&[0u8; 32], &msg, Fips204Context::AidV1.as_bytes())
         .expect("deterministic ML-DSA-65 sign under AidV1");
     let valid_sig_hex = hex::encode(valid_sig);
 
@@ -200,7 +201,7 @@ fn mldsa65_genesis_passes_and_rejects_tampered_signature_or_wrong_context() {
 
     // 3. Signature generated under a different registered context (AfirV2) must FAIL.
     let wrong_ctx_sig = sk
-        .try_sign_with_seed(&[0u8; 32], &msg, Fips204Context::AfirV2.as_bytes())
+        .sign_with_seed(&[0u8; 32], &msg, Fips204Context::AfirV2.as_bytes())
         .expect("deterministic ML-DSA-65 sign under AfirV2");
     let mut wrong_ctx = v01.clone();
     wrong_ctx["envelope"]["signatures"][0]["signature_bytes"] =
@@ -217,7 +218,7 @@ fn mldsa65_genesis_passes_and_rejects_tampered_signature_or_wrong_context() {
 
     // 4. Signature generated under the forbidden empty FIPS 204 context (b"") must FAIL.
     let empty_ctx_sig = sk
-        .try_sign_with_seed(&[0u8; 32], &msg, b"")
+        .sign_deterministic_legacy_empty_context(&msg)
         .expect("deterministic ML-DSA-65 sign under empty ctx");
     let mut empty_ctx = v01.clone();
     empty_ctx["envelope"]["signatures"][0]["signature_bytes"] =
@@ -234,7 +235,7 @@ fn mldsa65_genesis_passes_and_rejects_tampered_signature_or_wrong_context() {
 
     // 5. Mismatched / invalid ML-DSA-65 public key must FAIL at SignatureVerification.
     let mut bad_pk = v01;
-    let bad_pk_hex = hex::encode([0xffu8; ml_dsa_65::PK_LEN]);
+    let bad_pk_hex = hex::encode([0xffu8; ML_DSA_65_PK_LEN]);
     bad_pk["envelope"]["signatures"][0]["public_key"] = Value::String(bad_pk_hex.clone());
     bad_pk["trust_root"]["keys"][0]["public_key"] = Value::String(bad_pk_hex);
     let bad_pk_result = run(&bad_pk);

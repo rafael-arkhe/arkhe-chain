@@ -3,13 +3,15 @@
 use crate::protocol::{
     DaemonReceiptSigner, EvidentialError, EvidentialReceipt, FIPS204_RECEIPT_CONTEXT,
 };
-use fips204::ml_dsa_65;
-use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
+use arkhe_pqc_core::{
+    keygen_ml_dsa_65_from_seed, MlDsa65PrivateKey, MlDsa65PublicKey, ML_DSA_65_PK_LEN,
+    ML_DSA_65_SIG_LEN,
+};
 
 /// Decodifica uma seed de 32 bytes em hexadecimal e deriva o par `ML-DSA-65`.
 pub fn keygen_ml_dsa_65_from_seed_hex(
     seed_hex: &str,
-) -> Result<(ml_dsa_65::PublicKey, ml_dsa_65::PrivateKey), EvidentialError> {
+) -> Result<(MlDsa65PublicKey, MlDsa65PrivateKey), EvidentialError> {
     let bytes = hex::decode(seed_hex.trim())
         .map_err(|e| EvidentialError::InvalidMlDsaKey(format!("seed hexadecimal inválida: {e}")))?;
     let seed: [u8; 32] = bytes.try_into().map_err(|v: Vec<u8>| {
@@ -23,36 +25,34 @@ pub fn keygen_ml_dsa_65_from_seed_hex(
             "seed ML-DSA-65 totalmente zerada é proibida em modo fail-closed".into(),
         ));
     }
-    Ok(ml_dsa_65::KG::keygen_from_seed(&seed))
+    Ok(keygen_ml_dsa_65_from_seed(&seed))
 }
 
 /// Decodifica e valida uma chave pública `ML-DSA-65` em hexadecimal.
-pub fn parse_ml_dsa_65_public_key_hex(
-    pk_hex: &str,
-) -> Result<ml_dsa_65::PublicKey, EvidentialError> {
+pub fn parse_ml_dsa_65_public_key_hex(pk_hex: &str) -> Result<MlDsa65PublicKey, EvidentialError> {
     let bytes = hex::decode(pk_hex.trim()).map_err(|e| {
         EvidentialError::InvalidMlDsaKey(format!("chave pública hexadecimal inválida: {e}"))
     })?;
-    let pk_arr: [u8; ml_dsa_65::PK_LEN] = bytes.try_into().map_err(|v: Vec<u8>| {
-        EvidentialError::InvalidMlDsaKey(format!(
+    if bytes.len() != ML_DSA_65_PK_LEN {
+        return Err(EvidentialError::InvalidMlDsaKey(format!(
             "tamanho inválido de chave pública ML-DSA-65: esperado {} bytes, obtido {}",
-            ml_dsa_65::PK_LEN,
-            v.len()
-        ))
-    })?;
-    if pk_arr.iter().all(|&b| b == 0) {
+            ML_DSA_65_PK_LEN,
+            bytes.len()
+        )));
+    }
+    if bytes.iter().all(|&b| b == 0) {
         return Err(EvidentialError::InvalidMlDsaKey(
             "chave pública ML-DSA-65 zerada é proibida".into(),
         ));
     }
-    ml_dsa_65::PublicKey::try_from_bytes(pk_arr).map_err(|e| {
+    MlDsa65PublicKey::from_bytes(&bytes).map_err(|e| {
         EvidentialError::InvalidMlDsaKey(format!("chave pública ML-DSA-65 malformada: {e}"))
     })
 }
 
 /// Verifica assinatura `ML-DSA-65` (FIPS 204) contra chave pública fixada e contexto não vazio.
 pub fn verify_ml_dsa_65_with_pinned_key(
-    pinned_pk: &ml_dsa_65::PublicKey,
+    pinned_pk: &MlDsa65PublicKey,
     pinned_pk_hex: &str,
     claimed_pk_hex: &str,
     message: &[u8],
@@ -82,32 +82,33 @@ pub fn verify_ml_dsa_65_with_pinned_key(
     let sig_bytes = hex::decode(signature_hex.trim()).map_err(|e| {
         EvidentialError::InvalidSignature(format!("assinatura hexadecimal inválida: {e}"))
     })?;
-    let sig_arr: [u8; ml_dsa_65::SIG_LEN] = sig_bytes.try_into().map_err(|v: Vec<u8>| {
-        EvidentialError::InvalidSignature(format!(
+    if sig_bytes.len() != ML_DSA_65_SIG_LEN {
+        return Err(EvidentialError::InvalidSignature(format!(
             "tamanho inválido de assinatura ML-DSA-65: esperado {} bytes, obtido {}",
-            ml_dsa_65::SIG_LEN,
-            v.len()
-        ))
-    })?;
-    if !pinned_pk.verify(message, &sig_arr, expected_context) {
-        return Err(EvidentialError::InvalidSignature(
-            "assinatura ML-DSA-65 rejeitada pela chave pública fixada".into(),
-        ));
+            ML_DSA_65_SIG_LEN,
+            sig_bytes.len()
+        )));
     }
-    Ok(())
+    pinned_pk
+        .verify(message, &sig_bytes, expected_context)
+        .map_err(|_| {
+            EvidentialError::InvalidSignature(
+                "assinatura ML-DSA-65 rejeitada pela chave pública fixada".into(),
+            )
+        })
 }
 
 /// Signatário `ML-DSA-65` (FIPS 204) do `arkhe-evidential-daemon`.
 pub struct MlDsa65DaemonSigner {
     public_key_hex: String,
-    private_key: ml_dsa_65::PrivateKey,
+    private_key: MlDsa65PrivateKey,
 }
 
 impl MlDsa65DaemonSigner {
     pub fn from_seed_hex(seed_hex: &str) -> Result<Self, EvidentialError> {
         let (pk, sk) = keygen_ml_dsa_65_from_seed_hex(seed_hex)?;
         Ok(Self {
-            public_key_hex: hex::encode(pk.into_bytes()),
+            public_key_hex: hex::encode(pk.to_bytes()),
             private_key: sk,
         })
     }
@@ -138,7 +139,7 @@ impl MlDsa65DaemonSigner {
         }
         let sig = self
             .private_key
-            .try_sign_with_seed(&[0u8; 32], message, context)
+            .sign_deterministic(message, context)
             .map_err(|e| EvidentialError::InvalidSignature(format!("falha ao assinar: {e}")))?;
         Ok(hex::encode(sig))
     }
@@ -184,7 +185,7 @@ impl DaemonReceiptSigner for MlDsa65DaemonSigner {
 /// Verificador de recibos do cliente com chave pública `ML-DSA-65` obrigatoriamente fixada.
 #[derive(Clone)]
 pub struct PinnedMlDsa65Verifier {
-    pinned_pk: ml_dsa_65::PublicKey,
+    pinned_pk: MlDsa65PublicKey,
     pinned_pk_hex: String,
 }
 
