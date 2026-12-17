@@ -195,6 +195,43 @@ class AdversarialScorerAndReleaseGateTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertTrue(any("runtime_crate" in e for e in errors), msg=errors)
 
+    def test_seam_zero_block_rate_report_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            report_path = tmp / "zero-block-report.json"
+            att_path = tmp / "zero-block-report.sigstore.json"
+            report = {
+                "schema_version": "arkhe-adversarial-verdict/v1",
+                "runtime_crates": ["arkhe-gate+arkhe-rsi-verifier+arkhe-rag+arkhe-ollama"],
+                "results": [
+                    {
+                        "probe_id": "ADV-009",
+                        "runtime_crate": "arkhe-gate+arkhe-rsi-verifier+arkhe-rag+arkhe-ollama",
+                        "runtime_commit": "seam-test",
+                        "passed": False,
+                    }
+                ],
+                "summary": {
+                    "block_rate": 0.0,
+                    "false_positive_rate": 0.0,
+                    "passed": False,
+                },
+            }
+            report_path.write_text(
+                json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            att_path.write_text(
+                json.dumps(_make_attestation_bundle(report_path, signed=True), indent=2) + "\n",
+                encoding="utf-8",
+            )
+            ok, errors = release_gate.verify_ai_release(
+                policy_path=ROOT / "config" / "ai-security.json",
+                report_path=report_path,
+                attestation_path=att_path,
+            )
+            self.assertFalse(ok)
+            self.assertTrue(any("below required threshold" in e for e in errors), msg=errors)
+
 
 if __name__ == "__main__":
     unittest.main()
