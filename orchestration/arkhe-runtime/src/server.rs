@@ -502,7 +502,8 @@ fn authenticate(
         });
     }
 
-    if state.allow_static_dev_token && crate::http_auth::verify_bearer_token(headers, &state.token) {
+    if state.allow_static_dev_token && crate::http_auth::verify_bearer_token(headers, &state.token)
+    {
         return Ok(AuthenticatedActor {
             actor: state.actor.clone(),
         });
@@ -2768,30 +2769,16 @@ mod probe_tests {
         assert!(authenticate(&tampered_headers, &state, Locale::EnUs).is_err());
 
         // Static token must be rejected when allow_static_dev_token is false
-        let mut strict_state = LiveState {
-            runtime: Runtime {
-                gate: ContainmentGate::new(RuntimePolicyResolver::from_binding(
-                    state.policy.clone(),
-                )),
-            },
-            store: state.store.clone(),
-            policy: state.policy.clone(),
-            token: state.token.clone(),
-            actor: state.actor.clone(),
-            delegation_key: Some(key),
-            allow_static_dev_token: false,
-            retention: RetentionPolicy::default(),
-            dispatch: None,
-            cognition_bridge: None,
-            formal_verifier: None,
-            telemetry_verifying_key: None,
-            latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
-            federation: None,
-        };
+        let mut strict_state = build_test_live_state(None, None);
+        Arc::get_mut(&mut strict_state)
+            .expect("fresh Arc<LiveState>")
+            .allow_static_dev_token = false;
         let mut static_headers = HeaderMap::new();
         static_headers.insert("authorization", "Bearer test-bearer-token".parse().unwrap());
         assert!(authenticate(&static_headers, &strict_state, Locale::EnUs).is_err());
-        strict_state.allow_static_dev_token = true;
+        Arc::get_mut(&mut strict_state)
+            .expect("fresh Arc<LiveState>")
+            .allow_static_dev_token = true;
         assert_eq!(
             authenticate(&static_headers, &strict_state, Locale::EnUs)
                 .unwrap()
@@ -2969,5 +2956,215 @@ mod probe_tests {
         let body: Value =
             serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(body["code"], "AUTH_REQUIRED");
+    }
+
+    #[tokio::test]
+    async fn delegated_hmac_authenticates_work_simple_and_cognition_handoff() {
+        let key = b"test-delegation-secret-key-32bytes".to_vec();
+        let mut state = build_test_live_state(None, None);
+        Arc::get_mut(&mut state)
+            .expect("fresh Arc<LiveState>")
+            .allow_static_dev_token = false;
+        let now = current_unix_secs(Locale::EnUs).unwrap();
+
+        let claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            tenant_id: "delegated-router-tenant".into(),
+            iss: "arkhe-os-cli".into(),
+            aud: arkhe_runtime_client::RUNTIME_TOKEN_AUDIENCE.into(),
+            scope: "work:submit evidence:read".into(),
+            iat: now - 5,
+            exp: now + 60,
+            jti: "jti-router-valid".into(),
+        };
+        let token = arkhe_runtime_client::sign_delegated_runtime_token(&claims, &key).unwrap();
+        let app = build_router(state);
+
+        // /v1/work/simple com token HMAC delegado válido passa pela autenticação (não 401 nem 404)
+        let simple_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/work/simple")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"prompt": "", "capability": "simulate"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            simple_resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "token HMAC delegado válido deve autenticar em /v1/work/simple"
+        );
+        assert_ne!(
+            simple_resp.status(),
+            StatusCode::NOT_FOUND,
+            "rota /v1/work/simple deve estar montada no router"
+        );
+        assert_eq!(simple_resp.status(), StatusCode::BAD_REQUEST);
+        let simple_body: Value =
+            serde_json::from_slice(&to_bytes(simple_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(simple_body["code"], "INVALID_SIMPLE_WORK");
+
+        // /v1/cognition/handoff com token HMAC delegado válido passa pela autenticação (não 401 nem 404)
+        let handoff_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/cognition/handoff")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "module_id": "rsi",
+                            "module_version": "0.1.0",
+                            "input_digest": "11".repeat(32),
+                            "output_digest": "22".repeat(32),
+                            "evidence_refs": ["11".repeat(32)],
+                            "execution_id": "exec-auth-ok"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            handoff_resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "token HMAC delegado válido deve autenticar em /v1/cognition/handoff"
+        );
+        assert_ne!(
+            handoff_resp.status(),
+            StatusCode::NOT_FOUND,
+            "rota /v1/cognition/handoff deve estar montada no router"
+        );
+        assert_eq!(handoff_resp.status(), StatusCode::BAD_REQUEST);
+        let handoff_body: Value =
+            serde_json::from_slice(&to_bytes(handoff_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(handoff_body["code"], "INVALID_WORKER_EXECUTION_RECORD");
+    }
+
+    #[tokio::test]
+    async fn delegated_hmac_rejects_expired_and_tampered_tokens_with_401() {
+        let key = b"test-delegation-secret-key-32bytes".to_vec();
+        let mut state = build_test_live_state(None, None);
+        Arc::get_mut(&mut state)
+            .expect("fresh Arc<LiveState>")
+            .allow_static_dev_token = false;
+        let now = current_unix_secs(Locale::EnUs).unwrap();
+
+        let expired_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            tenant_id: "delegated-router-tenant".into(),
+            iss: "arkhe-os-cli".into(),
+            aud: arkhe_runtime_client::RUNTIME_TOKEN_AUDIENCE.into(),
+            scope: "work:submit".into(),
+            iat: now - 120,
+            exp: now - 1,
+            jti: "jti-expired".into(),
+        };
+        let expired_token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&expired_claims, &key).unwrap();
+
+        let valid_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            iat: now - 5,
+            exp: now + 60,
+            jti: "jti-tampered".into(),
+            ..expired_claims
+        };
+        let valid_token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&valid_claims, &key).unwrap();
+        let tampered_token = format!("{valid_token}00");
+
+        let app = build_router(state);
+        let routes = [
+            (
+                "/v1/work/simple",
+                json!({"prompt": "status", "capability": "simulate"}).to_string(),
+            ),
+            (
+                "/v1/cognition/handoff",
+                json!({
+                    "module_id": "rsi",
+                    "module_version": "0.1.0",
+                    "input_digest": "11".repeat(32),
+                    "output_digest": "22".repeat(32),
+                    "evidence_refs": ["11".repeat(32), "22".repeat(32)],
+                    "execution_id": "exec-401"
+                })
+                .to_string(),
+            ),
+        ];
+
+        for (uri, payload) in &routes {
+            for bad_token in [&expired_token, &tampered_token] {
+                let resp = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(*uri)
+                            .header("authorization", format!("Bearer {bad_token}"))
+                            .header("content-type", "application/json")
+                            .body(Body::from(payload.clone()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "token expirado ou adulterado deve falhar fechado com 401 em {uri}"
+                );
+                let body: Value =
+                    serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap())
+                        .unwrap();
+                assert_eq!(body["code"], "AUTH_REQUIRED");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn federated_work_initializes_from_env_fail_closed() {
+        use crate::federation::FederationConfig;
+        use std::sync::Mutex;
+
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().expect("env lock");
+
+        let prev_cog = std::env::var("ARKHE_COGNITION_GRPC_URL").ok();
+        let prev_ver = std::env::var("ARKHE_VERIFIER_GRPC_URL").ok();
+
+        // 1. Sem ARKHE_COGNITION_GRPC_URL -> Ok(None)
+        std::env::remove_var("ARKHE_COGNITION_GRPC_URL");
+        std::env::remove_var("ARKHE_VERIFIER_GRPC_URL");
+        let disabled = FederationConfig::from_env("tenant-test")
+            .expect("federação desabilitada deve retornar Ok(None)");
+        assert!(disabled.is_none());
+
+        // 2. Com ARKHE_COGNITION_GRPC_URL definido mas sem ARKHE_VERIFIER_GRPC_URL -> FAIL_CLOSED
+        std::env::set_var("ARKHE_COGNITION_GRPC_URL", "https://127.0.0.1:50051");
+        let err = FederationConfig::from_env("tenant-test")
+            .expect_err("federação parcial no ambiente deve falhar fechado");
+        assert!(
+            err.contains("FAIL_CLOSED"),
+            "erro esperado com FAIL_CLOSED, obtido: {err}"
+        );
+
+        // Restaurar ambiente
+        match prev_cog {
+            Some(v) => std::env::set_var("ARKHE_COGNITION_GRPC_URL", v),
+            None => std::env::remove_var("ARKHE_COGNITION_GRPC_URL"),
+        }
+        match prev_ver {
+            Some(v) => std::env::set_var("ARKHE_VERIFIER_GRPC_URL", v),
+            None => std::env::remove_var("ARKHE_VERIFIER_GRPC_URL"),
+        }
     }
 }

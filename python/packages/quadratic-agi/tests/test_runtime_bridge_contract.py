@@ -152,7 +152,12 @@ def runtime_bridge(request: pytest.FixtureRequest) -> Iterator[RuntimeBridge]:
 
 def test_runtime_bridge_work_and_handoff_contract(runtime_bridge: RuntimeBridge) -> None:
     work_resp = runtime_bridge.submit_work(
-        {"cpu_usage": 22.0, "network_latency": 12.0, "active_connections": 2.0, "memory_usage": 31.0},
+        {
+            "cpu_usage": 22.0,
+            "network_latency": 12.0,
+            "active_connections": 2.0,
+            "memory_usage": 31.0,
+        },
         external_goal="verify:contract",
         capability="simulate",
     )

@@ -225,9 +225,7 @@ impl std::fmt::Debug for RuntimeCredentialProvider {
 
 impl RuntimeCredentialProvider {
     /// Cria um provedor que assina tokens delegados HMAC-SHA256 por ator/tenant.
-    pub fn signed_delegation(
-        signing_key: impl Into<Vec<u8>>,
-    ) -> Result<Self, RuntimeClientError> {
+    pub fn signed_delegation(signing_key: impl Into<Vec<u8>>) -> Result<Self, RuntimeClientError> {
         Self::signed_delegation_with_metadata(
             signing_key,
             RUNTIME_DEFAULT_ISSUER,
@@ -910,7 +908,11 @@ impl ArkheRuntimeClient {
         } else {
             actor
         };
-        match self.credentials.credential_for_actor(effective_actor).await? {
+        match self
+            .credentials
+            .credential_for_actor(effective_actor)
+            .await?
+        {
             Some(token) => Ok(req.bearer_auth(token)),
             None => Ok(req),
         }
@@ -1257,9 +1259,7 @@ mod tests {
 
         assert!(verify_delegated_runtime_token(&token, key, 1_700_000_060).is_err());
         assert!(verify_delegated_runtime_token(&token, b"wrong-key", 1_700_000_030).is_err());
-        assert!(
-            verify_delegated_runtime_token(&format!("{token}x"), key, 1_700_000_030).is_err()
-        );
+        assert!(verify_delegated_runtime_token(&format!("{token}x"), key, 1_700_000_030).is_err());
     }
 
     #[test]
@@ -1402,54 +1402,69 @@ mod tests {
         let app = Router::new()
             .route(
                 "/v1/work/simple",
-                post(move |headers: HeaderMap, Json(req): Json<SimpleWorkRequest>| async move {
-                    if !verify_hdr(&headers, &key_simple, "tui-operator") {
-                        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauth"})));
-                    }
-                    (
-                        StatusCode::OK,
-                        Json(serde_json::json!({
-                            "record_hash": "aa".repeat(32),
-                            "formal_verdict": "OK",
-                            "output": format!("ack:{}", req.prompt),
-                        })),
-                    )
-                }),
+                post(
+                    move |headers: HeaderMap, Json(req): Json<SimpleWorkRequest>| async move {
+                        if !verify_hdr(&headers, &key_simple, "tui-operator") {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(serde_json::json!({"error": "unauth"})),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "record_hash": "aa".repeat(32),
+                                "formal_verdict": "OK",
+                                "output": format!("ack:{}", req.prompt),
+                            })),
+                        )
+                    },
+                ),
             )
             .route(
                 "/v1/cognition/handoff",
-                post(move |headers: HeaderMap, Json(req): Json<CognitionHandoffRequest>| async move {
-                    if !verify_hdr(&headers, &key_handoff, "tui-operator") {
-                        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauth"})));
-                    }
-                    let d = req.worker_record.digest().to_hex();
-                    (
-                        StatusCode::OK,
-                        Json(serde_json::json!({
-                            "status": "admitted",
-                            "record_hash": d,
-                            "worker_digest": d,
-                            "execution_id": req.worker_record.execution_id,
-                            "intent_digest": "bb".repeat(32),
-                            "causal_envelopes": [d],
-                        })),
-                    )
-                }),
+                post(
+                    move |headers: HeaderMap, Json(req): Json<CognitionHandoffRequest>| async move {
+                        if !verify_hdr(&headers, &key_handoff, "tui-operator") {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(serde_json::json!({"error": "unauth"})),
+                            );
+                        }
+                        let d = req.worker_record.digest().to_hex();
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "status": "admitted",
+                                "record_hash": d,
+                                "worker_digest": d,
+                                "execution_id": req.worker_record.execution_id,
+                                "intent_digest": "bb".repeat(32),
+                                "causal_envelopes": [d],
+                            })),
+                        )
+                    },
+                ),
             )
             .route(
                 "/v1/federated/work",
-                post(move |headers: HeaderMap, Json(req): Json<FederatedWorkRequest>| async move {
-                    if !verify_hdr(&headers, &key_fed, &req.requested_by) {
-                        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauth"})));
-                    }
-                    (
-                        StatusCode::OK,
-                        Json(serde_json::json!({
-                            "status": "EXECUTED",
-                            "intent_digest": req.canonical_digest_hex,
-                        })),
-                    )
-                }),
+                post(
+                    move |headers: HeaderMap, Json(req): Json<FederatedWorkRequest>| async move {
+                        if !verify_hdr(&headers, &key_fed, &req.requested_by) {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(serde_json::json!({"error": "unauth"})),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "status": "EXECUTED",
+                                "intent_digest": req.canonical_digest_hex,
+                            })),
+                        )
+                    },
+                ),
             );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
