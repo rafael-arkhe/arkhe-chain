@@ -2,6 +2,9 @@ name: CI Supply Chain Guard
 
 on:
   pull_request:
+    paths:
+      - ".github/workflows/**"
+      - ".github/actions/**"
   push:
     branches:
       - main
