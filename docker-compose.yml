@@ -156,15 +156,18 @@ services:
     volumes:
       - ./ops/grafana/provisioning:/etc/grafana/provisioning:ro
       - grafana-data:/var/lib/grafana
+    depends_on:
+      prometheus:
+        condition: service_started
   tempo:
     image: docker.io/grafana/tempo:2.7.2
     container_name: arkhe-live-tempo
     labels: {io.arkhe.environment: live-v1}
     profiles: ["local-observability"]
-    command: ["-config.file=/etc/tempo.yaml"]
+    command: ["-config.file=/etc/tempo/tempo.yml"]
     ports: ["127.0.0.1:3200:3200"]
     volumes:
-      - "./ops/tempo/tempo.yml:/etc/tempo.yaml:ro"
+      - "./ops/tempo/tempo.yml:/etc/tempo/tempo.yml:ro"
       - "tempo-data:/var/tempo"
   alertmanager:
     image: docker.io/prom/alertmanager:v0.28.1

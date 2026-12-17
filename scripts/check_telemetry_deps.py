@@ -5,15 +5,17 @@ Checks:
 1. Active runtime service crates depend on `arkhe-telemetry` with proper features.
 2. `ops/prometheus/otel-collector.yaml` routes traces to `otlp/backend` using
    `${env:ARKHE_OTLP_TRACES_ENDPOINT}` with explicit TLS env vars and never `debug`.
-3. All three Prometheus configs use `file_sd_configs` pointing to
+3. `ops/prometheus/alertmanager.yml` defines explicit routing for `critical` and
+   `warning` SLO alerts to webhook receivers (never a silent null sink).
+4. All three Prometheus configs use `file_sd_configs` pointing to
    `/etc/prometheus/targets/alertmanager-targets.json` with no hardcoded
    `alertmanager:9093` static targets.
-4. `ops/grafana/provisioning/datasources/datasource.yml` parameterizes Tempo via
+5. `ops/grafana/provisioning/datasources/datasource.yml` parameterizes Tempo via
    `${ARKHE_TEMPO_URL:-http://tempo:3200}`.
-5. Root `docker-compose.yml` isolates optional `tempo` and `alertmanager` behind
+6. Root `docker-compose.yml` isolates optional `tempo` and `alertmanager` behind
    `local-observability`, while jobplan and solana-swap-firewall do not duplicate
-   those services.
-6. Prometheus `file_sd_configs` JSON target files conform to the expected schema.
+   those services, and no Compose stack uses Compose v2 `include:` directives.
+7. Prometheus `file_sd_configs` JSON target files conform to the expected schema.
 """
 
 from __future__ import annotations
@@ -57,6 +59,49 @@ RUNTIME_SERVICES: list[tuple[str, bool]] = [
     ("p2p/services/hyperspace-node", False),
     ("packaging/core/crates/arkhe-provenance-mcp", True),
 ]
+
+
+def _strip_yaml_comment(line: str) -> str:
+    """Remove trailing YAML comments outside single/double quotes."""
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(line):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or line[idx - 1].isspace():
+                return line[:idx]
+    return line
+
+
+def _indent_of(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _parse_top_level_blocks(text: str) -> dict[str, list[str]]:
+    """Split a YAML document into top-level key -> indented body lines."""
+    blocks: dict[str, list[str]] = {}
+    current_key: str | None = None
+    for raw_line in text.splitlines():
+        cleaned = _strip_yaml_comment(raw_line.rstrip("\r"))
+        if not cleaned.strip():
+            continue
+        indent = _indent_of(cleaned)
+        if indent == 0:
+            match = re.match(r"^([A-Za-z0-9_./-]+)\s*:(.*)$", cleaned)
+            if match:
+                current_key = match.group(1)
+                blocks.setdefault(current_key, [])
+                inline_val = match.group(2).strip()
+                if inline_val:
+                    blocks[current_key].append("  " + inline_val)
+            else:
+                current_key = None
+        elif current_key is not None:
+            blocks[current_key].append(cleaned)
+    return blocks
 
 
 def _extract_yaml_block(text: str, key: str, indent: int = 0) -> str:
@@ -268,6 +313,67 @@ def check_otel_collector_contract(root: pathlib.Path = ROOT) -> list[str]:
     return errors
 
 
+def check_alertmanager_config(root: pathlib.Path = ROOT) -> list[str]:
+    errors: list[str] = []
+    am_path = root / "ops/prometheus/alertmanager.yml"
+    if not am_path.is_file():
+        return ["missing Alertmanager config: ops/prometheus/alertmanager.yml"]
+
+    text = am_path.read_text(encoding="utf-8")
+    blocks = _parse_top_level_blocks(text)
+
+    route_text = "\n".join(blocks.get("route", []))
+    if not route_text:
+        errors.append("ops/prometheus/alertmanager.yml: missing top-level `route` block")
+    else:
+        for severity in ("critical", "warning"):
+            if not re.search(
+                rf'severity\s*=\s*"{severity}"|severity\s*:\s*["\']?{severity}["\']?',
+                route_text,
+            ):
+                errors.append(
+                    f"ops/prometheus/alertmanager.yml: missing explicit route matcher for severity `{severity}`"
+                )
+
+    routed_receivers = re.findall(r"receiver\s*:\s*['\"]?([A-Za-z0-9_.-]+)['\"]?", route_text)
+    if not routed_receivers:
+        errors.append("ops/prometheus/alertmanager.yml: no receivers configured in `route`")
+
+    receivers_lines = blocks.get("receivers", [])
+    if not receivers_lines:
+        errors.append("ops/prometheus/alertmanager.yml: missing top-level `receivers` block")
+        return errors
+
+    receivers_map: dict[str, list[str]] = {}
+    current_name: str | None = None
+    for line in receivers_lines:
+        name_match = re.match(r"^\s*-\s*name\s*:\s*['\"]?([A-Za-z0-9_.-]+)['\"]?\s*$", line)
+        if name_match:
+            current_name = name_match.group(1)
+            receivers_map[current_name] = []
+        elif current_name is not None:
+            receivers_map[current_name].append(line)
+
+    for receiver in sorted(set(routed_receivers)):
+        if receiver.lower() in {"null", "blackhole", "devnull"}:
+            errors.append(
+                f"ops/prometheus/alertmanager.yml: receiver `{receiver}` must not be a silent null sink"
+            )
+            continue
+        if receiver not in receivers_map:
+            errors.append(
+                f"ops/prometheus/alertmanager.yml: routed receiver `{receiver}` is not defined under `receivers`"
+            )
+            continue
+        body = "\n".join(receivers_map[receiver])
+        if "webhook_configs:" not in body or not re.search(r"url\s*:\s*['\"]?https?://\S+", body):
+            errors.append(
+                f"ops/prometheus/alertmanager.yml: receiver `{receiver}` must configure a `webhook_configs` HTTP(S) URL"
+            )
+
+    return errors
+
+
 def check_prometheus_file_sd_contract(root: pathlib.Path = ROOT) -> list[str]:
     errors: list[str] = []
     for rel_path in PROMETHEUS_CONFIGS:
@@ -318,6 +424,10 @@ def check_compose_observability_contract(root: pathlib.Path = ROOT) -> list[str]
         errors.append("missing docker-compose.yml")
     else:
         text = root_compose.read_text(encoding="utf-8")
+        if "include" in _parse_top_level_blocks(text):
+            errors.append(
+                "docker-compose.yml: must not use Compose v2 `include:` directives (podman-compose 1.5 compatibility)"
+            )
         services_block = _extract_yaml_block(text, "services", indent=0)
         for svc in ("tempo", "alertmanager"):
             svc_block = _extract_yaml_block(services_block, svc, indent=2)
@@ -344,6 +454,10 @@ def check_compose_observability_contract(root: pathlib.Path = ROOT) -> list[str]
             errors.append(f"missing compose file: {rel_path}")
             continue
         text = path.read_text(encoding="utf-8")
+        if "include" in _parse_top_level_blocks(text):
+            errors.append(
+                f"{rel_path}: must not use Compose v2 `include:` directives (podman-compose 1.5 compatibility)"
+            )
         services_block = _extract_yaml_block(text, "services", indent=0)
         for svc in ("tempo", "alertmanager"):
             if _extract_yaml_block(services_block, svc, indent=2):
@@ -381,6 +495,7 @@ def main(argv: list[str] | None = None) -> int:
     errors: list[str] = []
     errors.extend(check_runtime_service_deps())
     errors.extend(check_otel_collector_contract())
+    errors.extend(check_alertmanager_config())
     errors.extend(check_prometheus_file_sd_contract())
     errors.extend(check_grafana_datasource_contract())
     errors.extend(check_compose_observability_contract())
@@ -394,8 +509,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     print(
-        f"OK: verified arkhe-telemetry dependency contract across {len(RUNTIME_SERVICES)} runtime services "
-        "and external observability backend wiring."
+        f"OK: verified arkhe-telemetry dependency contract across {len(RUNTIME_SERVICES)} runtime services, "
+        "Alertmanager SLO routing, and external observability backend wiring."
     )
     return 0
 

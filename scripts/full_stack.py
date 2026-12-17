@@ -168,16 +168,11 @@ def probe_tempo(tempo_url: str, retries: int = 30, delay: float = 1.0) -> str:
     raise RuntimeError(f"Tempo endpoint unreachable at {ready_url}: {last_exc}")
 
 
-def verify_synthetic_otlp_trace_roundtrip(
-    tempo_url: str,
-    collector_otlp_http_url: str = "http://127.0.0.1:4318",
-    retries: int = 15,
-    delay: float = 1.0,
-) -> str:
-    trace_id = secrets.token_hex(16)
-    span_id = secrets.token_hex(8)
+def build_synthetic_otlp_trace(
+    trace_id: str, span_id: str, span_name: str = "arkhe.synthetic.otlp.roundtrip"
+) -> dict:
     now_ns = time.time_ns()
-    payload = {
+    return {
         "resourceSpans": [
             {
                 "resource": {
@@ -195,7 +190,7 @@ def verify_synthetic_otlp_trace_roundtrip(
                             {
                                 "traceId": trace_id,
                                 "spanId": span_id,
-                                "name": "arkhe.synthetic.otlp.roundtrip",
+                                "name": span_name,
                                 "kind": 1,
                                 "startTimeUnixNano": str(now_ns),
                                 "endTimeUnixNano": str(now_ns + 5_000_000),
@@ -206,6 +201,17 @@ def verify_synthetic_otlp_trace_roundtrip(
             }
         ]
     }
+
+
+def verify_synthetic_otlp_trace_roundtrip(
+    tempo_url: str,
+    collector_otlp_http_url: str = "http://127.0.0.1:4318",
+    retries: int = 15,
+    delay: float = 1.0,
+) -> str:
+    trace_id = secrets.token_hex(16)
+    span_id = secrets.token_hex(8)
+    payload = build_synthetic_otlp_trace(trace_id, span_id)
     ingest_url = collector_otlp_http_url.rstrip("/") + "/v1/traces"
     request(
         ingest_url,
@@ -238,6 +244,7 @@ def verify(cfg, env_values=None):
     observability = env_values or resolve_observability_env(
         load_compose_env(ROOT / "ops/local/compose.env")
     )
+    expected_am_targets = parse_alertmanager_targets(observability["ARKHE_ALERTMANAGER_TARGET"])
     target_file = write_alertmanager_targets(observability["ARKHE_ALERTMANAGER_TARGET"])
     print(f"PASS generated Prometheus file_sd_configs targets: {target_file}")
 
@@ -282,17 +289,27 @@ def verify(cfg, env_values=None):
             url = "http://127.0.0.1:9090/api/v1/query?query=up%7Bjob%3D%22arkhe%22%7D"
             result = json.loads(request(url))["data"]["result"]
             assert result and all(row["value"][1] == "1" for row in result)
+            am_data = json.loads(request("http://127.0.0.1:9090/api/v1/alertmanagers"))["data"]
+            active_ams = [am.get("url", "") for am in am_data.get("activeAlertmanagers", [])]
+            assert any(
+                target in am_url for target in expected_am_targets for am_url in active_ams
+            ), f"Prometheus activeAlertmanagers missing {expected_am_targets}: {active_ams}"
             proxy = "http://127.0.0.1:3002/api/datasources/proxy/uid/arkhe-prometheus/api/v1/query?query=up"
             assert (
                 json.loads(request(proxy, {"Authorization": "Basic " + auth}))["status"]
                 == "success"
             )
+            tempo_proxy = "http://127.0.0.1:3002/api/datasources/proxy/uid/arkhe-tempo/ready"
+            assert "ready" in request(tempo_proxy, {"Authorization": "Basic " + auth}).lower()
             break
         except Exception:
             if attempt == 29:
                 raise
             time.sleep(2)
-    print("PASS Redis PING; Prometheus scraped MCP; Grafana datasource proxy queried Prometheus")
+    print(
+        "PASS Redis PING; Prometheus scraped MCP & Alertmanager; "
+        "Grafana proxies (arkhe-prometheus, arkhe-tempo) ready"
+    )
 
     trace_id = verify_synthetic_otlp_trace_roundtrip(
         observability["ARKHE_TEMPO_URL"],

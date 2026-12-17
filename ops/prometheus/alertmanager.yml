@@ -1,13 +1,49 @@
-# Configuração local mínima do Alertmanager para o perfil opcional `local-observability`.
+# Shared Alertmanager configuration for the optional `local-observability` profile.
+# Routes critical and warning SLO burn-rate alerts from ops/prometheus/slo-rules.yml
+# to configurable webhook receivers instead of a silent null sink.
+
 global:
   resolve_timeout: 5m
 
 route:
-  group_by: ["alertname", "service", "severity"]
-  group_wait: 10s
-  group_interval: 1m
-  repeat_interval: 1h
-  receiver: arkhe-local-null
+  receiver: slo-webhook-default
+  group_by: ["alertname", "service_name", "slo", "severity"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers:
+        - severity="critical"
+      receiver: slo-webhook-critical
+      group_wait: 10s
+      group_interval: 2m
+      repeat_interval: 1h
+      continue: false
+    - matchers:
+        - severity="warning"
+      receiver: slo-webhook-warning
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 4h
+      continue: false
+
+inhibit_rules:
+  - source_matchers:
+      - severity="critical"
+    target_matchers:
+      - severity="warning"
+    equal: ["service_name", "slo"]
 
 receivers:
-  - name: arkhe-local-null
+  - name: slo-webhook-default
+    webhook_configs:
+      - url: http://127.0.0.1:5001/alerts/default
+        send_resolved: true
+  - name: slo-webhook-critical
+    webhook_configs:
+      - url: http://127.0.0.1:5001/alerts/critical
+        send_resolved: true
+  - name: slo-webhook-warning
+    webhook_configs:
+      - url: http://127.0.0.1:5001/alerts/warning
+        send_resolved: true
