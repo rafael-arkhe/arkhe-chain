@@ -225,6 +225,9 @@ const credentialsRules = parseTopLevelRules(
 const billingRules = parseTopLevelRules(
   readFileSync(join(root, 'app/billing.css'), 'utf8'),
 );
+const developmentRules = parseTopLevelRules(
+  readFileSync(join(root, 'app/development.css'), 'utf8'),
+);
 
 test('vendored @arkhe/ui tokens.css exposes expected light-theme semantic contrast tokens', () => {
   assert.equal(resolveColor('var(--arkhe-on-surface-variant)', lightTokens), '#434655');
@@ -380,3 +383,54 @@ test('WCAG 2.2 SC 1.4.11: .billing-toggle unchecked/checked tracks and thumb mee
   assert.match(focusRule.get('outline') ?? '', /var\(--arkhe-focus-ring\)/);
   assert.match(focusRule.get('box-shadow') ?? '', /var\(--arkhe-focus-halo\)/);
 });
+
+test('WCAG 2.2 SC 1.4.11: desenvolvimento selector borders meet >= 3:1 in light mode', () => {
+  const runRule = developmentRules.get('.development-run');
+  const pillRule = developmentRules.get('.catalog-pill');
+  const layerRowRule = developmentRules.get('.development-layer-row');
+  const layerRowHoverRule = developmentRules.get('.development-layer-row:hover');
+
+  assert.ok(runRule, 'development.css must define .development-run');
+  assert.ok(pillRule, 'development.css must define .catalog-pill');
+  assert.ok(layerRowRule, 'development.css must define .development-layer-row');
+  assert.ok(layerRowHoverRule, 'development.css must define .development-layer-row:hover');
+
+  const surfaceLowest = resolveColor('var(--arkhe-surface-lowest)', lightTokens);
+  const bg = resolveColor('var(--arkhe-bg)', lightTokens);
+
+  const runBorder = resolveColor(extractBorderColor(runRule.get('border')), lightTokens);
+  const runBg = resolveColor(runRule.get('background'), lightTokens);
+  assert.equal(runBorder, '#64748b', '.development-run must use #64748b border');
+  const runRatio = contrastRatio(runBorder, runBg);
+  assert.ok(
+    runRatio >= 3.0,
+    `.development-run border (${runBorder} on ${runBg}) must be >= 3:1, got ${runRatio.toFixed(2)}:1`,
+  );
+
+  const pillBorder = resolveColor(extractBorderColor(pillRule.get('border')), lightTokens);
+  const pillBg = resolveColor(pillRule.get('background'), lightTokens);
+  assert.equal(pillBorder, '#64748b', '.catalog-pill must use #64748b border');
+  const pillRatio = contrastRatio(pillBorder, pillBg);
+  assert.ok(
+    pillRatio >= 3.0,
+    `.catalog-pill border (${pillBorder} on ${pillBg}) must be >= 3:1, got ${pillRatio.toFixed(2)}:1`,
+  );
+
+  const layerRowBorder = resolveColor(extractBorderColor(layerRowRule.get('border')), lightTokens);
+  assert.equal(layerRowBorder, '#64748b', '.development-layer-row must use #64748b border at rest');
+  const layerRowRatio = contrastRatio(layerRowBorder, surfaceLowest);
+  assert.ok(
+    layerRowRatio >= 3.0,
+    `.development-layer-row rest border (${layerRowBorder} on ${surfaceLowest}) must be >= 3:1, got ${layerRowRatio.toFixed(2)}:1`,
+  );
+
+  const layerRowHoverBorder = resolveColor(layerRowHoverRule.get('border-color'), lightTokens);
+  const layerRowHoverBg = resolveColor(layerRowHoverRule.get('background'), lightTokens);
+  assert.equal(layerRowHoverBorder, '#64748b', '.development-layer-row:hover must use #64748b border-color');
+  const layerRowHoverRatio = contrastRatio(layerRowHoverBorder, layerRowHoverBg || bg);
+  assert.ok(
+    layerRowHoverRatio >= 3.0,
+    `.development-layer-row:hover border (${layerRowHoverBorder} on ${layerRowHoverBg}) must be >= 3:1, got ${layerRowHoverRatio.toFixed(2)}:1`,
+  );
+});
+
