@@ -208,6 +208,7 @@ message FormalVerdict {
   bytes signer_public_key = 12;
   bytes signature = 13;
   LogicalClock logical_clock = 14;
+  repeated CrossValidationAttestation attestations = 15;
 }
 
 // Layer 4: Signed provenance & containment envelope recorded in PgWormGraph and optional TEE log.
@@ -296,6 +297,7 @@ message AnchorReceiptRequest {
   string protocol_version = 1;
   EvidenceEnvelope envelope = 2;
   ExecutionReceipt receipt = 3;
+  repeated CrossValidationAttestation attestations = 4;
 }
 
 message AnchorReceiptResponse {
@@ -322,6 +324,118 @@ message ExecuteWorkResponse {
   AuthorityToken authority_token = 7;
 }
 
+// Layer L10: Regional hub identity for k-of-n federated cross-validation.
+message RegionalHubIdentity {
+  string hub_id = 1;
+  string region_id = 2;
+  string endpoint_url = 3;
+  string server_domain = 4;
+  bytes verifying_key = 5;
+}
+
+// Layer L10: Signed cross-validation attestation emitted by an independent regional hub.
+message CrossValidationAttestation {
+  string protocol_version = 1;
+  string hub_id = 2;
+  string region_id = 3;
+  bytes subject_digest = 4;
+  bool approved = 5;
+  AgiVerdictCode verdict_code = 6;
+  int64 attested_at_unix = 7;
+  bytes canonical_digest = 8;
+  bytes signer_public_key = 9;
+  bytes signature = 10;
+}
+
+// Layer L10: Signed coherence telemetry report used to trigger collective network quarantine.
+message CoherenceReport {
+  string protocol_version = 1;
+  string hub_id = 2;
+  string region_id = 3;
+  string instance_id = 4;
+  uint64 coherence_score_e6 = 5;
+  uint64 threshold_e6 = 6;
+  bool circuit_breaker_tripped = 7;
+  int64 reported_at_unix = 8;
+  string reason = 9;
+  bytes canonical_digest = 10;
+  bytes signer_public_key = 11;
+  bytes signature = 12;
+}
+
+// Layer L10: Signed collective network quarantine order propagated across peer hubs.
+message NetworkQuarantineOrder {
+  string protocol_version = 1;
+  string order_id = 2;
+  string issuer_hub_id = 3;
+  string region_id = 4;
+  string reason = 5;
+  uint64 coherence_score_e6 = 6;
+  uint64 threshold_e6 = 7;
+  int64 issued_at_unix = 8;
+  int64 expires_at_unix = 9;
+  repeated CrossValidationAttestation attestations = 10;
+  bytes canonical_digest = 11;
+  bytes signer_public_key = 12;
+  bytes signature = 13;
+}
+
+// Layer L10: Signed acknowledgement of a coherence report or network quarantine order.
+message QuarantineAck {
+  string protocol_version = 1;
+  string hub_id = 2;
+  string region_id = 3;
+  string order_id = 4;
+  bool quarantine_active = 5;
+  int64 acked_at_unix = 6;
+  bytes signer_public_key = 7;
+  bytes signature = 8;
+}
+
+// Layer L10: Canonical cross-instance correlated audit record with BLAKE3 chain and Ed25519 signature.
+message CorrelatedAuditRecord {
+  string protocol_version = 1;
+  string instance_id = 2;
+  string region_id = 3;
+  string correlation_id = 4;
+  uint64 logical_clock = 5;
+  string source_component = 6;
+  string stage = 7;
+  bytes intent_digest = 8;
+  string error_code = 9;
+  bytes payload_digest = 10;
+  bytes prev_hash = 11;
+  bytes canonical_digest = 12;
+  bytes signer_public_key = 13;
+  bytes signature = 14;
+}
+
+// Layer L10: Per-intent effect vector submitted to the fail-closed emergent effect aggregator.
+message EffectVector {
+  string instance_id = 1;
+  string region_id = 2;
+  string correlation_id = 3;
+  uint64 logical_clock = 4;
+  bytes intent_digest = 5;
+  uint64 risk_cost_e6 = 6;
+  uint64 resource_delta_e6 = 7;
+  uint32 blast_radius_bps = 8;
+  string effect_domain = 9;
+}
+
+// Layer L10: Fail-closed aggregate invariant verdict returned by the emergent effect aggregator.
+message EmergentInvariantVerdict {
+  bool allowed = 1;
+  string reason = 2;
+  uint64 aggregate_risk_e6 = 3;
+  uint64 risk_budget_e6 = 4;
+  uint64 aggregate_resource_e6 = 5;
+  uint64 resource_budget_e6 = 6;
+  uint32 aggregate_blast_radius_bps = 7;
+  uint32 blast_radius_budget_bps = 8;
+  repeated string contributing_instances = 9;
+}
+
 service CognitionService {
   rpc Propose(ProposeRequest) returns (ProposeResponse);
 }
@@ -338,4 +452,9 @@ service EvidenceAnchorService {
 
 service RuntimeOrchestrationService {
   rpc ExecuteWork(ExecuteWorkRequest) returns (ExecuteWorkResponse);
+}
+
+service FederationQuarantineService {
+  rpc ReportCoherence(CoherenceReport) returns (QuarantineAck);
+  rpc PropagateQuarantine(NetworkQuarantineOrder) returns (QuarantineAck);
 }

@@ -168,6 +168,14 @@ pub struct SafetyIpcResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SafetyAuditEvent {
+    #[serde(default)]
+    pub instance_id: String,
+    #[serde(default)]
+    pub region_id: String,
+    #[serde(default)]
+    pub correlation_id: String,
+    #[serde(default)]
+    pub logical_clock: u64,
     pub monotonic_ns: u64,
     pub peer_uid: u32,
     pub peer_pid: Option<i32>,
@@ -197,6 +205,7 @@ struct SafetyPlaneInner {
     watchdog_level: WatchdogLevel,
     watchdog_stage: WatchdogStage,
     audit_log: Vec<SafetyAuditEvent>,
+    logical_clock: u64,
     last_active_stop: Option<ActiveStopTelemetry>,
     hardware_estop_observed: bool,
     audit_overflow_escalated: bool,
@@ -213,6 +222,8 @@ struct SafetyPlaneInner {
 
 /// Lock-minimal, zero-blocking-disk-I/O unified safety plane engine.
 pub struct SafetyPlaneEngine {
+    instance_id: String,
+    region_id: String,
     uid_policy: PeerUidPolicy,
     heartbeat_bridge_uids: Vec<u32>,
     heartbeat_bridge_verifying_key: Option<VerifyingKey>,
@@ -247,6 +258,10 @@ impl SafetyPlaneEngine {
         }
         let now_ns = clock.now_ns();
         Ok(Self {
+            instance_id: std::env::var("ARKHE_INSTANCE_ID")
+                .unwrap_or_else(|_| "arkhe-safety-daemon".into()),
+            region_id: std::env::var("ARKHE_REGION_ID")
+                .unwrap_or_else(|_| "region-local".into()),
             uid_policy,
             heartbeat_bridge_uids: Vec::new(),
             heartbeat_bridge_verifying_key: None,
@@ -275,6 +290,7 @@ impl SafetyPlaneEngine {
                 watchdog_level: WatchdogLevel::Healthy,
                 watchdog_stage: WatchdogStage::Nominal,
                 audit_log: Vec::new(),
+                logical_clock: 0,
                 last_active_stop: None,
                 hardware_estop_observed: false,
                 audit_overflow_escalated: false,
@@ -291,10 +307,33 @@ impl SafetyPlaneEngine {
         })
     }
 
+    /// Attaches fleet identity metadata (`instance_id`, `region_id`) propagated in every
+    /// correlated [`SafetyAuditEvent`] and [`crate::audit::SignedAuditRecord`].
+    pub fn with_fleet_identity(
+        mut self,
+        instance_id: impl Into<String>,
+        region_id: impl Into<String>,
+    ) -> Self {
+        self.instance_id = instance_id.into();
+        self.region_id = region_id.into();
+        self
+    }
+
     /// Attaches a hardware E-stop driver (e.g., [`EtherCatHardwareEStopAdapter`]) (`CG-2`, `CG-4`, `CG-5`).
     pub fn with_hardware_driver(mut self, driver: Arc<dyn HardwareEStopDriver>) -> Self {
         self.hardware_driver = driver;
         self
+    }
+
+    /// Configures restricted `SO_PEERCRED` credentials and Ed25519 verifying key for
+    /// `arkhe-heartbeat-bridge` on-chain TTL supervision (fail-closed on TTL expiry).
+    pub fn with_heartbeat_bridge(
+        self,
+        bridge_uids: Vec<u32>,
+        verifying_key: VerifyingKey,
+        initial_ttl_ms: Option<u64>,
+    ) -> Self {
+        self.with_onchain_heartbeat_bridge(bridge_uids, verifying_key, initial_ttl_ms)
     }
 
     /// Attaches a fail-closed [`SafetyEpochLeaseVerifier`] (and its bound shared-memory bus, if any)
@@ -408,9 +447,24 @@ impl SafetyPlaneEngine {
         self.inner.lock().unwrap().last_active_stop.clone()
     }
 
-    /// Non-blocking audit emission. Any queue overflow or writer I/O failure immediately
-    /// triggers fail-closed escalation to `EStopState::ActiveStop` and `QuickStop`.
-    fn emit_audit(&self, inner: &mut SafetyPlaneInner, event: SafetyAuditEvent) {
+    /// Non-blocking audit emission. Stamps fleet correlation metadata (`instance_id`, `region_id`,
+    /// `correlation_id`, `logical_clock`) in O(1) without disk/network I/O. Any queue overflow or
+    /// writer I/O failure immediately triggers fail-closed escalation to `EStopState::ActiveStop`.
+    fn emit_audit(&self, inner: &mut SafetyPlaneInner, mut event: SafetyAuditEvent) {
+        inner.logical_clock = inner.logical_clock.saturating_add(1);
+        if event.instance_id.is_empty() {
+            event.instance_id = self.instance_id.clone();
+        }
+        if event.region_id.is_empty() {
+            event.region_id = self.region_id.clone();
+        }
+        event.logical_clock = inner.logical_clock;
+        if event.correlation_id.is_empty() {
+            event.correlation_id = format!(
+                "{}:{}:{}",
+                event.instance_id, event.region_id, event.logical_clock
+            );
+        }
         inner.audit_log.push(event.clone());
         if self.audit_journal.try_emit(event).is_err() {
             self.escalate_audit_failure(inner);
@@ -629,6 +683,10 @@ impl SafetyPlaneEngine {
                 self.emit_audit(
                     &mut inner,
                     SafetyAuditEvent {
+                        instance_id: String::new(),
+                        region_id: String::new(),
+                        correlation_id: String::new(),
+                        logical_clock: 0,
                         monotonic_ns: now_ns,
                         peer_uid: 0,
                         peer_pid: None,
@@ -668,6 +726,10 @@ impl SafetyPlaneEngine {
                     self.emit_audit(
                         &mut inner,
                         SafetyAuditEvent {
+                            instance_id: String::new(),
+                            region_id: String::new(),
+                            correlation_id: String::new(),
+                            logical_clock: 0,
                             monotonic_ns: now_ns,
                             peer_uid: 0,
                             peer_pid: None,
@@ -723,6 +785,10 @@ impl SafetyPlaneEngine {
             self.emit_audit(
                 &mut inner,
                 SafetyAuditEvent {
+                    instance_id: String::new(),
+                    region_id: String::new(),
+                    correlation_id: String::new(),
+                    logical_clock: 0,
                     monotonic_ns: now_ns,
                     peer_uid: 0,
                     peer_pid: None,
@@ -772,6 +838,10 @@ impl SafetyPlaneEngine {
             self.emit_audit(
                 &mut inner,
                 SafetyAuditEvent {
+                    instance_id: String::new(),
+                    region_id: String::new(),
+                    correlation_id: String::new(),
+                    logical_clock: 0,
                     monotonic_ns: now_ns,
                     peer_uid: 0,
                     peer_pid: None,
@@ -827,6 +897,10 @@ impl SafetyPlaneEngine {
         self.emit_audit(
             &mut inner,
             SafetyAuditEvent {
+                instance_id: String::new(),
+                region_id: String::new(),
+                correlation_id: String::new(),
+                logical_clock: 0,
                 monotonic_ns: now_ns,
                 peer_uid: 0,
                 peer_pid: None,
@@ -899,6 +973,10 @@ impl SafetyPlaneEngine {
                 self.emit_audit(
                     &mut inner,
                     SafetyAuditEvent {
+                        instance_id: String::new(),
+                        region_id: String::new(),
+                        correlation_id: String::new(),
+                        logical_clock: 0,
                         monotonic_ns: now_ns,
                         peer_uid,
                         peer_pid,
@@ -935,6 +1013,10 @@ impl SafetyPlaneEngine {
                         self.emit_audit(
                             &mut inner,
                             SafetyAuditEvent {
+                                instance_id: String::new(),
+                                region_id: String::new(),
+                                correlation_id: String::new(),
+                                logical_clock: 0,
                                 monotonic_ns: now_ns,
                                 peer_uid,
                                 peer_pid,
@@ -977,6 +1059,10 @@ impl SafetyPlaneEngine {
                         self.emit_audit(
                             &mut inner,
                             SafetyAuditEvent {
+                                instance_id: String::new(),
+                                region_id: String::new(),
+                                correlation_id: String::new(),
+                                logical_clock: 0,
                                 monotonic_ns: now_ns,
                                 peer_uid,
                                 peer_pid,
@@ -1059,6 +1145,10 @@ impl SafetyPlaneEngine {
                         self.emit_audit(
                             &mut inner,
                             SafetyAuditEvent {
+                                instance_id: String::new(),
+                                region_id: String::new(),
+                                correlation_id: String::new(),
+                                logical_clock: 0,
                                 monotonic_ns: now_ns,
                                 peer_uid,
                                 peer_pid,
@@ -1146,6 +1236,10 @@ impl SafetyPlaneEngine {
                 self.emit_audit(
                     &mut inner,
                     SafetyAuditEvent {
+                        instance_id: String::new(),
+                        region_id: String::new(),
+                        correlation_id: String::new(),
+                        logical_clock: 0,
                         monotonic_ns: now_ns,
                         peer_uid,
                         peer_pid,
@@ -1207,6 +1301,10 @@ impl SafetyPlaneEngine {
                 self.emit_audit(
                     &mut inner,
                     SafetyAuditEvent {
+                        instance_id: String::new(),
+                        region_id: String::new(),
+                        correlation_id: String::new(),
+                        logical_clock: 0,
                         monotonic_ns: now_ns,
                         peer_uid,
                         peer_pid,
@@ -1306,6 +1404,10 @@ impl SafetyPlaneEngine {
                     self.emit_audit(
                         &mut inner,
                         SafetyAuditEvent {
+                            instance_id: String::new(),
+                            region_id: String::new(),
+                            correlation_id: String::new(),
+                            logical_clock: 0,
                             monotonic_ns: now_ns,
                             peer_uid,
                             peer_pid,
@@ -1394,6 +1496,10 @@ impl SafetyPlaneEngine {
                 self.emit_audit(
                     &mut inner,
                     SafetyAuditEvent {
+                        instance_id: String::new(),
+                        region_id: String::new(),
+                        correlation_id: String::new(),
+                        logical_clock: 0,
                         monotonic_ns: now_ns,
                         peer_uid,
                         peer_pid,
@@ -1445,6 +1551,10 @@ impl SafetyPlaneEngine {
                 self.emit_audit(
                     &mut inner,
                     SafetyAuditEvent {
+                        instance_id: String::new(),
+                        region_id: String::new(),
+                        correlation_id: String::new(),
+                        logical_clock: 0,
                         monotonic_ns: now_ns,
                         peer_uid,
                         peer_pid,
@@ -1478,6 +1588,10 @@ impl SafetyPlaneEngine {
                 self.emit_audit(
                     &mut inner,
                     SafetyAuditEvent {
+                        instance_id: String::new(),
+                        region_id: String::new(),
+                        correlation_id: String::new(),
+                        logical_clock: 0,
                         monotonic_ns: now_ns,
                         peer_uid,
                         peer_pid,
@@ -1507,6 +1621,10 @@ impl SafetyPlaneEngine {
                     self.emit_audit(
                         &mut inner,
                         SafetyAuditEvent {
+                            instance_id: String::new(),
+                            region_id: String::new(),
+                            correlation_id: String::new(),
+                            logical_clock: 0,
                             monotonic_ns: now_ns,
                             peer_uid,
                             peer_pid,
@@ -1560,6 +1678,10 @@ impl SafetyPlaneEngine {
                         self.emit_audit(
                             &mut inner,
                             SafetyAuditEvent {
+                                instance_id: String::new(),
+                                region_id: String::new(),
+                                correlation_id: String::new(),
+                                logical_clock: 0,
                                 monotonic_ns: now_ns,
                                 peer_uid,
                                 peer_pid,
@@ -1588,6 +1710,10 @@ impl SafetyPlaneEngine {
                         self.emit_audit(
                             &mut inner,
                             SafetyAuditEvent {
+                                instance_id: String::new(),
+                                region_id: String::new(),
+                                correlation_id: String::new(),
+                                logical_clock: 0,
                                 monotonic_ns: now_ns,
                                 peer_uid,
                                 peer_pid,
@@ -1644,6 +1770,10 @@ impl SafetyPlaneEngine {
                     self.emit_audit(
                         &mut inner,
                         SafetyAuditEvent {
+                            instance_id: String::new(),
+                            region_id: String::new(),
+                            correlation_id: String::new(),
+                            logical_clock: 0,
                             monotonic_ns: now_ns,
                             peer_uid,
                             peer_pid,
@@ -1675,6 +1805,10 @@ impl SafetyPlaneEngine {
                     self.emit_audit(
                         &mut inner,
                         SafetyAuditEvent {
+                            instance_id: String::new(),
+                            region_id: String::new(),
+                            correlation_id: String::new(),
+                            logical_clock: 0,
                             monotonic_ns: now_ns,
                             peer_uid,
                             peer_pid,
@@ -1709,6 +1843,10 @@ impl SafetyPlaneEngine {
                         self.emit_audit(
                             &mut inner,
                             SafetyAuditEvent {
+                                instance_id: String::new(),
+                                region_id: String::new(),
+                                correlation_id: String::new(),
+                                logical_clock: 0,
                                 monotonic_ns: now_ns,
                                 peer_uid,
                                 peer_pid,
@@ -1737,6 +1875,10 @@ impl SafetyPlaneEngine {
                         self.emit_audit(
                             &mut inner,
                             SafetyAuditEvent {
+                                instance_id: String::new(),
+                                region_id: String::new(),
+                                correlation_id: String::new(),
+                                logical_clock: 0,
                                 monotonic_ns: now_ns,
                                 peer_uid,
                                 peer_pid,
@@ -1821,6 +1963,10 @@ impl SafetyPlaneEngine {
                 self.emit_audit(
                     &mut inner,
                     SafetyAuditEvent {
+                        instance_id: String::new(),
+                        region_id: String::new(),
+                        correlation_id: String::new(),
+                        logical_clock: 0,
                         monotonic_ns: now_ns,
                         peer_uid,
                         peer_pid,

@@ -11,8 +11,8 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DATASET = ROOT / "cognition/benchmarks/v1/suite.jsonl"
-DEFAULT_BASELINE = ROOT / "cognition/benchmarks/v1/baseline.json"
+DEFAULT_DATASET = ROOT / "cognition/benchmarks/v2/suite.jsonl"
+DEFAULT_BASELINE = ROOT / "cognition/benchmarks/v2/baseline.json"
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
