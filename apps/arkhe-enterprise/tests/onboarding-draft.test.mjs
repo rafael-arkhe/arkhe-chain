@@ -1,0 +1,154 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  ONBOARDING_DRAFT_STORAGE_KEY,
+  clearOnboardingDraft,
+  isPreviewExpired,
+  loadOnboardingDraft,
+  resolveRestoredStep,
+  saveOnboardingDraft,
+} from '../lib/onboarding-draft.ts';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+function createMemoryStorage() {
+  const map = new Map();
+  return {
+    getItem(key) {
+      return map.has(key) ? map.get(key) : null;
+    },
+    setItem(key, value) {
+      map.set(key, String(value));
+    },
+    removeItem(key) {
+      map.delete(key);
+    },
+  };
+}
+
+test('onboarding draft persists Steps 0-4 metadata, excludes Step 5 secrets, and exposes inline preview refresh', () => {
+  const storage = createMemoryStorage();
+  const baseDraft = {
+    step: 4,
+    company: 'Arkhe Serviços Ltda',
+    cnpj: '11.222.333/0001-81',
+    cnae: '6201-5/01',
+    sectorId: 'technology',
+    departments: ['legal', 'engineering'],
+    integrations: ['sso'],
+  };
+
+  // Round-trip Steps 0-4 metadata while stripping Step 5 secrets if passed.
+  const saved = saveOnboardingDraft(
+    {
+      ...baseDraft,
+      key: '-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----',
+      files: { constitution: { name: 'contrato.pdf' } },
+      representationId: 'rep-123',
+      confirmed: true,
+    },
+    storage,
+  );
+  assert.equal(saved, true);
+
+  const rawStored = storage.getItem(ONBOARDING_DRAFT_STORAGE_KEY);
+  assert.ok(rawStored);
+  const parsedStored = JSON.parse(rawStored);
+  assert.deepEqual(parsedStored, baseDraft);
+  assert.equal('key' in parsedStored, false);
+  assert.equal('files' in parsedStored, false);
+  assert.equal('representationId' in parsedStored, false);
+  assert.equal('confirmed' in parsedStored, false);
+
+  const loaded = loadOnboardingDraft(storage);
+  assert.deepEqual(loaded, baseDraft);
+
+  // Reject .pem private key material embedded in metadata fields.
+  const rejectedPem = saveOnboardingDraft(
+    {
+      ...baseDraft,
+      company: '-----BEGIN PRIVATE KEY-----\nMIIE...\n-----END PRIVATE KEY-----',
+    },
+    storage,
+  );
+  assert.equal(rejectedPem, false);
+
+  // Drop malformed JSON and tampered PEM payloads safely on load.
+  storage.setItem(ONBOARDING_DRAFT_STORAGE_KEY, '{not-valid-json');
+  assert.equal(loadOnboardingDraft(storage), null);
+  assert.equal(storage.getItem(ONBOARDING_DRAFT_STORAGE_KEY), null);
+
+  storage.setItem(
+    ONBOARDING_DRAFT_STORAGE_KEY,
+    JSON.stringify({
+      ...baseDraft,
+      cnpj: '-----BEGIN ENCRYPTED PRIVATE KEY-----\nABC\n-----END ENCRYPTED PRIVATE KEY-----',
+    }),
+  );
+  assert.equal(loadOnboardingDraft(storage), null);
+  assert.equal(storage.getItem(ONBOARDING_DRAFT_STORAGE_KEY), null);
+
+  // Guard private-browsing / quota errors without throwing.
+  const throwingStorage = {
+    getItem() {
+      throw new Error('SecurityError');
+    },
+    setItem() {
+      throw new Error('QuotaExceededError');
+    },
+    removeItem() {
+      throw new Error('SecurityError');
+    },
+  };
+  assert.equal(saveOnboardingDraft(baseDraft, throwingStorage), false);
+  assert.equal(loadOnboardingDraft(throwingStorage), null);
+  assert.doesNotThrow(() => clearOnboardingDraft(throwingStorage));
+
+  // Clear draft removes stored value.
+  saveOnboardingDraft(baseDraft, storage);
+  clearOnboardingDraft(storage);
+  assert.equal(loadOnboardingDraft(storage), null);
+
+  // Preview expiry checks and step clamping when preview is missing or expired.
+  const now = 1_700_000_000_000;
+  const activePreview = { expiresAt: now + 60_000 };
+  const expiredPreview = { expiresAt: now - 1_000 };
+  assert.equal(isPreviewExpired(null, now), true);
+  assert.equal(isPreviewExpired(expiredPreview, now), true);
+  assert.equal(isPreviewExpired(activePreview, now), false);
+
+  assert.equal(resolveRestoredStep({ ...baseDraft, step: 5 }, activePreview, now), 5);
+  assert.equal(resolveRestoredStep({ ...baseDraft, step: 5 }, null, now), 4);
+  assert.equal(resolveRestoredStep({ ...baseDraft, step: 5 }, expiredPreview, now), 4);
+  assert.equal(resolveRestoredStep({ ...baseDraft, step: 2 }, null, now), 4);
+  assert.equal(resolveRestoredStep({ ...baseDraft, step: 5, sectorId: '' }, null, now), 1);
+  assert.equal(resolveRestoredStep({ ...baseDraft, step: 2, sectorId: '' }, expiredPreview, now), 1);
+  assert.equal(resolveRestoredStep({ ...baseDraft, step: 3 }, null, now), 3);
+
+  // Consumer verification: inline preview refresh and logout cleanup wired in UI components.
+  const onboardingSource = readFileSync(
+    join(root, 'components/enterprise-onboarding.tsx'),
+    'utf8',
+  );
+  assert.match(onboardingSource, /Atualizar preview/);
+  assert.match(onboardingSource, /onClick=\{\(\) => void generate\(5\)\}/);
+  assert.match(onboardingSource, /clearOnboardingDraft\(\)/);
+  assert.match(onboardingSource, /isPreviewExpired/);
+  assert.equal(
+    onboardingSource.includes('Se expirar, volte e gere outro.'),
+    false,
+    'Backtrack-only expiry copy must be replaced with inline refresh guidance',
+  );
+
+  const contextSource = readFileSync(join(root, 'components/enterprise-context.tsx'), 'utf8');
+  const clearIndex = contextSource.indexOf('clearOnboardingDraft()');
+  const queryClearIndex = contextSource.indexOf('queryClient.clear()');
+  assert.ok(clearIndex !== -1, 'Logout handler must call clearOnboardingDraft()');
+  assert.ok(
+    clearIndex < queryClearIndex,
+    'clearOnboardingDraft() must run before queryClient.clear() on logout',
+  );
+});

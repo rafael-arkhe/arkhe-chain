@@ -905,7 +905,7 @@ mod tests {
             .expect("semente determinística deve formar chave privada secp256k1 válida");
         let pubkey_bytes = signing_key
             .verifying_key()
-            .to_encoded_point(compressed)
+            .to_sec1_point(compressed)
             .as_bytes()
             .to_vec();
         encode_hex_lower(&pubkey_bytes)
@@ -921,19 +921,15 @@ mod tests {
         secret_bytes[31] = secret_seed;
         let signing_key = SigningKey::from_bytes(&secret_bytes.into())
             .expect("semente determinística deve formar chave privada secp256k1 válida");
-        let pubkey_hex = encode_hex_lower(
-            signing_key
-                .verifying_key()
-                .to_encoded_point(true)
-                .as_bytes(),
-        );
+        let pubkey_hex =
+            encode_hex_lower(signing_key.verifying_key().to_sec1_point(true).as_bytes());
 
         let payload = format!("{source_chain}:{receipt_hash}:{timestamp}");
         let digest = Sha256::digest(payload.as_bytes());
         let signature: Signature = signing_key
             .sign_prehash(&digest)
             .expect("assinatura prehash secp256k1 deve ter sucesso");
-        let normalized = signature.normalize_s().unwrap_or(signature);
+        let normalized = signature.normalize_s();
 
         (pubkey_hex, Binary::from(normalized.to_bytes().to_vec()))
     }
