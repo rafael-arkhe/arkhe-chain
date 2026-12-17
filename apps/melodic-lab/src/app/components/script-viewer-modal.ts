@@ -12,12 +12,7 @@ import { NativeDialogRef } from '../shared/accessible-dialog';
 import { MatIconModule } from '@angular/material/icon';
 import { ArkheScrollRegionDirective } from '@arkhe/preflight-a11y';
 import { PipelineService } from '../services/pipeline.service';
-import {
-  AsyncStatusBanner,
-  AsyncStatusState,
-  DeferredPanelError,
-  DeferredPanelSkeleton,
-} from '../shared/async-state-primitives';
+import { AsyncStatusState } from '../shared/async-state-primitives';
 
 export const SCRIPT_VIEWER_DIALOG_TITLE_ID = 'script-viewer-dialog-title';
 
@@ -34,9 +29,6 @@ interface KeyFunctionChip {
   imports: [
     MatIconModule,
     ArkheScrollRegionDirective,
-    DeferredPanelSkeleton,
-    DeferredPanelError,
-    AsyncStatusBanner,
   ],
   template: `
     <div class="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-5xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden mx-auto">
@@ -54,7 +46,7 @@ interface KeyFunctionChip {
               </span>
             </div>
             <p class="text-xs text-slate-400">
-              Pipeline Forense de Autoria e Similaridade Melódica &bull; Caso Ativo: {{ activePreset().name }}
+              Pipeline Forense de Autoria e Similaridade Melódica &bull; Caso Ativo: {{ sessionCaseTitle() }}
             </p>
           </div>
         </div>
@@ -180,6 +172,13 @@ export class ScriptViewerModal {
       this.pipeline.presets().find((p) => p.id === this.pipeline.activePresetId()) ||
       this.pipeline.presets()[0]
     );
+  }
+
+  sessionCaseTitle(): string {
+    if (this.pipeline.isCustomSession()) {
+      return `${this.pipeline.activeTargetA().title} × ${this.pipeline.activeTargetB().title}`;
+    }
+    return this.activePreset().name;
   }
 
   readonly pythonCode = signal('');

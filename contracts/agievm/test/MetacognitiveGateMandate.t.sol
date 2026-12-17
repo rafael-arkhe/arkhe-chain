@@ -329,4 +329,87 @@ contract MetacognitiveGateMandateTest is Test {
         assertEq(gate.daoDaoAuthority(), newDaoDao);
         assertEq(gate.agentsDaoAuthority(), newAgentsDao);
     }
+
+    /// 7. Integração real MetacognitiveGate -> ModelRegistry com requirePinBeforePromote ativo executa
+    ///    registro, pin atômico, atualização de activeModelId e rotação de pin com eventos consistentes.
+    function test_evaluate_and_register_with_promotion_succeeds_when_require_pin_before_promote_enabled() public {
+        vm.prank(DAODAO_ADDR);
+        gate.setModelVersionRegistry(IModelVersionPromoter(address(registry)));
+        vm.prank(AGENTS_DAO_ADDR);
+        gate.setModelVersionRegistry(IModelVersionPromoter(address(registry)));
+
+        registry.setRequirePinBeforePromote(true);
+        assertTrue(registry.requirePinBeforePromote());
+
+        bytes32 modelIdV1 = registry.computeModelId(MODEL_NAME, MODEL_V1);
+        bytes32 propIdV1 = keccak256("prop-atomic-pin-v1");
+        uint64 expiresAt = uint64(block.timestamp + 1 days);
+
+        vm.prank(DAODAO_ADDR);
+        gate.approveMandateByDaoDao(propIdV1, modelIdV1, hashV1, expiresAt);
+        vm.prank(AGENTS_DAO_ADDR);
+        gate.approveMandateByAgentsDao(propIdV1, modelIdV1, hashV1, expiresAt);
+
+        MetacognitiveGate.Proposal memory p1 = _proposal(propIdV1, modelIdV1, hashV1);
+        bytes memory sig1 = _sign(p1);
+
+        vm.expectEmit(true, true, false, true, address(registry));
+        emit ModelRegistry.ModelVersionRegistered(modelIdV1, MODEL_NAME, MODEL_V1, address(modelV1));
+        vm.expectEmit(true, true, false, true, address(registry));
+        emit ModelRegistry.ModelVersionPinned(modelIdV1, MODEL_NAME, MODEL_V1, address(modelV1));
+        vm.expectEmit(true, true, true, true, address(registry));
+        emit ModelRegistry.ActiveModelUpdated(modelIdV1, modelIdV1, address(modelV1));
+        vm.expectEmit(true, true, false, true, address(registry));
+        emit ModelRegistry.ModelVersionPromoted(modelIdV1, MODEL_NAME, MODEL_V1, address(modelV1));
+
+        MetacognitiveGate.GateDecision memory d1 =
+            gate.evaluateAndRegisterWithPromotion(p1, sig1, TRAINER_PUBKEY, MODEL_NAME, MODEL_V1);
+
+        assertTrue(d1.approved);
+        assertEq(d1.status, ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
+        assertEq(registry.activeModelId(), modelIdV1);
+        assertEq(registry.resolve(modelIdV1), address(modelV1));
+        assertTrue(registry.isPinned(MODEL_NAME, MODEL_V1));
+        assertEq(registry.pinnedVersion(MODEL_NAME), MODEL_V1);
+        assertEq(registry.activeVersion(MODEL_NAME), MODEL_V1);
+
+        // Segunda promoção substitui o pin anterior pela nova versão atomicamente.
+        MockChatModel modelV2 = new MockChatModel("pilot-v2", bytes("reply-v2"), keccak256("salt-v2"));
+        string memory modelV2Ver = "2.0.0";
+        bytes32 modelIdV2 = registry.computeModelId(MODEL_NAME, modelV2Ver);
+        bytes32 propIdV2 = keccak256("prop-atomic-pin-v2");
+
+        vm.prank(DAODAO_ADDR);
+        gate.approveMandateByDaoDao(propIdV2, modelIdV2, hashV2, expiresAt);
+        vm.prank(AGENTS_DAO_ADDR);
+        gate.approveMandateByAgentsDao(propIdV2, modelIdV2, hashV2, expiresAt);
+
+        MetacognitiveGate.Proposal memory p2 = MetacognitiveGate.Proposal({
+            proposalId: propIdV2,
+            newModelId: modelIdV2,
+            newModelAddress: address(modelV2),
+            modelHashBefore: hashV1,
+            modelHashAfter: hashV2,
+            deltaNorm: 1_000_000,
+            recomputedDeltaNorm: 1_000_000,
+            budgetRatio: 200_000,
+            forgettingEstimate: 10_000,
+            targetScope: "lifelong_projector.encoder",
+            weightsBeforePacked: weightsV1,
+            weightsAfterPacked: weightsV2
+        });
+        bytes memory sig2 = _sign(p2);
+
+        MetacognitiveGate.GateDecision memory d2 =
+            gate.evaluateAndRegisterWithPromotion(p2, sig2, TRAINER_PUBKEY, MODEL_NAME, modelV2Ver);
+
+        assertTrue(d2.approved);
+        assertEq(d2.status, ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
+        assertEq(registry.activeModelId(), modelIdV2);
+        assertEq(registry.resolve(modelIdV2), address(modelV2));
+        assertFalse(registry.isPinned(MODEL_NAME, MODEL_V1));
+        assertTrue(registry.isPinned(MODEL_NAME, modelV2Ver));
+        assertEq(registry.pinnedVersion(MODEL_NAME), modelV2Ver);
+        assertEq(registry.activeVersion(MODEL_NAME), modelV2Ver);
+    }
 }
