@@ -49,6 +49,7 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
                 "bench_concurrent_route_inference_and_chain_status",
                 "postgres_concurrent_enqueue_and_work_status_e2e",
                 "zk_spdx_proving_and_verification_succeeds_without_disclosing_sbom",
+                "bench_concurrent_route_inference_and_chain_status",
             },
         )
         self.assertEqual(gate.main([]), 0)

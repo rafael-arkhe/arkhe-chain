@@ -18,11 +18,10 @@ import json
 import re
 import shlex
 import sys
+import tomllib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-
-import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
@@ -81,7 +80,7 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
         "omninode-service",
         "lib",
         "bench_concurrent_route_inference_and_chain_status",
-    ): "Manual concurrent routing throughput benchmark in omninode-service; not a PostgreSQL integration test",
+    ): "Manual concurrent routing and chain status benchmark, not a PostgreSQL integration test",
 }
 
 IGNORE_ATTR_RE = re.compile(r"^\s*#\[ignore(?:\s*=\s*\"[^\"]*\")?\s*\]\s*$")

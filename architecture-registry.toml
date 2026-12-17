@@ -551,9 +551,11 @@ description = "Contratos de ancoragem determinística de checkpoint RBB"
 [reserved_solidity_subtrees.bridges]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "contracts/bridges"
+ci_workflow = ".github/workflows/bridge-contracts.yml"
 solc_version = "0.8.28"
 evm_version = "cancun"
-description = "Contratos Solidity canônicos de bridge cross-chain de royalties (Circle CCTP e Wormhole NTT)"
+isolated_from_rust_workspace = true
+description = "Contratos Solidity canônicos de pontes cross-chain de royalties (Circle CCTP e Wormhole NTT)"
 
 [reserved_solidity_contracts.IChatModel]
 owner_repo = "rafael-arkhe/arkhe-chain"
@@ -697,6 +699,33 @@ deprecated = true
 sunset_milestone = "milestone-consolidate-arkhe-solidity-subtrees"
 has_foundry_toml = false
 description = "Teste Solidity legado não-AGIEVM em rafael-arkhe/arkhe"
+
+[legacy_solidity_subtrees.arkhe-solana-bridge-circle-gateway-royalty]
+repo = "rafael-arkhe/arkhe-solana"
+path = "bridge/circle-gateway/contracts/ArkheRoyaltyGateway.sol"
+deprecated = true
+sunset_milestone = "milestone-migrate-solana-bridge-solidity-to-arkhe-chain"
+canonical_replacement = "rafael-arkhe/arkhe-chain:contracts/bridges"
+has_foundry_toml = false
+description = "Contrato Solidity legado da ponte Circle Gateway em rafael-arkhe/arkhe-solana com remoção obrigatória após migração para rafael-arkhe/arkhe-chain:contracts/bridges"
+
+[legacy_solidity_subtrees.arkhe-solana-bridge-wormhole-ntt-royalty]
+repo = "rafael-arkhe/arkhe-solana"
+path = "bridge/wormhole-ntt/contracts/ArkheRoyaltyGateway.sol"
+deprecated = true
+sunset_milestone = "milestone-migrate-solana-bridge-solidity-to-arkhe-chain"
+canonical_replacement = "rafael-arkhe/arkhe-chain:contracts/bridges"
+has_foundry_toml = false
+description = "Contrato Solidity legado da ponte Wormhole NTT em rafael-arkhe/arkhe-solana com remoção obrigatória após migração para rafael-arkhe/arkhe-chain:contracts/bridges"
+
+[legacy_solidity_subtrees.arkhe-solana-bridge-mocks]
+repo = "rafael-arkhe/arkhe-solana"
+path = "bridge/mocks/BridgeMocks.sol"
+deprecated = true
+sunset_milestone = "milestone-migrate-solana-bridge-solidity-to-arkhe-chain"
+canonical_replacement = "rafael-arkhe/arkhe-chain:contracts/bridges"
+has_foundry_toml = false
+description = "Mocks Solidity legados das pontes em rafael-arkhe/arkhe-solana com remoção obrigatória após migração para rafael-arkhe/arkhe-chain:contracts/bridges"
 
 # --- Contratos CosmWasm canônicos (rafael-arkhe/arkhe-chain) ---
 

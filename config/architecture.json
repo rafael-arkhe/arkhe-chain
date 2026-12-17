@@ -439,6 +439,55 @@
       "authority": false
     },
     {
+      "id": "arkhe-shmup",
+      "path": "apps/arkhe-shmup",
+      "layer": "application",
+      "status": "local-prototype",
+      "authority": false
+    },
+    {
+      "id": "arkhe-shmup-unity",
+      "path": "apps/arkhe-shmup-unity",
+      "layer": "application",
+      "status": "local-prototype",
+      "authority": false
+    },
+    {
+      "id": "cosmwasm-contracts",
+      "path": "contracts/cosmwasm",
+      "layer": "contracts",
+      "status": "active",
+      "authority": false
+    },
+    {
+      "id": "firmware",
+      "path": "firmware",
+      "layer": "firmware",
+      "status": "active",
+      "authority": false
+    },
+    {
+      "id": "superapp-pilot",
+      "path": "integrations/superapp-pilot",
+      "layer": "integration",
+      "status": "local-prototype",
+      "authority": false
+    },
+    {
+      "id": "packaging-core",
+      "path": "packaging/core",
+      "layer": "packaging",
+      "status": "active",
+      "authority": false
+    },
+    {
+      "id": "arkhe-native",
+      "path": "python/arkhe-native",
+      "layer": "python",
+      "status": "active-adapter",
+      "authority": false
+    },
+    {
       "id": "arkhe-enterprise",
       "path": "apps/arkhe-enterprise",
       "layer": "application",
@@ -451,55 +500,6 @@
       "layer": "application",
       "status": "standalone-surface",
       "authority": false
-    },
-    {
-      "id": "arkhe-shmup",
-      "path": "apps/arkhe-shmup",
-      "layer": "application",
-      "status": "active",
-      "authority": false
-    },
-    {
-      "id": "arkhe-shmup-unity",
-      "path": "apps/arkhe-shmup-unity",
-      "layer": "application",
-      "status": "active",
-      "authority": false
-    },
-    {
-      "id": "firmware",
-      "path": "firmware",
-      "layer": "firmware",
-      "status": "active",
-      "authority": false
-    },
-    {
-      "id": "python-native",
-      "path": "python/arkhe-native",
-      "layer": "cognition",
-      "status": "active",
-      "authority": false
-    },
-    {
-      "id": "packaging-core",
-      "path": "packaging/core",
-      "layer": "packaging",
-      "status": "active",
-      "authority": false
-    },
-    {
-      "id": "superapp-pilot",
-      "path": "integrations/superapp-pilot",
-      "layer": "integration",
-      "status": "active",
-      "authority": false
-    },
-    {
-      "id": "cosmwasm-contracts",
-      "path": "contracts/cosmwasm",
-      "layer": "contracts",
-      "status": "active",
-      "authority": true
     }
   ],
   "services": {
@@ -966,5 +966,6 @@
       "path": "work/arkhe-chain-devnet",
       "reason": "Pacote isolado de devnet com cópias locais dos crates e lock próprio. Não substitui kernel/arkhe-chain."
     }
-  ]
+  ],
+  "boundary_waivers": []
 }

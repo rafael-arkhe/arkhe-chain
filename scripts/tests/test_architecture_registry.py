@@ -950,6 +950,75 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 errors,
             )
 
+    def test_allows_sunset_arkhe_solana_bridge_sol_files_and_blocks_new_ones(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+
+        # Propriedade Solidity continua desabilitada e exceção obsoleta removida.
+        solana_repo = registry["repositories"]["arkhe-solana"]
+        self.assertIs(solana_repo["solidity_contract_ownership"], False)
+        self.assertEqual(
+            registry["workspaces"]["rafael-arkhe/arkhe-solana"].get("exceptions", []),
+            [],
+        )
+
+        expected_sunset_paths = (
+            "bridge/circle-gateway/contracts/ArkheRoyaltyGateway.sol",
+            "bridge/wormhole-ntt/contracts/ArkheRoyaltyGateway.sol",
+            "bridge/mocks/BridgeMocks.sol",
+        )
+        solana_legacy = [
+            entry
+            for entry in registry["legacy_solidity_subtrees"].values()
+            if entry.get("repo") == "rafael-arkhe/arkhe-solana"
+        ]
+        self.assertEqual(
+            {entry["path"] for entry in solana_legacy},
+            set(expected_sunset_paths),
+        )
+        for entry in solana_legacy:
+            self.assertIs(entry["deprecated"], True)
+            self.assertIs(entry["has_foundry_toml"], False)
+            self.assertEqual(
+                entry["sunset_milestone"],
+                "milestone-migrate-solana-bridge-solidity-to-arkhe-chain",
+            )
+            self.assertEqual(
+                entry["canonical_replacement"],
+                "rafael-arkhe/arkhe-chain:contracts/bridges",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in expected_sunset_paths:
+                sol_path = root / rel
+                sol_path.parent.mkdir(parents=True, exist_ok=True)
+                sol_path.write_text(
+                    "pragma solidity ^0.8.24;\ncontract LegacyBridge {}\n",
+                    encoding="utf-8",
+                )
+            ok_errors = guard.validate_solidity_boundaries(
+                root, "rafael-arkhe/arkhe-solana", registry
+            )
+            self.assertEqual(ok_errors, [], ok_errors)
+
+            # Qualquer novo .sol fora dos 3 caminhos exatos (mesmo sob bridge/) falha fechado.
+            extra_sol = root / "bridge/circle-gateway/contracts/UnauthorizedNew.sol"
+            extra_sol.write_text(
+                "pragma solidity ^0.8.24;\ncontract UnauthorizedNew {}\n",
+                encoding="utf-8",
+            )
+            blocked_errors = guard.validate_solidity_boundaries(
+                root, "rafael-arkhe/arkhe-solana", registry
+            )
+            self.assertTrue(
+                any(
+                    "Arquivo Solidity (.sol) proibido" in err
+                    and "bridge/circle-gateway/contracts/UnauthorizedNew.sol" in err
+                    for err in blocked_errors
+                ),
+                blocked_errors,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
