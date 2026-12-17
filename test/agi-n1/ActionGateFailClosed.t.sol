@@ -54,6 +54,10 @@ contract RevertingSafetyPlaneFailClosed is ISafetyPlane {
     {
         revert("SAFETY_PLANE_UNAVAILABLE");
     }
+
+    function isAuthorizedAttendant(address) external pure override returns (bool) {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
 }
 
 /// @notice Mock de ISignatureVerifier que reverte para testar modo fail-closed em G1.
@@ -180,12 +184,25 @@ contract ActionGateFailClosedTest is Test {
         });
     }
 
-    function _signProposal(AgiN1GateFacade targetGate, uint256 pk, AgiN1GateFacade.Proposal memory p)
-        internal
-        view
-        returns (bytes memory)
-    {
-        bytes32 digest = targetGate.computeSigningDigest(p);
+    function _defaultCompliance() internal pure returns (AgiN1GateFacade.ComplianceContext memory) {
+        return AgiN1GateFacade.ComplianceContext({
+            consentScope: bytes32(0),
+            piiCommitment: bytes32(0),
+            regulatoryTrailHash: keccak256("DECRETO_13135_2026_FAIL_CLOSED"),
+            piiExposed: false,
+            piiSanitized: true,
+            decree13135HumanOversight: true,
+            lgpdAnonymizationOpinion: false
+        });
+    }
+
+    function _signProposal(
+        AgiN1GateFacade targetGate,
+        uint256 pk,
+        AgiN1GateFacade.Proposal memory p,
+        AgiN1GateFacade.ComplianceContext memory ctx
+    ) internal view returns (bytes memory) {
+        bytes32 digest = targetGate.computeSigningDigest(p, ctx);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
         return abi.encodePacked(r, s, v);
     }
@@ -193,9 +210,10 @@ contract ActionGateFailClosedTest is Test {
     /// 1. Caminho feliz: G1 -> G2 -> G3 -> G4 aprova e sela o recibo com metadados exatos.
     function test_happy_path_approves_g1_to_g4() public {
         AgiN1GateFacade.Proposal memory p = _baseProposal(keccak256("fc-happy-001"));
-        bytes memory sig = _signProposal(gate, SIGNER_PK, p);
+        AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
+        bytes memory sig = _signProposal(gate, SIGNER_PK, p, ctx);
 
-        AgiN1GateFacade.FacadeDecision memory decision = gate.evaluateProposal(p, sig);
+        AgiN1GateFacade.FacadeDecision memory decision = gate.evaluateProposalWithCompliance(p, ctx, sig);
 
         assertTrue(decision.approved);
         assertEq(decision.reasonCode, ReasonCodes.APPROVED);
@@ -233,8 +251,9 @@ contract ActionGateFailClosedTest is Test {
             ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
 
-        bytes memory sig = _signProposal(gate, SIGNER_PK, p);
-        AgiN1GateFacade.FacadeDecision memory decision = gate.evaluateProposal(p, sig);
+        AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
+        bytes memory sig = _signProposal(gate, SIGNER_PK, p, ctx);
+        AgiN1GateFacade.FacadeDecision memory decision = gate.evaluateProposalWithCompliance(p, ctx, sig);
 
         assertFalse(decision.approved);
         assertEq(decision.reasonCode, ReasonCodes.SAFETY_VETO);
@@ -246,10 +265,11 @@ contract ActionGateFailClosedTest is Test {
     /// 3. Assinatura inválida é rejeitada no G1 com REJECTED_INVALID_SIGNATURE.
     function test_invalid_signature_rejected_at_g1() public {
         AgiN1GateFacade.Proposal memory p = _baseProposal(keccak256("fc-invalid-sig"));
-        bytes memory sig = _signProposal(gate, SIGNER_PK, p);
+        AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
+        bytes memory sig = _signProposal(gate, SIGNER_PK, p, ctx);
         sig[0] = bytes1(uint8(sig[0]) ^ 0xFF);
 
-        AgiN1GateFacade.FacadeDecision memory decision = gate.evaluateProposal(p, sig);
+        AgiN1GateFacade.FacadeDecision memory decision = gate.evaluateProposalWithCompliance(p, ctx, sig);
 
         assertFalse(decision.approved);
         assertEq(decision.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
@@ -257,39 +277,42 @@ contract ActionGateFailClosedTest is Test {
 
     /// 4. Modelo desconhecido/não-pinado ou alias mutável é rejeitado no G1 (fail-closed).
     function test_unknown_model_or_alias_rejected_at_g1() public {
+        AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
         AgiN1GateFacade.Proposal memory pUnknown = _baseProposal(keccak256("fc-unknown-model"));
         pUnknown.modelVersion = UNKNOWN_MODEL_VERSION;
-        bytes memory sigUnknown = _signProposal(gate, SIGNER_PK, pUnknown);
+        bytes memory sigUnknown = _signProposal(gate, SIGNER_PK, pUnknown, ctx);
 
-        AgiN1GateFacade.FacadeDecision memory resUnknown = gate.evaluateProposal(pUnknown, sigUnknown);
+        AgiN1GateFacade.FacadeDecision memory resUnknown =
+            gate.evaluateProposalWithCompliance(pUnknown, ctx, sigUnknown);
         assertFalse(resUnknown.approved);
         assertEq(resUnknown.reasonCode, ReasonCodes.REJECTED_MODEL_NOT_PINNED);
 
         AgiN1GateFacade.Proposal memory pAlias = _baseProposal(keccak256("fc-alias-model"));
         pAlias.modelVersion = "latest";
-        bytes memory sigAlias = _signProposal(gate, SIGNER_PK, pAlias);
+        bytes memory sigAlias = _signProposal(gate, SIGNER_PK, pAlias, ctx);
 
-        AgiN1GateFacade.FacadeDecision memory resAlias = gate.evaluateProposal(pAlias, sigAlias);
+        AgiN1GateFacade.FacadeDecision memory resAlias = gate.evaluateProposalWithCompliance(pAlias, ctx, sigAlias);
         assertFalse(resAlias.approved);
         assertEq(resAlias.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
     }
 
     /// 5. Violação de política de risco ou ação de escrita não permitida é rejeitada em G3.
     function test_policy_violation_rejected_at_g3() public {
+        AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
         AgiN1GateFacade.Proposal memory pRisk = _baseProposal(keccak256("fc-g3-risk"));
         pRisk.riskScore = POLICY_MAX_RISK + 1;
-        bytes memory sigRisk = _signProposal(gate, SIGNER_PK, pRisk);
+        bytes memory sigRisk = _signProposal(gate, SIGNER_PK, pRisk, ctx);
 
-        AgiN1GateFacade.FacadeDecision memory resRisk = gate.evaluateProposal(pRisk, sigRisk);
+        AgiN1GateFacade.FacadeDecision memory resRisk = gate.evaluateProposalWithCompliance(pRisk, ctx, sigRisk);
         assertFalse(resRisk.approved);
         assertEq(resRisk.reasonCode, ReasonCodes.REJECTED_POLICY_VIOLATION);
 
         AgiN1GateFacade.Proposal memory pWrite = _baseProposal(keccak256("fc-g3-write"));
         pWrite.actionType = ACTION_WRITE_DENIED;
         pWrite.isWriteAction = true;
-        bytes memory sigWrite = _signProposal(gate, SIGNER_PK, pWrite);
+        bytes memory sigWrite = _signProposal(gate, SIGNER_PK, pWrite, ctx);
 
-        AgiN1GateFacade.FacadeDecision memory resWrite = gate.evaluateProposal(pWrite, sigWrite);
+        AgiN1GateFacade.FacadeDecision memory resWrite = gate.evaluateProposalWithCompliance(pWrite, ctx, sigWrite);
         assertFalse(resWrite.approved);
         assertEq(resWrite.reasonCode, ReasonCodes.REJECTED_POLICY_VIOLATION);
     }
@@ -298,9 +321,10 @@ contract ActionGateFailClosedTest is Test {
     function test_insufficient_evidence_rejected_at_g4() public {
         AgiN1GateFacade.Proposal memory p = _baseProposal(keccak256("fc-g4-low-cov"));
         p.evidenceCoverage = MIN_EVIDENCE_COVERAGE - 1;
-        bytes memory sig = _signProposal(gate, SIGNER_PK, p);
+        AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
+        bytes memory sig = _signProposal(gate, SIGNER_PK, p, ctx);
 
-        AgiN1GateFacade.FacadeDecision memory decision = gate.evaluateProposal(p, sig);
+        AgiN1GateFacade.FacadeDecision memory decision = gate.evaluateProposalWithCompliance(p, ctx, sig);
         assertFalse(decision.approved);
         assertEq(decision.reasonCode, ReasonCodes.REJECTED_INSUFFICIENT_EVIDENCE);
     }
@@ -308,6 +332,7 @@ contract ActionGateFailClosedTest is Test {
     /// 7. Indisponibilidade fail-closed: reversão ou ausência de código em G1 ou G2 retorna REJECTED_INDETERMINATE.
     function test_dependency_unavailability_returns_rejected_indeterminate() public {
         AgiN1GateFacade.Proposal memory p = _baseProposal(keccak256("fc-indeterminate"));
+        AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
 
         // Caso G1A: ISignatureVerifier reverte.
         AgiN1GateFacade gateRevertingVerifier = new AgiN1GateFacade(
@@ -321,8 +346,9 @@ contract ActionGateFailClosedTest is Test {
             MIN_EVIDENCE_REFS
         );
         gateRevertingVerifier.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
-        AgiN1GateFacade.FacadeDecision memory resG1A =
-            gateRevertingVerifier.evaluateProposal(p, _signProposal(gateRevertingVerifier, SIGNER_PK, p));
+        AgiN1GateFacade.FacadeDecision memory resG1A = gateRevertingVerifier.evaluateProposalWithCompliance(
+            p, ctx, _signProposal(gateRevertingVerifier, SIGNER_PK, p, ctx)
+        );
         assertFalse(resG1A.approved);
         assertEq(resG1A.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
 
@@ -338,8 +364,9 @@ contract ActionGateFailClosedTest is Test {
             MIN_EVIDENCE_REFS
         );
         gateNoCodeVerifier.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
-        AgiN1GateFacade.FacadeDecision memory resG1B =
-            gateNoCodeVerifier.evaluateProposal(p, _signProposal(gateNoCodeVerifier, SIGNER_PK, p));
+        AgiN1GateFacade.FacadeDecision memory resG1B = gateNoCodeVerifier.evaluateProposalWithCompliance(
+            p, ctx, _signProposal(gateNoCodeVerifier, SIGNER_PK, p, ctx)
+        );
         assertFalse(resG1B.approved);
         assertEq(resG1B.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
 
@@ -355,8 +382,9 @@ contract ActionGateFailClosedTest is Test {
             MIN_EVIDENCE_REFS
         );
         gateRevertingRegistry.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
-        AgiN1GateFacade.FacadeDecision memory resG1C =
-            gateRevertingRegistry.evaluateProposal(p, _signProposal(gateRevertingRegistry, SIGNER_PK, p));
+        AgiN1GateFacade.FacadeDecision memory resG1C = gateRevertingRegistry.evaluateProposalWithCompliance(
+            p, ctx, _signProposal(gateRevertingRegistry, SIGNER_PK, p, ctx)
+        );
         assertFalse(resG1C.approved);
         assertEq(resG1C.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
 
@@ -372,8 +400,9 @@ contract ActionGateFailClosedTest is Test {
             MIN_EVIDENCE_REFS
         );
         gateNoCodeRegistry.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
-        AgiN1GateFacade.FacadeDecision memory resG1D =
-            gateNoCodeRegistry.evaluateProposal(p, _signProposal(gateNoCodeRegistry, SIGNER_PK, p));
+        AgiN1GateFacade.FacadeDecision memory resG1D = gateNoCodeRegistry.evaluateProposalWithCompliance(
+            p, ctx, _signProposal(gateNoCodeRegistry, SIGNER_PK, p, ctx)
+        );
         assertFalse(resG1D.approved);
         assertEq(resG1D.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
 
@@ -389,8 +418,9 @@ contract ActionGateFailClosedTest is Test {
             MIN_EVIDENCE_REFS
         );
         gateRevertingSafety.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
-        AgiN1GateFacade.FacadeDecision memory resG2A =
-            gateRevertingSafety.evaluateProposal(p, _signProposal(gateRevertingSafety, SIGNER_PK, p));
+        AgiN1GateFacade.FacadeDecision memory resG2A = gateRevertingSafety.evaluateProposalWithCompliance(
+            p, ctx, _signProposal(gateRevertingSafety, SIGNER_PK, p, ctx)
+        );
         assertFalse(resG2A.approved);
         assertEq(resG2A.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
 
@@ -407,7 +437,7 @@ contract ActionGateFailClosedTest is Test {
         );
         gateNoCodeSafety.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
         AgiN1GateFacade.FacadeDecision memory resG2B =
-            gateNoCodeSafety.evaluateProposal(p, _signProposal(gateNoCodeSafety, SIGNER_PK, p));
+            gateNoCodeSafety.evaluateProposalWithCompliance(p, ctx, _signProposal(gateNoCodeSafety, SIGNER_PK, p, ctx));
         assertFalse(resG2B.approved);
         assertEq(resG2B.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
     }

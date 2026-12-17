@@ -2,9 +2,17 @@ name: Python Ruff
 
 on:
   pull_request:
+    paths:
+      - "**/*.py"
+      - "pyproject.toml"
+      - ".github/workflows/python-ruff.yml"
   push:
     branches:
       - main
+    paths:
+      - "**/*.py"
+      - "pyproject.toml"
+      - ".github/workflows/python-ruff.yml"
   workflow_dispatch:
 
 concurrency:

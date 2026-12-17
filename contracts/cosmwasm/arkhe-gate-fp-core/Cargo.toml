@@ -1,0 +1,9 @@
+[package]
+name = "arkhe-gate-fp-core"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+description = "Núcleo compartilhado no_std em ponto fixo (escala 1e6) para invariantes MG-1..MG-6 do MetacognitiveGate entre CosmWasm e Arbitrum Stylus."
+
+[dependencies]
+ed25519-compact = { version = "2.6.1", default-features = false, features = ["opt_size"] }
