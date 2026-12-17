@@ -5,8 +5,13 @@ on:
     paths:
       - "ops/prometheus/**"
       - "ops/otel/**"
+      - "ops/tempo/**"
       - "ops/jobplan/telemetry/**"
+      - "ops/jobplan/docker-compose.yml"
+      - "ops/solana-swap-firewall/docker-compose.yml"
+      - "ops/solana-swap-firewall/prometheus.yml"
       - "docker-compose.yml"
+      - "scripts/check_telemetry_deps.py"
       - ".github/workflows/telemetry-validation.yml"
   push:
     branches:
@@ -14,8 +19,13 @@ on:
     paths:
       - "ops/prometheus/**"
       - "ops/otel/**"
+      - "ops/tempo/**"
       - "ops/jobplan/telemetry/**"
+      - "ops/jobplan/docker-compose.yml"
+      - "ops/solana-swap-firewall/docker-compose.yml"
+      - "ops/solana-swap-firewall/prometheus.yml"
       - "docker-compose.yml"
+      - "scripts/check_telemetry_deps.py"
       - ".github/workflows/telemetry-validation.yml"
   workflow_dispatch:
 
@@ -28,12 +38,14 @@ permissions:
 
 jobs:
   validate-telemetry-configs:
-    name: Validate Prometheus & OTel Collector Configs
+    name: Validate Prometheus, Alertmanager & OTel Collector Configs
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
       PROMETHEUS_VERSION: "2.55.1"
       PROMETHEUS_SHA256: "19700bdd42ec31ee162e4079ebda4cd0a44432df4daa637141bdbea4b1cd8927"
+      ALERTMANAGER_VERSION: "0.28.1"
+      ALERTMANAGER_SHA256: "5ac7ab5e4b8ee5ce4d8fb0988f9cb275efcc3f181b4b408179fafee121693311"
       OTELCOL_VERSION: "0.135.0"
       OTELCOL_SHA256: "43132748eb0effb56b9d508ca789149684bf7ab6ade5d65cd0b22c4d265a30c0"
     steps:
@@ -42,7 +54,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install pinned promtool and otelcol-contrib
+      - name: Install pinned promtool, amtool, and otelcol-contrib
         shell: bash
         run: |
           set -euo pipefail
@@ -58,6 +70,15 @@ jobs:
             "prometheus-${PROMETHEUS_VERSION}.linux-amd64/promtool"
 
           curl --fail --location --silent --show-error --retry 3 \
+            "https://github.com/prometheus/alertmanager/releases/download/v${ALERTMANAGER_VERSION}/alertmanager-${ALERTMANAGER_VERSION}.linux-amd64.tar.gz" \
+            -o /tmp/alertmanager.tar.gz
+          echo "${ALERTMANAGER_SHA256}  /tmp/alertmanager.tar.gz" | sha256sum --check -
+          tar -xzf /tmp/alertmanager.tar.gz \
+            --strip-components=1 \
+            -C "$HOME/.local/bin" \
+            "alertmanager-${ALERTMANAGER_VERSION}.linux-amd64/amtool"
+
+          curl --fail --location --silent --show-error --retry 3 \
             "https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v${OTELCOL_VERSION}/otelcol-contrib_${OTELCOL_VERSION}_linux_amd64.tar.gz" \
             -o /tmp/otelcol-contrib.tar.gz
           echo "${OTELCOL_SHA256}  /tmp/otelcol-contrib.tar.gz" | sha256sum --check -
@@ -65,7 +86,7 @@ jobs:
             -C "$HOME/.local/bin" \
             otelcol-contrib
 
-          rm -f /tmp/prometheus.tar.gz /tmp/otelcol-contrib.tar.gz
+          rm -f /tmp/prometheus.tar.gz /tmp/alertmanager.tar.gz /tmp/otelcol-contrib.tar.gz
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Validate Prometheus configuration and SLO rules
@@ -77,12 +98,18 @@ jobs:
           promtool check rules ops/prometheus/slo-rules.yml
           promtool test rules ops/prometheus/slo-rules.test.yml
 
+      - name: Validate Alertmanager configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          amtool check-config ops/prometheus/alertmanager.yml
+
       - name: Validate OpenTelemetry Collector configuration
         shell: bash
         run: |
           set -euo pipefail
           otelcol-contrib validate --config=ops/prometheus/otel-collector.yaml
 
-      - name: Verify telemetry dependency boundaries
+      - name: Verify telemetry dependency boundaries and Compose wiring
         shell: bash
         run: python3 scripts/check_telemetry_deps.py
