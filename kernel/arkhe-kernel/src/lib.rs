@@ -55,10 +55,10 @@ pub use safety_client::{
     SignedSafetyReceipt, UnixSocketSafetyPlaneClient,
 };
 pub use safety_lease::{
-    derive_evm_proof_hash, LeaseSignature, SafetyEpochLease, SafetyEpochLeaseVerifier,
-    SafetyLeaseError, SharedMemoryLeaseBus, DEFAULT_MAX_CLOCK_SKEW_SECS,
-    DEFAULT_SAFETY_LEASE_BUS_PATH, EVM_HEARTBEAT_PROOF_DOMAIN, SAFETY_EPOCH_LEASE_DOMAIN,
-    SAFETY_EPOCH_LEASE_VERSION, SAFETY_LEASE_BUS_PATH_ENV,
+    derive_evm_proof_hash, encode_canonical_signing_bytes_v2, LeaseSignature, SafetyEpochLease,
+    SafetyEpochLeaseVerifier, SafetyLeaseError, SharedMemoryLeaseBus, DEFAULT_MAX_CLOCK_SKEW_SECS,
+    DEFAULT_SAFETY_LEASE_BUS_PATH, EVM_HEARTBEAT_PROOF_DOMAIN, GOLDEN_VECTORS_V2_JSON,
+    SAFETY_EPOCH_LEASE_DOMAIN, SAFETY_EPOCH_LEASE_VERSION, SAFETY_LEASE_BUS_PATH_ENV,
 };
 use std::collections::BTreeMap;
 use std::{
