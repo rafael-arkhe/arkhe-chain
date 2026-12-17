@@ -510,6 +510,26 @@ pub fn verify_with_sidecar_verdict(
     Ok(base)
 }
 
+/// Verifica um envelope de claim Arkhe e vincula em processo um ativo de mídia
+/// C2PA/JUMBF validado offline contra âncoras X.509 PEM explícitas.
+///
+/// Falha de forma fechada (`fail-closed`) caso o resumo do claim JUMBF verificado
+/// não corresponda ao resumo canônico do claim do envelope. Nunca concede
+/// autoridade de execução (`authority: false`) nem realiza chamadas de rede.
+#[cfg(feature = "c2pa-standard")]
+pub fn verify_with_c2pa_asset(
+    _envelope_json: &str,
+    _trust_roots_json: &str,
+    _asset_bytes: &[u8],
+    _mime_type: &str,
+    _trust_anchors_pem: &str,
+    _evaluation_time_unix: u64,
+) -> Result<SignatureVerification, VerifyError> {
+    Err(VerifyError::Unsupported(
+        "verify_with_c2pa_asset ainda não implementado".into(),
+    ))
+}
+
 #[cfg(all(test, not(feature = "c2pa-standard")))]
 mod tests {
     use super::*;

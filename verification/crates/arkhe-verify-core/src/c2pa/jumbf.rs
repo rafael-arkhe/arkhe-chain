@@ -54,6 +54,8 @@ pub struct AssetVerificationOutcome {
     pub signer_subject: Option<String>,
     pub issuer: Option<String>,
     pub signature_algorithm: Option<String>,
+    pub claim_canonical_sha256: Option<String>,
+    pub claim_cbor_sha256: Option<String>,
     pub trust_chain_valid: bool,
     pub findings: Vec<String>,
 }
@@ -74,6 +76,8 @@ impl AssetVerificationOutcome {
             signer_subject,
             issuer,
             signature_algorithm,
+            claim_canonical_sha256: None,
+            claim_cbor_sha256: None,
             trust_chain_valid: false,
             findings: vec![finding],
         }
@@ -94,6 +98,8 @@ impl AssetVerificationOutcome {
             signer_subject,
             issuer,
             signature_algorithm,
+            claim_canonical_sha256: None,
+            claim_cbor_sha256: None,
             trust_chain_valid: false,
             findings,
         }
@@ -1001,6 +1007,8 @@ pub fn verify_c2pa_asset_offline(
         signer_subject: cose_outcome.signer_subject,
         issuer: cose_outcome.signer_issuer,
         signature_algorithm: sig_alg,
+        claim_canonical_sha256: None,
+        claim_cbor_sha256: None,
         trust_chain_valid: true,
         findings,
     })
@@ -1045,6 +1053,30 @@ pub fn build_c2pa_signed_jpeg<F>(
     x5chain_der: &[Vec<u8>],
     sign_fn: F,
 ) -> Result<Vec<u8>, VerifyError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, VerifyError>,
+{
+    build_c2pa_signed_jpeg_with_claim(
+        source_jpeg,
+        manifest_label,
+        title,
+        cose_alg,
+        x5chain_der,
+        sign_fn,
+    )
+    .map(|(jpeg, _)| jpeg)
+}
+
+/// Constrói um JPEG assinado C2PA 2.x para fixtures offline e retorna também a
+/// representação JSON canônica do claim JUMBF embutido.
+pub fn build_c2pa_signed_jpeg_with_claim<F>(
+    source_jpeg: &[u8],
+    manifest_label: &str,
+    title: &str,
+    cose_alg: i64,
+    x5chain_der: &[Vec<u8>],
+    sign_fn: F,
+) -> Result<(Vec<u8>, serde_json::Value), VerifyError>
 where
     F: FnOnce(&[u8]) -> Result<Vec<u8>, VerifyError>,
 {
@@ -1256,5 +1288,36 @@ where
     out.extend_from_slice(&source_jpeg[..insert_offset]);
     out.extend_from_slice(&final_app11);
     out.extend_from_slice(&source_jpeg[insert_offset..]);
-    Ok(out)
+    let claim_val = decode_cbor_asset(&claim_cbor, false)?;
+    let claim_json = cbor_value_to_json(&claim_val).ok_or_else(|| {
+        VerifyError::InvalidInput("C2PA claim CBOR cannot be projected to JSON".into())
+    })?;
+    Ok((out, claim_json))
+}
+
+pub(crate) fn cbor_value_to_json(val: &CborValue) -> Option<serde_json::Value> {
+    match val {
+        CborValue::Unsigned(u) => Some(serde_json::Value::Number((*u).into())),
+        CborValue::Negative(n) => Some(serde_json::Value::Number((*n).into())),
+        CborValue::Bytes(b) => Some(serde_json::Value::String(hex::encode(b))),
+        CborValue::Text(s) => Some(serde_json::Value::String(s.clone())),
+        CborValue::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(cbor_value_to_json(item)?);
+            }
+            Some(serde_json::Value::Array(out))
+        }
+        CborValue::Map(entries) => {
+            let mut map = serde_json::Map::with_capacity(entries.len());
+            for (k, v) in entries {
+                let key = k.as_text()?.to_string();
+                map.insert(key, cbor_value_to_json(v)?);
+            }
+            Some(serde_json::Value::Object(map))
+        }
+        CborValue::Tag(_, inner) => cbor_value_to_json(inner),
+        CborValue::Null => Some(serde_json::Value::Null),
+        CborValue::Bool(b) => Some(serde_json::Value::Bool(*b)),
+    }
 }
