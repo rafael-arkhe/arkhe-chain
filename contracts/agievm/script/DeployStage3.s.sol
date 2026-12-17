@@ -51,7 +51,7 @@ contract DeployStage3 {
     }
 
     /// @notice Executa o deploy completo do Stage 3 permitindo parametrizar `IChatModel` e verificador Ed25519.
-    function run(
+    function runWithConfig(
         address stylusP256Verifier,
         bool enableRip7212,
         address chatModelAddress,

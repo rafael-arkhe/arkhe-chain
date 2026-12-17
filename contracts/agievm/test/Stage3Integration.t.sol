@@ -973,7 +973,7 @@ contract Stage3IntegrationTest {
             address resolvedCustomModel,
             ActionGate customGate,
             WormGraphReceiptAnchor customAnchor
-        ) = deployScript.run(address(0), false, address(customModel), address(ed25519Verifier));
+        ) = deployScript.runWithConfig(address(0), false, address(customModel), address(ed25519Verifier));
 
         assert(resolvedCustomModel == address(customModel));
         assert(customRegistry.resolve(deployScript.DEFAULT_MODEL_ID()) == address(customModel));
