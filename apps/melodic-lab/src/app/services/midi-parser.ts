@@ -13,13 +13,17 @@ export interface ParsedMidiTrack {
   notes: MelodicNote[];
   totalNoteCount: number;
   truncated: boolean;
+  durationSeconds: number;
 }
+
+export type MidiTrackSummary = ParsedMidiTrack;
 
 export interface ParsedMidiFile {
   format: number;
   ticksPerQuarter: number;
   bpm: number;
   tracks: ParsedMidiTrack[];
+  defaultTrackIndex: number;
 }
 
 export function midiPitchToName(pitch: number): string {
@@ -302,6 +306,9 @@ export function parseMidiFile(buffer: ArrayBuffer, fileName = ''): ParsedMidiFil
       const totalNoteCount = rawNotes.length;
       const truncated = totalNoteCount > MAX_MIDI_NOTES;
       const notes = truncated ? rawNotes.slice(0, MAX_MIDI_NOTES) : rawNotes;
+      const resolvedBpm = detectedBpm ?? DEFAULT_MIDI_BPM;
+      const maxEndBeats = notes.reduce((acc, n) => Math.max(acc, n.onset + n.duration), 0);
+      const durationSeconds = Math.round(((maxEndBeats * 60) / resolvedBpm) * 100) / 100;
 
       parsedTracks.push({
         index: parsedTracks.length + 1,
@@ -309,6 +316,7 @@ export function parseMidiFile(buffer: ArrayBuffer, fileName = ''): ParsedMidiFil
         notes,
         totalNoteCount,
         truncated,
+        durationSeconds,
       });
     }
 
@@ -324,5 +332,6 @@ export function parseMidiFile(buffer: ArrayBuffer, fileName = ''): ParsedMidiFil
     ticksPerQuarter,
     bpm: detectedBpm ?? DEFAULT_MIDI_BPM,
     tracks: parsedTracks,
+    defaultTrackIndex: 0,
   };
 }
