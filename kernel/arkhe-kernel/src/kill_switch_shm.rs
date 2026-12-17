@@ -1,0 +1,313 @@
+//! Página compartilhada de 64 bytes para espelhamento cross-process do kill switch global.
+//!
+//! Mantém `#![deny(unsafe_code)]` usando `pread`/`pwrite` (`FileExt::read_exact_at` /
+//! `write_all_at`) em arquivo compartilhado de 64 bytes (`MAGIC + versão + estado + epoch +
+//! updated_at_ns + CRC32C`), permitindo leitura `O(1)` lock-free no Gate 0 de
+//! `AuthorizedActionExecutor::execute` e acionamento imediato por processos supervisores
+//! externos em conjunto com SQLite em `PRAGMA locking_mode = NORMAL`.
+
+use crate::authorized_action_executor::crc32c;
+use crate::broker_sqlite::{AuthenticatedOperator, GlobalKillSwitchState};
+use crate::kill_switch_model::{evaluate_kill_switch, ObservedKillSwitch};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Magic de 8 bytes da página compartilhada do kill switch.
+const KS_SHM_MAGIC: &[u8; 8] = b"ARKHKS01";
+/// Versão canônica do layout binário de 64 bytes.
+const KS_SHM_VERSION: u32 = 1;
+/// Tamanho fixo da página compartilhada (1 cache line = 64 bytes).
+pub const KS_SHM_PAGE_BYTES: usize = 64;
+
+/// Códigos normativos de estado na página compartilhada.
+pub const KS_SHM_DISENGAGED: u8 = 0;
+pub const KS_SHM_ENGAGED: u8 = 1;
+pub const KS_SHM_UNAVAILABLE: u8 = 2;
+
+/// Deriva o caminho canônico da página compartilhada de 64 bytes a partir de `nonce_db_path`.
+pub fn kill_switch_shm_path_for_db(db_path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.kill-switch-shm", db_path.display()))
+}
+
+#[cfg(unix)]
+fn write_page_at(file: &File, buf: &[u8; KS_SHM_PAGE_BYTES]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(buf, 0)
+}
+
+#[cfg(unix)]
+fn read_page_at(file: &File, buf: &mut [u8; KS_SHM_PAGE_BYTES]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, 0)
+}
+
+#[cfg(not(unix))]
+fn write_page_at(mut file: &File, buf: &[u8; KS_SHM_PAGE_BYTES]) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(buf)
+}
+
+#[cfg(not(unix))]
+fn read_page_at(mut file: &File, buf: &mut [u8; KS_SHM_PAGE_BYTES]) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(buf)
+}
+
+fn encode_page(state: u8, epoch: u64, updated_at_ns: i64) -> [u8; KS_SHM_PAGE_BYTES] {
+    let mut buf = [0u8; KS_SHM_PAGE_BYTES];
+    buf[0..8].copy_from_slice(KS_SHM_MAGIC);
+    buf[8..12].copy_from_slice(&KS_SHM_VERSION.to_le_bytes());
+    buf[12] = state;
+    buf[16..24].copy_from_slice(&epoch.to_le_bytes());
+    buf[24..32].copy_from_slice(&updated_at_ns.to_le_bytes());
+    let checksum = crc32c(&buf[0..60]);
+    buf[60..64].copy_from_slice(&checksum.to_le_bytes());
+    buf
+}
+
+fn decode_page(buf: &[u8; KS_SHM_PAGE_BYTES]) -> Result<(u8, u64, i64), String> {
+    if &buf[0..8] != KS_SHM_MAGIC {
+        return Err("magic inválido na página compartilhada do kill switch".into());
+    }
+    let version = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+    if version != KS_SHM_VERSION {
+        return Err(format!(
+            "versão não suportada na página compartilhada do kill switch: {version}"
+        ));
+    }
+    let stored_crc = u32::from_le_bytes(buf[60..64].try_into().unwrap());
+    let computed_crc = crc32c(&buf[0..60]);
+    if stored_crc != computed_crc {
+        return Err("checksum CRC32C inválido na página compartilhada do kill switch".into());
+    }
+    let state = buf[12];
+    if state > KS_SHM_UNAVAILABLE {
+        return Err(format!(
+            "estado inválido na página compartilhada do kill switch: {state}"
+        ));
+    }
+    let epoch = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+    let updated_at_ns = i64::from_le_bytes(buf[24..32].try_into().unwrap());
+    Ok((state, epoch, updated_at_ns))
+}
+
+/// Espelho compartilhado de 64 bytes (`kill_switch_state`, `epoch`, `CRC32C`) entre processos.
+pub struct KillSwitchShm {
+    path: PathBuf,
+    file: File,
+}
+
+impl KillSwitchShm {
+    /// Abre ou inicializa a página compartilhada de 64 bytes vinculada ao banco SQLite.
+    ///
+    /// Se o arquivo já existir com estado válido de época maior ou igual, preserva o estado
+    /// mais recente; se estiver vazio, grava o estado inicial com `sync_data()`.
+    pub fn open_or_init(
+        path: impl Into<PathBuf>,
+        initial_state: u8,
+        initial_epoch: u64,
+        initial_updated_at_ns: i64,
+    ) -> Result<Self, String> {
+        let path = path.into();
+        if path.as_os_str().is_empty() {
+            return Err("caminho da página compartilhada do kill switch vazio".into());
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| {
+                format!(
+                    "falha ao abrir página compartilhada do kill switch em {}: {e}",
+                    path.display()
+                )
+            })?;
+
+        let meta_len = file
+            .metadata()
+            .map_err(|e| format!("falha ao inspecionar metadados da página do kill switch: {e}"))?
+            .len();
+
+        let shm = Self { path, file };
+        if meta_len == 0 {
+            shm.file
+                .set_len(KS_SHM_PAGE_BYTES as u64)
+                .map_err(|e| format!("falha ao alocar página de 64B do kill switch: {e}"))?;
+            shm.write_state(initial_state, initial_epoch, initial_updated_at_ns)?;
+        } else {
+            if meta_len < KS_SHM_PAGE_BYTES as u64 {
+                return Err("página compartilhada do kill switch truncada (< 64 bytes)".into());
+            }
+            let (_existing_state, existing_epoch) = shm.read_state()?;
+            if initial_epoch >= existing_epoch {
+                shm.write_state(initial_state, initial_epoch, initial_updated_at_ns)?;
+            }
+        }
+        Ok(shm)
+    }
+
+    /// Abre uma página compartilhada existente sem reinicializar o conteúdo.
+    pub fn open_existing(path: impl Into<PathBuf>) -> Result<Self, String> {
+        let path = path.into();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| {
+                format!(
+                    "falha ao abrir página compartilhada existente em {}: {e}",
+                    path.display()
+                )
+            })?;
+        let shm = Self { path, file };
+        let _ = shm.read_state()?;
+        Ok(shm)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Leitura `O(1)` lock-free em espaço de usuário via `pread` com validação CRC32C.
+    ///
+    /// Retenta brevemente até 3 vezes em caso de escrita concorrente cross-process
+    /// antes de falhar fechado (`Err`).
+    #[inline]
+    pub fn read_state(&self) -> Result<(u8, u64), String> {
+        let mut buf = [0u8; KS_SHM_PAGE_BYTES];
+        let mut last_err = String::new();
+        for _ in 0..3 {
+            match read_page_at(&self.file, &mut buf) {
+                Ok(()) => match decode_page(&buf) {
+                    Ok((state, epoch, _updated_at_ns)) => return Ok((state, epoch)),
+                    Err(e) => {
+                        last_err = e;
+                        std::hint::spin_loop();
+                    }
+                },
+                Err(e) => {
+                    return Err(format!(
+                        "falha de leitura na página compartilhada do kill switch: {e}"
+                    ));
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    /// Atualiza atomicamente os 64 bytes da página compartilhada com `CRC32C` e `fdatasync`.
+    pub fn write_state(&self, state: u8, epoch: u64, updated_at_ns: i64) -> Result<(), String> {
+        let page = encode_page(state, epoch, updated_at_ns);
+        write_page_at(&self.file, &page)
+            .map_err(|e| format!("falha ao gravar página compartilhada do kill switch: {e}"))?;
+        self.file
+            .sync_data()
+            .map_err(|e| format!("falha no fdatasync da página compartilhada do kill switch: {e}"))
+    }
+}
+
+/// Aciona ou desengaja o kill switch global a partir de um processo supervisor externo,
+/// gravando em `broker_global_kill_switch` + `broker_kill_switch_audit` (SQLite em
+/// `PRAGMA locking_mode = NORMAL`) e atualizando atomicamente a página compartilhada de 64 bytes.
+pub fn update_cross_process_kill_switch(
+    db_path: &Path,
+    engage: bool,
+    operator: &AuthenticatedOperator,
+    reason: &str,
+    now_ns: i64,
+) -> Result<GlobalKillSwitchState, String> {
+    if operator.as_str().trim().is_empty() || reason.trim().is_empty() {
+        return Err("operador e motivo são obrigatórios para alternar o kill switch".into());
+    }
+    let mut conn =
+        Connection::open(db_path).map_err(|e| format!("falha ao abrir nonce_db externo: {e}"))?;
+    conn.busy_timeout(Duration::from_secs(5))
+        .map_err(|e| format!("falha ao configurar busy_timeout externo: {e}"))?;
+    conn.execute_batch(
+        "PRAGMA locking_mode = NORMAL;
+         PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = FULL;",
+    )
+    .map_err(|e| format!("falha ao configurar pragmas SQLite externos: {e}"))?;
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| format!("falha na transação cross-process do kill switch: {e}"))?;
+    let row: Option<(i64, i64)> = tx
+        .query_row(
+            "SELECT engaged, epoch FROM broker_global_kill_switch WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| format!("kill_switch_state_unavailable: {e}"))?;
+    let Some((raw_engaged, raw_epoch)) = row else {
+        return Err("kill_switch_state_unavailable: linha singleton ausente".into());
+    };
+    if matches!(
+        evaluate_kill_switch(Some(raw_engaged)),
+        ObservedKillSwitch::Unavailable
+    ) {
+        return Err(format!("kill_switch_state_corrupted: {raw_engaged}"));
+    }
+    let current_epoch = u64::try_from(raw_epoch)
+        .map_err(|_| format!("kill_switch_state_corrupted: epoch {raw_epoch}"))?;
+    let next_epoch = current_epoch
+        .checked_add(1)
+        .ok_or_else(|| "overflow de epoch no kill switch".to_owned())?;
+    let engaged_int = i64::from(engage);
+    let updated = tx
+        .execute(
+            "UPDATE broker_global_kill_switch
+             SET engaged = ?1, reason = ?2, updated_by = ?3, updated_at_ns = ?4, epoch = ?5
+             WHERE id = 1",
+            params![
+                engaged_int,
+                reason,
+                operator.as_str(),
+                now_ns,
+                next_epoch as i64
+            ],
+        )
+        .map_err(|e| format!("falha ao atualizar kill switch cross-process: {e}"))?;
+    if updated != 1 {
+        return Err("kill_switch_state_unavailable: linha singleton ausente".into());
+    }
+    tx.execute(
+        "INSERT INTO broker_kill_switch_audit(epoch, engaged, operator, reason, updated_at_ns)
+         VALUES(?1, ?2, ?3, ?4, ?5)",
+        params![
+            next_epoch as i64,
+            engaged_int,
+            operator.as_str(),
+            reason,
+            now_ns
+        ],
+    )
+    .map_err(|e| format!("falha ao auditar kill switch cross-process: {e}"))?;
+    tx.commit()
+        .map_err(|e| format!("falha ao confirmar kill switch cross-process: {e}"))?;
+
+    let shm_path = kill_switch_shm_path_for_db(db_path);
+    let state_code = if engage {
+        KS_SHM_ENGAGED
+    } else {
+        KS_SHM_DISENGAGED
+    };
+    let shm = KillSwitchShm::open_or_init(&shm_path, state_code, next_epoch, now_ns)?;
+    shm.write_state(state_code, next_epoch, now_ns)?;
+
+    Ok(GlobalKillSwitchState {
+        engaged: engage,
+        reason: reason.to_owned(),
+        updated_by: operator.as_str().to_owned(),
+        updated_at_ns: now_ns,
+        epoch: next_epoch,
+    })
+}

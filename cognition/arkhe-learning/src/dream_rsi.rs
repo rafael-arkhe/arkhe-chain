@@ -7,7 +7,7 @@
 //! regression verdicts MUST originate from Ed25519-signed host evaluation
 //! attestations whose payloads are verified against admitted evidence digests
 //! via `EvidenceReader::verify_payload`.
-use crate::{propose, Proposal};
+use crate::{build_proposal_record, Proposal};
 use arkhe_cognition_sdk::{
     agi_invariants::CODE_ERR_OVERFLOW, agi_params, worker::WorkerExecutionRecord, AgiInvariantGate,
     AgiInvariantVerdict, AgiVerdictCode, Digest32, EvidenceReader, LeanGateError,
@@ -721,7 +721,7 @@ pub fn propose_with_shadow_evidence(
         });
     }
 
-    Ok(propose(proposal.clone()))
+    Ok(build_proposal_record(proposal.clone()))
 }
 
 /// Canonical host-computed evaluation payload for a single shadow trace task.
@@ -944,7 +944,7 @@ pub fn evaluate_shadow_traces(
     let uncertainty_bps = candidate.ece_bps.min(10_000);
     let confidence_bps = 10_000u16.saturating_sub(uncertainty_bps);
 
-    let mut record = propose(proposal.clone());
+    let mut record = build_proposal_record(proposal.clone());
     record.confidence_bps = Some(confidence_bps);
     record.evidence_refs = vec![
         input.baseline_ref,

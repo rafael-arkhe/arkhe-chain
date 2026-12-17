@@ -618,7 +618,6 @@ impl OmniNodeServer {
         }
         Ok(())
     }
-
     /// Vincula o listener TCP e executa o loop de aceite até receber o sinal de encerramento `shutdown`.
     pub async fn run_with_shutdown<F>(
         &self,
