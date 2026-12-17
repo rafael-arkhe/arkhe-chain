@@ -36,6 +36,13 @@ pub enum ReplayJournalError {
         created_at: u64,
         watermark: u64,
     },
+    #[error("ataque de repetição detectado: época de rotação SLH-DSA já consumida para chain_id='{chain_id}', rotation_epoch={rotation_epoch}")]
+    DuplicateSlhDsaRotationEpoch {
+        chain_id: String,
+        rotation_epoch: u64,
+    },
+    #[error("envelope de contingência SLH-DSA-SHA2-128s inválido: {0}")]
+    InvalidSlhDsaEnvelope(String),
     #[error("campo obrigatório inválido ou vazio no diário de repetição: {0}")]
     InvalidInput(&'static str),
     #[error("falha de persistência no diário SQLite WAL: {0}")]
@@ -51,6 +58,19 @@ pub struct ReplayJournalEntry {
     pub epoch: u64,
     pub recorded_at: u64,
     pub issuer: String,
+}
+
+/// Registro persistido de envelope de contingência constitucional `SLH-DSA-SHA2-128s`
+/// (Invariante I-WG-06, Fase 1: verificação off-chain + compromisso on-chain).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlhDsaContingencyEntry {
+    pub chain_id: String,
+    pub rotation_epoch: u64,
+    pub envelope_hash: String,
+    pub quorum_root_commitment: String,
+    pub signer_pubkey_hex: String,
+    pub fips205_context: String,
+    pub recorded_at: u64,
 }
 
 /// Diário transacional SQLite WAL de proteção contra repetição compartilhado
@@ -129,6 +149,19 @@ impl GovernanceReplayJournal {
             CREATE TABLE IF NOT EXISTS gateway_publisher_watermarks (
                 publisher_pubkey TEXT PRIMARY KEY,
                 max_created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS slh_dsa_contingency_journal (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chain_id TEXT NOT NULL,
+                rotation_epoch INTEGER NOT NULL,
+                envelope_hash TEXT NOT NULL,
+                quorum_root_commitment TEXT NOT NULL,
+                signer_pubkey_hex TEXT NOT NULL,
+                fips205_context TEXT NOT NULL,
+                recorded_at INTEGER NOT NULL,
+                UNIQUE(chain_id, rotation_epoch),
+                UNIQUE(envelope_hash)
             );
             ",
         )

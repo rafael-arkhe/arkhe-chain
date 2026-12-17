@@ -73,6 +73,9 @@ contract Governance {
     uint256 public totalValidatorWeight;
     uint256 public timelockDelay;
     uint256 public proposalNonce;
+    /// Phase 1 (I-WG-06): 32-byte emergency SLH-DSA-SHA2-128s quorum root commitment.
+    /// Phase 2 will consume this commitment with an on-chain PQ-STARK verifier once soundness is complete.
+    bytes32 public slhDsaQuorumRoot;
 
     mapping(bytes32 => Proposal) public proposals;
 
@@ -98,6 +101,8 @@ contract Governance {
     error InvalidProof();
     error ExecutionFailed();
     error OnlySelf();
+    error InvalidSlhDsaQuorumRoot();
+    error SlhDsaStarkVerificationDeferredToPhase2();
 
     event ProposalCreated(
         bytes32 indexed proposalId,
@@ -125,6 +130,12 @@ contract Governance {
     );
     event BftProgramVKeyUpdated(bytes32 previousVKey, bytes32 newVKey);
     event TimelockDelayUpdated(uint256 previousDelay, uint256 newDelay);
+    event EmergencySlhDsaCommitmentUpdated(
+        bytes32 indexed previousRoot,
+        bytes32 indexed newRoot,
+        uint64 indexed epoch,
+        uint256 timestamp
+    );
 
     modifier onlySelf() {
         if (msg.sender != address(this)) revert OnlySelf();
