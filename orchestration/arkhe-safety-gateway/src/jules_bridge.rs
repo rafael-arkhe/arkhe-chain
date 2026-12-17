@@ -20,6 +20,7 @@ use std::time::Duration;
 use tokio::net::{UnixListener, UnixStream};
 
 pub const DEFAULT_SIDECAR_FORWARD_TIMEOUT: Duration = Duration::from_secs(2);
+pub const DEFAULT_BRIDGE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct JulesBridge {
     daemon: SafetyDaemonClient,
@@ -179,8 +180,8 @@ pub async fn serve_jules_bridge(
     std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("falha ao restringir permissões do socket do gateway: {e}"))?;
 
-    let sock_cleanup = socket_path.to_path_buf();
     let io_timeout = bridge.sidecar_timeout.max(Duration::from_millis(500));
+    let sock_cleanup = socket_path.to_path_buf();
     let handle = tokio::spawn(async move {
         let mut tasks = tokio::task::JoinSet::new();
         loop {

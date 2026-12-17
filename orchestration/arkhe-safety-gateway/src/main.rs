@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::watch;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -87,7 +88,7 @@ struct Cli {
     #[arg(long, env = "ARKHE_SAFETY_GATEWAY_SIGNING_KEY_HEX")]
     signing_key_hex: Option<String>,
 
-    /// Caminho de arquivo contendo a semente hexadecimal (32 bytes) da chave Ed25519.
+    /// Caminho opcional de arquivo contendo a semente hexadecimal (32 bytes) da chave Ed25519.
     #[arg(long, env = "ARKHE_SAFETY_GATEWAY_SIGNING_KEY_FILE")]
     signing_key_file: Option<PathBuf>,
 
@@ -98,24 +99,42 @@ struct Cli {
     /// UIDs autorizados a consultar estado e acionar E-stop no socket admin (`SO_PEERCRED`).
     #[arg(long = "allowed-admin-uid", value_delimiter = ',')]
     allowed_admin_uids: Vec<u32>,
+
+    /// Caminho opcional do arquivo de heartbeat atualizado periodicamente para o `arkhe-health-agent`.
+    #[arg(long, env = "ARKHE_SAFETY_GATEWAY_HEARTBEAT_FILE")]
+    heartbeat_file: Option<PathBuf>,
+
+    /// Endereço loopback opcional (ex.: `127.0.0.1:9102`) para expor `/metrics` síncrono sem `axum`.
+    #[arg(long, env = "ARKHE_SAFETY_GATEWAY_METRICS_ADDR")]
+    metrics_addr: Option<String>,
 }
 
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
-    let telemetry = match arkhe_telemetry::init("arkhe-safety-gateway", "info").await {
-        Ok(guard) => guard,
-        Err(err) => {
-            eprintln!("arkhe-safety-gateway (fail-closed): falha ao inicializar telemetria: {err}");
-            std::process::exit(1);
-        }
-    };
+    let telemetry =
+        match arkhe_telemetry::init("arkhe-safety-gateway", "info,arkhe_safety_gateway=info").await
+        {
+            Ok(guard) => guard,
+            Err(err) => {
+                eprintln!(
+                    "arkhe-safety-gateway (fail-closed): falha ao inicializar telemetria: {err}"
+                );
+                std::process::exit(1);
+            }
+        };
 
     let result = run(cli).await;
-    arkhe_telemetry::shutdown(telemetry).await;
-
-    if let Err(err) = result {
+    if let Err(err) = &result {
+        tracing::error!(
+            service = "arkhe-safety-gateway",
+            error = %err,
+            "arkhe-safety-gateway encerrou com erro (fail-closed)"
+        );
         eprintln!("arkhe-safety-gateway (fail-closed): {err}");
+    }
+    arkhe_telemetry::shutdown(telemetry).await;
+    if result.is_err() {
         std::process::exit(1);
     }
 }
@@ -129,10 +148,18 @@ async fn run(cli: Cli) -> Result<(), String> {
     )
     .map_err(|err| {
         format!(
-            "chave Ed25519 obrigatória ausente ou inválida (--signing-key-hex / --signing-key-file / ARKHE_SAFETY_GATEWAY_SIGNING_KEY_HEX / ARKHE_SAFETY_GATEWAY_SIGNING_KEY_FILE): {err}"
+            "FAIL_CLOSED: chave Ed25519 obrigatória ausente ou inválida (--signing-key-hex / --signing-key-file / ARKHE_SAFETY_GATEWAY_SIGNING_KEY_HEX / ARKHE_SAFETY_GATEWAY_SIGNING_KEY_FILE): {err}"
         )
     })?;
 
+    let metrics_handle = if let Some(ref addr) = cli.metrics_addr {
+        Some(
+            arkhe_observability::spawn_loopback_sync_metrics_server(addr, "arkhe-safety-gateway")
+                .map_err(|e| format!("falha ao iniciar servidor /metrics em {addr}: {e}"))?,
+        )
+    } else {
+        None
+    };
     let daemon = SafetyDaemonClient::new(
         &cli.daemon_socket,
         Duration::from_millis(cli.daemon_timeout_ms),
@@ -159,7 +186,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         cli.drain_timeout_ms
             .max(DEFAULT_ADMIN_DRAIN_TIMEOUT.as_millis().min(100) as u64),
     );
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let ready = Arc::new(AtomicBool::new(true));
     let ready_flag = Arc::clone(&ready);
@@ -187,16 +214,37 @@ async fn run(cli: Cli) -> Result<(), String> {
     let admin_handle = serve_admin_socket(
         &cli.admin_socket,
         admin,
-        shutdown_rx,
+        shutdown_rx.clone(),
         read_timeout,
         drain_timeout,
     )
     .await?;
 
+    let heartbeat_handle = cli.heartbeat_file.clone().map(|hb_path| {
+        let mut hb_shutdown = shutdown_rx.clone();
+        let _ = arkhe_observability::touch_heartbeat_file(&hb_path);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tokio::select! {
+                    _ = hb_shutdown.changed() => {
+                        if *hb_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        let _ = arkhe_observability::touch_heartbeat_file(&hb_path);
+                    }
+                }
+            }
+        })
+    });
+
     tracing::info!(
         gateway_socket = %cli.gateway_socket.display(),
         admin_socket = %cli.admin_socket.display(),
         daemon_socket = %cli.daemon_socket.display(),
+        metrics_addr = ?metrics_handle.as_ref().map(|h| h.local_addr().to_string()),
         "arkhe-safety-gateway iniciado em modo fail-closed"
     );
 
@@ -207,8 +255,14 @@ async fn run(cli: Cli) -> Result<(), String> {
 
     let _ = jules_handle.await;
     let _ = admin_handle.await;
+    if let Some(handle) = heartbeat_handle {
+        let _ = handle.await;
+    }
     if let Some(handle) = admin_server {
         let _ = tokio::time::timeout(drain_timeout, handle).await;
+    }
+    if let Some(handle) = metrics_handle {
+        handle.shutdown();
     }
     let _ = std::fs::remove_file(&cli.gateway_socket);
     let _ = std::fs::remove_file(&cli.admin_socket);

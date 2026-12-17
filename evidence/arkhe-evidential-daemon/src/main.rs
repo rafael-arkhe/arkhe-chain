@@ -73,12 +73,25 @@ struct Cli {
     /// Timeout de drenagem graciosa em milissegundos ao receber SIGTERM/SIGINT.
     #[arg(long, default_value_t = DEFAULT_DRAIN_TIMEOUT.as_millis() as u64)]
     drain_timeout_ms: u64,
+
+    /// Caminho opcional do arquivo de heartbeat atualizado periodicamente para o `arkhe-health-agent`.
+    #[arg(long)]
+    heartbeat_file: Option<PathBuf>,
+
+    /// Endereço loopback opcional (ex.: `127.0.0.1:9104`) para expor `/metrics` síncrono sem `axum`.
+    #[arg(long)]
+    metrics_addr: Option<String>,
 }
 
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
-    let telemetry = match arkhe_telemetry::init("arkhe-evidential-daemon", "info").await {
+    let telemetry = match arkhe_telemetry::init(
+        "arkhe-evidential-daemon",
+        "info,arkhe_evidential_daemon=info",
+    )
+    .await
+    {
         Ok(guard) => guard,
         Err(err) => {
             eprintln!(
@@ -89,10 +102,16 @@ async fn main() {
     };
 
     let result = run(cli).await;
-    arkhe_telemetry::shutdown(telemetry).await;
-
-    if let Err(err) = result {
+    if let Err(err) = &result {
+        tracing::error!(
+            service = "arkhe-evidential-daemon",
+            error = %err,
+            "arkhe-evidential-daemon encerrou com erro (fail-closed)"
+        );
         eprintln!("arkhe-evidential-daemon (fail-closed): {err}");
+    }
+    arkhe_telemetry::shutdown(telemetry).await;
+    if result.is_err() {
         std::process::exit(1);
     }
 }
@@ -187,6 +206,18 @@ async fn run(cli: Cli) -> Result<(), String> {
     let drain_timeout = Duration::from_millis(cli.drain_timeout_ms.max(100));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+    let metrics_handle = if let Some(ref addr) = cli.metrics_addr {
+        Some(
+            arkhe_observability::spawn_loopback_sync_metrics_server(
+                addr,
+                "arkhe-evidential-daemon",
+            )
+            .map_err(|e| format!("falha ao iniciar servidor /metrics em {addr}: {e}"))?,
+        )
+    } else {
+        None
+    };
+
     let ready = Arc::new(AtomicBool::new(true));
     let ready_flag = Arc::clone(&ready);
     let admin_server = if let Some(bind_addr) = admin_listen {
@@ -208,16 +239,37 @@ async fn run(cli: Cli) -> Result<(), String> {
     let server_handle = serve_unix_socket(
         &cli.socket,
         engine,
-        shutdown_rx,
+        shutdown_rx.clone(),
         read_timeout,
         drain_timeout,
     )
     .await
     .map_err(|e| e.to_string())?;
 
+    let heartbeat_handle = cli.heartbeat_file.clone().map(|hb_path| {
+        let mut hb_shutdown = shutdown_rx.clone();
+        let _ = arkhe_observability::touch_heartbeat_file(&hb_path);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tokio::select! {
+                    _ = hb_shutdown.changed() => {
+                        if *hb_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        let _ = arkhe_observability::touch_heartbeat_file(&hb_path);
+                    }
+                }
+            }
+        })
+    });
+
     tracing::info!(
         socket = %cli.socket.display(),
         wal = %cli.wal_path.display(),
+        metrics_addr = ?metrics_handle.as_ref().map(|h| h.local_addr().to_string()),
         "arkhe-evidential-daemon iniciado com sucesso"
     );
 
@@ -226,8 +278,14 @@ async fn run(cli: Cli) -> Result<(), String> {
     ready.store(false, Ordering::SeqCst);
     let _ = shutdown_tx.send(true);
     let _ = server_handle.await;
+    if let Some(handle) = heartbeat_handle {
+        let _ = handle.await;
+    }
     if let Some(handle) = admin_server {
         let _ = tokio::time::timeout(drain_timeout, handle).await;
+    }
+    if let Some(handle) = metrics_handle {
+        handle.shutdown();
     }
     Ok(())
 }

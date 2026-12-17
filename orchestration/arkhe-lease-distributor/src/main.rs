@@ -4,8 +4,8 @@ use arkhe_kernel::safety_lease::{
     SharedMemoryLeaseBus, DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_SAFETY_LEASE_BUS_PATH,
 };
 use arkhe_lease_distributor::{
-    CosmWasmXClockObserver, EvmJsonRpcSafetyPlaneClient, LeaseDistributor, LeaseDistributorConfig,
-    LeaseSignerEntry, PublishOutcome,
+    run_distributor_loop, CosmWasmXClockObserver, EvmJsonRpcSafetyPlaneClient, LeaseDistributor,
+    LeaseDistributorConfig, LeaseSignerEntry,
 };
 use clap::Parser;
 use ed25519_dalek::SigningKey;
@@ -16,7 +16,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[derive(Debug, Parser)]
@@ -72,6 +72,14 @@ struct Args {
     /// Optional loopback HTTP admin bind address (`127.0.0.1:<port>` or `[::1]:<port>`) for `/healthz`, `/readyz`, and `/metrics` (or env `ARKHE_LEASE_DISTRIBUTOR_ADMIN_LISTEN`).
     #[arg(long)]
     admin_listen: Option<SocketAddr>,
+
+    /// Optional heartbeat timestamp file updated on healthy cycles for arkhe-health-agent.
+    #[arg(long)]
+    heartbeat_file: Option<PathBuf>,
+
+    /// Optional loopback address (e.g. `127.0.0.1:9101`) to expose synchronous `/metrics` without axum.
+    #[arg(long)]
+    metrics_addr: Option<String>,
 }
 
 fn require_arg_or_env(arg: Option<String>, env_var: &str) -> Result<String> {
@@ -104,15 +112,34 @@ fn resolve_optional_socket_addr(
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() {
     let args = Args::parse();
-    let telemetry = arkhe_telemetry::init("arkhe-lease-distributor", "info")
-        .await
-        .map_err(|err| anyhow::anyhow!("failed to initialize telemetry: {err}"))?;
+    let telemetry = match arkhe_telemetry::init(
+        "arkhe-lease-distributor",
+        "info,arkhe_lease_distributor=info",
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err(err) => {
+            eprintln!("arkhe-lease-distributor (telemetry init failed): {err}");
+            std::process::exit(1);
+        }
+    };
 
     let result = run(args).await;
+    if let Err(err) = &result {
+        tracing::error!(
+            service = "arkhe-lease-distributor",
+            error = %err,
+            "arkhe-lease-distributor exited with error"
+        );
+        eprintln!("arkhe-lease-distributor: {err}");
+    }
     arkhe_telemetry::shutdown(telemetry).await;
-    result
+    if result.is_err() {
+        std::process::exit(1);
+    }
 }
 
 async fn run(args: Args) -> Result<()> {
@@ -147,6 +174,18 @@ async fn run(args: Args) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("signing key seed must be exactly 32 bytes"))?;
     let signing_key = SigningKey::from_bytes(&seed_arr);
 
+    let metrics_handle = if let Some(ref addr) = args.metrics_addr {
+        Some(
+            arkhe_observability::spawn_loopback_sync_metrics_server(
+                addr,
+                "arkhe-lease-distributor",
+            )
+            .with_context(|| format!("failed to bind loopback /metrics server on {addr}"))?,
+        )
+    } else {
+        None
+    };
+
     let xclock = Arc::new(CosmWasmXClockObserver::new(juno_lcd_url, xclock_contract));
     let evm = Arc::new(EvmJsonRpcSafetyPlaneClient::new(
         evm_rpc_url,
@@ -166,7 +205,7 @@ async fn run(args: Args) -> Result<()> {
     };
     let distributor = LeaseDistributor::new(xclock, evm, bus, config)?;
 
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let ready = Arc::new(AtomicBool::new(true));
     let ready_flag = Arc::clone(&ready);
     let admin_server = if let Some(bind_addr) = admin_listen {
@@ -186,92 +225,26 @@ async fn run(args: Args) -> Result<()> {
     let signal_tx = shutdown_tx.clone();
     let signal_task = tokio::spawn(async move {
         arkhe_telemetry::shutdown_signal().await;
+        tracing::info!("arkhe-lease-distributor shutting down");
         let _ = signal_tx.send(true);
     });
 
-    let mut interval = tokio::time::interval(Duration::from_millis(args.poll_interval_ms.max(100)));
-    loop {
-        if *shutdown_rx.borrow() {
-            tracing::info!("arkhe-lease-distributor shutting down");
-            break;
-        }
-        tokio::select! {
-            _ = interval.tick() => {
-                let started = Instant::now();
-                let outcome = distributor.publish_once().await;
-                let elapsed = started.elapsed();
-                match outcome {
-                    Ok(PublishOutcome::PublishedNominal { lease, relayed_on_chain }) => {
-                        ready.store(true, Ordering::SeqCst);
-                        arkhe_telemetry::record_rpc_duration("publish_once", "ok", elapsed);
-                        arkhe_observability::record_rpc_request(
-                            "arkhe-lease-distributor",
-                            "publish_once",
-                            "ok",
-                            elapsed,
-                        );
-                        tracing::info!(
-                            epoch_id = lease.epoch_id,
-                            height = lease.juno_block_height,
-                            relayed_on_chain,
-                            "published nominal SafetyEpochLease"
-                        );
-                    }
-                    Ok(PublishOutcome::PublishedRevocation { lease, reason }) => {
-                        arkhe_telemetry::record_rpc_duration("publish_once", "ok", elapsed);
-                        arkhe_observability::record_rpc_request(
-                            "arkhe-lease-distributor",
-                            "publish_once",
-                            "ok",
-                            elapsed,
-                        );
-                        tracing::warn!(
-                            epoch_id = lease.epoch_id,
-                            reason = %reason,
-                            "published global E-stop/veto SafetyEpochLease revocation"
-                        );
-                    }
-                    Ok(PublishOutcome::RenewalHaltedStalled { last_height, stalled_for_secs }) => {
-                        ready.store(false, Ordering::SeqCst);
-                        arkhe_telemetry::record_rpc_duration("publish_once", "error", elapsed);
-                        arkhe_observability::record_rpc_request(
-                            "arkhe-lease-distributor",
-                            "publish_once",
-                            "error",
-                            elapsed,
-                        );
-                        tracing::error!(
-                            last_height,
-                            stalled_for_secs,
-                            "xclock-heartbeat-supervisor stalled; halting lease renewals for fail-closed expiry"
-                        );
-                    }
-                    Err(err) => {
-                        arkhe_telemetry::record_rpc_duration("publish_once", "error", elapsed);
-                        arkhe_observability::record_rpc_request(
-                            "arkhe-lease-distributor",
-                            "publish_once",
-                            "error",
-                            elapsed,
-                        );
-                        tracing::error!(error = %err, "lease distributor cycle failed; fail-closed TTL will expire");
-                    }
-                }
-            }
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    tracing::info!("arkhe-lease-distributor shutting down");
-                    break;
-                }
-            }
-        }
-    }
+    run_distributor_loop(
+        &distributor,
+        Duration::from_millis(args.poll_interval_ms.max(100)),
+        args.heartbeat_file.as_deref(),
+        shutdown_rx,
+    )
+    .await;
 
     ready.store(false, Ordering::SeqCst);
     let _ = shutdown_tx.send(true);
     signal_task.abort();
     if let Some(handle) = admin_server {
         let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    }
+    if let Some(handle) = metrics_handle {
+        handle.shutdown();
     }
     Ok(())
 }

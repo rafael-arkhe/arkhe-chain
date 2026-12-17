@@ -437,7 +437,10 @@ impl EvidentialDaemonEngine {
 }
 
 /// Timeout padrão de leitura/ociosidade por conexão no socket Unix evidencial.
-pub const DEFAULT_PEER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub const DEFAULT_IPC_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Alias compatível para timeout padrão de leitura por peer.
+pub const DEFAULT_PEER_READ_TIMEOUT: std::time::Duration = DEFAULT_IPC_READ_TIMEOUT;
 
 /// Timeout padrão de drenagem de conexões em andamento no encerramento gracioso.
 pub const DEFAULT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -547,7 +550,6 @@ async fn handle_connection(
             }
             res = tokio::time::timeout(read_timeout, lines.next_line()) => res,
         };
-
         let line = match next_line {
             Ok(Ok(Some(line))) => line,
             Ok(Ok(None)) | Ok(Err(_)) => break,
@@ -565,7 +567,6 @@ async fn handle_connection(
                 break;
             }
         };
-
         if line.trim().is_empty() {
             continue;
         }

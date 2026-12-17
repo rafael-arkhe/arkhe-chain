@@ -35,17 +35,6 @@ pub async fn readyz_handler(State(registry): State<Arc<HealthRegistry>>) -> Resp
 }
 
 /// Inicia um servidor HTTP administrativo em loopback (`127.0.0.1` ou `::1`)
-/// servindo apenas `/healthz` e `/readyz`.
-///
-/// Rejeita endereços que não sejam loopback para preservar o isolamento de nós P2P.
-pub async fn spawn_loopback_server(
-    bind_addr: SocketAddr,
-    registry: Arc<HealthRegistry>,
-) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
-    spawn_loopback_router(bind_addr, router(registry)).await
-}
-
-/// Inicia um servidor HTTP administrativo em loopback (`127.0.0.1` ou `::1`)
 /// servindo um [`Router`] já montado (por exemplo, instrumentado com `/metrics`).
 ///
 /// Rejeita endereços que não sejam loopback para preservar o isolamento de nós P2P.
@@ -65,6 +54,17 @@ pub async fn spawn_loopback_router(
         let _ = axum::serve(listener, app).await;
     });
     Ok((local_addr, handle))
+}
+
+/// Inicia um servidor HTTP administrativo em loopback (`127.0.0.1` ou `::1`)
+/// servindo apenas `/healthz` e `/readyz`.
+///
+/// Rejeita endereços que não sejam loopback para preservar o isolamento de nós P2P.
+pub async fn spawn_loopback_server(
+    bind_addr: SocketAddr,
+    registry: Arc<HealthRegistry>,
+) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    spawn_loopback_router(bind_addr, router(registry)).await
 }
 
 /// Handler Prometheus `/metrics` usando a exposição canônica de `arkhe-observability`.
