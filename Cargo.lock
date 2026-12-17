@@ -2680,6 +2680,7 @@ dependencies = [
  "arkhe-kernel",
  "arkhe-safety-core",
  "arkhe-safety-protocol",
+ "arkhe-safety-transport",
  "arkhe-telemetry",
  "blake3",
  "clap",

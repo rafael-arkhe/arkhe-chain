@@ -17,15 +17,15 @@
 //!    asynchronously into `evidence/arkhe-wormgraph` with verifiable Ed25519 signatures
 //!    and `AKG-MMR-v2` inclusion proofs (`CG-6`).
 
-#![cfg(feature = "dev-sim")]
+#![cfg(feature = "sim-test-only")]
 
 use arkhe_core::{
     work::{RequestIdentity, WorkIntent, WorkIntentType},
     Digest32,
 };
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use arkhe_ethercat_bus::InMemoryRedundantRing;
-#[cfg(not(feature = "dev-sim"))]
+#[cfg(not(feature = "sim-test-only"))]
 use arkhe_ethercat_bus::{
     ActuatorGroup, Cia402State, GroupRingCycleReport, RedundantRingTransport, RingCycleReport,
     RingHealth, RxPdo, SdoError, SdoRequest, SdoResponse, TransportMode, TxPdo, EXPECTED_LOWER_WKC,
@@ -86,12 +86,12 @@ fn sample_intent(tag: u8) -> WorkIntent {
     }
 }
 
-#[cfg(not(feature = "dev-sim"))]
+#[cfg(not(feature = "sim-test-only"))]
 struct HilTestRingTransport {
     states: [Cia402State; DOF_COUNT],
 }
 
-#[cfg(not(feature = "dev-sim"))]
+#[cfg(not(feature = "sim-test-only"))]
 impl HilTestRingTransport {
     fn new() -> Self {
         Self {
@@ -100,7 +100,7 @@ impl HilTestRingTransport {
     }
 }
 
-#[cfg(not(feature = "dev-sim"))]
+#[cfg(not(feature = "sim-test-only"))]
 impl RedundantRingTransport for HilTestRingTransport {
     fn exchange_pdo_ring(
         &mut self,
@@ -177,9 +177,9 @@ impl RedundantRingTransport for HilTestRingTransport {
     }
 }
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 type HilTestRing = InMemoryRedundantRing;
-#[cfg(not(feature = "dev-sim"))]
+#[cfg(not(feature = "sim-test-only"))]
 type HilTestRing = HilTestRingTransport;
 
 #[test]
