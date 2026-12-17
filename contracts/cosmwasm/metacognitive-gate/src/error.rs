@@ -55,6 +55,9 @@ pub enum ContractError {
     #[error("REJECTED_EMPTY_ALLOWED_SCOPES: allowed_scopes não pode ser vazio (MG-6)")]
     EmptyAllowedScopes {},
 
+    #[error("REJECTED_INVALID_POLICY: limiares inválidos na política imutável ({reason})")]
+    InvalidPolicy { reason: String },
+
     #[error("REJECTED_FORBIDDEN_SCOPE: escopo proibido na política imutável ({scope})")]
     ForbiddenScope { scope: String },
 
