@@ -263,6 +263,7 @@ async fn ask_commits_to_arkhe_custody_without_kafka_and_verifies_proof_offline()
         require_rekor: false,
         require_bitcoin: false,
         min_bitcoin_confirmations: 0,
+        bitcoin_chain_policy: None,
     };
     let report = verify_custody_bundle_offline(&bundle, &trust).unwrap();
     assert_eq!(

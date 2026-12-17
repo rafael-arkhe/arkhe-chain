@@ -57,7 +57,9 @@ fn build_bundle_with_step(
     let tags: Vec<Vec<String>> = Vec::new();
 
     let mut bundle = RsiEvidenceBundle {
+        alignment_metrics: None,
         convergence_bounds: bounds,
+        coupled_trajectory: None,
         dim: 16,
         final_accumulator_hash: final_hash.clone(),
         mode: "sharp".into(),
@@ -358,4 +360,122 @@ fn seam_rejects_untrusted_or_tampered_ed25519_envelope() {
         verifier.verify_envelope(&tampered_sig_env),
         Err(RsiVerifierError::InvalidAttestationSignature { .. })
     ));
+}
+
+#[test]
+fn seam_routes_v2_and_v3_certified_envelopes_fail_closed() {
+    use arkhe_rsi_verifier::{
+        NeuralAbstractionCertificate, NeuralAgentEnvelopeE6, NeuralBoundsE6, NeuralFrobNorms,
+        NeuralIbpSummary, RSI_EVIDENCE_ENVELOPE_CERTIFIED_SCHEMA_VERSION,
+        RSI_NEURAL_ABSTRACTION_CERT_SCHEMA_VERSION,
+    };
+
+    let bounds = ConvergenceBounds::default();
+    let (bundle, nostr_pk) =
+        build_bundle_with_step([19u8; 32], bounds, 1_000_250, 0, 12_000, 4_000);
+    let ed_sk = SigningKey::from_bytes(&[30u8; 32]);
+    let policy = RsiVerificationPolicy::new(
+        vec![ed_sk.verifying_key().to_bytes()],
+        vec![nostr_pk],
+        bounds,
+    );
+    let verifier = CanonicalRsiVerifier::new(policy);
+
+    let mut cert = NeuralAbstractionCertificate {
+        agent_envelope_e6: NeuralAgentEnvelopeE6 {
+            capability_e6: 500_000,
+            safety_e6: 950_000,
+            utility_e6: 900_000,
+        },
+        bounds_e6: NeuralBoundsE6 {
+            ibp_radius_e6: 50_000,
+            lipschitz_e6: 2_000_000,
+            meta_drift_e6: 100_000,
+            spec_b_e6: 1_200_000,
+            spec_w1_e6: 1_000_000,
+            spec_w2_e6: 1_500_000,
+        },
+        certificate_digest: String::new(),
+        checkpoint_blake3: "ab".repeat(32),
+        dim: 16,
+        frob_norms: NeuralFrobNorms {
+            b: 1.25,
+            w1: 1.5,
+            w2: 1.75,
+        },
+        ibp_summary: NeuralIbpSummary {
+            ibp_inscribed_box_max_radius: 0.00001,
+            ibp_max_radius: 0.05,
+            ibp_mean_radius: 0.025,
+            layer1_max_half_width: 0.03,
+            output_lower_min: -0.4,
+            output_upper_max: 0.4,
+        },
+        input_radius_e6: 50_000,
+        mode: "sharp".into(),
+        schema_version: RSI_NEURAL_ABSTRACTION_CERT_SCHEMA_VERSION.into(),
+        script_version: "RSI-v3.3".into(),
+    };
+    cert.certificate_digest = cert.compute_digest().unwrap().to_hex();
+
+    // 1. Valid v3 certified envelope accepted
+    let v3_env =
+        SignedRsiEvidenceEnvelope::sign_certified(bundle.clone(), cert.clone(), &ed_sk).unwrap();
+    assert_eq!(
+        v3_env.schema_version,
+        RSI_EVIDENCE_ENVELOPE_CERTIFIED_SCHEMA_VERSION
+    );
+    assert!(verifier.verify_envelope(&v3_env).is_ok());
+
+    // 2. v2 envelope with certificate fails closed
+    let mut v2_with_cert = SignedRsiEvidenceEnvelope::sign(bundle, &ed_sk).unwrap();
+    v2_with_cert.neural_abstraction_certificate = Some(cert.clone());
+    assert_eq!(
+        verifier.verify_envelope(&v2_with_cert).unwrap_err(),
+        RsiVerifierError::UnexpectedNeuralCertificateInV2
+    );
+
+    // 3. v3 envelope without certificate fails closed
+    let mut v3_without_cert = v3_env.clone();
+    v3_without_cert.neural_abstraction_certificate = None;
+    assert_eq!(
+        verifier.verify_envelope(&v3_without_cert).unwrap_err(),
+        RsiVerifierError::MissingNeuralCertificateInV3
+    );
+
+    // 4. Re-signed v3 envelope with forged certificate_digest fails closed
+    let mut forged_cert = cert.clone();
+    forged_cert.certificate_digest = "00".repeat(32);
+    let mut forged_env = v3_env.clone();
+    forged_env.neural_abstraction_certificate = Some(forged_cert.clone());
+    let forged_digest =
+        SignedRsiEvidenceEnvelope::compute_certified_digest(&forged_env.bundle, &forged_cert)
+            .unwrap();
+    forged_env.envelope_digest = forged_digest.to_hex();
+    use ed25519_dalek::Signer;
+    forged_env.attestation.signature_hex =
+        hex::encode(ed_sk.sign(forged_digest.as_bytes()).to_bytes());
+    assert!(matches!(
+        verifier.verify_envelope(&forged_env),
+        Err(RsiVerifierError::NeuralCertificateDigestMismatch { .. })
+    ));
+
+    // 5. Neural certificate violating safety floor fails closed
+    let mut unsafe_cert = cert;
+    unsafe_cert.agent_envelope_e6.safety_e6 = 500_000;
+    unsafe_cert.certificate_digest = unsafe_cert.compute_digest().unwrap().to_hex();
+    assert!(matches!(
+        unsafe_cert.validate(),
+        Err(RsiVerifierError::InvalidNeuralCertificate { ref reason })
+            if reason == "cert_envelope_violation"
+    ));
+
+    // 6. Unknown field in NeuralAbstractionCertificate rejected by deny_unknown_fields
+    let mut cert_val =
+        serde_json::to_value(v3_env.neural_abstraction_certificate.unwrap()).unwrap();
+    cert_val
+        .as_object_mut()
+        .unwrap()
+        .insert("unexpected_field".into(), serde_json::json!(true));
+    assert!(serde_json::from_value::<NeuralAbstractionCertificate>(cert_val).is_err());
 }

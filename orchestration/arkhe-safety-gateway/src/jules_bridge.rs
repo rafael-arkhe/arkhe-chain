@@ -20,6 +20,7 @@ use std::time::Duration;
 use tokio::net::{UnixListener, UnixStream};
 
 pub const DEFAULT_SIDECAR_FORWARD_TIMEOUT: Duration = Duration::from_secs(2);
+pub const DEFAULT_BRIDGE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct JulesBridge {
     daemon: SafetyDaemonClient,
@@ -155,6 +156,8 @@ impl JulesBridge {
 pub async fn serve_jules_bridge(
     socket_path: &Path,
     bridge: Arc<JulesBridge>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    drain_timeout: Duration,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     if let Some(parent) = socket_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -175,27 +178,49 @@ pub async fn serve_jules_bridge(
         .map_err(|e| format!("falha ao restringir permissões do socket do gateway: {e}"))?;
 
     let io_timeout = bridge.sidecar_timeout.max(Duration::from_millis(500));
+    let sock_cleanup = socket_path.to_path_buf();
     let handle = tokio::spawn(async move {
+        let mut tasks = tokio::task::JoinSet::new();
         loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            let bridge = Arc::clone(&bridge);
-            tokio::spawn(async move {
-                let Ok(raw_req) = read_frame(&mut stream, MAX_IPC_FRAME_BYTES, io_timeout).await
-                else {
-                    return;
-                };
-                let Ok(req) = serde_json::from_slice::<SidecarEvalRequest>(&raw_req) else {
-                    return;
-                };
-                let resp = bridge.evaluate_request(&req).await;
-                if let Ok(encoded) = serde_json::to_vec(&resp) {
-                    let _ =
-                        write_frame(&mut stream, &encoded, MAX_IPC_FRAME_BYTES, io_timeout).await;
+            while tasks.try_join_next().is_some() {}
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
                 }
-            });
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else {
+                        break;
+                    };
+                    let bridge = Arc::clone(&bridge);
+                    tasks.spawn(async move {
+                        let Ok(raw_req) =
+                            read_frame(&mut stream, MAX_IPC_FRAME_BYTES, io_timeout).await
+                        else {
+                            return;
+                        };
+                        let Ok(req) = serde_json::from_slice::<SidecarEvalRequest>(&raw_req) else {
+                            return;
+                        };
+                        let resp = bridge.evaluate_request(&req).await;
+                        if let Ok(encoded) = serde_json::to_vec(&resp) {
+                            let _ =
+                                write_frame(&mut stream, &encoded, MAX_IPC_FRAME_BYTES, io_timeout)
+                                    .await;
+                        }
+                    });
+                }
+            }
         }
+        drop(listener);
+        let _ = tokio::time::timeout(drain_timeout, async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        let _ = std::fs::remove_file(&sock_cleanup);
     });
 
     Ok(handle)

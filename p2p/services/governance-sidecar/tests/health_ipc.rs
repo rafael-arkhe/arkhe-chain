@@ -44,8 +44,9 @@ async fn governance_sidecar_ipc_health_and_check_health_cli() {
     .unwrap();
 
     let server = SidecarServer::bind(&socket_path, engine).unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let handle = tokio::spawn(async move {
-        let _ = server.serve().await;
+        let _ = server.serve(shutdown_rx).await;
     });
 
     let client = SidecarIpcClient::new(&socket_path);
@@ -68,7 +69,8 @@ async fn governance_sidecar_ipc_health_and_check_health_cli() {
     let json: serde_json::Value = serde_json::from_slice(&ok_out.stdout).unwrap();
     assert_eq!(json["ready"], true);
 
-    handle.abort();
+    let _ = shutdown_tx.send(());
+    let _ = handle.await;
 
     let missing = dir.join("missing.sock");
     let fail_out = tokio::process::Command::new(bin)

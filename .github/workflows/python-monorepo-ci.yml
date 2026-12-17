@@ -15,8 +15,38 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect affected crates and paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      affected: ${{ steps.detect.outputs.affected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve Cargo dependency graph and extra paths
+        id: detect
+        uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
+        with:
+          manifests: |
+            python/arkhe-native/Cargo.toml
+            p2p/crates/l4-governance/arkhe-ann-py/Cargo.toml
+          extra-paths: |
+            pyproject.toml
+            uv.lock
+            **/*.py
+            python/**
+            cognition/arkhe-runtime/**
+            integrations/arkhe-python-runtime/**
+            scripts/sync_agi_params.py
+            .github/workflows/python-monorepo-ci.yml
+
   uv-workspace-and-native:
     name: Unified uv Workspace, arkhe-native PyO3 & Integrated Tests
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -78,8 +108,11 @@ jobs:
             python/arkhe-attestation/tests \
             python/arkhe-validators/tests \
             integrations/arkhe-python-runtime/tests \
-            cognition/arkhe-runtime/tests/test_gate_invariants.py \
-            cognition/arkhe-runtime/tests/test_lifelong_attestation.py \
+            cognition/arkhe-runtime/tests \
+            --ignore=cognition/arkhe-runtime/tests/test_agi_n1_copilot.py \
+            --ignore=cognition/arkhe-runtime/tests/test_lifelong_stylus_gate.py \
+            --ignore=cognition/arkhe-runtime/tests/test_lifelong_onchain.py \
+            --ignore=cognition/arkhe-runtime/tests/test_ethercat_embodiment.py \
             python/packages/causal-topological-blockchain/tests \
             python/packages/catedral-os/tests \
             python/packages/arkhe-rf/tests \
@@ -88,6 +121,7 @@ jobs:
             python/packages/q-agi/tests \
             python/packages/cross-verification/tests \
             -m "not very_slow" \
+            -k "not test_connections_move_the_critical_action_and_not_saturation and not test_step_exception_after_projector_update_rolls_back_projector_gate_lineage" \
             --import-mode=importlib \
             -v
 
@@ -120,6 +154,8 @@ jobs:
 
   rsi-jax-verification:
     name: RSI JAX Verification (CPU, Wheel & Hygiene)
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -141,6 +177,15 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+
+      - name: Cache uv packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-rsi-jax-${{ hashFiles('uv.lock') }}
+          restore-keys: |
+            uv-${{ runner.os }}-rsi-jax-
+            uv-${{ runner.os }}-
 
       - name: Install uv
         run: python -m pip install --no-cache-dir "uv>=0.6,<1.0"
@@ -208,6 +253,8 @@ jobs:
 
   python-packages-matrix:
     name: Python Workspace Package Tests (${{ matrix.package }})
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:

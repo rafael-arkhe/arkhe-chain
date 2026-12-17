@@ -14,8 +14,10 @@ import {SafetyPlane} from "@agievm/SafetyPlane.sol";
 contract DeployLocal is Script {
     // Chave padrão da conta #0 do Anvil (uso exclusivo em desenvolvimento local).
     uint256 internal constant ANVIL_DEFAULT_PK = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
-    // Conta #1 do Anvil usada como guardião do SafetyPlane em ambiente local.
+    // Conta #1 do Anvil usada como Warden 1 do SafetyPlane em ambiente local (com contas #2 e #3 no triunvirato).
     address internal constant ANVIL_SAFETY_SIGNER = 0x70997970C51812dc3A010C7d01b50e0d17dc79C8;
+    address internal constant ANVIL_WARDEN_2 = 0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC;
+    address internal constant ANVIL_WARDEN_3 = 0x90F79bf6EB2c4f870365E785982E1f101E93b906;
 
     string public constant DEFAULT_MODEL_NAME = "arkhe-agi-n1";
     string public constant DEFAULT_MODEL_VERSION = "1.0.0";
@@ -64,7 +66,7 @@ contract DeployLocal is Script {
 
         safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(verifier);
-        safetyPlane.setGuardian(ANVIL_SAFETY_SIGNER, true);
+        safetyPlane.configureWardenTriumvirate(ANVIL_SAFETY_SIGNER, ANVIL_WARDEN_2, ANVIL_WARDEN_3);
         safetyPlane.setActivePolicy(DEFAULT_POLICY_ID, policyVersionNum);
         safetyPlane.setModelAllowed(modelId, true);
         safetyPlane.registerConsentScope(DEFAULT_CONSENT_SCOPE, true, uint64(block.timestamp + 365 days), bytes32(0));

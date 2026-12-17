@@ -458,7 +458,7 @@ function DevelopmentWorkbench() {
                 )}
               </div>
 
-              <div className="development-inspector-col" aria-label="Camadas ativas">
+              <div className="development-inspector-col" role="region" aria-label="Camadas ativas">
                 <div className="development-inspector-head">
                   <h3>Camadas ativas ({implementedLayers.length})</h3>
                   <span className="pill">{activeRun ? 'Sincronizado' : 'Sem execução'}</span>
@@ -487,14 +487,20 @@ function DevelopmentWorkbench() {
                 </div>
 
                 {selectedLayerView ? (
-                  <div className="development-layer-detail" aria-label={`Limite: ${selectedLayerView.title}`}>
+                  <div
+                    className="development-layer-detail"
+                    role="region"
+                    aria-label={`Limite: ${selectedLayerView.title}`}
+                  >
                     <div className="bench-layer-status">
                       <strong>Limite: {selectedLayerView.title}</strong>
                       <span
                         className="bench-status"
                         data-tone={boundaryTone(selectedLayerView.line)}
                         role="status"
+                        aria-atomic="true"
                       >
+                        <span className="sr-only">{selectedLayerView.title}: </span>
                         {selectedLayerView.line}
                       </span>
                     </div>
