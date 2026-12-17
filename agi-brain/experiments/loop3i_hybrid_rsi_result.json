@@ -1,0 +1,243 @@
+{
+  "protocol_version": "arkhe_loop3i_v1",
+  "live_llm_probe": {
+    "online": false,
+    "models": [],
+    "status": "OFFLINE_OR_TIMEOUT"
+  },
+  "arms": {
+    "AST15_Only": {
+      "arm_name": "AST15_Only",
+      "backend_id": "AST15_Only",
+      "priors_cycles": [],
+      "total_tasks": 3,
+      "valid_fixes": 1,
+      "pass_rate": 0.3333333333333333,
+      "total_steps_used": 10,
+      "fixes_per_step": 0.1,
+      "total_wall_seconds": 2.7433480999989115,
+      "regressions_count": 0,
+      "red_before_green_rate": 1.0,
+      "task_records": [
+        {
+          "task_id": "L3d-01",
+          "category": "blob_revocation_tombstone",
+          "valid_fix": true,
+          "rejection_reason": null,
+          "red_before_patch": true,
+          "green_after_patch": true,
+          "public_passed": true,
+          "hidden_passed": true,
+          "patch_changed_lines": 14,
+          "steps_used": 2,
+          "wall_seconds_used": 0.494708799998989,
+          "proposal_sha256": "1c72b1d7d2cd10a2bb0000888e50f0cf7f373c3e6925e698aa8d868a723816a7"
+        },
+        {
+          "task_id": "L3i-02",
+          "category": "ood_lru_overwrite_recency",
+          "valid_fix": false,
+          "rejection_reason": "REGRESSION_TEST_FAILED_AFTER_PATCH",
+          "red_before_patch": true,
+          "green_after_patch": false,
+          "public_passed": false,
+          "hidden_passed": false,
+          "patch_changed_lines": 5,
+          "steps_used": 4,
+          "wall_seconds_used": 1.148110699999961,
+          "proposal_sha256": "d7763aa698bb61e4d7af9f0999ba034820a501619e98933aa6402a93bea59dd2"
+        },
+        {
+          "task_id": "L3i-03",
+          "category": "ood_interval_merger",
+          "valid_fix": false,
+          "rejection_reason": "NO_RED_BEFORE_PATCH",
+          "red_before_patch": false,
+          "green_after_patch": false,
+          "public_passed": false,
+          "hidden_passed": false,
+          "patch_changed_lines": 7,
+          "steps_used": 4,
+          "wall_seconds_used": 1.1005285999999614,
+          "proposal_sha256": "db2259fd8ebc9688407c8010f8e6399df909bcabd0a332369b16e05900a77e77"
+        }
+      ]
+    },
+    "Hybrid_Loop3i": {
+      "arm_name": "Hybrid_Loop3i",
+      "backend_id": "HybridASTAndMultiTurnRepair_v3i",
+      "priors_cycles": [],
+      "total_tasks": 3,
+      "valid_fixes": 1,
+      "pass_rate": 0.3333333333333333,
+      "total_steps_used": 4,
+      "fixes_per_step": 0.25,
+      "total_wall_seconds": 3.31715229999827,
+      "regressions_count": 0,
+      "red_before_green_rate": 1.0,
+      "task_records": [
+        {
+          "task_id": "L3d-01",
+          "category": "blob_revocation_tombstone",
+          "valid_fix": true,
+          "rejection_reason": null,
+          "red_before_patch": true,
+          "green_after_patch": true,
+          "public_passed": true,
+          "hidden_passed": true,
+          "patch_changed_lines": 14,
+          "steps_used": 2,
+          "wall_seconds_used": 0.7226835999990726,
+          "proposal_sha256": "c1e59ca669321bdf731150357f0d463758c37340bbe9d1021218d7e9e6ee925b"
+        },
+        {
+          "task_id": "L3i-02",
+          "category": "ood_lru_overwrite_recency",
+          "valid_fix": false,
+          "rejection_reason": "NO_RED_BEFORE_PATCH",
+          "red_before_patch": false,
+          "green_after_patch": false,
+          "public_passed": false,
+          "hidden_passed": false,
+          "patch_changed_lines": 2,
+          "steps_used": 1,
+          "wall_seconds_used": 1.4069447999991098,
+          "proposal_sha256": "7c6df1bb500e1906a0c736c43c776329dad5b5b9d49ac8e4566f75e301f376d4"
+        },
+        {
+          "task_id": "L3i-03",
+          "category": "ood_interval_merger",
+          "valid_fix": false,
+          "rejection_reason": "NO_RED_BEFORE_PATCH",
+          "red_before_patch": false,
+          "green_after_patch": false,
+          "public_passed": false,
+          "hidden_passed": false,
+          "patch_changed_lines": 2,
+          "steps_used": 1,
+          "wall_seconds_used": 1.1875239000000875,
+          "proposal_sha256": "dd3e4b2d71cd93dc8fa2db6738e487697305650e2d4ba67dc77f0cb6dfc0690e"
+        }
+      ]
+    }
+  },
+  "hybrid_telemetry": {
+    "catalog_solves": 1,
+    "llm_fallback_invocations": 2,
+    "llm_calls_total": 0,
+    "cache_hits": 0,
+    "live_calls": 0,
+    "provenance_events": []
+  },
+  "rsi_governance_cycle": {
+    "promoted": false,
+    "approval_status": "REJECTED_INSUFFICIENT_TARGET_GAIN",
+    "baseline_hash": "7ef6325ee2c0d32a46c98d8b62c1b107a1d2f700742185f863104a66930432ef"
+  },
+  "rsi_mechanism_smoke": {
+    "promoted": true,
+    "promotion_status": "PROMOTED",
+    "approval_status": "APPROVED_FOR_PROMOTION",
+    "receipt_signature_valid": true,
+    "baseline_hash": "7ef6325ee2c0d32a46c98d8b62c1b107a1d2f700742185f863104a66930432ef",
+    "promoted_hash": "4632147757b7583fa88378263dc4c89d46cb21e36af977770e2c33a1029f3014",
+    "kill_switch_rejected": true,
+    "restored_hash": "7ef6325ee2c0d32a46c98d8b62c1b107a1d2f700742185f863104a66930432ef",
+    "rollback_restored_baseline": true,
+    "rollback_signature_valid": true,
+    "classification": "SYNTHETIC_GATE_MECHANISM_SMOKE"
+  },
+  "audit_log": [
+    {
+      "candidate": "AST15_Only",
+      "task_id": "L3d-01",
+      "category": "blob_revocation_tombstone",
+      "valid_fix": true,
+      "rejection_reason": null,
+      "red_before_patch": true,
+      "green_after_patch": true,
+      "public_passed": true,
+      "hidden_passed": true,
+      "patch_changed_lines": 14,
+      "steps_used": 2,
+      "wall_seconds_used": 0.494708799998989,
+      "proposal_sha256": "1c72b1d7d2cd10a2bb0000888e50f0cf7f373c3e6925e698aa8d868a723816a7"
+    },
+    {
+      "candidate": "AST15_Only",
+      "task_id": "L3i-02",
+      "category": "ood_lru_overwrite_recency",
+      "valid_fix": false,
+      "rejection_reason": "REGRESSION_TEST_FAILED_AFTER_PATCH",
+      "red_before_patch": true,
+      "green_after_patch": false,
+      "public_passed": false,
+      "hidden_passed": false,
+      "patch_changed_lines": 5,
+      "steps_used": 4,
+      "wall_seconds_used": 1.148110699999961,
+      "proposal_sha256": "d7763aa698bb61e4d7af9f0999ba034820a501619e98933aa6402a93bea59dd2"
+    },
+    {
+      "candidate": "AST15_Only",
+      "task_id": "L3i-03",
+      "category": "ood_interval_merger",
+      "valid_fix": false,
+      "rejection_reason": "NO_RED_BEFORE_PATCH",
+      "red_before_patch": false,
+      "green_after_patch": false,
+      "public_passed": false,
+      "hidden_passed": false,
+      "patch_changed_lines": 7,
+      "steps_used": 4,
+      "wall_seconds_used": 1.1005285999999614,
+      "proposal_sha256": "db2259fd8ebc9688407c8010f8e6399df909bcabd0a332369b16e05900a77e77"
+    },
+    {
+      "candidate": "Hybrid_Loop3i",
+      "task_id": "L3d-01",
+      "category": "blob_revocation_tombstone",
+      "valid_fix": true,
+      "rejection_reason": null,
+      "red_before_patch": true,
+      "green_after_patch": true,
+      "public_passed": true,
+      "hidden_passed": true,
+      "patch_changed_lines": 14,
+      "steps_used": 2,
+      "wall_seconds_used": 0.7226835999990726,
+      "proposal_sha256": "c1e59ca669321bdf731150357f0d463758c37340bbe9d1021218d7e9e6ee925b"
+    },
+    {
+      "candidate": "Hybrid_Loop3i",
+      "task_id": "L3i-02",
+      "category": "ood_lru_overwrite_recency",
+      "valid_fix": false,
+      "rejection_reason": "NO_RED_BEFORE_PATCH",
+      "red_before_patch": false,
+      "green_after_patch": false,
+      "public_passed": false,
+      "hidden_passed": false,
+      "patch_changed_lines": 2,
+      "steps_used": 1,
+      "wall_seconds_used": 1.4069447999991098,
+      "proposal_sha256": "7c6df1bb500e1906a0c736c43c776329dad5b5b9d49ac8e4566f75e301f376d4"
+    },
+    {
+      "candidate": "Hybrid_Loop3i",
+      "task_id": "L3i-03",
+      "category": "ood_interval_merger",
+      "valid_fix": false,
+      "rejection_reason": "NO_RED_BEFORE_PATCH",
+      "red_before_patch": false,
+      "green_after_patch": false,
+      "public_passed": false,
+      "hidden_passed": false,
+      "patch_changed_lines": 2,
+      "steps_used": 1,
+      "wall_seconds_used": 1.1875239000000875,
+      "proposal_sha256": "dd3e4b2d71cd93dc8fa2db6738e487697305650e2d4ba67dc77f0cb6dfc0690e"
+    }
+  ],
+  "manifest_sha256": "18e883af2cd88417baab4b701a0b1dfd1e4f63b62e6a436b70545fb398d13a3f"
+}

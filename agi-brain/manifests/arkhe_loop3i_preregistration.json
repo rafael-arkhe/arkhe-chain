@@ -1,0 +1,13 @@
+{
+  "protocol_version": "arkhe_loop3i_v1",
+  "task_ids": [
+    "L3d-01",
+    "L3i-02",
+    "L3i-03"
+  ],
+  "prompt_templates_sha256": "e4fbcb74344f3e182c6cc6d57d774ae0e6ec78a0a72254d89e9534763feeb7f5",
+  "retry_prompt_sha256": "f4e262f337edb9d5dbfd8a9b84d3e22ab010771fa0344c3e872d3cee14ff503a",
+  "model_id": "qwen2.5-coder:7b",
+  "expected_gguf_sha256": "60e05f2100071479f596b964f89f510f057ce397ea22f2833a0cfe029bfc2463",
+  "manifest_sha256": "18e883af2cd88417baab4b701a0b1dfd1e4f63b62e6a436b70545fb398d13a3f"
+}
