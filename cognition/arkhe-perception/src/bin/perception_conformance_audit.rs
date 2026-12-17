@@ -1,7 +1,7 @@
 //! Binário de auditoria determinística de conformidade da camada de percepção (`PC-1`..`PC-6`).
 
 use arkhe_perception::audit::{
-    run_conformance_audit_with_options, write_audit_artifacts, AuditOptions,
+    try_run_conformance_audit_with_options, write_audit_artifacts, AuditOptions, PacerProfile,
 };
 use std::path::PathBuf;
 
@@ -65,6 +65,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     args.next().ok_or("argumento ausente após --worker-cmd")?,
                 ));
             }
+            "--pacer-profile" => {
+                let raw = args
+                    .next()
+                    .ok_or("argumento ausente após --pacer-profile")?;
+                options.pacer_profile = PacerProfile::parse(&raw)?;
+            }
             other if !other.starts_with("--") => {
                 out_dir = PathBuf::from(other);
             }
@@ -74,7 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let report = run_conformance_audit_with_options(&options);
+    let report = try_run_conformance_audit_with_options(&options)?;
     write_audit_artifacts(&report, &out_dir)?;
     let not_verified_count = report
         .invariants
@@ -89,12 +95,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
 
     println!(
-        "Auditoria de percepção concluída: {} ({}/{} PASS, {} NOT_VERIFIED, {} FAIL, backend={}, hw_accel={}, commit={}) em {}",
+        "Auditoria de percepção concluída: {} ({}/{} PASS, {} NOT_VERIFIED, {} FAIL, pacer_profile={}, backend={}, hw_accel={}, commit={}) em {}",
         report.overall_status,
         report.passed_invariants,
         report.total_invariants,
         not_verified_count,
         failed_invariants.len(),
+        report.pacer_profile,
         report.vision_backend,
         report.hardware_accelerated,
         report.target.commit_sha,
