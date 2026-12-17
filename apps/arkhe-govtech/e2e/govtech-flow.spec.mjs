@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { loadFixture, loginAs, privateKeyPath } from './helpers.mjs';
 
 function parseRgb(color) {
-  const match = String(color).match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+  const match = /rgba?\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)/.exec(String(color));
   if (!match) throw new Error(`Unsupported color format: ${color}`);
   return [Number(match[1]), Number(match[2]), Number(match[3])];
 }
@@ -72,7 +72,10 @@ test.describe('Arkhe GovTech approval and simulator flow', () => {
     }
 
     await page.getByRole('button', { name: /Novo processo/i }).first().click();
+    // WCAG 2.2 SC 1.3.1: GovNewCase must not skip h2 between h1 and section heading
     await expectNoSkippedHeadings(page, 'GovNewCase');
+    await expect(page.locator('.gov-create h2')).toContainText(/Itens da despesa/i);
+    await expect(page.locator('.gov-create h3')).toHaveCount(0);
     await page.locator('input[name="title"]').fill(title);
     await page.locator('input[name="reference"]').fill(uniqueRef);
     await page.locator('textarea[name="body"]').fill(
@@ -106,13 +109,27 @@ test.describe('Arkhe GovTech approval and simulator flow', () => {
     // WCAG 2.2 SC 1.3.1: empty cases state must not skip h2
     await page.locator('input[aria-label="Buscar processos"]').fill('__sem_resultado_a11y__');
     await expect(page.locator('.gov-empty')).toBeVisible();
+    await expect(page.locator('.gov-empty h2')).toContainText(/Nenhum processo por aqui/i);
+    await expect(page.locator('.gov-empty h3')).toHaveCount(0);
     await expectNoSkippedHeadings(page, 'Empty cases view');
     await page.getByRole('button', { name: /Limpar/i }).click();
 
     await page.getByRole('button', { name: title }).first().click();
     await expect(page.locator('.gov-detail-title')).toContainText(title);
 
-    // WCAG 2.2 SC 2.4.3: modal dialog must use unique title id and restore focus on close
+    // WCAG 2.2 SC 2.4.3: GovInspect modal must use unique aria-labelledby and restore focus on close
+    const inspectBtn = page.getByRole('button', { name: /Inspecionar dossiê/i });
+    await inspectBtn.click();
+    const inspectDialog = page.locator('dialog.gov-modal');
+    await expect(inspectDialog).toBeVisible();
+    const inspectLabelId = await inspectDialog.getAttribute('aria-labelledby');
+    expect(inspectLabelId, 'GovInspect aria-labelledby').toBeTruthy();
+    expect(inspectLabelId).not.toBe('gov-dialog-title');
+    await page.keyboard.press('Escape');
+    await expect(inspectDialog).toBeHidden();
+    await expect(inspectBtn).toBeFocused();
+
+    // WCAG 2.2 SC 2.4.3: GovReview modal dialog must use unique title id and restore focus on close
     const reviewTrigger = page.getByRole('button', { name: /Revisar e assinar/i });
     await reviewTrigger.click();
     const dialog = page.locator('dialog.gov-modal');

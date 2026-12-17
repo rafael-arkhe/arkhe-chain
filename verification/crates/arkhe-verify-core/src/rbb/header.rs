@@ -7,6 +7,8 @@ pub const ENVELOPE_LEN: usize = 3488;
 pub const ENVELOPE_LEN_ML_DSA_65: usize = 4384;
 pub const PROFILE_ML_DSA_44: u16 = 1;
 pub const PROFILE_ML_DSA_65: u16 = 2;
+pub const PROFILE_ID_LEGACY_MLDSA44: u16 = PROFILE_ML_DSA_44;
+pub const PROFILE_ID_MLDSA65: u16 = PROFILE_ML_DSA_65;
 pub const DOMAIN: &[u8] = b"AKG:CHECKPOINT:HEADER:v3\0";
 pub const MLDSA_CONTEXT: &[u8] = b"ARKHE_RBB_EVIDENCE_V3";
 
