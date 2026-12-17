@@ -7,7 +7,9 @@ pub use crate::engine::PacerProfile;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::engine::{DualTierConfig, DualTierPerceptionEngine};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::proprioceptive::{fuse_proprioceptive_and_vision, ImuCaptureAdapter, ProprioceptiveEkf};
+use crate::proprioceptive::{
+    fuse_proprioceptive_and_vision, ImuCaptureAdapter, ProprioceptiveEkf, RecordedImuFrameSource,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::vision::{
     CalibratedStereoDatasetReader, CameraFaultMode, StereoCameraCaptureAdapter, StereoFrameSource,
@@ -338,9 +340,148 @@ pub fn run_conformance_audit_with_context(ctx: AuditContext) -> PerceptionConfor
     run_conformance_audit_with_options(&options)
 }
 
+/// Valida combinações de `AuditOptions` em modo fail-closed.
+///
+/// Em bancada Jetson Orin HIL (`hil_orin == true`), apenas `PacerProfile::PosixStrictRt`
+/// (`clock_nanosleep`) é permitido; solicitar `PacerProfile::HybridSpinNonRt` é rejeitado.
+pub fn validate_audit_options(options: &AuditOptions) -> Result<(), String> {
+    if options.hil_orin && options.pacer_profile == PacerProfile::HybridSpinNonRt {
+        return Err(
+            "FAIL_CLOSED: perfil HYBRID_SPIN_NON_RT é proibido sob --hil-orin; bancada Jetson Orin HIL exige POSIX_STRICT_RT (clock_nanosleep)."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Executa a suíte `PC-1`..`PC-6` validando opções em modo fail-closed antes de iniciar o motor.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn try_run_conformance_audit_with_options(
+    options: &AuditOptions,
+) -> Result<PerceptionConformanceReport, String> {
+    validate_audit_options(options)?;
+    Ok(run_conformance_audit_with_options(options))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn start_engine_with_profile(
+    config: DualTierConfig,
+    initial_fault: CameraFaultMode,
+    profile: PacerProfile,
+) -> DualTierPerceptionEngine {
+    let camera: Box<dyn StereoFrameSource> = Box::new(StereoCameraCaptureAdapter::new(
+        config.frame_width,
+        config.frame_height,
+        0.12,
+        320.0,
+    ));
+    DualTierPerceptionEngine::start_with_pacer(
+        config,
+        initial_fault,
+        VisionPipeline::default(),
+        camera,
+        Box::new(RecordedImuFrameSource::calibrated_stationary()),
+        profile.build_pacer(),
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_fail_closed_options_report(
+    options: &AuditOptions,
+    reason: &str,
+) -> PerceptionConformanceReport {
+    let commit_sha = resolve_commit_sha(options.commit_sha.as_deref());
+    let branch = resolve_branch(options.branch.as_deref());
+    let generated_at_utc = options
+        .generated_at_utc
+        .clone()
+        .unwrap_or_else(current_utc_iso8601);
+    let mode = VerificationMode::RealPipeline.as_str().to_string();
+
+    let invariant_specs = [
+        ("PC-1", "Base temporal comum e rejeição de skew"),
+        (
+            "PC-2",
+            "Fusão proprioceptiva EKF auditável e timestamp na captura",
+        ),
+        (
+            "PC-3",
+            "Isolamento do loop EKF sob atraso de câmera de 500 ms",
+        ),
+        (
+            "PC-4",
+            "Descarte fail-closed de leituras corrompidas e orçamento de 1 kHz",
+        ),
+        (
+            "PC-5",
+            "Proveniência de sensor e orçamento do tier de detecção (estéreo + YOLOv8)",
+        ),
+        (
+            "PC-6",
+            "Continuidade do MCU e degradação graciosa com câmera offline",
+        ),
+    ];
+
+    let invariants: Vec<InvariantAuditResult> = invariant_specs
+        .into_iter()
+        .map(|(id, title)| InvariantAuditResult {
+            id: id.into(),
+            title: title.into(),
+            requirement: "Validação fail-closed das opções de auditoria antes da execução.".into(),
+            name: title.into(),
+            status: "FAIL".into(),
+            verification_mode: mode.clone(),
+            threshold: "hil_orin exige PacerProfile::PosixStrictRt".into(),
+            measured: format!("pacer_profile={}", options.pacer_profile.as_str()),
+            details: reason.to_string(),
+        })
+        .collect();
+
+    let total_invariants = invariants.len();
+    PerceptionConformanceReport {
+        schema_version: "humanoid-conformance-report/v1".into(),
+        report_type: "component_conformance_audit".into(),
+        task_id: if options.hil_orin {
+            "ci-hil-orin-audit-perception".into()
+        } else {
+            "ci-audit-perception".into()
+        },
+        generated_at_utc,
+        target: AuditTargetMetadata {
+            component: "PerceptionCore".into(),
+            repository: "rafael-arkhe/arkhe-chain".into(),
+            branch,
+            commit_sha,
+            primary_files: vec![
+                "cognition/arkhe-perception/src/lib.rs".into(),
+                "cognition/arkhe-perception/src/vision.rs".into(),
+                "cognition/arkhe-runtime/arkhe_runtime/perception.py".into(),
+            ],
+        },
+        specification: AuditSpecificationMetadata {
+            document_path: "docs/humanoid/architecture-spec-v1.md".into(),
+            document_status: "PUBLISHED".into(),
+            invariant_range: "PC-1..PC-6".into(),
+        },
+        module: "arkhe-perception".into(),
+        pacer_profile: options.pacer_profile.as_str().to_string(),
+        vision_backend: "tensorrt-yolov8-gpu-stereo".into(),
+        hardware_accelerated: false,
+        overall_status: "FAIL".into(),
+        passed_invariants: 0,
+        total_invariants,
+        invariants,
+        latency_breakdown: Vec::new(),
+    }
+}
+
 /// Executa a suíte `PC-1`..`PC-6` com opções explícitas (incluindo modo bancada Jetson Orin HIL ou `real-vision`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionConformanceReport {
+    if let Err(reason) = validate_audit_options(options) {
+        return build_fail_closed_options_report(options, &reason);
+    }
+
     // PC-1: Base temporal comum e rejeição de skew.
     let validator = TemporalAlignmentValidator::new(DEFAULT_MAX_SKEW_NS);
     let aligned_ok = validator.validate_pair(10_000_000, 12_000_000).is_ok();
@@ -418,8 +559,11 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
 
                 if pc5_error_detail.is_some() {
                     hardware_accelerated = false;
-                    let fallback_engine =
-                        DualTierPerceptionEngine::start(config, CameraFaultMode::Nominal);
+                    let fallback_engine = start_engine_with_profile(
+                        config,
+                        CameraFaultMode::Nominal,
+                        options.pacer_profile,
+                    );
                     std::thread::sleep(std::time::Duration::from_millis(250));
                     while fallback_engine.pop_mcu_state().is_some() {
                         nominal_mcu_consumed += 1;
@@ -428,11 +572,13 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
                     capture_samples_ns.extend_from_slice(&metrics.capture_to_timestamp_ns);
                     metrics
                 } else {
-                    let hil_engine = DualTierPerceptionEngine::start_with_vision_pipeline(
+                    let hil_engine = DualTierPerceptionEngine::start_with_pacer(
                         config,
                         CameraFaultMode::Nominal,
                         pipeline,
                         source,
+                        Box::new(RecordedImuFrameSource::calibrated_stationary()),
+                        options.pacer_profile.build_pacer(),
                     );
                     let start_instant = std::time::Instant::now();
                     let min_duration = std::time::Duration::from_millis(350);
@@ -499,8 +645,11 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
                 vision_backend_name = "tensorrt-yolov8-gpu-stereo".to_string();
                 hardware_accelerated = false;
                 pc5_error_detail = Some(err.to_string());
-                let fallback_engine =
-                    DualTierPerceptionEngine::start(config, CameraFaultMode::Nominal);
+                let fallback_engine = start_engine_with_profile(
+                    config,
+                    CameraFaultMode::Nominal,
+                    options.pacer_profile,
+                );
                 std::thread::sleep(std::time::Duration::from_millis(250));
                 while fallback_engine.pop_mcu_state().is_some() {
                     nominal_mcu_consumed += 1;
@@ -512,8 +661,11 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
             _ => {
                 vision_backend_name = "tensorrt-yolov8-gpu-stereo".to_string();
                 hardware_accelerated = false;
-                let fallback_engine =
-                    DualTierPerceptionEngine::start(config, CameraFaultMode::Nominal);
+                let fallback_engine = start_engine_with_profile(
+                    config,
+                    CameraFaultMode::Nominal,
+                    options.pacer_profile,
+                );
                 std::thread::sleep(std::time::Duration::from_millis(250));
                 while fallback_engine.pop_mcu_state().is_some() {
                     nominal_mcu_consumed += 1;
@@ -524,7 +676,8 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
             }
         }
     } else {
-        let nominal_engine = DualTierPerceptionEngine::start(config, CameraFaultMode::Nominal);
+        let nominal_engine =
+            start_engine_with_profile(config, CameraFaultMode::Nominal, options.pacer_profile);
         std::thread::sleep(std::time::Duration::from_millis(250));
         while nominal_engine.pop_mcu_state().is_some() {
             nominal_mcu_consumed += 1;
@@ -612,13 +765,17 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
         && obs_probe.capture_timestamp_ns == Some(valid_imu.timing.captured_at_ns);
 
     // PC-3: Injeção de atraso de 500 ms na câmera — EKF deve manter 1 kHz sem bloqueio.
-    let delayed_engine =
-        DualTierPerceptionEngine::start(config, CameraFaultMode::Delayed { delay_ms: 500 });
+    let delayed_engine = start_engine_with_profile(
+        config,
+        CameraFaultMode::Delayed { delay_ms: 500 },
+        options.pacer_profile,
+    );
     std::thread::sleep(std::time::Duration::from_millis(600));
     let delayed_metrics = delayed_engine.stop();
 
     // PC-6: Câmera offline — entrega contínua de pacotes EKF ao MCU e registro em WorkerExecutionRecord.
-    let offline_engine = DualTierPerceptionEngine::start(config, CameraFaultMode::Offline);
+    let offline_engine =
+        start_engine_with_profile(config, CameraFaultMode::Offline, options.pacer_profile);
     std::thread::sleep(std::time::Duration::from_millis(200));
     let mut offline_mcu_packets = 0u64;
     let mut saw_stale_flag = false;
@@ -736,12 +893,17 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
             verification_mode: real_mode.clone(),
             threshold: "EKF 1 kHz (>= 990 Hz) sem bloqueio sob atraso de 500 ms".into(),
             measured: format!(
-                "{:.1} Hz ({} ciclos em {:.0} ms)",
+                "{:.1} Hz ({} ciclos em {:.0} ms, pacer_profile={}, deadline_overruns={})",
                 delayed_metrics.ekf_effective_hz,
                 delayed_metrics.ekf_cycles,
-                delayed_metrics.duration_ns as f64 / 1_000_000.0
+                delayed_metrics.duration_ns as f64 / 1_000_000.0,
+                options.pacer_profile.as_str(),
+                delayed_metrics.deadline_overruns,
             ),
-            details: "Barramento lock-free manteve o tier proprioceptivo livre de bloqueio durante atraso de 500 ms na câmera.".into(),
+            details: format!(
+                "Barramento lock-free manteve o tier proprioceptivo livre de bloqueio durante atraso de 500 ms na câmera (perfil={}).",
+                options.pacer_profile.as_str()
+            ),
         },
         InvariantAuditResult {
             id: "PC-4".into(),
@@ -752,10 +914,15 @@ pub fn run_conformance_audit_with_options(options: &AuditOptions) -> PerceptionC
             verification_mode: real_mode.clone(),
             threshold: "p99 <= 1.000 ms, >= 990.0 Hz e descarte fail-closed de NaN".into(),
             measured: format!(
-                "p50={prop_p50:.4} ms, p95={prop_p95:.4} ms, p99={prop_p99:.4} ms, hz={:.1}, nan_fail_closed={pc4_nan_fail_closed} (mcu_consumidos={nominal_mcu_consumed})",
-                nominal_metrics.ekf_effective_hz
+                "p50={prop_p50:.4} ms, p95={prop_p95:.4} ms, p99={prop_p99:.4} ms, hz={:.1}, nan_fail_closed={pc4_nan_fail_closed}, pacer_profile={}, deadline_overruns={} (mcu_consumidos={nominal_mcu_consumed})",
+                nominal_metrics.ekf_effective_hz,
+                options.pacer_profile.as_str(),
+                nominal_metrics.deadline_overruns,
             ),
-            details: "Execução em thread dedicada sem alocação dinâmica, rejeitando amostras IMU NaN/fora de faixa em modo fail-closed.".into(),
+            details: format!(
+                "Execução em thread dedicada sem alocação dinâmica, rejeitando amostras IMU NaN/fora de faixa em modo fail-closed (perfil={}).",
+                options.pacer_profile.as_str()
+            ),
         },
         InvariantAuditResult {
             id: "PC-5".into(),

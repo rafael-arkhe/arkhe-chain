@@ -53,6 +53,14 @@ impl PacerProfile {
             )),
         }
     }
+
+    /// Instancia o `RealTimePacer` correspondente ao perfil selecionado.
+    pub fn build_pacer(self) -> Box<dyn RealTimePacer> {
+        match self {
+            Self::PosixStrictRt => Box::new(PosixRealTimePacer),
+            Self::HybridSpinNonRt => Box::new(HybridSpinPacer),
+        }
+    }
 }
 
 impl std::fmt::Display for PacerProfile {
@@ -104,21 +112,28 @@ pub fn default_realtime_pacer() -> Box<dyn RealTimePacer> {
     Box::new(PosixRealTimePacer)
 }
 
-/// Temporizador portátil baseado em `std::thread::sleep` + spin curto (fallback não-POSIX).
+/// Temporizador híbrido para hosts Linux não-RT em CI: usa `std::thread::yield_now()`
+/// cooperativo até a janela final de spin e `spin_loop()` nos últimos microssegundos antes
+/// de `deadline_ns`, evitando o timer slack de `clock_nanosleep`/`std::thread::sleep`.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct StdRealTimePacer;
+pub struct HybridSpinPacer;
 
-impl RealTimePacer for StdRealTimePacer {
+impl HybridSpinPacer {
+    /// Janela final (em nanossegundos) dedicada a `spin_loop()` antes do deadline.
+    pub const SPIN_WINDOW_NS: u64 = 50_000;
+}
+
+impl RealTimePacer for HybridSpinPacer {
     #[inline]
     fn sleep_until_ns(&mut self, clock: &MonotonicClock, deadline_ns: u64, running: &AtomicBool) {
-        let after_ns = clock.now_ns();
-        if deadline_ns > after_ns {
-            let remaining_ns = deadline_ns - after_ns;
-            if remaining_ns > 250_000 {
-                #[cfg(not(target_arch = "wasm32"))]
-                std::thread::sleep(std::time::Duration::from_nanos(remaining_ns - 150_000));
+        while running.load(Ordering::Acquire) {
+            let now_ns = clock.now_ns();
+            if now_ns >= deadline_ns {
+                break;
             }
-            while running.load(Ordering::Acquire) && clock.now_ns() < deadline_ns {
+            if deadline_ns - now_ns > Self::SPIN_WINDOW_NS {
+                std::thread::yield_now();
+            } else {
                 std::hint::spin_loop();
             }
         }
@@ -172,6 +187,7 @@ pub struct EngineRunMetrics {
     pub duration_ns: u64,
     pub ekf_cycles: u64,
     pub ekf_effective_hz: f64,
+    pub deadline_overruns: u64,
     pub vision_frames_processed: u64,
     pub mcu_packets_produced: u64,
     pub mcu_packets_overwritten: u64,
@@ -209,6 +225,7 @@ pub struct DualTierPerceptionEngine {
 #[cfg(not(target_arch = "wasm32"))]
 struct ProprioThreadReport {
     cycles: u64,
+    deadline_overruns: u64,
     capture_to_timestamp_ns: Vec<u64>,
     cycle_latencies_ns: Vec<u64>,
 }
@@ -403,6 +420,7 @@ impl DualTierPerceptionEngine {
             duration_ns,
             ekf_cycles: proprio.cycles,
             ekf_effective_hz,
+            deadline_overruns: proprio.deadline_overruns,
             vision_frames_processed: vision.frames_processed,
             mcu_packets_produced: self.shared.mcu_ring.produced_count(),
             mcu_packets_overwritten: self.shared.mcu_ring.overwritten_count(),
@@ -456,6 +474,7 @@ fn run_proprioceptive_loop(
     let mut next_deadline_ns = shared.clock.now_ns();
     let mut prev_imu_ns: Option<u64> = None;
     let mut cycles = 0u64;
+    let mut deadline_overruns = 0u64;
 
     while shared.running.load(Ordering::Acquire) {
         let cycle_start_ns = shared.clock.now_ns();
@@ -496,18 +515,20 @@ fn run_proprioceptive_loop(
         }
         cycles += 1;
 
-        // Temporização determinística de 1 kHz via `RealTimePacer` (`clock_nanosleep` em Linux).
+        // Temporização determinística de 1 kHz via `RealTimePacer` (`clock_nanosleep` em Linux RT
+        // ou `HybridSpinPacer` em CI não-RT), registrando estouros de deadline sem reset silencioso.
         next_deadline_ns = next_deadline_ns.saturating_add(period_ns);
         let after_ns = shared.clock.now_ns();
         if next_deadline_ns > after_ns {
             pacer.sleep_until_ns(&shared.clock, next_deadline_ns, &shared.running);
-        } else if after_ns.saturating_sub(next_deadline_ns) > period_ns * 4 {
-            next_deadline_ns = after_ns;
+        } else {
+            deadline_overruns = deadline_overruns.saturating_add(1);
         }
     }
 
     ProprioThreadReport {
         cycles,
+        deadline_overruns,
         capture_to_timestamp_ns,
         cycle_latencies_ns,
     }
