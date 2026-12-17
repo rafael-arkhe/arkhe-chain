@@ -85,17 +85,17 @@ struct Args {
     #[arg(long)]
     lease_key_id: Option<String>,
 
-    /// Caminho do arquivo de entrada GPIO para linha física de E-stop de hardware.
-    #[arg(long)]
-    estop_gpio: Option<PathBuf>,
-
-    /// Caminho do arquivo de parada de hardware (`FileHardwareStopSink`) para linha de E-stop.
-    #[arg(long)]
-    estop_file: Option<PathBuf>,
-
     /// Chave pública Ed25519 (32 bytes hex) para verificar `SafetyEpochLease`.
     #[arg(long)]
     lease_verifying_key_hex: Option<String>,
+
+    /// Caminho opcional do pino GPIO sysfs de E-stop de hardware.
+    #[arg(long)]
+    estop_gpio: Option<PathBuf>,
+
+    /// Caminho opcional de arquivo de E-stop de hardware para integração local.
+    #[arg(long)]
+    estop_file: Option<PathBuf>,
 }
 
 fn touch_heartbeat(path: &Path) {

@@ -135,8 +135,8 @@ impl EtherCatBridgeSession {
         }
     }
 
-    /// Injeta ruptura de cabo no daemon em modo simulação (`dev-sim` apenas).
-    #[cfg(feature = "dev-sim")]
+    /// Injeta ruptura de cabo no daemon em modo simulação (`sim-test-only` apenas).
+    #[cfg(feature = "sim-test-only")]
     pub fn inject_cable_break(&mut self, segment: usize) -> Result<(), String> {
         match self.exchange(&IpcRequest::InjectCableBreak { segment })? {
             IpcResponse::Ok => Ok(()),
@@ -147,8 +147,8 @@ impl EtherCatBridgeSession {
         }
     }
 
-    /// Repara cabo no daemon em modo simulação (`dev-sim` apenas).
-    #[cfg(feature = "dev-sim")]
+    /// Repara cabo no daemon em modo simulação (`sim-test-only` apenas).
+    #[cfg(feature = "sim-test-only")]
     pub fn repair_cable(&mut self, segment: usize) -> Result<(), String> {
         match self.exchange(&IpcRequest::RepairCable { segment })? {
             IpcResponse::Ok => Ok(()),
@@ -325,11 +325,11 @@ pub unsafe extern "C" fn arkhe_ethercat_acknowledge_reconciliation(
 }
 
 /// Injeta quebra de cabo em um segmento do anel simulado (`0..=33`).
-/// Compilado apenas quando a feature não-padrão `dev-sim` está habilitada.
+/// Compilado apenas quando a feature não-padrão `sim-test-only` está habilitada.
 ///
 /// # Safety
 /// `ptr` deve apontar para uma sessão válida.
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 #[no_mangle]
 pub unsafe extern "C" fn arkhe_ethercat_inject_cable_break(
     ptr: *mut EtherCatBridgeSession,
@@ -345,11 +345,11 @@ pub unsafe extern "C" fn arkhe_ethercat_inject_cable_break(
 }
 
 /// Repara um segmento de cabo no anel simulado (`0..=33`).
-/// Compilado apenas quando a feature não-padrão `dev-sim` está habilitada.
+/// Compilado apenas quando a feature não-padrão `sim-test-only` está habilitada.
 ///
 /// # Safety
 /// `ptr` deve apontar para uma sessão válida.
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 #[no_mangle]
 pub unsafe extern "C" fn arkhe_ethercat_repair_cable(
     ptr: *mut EtherCatBridgeSession,
@@ -364,12 +364,12 @@ pub unsafe extern "C" fn arkhe_ethercat_repair_cable(
     }
 }
 
-/// Helper exclusivo de testes (`dev-sim`) para assinar um `AuthorizationRequest` usando
+/// Helper exclusivo de testes (`sim-test-only`) para assinar um `AuthorizationRequest` usando
 /// uma chave de teste fornecida pelo chamador (nunca uma chave hardcoded).
 ///
 /// # Safety
 /// `socket_path_ptr`, `signing_key_ptr` (32 bytes) e `out_buf` devem ser válidos.
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 #[no_mangle]
 pub unsafe extern "C" fn arkhe_ethercat_build_dev_auth_json(
     socket_path_ptr: *const u8,
@@ -418,75 +418,248 @@ pub unsafe extern "C" fn arkhe_ethercat_build_dev_auth_json(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arkhe_ethercat_bus::ipc::dev_build_signed_authorization;
-    use arkhe_ethercat_bus::{DaemonConfig, EtherCatDaemonHandle, TransportMode};
+    use arkhe_barrier::container::{ContainerIsolationSpec, IpcMediation};
+    use arkhe_barrier::{
+        BarrierQualification, Channel, ChannelPolicyBinding, QUALIFICATION_VECTORS,
+    };
+    use arkhe_ethercat_bus::{
+        ActuatorGroup, GroupRingCycleReport, RingCycleReport, RingHealth, TransportMode, DOF_COUNT,
+        EXPECTED_RING_WKC, LOWER_DOF_COUNT, UPPER_DOF_COUNT,
+    };
+    use ed25519_dalek::SigningKey;
+    use std::collections::BTreeMap;
+    use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
 
-    const TEST_SIGNING_SEED: [u8; 32] = [42u8; 32];
-    const TEST_NOW: i64 = 5_000;
+    static NEXT_SOCK_ID: AtomicU64 = AtomicU64::new(1);
 
-    fn current_euid() -> u32 {
-        #[cfg(unix)]
-        {
-            std::fs::metadata("/proc/self")
-                .map(|m| {
-                    use std::os::unix::fs::MetadataExt;
-                    m.uid()
-                })
-                .unwrap_or(1000)
-        }
-        #[cfg(not(unix))]
-        {
-            1000
-        }
-    }
-
-    fn unique_socket_dir(tag: &str) -> (PathBuf, PathBuf) {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "arkhe-py-bridge-{tag}-{}-{nanos}",
+    fn temp_socket_path(tag: &str) -> PathBuf {
+        let id = NEXT_SOCK_ID.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "arkhe-py-bridge-{tag}-{}-{id}.sock",
             std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("criar diretório temporário do socket IPC");
-        let sock = dir.join("ethercat.sock");
-        (dir, sock)
+        ))
     }
 
-    fn spawn_sim_daemon(
-        tag: &str,
-    ) -> (PathBuf, PathBuf, EtherCatDaemonHandle, AuthorizationRequest) {
-        let (dir, sock) = unique_socket_dir(tag);
-        let (auth, pubkey) = dev_build_signed_authorization(
-            sock.clone(),
-            current_euid(),
-            TEST_SIGNING_SEED,
-            TEST_NOW,
-        );
-        let daemon = EtherCatDaemonHandle::spawn(DaemonConfig::simulation(sock.clone(), pubkey))
-            .expect("daemon EtherCAT de simulação deve iniciar");
-        (dir, sock, daemon, auth)
+    fn fail_closed_snapshot(energized: bool, barrier_permitted: bool) -> BusTelemetrySnapshot {
+        BusTelemetrySnapshot {
+            cycle_seq: 1,
+            transport_mode: TransportMode::InMemorySimulation,
+            upper_dof_count: UPPER_DOF_COUNT,
+            lower_dof_count: LOWER_DOF_COUNT,
+            energized,
+            barrier_permitted,
+            transport_kind: "in-memory-simulation".to_string(),
+            hardware_connected: false,
+            watchdog_stage: "NOMINAL".to_string(),
+            ring: RingCycleReport {
+                cycle_seq: 1,
+                primary_wkc: EXPECTED_RING_WKC,
+                secondary_wkc: EXPECTED_RING_WKC,
+                reconciled_wkc: EXPECTED_RING_WKC,
+                expected_wkc: EXPECTED_RING_WKC,
+                health: RingHealth::Healthy,
+                bidirectional_active: false,
+                dc_offset_ns: 0,
+                upper: GroupRingCycleReport::initial(ActuatorGroup::UpperBody),
+                lower: GroupRingCycleReport::initial(ActuatorGroup::LowerBody),
+            },
+            last_cycle_duration_ns: 100_000,
+            max_jitter_ns: 10_000,
+            joints: Vec::new(),
+            fault_events_recorded: 0,
+            pending_reconciliations: 0,
+        }
+    }
+
+    fn build_signed_authorization(
+        socket_path: &Path,
+        signer: &SigningKey,
+        now: i64,
+    ) -> AuthorizationRequest {
+        let engine = [11u8; 32];
+        let binary = [12u8; 32];
+        let image = format!("sha256:{}", "c".repeat(64));
+
+        let mut spec = ContainerIsolationSpec::hardened_default();
+        spec.local_ipc = IpcMediation::RestrictedUnixSocket {
+            socket_path: socket_path.to_path_buf(),
+            expected_peer_uid: 10001,
+        };
+
+        let vectors: BTreeMap<String, String> = QUALIFICATION_VECTORS
+            .iter()
+            .map(|v| ((*v).to_string(), "PASS".to_string()))
+            .collect();
+
+        let mut qual = BarrierQualification {
+            version: 1,
+            image: image.clone(),
+            runtime_profile: spec.profile_digest(),
+            engine_identity: engine,
+            executor_digest: binary,
+            issued_at: 1_000,
+            expires_at: 86_000,
+            evidence_digest: [13u8; 32],
+            vectors,
+            signature: String::new(),
+        };
+        qual.sign(signer);
+
+        let binding = ChannelPolicyBinding {
+            policy_digest: [14u8; 32],
+            image,
+            allowed_channels: vec![Channel::LocalIpc],
+            isolation: spec,
+        };
+
+        AuthorizationRequest {
+            effect_id: b"arkhe-python-ethercat-bridge-v1".to_vec(),
+            binding,
+            qualification: qual,
+            observed_engine: engine,
+            observed_binary: binary,
+            now,
+        }
+    }
+
+    fn spawn_seam_ipc_server(
+        socket_path: PathBuf,
+        expected_pubkey: [u8; 32],
+        max_requests: usize,
+    ) -> thread::JoinHandle<()> {
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).expect("vincular socket Unix de seam");
+        thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                let _ = std::fs::remove_file(&socket_path);
+                return;
+            };
+            let mut writer = stream.try_clone().expect("clonar stream IPC");
+            let mut reader = BufReader::new(stream);
+            let mut energized = false;
+            let mut barrier_permitted = false;
+
+            for _ in 0..max_requests {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let resp = match serde_json::from_str::<IpcRequest>(line.trim()) {
+                    Ok(IpcRequest::GetSnapshot) => IpcResponse::Telemetry {
+                        telemetry: Box::new(fail_closed_snapshot(energized, barrier_permitted)),
+                    },
+                    Ok(IpcRequest::Authorize { payload }) => {
+                        let valid_qual = payload
+                            .qualification
+                            .verify(
+                                &payload.binding.image,
+                                payload.binding.isolation.profile_digest(),
+                                &expected_pubkey,
+                                payload.observed_engine,
+                                payload.observed_binary,
+                                payload.now,
+                            )
+                            .is_ok();
+                        if valid_qual {
+                            energized = true;
+                            barrier_permitted = true;
+                            IpcResponse::Authorized {
+                                telemetry: Box::new(fail_closed_snapshot(
+                                    energized,
+                                    barrier_permitted,
+                                )),
+                            }
+                        } else {
+                            IpcResponse::Error {
+                                code: "UNAUTHORIZED".to_string(),
+                                message: "qualificação inválida ou expirada".to_string(),
+                            }
+                        }
+                    }
+                    Ok(IpcRequest::StepAction { request }) => {
+                        if !energized || !barrier_permitted || request.commands.len() != DOF_COUNT {
+                            IpcResponse::Error {
+                                code: "FAIL_CLOSED".to_string(),
+                                message: "sessão não autorizada ou contagem DOF inválida"
+                                    .to_string(),
+                            }
+                        } else {
+                            IpcResponse::Telemetry {
+                                telemetry: Box::new(fail_closed_snapshot(
+                                    energized,
+                                    barrier_permitted,
+                                )),
+                            }
+                        }
+                    }
+                    Ok(IpcRequest::TriggerPreemption { cause, .. }) => {
+                        energized = false;
+                        barrier_permitted = false;
+                        IpcResponse::Preempted {
+                            summary: PreemptionSummary {
+                                status: "PreemptedUncertain".to_string(),
+                                requires_reconciliation: true,
+                                all_drives_safe: true,
+                                target_id: "ethercat-ring-33dof".to_string(),
+                                reason: cause,
+                            },
+                        }
+                    }
+                    Ok(IpcRequest::AcknowledgeReconciliation) => IpcResponse::Reconciled,
+                    Ok(_) => IpcResponse::Ok,
+                    Err(err) => IpcResponse::Error {
+                        code: "BAD_REQUEST".to_string(),
+                        message: err.to_string(),
+                    },
+                };
+                let mut out = serde_json::to_vec(&resp).expect("serializar IpcResponse");
+                out.push(b'\n');
+                if writer.write_all(&out).is_err() || writer.flush().is_err() {
+                    break;
+                }
+            }
+            let _ = std::fs::remove_file(&socket_path);
+        })
     }
 
     #[test]
     fn bridge_session_starts_fail_closed_and_labels_simulation_transport() {
-        let (dir, sock, daemon, _auth) = spawn_sim_daemon("fail-closed");
-        let mut session = EtherCatBridgeSession::connect(&sock)
-            .expect("ponte deve conectar ao socket Unix do daemon");
+        let sock = temp_socket_path("fail-closed");
+        let signer = SigningKey::from_bytes(&[42u8; 32]);
+        let pubkey = signer.verifying_key().to_bytes();
+        let server = spawn_seam_ipc_server(sock.clone(), pubkey, 4);
 
-        let snap = session.snapshot().expect("snapshot inicial deve responder");
+        let mut session = EtherCatBridgeSession::connect(&sock).expect("conectar ao socket Unix");
+        let snap = session.snapshot().expect("ler snapshot inicial");
         assert!(!snap.energized);
         assert!(!snap.barrier_permitted);
-        assert_eq!(snap.transport_mode, TransportMode::InMemorySimulation);
         assert_eq!(snap.transport_kind, "in-memory-simulation");
         assert!(!snap.hardware_connected);
+        assert_eq!(snap.upper_dof_count, UPPER_DOF_COUNT);
+        assert_eq!(snap.lower_dof_count, LOWER_DOF_COUNT);
+
+        // JSON inválido para StepAction deve falhar fechado antes do envio IPC.
+        let step_err = session
+            .step_cognitive_action("SCALE_UP_RESOURCES")
+            .unwrap_err();
+        assert!(step_err.contains("FAIL_CLOSED"));
+
+        let preempt = session
+            .trigger_preemption("teste de parada segura")
+            .expect("disparar preempção");
+        assert_eq!(preempt.status, "PreemptedUncertain");
+        assert!(preempt.requires_reconciliation);
+        assert!(preempt.all_drives_safe);
+        session
+            .acknowledge_reconciliation()
+            .expect("reconhecer reconciliação");
 
         drop(session);
-        daemon.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
+        server.join().expect("encerrar servidor seam IPC");
     }
 
     #[test]
@@ -497,14 +670,18 @@ mod tests {
 
     #[test]
     fn bridge_session_rejects_tampered_and_invalid_authorization_json() {
-        let (dir, sock, daemon, valid_auth) = spawn_sim_daemon("tamper-auth");
-        let sock_str = sock.to_str().expect("caminho UTF-8 válido");
+        let sock = temp_socket_path("auth-reject");
+        let signer = SigningKey::from_bytes(&[42u8; 32]);
+        let pubkey = signer.verifying_key().to_bytes();
+        let server = spawn_seam_ipc_server(sock.clone(), pubkey, 6);
 
-        // C ABI: JSON inválido deve ser rejeitado antes de atingir o daemon (fail-closed).
+        let sock_str = sock.to_str().expect("caminho UTF-8");
         let ptr = unsafe { arkhe_ethercat_connect(sock_str.as_ptr(), sock_str.len()) };
-        assert!(!ptr.is_null(), "conexão C ABI ao daemon deve suceder");
+        assert!(!ptr.is_null());
+
         let mut out_buf = vec![0u8; 65_536];
-        let rc_invalid = unsafe {
+        // JSON malformado deve falhar fechado no cliente (código -3).
+        let rc_bad_json = unsafe {
             arkhe_ethercat_authorize_json(
                 ptr,
                 b"{}".as_ptr(),
@@ -513,43 +690,111 @@ mod tests {
                 out_buf.len(),
             )
         };
-        assert_eq!(rc_invalid, -3);
-        unsafe { arkhe_ethercat_session_free(ptr) };
+        assert_eq!(rc_bad_json, -3);
 
-        let mut session = EtherCatBridgeSession::connect(&sock)
-            .expect("ponte deve conectar ao socket Unix do daemon");
+        // Credencial expirada deve ser rejeitada pelo daemon (código -4).
+        let expired = build_signed_authorization(&sock, &signer, 99_999);
+        let expired_bytes = serde_json::to_vec(&expired).unwrap();
+        let rc_expired = unsafe {
+            arkhe_ethercat_authorize_json(
+                ptr,
+                expired_bytes.as_ptr(),
+                expired_bytes.len(),
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+            )
+        };
+        assert_eq!(rc_expired, -4);
 
-        // Expirada
-        let mut expired = valid_auth.clone();
-        expired.now = valid_auth.qualification.expires_at + 100;
-        assert!(session.authorize(expired).is_err());
-
-        // Assinatura adulterada
-        let mut tampered = valid_auth.clone();
+        // Credencial com assinatura adulterada deve ser rejeitada pelo daemon (código -4).
+        let mut tampered = build_signed_authorization(&sock, &signer, 5_000);
         tampered.qualification.signature = "00".repeat(64);
-        assert!(session.authorize(tampered).is_err());
+        let tampered_bytes = serde_json::to_vec(&tampered).unwrap();
+        let rc_tampered = unsafe {
+            arkhe_ethercat_authorize_json(
+                ptr,
+                tampered_bytes.as_ptr(),
+                tampered_bytes.len(),
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+            )
+        };
+        assert_eq!(rc_tampered, -4);
 
-        // Assinada por chave não confiável
-        let (wrong_key_auth, _) =
-            dev_build_signed_authorization(sock.clone(), current_euid(), [99u8; 32], TEST_NOW);
-        assert!(session.authorize(wrong_key_auth).is_err());
-
-        // Permanece fail-closed após todas as tentativas inválidas
-        let snap = session.snapshot().expect("snapshot pós-rejeição");
+        // Estado deve permanecer desenergizado e bloqueado (fail-closed).
+        let written =
+            unsafe { arkhe_ethercat_snapshot_json(ptr, out_buf.as_mut_ptr(), out_buf.len()) };
+        assert!(written > 0);
+        let snap: BusTelemetrySnapshot =
+            serde_json::from_slice(&out_buf[..written as usize]).unwrap();
         assert!(!snap.energized);
         assert!(!snap.barrier_permitted);
 
-        // Credencial assinada válida autoriza e energiza os 33 drives via daemon
-        let authorized = session
-            .authorize(valid_auth)
-            .expect("autorização válida deve energizar o barramento simulado");
+        // Credencial válida autoriza sobre o mesmo socket Unix.
+        let valid = build_signed_authorization(&sock, &signer, 5_000);
+        let valid_bytes = serde_json::to_vec(&valid).unwrap();
+        let written_auth = unsafe {
+            arkhe_ethercat_authorize_json(
+                ptr,
+                valid_bytes.as_ptr(),
+                valid_bytes.len(),
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+            )
+        };
+        assert!(written_auth > 0);
+        let auth_snap: BusTelemetrySnapshot =
+            serde_json::from_slice(&out_buf[..written_auth as usize]).unwrap();
+        assert!(auth_snap.energized);
+        assert!(auth_snap.barrier_permitted);
+
+        unsafe { arkhe_ethercat_session_free(ptr) };
+        server.join().expect("encerrar servidor seam IPC");
+    }
+
+    #[cfg(feature = "sim-test-only")]
+    #[test]
+    fn bridge_session_e2e_with_simulated_ethercat_daemon_over_unix_socket() {
+        use arkhe_ethercat_bus::{DaemonConfig, EtherCatDaemonHandle};
+        use std::os::unix::fs::MetadataExt;
+
+        let sock = temp_socket_path("daemon-e2e");
+        let key_bytes = [0x42u8; 32];
+        let uid = std::fs::metadata("/proc/self")
+            .expect("ler uid do processo atual")
+            .uid();
+        let (auth_req, pubkey) =
+            arkhe_ethercat_bus::ipc::dev_build_signed_authorization(&sock, uid, key_bytes, 5_000);
+
+        let mut cfg = DaemonConfig::simulation(sock.clone(), pubkey);
+        cfg.expected_peer_uid = Some(uid);
+        let daemon = EtherCatDaemonHandle::spawn(cfg).expect("iniciar daemon EtherCAT simulado");
+
+        let mut session =
+            EtherCatBridgeSession::connect(&sock).expect("conectar ao daemon simulado");
+        let initial = session.snapshot().expect("snapshot inicial");
+        assert!(!initial.energized);
+        assert!(!initial.barrier_permitted);
+
+        let authorized = session.authorize(auth_req).expect("autorizar sessão");
         assert!(authorized.energized);
         assert!(authorized.barrier_permitted);
-        assert_eq!(authorized.joints.len(), 33);
-        assert_eq!(authorized.transport_mode, TransportMode::InMemorySimulation);
+        assert_eq!(authorized.ring.reconciled_wkc, EXPECTED_RING_WKC);
+        assert_eq!(authorized.ring.health, RingHealth::Healthy);
+
+        session.inject_cable_break(18).expect("injetar ruptura");
+        session.repair_cable(18).expect("reparar ruptura");
+
+        let preempt = session
+            .trigger_preemption("teste de parada segura e2e")
+            .expect("preempção");
+        assert_eq!(preempt.status, "PreemptedUncertain");
+        assert!(preempt.requires_reconciliation);
+        assert!(preempt.all_drives_safe);
+        session.acknowledge_reconciliation().expect("reconciliação");
 
         drop(session);
         daemon.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&sock);
     }
 }

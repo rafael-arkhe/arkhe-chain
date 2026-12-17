@@ -102,7 +102,13 @@ def main(argv: list[str] | None = None) -> int:
         print("FAIL: one or more probes deviated from expected verdict.", file=sys.stderr)
         return 1
 
-    print("PASS: deterministic behavioral red-team regression suite succeeded.")
+    runtime_errors = br.verify_active_runtime_suites(ROOT)
+    if runtime_errors:
+        for err in runtime_errors:
+            print(err, file=sys.stderr)
+        return 1
+
+    print("PASS: deterministic behavioral red-team regression suite and Rust runtimes succeeded.")
     return 0
 
 

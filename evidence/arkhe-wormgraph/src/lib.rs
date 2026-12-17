@@ -43,23 +43,60 @@ impl WormGraph {
     /// Recomputa o `record_hash` canônico (BLAKE3) a partir dos campos imutáveis do envelope
     /// (`kind`, `subject`, `payload_digest`, `policy_digest`, `causal_parents`).
     pub fn compute_record_hash(envelope: &EvidenceEnvelope) -> Digest32 {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&(envelope.kind.len() as u64).to_le_bytes());
-        buf.extend_from_slice(envelope.kind.as_bytes());
-        buf.extend_from_slice(&envelope.subject.0);
-        buf.extend_from_slice(&envelope.payload_digest.0);
-        match envelope.policy_digest {
-            Some(policy) => {
-                buf.push(1);
-                buf.extend_from_slice(&policy.0);
+        #[cfg(not(kani))]
+        {
+            let cap = 8
+                + envelope.kind.len()
+                + 32
+                + 32
+                + if envelope.policy_digest.is_some() {
+                    33
+                } else {
+                    1
+                }
+                + 8
+                + envelope.causal_parents.len() * 32;
+            let mut buf = Vec::with_capacity(cap);
+            buf.extend_from_slice(&(envelope.kind.len() as u64).to_le_bytes());
+            buf.extend_from_slice(envelope.kind.as_bytes());
+            buf.extend_from_slice(&envelope.subject.0);
+            buf.extend_from_slice(&envelope.payload_digest.0);
+            match envelope.policy_digest {
+                Some(policy) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&policy.0);
+                }
+                None => buf.push(0),
             }
-            None => buf.push(0),
+            buf.extend_from_slice(&(envelope.causal_parents.len() as u64).to_le_bytes());
+            for parent in &envelope.causal_parents {
+                buf.extend_from_slice(&parent.0);
+            }
+            Digest32::blake3(WORMGRAPH_ENVELOPE_DOMAIN, &buf)
         }
-        buf.extend_from_slice(&(envelope.causal_parents.len() as u64).to_le_bytes());
-        for parent in &envelope.causal_parents {
-            buf.extend_from_slice(&parent.0);
+        #[cfg(kani)]
+        {
+            let mut h = arkhe_core::digest::KaniHasher::new(WORMGRAPH_ENVELOPE_DOMAIN);
+            h.update(&(envelope.kind.len() as u64).to_le_bytes());
+            h.update(envelope.kind.as_bytes());
+            h.update(&envelope.subject.0);
+            h.update(&envelope.payload_digest.0);
+            match envelope.policy_digest {
+                Some(policy) => {
+                    h.update(&[1]);
+                    h.update(&policy.0);
+                }
+                None => h.update(&[0]),
+            }
+            h.update(&(envelope.causal_parents.len() as u64).to_le_bytes());
+            assert!(envelope.causal_parents.len() <= 4);
+            let mut i = 0;
+            while i < 4 && i < envelope.causal_parents.len() {
+                h.update(&envelope.causal_parents[i].0);
+                i += 1;
+            }
+            h.finalize()
         }
-        Digest32::blake3(WORMGRAPH_ENVELOPE_DOMAIN, &buf)
     }
 
     /// Constrói um `EvidenceEnvelope` com `record_hash` canônico computado a partir dos campos.

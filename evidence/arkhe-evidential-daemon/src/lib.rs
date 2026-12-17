@@ -18,4 +18,4 @@ pub use crypto::{
     PinnedMlDsa65Verifier,
 };
 pub use server::{serve_unix_socket, EvidentialDaemonClient, EvidentialDaemonEngine};
-pub use wal::FileEvidentialWal;
+pub use wal::SqliteEvidentialWal;

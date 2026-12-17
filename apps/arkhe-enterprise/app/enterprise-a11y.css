@@ -1,0 +1,40 @@
+/*
+ * Sobrescritas locais de acessibilidade (WCAG 2.2 Nível A/AA) para Arkhe Enterprise.
+ * Importado imediatamente após @arkhe/ui/styles/enterprise.css em app/layout.tsx.
+ *
+ * Limpeza futura: remover este arquivo e o import em app/layout.tsx assim que o
+ * pacote @arkhe/ui upstream (rafael-arkhe/arkhe) publicar uma nova versão com o
+ * contraste de .ent-choice / .ent-focus-row e os resets de .ent-fieldset.
+ */
+
+/* WCAG 2.2 SC 1.4.3 — Contraste mínimo de texto em cartões de escolha selecionados */
+.ent-choice small {
+  color: var(--arkhe-on-surface-variant);
+}
+
+/* WCAG 2.2 SC 1.4.11 — Contraste não textual (3:1) em bordas de cartões interativos */
+.ent-choice,
+.ent-focus-row {
+  border-color: var(--arkhe-input-border);
+}
+
+/* WCAG 2.2 SC 1.3.1 — Reset visual para agrupamentos nativos <fieldset>/<legend> */
+.ent-fieldset {
+  border: 0;
+  margin: 18px 0;
+  padding: 0;
+  min-width: 0;
+}
+
+.ent-fieldset > legend {
+  padding: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--arkhe-on-surface);
+}
+
+.ent-fieldset .ent-persona-grid,
+.ent-fieldset .ent-sector-grid {
+  margin-top: 10px;
+  margin-bottom: 0;
+}
