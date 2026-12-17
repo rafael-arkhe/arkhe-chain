@@ -1,6 +1,8 @@
 name: arkhe-p2p dependency policy
 on:
   push:
+    branches:
+      - main
   pull_request:
   workflow_dispatch:
 

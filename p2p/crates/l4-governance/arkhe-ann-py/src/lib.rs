@@ -5,6 +5,10 @@ use arkhe_ann_spec::{
     DEFAULT_MAX_GRAD_NORM_FP, FIXED_POINT_SCALE, RSI_STEP_DELTA_SCHEMA_VERSION,
 };
 use arkhe_core::Digest32;
+use arkhe_rsi_verifier::{
+    CanonicalRsiVerifier, RsiEvidenceVerifier, RsiVerificationPolicy as RustVerifierPolicy,
+    RsiVerifierError, SignedRsiEvidenceEnvelope,
+};
 use ed25519_dalek::{Signature, VerifyingKey};
 use pyo3::create_exception;
 use pyo3::exceptions::PyValueError;
@@ -97,6 +101,60 @@ fn rsi_evidence_error_to_py(err: RsiEvidenceError) -> PyErr {
         }
         RsiEvidenceError::UnsignedOrUnboundTelemetry(reason) => {
             AnnVerificationError::new_err(format!("[UnsignedOrUnboundTelemetry] {reason}"))
+        }
+    }
+}
+
+fn rsi_verifier_error_to_py(err: RsiVerifierError) -> PyErr {
+    match err {
+        RsiVerifierError::CanonicalEvidence(inner) => rsi_evidence_error_to_py(inner),
+        RsiVerifierError::UnsupportedEnvelopeSchemaVersion { .. } => AnnVerificationError::new_err(
+            "[UnsupportedEnvelopeSchemaVersion] unsupported_envelope_schema_version",
+        ),
+        RsiVerifierError::UnsupportedBundleSchemaVersion { .. } => AnnVerificationError::new_err(
+            "[UnsupportedBundleSchemaVersion] unsupported_bundle_schema_version",
+        ),
+        RsiVerifierError::EmptyTrustRoots => {
+            AnnVerificationError::new_err("[EmptyTrustRoots] empty_trust_roots")
+        }
+        RsiVerifierError::EmptyTrustedNostrPubkeys => {
+            AnnVerificationError::new_err("[EmptyTrustedNostrPubkeys] empty_trusted_nostr_pubkeys")
+        }
+        RsiVerifierError::UnsupportedAttestationScheme { .. } => AnnVerificationError::new_err(
+            "[UnsupportedAttestationScheme] unsupported_attestation_scheme",
+        ),
+        RsiVerifierError::InvalidAttestationKey { .. } => {
+            AnnVerificationError::new_err("[InvalidAttestationKey] invalid_attestation_key")
+        }
+        RsiVerifierError::UntrustedAttestationKey { .. } => {
+            AnnVerificationError::new_err("[UntrustedAttestationKey] untrusted_attestation_key")
+        }
+        RsiVerifierError::InvalidAttestationSignature { .. } => AnnVerificationError::new_err(
+            "[InvalidAttestationSignature] invalid_attestation_signature",
+        ),
+        RsiVerifierError::InvalidEnvelopeDigest { .. } => {
+            AnnVerificationError::new_err("[InvalidEnvelopeDigest] invalid_envelope_digest")
+        }
+        RsiVerifierError::EnvelopeDigestMismatch { .. } => {
+            AnnVerificationError::new_err("[EnvelopeDigestMismatch] envelope_digest_mismatch")
+        }
+        RsiVerifierError::UnexpectedNeuralCertificateInV2 => AnnVerificationError::new_err(
+            "[UnexpectedNeuralCertificateInV2] unexpected_neural_certificate_in_v2",
+        ),
+        RsiVerifierError::MissingNeuralCertificateInV3 => AnnVerificationError::new_err(
+            "[MissingNeuralCertificateInV3] missing_neural_abstraction_certificate",
+        ),
+        RsiVerifierError::InvalidNeuralCertificate { reason } => {
+            AnnVerificationError::new_err(format!("[InvalidNeuralCertificate] {reason}"))
+        }
+        RsiVerifierError::NeuralCertificateDigestMismatch { .. } => AnnVerificationError::new_err(
+            "[NeuralCertificateDigestMismatch] certificate_digest_mismatch",
+        ),
+        RsiVerifierError::EvalVerdictHashMismatch { .. } => {
+            AnnVerificationError::new_err("[EvalVerdictHashMismatch] eval_verdict_hash_mismatch")
+        }
+        RsiVerifierError::Serialization(reason) => {
+            AnnVerificationError::new_err(format!("[Serialization] {reason}"))
         }
     }
 }
@@ -403,6 +461,49 @@ fn verify_rsi_evidence_bundle_json(
     Ok(acc.accumulator_hash().to_hex())
 }
 
+/// Verifica um envelope RSI assinado com Ed25519 (`arkhe.rsi.evidence_envelope.v2` ou `v3`)
+/// em modo fail-closed via `arkhe_rsi_verifier::CanonicalRsiVerifier`.
+#[pyfunction]
+#[pyo3(signature = (
+    envelope_json,
+    trusted_ed25519_pubkeys,
+    trusted_nostr_pubkeys,
+    *,
+    policy_ceiling = None,
+    max_grad_norm_fp = DEFAULT_MAX_GRAD_NORM_FP,
+))]
+fn verify_rsi_evidence_envelope_json(
+    envelope_json: &str,
+    trusted_ed25519_pubkeys: Vec<String>,
+    trusted_nostr_pubkeys: Vec<String>,
+    policy_ceiling: Option<PyConvergenceBounds>,
+    max_grad_norm_fp: u64,
+) -> PyResult<String> {
+    let envelope: SignedRsiEvidenceEnvelope = serde_json::from_str(envelope_json)
+        .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
+
+    let mut trust_roots = Vec::with_capacity(trusted_ed25519_pubkeys.len());
+    for pk_hex in &trusted_ed25519_pubkeys {
+        let trimmed = pk_hex.trim();
+        let pk_bytes = hex::decode(trimmed).map_err(|_| {
+            AnnVerificationError::new_err("[InvalidAttestationKey] invalid_attestation_key")
+        })?;
+        let pk_arr: [u8; 32] = pk_bytes.try_into().map_err(|_| {
+            AnnVerificationError::new_err("[InvalidAttestationKey] invalid_attestation_key")
+        })?;
+        trust_roots.push(pk_arr);
+    }
+
+    let ceiling = policy_ceiling.map(|b| b.inner).unwrap_or_default();
+    let policy = RustVerifierPolicy::new(trust_roots, trusted_nostr_pubkeys, ceiling)
+        .with_max_grad_norm(max_grad_norm_fp);
+    let verifier = CanonicalRsiVerifier::new(policy);
+    let acc = verifier
+        .verify_envelope(&envelope)
+        .map_err(rsi_verifier_error_to_py)?;
+    Ok(acc.accumulator_hash().to_hex())
+}
+
 /// Verify an Ed25519-signed `GateDecisionLease` JSON object issued by the Rust `governance-sidecar`.
 #[pyfunction]
 #[pyo3(signature = (
@@ -582,6 +683,7 @@ fn arkhe_ann_py(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyStepMetrics>()?;
     m.add_class::<PyWindingAccumulatorState>()?;
     m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle_json, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_rsi_evidence_envelope_json, m)?)?;
     m.add_function(wrap_pyfunction!(verify_gate_decision_lease, m)?)?;
     m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle_with_policy, m)?)?;
     Ok(())

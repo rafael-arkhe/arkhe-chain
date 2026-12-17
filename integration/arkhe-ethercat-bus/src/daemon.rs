@@ -11,7 +11,7 @@ use crate::ipc::{
     AuthorizationRequest, IpcRequest, IpcResponse, PreemptionSummary, MAX_IPC_FRAME_BYTES,
 };
 use crate::master::{EtherCatMaster, RtTelemetryState, TelemetrySeqlock, NOMINAL_CYCLE_PERIOD_US};
-#[cfg(any(test, feature = "dev-sim"))]
+#[cfg(any(test, feature = "sim-test-only"))]
 use crate::ring::InMemoryRedundantRing;
 use crate::ring::{
     EtherCrabHardwareConfig, EtherCrabRedundantRing, EtherCrabTransportError,
@@ -64,11 +64,11 @@ pub(crate) enum RtCommand {
         mode: SafeStopMode,
     },
     AcknowledgeReconciliation,
-    #[cfg(feature = "dev-sim")]
+    #[cfg(feature = "sim-test-only")]
     InjectCableBreak {
         segment: usize,
     },
-    #[cfg(feature = "dev-sim")]
+    #[cfg(feature = "sim-test-only")]
     RepairCable {
         segment: usize,
     },
@@ -80,7 +80,7 @@ pub(crate) enum RtErrorCode {
     EnergizeDenied,
     StepRejectedMcu(McuCommandError),
     StepRejectedMaster,
-    #[cfg(feature = "dev-sim")]
+    #[cfg(feature = "sim-test-only")]
     FaultInjectionUnsupported,
 }
 
@@ -95,7 +95,7 @@ pub(crate) enum RtReply {
         uncertain: bool,
     },
     Reconciled,
-    #[cfg(feature = "dev-sim")]
+    #[cfg(feature = "sim-test-only")]
     Ok,
     Error(RtErrorCode),
 }
@@ -131,7 +131,7 @@ impl RtReply {
                 },
             },
             Self::Reconciled => IpcResponse::Reconciled,
-            #[cfg(feature = "dev-sim")]
+            #[cfg(feature = "sim-test-only")]
             Self::Ok => IpcResponse::Ok,
             Self::Error(code) => match code {
                 RtErrorCode::AuthorizationDenied => IpcResponse::Error {
@@ -150,7 +150,7 @@ impl RtReply {
                     code: "unauthorized_step_action".into(),
                     message: "passo rejeitado pelo mestre EtherCAT".into(),
                 },
-                #[cfg(feature = "dev-sim")]
+                #[cfg(feature = "sim-test-only")]
                 RtErrorCode::FaultInjectionUnsupported => IpcResponse::Error {
                     code: "fault_injection_unsupported".into(),
                     message: "injeção ou reparo de cabo indisponível neste transporte".into(),
@@ -449,7 +449,9 @@ impl FixedIpcCommandPool {
 pub enum DaemonError {
     #[error("chave verificadora Ed25519 inválida (esperados 32 bytes válidos não nulos)")]
     InvalidVerifyingKey,
-    #[error("modo de simulação indisponível em build de produção (habilite feature `dev-sim`)")]
+    #[error(
+        "modo de simulação indisponível em build de produção (habilite feature `sim-test-only`)"
+    )]
     SimulationDisabled,
     #[error("falha no transporte EtherCrab: {0}")]
     Transport(#[from] EtherCrabTransportError),
@@ -509,7 +511,7 @@ impl DaemonConfig {
     }
 
     /// Cria configuração explícita de simulação (`--simulate`, inicia desenergizada).
-    #[cfg(any(test, feature = "dev-sim"))]
+    #[cfg(any(test, feature = "sim-test-only"))]
     pub fn simulation(socket_path: PathBuf, verifying_key: [u8; 32]) -> Self {
         Self {
             socket_path,
@@ -553,14 +555,14 @@ impl ClientLinkState {
     }
 }
 
-/// Trait interno de suporte a injeção de falha no anel simulado (`dev-sim` apenas).
+/// Trait interno de suporte a injeção de falha no anel simulado (`sim-test-only` apenas).
 trait DaemonTransportOps: RedundantRingTransport + Send + 'static {
-    #[cfg(feature = "dev-sim")]
+    #[cfg(feature = "sim-test-only")]
     fn try_inject_cable_break(&mut self, _segment: usize) -> Result<(), &'static str> {
         Err("injeção de falha de cabo indisponível em transporte de hardware real")
     }
 
-    #[cfg(feature = "dev-sim")]
+    #[cfg(feature = "sim-test-only")]
     fn try_repair_cable(&mut self, _segment: usize) -> Result<(), &'static str> {
         Err("reparo simulado de cabo indisponível em transporte de hardware real")
     }
@@ -568,15 +570,15 @@ trait DaemonTransportOps: RedundantRingTransport + Send + 'static {
 
 impl DaemonTransportOps for EtherCrabRedundantRing {}
 
-#[cfg(any(test, feature = "dev-sim"))]
+#[cfg(any(test, feature = "sim-test-only"))]
 impl DaemonTransportOps for InMemoryRedundantRing {
-    #[cfg(feature = "dev-sim")]
+    #[cfg(feature = "sim-test-only")]
     fn try_inject_cable_break(&mut self, segment: usize) -> Result<(), &'static str> {
         self.inject_cable_break(segment);
         Ok(())
     }
 
-    #[cfg(feature = "dev-sim")]
+    #[cfg(feature = "sim-test-only")]
     fn try_repair_cable(&mut self, segment: usize) -> Result<(), &'static str> {
         self.repair_cable(segment);
         Ok(())
@@ -595,7 +597,7 @@ pub struct EtherCatDaemonHandle {
 }
 
 impl EtherCatDaemonHandle {
-    /// Inicia o daemon com a configuração especificada (hardware real ou simulação explícita em `dev-sim`).
+    /// Inicia o daemon com a configuração especificada (hardware real ou simulação explícita em `sim-test-only`).
     pub fn spawn(config: DaemonConfig) -> Result<Self, DaemonError> {
         if config.verifying_key == [0u8; 32] {
             return Err(DaemonError::InvalidVerifyingKey);
@@ -604,12 +606,12 @@ impl EtherCatDaemonHandle {
             .map_err(|_| DaemonError::InvalidVerifyingKey)?;
 
         if config.simulate {
-            #[cfg(any(test, feature = "dev-sim"))]
+            #[cfg(any(test, feature = "sim-test-only"))]
             {
                 let master = EtherCatMaster::new(InMemoryRedundantRing::new());
                 Self::spawn_with_master(config, master, governance_vk)
             }
-            #[cfg(not(any(test, feature = "dev-sim")))]
+            #[cfg(not(any(test, feature = "sim-test-only")))]
             {
                 let _ = governance_vk;
                 Err(DaemonError::SimulationDisabled)
@@ -1004,7 +1006,7 @@ fn run_rt_loop<T: DaemonTransportOps>(
                     bridge.reset_after_operator_reconciliation();
                     RtReply::Reconciled
                 }
-                #[cfg(feature = "dev-sim")]
+                #[cfg(feature = "sim-test-only")]
                 RtCommand::InjectCableBreak { segment } => match bridge
                     .master_mut()
                     .transport_mut()
@@ -1013,7 +1015,7 @@ fn run_rt_loop<T: DaemonTransportOps>(
                     Ok(()) => RtReply::Ok,
                     Err(_) => RtReply::Error(RtErrorCode::FaultInjectionUnsupported),
                 },
-                #[cfg(feature = "dev-sim")]
+                #[cfg(feature = "sim-test-only")]
                 RtCommand::RepairCable { segment } => match bridge
                     .master_mut()
                     .transport_mut()
@@ -1261,7 +1263,7 @@ fn dispatch_request(
             None,
             RT_REPLY_TIMEOUT,
         ),
-        #[cfg(feature = "dev-sim")]
+        #[cfg(feature = "sim-test-only")]
         IpcRequest::InjectCableBreak { segment } => submit_to_rt_pool(
             command_pool,
             transport_kind,
@@ -1270,7 +1272,7 @@ fn dispatch_request(
             None,
             RT_REPLY_TIMEOUT,
         ),
-        #[cfg(feature = "dev-sim")]
+        #[cfg(feature = "sim-test-only")]
         IpcRequest::RepairCable { segment } => submit_to_rt_pool(
             command_pool,
             transport_kind,
