@@ -499,3 +499,72 @@ def test_evaluate_l4_gate_readonly_invokes_analyze_profile_once():
     assert result["allowed"] is True
     assert result["action"] == "continue"
     assert analyze_calls == 1
+
+
+def test_shadow_evaluator_interface_contracts():
+    from arkhe_runtime.shadow_evaluator import (
+        SHADOW_EVAL_DIVERGENCE_CODE,
+        ShadowActionRequest,
+        ShadowBackend,
+        ShadowDivergenceReason,
+        ShadowEffectSnapshot,
+        ShadowEvaluator,
+        ShadowVerdict,
+    )
+
+    class _StubBackend:
+        @property
+        def name(self) -> str:
+            return "stub-backend"
+
+        def simulate(self, request: ShadowActionRequest) -> ShadowEffectSnapshot:
+            return request.expected_effect
+
+    class _StubEvaluator:
+        def evaluate(self, request: ShadowActionRequest) -> ShadowVerdict:
+            return ShadowVerdict.converged(
+                shadow_eval_digest="a" * 64,
+                expected_digest=request.expected_effect.digest,
+                simulated_digest=request.expected_effect.digest,
+                backend_name="stub-backend",
+            )
+
+    backend = _StubBackend()
+    evaluator = _StubEvaluator()
+    assert isinstance(backend, ShadowBackend)
+    assert isinstance(evaluator, ShadowEvaluator)
+
+    expected = ShadowEffectSnapshot(
+        action="THROTTLE_INGRESS",
+        digest="b" * 64,
+        modified_targets=("body.telemetry",),
+    )
+    req = ShadowActionRequest(
+        action="THROTTLE_INGRESS",
+        goal="STABILIZE",
+        anchor="NOMINAL",
+        step_index=1,
+        telemetry=dict(NOMINAL),
+        expected_effect=expected,
+    )
+    verdict = evaluator.evaluate(req)
+    assert verdict.is_converged is True
+    assert verdict.status == "Converged"
+    assert verdict.to_dict()["shadow_eval_digest"] == "a" * 64
+
+    diverged = ShadowVerdict.diverged(
+        shadow_eval_digest="c" * 64,
+        expected_digest="b" * 64,
+        simulated_digest="d" * 64,
+        backend_name="stub-backend",
+        reason=ShadowDivergenceReason(
+            code=SHADOW_EVAL_DIVERGENCE_CODE,
+            detail="digest divergente",
+            expected_digest="b" * 64,
+            simulated_digest="d" * 64,
+        ),
+    )
+    assert diverged.is_converged is False
+    assert diverged.status == "Diverged"
+    assert diverged.divergence is not None
+    assert diverged.divergence.code == SHADOW_EVAL_DIVERGENCE_CODE
