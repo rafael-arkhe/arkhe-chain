@@ -10,6 +10,7 @@ import {IOpenACVerifier} from "./IOpenACVerifier.sol";
 import {IP256StylusVerifier} from "./IP256StylusVerifier.sol";
 import {IProofSchemeVerifier, ITeeAttestationVerifier} from "./IProofSchemeVerifier.sol";
 import {ISafetyPlane} from "./ISafetyPlane.sol";
+import {ISeamS6} from "./ISeamS6.sol";
 import {ISignatureVerifier} from "./ISignatureVerifier.sol";
 import {ModelRegistry} from "./ModelRegistry.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
@@ -91,6 +92,9 @@ contract ActionGate {
     event PolicyRegistryUpdated(address indexed previousRegistry, address indexed newRegistry);
     event OpenACVerifierUpdated(address indexed previousVerifier, address indexed newVerifier);
     event OpenACRequiredUpdated(bool required);
+    event SeamS6Updated(address indexed previousSeamS6, address indexed newSeamS6);
+    event SeamS6RequiredUpdated(bool required);
+    event ExpectedConstitutionalRootUpdated(bytes32 indexed previousRoot, bytes32 indexed newRoot);
     event IdentityProofVerified(
         bytes32 indexed receiptHash, bytes32 indexed nullifier, bytes32 indexed issuerId, bytes32 merkleRoot
     );
@@ -169,6 +173,9 @@ contract ActionGate {
     AegisPolicyRegistry public policyRegistry;
     IOpenACVerifier public openACVerifier;
     bool public openACRequired;
+    ISeamS6 public seamS6;
+    bool public seamS6Required;
+    bytes32 public expectedConstitutionalRoot;
 
     mapping(bytes32 => address) public verifiers;
     address public p256StylusVerifier;
@@ -303,6 +310,27 @@ contract ActionGate {
     function setOpenACRequired(bool required_) external onlyGovernance {
         openACRequired = required_;
         emit OpenACRequiredUpdated(required_);
+    }
+
+    /// @notice Configura o núcleo constitucional L7 (`ISeamS6`) executado após G0 e antes de M1; restrito à governança.
+    function setSeamS6(ISeamS6 seamS6_) external onlyGovernance {
+        if (address(seamS6_) == address(0)) revert ZeroAddress();
+        address previous = address(seamS6);
+        seamS6 = seamS6_;
+        emit SeamS6Updated(previous, address(seamS6_));
+    }
+
+    /// @notice Ativa ou desativa a obrigatoriedade fail-closed do Seam S6 em todos os entrypoints; restrito à governança.
+    function setSeamS6Required(bool required_) external onlyGovernance {
+        seamS6Required = required_;
+        emit SeamS6RequiredUpdated(required_);
+    }
+
+    /// @notice Configura a raiz constitucional esperada (`formal/constitutional_invariants.json`) para verificação fail-closed do Seam S6.
+    function setExpectedConstitutionalRoot(bytes32 root_) external onlyGovernance {
+        bytes32 previous = expectedConstitutionalRoot;
+        expectedConstitutionalRoot = root_;
+        emit ExpectedConstitutionalRootUpdated(previous, root_);
     }
 
     /// @notice Resolve o `AegisPolicyRegistry` vinculado diretamente ou exposto por `safetyPlane`.

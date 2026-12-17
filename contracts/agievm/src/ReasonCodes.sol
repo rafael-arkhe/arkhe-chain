@@ -77,6 +77,11 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_UNAUTHORIZED_ISSUER = keccak256("REJECTED_UNAUTHORIZED_ISSUER");
     bytes32 internal constant REJECTED_IDENTITY_POLICY_MISMATCH = keccak256("REJECTED_IDENTITY_POLICY_MISMATCH");
 
+    // Códigos canônicos do Seam S6 (enforcement constitucional L7 e estado HOLD).
+    bytes32 internal constant WARDEN_HOLD = keccak256("WARDEN_HOLD");
+    bytes32 internal constant REJECTED_AXIOMATIC_INVARIANT = keccak256("REJECTED_AXIOMATIC_INVARIANT");
+    bytes32 internal constant REJECTED_SEAM_S6_UNAVAILABLE = keccak256("REJECTED_SEAM_S6_UNAVAILABLE");
+
     bytes32 internal constant PROOF_SCHEME_BN254_GROTH16 = keccak256("PROOF_SCHEME_BN254_GROTH16");
     bytes32 internal constant PROOF_SCHEME_BLS12_381_GROTH16 = keccak256("PROOF_SCHEME_BLS12_381_GROTH16");
     bytes32 internal constant PROOF_SCHEME_PQ_STARK_HASH = keccak256("PROOF_SCHEME_PQ_STARK_HASH");
