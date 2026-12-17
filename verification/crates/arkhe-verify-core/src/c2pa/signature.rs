@@ -473,6 +473,256 @@ pub struct SidecarStandardVerdict {
     pub findings: Vec<String>,
 }
 
+const IN_TOTO_STATEMENT_TYPE: &str = "https://in-toto.io/Statement/v1";
+const IN_TOTO_DSSE_PAYLOAD_TYPE: &str = "application/vnd.in-toto+json";
+const SIDECAR_PREDICATE_TYPE: &str = "https://arkhe.dev/attestations/c2pa-sidecar-verdict/v1";
+const MAX_DSSE_SIGNATURES: usize = 8;
+
+fn decode_base64_standard(input: &str) -> Result<Vec<u8>, VerifyError> {
+    let bytes = input.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return Err(VerifyError::InvalidInput(
+            "DSSE base64 input has invalid length".into(),
+        ));
+    }
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut vals = [0u8; 4];
+        let mut pad = 0usize;
+        for j in 0..4 {
+            let b = bytes[i + j];
+            if b == b'=' {
+                if j < 2 || i + 4 != bytes.len() {
+                    return Err(VerifyError::InvalidInput(
+                        "DSSE base64 input has misplaced padding".into(),
+                    ));
+                }
+                pad += 1;
+                vals[j] = 0;
+            } else {
+                if pad > 0 {
+                    return Err(VerifyError::InvalidInput(
+                        "DSSE base64 input has non-padding after '='".into(),
+                    ));
+                }
+                vals[j] = match b {
+                    b'A'..=b'Z' => b - b'A',
+                    b'a'..=b'z' => b - b'a' + 26,
+                    b'0'..=b'9' => b - b'0' + 52,
+                    b'+' => 62,
+                    b'/' => 63,
+                    _ => {
+                        return Err(VerifyError::InvalidInput(
+                            "DSSE base64 input contains invalid character".into(),
+                        ));
+                    }
+                };
+            }
+        }
+        if pad > 2 {
+            return Err(VerifyError::InvalidInput(
+                "DSSE base64 input has excessive padding".into(),
+            ));
+        }
+        // Reject non-canonical trailing bits
+        if (pad == 1 && (vals[2] & 0x03) != 0) || (pad == 2 && (vals[1] & 0x0f) != 0) {
+            return Err(VerifyError::InvalidInput(
+                "DSSE base64 input has non-zero trailing bits".into(),
+            ));
+        }
+        let n = ((vals[0] as u32) << 18)
+            | ((vals[1] as u32) << 12)
+            | ((vals[2] as u32) << 6)
+            | (vals[3] as u32);
+        out.push((n >> 16) as u8);
+        if pad < 2 {
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        if pad == 0 {
+            out.push((n & 0xff) as u8);
+        }
+        i += 4;
+    }
+    Ok(out)
+}
+
+fn verify_sidecar_dsse_receipt(
+    sidecar: &SidecarStandardVerdict,
+    sidecar_claim_sha: &str,
+    raw_sidecar_roots: &str,
+) -> Result<(), VerifyError> {
+    if raw_sidecar_roots.len() > MAX_STANDARD_INPUT_BYTES {
+        return Err(VerifyError::InvalidInput(
+            "sidecar trust roots exceed maximum size limit".into(),
+        ));
+    }
+    let sidecar_roots: TrustRoots = serde_json::from_str(raw_sidecar_roots)
+        .map_err(|_| VerifyError::InvalidInput("sidecar trust roots are malformed".into()))?;
+    if sidecar_roots.schema != 1 {
+        return Err(VerifyError::InvalidInput(
+            "sidecar trust roots require schema 1".into(),
+        ));
+    }
+    if sidecar_roots.profile != SIDECAR_PROFILE {
+        return Err(VerifyError::Unsupported(format!(
+            "sidecar trust roots profile must be {SIDECAR_PROFILE}"
+        )));
+    }
+    if sidecar_roots.roots.is_empty() {
+        return Err(VerifyError::InvalidInput(
+            "sidecar trust roots must contain at least one root".into(),
+        ));
+    }
+    let mut seen_kids = std::collections::BTreeSet::new();
+    for root in &sidecar_roots.roots {
+        if root.kid.is_empty() || root.issuer.is_empty() {
+            return Err(VerifyError::InvalidInput(
+                "sidecar trust root kid/issuer must be non-empty".into(),
+            ));
+        }
+        if !seen_kids.insert(root.kid.clone()) {
+            return Err(VerifyError::InvalidInput(
+                "sidecar trust roots contain a duplicate kid".into(),
+            ));
+        }
+    }
+
+    let receipt = sidecar.dsse_receipt.as_ref().ok_or_else(|| {
+        VerifyError::InvalidInput("sidecar verdict missing required dsse_receipt".into())
+    })?;
+    if receipt.payload_type != IN_TOTO_DSSE_PAYLOAD_TYPE {
+        return Err(VerifyError::InvalidInput(format!(
+            "DSSE receipt payloadType must be {IN_TOTO_DSSE_PAYLOAD_TYPE}"
+        )));
+    }
+    if receipt.signatures.is_empty() || receipt.signatures.len() > MAX_DSSE_SIGNATURES {
+        return Err(VerifyError::InvalidInput(
+            "DSSE receipt must contain between 1 and 8 signatures".into(),
+        ));
+    }
+
+    let payload_bytes = decode_base64_standard(&receipt.payload)?;
+    let pae = dsse_pae(&receipt.payload_type, &payload_bytes);
+
+    let mut verified_any = false;
+    for dsse_sig in &receipt.signatures {
+        if dsse_sig.keyid.is_empty() {
+            continue;
+        }
+        let Some(root) = sidecar_roots.roots.iter().find(|r| r.kid == dsse_sig.keyid) else {
+            continue;
+        };
+        if root.status != "active" {
+            return Err(VerifyError::InvalidInput(format!(
+                "sidecar DSSE signing key {} has non-active status {}",
+                root.kid, root.status
+            )));
+        }
+        let key = parse_key(&root.public_key_hex)?;
+        let sig_bytes = decode_base64_standard(&dsse_sig.sig)?;
+        let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| {
+            VerifyError::InvalidInput("DSSE Ed25519 signature must be 64 bytes".into())
+        })?;
+        let signature = Signature::from_bytes(&sig_arr);
+        if key.verify_strict(&pae, &signature).is_ok() {
+            verified_any = true;
+            break;
+        }
+    }
+    if !verified_any {
+        return Err(VerifyError::InvalidInput(
+            "DSSE receipt signature failed verification against trusted sidecar keys".into(),
+        ));
+    }
+
+    let statement: Value = serde_json::from_slice(&payload_bytes).map_err(|_| {
+        VerifyError::InvalidInput("DSSE receipt payload is not valid JSON".into())
+    })?;
+    if statement.get("_type").and_then(Value::as_str) != Some(IN_TOTO_STATEMENT_TYPE) {
+        return Err(VerifyError::InvalidInput(
+            "DSSE statement _type must be in-toto Statement v1".into(),
+        ));
+    }
+    if statement.get("predicateType").and_then(Value::as_str) != Some(SIDECAR_PREDICATE_TYPE) {
+        return Err(VerifyError::InvalidInput(
+            "DSSE statement predicateType is unsupported".into(),
+        ));
+    }
+    let subject_sha = statement
+        .get("subject")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|s| s.get("digest"))
+        .and_then(|d| d.get("sha256"))
+        .and_then(Value::as_str);
+    if subject_sha != Some(sidecar.asset_sha256.as_str()) {
+        return Err(VerifyError::InvalidInput(
+            "DSSE statement subject sha256 does not match sidecar asset_sha256".into(),
+        ));
+    }
+
+    let predicate = statement.get("predicate").ok_or_else(|| {
+        VerifyError::InvalidInput("DSSE statement missing predicate object".into())
+    })?;
+    if predicate.get("profile").and_then(Value::as_str) != Some(SIDECAR_PROFILE) {
+        return Err(VerifyError::InvalidInput(
+            "DSSE statement predicate profile mismatch".into(),
+        ));
+    }
+    if predicate
+        .get("c2pa_standard_validation")
+        .and_then(Value::as_str)
+        != Some(sidecar.c2pa_standard_validation.as_str())
+    {
+        return Err(VerifyError::InvalidInput(
+            "DSSE statement c2pa_standard_validation does not match sidecar verdict".into(),
+        ));
+    }
+    if predicate
+        .get("provenance_verification")
+        .and_then(Value::as_str)
+        != Some(sidecar.provenance_verification.as_str())
+    {
+        return Err(VerifyError::InvalidInput(
+            "DSSE statement provenance_verification does not match sidecar verdict".into(),
+        ));
+    }
+    if predicate
+        .get("claim_canonical_sha256")
+        .and_then(Value::as_str)
+        != Some(sidecar_claim_sha)
+    {
+        return Err(VerifyError::InvalidInput(
+            "DSSE statement claim_canonical_sha256 does not match sidecar verdict".into(),
+        ));
+    }
+    if predicate
+        .get("trust_anchors_sha256")
+        .and_then(Value::as_str)
+        != Some(sidecar.trust_anchors_sha256.as_str())
+    {
+        return Err(VerifyError::InvalidInput(
+            "DSSE statement trust_anchors_sha256 does not match sidecar verdict".into(),
+        ));
+    }
+    if predicate.get("ocsp_network_disabled").and_then(Value::as_bool) != Some(true) {
+        return Err(VerifyError::InvalidInput(
+            "DSSE statement must confirm ocsp_network_disabled: true".into(),
+        ));
+    }
+    if predicate.get("authority").and_then(Value::as_bool) != Some(false) {
+        return Err(VerifyError::InvalidInput(
+            "DSSE statement must confirm authority: false".into(),
+        ));
+    }
+
+    Ok(())
+}
+
 /// Verify an Arkhe Ed25519 claim envelope and optionally bind a standard C2PA
 /// COSE_Sign1/X.509/JUMBF verdict produced offline by the `arkhe-c2pa-sidecar` binary.
 /// When `sidecar_verdict_json` is `None`, returns the local-only Ed25519 verdict.
@@ -486,7 +736,12 @@ pub fn verify_with_sidecar_verdict(
     let Some(raw_sidecar) = sidecar_verdict_json else {
         return Ok(base);
     };
-    let _raw_sidecar_roots = sidecar_trust_roots_json.ok_or_else(|| {
+    if raw_sidecar.len() > MAX_STANDARD_INPUT_BYTES {
+        return Err(VerifyError::InvalidInput(
+            "sidecar verdict exceeds maximum size limit".into(),
+        ));
+    }
+    let raw_sidecar_roots = sidecar_trust_roots_json.ok_or_else(|| {
         VerifyError::InvalidInput(
             "sidecar_trust_roots_json is required when verifying a sidecar verdict".into(),
         )
@@ -513,6 +768,11 @@ pub fn verify_with_sidecar_verdict(
             "sidecar verdict must not claim execution authority".into(),
         ));
     }
+    if sidecar.asset_sha256.trim().is_empty() || sidecar.trust_anchors_sha256.trim().is_empty() {
+        return Err(VerifyError::InvalidInput(
+            "sidecar verdict must include non-empty asset_sha256 and trust_anchors_sha256".into(),
+        ));
+    }
     if !matches!(
         sidecar.c2pa_standard_validation.as_str(),
         "VALID" | "INVALID" | "UNTRUSTED"
@@ -521,6 +781,32 @@ pub fn verify_with_sidecar_verdict(
             "sidecar c2pa_standard_validation must be VALID, INVALID or UNTRUSTED".into(),
         ));
     }
+
+    let sidecar_claim_sha = sidecar
+        .claim_canonical_sha256
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            VerifyError::InvalidInput(
+                "sidecar verdict missing required non-empty claim_canonical_sha256".into(),
+            )
+        })?;
+    let local_claim_sha = base
+        .claim_canonical_sha256
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            VerifyError::InvalidInput(
+                "local verification missing claim_canonical_sha256 for sidecar binding".into(),
+            )
+        })?;
+    if sidecar_claim_sha != local_claim_sha {
+        return Err(VerifyError::InvalidInput(
+            "sidecar verdict claim_canonical_sha256 does not match verified claim".into(),
+        ));
+    }
+
+    verify_sidecar_dsse_receipt(&sidecar, sidecar_claim_sha, raw_sidecar_roots)?;
 
     base.c2pa_standard_validation = sidecar.c2pa_standard_validation.clone();
     base.provenance_verification = sidecar.provenance_verification.clone();
