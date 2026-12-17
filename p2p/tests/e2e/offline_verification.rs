@@ -10,6 +10,7 @@ use arkhe_mobile_wer::{
     build_keymint_attestation_chain, MobileAction, MobileWER, TitanM2AttestationBinding,
     MOBILE_WER_VERSION,
 };
+use arkhe_p2p_guard::P2pGuardPolicy;
 use arkhe_spice::{
     derive_tdx_report_data, AllowedTdxMeasurement, Digest48, EmbeddedDcapCollateral, TcbPolicy,
     TdxMeasurementAllowlist, TeeQuote, ZkmlBackend, ZkmlError, ZkmlProof, ZkmlVerifier,
@@ -21,9 +22,15 @@ use dcap_qvl::quote::{
     Report, TDReport10,
 };
 use ed25519_dalek::SigningKey;
-use omninode_service::server::{send_request, OmniNodeRequest, OmniNodeResponse, OmniNodeServer};
+use omninode_service::server::{
+    send_request, AuthenticatedOmniNodeRequest, OmniNodeConfig, OmniNodeRequest, OmniNodeResponse,
+    OmniNodeServer, MAX_REQUEST_BYTES,
+};
 use omninode_service::storage::ChunkStorage;
 use scale::Encode;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 
 const E2E_NOW: u64 = 1_770_000_050;
@@ -521,4 +528,262 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
     );
     assert!(pluggable_zkml.overall_valid);
     assert!(pluggable_zkml.zkml_proof_valid);
+}
+
+#[tokio::test]
+async fn test_e2e_omninode_rejects_unauthenticated_and_oversize_stream_without_oom() {
+    let config = OmniNodeConfig {
+        read_timeout: Duration::from_millis(200),
+        p2p_guard: P2pGuardPolicy::default(),
+        ..OmniNodeConfig::default()
+    };
+    let server = OmniNodeServer::with_router_and_config(
+        ChunkStorage::new(),
+        0,
+        SemanticInferenceRouter::new(),
+        config,
+    );
+    let listener = server.bind_loopback().await.expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server_handle = tokio::spawn({
+        let server = server.clone();
+        async move { server.serve_until(listener, shutdown_rx).await }
+    });
+
+    let authorized_key = SigningKey::from_bytes(&[0xA1; 32]);
+    let unlisted_key = SigningKey::from_bytes(&[0xB2; 32]);
+
+    // 1. Fail-closed: ACL vazia rejeita qualquer remetente antes de acionar SemanticInferenceRouter
+    let empty_acl_resp = send_request(addr, &authorized_key, &OmniNodeRequest::ChainStatus)
+        .await
+        .expect("empty acl io");
+    assert!(
+        matches!(empty_acl_resp, OmniNodeResponse::Error { ref message } if message.contains("ACL")),
+        "ACL vazia deve rejeitar fail-closed, obtido: {empty_acl_resp:?}"
+    );
+
+    // 2. Autoriza apenas authorized_key; remetente não listado continua rejeitado
+    server.allow_client(authorized_key.verifying_key().to_bytes());
+    let unlisted_resp = send_request(addr, &unlisted_key, &OmniNodeRequest::ChainStatus)
+        .await
+        .expect("unlisted io");
+    assert!(
+        matches!(unlisted_resp, OmniNodeResponse::Error { ref message } if message.contains("ACL")),
+        "remetente fora da ACL deve ser rejeitado, obtido: {unlisted_resp:?}"
+    );
+
+    // 3. Envelope com chave autorizada mas assinatura Ed25519 adulterada deve ser rejeitado
+    let mut forged =
+        AuthenticatedOmniNodeRequest::sign(&authorized_key, &OmniNodeRequest::ChainStatus)
+            .expect("sign");
+    forged.signature[0] ^= 0xFF;
+    {
+        let mut stream = TcpStream::connect(addr).await.expect("connect forged");
+        let encoded = serde_json::to_string(&forged).expect("serialize forged");
+        stream.write_all(encoded.as_bytes()).await.expect("write");
+        stream.write_all(b"\n").await.expect("write nl");
+        stream.flush().await.expect("flush");
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.expect("read forged resp");
+        let resp: OmniNodeResponse = serde_json::from_str(line.trim()).expect("parse resp");
+        assert!(
+            matches!(resp, OmniNodeResponse::Error { ref message } if message.contains("Assinatura")),
+            "assinatura adulterada deve ser rejeitada, obtido: {resp:?}"
+        );
+    }
+
+    // 4. Fluxo > MAX_REQUEST_BYTES sem '\n' deve encerrar antes de alocar além do limite (sem OOM)
+    {
+        let mut stream = TcpStream::connect(addr).await.expect("connect oversize");
+        let chunk = vec![b'A'; 64 * 1024];
+        let mut sent = 0usize;
+        while sent < MAX_REQUEST_BYTES + 128 * 1024 {
+            if stream.write_all(&chunk).await.is_err() {
+                break;
+            }
+            sent += chunk.len();
+        }
+        let _ = stream.flush().await;
+
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let read_res = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+            .await
+            .expect("servidor deve rejeitar fluxo oversize sem esperar por '\\n'");
+        // Conexão encerrada imediatamente (Ok(0)/Err) também confirma contenção sem travar
+        if let Ok(1..) = read_res {
+            let resp: OmniNodeResponse =
+                serde_json::from_str(line.trim()).expect("parse oversize resp");
+            assert!(
+                matches!(resp, OmniNodeResponse::Error { ref message } if message.contains("tamanho máximo")),
+                "esperado erro de tamanho máximo, obtido: {resp:?}"
+            );
+        }
+    }
+
+    // 5. Conexão lenta (sem '\n' dentro de read_timeout) deve encerrar por timeout
+    {
+        let mut stream = TcpStream::connect(addr).await.expect("connect slow");
+        stream
+            .write_all(b"{\"sender_pubkey\":")
+            .await
+            .expect("write partial");
+        stream.flush().await.expect("flush partial");
+
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let read_res = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+            .await
+            .expect("servidor deve aplicar read_timeout em conexão lenta")
+            .expect("read timeout resp");
+        assert!(read_res > 0, "esperada resposta de erro por timeout");
+        let resp: OmniNodeResponse = serde_json::from_str(line.trim()).expect("parse timeout resp");
+        assert!(
+            matches!(resp, OmniNodeResponse::Error { ref message } if message.contains("Tempo limite")),
+            "esperado erro de timeout de leitura, obtido: {resp:?}"
+        );
+    }
+
+    // 6. Após todo tráfego abusivo, cliente autorizado continua operando normalmente
+    let ok_resp = send_request(addr, &authorized_key, &OmniNodeRequest::ChainStatus)
+        .await
+        .expect("authorized status");
+    assert!(matches!(
+        ok_resp,
+        OmniNodeResponse::ChainStatus { chain_len: 0, .. }
+    ));
+
+    let _ = shutdown_tx.send(());
+    server_handle.await.expect("join").expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn test_e2e_omninode_rate_limit_and_worker_pool_saturation() {
+    // Parte 1: Esgotamento de tokens no TokenBucketRateLimiter por chave pública
+    let rate_policy = P2pGuardPolicy {
+        rate_limit_capacity: 2,
+        rate_limit_refill_per_sec: 0.0,
+        worker_pool_concurrency: 4,
+        ..P2pGuardPolicy::default()
+    };
+    let rate_server = OmniNodeServer::with_router_and_config(
+        ChunkStorage::new(),
+        0,
+        SemanticInferenceRouter::new(),
+        OmniNodeConfig {
+            p2p_guard: rate_policy,
+            read_timeout: Duration::from_secs(2),
+            ..OmniNodeConfig::default()
+        },
+    );
+    let client_key = SigningKey::from_bytes(&[0xC3; 32]);
+    rate_server.allow_client(client_key.verifying_key().to_bytes());
+
+    let listener = rate_server.bind_loopback().await.expect("bind rate server");
+    let addr = listener.local_addr().expect("rate addr");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let handle = tokio::spawn({
+        let server = rate_server.clone();
+        async move { server.serve_until(listener, shutdown_rx).await }
+    });
+
+    for _ in 0..2 {
+        let resp = send_request(addr, &client_key, &OmniNodeRequest::ChainStatus)
+            .await
+            .expect("within budget");
+        assert!(matches!(resp, OmniNodeResponse::ChainStatus { .. }));
+    }
+    let limited = send_request(addr, &client_key, &OmniNodeRequest::ChainStatus)
+        .await
+        .expect("rate limited resp");
+    assert!(
+        matches!(limited, OmniNodeResponse::Error { ref message } if message.contains("Limite de taxa")),
+        "3ª requisição deve ser bloqueada por TokenBucketRateLimiter, obtido: {limited:?}"
+    );
+
+    let _ = shutdown_tx.send(());
+    handle.await.expect("join").expect("clean shutdown");
+
+    // Parte 2: Saturação de slots no BoundedWorkerPool (concurrency = 1)
+    let pool_policy = P2pGuardPolicy {
+        worker_pool_concurrency: 1,
+        rate_limit_capacity: 64,
+        rate_limit_refill_per_sec: 64.0,
+        ..P2pGuardPolicy::default()
+    };
+    let pool_server = OmniNodeServer::with_router_and_config(
+        ChunkStorage::new(),
+        0,
+        SemanticInferenceRouter::new(),
+        OmniNodeConfig {
+            p2p_guard: pool_policy,
+            read_timeout: Duration::from_secs(5),
+            ..OmniNodeConfig::default()
+        },
+    );
+    pool_server.allow_client(client_key.verifying_key().to_bytes());
+
+    let pool_listener = pool_server.bind_loopback().await.expect("bind pool server");
+    let pool_addr = pool_listener.local_addr().expect("pool addr");
+    let (pool_shutdown_tx, pool_shutdown_rx) = oneshot::channel();
+    let pool_handle = tokio::spawn({
+        let server = pool_server.clone();
+        async move { server.serve_until(pool_listener, pool_shutdown_rx).await }
+    });
+
+    // Ocupa o único slot do BoundedWorkerPool com uma conexão TCP aberta ociosa
+    let holder = TcpStream::connect(pool_addr).await.expect("connect holder");
+    let mut acquired = false;
+    for _ in 0..40 {
+        if pool_server.available_worker_permits() == 0 {
+            acquired = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        acquired,
+        "conexão inicial deve ocupar o único slot do BoundedWorkerPool"
+    );
+
+    // Nova conexão excedente deve ser encerrada fail-closed sem bloquear
+    let saturated_res = tokio::time::timeout(
+        Duration::from_secs(1),
+        send_request(pool_addr, &client_key, &OmniNodeRequest::ChainStatus),
+    )
+    .await
+    .expect("conexão excedente não deve bloquear quando BoundedWorkerPool está saturado");
+    assert!(
+        saturated_res.is_err(),
+        "conexão excedente deve falhar fechada ao saturar BoundedWorkerPool, obtido: {saturated_res:?}"
+    );
+
+    // Ao liberar a conexão ocupante, o slot volta e requisições válidas voltam a passar
+    drop(holder);
+    let mut released = false;
+    for _ in 0..40 {
+        if pool_server.available_worker_permits() == 1 {
+            released = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        released,
+        "slot do BoundedWorkerPool deve ser liberado após fechamento da conexão"
+    );
+
+    let recovered = send_request(pool_addr, &client_key, &OmniNodeRequest::ChainStatus)
+        .await
+        .expect("recovered status");
+    assert!(matches!(recovered, OmniNodeResponse::ChainStatus { .. }));
+
+    let _ = pool_shutdown_tx.send(());
+    pool_handle
+        .await
+        .expect("join pool")
+        .expect("clean shutdown");
 }

@@ -10,7 +10,7 @@ use arkhe_p2p_guard::{BoundedWorkerPool, P2pGuardPolicy, SubmitterAcl, TokenBuck
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use opentelemetry::KeyValue;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Semaphore};
 
@@ -178,7 +178,6 @@ pub struct OmniNodeServer {
     config: OmniNodeConfig,
     verification_semaphore: Arc<Semaphore>,
     submitter_acl: SubmitterAcl,
-    #[allow(dead_code)]
     rate_limiter: TokenBucketRateLimiter<[u8; 32]>,
     worker_pool: BoundedWorkerPool,
 }
@@ -274,6 +273,17 @@ impl OmniNodeServer {
                     KeyValue::new("rpc.status", status),
                 ],
             );
+    }
+
+    fn record_worker_pool_saturation() {
+        Self::record_omninode_metrics("worker_pool_saturated", false, Duration::ZERO);
+        arkhe_telemetry::meter("omninode")
+            .u64_counter("omninode.worker_pool.saturated")
+            .with_description(
+                "Total OmniNode TCP connections rejected due to worker pool saturation",
+            )
+            .build()
+            .add(1, &[]);
     }
 
     /// Verifica se o roteador de inferência semântica responde sem bloqueio indefinido.
@@ -402,17 +412,40 @@ impl OmniNodeServer {
     async fn handle_connection(server: OmniNodeServer, stream: TcpStream) {
         let (reader, mut writer) = stream.into_split();
         let mut buf_reader = BufReader::new(reader);
-        let mut line = String::new();
+        let mut raw_line = Vec::new();
 
         loop {
-            line.clear();
-            let read_bytes = match buf_reader.read_line(&mut line).await {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(_) => break,
+            raw_line.clear();
+            let read_result = tokio::time::timeout(server.config.read_timeout, async {
+                let mut limited = (&mut buf_reader).take((MAX_REQUEST_BYTES + 1) as u64);
+                limited.read_until(b'\n', &mut raw_line).await
+            })
+            .await;
+
+            let read_bytes = match read_result {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => n,
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    Self::record_omninode_metrics(
+                        "read_timeout",
+                        false,
+                        server.config.read_timeout,
+                    );
+                    let resp = OmniNodeResponse::Error {
+                        message: "Tempo limite de leitura da requisição excedido".to_string(),
+                    };
+                    if let Ok(encoded) = serde_json::to_string(&resp) {
+                        let _ = writer.write_all(encoded.as_bytes()).await;
+                        let _ = writer.write_all(b"\n").await;
+                        let _ = writer.flush().await;
+                    }
+                    break;
+                }
             };
+
             if read_bytes > MAX_REQUEST_BYTES {
-                Self::record_omninode_metrics("oversize", false, std::time::Duration::ZERO);
+                Self::record_omninode_metrics("oversize", false, Duration::ZERO);
                 let resp = OmniNodeResponse::Error {
                     message: "Requisição excede o tamanho máximo permitido".to_string(),
                 };
@@ -424,17 +457,72 @@ impl OmniNodeServer {
                 break;
             }
 
+            let line = match std::str::from_utf8(&raw_line) {
+                Ok(text) => text,
+                Err(_) => {
+                    Self::record_omninode_metrics("invalid_utf8", false, Duration::ZERO);
+                    let resp = OmniNodeResponse::Error {
+                        message: "Requisição contém sequência UTF-8 inválida".to_string(),
+                    };
+                    if let Ok(encoded) = serde_json::to_string(&resp) {
+                        let _ = writer.write_all(encoded.as_bytes()).await;
+                        let _ = writer.write_all(b"\n").await;
+                        let _ = writer.flush().await;
+                    }
+                    break;
+                }
+            };
+
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
 
-            let response = match serde_json::from_str::<OmniNodeRequest>(trimmed) {
-                Ok(req) => server.handle_request(req).await,
+            let response = match serde_json::from_str::<AuthenticatedOmniNodeRequest>(trimmed) {
+                Ok(envelope) => {
+                    if !server
+                        .submitter_acl
+                        .is_authorized_submitter(&envelope.sender_pubkey)
+                    {
+                        Self::record_omninode_metrics("unauthorized", false, Duration::ZERO);
+                        OmniNodeResponse::Error {
+                            message: "Remetente não autorizado na ACL do OmniNode".to_string(),
+                        }
+                    } else {
+                        match envelope.verify_and_decode() {
+                            Ok(req) => {
+                                if !server
+                                    .rate_limiter
+                                    .check_and_consume(&envelope.sender_pubkey)
+                                {
+                                    Self::record_omninode_metrics(
+                                        "rate_limited",
+                                        false,
+                                        Duration::ZERO,
+                                    );
+                                    OmniNodeResponse::Error {
+                                        message: "Limite de taxa excedido para o remetente"
+                                            .to_string(),
+                                    }
+                                } else {
+                                    server.handle_request(req).await
+                                }
+                            }
+                            Err(message) => {
+                                Self::record_omninode_metrics(
+                                    "invalid_signature",
+                                    false,
+                                    Duration::ZERO,
+                                );
+                                OmniNodeResponse::Error { message }
+                            }
+                        }
+                    }
+                }
                 Err(err) => {
-                    Self::record_omninode_metrics("invalid_json", false, std::time::Duration::ZERO);
+                    Self::record_omninode_metrics("invalid_json", false, Duration::ZERO);
                     OmniNodeResponse::Error {
-                        message: format!("Requisição JSON inválida: {err}"),
+                        message: format!("Envelope autenticado JSON inválido: {err}"),
                     }
                 }
             };
@@ -450,6 +538,21 @@ impl OmniNodeServer {
                 }
                 Err(_) => break,
             }
+        }
+    }
+
+    fn dispatch_connection(&self, stream: TcpStream, peer_addr: SocketAddr) {
+        let server = self.clone();
+        if let Err(err) = self.worker_pool.try_spawn(async move {
+            Self::handle_connection(server, stream).await;
+        }) {
+            Self::record_worker_pool_saturation();
+            tracing::warn!(
+                service = "omninode",
+                peer = %peer_addr,
+                error = %err,
+                "Conexão TCP rejeitada fail-closed por saturação do BoundedWorkerPool"
+            );
         }
     }
     /// Aceita conexões até receber o sinal de encerramento `shutdown`.
@@ -486,12 +589,9 @@ impl OmniNodeServer {
                     health.beat();
                 }
                 accepted = listener.accept() => {
-                    let (stream, _addr) = accepted?;
+                    let (stream, addr) = accepted?;
                     health.beat();
-                    let server = self.clone();
-                    tokio::spawn(async move {
-                        Self::handle_connection(server, stream).await;
-                    });
+                    self.dispatch_connection(stream, addr);
                 }
             }
         }
@@ -521,12 +621,9 @@ impl OmniNodeServer {
                     health.beat();
                 }
                 accepted = listener.accept() => {
-                    let (stream, _addr) = accepted?;
+                    let (stream, addr) = accepted?;
                     health.beat();
-                    let server = self.clone();
-                    tokio::spawn(async move {
-                        Self::handle_connection(server, stream).await;
-                    });
+                    self.dispatch_connection(stream, addr);
                 }
             }
         }
@@ -539,9 +636,10 @@ pub async fn send_request(
     signing_key: &SigningKey,
     request: &OmniNodeRequest,
 ) -> std::io::Result<OmniNodeResponse> {
-    let _ = signing_key;
     let mut stream = TcpStream::connect(addr).await?;
-    let payload = serde_json::to_string(request)
+    let envelope = AuthenticatedOmniNodeRequest::sign(signing_key, request)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let payload = serde_json::to_string(&envelope)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     stream.write_all(payload.as_bytes()).await?;
     stream.write_all(b"\n").await?;
