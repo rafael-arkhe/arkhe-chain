@@ -1,5 +1,14 @@
 # Status
 
+## Programa AGI Multi-Trilha — 17/12/2026
+
+- **Evidência completa**: [RESULTS](evidence/2026-12-17-agi-program-closure/RESULTS.md).
+- **Trilha 1 (`agi-n1/` Estágios 0–3)**: **20 passed, 0 failed** (`pytest` em `d:\arkhe\agi-n1`). Implementados `EpisodicWormGraph` (retenção Decreto 13.135/2026 e busca de similaridade TF-IDF), `HybridSOPRetriever` (BM25 + vetores densos + RRF), `AdaptiveOrchestrator` em 4 modos + `RegulatoryClock`, harness de calibração, co-assinatura de auditor em `ActionGate`, modo `--log` em [verify_proposal_receipt.py](../../agi-n1/verify_proposal_receipt.py) (zero imports internos preservado) e console HTTP loopback.
+- **Trilha 2 (`agi-brain/` Loop-3i + RSI Governado)**: **16 passed** Rust (`rust/Cargo.toml`) + **36 passed** Python nos ciclos `3e`–`3i`, `test_agi_v3.py` e `test_rsi_promotion_invariants.py`. Ollama local encontrava-se `OFFLINE_OR_TIMEOUT`; o ciclo medido falhou fechado (`REJECTED_INSUFFICIENT_TARGET_GAIN`), enquanto `rsi_mechanism_smoke` (`SYNTHETIC_GATE_MECHANISM_SMOKE`) comprovou promoção Ed25519, kill-switch persistente e rollback assinado.
+- **Trilha 3 (`agi-coder/` Durabilidade & Patch Isolado)**: `cargo fmt --check`, `cargo build --locked`, `cargo clippy --locked --all-targets -- -D warnings` (0 avisos), **85 passed** Rust (3 subprocess fixtures ignoradas), **5 passed** Python (`deepinfer`) e **5 passed** Node/TS (`corepack pnpm -r test`). Adicionados `DurableOperationJournal`, `DurableWormGraph`, `FileEvidenceStore`, `verify_staged_patch_and_emit_wer` e suporte `--state-dir` em `agi ui`.
+- **Trilha 4 (Core Rust + `arkhe-agi-p2p-py` Interop)**: `cargo check --workspace --locked` verde; **67 passed** em `cognition/*`, **55 passed** em `arkhe-kernel`, **1 passed** + **14 passed** (`--features sqlite-activation` `c1`–`c3`,`c5`) em `arkhe-runtime`, `validate_cycle.py` + **25 passed** em `cognition/arkhe-runtime` e **16 passed** em `integrations/arkhe-agi-p2p-py` (incluindo `test_cross_track_interop.py`). `scripts/check_architecture.py` acusou 4 divergências pré-existentes no WIP local do usuário (nenhuma parede de dependência ou arquivo congelado quebrado).
+- **Limites preservados**: capacidade AGI geral não demonstrada; `eval/verifiers/FROZEN`, `formal/proof/NONE` e `barrier/arkhe-barrier` permanecem inalterados e portões externos (PostgreSQL live no `agi-coder`, GPU/TEE e deploy) seguem abertos.
+
 ## Fase A e Fase B (Arkhe Verify Alpha) — 25/11/2026
 
 - **Fase B ([evidência](evidence/2026-11-25-phase-b-alpha-release/RESULTS.md))**: fechamento de **R-02** (`--expect-invariant-version` sem alterar o schema `/v1`), adição de `LICENSE-APACHE` e `LICENSE-MIT` na raiz e em `packaging/core`, endurecimento de `verify_release.py` e execução verde do CI remoto [arkhe-verify-release.yml](../../.github/workflows/arkhe-verify-release.yml) (Run `45625806852`, commit `cebf25e0`, `5/5` jobs `success`, incluindo `build-docker-image` + `compose.yaml` e atestação Sigstore OIDC).
