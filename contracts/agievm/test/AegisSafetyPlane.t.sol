@@ -10,6 +10,7 @@ import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
+import {SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
 /// @title AegisSafetyPlaneTest
 /// @notice Testes de integração do `SafetyPlane` canônico com `AegisPolicyRegistry`
@@ -77,6 +78,7 @@ contract AegisSafetyPlaneTest is Test {
         safetyPlane.setModelAllowed(MODEL_ID, true);
 
         gate = new ActionGate(safetyPlane, verifier, registry, GATE_VERSION, POLICY_ID);
+        gate.setSeamS7(new SeamS7Stub());
         safetyPlane.setAuthorizedGate(address(gate));
     }
 

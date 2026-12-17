@@ -111,9 +111,9 @@ Os hashes abaixo correspondem aos 15 contratos exportados em `contracts/agievm/a
 <!-- BEGIN:AGIEVM_ABI_HASHES -->
 | Contrato / Interface | Arquivo ABI | `abi_sha256` | `file_sha256` |
 | --- | --- | --- | --- |
-| `ActionGate` | `ActionGate.json` | `cb760352c8d56369401ba9643655a6f7d954d2f7a9e8c6f6554bd4fba911c6d5` | `7246dff89d50de050f7410a80c70a7cade8c6cd1d5614580c10319dfd250d22a` |
+| `ActionGate` | `ActionGate.json` | `2115a7ba263dca228f325f06e20d5282b1537c31a0832d2d631552bf61d36306` | `1e95cb88dd53527a3e4b9c3bcfe06127366bc36558f2832faf96864a64abc387` |
 | `AegisPolicyRegistry` | `AegisPolicyRegistry.json` | `183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece` | `45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1` |
-| `AgiN1GateFacade` | `AgiN1GateFacade.json` | `8d3224417ba1d12d4a9008b897f1f376d2ba324b631d43e9ca473a1f5f36b573` | `33ee82a1689598cb0c44e535f5653890e91eb6158189f68782f710c0bda3a0cf` |
+| `AgiN1GateFacade` | `AgiN1GateFacade.json` | `175657c0604332de5adac612ac5eba82f2a4bfbb7e5021d63d4c81e39826ba8c` | `73f6963a35deaae7e03f96f235524afe221fbe91be9e7ae30288c6030d8286dc` |
 | `Bls12381VerifierAdapter` | `Bls12381VerifierAdapter.json` | `7e70f94f698e9d8d2a382e0b05bd416a4bde05df89cf915166e4133e0b92c73e` | `2fc35828b716760980f33c64f4ccc8de01602a07c101d30e184f15416c0596b8` |
 | `Bn254Groth16Adapter` | `Bn254Groth16Adapter.json` | `e937322e9c66dfd8a9dd1d86b80c933ca4d8a507aee1cbdf29ad8aa05a841c55` | `1640ac86350a334a8ddd3a4c3054c4343e857a2d3b09376e2bc8ca3e30915b35` |
 | `IChatModel` | `IChatModel.json` | `e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b` | `8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b` |

@@ -11,7 +11,7 @@ import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
-import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
+import {SafetyPlaneStub, SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
 /// @title SafetyPlaneDeployContractTest
 /// @notice Teste de contrato parametrizado do ciclo de vida completo de `ISafetyPlane` utilizado por `DeployLocal`.
@@ -227,6 +227,7 @@ contract SafetyPlaneDeployContractTest is Test {
 
         // 6. Portão de segurança integrado via ActionGate.
         ActionGate gate = new ActionGate(plane, verifier, modelRegistry, GATE_VERSION, POLICY_ID);
+        gate.setSeamS7(new SeamS7Stub());
         if (!isStub) {
             SafetyPlane(address(plane)).setAuthorizedGate(address(gate));
         }

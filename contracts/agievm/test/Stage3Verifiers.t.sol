@@ -11,6 +11,7 @@ import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
+import {SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
 interface VmStage3 {
     struct Log {
@@ -190,6 +191,7 @@ contract Stage3VerifiersTest {
         aegis.setModelAllowed(MODEL_ID, true);
 
         gate = new ActionGate(aegis, ecdsaVerifier, registry, GATE_VERSION, POLICY_ID);
+        gate.setSeamS7(new SeamS7Stub());
         gate.setP256StylusVerifier(address(stylusVerifier));
         aegis.setAuthorizedGate(address(gate));
     }

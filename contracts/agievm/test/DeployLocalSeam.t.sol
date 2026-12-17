@@ -13,6 +13,7 @@ import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
 import {WormGraphCheckpointAnchor} from "../src/WormGraphCheckpointAnchor.sol";
 import {WormGraphReceiptAnchor} from "../src/WormGraphReceiptAnchor.sol";
+import {SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
 /// @title DeployLocalSeamTest
 /// @notice Teste de costura (seam) do consumidor `script/DeployLocal.s.sol`.
@@ -51,6 +52,9 @@ contract DeployLocalSeamTest is Test {
 
         deployLocal = new DeployLocal();
         (safetyPlane, verifier, registry, mockModel, gate, receiptAnchor, checkpointAnchor) = deployLocal.run();
+        SeamS7Stub seamS7 = new SeamS7Stub();
+        vm.prank(anvilDeployer);
+        gate.setSeamS7(seamS7);
     }
 
     function _signAction(bytes32 proposalHash, bytes32 modelId, uint256 nonce) internal view returns (bytes memory) {
