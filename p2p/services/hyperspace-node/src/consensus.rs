@@ -8,7 +8,7 @@ use arkhe_crypto::{
     CryptoError, GatewayTrustPolicy, MlDsa65KeyPair, MlDsa65PublicKey, ProposalScope,
     RsiAdmissionCertificate,
 };
-use arkhe_hyperspace_sdk::{ConsensusError, MysticetiDagState};
+use arkhe_hyperspace_sdk::{ConsensusError, DagBlock, MysticetiDagState};
 use arkhe_p2p_guard::{
     AfirReplayGuard, AfirReplayPolicy, BoundedWorkerPool, P2pGuardPolicy, ReplayError,
     SubmitterAcl, TokenBucketRateLimiter,
@@ -23,6 +23,58 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+
+/// Erros tipados da camada de persistência SQLite WAL do motor de consenso Mysticeti.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ConsensusStateError {
+    #[error("estado de consenso indisponível: lock envenenado")]
+    LockPoisoned,
+    #[error("falha de persistência SQLite WAL no motor de consenso: {0}")]
+    Persistence(String),
+}
+
+/// Instantâneo de recuperação carregado do armazenamento durável na inicialização do nó.
+#[derive(Clone, Debug, Default)]
+pub struct ConsensusStateSnapshot {
+    pub committee: BTreeMap<String, MlDsa65PublicKey>,
+    pub dag_blocks: Vec<DagBlock>,
+    pub replay_entries: Vec<([u8; 32], [u8; 32], u64)>,
+    pub anchored_afir_roots: HashMap<Digest32, Digest32>,
+    pub anchored_mmr_roots: HashMap<Digest32, Digest32>,
+    pub admitted_proposals: HashMap<Digest32, SelfImprovementProposal>,
+}
+
+/// Contrato de persistência durável para DAG, guarda de replay, raízes ancoradas e propostas RSI.
+pub trait ConsensusStateStore: Send + Sync {
+    fn load_snapshot(&self) -> Result<ConsensusStateSnapshot, ConsensusStateError>;
+    fn save_committee(
+        &self,
+        committee: &BTreeMap<String, MlDsa65PublicKey>,
+    ) -> Result<(), ConsensusStateError>;
+    fn append_dag_block(&self, block: &DagBlock) -> Result<(), ConsensusStateError>;
+    fn record_replay_entry(
+        &self,
+        sender: [u8; 32],
+        message_id: [u8; 32],
+        timestamp_secs: u64,
+    ) -> Result<(), ConsensusStateError>;
+    fn put_anchored_afir_root(
+        &self,
+        inference_root: Digest32,
+        block_hash: Digest32,
+    ) -> Result<(), ConsensusStateError>;
+    fn put_anchored_mmr_root(
+        &self,
+        bagged_peak_hash: Digest32,
+        block_hash: Digest32,
+    ) -> Result<(), ConsensusStateError>;
+    fn put_admitted_proposal(
+        &self,
+        proposal: &SelfImprovementProposal,
+    ) -> Result<(), ConsensusStateError>;
+    fn health_check(&self) -> Result<(), ConsensusStateError>;
+}
 
 const SUBMITTER_REPLAY_DOMAIN: &[u8] = b"ARKHE-HYPERSPACE-SUBMITTER-V1";
 
@@ -448,14 +500,18 @@ impl MysticetiConsensusEngine {
         bind_addr: SocketAddr,
     ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), P2pError> {
         let health = HyperspaceHealthMonitor::new(self);
-        self.bind_and_serve_with_health(bind_addr, &health).await
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        self.bind_and_serve_with_health(bind_addr, &health, shutdown_rx)
+            .await
     }
 
-    /// Vincula o listener TCP e inicia o loop de aceite P2P autenticado atualizando o [`HyperspaceHealthMonitor`].
+    /// Vincula o listener TCP e inicia o loop de aceite P2P autenticado atualizando o [`HyperspaceHealthMonitor`],
+    /// encerrando de forma limpa ao receber o sinal `shutdown`.
     pub async fn bind_and_serve_with_health(
         &self,
         bind_addr: SocketAddr,
         health: &HyperspaceHealthMonitor,
+        mut shutdown: oneshot::Receiver<()>,
     ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), P2pError> {
         let listener = TcpListener::bind(bind_addr).await?;
         let local_addr = listener.local_addr()?;
@@ -472,6 +528,9 @@ impl MysticetiConsensusEngine {
 
             loop {
                 tokio::select! {
+                    _ = &mut shutdown => {
+                        break;
+                    }
                     _ = heartbeat_ticker.tick() => {
                         health.beat();
                     }
@@ -541,17 +600,26 @@ impl MysticetiConsensusEngine {
     }
 
     /// Starts the authenticated TCP listener for the Hyperspace node at `bind_addr`.
-    pub async fn start(&self, bind_addr: SocketAddr) -> Result<(), P2pError> {
+    pub async fn start(
+        &self,
+        bind_addr: SocketAddr,
+        shutdown: oneshot::Receiver<()>,
+    ) -> Result<(), P2pError> {
         let health = HyperspaceHealthMonitor::new(self);
-        self.start_with_health(bind_addr, &health).await
+        self.start_with_health(bind_addr, &health, shutdown).await
     }
-    /// Inicia o listener TCP autenticado do Hyperspace Node atualizando o [`HyperspaceHealthMonitor`].
+
+    /// Inicia o listener TCP autenticado do Hyperspace Node atualizando o [`HyperspaceHealthMonitor`]
+    /// e encerrando de forma limpa quando `shutdown` é acionado.
     pub async fn start_with_health(
         &self,
         bind_addr: SocketAddr,
         health: &HyperspaceHealthMonitor,
+        shutdown: oneshot::Receiver<()>,
     ) -> Result<(), P2pError> {
-        let (local_addr, handle) = self.bind_and_serve_with_health(bind_addr, health).await?;
+        let (local_addr, handle) = self
+            .bind_and_serve_with_health(bind_addr, health, shutdown)
+            .await?;
         tracing::info!(
             service = "hyperspace-node",
             node_id = %self.node_id,

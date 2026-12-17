@@ -51,7 +51,18 @@ async fn main() {
         %bind_addr,
         "Motor de consenso Mysticeti DAG inicializado"
     );
-    let exit_code = if let Err(err) = engine.start_with_health(bind_addr, &health).await {
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let health_for_shutdown = health.clone();
+    tokio::spawn(async move {
+        arkhe_telemetry::shutdown_signal().await;
+        health_for_shutdown.mark_unhealthy();
+        let _ = shutdown_tx.send(());
+    });
+
+    let exit_code = if let Err(err) = engine
+        .start_with_health(bind_addr, &health, shutdown_rx)
+        .await
+    {
         health.mark_unhealthy();
         tracing::error!(service = "hyperspace-node", error = %err, "Hyperspace node error");
         1

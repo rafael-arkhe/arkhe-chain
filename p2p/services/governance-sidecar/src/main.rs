@@ -398,7 +398,13 @@ async fn main() {
         "governance-sidecar pronto"
     );
 
-    let exit_code = match server.serve().await {
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        arkhe_telemetry::shutdown_signal().await;
+        let _ = shutdown_tx.send(());
+    });
+
+    let exit_code = match server.serve(shutdown_rx).await {
         Ok(()) => 0,
         Err(err) => {
             tracing::error!(service = "governance-sidecar", error = %err, "Erro no loop IPC do sidecar");

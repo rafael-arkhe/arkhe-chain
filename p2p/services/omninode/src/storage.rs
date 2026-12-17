@@ -1,6 +1,23 @@
 use arkhe_omninode_client::CidV1;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use thiserror::Error;
+
+/// Erros tipados do armazenamento durável de chunks do OmniNode.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ChunkStorageError {
+    #[error("armazenamento de chunks indisponível: lock envenenado")]
+    LockPoisoned,
+    #[error("falha de persistência SQLite WAL no armazenamento de chunks: {0}")]
+    Persistence(String),
+}
+
+/// Contrato de persistência de chunks endereçados por CIDv1.
+pub trait ChunkStore: Send + Sync {
+    fn put_chunk(&self, cid: &str, data: &[u8]) -> Result<(), ChunkStorageError>;
+    fn get_chunk(&self, cid: &str) -> Result<Option<Vec<u8>>, ChunkStorageError>;
+    fn health_check(&self) -> Result<(), ChunkStorageError>;
+}
 
 #[derive(Clone, Default)]
 pub struct ChunkStorage {

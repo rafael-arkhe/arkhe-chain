@@ -468,15 +468,31 @@ impl SidecarServer {
         Arc::clone(&self.engine)
     }
 
-    /// Runs the accept loop until cancelled.
-    pub async fn serve(self) -> std::io::Result<()> {
+    /// Executa o loop de aceite IPC até receber o sinal de encerramento `shutdown`,
+    /// removendo o arquivo de socket Unix na saída limpa.
+    pub async fn serve(
+        self,
+        mut shutdown: tokio::sync::oneshot::Receiver<()>,
+    ) -> std::io::Result<()> {
         loop {
-            let (stream, _) = self.listener.accept().await?;
-            let engine = Arc::clone(&self.engine);
-            tokio::spawn(async move {
-                let _ = handle_connection(stream, engine).await;
-            });
+            tokio::select! {
+                _ = &mut shutdown => {
+                    break;
+                }
+                accepted = self.listener.accept() => {
+                    let (stream, _) = accepted?;
+                    let engine = Arc::clone(&self.engine);
+                    tokio::spawn(async move {
+                        let _ = handle_connection(stream, engine).await;
+                    });
+                }
+            }
         }
+        drop(self.listener);
+        if self.socket_path.exists() {
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
+        Ok(())
     }
 }
 

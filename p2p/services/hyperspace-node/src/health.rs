@@ -178,8 +178,9 @@ mod tests {
         assert_eq!(body["components"]["replay_guard"], "ready");
 
         // 2. Bind listener and run accept loop -> /readyz becomes 200 with all components ready.
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let (_p2p_addr, accept_handle) = engine
-            .bind_and_serve_with_health("127.0.0.1:0".parse().unwrap(), &monitor)
+            .bind_and_serve_with_health("127.0.0.1:0".parse().unwrap(), &monitor, shutdown_rx)
             .await
             .expect("bind and serve");
 
@@ -192,7 +193,7 @@ mod tests {
         assert_eq!(body["components"]["replay_guard"], "ready");
 
         // 3. Stopping the accept loop marks /readyz 503 immediately while /healthz stays 200.
-        accept_handle.abort();
+        let _ = shutdown_tx.send(());
         let _ = accept_handle.await;
 
         let (status, body) = get_probe(health_addr, "/readyz").await;

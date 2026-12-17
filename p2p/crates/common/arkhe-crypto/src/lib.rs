@@ -75,6 +75,9 @@ pub fn verify_ed25519_against(
 /// Byte length of a FIPS 204 ML-DSA-65 public key.
 pub const MLDSA65_PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
 
+/// Byte length of a FIPS 204 ML-DSA-65 secret key.
+pub const MLDSA65_SECRET_KEY_LEN: usize = ml_dsa_65::SK_LEN;
+
 /// Byte length of a FIPS 204 ML-DSA-65 signature.
 pub const MLDSA65_SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
 
@@ -126,6 +129,24 @@ impl MlDsa65KeyPair {
             },
             private: sk,
         }
+    }
+
+    /// Serializa a chave privada ML-DSA-65 (FIPS 204) em bytes brutos (`MLDSA65_SECRET_KEY_LEN`).
+    pub fn to_private_bytes(&self) -> [u8; MLDSA65_SECRET_KEY_LEN] {
+        self.private.clone().into_bytes()
+    }
+
+    /// Reconstrói o par de chaves ML-DSA-65 a partir dos bytes da chave privada FIPS 204.
+    pub fn from_private_bytes(bytes: [u8; MLDSA65_SECRET_KEY_LEN]) -> Result<Self, CryptoError> {
+        let sk = ml_dsa_65::PrivateKey::try_from_bytes(bytes)
+            .map_err(|_| CryptoError::InvalidPqcSignature)?;
+        let pk = sk.get_public_key();
+        Ok(Self {
+            public: MlDsa65PublicKey {
+                key_bytes: pk.into_bytes().to_vec(),
+            },
+            private: sk,
+        })
     }
 
     pub fn sign(&self, message: &[u8]) -> MlDsa65Signature {
