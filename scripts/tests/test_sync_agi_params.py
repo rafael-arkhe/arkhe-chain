@@ -73,6 +73,39 @@ class SyncAgiParamsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "FAIL_CLOSED: SHA-256"):
                 sync_agi_params.load_verified_bundle_files(tmp_root, lock)
 
+    def test_check_verifies_lean_kernel_params_drift(self) -> None:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        try:
+            import sync_agi_params
+        finally:
+            sys.path.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            lock = json.loads((ROOT / "formal" / "bundle.lock.json").read_text(encoding="utf-8"))
+            for rel in (
+                "formal/bundle.lock.json",
+                lock["cache_path"],
+                "verification/artifacts/arkhe_verify_invariants.wasm",
+                "verification/artifacts/arkhe_verify_invariants.sha256.json",
+            ):
+                dst = tmp_root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / rel, dst)
+
+            self.assertEqual(sync_agi_params.main(["--generate", "--root", str(tmp_root)]), 0)
+            self.assertEqual(sync_agi_params.main(["--check", "--root", str(tmp_root)]), 0)
+
+            lean_params = tmp_root / "formal" / "lean-llm-agi" / "AGIKernelParams.lean"
+            lean_params.write_text(
+                lean_params.read_text(encoding="utf-8").replace(
+                    "def CONTRACTION_FACTOR_NAT : Nat := 900000",
+                    "def CONTRACTION_FACTOR_NAT : Nat := 500000",
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(sync_agi_params.main(["--check", "--root", str(tmp_root)]), 1)
+
     def _base_valid_params(self) -> dict[str, float]:
         return {
             "safety_floor": 0.8,
