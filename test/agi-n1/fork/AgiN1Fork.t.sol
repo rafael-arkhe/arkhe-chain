@@ -84,6 +84,16 @@ contract AgiN1ForkTest is Test {
         bytes32[] memory refs = new bytes32[](1);
         refs[0] = keccak256("agi-n1-fork-evidence-1");
 
+        AgiN1GateFacade.ComplianceContext memory compliance = AgiN1GateFacade.ComplianceContext({
+            consentScope: bytes32(0),
+            piiCommitment: bytes32(0),
+            regulatoryTrailHash: keccak256("DECRETO_13135_2026_FORK"),
+            piiExposed: false,
+            piiSanitized: true,
+            decree13135HumanOversight: true,
+            lgpdAnonymizationOpinion: false
+        });
+
         // 1. Aprovação completa G1 -> G2 -> G3 -> G4 vinculada ao chainId 421614.
         AgiN1GateFacade.Proposal memory proposal1 = AgiN1GateFacade.Proposal({
             proposalHash: keccak256("agi-n1-fork-proposal-1"),
@@ -101,11 +111,11 @@ contract AgiN1ForkTest is Test {
             signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
             nonce: 1
         });
-        bytes32 digest1 = gate.computeSigningDigest(proposal1);
+        bytes32 digest1 = gate.computeSigningDigest(proposal1, compliance);
         (uint8 v1, bytes32 r1, bytes32 s1) = vm.sign(SIGNER_PK, digest1);
 
         AgiN1GateFacade.FacadeDecision memory approvedRes =
-            gate.evaluateProposal(proposal1, abi.encodePacked(r1, s1, v1));
+            gate.evaluateProposalWithCompliance(proposal1, compliance, abi.encodePacked(r1, s1, v1));
         assertTrue(approvedRes.approved);
         assertEq(approvedRes.reasonCode, ReasonCodes.APPROVED);
         assertEq(approvedRes.receipt.modelVersion, MODEL_VERSION);
@@ -115,10 +125,10 @@ contract AgiN1ForkTest is Test {
         AgiN1GateFacade.Proposal memory proposalLowEvidence = proposal1;
         proposalLowEvidence.evidenceCoverage = 5000;
         proposalLowEvidence.nonce = 2;
-        bytes32 digestLowEvidence = gate.computeSigningDigest(proposalLowEvidence);
+        bytes32 digestLowEvidence = gate.computeSigningDigest(proposalLowEvidence, compliance);
         (uint8 vLow, bytes32 rLow, bytes32 sLow) = vm.sign(SIGNER_PK, digestLowEvidence);
         AgiN1GateFacade.FacadeDecision memory lowEvidenceRes =
-            gate.evaluateProposal(proposalLowEvidence, abi.encodePacked(rLow, sLow, vLow));
+            gate.evaluateProposalWithCompliance(proposalLowEvidence, compliance, abi.encodePacked(rLow, sLow, vLow));
         assertFalse(lowEvidenceRes.approved);
         assertEq(lowEvidenceRes.reasonCode, ReasonCodes.REJECTED_INSUFFICIENT_EVIDENCE);
 
@@ -137,10 +147,11 @@ contract AgiN1ForkTest is Test {
             ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
 
-        bytes32 digest2 = gate.computeSigningDigest(proposal2);
+        bytes32 digest2 = gate.computeSigningDigest(proposal2, compliance);
         (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(SIGNER_PK, digest2);
 
-        AgiN1GateFacade.FacadeDecision memory vetoedRes = gate.evaluateProposal(proposal2, abi.encodePacked(r2, s2, v2));
+        AgiN1GateFacade.FacadeDecision memory vetoedRes =
+            gate.evaluateProposalWithCompliance(proposal2, compliance, abi.encodePacked(r2, s2, v2));
         assertFalse(vetoedRes.approved);
         assertEq(vetoedRes.reasonCode, ReasonCodes.SAFETY_VETO);
         assertEq(vetoedRes.receipt.safetyVetoHash, recordedVetoHash);

@@ -32,6 +32,7 @@ function EvidenceDialog({
   close: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const triggerRef = useRef<HTMLElement | null>(null);
   const [technical, setTechnical] = useState(false);
   const query = useQuery({
     queryKey: ['enterprise-proof', document.id],
@@ -39,9 +40,18 @@ function EvidenceDialog({
     retry: false,
   });
   useEffect(() => {
+    triggerRef.current =
+      window.document.activeElement instanceof HTMLElement
+        ? window.document.activeElement
+        : null;
     const element = dialog.current;
     element?.showModal();
-    return () => element?.close();
+    return () => {
+      element?.close();
+      if (triggerRef.current?.isConnected) {
+        triggerRef.current.focus();
+      }
+    };
   }, []);
 
   return (
@@ -337,6 +347,7 @@ export function EnterpriseDashboard() {
                     <button
                       type="button"
                       className="ent-text-link"
+                      aria-label={`Inspecionar evidências de ${doc.title}`}
                       onClick={() => setSelected(doc)}
                     >
                       Inspecionar
