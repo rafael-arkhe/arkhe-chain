@@ -3,6 +3,26 @@ import { createHash, sign } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { credentialFor, loadFixture, privateKeyPath } from './helpers.mjs';
 
+function parseRgb(color) {
+  const match = String(color).match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+  if (!match) throw new Error(`Unsupported color format: ${color}`);
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function relativeLuminance([r, g, b]) {
+  const channel = (v) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b);
+}
+
+function contrastRatio(c1, c2) {
+  const l1 = relativeLuminance(parseRgb(c1));
+  const l2 = relativeLuminance(parseRgb(c2));
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
 async function apiJson(origin, path, cookie, body) {
   const res = await fetch(`${origin}/api/${path}`, {
     method: body === undefined ? 'GET' : 'POST',
@@ -74,6 +94,33 @@ test.describe('GovTech Offline Web Crypto verifier', () => {
 
     await page.goto('/govtech/offline.html');
     await expect(page.locator('h1')).toContainText(/Verifique a evidência/i);
+
+    // WCAG 2.2 SC 1.4.11: offline.html input borders must achieve >= 3:1 non-text contrast
+    const offlineContrast = await page.evaluate(() => {
+      const mainBg = getComputedStyle(document.querySelector('main')).backgroundColor;
+      return ['#file', '#checkpoint'].map((selector) => {
+        const el = document.querySelector(selector);
+        const cs = getComputedStyle(el);
+        return {
+          selector,
+          borderColor: cs.borderTopColor,
+          inputBg: cs.backgroundColor,
+          mainBg,
+        };
+      });
+    });
+    for (const item of offlineContrast) {
+      const onInput = contrastRatio(item.borderColor, item.inputBg);
+      const onMain = contrastRatio(item.borderColor, item.mainBg);
+      expect(
+        onInput,
+        `${item.selector} border ${item.borderColor} on input bg ${item.inputBg} measured ${onInput.toFixed(2)}:1`,
+      ).toBeGreaterThanOrEqual(3.0);
+      expect(
+        onMain,
+        `${item.selector} border ${item.borderColor} on main bg ${item.mainBg} measured ${onMain.toFixed(2)}:1`,
+      ).toBeGreaterThanOrEqual(3.0);
+    }
 
     await page.locator('#file').setInputFiles({
       name: 'govtech-bundle.json',

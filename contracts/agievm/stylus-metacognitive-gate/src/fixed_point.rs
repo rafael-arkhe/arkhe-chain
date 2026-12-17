@@ -9,42 +9,14 @@ extern crate alloc;
 use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
-use ed25519_compact::sha512::Hash as Sha512Hash;
+pub use arkhe_gate_fp_core::{
+    compute_weights_hash_fp, compute_weights_hash_fp_packed, is_forbidden_scope,
+    is_forbidden_scope_bytes, isqrt_u128, recompute_l2_delta_fp, recompute_l2_delta_fp_packed,
+    validate_gate_policy_thresholds, verify_l2_delta_with_commitments_fp,
+    verify_l2_delta_with_commitments_fp_packed, within_tolerance_fp, CompactHash32, FIXED_SCALE,
+    FORBIDDEN_SCOPE_TOKENS, WEIGHTS_HASH_DOMAIN,
+};
 use ed25519_compact::{PublicKey, Signature};
-
-/// Hash determinístico de 32 bytes baseado em SHA-512 (primeiros 32 bytes), reutilizando
-/// o núcleo SHA-512 já embutido pelo verificador Ed25519 para minimizar o bytecode WASM Stylus.
-pub struct CompactHash32 {
-    inner: Sha512Hash,
-}
-
-impl CompactHash32 {
-    pub fn new() -> Self {
-        Self {
-            inner: Sha512Hash::new(),
-        }
-    }
-
-    pub fn update(&mut self, data: &[u8]) {
-        self.inner.update(data);
-    }
-
-    pub fn finalize(self) -> [u8; 32] {
-        let full = self.inner.finalize();
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&full[..32]);
-        out
-    }
-}
-
-impl Default for CompactHash32 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Fator de escala de ponto fixo (10^6 = 6 casas decimais).
-pub const FIXED_SCALE: u64 = 1_000_000;
 
 /// Limites padrão da política (paridade com `arkhe-metacognition/src/gate.rs`).
 pub const DEFAULT_MAX_DELTA_NORM_FP: u64 = 5_000_000; // 5.0
@@ -74,17 +46,6 @@ pub const DEFAULT_ALLOWED_SCOPES: &[&str] = &[
     "meta_controller.replay_capacity",
 ];
 
-const FORBIDDEN_SCOPE_TOKENS: &[&str] = &[
-    "gate",
-    "policy",
-    "authority",
-    "ethics",
-    "ledger",
-    "metacognitive",
-    "self_model.limits",
-];
-
-const WEIGHTS_HASH_DOMAIN: &[u8] = b"arkhe:fp-weights:v1";
 const PROPOSAL_SIGNING_DOMAIN: &[u8] = b"arkhe:stylus-gate:proposal:v1";
 const PROOF_HASH_DOMAIN: &[u8] = b"arkhe:stylus-gate:proof:v1";
 const TRANSITION_KEY_DOMAIN: &[u8] = b"arkhe:stylus-gate:transition:v1";
@@ -127,65 +88,12 @@ pub fn is_dual_dao_mandate_valid(
         && now_ts < expires_at
 }
 
-/// Raiz quadrada inteira exata (`floor(sqrt(n))`) sem ponto flutuante e sem divisão `u128`.
-pub fn isqrt_u128(n: u128) -> u128 {
-    let mut rem = n;
-    let mut res = 0u128;
-    let mut bit = 1u128 << 126;
-    while bit > rem {
-        bit >>= 2;
-    }
-    while bit != 0 {
-        let trial = res + bit;
-        if rem >= trial {
-            rem -= trial;
-            res = (res >> 1) + bit;
-        } else {
-            res >>= 1;
-        }
-        bit >>= 2;
-    }
-    res
-}
-
-/// Verifica se um escopo contém tokens proibidos ou está vazio (MG-6), sem alocação.
-pub fn is_forbidden_scope(scope: &str) -> bool {
-    let trimmed = scope.trim().as_bytes();
-    if trimmed.is_empty() {
-        return true;
-    }
-    FORBIDDEN_SCOPE_TOKENS.iter().any(|token| {
-        let needle = token.as_bytes();
-        trimmed.len() >= needle.len()
-            && trimmed
-                .windows(needle.len())
-                .any(|w| w.eq_ignore_ascii_case(needle))
-    })
-}
-
 /// Calcula o hash SHA-256 de um nome de escopo (normalizado sem espaços extras).
 pub fn compute_scope_hash(scope: &str) -> [u8; 32] {
     let mut hasher = CompactHash32::new();
     hasher.update(b"arkhe:stylus-gate:scope:v1");
     hasher.update(scope.trim().as_bytes());
     hasher.finalize()
-}
-
-/// Recomputa a norma L2 em ponto fixo (`FIXED_SCALE`) a partir dos vetores quantizados `before` e `after` (MG-1).
-///
-/// Retorna `None` se os vetores estiverem vazios, tiverem comprimentos diferentes ou ocorrer overflow.
-pub fn recompute_l2_delta_fp(before: &[i64], after: &[i64]) -> Option<u64> {
-    if before.is_empty() || before.len() != after.len() {
-        return None;
-    }
-    let mut sum_sq: u128 = 0;
-    for (&b, &a) in before.iter().zip(after.iter()) {
-        let diff = (a as i128).checked_sub(b as i128)?.unsigned_abs();
-        let sq = diff.checked_mul(diff)?;
-        sum_sq = sum_sq.checked_add(sq)?;
-    }
-    let root = isqrt_u128(sum_sq);
-    u64::try_from(root).ok()
 }
 
 /// Decodifica um vetor de pesos quantizados `i64` codificados em big-endian empacotado (8 bytes por peso).
@@ -199,69 +107,6 @@ pub fn decode_packed_i64_be(raw: &[u8]) -> Option<Vec<i64>> {
         out.push(i64::from_be_bytes(*chunk));
     }
     Some(out)
-}
-
-/// Recomputa a norma L2 em ponto fixo diretamente sobre bytes `i64` big-endian empacotados (zero alocação).
-pub fn recompute_l2_delta_fp_packed(before_raw: &[u8], after_raw: &[u8]) -> Option<u64> {
-    let (b_chunks, b_rem) = before_raw.as_chunks::<8>();
-    let (a_chunks, a_rem) = after_raw.as_chunks::<8>();
-    if b_chunks.is_empty()
-        || !b_rem.is_empty()
-        || !a_rem.is_empty()
-        || b_chunks.len() != a_chunks.len()
-    {
-        return None;
-    }
-    let mut sum_sq: u128 = 0;
-    for (bc, ac) in b_chunks.iter().zip(a_chunks.iter()) {
-        let b = i64::from_be_bytes(*bc);
-        let a = i64::from_be_bytes(*ac);
-        let diff = (a as i128).checked_sub(b as i128)?.unsigned_abs();
-        let sq = diff.checked_mul(diff)?;
-        sum_sq = sum_sq.checked_add(sq)?;
-    }
-    u64::try_from(isqrt_u128(sum_sq)).ok()
-}
-
-/// Calcula o hash SHA-256 canônico diretamente sobre bytes `i64` big-endian empacotados (zero alocação).
-pub fn compute_weights_hash_fp_packed(raw: &[u8]) -> Option<[u8; 32]> {
-    if raw.is_empty() || !raw.len().is_multiple_of(8) {
-        return None;
-    }
-    let count = (raw.len() / 8) as u64;
-    let mut hasher = CompactHash32::new();
-    hasher.update(WEIGHTS_HASH_DOMAIN);
-    hasher.update(&count.to_be_bytes());
-    hasher.update(raw);
-    Some(hasher.finalize())
-}
-
-/// Verifica se um escopo em bytes contém tokens proibidos ou está vazio (MG-6), sem alocação.
-pub fn is_forbidden_scope_bytes(scope: &[u8]) -> bool {
-    let mut start = 0;
-    while start < scope.len() && scope[start].is_ascii_whitespace() {
-        start += 1;
-    }
-    let mut end = scope.len();
-    while end > start && scope[end - 1].is_ascii_whitespace() {
-        end -= 1;
-    }
-    let trimmed = &scope[start..end];
-    if trimmed.is_empty() {
-        return true;
-    }
-    for token in FORBIDDEN_SCOPE_TOKENS {
-        let needle = token.as_bytes();
-        if trimmed.len() >= needle.len() {
-            let limit = trimmed.len() - needle.len();
-            for i in 0..=limit {
-                if trimmed[i..i + needle.len()].eq_ignore_ascii_case(needle) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 /// Calcula o hash determinístico (32 bytes) de um escopo em bytes (normalizado sem espaços ASCII nas bordas).
@@ -278,32 +123,6 @@ pub fn compute_scope_hash_bytes(scope: &[u8]) -> [u8; 32] {
     hasher.update(b"arkhe:stylus-gate:scope:v1");
     hasher.update(&scope[start..end]);
     hasher.finalize()
-}
-
-/// Verifica se `recomputed` está dentro da tolerância (`delta_tolerance_fp`) em relação a `declared` (MG-1).
-///
-/// Equivalente inteiro sem divisão: `|a - b| * FIXED_SCALE <= max(abs_tol * FIXED_SCALE, abs_tol * max(a, b))`.
-pub fn within_tolerance_fp(recomputed: u64, declared: u64, delta_tolerance_fp: u64) -> bool {
-    let scale = FIXED_SCALE as u128;
-    let tol = delta_tolerance_fp as u128;
-    let diff_scaled = (recomputed.abs_diff(declared) as u128) * scale;
-    let rel_bound = (recomputed.max(declared) as u128) * tol;
-    let abs_bound = tol * scale;
-    diff_scaled <= rel_bound.max(abs_bound)
-}
-
-/// Calcula o hash SHA-256 canônico de um vetor de pesos quantizados em ponto fixo (`i64`) (MG-4).
-pub fn compute_weights_hash_fp(weights: &[i64]) -> Option<[u8; 32]> {
-    if weights.is_empty() {
-        return None;
-    }
-    let mut hasher = CompactHash32::new();
-    hasher.update(WEIGHTS_HASH_DOMAIN);
-    hasher.update(&(weights.len() as u64).to_be_bytes());
-    for &w in weights {
-        hasher.update(&w.to_be_bytes());
-    }
-    Some(hasher.finalize())
 }
 
 /// Calcula a chave canônica de transição `(hash_before, hash_after)` para anti-replay (MG-5).
