@@ -10,6 +10,7 @@ const cwd = fileURLToPath(new URL('..', import.meta.url));
 process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-api-keys-test-'));
 execFileSync(process.execPath, ['scripts/setup.mjs'], { cwd, env: process.env, stdio: 'pipe' });
 const { handle } = await import('../lib/http.mjs');
+const { DEFAULT_GRACE_SECONDS, MAX_GRACE_SECONDS } = await import('../lib/api-keys.mjs');
 const { db, auditIntegrity } = await import('../lib/store.mjs');
 const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
 const origin = 'http://127.0.0.1:3003';
@@ -117,5 +118,63 @@ test('API keys lifecycle: create, one-time reveal, prefix-only list, rotate, rev
   assert.equal(billingManageKey.status, 201);
   assert.deepEqual(billingManageKey.data.key.scopes, ['billing:manage']);
 
+  assert.equal(auditIntegrity(), true);
+});
+
+test('API keys rotate accepts multi-day grace windows up to 7 days and rejects above 604800', async () => {
+  assert.equal(DEFAULT_GRACE_SECONDS, 900);
+  assert.equal(MAX_GRACE_SECONDS, 604800);
+
+  if (!ownerCookie) {
+    const loginRes = await request('login', {
+      method: 'POST',
+      cookie: '',
+      data: credentials.find(row => row.email.startsWith('owner@')),
+    });
+    assert.equal(loginRes.status, 200);
+    ownerCookie = loginRes.response.headers.get('set-cookie').split(';')[0];
+  }
+
+  for (const graceSeconds of [0, 259200, 604800]) {
+    const created = await request('credentials/api-keys', {
+      method: 'POST',
+      data: {
+        name: `Chave carência ${graceSeconds}s`,
+        seat: 'prod-core-01',
+        environment: 'live',
+        scopes: ['verify:read'],
+      },
+    });
+    assert.equal(created.status, 201);
+
+    const beforeMs = Date.now();
+    const rotated = await request(`credentials/api-keys/${created.data.key.id}/rotate`, {
+      method: 'POST',
+      data: { graceSeconds },
+    });
+    const afterMs = Date.now();
+    assert.equal(rotated.status, 200);
+    assert.equal(rotated.data.rotatedKeyId, created.data.key.id);
+    const graceMs = Date.parse(rotated.data.graceExpiresAt);
+    assert.ok(graceMs >= beforeMs + graceSeconds * 1000 - 1000);
+    assert.ok(graceMs <= afterMs + graceSeconds * 1000 + 1000);
+  }
+
+  const aboveCapKey = await request('credentials/api-keys', {
+    method: 'POST',
+    data: {
+      name: 'Chave acima do limite',
+      seat: 'prod-core-01',
+      environment: 'live',
+      scopes: ['verify:read'],
+    },
+  });
+  assert.equal(aboveCapKey.status, 201);
+
+  const rejected = await request(`credentials/api-keys/${aboveCapKey.data.key.id}/rotate`, {
+    method: 'POST',
+    data: { graceSeconds: 604801 },
+  });
+  assert.equal(rejected.status, 400);
   assert.equal(auditIntegrity(), true);
 });

@@ -823,7 +823,7 @@ mod tests {
         let sk = SigningKey::from_bytes((&[0x33u8; 32]).into()).unwrap();
         let pubkey_hex: String = sk
             .verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -859,7 +859,7 @@ mod tests {
         );
 
         let sig: Signature = sk.sign_prehash(&msg_hash).unwrap();
-        let low_s_sig = Binary::from(sig.normalize_s().unwrap_or(sig).to_bytes().to_vec());
+        let low_s_sig = Binary::from(sig.normalize_s().to_bytes().to_vec());
         let high_s_sig = to_high_s_signature(&low_s_sig);
         assert!(is_low_s(low_s_sig.as_slice()));
         assert!(!is_low_s(high_s_sig.as_slice()));

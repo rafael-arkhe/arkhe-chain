@@ -14,7 +14,7 @@ Nos Pilares 3 e 4 da integração Arkhe–Juno, o ecossistema precisa detectar d
 
 ### 1. Supervisor CosmWasm `x/clock` v2 (`contracts/cosmwasm/xclock-heartbeat-supervisor`)
 
-- Manter o contrato isolado em `rafael-arkhe/arkhe-chain` (`contracts/cosmwasm/xclock-heartbeat-supervisor/`), excluído do workspace Cargo raiz em `Cargo.toml` e registrado em `architecture-registry.toml` sob `[reserved_cosmwasm_contracts.xclock-heartbeat-supervisor]`. Não duplicar contratos CosmWasm ou Solidity em `arkhe-os` ou `arkhe-solana`.
+- Manter o contrato canônico em `rafael-arkhe/arkhe-chain` (`contracts/cosmwasm/xclock-heartbeat-supervisor/`), integrado como membro do workspace Cargo raiz em `Cargo.toml` e registrado em `architecture-registry.toml` sob `[reserved_cosmwasm_contracts.xclock-heartbeat-supervisor]`. Não duplicar contratos CosmWasm ou Solidity em `arkhe-os` ou `arkhe-solana`.
 - Implementar `SudoMsg::ClockEndBlock { hash: String }` com exatamente **uma leitura e uma gravação `O(1)`** de estado limitado (`HEARTBEAT_STATE`), armazenando `tick_count`, `last_block_height`, `last_block_time` e `last_hash` (tamanho máximo de 128 bytes), sem loops não limitados, sem vetores dinâmicos e sem submensagens externas, garantindo execução muito abaixo do teto de 100k gás/contrato (meta `<= 40k` gás em benchmarks da CosmWasm VM).
 - Implementar `SudoMsg::Unjail {}` e consultas somente leitura `QueryMsg::HeartbeatState {}` e `QueryMsg::JailRecoveryCapability {}`.
 - **Portão obrigatório pré-registro**: o comando `junod tx clock register-contract` só pode ser executado após aprovação automatizada de `contracts/cosmwasm/xclock-heartbeat-supervisor/scripts/verify_preregistration.sh`, que falha fechado caso `Sudo(unjail)` falhe ou `ClockEndBlock` ultrapasse o orçamento de gás.

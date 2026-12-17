@@ -1,20 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {IGuardianHierarchy} from "../../src/IGuardianHierarchy.sol";
 import {ISafetyPlane} from "../../src/ISafetyPlane.sol";
 import {ReasonCodes} from "../../src/ReasonCodes.sol";
 
 /// @title SafetyPlaneStub
-/// @notice Stub exclusivo de testes do plano de segurança do AGIEVM (Stage 0).
-/// @dev Aprova ações por padrão; expõe controles restritos ao deployer para simular vetos em testes.
+/// @notice Stub exclusivo de testes do plano de segurança do AGIEVM (Stage 0 + L7 HOLD).
+/// @dev Aprova ações por padrão; expõe controles restritos ao deployer para simular vetos e `HOLD` em testes.
 contract SafetyPlaneStub is ISafetyPlane {
     error Unauthorized();
+    error ZeroAddress();
     error InvalidVetoSignature();
     error SignedVetoIrreversible(bytes32 proposalHash);
 
     event VetoAllUpdated(bool vetoed);
     event ProposalVetoUpdated(bytes32 indexed proposalHash, bool vetoed);
     event ModelVetoUpdated(bytes32 indexed modelId, bool vetoed);
+    event AuthorizedAttendantUpdated(address indexed attendant, bool allowed);
 
     /// @notice Declaração explícita de que este contrato é um stub do Stage 0.
     bool public constant IS_STAGE0_STUB = true;
@@ -25,6 +28,8 @@ contract SafetyPlaneStub is ISafetyPlane {
     mapping(bytes32 => bool) public vetoedModel;
     mapping(bytes32 => bool) public permanentSafetyVeto;
     mapping(bytes32 => SignedSafetyVeto) private _signedSafetyVetos;
+    mapping(bytes32 => ProposalHoldState) private _proposalHoldState;
+    mapping(address => bool) public authorizedAttendants;
 
     constructor() {
         deployer = msg.sender;
@@ -34,6 +39,99 @@ contract SafetyPlaneStub is ISafetyPlane {
         if (msg.sender != deployer) revert Unauthorized();
         _;
     }
+
+    /// @inheritdoc IGuardianHierarchy
+    function getGuardianRole(address account) external view override returns (GuardianRole) {
+        return account == deployer ? GuardianRole.WARDEN : GuardianRole.NONE;
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    function getGuardianAi(GuardianRole) external pure override returns (address) {
+        return address(0);
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    function getWardenTriumvirate() external view override returns (address[3] memory) {
+        return [deployer, address(0), address(0)];
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    function isWarden(address account) external view override returns (bool) {
+        return account == deployer;
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    function isGuardianOrWarden(address account) external view override returns (bool) {
+        return account == deployer;
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    function getProposalHoldState(bytes32 proposalHash) external view override returns (ProposalHoldState) {
+        return _proposalHoldState[proposalHash];
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    function computeRecoveryActionHash(bytes32 actionType, bytes32 targetId, uint256 nonce)
+        external
+        view
+        override
+        returns (bytes32)
+    {
+        return keccak256(
+            abi.encode("WARDEN_RECOVERY_ACTION", block.chainid, address(this), actionType, targetId, nonce)
+        );
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    function tripCircuitBreaker() external override onlyDeployer {
+        vetoAll = true;
+        emit VetoAllUpdated(true);
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    function pauseModel(bytes32 modelId) external override onlyDeployer {
+        vetoedModel[modelId] = true;
+        emit ModelVetoUpdated(modelId, true);
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    function placeProposalHold(bytes32 proposalHash, bytes32 reasonCode) external override onlyDeployer {
+        if (permanentSafetyVeto[proposalHash]) {
+            revert SignedVetoIrreversible(proposalHash);
+        }
+        bytes32 effectiveReason = reasonCode == bytes32(0) ? ReasonCodes.SAFETY_HOLD : reasonCode;
+        _proposalHoldState[proposalHash] = ProposalHoldState.HELD;
+        emit ProposalHoldPlaced(proposalHash, msg.sender, GuardianRole.WARDEN, effectiveReason);
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    function approveRecoveryAction(bytes32 actionHash) external override onlyDeployer {
+        emit TriumvirateApprovalRecorded(actionHash, msg.sender, 1, uint64(block.timestamp + 1 days));
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    function disarmCircuitBreaker() external override onlyDeployer {
+        vetoAll = false;
+        emit VetoAllUpdated(false);
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    function unpauseModel(bytes32 modelId) external override onlyDeployer {
+        vetoedModel[modelId] = false;
+        emit ModelVetoUpdated(modelId, false);
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    function releaseProposalHold(bytes32 proposalHash) external override onlyDeployer {
+        if (permanentSafetyVeto[proposalHash] || _proposalHoldState[proposalHash] == ProposalHoldState.ESCALATED_VETO) {
+            revert SignedVetoIrreversible(proposalHash);
+        }
+        _proposalHoldState[proposalHash] = ProposalHoldState.RELEASED;
+        emit ProposalHoldReleased(proposalHash, bytes32(0), msg.sender);
+    }
+
+    /// @inheritdoc IGuardianHierarchy
+    function rotateWarden(uint8, address) external override onlyDeployer {}
 
     /// @notice Ativa ou desativa veto global para testes do Stage 0.
     function setVetoAll(bool veto) external onlyDeployer {
@@ -55,6 +153,20 @@ contract SafetyPlaneStub is ISafetyPlane {
     function setModelVeto(bytes32 modelId, bool veto) external onlyDeployer {
         vetoedModel[modelId] = veto;
         emit ModelVetoUpdated(modelId, veto);
+    }
+
+    /// @notice Autoriza ou revoga um atendente humano na lista governada de testes do stub.
+    function setAuthorizedAttendant(address attendant, bool allowed) external onlyDeployer {
+        if (attendant == address(0)) revert ZeroAddress();
+        authorizedAttendants[attendant] = allowed;
+        emit AuthorizedAttendantUpdated(attendant, allowed);
+    }
+
+    /// @notice Revoga imediatamente um atendente humano na lista governada de testes do stub.
+    function revokeAuthorizedAttendant(address attendant) external onlyDeployer {
+        if (attendant == address(0)) revert ZeroAddress();
+        authorizedAttendants[attendant] = false;
+        emit AuthorizedAttendantUpdated(attendant, false);
     }
 
     /// @notice Calcula o digest canônico separado por domínio para assinatura de `SAFETY_VETO`.
@@ -82,8 +194,10 @@ contract SafetyPlaneStub is ISafetyPlane {
         bytes32 effectiveReason = reasonCode == bytes32(0) ? ReasonCodes.SAFETY_VETO : reasonCode;
         vetoHash = computeSignedVetoDigest(proposalHash, effectiveReason);
 
+        bool wasHeld = _proposalHoldState[proposalHash] == ProposalHoldState.HELD;
         permanentSafetyVeto[proposalHash] = true;
         vetoedProposal[proposalHash] = true;
+        _proposalHoldState[proposalHash] = ProposalHoldState.ESCALATED_VETO;
         _signedSafetyVetos[proposalHash] = SignedSafetyVeto({
             active: true,
             vetoHash: vetoHash,
@@ -97,6 +211,9 @@ contract SafetyPlaneStub is ISafetyPlane {
         });
 
         emit SignedSafetyVetoRecorded(proposalHash, vetoHash, msg.sender, effectiveReason, signatureScheme);
+        if (wasHeld) {
+            emit ProposalHoldEscalated(proposalHash, vetoHash, msg.sender);
+        }
     }
 
     /// @inheritdoc ISafetyPlane
@@ -114,7 +231,13 @@ contract SafetyPlaneStub is ISafetyPlane {
         if (permanentSafetyVeto[proposalHash]) {
             return (false, ReasonCodes.SAFETY_VETO);
         }
-        if (vetoAll || vetoedProposal[proposalHash] || vetoedModel[modelId]) {
+        if (vetoAll) {
+            return (false, ReasonCodes.REJECTED_SAFETY_PLANE);
+        }
+        if (_proposalHoldState[proposalHash] == ProposalHoldState.HELD) {
+            return (false, ReasonCodes.SAFETY_HOLD);
+        }
+        if (vetoedProposal[proposalHash] || vetoedModel[modelId]) {
             return (false, ReasonCodes.REJECTED_SAFETY_PLANE);
         }
         return (true, ReasonCodes.APPROVED);
@@ -143,6 +266,11 @@ contract SafetyPlaneStub is ISafetyPlane {
     /// @inheritdoc ISafetyPlane
     function prohibitedPiiScopes(bytes32) external pure override returns (bool) {
         return false;
+    }
+
+    /// @inheritdoc ISafetyPlane
+    function isAuthorizedAttendant(address attendant) external view override returns (bool) {
+        return attendant != address(0) && authorizedAttendants[attendant];
     }
 
     /// @inheritdoc ISafetyPlane

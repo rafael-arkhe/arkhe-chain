@@ -251,6 +251,23 @@ pub enum CanonicalSafetyCommand {
     },
 }
 
+/// Parâmetros nomeados para emissão e selagem criptográfica de um [`CanonicalSafetyReceipt`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SafetyReceiptInput {
+    pub seq: u64,
+    pub prev_hash_hex: String,
+    pub phase: String,
+    pub monotonic_ns: u64,
+    pub subject: String,
+    pub payload_nonce: u64,
+    pub applied_torque_nm: f64,
+    pub released_to_wbc: bool,
+    pub allowed: bool,
+    pub safety_state: SafetyEStopState,
+    pub watchdog_stage: String,
+    pub hardware_estop_active: bool,
+}
+
 /// Recibo canônico assinado em Ed25519 e encadeado em BLAKE3 emitido por `arkhe-safety-daemon`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CanonicalSafetyReceipt {
@@ -317,6 +334,32 @@ impl CanonicalSafetyReceipt {
         *hasher.finalize().as_bytes()
     }
 
+    /// Constrói e assina um recibo canônico encadeado a partir de [`SafetyReceiptInput`].
+    pub fn seal_input(signing_key: &SigningKey, input: SafetyReceiptInput) -> Self {
+        let mut receipt = Self {
+            seq: input.seq,
+            prev_hash_hex: input.prev_hash_hex,
+            phase: input.phase,
+            monotonic_ns: input.monotonic_ns,
+            subject: input.subject,
+            payload_nonce: input.payload_nonce,
+            applied_torque_nm: input.applied_torque_nm,
+            released_to_wbc: input.released_to_wbc,
+            allowed: input.allowed,
+            safety_state: input.safety_state,
+            watchdog_stage: input.watchdog_stage,
+            hardware_estop_active: input.hardware_estop_active,
+            receipt_digest_hex: String::new(),
+            signature_hex: String::new(),
+            verifying_key_hex: hex::encode(signing_key.verifying_key().as_bytes()),
+        };
+        let digest = receipt.canonical_digest();
+        let sig = signing_key.sign(&digest);
+        receipt.receipt_digest_hex = hex::encode(digest);
+        receipt.signature_hex = hex::encode(sig.to_bytes());
+        receipt
+    }
+
     /// Constrói e assina um recibo canônico encadeado ao hash `prev_hash_hex`.
     #[allow(clippy::too_many_arguments)]
     pub fn seal(
@@ -334,28 +377,23 @@ impl CanonicalSafetyReceipt {
         watchdog_stage: impl Into<String>,
         hardware_estop_active: bool,
     ) -> Self {
-        let mut receipt = Self {
-            seq,
-            prev_hash_hex: prev_hash_hex.into(),
-            phase: phase.into(),
-            monotonic_ns,
-            subject: subject.into(),
-            payload_nonce,
-            applied_torque_nm,
-            released_to_wbc,
-            allowed,
-            safety_state,
-            watchdog_stage: watchdog_stage.into(),
-            hardware_estop_active,
-            receipt_digest_hex: String::new(),
-            signature_hex: String::new(),
-            verifying_key_hex: hex::encode(signing_key.verifying_key().as_bytes()),
-        };
-        let digest = receipt.canonical_digest();
-        let sig = signing_key.sign(&digest);
-        receipt.receipt_digest_hex = hex::encode(digest);
-        receipt.signature_hex = hex::encode(sig.to_bytes());
-        receipt
+        Self::seal_input(
+            signing_key,
+            SafetyReceiptInput {
+                seq,
+                prev_hash_hex: prev_hash_hex.into(),
+                phase: phase.into(),
+                monotonic_ns,
+                subject: subject.into(),
+                payload_nonce,
+                applied_torque_nm,
+                released_to_wbc,
+                allowed,
+                safety_state,
+                watchdog_stage: watchdog_stage.into(),
+                hardware_estop_active,
+            },
+        )
     }
 
     /// Verifica o digest BLAKE3 e a assinatura Ed25519 contra `expected_vk`.
@@ -592,6 +630,54 @@ mod tests {
             CanonicalSafetyReceipt::verify_chain(&[r1, broken], &vk),
             Err(ProtocolError::BrokenReceiptChain { index: 1, .. })
         ));
+    }
+
+    #[test]
+    fn safety_receipt_input_seal_matches_canonical_chain_and_wire_format() {
+        let sk = SigningKey::from_bytes(&[0x33u8; 32]);
+        let vk = sk.verifying_key();
+
+        let r1 = CanonicalSafetyReceipt::seal_input(
+            &sk,
+            SafetyReceiptInput {
+                seq: 1,
+                prev_hash_hex: GENESIS_RECEIPT_HASH_HEX.to_string(),
+                phase: "pre_dispatch".to_string(),
+                monotonic_ns: 1_500,
+                subject: "hip_left".to_string(),
+                payload_nonce: 42,
+                applied_torque_nm: 12.5,
+                released_to_wbc: true,
+                allowed: true,
+                safety_state: SafetyEStopState::Nominal,
+                watchdog_stage: "NOMINAL".to_string(),
+                hardware_estop_active: false,
+            },
+        );
+        let r2 = CanonicalSafetyReceipt::seal_input(
+            &sk,
+            SafetyReceiptInput {
+                seq: 2,
+                prev_hash_hex: r1.receipt_digest_hex.clone(),
+                phase: "post_execution".to_string(),
+                monotonic_ns: 2_500,
+                subject: "hip_left".to_string(),
+                payload_nonce: 43,
+                applied_torque_nm: 0.0,
+                released_to_wbc: false,
+                allowed: true,
+                safety_state: SafetyEStopState::Nominal,
+                watchdog_stage: "NOMINAL".to_string(),
+                hardware_estop_active: false,
+            },
+        );
+
+        CanonicalSafetyReceipt::verify_chain(&[r1.clone(), r2], &vk)
+            .expect("cadeia de recibos via SafetyReceiptInput deve verificar");
+        let encoded = encode_json_line(&r1).expect("serializar recibo");
+        let decoded: CanonicalSafetyReceipt =
+            decode_json_line(std::str::from_utf8(&encoded).unwrap()).expect("desserializar recibo");
+        assert_eq!(decoded, r1);
     }
 
     #[test]

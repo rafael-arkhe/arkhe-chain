@@ -12,6 +12,22 @@ REQUIRED_MESSAGES = [
     "message FormalVerdict",
     "message EvidenceEnvelope",
     "message ExecutionReceipt",
+    "message RegionalHubIdentity",
+    "message CrossValidationAttestation",
+    "message CoherenceReport",
+    "message NetworkQuarantineOrder",
+    "message QuarantineAck",
+    "message CorrelatedAuditRecord",
+    "message EffectVector",
+    "message EmergentInvariantVerdict",
+]
+
+REQUIRED_SERVICES = [
+    "service CognitionService",
+    "service FormalVerificationService",
+    "service EvidenceAnchorService",
+    "service RuntimeOrchestrationService",
+    "service FederationQuarantineService",
 ]
 
 
@@ -27,29 +43,55 @@ def main() -> int:
     arkhe_dir = Path(sys.argv[1]).resolve()
     chain_dir = Path(sys.argv[2]).resolve()
 
-    arkhe_proto = (
-        arkhe_dir
-        / "safe-core-monorepo/crates/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
-    )
     chain_proto = (
         chain_dir / "integration/arkhe-federation-proto/proto/arkhe/federation/v1/federation.proto"
     )
+    arkhe_services_cargo = (
+        arkhe_dir / "safe-core-monorepo/crates/arkhe-federation-services/Cargo.toml"
+    )
 
     errors: list[str] = []
-    if not arkhe_proto.is_file():
-        errors.append(f"missing arkhe proto: {arkhe_proto}")
     if not chain_proto.is_file():
-        errors.append(f"missing arkhe-chain proto: {chain_proto}")
+        errors.append(f"missing canonical arkhe-chain proto: {chain_proto}")
 
-    if not errors:
-        h_arkhe = sha256_file(arkhe_proto)
-        h_chain = sha256_file(chain_proto)
-        if h_arkhe != h_chain:
-            errors.append(f"proto SHA-256 mismatch: arkhe={h_arkhe} vs arkhe-chain={h_chain}")
-        content = arkhe_proto.read_text(encoding="utf-8")
+    # Post-arkhe#553: ensure no duplicate federation.proto exists inside arkhe.
+    duplicate_protos = list((arkhe_dir / "safe-core-monorepo").rglob("federation.proto"))
+    for dup in duplicate_protos:
+        errors.append(f"duplicate federation.proto found in arkhe (must live only in arkhe-chain): {dup}")
+
+    # Verify arkhe-federation-services/Cargo.toml pins arkhe-federation-proto to rafael-arkhe/arkhe-chain.
+    if not arkhe_services_cargo.is_file():
+        errors.append(f"missing arkhe-federation-services Cargo.toml: {arkhe_services_cargo}")
+    else:
+        cargo_text = arkhe_services_cargo.read_text(encoding="utf-8")
+        proto_dep_lines = [
+            line.strip()
+            for line in cargo_text.splitlines()
+            if line.strip().startswith("arkhe-federation-proto")
+        ]
+        if not proto_dep_lines:
+            errors.append(
+                f"arkhe-federation-proto dependency missing from {arkhe_services_cargo}"
+            )
+        else:
+            dep_line = proto_dep_lines[0]
+            if "https://github.com/rafael-arkhe/arkhe-chain" not in dep_line:
+                errors.append(
+                    f"arkhe-federation-proto must point to rafael-arkhe/arkhe-chain in {arkhe_services_cargo}: {dep_line}"
+                )
+            if "rev =" not in dep_line and "rev=" not in dep_line:
+                errors.append(
+                    f"arkhe-federation-proto must pin an explicit git rev in {arkhe_services_cargo}: {dep_line}"
+                )
+
+    if chain_proto.is_file():
+        content = chain_proto.read_text(encoding="utf-8")
         for msg in REQUIRED_MESSAGES:
             if msg not in content:
                 errors.append(f"missing required canonical message '{msg}' in federation.proto")
+        for svc in REQUIRED_SERVICES:
+            if svc not in content:
+                errors.append(f"missing required canonical service '{svc}' in federation.proto")
 
     # Verify broken runtime-reference package has been removed from arkhe.
     orphan_pkg = arkhe_dir / "verification/arkhe-proof-release/runtime-reference"
@@ -83,8 +125,10 @@ def main() -> int:
         json.dumps(
             {
                 "status": "ok",
-                "proto_sha256": sha256_file(arkhe_proto),
+                "proto_sha256": sha256_file(chain_proto),
                 "required_messages": len(REQUIRED_MESSAGES),
+                "required_services": len(REQUIRED_SERVICES),
+                "duplicate_arkhe_protos": 0,
                 "orphan_runtime_reference_removed": True,
                 "compose_manifest": str(compose_path),
             }

@@ -1,3 +1,9 @@
+pub use arkhe_gate_fp_core::{
+    compute_weights_hash_fp, is_forbidden_scope, recompute_l2_delta_fp as compute_l2_norm_fp,
+};
+use arkhe_gate_fp_core::{
+    parse_hash32_hex, validate_gate_policy_thresholds, verify_l2_delta_with_commitments_fp,
+};
 #[cfg(not(feature = "library"))]
 use cosmwasm_std::entry_point;
 use cosmwasm_std::{
@@ -38,54 +44,11 @@ pub const REJECTED_BUDGET_EXHAUSTED: &str = "REJECTED_BUDGET_EXHAUSTED";
 pub const REJECTED_CATASTROPHIC_FORGETTING_RISK: &str = "REJECTED_CATASTROPHIC_FORGETTING_RISK";
 pub const REJECTED_NO_MANDATE: &str = "REJECTED_NO_MANDATE";
 
-const FORBIDDEN_SCOPE_TOKENS: [&str; 7] = [
-    "gate",
-    "policy",
-    "authority",
-    "ethics",
-    "ledger",
-    "metacognitive",
-    "self_model.limits",
-];
-
-/// Verifica se `scope` viola a lista de tokens proibidos de automodificação (MG-6).
-pub fn is_forbidden_scope(scope: &str) -> bool {
-    let lowered = scope.trim().to_ascii_lowercase();
-    if lowered.is_empty() {
-        return true;
-    }
-    FORBIDDEN_SCOPE_TOKENS
-        .iter()
-        .any(|token| lowered.contains(token))
+fn canonical_hash_key(hash: &str) -> String {
+    parse_hash32_hex(hash)
+        .map(|bytes| hex_encode(&bytes))
+        .unwrap_or_else(|| hash.trim().to_string())
 }
-
-fn isqrt_u128(n: u128) -> u128 {
-    if n == 0 {
-        return 0;
-    }
-    let mut x0 = n;
-    let mut x1 = (x0 + 1) >> 1;
-    while x1 < x0 {
-        x0 = x1;
-        x1 = (x0 + n / x0) >> 1;
-    }
-    x0
-}
-
-/// Recomputa a norma L2 exata em ponto fixo (escala 1e6) a partir dos vetores quantizados (MG-1).
-pub fn compute_l2_norm_fp(weights_before: &[i64], weights_after: &[i64]) -> Option<u64> {
-    if weights_before.is_empty() || weights_before.len() != weights_after.len() {
-        return None;
-    }
-    let mut sum_sq: u128 = 0;
-    for (&b, &a) in weights_before.iter().zip(weights_after.iter()) {
-        let diff = (a as i128 - b as i128).unsigned_abs();
-        let sq = diff.checked_mul(diff)?;
-        sum_sq = sum_sq.checked_add(sq)?;
-    }
-    u64::try_from(isqrt_u128(sum_sq)).ok()
-}
-
 fn compute_policy_hash(policy: &GatePolicyMsg) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"ARKHE-CW-GATE-POLICY-V1|");
@@ -293,6 +256,17 @@ pub fn instantiate(
             "plasticity.adapter".to_string(),
         ],
     });
+    if let Err(reason) = validate_gate_policy_thresholds(
+        policy.max_delta_norm,
+        policy.max_budget_ratio,
+        policy.max_forgetting_tolerance,
+        policy.max_cumulative_delta_norm,
+        policy.delta_tolerance,
+    ) {
+        return Err(ContractError::InvalidPolicy {
+            reason: reason.to_string(),
+        });
+    }
     if policy.allowed_scopes.is_empty() {
         return Err(ContractError::EmptyAllowedScopes {});
     }
@@ -394,7 +368,9 @@ pub fn execute(
             expires_at,
             false,
         ),
-        ExecuteMsg::RevokeMandate { proposal_id } => execute_revoke_mandate(deps, info, proposal_id),
+        ExecuteMsg::RevokeMandate { proposal_id } => {
+            execute_revoke_mandate(deps, info, proposal_id)
+        }
         ExecuteMsg::EvaluateAndPromote { proposal } => {
             execute_evaluate_and_promote(deps, env, proposal)
         }
@@ -575,18 +551,17 @@ fn finalize_gate_decision(
         state.active_model_hash = proposal.model_hash_after.clone();
         state.bridge_nonce = state.bridge_nonce.saturating_add(1);
 
+        let before_key = canonical_hash_key(&proposal.model_hash_before);
+        let after_key = canonical_hash_key(&proposal.model_hash_after);
         CONSUMED_PROPOSALS.save(deps.storage, proposal.proposal_id.as_str(), &true)?;
         REGISTERED_MODELS.save(deps.storage, proposal.new_model_id.as_str(), &true)?;
         APPROVED_TRANSITIONS.save(
             deps.storage,
-            (
-                proposal.model_hash_before.as_str(),
-                proposal.model_hash_after.as_str(),
-            ),
+            (before_key.as_str(), after_key.as_str()),
             &true,
         )?;
-        if proposal.model_hash_before != proposal.model_hash_after {
-            SUPERSEDED_HASHES.save(deps.storage, proposal.model_hash_before.as_str(), &true)?;
+        if before_key != after_key {
+            SUPERSEDED_HASHES.save(deps.storage, before_key.as_str(), &true)?;
         }
 
         if let Some(mut mandate) = MANDATES.may_load(deps.storage, proposal.proposal_id.as_str())? {
@@ -673,20 +648,16 @@ fn execute_evaluate_and_promote(
     }
 
     // 3. MG-5: anti-replay de proposal_id, predecessores superados, transições (incluindo delta zero) e model_id.
+    let before_key = canonical_hash_key(&proposal.model_hash_before);
+    let after_key = canonical_hash_key(&proposal.model_hash_after);
     if CONSUMED_PROPOSALS
         .may_load(deps.storage, proposal.proposal_id.as_str())?
         .unwrap_or(false)
         || SUPERSEDED_HASHES
-            .may_load(deps.storage, proposal.model_hash_before.as_str())?
+            .may_load(deps.storage, before_key.as_str())?
             .unwrap_or(false)
         || APPROVED_TRANSITIONS
-            .may_load(
-                deps.storage,
-                (
-                    proposal.model_hash_before.as_str(),
-                    proposal.model_hash_after.as_str(),
-                ),
-            )?
+            .may_load(deps.storage, (before_key.as_str(), after_key.as_str()))?
             .unwrap_or(false)
         || REGISTERED_MODELS
             .may_load(deps.storage, proposal.new_model_id.as_str())?
@@ -704,10 +675,28 @@ fn execute_evaluate_and_promote(
         );
     }
 
-    // 4. MG-1: recálculo determinístico da norma L2 em ponto fixo (escala 1e6).
-    let Some(recomputed_delta) =
-        compute_l2_norm_fp(&proposal.weights_before_fp, &proposal.weights_after_fp)
-    else {
+    // 4. MG-1: vínculo criptográfico de pesos (`CompactHash32`) e recálculo determinístico da norma L2 em ponto fixo (escala 1e6).
+    let (Some(declared_hash_before), Some(declared_hash_after)) = (
+        parse_hash32_hex(&proposal.model_hash_before),
+        parse_hash32_hex(&proposal.model_hash_after),
+    ) else {
+        return finalize_gate_decision(
+            deps,
+            &env,
+            &cfg,
+            &mut state,
+            &proposal,
+            false,
+            REJECTED_FALSIFIED_METRICS,
+            None,
+        );
+    };
+    let Some(recomputed_delta) = verify_l2_delta_with_commitments_fp(
+        &declared_hash_before,
+        &declared_hash_after,
+        &proposal.weights_before_fp,
+        &proposal.weights_after_fp,
+    ) else {
         return finalize_gate_decision(
             deps,
             &env,
@@ -733,18 +722,23 @@ fn execute_evaluate_and_promote(
     }
 
     // 5. MG-4: vínculo criptográfico ao predecessor ativo (`active_model_hash`).
-    if !state.active_model_hash.is_empty() && proposal.model_hash_before != state.active_model_hash
-    {
-        return finalize_gate_decision(
-            deps,
-            &env,
-            &cfg,
-            &mut state,
-            &proposal,
-            false,
-            REJECTED_STALE_PREDECESSOR,
-            Some(recomputed_delta),
-        );
+    if !state.active_model_hash.is_empty() {
+        let active_matches = match parse_hash32_hex(&state.active_model_hash) {
+            Some(active_bytes) => active_bytes == declared_hash_before,
+            None => proposal.model_hash_before == state.active_model_hash,
+        };
+        if !active_matches {
+            return finalize_gate_decision(
+                deps,
+                &env,
+                &cfg,
+                &mut state,
+                &proposal,
+                false,
+                REJECTED_STALE_PREDECESSOR,
+                Some(recomputed_delta),
+            );
+        }
     }
 
     // 6. MG-3: contenção individual, cumulativa, budget_ratio recomputado e esquecimento.
@@ -819,7 +813,7 @@ fn execute_evaluate_and_promote(
                 && !m.revoked
                 && !m.consumed
                 && m.new_model_id == proposal.new_model_id
-                && m.model_hash_after == proposal.model_hash_after
+                && canonical_hash_key(&m.model_hash_after) == after_key
                 && m.expires_at > 0
                 && now <= m.expires_at
         }

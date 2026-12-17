@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, ElementRef, inject, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, ElementRef, computed, inject, signal, viewChildren } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
 import { Header } from './components/header';
 import { CaseHero } from './components/case-hero';
@@ -46,13 +46,14 @@ export type DeferredPanelKey =
   styleUrl: './app.css',
 })
 export class App {
-  private readonly elementRef = inject<ElementRef<HTMLElement>>(ElementRef);
   readonly pipeline = inject(PipelineService);
   readonly i18n = inject(I18nService);
   private readonly dialog = inject(NativeDialogService);
+  private readonly tabButtons = viewChildren<ElementRef<HTMLButtonElement>>('tabButton');
 
   readonly tabOrder: readonly MelodicTabKey[] = ['workbench', 'calibration', 'report', 'cases', 'youtube'];
   readonly activeTab = signal<MelodicTabKey>('workbench');
+  readonly activeTabIndex = computed(() => this.tabOrder.indexOf(this.activeTab()));
   private readonly deferRetryAttempts = signal<Record<DeferredPanelKey, number>>({
     contour: 0,
     'smith-waterman': 0,
@@ -75,39 +76,44 @@ export class App {
 
   selectTab(tab: MelodicTabKey): void {
     this.activeTab.set(tab);
+    if (tab === 'cases' || tab === 'calibration') {
+      void this.pipeline.ensureAllPresetsLoaded();
+    }
   }
 
-  onTabKeydown(event: KeyboardEvent, currentTab: MelodicTabKey): void {
-    const currentIndex = this.tabOrder.indexOf(currentTab);
-    if (currentIndex === -1) {
+  onTabIndexChange(index: number): void {
+    const nextTab = this.tabOrder[index];
+    if (nextTab) {
+      this.selectTab(nextTab);
+    }
+  }
+
+  onTabKeydown(event: KeyboardEvent, currentIndex: number): void {
+    const count = this.tabOrder.length;
+    let nextIndex: number | null = null;
+
+    if (event.key === 'ArrowRight') {
+      nextIndex = (currentIndex + 1) % count;
+    } else if (event.key === 'ArrowLeft') {
+      nextIndex = (currentIndex - 1 + count) % count;
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = count - 1;
+    }
+
+    if (nextIndex === null) {
       return;
     }
 
-    let nextIndex: number | null = null;
-    switch (event.key) {
-      case 'ArrowRight':
-        nextIndex = (currentIndex + 1) % this.tabOrder.length;
-        break;
-      case 'ArrowLeft':
-        nextIndex = (currentIndex - 1 + this.tabOrder.length) % this.tabOrder.length;
-        break;
-      case 'Home':
-        nextIndex = 0;
-        break;
-      case 'End':
-        nextIndex = this.tabOrder.length - 1;
-        break;
-      default:
-        return;
-    }
-
     event.preventDefault();
-    const nextTab = this.tabOrder[nextIndex];
-    this.activeTab.set(nextTab);
-    const nextTabEl = this.elementRef.nativeElement.querySelector<HTMLButtonElement>(
-      `#melodic-tab-${nextTab}`,
-    );
-    nextTabEl?.focus();
+    this.selectTab(this.tabOrder[nextIndex]);
+    this.tabButtons()[nextIndex]?.nativeElement.focus();
+  }
+
+  selectCasePreset(presetId: string): void {
+    void this.pipeline.selectPreset(presetId);
+    this.selectTab('workbench');
   }
 
   async openScriptModal(): Promise<NativeDialogRef<void>> {

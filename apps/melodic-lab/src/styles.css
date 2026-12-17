@@ -85,6 +85,13 @@ dialog.melodic-dialog::backdrop {
   background: rgba(148, 163, 184, 0.7);
 }
 
+.melodic-tab-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  white-space: nowrap;
+}
+
 @media (max-width: 480px), (max-height: 500px) {
   .melodic-sticky-header {
     position: static;
