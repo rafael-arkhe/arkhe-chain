@@ -3,7 +3,12 @@
 from pathlib import Path
 
 
-def audit_cognition_graph(metadata, approved, root):
+def parse_cargo_tree_packages(tree_output: str) -> set[tuple[str, str]]:
+    """Parse `(name, version)` pairs from `cargo tree --prefix none --format "{p}"` output."""
+    raise NotImplementedError("parse_cargo_tree_packages contract not yet implemented")
+
+
+def audit_cognition_graph(metadata, approved, root, active_packages=None):
     packages = {p["id"]: p for p in metadata["packages"]}
     nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
     roots = [
