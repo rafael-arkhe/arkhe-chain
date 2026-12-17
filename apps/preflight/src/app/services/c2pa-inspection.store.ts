@@ -83,6 +83,7 @@ export class C2paInspectionStore {
 
   // Inspector UI state
   readonly activeInspectorTarget = signal<'A' | 'B'>('A');
+  readonly drawerOpen = signal<boolean>(false);
   readonly hasLocalFileA = signal<boolean>(false);
   readonly hasLocalFileB = signal<boolean>(false);
   readonly inspectionSettledSeq = signal<number>(0);
@@ -434,6 +435,15 @@ export class C2paInspectionStore {
       }));
     }
     return true;
+  }
+
+  openInspector(target: 'A' | 'B'): void {
+    this.activeInspectorTarget.set(target);
+    this.drawerOpen.set(true);
+  }
+
+  closeInspector(): void {
+    this.drawerOpen.set(false);
   }
 
   selectInspectorTarget(target: 'A' | 'B'): void {

@@ -231,8 +231,10 @@ describe('C2paTabComponent', () => {
 
     expect(el.querySelector('[data-testid="c2pa-cert-summary-A"]')?.textContent).toContain('Live Studio Signer');
 
-    const selectSpy = vi.spyOn(store, 'selectInspectorTarget');
+    const openSpy = vi.spyOn(store, 'openInspector');
     (el.querySelector('[data-testid="c2pa-open-drawer-B"]') as HTMLButtonElement).click();
-    expect(selectSpy).toHaveBeenCalledWith('B');
+    expect(openSpy).toHaveBeenCalledWith('B');
+    expect(store.drawerOpen()).toBe(true);
+    expect(store.activeInspectorTarget()).toBe('B');
   });
 });
