@@ -1,14 +1,15 @@
 use crate::health::HyperspaceHealthMonitor;
 use crate::p2p::{
-    read_frame, sign_frame, write_frame, AfirReplaySnapshot, HyperspaceMessage, HyperspaceResponse,
-    P2pError, SignedP2pFrame,
+    read_frame, send_authenticated_request, sign_frame, write_frame, AfirReplaySnapshot,
+    AnchorPayload, HyperspaceMessage, HyperspaceResponse, P2pError, SignedP2pFrame,
 };
+use arkhe_afir::AfirVerifier;
 use arkhe_core::Digest32;
 use arkhe_crypto::{
     CryptoError, GatewayTrustPolicy, MlDsa65KeyPair, MlDsa65PublicKey, ProposalScope,
     RsiAdmissionCertificate,
 };
-use arkhe_hyperspace_sdk::{ConsensusError, MysticetiDagState};
+use arkhe_hyperspace_sdk::{ConsensusError, DagBlock, MysticetiDagState};
 use arkhe_p2p_guard::{
     AfirReplayGuard, AfirReplayPolicy, BoundedWorkerPool, P2pGuardPolicy, ReplayError,
     SubmitterAcl, TokenBucketRateLimiter,
@@ -340,6 +341,165 @@ impl MysticetiConsensusEngine {
         Ok(msg_id)
     }
 
+    fn verify_anchor_payload(&self, anchor: &AnchorPayload) -> Result<(), String> {
+        match anchor {
+            AnchorPayload::AfirReceipt(receipt) => {
+                let trusted_keys = self.trusted_afir_keys.lock().unwrap().clone();
+                AfirVerifier::verify_with_trusted_keys(receipt, &trusted_keys)
+                    .map_err(|err| err.to_string())
+            }
+            AnchorPayload::MmrRoot(commitment) => {
+                let trusted_pqc = self.trusted_mmr_pqc_keys.lock().unwrap().clone();
+                let trusted_ed = self.trusted_mmr_ed25519_keys.lock().unwrap().clone();
+                commitment
+                    .verify(&trusted_pqc, &trusted_ed)
+                    .map_err(|err| err.to_string())
+            }
+        }
+    }
+
+    fn record_anchored_root(&self, anchor: &AnchorPayload, block_hash: Digest32) {
+        match anchor {
+            AnchorPayload::AfirReceipt(receipt) => {
+                self.anchored_afir_roots
+                    .lock()
+                    .unwrap()
+                    .insert(receipt.inference_root, block_hash);
+            }
+            AnchorPayload::MmrRoot(commitment) => {
+                self.anchored_mmr_roots
+                    .lock()
+                    .unwrap()
+                    .insert(commitment.bagged_peak_hash, block_hash);
+            }
+        }
+    }
+
+    fn create_and_insert_anchor_block(&self, anchor: &AnchorPayload) -> Result<DagBlock, String> {
+        let payload_bytes = serde_json::to_vec(anchor)
+            .map_err(|err| format!("falha ao serializar AnchorPayload: {err}"))?;
+
+        let block = {
+            let mut dag = self.dag.lock().unwrap();
+            let (round, parents) = if dag.current_round == 0 {
+                (1, Vec::new())
+            } else {
+                let authored_in_current = dag
+                    .blocks
+                    .values()
+                    .any(|b| b.round == dag.current_round && b.author == self.node_id);
+                if authored_in_current {
+                    let next_round = dag.current_round.saturating_add(1);
+                    let mut parent_hashes: Vec<Digest32> = dag
+                        .blocks
+                        .iter()
+                        .filter(|(_, b)| b.round == dag.current_round)
+                        .map(|(h, _)| *h)
+                        .collect();
+                    parent_hashes.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+                    (next_round, parent_hashes)
+                } else if dag.current_round == 1 {
+                    (1, Vec::new())
+                } else {
+                    let prev_round = dag.current_round - 1;
+                    let mut parent_hashes: Vec<Digest32> = dag
+                        .blocks
+                        .iter()
+                        .filter(|(_, b)| b.round == prev_round)
+                        .map(|(h, _)| *h)
+                        .collect();
+                    parent_hashes.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+                    (dag.current_round, parent_hashes)
+                }
+            };
+
+            let block = DagBlock::new_signed(
+                round,
+                self.node_id.clone(),
+                parents,
+                &payload_bytes,
+                &self.block_keypair,
+            );
+            dag.insert_block(block.clone())
+                .map_err(|err| err.to_string())?;
+            block
+        };
+
+        self.record_anchored_root(anchor, block.block_hash);
+        Ok(block)
+    }
+
+    async fn broadcast_dag_block(&self, block: DagBlock, anchor: AnchorPayload) -> usize {
+        let peers = self.peers.lock().unwrap().clone();
+        if peers.is_empty() {
+            return 0;
+        }
+
+        let expected_hash = block.block_hash;
+        let expected_round = block.round;
+        let broadcast_msg = HyperspaceMessage::DagBlockBroadcast {
+            block,
+            anchor,
+            replay_snapshot: self.replay_snapshot(),
+        };
+
+        let mut peer_acks = 0usize;
+        for peer in peers {
+            match send_authenticated_request::<HyperspaceMessage, HyperspaceResponse>(
+                peer.addr,
+                Some(peer.pubkey),
+                &self.node_id,
+                &self.signing_key,
+                &broadcast_msg,
+            )
+            .await
+            {
+                Ok(HyperspaceResponse::Ack { block_hash, round })
+                    if block_hash == expected_hash && round == expected_round =>
+                {
+                    peer_acks += 1;
+                }
+                Ok(other) => {
+                    tracing::warn!(
+                        service = "hyperspace-node",
+                        node_id = %self.node_id,
+                        peer_id = %peer.node_id,
+                        ?other,
+                        "Peer não confirmou DagBlockBroadcast"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        service = "hyperspace-node",
+                        node_id = %self.node_id,
+                        peer_id = %peer.node_id,
+                        error = %err,
+                        "Falha ao enviar DagBlockBroadcast ao peer"
+                    );
+                }
+            }
+        }
+        peer_acks
+    }
+
+    async fn anchor_and_broadcast(&self, anchor: AnchorPayload) -> HyperspaceResponse {
+        if let Err(reason) = self.verify_anchor_payload(&anchor) {
+            return HyperspaceResponse::Rejected { reason };
+        }
+        let block = match self.create_and_insert_anchor_block(&anchor) {
+            Ok(b) => b,
+            Err(reason) => return HyperspaceResponse::Rejected { reason },
+        };
+        let block_hash = block.block_hash;
+        let round = block.round;
+        let peer_acks = self.broadcast_dag_block(block, anchor).await;
+        HyperspaceResponse::Anchored {
+            block_hash,
+            round,
+            peer_acks,
+        }
+    }
+
     async fn handle_connection(&self, mut stream: TcpStream) -> Result<(), P2pError> {
         let frame = read_frame(&mut stream).await?;
         let now = Self::now_unix_secs();
@@ -398,60 +558,69 @@ impl MysticetiConsensusEngine {
                 }
             }
             HyperspaceMessage::SubmitAfirAnchor { receipt } => {
-                if let Err(err) = self.validate_submitter_frame(frame, now_secs, now_secs) {
+                if let Err(err) =
+                    self.validate_submitter_frame(frame, frame.timestamp_secs, now_secs)
+                {
                     HyperspaceResponse::Rejected {
                         reason: err.to_string(),
                     }
                 } else {
-                    let root = receipt.inference_root;
-                    let block_hash = arkhe_core::hash_blake3(root.as_bytes());
-                    self.anchored_afir_roots
-                        .lock()
-                        .unwrap()
-                        .insert(root, block_hash);
-                    HyperspaceResponse::Anchored {
-                        block_hash,
-                        round: self.current_round(),
-                        peer_acks: 0,
-                    }
+                    self.anchor_and_broadcast(AnchorPayload::AfirReceipt(receipt))
+                        .await
                 }
             }
             HyperspaceMessage::SubmitMmrAnchor { commitment } => {
-                if let Err(err) = self.validate_submitter_frame(frame, now_secs, now_secs) {
+                if let Err(err) =
+                    self.validate_submitter_frame(frame, frame.timestamp_secs, now_secs)
+                {
                     HyperspaceResponse::Rejected {
                         reason: err.to_string(),
                     }
                 } else {
-                    let root = commitment.bagged_peak_hash;
-                    let block_hash = arkhe_core::hash_blake3(root.as_bytes());
-                    self.anchored_mmr_roots
-                        .lock()
-                        .unwrap()
-                        .insert(root, block_hash);
-                    HyperspaceResponse::Anchored {
-                        block_hash,
-                        round: self.current_round(),
-                        peer_acks: 0,
-                    }
+                    self.anchor_and_broadcast(AnchorPayload::MmrRoot(commitment))
+                        .await
                 }
             }
-            HyperspaceMessage::DagBlockBroadcast { block, .. } => {
+            HyperspaceMessage::DagBlockBroadcast { block, anchor, .. } => {
                 if !self.is_authorized_peer(&frame.sender_pubkey) {
                     HyperspaceResponse::Rejected {
                         reason: "unauthorized peer".into(),
                     }
-                } else if let Err(err) = self.validate_submitter_frame(frame, now_secs, now_secs) {
+                } else if let Err(err) =
+                    self.validate_submitter_frame(frame, frame.timestamp_secs, now_secs)
+                {
                     HyperspaceResponse::Rejected {
                         reason: err.to_string(),
                     }
                 } else {
-                    let block_hash = block.block_hash;
-                    let round = block.round;
-                    match self.dag.lock().unwrap().insert_block(block) {
-                        Ok(()) => HyperspaceResponse::Ack { block_hash, round },
+                    match serde_json::to_vec(&anchor) {
                         Err(err) => HyperspaceResponse::Rejected {
-                            reason: err.to_string(),
+                            reason: format!("falha ao serializar AnchorPayload: {err}"),
                         },
+                        Ok(anchor_bytes) => {
+                            let expected_digest = arkhe_core::hash_blake3(&anchor_bytes);
+                            if block.payload_digest != expected_digest {
+                                HyperspaceResponse::Rejected {
+                                    reason:
+                                        "digest do payload do bloco DAG diverge do AnchorPayload"
+                                            .into(),
+                                }
+                            } else if let Err(reason) = self.verify_anchor_payload(&anchor) {
+                                HyperspaceResponse::Rejected { reason }
+                            } else {
+                                let block_hash = block.block_hash;
+                                let round = block.round;
+                                match self.dag.lock().unwrap().insert_block(block) {
+                                    Ok(()) => {
+                                        self.record_anchored_root(&anchor, block_hash);
+                                        HyperspaceResponse::Ack { block_hash, round }
+                                    }
+                                    Err(err) => HyperspaceResponse::Rejected {
+                                        reason: err.to_string(),
+                                    },
+                                }
+                            }
+                        }
                     }
                 }
             }
