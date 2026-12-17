@@ -229,6 +229,6 @@ jobs:
       - name: Verify arkhe-kernel kill-switch and AGI invariant Kani harnesses
         run: RUSTFLAGS="--cap-lints=warn" cargo kani -p arkhe-kernel
       - name: Verify arkhe-governance policy bundle Kani harnesses
-        run: RUSTFLAGS="" cargo kani -p arkhe-governance
+        run: RUSTFLAGS="--cap-lints=warn" cargo kani -p arkhe-governance
       - name: Verify arkhe-wormgraph roster and identity Kani harnesses
-        run: RUSTFLAGS="" cargo kani -p arkhe-wormgraph
+        run: RUSTFLAGS="--cap-lints=warn" cargo kani -p arkhe-wormgraph

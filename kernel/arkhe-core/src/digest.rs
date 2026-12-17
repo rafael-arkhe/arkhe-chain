@@ -35,10 +35,19 @@ impl Digest32 {
     /// Always use `Digest32::blake3` for kernel objects and `hash_domain` only for L4 governance
     /// compatibility domains.
     pub fn blake3(domain: &[u8], payload: &[u8]) -> Self {
-        let mut h = blake3::Hasher::new();
-        h.update(domain);
-        h.update(payload);
-        Self(*h.finalize().as_bytes())
+        #[cfg(not(kani))]
+        {
+            let mut h = blake3::Hasher::new();
+            h.update(domain);
+            h.update(payload);
+            Self(*h.finalize().as_bytes())
+        }
+        #[cfg(kani)]
+        {
+            let mut h = KaniHasher::new(domain);
+            h.update(payload);
+            h.finalize()
+        }
     }
 
     pub fn as_bytes(&self) -> &[u8; 32] {
@@ -63,6 +72,43 @@ impl Digest32 {
 impl fmt::Display for Digest32 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.to_hex())
+    }
+}
+
+/// Lightweight deterministic 32-byte digest model for Kani/CBMC:
+/// avoids `blake3`'s x86_64 `cpuid` inline asm and fat-pointer slice arrays
+/// while remaining sensitive to domain, length, and boundary bytes.
+#[cfg(kani)]
+pub struct KaniHasher(u64);
+
+#[cfg(kani)]
+impl KaniHasher {
+    #[inline(always)]
+    pub fn new(domain: &[u8]) -> Self {
+        let mut h = Self(0x6a09e667bb67ae85);
+        h.update(domain);
+        h
+    }
+
+    #[inline(always)]
+    pub fn update(&mut self, data: &[u8]) {
+        let len = data.len();
+        let mut h = self.0.rotate_left(7) ^ (len as u64);
+        if len > 0 {
+            h = h.rotate_left(5) ^ (data[0] as u64);
+            h = h.rotate_left(5) ^ (data[len - 1] as u64);
+        }
+        self.0 = h;
+    }
+
+    #[inline(always)]
+    pub fn finalize(self) -> Digest32 {
+        let b = self.0.to_le_bytes();
+        Digest32([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[0], b[1], b[2], b[3], b[4], b[5],
+            b[6], b[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[0], b[1], b[2], b[3],
+            b[4], b[5], b[6], b[7],
+        ])
     }
 }
 
