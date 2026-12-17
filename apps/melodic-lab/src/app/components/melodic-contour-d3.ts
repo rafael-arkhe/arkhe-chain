@@ -240,61 +240,61 @@ export interface ContourTableRow {
             </p>
           </div>
 
-          <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
-            <span class="text-rose-400 font-bold block">2. Riff Sincopado de Retorno (Compasso 2)</span>
-            <p class="text-slate-400 text-[11px] leading-relaxed">
-              O salto de retorno característico <strong class="text-slate-200">F#4/F4 &rarr; D4</strong> replica o balanço sincopado do samba-rock no sintetizador principal ARP Quadra em ritmo disco.
-            </p>
-          </div>
+            <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
+              <span class="text-rose-400 font-bold block">2. Riff Sincopado de Retorno (Compasso 2)</span>
+              <p class="text-slate-400 text-[11px] leading-relaxed">
+                O salto de retorno característico <strong class="text-slate-200">F#4/F4 &rarr; D4</strong> replica o balanço sincopado do samba-rock no sintetizador principal ARP Quadra em ritmo disco.
+              </p>
+            </div>
 
-          <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
-            <span class="text-emerald-400 font-bold block">3. Invariância à Transposição (&Delta; = 1 semitom)</span>
-            <p class="text-slate-400 text-[11px] leading-relaxed">
-              Quando normalizada por transposição, a série de intervalos relativos (-4, -3, -4, +4, -4) corresponde 100%, corroborando a derivação melódica inconsciente documentada na autobiografia de Stewart.
-            </p>
-          </div>
-        } @else if (pipeline.activePresetId() === 'chiffons-harrison') {
-          <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
-            <span class="text-amber-400 font-bold block">1. Motivo A (G4 &rarr; E4 &rarr; D4)</span>
-            <p class="text-slate-400 text-[11px] leading-relaxed">
-              A frase inicial característica de 3 notas de Ronnie Mack ("Doo-lang doo-lang") é reproduzida diretamente por Harrison em "My Sweet Lord" ("My sweet Lord").
-            </p>
-          </div>
+            <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
+              <span class="text-emerald-400 font-bold block">3. Invariância à Transposição (&Delta; = 1 semitom)</span>
+              <p class="text-slate-400 text-[11px] leading-relaxed">
+                Quando normalizada por transposição, a série de intervalos relativos (-4, -3, -4, +4, -4) corresponde 100%, corroborando a derivação melódica inconsciente documentada na autobiografia de Stewart.
+              </p>
+            </div>
+          } @else if (pipeline.activePresetId() === 'chiffons-harrison') {
+            <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
+              <span class="text-amber-400 font-bold block">1. Motivo A (G4 &rarr; E4 &rarr; D4)</span>
+              <p class="text-slate-400 text-[11px] leading-relaxed">
+                A frase inicial característica de 3 notas de Ronnie Mack ("Doo-lang doo-lang") é reproduzida diretamente por Harrison em "My Sweet Lord" ("My sweet Lord").
+              </p>
+            </div>
 
-          <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
-            <span class="text-rose-400 font-bold block">2. Motivo B (Escalar C5 &rarr; B4 &rarr; A4 &rarr; G4)</span>
-            <p class="text-slate-400 text-[11px] leading-relaxed">
-              A resposta escalar descendente na frase 2 ("I really want to see you") consolida o contorno harmônico e melódico idêntico que o juiz Owen classificou como "cópia inconsciente".
-            </p>
-          </div>
+            <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
+              <span class="text-rose-400 font-bold block">2. Motivo B (Escalar C5 &rarr; B4 &rarr; A4 &rarr; G4)</span>
+              <p class="text-slate-400 text-[11px] leading-relaxed">
+                A resposta escalar descendente na frase 2 ("I really want to see you") consolida o contorno harmônico e melódico idêntico que o juiz Owen classificou como "cópia inconsciente".
+              </p>
+            </div>
 
-          <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
-            <span class="text-emerald-400 font-bold block">3. Alinhamento Smith-Waterman</span>
-            <p class="text-slate-400 text-[11px] leading-relaxed">
-              O alinhamento atinge {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%, bem acima do limiar conformal (&tau; = {{ (pipeline.calibrationResult().threshold * 100).toFixed(1) }}%).
-            </p>
-          </div>
-        } @else {
-          <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
-            <span class="text-amber-400 font-bold block">1. Alvo A: {{ targetA().title }}</span>
-            <p class="text-slate-400 text-[11px] leading-relaxed">
-              {{ targetA().historicalContext }}
-            </p>
-          </div>
+            <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
+              <span class="text-emerald-400 font-bold block">3. Alinhamento Smith-Waterman</span>
+              <p class="text-slate-400 text-[11px] leading-relaxed">
+                O alinhamento atinge {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%, bem acima do limiar conformal (&tau; = {{ (pipeline.calibrationResult().threshold * 100).toFixed(1) }}%).
+              </p>
+            </div>
+          } @else {
+            <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
+              <span class="text-amber-400 font-bold block">1. Alvo A: {{ targetA().title }}</span>
+              <p class="text-slate-400 text-[11px] leading-relaxed">
+                {{ targetA().historicalContext }}
+              </p>
+            </div>
 
-          <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
-            <span class="text-rose-400 font-bold block">2. Alvo B: {{ targetB().title }}</span>
-            <p class="text-slate-400 text-[11px] leading-relaxed">
-              {{ targetB().historicalContext }}
-            </p>
-          </div>
+            <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
+              <span class="text-rose-400 font-bold block">2. Alvo B: {{ targetB().title }}</span>
+              <p class="text-slate-400 text-[11px] leading-relaxed">
+                {{ targetB().historicalContext }}
+              </p>
+            </div>
 
-          <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
-            <span class="text-emerald-400 font-bold block">3. Decisão Conformal</span>
-            <p class="text-slate-400 text-[11px] leading-relaxed">
-              Discriminação de verdadeiro negativo com pontuação de alinhamento de {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%, confirmando controle rigoroso sobre falsos positivos (&le; {{ (pipeline.alpha() * 100).toFixed(0) }}%).
-            </p>
-          </div>
+            <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
+              <span class="text-emerald-400 font-bold block">3. Decisão Conformal</span>
+              <p class="text-slate-400 text-[11px] leading-relaxed">
+                Discriminação de verdadeiro negativo com pontuação de alinhamento de {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%, confirmando controle rigoroso sobre falsos positivos (&le; {{ (pipeline.alpha() * 100).toFixed(0) }}%).
+              </p>
+            </div>
         }
       </div>
     </div>

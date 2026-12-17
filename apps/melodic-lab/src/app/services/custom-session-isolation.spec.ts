@@ -242,6 +242,9 @@ describe('Clean custom session isolation across PipelineService and workbench vi
 
     expect(pipeline.activeSession().kind).toBe('custom');
     expect(pipeline.activeSession().label).toBe('Demo Vocal A × Riff B');
+    expect(
+      pipeline.similarityResult().alignmentSteps.some((s) => s.valA === null || s.valB === null),
+    ).toBe(true);
 
     // 1. YoutubeMusicExplorer: no forensic labels, no empty (), no trailing commas, no null URLs
     const ytFixture = TestBed.createComponent(YoutubeMusicExplorer);
@@ -278,22 +281,33 @@ describe('Clean custom session isolation across PipelineService and workbench vi
     expect(alignText).toContain('—');
     expect(alignText).not.toContain('&mdash;');
 
-    // 3. MelodicContourD3: omits null year commas, renders Unicode — in rest tooltip, shows custom footer
+    // 3. MelodicContourD3: omits null year commas, renders Unicode — in rest tooltips, shows custom footer
     const contourFixture = TestBed.createComponent(MelodicContourD3);
     contourFixture.detectChanges();
+    const contourEl = contourFixture.nativeElement as HTMLElement;
     contourFixture.componentInstance.hoveredData.set({ beat: 1.5, pitchA: null, pitchB: 64 });
     contourFixture.detectChanges();
-    const contourText = (contourFixture.nativeElement as HTMLElement).textContent ?? '';
+    const contourText = contourEl.textContent ?? '';
     expect(contourText).toContain('(Compositor A)');
     expect(contourText).toContain('(Compositor B)');
     expect(contourText).not.toContain('(Compositor A, )');
     expect(contourText).not.toContain('(Compositor B, )');
+    expect(contourText).not.toContain(', )');
     expect(contourText).toContain('—');
     expect(contourText).not.toContain('&mdash;');
     expect(contourText).toContain('Alinhamento Personalizado');
+    expect(contourText).not.toContain('Descida Inicial do Gancho');
     expect(contourText).not.toContain('Jorge Ben');
     expect(contourText).not.toContain('Rod Stewart');
     expect(contourText).not.toContain('Ronnie Mack');
+    expect(contourText).not.toContain('Motivo A');
+    expect(contourText).not.toContain('Decisão Conformal');
+
+    contourFixture.componentInstance.hoveredData.set({ beat: 1.0, pitchA: 62, pitchB: null });
+    contourFixture.detectChanges();
+    const tooltipTextBNull = contourEl.textContent ?? '';
+    expect(tooltipTextBNull).toContain('—');
+    expect(tooltipTextBNull).not.toContain('&mdash;');
 
     // 4. ScriptViewerModal: shows custom pair label instead of stale preset name
     const scriptFixture = TestBed.createComponent(ScriptViewerModal);
