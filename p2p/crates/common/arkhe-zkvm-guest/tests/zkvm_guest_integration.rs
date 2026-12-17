@@ -5,9 +5,9 @@ use arkhe_zkvm_guest::{
     verify_openclaw_bft_quorum, zkml_public_inputs_commitment, BftQuorumInput, GuestBftVote,
     GuestError, GuestProvenanceRoute, GuestQuorumCertificate, GuestRequest, GuestValidatorSet,
     InferenceClaimInput, SettlementBatchInput, SettlementVoucher, TdxQuoteCollateralInput,
-    ZkmlVerificationInput, SETTLEMENT_FIPS204_CONTEXT, TDX_DCAP_ATT_KEY_TYPE_ECDSA_P256,
-    TDX_DCAP_MIN_QUOTE_LEN, TDX_DCAP_MRTD_OFFSET, TDX_DCAP_QUOTE_VERSION_4,
-    TDX_DCAP_REPORT_DATA_OFFSET, TDX_DCAP_TEE_TYPE_TDX,
+    ZkmlVerificationInput, AFIR_INFERENCE_FIPS204_CONTEXT, SETTLEMENT_FIPS204_CONTEXT,
+    TDX_DCAP_ATT_KEY_TYPE_ECDSA_P256, TDX_DCAP_MIN_QUOTE_LEN, TDX_DCAP_MRTD_OFFSET,
+    TDX_DCAP_QUOTE_VERSION_4, TDX_DCAP_REPORT_DATA_OFFSET, TDX_DCAP_TEE_TYPE_TDX,
 };
 use ed25519_dalek::{Signer as Ed25519Signer, SigningKey};
 use fips204::ml_dsa_65;
@@ -252,7 +252,10 @@ fn test_guest_verifies_afir_inference_claim() {
     let proof_digest = hash_blake3(b"afir-receipt-body");
 
     let payload = afir_claim_payload(chain_id, &contract, &root, &cid_hash, &proof_digest);
-    let sig = sk.try_sign(&payload, &[]).unwrap().to_vec();
+    let sig = sk
+        .try_sign(&payload, AFIR_INFERENCE_FIPS204_CONTEXT)
+        .unwrap()
+        .to_vec();
 
     let afir = InferenceClaimInput {
         chain_id,
@@ -269,6 +272,25 @@ fn test_guest_verifies_afir_inference_claim() {
     };
     let afir_pv = verify_inference_claim(&afir).expect("valid AFiR claim must verify");
     assert_eq!(afir_pv.abi_encode().len(), 256);
+
+    // Rejeição fail-closed de assinatura AFiR com contexto FIPS 204 vazio (&[])
+    let mut empty_ctx_afir = afir.clone();
+    empty_ctx_afir.signature_or_evidence = sk.try_sign(&payload, &[]).unwrap().to_vec();
+    assert!(matches!(
+        verify_inference_claim(&empty_ctx_afir),
+        Err(GuestError::InvalidInferenceClaim(_))
+    ));
+
+    // Rejeição fail-closed de assinatura AFiR com contexto de liquidação (domínio cruzado)
+    let mut wrong_ctx_afir = afir;
+    wrong_ctx_afir.signature_or_evidence = sk
+        .try_sign(&payload, SETTLEMENT_FIPS204_CONTEXT)
+        .unwrap()
+        .to_vec();
+    assert!(matches!(
+        verify_inference_claim(&wrong_ctx_afir),
+        Err(GuestError::InvalidInferenceClaim(_))
+    ));
 }
 
 fn make_synthetic_tdx_v4_quote(mrtd: &[u8; 48], report_data: &[u8; 64]) -> Vec<u8> {

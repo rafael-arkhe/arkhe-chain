@@ -344,89 +344,222 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
             )
 
     def test_resolves_custom_default_branch_for_min_rev(self) -> None:
+        custom_branch = "init-arkhe-repo-structure-12616459070799208584"
+        git_env = {
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            custom_branch = "init-arkhe-repo-structure-12616459070799208584"
-            crate_dir = root / "crates/arkhe-solana-billing"
+            tmp_path = Path(tmp)
+            upstream = tmp_path / "upstream"
+            upstream.mkdir()
+            crate_dir = upstream / "crates/arkhe-solana-billing"
             crate_dir.mkdir(parents=True)
             (crate_dir / "Cargo.toml").write_text(
                 '[package]\nname = "arkhe-solana-billing"\nversion = "0.1.0"\n',
                 encoding="utf-8",
             )
-            git_env = {
-                "GIT_AUTHOR_NAME": "Test",
-                "GIT_AUTHOR_EMAIL": "test@example.com",
-                "GIT_COMMITTER_NAME": "Test",
-                "GIT_COMMITTER_EMAIL": "test@example.com",
-            }
             subprocess.run(
-                ["git", "-C", str(root), "init", "-b", custom_branch],
+                ["git", "-C", str(upstream), "init", "-b", custom_branch],
                 check=True,
                 capture_output=True,
             )
-            subprocess.run(["git", "-C", str(root), "add", "."], check=True, capture_output=True)
+            (upstream / "README.md").write_text("# arkhe-solana\n", encoding="utf-8")
             subprocess.run(
-                ["git", "-C", str(root), "commit", "-m", "initial"],
+                ["git", "-C", str(upstream), "add", "."],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(upstream), "commit", "-m", "initial"],
                 check=True,
                 capture_output=True,
                 env=git_env,
             )
-            head_sha = subprocess.check_output(
-                ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
+            base_sha = subprocess.check_output(
+                ["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True
             ).strip()
 
-            # 1. Explicit default_branch in [repositories.<name>] resolves min_rev reachability.
-            registry_with_default = {
+            # 1. Resolução via [repositories.<name>].default_branch sem branch `main` e sem origin/HEAD.
+            ci_checkout = tmp_path / "ci-checkout"
+            ci_checkout.mkdir()
+            subprocess.run(
+                ["git", "-C", str(ci_checkout), "init"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(ci_checkout), "remote", "add", "origin", str(upstream)],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(ci_checkout), "fetch", "origin", custom_branch],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(ci_checkout), "checkout", "--detach", base_sha],
+                check=True,
+                capture_output=True,
+            )
+
+            registry_with_default_branch = {
                 "repositories": {
                     "arkhe-solana": {
                         "repo": "rafael-arkhe/arkhe-solana",
                         "default_branch": custom_branch,
-                        "min_rev": head_sha,
+                        "min_rev": base_sha,
                     }
                 },
                 "domain_crates": {
                     "arkhe-solana-billing": {
                         "owner_repo": "rafael-arkhe/arkhe-solana",
                         "canonical_path": "crates/arkhe-solana-billing",
-                        "min_rev": head_sha,
+                        "min_rev": base_sha,
                     }
                 },
             }
-            self.assertEqual(
-                check_architecture_registry.validate_canonical_paths_and_main_reachability(
-                    root, "rafael-arkhe/arkhe-solana", registry_with_default
-                ),
-                [],
+            errors = check_architecture_registry.validate_canonical_paths_and_main_reachability(
+                ci_checkout, "rafael-arkhe/arkhe-solana", registry_with_default_branch
             )
+            self.assertEqual(errors, [], msg=errors)
 
-            # 2. Without default_branch or origin/HEAD (and no main), validation fails closed.
-            registry_without_default = {
+            # 2. Resolução via refs/remotes/origin/HEAD quando default_branch não é informado.
+            cloned = tmp_path / "cloned"
+            subprocess.run(
+                ["git", "clone", str(upstream), str(cloned)],
+                check=True,
+                capture_output=True,
+            )
+            registry_without_default_branch = {
                 "repositories": {
                     "arkhe-solana": {
                         "repo": "rafael-arkhe/arkhe-solana",
-                        "min_rev": head_sha,
+                        "min_rev": base_sha,
                     }
-                },
+                }
             }
-            fail_errors = (
+            errors_origin_head = (
                 check_architecture_registry.validate_canonical_paths_and_main_reachability(
-                    root, "rafael-arkhe/arkhe-solana", registry_without_default
+                    cloned, "rafael-arkhe/arkhe-solana", registry_without_default_branch
+                )
+            )
+            self.assertEqual(errors_origin_head, [], msg=errors_origin_head)
+
+            # 3. Revisão inalcançável continua falhando fechado.
+            registry_bad_rev = {
+                "repositories": {
+                    "arkhe-solana": {
+                        "repo": "rafael-arkhe/arkhe-solana",
+                        "default_branch": custom_branch,
+                        "min_rev": "deadbeef00000000000000000000000000000000",
+                    }
+                }
+            }
+            bad_errors = check_architecture_registry.validate_canonical_paths_and_main_reachability(
+                ci_checkout, "rafael-arkhe/arkhe-solana", registry_bad_rev
+            )
+            self.assertTrue(
+                any("Revisão mínima inacessível na branch" in err for err in bad_errors),
+                msg=bad_errors,
+            )
+
+            # 4. Repositório sem nenhuma referência resolvível (sem commits/HEAD) falha fechado.
+            empty_repo = tmp_path / "empty-repo"
+            empty_repo.mkdir()
+            subprocess.run(
+                ["git", "-C", str(empty_repo), "init", "-b", custom_branch],
+                check=True,
+                capture_output=True,
+            )
+            empty_errors = (
+                check_architecture_registry.validate_canonical_paths_and_main_reachability(
+                    empty_repo, "rafael-arkhe/arkhe-solana", registry_without_default_branch
                 )
             )
             self.assertTrue(
-                any("Não foi possível resolver a branch principal" in err for err in fail_errors),
-                msg=fail_errors,
+                any("Não foi possível resolver a branch principal" in err for err in empty_errors),
+                msg=empty_errors,
             )
 
-            # 3. Fallback to refs/remotes/origin/HEAD succeeds when configured.
+    def test_resolves_head_fallback_in_single_ref_ci_checkout(self) -> None:
+        custom_branch = "init-arkhe-repo-structure-12616459070799208584"
+        feature_branch = "stitch/ci-feature-branch"
+        git_env = {
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            upstream = tmp_path / "upstream"
+            upstream.mkdir()
+            subprocess.run(
+                ["git", "-C", str(upstream), "init", "-b", custom_branch],
+                check=True,
+                capture_output=True,
+            )
+            (upstream / "README.md").write_text("# arkhe-solana\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(upstream), "add", "README.md"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(upstream), "commit", "-m", "base"],
+                check=True,
+                capture_output=True,
+                env=git_env,
+            )
+            base_sha = subprocess.check_output(
+                ["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            subprocess.run(
+                ["git", "-C", str(upstream), "checkout", "-b", feature_branch],
+                check=True,
+                capture_output=True,
+            )
+            (upstream / "feature.txt").write_text("change\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(upstream), "add", "feature.txt"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(upstream), "commit", "-m", "feature"],
+                check=True,
+                capture_output=True,
+                env=git_env,
+            )
+
+            # Simula actions/checkout com fetch-depth: 0 em push para branch de feature:
+            # apenas a ref da branch de feature é buscada (sem default_branch, main ou origin/HEAD).
+            ci_checkout = tmp_path / "ci-single-ref"
+            ci_checkout.mkdir()
+            subprocess.run(
+                ["git", "-C", str(ci_checkout), "init"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(ci_checkout), "remote", "add", "origin", str(upstream)],
+                check=True,
+                capture_output=True,
+            )
             subprocess.run(
                 [
                     "git",
                     "-C",
-                    str(root),
-                    "update-ref",
-                    f"refs/remotes/origin/{custom_branch}",
-                    head_sha,
+                    str(ci_checkout),
+                    "fetch",
+                    "--no-tags",
+                    "origin",
+                    f"+refs/heads/{feature_branch}:refs/remotes/origin/{feature_branch}",
                 ],
                 check=True,
                 capture_output=True,
@@ -435,19 +568,45 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 [
                     "git",
                     "-C",
-                    str(root),
-                    "symbolic-ref",
-                    "refs/remotes/origin/HEAD",
-                    f"refs/remotes/origin/{custom_branch}",
+                    str(ci_checkout),
+                    "checkout",
+                    "-B",
+                    feature_branch,
+                    f"refs/remotes/origin/{feature_branch}",
                 ],
                 check=True,
                 capture_output=True,
             )
-            self.assertEqual(
-                check_architecture_registry.validate_canonical_paths_and_main_reachability(
-                    root, "rafael-arkhe/arkhe-solana", registry_without_default
-                ),
-                [],
+
+            registry_ok = {
+                "repositories": {
+                    "arkhe-solana": {
+                        "repo": "rafael-arkhe/arkhe-solana",
+                        "default_branch": custom_branch,
+                        "min_rev": base_sha,
+                    }
+                }
+            }
+            errors_ok = check_architecture_registry.validate_canonical_paths_and_main_reachability(
+                ci_checkout, "rafael-arkhe/arkhe-solana", registry_ok
+            )
+            self.assertEqual(errors_ok, [], msg=errors_ok)
+
+            registry_bad = {
+                "repositories": {
+                    "arkhe-solana": {
+                        "repo": "rafael-arkhe/arkhe-solana",
+                        "default_branch": custom_branch,
+                        "min_rev": "deadbeef00000000000000000000000000000000",
+                    }
+                }
+            }
+            errors_bad = check_architecture_registry.validate_canonical_paths_and_main_reachability(
+                ci_checkout, "rafael-arkhe/arkhe-solana", registry_bad
+            )
+            self.assertTrue(
+                any("Revisão mínima inacessível na branch 'HEAD'" in err for err in errors_bad),
+                msg=errors_bad,
             )
 
 

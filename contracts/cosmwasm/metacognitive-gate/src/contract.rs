@@ -1,10 +1,16 @@
+pub use arkhe_gate_fp_core::{
+    compute_weights_hash_fp, is_forbidden_scope, recompute_l2_delta_fp as compute_l2_norm_fp,
+};
+use arkhe_gate_fp_core::{
+    parse_hash32_hex, validate_gate_policy_thresholds, verify_l2_delta_with_commitments_fp,
+};
 #[cfg(not(feature = "library"))]
 use cosmwasm_std::entry_point;
 use cosmwasm_std::{
     to_json_binary, Binary, Deps, DepsMut, Env, Event, MessageInfo, Response, StdResult,
 };
 use cw2::set_contract_version;
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha256};
 
 use crate::error::ContractError;
 use crate::msg::{
@@ -38,90 +44,11 @@ pub const REJECTED_BUDGET_EXHAUSTED: &str = "REJECTED_BUDGET_EXHAUSTED";
 pub const REJECTED_CATASTROPHIC_FORGETTING_RISK: &str = "REJECTED_CATASTROPHIC_FORGETTING_RISK";
 pub const REJECTED_NO_MANDATE: &str = "REJECTED_NO_MANDATE";
 
-const FORBIDDEN_SCOPE_TOKENS: [&str; 7] = [
-    "gate",
-    "policy",
-    "authority",
-    "ethics",
-    "ledger",
-    "metacognitive",
-    "self_model.limits",
-];
-
-/// Verifica se `scope` viola a lista de tokens proibidos de automodificação (MG-6).
-pub fn is_forbidden_scope(scope: &str) -> bool {
-    let lowered = scope.trim().to_ascii_lowercase();
-    if lowered.is_empty() {
-        return true;
-    }
-    FORBIDDEN_SCOPE_TOKENS
-        .iter()
-        .any(|token| lowered.contains(token))
-}
-
-fn isqrt_u128(n: u128) -> u128 {
-    if n == 0 {
-        return 0;
-    }
-    let mut x0 = n;
-    let mut x1 = (x0 + 1) >> 1;
-    while x1 < x0 {
-        x0 = x1;
-        x1 = (x0 + n / x0) >> 1;
-    }
-    x0
-}
-
-/// Recomputa a norma L2 exata em ponto fixo (escala 1e6) a partir dos vetores quantizados (MG-1).
-pub fn compute_l2_norm_fp(weights_before: &[i64], weights_after: &[i64]) -> Option<u64> {
-    if weights_before.is_empty() || weights_before.len() != weights_after.len() {
-        return None;
-    }
-    let mut sum_sq: u128 = 0;
-    for (&b, &a) in weights_before.iter().zip(weights_after.iter()) {
-        let diff = (a as i128 - b as i128).unsigned_abs();
-        let sq = diff.checked_mul(diff)?;
-        sum_sq = sum_sq.checked_add(sq)?;
-    }
-    u64::try_from(isqrt_u128(sum_sq)).ok()
-}
-
-const WEIGHTS_HASH_DOMAIN: &[u8] = b"arkhe:fp-weights:v1";
-
-/// Calcula o compromisso criptográfico canônico de 32 bytes (SHA-512 truncado) de um vetor
-/// de pesos quantizados em ponto fixo (`i64`), em paridade com `CompactHash32` do Stylus (MG-1/MG-4).
-pub fn compute_weights_hash_fp(weights: &[i64]) -> Option<[u8; 32]> {
-    if weights.is_empty() {
-        return None;
-    }
-    let mut hasher = Sha512::new();
-    hasher.update(WEIGHTS_HASH_DOMAIN);
-    hasher.update((weights.len() as u64).to_be_bytes());
-    for &w in weights {
-        hasher.update(w.to_be_bytes());
-    }
-    let full = hasher.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&full[..32]);
-    Some(out)
-}
-
-fn normalize_hash_hex(hash: &str) -> Option<String> {
-    let trimmed = hash.trim();
-    let stripped = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-        .unwrap_or(trimmed);
-    if stripped.len() != 64 || !stripped.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    Some(stripped.to_ascii_lowercase())
-}
-
 fn canonical_hash_key(hash: &str) -> String {
-    normalize_hash_hex(hash).unwrap_or_else(|| hash.trim().to_string())
+    parse_hash32_hex(hash)
+        .map(|bytes| hex_encode(&bytes))
+        .unwrap_or_else(|| hash.trim().to_string())
 }
-
 fn compute_policy_hash(policy: &GatePolicyMsg) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"ARKHE-CW-GATE-POLICY-V1|");
@@ -329,26 +256,15 @@ pub fn instantiate(
             "plasticity.adapter".to_string(),
         ],
     });
-    if policy.max_delta_norm == 0 {
+    if let Err(reason) = validate_gate_policy_thresholds(
+        policy.max_delta_norm,
+        policy.max_budget_ratio,
+        policy.max_forgetting_tolerance,
+        policy.max_cumulative_delta_norm,
+        policy.delta_tolerance,
+    ) {
         return Err(ContractError::InvalidPolicy {
-            reason: "max_delta_norm deve ser maior que zero (MG-6)".to_string(),
-        });
-    }
-    if policy.max_cumulative_delta_norm < policy.max_delta_norm {
-        return Err(ContractError::InvalidPolicy {
-            reason: "max_cumulative_delta_norm deve ser maior ou igual a max_delta_norm (MG-6)"
-                .to_string(),
-        });
-    }
-    if policy.max_budget_ratio > FIXED_POINT_SCALE {
-        return Err(ContractError::InvalidPolicy {
-            reason: "max_budget_ratio não pode exceder FIXED_POINT_SCALE (MG-6)".to_string(),
-        });
-    }
-    if policy.max_forgetting_tolerance > FIXED_POINT_SCALE {
-        return Err(ContractError::InvalidPolicy {
-            reason: "max_forgetting_tolerance não pode exceder FIXED_POINT_SCALE (MG-6)"
-                .to_string(),
+            reason: reason.to_string(),
         });
     }
     if policy.allowed_scopes.is_empty() {
@@ -759,11 +675,11 @@ fn execute_evaluate_and_promote(
         );
     }
 
-    // 4. MG-1: recálculo determinístico da norma L2 em ponto fixo (escala 1e6) e vínculo
-    //    criptográfico dos vetores de pesos aos hashes declarados.
-    let Some(recomputed_delta) =
-        compute_l2_norm_fp(&proposal.weights_before_fp, &proposal.weights_after_fp)
-    else {
+    // 4. MG-1: vínculo criptográfico de pesos (`CompactHash32`) e recálculo determinístico da norma L2 em ponto fixo (escala 1e6).
+    let (Some(declared_hash_before), Some(declared_hash_after)) = (
+        parse_hash32_hex(&proposal.model_hash_before),
+        parse_hash32_hex(&proposal.model_hash_after),
+    ) else {
         return finalize_gate_decision(
             deps,
             &env,
@@ -775,18 +691,12 @@ fn execute_evaluate_and_promote(
             None,
         );
     };
-    let (
-        Some(computed_hash_before),
-        Some(computed_hash_after),
-        Some(declared_hash_before),
-        Some(declared_hash_after),
-    ) = (
-        compute_weights_hash_fp(&proposal.weights_before_fp),
-        compute_weights_hash_fp(&proposal.weights_after_fp),
-        normalize_hash_hex(&proposal.model_hash_before),
-        normalize_hash_hex(&proposal.model_hash_after),
-    )
-    else {
+    let Some(recomputed_delta) = verify_l2_delta_with_commitments_fp(
+        &declared_hash_before,
+        &declared_hash_after,
+        &proposal.weights_before_fp,
+        &proposal.weights_after_fp,
+    ) else {
         return finalize_gate_decision(
             deps,
             &env,
@@ -795,23 +705,9 @@ fn execute_evaluate_and_promote(
             &proposal,
             false,
             REJECTED_FALSIFIED_METRICS,
-            Some(recomputed_delta),
+            None,
         );
     };
-    if hex_encode(&computed_hash_before) != declared_hash_before
-        || hex_encode(&computed_hash_after) != declared_hash_after
-    {
-        return finalize_gate_decision(
-            deps,
-            &env,
-            &cfg,
-            &mut state,
-            &proposal,
-            false,
-            REJECTED_FALSIFIED_METRICS,
-            Some(recomputed_delta),
-        );
-    }
     if recomputed_delta.abs_diff(proposal.delta_norm) > cfg.policy.delta_tolerance {
         return finalize_gate_decision(
             deps,
@@ -826,19 +722,23 @@ fn execute_evaluate_and_promote(
     }
 
     // 5. MG-4: vínculo criptográfico ao predecessor ativo (`active_model_hash`).
-    if !state.active_model_hash.is_empty()
-        && canonical_hash_key(&state.active_model_hash) != declared_hash_before
-    {
-        return finalize_gate_decision(
-            deps,
-            &env,
-            &cfg,
-            &mut state,
-            &proposal,
-            false,
-            REJECTED_STALE_PREDECESSOR,
-            Some(recomputed_delta),
-        );
+    if !state.active_model_hash.is_empty() {
+        let active_matches = match parse_hash32_hex(&state.active_model_hash) {
+            Some(active_bytes) => active_bytes == declared_hash_before,
+            None => proposal.model_hash_before == state.active_model_hash,
+        };
+        if !active_matches {
+            return finalize_gate_decision(
+                deps,
+                &env,
+                &cfg,
+                &mut state,
+                &proposal,
+                false,
+                REJECTED_STALE_PREDECESSOR,
+                Some(recomputed_delta),
+            );
+        }
     }
 
     // 6. MG-3: contenção individual, cumulativa, budget_ratio recomputado e esquecimento.
@@ -913,7 +813,7 @@ fn execute_evaluate_and_promote(
                 && !m.revoked
                 && !m.consumed
                 && m.new_model_id == proposal.new_model_id
-                && canonical_hash_key(&m.model_hash_after) == declared_hash_after
+                && canonical_hash_key(&m.model_hash_after) == after_key
                 && m.expires_at > 0
                 && now <= m.expires_at
         }
