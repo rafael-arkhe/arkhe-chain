@@ -3,43 +3,7 @@ name: Unified Golden Vectors (ML-DSA-65 / AKG-MMR-v2 / AKG-CBOR-v1)
 on:
   push:
     branches: [main]
-    paths:
-      - "tests/vectors/akg_unified_v1.json"
-      - "tests/vectors/akg_federated_conformance_v1.json"
-      - "verification/crates/arkhe-verify-core/**"
-      - "verification/crates/arkhe-verify-wasm/**"
-      - "verification/crates/arkhe-spdx-eval/**"
-      - "integration/auth-md/**"
-      - "packaging/core/**"
-      - "evidence/arkhe-wormgraph/**"
-      - "firmware/arkhe-safety-mcu/**"
-      - "kernel/arkhe-core/**"
-      - "kernel/arkhe-l10n/**"
-      - "kernel/arkhe-safety-core/**"
-      - "orchestration/arkhe-telemetry/**"
-      - "p2p/crates/common/arkhe-tee/**"
-      - "probes/arkhe-observability/**"
-      - "storage/sql/crates/arkhe-sql/**"
-      - ".github/workflows/unified-golden-vectors.yml"
   pull_request:
-    paths:
-      - "tests/vectors/akg_unified_v1.json"
-      - "tests/vectors/akg_federated_conformance_v1.json"
-      - "verification/crates/arkhe-verify-core/**"
-      - "verification/crates/arkhe-verify-wasm/**"
-      - "verification/crates/arkhe-spdx-eval/**"
-      - "integration/auth-md/**"
-      - "packaging/core/**"
-      - "evidence/arkhe-wormgraph/**"
-      - "firmware/arkhe-safety-mcu/**"
-      - "kernel/arkhe-core/**"
-      - "kernel/arkhe-l10n/**"
-      - "kernel/arkhe-safety-core/**"
-      - "orchestration/arkhe-telemetry/**"
-      - "p2p/crates/common/arkhe-tee/**"
-      - "probes/arkhe-observability/**"
-      - "storage/sql/crates/arkhe-sql/**"
-      - ".github/workflows/unified-golden-vectors.yml"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -49,8 +13,35 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect affected crates and paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      affected: ${{ steps.detect.outputs.affected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve Cargo dependency graph and extra paths
+        id: detect
+        uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
+        with:
+          manifests: |
+            verification/crates/arkhe-verify-core/Cargo.toml
+            packaging/core/crates/arkhe-provenance-mcp/Cargo.toml
+            verification/crates/arkhe-verify-wasm/Cargo.toml
+            kernel/arkhe-core/Cargo.toml
+          extra-paths: |
+            tests/vectors/akg_unified_v1.json
+            tests/vectors/akg_federated_conformance_v1.json
+            .github/workflows/unified-golden-vectors.yml
+
   verify-unified-vectors:
     name: Verify Unified ML-DSA-65 / AKG-MMR-v2 / AKG-CBOR-v1 Vectors
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
