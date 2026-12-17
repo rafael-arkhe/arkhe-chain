@@ -932,3 +932,214 @@ def test_signed_evidence_envelope_verify_and_fail_closed(tmp_path):
             trusted_nostr_pubkeys=[TEST_NOSTR_PUBKEY_HEX],
         )
     assert exc_digest.value.reason == "envelope_digest_mismatch"
+
+
+def test_rust_verifier_accepts_real_v3_3_envelope():
+    """Teste consumidor cross-language: verifica envelope v3 real de arkhe_rsi_v3_3.py via arkhe_ann_py."""
+    import neural_certificate
+
+    root = random.PRNGKey(42)
+    k_init, k_train, k_eval, k_nostr = random.split(root, 4)
+    state = v33.RSIState(dim=16, key=k_init)
+    hist = v33.train(state, k_train, steps=4, lr=0.02, mode="sharp", n_samples=8, eval_key=k_eval)
+    final = hist["states"][-1]
+    nostr_ev = v33.prepare_nostr_event(
+        final,
+        k_nostr,
+        n_samples=8,
+        mode="sharp",
+        private_key_hex=TEST_NOSTR_PRIVKEY_HEX,
+        created_at=1770000100,
+    )
+    _, bounds = rsi_evidence.select_convergence_bounds_profile("sharp", 8)
+    alignment_metrics, coupled_trajectory = rsi_evidence.derive_alignment_and_coupled_trajectory(
+        hist, mode="sharp"
+    )
+    bundle = rsi_evidence.build_evidence_bundle(
+        initial_state=state,
+        hist=hist,
+        script_version=v33.SCRIPT_VERSION,
+        mode="sharp",
+        optimizer="adam",
+        dim=16,
+        n_samples=8,
+        seed=42,
+        nostr_event=nostr_ev,
+        convergence_bounds=bounds,
+        nostr_private_key_hex=TEST_NOSTR_PRIVKEY_HEX,
+        created_at=1770000100,
+        aux_rand=bytes(32),
+        alignment_metrics=alignment_metrics,
+        coupled_trajectory=coupled_trajectory,
+    )
+    assert "alignment_metrics" in bundle
+    assert "coupled_trajectory" in bundle
+
+    cert = neural_certificate.build_neural_certificate(
+        final,
+        initial_state=state,
+        mode="sharp",
+        script_version=v33.SCRIPT_VERSION,
+    )
+    ed_seed_hex = "33" * 32
+    ed_pub_hex = (
+        rsi_evidence.Ed25519PrivateKey.from_private_bytes(bytes.fromhex(ed_seed_hex))
+        .public_key()
+        .public_bytes_raw()
+        .hex()
+    )
+    envelope_v3 = rsi_evidence.sign_evidence_envelope(
+        bundle, ed_seed_hex, neural_abstraction_certificate=cert
+    )
+    envelope_v2 = rsi_evidence.sign_evidence_envelope(bundle, ed_seed_hex)
+    assert envelope_v3["schema_version"] == rsi_evidence.ENVELOPE_CERTIFIED_SCHEMA_VERSION
+    assert envelope_v2["schema_version"] == rsi_evidence.ENVELOPE_SCHEMA_VERSION
+
+    # Verifica em Python (v2 e v3)
+    assert (
+        rsi_evidence.verify_evidence_envelope(
+            envelope_v3,
+            trusted_ed25519_pubkeys=[ed_pub_hex],
+            trusted_nostr_pubkeys=[TEST_NOSTR_PUBKEY_HEX],
+            policy_ceiling=bounds,
+            verify_with_rust=False,
+        )
+        == bundle["final_accumulator_hash"]
+    )
+
+    if not rsi_evidence.has_rust_verifier():
+        pytest.skip("arkhe_ann_py PyO3 extension not built in this environment")
+
+    import arkhe_ann_py
+
+    rust_bounds = arkhe_ann_py.ConvergenceBounds(
+        bounds.max_weight_norm_fp,
+        bounds.max_loss_delta_fp,
+        bounds.min_entropy_fp,
+        bounds.max_entropy_fp,
+    )
+
+    # 1. Envelope v3 real aceito diretamente via arkhe_ann_py.verify_rsi_evidence_envelope_json
+    v3_json = rsi_evidence.canonical_json_bytes(envelope_v3).decode("utf-8")
+    rust_v3_hash = arkhe_ann_py.verify_rsi_evidence_envelope_json(
+        v3_json,
+        [ed_pub_hex],
+        [TEST_NOSTR_PUBKEY_HEX],
+        policy_ceiling=rust_bounds,
+    )
+    assert rust_v3_hash == bundle["final_accumulator_hash"]
+
+    # 2. verify_evidence_envelope(..., verify_with_rust=True) aceita v3 e v2 reais
+    assert (
+        rsi_evidence.verify_evidence_envelope(
+            envelope_v3,
+            trusted_ed25519_pubkeys=[ed_pub_hex],
+            trusted_nostr_pubkeys=[TEST_NOSTR_PUBKEY_HEX],
+            policy_ceiling=bounds,
+            verify_with_rust=True,
+        )
+        == bundle["final_accumulator_hash"]
+    )
+    assert (
+        rsi_evidence.verify_evidence_envelope(
+            envelope_v2,
+            trusted_ed25519_pubkeys=[ed_pub_hex],
+            trusted_nostr_pubkeys=[TEST_NOSTR_PUBKEY_HEX],
+            policy_ceiling=bounds,
+            verify_with_rust=True,
+        )
+        == bundle["final_accumulator_hash"]
+    )
+
+    # 3. Bundle completo de arkhe_rsi_v3_1.py aceito em Rust sem remoção de campos
+    state31 = v31.RSIState(dim=16, key=k_init)
+    hist31 = v31.train(
+        state31, k_train, steps=4, lr=0.02, mode="sharp", n_samples=8, eval_key=k_eval
+    )
+    nostr31 = v31.prepare_nostr_event(
+        hist31["states"][-1],
+        k_nostr,
+        n_samples=8,
+        mode="sharp",
+        private_key_hex=TEST_NOSTR_PRIVKEY_HEX,
+        created_at=1770000100,
+    )
+    am31, ct31 = rsi_evidence.derive_alignment_and_coupled_trajectory(hist31, mode="sharp")
+    bundle_v31 = rsi_evidence.build_evidence_bundle(
+        initial_state=state31,
+        hist=hist31,
+        script_version=v31.SCRIPT_VERSION,
+        mode="sharp",
+        optimizer="adam",
+        dim=16,
+        n_samples=8,
+        seed=42,
+        nostr_event=nostr31,
+        convergence_bounds=bounds,
+        nostr_private_key_hex=TEST_NOSTR_PRIVKEY_HEX,
+        created_at=1770000100,
+        aux_rand=bytes(32),
+        alignment_metrics=am31,
+        coupled_trajectory=ct31,
+    )
+    assert (
+        rsi_evidence.validate_evidence_bundle_rust(
+            bundle_v31, trusted_pubkeys=[TEST_NOSTR_PUBKEY_HEX], policy_ceiling=bounds
+        )
+        == bundle_v31["final_accumulator_hash"]
+    )
+
+    # 4. Falha fechada em Rust: v2 com certificado neural rejeitado
+    v2_with_cert = copy.deepcopy(envelope_v2)
+    v2_with_cert["neural_abstraction_certificate"] = cert
+    with pytest.raises(arkhe_ann_py.AnnVerificationError, match="UnexpectedNeuralCertificateInV2"):
+        arkhe_ann_py.verify_rsi_evidence_envelope_json(
+            rsi_evidence.canonical_json_bytes(v2_with_cert).decode("utf-8"),
+            [ed_pub_hex],
+            [TEST_NOSTR_PUBKEY_HEX],
+            policy_ceiling=rust_bounds,
+        )
+
+    # 5. Falha fechada em Rust: v3 sem certificado neural rejeitado
+    v3_no_cert = copy.deepcopy(envelope_v3)
+    del v3_no_cert["neural_abstraction_certificate"]
+    with pytest.raises(arkhe_ann_py.AnnVerificationError, match="MissingNeuralCertificateInV3"):
+        arkhe_ann_py.verify_rsi_evidence_envelope_json(
+            rsi_evidence.canonical_json_bytes(v3_no_cert).decode("utf-8"),
+            [ed_pub_hex],
+            [TEST_NOSTR_PUBKEY_HEX],
+            policy_ceiling=rust_bounds,
+        )
+
+    # 6. Falha fechada em Rust: adulteração em alignment_metrics quebra envelope_digest
+    tampered_am = copy.deepcopy(envelope_v3)
+    tampered_am["bundle"]["alignment_metrics"]["goal_drift_e6"] += 1
+    with pytest.raises(arkhe_ann_py.AnnVerificationError, match="EnvelopeDigestMismatch"):
+        arkhe_ann_py.verify_rsi_evidence_envelope_json(
+            rsi_evidence.canonical_json_bytes(tampered_am).decode("utf-8"),
+            [ed_pub_hex],
+            [TEST_NOSTR_PUBKEY_HEX],
+            policy_ceiling=rust_bounds,
+        )
+
+    # 7. Falha fechada em Rust: adulteração em neural_abstraction_certificate quebra envelope_digest
+    tampered_cert = copy.deepcopy(envelope_v3)
+    tampered_cert["neural_abstraction_certificate"]["bounds_e6"]["ibp_radius_e6"] += 1
+    with pytest.raises(arkhe_ann_py.AnnVerificationError, match="EnvelopeDigestMismatch"):
+        arkhe_ann_py.verify_rsi_evidence_envelope_json(
+            rsi_evidence.canonical_json_bytes(tampered_cert).decode("utf-8"),
+            [ed_pub_hex],
+            [TEST_NOSTR_PUBKEY_HEX],
+            policy_ceiling=rust_bounds,
+        )
+
+    # 8. Falha fechada em Rust: campo desconhecido em alignment_metrics rejeitado por deny_unknown_fields
+    unknown_field_env = copy.deepcopy(envelope_v3)
+    unknown_field_env["bundle"]["alignment_metrics"]["rogue_key"] = 1
+    with pytest.raises(arkhe_ann_py.AnnVerificationError, match="Serialization"):
+        arkhe_ann_py.verify_rsi_evidence_envelope_json(
+            rsi_evidence.canonical_json_bytes(unknown_field_env).decode("utf-8"),
+            [ed_pub_hex],
+            [TEST_NOSTR_PUBKEY_HEX],
+            policy_ceiling=rust_bounds,
+        )

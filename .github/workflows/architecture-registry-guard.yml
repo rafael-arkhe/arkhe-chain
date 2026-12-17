@@ -2,6 +2,8 @@ name: Guarda do Registro Arquitetural Canônico
 
 on:
   push:
+    branches:
+      - main
   pull_request:
   schedule:
     - cron: '0 4 * * *'
