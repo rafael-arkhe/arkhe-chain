@@ -3,38 +3,6 @@ name: Humanoid Conformance Gate
 on:
   merge_group:
   pull_request:
-    paths:
-      - "docs/humanoid/**"
-      - "audits/humanoid/**"
-      - "scripts/conformance_attestation.py"
-      - "scripts/consolidate_humanoid_conformance.py"
-      - "scripts/fetch_oidc_attestations.py"
-      - "scripts/generate_humanoid_conformance_audits.py"
-      - "scripts/generate_live_humanoid_reports.py"
-      - "scripts/orin_trt_vision_worker.py"
-      - "tests/test_humanoid_conformance_gate.py"
-      - "cognition/arkhe-runtime/arkhe_runtime/gate.py"
-      - "cognition/arkhe-runtime/arkhe_runtime/perception.py"
-      - "cognition/arkhe-cognition-sdk/**"
-      - "cognition/arkhe-metacognition/**"
-      - "python/arkhe-native/**"
-      - "python/arkhe-attestation/**"
-      - "cognition/arkhe-perception/**"
-      - "barrier/arkhe-barrier/**"
-      - "evidence/arkhe-wormgraph/**"
-      - "governance/arkhe-governance/**"
-      - "kernel/arkhe-agi-lean-bridge/**"
-      - "kernel/arkhe-core/**"
-      - "kernel/arkhe-gate/**"
-      - "kernel/arkhe-kernel/**"
-      - "kernel/arkhe-safety-core/**"
-      - "firmware/arkhe-safety-mcu/**"
-      - "integration/arkhe-ethercat-bus/**"
-      - "integration/arkhe-mcu-audit-adapter/**"
-      - "storage/sql/crates/arkhe-sql/**"
-      - "verification/crates/arkhe-spdx-eval/**"
-      - "verification/crates/arkhe-verify-core/**"
-      - ".github/workflows/humanoid-conformance-gate.yml"
   push:
     branches:
       - main
@@ -64,8 +32,49 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect affected crates and paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      affected: ${{ steps.detect.outputs.affected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve Cargo dependency graph and extra paths
+        id: detect
+        uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
+        with:
+          manifests: |
+            kernel/arkhe-safety-core/Cargo.toml
+            firmware/arkhe-safety-mcu/Cargo.toml
+            kernel/arkhe-kernel/Cargo.toml
+            kernel/arkhe-gate/Cargo.toml
+            integration/arkhe-mcu-audit-adapter/Cargo.toml
+            integration/arkhe-ethercat-bus/Cargo.toml
+            cognition/arkhe-perception/Cargo.toml
+            python/arkhe-native/Cargo.toml
+          extra-paths: |
+            docs/humanoid/**
+            audits/humanoid/**
+            scripts/conformance_attestation.py
+            scripts/consolidate_humanoid_conformance.py
+            scripts/fetch_oidc_attestations.py
+            scripts/generate_humanoid_conformance_audits.py
+            scripts/generate_live_humanoid_reports.py
+            scripts/orin_trt_vision_worker.py
+            tests/test_humanoid_conformance_gate.py
+            cognition/arkhe-runtime/arkhe_runtime/gate.py
+            cognition/arkhe-runtime/arkhe_runtime/perception.py
+            python/arkhe-attestation/**
+            .github/workflows/humanoid-conformance-gate.yml
+
   build-arkhe-native-wheel:
     name: Build arkhe-native PyO3 wheel (ubuntu-latest)
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -100,7 +109,8 @@ jobs:
 
   humanoid-conformance-unit:
     name: Fast PR & unit conformance checks (ubuntu-latest)
-    needs: [build-arkhe-native-wheel]
+    needs: [changes, build-arkhe-native-wheel]
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -288,7 +298,8 @@ jobs:
 
   jetson-orin-hil-vision:
     name: Jetson Orin HIL PC-5 TensorRT YOLOv8 + GPU stereo bench (OIDC Sigstore)
-    if: github.event_name != 'pull_request'
+    needs: changes
+    if: needs.changes.outputs.affected == 'true' && github.event_name != 'pull_request'
     runs-on: [self-hosted, linux, arm64, jetson-orin, hil]
     timeout-minutes: 20
     permissions:
@@ -344,8 +355,8 @@ jobs:
 
   consolidate-and-gate:
     name: Fail-closed multi-repo OIDC Sigstore consolidation & hardware gate
-    if: always() && github.event_name != 'pull_request'
-    needs: [sign-arkhe-chain-attestations, jetson-orin-hil-vision]
+    if: always() && needs.changes.outputs.affected == 'true' && github.event_name != 'pull_request'
+    needs: [changes, sign-arkhe-chain-attestations, jetson-orin-hil-vision]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

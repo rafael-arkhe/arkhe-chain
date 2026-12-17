@@ -624,6 +624,8 @@ pub struct RevokeRequest {
     pub expires_at: i64,
 }
 
+const MAX_TENANT_REVOCATION_TTL_SECONDS: i64 = 30 * 86_400;
+
 async fn persist_revoked_token(
     pool: &sqlx::PgPool,
     tenant_id: &str,
@@ -636,12 +638,12 @@ async fn persist_revoked_token(
         .execute(&mut *tx)
         .await?;
     sqlx::query(
-        "INSERT INTO revoked_tokens (token_id, tenant_id, expires_at) \
+        "INSERT INTO revoked_tokens (tenant_id, token_id, expires_at) \
          VALUES ($1, $2, to_timestamp($3::double precision)) \
-         ON CONFLICT (token_id) DO UPDATE SET expires_at = EXCLUDED.expires_at",
+         ON CONFLICT (tenant_id, token_id) DO UPDATE SET expires_at = EXCLUDED.expires_at",
     )
-    .bind(token_id)
     .bind(tenant_id)
+    .bind(token_id)
     .bind(expires_at_unix as f64)
     .execute(&mut *tx)
     .await?;
@@ -649,14 +651,13 @@ async fn persist_revoked_token(
     Ok(())
 }
 
-/// `POST /v1/auth/revoke`: revoke a token `jti` or `nonce` across the service.
+/// `POST /v1/auth/revoke`: revoke a token `jti` or `nonce` scoped to the
+/// caller's tenant (or globally when invoked by a verified operator).
 pub async fn revoke_token_http(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    scoped_caller: Result<crate::ScopedCaller<crate::KeysManage>, crate::http_error::HttpApiError>,
     Json(req): Json<RevokeRequest>,
 ) -> axum::response::Response {
-    let locale = crate::http_error::resolve_locale(&headers);
-    let traceparent = resolve_traceparent(&headers);
     let Some(revocations) = &state.cloud.revocations else {
         return (
             StatusCode::NOT_IMPLEMENTED,
@@ -664,63 +665,94 @@ pub async fn revoke_token_http(
         )
             .into_response();
     };
-    let auth_configured = state.caller_auth.is_some()
-        || state.cloud.kms_keyring.is_some()
-        || state.cloud.oidc.is_some()
-        || state.cloud.api_keys.has_any_keys();
-    let authenticated = if auth_configured {
-        match crate::authenticate_request(&state, &headers).await {
-            Ok(Some(caller)) => {
-                if !caller.has_scope("keys:manage") {
-                    let msg = match locale {
-                        arkhe_l10n::Locale::EnUs => {
-                            "Caller credential is missing required scope 'keys:manage' or operator role."
-                        }
-                        arkhe_l10n::Locale::PtBr | arkhe_l10n::Locale::PtPt => {
-                            "A credencial do chamador não possui o escopo obrigatório 'keys:manage' ou papel de operador."
-                        }
-                    };
-                    return crate::http_error::HttpApiError::with_message(
-                        StatusCode::FORBIDDEN,
-                        locale,
-                        "INSUFFICIENT_SCOPE",
-                        msg,
-                    )
-                    .with_header("traceparent", &traceparent)
-                    .into_response();
-                }
-                Some(caller)
-            }
-            Ok(None) | Err(_) => {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({"error": "credencial de operador autenticada é obrigatória para revogar tokens"})),
-                )
-                    .into_response();
-            }
-        }
-    } else {
-        None
+    let scoped_caller = match scoped_caller {
+        Ok(caller) => caller,
+        Err(err) => return err.into_response(),
     };
-    if let Err(err) = revocations.revoke(&req.token_id, req.expires_at) {
+
+    let is_operator = scoped_caller.is_operator();
+    let tenant_id = scoped_caller.tenant_id();
+
+    if req.token_id.is_empty()
+        || req.token_id.len() > 128
+        || !req.token_id.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "code": "INVALID_TOKEN_ID",
+                "error": "identificador de token inválido para revogação"
+            })),
+        )
+            .into_response();
+    }
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    let effective_expires_at = if is_operator {
+        if req.expires_at < 0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "code": "INVALID_EXPIRES_AT",
+                    "error": "o campo expires_at não pode ser negativo"
+                })),
+            )
+                .into_response();
+        }
+        req.expires_at
+    } else {
+        if req.expires_at <= 0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "code": "INVALID_EXPIRES_AT",
+                    "error": "o campo expires_at deve ser um timestamp Unix positivo"
+                })),
+            )
+                .into_response();
+        }
+        req.expires_at
+            .min(now_unix.saturating_add(MAX_TENANT_REVOCATION_TTL_SECONDS))
+    };
+
+    if let Some(pool) = &state.pool {
+        if let Err(err) =
+            persist_revoked_token(pool, &tenant_id, &req.token_id, effective_expires_at).await
+        {
+            tracing::warn!(
+                token_id = %req.token_id,
+                tenant_id = %tenant_id,
+                error = %err,
+                "failed to persist revoked token to PostgreSQL revoked_tokens table"
+            );
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "code": "REVOCATION_PERSISTENCE_ERROR",
+                    "error": "falha ao persistir a revogação de token no banco de dados"
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let revoke_result = if is_operator {
+        revocations.revoke(&req.token_id, effective_expires_at)
+    } else {
+        revocations.revoke_for_tenant(&tenant_id, &req.token_id, effective_expires_at)
+    };
+    if let Err(err) = revoke_result {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": format!("falha ao revogar token: {err}")})),
         )
             .into_response();
     }
-    if let (Some(pool), Some(caller)) = (&state.pool, authenticated) {
-        let tenant_id = caller.tenant.unwrap_or(caller.seat);
-        if let Err(err) =
-            persist_revoked_token(pool, &tenant_id, &req.token_id, req.expires_at).await
-        {
-            tracing::warn!(
-                token_id = %req.token_id,
-                error = %err,
-                "failed to persist revoked token to PostgreSQL revoked_tokens table"
-            );
-        }
-    }
+
     (
         StatusCode::OK,
         Json(json!({"revoked": true, "token_id": req.token_id})),
@@ -736,35 +768,59 @@ pub async fn hydrate_entitlement_cache_from_db(
     cache: &arkhe_platform::EntitlementCache,
     tenant_ids: &[String],
 ) -> usize {
-    let mut updated = 0usize;
+    if tenant_ids.is_empty() {
+        return 0;
+    }
+
+    let db_sem = Arc::new(tokio::sync::Semaphore::new(
+        crate::meter_worker::MAX_CONCURRENT_DB_OPS,
+    ));
+    let mut tasks = tokio::task::JoinSet::new();
+
     for tenant_id in tenant_ids {
-        let Ok(mut tx) = pool.begin().await else {
-            continue;
-        };
-        if sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
-            .bind(tenant_id)
-            .execute(&mut *tx)
-            .await
-            .is_err()
-        {
-            continue;
-        }
-        let row = sqlx::query(
-            "SELECT tenant_id, plan_tier, status, updated_at
-             FROM tenant_billing_accounts
-             WHERE tenant_id = $1",
-        )
-        .bind(tenant_id)
-        .fetch_optional(&mut *tx)
-        .await;
-        let _ = tx.commit().await;
-        if let Ok(Some(r)) = row {
-            cache.hydrate([arkhe_platform::TenantEntitlement {
-                tenant_id: r.get("tenant_id"),
-                plan_tier: r.get("plan_tier"),
-                status: r.get("status"),
-                updated_at: r.get("updated_at"),
-            }]);
+        let pool = pool.clone();
+        let tenant_id = tenant_id.clone();
+        let db_sem = Arc::clone(&db_sem);
+        tasks.spawn(async move {
+            let _db_permit = db_sem
+                .acquire()
+                .await
+                .expect("db semaphore should never be closed");
+            let Ok(mut tx) = pool.begin().await else {
+                return None;
+            };
+            if sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+                .bind(&tenant_id)
+                .execute(&mut *tx)
+                .await
+                .is_err()
+            {
+                return None;
+            }
+            let row = sqlx::query(
+                "SELECT tenant_id, plan_tier, status, updated_at
+                 FROM tenant_billing_accounts
+                 WHERE tenant_id = $1",
+            )
+            .bind(&tenant_id)
+            .fetch_optional(&mut *tx)
+            .await;
+            let _ = tx.commit().await;
+            row.ok()
+                .flatten()
+                .map(|r| arkhe_platform::TenantEntitlement {
+                    tenant_id: r.get("tenant_id"),
+                    plan_tier: r.get("plan_tier"),
+                    status: r.get("status"),
+                    updated_at: r.get("updated_at"),
+                })
+        });
+    }
+
+    let mut updated = 0usize;
+    while let Some(res) = tasks.join_next().await {
+        if let Ok(Some(entitlement)) = res {
+            cache.hydrate([entitlement]);
             updated += 1;
         }
     }

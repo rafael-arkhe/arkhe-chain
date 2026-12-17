@@ -10,6 +10,19 @@ pub const VALIDATOR_SET_DOMAIN: &str = "ARKHE:OPENCLAW:VALIDATOR_SET:v1";
 pub const BFT_VOTE_DOMAIN: &str = "ARKHE:OPENCLAW:BFT_VOTE:v2";
 pub const QUORUM_CERTIFICATE_DOMAIN: &str = "ARKHE:OPENCLAW:QUORUM_CERTIFICATE:v1";
 pub const AFIR_RECEIPT_DOMAIN: &[u8] = b"ARKHE:AFIR:INFERENCE_CLAIM:v1";
+pub const TDX_REPORT_DATA_DOMAIN: &[u8] = b"ARKHE:TDX:INFERENCE_CLAIM:v1";
+pub const ZKML_PUBLIC_INPUTS_DOMAIN: &[u8] = b"ARKHE:ZKML:INFERENCE_CLAIM:v1";
+
+pub const TDX_DCAP_QUOTE_VERSION_4: u16 = 4;
+pub const TDX_DCAP_ATT_KEY_TYPE_ECDSA_P256: u16 = 2;
+pub const TDX_DCAP_TEE_TYPE_TDX: u32 = 0x0000_0081;
+pub const TDX_DCAP_HEADER_LEN: usize = 48;
+pub const TDX_DCAP_TD10_BODY_LEN: usize = 584;
+pub const TDX_DCAP_MIN_QUOTE_LEN: usize = TDX_DCAP_HEADER_LEN + TDX_DCAP_TD10_BODY_LEN;
+pub const TDX_DCAP_MRTD_OFFSET: usize = TDX_DCAP_HEADER_LEN + 136;
+pub const TDX_DCAP_MRTD_LEN: usize = 48;
+pub const TDX_DCAP_REPORT_DATA_OFFSET: usize = TDX_DCAP_HEADER_LEN + 520;
+pub const TDX_DCAP_REPORT_DATA_LEN: usize = 64;
 
 pub const MLDSA65_PK_LEN: usize = 1952;
 pub const MLDSA65_SIG_LEN: usize = 3309;
@@ -46,6 +59,15 @@ pub enum GuestError {
     CertificateHashMismatch,
     #[error("Reivindicação de inferência inválida: {0}")]
     InvalidInferenceClaim(String),
+    #[error("Rota de proveniência {route:?} não suportada ou desabilitada no guest zkVM (fail-closed): {reason}")]
+    UnsupportedProvenanceRoute {
+        route: GuestProvenanceRoute,
+        reason: String,
+    },
+    #[error("Cotação Intel TDX DCAP inválida: {0}")]
+    InvalidTdxQuote(String),
+    #[error("Prova ZKML inválida: {0}")]
+    InvalidZkmlProof(String),
     #[error("Erro de serialização CBOR canônica: {0}")]
     Serialization(String),
 }
@@ -632,6 +654,44 @@ pub enum GuestProvenanceRoute {
     ZkmlCertified = 2,
 }
 
+/// Colateral Intel TDX DCAP estruturado exigido para validação criptográfica em guest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TdxQuoteCollateralInput {
+    /// Cadeia de certificados PCK (PEM ou DER) vinculada ao Intel Root CA fixado.
+    pub pck_certificate_chain: Vec<u8>,
+    /// Payload JSON de TCB Info assinado pela Intel.
+    pub tcb_info: Vec<u8>,
+    /// Assinatura criptográfica sobre `tcb_info`.
+    pub tcb_info_signature: Vec<u8>,
+    /// Payload JSON de QE Identity assinado pela Intel.
+    pub qe_identity: Vec<u8>,
+    /// Assinatura criptográfica sobre `qe_identity`.
+    pub qe_identity_signature: Vec<u8>,
+    /// Lista de revogação (CRL) do Root CA Intel.
+    pub root_ca_crl: Vec<u8>,
+    /// Lista de revogação (CRL) dos certificados PCK.
+    pub pck_crl: Vec<u8>,
+    /// Resumo BLAKE3 do certificado Intel Root CA fixado pela governança.
+    pub pinned_intel_root_ca_digest: [u8; 32],
+    /// Timestamp UNIX (segundos) de expiração do colateral TCB.
+    pub collateral_not_after_unix_secs: u64,
+    /// Timestamp UNIX (segundos) de referência para verificação de frescor do colateral.
+    pub reference_time_unix_secs: u64,
+}
+
+/// Entrada estruturada de verificação ZKML com chave de verificação fixada e compromisso público.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZkmlVerificationInput {
+    /// Identificador do sistema de prova (ex.: `"Halo2-KZG"`, `"RISC0-STARK"`).
+    pub proof_system: String,
+    /// Resumo BLAKE3 da chave de verificação fixada do circuito ZKML.
+    pub verifying_key_digest: [u8; 32],
+    /// Bytes serializados da chave de verificação do circuito ZKML.
+    pub verifying_key_bytes: Vec<u8>,
+    /// Compromisso canônico das entradas públicas vinculadas a `(chain_id, verifying_contract, inference_root, model_weights_cid_hash)`.
+    pub public_inputs_commitment: [u8; 32],
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InferenceClaimInput {
     pub chain_id: u64,
@@ -643,6 +703,10 @@ pub struct InferenceClaimInput {
     pub measurement_digest: [u8; 32],
     pub prover_pubkey: Vec<u8>,
     pub signature_or_evidence: Vec<u8>,
+    #[serde(default)]
+    pub tdx_collateral: Option<TdxQuoteCollateralInput>,
+    #[serde(default)]
+    pub zkml_input: Option<ZkmlVerificationInput>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -688,6 +752,43 @@ pub fn afir_claim_payload(
     payload.extend_from_slice(model_weights_cid_hash);
     payload.extend_from_slice(proof_digest);
     payload
+}
+
+/// Deriva o `report_data` canônico de 64 bytes esperado em cotações Intel TDX DCAP,
+/// vinculando `(chain_id, verifying_contract, inference_root, model_weights_cid_hash)`
+/// para impedir ataques de replay entre cadeias ou contratos.
+pub fn tdx_report_data_commitment(
+    chain_id: u64,
+    verifying_contract: &[u8; 20],
+    inference_root: &[u8; 32],
+    model_weights_cid_hash: &[u8; 32],
+) -> [u8; 64] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(TDX_REPORT_DATA_DOMAIN);
+    hasher.update(&chain_id.to_be_bytes());
+    hasher.update(verifying_contract);
+    hasher.update(inference_root);
+    hasher.update(model_weights_cid_hash);
+    let mut out = [0u8; 64];
+    hasher.finalize_xof().fill(&mut out);
+    out
+}
+
+/// Deriva o compromisso canônico de 32 bytes das entradas públicas ZKML,
+/// vinculando `(chain_id, verifying_contract, inference_root, model_weights_cid_hash)`.
+pub fn zkml_public_inputs_commitment(
+    chain_id: u64,
+    verifying_contract: &[u8; 20],
+    inference_root: &[u8; 32],
+    model_weights_cid_hash: &[u8; 32],
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(ZKML_PUBLIC_INPUTS_DOMAIN);
+    hasher.update(&chain_id.to_be_bytes());
+    hasher.update(verifying_contract);
+    hasher.update(inference_root);
+    hasher.update(model_weights_cid_hash);
+    *hasher.finalize().as_bytes()
 }
 
 pub fn verify_inference_claim(
@@ -741,23 +842,10 @@ pub fn verify_inference_claim(
             }
         }
         GuestProvenanceRoute::TeeAccelerated => {
-            if input.measurement_digest == [0u8; 32] {
-                return Err(GuestError::InvalidInferenceClaim(
-                    "medição MRTD Intel TDX ausente".into(),
-                ));
-            }
-            if hash_blake3(&input.signature_or_evidence) != input.proof_digest {
-                return Err(GuestError::InvalidInferenceClaim(
-                    "resumo BLAKE3 da cotação Intel TDX divergente".into(),
-                ));
-            }
+            verify_tdx_claim(input)?;
         }
         GuestProvenanceRoute::ZkmlCertified => {
-            if hash_blake3(&input.signature_or_evidence) != input.proof_digest {
-                return Err(GuestError::InvalidInferenceClaim(
-                    "resumo BLAKE3 da prova ZKML divergente".into(),
-                ));
-            }
+            verify_zkml_claim(input)?;
         }
     }
 
@@ -770,6 +858,166 @@ pub fn verify_inference_claim(
         proof_digest: input.proof_digest,
         measurement_digest: input.measurement_digest,
         prover_pubkey_hash: hash_blake3(&input.prover_pubkey),
+    })
+}
+
+fn verify_tdx_claim(input: &InferenceClaimInput) -> Result<(), GuestError> {
+    if input.measurement_digest == [0u8; 32] {
+        return Err(GuestError::InvalidTdxQuote(
+            "medição MRTD Intel TDX ausente ou zerada".into(),
+        ));
+    }
+    if input.signature_or_evidence.is_empty()
+        || hash_blake3(&input.signature_or_evidence) != input.proof_digest
+    {
+        return Err(GuestError::InvalidTdxQuote(
+            "cotação Intel TDX ausente ou com resumo BLAKE3 divergente".into(),
+        ));
+    }
+
+    let collateral = input.tdx_collateral.as_ref().ok_or_else(|| {
+        GuestError::InvalidTdxQuote("colateral Intel TDX DCAP estruturado ausente".into())
+    })?;
+    if collateral.pinned_intel_root_ca_digest == [0u8; 32] {
+        return Err(GuestError::InvalidTdxQuote(
+            "Intel Root CA não fixado no colateral TDX".into(),
+        ));
+    }
+    if collateral.pck_certificate_chain.is_empty()
+        || collateral.tcb_info.is_empty()
+        || collateral.tcb_info_signature.is_empty()
+        || collateral.qe_identity.is_empty()
+        || collateral.qe_identity_signature.is_empty()
+    {
+        return Err(GuestError::InvalidTdxQuote(
+            "colateral PCK/TCB/QE Intel TDX incompleto".into(),
+        ));
+    }
+    if collateral.collateral_not_after_unix_secs == 0
+        || collateral.reference_time_unix_secs == 0
+        || collateral.reference_time_unix_secs >= collateral.collateral_not_after_unix_secs
+    {
+        return Err(GuestError::InvalidTdxQuote(
+            "colateral TCB Intel TDX expirado ou sem janela de validade válida".into(),
+        ));
+    }
+
+    let quote = &input.signature_or_evidence;
+    if quote.len() < TDX_DCAP_MIN_QUOTE_LEN + 4 {
+        return Err(GuestError::InvalidTdxQuote(
+            "cotação Intel TDX DCAP truncada abaixo do tamanho mínimo v4 (636 bytes)".into(),
+        ));
+    }
+
+    let version = u16::from_le_bytes([quote[0], quote[1]]);
+    if version != TDX_DCAP_QUOTE_VERSION_4 {
+        return Err(GuestError::InvalidTdxQuote(format!(
+            "versão de cotação DCAP não suportada: {version} (esperado {TDX_DCAP_QUOTE_VERSION_4})"
+        )));
+    }
+    let att_key_type = u16::from_le_bytes([quote[2], quote[3]]);
+    if att_key_type != TDX_DCAP_ATT_KEY_TYPE_ECDSA_P256 {
+        return Err(GuestError::InvalidTdxQuote(format!(
+            "tipo de chave de atestação DCAP inválido: {att_key_type} (esperado {TDX_DCAP_ATT_KEY_TYPE_ECDSA_P256})"
+        )));
+    }
+    let tee_type = u32::from_le_bytes([quote[4], quote[5], quote[6], quote[7]]);
+    if tee_type != TDX_DCAP_TEE_TYPE_TDX {
+        return Err(GuestError::InvalidTdxQuote(format!(
+            "tipo TEE da cotação DCAP não é Intel TDX: 0x{tee_type:08x}"
+        )));
+    }
+
+    let auth_data_len = u32::from_le_bytes([
+        quote[TDX_DCAP_MIN_QUOTE_LEN],
+        quote[TDX_DCAP_MIN_QUOTE_LEN + 1],
+        quote[TDX_DCAP_MIN_QUOTE_LEN + 2],
+        quote[TDX_DCAP_MIN_QUOTE_LEN + 3],
+    ]) as usize;
+    let total_required = (TDX_DCAP_MIN_QUOTE_LEN + 4).checked_add(auth_data_len);
+    if auth_data_len == 0 || total_required.is_none_or(|req| quote.len() < req) {
+        return Err(GuestError::InvalidTdxQuote(
+            "seção de dados de autenticação ECDSA/PCK da cotação TDX ausente ou truncada".into(),
+        ));
+    }
+
+    let mrtd = &quote[TDX_DCAP_MRTD_OFFSET..TDX_DCAP_MRTD_OFFSET + TDX_DCAP_MRTD_LEN];
+    if mrtd.iter().all(|&b| b == 0) || hash_blake3(mrtd) != input.measurement_digest {
+        return Err(GuestError::InvalidTdxQuote(
+            "MRTD extraído da cotação Intel TDX diverge do measurement_digest declarado".into(),
+        ));
+    }
+
+    let report_data =
+        &quote[TDX_DCAP_REPORT_DATA_OFFSET..TDX_DCAP_REPORT_DATA_OFFSET + TDX_DCAP_REPORT_DATA_LEN];
+    let expected_report_data = tdx_report_data_commitment(
+        input.chain_id,
+        &input.verifying_contract,
+        &input.inference_root,
+        &input.model_weights_cid_hash,
+    );
+    if report_data != expected_report_data.as_slice() {
+        return Err(GuestError::InvalidTdxQuote(
+            "report_data da cotação TDX não vincula (chain_id, verifying_contract, inference_root, model_weights_cid_hash)".into(),
+        ));
+    }
+
+    // Fail-closed: a verificação criptográfica completa da assinatura ECDSA e da cadeia PCK
+    // contra o Intel Root CA fixado ainda não está habilitada no guest zkVM até a validação
+    // em hardware TDX real (p2p/docs/TDX_HARDWARE_VALIDATION_CHECKLIST.md).
+    Err(GuestError::UnsupportedProvenanceRoute {
+        route: GuestProvenanceRoute::TeeAccelerated,
+        reason: "verificação criptográfica completa ECDSA/PCK Intel TDX DCAP no guest zkVM está desabilitada até a conclusão da validação em hardware TDX real (p2p/docs/TDX_HARDWARE_VALIDATION_CHECKLIST.md)".into(),
+    })
+}
+
+fn verify_zkml_claim(input: &InferenceClaimInput) -> Result<(), GuestError> {
+    if input.signature_or_evidence.is_empty()
+        || hash_blake3(&input.signature_or_evidence) != input.proof_digest
+    {
+        return Err(GuestError::InvalidZkmlProof(
+            "prova ZKML ausente ou com resumo BLAKE3 divergente".into(),
+        ));
+    }
+
+    let zkml = input.zkml_input.as_ref().ok_or_else(|| {
+        GuestError::InvalidZkmlProof(
+            "entrada estruturada de chave de verificação e entradas públicas ZKML ausente".into(),
+        )
+    })?;
+    if zkml.proof_system.trim().is_empty() {
+        return Err(GuestError::InvalidZkmlProof(
+            "sistema de prova ZKML não informado".into(),
+        ));
+    }
+    if zkml.verifying_key_digest == [0u8; 32] || zkml.verifying_key_bytes.is_empty() {
+        return Err(GuestError::InvalidZkmlProof(
+            "chave de verificação fixada do circuito ZKML ausente".into(),
+        ));
+    }
+    if hash_blake3(&zkml.verifying_key_bytes) != zkml.verifying_key_digest {
+        return Err(GuestError::InvalidZkmlProof(
+            "chave de verificação ZKML diverge do verifying_key_digest fixado".into(),
+        ));
+    }
+
+    let expected_commitment = zkml_public_inputs_commitment(
+        input.chain_id,
+        &input.verifying_contract,
+        &input.inference_root,
+        &input.model_weights_cid_hash,
+    );
+    if zkml.public_inputs_commitment != expected_commitment {
+        return Err(GuestError::InvalidZkmlProof(
+            "compromisso de entradas públicas ZKML não vincula (chain_id, verifying_contract, inference_root, model_weights_cid_hash)".into(),
+        ));
+    }
+
+    // Fail-closed: nenhum verificador criptográfico SNARK/STARK ZKML auditado está habilitado
+    // para produção dentro do guest zkVM.
+    Err(GuestError::UnsupportedProvenanceRoute {
+        route: GuestProvenanceRoute::ZkmlCertified,
+        reason: "verificador criptográfico SNARK/STARK ZKML embutido no guest zkVM não está habilitado para produção".into(),
     })
 }
 
