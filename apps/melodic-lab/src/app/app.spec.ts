@@ -1,5 +1,6 @@
 import { DeferBlockState, TestBed } from '@angular/core/testing';
 import { App } from './app';
+import { PipelineService } from './services/pipeline.service';
 
 describe('App', () => {
   beforeEach(async () => {
@@ -37,5 +38,39 @@ describe('App', () => {
     fixture.detectChanges();
 
     expect(el.querySelectorAll('app-youtube-music-explorer').length).toBe(1);
+  });
+
+  it('hydrates secondary presets and full calibration benchmarks idempotently via PipelineService.ensureAllPresetsLoaded()', async () => {
+    const pipeline = TestBed.inject(PipelineService);
+
+    expect(pipeline.activePresetId()).toBe('benjor-stewart');
+    expect(pipeline.allPresetsLoaded()).toBe(false);
+    expect(pipeline.presetsLoading()).toBe(false);
+    expect(pipeline.presetCatalog.length).toBe(5);
+    expect(pipeline.calibrationResult().calibration_valid).toBe(true);
+
+    // Concurrent calls share the same in-flight hydration and resolve idempotently
+    await Promise.all([
+      pipeline.ensureAllPresetsLoaded(),
+      pipeline.ensureAllPresetsLoaded(),
+    ]);
+
+    expect(pipeline.allPresetsLoaded()).toBe(true);
+    expect(pipeline.presetsLoading()).toBe(false);
+    expect(pipeline.presetsLoadError()).toBeNull();
+    expect(pipeline.presets().map((p) => p.id)).toEqual([
+      'benjor-stewart',
+      'chiffons-harrison',
+      'queen-vanillaice',
+      'spirit-ledzeppelin',
+      'control-negative',
+    ]);
+    expect(pipeline.calibrationResult().n_negatives).toBe(40);
+    expect(pipeline.calibrationResult().alpha_guaranteed).toBe(true);
+
+    await pipeline.selectPreset('chiffons-harrison');
+    expect(pipeline.activePresetId()).toBe('chiffons-harrison');
+    expect(pipeline.activeTargetA().title).toBe("He's So Fine");
+    expect(pipeline.activeTargetB().title).toBe('My Sweet Lord');
   });
 });

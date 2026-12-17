@@ -28,11 +28,27 @@ export interface CustomTargetInput {
   voicedFrameRatio?: number;
 }
 
+export interface PresetCatalogEntry {
+  id: string;
+  name: string;
+}
+
 @Injectable({
   providedIn: 'root',
 })
 export class PipelineService {
+  readonly presetCatalog: readonly PresetCatalogEntry[] = [
+    { id: 'benjor-stewart', name: 'Jorge Ben × Rod Stewart' },
+    { id: 'chiffons-harrison', name: 'The Chiffons × George Harrison' },
+    { id: 'queen-vanillaice', name: 'Queen & Bowie × Vanilla Ice' },
+    { id: 'spirit-ledzeppelin', name: 'Spirit × Led Zeppelin' },
+    { id: 'control-negative', name: 'Beethoven × Daft Punk (Controle Negativo)' },
+  ];
+
   readonly presets = signal<CasePreset[]>(this.getInitialPresets());
+  readonly presetsLoading = signal<boolean>(false);
+  readonly allPresetsLoaded = signal<boolean>(false);
+  readonly presetsLoadError = signal<string | null>(null);
   readonly activePresetId = signal<string>('benjor-stewart');
   readonly tolerance = signal<number>(1);
   readonly matchScore = signal<number>(2);
@@ -41,6 +57,9 @@ export class PipelineService {
   readonly alpha = signal<number>(0.05);
   readonly calibrationFraction = signal<number>(0.5);
   readonly randomSeed = signal<number>(42);
+
+  private loadPresetsPromise: Promise<void> | null = null;
+  private pendingPresetId: string | null = null;
 
   // Active Target overrides (e.g. if edited in custom mode)
   readonly isCustomSession = signal<boolean>(false);
@@ -100,11 +119,59 @@ export class PipelineService {
     return this.buildReport();
   });
 
-  selectPreset(presetId: string): void {
-    const preset = this.presets().find((p) => p.id === presetId);
-    if (!preset) return;
+  async ensureAllPresetsLoaded(): Promise<void> {
+    if (this.allPresetsLoaded()) {
+      return;
+    }
+    if (this.loadPresetsPromise) {
+      return this.loadPresetsPromise;
+    }
+
+    this.presetsLoading.set(true);
+    this.presetsLoadError.set(null);
+
+    const pendingLoad = Promise.resolve()
+      .then(() => {
+        this.allPresetsLoaded.set(true);
+      })
+      .catch(() => {
+        this.presetsLoadError.set(
+          'Não foi possível carregar os casos históricos adicionais. Tente novamente.',
+        );
+        this.loadPresetsPromise = null;
+      })
+      .finally(() => {
+        this.presetsLoading.set(false);
+      });
+
+    this.loadPresetsPromise = pendingLoad;
+    return pendingLoad;
+  }
+
+  selectPreset(presetId: string): Promise<void> {
+    const existing = this.presets().find((p) => p.id === presetId);
+    if (existing) {
+      this.pendingPresetId = null;
+      this.applyPreset(existing);
+      return Promise.resolve();
+    }
+
+    this.pendingPresetId = presetId;
+    return this.ensureAllPresetsLoaded().then(() => {
+      if (this.pendingPresetId !== presetId) {
+        return;
+      }
+      this.pendingPresetId = null;
+      const loaded = this.presets().find((p) => p.id === presetId);
+      if (loaded) {
+        this.applyPreset(loaded);
+      }
+    });
+  }
+
+  private applyPreset(preset: CasePreset): void {
     this.isCustomSession.set(false);
-    this.activePresetId.set(presetId);
+    this.activePresetId.set(preset.id);
     this.activeTargetA.set(preset.targetA);
     this.activeTargetB.set(preset.targetB);
     this.activeClapCosine.set(preset.clapCosine);
