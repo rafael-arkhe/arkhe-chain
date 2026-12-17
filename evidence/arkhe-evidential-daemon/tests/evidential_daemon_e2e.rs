@@ -594,3 +594,288 @@ async fn evidential_daemon_drains_inflight_append_and_times_out_idle_peer() {
         .expect("serve_unix_socket must exit cleanly after draining")
         .expect("server_handle join");
 }
+
+struct ToggleableMlDsa65Anchor {
+    anchor_id: String,
+    authority_signer: MlDsa65DaemonSigner,
+    fail_next: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl EvidenceAnchor for ToggleableMlDsa65Anchor {
+    async fn anchor_commitment(
+        &self,
+        commitment: &AnchorCommitment,
+    ) -> Result<AnchorProof, EvidentialError> {
+        if self.fail_next.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(EvidentialError::AnchorFailed(
+                "falha simulada da âncora para verificação de rollback".into(),
+            ));
+        }
+        let proof_digest = AnchorProof::expected_proof_digest(commitment, &self.anchor_id);
+        let mut proof = AnchorProof {
+            anchor_id: self.anchor_id.clone(),
+            record_hash_hex: commitment.record_hash.to_hex(),
+            mmr_root_hex: commitment.prospective_mmr_root.to_hex(),
+            leaf_count: commitment.prospective_leaf_count,
+            proof_digest_hex: proof_digest.to_hex(),
+            authority_public_key_hex:
+                arkhe_evidential_daemon::protocol::DaemonReceiptSigner::public_key_hex(
+                    &self.authority_signer,
+                ),
+            fips204_context_hex: hex::encode(
+                arkhe_evidential_daemon::protocol::FIPS204_ANCHOR_CONTEXT,
+            ),
+            authority_signature_hex: String::new(),
+        };
+        let payload = proof.signing_payload();
+        proof.authority_signature_hex = self.authority_signer.sign_raw_with_context(
+            &payload,
+            arkhe_evidential_daemon::protocol::FIPS204_ANCHOR_CONTEXT,
+        )?;
+        Ok(proof)
+    }
+}
+
+#[tokio::test]
+async fn evidential_daemon_o1_wal_len_and_incremental_mmr_parity() {
+    use arkhe_evidential_daemon::protocol::{EvidentialWalStore, WalEntry};
+    use arkhe_evidential_daemon::FileEvidentialWal;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = TempDir::new().unwrap();
+    let wal_path = tmp.path().join("o1-wal-parity.ndjson");
+    let uid = current_uid();
+    let pid = std::process::id() as i32;
+    let creds = EvidentialPeerCredentials {
+        uid,
+        gid: uid,
+        pid: Some(pid),
+    };
+
+    let daemon_seed = [0x81u8; 32];
+    let anchor_seed = [0x82u8; 32];
+    let anchor_signer = MlDsa65DaemonSigner::from_seed_hex(&hex::encode(anchor_seed)).unwrap();
+    let anchor_pk_hex =
+        arkhe_evidential_daemon::protocol::DaemonReceiptSigner::public_key_hex(&anchor_signer);
+    let daemon_signer =
+        Arc::new(MlDsa65DaemonSigner::from_seed_hex(&hex::encode(daemon_seed)).unwrap());
+    let policy = EvidentialPeerPolicy::new(vec![uid], Some(vec![pid])).unwrap();
+    let anchor = Arc::new(ToggleableMlDsa65Anchor {
+        anchor_id: "toggleable-mldsa65-anchor".into(),
+        authority_signer: anchor_signer,
+        fail_next: AtomicBool::new(false),
+    });
+
+    let engine = EvidentialDaemonEngine::open(
+        &wal_path,
+        policy.clone(),
+        Arc::clone(&daemon_signer)
+            as Arc<dyn arkhe_evidential_daemon::protocol::DaemonReceiptSigner>,
+        Arc::clone(&anchor) as Arc<dyn EvidenceAnchor>,
+        anchor_pk_hex.clone(),
+    )
+    .await
+    .unwrap();
+
+    // Exatamente 1 varredura completa na inicialização.
+    assert_eq!(
+        engine.wal_full_scan_count(),
+        1,
+        "inicialização deve ler o WAL exatamente uma vez"
+    );
+
+    // Status, Health e GetEvidence não podem disparar novas varreduras no WAL.
+    let status = engine
+        .handle_command(creds, EvidentialIpcCommand::Status)
+        .await;
+    assert!(status.ok);
+    assert_eq!(status.wal_len, 0);
+    assert_eq!(status.mmr_len, 0);
+    assert_eq!(engine.wal_full_scan_count(), 1);
+
+    let health = engine
+        .handle_command(creds, EvidentialIpcCommand::Health)
+        .await;
+    assert!(health.ok);
+    assert_eq!(health.wal_len, 0);
+    assert_eq!(engine.wal_full_scan_count(), 1);
+
+    let missing = engine
+        .handle_command(
+            creds,
+            EvidentialIpcCommand::GetEvidence {
+                record_hash_hex: Digest32([0xAA; 32]).to_hex(),
+            },
+        )
+        .await;
+    assert!(missing.ok);
+    assert!(missing.envelope.is_none());
+    assert_eq!(engine.wal_full_scan_count(), 1);
+
+    // 512 appends sequenciais com paridade bit a bit contra arkhe_wormgraph::regenerate::rebuild.
+    let total_appends: usize = 512;
+    let mut hashes = Vec::with_capacity(total_appends + 1);
+    let mut last_root_hex = String::new();
+    let mut last_envelope = None;
+
+    for i in 1..=total_appends {
+        let tag = format!("o1-rec-{i}");
+        let payload = format!("o1-payload-{i}");
+        let parents = hashes.last().copied().into_iter().collect();
+        let env = sample_envelope(tag.as_bytes(), payload.as_bytes(), parents);
+
+        let resp = engine
+            .handle_command(
+                creds,
+                EvidentialIpcCommand::AppendEvidence {
+                    envelope: env.clone(),
+                },
+            )
+            .await;
+        assert!(resp.ok, "append {i} falhou: {:?}", resp.error);
+        assert_eq!(resp.code, CODE_OK);
+        assert_eq!(resp.mmr_len, i);
+        assert_eq!(resp.wal_len, i as u64);
+        assert_eq!(
+            engine.wal_full_scan_count(),
+            1,
+            "AppendEvidence #{i} não pode disparar releitura completa do WAL"
+        );
+
+        let receipt = resp.receipt.expect("receipt obrigatório");
+        assert_eq!(receipt.wal_sequence, i as u64);
+        assert_eq!(receipt.mmr_leaf_count, i as u64);
+        assert_eq!(receipt.mmr_root_hex, resp.mmr_root_hex);
+
+        hashes.push(env.record_hash);
+
+        let check_rebuild = i <= 64
+            || i == total_appends
+            || i.is_power_of_two()
+            || (i + 1).is_power_of_two()
+            || (i > 1 && (i - 1).is_power_of_two());
+        if check_rebuild {
+            let rebuilt = arkhe_wormgraph::regenerate::rebuild(&hashes).unwrap();
+            assert_eq!(
+                resp.mmr_root_hex,
+                rebuilt.root.to_hex(),
+                "divergência de raiz MMR em leaf_count={i}"
+            );
+            assert_eq!(resp.mmr_len as u64, rebuilt.leaf_count);
+        }
+
+        last_root_hex = resp.mmr_root_hex;
+        last_envelope = Some(env);
+    }
+
+    // Consultas após 512 registros permanecem O(1) sem reler o WAL.
+    let status_after = engine
+        .handle_command(creds, EvidentialIpcCommand::Status)
+        .await;
+    assert!(status_after.ok);
+    assert_eq!(status_after.wal_len, total_appends as u64);
+    assert_eq!(status_after.mmr_len, total_appends);
+    assert_eq!(status_after.mmr_root_hex, last_root_hex);
+    assert_eq!(engine.wal_full_scan_count(), 1);
+
+    let last_env = last_envelope.unwrap();
+    let fetched = engine
+        .handle_command(
+            creds,
+            EvidentialIpcCommand::GetEvidence {
+                record_hash_hex: last_env.record_hash.to_hex(),
+            },
+        )
+        .await;
+    assert!(fetched.ok);
+    assert_eq!(fetched.envelope, Some(last_env.clone()));
+    assert_eq!(fetched.wal_len, total_appends as u64);
+    assert_eq!(engine.wal_full_scan_count(), 1);
+
+    // Falha na âncora mantém WAL em disco, entry_count e picos do WormGraph intactos.
+    let wal_bytes_before = std::fs::read(&wal_path).unwrap();
+    anchor.fail_next.store(true, Ordering::Release);
+    let failed_env = sample_envelope(b"o1-rec-fail", b"must-rollback", vec![last_env.record_hash]);
+    let failed_resp = engine
+        .handle_command(
+            creds,
+            EvidentialIpcCommand::AppendEvidence {
+                envelope: failed_env.clone(),
+            },
+        )
+        .await;
+    assert!(!failed_resp.ok);
+    assert_eq!(failed_resp.code, CODE_ANCHOR_FAILED_WAL_ROLLED_BACK);
+    assert_eq!(failed_resp.mmr_len, total_appends);
+    assert_eq!(failed_resp.wal_len, total_appends as u64);
+    assert_eq!(failed_resp.mmr_root_hex, last_root_hex);
+    assert_eq!(engine.wal_full_scan_count(), 1);
+    assert_eq!(std::fs::read(&wal_path).unwrap(), wal_bytes_before);
+
+    // Reabilita a âncora e confirma continuação exata no registro 513.
+    anchor.fail_next.store(false, Ordering::Release);
+    let ok_513 = engine
+        .handle_command(
+            creds,
+            EvidentialIpcCommand::AppendEvidence {
+                envelope: failed_env.clone(),
+            },
+        )
+        .await;
+    assert!(ok_513.ok);
+    assert_eq!(ok_513.mmr_len, total_appends + 1);
+    assert_eq!(ok_513.wal_len, (total_appends + 1) as u64);
+    assert_eq!(engine.wal_full_scan_count(), 1);
+    hashes.push(failed_env.record_hash);
+    let rebuilt_513 = arkhe_wormgraph::regenerate::rebuild(&hashes).unwrap();
+    assert_eq!(ok_513.mmr_root_hex, rebuilt_513.root.to_hex());
+
+    drop(engine);
+
+    // Reinicialização sobre o mesmo WAL faz exatamente 1 varredura e restaura contagem e raiz exatas.
+    let reopened =
+        EvidentialDaemonEngine::open(&wal_path, policy, daemon_signer, anchor, anchor_pk_hex)
+            .await
+            .unwrap();
+    assert_eq!(
+        reopened.wal_full_scan_count(),
+        1,
+        "reinicialização deve varrer o WAL exatamente uma vez"
+    );
+    let reopened_status = reopened
+        .handle_command(creds, EvidentialIpcCommand::Status)
+        .await;
+    assert!(reopened_status.ok);
+    assert_eq!(reopened_status.mmr_len, total_appends + 1);
+    assert_eq!(reopened_status.wal_len, (total_appends + 1) as u64);
+    assert_eq!(reopened_status.mmr_root_hex, rebuilt_513.root.to_hex());
+    assert_eq!(reopened.wal_full_scan_count(), 1);
+    drop(reopened);
+
+    // Verifica diretamente que FileEvidentialWal não incrementa entry_count quando append_atomic falha.
+    let direct_wal = FileEvidentialWal::open(&wal_path).unwrap();
+    let initial_scans = direct_wal.full_scan_count();
+    assert_eq!(direct_wal.len().unwrap(), (total_appends + 1) as u64);
+    assert_eq!(direct_wal.full_scan_count(), initial_scans);
+
+    let last_persisted: WalEntry = direct_wal.load_entries().unwrap().pop().unwrap();
+    let scans_after_load = direct_wal.full_scan_count();
+    let orig_perms = std::fs::metadata(&wal_path).unwrap().permissions();
+    let mut readonly_perms = orig_perms.clone();
+    readonly_perms.set_mode(0o444);
+    std::fs::set_permissions(&wal_path, readonly_perms).unwrap();
+
+    let append_err = direct_wal.append_atomic(&last_persisted);
+    std::fs::set_permissions(&wal_path, orig_perms).unwrap();
+    assert!(
+        append_err.is_err(),
+        "append_atomic em WAL somente leitura deve falhar"
+    );
+    assert_eq!(
+        direct_wal.len().unwrap(),
+        (total_appends + 1) as u64,
+        "falha em append_atomic não pode incrementar entry_count"
+    );
+    assert_eq!(direct_wal.full_scan_count(), scans_after_load);
+}
