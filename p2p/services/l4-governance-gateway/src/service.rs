@@ -7,6 +7,7 @@ use arkhe_ann_spec::{
 use arkhe_core::Digest32;
 use arkhe_crypto::{CryptoError, GatewayTrustRoot, RsiAdmissionCertificate};
 use arkhe_openclaw::{ProposalScope, SelfImprovementProposal};
+use k256::schnorr::{signature::hazmat::PrehashSigner, Signature, SigningKey};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -64,6 +65,10 @@ pub struct WeightArtifactManifest {
     pub parameter_delta_count: u64,
     #[serde(default)]
     pub artifact_payload_digest: Option<String>,
+    #[serde(default)]
+    pub nostr_event_id: Option<String>,
+    #[serde(default)]
+    pub publisher_signature: Option<String>,
 }
 
 impl WeightArtifactManifest {
@@ -117,6 +122,7 @@ impl WeightArtifactManifest {
             modifies_constitution: bool,
             parameter_delta_count: u64,
             artifact_payload_digest: Option<&'a str>,
+            nostr_event_id: Option<&'a str>,
         }
 
         let payload = CanonicalManifestPayload {
@@ -126,10 +132,52 @@ impl WeightArtifactManifest {
             modifies_constitution: self.modifies_constitution,
             parameter_delta_count: self.parameter_delta_count,
             artifact_payload_digest: self.artifact_payload_digest.as_deref(),
+            nostr_event_id: self.nostr_event_id.as_deref(),
         };
         let encoded = arkhe_core::to_canonical_cbor(&payload)
             .map_err(|e| GatewayError::InvalidRequest(format!("erro CBOR do manifesto: {e}")))?;
         Ok(arkhe_core::hash_domain(WEIGHT_MANIFEST_DOMAIN, &encoded))
+    }
+
+    /// Assina o resumo canônico do manifesto com BIP-340 Schnorr e preenche `publisher_signature`.
+    pub fn sign_bip340(&mut self, privkey_bytes: &[u8; 32]) -> Result<String, GatewayError> {
+        let digest = self.canonical_digest()?;
+        let signing_key = SigningKey::from_bytes(privkey_bytes.into()).map_err(|err| {
+            GatewayError::Evidence(RsiEvidenceError::UnsignedOrUnboundTelemetry(format!(
+                "manifest_signing_key_invalid: {err}"
+            )))
+        })?;
+        let signature: Signature = signing_key.sign_prehash(digest.as_bytes()).map_err(|err| {
+            GatewayError::Evidence(RsiEvidenceError::UnsignedOrUnboundTelemetry(format!(
+                "manifest_signing_failed: {err}"
+            )))
+        })?;
+        let sig_hex = hex::encode(signature.to_bytes());
+        self.publisher_signature = Some(sig_hex.clone());
+        Ok(sig_hex)
+    }
+
+    /// Verifica a assinatura BIP-340 do publicador e o vínculo exato do manifesto ao bundle RSI.
+    pub fn verify_authenticated(
+        &self,
+        expected_weights_cid: &str,
+        expected_delta_bundle_digest: &Digest32,
+        expected_nostr_event_id: &str,
+        expected_publisher_pubkey: &str,
+        min_parameter_delta_count: u64,
+    ) -> Result<Digest32, GatewayError> {
+        let _ = (
+            expected_weights_cid,
+            expected_delta_bundle_digest,
+            expected_nostr_event_id,
+            expected_publisher_pubkey,
+            min_parameter_delta_count,
+        );
+        Err(GatewayError::Evidence(
+            RsiEvidenceError::UnsignedOrUnboundTelemetry(
+                "manifest_authentication_not_implemented".to_string(),
+            ),
+        ))
     }
 }
 
@@ -294,6 +342,8 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
                 modifies_constitution: false,
                 parameter_delta_count: req.bundle.steps.len() as u64,
                 artifact_payload_digest: Some(delta_bundle_digest.to_hex()),
+                nostr_event_id: Some(req.bundle.nostr_event.id.clone()),
+                publisher_signature: None,
             };
             (
                 ProposalScope::ProtectedWeights,
