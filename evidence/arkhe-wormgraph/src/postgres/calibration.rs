@@ -65,6 +65,7 @@ pub struct CalibrationCommitPayload {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum CalibrationAdvanceDecision {
     Unchanged,
     Commit(CalibrationCommitPayload),

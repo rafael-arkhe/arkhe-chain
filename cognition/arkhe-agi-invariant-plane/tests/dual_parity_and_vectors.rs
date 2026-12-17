@@ -384,12 +384,25 @@ fn run_all_boundary_vectors<V: AgiInvariantVerifier>(
                 safety_e6: 900_000,
                 utility_e6: 850_000,
                 cap_e6: 500_000,
+                lipschitz_e6: 1_000_000,
+                intervention_delta_e6: 25_000,
+                cumulative_error_e6: 25_000,
+            })
+        ),
+        CODE_OK
+    );
+    assert_eq!(
+        verdict_code_of(
+            verifier.check_causal_trajectory_step(&AgiCausalTrajectoryStepInput {
+                safety_e6: 900_000,
+                utility_e6: 850_000,
+                cap_e6: 500_000,
                 lipschitz_e6: 500_000,
                 intervention_delta_e6: 40_000,
                 cumulative_error_e6: 20_000,
             })
         ),
-        CODE_OK
+        CODE_ERR_CAUSAL_TRAJECTORY
     );
     assert_eq!(
         verdict_code_of(

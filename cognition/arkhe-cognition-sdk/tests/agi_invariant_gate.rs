@@ -182,8 +182,13 @@ fn verify_core_gate_enforces_state_transition_contraction_and_coupled_trajectori
         CODE_ERR_META_REGRET
     );
     assert!(gate
-        .validate_causal_trajectory_step(900_000, 850_000, 500_000, 500_000, 40_000, 20_000)
+        .validate_causal_trajectory_step(900_000, 850_000, 500_000, 1_000_000, 25_000, 25_000)
         .is_ok());
+    assert_eq!(
+        gate.validate_causal_trajectory_step(900_000, 850_000, 500_000, 500_000, 40_000, 20_000)
+            .code,
+        CODE_ERR_CAUSAL_TRAJECTORY
+    );
     assert_eq!(
         gate.validate_causal_trajectory_step(900_000, 850_000, 500_000, 1_000_001, 10_000, 0)
             .code,

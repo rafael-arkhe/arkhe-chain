@@ -16,6 +16,8 @@ import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
 ///      append-only irreversível.
 contract SafetyPlaneVetoHashContractTest is Test {
     uint256 private constant GUARDIAN_PK = 0xC0DE;
+    uint256 private constant WARDEN2_PK = 0x2222;
+    uint256 private constant WARDEN3_PK = 0x3333;
     bytes32 private constant POLICY_ID = keccak256("policy-veto-hash-contract-v1.5");
     bytes32 private constant POLICY_HASH = keccak256("aegis-policy-document-v1.5");
     bytes32 private constant MODEL_ID = keccak256("agievm-contract-test-model@1.0.0");
@@ -25,6 +27,8 @@ contract SafetyPlaneVetoHashContractTest is Test {
     bytes32 private constant CUSTOM_REASON = keccak256("SAFETY_VETO_CRITICAL_POLICY");
 
     address private guardian;
+    address private warden2;
+    address private warden3;
     bytes private guardianPubkey;
 
     SafetyPlane private prodPlane;
@@ -33,6 +37,8 @@ contract SafetyPlaneVetoHashContractTest is Test {
     function setUp() public {
         vm.warp(1_700_000_000);
         guardian = vm.addr(GUARDIAN_PK);
+        warden2 = vm.addr(WARDEN2_PK);
+        warden3 = vm.addr(WARDEN3_PK);
         guardianPubkey = abi.encodePacked(guardian);
 
         // 1. SafetyPlane (Stage 3 produção com ECDSAVerifier real)
@@ -49,7 +55,7 @@ contract SafetyPlaneVetoHashContractTest is Test {
         prodPlane = new SafetyPlane(policyRegistry);
         prodPlane.setActivePolicy(POLICY_ID, 1);
         prodPlane.setModelAllowed(MODEL_ID, true);
-        prodPlane.setGuardian(guardian, true);
+        prodPlane.configureWardenTriumvirate(guardian, warden2, warden3);
         prodPlane.setSignatureVerifier(ecdsaVerifier);
 
         // 2. SafetyPlaneStub (Stage 0)
@@ -134,22 +140,29 @@ contract SafetyPlaneVetoHashContractTest is Test {
         _assertVetoHashContract(stubPlane, address(this), PROPOSAL_DEFAULT, bytes32(0));
     }
 
-    /// @notice Valida que `setProposalVeto(false)` não pode revogar um veto assinado em nenhum implementador.
+    /// @notice Valida que `releaseProposalHold` (mesmo sob quórum 2-de-3) não pode revogar um veto assinado.
     function test_contract_signed_veto_irreversible_across_implementers() public {
         bytes memory prodSig = _signVetoDigest(address(prodPlane), PROPOSAL_EXPLICIT, bytes32(0));
         vm.prank(guardian);
         prodPlane.recordSignedSafetyVeto(
             PROPOSAL_EXPLICIT, bytes32(0), prodSig, guardianPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
+        bytes32 releaseHash = prodPlane.computeRecoveryActionHash(
+            prodPlane.RECOVERY_RELEASE_HOLD(), PROPOSAL_EXPLICIT, prodPlane.recoveryNonce()
+        );
         vm.prank(guardian);
+        prodPlane.approveRecoveryAction(releaseHash);
+        vm.prank(warden2);
+        prodPlane.approveRecoveryAction(releaseHash);
+        vm.prank(warden2);
         vm.expectRevert(abi.encodeWithSelector(SafetyPlane.SignedVetoIrreversible.selector, PROPOSAL_EXPLICIT));
-        prodPlane.setProposalVeto(PROPOSAL_EXPLICIT, false);
+        prodPlane.releaseProposalHold(PROPOSAL_EXPLICIT);
 
         bytes memory stubSig = _signVetoDigest(address(stubPlane), PROPOSAL_EXPLICIT, bytes32(0));
         stubPlane.recordSignedSafetyVeto(
             PROPOSAL_EXPLICIT, bytes32(0), stubSig, guardianPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
         vm.expectRevert(abi.encodeWithSelector(SafetyPlaneStub.SignedVetoIrreversible.selector, PROPOSAL_EXPLICIT));
-        stubPlane.setProposalVeto(PROPOSAL_EXPLICIT, false);
+        stubPlane.releaseProposalHold(PROPOSAL_EXPLICIT);
     }
 }
