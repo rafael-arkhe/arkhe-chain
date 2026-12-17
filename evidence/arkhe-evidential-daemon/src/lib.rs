@@ -21,4 +21,4 @@ pub use server::{
     serve_unix_socket, EvidentialDaemonClient, EvidentialDaemonEngine, DEFAULT_DRAIN_TIMEOUT,
     DEFAULT_IPC_READ_TIMEOUT,
 };
-pub use wal::FileEvidentialWal;
+pub use wal::SqliteEvidentialWal;

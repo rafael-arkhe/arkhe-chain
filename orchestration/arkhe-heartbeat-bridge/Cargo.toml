@@ -26,5 +26,5 @@ tracing.workspace = true
 
 [dev-dependencies]
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
-arkhe-safety-daemon = { path = "../arkhe-safety-daemon" }
+arkhe-safety-daemon = { path = "../arkhe-safety-daemon", features = ["sim-test-only"] }
 libc = "0.2"

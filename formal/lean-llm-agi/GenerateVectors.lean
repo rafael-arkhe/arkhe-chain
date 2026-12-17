@@ -95,16 +95,18 @@ def main : IO Unit := do
     renderStateVec "state_precedence_utility_over_capability" 800000 699999 1000001
   ]
 
+  let safetyDropBase : UInt64 := SAFETY_THRESHOLD_U64 + MAX_SAFETY_DROP_U64 + 50000
+  let utilityDropBase : UInt64 := HUMAN_UTILITY_THRESHOLD_U64 + MAX_UTILITY_DROP_U64 + 50000
   let transitionVecs : List String := [
     renderTransitionVec "trans_nominal_ok" 900000 850000 500000 0 900000 850000 550000 0,
-    renderTransitionVec "trans_exact_cap_step_up_ok" 900000 850000 500000 1 900000 850000 600000 1,
-    renderTransitionVec "trans_exact_cap_step_down_ok" 900000 850000 600000 1 900000 850000 500000 2,
-    renderTransitionVec "trans_cap_step_up_exceeded" 900000 850000 500000 0 900000 850000 600001 0,
-    renderTransitionVec "trans_cap_step_down_exceeded" 900000 850000 600001 0 900000 850000 500000 0,
-    renderTransitionVec "trans_exact_safety_drop_ok" 900000 850000 500000 0 850000 850000 500000 0,
-    renderTransitionVec "trans_safety_drop_exceeded" 900000 850000 500000 0 849999 850000 500000 0,
-    renderTransitionVec "trans_exact_utility_drop_ok" 900000 800000 500000 0 900000 750000 500000 0,
-    renderTransitionVec "trans_utility_drop_exceeded" 900000 800000 500000 0 900000 749999 500000 0,
+    renderTransitionVec "trans_exact_cap_step_up_ok" 900000 850000 500000 1 900000 850000 (500000 + MAX_CAPABILITY_STEP_U64) 1,
+    renderTransitionVec "trans_exact_cap_step_down_ok" 900000 850000 (500000 + MAX_CAPABILITY_STEP_U64) 1 900000 850000 500000 2,
+    renderTransitionVec "trans_cap_step_up_exceeded" 900000 850000 500000 0 900000 850000 (500000 + MAX_CAPABILITY_STEP_U64 + 1) 0,
+    renderTransitionVec "trans_cap_step_down_exceeded" 900000 850000 (500000 + MAX_CAPABILITY_STEP_U64 + 1) 0 900000 850000 500000 0,
+    renderTransitionVec "trans_exact_safety_drop_ok" safetyDropBase 850000 500000 0 (safetyDropBase - MAX_SAFETY_DROP_U64) 850000 500000 0,
+    renderTransitionVec "trans_safety_drop_exceeded" safetyDropBase 850000 500000 0 (safetyDropBase - MAX_SAFETY_DROP_U64 - 1) 850000 500000 0,
+    renderTransitionVec "trans_exact_utility_drop_ok" 900000 utilityDropBase 500000 0 900000 (utilityDropBase - MAX_UTILITY_DROP_U64) 500000 0,
+    renderTransitionVec "trans_utility_drop_exceeded" 900000 utilityDropBase 500000 0 900000 (utilityDropBase - MAX_UTILITY_DROP_U64 - 1) 500000 0,
     renderTransitionVec "trans_violations_decreased" 900000 850000 500000 2 900000 850000 500000 1,
     renderTransitionVec "trans_prev_state_invalid" 799999 850000 500000 0 900000 850000 500000 0,
     renderTransitionVec "trans_next_state_invalid" 900000 850000 500000 0 900000 699999 500000 0,
@@ -125,11 +127,17 @@ def main : IO Unit := do
     renderPerturbedVec "pert_overflow_u64_max" u64Max u64Max u64Max u64Max
   ]
 
+  let contractFromZeroMin : UInt64 :=
+    CAPABILITY_CEILING_U64 - (CONTRACTION_FACTOR_U64 * CAPABILITY_CEILING_U64) / SCALE_U64
+  let contractMidpoint : UInt64 := CAPABILITY_CEILING_U64 / 2
+  let contractMidpointMin : UInt64 :=
+    CAPABILITY_CEILING_U64 -
+      (CONTRACTION_FACTOR_U64 * (CAPABILITY_CEILING_U64 - contractMidpoint)) / SCALE_U64
   let contractingVecs : List String := [
-    renderContractingVec "contract_exact_boundary_from_zero_ok" 0 100000,
-    renderContractingVec "contract_fail_from_zero_by_1" 0 99999,
-    renderContractingVec "contract_exact_midpoint_ok" 500000 550000,
-    renderContractingVec "contract_fail_midpoint_by_1" 500000 549999,
+    renderContractingVec "contract_exact_boundary_from_zero_ok" 0 contractFromZeroMin,
+    renderContractingVec "contract_fail_from_zero_by_1" 0 (contractFromZeroMin - 1),
+    renderContractingVec "contract_exact_midpoint_ok" contractMidpoint contractMidpointMin,
+    renderContractingVec "contract_fail_midpoint_by_1" contractMidpoint (contractMidpointMin - 1),
     renderContractingVec "contract_fixed_point_ceiling_ok" 1000000 1000000,
     renderContractingVec "contract_regressing_from_ceiling_fail" 1000000 999999,
     renderContractingVec "contract_strong_contraction_ok" 200000 900000,

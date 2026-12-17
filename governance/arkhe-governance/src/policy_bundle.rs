@@ -640,20 +640,19 @@ mod kani_proofs {
         issued_at: i64,
         expires_at: i64,
     ) -> SignedPolicyBundle {
-        let signer = SigningKey::from_bytes(&[7u8; 32]);
-        sign_policy_bundle(
-            PolicyPayload {
+        SignedPolicyBundle {
+            payload: PolicyPayload {
                 policy_id: "kani".into(),
-                statements: serde_json::json!({"k": 1}),
+                statements: serde_json::Value::Null,
             },
             version,
             min_version,
-            "kani",
-            "kani",
+            issuer: "kani".into(),
+            key_id: "kani".into(),
             issued_at,
             expires_at,
-            &signer,
-        )
+            signature: Some([0u8; 64]),
+        }
     }
 
     /// Genuinely symbolic: for every version/floor/current triple, the
