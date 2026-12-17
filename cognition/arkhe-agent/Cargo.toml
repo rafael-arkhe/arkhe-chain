@@ -10,6 +10,7 @@ arkhe-cognition-sdk = { path = "../arkhe-cognition-sdk" }
 arkhe-learning = { path = "../arkhe-learning" }
 arkhe-metacognition = { path = "../arkhe-metacognition" }
 arkhe-perception = { path = "../arkhe-perception" }
+arkhe-rag = { path = "../arkhe-rag" }
 arkhe-world-model = { path = "../arkhe-world-model" }
 
 serde.workspace = true

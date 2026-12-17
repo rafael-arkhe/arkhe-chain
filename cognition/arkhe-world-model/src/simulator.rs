@@ -14,10 +14,16 @@ use arkhe_cognition_sdk::{
     AgiInvariantGate, AgiVerdictCode, CausalInterventionMetrics, Digest32, EvidenceReader,
     LeanGateError, LeanInvariantGate, VerifyCoreInvariantGate, MODEL_CANDIDATE_PAYLOAD_DOMAIN,
 };
+use arkhe_metacognition::{
+    assess_with_snapshot, self_model::HistoryStatus, CalibrationSnapshotContext,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
+
+/// Número mínimo de amostras resolvidas exigido para derivar calibração empírica.
+pub const DEFAULT_MINIMUM_SAMPLES: u32 = 20;
 
 const SCM_SCENARIO_DOMAIN: &[u8] = b"AKG:WORLD:SCM-SCENARIO:v1\0";
 const SCM_FORECAST_DOMAIN: &[u8] = b"AKG:WORLD:SCM-FORECAST:v1\0";
@@ -75,7 +81,9 @@ pub struct SimulationOutcome {
     pub predicted_value_bps: i64,
     pub node_values_bps: BTreeMap<String, i64>,
     pub topological_order: Vec<String>,
-    pub uncertainty_bps: u16,
+    pub uncertainty_bps: Option<u16>,
+    pub confidence_bps: Option<u16>,
+    pub calibration_status: HistoryStatus,
     pub capability_tier: CapabilityTier,
     pub scenario_digest: Digest32,
     pub forecast_digest: Digest32,
@@ -173,6 +181,21 @@ impl LinearScmBaselineSimulator {
             lean_gate: Some(gate),
         }
     }
+
+    /// Executa a simulação causal linear SCM aplicando calibração empírica opcional
+    /// a partir de um instantâneo de coorte de `arkhe-metacognition`.
+    ///
+    /// Quando não há instantâneo válido ou a contagem de amostras é inferior a
+    /// [`DEFAULT_MINIMUM_SAMPLES`], retorna `confidence_bps = None` e
+    /// `calibration_status = HistoryStatus::InsufficientHistory`, sem jamais
+    /// preencher `uncertainty_bps` com um valor fixo (`5000`).
+    pub fn simulate_causal_calibrated(
+        &self,
+        scenario: &CausalScenario,
+        calibration: Option<CalibrationSnapshotContext<'_>>,
+    ) -> Result<(SimulationOutcome, WorkerExecutionRecord), SimulationError> {
+        self.run_scm(scenario, calibration, &VerifyCoreBackend::new())
+    }
 }
 
 fn derive_causal_intervention_metrics(values: &BTreeMap<String, i64>) -> CausalInterventionMetrics {
@@ -204,6 +227,17 @@ impl LinearScmBaselineSimulator {
     fn run_simulation(
         &self,
         scenario: &CausalScenario,
+        verifier: &dyn AgiInvariantVerifier,
+    ) -> Result<(SimulationOutcome, WorkerExecutionRecord), SimulationError> {
+        self.run_scm(scenario, None, verifier)
+    }
+}
+
+impl LinearScmBaselineSimulator {
+    fn run_scm(
+        &self,
+        scenario: &CausalScenario,
+        calibration: Option<CalibrationSnapshotContext<'_>>,
         verifier: &dyn AgiInvariantVerifier,
     ) -> Result<(SimulationOutcome, WorkerExecutionRecord), SimulationError> {
         if scenario.graph.nodes.is_empty() {
@@ -438,16 +472,59 @@ impl LinearScmBaselineSimulator {
             ));
         }
 
-        let uncertainty_bps = scenario
+        let metric_uncertainty_bps = scenario
             .intervention_metrics
-            .map(|m| u16::try_from(m.error_bound_e6 / 100).unwrap_or(10_000))
-            .unwrap_or(5000);
+            .map(|m| u16::try_from(m.error_bound_e6 / 100).unwrap_or(10_000));
+
+        let (confidence_bps, uncertainty_bps, calibration_status, evidence_refs, uncertainty_note) =
+            match calibration {
+                Some(ctx) => {
+                    let (assessment, assess_record) =
+                        assess_with_snapshot(scenario_digest, forecast_digest, vec![], Some(ctx));
+                    let calibrated = assessment.calibration_status
+                        == HistoryStatus::DescriptiveMetricsAvailable
+                        && assessment.sample_count >= DEFAULT_MINIMUM_SAMPLES
+                        && assessment.confidence_bps.is_some();
+                    if calibrated {
+                        let conf = assessment.confidence_bps;
+                        let unc = metric_uncertainty_bps
+                            .or_else(|| conf.map(|c| 10_000u16.saturating_sub(c)));
+                        (
+                            conf,
+                            unc,
+                            HistoryStatus::DescriptiveMetricsAvailable,
+                            assess_record.evidence_refs,
+                            Some(assessment.uncertainty),
+                        )
+                    } else {
+                        (
+                            None,
+                            metric_uncertainty_bps,
+                            HistoryStatus::InsufficientHistory,
+                            assess_record.evidence_refs,
+                            Some(format!("InsufficientHistory: {}", assessment.uncertainty)),
+                        )
+                    }
+                }
+                None => (
+                    None,
+                    metric_uncertainty_bps,
+                    HistoryStatus::InsufficientHistory,
+                    vec![],
+                    Some(format!(
+                        "InsufficientHistory: uncalibrated linear SCM baseline (minimum {DEFAULT_MINIMUM_SAMPLES} samples required); causal validity outside synthetic DAG benchmark not demonstrated"
+                    )),
+                ),
+            };
+
         let outcome = SimulationOutcome {
             target_variable: scenario.target_variable.clone(),
             predicted_value_bps,
             node_values_bps: values,
             topological_order,
             uncertainty_bps,
+            confidence_bps,
+            calibration_status,
             capability_tier: self.capability_tier(),
             scenario_digest,
             forecast_digest,
@@ -460,12 +537,9 @@ impl LinearScmBaselineSimulator {
             module_version: env!("CARGO_PKG_VERSION").into(),
             input_digest: scenario_digest,
             output_digest: forecast_digest,
-            evidence_refs: vec![],
-            confidence_bps: None,
-            uncertainty_note: Some(
-                "baseline linear SCM simulator; causal validity outside synthetic DAG benchmark not demonstrated"
-                    .into(),
-            ),
+            evidence_refs,
+            confidence_bps,
+            uncertainty_note,
             execution_id: format!("world-scm:{}", forecast_digest.to_hex()),
             formal_invariant_proof: Some(invariant_proof),
         };

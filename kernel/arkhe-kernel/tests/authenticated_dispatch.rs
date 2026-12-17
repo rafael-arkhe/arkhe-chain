@@ -73,6 +73,9 @@ fn fixture(target: u8) -> Fixture {
     fixture_at(target, now)
 }
 fn fixture_at(target: u8, now: i64) -> Fixture {
+    fixture_at_with_nonce(target, now, b"same-caller-nonce")
+}
+fn fixture_at_with_nonce(target: u8, now: i64, nonce: &[u8]) -> Fixture {
     let pkey = SigningKey::from_bytes(&[7; 32]);
     let wkey = SigningKey::from_bytes(&[8; 32]);
     let rules = policy::Policy {
@@ -99,7 +102,7 @@ fn fixture_at(target: u8, now: i64) -> Fixture {
         parameters_digest: Digest32::ZERO,
         context: vec![],
         context_refs: vec![],
-        request_identity: RequestIdentity::new(b"same-caller-nonce"),
+        request_identity: RequestIdentity::new(nonce),
         claimed_created_at: now,
     };
     let action = Action {
@@ -744,4 +747,95 @@ async fn local_effect_receipt_and_nonce_commit_atomically_and_replay() {
             .unwrap(),
         1
     );
+}
+
+#[tokio::test]
+async fn benchmark_sync_baseline_vs_async_worker() {
+    use std::time::Instant;
+
+    let ops = 32usize;
+    let sync_path = db();
+    let async_path = db();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let sync_calls = Arc::new(AtomicUsize::new(0));
+    let sync_start = Instant::now();
+    for i in 0..ops {
+        let f = fixture_at_with_nonce(
+            (i % 200) as u8 + 1,
+            now,
+            format!("sync-bench-{i}").as_bytes(),
+        );
+        let mut sync_broker = broker(&f, &sync_path, Arc::clone(&sync_calls), false);
+        let receipt = execute(&mut sync_broker, &f)
+            .await
+            .expect("despacho síncrono de baseline falhou");
+        assert_eq!(receipt, b"receipt");
+    }
+    let sync_elapsed = sync_start.elapsed();
+    assert_eq!(sync_calls.load(Ordering::Acquire), ops);
+
+    let async_calls = Arc::new(AtomicUsize::new(0));
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Fixture>(ops);
+    let async_calls_worker = Arc::clone(&async_calls);
+    let async_path_worker = async_path.clone();
+    let worker_handle = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("falha ao inicializar runtime do worker assíncrono");
+        rt.block_on(async move {
+            let mut processed = 0usize;
+            while let Some(f) = rx.recv().await {
+                let mut async_broker = broker(
+                    &f,
+                    &async_path_worker,
+                    Arc::clone(&async_calls_worker),
+                    false,
+                );
+                let receipt = execute(&mut async_broker, &f)
+                    .await
+                    .expect("despacho no worker assíncrono falhou");
+                assert_eq!(receipt, b"receipt");
+                processed += 1;
+            }
+            processed
+        })
+    });
+
+    let async_start = Instant::now();
+    for i in 0..ops {
+        let f = fixture_at_with_nonce(
+            (i % 200) as u8 + 1,
+            now,
+            format!("async-bench-{i}").as_bytes(),
+        );
+        tx.send(f)
+            .await
+            .expect("falha ao enfileirar no worker assíncrono");
+    }
+    let enqueue_elapsed = async_start.elapsed();
+    drop(tx);
+    let processed = worker_handle.join().expect("worker assíncrono falhou");
+    let async_total_elapsed = async_start.elapsed();
+
+    assert_eq!(processed, ops);
+    assert_eq!(async_calls.load(Ordering::Acquire), ops);
+
+    let sync_us_per_op = sync_elapsed.as_secs_f64() * 1_000_000.0 / (ops as f64);
+    let async_enqueue_us_per_op = enqueue_elapsed.as_secs_f64() * 1_000_000.0 / (ops as f64);
+    let async_total_us_per_op = async_total_elapsed.as_secs_f64() * 1_000_000.0 / (ops as f64);
+    println!(
+        "=== benchmark_sync_baseline_vs_async_worker ({ops} ops) === sync={sync_us_per_op:.2}us/op async_enqueue={async_enqueue_us_per_op:.2}us/op async_total={async_total_us_per_op:.2}us/op"
+    );
+
+    let _ = std::fs::remove_file(&sync_path);
+    let _ = std::fs::remove_file(format!("{}-wal", sync_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", sync_path.display()));
+    let _ = std::fs::remove_file(&async_path);
+    let _ = std::fs::remove_file(format!("{}-wal", async_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", async_path.display()));
 }

@@ -1156,6 +1156,7 @@ dependencies = [
  "arkhe-learning",
  "arkhe-metacognition",
  "arkhe-perception",
+ "arkhe-rag",
  "arkhe-world-model",
  "llguidance",
  "serde",
@@ -1878,6 +1879,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "blake3",
+ "curve25519-dalek",
  "ed25519-dalek",
  "hex",
  "rusqlite",
@@ -2756,6 +2758,7 @@ name = "arkhe-safety-gateway"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "arkhe-federation-proto",
  "arkhe-gate",
  "arkhe-governance",
  "arkhe-kernel",
@@ -2772,11 +2775,14 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "libc",
+ "rcgen",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
+ "tonic",
  "tracing",
 ]
 
@@ -2787,6 +2793,7 @@ dependencies = [
  "arkhe-safety-core",
  "arkhe-safety-mcu-stm32h7-hal",
  "ed25519-dalek",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -3220,6 +3227,7 @@ dependencies = [
  "arkhe-agi-invariant-plane",
  "arkhe-cognition-bridge",
  "arkhe-cognition-sdk",
+ "arkhe-metacognition",
  "serde",
  "serde_json",
 ]

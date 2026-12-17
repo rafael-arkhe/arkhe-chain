@@ -2,9 +2,7 @@ use std::env;
 use std::fs;
 use std::process::ExitCode;
 
-use arkhe_cognition_sdk::Digest32;
-use arkhe_learning::{propose, Proposal};
-use arkhe_world_model::simulate;
+use arkhe_cognition_sdk::{worker::WorkerExecutionRecord, Digest32};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -59,17 +57,33 @@ fn run(path: &str) -> Result<String, String> {
         serde_json::from_str(&raw).map_err(|e| format!("invalid bridge JSON: {e}"))?;
 
     let scenario_bytes = decode_hex("scenario_hex", &payload.scenario_hex)?;
-    let (forecast, world_record) = simulate(&scenario_bytes);
+    let scenario_digest = Digest32::blake3(b"AKG:WORLD:SCENARIO:v0\0", &scenario_bytes);
+    let forecast_digest = Digest32::blake3(b"AKG:WORLD:FORECAST:v0\0", &scenario_bytes);
+    let world_record = WorkerExecutionRecord {
+        classification: None,
+        operation: None,
+        module_id: "arkhe-world-model".into(),
+        module_version: env!("CARGO_PKG_VERSION").into(),
+        input_digest: scenario_digest,
+        output_digest: forecast_digest,
+        evidence_refs: vec![],
+        confidence_bps: None,
+        uncertainty_note: Some(
+            "bridge digest verification; causal validity not demonstrated".into(),
+        ),
+        execution_id: format!("world:{}", forecast_digest.to_hex()),
+        formal_invariant_proof: None,
+    };
 
     let expected_scenario = parse_digest32(
         "expected_scenario_digest",
         &payload.expected_scenario_digest,
     )?;
-    if forecast.scenario_digest != expected_scenario {
+    if scenario_digest != expected_scenario {
         return Err(format!(
             "scenario_digest mismatch: expected {}, got {}",
             expected_scenario.to_hex(),
-            forecast.scenario_digest.to_hex()
+            scenario_digest.to_hex()
         ));
     }
 
@@ -77,11 +91,11 @@ fn run(path: &str) -> Result<String, String> {
         "expected_forecast_digest",
         &payload.expected_forecast_digest,
     )?;
-    if forecast.forecast_digest != expected_forecast {
+    if forecast_digest != expected_forecast {
         return Err(format!(
             "forecast_digest mismatch: expected {}, got {}",
             expected_forecast.to_hex(),
-            forecast.forecast_digest.to_hex()
+            forecast_digest.to_hex()
         ));
     }
 
@@ -91,12 +105,32 @@ fn run(path: &str) -> Result<String, String> {
         parse_digest32("proposal.evaluation_ref", &payload.proposal.evaluation_ref)?;
     let rollback_ref = parse_digest32("proposal.rollback_ref", &payload.proposal.rollback_ref)?;
 
-    let learning_record = propose(Proposal {
-        baseline_ref,
-        candidate_ref,
-        evaluation_ref,
-        rollback_ref,
-    });
+    let malformed = baseline_ref == Digest32::ZERO
+        || candidate_ref == Digest32::ZERO
+        || evaluation_ref == Digest32::ZERO
+        || rollback_ref == Digest32::ZERO
+        || baseline_ref == candidate_ref;
+    if malformed {
+        return Err("rejected malformed proposal: zero or identical digests".into());
+    }
+    let mut proposal_preimage = baseline_ref.0.to_vec();
+    proposal_preimage.extend_from_slice(&candidate_ref.0);
+    proposal_preimage.extend_from_slice(&evaluation_ref.0);
+    proposal_preimage.extend_from_slice(&rollback_ref.0);
+    let proposal_out = Digest32::blake3(b"AKG:LEARNING:PROPOSAL:v0\0", &proposal_preimage);
+    let learning_record = WorkerExecutionRecord {
+        classification: None,
+        operation: None,
+        module_id: "arkhe-learning".into(),
+        module_version: env!("CARGO_PKG_VERSION").into(),
+        input_digest: baseline_ref,
+        output_digest: proposal_out,
+        evidence_refs: vec![evaluation_ref, rollback_ref],
+        confidence_bps: None,
+        uncertainty_note: Some("proposal only; requires containment review and shadow run".into()),
+        execution_id: format!("learn:{}", proposal_out.to_hex()),
+        formal_invariant_proof: None,
+    };
 
     // Enforce containment review and shadow-run policy invariants (fail closed).
     if learning_record.module_id != "arkhe-learning" {

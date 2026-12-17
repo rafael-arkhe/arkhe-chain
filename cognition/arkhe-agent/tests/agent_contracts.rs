@@ -2,7 +2,7 @@ use arkhe_agent::{
     budget_pco::{infer, prove},
     eval_learning::predict,
     license_pco::{propose_output, prove_license},
-    plan, PlanStep,
+    Planner, PlanningTask, TopologicalDagPlanner,
 };
 use arkhe_cognition_sdk::{
     formal_proof::{LicenseInput, LicensePolicy, ProofCarryingOutput},
@@ -30,18 +30,21 @@ fn sample_intent(parameters_digest: Digest32) -> WorkIntent {
 #[test]
 fn plan_binds_intent_and_step_order_without_claiming_authorization() {
     let intent = sample_intent(Digest32([1; 32]));
-    let s1 = PlanStep {
-        step_id: "s1".into(),
-        action: "draft".into(),
-        protected: false,
+    let planner = TopologicalDagPlanner;
+    let task_ab = PlanningTask {
+        task_id: "order-ab".into(),
+        nodes: vec!["draft".into(), "publish".into()],
+        dependencies: vec![("draft".into(), "publish".into())],
+        protected_nodes: BTreeSet::from(["publish".into()]),
     };
-    let s2 = PlanStep {
-        step_id: "s2".into(),
-        action: "publish".into(),
-        protected: true,
+    let task_ba = PlanningTask {
+        task_id: "order-ba".into(),
+        nodes: vec!["draft".into(), "publish".into()],
+        dependencies: vec![("publish".into(), "draft".into())],
+        protected_nodes: BTreeSet::from(["publish".into()]),
     };
-    let (p_ab, w_ab) = plan(&intent, vec![s1.clone(), s2.clone()]);
-    let (p_ba, w_ba) = plan(&intent, vec![s2, s1]);
+    let (p_ab, w_ab) = planner.plan_task(&intent, &task_ab).unwrap();
+    let (p_ba, w_ba) = planner.plan_task(&intent, &task_ba).unwrap();
 
     assert_eq!(w_ab.input_digest, intent.digest());
     assert_eq!(w_ab.output_digest, p_ab.plan_digest);
@@ -170,7 +173,17 @@ fn license_pco_and_affine_eval_learner_behave_deterministically() {
         sigstore_oidc_policy: None,
     };
     let intent = sample_intent(out.digest());
-    let (_, worker) = plan(&intent, vec![]);
+    let (_, worker) = TopologicalDagPlanner
+        .plan_task(
+            &intent,
+            &PlanningTask {
+                task_id: "license-check".into(),
+                nodes: vec!["verify-license".into()],
+                dependencies: vec![],
+                protected_nodes: BTreeSet::new(),
+            },
+        )
+        .unwrap();
     let pco = prove_license(input, &spec, Digest32([5; 32]), &intent, &worker);
     match pco {
         ProofCarryingOutput::License(lp) => {

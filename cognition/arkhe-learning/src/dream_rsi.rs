@@ -7,7 +7,7 @@
 //! regression verdicts MUST originate from Ed25519-signed host evaluation
 //! attestations whose payloads are verified against admitted evidence digests
 //! via `EvidenceReader::verify_payload`.
-use crate::{propose, Proposal};
+use crate::{build_proposal_record, Proposal};
 use arkhe_agi_invariant_plane::{
     AgiInvariantVerifier, AgiMetaGeneralizationInput, FormalInvariantProofRef, InvariantError,
     VerifyCoreBackend,
@@ -819,7 +819,7 @@ pub fn propose_with_shadow_evidence(
         });
     }
 
-    let mut record = propose(proposal.clone());
+    let mut record = build_proposal_record(proposal.clone());
     record.formal_invariant_proof = Some(verified_proof);
     Ok(record)
 }
@@ -1044,7 +1044,7 @@ pub fn evaluate_shadow_traces(
     let uncertainty_bps = candidate.ece_bps.min(10_000);
     let confidence_bps = 10_000u16.saturating_sub(uncertainty_bps);
 
-    let mut record = propose(proposal.clone());
+    let mut record = build_proposal_record(proposal.clone());
     record.confidence_bps = Some(confidence_bps);
     record.evidence_refs = vec![
         input.baseline_ref,

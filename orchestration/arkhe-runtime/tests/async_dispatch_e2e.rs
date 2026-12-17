@@ -360,6 +360,7 @@ async fn postgres_concurrent_enqueue_and_work_status_e2e() {
         cognition_bridge: None,
         formal_verifier: Some(Arc::new(AllowTestFormalVerifier)),
         telemetry_verifying_key: Some(telem_sk.verifying_key()),
+        domain_evidence_verifying_key: None,
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
     });

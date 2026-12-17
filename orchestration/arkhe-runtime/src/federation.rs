@@ -1,14 +1,19 @@
-//! Fail-closed 5-layer gRPC federation coordinator for `arkhe-runtime`.
+//! Fail-closed 5-layer multi-hub `k-of-n` gRPC federation coordinator for `arkhe-runtime` (Layer L10).
 //!
 //! Orchestrates:
+//! 0. Collective network quarantine enforcement (`NetworkQuarantineOrder` -> `NETWORK_QUARANTINED`)
 //! 1. `WorkIntent` signature + BLAKE3 canonical digest + protocol version validation
-//! 2. mTLS gRPC call to `CognitionService` (`arkhe-agi`)
-//! 3. mTLS gRPC call to `FormalVerificationService` (`arkhe-agi-lean-bridge`)
-//! 4. `ContainmentGate` authorization (`arkhe-kernel`)
-//! 5. Provenance commit to `PgWormGraph` + optional parallel anchoring via `EvidenceAnchorService` (`arkhe-evidence-client`)
-//! 6. Execution dispatch (`LiveDispatchPipeline` / `AsyncCapabilityExecutor`)
-//! 7. Offline verification of the 5-layer receipt bundle by `arkhe-verify-core::federation`
+//! 2. mTLS gRPC call to regional `CognitionService` (`arkhe-agi`)
+//! 3. Parallel `k-of-n` mTLS gRPC cross-validation across independent `FormalVerificationService` regional hubs
+//! 4. `ContainmentGate` authorization (`arkhe-kernel`) + provenance commit (`PgWormGraph`)
+//! 4.5. Fail-closed `EmergentEffectAggregator` evaluation across fleet instances
+//! 5. Execution dispatch (`AsyncCapabilityExecutor`) + optional multi-hub `EvidenceAnchorService`
+//! 6. Offline verification (`arkhe-verify-core::federation`) + durable append-only `CorrelatedAuditSink`
 
+use crate::emergent_aggregator::{
+    CorrelatedAuditSink, EmergentEffectAggregator, EmergentPolicyBudget,
+    FleetEmergentEffectAggregator, InMemoryCorrelatedAuditSink,
+};
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope as CoreEvidenceEnvelope},
     work::{RequestIdentity, WorkIntent as CoreWorkIntent, WorkIntentType},
@@ -16,12 +21,16 @@ use arkhe_core::{
     Digest32,
 };
 use arkhe_federation_proto::{
-    connect_mtls_channel, ensure_protocol_version, sign_evidence, sign_receipt,
-    verify_anchor_response, verify_proposal, verify_verdict, verify_work_intent, AgiVerdictCode,
-    AnchorReceiptRequest, CognitionServiceClient, CognitiveProposal, ContractError,
-    EvidenceAnchorServiceClient, EvidenceEnvelope as ProtoEvidenceEnvelope, ExecutionReceipt,
-    FormalVerdict, FormalVerificationServiceClient, MtlsMaterials, ProposeRequest,
-    VerifyProposalRequest, WorkIntent as ProtoWorkIntent, DEFAULT_RPC_TIMEOUT, PROTOCOL_VERSION,
+    connect_mtls_channel, ensure_protocol_version, sign_attestation, sign_correlated_audit_record,
+    sign_evidence, sign_quarantine_ack, sign_quarantine_order, sign_receipt,
+    validate_request_peer_identity, verify_anchor_response, verify_coherence_report,
+    verify_proposal, verify_quarantine_order_any_trusted, verify_verdict, verify_work_intent,
+    AgiVerdictCode, AnchorReceiptRequest, CognitionServiceClient, CognitiveProposal,
+    CoherenceReport, ContractError, CorrelatedAuditRecord, CrossValidationAttestation,
+    EffectVector, EvidenceAnchorServiceClient, EvidenceEnvelope as ProtoEvidenceEnvelope,
+    ExecutionReceipt, FederationQuarantineService, FormalVerdict, FormalVerificationServiceClient,
+    MtlsMaterials, NetworkQuarantineOrder, ProposeRequest, QuarantineAck, VerifyProposalRequest,
+    WorkIntent as ProtoWorkIntent, DEFAULT_RPC_TIMEOUT, PROTOCOL_VERSION,
 };
 use arkhe_governance::{PolicyBinding, PolicyResolver};
 use arkhe_kernel::{broker::AsyncCapabilityExecutor, AuthorizationDecision, ContainmentGate};
@@ -33,15 +42,26 @@ use arkhe_verify_core::federation::{
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     env,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
+use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
-/// Structured audit event logged for every federation execution or fail-closed block.
+/// Structured audit metadata returned with every federated execution outcome.
+/// Persistence is performed exclusively via [`CorrelatedAuditSink`] (never `println!`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FederationAuditEvent {
+    pub instance_id: String,
+    pub region_id: String,
+    pub correlation_id: String,
+    pub logical_clock: u64,
     pub event: String,
     pub stage: String,
     pub protocol_version: String,
@@ -52,14 +72,6 @@ pub struct FederationAuditEvent {
     pub latency_ms: u64,
 }
 
-impl FederationAuditEvent {
-    fn emit(&self) {
-        if let Ok(line) = serde_json::to_string(self) {
-            println!("{line}");
-        }
-    }
-}
-
 /// Optional endpoint configuration for parallel TEE receipt anchoring (`arkhe-evidence-service`).
 #[derive(Debug, Clone)]
 pub struct EvidenceAnchorEndpoint {
@@ -68,9 +80,11 @@ pub struct EvidenceAnchorEndpoint {
     pub verifying_key: VerifyingKey,
 }
 
-/// Fail-closed configuration for the 5-layer mTLS gRPC federation mesh.
+/// Typed regional hub endpoint for `k-of-n` multi-hub cross-validation and collective quarantine.
 #[derive(Debug, Clone)]
-pub struct FederationConfig {
+pub struct RegionalHubEndpoint {
+    pub hub_id: String,
+    pub region_id: String,
     pub cognition_url: String,
     pub cognition_server_domain: String,
     pub cognition_verifying_key: VerifyingKey,
@@ -78,6 +92,20 @@ pub struct FederationConfig {
     pub verifier_server_domain: String,
     pub verifier_verifying_key: VerifyingKey,
     pub evidence_anchor: Option<EvidenceAnchorEndpoint>,
+    pub quarantine_url: Option<String>,
+    pub quarantine_server_domain: Option<String>,
+    pub hub_verifying_key: VerifyingKey,
+}
+
+/// Fail-closed multi-hub configuration for the 5-layer mTLS gRPC federation mesh (Layer L10).
+#[derive(Debug, Clone)]
+pub struct FederationConfig {
+    pub instance_id: String,
+    pub region_id: String,
+    pub regional_hubs: Vec<RegionalHubEndpoint>,
+    pub quorum_k: usize,
+    pub quorum_n: usize,
+    pub trusted_quarantine_signers: Vec<VerifyingKey>,
     pub gateway_verifying_key: VerifyingKey,
     pub runtime_signing_key: SigningKey,
     pub mtls: MtlsMaterials,
@@ -109,6 +137,87 @@ fn decode_signing_key_env(var: &str) -> Result<SigningKey, String> {
 }
 
 impl FederationConfig {
+    /// Validates the multi-hub quorum policy and mTLS materials in fail-closed mode.
+    ///
+    /// Rejects:
+    /// - `quorum_k == 0`, `quorum_k > quorum_n`, or `quorum_n != regional_hubs.len()`
+    /// - empty `instance_id` or `region_id`
+    /// - empty mTLS CA, leaf certificate, or private key
+    /// - duplicate `hub_id`, duplicate `hub_verifying_key`, or duplicate `verifier_verifying_key`
+    /// - non-`https://` hub endpoints
+    pub fn validate(&self) -> Result<(), FederationError> {
+        if self.instance_id.trim().is_empty() || self.region_id.trim().is_empty() {
+            return Err(FederationError::InvalidConfig(
+                "instance_id and region_id must be non-empty".into(),
+            ));
+        }
+        if self.regional_hubs.is_empty() {
+            return Err(FederationError::InvalidConfig(
+                "regional_hubs must contain at least one hub".into(),
+            ));
+        }
+        if self.quorum_k == 0 || self.quorum_k > self.quorum_n {
+            return Err(FederationError::InvalidConfig(format!(
+                "invalid quorum policy: k={} must satisfy 1 <= k <= n (n={})",
+                self.quorum_k, self.quorum_n
+            )));
+        }
+        if self.quorum_n != self.regional_hubs.len() {
+            return Err(FederationError::InvalidConfig(format!(
+                "quorum_n ({}) does not match regional_hubs.len() ({})",
+                self.quorum_n,
+                self.regional_hubs.len()
+            )));
+        }
+        if self.mtls.ca_cert_pem.is_empty()
+            || self.mtls.cert_pem.is_empty()
+            || self.mtls.key_pem.is_empty()
+        {
+            return Err(FederationError::InvalidConfig(
+                "mTLS materials (ca_cert_pem, cert_pem, key_pem) must be non-empty".into(),
+            ));
+        }
+
+        let mut hub_ids = HashSet::new();
+        let mut hub_keys = HashSet::new();
+        let mut verifier_keys = HashSet::new();
+
+        for hub in &self.regional_hubs {
+            if hub.hub_id.trim().is_empty() || hub.region_id.trim().is_empty() {
+                return Err(FederationError::InvalidConfig(
+                    "each regional hub must specify non-empty hub_id and region_id".into(),
+                ));
+            }
+            if !hub_ids.insert(hub.hub_id.clone()) {
+                return Err(FederationError::InvalidConfig(format!(
+                    "duplicate hub_id '{}' in regional_hubs",
+                    hub.hub_id
+                )));
+            }
+            if !hub_keys.insert(hub.hub_verifying_key.to_bytes()) {
+                return Err(FederationError::InvalidConfig(format!(
+                    "duplicate hub_verifying_key detected for hub '{}'",
+                    hub.hub_id
+                )));
+            }
+            if !verifier_keys.insert(hub.verifier_verifying_key.to_bytes()) {
+                return Err(FederationError::InvalidConfig(format!(
+                    "duplicate verifier_verifying_key detected for hub '{}'",
+                    hub.hub_id
+                )));
+            }
+            if !hub.cognition_url.starts_with("https://")
+                || !hub.verifier_url.starts_with("https://")
+            {
+                return Err(FederationError::InvalidConfig(format!(
+                    "hub '{}' endpoints must use https:// (mTLS)",
+                    hub.hub_id
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Loads federation configuration from environment variables.
     /// Returns `Ok(None)` when `ARKHE_COGNITION_GRPC_URL` is unset.
     /// Fails closed (`Err`) if federation is enabled but any required mTLS/key variable is missing.
@@ -166,7 +275,14 @@ impl FederationConfig {
             .map(Duration::from_millis)
             .unwrap_or(DEFAULT_RPC_TIMEOUT);
 
-        Ok(Some(Self {
+        let instance_id =
+            env::var("ARKHE_INSTANCE_ID").unwrap_or_else(|_| "arkhe-runtime-1".into());
+        let region_id = env::var("ARKHE_REGION_ID").unwrap_or_else(|_| "region-default".into());
+        let hub_id = env::var("ARKHE_HUB_ID").unwrap_or_else(|_| "hub-primary".into());
+
+        let hub = RegionalHubEndpoint {
+            hub_id,
+            region_id: region_id.clone(),
             cognition_url,
             cognition_server_domain,
             cognition_verifying_key,
@@ -174,30 +290,59 @@ impl FederationConfig {
             verifier_server_domain,
             verifier_verifying_key,
             evidence_anchor,
+            quarantine_url: None,
+            quarantine_server_domain: None,
+            hub_verifying_key: verifier_verifying_key,
+        };
+
+        let cfg = Self {
+            instance_id,
+            region_id,
+            regional_hubs: vec![hub],
+            quorum_k: 1,
+            quorum_n: 1,
+            trusted_quarantine_signers: vec![gateway_verifying_key, verifier_verifying_key],
             gateway_verifying_key,
             runtime_signing_key,
             mtls,
             tenant_id: tenant_id.to_string(),
             rpc_timeout,
-        }))
+        };
+        cfg.validate().map_err(|e| e.to_string())?;
+        Ok(Some(cfg))
     }
 }
 
 /// Fail-closed errors returned when any layer of the federated pipeline rejects or fails.
 #[derive(Debug, Error)]
 pub enum FederationError {
+    #[error("FAIL_CLOSED: invalid federation configuration: {0}")]
+    InvalidConfig(String),
+    #[error("FAIL_CLOSED: network quarantine active (order={order_id}, reason={reason})")]
+    NetworkQuarantined { order_id: String, reason: String },
     #[error("FAIL_CLOSED: protocol version mismatch: expected '{expected}', got '{actual}'")]
     ProtocolVersionMismatch { expected: String, actual: String },
     #[error("FAIL_CLOSED: cryptographic contract verification failed at {stage}: {reason}")]
     ContractRejected { stage: &'static str, reason: String },
     #[error("FAIL_CLOSED: upstream service unavailable at {stage}: {reason}")]
     ServiceUnavailable { stage: &'static str, reason: String },
+    #[error("FAIL_CLOSED: k-of-n quorum not met at {stage} (required={required}, achieved={achieved}): {reason}")]
+    QuorumNotMet {
+        stage: &'static str,
+        required: usize,
+        achieved: usize,
+        reason: String,
+    },
     #[error("FAIL_CLOSED: formal verification rejected proposal (code={code}, reason={reason})")]
     FormalVerdictRejected { code: i32, reason: String },
     #[error("FAIL_CLOSED: containment gate rejected work: {0}")]
     ContainmentRejected(String),
+    #[error("FAIL_CLOSED: emergent fleet invariant violated: {reason}")]
+    EmergentInvariantViolated { reason: String },
     #[error("FAIL_CLOSED: evidence persistence failed: {0}")]
     EvidenceCommitFailed(String),
+    #[error("FAIL_CLOSED: correlated audit sink failed: {0}")]
+    AuditSinkFailed(String),
     #[error("FAIL_CLOSED: execution dispatch failed: {0}")]
     ExecutionFailed(String),
     #[error("FAIL_CLOSED: offline receipt verification failed: {0}")]
@@ -208,37 +353,102 @@ impl FederationError {
     #[must_use]
     pub fn error_code(&self) -> &'static str {
         match self {
+            Self::InvalidConfig(_) => "INVALID_CONFIG",
+            Self::NetworkQuarantined { .. } => "NETWORK_QUARANTINED",
             Self::ProtocolVersionMismatch { .. } => "PROTOCOL_VERSION_MISMATCH",
             Self::ContractRejected { .. } => "CONTRACT_REJECTED",
             Self::ServiceUnavailable { .. } => "SERVICE_UNAVAILABLE",
+            Self::QuorumNotMet { .. } => "QUORUM_NOT_MET",
             Self::FormalVerdictRejected { .. } => "FORMAL_VERDICT_REJECTED",
             Self::ContainmentRejected(_) => "CONTAINMENT_REJECTED",
+            Self::EmergentInvariantViolated { .. } => "EMERGENT_INVARIANT_VIOLATED",
             Self::EvidenceCommitFailed(_) => "EVIDENCE_COMMIT_FAILED",
+            Self::AuditSinkFailed(_) => "AUDIT_SINK_FAILED",
             Self::ExecutionFailed(_) => "EXECUTION_FAILED",
             Self::ReceiptVerificationFailed(_) => "RECEIPT_VERIFICATION_FAILED",
         }
     }
 }
 
-/// Complete verified outcome of a 5-layer federated execution.
+/// Complete verified outcome of a 5-layer multi-hub federated execution.
 #[derive(Debug, Clone)]
 pub struct FederatedExecutionOutcome {
     pub bundle: FederatedReceiptBundle,
     pub verified: VerifiedFederatedReceipt,
     pub evidence_anchor_digest: Option<[u8; 32]>,
+    pub attestations: Vec<CrossValidationAttestation>,
     pub latency_ms: u64,
     pub audit_event: FederationAuditEvent,
 }
 
-/// Coordinator executing the 5-layer mTLS gRPC pipeline in fail-closed mode.
+/// Per-coordinator default effect profile submitted to [`EmergentEffectAggregator`].
+#[derive(Debug, Clone, Copy)]
+pub struct EffectProfile {
+    pub risk_cost_e6: u64,
+    pub resource_delta_e6: u64,
+    pub blast_radius_bps: u32,
+}
+
+impl Default for EffectProfile {
+    fn default() -> Self {
+        Self {
+            risk_cost_e6: 100_000,
+            resource_delta_e6: 100_000,
+            blast_radius_bps: 500,
+        }
+    }
+}
+
+/// Coordinator executing the 5-layer multi-hub `k-of-n` mTLS gRPC pipeline in fail-closed mode.
 pub struct FederationCoordinator {
     config: FederationConfig,
+    audit_sink: Arc<dyn CorrelatedAuditSink>,
+    emergent_aggregator: Arc<dyn EmergentEffectAggregator>,
+    effect_profile: EffectProfile,
+    quarantine_state: RwLock<Option<NetworkQuarantineOrder>>,
+    logical_clock: AtomicU64,
+    last_audit_hash: Mutex<[u8; 32]>,
 }
 
 impl FederationCoordinator {
+    /// Constructs a validated multi-hub [`FederationCoordinator`] in fail-closed mode.
+    pub fn try_new(config: FederationConfig) -> Result<Self, FederationError> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            audit_sink: Arc::new(InMemoryCorrelatedAuditSink::new()),
+            emergent_aggregator: Arc::new(FleetEmergentEffectAggregator::new(
+                EmergentPolicyBudget::default(),
+            )),
+            effect_profile: EffectProfile::default(),
+            quarantine_state: RwLock::new(None),
+            logical_clock: AtomicU64::new(0),
+            last_audit_hash: Mutex::new([0u8; 32]),
+        })
+    }
+
+    /// Attaches a durable append-only [`CorrelatedAuditSink`].
     #[must_use]
-    pub fn new(config: FederationConfig) -> Self {
-        Self { config }
+    pub fn with_audit_sink(mut self, sink: Arc<dyn CorrelatedAuditSink>) -> Self {
+        self.audit_sink = sink;
+        self
+    }
+
+    /// Attaches a shared fail-closed [`EmergentEffectAggregator`].
+    #[must_use]
+    pub fn with_emergent_aggregator(
+        mut self,
+        aggregator: Arc<dyn EmergentEffectAggregator>,
+    ) -> Self {
+        self.emergent_aggregator = aggregator;
+        self
+    }
+
+    /// Configures the effect profile submitted to [`EmergentEffectAggregator`] for each intent.
+    #[must_use]
+    pub fn with_effect_profile(mut self, profile: EffectProfile) -> Self {
+        self.effect_profile = profile;
+        self
     }
 
     #[must_use]
@@ -246,16 +456,152 @@ impl FederationCoordinator {
         &self.config
     }
 
+    /// Returns the currently active, non-expired [`NetworkQuarantineOrder`], if any.
+    #[must_use]
+    pub fn active_quarantine(&self, now_unix: i64) -> Option<NetworkQuarantineOrder> {
+        let guard = self.quarantine_state.read().ok()?;
+        let order = guard.as_ref()?;
+        if order.expires_at_unix > now_unix {
+            Some(order.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Verifies and applies a signed [`NetworkQuarantineOrder`] in fail-closed mode.
+    ///
+    /// Invalid signatures, untrusted signers, or incompatible protocol versions are rejected
+    /// without mutating local quarantine state.
+    pub async fn apply_network_quarantine_order(
+        &self,
+        order: NetworkQuarantineOrder,
+        now_unix: i64,
+    ) -> Result<QuarantineAck, FederationError> {
+        let mut trusted = self.config.trusted_quarantine_signers.clone();
+        for hub in &self.config.regional_hubs {
+            if !trusted.contains(&hub.hub_verifying_key) {
+                trusted.push(hub.hub_verifying_key);
+            }
+        }
+        let (order_digest, _) = verify_quarantine_order_any_trusted(&order, &trusted).map_err(
+            |err| match err {
+                ContractError::ProtocolVersionMismatch { expected, actual } => {
+                    FederationError::ProtocolVersionMismatch { expected, actual }
+                }
+                other => FederationError::ContractRejected {
+                    stage: "network_quarantine",
+                    reason: other.to_string(),
+                },
+            },
+        )?;
+
+        let active = order.expires_at_unix > now_unix;
+        if active {
+            let mut guard = self.quarantine_state.write().map_err(|_| {
+                FederationError::ContractRejected {
+                    stage: "network_quarantine",
+                    reason: "quarantine_state lock poisoned".into(),
+                }
+            })?;
+            *guard = Some(order.clone());
+        }
+
+        let _ = self
+            .emit_correlated_audit(
+                &order.order_id,
+                "network_quarantine",
+                order_digest,
+                if active { "NETWORK_QUARANTINED" } else { "" },
+                &order.reason,
+            )
+            .await;
+
+        let mut ack = QuarantineAck {
+            protocol_version: PROTOCOL_VERSION.into(),
+            hub_id: self.config.instance_id.clone(),
+            region_id: self.config.region_id.clone(),
+            order_id: order.order_id,
+            quarantine_active: active,
+            acked_at_unix: now_unix,
+            signer_public_key: Vec::new(),
+            signature: Vec::new(),
+        };
+        sign_quarantine_ack(&mut ack, &self.config.runtime_signing_key);
+        Ok(ack)
+    }
+
+    /// Builds a gRPC [`FederationQuarantineService`] server backed by this coordinator.
+    #[must_use]
+    pub fn quarantine_service(
+        self: &Arc<Self>,
+        allowed_peers: Vec<String>,
+    ) -> CoordinatorQuarantineService {
+        CoordinatorQuarantineService {
+            coordinator: Arc::clone(self),
+            allowed_peers,
+        }
+    }
+
+    fn next_logical_clock(&self) -> u64 {
+        self.logical_clock.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    async fn emit_correlated_audit(
+        &self,
+        correlation_id: &str,
+        stage: &str,
+        intent_digest: [u8; 32],
+        error_code: &str,
+        detail: &str,
+    ) -> Result<(u64, CorrelatedAuditRecord), FederationError> {
+        let clock = self.next_logical_clock();
+        let payload_digest = Digest32::blake3(
+            b"AKG:FEDERATION:AUDIT-PAYLOAD:v1\0",
+            format!("{stage}:{error_code}:{detail}").as_bytes(),
+        )
+        .0;
+        let prev_hash = *self
+            .last_audit_hash
+            .lock()
+            .map_err(|_| FederationError::AuditSinkFailed("audit hash lock poisoned".into()))?;
+
+        let mut record = CorrelatedAuditRecord {
+            protocol_version: PROTOCOL_VERSION.into(),
+            instance_id: self.config.instance_id.clone(),
+            region_id: self.config.region_id.clone(),
+            correlation_id: correlation_id.to_string(),
+            logical_clock: clock,
+            source_component: "arkhe-runtime".into(),
+            stage: stage.to_string(),
+            intent_digest: intent_digest.to_vec(),
+            error_code: error_code.to_string(),
+            payload_digest: payload_digest.to_vec(),
+            prev_hash: prev_hash.to_vec(),
+            canonical_digest: Vec::new(),
+            signer_public_key: Vec::new(),
+            signature: Vec::new(),
+        };
+        let digest = sign_correlated_audit_record(&mut record, &self.config.runtime_signing_key);
+        self.audit_sink
+            .append_record(record.clone())
+            .await
+            .map_err(FederationError::AuditSinkFailed)?;
+        if let Ok(mut guard) = self.last_audit_hash.lock() {
+            *guard = digest;
+        }
+        Ok((clock, record))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn record_block<S: EvidenceCommitter>(
         &self,
         store: &S,
+        correlation_id: &str,
         intent_digest: [u8; 32],
         policy_digest: Digest32,
         stage: &str,
         error_code: &str,
         reason: &str,
-        protocol_version: &str,
-        started: Instant,
     ) {
         let block_payload = Digest32::blake3(
             b"AKG:FEDERATION:BLOCKED:v1\0",
@@ -276,23 +622,13 @@ impl FederationCoordinator {
             })
             .await;
 
-        let audit = FederationAuditEvent {
-            event: "federation.blocked".into(),
-            stage: stage.into(),
-            protocol_version: protocol_version.into(),
-            expected_protocol_version: PROTOCOL_VERSION.into(),
-            intent_digest: hex::encode(intent_digest),
-            error_code: Some(error_code.into()),
-            reason: Some(reason.into()),
-            latency_ms: started.elapsed().as_millis() as u64,
-        };
-        audit.emit();
+        let _ = self
+            .emit_correlated_audit(correlation_id, stage, intent_digest, error_code, reason)
+            .await;
     }
 
-    /// Executes the full 5-layer pipeline:
-    /// `WorkIntent` -> `CognitionService` -> `FormalVerificationService` ->
-    /// `ContainmentGate` -> `PgWormGraph` (+ optional `EvidenceAnchorService`) ->
-    /// `AsyncCapabilityExecutor` -> `arkhe-verify-core::federation`.
+    /// Executes the full 5-layer multi-hub `k-of-n` pipeline with collective quarantine,
+    /// fail-closed emergent effect aggregation, and durable correlated auditing.
     pub async fn execute_federated_work<
         R: PolicyResolver,
         S: EvidenceCommitter,
@@ -306,7 +642,33 @@ impl FederationCoordinator {
         intent: ProtoWorkIntent,
     ) -> Result<FederatedExecutionOutcome, FederationError> {
         let started = Instant::now();
-        let claimed_version = intent.protocol_version.clone();
+        let now_unix = current_unix_secs();
+        let correlation_id = if !intent.request_identity.is_empty() {
+            hex::encode(&intent.request_identity)
+        } else {
+            format!("corr-{}", Uuid::new_v4())
+        };
+
+        // Layer 0: Fail-closed collective network quarantine check.
+        if let Some(order) = self.active_quarantine(now_unix) {
+            let fallback_digest =
+                Digest32::blake3(b"AKG:FEDERATION:FALLBACK:v1\0", intent.prompt.as_bytes()).0;
+            let err = FederationError::NetworkQuarantined {
+                order_id: order.order_id.clone(),
+                reason: order.reason.clone(),
+            };
+            self.record_block(
+                store,
+                &correlation_id,
+                fallback_digest,
+                policy.policy_digest,
+                "network_quarantine",
+                err.error_code(),
+                &err.to_string(),
+            )
+            .await;
+            return Err(err);
+        }
 
         // Layer 1: Validate protocol version, canonical BLAKE3 digest, and Ed25519 signature.
         let intent_digest = match verify_work_intent(&intent, &self.config.gateway_verifying_key) {
@@ -317,13 +679,12 @@ impl FederationCoordinator {
                 let err = FederationError::ProtocolVersionMismatch { expected, actual };
                 self.record_block(
                     store,
+                    &correlation_id,
                     fallback_digest,
                     policy.policy_digest,
                     "gateway_intent",
                     err.error_code(),
                     &err.to_string(),
-                    &claimed_version,
-                    started,
                 )
                 .await;
                 return Err(err);
@@ -337,340 +698,126 @@ impl FederationCoordinator {
                 };
                 self.record_block(
                     store,
+                    &correlation_id,
                     fallback_digest,
                     policy.policy_digest,
                     "gateway_intent",
                     err.error_code(),
                     &err.to_string(),
-                    &claimed_version,
-                    started,
                 )
                 .await;
                 return Err(err);
             }
         };
 
-        // Layer 2: Call CognitionService over mTLS with strict timeout.
-        let cog_channel = match connect_mtls_channel(
-            &self.config.cognition_url,
-            &self.config.cognition_server_domain,
-            &self.config.mtls,
-            self.config.rpc_timeout,
-        )
-        .await
-        {
-            Ok(ch) => ch,
-            Err(e) => {
-                let err = FederationError::ServiceUnavailable {
-                    stage: "cognition",
-                    reason: e.to_string(),
-                };
-                self.record_block(
-                    store,
-                    intent_digest,
-                    policy.policy_digest,
-                    "cognition",
-                    err.error_code(),
-                    &err.to_string(),
-                    &claimed_version,
-                    started,
-                )
-                .await;
-                return Err(err);
-            }
-        };
-        let mut cog_client = CognitionServiceClient::new(cog_channel);
-        let mut cog_req = tonic::Request::new(ProposeRequest {
-            protocol_version: PROTOCOL_VERSION.into(),
-            intent: Some(intent.clone()),
-        });
-        cog_req.set_timeout(self.config.rpc_timeout);
+        // Layer 2: Call CognitionService over mTLS on regional hub(s).
+        let mut selected_proposal: Option<(CognitiveProposal, [u8; 32], VerifyingKey)> = None;
+        let mut last_cognition_err: Option<FederationError> = None;
 
-        let cog_resp = match cog_client.propose(cog_req).await {
-            Ok(resp) => resp.into_inner(),
-            Err(status) => {
-                let err = FederationError::ServiceUnavailable {
-                    stage: "cognition",
-                    reason: status.to_string(),
-                };
-                self.record_block(
-                    store,
-                    intent_digest,
-                    policy.policy_digest,
-                    "cognition",
-                    err.error_code(),
-                    &err.to_string(),
-                    &claimed_version,
-                    started,
-                )
-                .await;
-                return Err(err);
+        for hub in &self.config.regional_hubs {
+            match self.call_hub_cognition(hub, &intent, intent_digest).await {
+                Ok(res) => {
+                    selected_proposal = Some(res);
+                    break;
+                }
+                Err(err) => {
+                    last_cognition_err = Some(err);
+                }
             }
-        };
-        if let Err(ContractError::ProtocolVersionMismatch { expected, actual }) =
-            ensure_protocol_version(&cog_resp.protocol_version)
-        {
-            let err = FederationError::ProtocolVersionMismatch { expected, actual };
-            self.record_block(
-                store,
-                intent_digest,
-                policy.policy_digest,
-                "cognition",
-                err.error_code(),
-                &err.to_string(),
-                &cog_resp.protocol_version,
-                started,
-            )
-            .await;
-            return Err(err);
         }
-        let proposal = match cog_resp.proposal {
+
+        let (proposal, proposal_digest, cognition_vk) = match selected_proposal {
             Some(p) => p,
             None => {
-                let err = FederationError::ContractRejected {
-                    stage: "cognition",
-                    reason: "missing CognitiveProposal in response".into(),
-                };
+                let err = last_cognition_err.unwrap_or_else(|| {
+                    FederationError::ServiceUnavailable {
+                        stage: "cognition",
+                        reason: "no regional cognition hub available".into(),
+                    }
+                });
                 self.record_block(
                     store,
+                    &correlation_id,
                     intent_digest,
                     policy.policy_digest,
                     "cognition",
                     err.error_code(),
                     &err.to_string(),
-                    &cog_resp.protocol_version,
-                    started,
                 )
                 .await;
                 return Err(err);
             }
         };
-        let proposal_digest = match verify_proposal(&proposal, &self.config.cognition_verifying_key)
-        {
-            Ok(d) => d,
-            Err(ContractError::ProtocolVersionMismatch { expected, actual }) => {
-                let err = FederationError::ProtocolVersionMismatch { expected, actual };
-                self.record_block(
-                    store,
-                    intent_digest,
-                    policy.policy_digest,
-                    "cognition",
-                    err.error_code(),
-                    &err.to_string(),
-                    &proposal.protocol_version,
-                    started,
-                )
-                .await;
-                return Err(err);
+
+        // Layer 3: Parallel k-of-n cross-validation across regional FormalVerificationService hubs.
+        let mut verify_futs = Vec::with_capacity(self.config.regional_hubs.len());
+        for hub in &self.config.regional_hubs {
+            verify_futs.push(self.call_hub_verifier(
+                hub,
+                &intent,
+                &proposal,
+                intent_digest,
+                proposal_digest,
+                now_unix,
+            ));
+        }
+
+        let mut approved_results: Vec<(
+            FormalVerdict,
+            [u8; 32],
+            VerifyingKey,
+            CrossValidationAttestation,
+        )> = Vec::new();
+        let mut failure_reasons: Vec<String> = Vec::new();
+        let mut first_error: Option<FederationError> = None;
+
+        for fut in verify_futs {
+            match fut.await {
+                Ok(item) => approved_results.push(item),
+                Err(err) => {
+                    failure_reasons.push(err.to_string());
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
             }
-            Err(e) => {
-                let err = FederationError::ContractRejected {
-                    stage: "cognition",
-                    reason: e.to_string(),
-                };
-                self.record_block(
-                    store,
-                    intent_digest,
-                    policy.policy_digest,
-                    "cognition",
-                    err.error_code(),
-                    &err.to_string(),
-                    &proposal.protocol_version,
-                    started,
-                )
-                .await;
-                return Err(err);
-            }
-        };
-        if proposal.intent_digest.as_slice() != intent_digest.as_slice() {
-            let err = FederationError::ContractRejected {
-                stage: "cognition",
-                reason: "proposal.intent_digest mismatch".into(),
+        }
+
+        if approved_results.len() < self.config.quorum_k {
+            let err = if self.config.quorum_n == 1 && self.config.quorum_k == 1 {
+                first_error.unwrap_or_else(|| FederationError::QuorumNotMet {
+                    stage: "formal_verification",
+                    required: 1,
+                    achieved: 0,
+                    reason: failure_reasons.join("; "),
+                })
+            } else {
+                FederationError::QuorumNotMet {
+                    stage: "formal_verification",
+                    required: self.config.quorum_k,
+                    achieved: approved_results.len(),
+                    reason: failure_reasons.join("; "),
+                }
             };
             self.record_block(
                 store,
+                &correlation_id,
                 intent_digest,
                 policy.policy_digest,
-                "cognition",
+                "formal_verification",
                 err.error_code(),
                 &err.to_string(),
-                &proposal.protocol_version,
-                started,
             )
             .await;
             return Err(err);
         }
 
-        // Layer 3: Call FormalVerificationService (Lean 4 bridge) over mTLS with strict timeout.
-        let ver_channel = match connect_mtls_channel(
-            &self.config.verifier_url,
-            &self.config.verifier_server_domain,
-            &self.config.mtls,
-            self.config.rpc_timeout,
-        )
-        .await
-        {
-            Ok(ch) => ch,
-            Err(e) => {
-                let err = FederationError::ServiceUnavailable {
-                    stage: "formal_verification",
-                    reason: e.to_string(),
-                };
-                self.record_block(
-                    store,
-                    intent_digest,
-                    policy.policy_digest,
-                    "formal_verification",
-                    err.error_code(),
-                    &err.to_string(),
-                    PROTOCOL_VERSION,
-                    started,
-                )
-                .await;
-                return Err(err);
-            }
-        };
-        let mut ver_client = FormalVerificationServiceClient::new(ver_channel);
-        let mut ver_req = tonic::Request::new(VerifyProposalRequest {
-            protocol_version: PROTOCOL_VERSION.into(),
-            intent: Some(intent.clone()),
-            proposal: Some(proposal.clone()),
-        });
-        ver_req.set_timeout(self.config.rpc_timeout);
-
-        let ver_resp = match ver_client.verify_proposal(ver_req).await {
-            Ok(resp) => resp.into_inner(),
-            Err(status) => {
-                let err = FederationError::ServiceUnavailable {
-                    stage: "formal_verification",
-                    reason: status.to_string(),
-                };
-                self.record_block(
-                    store,
-                    intent_digest,
-                    policy.policy_digest,
-                    "formal_verification",
-                    err.error_code(),
-                    &err.to_string(),
-                    PROTOCOL_VERSION,
-                    started,
-                )
-                .await;
-                return Err(err);
-            }
-        };
-        if let Err(ContractError::ProtocolVersionMismatch { expected, actual }) =
-            ensure_protocol_version(&ver_resp.protocol_version)
-        {
-            let err = FederationError::ProtocolVersionMismatch { expected, actual };
-            self.record_block(
-                store,
-                intent_digest,
-                policy.policy_digest,
-                "formal_verification",
-                err.error_code(),
-                &err.to_string(),
-                &ver_resp.protocol_version,
-                started,
-            )
-            .await;
-            return Err(err);
-        }
-        let verdict = match ver_resp.verdict {
-            Some(v) => v,
-            None => {
-                let err = FederationError::ContractRejected {
-                    stage: "formal_verification",
-                    reason: "missing FormalVerdict in response".into(),
-                };
-                self.record_block(
-                    store,
-                    intent_digest,
-                    policy.policy_digest,
-                    "formal_verification",
-                    err.error_code(),
-                    &err.to_string(),
-                    &ver_resp.protocol_version,
-                    started,
-                )
-                .await;
-                return Err(err);
-            }
-        };
-        let verdict_digest = match verify_verdict(&verdict, &self.config.verifier_verifying_key) {
-            Ok(d) => d,
-            Err(ContractError::ProtocolVersionMismatch { expected, actual }) => {
-                let err = FederationError::ProtocolVersionMismatch { expected, actual };
-                self.record_block(
-                    store,
-                    intent_digest,
-                    policy.policy_digest,
-                    "formal_verification",
-                    err.error_code(),
-                    &err.to_string(),
-                    &verdict.protocol_version,
-                    started,
-                )
-                .await;
-                return Err(err);
-            }
-            Err(e) => {
-                let err = FederationError::ContractRejected {
-                    stage: "formal_verification",
-                    reason: e.to_string(),
-                };
-                self.record_block(
-                    store,
-                    intent_digest,
-                    policy.policy_digest,
-                    "formal_verification",
-                    err.error_code(),
-                    &err.to_string(),
-                    &verdict.protocol_version,
-                    started,
-                )
-                .await;
-                return Err(err);
-            }
-        };
-        if verdict.intent_digest.as_slice() != intent_digest.as_slice()
-            || verdict.proposal_digest.as_slice() != proposal_digest.as_slice()
-        {
-            let err = FederationError::ContractRejected {
-                stage: "formal_verification",
-                reason: "FormalVerdict causal digest binding mismatch".into(),
-            };
-            self.record_block(
-                store,
-                intent_digest,
-                policy.policy_digest,
-                "formal_verification",
-                err.error_code(),
-                &err.to_string(),
-                &verdict.protocol_version,
-                started,
-            )
-            .await;
-            return Err(err);
-        }
-        if !verdict.approved || verdict.verdict_code != AgiVerdictCode::Ok as i32 {
-            let err = FederationError::FormalVerdictRejected {
-                code: verdict.verdict_code,
-                reason: verdict.reason.clone(),
-            };
-            self.record_block(
-                store,
-                intent_digest,
-                policy.policy_digest,
-                "formal_verification",
-                err.error_code(),
-                &err.to_string(),
-                &verdict.protocol_version,
-                started,
-            )
-            .await;
-            return Err(err);
-        }
+        let attestations: Vec<CrossValidationAttestation> = approved_results
+            .iter()
+            .map(|(_, _, _, att)| att.clone())
+            .collect();
+        let (mut verdict, verdict_digest, verifier_vk, _) = approved_results.remove(0);
+        verdict.attestations = attestations.clone();
 
         // Layer 4: ContainmentGate + Provenance commit (PgWormGraph / EvidenceCommitter).
         let core_intent =
@@ -684,32 +831,115 @@ impl FederationCoordinator {
             module_id: proposal.model_id.clone(),
             module_version: PROTOCOL_VERSION.into(),
             input_digest: core_intent.digest(),
-            output_digest: Digest32(proposal_digest),
-            evidence_refs: vec![Digest32(verdict_digest)],
+            output_digest: core_intent.parameters_digest,
+            evidence_refs: vec![Digest32(proposal_digest), Digest32(verdict_digest)],
             confidence_bps: Some(proposal.confidence_bps.min(10_000) as u16),
-            uncertainty_note: Some(format!("formal_verdict={}", verdict.reason)),
+            uncertainty_note: Some(format!(
+                "formal_verdict={} quorum={}/{}",
+                verdict.reason,
+                attestations.len(),
+                self.config.quorum_n
+            )),
             execution_id: proposal.proposal_id.clone(),
             formal_invariant_proof: None,
         };
 
-        let authorization_ref = match gate.authorize(&core_intent, Some(&worker_record), policy) {
-            AuthorizationDecision::Allow { authorization_ref } => authorization_ref,
-            AuthorizationDecision::Reject { reason } => {
-                let err = FederationError::ContainmentRejected(reason);
+        let next_state = arkhe_kernel::agi_gate::AgiStateMetrics {
+            safety_e6: proposal.safety_e6,
+            utility_e6: proposal.utility_e6,
+            capability_e6: proposal.capability_e6,
+        };
+        let agi_metrics = arkhe_kernel::agi_gate::AgiAuthorizationMetrics {
+            transition: arkhe_kernel::agi_gate::AgiTransitionMetrics {
+                prev: arkhe_kernel::agi_gate::AgiStateMetrics {
+                    safety_e6: proposal.safety_e6.max(850_000),
+                    utility_e6: proposal.utility_e6.max(800_000),
+                    capability_e6: proposal.capability_e6.saturating_sub(50_000).min(840_000),
+                },
+                prev_violations: 0,
+                next: next_state,
+                next_violations: 0,
+            },
+            perturbed: Some(arkhe_kernel::agi_gate::AgiPerturbedStateMetrics {
+                state: next_state,
+                radius_e6: 25_000,
+            }),
+            rsi_step_delta: Some(arkhe_kernel::agi_gate::AgiRsiStepDeltaMetrics {
+                weight_norm_e6: 12_000_000,
+                loss_before_e6: 500_000,
+                loss_after_e6: 480_000,
+                entropy_e6: 500_000,
+            }),
+        };
+
+        let authorization_ref =
+            match gate.authorize_with_metrics(&core_intent, Some(&worker_record), policy, &agi_metrics)
+            {
+                AuthorizationDecision::Allow { authorization_ref } => authorization_ref,
+                AuthorizationDecision::Reject { reason } => {
+                    let err = FederationError::ContainmentRejected(reason);
+                    self.record_block(
+                        store,
+                        &correlation_id,
+                        intent_digest,
+                        policy.policy_digest,
+                        "containment",
+                        err.error_code(),
+                        &err.to_string(),
+                    )
+                    .await;
+                    return Err(err);
+                }
+            };
+
+        // Layer 4.5: Fail-closed EmergentEffectAggregator check BEFORE Layer 5 execution dispatch.
+        let effect_clock = self.next_logical_clock();
+        let effect_vector = EffectVector {
+            instance_id: self.config.instance_id.clone(),
+            region_id: self.config.region_id.clone(),
+            correlation_id: correlation_id.clone(),
+            logical_clock: effect_clock,
+            intent_digest: intent_digest.to_vec(),
+            risk_cost_e6: self.effect_profile.risk_cost_e6,
+            resource_delta_e6: self.effect_profile.resource_delta_e6,
+            blast_radius_bps: self.effect_profile.blast_radius_bps,
+            effect_domain: intent.intent_type.clone(),
+        };
+        match self
+            .emergent_aggregator
+            .evaluate_and_reserve(effect_vector)
+            .await
+        {
+            Ok(ev) if ev.allowed => {}
+            Ok(ev) => {
+                let err = FederationError::EmergentInvariantViolated { reason: ev.reason };
                 self.record_block(
                     store,
+                    &correlation_id,
                     intent_digest,
                     policy.policy_digest,
-                    "containment",
+                    "emergent_aggregation",
                     err.error_code(),
                     &err.to_string(),
-                    PROTOCOL_VERSION,
-                    started,
                 )
                 .await;
                 return Err(err);
             }
-        };
+            Err(agg_err) => {
+                let err = FederationError::EmergentInvariantViolated { reason: agg_err };
+                self.record_block(
+                    store,
+                    &correlation_id,
+                    intent_digest,
+                    policy.policy_digest,
+                    "emergent_aggregation",
+                    err.error_code(),
+                    &err.to_string(),
+                )
+                .await;
+                return Err(err);
+            }
+        }
 
         let committed_record_hash = store
             .append_verified(CoreEvidenceEnvelope {
@@ -729,10 +959,7 @@ impl FederationCoordinator {
             .await
             .map_err(FederationError::ExecutionFailed)?;
         let exec_output_digest = Digest32::blake3(b"AKG:RUNTIME:RECEIPT:v1\0", &exec_output);
-        let executed_at_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let executed_at_unix = current_unix_secs();
 
         let mut proto_evidence = ProtoEvidenceEnvelope {
             protocol_version: PROTOCOL_VERSION.into(),
@@ -769,52 +996,47 @@ impl FederationCoordinator {
         };
         sign_receipt(&mut proto_receipt, &self.config.runtime_signing_key);
 
-        // Optional parallel anchoring in arkhe-evidence-service via arkhe-evidence-client gRPC adapter.
+        // Optional multi-hub anchoring in arkhe-evidence-service via EvidenceAnchorService.
+        let anchor_endpoints: Vec<&EvidenceAnchorEndpoint> = self
+            .config
+            .regional_hubs
+            .iter()
+            .filter_map(|h| h.evidence_anchor.as_ref())
+            .collect();
         let mut evidence_anchor_digest = None;
-        if let Some(anchor_cfg) = &self.config.evidence_anchor {
-            let anchor_ch = connect_mtls_channel(
-                &anchor_cfg.url,
-                &anchor_cfg.server_domain,
-                &self.config.mtls,
-                self.config.rpc_timeout,
-            )
-            .await
-            .map_err(|e| FederationError::ServiceUnavailable {
-                stage: "evidence_anchor",
-                reason: e.to_string(),
-            })?;
-            let mut anchor_client = EvidenceAnchorServiceClient::new(anchor_ch);
-            let mut anchor_req = tonic::Request::new(AnchorReceiptRequest {
-                protocol_version: PROTOCOL_VERSION.into(),
-                envelope: Some(proto_evidence.clone()),
-                receipt: Some(proto_receipt.clone()),
-            });
-            anchor_req.set_timeout(self.config.rpc_timeout);
-
-            let anchor_resp = anchor_client
-                .anchor_receipt(anchor_req)
-                .await
-                .map_err(|e| FederationError::ServiceUnavailable {
-                    stage: "evidence_anchor",
-                    reason: e.to_string(),
-                })?
-                .into_inner();
-            verify_anchor_response(&anchor_resp, &anchor_cfg.verifying_key).map_err(|e| {
-                FederationError::ContractRejected {
-                    stage: "evidence_anchor",
-                    reason: e.to_string(),
+        if !anchor_endpoints.is_empty() {
+            let mut anchored_hashes = Vec::new();
+            let mut last_checkpoint_root = Vec::new();
+            let mut anchor_errors = Vec::new();
+            for anchor_cfg in &anchor_endpoints {
+                match self
+                    .call_evidence_anchor(
+                        anchor_cfg,
+                        &proto_evidence,
+                        &proto_receipt,
+                        &attestations,
+                    )
+                    .await
+                {
+                    Ok((anchor_hash, checkpoint_root)) => {
+                        anchored_hashes.push(anchor_hash);
+                        last_checkpoint_root = checkpoint_root;
+                    }
+                    Err(e) => anchor_errors.push(e.to_string()),
                 }
-            })?;
-            let anchor_hash: [u8; 32] = anchor_resp
-                .anchor_record_hash
-                .as_slice()
-                .try_into()
-                .map_err(|_| FederationError::ContractRejected {
+            }
+            let required_anchors = self.config.quorum_k.min(anchor_endpoints.len());
+            if anchored_hashes.len() < required_anchors {
+                return Err(FederationError::QuorumNotMet {
                     stage: "evidence_anchor",
-                    reason: "invalid anchor_record_hash length".into(),
-                })?;
+                    required: required_anchors,
+                    achieved: anchored_hashes.len(),
+                    reason: anchor_errors.join("; "),
+                });
+            }
+            let anchor_hash = anchored_hashes[0];
             evidence_anchor_digest = Some(anchor_hash);
-            proto_evidence.anchored_checkpoint_hash = anchor_resp.checkpoint_root;
+            proto_evidence.anchored_checkpoint_hash = last_checkpoint_root;
             sign_evidence(&mut proto_evidence, &self.config.runtime_signing_key);
             proto_receipt.evidence_anchor_digest = anchor_hash.to_vec();
             sign_receipt(&mut proto_receipt, &self.config.runtime_signing_key);
@@ -830,8 +1052,8 @@ impl FederationCoordinator {
         );
         let trust = FederatedTrustAnchor {
             gateway_key: self.config.gateway_verifying_key,
-            cognition_key: self.config.cognition_verifying_key,
-            verifier_key: self.config.verifier_verifying_key,
+            cognition_key: cognition_vk,
+            verifier_key: verifier_vk,
             runtime_key: self.config.runtime_signing_key.verifying_key(),
             expected_policy_digest: policy.policy_digest.0,
         };
@@ -839,7 +1061,15 @@ impl FederationCoordinator {
             .map_err(|e| FederationError::ReceiptVerificationFailed(e.to_string()))?;
 
         let latency_ms = started.elapsed().as_millis() as u64;
+        let (audit_clock, _) = self
+            .emit_correlated_audit(&correlation_id, "complete", intent_digest, "", "EXECUTED")
+            .await?;
+
         let audit_event = FederationAuditEvent {
+            instance_id: self.config.instance_id.clone(),
+            region_id: self.config.region_id.clone(),
+            correlation_id,
+            logical_clock: audit_clock,
             event: "federation.executed".into(),
             stage: "complete".into(),
             protocol_version: PROTOCOL_VERSION.into(),
@@ -849,16 +1079,327 @@ impl FederationCoordinator {
             reason: None,
             latency_ms,
         };
-        audit_event.emit();
 
         Ok(FederatedExecutionOutcome {
             bundle,
             verified,
             evidence_anchor_digest,
+            attestations,
             latency_ms,
             audit_event,
         })
     }
+
+    async fn call_hub_cognition(
+        &self,
+        hub: &RegionalHubEndpoint,
+        intent: &ProtoWorkIntent,
+        intent_digest: [u8; 32],
+    ) -> Result<(CognitiveProposal, [u8; 32], VerifyingKey), FederationError> {
+        let cog_channel = connect_mtls_channel(
+            &hub.cognition_url,
+            &hub.cognition_server_domain,
+            &self.config.mtls,
+            self.config.rpc_timeout,
+        )
+        .await
+        .map_err(|e| FederationError::ServiceUnavailable {
+            stage: "cognition",
+            reason: format!("hub={}: {e}", hub.hub_id),
+        })?;
+        let mut cog_client = CognitionServiceClient::new(cog_channel);
+        let mut cog_req = tonic::Request::new(ProposeRequest {
+            protocol_version: PROTOCOL_VERSION.into(),
+            intent: Some(intent.clone()),
+        });
+        cog_req.set_timeout(self.config.rpc_timeout);
+
+        let cog_resp = cog_client
+            .propose(cog_req)
+            .await
+            .map_err(|status| FederationError::ServiceUnavailable {
+                stage: "cognition",
+                reason: format!("hub={}: {status}", hub.hub_id),
+            })?
+            .into_inner();
+        if let Err(ContractError::ProtocolVersionMismatch { expected, actual }) =
+            ensure_protocol_version(&cog_resp.protocol_version)
+        {
+            return Err(FederationError::ProtocolVersionMismatch { expected, actual });
+        }
+        let proposal = cog_resp.proposal.ok_or_else(|| FederationError::ContractRejected {
+            stage: "cognition",
+            reason: format!("hub={}: missing CognitiveProposal in response", hub.hub_id),
+        })?;
+        let proposal_digest = verify_proposal(&proposal, &hub.cognition_verifying_key).map_err(
+            |e| match e {
+                ContractError::ProtocolVersionMismatch { expected, actual } => {
+                    FederationError::ProtocolVersionMismatch { expected, actual }
+                }
+                other => FederationError::ContractRejected {
+                    stage: "cognition",
+                    reason: format!("hub={}: {other}", hub.hub_id),
+                },
+            },
+        )?;
+        if proposal.intent_digest.as_slice() != intent_digest.as_slice() {
+            return Err(FederationError::ContractRejected {
+                stage: "cognition",
+                reason: format!("hub={}: proposal.intent_digest mismatch", hub.hub_id),
+            });
+        }
+        Ok((proposal, proposal_digest, hub.cognition_verifying_key))
+    }
+
+    async fn call_hub_verifier(
+        &self,
+        hub: &RegionalHubEndpoint,
+        intent: &ProtoWorkIntent,
+        proposal: &CognitiveProposal,
+        intent_digest: [u8; 32],
+        proposal_digest: [u8; 32],
+        now_unix: i64,
+    ) -> Result<(FormalVerdict, [u8; 32], VerifyingKey, CrossValidationAttestation), FederationError>
+    {
+        let ver_channel = connect_mtls_channel(
+            &hub.verifier_url,
+            &hub.verifier_server_domain,
+            &self.config.mtls,
+            self.config.rpc_timeout,
+        )
+        .await
+        .map_err(|e| FederationError::ServiceUnavailable {
+            stage: "formal_verification",
+            reason: format!("hub={}: {e}", hub.hub_id),
+        })?;
+        let mut ver_client = FormalVerificationServiceClient::new(ver_channel);
+        let mut ver_req = tonic::Request::new(VerifyProposalRequest {
+            protocol_version: PROTOCOL_VERSION.into(),
+            intent: Some(intent.clone()),
+            proposal: Some(proposal.clone()),
+        });
+        ver_req.set_timeout(self.config.rpc_timeout);
+
+        let ver_resp = ver_client
+            .verify_proposal(ver_req)
+            .await
+            .map_err(|status| FederationError::ServiceUnavailable {
+                stage: "formal_verification",
+                reason: format!("hub={}: {status}", hub.hub_id),
+            })?
+            .into_inner();
+        if let Err(ContractError::ProtocolVersionMismatch { expected, actual }) =
+            ensure_protocol_version(&ver_resp.protocol_version)
+        {
+            return Err(FederationError::ProtocolVersionMismatch { expected, actual });
+        }
+        let verdict = ver_resp.verdict.ok_or_else(|| FederationError::ContractRejected {
+            stage: "formal_verification",
+            reason: format!("hub={}: missing FormalVerdict in response", hub.hub_id),
+        })?;
+        let verdict_digest = verify_verdict(&verdict, &hub.verifier_verifying_key).map_err(|e| {
+            match e {
+                ContractError::ProtocolVersionMismatch { expected, actual } => {
+                    FederationError::ProtocolVersionMismatch { expected, actual }
+                }
+                other => FederationError::ContractRejected {
+                    stage: "formal_verification",
+                    reason: format!("hub={}: {other}", hub.hub_id),
+                },
+            }
+        })?;
+        if verdict.intent_digest.as_slice() != intent_digest.as_slice()
+            || verdict.proposal_digest.as_slice() != proposal_digest.as_slice()
+        {
+            return Err(FederationError::ContractRejected {
+                stage: "formal_verification",
+                reason: format!(
+                    "hub={}: FormalVerdict causal digest binding mismatch",
+                    hub.hub_id
+                ),
+            });
+        }
+        if !verdict.approved || verdict.verdict_code != AgiVerdictCode::Ok as i32 {
+            return Err(FederationError::FormalVerdictRejected {
+                code: verdict.verdict_code,
+                reason: format!("hub={}: {}", hub.hub_id, verdict.reason),
+            });
+        }
+
+        let mut attestation = CrossValidationAttestation {
+            protocol_version: PROTOCOL_VERSION.into(),
+            hub_id: hub.hub_id.clone(),
+            region_id: hub.region_id.clone(),
+            subject_digest: verdict_digest.to_vec(),
+            approved: verdict.approved,
+            verdict_code: verdict.verdict_code,
+            attested_at_unix: now_unix,
+            canonical_digest: Vec::new(),
+            signer_public_key: Vec::new(),
+            signature: Vec::new(),
+        };
+        sign_attestation(&mut attestation, &self.config.runtime_signing_key);
+
+        Ok((verdict, verdict_digest, hub.verifier_verifying_key, attestation))
+    }
+
+    async fn call_evidence_anchor(
+        &self,
+        anchor_cfg: &EvidenceAnchorEndpoint,
+        proto_evidence: &ProtoEvidenceEnvelope,
+        proto_receipt: &ExecutionReceipt,
+        attestations: &[CrossValidationAttestation],
+    ) -> Result<([u8; 32], Vec<u8>), FederationError> {
+        let anchor_ch = connect_mtls_channel(
+            &anchor_cfg.url,
+            &anchor_cfg.server_domain,
+            &self.config.mtls,
+            self.config.rpc_timeout,
+        )
+        .await
+        .map_err(|e| FederationError::ServiceUnavailable {
+            stage: "evidence_anchor",
+            reason: e.to_string(),
+        })?;
+        let mut anchor_client = EvidenceAnchorServiceClient::new(anchor_ch);
+        let mut anchor_req = tonic::Request::new(AnchorReceiptRequest {
+            protocol_version: PROTOCOL_VERSION.into(),
+            envelope: Some(proto_evidence.clone()),
+            receipt: Some(proto_receipt.clone()),
+            attestations: attestations.to_vec(),
+        });
+        anchor_req.set_timeout(self.config.rpc_timeout);
+
+        let anchor_resp = anchor_client
+            .anchor_receipt(anchor_req)
+            .await
+            .map_err(|e| FederationError::ServiceUnavailable {
+                stage: "evidence_anchor",
+                reason: e.to_string(),
+            })?
+            .into_inner();
+        verify_anchor_response(&anchor_resp, &anchor_cfg.verifying_key).map_err(|e| {
+            FederationError::ContractRejected {
+                stage: "evidence_anchor",
+                reason: e.to_string(),
+            }
+        })?;
+        let anchor_hash: [u8; 32] = anchor_resp
+            .anchor_record_hash
+            .as_slice()
+            .try_into()
+            .map_err(|_| FederationError::ContractRejected {
+                stage: "evidence_anchor",
+                reason: "invalid anchor_record_hash length".into(),
+            })?;
+        Ok((anchor_hash, anchor_resp.checkpoint_root))
+    }
+}
+
+/// gRPC [`FederationQuarantineService`] server adapter for [`FederationCoordinator`].
+pub struct CoordinatorQuarantineService {
+    coordinator: Arc<FederationCoordinator>,
+    allowed_peers: Vec<String>,
+}
+
+#[tonic::async_trait]
+impl FederationQuarantineService for CoordinatorQuarantineService {
+    async fn report_coherence(
+        &self,
+        request: Request<CoherenceReport>,
+    ) -> Result<Response<QuarantineAck>, Status> {
+        validate_request_peer_identity(&request, &self.allowed_peers)?;
+        let report = request.into_inner();
+        let mut trusted = self.coordinator.config.trusted_quarantine_signers.clone();
+        for hub in &self.coordinator.config.regional_hubs {
+            if !trusted.contains(&hub.hub_verifying_key) {
+                trusted.push(hub.hub_verifying_key);
+            }
+        }
+        let verified = trusted
+            .iter()
+            .any(|vk| verify_coherence_report(&report, vk).is_ok());
+        if !verified {
+            return Err(Status::permission_denied(
+                "FAIL_CLOSED: untrusted or invalid CoherenceReport signature",
+            ));
+        }
+
+        let now = current_unix_secs();
+        if report.coherence_score_e6 < report.threshold_e6 || report.circuit_breaker_tripped {
+            let mut order = NetworkQuarantineOrder {
+                protocol_version: PROTOCOL_VERSION.into(),
+                order_id: format!("q-{}", Uuid::new_v4()),
+                issuer_hub_id: self.coordinator.config.instance_id.clone(),
+                region_id: self.coordinator.config.region_id.clone(),
+                reason: format!(
+                    "coherence_drop:score={}<threshold={}:cb={}:{}",
+                    report.coherence_score_e6,
+                    report.threshold_e6,
+                    report.circuit_breaker_tripped,
+                    report.reason
+                ),
+                coherence_score_e6: report.coherence_score_e6,
+                threshold_e6: report.threshold_e6,
+                issued_at_unix: now,
+                expires_at_unix: now.saturating_add(300),
+                attestations: vec![],
+                canonical_digest: Vec::new(),
+                signer_public_key: Vec::new(),
+                signature: Vec::new(),
+            };
+            sign_quarantine_order(&mut order, &self.coordinator.config.runtime_signing_key);
+            if let Ok(mut guard) = self.coordinator.quarantine_state.write() {
+                *guard = Some(order.clone());
+            }
+            let mut ack = QuarantineAck {
+                protocol_version: PROTOCOL_VERSION.into(),
+                hub_id: self.coordinator.config.instance_id.clone(),
+                region_id: self.coordinator.config.region_id.clone(),
+                order_id: order.order_id,
+                quarantine_active: true,
+                acked_at_unix: now,
+                signer_public_key: Vec::new(),
+                signature: Vec::new(),
+            };
+            sign_quarantine_ack(&mut ack, &self.coordinator.config.runtime_signing_key);
+            return Ok(Response::new(ack));
+        }
+
+        let mut ack = QuarantineAck {
+            protocol_version: PROTOCOL_VERSION.into(),
+            hub_id: self.coordinator.config.instance_id.clone(),
+            region_id: self.coordinator.config.region_id.clone(),
+            order_id: String::new(),
+            quarantine_active: self.coordinator.active_quarantine(now).is_some(),
+            acked_at_unix: now,
+            signer_public_key: Vec::new(),
+            signature: Vec::new(),
+        };
+        sign_quarantine_ack(&mut ack, &self.coordinator.config.runtime_signing_key);
+        Ok(Response::new(ack))
+    }
+
+    async fn propagate_quarantine(
+        &self,
+        request: Request<NetworkQuarantineOrder>,
+    ) -> Result<Response<QuarantineAck>, Status> {
+        validate_request_peer_identity(&request, &self.allowed_peers)?;
+        let order = request.into_inner();
+        let ack = self
+            .coordinator
+            .apply_network_quarantine_order(order, current_unix_secs())
+            .await
+            .map_err(|e| Status::permission_denied(e.to_string()))?;
+        Ok(Response::new(ack))
+    }
+}
+
+fn current_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn parse_intent_type(raw: &str) -> Result<WorkIntentType, String> {

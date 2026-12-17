@@ -302,7 +302,12 @@ pub fn run_causal_dream_rsi_cycle<L: CausalDreamRsiLoop, M: BroadcastToMetacogni
     Ok((outcome, marker))
 }
 
-pub fn plan(intent: &WorkIntent, steps: Vec<PlanStep>) -> (Plan, WorkerExecutionRecord) {
+/// Constrói o registro canônico de plano apenas para planejadores determinísticos
+/// tipados internos (`planner.rs`).
+pub(crate) fn build_plan_record(
+    intent: &WorkIntent,
+    steps: Vec<PlanStep>,
+) -> (Plan, WorkerExecutionRecord) {
     let verifier = arkhe_agi_invariant_plane::VerifyCoreBackend::new();
     let input_digest = intent.digest();
     let repr = steps
