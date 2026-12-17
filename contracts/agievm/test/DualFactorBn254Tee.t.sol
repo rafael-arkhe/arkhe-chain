@@ -16,6 +16,8 @@ import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {IChatModel} from "../src/IChatModel.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
+import {NativeDcapQuoteVerifier} from "../src/NativeDcapQuoteVerifier.sol";
+import {P256Verifier} from "../src/P256Verifier.sol";
 import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {MockDcapQuoteVerifier} from "./mocks/MockDcapQuoteVerifier.sol";
@@ -865,6 +867,9 @@ contract DualFactorBn254TeeTest is Test {
         Bn254Groth16Adapter bn254Adapter = new Bn254Groth16Adapter(address(zkVerifier));
         ProofSchemeRouter router = new ProofSchemeRouter(address(this));
         router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(bn254Adapter));
+        router.setSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 0, true
+        );
         registry.registerProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, true);
         registry.setModelWithScheme(MODEL_ID_V2, address(mockModel), ReasonCodes.PROOF_SCHEME_BN254_GROTH16);
         WavsSgxTeeVerifier structTeeVerifier = new WavsSgxTeeVerifier(address(this), 3600);
@@ -1067,6 +1072,12 @@ contract DualFactorBn254TeeTest is Test {
         Bn254Groth16Adapter bn254Adapter = new Bn254Groth16Adapter(address(zkVerifier));
         ProofSchemeRouter router = new ProofSchemeRouter(address(this));
         router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(bn254Adapter));
+        router.setSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            ProofSchemeRouter.ProofSchemeStatus.ACTIVE,
+            uint64(block.timestamp + 30 days),
+            true
+        );
 
         registry.setProofSchemePolicy(
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
@@ -1229,6 +1240,351 @@ contract DualFactorBn254TeeTest is Test {
             assertTrue(okHvRes.approved);
             assertEq(okHvRes.reasonCode, ReasonCodes.APPROVED);
             assertEq(gate.lastNonce(signerKey), 1);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Helpers e testes end-to-end com NativeDcapQuoteVerifier real (SGX v3)
+    // -------------------------------------------------------------------------
+
+    uint256 private constant NATIVE_P256_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551;
+    uint256 private constant NATIVE_P256_HALF_N = 0x7FFFFFFF800000007FFFFFFFFFFFFFFFDE737D56D38BCF4279DCE5617E3192A8;
+    uint256 private constant NATIVE_PCK_PK = 0x3030303030303030303030303030303030303030303030303030303030303033;
+    uint256 private constant NATIVE_ATT_PK = 0x4040404040404040404040404040404040404040404040404040404040404044;
+    bytes32 private constant NATIVE_ATT_QX = 0x66d451cad543035b618bfa5b9c22aa79021f0cf0092d9a84b077472d25a79a68;
+    bytes32 private constant NATIVE_ATT_QY = 0x6f50972034e21a52a62bef43f7d98c3540091f14b64a5cc49016291468c61a13;
+    bytes32 private constant NATIVE_ROOT_QX = 0x7a9837b9a369f2b7d72bed3f74a53a5168ad04c4b8629fed77ab076a623e00bb;
+    bytes32 private constant NATIVE_ROOT_QY = 0xe1b08674a0353dcf830cb2368cd6702bb9ef715b854eff592bc3952d811666cf;
+    bytes32 private constant NATIVE_QE_MRSIGNER = 0xd4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4;
+    bytes6 private constant NATIVE_FMSPC_SGX = 0x00906ed50000;
+
+    function _setupRealNativeDcapVerifier() internal returns (NativeDcapQuoteVerifier nativeDcap) {
+        P256Verifier p256 = new P256Verifier();
+        vm.etch(address(0x0100), "");
+        nativeDcap = new NativeDcapQuoteVerifier(address(this), address(p256), address(0));
+        uint64 expiry = uint64(vm.getBlockTimestamp() + 30 days);
+        nativeDcap.pinRootCaKey(NATIVE_ROOT_QX, NATIVE_ROOT_QY, expiry, true);
+        nativeDcap.setFmspcTcbStatus(NATIVE_FMSPC_SGX, TCB_UP_TO_DATE, expiry, true);
+        nativeDcap.setQeIdentityPolicy(0x00000000, NATIVE_QE_MRSIGNER, 1, 7, expiry, true);
+        teeVerifier.setDcapQuoteVerifier(address(nativeDcap), true);
+    }
+
+    function _signP256Normalized(uint256 pk, bytes32 digest, bool forceHighS)
+        internal
+        pure
+        returns (bytes32 r, bytes32 s)
+    {
+        (r, s) = vm.signP256(pk, digest);
+        uint256 sVal = uint256(s);
+        if (forceHighS) {
+            if (sVal <= NATIVE_P256_HALF_N) {
+                s = bytes32(NATIVE_P256_N - sVal);
+            }
+        } else {
+            if (sVal > NATIVE_P256_HALF_N) {
+                s = bytes32(NATIVE_P256_N - sVal);
+            }
+        }
+    }
+
+    function _encodeUint32LE(uint32 v) internal pure returns (bytes4) {
+        return bytes4(
+            abi.encodePacked(
+                bytes1(uint8(v & 0xFF)),
+                bytes1(uint8((v >> 8) & 0xFF)),
+                bytes1(uint8((v >> 16) & 0xFF)),
+                bytes1(uint8((v >> 24) & 0xFF))
+            )
+        );
+    }
+
+    function _buildRealSgxV3Quote(bytes32 reportDataHead, bool sgxDebug, bool forceHighS, bytes memory certChain)
+        internal
+        pure
+        returns (bytes memory)
+    {
+        bytes memory header =
+            abi.encodePacked(hex"030002000000000001000100939a7233f79c4ca9940a0db3957f0607", bytes20(0));
+        bytes memory body = new bytes(384);
+        if (sgxDebug) {
+            body[48] = 0x02;
+        }
+        bytes32 mrEnclave = PINNED_MR_ENCLAVE;
+        bytes32 mrSigner = PINNED_MR_SIGNER;
+        assembly {
+            mstore(add(add(body, 0x20), 64), mrEnclave)
+            mstore(add(add(body, 0x20), 128), mrSigner)
+            mstore(add(add(body, 0x20), 320), reportDataHead)
+        }
+
+        (bytes32 qr, bytes32 qs) =
+            _signP256Normalized(NATIVE_ATT_PK, sha256(abi.encodePacked(header, body)), forceHighS);
+
+        bytes memory qeAuth = bytes("ARKHE-QE-AUTH-V3");
+        bytes32 qeReportDataHead = sha256(abi.encodePacked(NATIVE_ATT_QX, NATIVE_ATT_QY, qeAuth));
+        bytes memory qeReport = new bytes(384);
+        qeReport[256] = 0x01; // ISVPRODID = 1 (LE)
+        qeReport[258] = 0x07; // ISVSVN = 7 (LE)
+        assembly {
+            mstore(add(add(qeReport, 0x20), 128), NATIVE_QE_MRSIGNER)
+            mstore(add(add(qeReport, 0x20), 320), qeReportDataHead)
+        }
+        (bytes32 qer, bytes32 qes) = _signP256Normalized(NATIVE_PCK_PK, sha256(qeReport), forceHighS);
+
+        bytes memory certData = abi.encodePacked(hex"0500", _encodeUint32LE(uint32(certChain.length)), certChain);
+        bytes memory sigData = abi.encodePacked(
+            qr,
+            qs,
+            NATIVE_ATT_QX,
+            NATIVE_ATT_QY,
+            qeReport,
+            qer,
+            qes,
+            bytes2(0x1000), // qeAuth.length == 16 em uint16 LE
+            qeAuth,
+            certData
+        );
+        return abi.encodePacked(header, body, _encodeUint32LE(uint32(sigData.length)), sigData);
+    }
+
+    function _nativeDcapValidHighSCertChain() internal pure returns (bytes memory) {
+        return hex"3082016130820106a003020102020203e9300a06082a8648ce3d040302301c311a301806035504030c1141726b686520"
+            hex"53475820526f6f74204341301e170d3236303130313030303030305a170d3335303130313030303030305a301d311b30"
+            hex"1906035504030c1241726b6865205347582050434b204c6561663059301306072a8648ce3d020106082a8648ce3d0301"
+            hex"070342000419ea0ac928a7b6f5621944d3734ca6957d5cdf5a25511dc8708ddc88d479914c00760b51f3f82a16882a61"
+            hex"3141056a0b038379fbb11b8b5c30ff151a0722f5ffa3373035300c0603551d130101ff04023000302506092a864886f8"
+            hex"4d010d01041830163014060a2a864886f84d010d0104040600906ed50000300a06082a8648ce3d040302034900304602"
+            hex"2100ad842ee807c59de35044ca1d8870b800189f5497cf3eb50f344007919046720a022100b9ac54457b6ff4a39d9149"
+            hex"f6204abb209ab930451ff5ccb962db48b71be3847c308201393081e0a003020102020101300a06082a8648ce3d040302"
+            hex"301c311a301806035504030c1141726b68652053475820526f6f74204341301e170d3236303130313030303030305a17"
+            hex"0d3335303130313030303030305a301c311a301806035504030c1141726b68652053475820526f6f7420434130593013"
+            hex"06072a8648ce3d020106082a8648ce3d030107034200047a9837b9a369f2b7d72bed3f74a53a5168ad04c4b8629fed77"
+            hex"ab076a623e00bbe1b08674a0353dcf830cb2368cd6702bb9ef715b854eff592bc3952d811666cfa3133011300f060355"
+            hex"1d130101ff040530030101ff300a06082a8648ce3d04030203480030450220153c5e5900c5477403a6e23a53775ca988"
+            hex"3ba97f463e4a268a0af681a9c452f5022100ff731458f8b9219093f1e1c49125713076462e478e3cd6badd1115586be6"
+            hex"a747";
+    }
+
+    function _nativeDcapExpiredLeafCertChain() internal pure returns (bytes memory) {
+        return hex"3082016030820106a003020102020203e9300a06082a8648ce3d040302301c311a301806035504030c1141726b686520"
+            hex"53475820526f6f74204341301e170d3236303130313030303030305a170d3236303630313030303030305a301d311b30"
+            hex"1906035504030c1241726b6865205347582050434b204c6561663059301306072a8648ce3d020106082a8648ce3d0301"
+            hex"070342000419ea0ac928a7b6f5621944d3734ca6957d5cdf5a25511dc8708ddc88d479914c00760b51f3f82a16882a61"
+            hex"3141056a0b038379fbb11b8b5c30ff151a0722f5ffa3373035300c0603551d130101ff04023000302506092a864886f8"
+            hex"4d010d01041830163014060a2a864886f84d010d0104040600906ed50000300a06082a8648ce3d040302034800304502"
+            hex"210085a930303aed2278b8ed0c6b07a2c39c099b4b5ea693e3a9b57fe7b098895009022041d8bb085c0e716e5be265e7"
+            hex"56db7bf2b8d39888abdd0253ebe3b5b9c70e69bf308201383081e0a003020102020101300a06082a8648ce3d04030230"
+            hex"1c311a301806035504030c1141726b68652053475820526f6f74204341301e170d3236303130313030303030305a170d"
+            hex"3335303130313030303030305a301c311a301806035504030c1141726b68652053475820526f6f742043413059301306"
+            hex"072a8648ce3d020106082a8648ce3d030107034200047a9837b9a369f2b7d72bed3f74a53a5168ad04c4b8629fed77ab"
+            hex"076a623e00bbe1b08674a0353dcf830cb2368cd6702bb9ef715b854eff592bc3952d811666cfa3133011300f0603551d"
+            hex"130101ff040530030101ff300a06082a8648ce3d04030203470030440220608866fea71b9638f84355130331f639c9fe"
+            hex"decb1b143688cf1c86814a2711d402202cadac101d0a4aef5c079b4e146f3db53b6e8dd081ca14672789112f271e558e";
+    }
+
+    function _nativeDcapRootWithoutCaCertChain() internal pure returns (bytes memory) {
+        return hex"3082015f30820106a003020102020203e9300a06082a8648ce3d040302301c311a301806035504030c1141726b686520"
+            hex"53475820526f6f74204341301e170d3236303130313030303030305a170d3335303130313030303030305a301d311b30"
+            hex"1906035504030c1241726b6865205347582050434b204c6561663059301306072a8648ce3d020106082a8648ce3d0301"
+            hex"070342000419ea0ac928a7b6f5621944d3734ca6957d5cdf5a25511dc8708ddc88d479914c00760b51f3f82a16882a61"
+            hex"3141056a0b038379fbb11b8b5c30ff151a0722f5ffa3373035300c0603551d130101ff04023000302506092a864886f8"
+            hex"4d010d01041830163014060a2a864886f84d010d0104040600906ed50000300a06082a8648ce3d040302034700304402"
+            hex"20273ead32de2f775222c229f030e6e1b6bbdf9cde79017a7bff2726c20317458102202d754fa19efa9d7358bf062a54"
+            hex"2a2a55d9e7662e95435a2bb4991e3c31835b91308201363081dda003020102020101300a06082a8648ce3d040302301c"
+            hex"311a301806035504030c1141726b68652053475820526f6f74204341301e170d3236303130313030303030305a170d33"
+            hex"35303130313030303030305a301c311a301806035504030c1141726b68652053475820526f6f74204341305930130607"
+            hex"2a8648ce3d020106082a8648ce3d030107034200047a9837b9a369f2b7d72bed3f74a53a5168ad04c4b8629fed77ab07"
+            hex"6a623e00bbe1b08674a0353dcf830cb2368cd6702bb9ef715b854eff592bc3952d811666cfa310300e300c0603551d13"
+            hex"0101ff04023000300a06082a8648ce3d0403020348003045022100f9d5f62631bff9c2ffa6ca444b57d000db83a0503e"
+            hex"cb65f672680fe2fe0dc4f602207491bda514ca44076b6fd0478cd84b3aa848fbe58b2d660eb4f6d3f299de3ae4";
+    }
+
+    /// 9. End-to-end: `ActionGate` e `ArkheValidityBridge` aceitam citação Intel DCAP real com assinaturas
+    ///    ECDSA-P256 `high-s` via `NativeDcapQuoteVerifier` real conectado ao `WavsSgxTeeVerifier`.
+    function test_action_gate_and_bridge_accept_real_high_s_native_dcap_quote() public {
+        _setupRealNativeDcapVerifier();
+
+        uint64 fetchedAt = uint64(vm.getBlockTimestamp() - 30);
+        bytes32 signerKey =
+            keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(agentSigner)));
+
+        // ActionGate com citação SGX v3 real high-s vinculada ao msgHash.
+        (, bytes32 msgHash) = _buildDualFactorRequestV2(
+            AGENT_PK,
+            PROPOSAL_HASH,
+            MODEL_ID_HV,
+            1,
+            PROMPT,
+            gate.CAP_DUAL_FACTOR_BN254_TEE(),
+            bytes32(0),
+            bytes32(0),
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+        );
+        bytes32 gateRdHead = keccak256(abi.encodePacked("ARKHE-TEE", msgHash));
+        bytes memory gateHighSQuote = _buildRealSgxV3Quote(gateRdHead, false, true, _nativeDcapValidHighSCertChain());
+        bytes memory gateTee = _makeTeeAttestationCustom(
+            msgHash,
+            abi.encodePacked(gateRdHead, bytes32(0)),
+            PINNED_MR_ENCLAVE,
+            PINNED_MR_SIGNER,
+            fetchedAt,
+            TCB_UP_TO_DATE,
+            WAVS_PK_1,
+            WAVS_PK_2,
+            gateHighSQuote
+        );
+
+        ActionGate.GateResult memory gateRes = _execHighValueActionWithTee(1, gateTee);
+        assertTrue(gateRes.approved);
+        assertEq(gateRes.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(signerKey), 1);
+
+        // ArkheValidityBridge com citação SGX v3 real high-s vinculada ao settlementDigest.
+        uint256 blockNum = 301;
+        bytes32 stateRoot = keccak256("state-root-native-dcap-high-s-301");
+        bytes32 settlementDigest =
+            bridge.computeSettlementDigest(blockNum, stateRoot, bridge.PROOF_SCHEME_BN254_GROTH16_TEE_V1());
+        bytes32 bridgeRdHead = keccak256(abi.encodePacked("ARKHE-TEE", settlementDigest));
+        bytes memory bridgeHighSQuote =
+            _buildRealSgxV3Quote(bridgeRdHead, false, true, _nativeDcapValidHighSCertChain());
+        bytes memory bridgeTee = _makeTeeAttestationCustom(
+            settlementDigest,
+            abi.encodePacked(bridgeRdHead, bytes32(0)),
+            PINNED_MR_ENCLAVE,
+            PINNED_MR_SIGNER,
+            fetchedAt,
+            TCB_UP_TO_DATE,
+            WAVS_PK_1,
+            WAVS_PK_2,
+            bridgeHighSQuote
+        );
+
+        _settleBridgeWithTee(blockNum, stateRoot, bridgeTee, false);
+        assertEq(bridge.settledBlocks(blockNum), stateRoot);
+    }
+
+    /// 10. End-to-end: `ActionGate` e `ArkheValidityBridge` rejeitam fail-closed (sem consumir nonce)
+    ///     enclave em modo DEBUG, certificado X.509 expirado e Root CA sem `BasicConstraints CA:TRUE`.
+    function test_action_gate_and_bridge_reject_debug_enclave_and_expired_x509_via_native_dcap() public {
+        _setupRealNativeDcapVerifier();
+
+        uint64 fetchedAt = uint64(vm.getBlockTimestamp() - 30);
+        bytes32 signerKey =
+            keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(agentSigner)));
+
+        (, bytes32 msgHash) = _buildDualFactorRequestV2(
+            AGENT_PK,
+            PROPOSAL_HASH,
+            MODEL_ID_HV,
+            1,
+            PROMPT,
+            gate.CAP_DUAL_FACTOR_BN254_TEE(),
+            bytes32(0),
+            bytes32(0),
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+        );
+        bytes32 gateRdHead = keccak256(abi.encodePacked("ARKHE-TEE", msgHash));
+
+        uint256 blockNum = 302;
+        bytes32 stateRoot = keccak256("state-root-native-dcap-reject-302");
+        bytes32 settlementDigest =
+            bridge.computeSettlementDigest(blockNum, stateRoot, bridge.PROOF_SCHEME_BN254_GROTH16_TEE_V1());
+        bytes32 bridgeRdHead = keccak256(abi.encodePacked("ARKHE-TEE", settlementDigest));
+
+        // 10a. Enclave SGX em modo DEBUG -> rejeitado em ActionGate e ArkheValidityBridge sem consumir nonce.
+        {
+            bytes memory debugGateTee = _makeTeeAttestationCustom(
+                msgHash,
+                abi.encodePacked(gateRdHead, bytes32(0)),
+                PINNED_MR_ENCLAVE,
+                PINNED_MR_SIGNER,
+                fetchedAt,
+                TCB_UP_TO_DATE,
+                WAVS_PK_1,
+                WAVS_PK_2,
+                _buildRealSgxV3Quote(gateRdHead, true, false, _nativeDcapValidHighSCertChain())
+            );
+            ActionGate.GateResult memory debugRes = _execHighValueActionWithTee(1, debugGateTee);
+            assertFalse(debugRes.approved);
+            assertEq(debugRes.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+            assertEq(gate.lastNonce(signerKey), 0);
+
+            bytes memory debugBridgeTee = _makeTeeAttestationCustom(
+                settlementDigest,
+                abi.encodePacked(bridgeRdHead, bytes32(0)),
+                PINNED_MR_ENCLAVE,
+                PINNED_MR_SIGNER,
+                fetchedAt,
+                TCB_UP_TO_DATE,
+                WAVS_PK_1,
+                WAVS_PK_2,
+                _buildRealSgxV3Quote(bridgeRdHead, true, false, _nativeDcapValidHighSCertChain())
+            );
+            _settleBridgeWithTee(blockNum, stateRoot, debugBridgeTee, true);
+        }
+
+        // 10b. Certificado X.509 PCK Leaf expirado -> rejeitado em ambos sem consumir nonce.
+        {
+            bytes memory expiredGateTee = _makeTeeAttestationCustom(
+                msgHash,
+                abi.encodePacked(gateRdHead, bytes32(0)),
+                PINNED_MR_ENCLAVE,
+                PINNED_MR_SIGNER,
+                fetchedAt,
+                TCB_UP_TO_DATE,
+                WAVS_PK_1,
+                WAVS_PK_2,
+                _buildRealSgxV3Quote(gateRdHead, false, false, _nativeDcapExpiredLeafCertChain())
+            );
+            ActionGate.GateResult memory expiredRes = _execHighValueActionWithTee(1, expiredGateTee);
+            assertFalse(expiredRes.approved);
+            assertEq(expiredRes.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+            assertEq(gate.lastNonce(signerKey), 0);
+
+            bytes memory expiredBridgeTee = _makeTeeAttestationCustom(
+                settlementDigest,
+                abi.encodePacked(bridgeRdHead, bytes32(0)),
+                PINNED_MR_ENCLAVE,
+                PINNED_MR_SIGNER,
+                fetchedAt,
+                TCB_UP_TO_DATE,
+                WAVS_PK_1,
+                WAVS_PK_2,
+                _buildRealSgxV3Quote(bridgeRdHead, false, false, _nativeDcapExpiredLeafCertChain())
+            );
+            _settleBridgeWithTee(blockNum, stateRoot, expiredBridgeTee, true);
+        }
+
+        // 10c. Certificado CA sem BasicConstraints CA:TRUE -> rejeitado em ambos sem consumir nonce.
+        {
+            bytes memory nonCaGateTee = _makeTeeAttestationCustom(
+                msgHash,
+                abi.encodePacked(gateRdHead, bytes32(0)),
+                PINNED_MR_ENCLAVE,
+                PINNED_MR_SIGNER,
+                fetchedAt,
+                TCB_UP_TO_DATE,
+                WAVS_PK_1,
+                WAVS_PK_2,
+                _buildRealSgxV3Quote(gateRdHead, false, false, _nativeDcapRootWithoutCaCertChain())
+            );
+            ActionGate.GateResult memory nonCaRes = _execHighValueActionWithTee(1, nonCaGateTee);
+            assertFalse(nonCaRes.approved);
+            assertEq(nonCaRes.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+            assertEq(gate.lastNonce(signerKey), 0);
+
+            bytes memory nonCaBridgeTee = _makeTeeAttestationCustom(
+                settlementDigest,
+                abi.encodePacked(bridgeRdHead, bytes32(0)),
+                PINNED_MR_ENCLAVE,
+                PINNED_MR_SIGNER,
+                fetchedAt,
+                TCB_UP_TO_DATE,
+                WAVS_PK_1,
+                WAVS_PK_2,
+                _buildRealSgxV3Quote(bridgeRdHead, false, false, _nativeDcapRootWithoutCaCertChain())
+            );
+            _settleBridgeWithTee(blockNum, stateRoot, nonCaBridgeTee, true);
         }
     }
 }
