@@ -24,7 +24,7 @@ use ed25519_dalek::SigningKey;
 
 const POLICY_ID: &str = "arkhe-constitution";
 const AGENT_ID: &str = "550e8400-e29b-41d4-a716-446655440000";
-const KEY_ID: &str = "dev-founder-key-NOT-FOR-PRODUCTION";
+const KEY_ID: &str = "test-founder-key-v1";
 const ISSUED_AT: i64 = 1_795_132_800; // 2026-11-20T00:00:00Z
 const EXPIRES_AT: i64 = 1_797_724_800; // 2026-12-20T00:00:00Z
 const NOW: i64 = 1_795_200_000;
