@@ -318,7 +318,7 @@ impl MysticetiConsensusEngine {
         let now = Self::now_unix_secs();
         let response = self.process_authenticated_frame(&frame, now);
         let payload = serde_json::to_vec(&response)?;
-        let resp_frame = sign_frame(&self.node_id, &self.signing_key, payload);
+        let resp_frame = sign_frame(&self.node_id, &self.signing_key, payload, now);
         write_frame(&mut stream, &resp_frame).await
     }
 
@@ -600,7 +600,7 @@ mod tests {
             },
         };
         let payload = serde_json::to_vec(&msg).unwrap();
-        let frame = sign_frame("client-1", &client_sk, payload);
+        let frame = sign_frame("client-1", &client_sk, payload, 1_700_000_000);
 
         let unauth_resp = engine.process_authenticated_frame(&frame, 1_700_000_000);
         assert!(matches!(unauth_resp, HyperspaceResponse::Rejected { .. }));
