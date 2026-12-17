@@ -54,6 +54,33 @@ def test_default_instantiation_succeeds_without_errors() -> None:
     assert report["plan"]["selected_action"] is not None
 
 
+def test_default_body_fails_closed_when_simulation_fallback_disabled_and_socket_missing() -> None:
+    from pathlib import Path
+    from unittest import mock
+
+    import pytest
+    from arkhe_runtime import embodiment as emb_mod
+    from arkhe_runtime.embodiment import EtherCatTransportError
+
+    with (
+        mock.patch.object(
+            emb_mod,
+            "_discover_bridge_library",
+            return_value=Path("/tmp/libarkhe_python_bridge_missing_daemon.so"),
+        ),
+        mock.patch.object(
+            emb_mod,
+            "_RustEtherCatBridge",
+            side_effect=EtherCatTransportError(
+                "daemon arkhe-ethercat-daemon inacessível no socket "
+                "'/run/arkhe-broker/ethercat-bridge.sock'"
+            ),
+        ),
+    ):
+        with pytest.raises(EtherCatTransportError):
+            AgenticCognitiveCycle(allow_simulation_fallback=False)
+
+
 def test_unified_htn_method_accepts_both_task_and_goal_signatures() -> None:
     functional = HTNMethod(
         name="fn_method",
@@ -177,12 +204,13 @@ def test_single_action_gate_dispatch_per_step_for_evm_and_wormgraph_clients() ->
     assert r_evm["action_gate"]["approved"] is True
     assert r_evm["action_gate_receipt"]["approved"] is True
 
-    # 2. Cliente WormGraph LocalActionGateClient deve ser invocado exatamente 1 vez por passo.
+    # 2. Cliente WormGraph LocalActionGateClient (off-chain) deve ser invocado exatamente 1 vez por passo.
     wg_client = LocalActionGateClient()
     cycle_wg = AgenticCognitiveCycle(
         body=SimulatedBody(),
         wormgraph_client=InMemoryWormGraphClient(),
         action_gate_client=wg_client,
+        strict_onchain_finality=False,
     )
     r_wg = cycle_wg.step(CRITICAL, external_goal="VIABILITY")
     assert len(wg_client.history) == 1
@@ -201,6 +229,7 @@ def test_single_action_gate_dispatch_per_step_for_evm_and_wormgraph_clients() ->
     cycle_gated = AgenticCognitiveCycle(
         body=gated_body,
         action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
     )
     assert gated_body.require_actuation_grant is True
     # Chamada direta sem grant falha fechado
@@ -232,3 +261,296 @@ def test_decide_mutate_false_is_side_effect_free_with_episodic_clients() -> None
     assert np.array_equal(cycle.projector.W1, w1_before)
     assert np.array_equal(cycle.curiosity.fast.T, fast_t_before)
     assert cycle.step_index == step_before
+
+
+def _encode_abi_gate_result_hex(
+    *,
+    approved: bool,
+    reason_code: str,
+    receipt_hash: str,
+    chat_seed: str,
+    reply_hash: str,
+    reply: bytes,
+) -> str:
+    from arkhe_runtime.action_gate_client import (
+        _encode_bytes32,
+        _encode_dynamic_bytes,
+        _encode_uint256,
+    )
+
+    body = (
+        _encode_uint256(1 if approved else 0)
+        + _encode_bytes32(reason_code)
+        + _encode_bytes32(receipt_hash)
+        + _encode_bytes32(chat_seed)
+        + _encode_bytes32(reply_hash)
+        + _encode_uint256(32 * 6)
+        + _encode_dynamic_bytes(reply)
+    )
+    return "0x" + (_encode_uint256(32) + body).hex()
+
+
+def test_agentic_cycle_rejects_unbound_mined_receipt_and_blocks_actuation() -> None:
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from unittest import mock
+
+    from arkhe_runtime import action_gate_client as agc_mod
+    from arkhe_runtime import embodiment as emb_mod
+    from arkhe_runtime.action_gate_client import (
+        _COMPUTE_MESSAGE_HASH_SELECTOR,
+        _EXECUTE_ACTION_SELECTOR,
+        _RECEIPT_ANCHOR_SELECTOR,
+        REASON_ANCHOR_ADDRESS_UNBOUND_HEX,
+        REASON_APPROVED_HEX,
+        REASON_RECEIPT_BINDING_MISMATCH_HEX,
+        _encode_bytes32,
+        _encode_uint256,
+    )
+    from arkhe_runtime.embodiment import EtherCatHumanoidBody
+    from arkhe_runtime.episodic_memory import RECEIPT_ANCHORED_TOPIC0, compute_mmr_root
+
+    gate_addr = "0x000000000000000000000000000000000000beef"
+    anchor_addr = "0x000000000000000000000000000000000000a11c"
+    spoof_addr = "0x000000000000000000000000000000000000dead"
+    other_gate_addr = "0x000000000000000000000000000000000000cafe"
+    zero_addr = "0x0000000000000000000000000000000000000000"
+
+    model_id = keccak256_hex(b"chatevm-binding-model-v1")
+    wrong_model_id = keccak256_hex(b"chatevm-spoofed-model-v2")
+    receipt_hash = keccak256_hex(b"preflight-bound-receipt")
+    wrong_receipt_hash = keccak256_hex(b"tampered-mined-receipt")
+    chat_seed = keccak256_hex(b"preflight-bound-seed")
+    wrong_chat_seed = keccak256_hex(b"tampered-mined-seed")
+    reply = b"bound-actuation-reply"
+    reply_hash = keccak256_hex(reply)
+    tx_hash = keccak256_hex(b"tx-bound-canonical")
+    wrong_tx_hash = keccak256_hex(b"tx-reorg-mismatch")
+
+    preflight_hex = _encode_abi_gate_result_hex(
+        approved=True,
+        reason_code=REASON_APPROVED_HEX,
+        receipt_hash=receipt_hash,
+        chat_seed=chat_seed,
+        reply_hash=reply_hash,
+        reply=reply,
+    )
+
+    selector_anchor = "0x" + _RECEIPT_ANCHOR_SELECTOR.hex()
+    selector_msg_hash = "0x" + _COMPUTE_MESSAGE_HASH_SELECTOR.hex()
+    selector_exec = "0x" + _EXECUTE_ACTION_SELECTOR.hex()
+
+    def _abi_address_word(addr: str) -> str:
+        clean = addr[2:] if addr.startswith("0x") else addr
+        return "0x" + ("00" * 12) + clean.lower()
+
+    def _make_receipt(
+        *,
+        emitter: str = anchor_addr,
+        log_receipt_hash: str = receipt_hash,
+        log_model_id: str = model_id,
+        log_chat_seed: str = chat_seed,
+        receipt_tx_hash: str = tx_hash,
+        receipt_to: str = gate_addr,
+    ) -> dict[str, object]:
+        mmr_root = compute_mmr_root([log_receipt_hash])
+        log_data = (
+            "0x"
+            + (
+                _encode_bytes32(log_chat_seed) + _encode_uint256(1) + _encode_bytes32(mmr_root)
+            ).hex()
+        )
+        return {
+            "status": "0x1",
+            "transactionHash": receipt_tx_hash,
+            "to": receipt_to,
+            "logs": [
+                {
+                    "address": emitter,
+                    "blockNumber": "0x1",
+                    "transactionHash": receipt_tx_hash,
+                    "topics": [
+                        RECEIPT_ANCHORED_TOPIC0,
+                        log_receipt_hash,
+                        ZERO_BYTES32_HEX,
+                        log_model_id,
+                    ],
+                    "data": log_data,
+                }
+            ],
+        }
+
+    state: dict[str, object] = {
+        "anchor_word": _abi_address_word(anchor_addr),
+        "tx_receipt": _make_receipt(),
+        "methods": [],
+    }
+
+    class _RpcHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            method = req["method"]
+            params = req.get("params") or []
+            methods = state["methods"]
+            assert isinstance(methods, list)
+            methods.append(method)
+
+            result: object
+            if method == "eth_call":
+                call_obj = params[0]
+                data = str(call_obj.get("data", "")).lower()
+                if data.startswith(selector_anchor):
+                    result = state["anchor_word"]
+                elif data.startswith(selector_msg_hash):
+                    result = keccak256_hex(b"digest-http-jsonrpc")
+                elif data.startswith(selector_exec):
+                    result = preflight_hex
+                else:
+                    raise AssertionError(f"eth_call inesperado: {data}")
+            elif method == "eth_sendTransaction":
+                result = tx_hash
+            elif method == "eth_getTransactionReceipt":
+                result = state["tx_receipt"]
+            else:
+                raise AssertionError(f"método JSON-RPC inesperado: {method}")
+
+            payload = json.dumps(
+                {"jsonrpc": "2.0", "id": req.get("id", 1), "result": result}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RpcHandler)
+    port = server.server_address[1]
+    rpc_url = f"http://127.0.0.1:{port}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        # 1. Controle positivo: anchor_address=None resolvido via receiptAnchor() e todos os 6 vínculos válidos.
+        state["anchor_word"] = _abi_address_word(anchor_addr)
+        state["tx_receipt"] = _make_receipt()
+        state["methods"] = []
+
+        with mock.patch.object(emb_mod, "_discover_bridge_library", return_value=None):
+            ok_body = EtherCatHumanoidBody(allow_simulation_fallback=True)
+        ok_client = ActionGateClient(
+            rpc_url=rpc_url,
+            gate_address=gate_addr,
+            anchor_address=None,
+            model_id=model_id,
+            private_key="0x" + ("11" * 32),
+            sender_address="0x" + ("02" * 20),
+            receipt_poll_attempts=1,
+            receipt_poll_interval_secs=0.0,
+        )
+        ok_cycle = AgenticCognitiveCycle(
+            body=ok_body,
+            action_gate_client=ok_client,
+            strict_onchain_finality=True,
+        )
+        with (
+            mock.patch.object(
+                agc_mod, "_sign_digest_secp256k1", return_value=(b"\x01" * 65, b"\x02" * 20)
+            ),
+            mock.patch.object(ok_body, "apply", wraps=ok_body.apply) as ok_apply_spy,
+        ):
+            ok_report = ok_cycle.step(NOMINAL, external_goal="COMPETENCE")
+        assert ok_report["actuation_allowed"] is True
+        assert ok_report["action_gate"]["approved"] is True
+        assert ok_apply_spy.call_count == 1
+        assert ok_client.anchor_address == anchor_addr
+
+        # 2. Seis casos de adulteração: qualquer remoção de checagem permite body.apply() e falha o teste.
+        tamper_cases = [
+            ("wrong_emitter", _make_receipt(emitter=spoof_addr)),
+            ("wrong_receipt_hash", _make_receipt(log_receipt_hash=wrong_receipt_hash)),
+            ("wrong_model_id", _make_receipt(log_model_id=wrong_model_id)),
+            ("wrong_chat_seed", _make_receipt(log_chat_seed=wrong_chat_seed)),
+            ("wrong_tx_hash", _make_receipt(receipt_tx_hash=wrong_tx_hash)),
+            ("wrong_to", _make_receipt(receipt_to=other_gate_addr)),
+        ]
+        for case_name, tampered_receipt in tamper_cases:
+            state["anchor_word"] = _abi_address_word(anchor_addr)
+            state["tx_receipt"] = tampered_receipt
+            state["methods"] = []
+
+            with mock.patch.object(emb_mod, "_discover_bridge_library", return_value=None):
+                body = EtherCatHumanoidBody(allow_simulation_fallback=True)
+            client = ActionGateClient(
+                rpc_url=rpc_url,
+                gate_address=gate_addr,
+                anchor_address=None,
+                model_id=model_id,
+                private_key="0x" + ("11" * 32),
+                sender_address="0x" + ("02" * 20),
+                receipt_poll_attempts=1,
+                receipt_poll_interval_secs=0.0,
+            )
+            cycle = AgenticCognitiveCycle(
+                body=body,
+                action_gate_client=client,
+                strict_onchain_finality=True,
+            )
+            with (
+                mock.patch.object(
+                    agc_mod, "_sign_digest_secp256k1", return_value=(b"\x01" * 65, b"\x02" * 20)
+                ),
+                mock.patch.object(body, "apply", wraps=body.apply) as apply_spy,
+            ):
+                report = cycle.step(NOMINAL, external_goal="COMPETENCE")
+
+            assert report["actuation_allowed"] is False, f"{case_name} deveria bloquear atuação"
+            assert apply_spy.call_count == 0, f"{case_name} não pode invocar body.apply()"
+            assert report["action_gate"]["approved"] is False, f"{case_name} deveria rejeitar gate"
+            assert report["action_gate"]["reason_code"] == REASON_RECEIPT_BINDING_MISMATCH_HEX, (
+                f"{case_name} retornou reason_code inesperado: {report['action_gate']['reason_code']}"
+            )
+            assert report["action_gate"]["receipt_hash"] is None
+
+        # 3. Âncora não vinculada (address(0)): falha fechada antes de eth_sendTransaction.
+        state["anchor_word"] = _abi_address_word(zero_addr)
+        state["tx_receipt"] = _make_receipt()
+        state["methods"] = []
+
+        with mock.patch.object(emb_mod, "_discover_bridge_library", return_value=None):
+            unbound_body = EtherCatHumanoidBody(allow_simulation_fallback=True)
+        unbound_client = ActionGateClient(
+            rpc_url=rpc_url,
+            gate_address=gate_addr,
+            anchor_address=None,
+            model_id=model_id,
+            private_key="0x" + ("11" * 32),
+            sender_address="0x" + ("02" * 20),
+            receipt_poll_attempts=1,
+            receipt_poll_interval_secs=0.0,
+        )
+        unbound_cycle = AgenticCognitiveCycle(
+            body=unbound_body,
+            action_gate_client=unbound_client,
+            strict_onchain_finality=True,
+        )
+        with (
+            mock.patch.object(
+                agc_mod, "_sign_digest_secp256k1", return_value=(b"\x01" * 65, b"\x02" * 20)
+            ),
+            mock.patch.object(unbound_body, "apply", wraps=unbound_body.apply) as unbound_spy,
+        ):
+            unbound_report = unbound_cycle.step(NOMINAL, external_goal="COMPETENCE")
+
+        assert unbound_report["actuation_allowed"] is False
+        assert unbound_spy.call_count == 0
+        assert unbound_report["action_gate"]["approved"] is False
+        assert unbound_report["action_gate"]["reason_code"] == REASON_ANCHOR_ADDRESS_UNBOUND_HEX
+        assert "eth_sendTransaction" not in state["methods"]
+    finally:
+        server.shutdown()
+        server.server_close()

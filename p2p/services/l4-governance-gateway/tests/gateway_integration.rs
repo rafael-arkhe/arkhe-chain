@@ -1,17 +1,20 @@
 use arkhe_ann_spec::{
-    ConvergenceBounds, RsiEvidenceBundle, RsiNostrEvent, RsiVerificationPolicy, FIXED_POINT_SCALE,
+    compute_bundle_header_digest, compute_nostr_state_digest, ConvergenceBounds, RsiEvidenceBundle,
+    RsiNostrEvent, RsiVerificationPolicy, WindingAccumulatorState, FIXED_POINT_SCALE,
 };
-use arkhe_core::Digest32;
-use arkhe_crypto::GatewayTrustPolicy;
+use arkhe_core::{hash_blake3, Digest32};
+use arkhe_crypto::{CryptoError, GatewayTrustPolicy, GatewayTrustRoot, RsiAdmissionCertificate};
 use arkhe_openclaw::ProposalScope;
 use axum::http::StatusCode;
 use l4_governance_gateway::{
-    build_router, GatewayError, HttpGatewayState, IngestRsiRequest, IngestRsiResponse,
-    IsolatedGatewayKeystore, L4GatewayService, ReplayError, WeightArtifactManifest,
+    build_router, GatewayError, GatewayKeyProvider, HttpGatewayState, IngestRsiRequest,
+    IngestRsiResponse, IsolatedGatewayKeystore, L4GatewayService, ReplayError,
+    WeightArtifactManifest,
 };
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const REAL_RSI_FIXTURE: &str =
     include_str!("../../../tests/fixtures/rsi_step_delta_v3_3_sharp.json");
@@ -143,6 +146,24 @@ fn test_multi_gateway_threshold_quorum_certification() {
     )
     .unwrap();
 
+    let delta_digest_hex = bundle
+        .nostr_event
+        .parsed_content()
+        .unwrap()
+        .delta_bundle_digest
+        .expect("delta_bundle_digest no fixture");
+    let mut quorum_manifest = WeightArtifactManifest {
+        weights_cid: "bafk2-blake3-quorum".into(),
+        target_layers: vec!["constitution_rules".into()],
+        modifies_protected_weights: false,
+        modifies_constitution: true,
+        parameter_delta_count: bundle.steps.len() as u64,
+        artifact_payload_digest: Some(delta_digest_hex),
+        nostr_event_id: Some(bundle.nostr_event.id.clone()),
+        publisher_signature: None,
+    };
+    quorum_manifest.sign_bip340(&TRUSTED_PRIVKEY_BYTES).unwrap();
+
     let req = IngestRsiRequest {
         bundle,
         proposer_id: "trainer-quorum".into(),
@@ -150,14 +171,7 @@ fn test_multi_gateway_threshold_quorum_certification() {
         new_weights_cid: "bafk2-blake3-quorum".into(),
         // Caller attempts to downgrade to Standard, but constitutional manifest overrides it
         scope: ProposalScope::Standard,
-        artifact_manifest: Some(WeightArtifactManifest {
-            weights_cid: "bafk2-blake3-quorum".into(),
-            target_layers: vec!["constitution_rules".into()],
-            modifies_protected_weights: false,
-            modifies_constitution: true,
-            parameter_delta_count: 0,
-            artifact_payload_digest: None,
-        }),
+        artifact_manifest: Some(quorum_manifest),
     };
     let resp1 = gw1.ingest_and_certify(req.clone()).unwrap();
     let resp2 = gw2.ingest_and_certify(req).unwrap();
@@ -237,10 +251,10 @@ async fn test_http_ingestion_endpoint_auth_and_error_codes() {
         )
         .unwrap(),
     );
-    let app = build_router(HttpGatewayState {
+    let app = build_router(HttpGatewayState::new(
         service,
-        bearer_token: "secret-gateway-token-v2".to_string(),
-    });
+        "secret-gateway-token-v2".to_string(),
+    ));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -418,4 +432,675 @@ fn test_gateway_sqlite_wal_blocks_concurrent_multi_worker_replay() {
     let _ = std::fs::remove_file(&store_path);
     let _ = std::fs::remove_file(store_path.with_extension("sqlite-wal"));
     let _ = std::fs::remove_file(store_path.with_extension("sqlite-shm"));
+}
+
+struct SlowSignKeystore {
+    inner: IsolatedGatewayKeystore,
+    sign_delay: Duration,
+    in_flight: Arc<AtomicUsize>,
+    entered: Arc<AtomicUsize>,
+}
+
+impl SlowSignKeystore {
+    fn new(gateway_id: &str, sign_delay: Duration) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(AtomicUsize::new(0));
+        (
+            Self {
+                inner: IsolatedGatewayKeystore::generate(gateway_id),
+                sign_delay,
+                in_flight: Arc::clone(&in_flight),
+                entered: Arc::clone(&entered),
+            },
+            in_flight,
+            entered,
+        )
+    }
+}
+
+impl GatewayKeyProvider for SlowSignKeystore {
+    fn gateway_id(&self) -> &str {
+        self.inner.gateway_id()
+    }
+
+    fn trust_root(&self) -> GatewayTrustRoot {
+        self.inner.trust_root()
+    }
+
+    fn is_ready(&self) -> bool {
+        self.inner.is_ready()
+    }
+
+    fn issue_certificate(
+        &self,
+        proposal_id: Digest32,
+        final_accumulator_hash: Digest32,
+        delta_bundle_digest: Digest32,
+        nostr_event_id: Digest32,
+        certified_scope: ProposalScope,
+        manifest_digest: Digest32,
+        issued_at: u64,
+    ) -> Result<RsiAdmissionCertificate, CryptoError> {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        self.entered.fetch_add(1, Ordering::AcqRel);
+        std::thread::sleep(self.sign_delay);
+        let res = self.inner.issue_certificate(
+            proposal_id,
+            final_accumulator_hash,
+            delta_bundle_digest,
+            nostr_event_id,
+            certified_scope,
+            manifest_digest,
+            issued_at,
+        );
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        res
+    }
+}
+
+fn build_distinct_signed_bundle(index: usize) -> (RsiEvidenceBundle, String) {
+    let mut bundle = load_fixture();
+    let mut privkey = [0u8; 32];
+    privkey.fill(0x21u8.wrapping_add(index as u8));
+    let signing_key =
+        k256::schnorr::SigningKey::from_bytes((&privkey).into()).expect("chave BIP-340");
+    let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
+
+    let unique_param_hash = hash_blake3(format!("param-delta-concurrent-{index}").as_bytes());
+    bundle.steps[0].payload.param_delta_hash = unique_param_hash.to_hex();
+
+    let mut acc = WindingAccumulatorState::try_new(
+        bundle.quasi_periodic_modulus,
+        bundle.steps.len(),
+        bundle.convergence_bounds,
+    )
+    .expect("inicializar acumulador");
+    let mut concatenated_delta_digests = Vec::with_capacity(bundle.steps.len() * 32);
+
+    for (idx, record) in bundle.steps.iter_mut().enumerate() {
+        let step = (idx + 1) as u64;
+        let canonical_delta = record
+            .payload
+            .to_canonical_json_bytes()
+            .expect("json canônico do passo");
+        let delta_digest = hash_blake3(&canonical_delta);
+        record.delta_digest = delta_digest.to_hex();
+        concatenated_delta_digests.extend_from_slice(delta_digest.as_bytes());
+
+        let prev_hash = acc.accumulator_hash();
+        record.previous_accumulator_hash = prev_hash.to_hex();
+        let metrics = record.payload.to_step_metrics(step).expect("métricas");
+        let next_hash = acc
+            .wind_step(&canonical_delta, &metrics)
+            .expect("transição do acumulador");
+        record.winding_index = acc.winding_index();
+        record.accumulator_hash = next_hash.to_hex();
+    }
+
+    let final_acc_hex = acc.accumulator_hash().to_hex();
+    let delta_bundle_digest = hash_blake3(&concatenated_delta_digests).to_hex();
+    bundle.final_accumulator_hash = final_acc_hex.clone();
+
+    let mut content = bundle
+        .nostr_event
+        .parsed_content()
+        .expect("conteúdo Nostr do fixture");
+    content.accumulator_hash = Some(final_acc_hex);
+    content.delta_bundle_digest = Some(delta_bundle_digest);
+    content.bundle_header_digest = compute_bundle_header_digest(&bundle)
+        .expect("digest do cabeçalho")
+        .to_hex();
+    content.state_digest = Some(
+        compute_nostr_state_digest(&content)
+            .expect("digest de estado")
+            .to_hex(),
+    );
+
+    let created_at = bundle.nostr_event.created_at + index as u64 + 1;
+    bundle.nostr_event = RsiNostrEvent::sign_nip01(
+        &content,
+        &privkey,
+        created_at,
+        bundle.nostr_event.tags.clone(),
+    )
+    .expect("assinar evento NIP-01");
+
+    (bundle, pubkey_hex)
+}
+
+async fn send_raw_http_post(
+    addr: std::net::SocketAddr,
+    path: &str,
+    auth: Option<&str>,
+    body: &str,
+) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let auth_hdr = auth
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{auth_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).await.unwrap();
+    let status: u16 = raw
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("0")
+        .parse()
+        .unwrap_or(0);
+    let resp_body = raw
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    (status, resp_body)
+}
+
+async fn send_raw_http_get(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).await.unwrap();
+    let status: u16 = raw
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("0")
+        .parse()
+        .unwrap_or(0);
+    let resp_body = raw
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    (status, resp_body)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_concurrent_ingest_does_not_starve_health_and_readiness_probes() {
+    use tokio::net::TcpListener;
+
+    let store_path = temp_store_path("concurrent_probe_starvation");
+    let mut bundles = Vec::with_capacity(4);
+    let mut pubkeys = Vec::with_capacity(4);
+    for idx in 0..4 {
+        let (bundle, pubkey) = build_distinct_signed_bundle(idx);
+        bundles.push(bundle);
+        pubkeys.push(pubkey);
+    }
+
+    let (keystore, _in_flight, entered) =
+        SlowSignKeystore::new("gw-slow-sign", Duration::from_millis(400));
+    let policy = RsiVerificationPolicy::with_training_defaults(pubkeys);
+    let service = Arc::new(L4GatewayService::new(keystore, policy, &store_path).unwrap());
+    let app = build_router(HttpGatewayState::with_concurrency(
+        service,
+        "probe-starvation-token".to_string(),
+        4,
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let mut ingest_handles = Vec::with_capacity(4);
+    for (idx, bundle) in bundles.into_iter().enumerate() {
+        let req = IngestRsiRequest {
+            bundle,
+            proposer_id: format!("trainer-concurrent-{idx}"),
+            description: format!("concurrent ingest {idx}"),
+            new_weights_cid: format!("bafk2-blake3-concurrent-{idx}"),
+            scope: ProposalScope::ProtectedWeights,
+            artifact_manifest: None,
+        };
+        let body = serde_json::to_string(&req).unwrap();
+        ingest_handles.push(tokio::spawn(async move {
+            send_raw_http_post(
+                addr,
+                "/v2/rsi/ingest",
+                Some("probe-starvation-token"),
+                &body,
+            )
+            .await
+        }));
+    }
+
+    // Aguarda pelo menos duas ingestões entrarem na assinatura lenta (400 ms) para garantir
+    // que todas as 2 threads worker do Tokio ficariam bloqueadas se o handler fosse inline.
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while entered.load(Ordering::Acquire) < 2 {
+        assert!(
+            Instant::now() < wait_deadline,
+            "ingestões concorrentes não entraram em issue_certificate dentro do prazo"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    for path in ["/healthz", "/readyz", "/v1/trust-root"] {
+        let started = Instant::now();
+        let (status, body) = tokio::time::timeout(
+            Duration::from_millis(150),
+            send_raw_http_get(addr, path),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "sonda {path} excedeu 150 ms durante rajada concorrente de ingestão (starvation do runtime Tokio)"
+            )
+        });
+        let elapsed = started.elapsed();
+        assert_eq!(
+            status,
+            StatusCode::OK.as_u16(),
+            "sonda {path} retornou status inesperado {status}: {body}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "sonda {path} levou {elapsed:?} (>= 150 ms) durante ingestão concorrente"
+        );
+    }
+
+    for handle in ingest_handles {
+        let (status, body) = handle.await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK.as_u16(),
+            "ingestão concorrente falhou com status {status}: {body}"
+        );
+    }
+
+    server_task.abort();
+    let _ = std::fs::remove_file(&store_path);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_ingest_backpressure_timeout_and_unauthenticated_bypass() {
+    use tokio::net::TcpListener;
+
+    let store_path = temp_store_path("backpressure_timeout");
+    let (bundle1, pubkey1) = build_distinct_signed_bundle(10);
+    let (bundle2, pubkey2) = build_distinct_signed_bundle(11);
+
+    let (keystore, _in_flight, entered) =
+        SlowSignKeystore::new("gw-backpressure", Duration::from_millis(400));
+    let policy = RsiVerificationPolicy::with_training_defaults(vec![pubkey1, pubkey2]);
+    let service = Arc::new(L4GatewayService::new(keystore, policy, &store_path).unwrap());
+    let app = build_router(
+        HttpGatewayState::with_concurrency(service, "backpressure-token".to_string(), 1)
+            .with_ingest_permit_timeout(Duration::from_millis(80)),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let body1 = serde_json::to_string(&IngestRsiRequest {
+        bundle: bundle1,
+        proposer_id: "trainer-bp-1".into(),
+        description: "permit holder".into(),
+        new_weights_cid: "bafk2-blake3-bp-1".into(),
+        scope: ProposalScope::ProtectedWeights,
+        artifact_manifest: None,
+    })
+    .unwrap();
+    let body2 = serde_json::to_string(&IngestRsiRequest {
+        bundle: bundle2,
+        proposer_id: "trainer-bp-2".into(),
+        description: "queued request".into(),
+        new_weights_cid: "bafk2-blake3-bp-2".into(),
+        scope: ProposalScope::ProtectedWeights,
+        artifact_manifest: None,
+    })
+    .unwrap();
+
+    let first_handle = tokio::spawn(async move {
+        send_raw_http_post(addr, "/v2/rsi/ingest", Some("backpressure-token"), &body1).await
+    });
+
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while entered.load(Ordering::Acquire) < 1 {
+        assert!(Instant::now() < wait_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 1. Requisição sem bearer token deve retornar 401 imediatamente sem consumir permissão.
+    let unauth_start = Instant::now();
+    let (unauth_status, _) = send_raw_http_post(addr, "/v2/rsi/ingest", None, &body2).await;
+    assert_eq!(unauth_status, StatusCode::UNAUTHORIZED.as_u16());
+    assert!(
+        unauth_start.elapsed() < Duration::from_millis(80),
+        "401 não deve aguardar semáforo de ingestão"
+    );
+
+    // 2. /readyz permanece independente do semáforo de ingestão.
+    let (readyz_status, _) = tokio::time::timeout(
+        Duration::from_millis(150),
+        send_raw_http_get(addr, "/readyz"),
+    )
+    .await
+    .expect("/readyz deve responder sem bloquear no semáforo de ingestão");
+    assert_eq!(readyz_status, StatusCode::OK.as_u16());
+
+    // 3. Segunda requisição autenticada excede o timeout de backpressure e falha fechada com 503.
+    let (overflow_status, overflow_body) =
+        send_raw_http_post(addr, "/v2/rsi/ingest", Some("backpressure-token"), &body2).await;
+    assert_eq!(
+        overflow_status,
+        StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+        "esperado HTTP 503 por backpressure, recebido {overflow_status}: {overflow_body}"
+    );
+
+    let (first_status, first_body) = first_handle.await.unwrap();
+    assert_eq!(
+        first_status,
+        StatusCode::OK.as_u16(),
+        "primeira ingestão deve concluir com 200: {first_body}"
+    );
+
+    server_task.abort();
+    let _ = std::fs::remove_file(&store_path);
+}
+
+#[test]
+fn test_gateway_rejects_unsigned_and_downgraded_artifact_manifest() {
+    let store_path = temp_store_path("unsigned_manifest_reject");
+    let bundle = load_fixture();
+    let other_privkey: [u8; 32] = [0x22; 32];
+    let other_pubkey_hex = hex::encode(
+        k256::schnorr::SigningKey::from_bytes((&other_privkey).into())
+            .expect("chave secundária BIP-340")
+            .verifying_key()
+            .to_bytes(),
+    );
+    let policy = RsiVerificationPolicy::with_training_defaults(vec![
+        TRUSTED_PUBKEY_HEX.to_string(),
+        other_pubkey_hex,
+    ]);
+    let gw = L4GatewayService::new(
+        IsolatedGatewayKeystore::generate("gw-manifest-auth"),
+        policy,
+        &store_path,
+    )
+    .unwrap();
+
+    let delta_digest_hex = bundle
+        .nostr_event
+        .parsed_content()
+        .unwrap()
+        .delta_bundle_digest
+        .expect("delta_bundle_digest no fixture");
+    let event_id_hex = bundle.nostr_event.id.clone();
+    let step_count = bundle.steps.len() as u64;
+    assert!(step_count > 0, "fixture deve conter passos de delta");
+
+    let make_req = |manifest: WeightArtifactManifest| IngestRsiRequest {
+        bundle: bundle.clone(),
+        proposer_id: "trainer-auth".into(),
+        description: "teste de autenticacao do manifesto".into(),
+        new_weights_cid: "bafk2-blake3-auth".into(),
+        scope: ProposalScope::Standard,
+        artifact_manifest: Some(manifest),
+    };
+
+    // 1. Manifesto não assinado tentando downgrade para ProposalScope::Standard -> rejeitado
+    let unsigned_downgrade = WeightArtifactManifest {
+        weights_cid: "bafk2-blake3-auth".into(),
+        target_layers: vec!["runtime_heuristic".into()],
+        modifies_protected_weights: false,
+        modifies_constitution: false,
+        parameter_delta_count: 0,
+        artifact_payload_digest: None,
+        nostr_event_id: None,
+        publisher_signature: None,
+    };
+    let err = gw
+        .ingest_and_certify(make_req(unsigned_downgrade))
+        .expect_err("manifesto não assinado deve ser rejeitado");
+    assert!(matches!(
+        err,
+        GatewayError::Evidence(arkhe_ann_spec::RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
+    ));
+    assert_eq!(
+        gw.verified_event_count(),
+        0,
+        "manifesto rejeitado não pode queimar watermark de replay"
+    );
+
+    // 2. Manifesto assinado por outra chave confiável (diferente do pubkey do bundle) -> rejeitado
+    let mut wrong_signer = WeightArtifactManifest {
+        weights_cid: "bafk2-blake3-auth".into(),
+        target_layers: vec!["protected_weights".into()],
+        modifies_protected_weights: true,
+        modifies_constitution: false,
+        parameter_delta_count: step_count,
+        artifact_payload_digest: Some(delta_digest_hex.clone()),
+        nostr_event_id: Some(event_id_hex.clone()),
+        publisher_signature: None,
+    };
+    wrong_signer.sign_bip340(&other_privkey).unwrap();
+    let err = gw
+        .ingest_and_certify(make_req(wrong_signer))
+        .expect_err("assinatura de chave diferente do publicador do bundle deve falhar");
+    assert!(matches!(
+        err,
+        GatewayError::Evidence(arkhe_ann_spec::RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
+    ));
+
+    // 3. Manifesto assinado pelo publicador, mas com parameter_delta_count < bundle.steps.len() -> rejeitado
+    let mut downgraded_steps = WeightArtifactManifest {
+        weights_cid: "bafk2-blake3-auth".into(),
+        target_layers: vec!["runtime_heuristic".into()],
+        modifies_protected_weights: false,
+        modifies_constitution: false,
+        parameter_delta_count: 0,
+        artifact_payload_digest: Some(delta_digest_hex.clone()),
+        nostr_event_id: Some(event_id_hex.clone()),
+        publisher_signature: None,
+    };
+    downgraded_steps
+        .sign_bip340(&TRUSTED_PRIVKEY_BYTES)
+        .unwrap();
+    let err = gw
+        .ingest_and_certify(make_req(downgraded_steps))
+        .expect_err("parameter_delta_count menor que steps.len() deve falhar");
+    assert!(matches!(
+        err,
+        GatewayError::Evidence(arkhe_ann_spec::RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
+    ));
+
+    // 4. Manifesto assinado com digest em uppercase (não canônico) -> rejeitado
+    let mut uppercase_digest = WeightArtifactManifest {
+        weights_cid: "bafk2-blake3-auth".into(),
+        target_layers: vec!["protected_weights".into()],
+        modifies_protected_weights: true,
+        modifies_constitution: false,
+        parameter_delta_count: step_count,
+        artifact_payload_digest: Some(delta_digest_hex.to_ascii_uppercase()),
+        nostr_event_id: Some(event_id_hex.clone()),
+        publisher_signature: None,
+    };
+    uppercase_digest
+        .sign_bip340(&TRUSTED_PRIVKEY_BYTES)
+        .unwrap();
+    let err = gw
+        .ingest_and_certify(make_req(uppercase_digest))
+        .expect_err("artifact_payload_digest em uppercase deve falhar");
+    assert!(matches!(
+        err,
+        GatewayError::Evidence(arkhe_ann_spec::RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
+    ));
+
+    // 5. Manifesto reaproveitado de outro nostr_event_id -> rejeitado
+    let mut replayed_event_manifest = WeightArtifactManifest {
+        weights_cid: "bafk2-blake3-auth".into(),
+        target_layers: vec!["protected_weights".into()],
+        modifies_protected_weights: true,
+        modifies_constitution: false,
+        parameter_delta_count: step_count,
+        artifact_payload_digest: Some(delta_digest_hex.clone()),
+        nostr_event_id: Some("a".repeat(64)),
+        publisher_signature: None,
+    };
+    replayed_event_manifest
+        .sign_bip340(&TRUSTED_PRIVKEY_BYTES)
+        .unwrap();
+    let err = gw
+        .ingest_and_certify(make_req(replayed_event_manifest))
+        .expect_err("manifesto vinculado a outro nostr_event_id deve falhar");
+    assert!(matches!(
+        err,
+        GatewayError::Evidence(arkhe_ann_spec::RsiEvidenceError::UnsignedOrUnboundTelemetry(_))
+    ));
+    assert_eq!(
+        gw.verified_event_count(),
+        0,
+        "rejeições anteriores não devem gravar watermark de replay"
+    );
+
+    // 6. Manifesto autenticado e vinculado corretamente -> aceito com ProtectedWeights
+    let mut valid_manifest = WeightArtifactManifest {
+        weights_cid: "bafk2-blake3-auth".into(),
+        target_layers: vec!["runtime_heuristic".into()],
+        modifies_protected_weights: false,
+        modifies_constitution: false,
+        parameter_delta_count: step_count,
+        artifact_payload_digest: Some(delta_digest_hex),
+        nostr_event_id: Some(event_id_hex),
+        publisher_signature: None,
+    };
+    valid_manifest.sign_bip340(&TRUSTED_PRIVKEY_BYTES).unwrap();
+    let resp = gw
+        .ingest_and_certify(make_req(valid_manifest))
+        .expect("manifesto autenticado e vinculado deve ser aceito");
+    assert_eq!(resp.certified_scope, ProposalScope::ProtectedWeights);
+    assert_eq!(gw.verified_event_count(), 1);
+
+    let _ = std::fs::remove_file(&store_path);
+}
+
+#[tokio::test]
+async fn test_http_ingest_rejects_unsigned_manifest_scope_downgrade() {
+    use tokio::net::TcpListener;
+
+    let store_path = temp_store_path("http_unsigned_manifest");
+    let policy =
+        RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()]);
+    let service = Arc::new(
+        L4GatewayService::new(
+            IsolatedGatewayKeystore::generate("gw-http-manifest-auth"),
+            policy,
+            &store_path,
+        )
+        .unwrap(),
+    );
+    let app = build_router(HttpGatewayState::new(
+        Arc::clone(&service),
+        "manifest-auth-token".to_string(),
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let bundle = load_fixture();
+    let forged_req = IngestRsiRequest {
+        bundle: bundle.clone(),
+        proposer_id: "trainer-http-downgrade".into(),
+        description: "tentativa de downgrade com manifesto sem assinatura".into(),
+        new_weights_cid: "bafk2-blake3-http-downgrade".into(),
+        scope: ProposalScope::Standard,
+        artifact_manifest: Some(WeightArtifactManifest {
+            weights_cid: "bafk2-blake3-http-downgrade".into(),
+            target_layers: vec!["runtime_heuristic".into()],
+            modifies_protected_weights: false,
+            modifies_constitution: false,
+            parameter_delta_count: 0,
+            artifact_payload_digest: None,
+            nostr_event_id: None,
+            publisher_signature: None,
+        }),
+    };
+    let forged_body = serde_json::to_string(&forged_req).unwrap();
+
+    let (status, resp_body) = send_raw_http_post(
+        addr,
+        "/v2/rsi/ingest",
+        Some("manifest-auth-token"),
+        &forged_body,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY.as_u16(),
+        "esperado HTTP 422 para manifesto não assinado, recebido {status}: {resp_body}"
+    );
+    assert_eq!(
+        service.verified_event_count(),
+        0,
+        "rejeição HTTP 422 não deve queimar watermark de replay"
+    );
+
+    // Após a rejeição, o mesmo bundle com manifesto autenticado deve ser aceito com HTTP 200.
+    let delta_digest_hex = bundle
+        .nostr_event
+        .parsed_content()
+        .unwrap()
+        .delta_bundle_digest
+        .expect("delta_bundle_digest no fixture");
+    let mut signed_manifest = WeightArtifactManifest {
+        weights_cid: "bafk2-blake3-http-downgrade".into(),
+        target_layers: vec!["protected_weights".into()],
+        modifies_protected_weights: true,
+        modifies_constitution: false,
+        parameter_delta_count: bundle.steps.len() as u64,
+        artifact_payload_digest: Some(delta_digest_hex),
+        nostr_event_id: Some(bundle.nostr_event.id.clone()),
+        publisher_signature: None,
+    };
+    signed_manifest.sign_bip340(&TRUSTED_PRIVKEY_BYTES).unwrap();
+    let valid_req = IngestRsiRequest {
+        bundle,
+        proposer_id: "trainer-http-downgrade".into(),
+        description: "ingestão válida após rejeição de manifesto não assinado".into(),
+        new_weights_cid: "bafk2-blake3-http-downgrade".into(),
+        scope: ProposalScope::Standard,
+        artifact_manifest: Some(signed_manifest),
+    };
+    let valid_body = serde_json::to_string(&valid_req).unwrap();
+    let (ok_status, ok_body) = send_raw_http_post(
+        addr,
+        "/v2/rsi/ingest",
+        Some("manifest-auth-token"),
+        &valid_body,
+    )
+    .await;
+    assert_eq!(
+        ok_status,
+        StatusCode::OK.as_u16(),
+        "manifesto autenticado deve retornar HTTP 200: {ok_body}"
+    );
+    let parsed: IngestRsiResponse = serde_json::from_str(&ok_body).unwrap();
+    assert_eq!(parsed.certified_scope, ProposalScope::ProtectedWeights);
+
+    server_task.abort();
+    let _ = std::fs::remove_file(&store_path);
 }

@@ -34,6 +34,8 @@ CONTRACTS = (
     "Bn254Groth16Adapter",
     "Bls12381VerifierAdapter",
     "PqStarkVerifierAdapter",
+    "IOpenACVerifier",
+    "LeanIMTPlus",
 )
 
 AGIEVM_ROOT = Path(__file__).resolve().parent.parent
