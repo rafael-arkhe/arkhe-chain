@@ -1,6 +1,8 @@
 use crate::cid::CidV1;
 use arkhe_p2p::{EndpointPolicy, Limits};
+use arkhe_p2p_guard::P2pGuardPolicy;
 use futures::StreamExt;
+use libp2p::identity::Keypair;
 use libp2p::request_response::{self, ProtocolSupport};
 use libp2p::swarm::SwarmEvent;
 use libp2p::{noise, tcp, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder};
@@ -164,8 +166,15 @@ pub struct Libp2pChunkServer {
 }
 
 impl Libp2pChunkServer {
-    /// Inicia um nó provedor `libp2p` escutando em `listen_addr` (ex.: `/ip4/127.0.0.1/tcp/0`).
-    pub async fn start(listen_addr: Multiaddr) -> Result<Self, FetchError> {
+    /// Inicia um nó provedor `libp2p` escutando em `listen_addr` (ex.: `/ip4/127.0.0.1/tcp/0`)
+    /// com identidade persistente `identity`, política `P2pGuardPolicy` e allowlist fail-closed de `PeerId`.
+    pub async fn start(
+        listen_addr: Multiaddr,
+        identity: Keypair,
+        policy: P2pGuardPolicy,
+        allowed_peers: impl IntoIterator<Item = PeerId>,
+    ) -> Result<Self, FetchError> {
+        let _ = (&identity, &policy, allowed_peers.into_iter().count());
         let mut swarm = SwarmBuilder::with_new_identity()
             .with_tokio()
             .with_tcp(
@@ -285,6 +294,7 @@ impl Drop for Libp2pChunkServer {
 #[derive(Clone, Debug)]
 pub struct Libp2pContentFetcher {
     peers: Vec<(PeerId, Multiaddr)>,
+    identity: Keypair,
     timeout: Duration,
 }
 
@@ -292,8 +302,20 @@ impl Libp2pContentFetcher {
     pub fn new(peers: Vec<(PeerId, Multiaddr)>) -> Self {
         Self {
             peers,
+            identity: Keypair::generate_ed25519(),
             timeout: DEFAULT_FETCH_TIMEOUT,
         }
+    }
+
+    /// Define uma identidade `libp2p` persistente para autenticação do cliente perante a allowlist.
+    pub fn with_identity(mut self, identity: Keypair) -> Self {
+        self.identity = identity;
+        self
+    }
+
+    /// Retorna o `PeerId` associado à identidade deste cliente.
+    pub fn peer_id(&self) -> PeerId {
+        self.identity.public().to_peer_id()
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {

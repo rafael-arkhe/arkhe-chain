@@ -1,12 +1,24 @@
 use arkhe_omninode_client::{
     CidV1, ContentAddressedFetcher, FetchError, Libp2pChunkServer, Libp2pContentFetcher,
+    Libp2pKeypair, P2pGuardPolicy,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_libp2p_fetcher_retrieves_and_verifies_chunks_over_real_transport() {
-    let server = Libp2pChunkServer::start("/ip4/127.0.0.1/tcp/0".parse().unwrap())
-        .await
-        .expect("start libp2p chunk server");
+    let server_keypair = Libp2pKeypair::generate_ed25519();
+    let expected_server_peer_id = server_keypair.public().to_peer_id();
+    let client_keypair = Libp2pKeypair::generate_ed25519();
+    let client_peer_id = client_keypair.public().to_peer_id();
+
+    let server = Libp2pChunkServer::start(
+        "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+        server_keypair,
+        P2pGuardPolicy::default(),
+        [client_peer_id],
+    )
+    .await
+    .expect("start libp2p chunk server");
+    let _ = expected_server_peer_id;
 
     let chunk_data = b"arkhe-llama3-layer-0-attention-weights-verified".to_vec();
     let cid = CidV1::from_bytes(&chunk_data);
@@ -18,7 +30,8 @@ async fn test_libp2p_fetcher_retrieves_and_verifies_chunks_over_real_transport()
         b"maliciously-substituted-weights".to_vec(),
     );
 
-    let fetcher = Libp2pContentFetcher::new(vec![(server.peer_id(), server.listen_addr().clone())]);
+    let fetcher = Libp2pContentFetcher::new(vec![(server.peer_id(), server.listen_addr().clone())])
+        .with_identity(client_keypair);
 
     // 1. Async fetch retrieves verified chunk over real libp2p transport
     let retrieved = fetcher

@@ -20,6 +20,7 @@ use dcap_qvl::quote::{
     AuthData, AuthDataV4, CertificationData, Data, Header, QEReportCertificationData, Quote,
     Report, TDReport10,
 };
+use ed25519_dalek::SigningKey;
 use omninode_service::server::{send_request, OmniNodeRequest, OmniNodeResponse, OmniNodeServer};
 use omninode_service::storage::ChunkStorage;
 use scale::Encode;
@@ -202,6 +203,8 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
         .with_trusted_afir_keys(vec![afir_signer.public_key().clone()])
         .with_replay_policy_and_clock(ReplayPolicy::new(32, 32, 60, 10), || E2E_NOW);
     let server = OmniNodeServer::with_router(ChunkStorage::new(), 0, router);
+    let client_key = SigningKey::from_bytes(&[0x5A; 32]);
+    server.allow_client(client_key.verifying_key().to_bytes());
     let listener = server.bind_loopback().await.expect("bind loopback");
     let addr = listener.local_addr().expect("local addr");
 
@@ -217,6 +220,7 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
     // 2. Preview candidate inference_root over TCP
     let candidate_root = match send_request(
         addr,
+        &client_key,
         &OmniNodeRequest::PreviewNextRoot {
             input_digest: input_d,
             output_digest: output_d,
@@ -251,6 +255,7 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
 
     let envelope = match send_request(
         addr,
+        &client_key,
         &OmniNodeRequest::RouteInference {
             session_id: "sess-e2e-01".to_string(),
             input_digest: input_d,
@@ -274,6 +279,7 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
     // 4. Replay attack with identical receipt/nonce MUST be rejected without mutating InferenceChain
     let replay_resp = send_request(
         addr,
+        &client_key,
         &OmniNodeRequest::RouteInference {
             session_id: "sess-e2e-01".to_string(),
             input_digest: input_d,
@@ -288,6 +294,7 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
     // 5. Expired timestamp receipt MUST be rejected without mutating InferenceChain
     let next_root = match send_request(
         addr,
+        &client_key,
         &OmniNodeRequest::PreviewNextRoot {
             input_digest: input_d,
             output_digest: output_d,
@@ -319,6 +326,7 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
         .expect("issue expired receipt");
     let expired_resp = send_request(
         addr,
+        &client_key,
         &OmniNodeRequest::RouteInference {
             session_id: "sess-e2e-01".to_string(),
             input_digest: input_d,
@@ -345,6 +353,7 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
     };
     let forged_tee_resp = send_request(
         addr,
+        &client_key,
         &OmniNodeRequest::RouteInference {
             session_id: "sess-e2e-tee".to_string(),
             input_digest: input_d,
