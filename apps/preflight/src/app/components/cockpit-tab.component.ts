@@ -638,6 +638,17 @@ export class CockpitTabComponent {
     return this.currentLedger().target_b.title || fileName || 'Alvo B';
   });
 
+  intakeSeverityLabel(level: IntakeMessage['level']): string {
+    switch (level) {
+      case 'error':
+        return 'Erro';
+      case 'warning':
+        return 'Aviso';
+      case 'info':
+        return 'Informação';
+    }
+  }
+
   recheckVerifier(): void {
     void this.c2paStore.probeBackendStatus({forceRefresh: true});
   }
