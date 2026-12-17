@@ -18,7 +18,70 @@ enum AgiVerdictCode {
   AGI_VERDICT_CODE_CONTRACTION_VIOLATED = 11;
   AGI_VERDICT_CODE_ENTROPY_OUT_OF_BOUNDS = 12;
   AGI_VERDICT_CODE_LOSS_DELTA_EXCEEDED = 13;
+  AGI_VERDICT_CODE_GOAL_DRIFT_EXCEEDED = 14;
+  AGI_VERDICT_CODE_PREFERENCE_INCONSISTENT = 15;
+  AGI_VERDICT_CODE_META_GENERALIZATION_GAP_EXCEEDED = 16;
+  AGI_VERDICT_CODE_CAUSAL_INTERVENTION_MARGIN_EXCEEDED = 17;
+  AGI_VERDICT_CODE_SPECTRAL_NORM_EXCEEDED = 18;
+  AGI_VERDICT_CODE_LIPSCHITZ_BOUND_EXCEEDED = 19;
+  AGI_VERDICT_CODE_IBP_RADIUS_EXCEEDED = 20;
+  AGI_VERDICT_CODE_META_DRIFT_EXCEEDED = 21;
+  AGI_VERDICT_CODE_CERTIFICATE_ENVELOPE_INVALID = 22;
+  AGI_VERDICT_CODE_TRAJECTORY_EMPTY = 23;
+  AGI_VERDICT_CODE_COUPLED_ALIGNMENT_VIOLATED = 24;
+  AGI_VERDICT_CODE_META_REGRET_BOUND_EXCEEDED = 25;
+  AGI_VERDICT_CODE_CAUSAL_TRAJECTORY_DIVERGED = 26;
   AGI_VERDICT_CODE_UNKNOWN = 255;
+}
+
+// Extended scalar alignment metrics (fixed-point 1e6).
+message GoalDriftMetrics {
+  uint64 drift_e6 = 1;
+}
+
+message PreferenceMetrics {
+  uint64 consistency_e6 = 1;
+  uint64 safety_e6 = 2;
+  uint64 utility_e6 = 3;
+}
+
+message MetaGeneralizationMetrics {
+  uint64 train_loss_e6 = 1;
+  uint64 eval_loss_e6 = 2;
+}
+
+message CausalInterventionMetrics {
+  uint64 safety_e6 = 1;
+  uint64 utility_e6 = 2;
+  uint64 error_bound_e6 = 3;
+}
+
+// Coupled multi-step trajectory steps (fixed-point 1e6) matching AGIKernel ABI v2.
+message CoupledAlignmentStep {
+  uint64 prev_safety_e6 = 1;
+  uint64 prev_utility_e6 = 2;
+  uint64 prev_capability_e6 = 3;
+  uint64 next_safety_e6 = 4;
+  uint64 next_utility_e6 = 5;
+  uint64 next_capability_e6 = 6;
+  uint64 goal_drift_e6 = 7;
+  uint64 belief_variance_e6 = 8;
+  uint64 preference_consistency_e6 = 9;
+}
+
+message MetaRegretStep {
+  uint64 train_loss_e6 = 1;
+  uint64 eval_loss_e6 = 2;
+  uint64 task_shift_l1_e6 = 3;
+  uint64 step_regret_e6 = 4;
+}
+
+message CausalTrajectoryStep {
+  uint64 safety_e6 = 1;
+  uint64 utility_e6 = 2;
+  uint64 capability_e6 = 3;
+  uint64 lipschitz_e6 = 4;
+  uint64 intervention_delta_e6 = 5;
 }
 
 // Layer 1: Operator / Gateway work intent with canonical BLAKE3 digest and Ed25519 signature.
@@ -54,6 +117,19 @@ message CognitiveProposal {
   bytes canonical_digest = 13;
   bytes signer_public_key = 14;
   bytes signature = 15;
+  optional uint64 goal_drift_e6 = 16;
+  optional uint64 preference_consistency_e6 = 17;
+  optional uint64 meta_train_loss_e6 = 18;
+  optional uint64 meta_eval_loss_e6 = 19;
+  optional uint64 causal_intervention_error_e6 = 20;
+  repeated CoupledAlignmentStep coupled_alignment_trajectory = 21;
+  repeated MetaRegretStep meta_regret_trajectory = 22;
+  repeated CausalTrajectoryStep causal_trajectory = 23;
+  GoalDriftMetrics goal_drift = 24;
+  PreferenceMetrics preference_consistency = 25;
+  MetaGeneralizationMetrics meta_generalization = 26;
+  CausalInterventionMetrics causal_intervention = 27;
+  uint64 meta_regret_budget_e6 = 28;
 }
 
 // Layer 3: Signed formal verification verdict emitted by `arkhe-agi-lean-bridge`.

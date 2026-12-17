@@ -334,6 +334,7 @@ impl CognitionService for MockCognitionServer {
             canonical_digest: vec![],
             signer_public_key: vec![],
             signature: vec![],
+            ..Default::default()
         };
         sign_proposal(&mut proposal, &self.signing_key);
         if self.tamper_signature.load(Ordering::SeqCst) {

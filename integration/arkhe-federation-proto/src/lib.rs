@@ -68,11 +68,13 @@ pub use pb::{
     runtime_orchestration_service_server::{
         RuntimeOrchestrationService, RuntimeOrchestrationServiceServer,
     },
-    AgiVerdictCode, AnchorReceiptRequest, AnchorReceiptResponse, CognitiveProposal,
-    CoherenceReport, CorrelatedAuditRecord, CrossValidationAttestation, EffectVector,
-    EmergentInvariantVerdict, EvidenceEnvelope, ExecuteWorkRequest, ExecuteWorkResponse,
-    ExecutionReceipt, FormalVerdict, NetworkQuarantineOrder, ProposeRequest, ProposeResponse,
-    QuarantineAck, RegionalHubIdentity, VerifyProposalRequest, VerifyProposalResponse, WorkIntent,
+    AgiVerdictCode, AnchorReceiptRequest, AnchorReceiptResponse, CausalInterventionMetrics,
+    CausalTrajectoryStep, CognitiveProposal, CoherenceReport, CorrelatedAuditRecord,
+    CoupledAlignmentStep, CrossValidationAttestation, EffectVector, EmergentInvariantVerdict,
+    EvidenceEnvelope, ExecuteWorkRequest, ExecuteWorkResponse, ExecutionReceipt, FormalVerdict,
+    GoalDriftMetrics, MetaGeneralizationMetrics, MetaRegretStep, NetworkQuarantineOrder,
+    PreferenceMetrics, ProposeRequest, ProposeResponse, QuarantineAck, RegionalHubIdentity,
+    VerifyProposalRequest, VerifyProposalResponse, WorkIntent,
 };
 
 /// Erros fail-closed de contrato, criptografia, versão de protocolo e identidade mTLS.
@@ -970,6 +972,7 @@ mod tests {
             canonical_digest: vec![],
             signer_public_key: vec![],
             signature: vec![],
+            ..Default::default()
         };
         let d_prop = sign_proposal(&mut proposal, &k2);
         assert_eq!(
