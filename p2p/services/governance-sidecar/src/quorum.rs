@@ -716,10 +716,11 @@ impl GovernanceEngine {
                 evaluator_receipt_hash: None,
                 error: Some("missing_evidence_bundle".to_string()),
             },
-            Some(bundle) => match self
-                .gate
-                .verify_evidence_bundle(bundle, self.lean_kernel.as_ref())
-            {
+            Some(bundle) => match self.gate.verify_evidence_bundle_for_checkpoint(
+                bundle,
+                Some(checkpoint_digest),
+                self.lean_kernel.as_ref(),
+            ) {
                 Ok(hash) => GateDecision {
                     allowed: true,
                     action: GateAction::Continue,
@@ -990,10 +991,11 @@ impl GovernanceEngine {
                         now,
                     );
                 };
-                match self
-                    .gate
-                    .verify_evidence_bundle(bundle, self.lean_kernel.as_ref())
-                {
+                match self.gate.verify_evidence_bundle_for_checkpoint(
+                    bundle,
+                    Some(promotion_checkpoint_digest),
+                    self.lean_kernel.as_ref(),
+                ) {
                     Ok(h) => h,
                     Err(err) => {
                         let mut rejected = metrics;
