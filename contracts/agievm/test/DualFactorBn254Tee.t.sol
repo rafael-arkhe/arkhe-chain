@@ -865,6 +865,9 @@ contract DualFactorBn254TeeTest is Test {
         Bn254Groth16Adapter bn254Adapter = new Bn254Groth16Adapter(address(zkVerifier));
         ProofSchemeRouter router = new ProofSchemeRouter(address(this));
         router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(bn254Adapter));
+        router.setSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 0, true
+        );
         registry.registerProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, true);
         registry.setModelWithScheme(MODEL_ID_V2, address(mockModel), ReasonCodes.PROOF_SCHEME_BN254_GROTH16);
         WavsSgxTeeVerifier structTeeVerifier = new WavsSgxTeeVerifier(address(this), 3600);
@@ -1067,6 +1070,12 @@ contract DualFactorBn254TeeTest is Test {
         Bn254Groth16Adapter bn254Adapter = new Bn254Groth16Adapter(address(zkVerifier));
         ProofSchemeRouter router = new ProofSchemeRouter(address(this));
         router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(bn254Adapter));
+        router.setSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            ProofSchemeRouter.ProofSchemeStatus.ACTIVE,
+            uint64(block.timestamp + 30 days),
+            true
+        );
 
         registry.setProofSchemePolicy(
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
