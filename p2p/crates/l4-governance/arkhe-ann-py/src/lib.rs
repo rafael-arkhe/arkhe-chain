@@ -5,6 +5,10 @@ use arkhe_ann_spec::{
     DEFAULT_MAX_GRAD_NORM_FP, FIXED_POINT_SCALE, RSI_STEP_DELTA_SCHEMA_VERSION,
 };
 use arkhe_core::Digest32;
+use arkhe_rsi_verifier::{
+    CanonicalRsiVerifier, RsiEvidenceVerifier, RsiVerificationPolicy as RustEnvelopePolicy,
+    RsiVerifierError, SignedRsiEvidenceEnvelope, RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION,
+};
 use ed25519_dalek::{Signature, VerifyingKey};
 use pyo3::create_exception;
 use pyo3::exceptions::PyValueError;
@@ -98,6 +102,13 @@ fn rsi_evidence_error_to_py(err: RsiEvidenceError) -> PyErr {
         RsiEvidenceError::UnsignedOrUnboundTelemetry(reason) => {
             AnnVerificationError::new_err(format!("[UnsignedOrUnboundTelemetry] {reason}"))
         }
+    }
+}
+
+fn rsi_verifier_error_to_py(err: RsiVerifierError) -> PyErr {
+    match err {
+        RsiVerifierError::CanonicalEvidence(inner) => rsi_evidence_error_to_py(inner),
+        other => AnnVerificationError::new_err(format!("[{}] {other}", other.reason_code())),
     }
 }
 
@@ -403,6 +414,54 @@ fn verify_rsi_evidence_bundle_json(
     Ok(acc.accumulator_hash().to_hex())
 }
 
+/// Verifica um envelope canônico `arkhe.rsi.evidence_envelope.v2` assinado com Ed25519
+/// via `arkhe-rsi-verifier`, validando raízes de confiança Ed25519, chaves públicas Nostr
+/// BIP-340 e limites de convergência em ponto fixo.
+///
+/// Retorna o `final_accumulator_hash` verificado em hexadecimal em caso de sucesso, ou lança
+/// `AnnVerificationError` / `ConvergenceViolationError` em falha fechada.
+#[pyfunction]
+#[pyo3(signature = (
+    envelope_json,
+    trusted_ed25519_pubkeys,
+    trusted_nostr_pubkeys,
+    *,
+    policy_ceiling = None,
+    max_grad_norm_fp = DEFAULT_MAX_GRAD_NORM_FP,
+))]
+fn verify_rsi_evidence_envelope_json(
+    envelope_json: &str,
+    trusted_ed25519_pubkeys: Vec<String>,
+    trusted_nostr_pubkeys: Vec<String>,
+    policy_ceiling: Option<PyConvergenceBounds>,
+    max_grad_norm_fp: u64,
+) -> PyResult<String> {
+    let envelope: SignedRsiEvidenceEnvelope = serde_json::from_str(envelope_json)
+        .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
+    let mut trust_roots = Vec::with_capacity(trusted_ed25519_pubkeys.len());
+    for pk_hex in &trusted_ed25519_pubkeys {
+        let bytes = hex::decode(pk_hex.trim()).map_err(|e| {
+            AnnVerificationError::new_err(format!(
+                "[invalid_attestation_key] trusted_ed25519_pubkey inválido: {e}"
+            ))
+        })?;
+        let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+            AnnVerificationError::new_err(
+                "[invalid_attestation_key] trusted_ed25519_pubkey deve ter 32 bytes",
+            )
+        })?;
+        trust_roots.push(arr);
+    }
+    let ceiling = policy_ceiling.map(|b| b.inner).unwrap_or_default();
+    let policy = RustEnvelopePolicy::new(trust_roots, trusted_nostr_pubkeys, ceiling)
+        .with_max_grad_norm(max_grad_norm_fp);
+    let verifier = CanonicalRsiVerifier::new(policy);
+    let acc = verifier
+        .verify_envelope(&envelope)
+        .map_err(rsi_verifier_error_to_py)?;
+    Ok(acc.accumulator_hash().to_hex())
+}
+
 /// Verify an Ed25519-signed `GateDecisionLease` JSON object issued by the Rust `governance-sidecar`.
 #[pyfunction]
 #[pyo3(signature = (
@@ -568,6 +627,10 @@ fn arkhe_ann_py(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         "RSI_STEP_DELTA_SCHEMA_VERSION",
         RSI_STEP_DELTA_SCHEMA_VERSION,
     )?;
+    m.add(
+        "RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION",
+        RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION,
+    )?;
     m.add("FIXED_POINT_SCALE", FIXED_POINT_SCALE)?;
     m.add("DEFAULT_MAX_GRAD_NORM_FP", DEFAULT_MAX_GRAD_NORM_FP)?;
     m.add(
@@ -582,6 +645,7 @@ fn arkhe_ann_py(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyStepMetrics>()?;
     m.add_class::<PyWindingAccumulatorState>()?;
     m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle_json, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_rsi_evidence_envelope_json, m)?)?;
     m.add_function(wrap_pyfunction!(verify_gate_decision_lease, m)?)?;
     m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle_with_policy, m)?)?;
     Ok(())

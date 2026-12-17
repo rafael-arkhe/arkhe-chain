@@ -43,6 +43,16 @@ except ImportError:
 SCHEMA_VERSION = "arkhe.rsi.step_delta.v2"
 ENVELOPE_SCHEMA_VERSION = "arkhe.rsi.evidence_envelope.v2"
 ENVELOPE_DOMAIN = "ARKHE:RSI:EVIDENCE_BUNDLE:v2"
+EXTENSIONS_SCHEMA_VERSION = "rsi_extensions.v1"
+EXTENSIONS_TAG_NAME = "ext_digest"
+EXTENSIONS_ALLOWED_KEYS = frozenset(
+    {
+        "alignment_metrics",
+        "coupled_trajectory",
+        "neural_abstraction_certificate",
+        "schema_version",
+    }
+)
 ENVELOPE_CERTIFIED_SCHEMA_VERSION = "arkhe.rsi.evidence_envelope.v3"
 ENVELOPE_CERTIFIED_DOMAIN = "ARKHE:RSI:EVIDENCE_BUNDLE:CERTIFIED:v3"
 EVAL_RECEIPT_SCHEMA_VERSION = "arkhe.eval.receipt.v1"
