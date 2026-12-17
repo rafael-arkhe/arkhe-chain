@@ -1,19 +1,24 @@
 use arkhe_crypto::GatewayTrustPolicy;
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::VerifyingKey;
 use governance_sidecar::{
     verifying_key_from_hex, AuthorityPolicyManifest, EvaluatorKeyRegistry, GovernanceConfig,
     GovernanceEngine, IpcRequest, IpcResponse, SidecarIpcClient, SidecarServer,
 };
-use rand::rngs::OsRng;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
+
+const DEFAULT_METRICS_ADDR: &str = "127.0.0.1:9105";
 
 #[derive(Deserialize)]
 struct SidecarFileConfig {
     socket_path: Option<PathBuf>,
+    metrics_addr: Option<SocketAddr>,
     ledger_path: Option<PathBuf>,
     replay_journal_path: Option<PathBuf>,
+    sidecar_signing_key_path: Option<PathBuf>,
+    #[serde(default)]
     sidecar_signing_key_hex: Option<String>,
     validators: HashMap<String, String>,
     #[serde(default)]
@@ -38,19 +43,6 @@ fn default_lease_ttl() -> u64 {
     60
 }
 
-fn parse_signing_key(hex_str: &str) -> Result<SigningKey, String> {
-    let raw = hex::decode(hex_str).map_err(|e| format!("hex inválido para chave privada: {e}"))?;
-    if raw.len() != 32 {
-        return Err(format!(
-            "comprimento de chave privada inválido: esperado 32 bytes, obtido {}",
-            raw.len()
-        ));
-    }
-    let mut bytes = [0u8; 32];
-    bytes.copy_from_slice(&raw);
-    Ok(SigningKey::from_bytes(&bytes))
-}
-
 fn parse_key_map(map: &HashMap<String, String>) -> Result<HashMap<String, VerifyingKey>, String> {
     let mut out = HashMap::with_capacity(map.len());
     for (id, hex_pk) in map {
@@ -59,36 +51,6 @@ fn parse_key_map(map: &HashMap<String, String>) -> Result<HashMap<String, Verify
         out.insert(id.clone(), vk);
     }
     Ok(out)
-}
-
-fn build_default_config(
-    ledger_path: Option<PathBuf>,
-    replay_journal_path: Option<PathBuf>,
-) -> GovernanceConfig {
-    let mut rng = OsRng;
-    let sidecar_signing_key = SigningKey::generate(&mut rng);
-    let default_validator = SigningKey::generate(&mut rng);
-    let default_operator = SigningKey::generate(&mut rng);
-
-    let mut validators = HashMap::new();
-    let default_validator_pk = default_validator.verifying_key();
-    validators.insert("validator_0".to_string(), default_validator_pk);
-    let mut human_operators = HashMap::new();
-    human_operators.insert("operator_0".to_string(), default_operator.verifying_key());
-
-    GovernanceConfig {
-        sidecar_signing_key,
-        validators,
-        byzantine_nodes: 0,
-        human_operators,
-        human_quorum_threshold: 1,
-        lease_ttl_secs: 60,
-        ledger_path,
-        replay_journal_path,
-        trusted_telemetry_pubkeys: vec![default_validator_pk.to_bytes()],
-        policy_manifest: None,
-        gateway_policy: GatewayTrustPolicy::default(),
-    }
 }
 
 #[tokio::main]
@@ -102,6 +64,8 @@ async fn main() {
     let mut socket_override: Option<PathBuf> = None;
     let mut ledger_override: Option<PathBuf> = None;
     let mut replay_journal_override: Option<PathBuf> = None;
+    let mut signing_key_path_override: Option<PathBuf> = None;
+    let mut metrics_addr_override: Option<SocketAddr> = None;
     let mut check_health = false;
 
     while let Some(arg) = args.next() {
@@ -117,6 +81,34 @@ async fn main() {
             }
             "--replay-journal" => {
                 replay_journal_override = args.next().map(PathBuf::from);
+            }
+            "--signing-key-path" => {
+                signing_key_path_override = args.next().map(PathBuf::from);
+            }
+            "--metrics-addr" => {
+                let Some(raw) = args.next() else {
+                    tracing::error!(
+                        service = "governance-sidecar",
+                        "Flag --metrics-addr exige um SocketAddr"
+                    );
+                    eprintln!("Flag --metrics-addr exige um SocketAddr");
+                    telemetry.shutdown().await;
+                    std::process::exit(2);
+                };
+                match raw.parse::<SocketAddr>() {
+                    Ok(addr) => metrics_addr_override = Some(addr),
+                    Err(err) => {
+                        tracing::error!(
+                            service = "governance-sidecar",
+                            value = %raw,
+                            error = %err,
+                            "Valor inválido para --metrics-addr"
+                        );
+                        eprintln!("Valor inválido para --metrics-addr '{raw}': {err}");
+                        telemetry.shutdown().await;
+                        std::process::exit(2);
+                    }
+                }
             }
             "--check-health" => {
                 check_health = true;
@@ -218,132 +210,210 @@ async fn main() {
         }
     }
 
-    let (socket_path, gov_config, evaluator_registry) = if let Some(cfg_path) = config_path {
-        let raw = match std::fs::read_to_string(&cfg_path) {
-            Ok(raw) => raw,
-            Err(e) => {
-                tracing::error!(
-                    service = "governance-sidecar",
-                    path = %cfg_path.display(),
-                    error = %e,
-                    "Falha ao ler configuração"
-                );
-                telemetry.shutdown().await;
-                std::process::exit(1);
-            }
-        };
-        let file_cfg: SidecarFileConfig = match serde_json::from_str(&raw) {
-            Ok(cfg) => cfg,
-            Err(e) => {
-                tracing::error!(error = %e, "Configuração JSON inválida");
-                telemetry.shutdown().await;
-                std::process::exit(1);
-            }
-        };
-        let signing_key = match file_cfg.sidecar_signing_key_hex {
-            Some(hex_sk) => match parse_signing_key(&hex_sk) {
-                Ok(key) => key,
-                Err(e) => {
-                    tracing::error!(error = %e, "Falha ao carregar chave privada do sidecar");
+    let Some(cfg_path) = config_path else {
+        let msg = "Inicialização bloqueada (fail-closed): --config <caminho> é obrigatório; configuração padrão efêmera foi removida.";
+        tracing::error!(service = "governance-sidecar", "{msg}");
+        eprintln!("{msg}");
+        telemetry.shutdown().await;
+        std::process::exit(1);
+    };
+
+    let raw = match std::fs::read_to_string(&cfg_path) {
+        Ok(raw) => raw,
+        Err(e) => {
+            tracing::error!(
+                service = "governance-sidecar",
+                path = %cfg_path.display(),
+                error = %e,
+                "Falha ao ler configuração"
+            );
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
+    let file_cfg: SidecarFileConfig = match serde_json::from_str(&raw) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            tracing::error!(service = "governance-sidecar", error = %e, "Configuração JSON inválida");
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
+
+    if file_cfg.sidecar_signing_key_hex.is_some() {
+        let msg = "Inicialização bloqueada (fail-closed): sidecar_signing_key_hex em texto puro no JSON não é permitido; informe sidecar_signing_key_path apontando para arquivo 0600.";
+        tracing::error!(service = "governance-sidecar", "{msg}");
+        eprintln!("{msg}");
+        telemetry.shutdown().await;
+        std::process::exit(1);
+    }
+
+    let signing_key_path = signing_key_path_override
+        .or_else(|| {
+            std::env::var("GOVERNANCE_SIDECAR_SIGNING_KEY_PATH")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or(file_cfg.sidecar_signing_key_path);
+
+    let Some(signing_key_path) = signing_key_path else {
+        let msg = "Inicialização bloqueada (fail-closed): sidecar_signing_key_path (--signing-key-path ou GOVERNANCE_SIDECAR_SIGNING_KEY_PATH) é obrigatório; geração efêmera de chaves foi removida.";
+        tracing::error!(service = "governance-sidecar", "{msg}");
+        eprintln!("{msg}");
+        telemetry.shutdown().await;
+        std::process::exit(1);
+    };
+
+    let signing_key = match arkhe_crypto::key_custody::load_ed25519_signing_key_file(
+        &signing_key_path,
+        "governance-sidecar-ed25519",
+    ) {
+        Ok(key) => key,
+        Err(e) => {
+            tracing::error!(
+                service = "governance-sidecar",
+                path = %signing_key_path.display(),
+                error = %e,
+                "Falha ao carregar chave privada 0600 do sidecar"
+            );
+            eprintln!("Erro de custódia de chaves do governance-sidecar: {e}");
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
+
+    let Some(ledger_path) = ledger_override.or(file_cfg.ledger_path) else {
+        let msg = "Inicialização bloqueada (fail-closed): ledger_path (--ledger) é obrigatório para persistência durável do sidecar.";
+        tracing::error!(service = "governance-sidecar", "{msg}");
+        eprintln!("{msg}");
+        telemetry.shutdown().await;
+        std::process::exit(1);
+    };
+
+    let Some(replay_journal_path) = replay_journal_override.or(file_cfg.replay_journal_path) else {
+        let msg = "Inicialização bloqueada (fail-closed): replay_journal_path (--replay-journal) é obrigatório para persistência da guarda de replay.";
+        tracing::error!(service = "governance-sidecar", "{msg}");
+        eprintln!("{msg}");
+        telemetry.shutdown().await;
+        std::process::exit(1);
+    };
+
+    let validators = match parse_key_map(&file_cfg.validators) {
+        Ok(map) => map,
+        Err(e) => {
+            tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves dos validadores");
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
+    let human_operators = match parse_key_map(&file_cfg.human_operators) {
+        Ok(map) => map,
+        Err(e) => {
+            tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves dos operadores humanos");
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
+    let trusted_telemetry_pubkeys: Vec<[u8; 32]> = match file_cfg
+        .trusted_telemetry_pubkeys
+        .iter()
+        .map(|hex_pk| {
+            let raw = hex::decode(hex_pk.trim())
+                .map_err(|e| format!("chave pública de telemetria inválida (hex): {e}"))?;
+            let bytes: [u8; 32] = raw.try_into().map_err(|v: Vec<u8>| {
+                format!(
+                    "chave pública de telemetria inválida: esperado 32 bytes, obtido {}",
+                    v.len()
+                )
+            })?;
+            Ok::<[u8; 32], String>(bytes)
+        })
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(keys) => keys,
+        Err(e) => {
+            tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves de telemetria");
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
+    let parse_eval_keys = |items: &[String]| -> Result<Vec<[u8; 32]>, String> {
+        items
+            .iter()
+            .map(|hex_pk| {
+                verifying_key_from_hex(hex_pk)
+                    .map(|vk| vk.to_bytes())
+                    .map_err(|e| format!("chave pública de avaliador inválida: {e}"))
+            })
+            .collect()
+    };
+    let trusted_eval = match parse_eval_keys(&file_cfg.trusted_evaluator_pubkeys) {
+        Ok(keys) => keys,
+        Err(e) => {
+            tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves confiáveis do avaliador");
+            arkhe_telemetry::shutdown(telemetry).await;
+            std::process::exit(1);
+        }
+    };
+    let revoked_eval = match parse_eval_keys(&file_cfg.revoked_evaluator_pubkeys) {
+        Ok(keys) => keys,
+        Err(e) => {
+            tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves revogadas do avaliador");
+            arkhe_telemetry::shutdown(telemetry).await;
+            std::process::exit(1);
+        }
+    };
+    let evaluator_registry = EvaluatorKeyRegistry::new(trusted_eval, revoked_eval);
+    let socket_path = socket_override
+        .or(file_cfg.socket_path)
+        .unwrap_or_else(|| PathBuf::from("/tmp/arkhe-governance-sidecar.sock"));
+
+    let metrics_addr: SocketAddr = match metrics_addr_override {
+        Some(addr) => addr,
+        None => match std::env::var("GOVERNANCE_SIDECAR_METRICS_ADDR") {
+            Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<SocketAddr>() {
+                Ok(addr) => addr,
+                Err(err) => {
+                    tracing::error!(
+                        service = "governance-sidecar",
+                        value = %raw,
+                        error = %err,
+                        "GOVERNANCE_SIDECAR_METRICS_ADDR inválido"
+                    );
+                    eprintln!("GOVERNANCE_SIDECAR_METRICS_ADDR inválido: {err}");
                     telemetry.shutdown().await;
                     std::process::exit(1);
                 }
             },
-            None => SigningKey::generate(&mut OsRng),
-        };
-        let validators = match parse_key_map(&file_cfg.validators) {
-            Ok(map) => map,
-            Err(e) => {
-                tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves dos validadores");
-                telemetry.shutdown().await;
-                std::process::exit(1);
-            }
-        };
-        let human_operators = match parse_key_map(&file_cfg.human_operators) {
-            Ok(map) => map,
-            Err(e) => {
-                tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves dos operadores humanos");
-                telemetry.shutdown().await;
-                std::process::exit(1);
-            }
-        };
-        let trusted_telemetry_pubkeys: Vec<[u8; 32]> = match file_cfg
-            .trusted_telemetry_pubkeys
-            .iter()
-            .map(|hex_pk| {
-                let raw = hex::decode(hex_pk.trim())
-                    .map_err(|e| format!("chave pública de telemetria inválida (hex): {e}"))?;
-                let bytes: [u8; 32] = raw.try_into().map_err(|v: Vec<u8>| {
-                    format!(
-                        "chave pública de telemetria inválida: esperado 32 bytes, obtido {}",
-                        v.len()
-                    )
-                })?;
-                Ok::<[u8; 32], String>(bytes)
-            })
-            .collect::<Result<Vec<_>, _>>()
-        {
-            Ok(keys) => keys,
-            Err(e) => {
-                tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves de telemetria");
-                telemetry.shutdown().await;
-                std::process::exit(1);
-            }
-        };
-        let parse_eval_keys = |items: &[String]| -> Result<Vec<[u8; 32]>, String> {
-            items
-                .iter()
-                .map(|hex_pk| {
-                    verifying_key_from_hex(hex_pk)
-                        .map(|vk| vk.to_bytes())
-                        .map_err(|e| format!("chave pública de avaliador inválida: {e}"))
-                })
-                .collect()
-        };
-        let trusted_eval = match parse_eval_keys(&file_cfg.trusted_evaluator_pubkeys) {
-            Ok(keys) => keys,
-            Err(e) => {
-                tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves confiáveis do avaliador");
-                arkhe_telemetry::shutdown(telemetry).await;
-                std::process::exit(1);
-            }
-        };
-        let revoked_eval = match parse_eval_keys(&file_cfg.revoked_evaluator_pubkeys) {
-            Ok(keys) => keys,
-            Err(e) => {
-                tracing::error!(service = "governance-sidecar", error = %e, "Falha ao carregar chaves revogadas do avaliador");
-                arkhe_telemetry::shutdown(telemetry).await;
-                std::process::exit(1);
-            }
-        };
-        let evaluator_registry = EvaluatorKeyRegistry::new(trusted_eval, revoked_eval);
-        let socket = socket_override
-            .or(file_cfg.socket_path)
-            .unwrap_or_else(|| PathBuf::from("/tmp/arkhe-governance-sidecar.sock"));
-        let ledger = ledger_override.or(file_cfg.ledger_path);
-        let replay_journal = replay_journal_override.or(file_cfg.replay_journal_path);
-        (
-            socket,
-            GovernanceConfig {
-                sidecar_signing_key: signing_key,
-                validators,
-                byzantine_nodes: file_cfg.byzantine_nodes,
-                human_operators,
-                human_quorum_threshold: file_cfg.human_quorum_threshold,
-                lease_ttl_secs: file_cfg.lease_ttl_secs,
-                ledger_path: ledger,
-                replay_journal_path: replay_journal,
-                trusted_telemetry_pubkeys,
-                policy_manifest: file_cfg.policy_manifest,
-                gateway_policy: file_cfg.gateway_policy,
-            },
-            evaluator_registry,
-        )
-    } else {
-        let socket =
-            socket_override.unwrap_or_else(|| PathBuf::from("/tmp/arkhe-governance-sidecar.sock"));
-        let cfg = build_default_config(ledger_override, replay_journal_override);
-        (socket, cfg, EvaluatorKeyRegistry::default())
+            _ => file_cfg
+                .metrics_addr
+                .unwrap_or_else(|| DEFAULT_METRICS_ADDR.parse().expect("default metrics addr")),
+        },
+    };
+    if !metrics_addr.ip().is_loopback() {
+        let msg = format!(
+            "Inicialização bloqueada (fail-closed): listener de métricas '{metrics_addr}' deve escutar apenas em endereço loopback."
+        );
+        tracing::error!(service = "governance-sidecar", "{msg}");
+        eprintln!("{msg}");
+        telemetry.shutdown().await;
+        std::process::exit(1);
+    }
+
+    let gov_config = GovernanceConfig {
+        sidecar_signing_key: signing_key,
+        validators,
+        byzantine_nodes: file_cfg.byzantine_nodes,
+        human_operators,
+        human_quorum_threshold: file_cfg.human_quorum_threshold,
+        lease_ttl_secs: file_cfg.lease_ttl_secs,
+        ledger_path: Some(ledger_path),
+        replay_journal_path: Some(replay_journal_path),
+        trusted_telemetry_pubkeys,
+        policy_manifest: file_cfg.policy_manifest,
+        gateway_policy: file_cfg.gateway_policy,
     };
 
     let engine = match GovernanceEngine::new(gov_config) {
@@ -375,10 +445,29 @@ async fn main() {
                 std::process::exit(1);
             }
         };
+
+    let (bound_metrics_addr, metrics_task) =
+        match arkhe_observability::spawn_metrics_http_server(metrics_addr, "governance-sidecar")
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::error!(
+                    service = "governance-sidecar",
+                    metrics_addr = %metrics_addr,
+                    error = %err,
+                    "Falha ao iniciar servidor HTTP de métricas Prometheus"
+                );
+                telemetry.shutdown().await;
+                std::process::exit(1);
+            }
+        };
+
     let pubkey_hex = engine.sidecar_pubkey_hex();
     let server = match SidecarServer::bind(&socket_path, engine) {
         Ok(server) => server,
         Err(e) => {
+            metrics_task.abort();
             tracing::error!(
                 service = "governance-sidecar",
                 socket_path = %socket_path.display(),
@@ -394,17 +483,28 @@ async fn main() {
     tracing::info!(
         status = "ready",
         socket_path = %socket_path.to_string_lossy(),
+        metrics_addr = %bound_metrics_addr,
         sidecar_pubkey_hex = %pubkey_hex,
         "governance-sidecar pronto"
     );
 
-    let exit_code = match server.serve().await {
-        Ok(()) => 0,
+    let exit_code = match server
+        .serve_with_shutdown(arkhe_telemetry::shutdown_signal())
+        .await
+    {
+        Ok(()) => {
+            tracing::info!(
+                service = "governance-sidecar",
+                "Sinal de encerramento recebido; finalizando governance-sidecar com segurança"
+            );
+            0
+        }
         Err(err) => {
             tracing::error!(service = "governance-sidecar", error = %err, "Erro no loop IPC do sidecar");
             1
         }
     };
+    metrics_task.abort();
     telemetry.shutdown().await;
     if exit_code != 0 {
         std::process::exit(exit_code);

@@ -16,8 +16,9 @@ import {HumanDecisionRecord} from "@agi-n1/AgiN1Types.sol";
 ///         (`APPROVED` e `safetyApproved == true`) e selados on-chain pelo `AgiN1GateFacade`, com
 ///         `pinnedModelId != 0`, `consentScope` válido (respeitando `strictConsentRegistry`) e fora
 ///         de `prohibitedPiiScopes`;
-///      2) Episódios `HumanDecision` só podem ser registrados para recibos previamente ancorados
-///         e aprovados, com `consentScope` em conformidade e assinatura verificável via `ISignatureVerifier`;
+///      2) Episódios `HumanDecision` só podem ser registrados por atendentes humanos autorizados
+///         no `SafetyPlane` (`isAuthorizedAttendant`) para recibos previamente ancorados e aprovados,
+///         com `consentScope` em conformidade e assinatura verificável via `ISignatureVerifier`;
 ///      3) O copiloto nunca possui autoridade sobre o efeito final.
 contract WormGraphN1Anchor is IWormGraphN1Anchor {
     error Unauthorized();
@@ -30,9 +31,9 @@ contract WormGraphN1Anchor is IWormGraphN1Anchor {
     error ProhibitedPiiScope(bytes32 consentScope);
     error ProposalNotAnchored(bytes32 receiptHash);
     error HumanDecisionAlreadyRecorded(bytes32 receiptHash);
+    error UnauthorizedAttendant(address attendant);
     error InvalidAttendantSignature();
     error InvalidDecisionKind();
-    error UnauthorizedAttendant(address attendant);
 
     struct N1AnchoredProposal {
         bytes32 receiptHash;
@@ -69,8 +70,6 @@ contract WormGraphN1Anchor is IWormGraphN1Anchor {
         bytes32 mmrRoot
     );
 
-    event AuthorizedAttendantUpdated(address indexed attendant, bool allowed);
-
     address public immutable admin;
     AgiN1GateFacade public immutable gateFacade;
     WormGraphReceiptAnchor public immutable receiptAnchor;
@@ -80,12 +79,6 @@ contract WormGraphN1Anchor is IWormGraphN1Anchor {
     mapping(bytes32 => N1AnchoredProposal) private _proposals;
     mapping(bytes32 => HumanDecisionRecord) private _humanDecisions;
     mapping(bytes32 => bool) public hasHumanDecision;
-    mapping(address => bool) public authorizedAttendants;
-
-    modifier onlyAdmin() {
-        if (msg.sender != admin) revert Unauthorized();
-        _;
-    }
 
     modifier onlyGate() {
         if (msg.sender != address(gateFacade)) revert Unauthorized();
@@ -109,13 +102,6 @@ contract WormGraphN1Anchor is IWormGraphN1Anchor {
         receiptAnchor = receiptAnchor_;
         signatureVerifier = signatureVerifier_;
         safetyPlane = safetyPlane_;
-    }
-
-    /// @notice Autoriza ou revoga um atendente humano na lista de permissão para `recordHumanDecision`.
-    function setAuthorizedAttendant(address attendant, bool allowed) external onlyAdmin {
-        if (attendant == address(0)) revert ZeroAddress();
-        authorizedAttendants[attendant] = allowed;
-        emit AuthorizedAttendantUpdated(attendant, allowed);
     }
 
     /// @inheritdoc IWormGraphN1Anchor
@@ -203,7 +189,8 @@ contract WormGraphN1Anchor is IWormGraphN1Anchor {
     }
 
     /// @notice Registra e ancora uma decisão humana (`HumanDecision`) sobre uma proposta N1 aprovada.
-    /// @dev Garante que propostas vetadas (PII proibido ou consentimento revogado) nunca geram `HumanDecision`.
+    /// @dev Exige atendente humano autorizado no `SafetyPlane` e garante que propostas vetadas
+    ///      (PII proibido ou consentimento revogado) nunca geram `HumanDecision`.
     function recordHumanDecision(
         bytes32 receiptHash,
         address attendant,
@@ -213,7 +200,7 @@ contract WormGraphN1Anchor is IWormGraphN1Anchor {
         bytes calldata attendantSignature
     ) external returns (HumanDecisionRecord memory record) {
         if (attendant == address(0)) revert ZeroAddress();
-        if (!authorizedAttendants[attendant]) revert UnauthorizedAttendant(attendant);
+        if (!safetyPlane.isAuthorizedAttendant(attendant)) revert UnauthorizedAttendant(attendant);
         if (decisionKind == bytes32(0) || finalActionHash == bytes32(0)) {
             revert InvalidDecisionKind();
         }

@@ -1,0 +1,147 @@
+"""Guardrail mecânico de paridade entre contratos-fonte e a tabela operacional de modos de falha.
+
+Valida automaticamente que:
+1. Todos os códigos `REJECTED_*` e `SAFETY_VETO` declarados nos contratos críticos
+   (`ActionGate`, `AgiN1GateFacade`, `SafetyPlane`, `AegisPolicyRegistry` / `PinnedSkillRegistry`,
+   e `ReceiptAnchor` CosmWasm) estão documentados em `docs/ops/MODOS-DE-FALHA-CONTRATOS.md`.
+2. Nenhum código `REJECTED_*` ou `SAFETY_VETO` inexistente nesses contratos foi inventado na tabela.
+3. Todos os custom errors Solidity dos contratos críticos (incluindo `WormGraphReceiptAnchor`
+   e `WormGraphN1Anchor`) estão documentados na tabela operacional.
+"""
+
+from __future__ import annotations
+
+import re
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DOC_PATH = REPO_ROOT / "docs/ops/MODOS-DE-FALHA-CONTRATOS.md"
+
+REJECTION_CODE_RE = re.compile(r"\b(?:REJECTED_[A-Z0-9_]+|SAFETY_VETO)\b")
+SOL_ERROR_RE = re.compile(r"^\s*error\s+([A-Za-z0-9_]+)\s*\([^)]*\)\s*;", re.MULTILINE)
+
+REJECTION_CODE_CONTRACTS: tuple[Path, ...] = (
+    REPO_ROOT / "contracts/agievm/src/ActionGate.sol",
+    REPO_ROOT / "contracts/agievm/src/AgiN1GateFacade.sol",
+    REPO_ROOT / "contracts/agievm/src/SafetyPlane.sol",
+    REPO_ROOT / "contracts/agievm/src/AegisPolicyRegistry.sol",
+    REPO_ROOT / "contracts/cosmwasm/receipt-anchor/src/error.rs",
+)
+
+SOLIDITY_ERROR_CONTRACTS: tuple[Path, ...] = (
+    REPO_ROOT / "contracts/agievm/src/ActionGate.sol",
+    REPO_ROOT / "contracts/agievm/src/AgiN1GateFacade.sol",
+    REPO_ROOT / "contracts/agievm/src/SafetyPlane.sol",
+    REPO_ROOT / "contracts/agievm/src/AegisPolicyRegistry.sol",
+    REPO_ROOT / "contracts/agievm/src/WormGraphReceiptAnchor.sol",
+    REPO_ROOT / "contracts/agi-n1/WormGraphN1Anchor.sol",
+)
+
+
+def extract_rejection_codes(text: str) -> set[str]:
+    """Extrai o conjunto de códigos literais `REJECTED_*` e `SAFETY_VETO` de um texto."""
+    return set(REJECTION_CODE_RE.findall(text))
+
+
+def extract_solidity_custom_errors(text: str) -> set[str]:
+    """Extrai nomes de custom errors declarados via `error Name(...);` em Solidity."""
+    return set(SOL_ERROR_RE.findall(text))
+
+
+def check_rejection_code_parity(
+    source_codes: set[str],
+    doc_text: str,
+) -> tuple[set[str], set[str]]:
+    """Retorna `(missing_in_doc, extra_in_doc)` comparando contratos-fonte e tabela operacional."""
+    doc_codes = extract_rejection_codes(doc_text)
+    missing = source_codes - doc_codes
+    extra = doc_codes - source_codes
+    return missing, extra
+
+
+class FailureModesTableParityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.assertTrue(DOC_PATH.is_file(), f"Tabela operacional ausente: {DOC_PATH}")
+        self.doc_text = DOC_PATH.read_text(encoding="utf-8")
+
+    def _collect_source_rejection_codes(self) -> set[str]:
+        codes: set[str] = set()
+        for path in REJECTION_CODE_CONTRACTS:
+            self.assertTrue(path.is_file(), f"Contrato-fonte ausente: {path}")
+            codes.update(extract_rejection_codes(path.read_text(encoding="utf-8")))
+        return codes
+
+    def test_rejection_codes_exact_bidirectional_parity(self) -> None:
+        source_codes = self._collect_source_rejection_codes()
+        self.assertGreater(
+            len(source_codes), 0, "Esperava ao menos um código REJECTED_* nos contratos"
+        )
+
+        missing, extra = check_rejection_code_parity(source_codes, self.doc_text)
+        self.assertEqual(
+            missing,
+            set(),
+            f"Códigos REJECTED_*/SAFETY_VETO presentes nos contratos-fonte mas ausentes em {DOC_PATH.name}: {sorted(missing)}",
+        )
+        self.assertEqual(
+            extra,
+            set(),
+            f"Códigos REJECTED_*/SAFETY_VETO listados em {DOC_PATH.name} mas inexistentes nos contratos-fonte alvo: {sorted(extra)}",
+        )
+
+    def test_solidity_custom_errors_documented(self) -> None:
+        missing_by_contract: dict[str, list[str]] = {}
+        for path in SOLIDITY_ERROR_CONTRACTS:
+            self.assertTrue(path.is_file(), f"Contrato-fonte ausente: {path}")
+            errors = extract_solidity_custom_errors(path.read_text(encoding="utf-8"))
+            missing = sorted(err for err in errors if f"`{err}(" not in self.doc_text)
+            if missing:
+                missing_by_contract[str(path.relative_to(REPO_ROOT))] = missing
+
+        self.assertEqual(
+            missing_by_contract,
+            {},
+            f"Custom errors Solidity ausentes em {DOC_PATH.name}: {missing_by_contract}",
+        )
+
+    def test_operational_table_structure_present(self) -> None:
+        required_headers = (
+            "| O que falha (what fails) | O que acontece (what happens) | O que você vê (what you see) | Origem |",
+            "`ActionGate`",
+            "`AgiN1GateFacade`",
+            "`SafetyPlane`",
+            "`ReceiptAnchor`",
+            "`PinnedSkillRegistry`",
+            "`AegisPolicyRegistry`",
+        )
+        for token in required_headers:
+            self.assertIn(
+                token, self.doc_text, f"Seção/cabeçalho obrigatório ausente na tabela: {token}"
+            )
+
+    def test_parity_guard_detects_missing_and_extra_codes(self) -> None:
+        source_codes = self._collect_source_rejection_codes()
+
+        # 1. Remover um código existente deve ser detectado como `missing`.
+        sample_code = "REJECTED_HIGH_S_SIGNATURE"
+        self.assertIn(sample_code, source_codes)
+        mutated_missing = self.doc_text.replace(sample_code, "")
+        missing, extra = check_rejection_code_parity(source_codes, mutated_missing)
+        self.assertIn(sample_code, missing)
+        self.assertEqual(extra, set())
+
+        # 2. Inserir um código inexistente na tabela deve ser detectado como `extra`.
+        fabricated_code = "REJECTED_FABRICATED_SPECULATIVE_CODE"
+        mutated_extra = (
+            f"{self.doc_text}\n| falha fictícia | nada | `{fabricated_code}` | `Falso.sol` |\n"
+        )
+        missing_after_extra, extra_after_extra = check_rejection_code_parity(
+            source_codes, mutated_extra
+        )
+        self.assertEqual(missing_after_extra, set())
+        self.assertEqual(extra_after_extra, {fabricated_code})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2,36 +2,9 @@ name: AGIEVM Contracts, Governance Hub & Cross-VM Verification
 
 on:
   pull_request:
-    paths:
-      - 'contracts/*.sol'
-      - 'contracts/agievm/**'
-      - 'contracts/ArkheValidityBridge.sol'
-      - 'contracts/Groth16Verifier.sol'
-      - 'contracts/cosmwasm/**'
-      - 'contracts/golden-vectors/**'
-      - 'orchestration/arkhe-runtime/onchain-client/**'
-      - 'orchestration/arkhe-runtime/evm-governance-hub/**'
-      - 'orchestration/arkhe-runtime/src/evm_governance_hub.rs'
-      - 'orchestration/arkhe-runtime/tests/evm_governance_hub_e2e.rs'
-      - '.gitmodules'
-      - '.github/workflows/agievm-contracts.yml'
-      - '.github/workflows/reusable-foundry-ci.yml'
   push:
     branches:
       - main
-    paths:
-      - 'contracts/*.sol'
-      - 'contracts/agievm/**'
-      - 'contracts/ArkheValidityBridge.sol'
-      - 'contracts/Groth16Verifier.sol'
-      - 'contracts/cosmwasm/**'
-      - 'contracts/golden-vectors/**'
-      - 'orchestration/arkhe-runtime/onchain-client/**'
-      - 'orchestration/arkhe-runtime/evm-governance-hub/**'
-      - 'orchestration/arkhe-runtime/src/evm_governance_hub.rs'
-      - 'orchestration/arkhe-runtime/tests/evm_governance_hub_e2e.rs'
-      - '.gitmodules'
-      - '.github/workflows/agievm-contracts.yml'
   merge_group:
   schedule:
     - cron: '0 4 * * *'
@@ -56,8 +29,47 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect affected crates and paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      affected: ${{ steps.detect.outputs.affected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve Cargo dependency graph and extra paths
+        id: detect
+        uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
+        with:
+          manifests: |
+            orchestration/arkhe-runtime/onchain-client/Cargo.toml
+            contracts/agievm/stylus-metacognitive-gate/Cargo.toml
+            contracts/agievm/stylus-ed25519/Cargo.toml
+            contracts/agievm/stylus/p256-verifier/Cargo.toml
+            contracts/cosmwasm/metacognitive-gate/Cargo.toml
+            contracts/cosmwasm/proof-scheme-router/Cargo.toml
+            contracts/cosmwasm/xclock-heartbeat-supervisor/Cargo.toml
+            orchestration/arkhe-runtime/evm-governance-hub/Cargo.toml
+          extra-paths: |
+            contracts/*.sol
+            contracts/agievm/**
+            contracts/ArkheValidityBridge.sol
+            contracts/Groth16Verifier.sol
+            contracts/cosmwasm/**
+            contracts/golden-vectors/**
+            orchestration/arkhe-runtime/src/evm_governance_hub.rs
+            orchestration/arkhe-runtime/tests/evm_governance_hub_e2e.rs
+            .gitmodules
+            .github/workflows/agievm-contracts.yml
+            .github/workflows/reusable-foundry-ci.yml
+
   agievm-foundry:
     name: Lint, Build, Test & Verify ABIs (EVM Governance Hub)
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     uses: rafael-arkhe/arkhe/.github/workflows/reusable-foundry-lint-and-test.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main
     with:
       working_directory: contracts/agievm
@@ -71,6 +83,8 @@ jobs:
 
   agievm-unified-tee-and-golden-vectors:
     name: Unified TEE Verifier, Cross-VM Golden Vectors & Runtime Anvil E2E
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -102,6 +116,8 @@ jobs:
 
   stylus-coprocessor:
     name: Stylus Stateless Coprocessor (Ed25519, Fixed-Point & Golden Vectors)
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -138,6 +154,8 @@ jobs:
 
   cosmwasm-mirror-adapters:
     name: CosmWasm EVM Hub Mirror Adapters & Golden Vectors
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -151,6 +169,9 @@ jobs:
         with:
           components: clippy
           targets: wasm32-unknown-unknown
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Test, lint, and build CosmWasm metacognitive-gate mirror adapter
         run: |
@@ -174,6 +195,8 @@ jobs:
 
   arkhe-runtime-evm-hub-e2e:
     name: arkhe-runtime EVM Client & Solana MMR Relayer (Anvil E2E)
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -191,6 +214,11 @@ jobs:
         with:
           components: clippy
 
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: orchestration/arkhe-runtime/evm-governance-hub -> target
+
       - name: Build EVM hub contracts for Anvil E2E deployment
         working-directory: contracts/agievm
         run: forge build --force
@@ -202,7 +230,8 @@ jobs:
 
   agievm-m4-fork:
     name: M4 Arbitrum Sepolia ChatEVM Fork Verification
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: changes
+    if: needs.changes.outputs.affected == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

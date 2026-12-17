@@ -1,45 +1,9 @@
 name: arkhe-native-control-lab-l1
 on:
   push:
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "barrier/arkhe-barrier/**"
-      - "evidence/arkhe-wormgraph/**"
-      - "firmware/arkhe-safety-mcu/**"
-      - "governance/arkhe-governance/**"
-      - "integration/arkhe-ethercat-bus/**"
-      - "kernel/arkhe-core/**"
-      - "kernel/arkhe-kernel/**"
-      - "kernel/arkhe-agi-lean-bridge/**"
-      - "kernel/arkhe-gate/**"
-      - "kernel/arkhe-safety-core/**"
-      - "storage/sql/crates/arkhe-sql/**"
-      - "verification/crates/arkhe-spdx-eval/**"
-      - "verification/crates/arkhe-verify-core/**"
-      - "verification/arkhe-native-control-lab/**"
-      - "formal/proof/kill_switch/**"
-      - ".github/workflows/arkhe-native-control-lab-l1.yml"
+    branches:
+      - main
   pull_request:
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "barrier/arkhe-barrier/**"
-      - "evidence/arkhe-wormgraph/**"
-      - "firmware/arkhe-safety-mcu/**"
-      - "governance/arkhe-governance/**"
-      - "integration/arkhe-ethercat-bus/**"
-      - "kernel/arkhe-core/**"
-      - "kernel/arkhe-kernel/**"
-      - "kernel/arkhe-agi-lean-bridge/**"
-      - "kernel/arkhe-gate/**"
-      - "kernel/arkhe-safety-core/**"
-      - "storage/sql/crates/arkhe-sql/**"
-      - "verification/crates/arkhe-spdx-eval/**"
-      - "verification/crates/arkhe-verify-core/**"
-      - "verification/arkhe-native-control-lab/**"
-      - "formal/proof/kill_switch/**"
-      - ".github/workflows/arkhe-native-control-lab-l1.yml"
   workflow_dispatch:
 
 concurrency:
@@ -50,15 +14,42 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect affected crates and paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      affected: ${{ steps.detect.outputs.affected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve Cargo dependency graph and extra paths
+        id: detect
+        uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
+        with:
+          manifests: |
+            kernel/arkhe-kernel/Cargo.toml
+            verification/arkhe-native-control-lab/Cargo.toml
+          extra-paths: |
+            formal/proof/kill_switch/**
+            .github/workflows/arkhe-native-control-lab-l1.yml
+
   l1-l2-linux-enforcement:
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with:
           toolchain: "1.100.1"
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -140,13 +131,18 @@ jobs:
           retention-days: 30
 
   l3-formal-z3-and-kani:
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with:
           toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
