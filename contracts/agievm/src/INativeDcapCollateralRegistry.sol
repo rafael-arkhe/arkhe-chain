@@ -28,18 +28,37 @@ interface INativeDcapCollateralRegistry {
         bool revoked;
     }
 
+    /// @notice Política de identidade do Quoting Enclave (QE Report) fixada sob governança por tipo de TEE.
+    struct QeIdentityPolicy {
+        bytes32 mrsigner;
+        uint16 isvprodid;
+        uint16 minIsvsvn;
+        uint64 expiresAt;
+        bool active;
+    }
+
     error Unauthorized();
     error ZeroAddress();
     error InvalidPublicKey();
     error InvalidExpiry();
     error InvalidTcbStatus();
     error InvalidFmspc();
+    error InvalidTeeType();
+    error InvalidQeIdentity();
 
     event GovernanceUpdated(address indexed previousGovernance, address indexed newGovernance);
     event P256VerifiersUpdated(address indexed p256Verifier, address indexed stylusVerifier);
     event RootCaKeyPinned(bytes32 indexed keyId, bytes32 qx, bytes32 qy, uint64 expiresAt, bool active);
     event PckRevocationUpdated(bytes32 indexed pckKeyHash, bool revoked, uint64 expiresAt);
     event FmspcTcbStatusUpdated(bytes6 indexed fmspc, bytes32 indexed tcbStatusHash, uint64 expiresAt, bool active);
+    event QeIdentityPolicyUpdated(
+        uint32 indexed teeType,
+        bytes32 indexed mrsigner,
+        uint16 isvprodid,
+        uint16 minIsvsvn,
+        uint64 expiresAt,
+        bool active
+    );
 
     /// @notice Endereço de governança autorizado a atualizar colateral DCAP e verificadores P-256.
     function governance() external view returns (address);
@@ -73,4 +92,20 @@ interface INativeDcapCollateralRegistry {
 
     /// @notice Consulta o status TCB vigente para um FMSPC de 6 bytes.
     function getFmspcTcbStatus(bytes6 fmspc) external view returns (bool valid, bytes32 tcbStatusHash, uint64 expiresAt);
+
+    /// @notice Define a política de identidade do QE Report sob governança para um tipo de TEE (`0x0` SGX ou `0x81` TDX).
+    function setQeIdentityPolicy(
+        uint32 teeType,
+        bytes32 mrsigner,
+        uint16 isvprodid,
+        uint16 minIsvsvn,
+        uint64 expiresAt,
+        bool active
+    ) external;
+
+    /// @notice Consulta a política de identidade do QE Report vigente para um tipo de TEE.
+    function getQeIdentityPolicy(uint32 teeType)
+        external
+        view
+        returns (bool valid, bytes32 mrsigner, uint16 isvprodid, uint16 minIsvsvn, uint64 expiresAt);
 }

@@ -1525,6 +1525,7 @@ name = "arkhe-crypto"
 version = "0.1.0"
 dependencies = [
  "arkhe-p2p-core",
+ "arkhe-pqc-core 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=bf934663c24a79a98a0cbae56f98b40165807dde)",
  "ed25519-dalek",
  "fips204",
  "hex",
@@ -1735,6 +1736,9 @@ dependencies = [
 name = "arkhe-governance-journal"
 version = "0.1.0"
 dependencies = [
+ "arkhe-crypto",
+ "blake3",
+ "hex",
  "rusqlite",
  "serde",
  "tempfile",
@@ -2122,6 +2126,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-p2p",
  "arkhe-p2p-core",
+ "arkhe-p2p-guard",
  "futures",
  "libp2p",
  "reqwest 0.12.28",
@@ -2462,6 +2467,16 @@ version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb#598d2d0e07026c1dd8366a9ded7a108b904367fb"
 dependencies = [
  "fips204",
+]
+
+[[package]]
+name = "arkhe-pqc-core"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=bf934663c24a79a98a0cbae56f98b40165807dde#bf934663c24a79a98a0cbae56f98b40165807dde"
+dependencies = [
+ "fips204",
+ "fips205",
+ "rand_core 0.6.4",
 ]
 
 [[package]]
@@ -2995,10 +3010,12 @@ dependencies = [
  "arkhe-omninode-client",
  "arkhe-openclaw",
  "arkhe-p2p-core",
+ "arkhe-p2p-guard",
  "arkhe-petals-adapter",
  "arkhe-spice",
  "arkhe-test-utils",
  "dcap-qvl",
+ "ed25519-dalek",
  "omninode-service",
  "parity-scale-codec",
  "rand 0.8.8",
@@ -3104,7 +3121,7 @@ name = "arkhe-verify-primitives"
 version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb#598d2d0e07026c1dd8366a9ded7a108b904367fb"
 dependencies = [
- "arkhe-pqc-core",
+ "arkhe-pqc-core 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb)",
  "blake3",
  "ed25519-dalek",
  "hex",
@@ -7251,6 +7268,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fips205"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f5626bf5534df4ebdbd2536465d7eaa8a9dc2cdeb7e036e0ecf291dcc80ffb6"
+dependencies = [
+ "rand_core 0.6.4",
+ "sha2 0.10.9",
+ "sha3 0.10.8",
+ "zeroize",
+]
+
+[[package]]
 name = "fixed-cache"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10934,6 +10963,7 @@ dependencies = [
  "arkhe-inference-router",
  "arkhe-omninode-client",
  "arkhe-p2p-core",
+ "arkhe-p2p-guard",
  "arkhe-sp1-prover",
  "arkhe-spice",
  "arkhe-tee",
