@@ -12,6 +12,12 @@
 //! qualquer caminho de erro. O polling de PDO utiliza [`poll_pair_with_deadline`] com prazo
 //! rígido configurável (`DEFAULT_PDU_TIMEOUT_US = 400 µs`).
 
+use arkhe_ethercat_types::actuators::{ActuatorGroup, ActuatorMap, JointId, DOF_COUNT};
+#[cfg(any(test, feature = "sim-test-only"))]
+use arkhe_ethercat_types::actuators::{LOWER_DOF_COUNT, UPPER_DOF_COUNT};
+#[cfg(any(test, feature = "sim-test-only"))]
+use arkhe_ethercat_types::cia402::Cia402State;
+use arkhe_ethercat_types::cia402::{RxPdo, TxPdo, RX_PDO_BYTES, TX_PDO_BYTES};
 pub use arkhe_ethercat_types::ring::{
     reconcile_domain_ring_cycle, reconcile_dual_group_ring_cycle, reconcile_group_ring_cycle,
     reconcile_ring_cycle, DualRingCycleReport, DualRingTransport, GroupRingCycleReport, PortId,
@@ -20,13 +26,6 @@ pub use arkhe_ethercat_types::ring::{
     EXPECTED_RING_WKC, EXPECTED_UPPER_WKC, LOWER_RING_WKC, MAX_DOMAIN_DOFS, UPPER_RING_WKC,
     WKC_PER_SLAVE,
 };
-
-use arkhe_ethercat_types::actuators::{ActuatorGroup, ActuatorMap, JointId, DOF_COUNT};
-#[cfg(any(test, feature = "dev-sim"))]
-use arkhe_ethercat_types::actuators::{LOWER_DOF_COUNT, UPPER_DOF_COUNT};
-#[cfg(any(test, feature = "dev-sim"))]
-use arkhe_ethercat_types::cia402::Cia402State;
-use arkhe_ethercat_types::cia402::{RxPdo, TxPdo, RX_PDO_BYTES, TX_PDO_BYTES};
 use arkhe_ethercat_types::sdo::{
     coe_index, SdoError, SdoOperation, SdoRequest, SdoResponse, SdoValue,
 };
@@ -1069,7 +1068,7 @@ impl RedundantRingTransport for EtherCrabDualRing {
 }
 
 /// Estado interno de um servo-drive CiA 402 virtual no simulador de anéis duplos em memória.
-#[cfg(any(test, feature = "dev-sim"))]
+#[cfg(any(test, feature = "sim-test-only"))]
 #[derive(Debug, Clone)]
 struct VirtualCia402Drive {
     station_alias: u16,
@@ -1084,7 +1083,7 @@ struct VirtualCia402Drive {
     operational_al_state: bool,
 }
 
-#[cfg(any(test, feature = "dev-sim"))]
+#[cfg(any(test, feature = "sim-test-only"))]
 impl VirtualCia402Drive {
     fn new(station_alias: u16) -> Self {
         Self {
@@ -1149,8 +1148,8 @@ impl VirtualCia402Drive {
 /// - `UpperBody`: 18 drives (aliases `1..=18`), 19 segmentos de cabo (`0..=18`)
 /// - `LowerBody`: 15 drives (aliases `19..=33`), 16 segmentos de cabo (`0..=15`)
 ///
-/// Disponível apenas sob `cfg(any(test, feature = "dev-sim"))`.
-#[cfg(any(test, feature = "dev-sim"))]
+/// Disponível apenas sob `cfg(any(test, feature = "sim-test-only"))`.
+#[cfg(any(test, feature = "sim-test-only"))]
 pub struct InMemoryRedundantRing {
     drives: [VirtualCia402Drive; DOF_COUNT],
     upper_cable_intact: [bool; UPPER_DOF_COUNT + 1],
@@ -1163,14 +1162,14 @@ pub struct InMemoryRedundantRing {
     actuator_map: ActuatorMap,
 }
 
-#[cfg(any(test, feature = "dev-sim"))]
+#[cfg(any(test, feature = "sim-test-only"))]
 impl Default for InMemoryRedundantRing {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg(any(test, feature = "dev-sim"))]
+#[cfg(any(test, feature = "sim-test-only"))]
 impl InMemoryRedundantRing {
     /// Cria dois anéis redundantes simulados com todos os 33 drives e cabos íntegros.
     pub fn new() -> Self {
@@ -1329,7 +1328,7 @@ impl InMemoryRedundantRing {
     }
 }
 
-#[cfg(any(test, feature = "dev-sim"))]
+#[cfg(any(test, feature = "sim-test-only"))]
 impl DualRingTransport for InMemoryRedundantRing {
     fn exchange_domain_pdo(
         &mut self,
@@ -1440,7 +1439,7 @@ impl DualRingTransport for InMemoryRedundantRing {
     }
 }
 
-#[cfg(any(test, feature = "dev-sim"))]
+#[cfg(any(test, feature = "sim-test-only"))]
 impl RedundantRingTransport for InMemoryRedundantRing {
     fn exchange_pdo_ring(
         &mut self,

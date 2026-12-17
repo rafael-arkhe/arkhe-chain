@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import subprocess
 import sys
 import tempfile
@@ -608,6 +609,239 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 any("Revisão mínima inacessível na branch 'HEAD'" in err for err in errors_bad),
                 msg=errors_bad,
             )
+
+    def _write_synthetic_ecosystem(self, eco_dir: Path) -> Path:
+        chain_dir = eco_dir / "arkhe-chain"
+        arkhe_dir = eco_dir / "arkhe"
+        (chain_dir / "kernel/arkhe-core").mkdir(parents=True)
+        (chain_dir / "Cargo.toml").write_text(
+            '[workspace]\nresolver = "2"\nmembers = ["kernel/arkhe-core"]\n',
+            encoding="utf-8",
+        )
+        (chain_dir / ".github/workflows").mkdir(parents=True)
+        (chain_dir / ".github/workflows/ci.yml").write_text("name: CI\n", encoding="utf-8")
+        (chain_dir / "kernel/arkhe-core/Cargo.toml").write_text(
+            '[package]\nname = "arkhe-core"\nversion = "0.1.0"\n',
+            encoding="utf-8",
+        )
+        (chain_dir / "formal").mkdir(parents=True)
+        manifest_bytes = (ROOT / "formal/constitutional_invariants.json").read_bytes()
+        (chain_dir / "formal/constitutional_invariants.json").write_bytes(manifest_bytes)
+        manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+        (chain_dir / "contracts/agievm").mkdir(parents=True)
+        (chain_dir / "contracts/agievm/foundry.toml").write_text(
+            '[profile.default]\nsolc_version = "0.8.28"\nevm_version = "cancun"\n',
+            encoding="utf-8",
+        )
+
+        (arkhe_dir / "safe-core-monorepo/crates/arkhe-mmr").mkdir(parents=True)
+        (arkhe_dir / "Cargo.toml").write_text(
+            '[workspace]\nresolver = "2"\nmembers = ["safe-core-monorepo/crates/arkhe-mmr"]\n',
+            encoding="utf-8",
+        )
+        (arkhe_dir / ".github/workflows").mkdir(parents=True)
+        (arkhe_dir / ".github/workflows/ci.yml").write_text("name: CI\n", encoding="utf-8")
+        (arkhe_dir / "safe-core-monorepo/crates/arkhe-mmr/Cargo.toml").write_text(
+            '[package]\nname = "arkhe-mmr"\nversion = "0.1.0"\n',
+            encoding="utf-8",
+        )
+        registry_path = eco_dir / "synthetic-registry.toml"
+        registry_path.write_text(
+            '[registry]\nschema_version = 1\ncanonical_source = "rafael-arkhe/arkhe-chain"\n'
+            'canonical_registry_path = "architecture-registry.toml"\n\n'
+            "[constitutional_manifest]\n"
+            'version = "1.0.0"\n'
+            'canonical_repo = "rafael-arkhe/arkhe-chain"\n'
+            'canonical_path = "formal/constitutional_invariants.json"\n'
+            f'sha256 = "{manifest_sha}"\n'
+            'min_arkhe_core_rev = "5ff0c474e7779d080bedf7e093ce04654840a993"\n\n'
+            "[toolchain.solidity]\n"
+            'foundry_version = "v1.10.1"\n'
+            'foundry_sha256 = "577ba5548f74748c7e75bd324a98084b8812b1a34001b5c9527c832975ad06bc"\n'
+            'solc_version = "0.8.28"\n'
+            'evm_version = "cancun"\n\n'
+            "[repositories.arkhe-chain]\n"
+            'repo = "rafael-arkhe/arkhe-chain"\n\n'
+            "[repositories.arkhe]\n"
+            'repo = "rafael-arkhe/arkhe"\n\n'
+            '[workspaces."rafael-arkhe/arkhe-chain"]\n'
+            'root = "."\n'
+            'ci_workflows = [".github/workflows/ci.yml"]\n'
+            "exceptions = []\n\n"
+            '[workspaces."rafael-arkhe/arkhe"]\n'
+            'root = "."\n'
+            'ci_workflows = [".github/workflows/ci.yml"]\n'
+            "exceptions = []\n\n"
+            "[reserved_crates.arkhe-core]\n"
+            'owner_repo = "rafael-arkhe/arkhe-chain"\n'
+            'canonical_path = "kernel/arkhe-core"\n'
+            'min_rev = "2e91f4a40e07c8da1ab157f695b07cecd112985b"\n\n'
+            "[reserved_crates.arkhe-mmr]\n"
+            'owner_repo = "rafael-arkhe/arkhe"\n'
+            'canonical_path = "safe-core-monorepo/crates/arkhe-mmr"\n'
+            'min_rev = "3090d53c4f9c933157dfc74c30857766bb8e7a90"\n\n'
+            "[reserved_solidity_subtrees.agievm]\n"
+            'owner_repo = "rafael-arkhe/arkhe-chain"\n'
+            'canonical_path = "contracts/agievm"\n\n'
+            "[reserved_solidity_contracts.ActionGate]\n"
+            'owner_repo = "rafael-arkhe/arkhe-chain"\n'
+            'canonical_subtree = "contracts/agievm"\n'
+            'canonical_path = "contracts/agievm/src/ActionGate.sol"\n',
+            encoding="utf-8",
+        )
+        return registry_path
+
+    def test_ecosystem_dir_runs_cross_repo_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eco_dir = Path(tmp)
+            registry_path = self._write_synthetic_ecosystem(eco_dir)
+
+            # 1. Execução completa com --ecosystem-dir sem crash de AttributeError.
+            proc_full = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--ecosystem-dir",
+                    str(eco_dir),
+                    "--registry",
+                    str(registry_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_full.returncode, 0, msg=proc_full.stdout + proc_full.stderr)
+            self.assertIn("ecossistema Arkhe (2 repositórios)", proc_full.stdout)
+
+            # 2. Execução filtrada com --ecosystem-repos válido.
+            proc_filtered = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--ecosystem-dir",
+                    str(eco_dir),
+                    "--ecosystem-repos",
+                    "arkhe-chain",
+                    "--registry",
+                    str(registry_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc_filtered.returncode, 0, msg=proc_filtered.stdout + proc_filtered.stderr
+            )
+            self.assertIn("ecossistema Arkhe (1 repositórios)", proc_filtered.stdout)
+
+            # 3. Colisão cruzada entre repositórios é detectada em --ecosystem-dir.
+            dup_dir = eco_dir / "arkhe/crates/arkhe-core"
+            dup_dir.mkdir(parents=True)
+            (dup_dir / "Cargo.toml").write_text(
+                '[package]\nname = "arkhe-core"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            proc_collision = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--ecosystem-dir",
+                    str(eco_dir),
+                    "--registry",
+                    str(registry_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc_collision.returncode, 1, msg=proc_collision.stdout + proc_collision.stderr
+            )
+            self.assertIn("arkhe-core", proc_collision.stderr)
+
+    def test_ecosystem_repos_rejects_unknown_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            eco_dir = Path(tmp)
+            registry_path = self._write_synthetic_ecosystem(eco_dir)
+
+            proc_unknown = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--ecosystem-dir",
+                    str(eco_dir),
+                    "--ecosystem-repos",
+                    "arkhe-chain,repo-inexistente",
+                    "--registry",
+                    str(registry_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc_unknown.returncode, 1, msg=proc_unknown.stdout + proc_unknown.stderr
+            )
+            self.assertIn("Repositórios desconhecidos em --ecosystem-repos", proc_unknown.stderr)
+            self.assertIn("repo-inexistente", proc_unknown.stderr)
+
+            proc_empty = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--ecosystem-dir",
+                    str(eco_dir),
+                    "--ecosystem-repos",
+                    " , ",
+                    "--registry",
+                    str(registry_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_empty.returncode, 1, msg=proc_empty.stdout + proc_empty.stderr)
+            self.assertIn("--ecosystem-repos não pode ser vazio", proc_empty.stderr)
+
+    def test_wave2_sunset_dates_schema_and_dead_entries_removed(self) -> None:
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+
+        # As 4 entradas mortas não devem mais existir no registro canônico.
+        self.assertNotIn("arkhe-os-governance", registry.get("domain_crates", {}))
+        deprecated = registry.get("deprecated_duplicates", {})
+        self.assertNotIn("arkhe-mmr", deprecated)
+        self.assertNotIn("arkhe-pea", deprecated)
+
+        # Todos os 8 crates da Onda 2 + arkhe-tee devem declarar sunset_date e consolidation_status.
+        wave2_crates = [
+            "arkhe-l10n",
+            "arkhe-observability",
+            "arkhe-storage",
+            "arkhe-memory",
+            "arkhe-network",
+            "arkhe-boot",
+            "arkhe-evidence-client",
+            "arkhe-evidence-service",
+            "arkhe-tee",
+        ]
+        for crate_name in wave2_crates:
+            entry = deprecated.get(crate_name)
+            self.assertIsNotNone(entry, msg=f"Crate {crate_name} ausente em deprecated_duplicates")
+            self.assertRegex(entry.get("sunset_date", ""), r"^\d{4}-\d{2}-\d{2}$")
+            self.assertTrue(entry.get("consolidation_status"))
+
+        # Schema deve rejeitar sunset_date inválida em modo fail-closed.
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_reg = Path(tmp) / "bad-registry.toml"
+            bad_reg.write_text(
+                REGISTRY_PATH.read_text(encoding="utf-8").replace(
+                    'sunset_date = "2027-02-28"', 'sunset_date = "2027-02-30"', 1
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx:
+                check_architecture_registry.load_registry(bad_reg)
+            self.assertIn("sunset_date", str(ctx.exception))
 
 
 if __name__ == "__main__":

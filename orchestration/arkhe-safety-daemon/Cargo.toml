@@ -6,7 +6,7 @@ license.workspace = true
 description = "Dedicated out-of-process Rust safety plane daemon with CPU core isolation, OS UID boundary authentication, pre-token deterministic clamps, monotonic hierarchical watchdog, and qualitative active-stop controller."
 
 [features]
-default = ["sim-test-only"]
+default = []
 sim-test-only = ["arkhe-ethercat-types/sim-test-only"]
 
 [dependencies]
@@ -33,4 +33,5 @@ tracing.workspace = true
 
 [dev-dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core" }
+arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus", default-features = false, features = ["sim-test-only"] }
 arkhe-governance = { path = "../../governance/arkhe-governance" }

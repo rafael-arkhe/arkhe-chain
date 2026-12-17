@@ -37,11 +37,11 @@ sqlite-broker = ["std", "dep:rusqlite", "dep:uuid"]
 sqlite-activation = ["std", "dep:rusqlite"]
 ethercat-dispatch = ["std", "dep:arkhe-ethercat-types"]
 test-unbound-agi = []
-test-utils = []
+test-utils = ["arkhe-ethercat-types?/sim-test-only"]
 
 [dev-dependencies]
 arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
-arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus", features = ["dev-sim"] }
+arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus", features = ["sim-test-only"] }
 base64 = "0.22"
 sha2.workspace = true
 sha3 = "0.10"

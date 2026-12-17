@@ -1,7 +1,7 @@
 //! Mestre EtherCAT nativo em Rust baseado em `ethercrab` com topologia de anel
 //! redundante em dois domínios independentes (`UpperBody` 18 DOF e `LowerBody` 15 DOF),
 //! mapeamento CiA 402 de 33 DOF, supervisão obrigatória via `arkhe-barrier` e modo de
-//! simulação em memória (`dev-sim`) para validação determinística em CI.
+//! simulação em memória (`sim-test-only`) para validação determinística em CI.
 
 pub use arkhe_ethercat_types::{actuators, barrier, cia402, ipc, sdo, telemetry};
 
@@ -29,7 +29,7 @@ pub use ipc::{
     DEFAULT_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
 };
 pub use master::{EtherCatMaster, MasterError};
-#[cfg(any(test, feature = "dev-sim"))]
+#[cfg(any(test, feature = "sim-test-only"))]
 pub use ring::InMemoryRedundantRing;
 pub use ring::{
     active_ethercrab_storage_allocations, reconcile_domain_ring_cycle,

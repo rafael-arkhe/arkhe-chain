@@ -8,6 +8,7 @@ description = "Contrato Arbitrum Stylus unificado para verificação Ed25519 e M
 # Pacote isolado (excluído do workspace raiz): nenhuma dependência de arkhe-core ou membros do workspace raiz.
 
 [dependencies]
+arkhe-gate-fp-core = { path = "../../cosmwasm/arkhe-gate-fp-core" }
 alloy-primitives = { version = "1", default-features = false }
 stylus-sdk = "0.10.10"
 ed25519-compact = { version = "2.6.1", default-features = false, features = ["opt_size"] }

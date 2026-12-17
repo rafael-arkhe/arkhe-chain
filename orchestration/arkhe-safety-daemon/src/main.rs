@@ -89,11 +89,11 @@ struct Args {
     #[arg(long)]
     lease_verifying_key_hex: Option<String>,
 
-    /// Caminho de GPIO físico para acionamento de E-stop em hardware.
+    /// Caminho opcional do pino GPIO sysfs de E-stop de hardware.
     #[arg(long)]
     estop_gpio: Option<PathBuf>,
 
-    /// Caminho de arquivo/sink de E-stop para acionamento físico.
+    /// Caminho opcional de arquivo de E-stop de hardware para integração local.
     #[arg(long)]
     estop_file: Option<PathBuf>,
 }

@@ -58,8 +58,8 @@ struct Cli {
     #[arg(long, default_value_t = DEFAULT_PDU_TIMEOUT_US)]
     pdu_timeout_us: u64,
 
-    /// Opt-in explícito para executar com `InMemoryRedundantRing` (somente com feature `dev-sim`).
-    #[cfg(feature = "dev-sim")]
+    /// Opt-in explícito para executar com `InMemoryRedundantRing` (somente com feature `sim-test-only`).
+    #[cfg(feature = "sim-test-only")]
     #[arg(long, default_value_t = false)]
     simulate: bool,
 
@@ -145,9 +145,9 @@ fn main() {
         })
         .unwrap_or(2_000);
 
-    #[cfg(feature = "dev-sim")]
+    #[cfg(feature = "sim-test-only")]
     let simulate = cli.simulate;
-    #[cfg(not(feature = "dev-sim"))]
+    #[cfg(not(feature = "sim-test-only"))]
     let simulate = false;
 
     let config = DaemonConfig {

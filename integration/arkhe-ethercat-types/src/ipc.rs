@@ -3,7 +3,7 @@
 
 use crate::actuators::{JointCommand, DOF_COUNT};
 use crate::barrier::SafeStopMode;
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use crate::ring::RingDomain;
 use crate::telemetry::BusTelemetrySnapshot;
 use arkhe_barrier::{BarrierQualification, ChannelPolicyBinding};
@@ -210,15 +210,15 @@ pub enum IpcRequest {
     },
     /// Registra reconciliação explícita de operador após preempção.
     AcknowledgeReconciliation,
-    /// Injeta ruptura física de cabo em um segmento de um domínio do anel simulado (`dev-sim` apenas).
-    #[cfg(feature = "dev-sim")]
+    /// Injeta ruptura física de cabo em um segmento de um domínio do anel simulado (`sim-test-only` apenas).
+    #[cfg(feature = "sim-test-only")]
     InjectCableBreak {
         #[serde(default)]
         domain: Option<RingDomain>,
         segment: usize,
     },
-    /// Repara um segmento de cabo rompido em um domínio do anel simulado (`dev-sim` apenas).
-    #[cfg(feature = "dev-sim")]
+    /// Repara um segmento de cabo rompido em um domínio do anel simulado (`sim-test-only` apenas).
+    #[cfg(feature = "sim-test-only")]
     RepairCable {
         #[serde(default)]
         domain: Option<RingDomain>,
@@ -249,8 +249,8 @@ pub enum IpcResponse {
 
 /// Constrói um `AuthorizationRequest` assinado para testes determinísticos de simulação.
 ///
-/// Disponível **somente** quando a feature não-padrão `dev-sim` está habilitada.
-#[cfg(feature = "dev-sim")]
+/// Disponível **somente** quando a feature não-padrão `sim-test-only` está habilitada.
+#[cfg(feature = "sim-test-only")]
 pub fn dev_build_signed_authorization(
     socket_path: impl Into<std::path::PathBuf>,
     expected_peer_uid: u32,

@@ -96,7 +96,7 @@ impl RingDomain {
 pub enum TransportMode {
     /// Hardware real via `ethercrab` sobre quatro interfaces Ethernet Linux em dois anéis redundantes.
     EtherCrabHardware,
-    /// Simulação determinística em memória (requer opt-in explícito `--simulate` + `dev-sim`).
+    /// Simulação determinística em memória (requer opt-in explícito `--simulate` + `sim-test-only`).
     InMemorySimulation,
 }
 

@@ -11,9 +11,9 @@ use crate::ipc::{
     AuthorizationRequest, IpcRequest, IpcResponse, PreemptionSummary, MAX_IPC_FRAME_BYTES,
 };
 use crate::master::{EtherCatMaster, MasterError, RtTelemetryState, NOMINAL_CYCLE_PERIOD_US};
-#[cfg(any(test, feature = "dev-sim"))]
+#[cfg(any(test, feature = "sim-test-only"))]
 use crate::ring::InMemoryRedundantRing;
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use crate::ring::RingDomain;
 use crate::ring::{
     EtherCrabDualRing, EtherCrabDualRingConfig, EtherCrabHardwareConfig, EtherCrabRedundantRing,
@@ -40,7 +40,9 @@ use thiserror::Error;
 pub enum DaemonError {
     #[error("chave verificadora Ed25519 inválida (esperados 32 bytes válidos não nulos)")]
     InvalidVerifyingKey,
-    #[error("modo de simulação indisponível em build de produção (habilite feature `dev-sim`)")]
+    #[error(
+        "modo de simulação indisponível em build de produção (habilite feature `sim-test-only`)"
+    )]
     SimulationDisabled,
     #[error("falha no transporte EtherCrab: {0}")]
     Transport(#[from] EtherCrabTransportError),
@@ -115,7 +117,7 @@ impl DaemonConfig {
     }
 
     /// Cria configuração explícita de simulação (`--simulate`, inicia desenergizada).
-    #[cfg(any(test, feature = "dev-sim"))]
+    #[cfg(any(test, feature = "sim-test-only"))]
     pub fn simulation(socket_path: PathBuf, verifying_key: [u8; 32]) -> Self {
         Self {
             socket_path,
@@ -152,7 +154,7 @@ enum RtReply {
         all_drives_safe: bool,
     },
     Reconciled,
-    #[cfg(feature = "dev-sim")]
+    #[cfg(feature = "sim-test-only")]
     Ok,
     Error {
         code: &'static str,
@@ -189,7 +191,7 @@ impl RtReply {
                 },
             },
             Self::Reconciled => IpcResponse::Reconciled,
-            #[cfg(feature = "dev-sim")]
+            #[cfg(feature = "sim-test-only")]
             Self::Ok => IpcResponse::Ok,
             Self::Error { code, message } => IpcResponse::Error {
                 code: code.to_string(),
@@ -243,13 +245,13 @@ enum ControlCommand {
     AcknowledgeReconciliation {
         reply: SyncSender<RtReply>,
     },
-    #[cfg(feature = "dev-sim")]
+    #[cfg(feature = "sim-test-only")]
     InjectCableBreak {
         domain: Option<RingDomain>,
         segment: usize,
         reply: SyncSender<RtReply>,
     },
-    #[cfg(feature = "dev-sim")]
+    #[cfg(feature = "sim-test-only")]
     RepairCable {
         domain: Option<RingDomain>,
         segment: usize,
@@ -282,9 +284,9 @@ impl ClientLinkState {
     }
 }
 
-/// Trait interno de suporte a injeção de falha no anel simulado (`dev-sim` apenas).
+/// Trait interno de suporte a injeção de falha no anel simulado (`sim-test-only` apenas).
 trait DaemonTransportOps: RedundantRingTransport + Send + 'static {
-    #[cfg(feature = "dev-sim")]
+    #[cfg(feature = "sim-test-only")]
     fn try_inject_cable_break(
         &mut self,
         _domain: Option<RingDomain>,
@@ -293,7 +295,7 @@ trait DaemonTransportOps: RedundantRingTransport + Send + 'static {
         Err("injeção de falha de cabo indisponível em transporte de hardware real")
     }
 
-    #[cfg(feature = "dev-sim")]
+    #[cfg(feature = "sim-test-only")]
     fn try_repair_cable(
         &mut self,
         _domain: Option<RingDomain>,
@@ -306,9 +308,9 @@ trait DaemonTransportOps: RedundantRingTransport + Send + 'static {
 impl DaemonTransportOps for EtherCrabRedundantRing {}
 impl DaemonTransportOps for EtherCrabDualRing {}
 
-#[cfg(any(test, feature = "dev-sim"))]
+#[cfg(any(test, feature = "sim-test-only"))]
 impl DaemonTransportOps for InMemoryRedundantRing {
-    #[cfg(feature = "dev-sim")]
+    #[cfg(feature = "sim-test-only")]
     fn try_inject_cable_break(
         &mut self,
         domain: Option<RingDomain>,
@@ -321,7 +323,7 @@ impl DaemonTransportOps for InMemoryRedundantRing {
         Ok(())
     }
 
-    #[cfg(feature = "dev-sim")]
+    #[cfg(feature = "sim-test-only")]
     fn try_repair_cable(
         &mut self,
         domain: Option<RingDomain>,
@@ -346,7 +348,7 @@ pub struct EtherCatDaemonHandle {
 }
 
 impl EtherCatDaemonHandle {
-    /// Inicia o daemon com a configuração especificada (hardware real ou simulação explícita em `dev-sim`).
+    /// Inicia o daemon com a configuração especificada (hardware real ou simulação explícita em `sim-test-only`).
     pub fn spawn(config: DaemonConfig) -> Result<Self, DaemonError> {
         if config.verifying_key == [0u8; 32] {
             return Err(DaemonError::InvalidVerifyingKey);
@@ -355,12 +357,12 @@ impl EtherCatDaemonHandle {
             .map_err(|_| DaemonError::InvalidVerifyingKey)?;
 
         if config.simulate {
-            #[cfg(any(test, feature = "dev-sim"))]
+            #[cfg(any(test, feature = "sim-test-only"))]
             {
                 let master = EtherCatMaster::new(InMemoryRedundantRing::new());
                 Self::spawn_with_master(config, master, governance_vk)
             }
-            #[cfg(not(any(test, feature = "dev-sim")))]
+            #[cfg(not(any(test, feature = "sim-test-only")))]
             {
                 let _ = governance_vk;
                 Err(DaemonError::SimulationDisabled)
@@ -393,7 +395,7 @@ impl EtherCatDaemonHandle {
     }
 
     /// Inicia o daemon com um transporte injetado e metadados explícitos (seam para testes).
-    #[cfg(any(test, feature = "dev-sim"))]
+    #[cfg(any(test, feature = "sim-test-only"))]
     pub fn spawn_with_hardware_seam(
         config: DaemonConfig,
         ring: InMemoryRedundantRing,
@@ -904,7 +906,7 @@ fn run_rt_loop<T: DaemonTransportOps>(
                     bridge.reset_after_operator_reconciliation();
                     let _ = reply.try_send(RtReply::Reconciled);
                 }
-                #[cfg(feature = "dev-sim")]
+                #[cfg(feature = "sim-test-only")]
                 ControlCommand::InjectCableBreak {
                     domain,
                     segment,
@@ -923,7 +925,7 @@ fn run_rt_loop<T: DaemonTransportOps>(
                     };
                     let _ = reply.try_send(resp);
                 }
-                #[cfg(feature = "dev-sim")]
+                #[cfg(feature = "sim-test-only")]
                 ControlCommand::RepairCable {
                     domain,
                     segment,
@@ -1139,13 +1141,13 @@ fn dispatch_request(cmd_tx: &SyncSender<ControlCommand>, req: IpcRequest) -> Ipc
         IpcRequest::AcknowledgeReconciliation => {
             ControlCommand::AcknowledgeReconciliation { reply: reply_tx }
         }
-        #[cfg(feature = "dev-sim")]
+        #[cfg(feature = "sim-test-only")]
         IpcRequest::InjectCableBreak { domain, segment } => ControlCommand::InjectCableBreak {
             domain,
             segment,
             reply: reply_tx,
         },
-        #[cfg(feature = "dev-sim")]
+        #[cfg(feature = "sim-test-only")]
         IpcRequest::RepairCable { domain, segment } => ControlCommand::RepairCable {
             domain,
             segment,

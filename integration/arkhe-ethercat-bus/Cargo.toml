@@ -6,9 +6,8 @@ license.workspace = true
 description = "Mestre EtherCAT nativo em Rust baseado em EtherCrab com topologia de anel redundante, perfil CiA 402 para 33 DOF e supervisão via arkhe-barrier."
 
 [features]
-default = ["sim-test-only"]
+default = []
 sim-test-only = ["arkhe-ethercat-types/sim-test-only"]
-dev-sim = ["arkhe-ethercat-types/dev-sim"]
 
 [[bin]]
 name = "arkhe-ethercat-daemon"

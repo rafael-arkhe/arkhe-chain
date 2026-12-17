@@ -6,9 +6,8 @@ license.workspace = true
 description = "Contratos leves EtherCAT CiA 402 (33 DOF), preempção FSoE via arkhe-barrier, caixa postal sem bloqueio e protocolo IPC sem dependências de ethercrab ou tokio."
 
 [features]
-default = ["sim-test-only"]
-sim-test-only = []
-dev-sim = ["dep:ed25519-dalek"]
+default = []
+sim-test-only = ["dep:ed25519-dalek"]
 
 [dependencies]
 arkhe-barrier = { path = "../../barrier/arkhe-barrier" }
