@@ -499,3 +499,117 @@ def test_evaluate_l4_gate_readonly_invokes_analyze_profile_once():
     assert result["allowed"] is True
     assert result["action"] == "continue"
     assert analyze_calls == 1
+
+
+def test_orchestrator_enforces_graduated_response_no_stage_skip_and_epistemic_hold():
+    import time
+
+    from arkhe_runtime.metacognition import (
+        AuthorityToken,
+        GraduatedStage,
+        ProvisionalPermissionState,
+    )
+
+    now = time.time()
+    body = _RecordingBody()
+    cycle = AgenticCognitiveCycle(body=body)  # type: ignore[arg-type]
+
+    # 1. Stage skip (0 -> 2) is rejected fail-closed with actuation_allowed=False
+    jump_report = cycle.step(
+        NOMINAL,
+        requested_stage=GraduatedStage.SANDBOX_HOLD,
+    )
+    assert jump_report["actuation_allowed"] is False
+    assert jump_report["l4_gate"]["allowed"] is False
+    assert "illegal_stage_jump" in (
+        jump_report["l4_gate"].get("error") or jump_report["l4_gate"]["reason"]
+    )
+    assert len(body.apply_calls) == 0
+
+    # Reset halt latch if engaged and verify valid 0 -> 1 transition succeeds
+    cycle.clear_halt()
+    step1_report = cycle.step(
+        NOMINAL,
+        requested_stage=GraduatedStage.THROTTLED,
+    )
+    assert step1_report["halted"] is False
+    assert step1_report["actuation_allowed"] is True
+    assert step1_report["l4_gate"]["stage"] == int(GraduatedStage.THROTTLED)
+    assert len(body.apply_calls) == 1
+
+    # 2. Revoked AuthorityToken blocks actuation; valid sibling token succeeds
+    revoked_token = AuthorityToken(
+        token_id="orch-tok-revoked",
+        subject_did="did:arkhe:agent:orch",
+        capability_scope="actuate:runtime",
+        epoch_id=1,
+        issued_at_unix_secs=now,
+        ttl_secs=120.0,
+        stage_ceiling=GraduatedStage.SANDBOX_HOLD,
+        signature_hex="cc" * 32,
+    )
+    valid_token = AuthorityToken(
+        token_id="orch-tok-valid",
+        subject_did="did:arkhe:agent:orch",
+        capability_scope="actuate:runtime",
+        epoch_id=1,
+        issued_at_unix_secs=now,
+        ttl_secs=120.0,
+        stage_ceiling=GraduatedStage.SANDBOX_HOLD,
+        signature_hex="dd" * 32,
+    )
+
+    revoked_report = cycle.step(
+        NOMINAL,
+        authority_token=revoked_token,
+        revoked_token_ids={"orch-tok-revoked"},
+    )
+    assert revoked_report["actuation_allowed"] is False
+    assert revoked_report["l4_gate"]["allowed"] is False
+    assert len(body.apply_calls) == 1
+
+    cycle.clear_halt()
+    valid_report = cycle.step(
+        NOMINAL,
+        authority_token=valid_token,
+        revoked_token_ids={"orch-tok-revoked"},
+    )
+    assert valid_report["halted"] is False
+    assert valid_report["actuation_allowed"] is True
+    assert len(body.apply_calls) == 2
+
+    # 3. VerificationOutcome.INCONCLUSIVE holds actuation (EpistemicHold) until DITL approval
+    inconclusive_profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.INCONCLUSIVE,
+        error_recovery=VerificationOutcome.PASS,
+    )
+    hold_report = cycle.step(
+        NOMINAL,
+        metacognitive_profile=inconclusive_profile,
+    )
+    assert hold_report["actuation_allowed"] is False
+    assert hold_report["l4_gate"]["allowed"] is False
+    assert hold_report["l4_gate"]["epistemic_hold"] is True
+    assert hold_report["l4_gate"]["provisional_token"] is not None
+    assert (
+        hold_report["l4_gate"]["provisional_token"]["state"]
+        == ProvisionalPermissionState.EPISTEMIC_HOLD.value
+    )
+    assert len(body.apply_calls) == 2
+
+    # Once DITL approval hash is provided, actuation proceeds
+    cycle.clear_halt()
+    approved_report = cycle.step(
+        NOMINAL,
+        metacognitive_profile=inconclusive_profile,
+        ditl_approval_hash="0x" + "22" * 32,
+    )
+    assert approved_report["halted"] is False
+    assert approved_report["actuation_allowed"] is True
+    assert approved_report["l4_gate"]["epistemic_hold"] is False
+    assert (
+        approved_report["l4_gate"]["provisional_token"]["state"]
+        == ProvisionalPermissionState.APPROVED.value
+    )
+    assert len(body.apply_calls) == 3
+
