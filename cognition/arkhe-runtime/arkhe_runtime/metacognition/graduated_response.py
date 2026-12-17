@@ -1,10 +1,13 @@
-"""L8 GraduatedResponse (0–4), AuthorityToken, and ProvisionalPermissionToken (EpistemicHold) interfaces."""
+"""L8 GraduatedResponse (0–4), AuthorityToken, and ProvisionalPermissionToken (EpistemicHold)."""
 
 from __future__ import annotations
 
+import math
+import time
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
-from typing import AbstractSet, Any
+from typing import Any
 
 
 class GraduatedStage(IntEnum):
@@ -33,6 +36,12 @@ class AuthorityTokenError(ValueError):
     """Raised fail-closed when an AuthorityToken is missing, expired, revoked, or out of scope."""
 
 
+def _coerce_stage(stage: GraduatedStage | int) -> GraduatedStage:
+    if isinstance(stage, bool) or not isinstance(stage, (GraduatedStage, int)):
+        raise ValueError(f"invalid_graduated_stage: {stage!r}")
+    return GraduatedStage(int(stage))
+
+
 @dataclass(frozen=True)
 class StageTransition:
     previous_stage: GraduatedStage
@@ -45,7 +54,7 @@ class GraduatedResponse:
     """State machine enforcing |next - prev| <= 1 across GraduatedStage 0..4."""
 
     def __init__(self, initial_stage: GraduatedStage = GraduatedStage.NOMINAL) -> None:
-        self._current_stage = GraduatedStage(initial_stage)
+        self._current_stage = _coerce_stage(initial_stage)
         self._history: list[StageTransition] = []
 
     @property
@@ -57,7 +66,11 @@ class GraduatedResponse:
         return tuple(self._history)
 
     def can_transition(self, next_stage: GraduatedStage) -> bool:
-        raise NotImplementedError("GraduatedResponse.can_transition")
+        try:
+            target = _coerce_stage(next_stage)
+        except ValueError:
+            return False
+        return abs(int(target) - int(self._current_stage)) <= 1
 
     def transition(
         self,
@@ -66,7 +79,20 @@ class GraduatedResponse:
         *,
         now_unix_secs: float | None = None,
     ) -> StageTransition:
-        raise NotImplementedError("GraduatedResponse.transition")
+        target = _coerce_stage(next_stage)
+        prev = self._current_stage
+        if abs(int(target) - int(prev)) > 1:
+            raise StageJumpError(prev, target)
+        ts = time.time() if now_unix_secs is None else float(now_unix_secs)
+        record = StageTransition(
+            previous_stage=prev,
+            next_stage=target,
+            reason=reason,
+            transitioned_at_unix_secs=ts,
+        )
+        self._current_stage = target
+        self._history.append(record)
+        return record
 
 
 @dataclass(frozen=True)
@@ -83,7 +109,17 @@ class AuthorityToken:
     signature_hex: str = ""
 
     def is_expired(self, now_unix_secs: float | None = None) -> bool:
-        raise NotImplementedError("AuthorityToken.is_expired")
+        now = time.time() if now_unix_secs is None else float(now_unix_secs)
+        if (
+            not math.isfinite(now)
+            or not math.isfinite(self.issued_at_unix_secs)
+            or not math.isfinite(self.ttl_secs)
+            or self.ttl_secs <= 0.0
+        ):
+            return True
+        if now < self.issued_at_unix_secs:
+            return True
+        return now >= (self.issued_at_unix_secs + self.ttl_secs)
 
     def verify(
         self,
@@ -93,7 +129,47 @@ class AuthorityToken:
         current_stage: GraduatedStage | None = None,
         now_unix_secs: float | None = None,
     ) -> None:
-        raise NotImplementedError("AuthorityToken.verify")
+        if not isinstance(self.token_id, str) or not self.token_id.strip():
+            raise AuthorityTokenError("authority_token_invalid: token_id must be non-empty.")
+        if not isinstance(self.subject_did, str) or not self.subject_did.strip():
+            raise AuthorityTokenError("authority_token_invalid: subject_did must be non-empty.")
+        if not isinstance(self.capability_scope, str) or not self.capability_scope.strip():
+            raise AuthorityTokenError(
+                "authority_token_invalid: capability_scope must be non-empty."
+            )
+        if not isinstance(self.signature_hex, str) or not self.signature_hex.strip():
+            raise AuthorityTokenError("authority_token_invalid: signature_hex must be non-empty.")
+        if (
+            isinstance(self.epoch_id, bool)
+            or not isinstance(self.epoch_id, int)
+            or self.epoch_id < 0
+        ):
+            raise AuthorityTokenError("authority_token_invalid: epoch_id must be non-negative int.")
+        if revoked_token_ids is not None and self.token_id in revoked_token_ids:
+            raise AuthorityTokenError(
+                f"authority_token_revoked: token '{self.token_id}' is revoked."
+            )
+        if self.is_expired(now_unix_secs=now_unix_secs):
+            raise AuthorityTokenError(
+                f"authority_token_expired: token '{self.token_id}' has expired."
+            )
+        if (
+            required_scope is not None
+            and self.capability_scope != required_scope
+            and self.capability_scope != "*"
+        ):
+            raise AuthorityTokenError(
+                f"authority_token_scope_mismatch: required='{required_scope}', "
+                f"got='{self.capability_scope}'."
+            )
+        if current_stage is not None:
+            stage = _coerce_stage(current_stage)
+            ceiling = _coerce_stage(self.stage_ceiling)
+            if int(stage) > int(ceiling):
+                raise AuthorityTokenError(
+                    f"authority_token_stage_ceiling_exceeded: stage={stage.name}({int(stage)}), "
+                    f"ceiling={ceiling.name}({int(ceiling)})."
+                )
 
 
 class ProvisionalPermissionState(str, Enum):
@@ -118,10 +194,24 @@ class ProvisionalPermissionToken:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def is_expired(self, now_unix_secs: float | None = None) -> bool:
-        raise NotImplementedError("ProvisionalPermissionToken.is_expired")
+        now = time.time() if now_unix_secs is None else float(now_unix_secs)
+        if (
+            not math.isfinite(now)
+            or not math.isfinite(self.issued_at_unix_secs)
+            or not math.isfinite(self.ttl_secs)
+            or self.ttl_secs <= 0.0
+        ):
+            return True
+        if now < self.issued_at_unix_secs:
+            return True
+        return now >= (self.issued_at_unix_secs + self.ttl_secs)
 
     def is_actuation_allowed(self, now_unix_secs: float | None = None) -> bool:
-        raise NotImplementedError("ProvisionalPermissionToken.is_actuation_allowed")
+        if self.state is not ProvisionalPermissionState.APPROVED:
+            return False
+        if not isinstance(self.ditl_approval_hash, str) or not self.ditl_approval_hash.strip():
+            return False
+        return not self.is_expired(now_unix_secs=now_unix_secs)
 
     def approve_ditl(
         self,
@@ -129,7 +219,25 @@ class ProvisionalPermissionToken:
         *,
         now_unix_secs: float | None = None,
     ) -> None:
-        raise NotImplementedError("ProvisionalPermissionToken.approve_ditl")
+        if self.state is ProvisionalPermissionState.REJECTED:
+            raise ValueError("provisional_token_rejected: cannot approve a rejected token.")
+        if self.is_expired(now_unix_secs=now_unix_secs):
+            self.state = ProvisionalPermissionState.EXPIRED
+            raise ValueError("provisional_token_expired: DITL approval arrived after TTL expiry.")
+        if not isinstance(ditl_approval_hash, str) or not ditl_approval_hash.strip():
+            raise ValueError("invalid_ditl_approval_hash: non-empty approval hash required.")
+        self.ditl_approval_hash = ditl_approval_hash.strip()
+        self.state = ProvisionalPermissionState.APPROVED
 
     def to_dict(self) -> dict[str, Any]:
-        raise NotImplementedError("ProvisionalPermissionToken.to_dict")
+        return {
+            "token_id": self.token_id,
+            "operation_id": self.operation_id,
+            "state": self.state.value,
+            "issued_at_unix_secs": self.issued_at_unix_secs,
+            "ttl_secs": self.ttl_secs,
+            "uncertainty_reason": self.uncertainty_reason,
+            "ditl_approval_hash": self.ditl_approval_hash,
+            "stage": int(self.stage),
+            "metadata": dict(self.metadata),
+        }

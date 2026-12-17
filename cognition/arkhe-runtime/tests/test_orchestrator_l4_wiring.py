@@ -612,4 +612,3 @@ def test_orchestrator_enforces_graduated_response_no_stage_skip_and_epistemic_ho
         == ProvisionalPermissionState.APPROVED.value
     )
     assert len(body.apply_calls) == 3
-

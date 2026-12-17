@@ -955,7 +955,7 @@ def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
     assert hold_decision.provisional_token.state is ProvisionalPermissionState.EPISTEMIC_HOLD
     assert hold_decision.provisional_token.is_actuation_allowed(now_unix_secs=now) is False
 
-    # DITL approval lifts the epistemic hold before expiry
+    # DITL approval lifts the epistemic hold before expiry, and fails closed after TTL
     ditl_decision = gate.enforce(
         profile=inconclusive_profile,
         ditl_approval_hash="0x" + "11" * 32,
@@ -964,5 +964,12 @@ def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
     assert ditl_decision.epistemic_hold is False
     assert ditl_decision.provisional_token is not None
     assert ditl_decision.provisional_token.state is ProvisionalPermissionState.APPROVED
-    assert ditl_decision.provisional_token.is_actuation_allowed(now_unix_secs=now) is True
-
+    assert ditl_decision.provisional_token.is_actuation_allowed() is True
+    assert (
+        ditl_decision.provisional_token.is_actuation_allowed(
+            now_unix_secs=ditl_decision.provisional_token.issued_at_unix_secs
+            + ditl_decision.provisional_token.ttl_secs
+            + 1.0
+        )
+        is False
+    )

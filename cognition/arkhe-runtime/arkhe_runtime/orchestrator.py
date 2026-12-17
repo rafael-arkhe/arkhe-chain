@@ -284,11 +284,16 @@ class _RuntimeSafetyConstraint:
 
 def _serialize_l4_decision(decision: L4GateDecision) -> dict[str, Any]:
     restored = decision.restored_checkpoint
+    provisional = decision.provisional_token
     return {
         "allowed": bool(decision.allowed),
         "action": decision.action,
         "reason": decision.reason,
         "error": decision.error,
+        "stage": int(decision.stage),
+        "previous_stage": int(decision.previous_stage),
+        "epistemic_hold": bool(decision.epistemic_hold),
+        "provisional_token": (provisional.to_dict() if provisional is not None else None),
         "restored_checkpoint_id": (restored.state_id if restored is not None else None),
         "restored_checkpoint_digest": (restored.digest if restored is not None else None),
         "restored_handle_token": (
@@ -957,7 +962,6 @@ class AgenticCognitiveCycle:
         revoked_token_ids: Any | None = None,
         ditl_approval_hash: str | None = None,
     ) -> dict:
-        _ = (requested_stage, authority_token, revoked_token_ids, ditl_approval_hash)
         containment = self._check_containment(latch_on_failure=True, require_gate=True)
         if containment is not None:
             return self._build_halt_payload(
@@ -1040,9 +1044,13 @@ class AgenticCognitiveCycle:
                 objective=objective,
                 checkpoint_id=checkpoint_id,
                 halted=self._halted,
+                requested_stage=requested_stage,
+                authority_token=authority_token,
+                revoked_token_ids=revoked_token_ids,
+                ditl_approval_hash=ditl_approval_hash,
             )
-            if not gate_decision.allowed:
-                if gate_decision.action == "halt":
+            if not gate_decision.allowed or gate_decision.epistemic_hold:
+                if gate_decision.action == "halt" and not gate_decision.epistemic_hold:
                     self._latch_halt(gate_decision.reason)
                 return self._build_halt_payload(
                     telemetry=telemetry,
