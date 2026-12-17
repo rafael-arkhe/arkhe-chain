@@ -21,12 +21,42 @@ import sys
 from collections.abc import Iterable, Sequence
 from pathlib import Path, PurePosixPath
 
-DEFAULT_TARGET_PREFIX = "python/packages/arkhe-rsi-jax"
-DEFAULT_EXEMPTIONS_REL = "python/packages/arkhe-rsi-jax/.rsi-artifact-exemptions.txt"
+DEFAULT_EXEMPTIONS_FILENAME = ".rsi-artifact-exemptions.txt"
 
 FORBIDDEN_SUFFIXES = (".npz", ".png")
 FORBIDDEN_BASENAMES = frozenset({"stress_results.txt", "order_trend.txt"})
 FORBIDDEN_DIRS = frozenset({"results", "results3"})
+
+
+def resolve_repo_root(start_dir: Path | None = None) -> Path:
+    """Resolve a raiz do repositorio Git via ``git rev-parse --show-toplevel``."""
+    cwd = (start_dir or Path(__file__).resolve().parent).resolve()
+    res = subprocess.run(
+        ["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return Path(res.stdout.strip()).resolve()
+
+
+def resolve_target_prefix(repo_root: Path, package_dir: Path | None = None) -> str:
+    """Calcula o prefixo POSIX relativo do pacote em relacao a ``repo_root``."""
+    pkg = (package_dir or Path(__file__).resolve().parent).resolve()
+    rel = pkg.relative_to(repo_root.resolve())
+    return PurePosixPath(rel.as_posix()).as_posix()
+
+
+def _default_target_prefix() -> str:
+    pkg_dir = Path(__file__).resolve().parent
+    try:
+        repo_root = resolve_repo_root(pkg_dir)
+        return resolve_target_prefix(repo_root, pkg_dir)
+    except (subprocess.CalledProcessError, ValueError):
+        return pkg_dir.name
+
+
+DEFAULT_TARGET_PREFIX = _default_target_prefix()
 
 
 def load_exemptions(path: Path | None) -> set[str]:
@@ -59,8 +89,8 @@ def classify_violation(
 ) -> str | None:
     """Retorna motivo da violacao se ``rel_path`` sob o prefixo multi-segmento ``prefix`` for um artefato proibido, ou None."""
     posix = PurePosixPath(rel_path)
-    parts = posix.parts
     prefix_parts = PurePosixPath(prefix).parts
+    parts = posix.parts
     if not parts or not prefix_parts or len(parts) <= len(prefix_parts):
         return None
     if parts[: len(prefix_parts)] != prefix_parts:
@@ -113,45 +143,56 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--repo-root",
         type=Path,
-        default=Path(__file__).resolve().parents[3],
-        help="Diretorio raiz do repositorio Git (default: raiz do repo).",
+        default=None,
+        help="Diretorio raiz do repositorio Git (default: resolvido via git rev-parse --show-toplevel).",
     )
     parser.add_argument(
         "--prefix",
         type=str,
-        default=DEFAULT_TARGET_PREFIX,
-        help=f"Prefixo relativo no repositorio Git a inspecionar (default: {DEFAULT_TARGET_PREFIX}).",
+        default=None,
+        help="Prefixo relativo do pacote dentro do repositorio (default: calculado a partir de __file__).",
     )
     parser.add_argument(
         "--exemptions",
         type=Path,
         default=None,
-        help=f"Arquivo opcional de isencoes explicitas (default: {DEFAULT_EXEMPTIONS_REL}).",
+        help=(
+            "Arquivo opcional de isencoes explicitas "
+            f"(default: <prefix>/{DEFAULT_EXEMPTIONS_FILENAME})."
+        ),
     )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
-    repo_root = args.repo_root.resolve()
-    prefix = PurePosixPath(args.prefix).as_posix()
+    repo_root = args.repo_root.resolve() if args.repo_root is not None else resolve_repo_root()
+    if args.prefix is not None:
+        target_prefix = PurePosixPath(args.prefix).as_posix()
+    else:
+        try:
+            target_prefix = resolve_target_prefix(repo_root)
+        except ValueError:
+            target_prefix = DEFAULT_TARGET_PREFIX
+
     exemptions_path = (
         args.exemptions.resolve()
         if args.exemptions is not None
-        else repo_root / DEFAULT_EXEMPTIONS_REL
+        else repo_root / target_prefix / DEFAULT_EXEMPTIONS_FILENAME
     )
 
     exemptions = load_exemptions(exemptions_path)
-    tracked = list_tracked_files(repo_root, prefix=prefix)
+    tracked = list_tracked_files(repo_root, prefix=target_prefix)
     if not tracked:
         print(
             "::error::arkhe-rsi-jax hygiene FALHOU (fail-closed): "
-            f"0 arquivos rastreados sob '{prefix}' em '{repo_root}'.",
+            f"0 arquivos rastreados sob '{target_prefix}' em '{repo_root}'. "
+            "Verifique o prefixo do pacote ou o indice Git.",
             file=sys.stderr,
         )
         return 1
 
-    violations = find_violations(tracked, exemptions=exemptions, prefix=prefix)
+    violations = find_violations(tracked, exemptions=exemptions, prefix=target_prefix)
 
     if violations:
         print(

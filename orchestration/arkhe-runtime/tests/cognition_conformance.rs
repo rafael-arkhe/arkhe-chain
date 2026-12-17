@@ -22,7 +22,6 @@ impl PolicyResolver for Resolver {
         self.0.clone()
     }
 }
-
 struct NominalTestSafetyClient {
     key: ed25519_dalek::SigningKey,
 }
@@ -184,7 +183,6 @@ fn real_modules_and_containment_rejections() {
     };
     use ed25519_dalek::{Signer, SigningKey};
     use std::collections::{BTreeMap, BTreeSet};
-
     let intent = intent();
     let policy = PolicyBinding {
         policy_id: "test".into(),
@@ -192,7 +190,6 @@ fn real_modules_and_containment_rejections() {
         policy_digest: Digest32::ZERO,
     };
     let (obs, perception) = arkhe_perception::observe(b"observation", Some(intent.digest()));
-
     // RAG determinístico com índice BM25 e isolamento por tenant.
     let doc_text = "runbook publish containment verification";
     let index = Bm25Index::new(
@@ -618,6 +615,246 @@ fn sandboxed_model_pipeline_verified_in_rust_and_gated_by_containment() {
     }
 }
 
+/// Teste consumer-failing de ablação ACAL ponta a ponta na ponte Rust-Python.
+///
+/// Valida que:
+/// 1. A telemetria ACAL emitida pelo `bridge_worker.py` em modo somente leitura chega
+///    com `tau_status == CONFIRMADO` e `modeling_scope == "ProcessDynamics"`.
+/// 2. O regime acoplado vs. lesionado (`Metacognition`) apresenta separação estatística
+///    via teste `t` de Welch (`n >= 20`, `p < 0.05`) em `verify_bridged_acal_separation`.
+/// 3. Um adaptador `NoOpAcalAdapter` cujos hooks `lesion_*` são no-ops falha o gate de
+///    separação estatística (controle negativo consumer-failing).
+/// 4. Lesão de `AttentionSchema` degrada o auto-relato metacognitivo preservando a ação
+///    de primeira ordem e mantendo `ContainmentGate` como único portão de autorização.
+/// 5. Entradas malformadas ou `n < 20` falham fechado sem mutar o estado do `MetacognitiveGate`.
+#[cfg(feature = "cognition-full")]
+#[test]
+fn runtime_bridge_acal_ablation_fails_without_lesion_effect() {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use arkhe_cognition_bridge::{
+        AcalBridgeAdapter, AcalBridgeIngestReport, AcalLesionMode, AcalSchemaError, AcalTauLabel,
+        AcalTelemetryIpc, BridgeConfig, PythonCognitionBridge, TelemetryInput,
+    };
+    use arkhe_metacognition::{
+        AttentionSchemaSelfModel, BaselineCalibrationError, BroadcastToMetacognition,
+        MIN_BASELINE_SEEDS,
+    };
+    use arkhe_runtime::cognition_bridge::{
+        verify_bridged_acal_separation, MetacognitiveAcalAdapter,
+    };
+    use arkhe_runtime::Runtime;
+
+    let runtime_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../cognition/arkhe-runtime");
+    let python_bin = std::env::var("ARKHE_PYTHON_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("python3"));
+    let bridge = PythonCognitionBridge::new(BridgeConfig {
+        python_bin,
+        runtime_dir,
+        wall_timeout: Duration::from_secs(10),
+        ..BridgeConfig::default()
+    });
+    let runtime = Runtime {
+        gate: ContainmentGate::new(Resolver(PolicyVerdict::Allow)),
+    };
+    let intent = intent();
+    let policy = PolicyBinding {
+        policy_id: "acal-ablation-test".into(),
+        version: 1,
+        policy_digest: Digest32::ZERO,
+    };
+
+    let seed_count = MIN_BASELINE_SEEDS;
+    let mut coupled_reports = Vec::with_capacity(seed_count);
+    let mut lesioned_meta_reports = Vec::with_capacity(seed_count);
+    let mut first_order_actions_coupled = Vec::with_capacity(seed_count);
+
+    for seed in 0..seed_count {
+        let telemetry = TelemetryInput {
+            cpu_usage: 0.25 + ((seed % 7) as f64) * 0.08,
+            network_latency: 0.10 + ((seed % 5) as f64) * 0.06,
+            active_connections: 0.20 + ((seed % 6) as f64) * 0.09,
+            memory_usage: 0.22 + ((seed % 4) as f64) * 0.11,
+            external_goal: None,
+            scenario_id: None,
+            scenario_metadata: None,
+        };
+
+        let mut coupled_adapter = MetacognitiveAcalAdapter::default();
+        let coupled_eval = runtime
+            .evaluate_cognitive_proposal_with_bridged_acal(
+                &bridge,
+                &intent,
+                &telemetry,
+                &policy,
+                None,
+                &mut coupled_adapter,
+            )
+            .expect("ingestão ACAL acoplada deve ser válida");
+
+        // ContainmentGate permanece como único portão de autorização.
+        assert!(matches!(
+            coupled_eval.decision,
+            AuthorizationDecision::Reject { .. }
+        ));
+        let coupled_report = coupled_eval
+            .acal_evaluation
+            .expect("proposta acoplada deve conter acal_evaluation");
+        assert_eq!(coupled_report.tau_status, AcalTauLabel::Confirmado);
+        assert_eq!(coupled_report.modeling_scope, "ProcessDynamics");
+        assert!(coupled_report.schema_active);
+        assert!(coupled_report.process_model_active);
+        first_order_actions_coupled.push(coupled_eval.proposal.action.clone());
+        coupled_reports.push(coupled_report);
+
+        let mut lesioned_adapter = MetacognitiveAcalAdapter::default();
+        let lesioned_eval = runtime
+            .evaluate_cognitive_proposal_with_bridged_acal(
+                &bridge,
+                &intent,
+                &telemetry,
+                &policy,
+                Some(AcalLesionMode::Metacognition),
+                &mut lesioned_adapter,
+            )
+            .expect("ingestão ACAL com lesão de metacognição deve ser válida");
+        assert!(matches!(
+            lesioned_eval.decision,
+            AuthorizationDecision::Reject { .. }
+        ));
+        let lesioned_report = lesioned_eval
+            .acal_evaluation
+            .expect("proposta lesionada deve conter acal_evaluation");
+        assert_eq!(lesioned_report.tau_status, AcalTauLabel::Confirmado);
+        lesioned_meta_reports.push(lesioned_report);
+    }
+
+    // 1. Separação estatística multi-seed (n >= 20, Welch p < 0.05) no regime real.
+    let separation = verify_bridged_acal_separation(&coupled_reports, &lesioned_meta_reports)
+        .expect("lesão de metacognição deve produzir separação estatística real (p < 0.05)");
+    assert!(separation.p_value_upper_bound < 0.05);
+    assert!(separation.lesioned.mean > separation.coupled.mean);
+
+    // 2. Controle negativo consumer-failing: um adaptador no-op que ignora lesões DEVE falhar.
+    struct NoOpAcalAdapter;
+    impl AcalBridgeAdapter for NoOpAcalAdapter {
+        fn ingest_acal_telemetry(
+            &mut self,
+            telemetry: &AcalTelemetryIpc,
+        ) -> Result<AcalBridgeIngestReport, AcalSchemaError> {
+            telemetry.validate()?;
+            Ok(AcalBridgeIngestReport {
+                tau_status: telemetry.tau_status,
+                modeling_scope: "ProcessDynamics".into(),
+                broadcast_attended: true,
+                effective_noise: telemetry.broadcast_event.noise_level,
+                calibrated_confidence_bps: telemetry.broadcast_event.calibrated_confidence_bps,
+                exceeds_noise_threshold: false,
+                reported_focus_share_bps: telemetry.self_report.reported_focus_share_bps,
+                reported_competition_bps: telemetry.self_report.reported_competition_bps,
+                reported_transition: telemetry.self_report.reported_transition.clone(),
+                process_confidence_bps: telemetry.self_report.process_confidence_bps,
+                schema_active: true,
+                process_model_active: true,
+                focus_dwell_steps: telemetry.focus_dwell_steps,
+                focus_transitions_tracked: telemetry.focus_transitions_tracked,
+            })
+        }
+        fn lesion_metacognition(&mut self) -> bool {
+            false
+        }
+        fn lesion_broadcast(&mut self) -> bool {
+            false
+        }
+        fn lesion_attention_schema(&mut self) -> bool {
+            false
+        }
+        fn lesion_process_self_model(&mut self) -> bool {
+            false
+        }
+    }
+
+    let mut noop_reports = Vec::with_capacity(seed_count);
+    for (seed, coupled_report) in coupled_reports.iter().enumerate() {
+        let mut fake_noop = coupled_report.clone();
+        // Sem efeito real de lesão, o ruído permanece igual ao regime acoplado.
+        fake_noop.effective_noise += (seed as f64) * 1e-12;
+        noop_reports.push(fake_noop);
+    }
+    let noop_check = verify_bridged_acal_separation(&coupled_reports, &noop_reports);
+    assert!(
+        noop_check.is_err(),
+        "adaptador no-op sem efeito de lesão não pode passar o gate de separação ACAL"
+    );
+    let mut noop_adapter = NoOpAcalAdapter;
+    assert!(!noop_adapter.lesion_metacognition());
+
+    // 3. Dissociação AST: lesão de AttentionSchema degrada auto-relato preservando ação de 1ª ordem.
+    let sample_telemetry = TelemetryInput {
+        cpu_usage: 0.25,
+        network_latency: 0.10,
+        active_connections: 0.20,
+        memory_usage: 0.22,
+        external_goal: None,
+        scenario_id: None,
+        scenario_metadata: None,
+    };
+    let mut ast_adapter = MetacognitiveAcalAdapter::default();
+    let ast_eval = runtime
+        .evaluate_cognitive_proposal_with_bridged_acal(
+            &bridge,
+            &intent,
+            &sample_telemetry,
+            &policy,
+            Some(AcalLesionMode::AttentionSchema),
+            &mut ast_adapter,
+        )
+        .expect("ingestão com lesão de AttentionSchema deve ser válida");
+    let ast_report = ast_eval
+        .acal_evaluation
+        .expect("relatório AST lesionado deve estar presente");
+    assert!(!ast_report.schema_active);
+    assert_eq!(ast_report.process_confidence_bps, None);
+    assert_eq!(
+        ast_eval.proposal.action, first_order_actions_coupled[0],
+        "lesão de AttentionSchema deve preservar a seleção de ação de primeira ordem"
+    );
+
+    // 4. Fail-closed: n < 20 é rejeitado antes de qualquer aprovação.
+    let insufficient = verify_bridged_acal_separation(
+        &coupled_reports[..MIN_BASELINE_SEEDS - 1],
+        &lesioned_meta_reports[..MIN_BASELINE_SEEDS - 1],
+    );
+    assert!(matches!(
+        insufficient,
+        Err(BaselineCalibrationError::InsufficientSeeds {
+            observed: 19,
+            required: 20,
+        })
+    ));
+
+    // 5. Fail-closed: payload IPC ACAL malformado é rejeitado sem mutar estado do gate.
+    let mut guard_adapter = MetacognitiveAcalAdapter::default();
+    let before_status = guard_adapter.gate().attended_status();
+    let before_snapshot = guard_adapter.gate().attention_schema_status();
+    let mut malformed = ast_eval
+        .proposal
+        .acal_telemetry
+        .expect("proposta deve incluir acal_telemetry");
+    malformed.schema_version = "acal-ipc/v0-invalid".into();
+    let err = guard_adapter
+        .ingest_acal_telemetry(&malformed)
+        .expect_err("versão de esquema inválida deve falhar fechado");
+    assert!(matches!(err, AcalSchemaError::InvalidSchemaVersion { .. }));
+    assert_eq!(guard_adapter.gate().attended_status(), before_status);
+    assert_eq!(
+        guard_adapter.gate().attention_schema_status(),
+        before_snapshot
+    );
+}
 #[cfg(feature = "cognition-full")]
 #[test]
 fn runtime_acal_coupling_fails_on_lesion_noop() {

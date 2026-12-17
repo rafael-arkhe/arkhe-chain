@@ -200,7 +200,9 @@ class envs:
     DEEPINFER_PROFILE_TORCH_CUDA_MEMORY = EnvVar.str_or_none()
     DEEPINFER_ENABLE_MEMORY_TRACING = EnvVar.bool()
     DEEPINFER_PROFILE_HTTP_ENABLE = EnvVar.bool()
+    DEEPINFER_PROFILE_HTTP_HOST = EnvVar.str(default="127.0.0.1")
     DEEPINFER_PROFILE_HTTP_PORT_BASE = EnvVar.int(default=6070)
+    DEEPINFER_PROFILE_HTTP_TOKEN = EnvVar.str_or_none()
     DEEPINFER_TORCH_PROFILER_DIR = EnvVar.str(default="/tmp")
 
     # -- Multi-Modal --

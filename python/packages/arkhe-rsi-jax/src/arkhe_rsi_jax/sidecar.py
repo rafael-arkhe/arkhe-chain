@@ -46,8 +46,7 @@ except Exception:  # pragma: no cover - ambientes sem JAX instalado
     _JAX_AVAILABLE = False
 
 try:
-    import arkhe_chain_bridge
-    import arkhe_chain_handoff
+    from arkhe_rsi_jax import arkhe_chain_bridge, arkhe_chain_handoff
 
     _CHAIN_CONTRACTS_AVAILABLE = True
 except Exception:  # pragma: no cover - fallback quando blake3/numpy não estão instalados
@@ -126,15 +125,19 @@ def apply_resource_limits(
         return limit_bytes
 
     if limit_bytes > 0:
-        try:
-            _soft, hard = resource.getrlimit(resource.RLIMIT_AS)
-            effective_hard = (
-                limit_bytes if hard == resource.RLIM_INFINITY else min(limit_bytes, hard)
-            )
-            effective_soft = min(limit_bytes, effective_hard)
-            resource.setrlimit(resource.RLIMIT_AS, (effective_soft, effective_hard))
-        except (OSError, ValueError):
-            pass
+        rlimit_kind = (
+            getattr(resource, "RLIMIT_DATA", None) if _JAX_AVAILABLE else resource.RLIMIT_AS
+        )
+        if rlimit_kind is not None:
+            try:
+                _soft, hard = resource.getrlimit(rlimit_kind)
+                effective_hard = (
+                    limit_bytes if hard == resource.RLIM_INFINITY else min(limit_bytes, hard)
+                )
+                effective_soft = min(limit_bytes, effective_hard)
+                resource.setrlimit(rlimit_kind, (effective_soft, effective_hard))
+            except (OSError, ValueError):
+                pass
 
     if cpu_limit_secs > 0:
         try:
@@ -510,7 +513,7 @@ class SidecarSupervisor:
         script_path = Path(__file__).resolve()
         clean_env = sanitize_environment(
             {
-                "PYTHONPATH": str(script_path.parent),
+                "PYTHONPATH": str(script_path.parent.parent),
                 "PATH": os.environ.get("PATH", ""),
                 "ARKHE_SIDECAR_MAX_MEMORY_MB": str(self.max_memory_mb),
             }
