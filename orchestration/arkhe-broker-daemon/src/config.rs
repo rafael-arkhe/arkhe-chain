@@ -5,7 +5,7 @@ use crate::kms::KmsSignerConfig;
 pub use crate::providers::ProviderAdapterConfig;
 use arkhe_barrier::{
     parse_sealed_digest_hex, verify_sealed_qualification_digest, BarrierQualification,
-    ChannelPolicyBinding, HostIsolationPolicy,
+    ChannelPolicyBinding, HostIsolationAttestation, HostIsolationPolicy,
 };
 use arkhe_gate::{Capability, Gate};
 use arkhe_state::Kind as StateKind;
@@ -168,6 +168,16 @@ impl BrokerDaemonConfig {
             },
         )?;
         Ok(())
+    }
+
+    /// Enforce the configured host isolation backend (fail-closed when missing,
+    /// unimplemented, or when Landlock lacks ABI v4 for `restrict_network`).
+    pub fn enforce_host_isolation(&self) -> Result<HostIsolationAttestation, String> {
+        let host_policy = self.host_isolation.as_ref().ok_or_else(|| {
+            "FAIL_CLOSED: host_isolation (landlock_lsm or firecracker_micro_vm) is required in BrokerDaemonConfig"
+                .to_owned()
+        })?;
+        arkhe_barrier::enforce_host_isolation(host_policy)
     }
 
     /// Enforce OS process UID isolation and credential directory permissions.
