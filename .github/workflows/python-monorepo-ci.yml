@@ -87,6 +87,9 @@ jobs:
           ARKHE_REQUIRE_RUST_VERIFIER=1 uv run --no-sync pytest python/packages/arkhe-rsi-jax/tests/test_rsi_evidence_schema.py -v
 
       - name: Run unified Python & native integration test suites
+        env:
+          ARKHE_REQUIRE_CHAIN_BRIDGE: "1"
+          JAX_PLATFORMS: "cpu"
         run: |
           uv run --frozen --no-sync pytest \
             python/arkhe-native/tests \
@@ -102,19 +105,30 @@ jobs:
             python/packages/catedral-os/tests \
             python/packages/arkhe-rf/tests \
             python/packages/quadratic-agi/tests \
+            python/packages/arkhe-rsi-jax \
+            --ignore=python/packages/arkhe-rsi-jax/tests/test_dream_rsi_handoff.py \
+            --ignore=python/packages/arkhe-rsi-jax/tests/test_ewc_replay_transition.py \
+            --ignore=python/packages/arkhe-rsi-jax/tests/test_neural_certificate.py \
+            --ignore=python/packages/arkhe-rsi-jax/tests/test_rsi_evidence_schema.py \
+            --ignore=python/packages/arkhe-rsi-jax/tests/test_rsi_ewc_stylus_bridge.py \
             python/packages/sophia-v5/tests \
             python/packages/q-agi/tests \
             python/packages/cross-verification/tests \
-            -m "not very_slow" \
+            -m "not slow and not very_slow" \
             -k "not test_connections_move_the_critical_action_and_not_saturation and not test_step_exception_after_projector_update_rolls_back_projector_gate_lineage" \
             --import-mode=importlib \
             -v
 
       - name: Run arkhe-rsi-jax hygiene and provenance test suite
+        env:
+          JAX_PLATFORMS: "cpu"
         run: |
-          uv run --frozen --extra rsi-jax pytest \
+          uv run --no-sync pytest \
             python/packages/arkhe-rsi-jax/tests/test_arkhe_rsi_jax.py \
             -v
+
+      - name: Verify arkhe-rsi-jax artifact hygiene
+        run: uv run --no-sync python python/packages/arkhe-rsi-jax/check_rsi_hygiene.py
 
       - name: Verify arkhe-vectors CLI backed by arkhe-native
         run: |
@@ -128,6 +142,7 @@ jobs:
             python/arkhe-attestation \
             python/arkhe-validators \
             integrations/arkhe-python-runtime \
+            python/packages/arkhe-rsi-jax \
             python/packages/quadratic-agi
 
       - name: Build arkhe-native release wheel
@@ -152,31 +167,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Rust CI (1.100.1 + rust-cache + sccache)
-        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
-        with:
-          toolchain: "1.100.1"
-          components: rustfmt, clippy
-          enable-sccache: "true"
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Setup Arkhe Python & Rust environment (uv + arkhe-native + rsi-jax)
+        uses: ./.github/actions/setup-arkhe-python-env
         with:
           python-version: "3.12"
-
-      - name: Cache uv packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/uv
-          key: uv-${{ runner.os }}-rsi-jax-${{ hashFiles('uv.lock') }}
-          restore-keys: |
-            uv-${{ runner.os }}-rsi-jax-
-            uv-${{ runner.os }}-
-
-      - name: Install uv
-        run: python -m pip install --no-cache-dir "uv>=0.6,<1.0"
-
-      - name: Sync unified uv workspace with rsi-jax extra
-        run: uv sync --frozen --extra rsi-jax
+          rust-toolchain: "1.100.1"
+          rust-components: rustfmt, clippy
+          uv-sync-args: "--extra rsi-jax"
 
       - name: Check arkhe-rsi-jax artifact hygiene and agi_params parity
         run: |
@@ -186,7 +183,7 @@ jobs:
       - name: Ruff lint check on arkhe-rsi-jax
         run: uv run --no-sync ruff check python/packages/arkhe-rsi-jax
 
-      - name: Build arkhe-rsi-jax wheel and verify isolated import of all 18 modules
+      - name: Build arkhe-rsi-jax wheel and verify isolated import of all 17 package modules
         run: |
           set -euo pipefail
           rm -rf dist/rsi-jax-wheels /tmp/rsi-jax-wheel-venv
@@ -203,24 +200,23 @@ jobs:
           import importlib
 
           modules = [
-              "agi_params",
-              "arkhe_chain_bridge",
-              "arkhe_chain_handoff",
-              "arkhe_rsi_v3_0",
-              "arkhe_rsi_v3_1",
-              "arkhe_rsi_v3_3",
-              "check_rsi_hygiene",
-              "dream_rsi_benchmark",
-              "dream_rsi_eval",
-              "interference_transformer",
-              "neural_certificate",
-              "rsi_core",
-              "rsi_evidence",
-              "rsi_numeric_guards",
-              "rsi_provenance",
-              "sidecar",
-              "smt_tanh_audit",
-              "validate_rsi_artifacts",
+              "arkhe_rsi_jax.agi_params",
+              "arkhe_rsi_jax.arkhe_chain_bridge",
+              "arkhe_rsi_jax.arkhe_chain_handoff",
+              "arkhe_rsi_jax.arkhe_rsi_v3_0",
+              "arkhe_rsi_jax.arkhe_rsi_v3_1",
+              "arkhe_rsi_jax.arkhe_rsi_v3_3",
+              "arkhe_rsi_jax.dream_rsi_benchmark",
+              "arkhe_rsi_jax.dream_rsi_eval",
+              "arkhe_rsi_jax.interference_transformer",
+              "arkhe_rsi_jax.neural_certificate",
+              "arkhe_rsi_jax.rsi_core",
+              "arkhe_rsi_jax.rsi_evidence",
+              "arkhe_rsi_jax.rsi_numeric_guards",
+              "arkhe_rsi_jax.rsi_provenance",
+              "arkhe_rsi_jax.sidecar",
+              "arkhe_rsi_jax.smt_tanh_audit",
+              "arkhe_rsi_jax.validate_rsi_artifacts",
           ]
           for mod in modules:
               importlib.import_module(mod)

@@ -65,6 +65,9 @@ def find_ambiguous_lockfile_dependencies(lockfile_data: dict) -> list[str]:
     packages = lockfile_data.get("package", [])
     name_counts = Counter(pkg["name"] for pkg in packages)
     name_version_counts = Counter((pkg["name"], pkg["version"]) for pkg in packages)
+    name_version_local_counts = Counter(
+        (pkg["name"], pkg["version"]) for pkg in packages if "source" not in pkg
+    )
 
     errors: list[str] = []
     for pkg in packages:
@@ -85,10 +88,15 @@ def find_ambiguous_lockfile_dependencies(lockfile_data: dict) -> list[str]:
                     continue
 
                 dep_version = parts[1]
-                if name_version_counts[(dep_name, dep_version)] > 1 and len(parts) < 3:
+                key = (dep_name, dep_version)
+                if (
+                    name_version_counts[key] > 1
+                    and len(parts) < 3
+                    and name_version_local_counts[key] != 1
+                ):
                     errors.append(
                         f"{pkg_label}: dependency {dep!r} is missing a source "
-                        f"qualifier (appears {name_version_counts[(dep_name, dep_version)]} "
+                        f"qualifier (appears {name_version_counts[key]} "
                         f"times with the same version in Cargo.lock)"
                     )
 
@@ -287,6 +295,7 @@ class CargoLockIntegrityTests(unittest.TestCase):
             [[package]]
             name = "shared-crate"
             version = "0.1.0"
+            source = "git+https://example.com/shared-crate.git#abc123"
 
             [[package]]
             name = "shared-crate"
@@ -297,6 +306,39 @@ class CargoLockIntegrityTests(unittest.TestCase):
         errors = find_ambiguous_lockfile_dependencies(same_version_multi_source_missing_source)
         self.assertEqual(len(errors), 1)
         self.assertIn("missing a source qualifier", errors[0])
+
+        same_version_local_and_external_qualified = tomllib.loads(
+            """
+            version = 4
+
+            [[package]]
+            name = "local-consumer"
+            version = "0.1.0"
+            dependencies = [
+             "shared-crate 0.1.0",
+            ]
+
+            [[package]]
+            name = "external-consumer"
+            version = "0.1.0"
+            dependencies = [
+             "shared-crate 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+            ]
+
+            [[package]]
+            name = "shared-crate"
+            version = "0.1.0"
+
+            [[package]]
+            name = "shared-crate"
+            version = "0.1.0"
+            source = "registry+https://github.com/rust-lang/crates.io-index"
+            """
+        )
+        self.assertEqual(
+            find_ambiguous_lockfile_dependencies(same_version_local_and_external_qualified),
+            [],
+        )
 
         same_version_multi_source_qualified = tomllib.loads(
             """
@@ -495,6 +537,54 @@ jobs:
             self.assertIn("cognition/arkhe-metacognition-py/**", joined)
             self.assertIn("cognition/arkhe-metacognition-py/Cargo.toml", joined)
             self.assertIn("kernel/arkhe-agi-lean-bridge", joined)
+
+
+class WorkflowManifestPathGuardTests(unittest.TestCase):
+    def test_repository_workflows_have_valid_manifest_and_filter_paths(self):
+        errors = check_cargo_manifests.check_workflow_manifest_paths(REPO_ROOT)
+        self.assertEqual(
+            errors,
+            [],
+            "Found nonexistent --manifest-path or paths filter entries in workflows:\n"
+            + "\n".join(errors),
+        )
+
+    def test_rejects_missing_manifest_path_in_workflow(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "broken.yml").write_text(
+                "name: broken\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: maturin build --release --manifest-path missing/crate/Cargo.toml\n",
+                encoding="utf-8",
+            )
+            errors = check_cargo_manifests.check_workflow_manifest_paths(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("missing/crate/Cargo.toml", errors[0])
+
+    def test_rejects_missing_filter_dir_in_workflow(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (root / "python" / "arkhe-native").mkdir(parents=True)
+            (wf_dir / "filters.yml").write_text(
+                "name: filters\n"
+                "on:\n"
+                "  pull_request:\n"
+                "    paths:\n"
+                '      - "python/arkhe-native/**"\n'
+                '      - "cognition/removed-crate/**"\n',
+                encoding="utf-8",
+            )
+            errors = check_cargo_manifests.check_workflow_manifest_paths(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("cognition/removed-crate/**", errors[0])
 
 
 if __name__ == "__main__":

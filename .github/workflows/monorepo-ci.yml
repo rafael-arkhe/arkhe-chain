@@ -58,7 +58,7 @@ jobs:
         run: |
           cargo metadata --format-version 1 --locked > /dev/null
           python3 scripts/check_cargo_manifests.py
-          python3 -B -m unittest scripts.tests.test_cargo_lock_integrity.CargoLockIntegrityTests scripts.tests.test_cargo_lock_integrity.WorkflowAuditTests -v
+          python3 -B -m unittest scripts/tests/test_cargo_lock_integrity.py -v
 
   detect-changes:
     name: Detectar camadas alteradas

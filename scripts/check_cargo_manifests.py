@@ -393,6 +393,11 @@ def audit_all_workflows(repo_root: Path) -> list[str]:
     return errors
 
 
+def check_workflow_manifest_paths(repo_root: Path) -> list[str]:
+    """Backwards-compatible alias for `audit_all_workflows`."""
+    return audit_all_workflows(repo_root)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(

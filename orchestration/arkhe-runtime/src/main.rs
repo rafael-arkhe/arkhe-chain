@@ -10,6 +10,7 @@ use arkhe_runtime::{
         PgBrokerDispatchEnqueue,
     },
     exec_dispatch::ExecAdapterCapabilityExecutor,
+    federation::{FederationConfig, FederationCoordinator},
     lean_bridge::ConstitutionalLeanVerifier,
     pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
     policy::{load_capability_gate_from_env, load_runtime_policy_from_env},
@@ -59,6 +60,26 @@ async fn audit_expectation(path: &str, from_window: u64) -> Result<(), Box<dyn s
         })
     );
     Ok(())
+}
+
+fn load_optional_verifying_key_from_env(
+    var_name: &str,
+) -> Result<Option<ed25519_dalek::VerifyingKey>, Box<dyn std::error::Error>> {
+    match env::var(var_name) {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let bytes =
+                hex::decode(raw.trim()).map_err(|e| format!("invalid hex in {var_name}: {e}"))?;
+            let arr: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| format!("{var_name} must be 32 bytes"))?;
+            Ok(Some(
+                ed25519_dalek::VerifyingKey::from_bytes(&arr)
+                    .map_err(|e| format!("invalid {var_name}: {e}"))?,
+            ))
+        }
+        Ok(_) | Err(env::VarError::NotPresent) => Ok(None),
+        Err(err) => Err(format!("invalid {var_name}: {err}").into()),
+    }
 }
 
 #[tokio::main]
@@ -134,19 +155,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await
             .map_err(std::io::Error::other)?,
     );
-    let telemetry_verifying_key = match env::var("ARKHE_TELEMETRY_VERIFYING_KEY_HEX") {
-        Ok(raw) if !raw.trim().is_empty() => {
-            let bytes = hex::decode(raw.trim()).map_err(std::io::Error::other)?;
-            let arr: [u8; 32] = bytes
-                .try_into()
-                .map_err(|_| "ARKHE_TELEMETRY_VERIFYING_KEY_HEX must be 32 bytes")?;
-            Some(
-                ed25519_dalek::VerifyingKey::from_bytes(&arr)
-                    .map_err(|e| format!("invalid ARKHE_TELEMETRY_VERIFYING_KEY_HEX: {e}"))?,
-            )
-        }
-        _ => None,
-    };
+    let telemetry_verifying_key =
+        load_optional_verifying_key_from_env("ARKHE_TELEMETRY_VERIFYING_KEY_HEX")?;
+    let domain_evidence_verifying_key =
+        load_optional_verifying_key_from_env("ARKHE_DOMAIN_EVIDENCE_VERIFYING_KEY_HEX")?;
     let control_plane_routes = control_plane::router(Arc::new(ControlPlaneEndpoint {
         admission: ControlPlaneAdmission {
             tenant_id: tenant_id.clone(),
@@ -215,19 +227,49 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(vk) = telemetry_verifying_key {
         gate = gate.with_telemetry_verifying_key(vk);
     }
+    if let Some(vk) = domain_evidence_verifying_key {
+        gate = gate.with_domain_evidence_verifying_key(vk);
+    }
+    let allow_static_dev_token = matches!(
+        env::var("ARKHE_ALLOW_STATIC_DEV_TOKEN")
+            .ok()
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1") | Some("true")
+    );
+    let delegation_key = env::var("ARKHE_RUNTIME_DELEGATION_KEY")
+        .ok()
+        .map(|v| v.trim().as_bytes().to_vec())
+        .filter(|b| !b.is_empty());
+    let federation = FederationConfig::from_env(&tenant_id)
+        .map_err(std::io::Error::other)?
+        .map(FederationCoordinator::try_new)
+        .transpose()
+        .map_err(std::io::Error::other)?
+        .map(Arc::new);
+    if federation.is_some() {
+        tracing::info!(
+            tenant = %tenant_id,
+            "mTLS gRPC federation coordinator initialized fail-closed from environment"
+        );
+    }
     let state = Arc::new(LiveState {
         runtime: Runtime { gate },
         store,
         policy,
         token,
         actor,
+        delegation_key,
+        allow_static_dev_token,
         retention: retention_policy,
         dispatch: Some(dispatch_pipeline),
         cognition_bridge: Some(cognition_bridge),
         formal_verifier: Some(formal_verifier),
         telemetry_verifying_key,
+        domain_evidence_verifying_key,
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
-        federation: None,
+        federation,
     });
     let app = build_router(state).merge(control_plane_routes);
 
