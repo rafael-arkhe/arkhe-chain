@@ -1525,6 +1525,7 @@ name = "arkhe-crypto"
 version = "0.1.0"
 dependencies = [
  "arkhe-p2p-core",
+ "arkhe-pqc-core 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=bf934663c24a79a98a0cbae56f98b40165807dde)",
  "ed25519-dalek",
  "fips204",
  "hex",
@@ -1707,7 +1708,7 @@ name = "arkhe-governance"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
- "arkhe-tee 0.1.0",
+ "arkhe-tee",
  "arkhe-verify-core",
  "blake3",
  "duckdb",
@@ -1722,6 +1723,9 @@ dependencies = [
 name = "arkhe-governance-journal"
 version = "0.1.0"
 dependencies = [
+ "arkhe-crypto",
+ "blake3",
+ "hex",
  "rusqlite",
  "serde",
  "tempfile",
@@ -1794,7 +1798,7 @@ dependencies = [
  "arkhe-crypto",
  "arkhe-p2p-core",
  "arkhe-spice",
- "arkhe-tee 0.1.0",
+ "arkhe-tee",
  "async-trait",
  "dcap-qvl",
  "parity-scale-codec",
@@ -2108,6 +2112,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-p2p",
  "arkhe-p2p-core",
+ "arkhe-p2p-guard",
  "futures",
  "libp2p",
  "reqwest 0.12.28",
@@ -2448,6 +2453,16 @@ version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb#598d2d0e07026c1dd8366a9ded7a108b904367fb"
 dependencies = [
  "fips204",
+]
+
+[[package]]
+name = "arkhe-pqc-core"
+version = "0.1.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=bf934663c24a79a98a0cbae56f98b40165807dde#bf934663c24a79a98a0cbae56f98b40165807dde"
+dependencies = [
+ "fips204",
+ "fips205",
+ "rand_core 0.6.4",
 ]
 
 [[package]]
@@ -2824,7 +2839,7 @@ name = "arkhe-spice"
 version = "0.1.0"
 dependencies = [
  "arkhe-p2p-core",
- "arkhe-tee 0.1.0",
+ "arkhe-tee",
  "async-trait",
  "blake3",
  "dcap-qvl",
@@ -2942,19 +2957,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arkhe-tee"
-version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc#19278761d4f84f319fc48601d936894675e31edc"
-dependencies = [
- "blake3",
- "hex",
- "libc",
- "serde",
- "sha2 0.10.9",
- "thiserror 1.0.69",
-]
-
-[[package]]
 name = "arkhe-telemetry"
 version = "0.1.0"
 dependencies = [
@@ -2999,10 +3001,12 @@ dependencies = [
  "arkhe-omninode-client",
  "arkhe-openclaw",
  "arkhe-p2p-core",
+ "arkhe-p2p-guard",
  "arkhe-petals-adapter",
  "arkhe-spice",
  "arkhe-test-utils",
  "dcap-qvl",
+ "ed25519-dalek",
  "omninode-service",
  "parity-scale-codec",
  "rand 0.8.8",
@@ -3072,7 +3076,7 @@ dependencies = [
  "arkhe-core",
  "arkhe-mmr",
  "arkhe-spdx-eval",
- "arkhe-tee 0.1.0",
+ "arkhe-tee",
  "arkhe-verify-primitives",
  "blake3",
  "const-oid 0.9.6",
@@ -3108,7 +3112,7 @@ name = "arkhe-verify-primitives"
 version = "0.1.0"
 source = "git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb#598d2d0e07026c1dd8366a9ded7a108b904367fb"
 dependencies = [
- "arkhe-pqc-core",
+ "arkhe-pqc-core 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=598d2d0e07026c1dd8366a9ded7a108b904367fb)",
  "blake3",
  "ed25519-dalek",
  "hex",
@@ -4629,7 +4633,7 @@ dependencies = [
  "cw-storage-plus",
  "cw2",
  "hex",
- "k256 0.13.4",
+ "k256 0.14.0",
  "sha2 0.10.9",
  "thiserror 2.0.21",
 ]
@@ -7247,6 +7251,18 @@ name = "fips204"
 version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9fb5a367b9846933e271a3c2a992930743f82ae5e8cb7faa780715a80fa0b15"
+dependencies = [
+ "rand_core 0.6.4",
+ "sha2 0.10.9",
+ "sha3 0.10.8",
+ "zeroize",
+]
+
+[[package]]
+name = "fips205"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f5626bf5534df4ebdbd2536465d7eaa8a9dc2cdeb7e036e0ecf291dcc80ffb6"
 dependencies = [
  "rand_core 0.6.4",
  "sha2 0.10.9",
@@ -10929,9 +10945,10 @@ dependencies = [
  "arkhe-inference-router",
  "arkhe-omninode-client",
  "arkhe-p2p-core",
+ "arkhe-p2p-guard",
  "arkhe-sp1-prover",
  "arkhe-spice",
- "arkhe-tee 0.1.0",
+ "arkhe-tee",
  "arkhe-telemetry",
  "arkhe-zkvm-prover",
  "async-trait",
@@ -12208,7 +12225,7 @@ dependencies = [
  "ark-serialize 0.5.0",
  "ark-snark",
  "arkhe-cw-secp256k1",
- "arkhe-tee 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=19278761d4f84f319fc48601d936894675e31edc)",
+ "arkhe-tee",
  "blake3",
  "bn254-groth16-verifier",
  "cosmwasm-schema",
@@ -12218,7 +12235,7 @@ dependencies = [
  "cw2",
  "ed25519-dalek",
  "hex",
- "k256 0.13.4",
+ "k256 0.14.0",
  "num-bigint 0.4.8",
  "num-traits",
  "rand 0.8.8",
@@ -12883,7 +12900,7 @@ dependencies = [
  "cw-multi-test",
  "cw-storage-plus",
  "cw2",
- "k256 0.13.4",
+ "k256 0.14.0",
  "sha2 0.10.9",
  "sha3 0.10.8",
  "thiserror 2.0.21",
