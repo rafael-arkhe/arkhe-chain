@@ -21,6 +21,15 @@ pub use crate::broker_sqlite::{
     AuthenticatedOperator, GlobalKillSwitchState, InitialKillSwitchMode,
 };
 use crate::kill_switch_model::{evaluate_kill_switch, ObservedKillSwitch};
+pub use crate::kill_switch_shm::{
+    kill_switch_shm_path_for_db, update_cross_process_kill_switch, KillSwitchShm,
+};
+#[cfg(unix)]
+pub use crate::mcu_unix_transport::UnixSocketMcuServer;
+pub use crate::mcu_unix_transport::{
+    UnixSocketMcuTransport, MCU_GOVERNANCE_SIGNING_KEY_FILE_ENV,
+    MCU_GOVERNANCE_SIGNING_KEY_HEX_ENV, MCU_VERIFYING_KEY_FILE_ENV, MCU_VERIFYING_KEY_HEX_ENV,
+};
 use arkhe_core::Digest32;
 #[cfg(feature = "ethercat-dispatch")]
 use arkhe_ethercat_bus::{JointCommand, JointId, NonBlockingBusMailbox, OperationMode, DOF_COUNT};
@@ -28,13 +37,19 @@ pub use arkhe_gate::{
     SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlane, SafetyRejection, WatchdogStage,
     REJECTED_AUTHORITY_VIOLATION,
 };
+#[cfg(any(test, feature = "test-utils"))]
+use arkhe_safety_mcu::SafetyMcuController;
 use arkhe_safety_mcu::{
+    compute_mcu_session_receipt_mac, compute_mcu_session_request_mac, derive_mcu_session_key,
     CanFdCommandKind, CanFdIntentFrame, ClampedJointCommand, CycleOutcome, EtherCatMailboxReceipt,
     JointActuationCommand, McuCommandError, ProceedToken, DOF_COUNT as MCU_DOF_COUNT,
 };
-#[cfg(any(test, feature = "test-utils"))]
-use arkhe_safety_mcu::SafetyMcuController;
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
+use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
+use curve25519_dalek::scalar::Scalar;
+use curve25519_dalek::traits::Identity;
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use sha2::{Digest as Sha2Digest, Sha512};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -42,7 +57,7 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 /// Separação de domínio BLAKE3 para o vínculo canônico `(proposal_hash, state_hash, nonce, context_id)`.
@@ -276,6 +291,27 @@ pub trait McuTransport: Send + Sync {
         now_ns: i64,
     ) -> Result<WatchdogStage, McuTransportError>;
     fn tick_watchdog(&self, now_ns: i64) -> Result<WatchdogStage, McuTransportError>;
+    /// Estabelece sessão autenticada ancorada em Ed25519 para laços de 1 kHz (`Ok(None)` usa fallback completo).
+    fn establish_session(
+        &self,
+        _frame: &CanFdIntentFrame,
+        _now_ns: i64,
+    ) -> Result<Option<(u64, EtherCatMailboxReceipt)>, McuTransportError> {
+        Ok(None)
+    }
+    /// Executa ciclo rápido de 33 DOF sob sessão autenticada (`Ok(None)` usa fallback completo).
+    fn execute_fast_actuation_cycle(
+        &self,
+        _session_id: u64,
+        _seq: u64,
+        _intent_digest: [u8; 32],
+        _request_mac: &[u8; 32],
+        _requested: &[JointActuationCommand; MCU_DOF_COUNT],
+        _now_ns: i64,
+    ) -> Result<Option<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT])>, McuTransportError>
+    {
+        Ok(None)
+    }
     fn execute_actuation_cycle(
         &self,
         frame: &CanFdIntentFrame,
@@ -537,6 +573,63 @@ impl McuTransport for LoopbackMcuTransport {
         Ok(guard.mcu.stage())
     }
 
+    fn establish_session(
+        &self,
+        frame: &CanFdIntentFrame,
+        now_ns: i64,
+    ) -> Result<Option<(u64, EtherCatMailboxReceipt)>, McuTransportError> {
+        self.check_link()?;
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))?;
+        self.sync_clock_locked(&mut guard, now_ns);
+        let (session_id, mut receipt) = guard
+            .mcu
+            .establish_authenticated_session(frame)
+            .map_err(McuTransportError::McuRejected)?;
+        drain_mcu_audit_ring(&mut guard.mcu);
+        if self.corrupt_receipt_signature.load(Ordering::Acquire) {
+            receipt.mcu_signature[0] ^= 0xFF;
+        }
+        Ok(Some((session_id, receipt)))
+    }
+
+    fn execute_fast_actuation_cycle(
+        &self,
+        session_id: u64,
+        sequence: u64,
+        intent_digest: [u8; 32],
+        request_mac: &[u8; 32],
+        requested: &[JointActuationCommand; MCU_DOF_COUNT],
+        now_ns: i64,
+    ) -> Result<Option<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT])>, McuTransportError>
+    {
+        self.check_link()?;
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))?;
+        self.sync_clock_locked(&mut guard, now_ns);
+        let mut clamped_out = [ClampedJointCommand::default(); MCU_DOF_COUNT];
+        let mut outcome = guard
+            .mcu
+            .execute_33dof_fast_cycle(
+                session_id,
+                sequence,
+                intent_digest,
+                request_mac,
+                requested,
+                &mut clamped_out,
+            )
+            .map_err(McuTransportError::McuRejected)?;
+        drain_mcu_audit_ring(&mut guard.mcu);
+        if self.corrupt_receipt_signature.load(Ordering::Acquire) {
+            outcome.receipt.mcu_signature[0] ^= 0xFF;
+        }
+        Ok(Some((outcome, clamped_out)))
+    }
+
     fn execute_actuation_cycle(
         &self,
         frame: &CanFdIntentFrame,
@@ -562,15 +655,22 @@ impl McuTransport for LoopbackMcuTransport {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ClientAuthSession {
+    session_id: u64,
+    session_key: [u8; 32],
+}
+
 /// Cliente de produção da `SafetyPlane` sobre o protocolo binário de `arkhe-safety-mcu`
 /// (`CanFdIntentFrame`, `ProceedToken` e `EtherCatMailboxReceipt`) atendendo `CG-7`.
-pub struct McuSafetyPlaneClient<T: McuTransport> {
+pub struct McuSafetyPlaneClient<T: McuTransport = UnixSocketMcuTransport> {
     transport: Arc<T>,
     governance_signing_key: SigningKey,
     mcu_verifying_key: VerifyingKey,
     policy_digest: [u8; 32],
     sequence: AtomicU64,
     dispatch_lock: Mutex<()>,
+    session: RwLock<Option<ClientAuthSession>>,
     token_ttl_ms: u64,
 }
 
@@ -627,7 +727,67 @@ impl<T: McuTransport> McuSafetyPlaneClient<T> {
             policy_digest,
             sequence: AtomicU64::new(0),
             dispatch_lock: Mutex::new(()),
+            session: RwLock::new(None),
             token_ttl_ms: token_ttl_ms.max(100),
+        }
+    }
+
+    fn ensure_authenticated_session(
+        &self,
+        intent_digest: [u8; 32],
+        now_ns: i64,
+    ) -> Result<Option<ClientAuthSession>, (BlockedCode, String)> {
+        if let Ok(guard) = self.session.read() {
+            if let Some(active) = *guard {
+                return Ok(Some(active));
+            }
+        }
+        let mut write_guard = self.session.write().map_err(|_| {
+            (
+                BlockedCode::BlockedDependencyUnavailable,
+                "lock de sessão autenticada MCU envenenado".into(),
+            )
+        })?;
+        if let Some(active) = *write_guard {
+            return Ok(Some(active));
+        }
+        let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        let uptime_ms = self
+            .transport
+            .uptime_ms()
+            .map_err(Self::map_transport_err)?;
+        let token = self.get_or_sign_proceed_token(intent_digest, seq, uptime_ms);
+        let frame = CanFdIntentFrame {
+            kind: CanFdCommandKind::Actuate33Dof,
+            sequence: seq,
+            intent_digest,
+            proceed_token: Some(token),
+        };
+        let Some((session_id, receipt)) = self
+            .transport
+            .establish_session(&frame, now_ns)
+            .map_err(Self::map_transport_err)?
+        else {
+            return Ok(None);
+        };
+        verify_mcu_receipt(&receipt, &self.mcu_verifying_key, &intent_digest)?;
+        let session_key = derive_mcu_session_key(
+            &self.governance_signing_key.verifying_key(),
+            &self.mcu_verifying_key,
+            intent_digest,
+            session_id,
+        );
+        let established = ClientAuthSession {
+            session_id,
+            session_key,
+        };
+        *write_guard = Some(established);
+        Ok(Some(established))
+    }
+
+    fn invalidate_session(&self) {
+        if let Ok(mut guard) = self.session.write() {
+            *guard = None;
         }
     }
 
@@ -858,31 +1018,103 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
             position_rad: proposal.requested_position_rad,
         };
 
-        let (outcome, clamped_joints) = {
+        let (outcome, clamped_joints, used_session) = {
             let _dispatch_guard = self.dispatch_lock.lock().map_err(|_| {
                 (
                     BlockedCode::BlockedDependencyUnavailable,
                     "lock de despacho CAN FD do cliente MCU envenenado".into(),
                 )
             })?;
-            let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
-            let uptime_ms = self
-                .transport
-                .uptime_ms()
-                .map_err(Self::map_transport_err)?;
-            let token = self.get_or_sign_proceed_token(intent_digest, seq, uptime_ms);
-            let frame = CanFdIntentFrame {
-                kind: CanFdCommandKind::Actuate33Dof,
-                sequence: seq,
-                intent_digest,
-                proceed_token: Some(token),
-            };
-            self.transport
-                .execute_actuation_cycle(&frame, &requested, now_ns)
-                .map_err(Self::map_transport_err)?
+            let mut session_opt = self.ensure_authenticated_session(intent_digest, now_ns)?;
+            let mut fast_result: Option<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT])> =
+                None;
+
+            if let Some(active) = session_opt {
+                let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                let req_mac = compute_mcu_session_request_mac(
+                    &active.session_key,
+                    active.session_id,
+                    seq,
+                    &intent_digest,
+                );
+                match self.transport.execute_fast_actuation_cycle(
+                    active.session_id,
+                    seq,
+                    intent_digest,
+                    &req_mac,
+                    &requested,
+                    now_ns,
+                ) {
+                    Ok(Some(res)) => fast_result = Some(res),
+                    Ok(None) => {
+                        self.invalidate_session();
+                        session_opt = None;
+                    }
+                    Err(McuTransportError::McuRejected(McuCommandError::InvalidProceedToken)) => {
+                        // A MCU pode ter invalidado a sessão após reset físico; refaz handshake Ed25519 uma vez.
+                        self.invalidate_session();
+                        session_opt = self.ensure_authenticated_session(intent_digest, now_ns)?;
+                        if let Some(renewed) = session_opt {
+                            let retry_seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                            let retry_mac = compute_mcu_session_request_mac(
+                                &renewed.session_key,
+                                renewed.session_id,
+                                retry_seq,
+                                &intent_digest,
+                            );
+                            fast_result = self
+                                .transport
+                                .execute_fast_actuation_cycle(
+                                    renewed.session_id,
+                                    retry_seq,
+                                    intent_digest,
+                                    &retry_mac,
+                                    &requested,
+                                    now_ns,
+                                )
+                                .map_err(Self::map_transport_err)?;
+                        }
+                    }
+                    Err(err) => {
+                        self.invalidate_session();
+                        return Err(Self::map_transport_err(err));
+                    }
+                }
+            }
+
+            if let Some((outcome, clamped_joints)) = fast_result {
+                (outcome, clamped_joints, session_opt)
+            } else {
+                let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                let uptime_ms = self
+                    .transport
+                    .uptime_ms()
+                    .map_err(Self::map_transport_err)?;
+                let token = self.get_or_sign_proceed_token(intent_digest, seq, uptime_ms);
+                let frame = CanFdIntentFrame {
+                    kind: CanFdCommandKind::Actuate33Dof,
+                    sequence: seq,
+                    intent_digest,
+                    proceed_token: Some(token),
+                };
+                let (outcome, clamped_joints) = self
+                    .transport
+                    .execute_actuation_cycle(&frame, &requested, now_ns)
+                    .map_err(Self::map_transport_err)?;
+                (outcome, clamped_joints, None)
+            }
         };
 
-        verify_mcu_receipt(&outcome.receipt, &self.mcu_verifying_key, &intent_digest)?;
+        if let Some(active) = used_session {
+            verify_mcu_session_receipt(
+                &outcome.receipt,
+                &active.session_key,
+                active.session_id,
+                &intent_digest,
+            )?;
+        } else {
+            verify_mcu_receipt(&outcome.receipt, &self.mcu_verifying_key, &intent_digest)?;
+        }
 
         if outcome.stage == WatchdogStage::DeEnergized
             || !outcome.contactor_energized
@@ -929,6 +1161,32 @@ fn verify_mcu_receipt(
         return Err((
             BlockedCode::BlockedDependencyUnavailable,
             "assinatura Ed25519 do EtherCatMailboxReceipt do MCU inválida".into(),
+        ));
+    }
+    if &receipt.intent_digest != expected_intent_digest {
+        return Err((
+            BlockedCode::BlockedDependencyUnavailable,
+            "intent_digest do EtherCatMailboxReceipt diverge da proposta".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_mcu_session_receipt(
+    receipt: &EtherCatMailboxReceipt,
+    session_key: &[u8; 32],
+    session_id: u64,
+    expected_intent_digest: &[u8; 32],
+) -> Result<(), (BlockedCode, String)> {
+    let expected = compute_mcu_session_receipt_mac(session_key, session_id, receipt);
+    let mut diff = 0u8;
+    for i in 0..64 {
+        diff |= expected[i] ^ receipt.mcu_signature[i];
+    }
+    if diff != 0 {
+        return Err((
+            BlockedCode::BlockedDependencyUnavailable,
+            "autenticador de sessão do EtherCatMailboxReceipt do MCU inválido".into(),
         ));
     }
     if &receipt.intent_digest != expected_intent_digest {
@@ -1125,12 +1383,30 @@ struct MmapJournalInner {
     capacity_entries: u64,
     next_sequence: u64,
     entries: HashMap<[u8; 32], DurableNonceEntry>,
+    write_buf: Vec<u8>,
 }
 
-/// Journal binário append-only pré-alocado com CRC32C e `fdatasync` síncrono pré-despacho (`AAE-2`, `AAE-3`).
+struct PendingJournalItem {
+    entry: DurableNonceEntry,
+    needs_sync: bool,
+}
+
+struct PendingJournalQueue {
+    pending: Vec<PendingJournalItem>,
+    leader_active: bool,
+    next_ticket: u64,
+    completed_ticket: u64,
+    last_error: Option<String>,
+}
+
+/// Journal binário append-only pré-alocado com CRC32C e group commit leader-follower
+/// (`fdatasync` síncrono pré-despacho preservando `AAE-2` e `AAE-3`).
 pub struct MmapNonceJournal {
     path: PathBuf,
     inner: Mutex<MmapJournalInner>,
+    queue: Mutex<PendingJournalQueue>,
+    batch_cv: Condvar,
+    completed_ticket_atomic: AtomicU64,
     healthy: AtomicBool,
 }
 
@@ -1211,7 +1487,17 @@ impl MmapNonceJournal {
                 capacity_entries,
                 next_sequence,
                 entries,
+                write_buf: Vec::with_capacity(JOURNAL_ENTRY_BYTES * 32),
             }),
+            queue: Mutex::new(PendingJournalQueue {
+                pending: Vec::with_capacity(32),
+                leader_active: false,
+                next_ticket: 0,
+                completed_ticket: 0,
+                last_error: None,
+            }),
+            batch_cv: Condvar::new(),
+            completed_ticket_atomic: AtomicU64::new(0),
             healthy: AtomicBool::new(true),
         })
     }
@@ -1220,46 +1506,229 @@ impl MmapNonceJournal {
         &self.path
     }
 
-    fn append_entry(&self, entry: &DurableNonceEntry, sync_data: bool) -> Result<(), String> {
-        if !self.healthy.load(Ordering::Acquire) {
-            return Err("journal mmap indisponível".into());
+    fn write_batch_locked(
+        &self,
+        batch: &[PendingJournalItem],
+        force_sync: bool,
+    ) -> Result<(), String> {
+        if batch.is_empty() && !force_sync {
+            return Ok(());
         }
         let mut guard = self.inner.lock().map_err(|_| {
             self.healthy.store(false, Ordering::Release);
             "lock do journal mmap envenenado".to_owned()
         })?;
 
-        if guard.next_sequence >= guard.capacity_entries {
-            let new_cap = guard.capacity_entries.saturating_add(16_384);
-            let new_len = (JOURNAL_HEADER_BYTES as u64) + new_cap * (JOURNAL_ENTRY_BYTES as u64);
-            guard.file.set_len(new_len).map_err(|e| {
+        if !batch.is_empty() {
+            let needed_end = guard.next_sequence.saturating_add(batch.len() as u64);
+            if needed_end > guard.capacity_entries {
+                let mut new_cap = guard.capacity_entries;
+                while new_cap < needed_end {
+                    new_cap = new_cap.saturating_add(16_384);
+                }
+                let new_len =
+                    (JOURNAL_HEADER_BYTES as u64) + new_cap * (JOURNAL_ENTRY_BYTES as u64);
+                guard.file.set_len(new_len).map_err(|e| {
+                    self.healthy.store(false, Ordering::Release);
+                    format!("falha ao expandir journal mmap: {e}")
+                })?;
+                let header = encode_journal_header(new_cap);
+                write_exact_at(&guard.file, &header, 0).map_err(|e| {
+                    self.healthy.store(false, Ordering::Release);
+                    format!("falha ao atualizar cabeçalho do journal mmap: {e}")
+                })?;
+                guard.capacity_entries = new_cap;
+            }
+
+            let start_seq = guard.next_sequence;
+            let start_offset =
+                (JOURNAL_HEADER_BYTES as u64) + start_seq * (JOURNAL_ENTRY_BYTES as u64);
+            guard.write_buf.clear();
+            guard
+                .write_buf
+                .reserve(batch.len() * JOURNAL_ENTRY_BYTES);
+            for (idx, item) in batch.iter().enumerate() {
+                let seq = start_seq + (idx as u64);
+                let encoded = encode_journal_entry(seq, &item.entry);
+                guard.write_buf.extend_from_slice(&encoded);
+            }
+            write_exact_at(&guard.file, &guard.write_buf, start_offset).map_err(|e| {
                 self.healthy.store(false, Ordering::Release);
-                format!("falha ao expandir journal mmap: {e}")
+                format!("falha ao gravar lote a partir da entrada {start_seq} no journal mmap: {e}")
             })?;
-            let header = encode_journal_header(new_cap);
-            write_exact_at(&guard.file, &header, 0).map_err(|e| {
-                self.healthy.store(false, Ordering::Release);
-                format!("falha ao atualizar cabeçalho do journal mmap: {e}")
-            })?;
-            guard.capacity_entries = new_cap;
         }
 
-        let seq = guard.next_sequence;
-        let offset = (JOURNAL_HEADER_BYTES as u64) + seq * (JOURNAL_ENTRY_BYTES as u64);
-        let encoded = encode_journal_entry(seq, entry);
-        write_exact_at(&guard.file, &encoded, offset).map_err(|e| {
-            self.healthy.store(false, Ordering::Release);
-            format!("falha ao gravar entrada {seq} no journal mmap: {e}")
-        })?;
-        if sync_data {
+        let needs_sync = force_sync || batch.iter().any(|item| item.needs_sync);
+        if needs_sync {
             guard.file.sync_data().map_err(|e| {
                 self.healthy.store(false, Ordering::Release);
-                format!("falha no fdatasync da entrada {seq} do journal mmap: {e}")
+                format!("falha no fdatasync em grupo do journal mmap: {e}")
             })?;
         }
-        guard.next_sequence = seq + 1;
-        guard.entries.insert(entry.nonce.0, *entry);
+
+        if !batch.is_empty() {
+            guard.next_sequence = guard.next_sequence.saturating_add(batch.len() as u64);
+            for item in batch {
+                guard.entries.insert(item.entry.nonce.0, item.entry);
+            }
+        }
         Ok(())
+    }
+
+    fn run_leader_loop<'a>(
+        &'a self,
+        mut q: std::sync::MutexGuard<'a, PendingJournalQueue>,
+        force_sync_first: bool,
+    ) -> Result<(), String> {
+        let mut force_sync = force_sync_first;
+        loop {
+            let batch = std::mem::take(&mut q.pending);
+            let batch_end_ticket = q.next_ticket;
+            if batch.is_empty() && !force_sync {
+                q.leader_active = false;
+                self.batch_cv.notify_all();
+                return Ok(());
+            }
+            drop(q);
+
+            let res = self.write_batch_locked(&batch, force_sync);
+            force_sync = false;
+
+            q = self.queue.lock().map_err(|_| {
+                self.healthy.store(false, Ordering::Release);
+                "lock da fila de group commit do journal mmap envenenado".to_owned()
+            })?;
+
+            match res {
+                Ok(()) => {
+                    q.completed_ticket = batch_end_ticket;
+                    self.completed_ticket_atomic
+                        .store(batch_end_ticket, Ordering::Release);
+                    if q.pending.is_empty() {
+                        q.leader_active = false;
+                        self.batch_cv.notify_all();
+                        return Ok(());
+                    }
+                    // Notifica seguidores cujo ticket já foi persistido e continua drenando.
+                    self.batch_cv.notify_all();
+                }
+                Err(err) => {
+                    self.healthy.store(false, Ordering::Release);
+                    q.last_error = Some(err.clone());
+                    q.completed_ticket = batch_end_ticket;
+                    self.completed_ticket_atomic
+                        .store(batch_end_ticket, Ordering::Release);
+                    q.leader_active = false;
+                    self.batch_cv.notify_all();
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    fn append_entry(&self, entry: &DurableNonceEntry, sync_data: bool) -> Result<(), String> {
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err("journal mmap indisponível".into());
+        }
+        let mut q = self.queue.lock().map_err(|_| {
+            self.healthy.store(false, Ordering::Release);
+            "lock da fila de group commit do journal mmap envenenado".to_owned()
+        })?;
+        if let Some(err) = &q.last_error {
+            return Err(err.clone());
+        }
+        q.next_ticket = q.next_ticket.saturating_add(1);
+        let my_ticket = q.next_ticket;
+        q.pending.push(PendingJournalItem {
+            entry: *entry,
+            needs_sync: sync_data,
+        });
+
+        if !sync_data {
+            // COMPLETED não requer fdatasync síncrono; acumula na fila para ser gravado
+            // junto ao próximo lote de reserve_uncertain (ou em drain_pending/Drop),
+            // evitando uma syscall pwrite isolada no caminho crítico.
+            return Ok(());
+        }
+
+        if !q.leader_active {
+            q.leader_active = true;
+            return self.run_leader_loop(q, false);
+        }
+
+        // Espera ativa curta (~poucos microssegundos) antes de dormir no Condvar:
+        // evita penalidade de escalonamento CFS (1-4 ms) quando o fdatasync do líder
+        // termina em poucos microssegundos (ex.: tmpfs/NVMe rápido).
+        drop(q);
+        for _ in 0..4096 {
+            if self.completed_ticket_atomic.load(Ordering::Acquire) >= my_ticket {
+                if !self.healthy.load(Ordering::Acquire) {
+                    let q_err = self.queue.lock().map_err(|_| {
+                        "lock da fila de group commit do journal mmap envenenado".to_owned()
+                    })?;
+                    return Err(q_err
+                        .last_error
+                        .clone()
+                        .unwrap_or_else(|| "journal mmap indisponível".to_owned()));
+                }
+                return Ok(());
+            }
+            std::hint::spin_loop();
+        }
+
+        let mut q = self.queue.lock().map_err(|_| {
+            self.healthy.store(false, Ordering::Release);
+            "lock da fila de group commit do journal mmap envenenado".to_owned()
+        })?;
+        while q.completed_ticket < my_ticket {
+            if !q.leader_active && !q.pending.is_empty() {
+                q.leader_active = true;
+                return self.run_leader_loop(q, false);
+            }
+            q = self.batch_cv.wait(q).map_err(|_| {
+                self.healthy.store(false, Ordering::Release);
+                "condvar de group commit do journal mmap envenenado".to_owned()
+            })?;
+        }
+        if let Some(err) = &q.last_error {
+            return Err(err.clone());
+        }
+        Ok(())
+    }
+
+    fn drain_pending(&self, force_sync: bool) -> Result<(), String> {
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err("journal mmap indisponível".into());
+        }
+        let mut q = self.queue.lock().map_err(|_| {
+            self.healthy.store(false, Ordering::Release);
+            "lock da fila de group commit do journal mmap envenenado".to_owned()
+        })?;
+        let target_ticket = q.next_ticket;
+        while q.leader_active {
+            q = self.batch_cv.wait(q).map_err(|_| {
+                self.healthy.store(false, Ordering::Release);
+                "condvar de group commit do journal mmap envenenado".to_owned()
+            })?;
+        }
+        if !q.pending.is_empty() || force_sync {
+            q.leader_active = true;
+            return self.run_leader_loop(q, force_sync);
+        }
+        if q.completed_ticket < target_ticket {
+            if let Some(err) = &q.last_error {
+                return Err(err.clone());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MmapNonceJournal {
+    fn drop(&mut self) {
+        if self.healthy.load(Ordering::Acquire) {
+            let _ = self.drain_pending(false);
+        }
     }
 }
 
@@ -1289,6 +1758,7 @@ impl DurableNonceJournal for MmapNonceJournal {
     }
 
     fn replay_entries(&self) -> Result<Vec<DurableNonceEntry>, String> {
+        self.drain_pending(false)?;
         let guard = self
             .inner
             .lock()
@@ -1297,6 +1767,7 @@ impl DurableNonceJournal for MmapNonceJournal {
     }
 
     fn list_uncertain(&self) -> Result<Vec<UncertainActionRecord>, String> {
+        self.drain_pending(false)?;
         let guard = self
             .inner
             .lock()
@@ -1316,17 +1787,7 @@ impl DurableNonceJournal for MmapNonceJournal {
     }
 
     fn sync_all(&self) -> Result<(), String> {
-        if !self.healthy.load(Ordering::Acquire) {
-            return Err("journal mmap indisponível".into());
-        }
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| "lock do journal mmap envenenado".to_owned())?;
-        guard
-            .file
-            .sync_data()
-            .map_err(|e| format!("falha no fdatasync do journal mmap: {e}"))
+        self.drain_pending(true)
     }
 
     fn abort_handle(&self) {
@@ -1755,19 +2216,89 @@ pub trait AuthorizationStore: Send + Sync {
     ) -> Result<(), AuthorizationStoreError>;
 }
 
+/// Tabela pré-computada de dígitos assinados de 8 bits (`-128..=127`, ~655 KB) com
+/// indexação direta O(1) para multiplicação escalar em tempo variável sobre entradas
+/// públicas na verificação Ed25519.
+struct VartimeEdwardsTable {
+    windows: Vec<[EdwardsPoint; 128]>,
+    carry_point: EdwardsPoint,
+}
+
+impl VartimeEdwardsTable {
+    fn create(point: &EdwardsPoint) -> Self {
+        let mut windows = Vec::with_capacity(32);
+        let mut base = *point;
+        for _ in 0..32 {
+            let mut row = [EdwardsPoint::identity(); 128];
+            row[0] = base;
+            for d in 1..128 {
+                row[d] = row[d - 1] + base;
+            }
+            // Avança base por 2^8 = 256 (128 * base + 128 * base).
+            base = row[127] + row[127];
+            windows.push(row);
+        }
+        Self {
+            windows,
+            carry_point: base,
+        }
+    }
+
+    #[inline]
+    fn mul_scalar_bytes(&self, scalar_bytes: &[u8; 32]) -> EdwardsPoint {
+        let mut acc = EdwardsPoint::identity();
+        let mut carry: i16 = 0;
+        for (w, &b) in scalar_bytes.iter().enumerate() {
+            let val = (b as i16) + carry;
+            let digit = if val >= 128 {
+                carry = 1;
+                val - 256
+            } else {
+                carry = 0;
+                val
+            };
+            if digit > 0 {
+                acc += self.windows[w][(digit - 1) as usize];
+            } else if digit < 0 {
+                acc -= self.windows[w][((-digit) - 1) as usize];
+            }
+        }
+        if carry != 0 {
+            acc += self.carry_point;
+        }
+        acc
+    }
+}
+
+fn shared_basepoint_vartime_table() -> &'static VartimeEdwardsTable {
+    static TABLE: OnceLock<VartimeEdwardsTable> = OnceLock::new();
+    TABLE.get_or_init(|| VartimeEdwardsTable::create(&ED25519_BASEPOINT_POINT))
+}
+
 /// Implementação concorrente em memória de [`AuthorizationStore`] com verificação
-/// estrita Ed25519 (`ed25519-dalek`) sobre o vínculo canônico da ação e controle
-/// explícito de saúde para testes fail-closed (`AAE-1`, `AAE-4`, `AAE-5`).
+/// estrita Ed25519 (`ed25519-dalek` / `curve25519-dalek`, tabela O(1) pré-computada para
+/// o ponto base e a chave pública fixa, lock-free) sobre o vínculo canônico da ação e
+/// controle explícito de saúde para testes fail-closed (`AAE-1`, `AAE-4`, `AAE-5`).
 pub struct Ed25519AuthorizationStore {
     verifying_key: VerifyingKey,
+    verifying_key_bytes: [u8; 32],
+    neg_pk_table: Option<VartimeEdwardsTable>,
     healthy: AtomicBool,
 }
 
 impl Ed25519AuthorizationStore {
     /// Cria o store a partir da chave pública Ed25519 autorizada.
     pub fn new(verifying_key: VerifyingKey) -> Self {
+        let _ = shared_basepoint_vartime_table();
+        let verifying_key_bytes = verifying_key.to_bytes();
+        let neg_pk_table = CompressedEdwardsY(verifying_key_bytes)
+            .decompress()
+            .filter(|point| !point.is_small_order())
+            .map(|point| VartimeEdwardsTable::create(&(-point)));
         Self {
             verifying_key,
+            verifying_key_bytes,
+            neg_pk_table,
             healthy: AtomicBool::new(true),
         }
     }
@@ -1820,12 +2351,37 @@ impl AuthorizationStore for Ed25519AuthorizationStore {
             token.context_id,
         );
         let payload = compute_token_signing_payload(binding, token.expires_at_ns);
-        let signature = Signature::from_bytes(&token.signature);
-        self.verifying_key
-            .verify_strict(&payload, &signature)
-            .map_err(|_| {
-                AuthorizationStoreError::InvalidToken("assinatura Ed25519 do token inválida".into())
-            })
+        let Some(neg_pk_table) = self.neg_pk_table.as_ref() else {
+            return Err(AuthorizationStoreError::InvalidToken(
+                "chave pública Ed25519 de ordem pequena ou inválida".into(),
+            ));
+        };
+        let mut r_bytes = [0u8; 32];
+        let mut s_bytes = [0u8; 32];
+        r_bytes.copy_from_slice(&token.signature[..32]);
+        s_bytes.copy_from_slice(&token.signature[32..64]);
+
+        let Some(s) = Option::<Scalar>::from(Scalar::from_canonical_bytes(s_bytes)) else {
+            return Err(AuthorizationStoreError::InvalidToken(
+                "assinatura Ed25519 do token inválida".into(),
+            ));
+        };
+
+        let mut h = Sha512::new();
+        h.update(r_bytes);
+        h.update(self.verifying_key_bytes);
+        h.update(payload);
+        let k = Scalar::from_hash(h);
+
+        let expected_r = shared_basepoint_vartime_table().mul_scalar_bytes(&s.to_bytes())
+            + neg_pk_table.mul_scalar_bytes(&k.to_bytes());
+        if !expected_r.is_small_order() && expected_r.compress().to_bytes() == r_bytes {
+            Ok(())
+        } else {
+            Err(AuthorizationStoreError::InvalidToken(
+                "assinatura Ed25519 do token inválida".into(),
+            ))
+        }
     }
 }
 
@@ -1874,19 +2430,24 @@ impl EtherCatMailboxDispatcher {
             .map_err(|_| "quadro pendente EtherCAT envenenado".to_owned())
     }
 
-    fn resolve_joint(actuator_id: &str) -> Result<JointId, String> {
+    fn resolve_joint(command: &SafeActuatorCommand) -> Result<JointId, String> {
+        if let Some(&joint) = JointId::ALL.get(command.joint_index as usize) {
+            if joint.name() == command.actuator_id {
+                return Ok(joint);
+            }
+        }
         JointId::ALL
             .iter()
             .copied()
-            .find(|joint| joint.name() == actuator_id)
-            .ok_or_else(|| format!("junta EtherCAT desconhecida: {actuator_id}"))
+            .find(|joint| joint.name() == command.actuator_id)
+            .ok_or_else(|| format!("junta EtherCAT desconhecida: {}", command.actuator_id))
     }
 }
 
 #[cfg(feature = "ethercat-dispatch")]
 impl ActuatorDispatcher for EtherCatMailboxDispatcher {
     fn dispatch(&self, command: &SafeActuatorCommand) -> Result<Vec<u8>, String> {
-        let joint = Self::resolve_joint(&command.actuator_id)?;
+        let joint = Self::resolve_joint(command)?;
         let joint_cmd = if command.watchdog_stage == WatchdogStage::DeEnergized {
             JointCommand {
                 target_position_rad: 0.0,
@@ -2294,7 +2855,7 @@ fn query_uncertain_from_sqlite(conn: &Connection) -> Result<Vec<UncertainActionR
 pub struct AuthorizedActionExecutor<
     A: AuthorizationStore,
     D: ActuatorDispatcher,
-    S: SafetyPlaneClient,
+    S: SafetyPlaneClient = McuSafetyPlaneClient,
     J: DurableNonceJournal = MmapNonceJournal,
 > {
     safety_plane: S,
@@ -2305,6 +2866,7 @@ pub struct AuthorizedActionExecutor<
     sqlite_conn: Mutex<Option<Connection>>,
     nonce_db_healthy: Arc<AtomicBool>,
     kill_switch_state: Arc<AtomicU8>,
+    kill_switch_shm: KillSwitchShm,
     nonce_db_path: PathBuf,
     journal_path: PathBuf,
 }
@@ -2399,6 +2961,13 @@ impl<
 
         let nonce_db_healthy = Arc::new(AtomicBool::new(ks_code != KS_UNAVAILABLE));
         let kill_switch_state = Arc::new(AtomicU8::new(ks_code));
+        let (init_epoch, init_updated_at_ns) = match read_kill_switch_state(&conn) {
+            Ok(state) => (state.epoch, state.updated_at_ns),
+            Err(_) => (0, 0),
+        };
+        let shm_path = kill_switch_shm_path_for_db(&config.nonce_db_path);
+        let kill_switch_shm =
+            KillSwitchShm::open_or_init(&shm_path, ks_code, init_epoch, init_updated_at_ns)?;
 
         Ok(Self {
             safety_plane,
@@ -2409,6 +2978,7 @@ impl<
             sqlite_conn: Mutex::new(Some(conn)),
             nonce_db_healthy,
             kill_switch_state,
+            kill_switch_shm,
             nonce_db_path: config.nonce_db_path,
             journal_path,
         })
@@ -2504,19 +3074,27 @@ impl<
         let res = toggle_kill_switch_in_conn(conn, engage, operator.as_str(), reason, now_ns);
         match &res {
             Ok(state) => {
-                self.kill_switch_state.store(
-                    if state.engaged {
-                        KS_ENGAGED
-                    } else {
-                        KS_DISENGAGED
-                    },
-                    Ordering::Release,
-                );
+                let code = if state.engaged {
+                    KS_ENGAGED
+                } else {
+                    KS_DISENGAGED
+                };
+                self.kill_switch_state.store(code, Ordering::Release);
+                if let Err(err) =
+                    self.kill_switch_shm
+                        .write_state(code, state.epoch, state.updated_at_ns)
+                {
+                    self.kill_switch_state
+                        .store(KS_UNAVAILABLE, Ordering::Release);
+                    self.nonce_db_healthy.store(false, Ordering::Release);
+                    return Err(err);
+                }
             }
             Err(err) if err.contains("kill_switch_state_") => {
                 self.kill_switch_state
                     .store(KS_UNAVAILABLE, Ordering::Release);
                 self.nonce_db_healthy.store(false, Ordering::Release);
+                let _ = self.kill_switch_shm.write_state(KS_UNAVAILABLE, 0, now_ns);
             }
             Err(_) => {}
         }
@@ -2535,18 +3113,20 @@ impl<
         };
         let res = read_kill_switch_state(conn);
         if let Ok(state) = &res {
-            self.kill_switch_state.store(
-                if state.engaged {
-                    KS_ENGAGED
-                } else {
-                    KS_DISENGAGED
-                },
-                Ordering::Release,
-            );
+            let code = if state.engaged {
+                KS_ENGAGED
+            } else {
+                KS_DISENGAGED
+            };
+            self.kill_switch_state.store(code, Ordering::Release);
+            let _ = self
+                .kill_switch_shm
+                .write_state(code, state.epoch, state.updated_at_ns);
         } else {
             self.kill_switch_state
                 .store(KS_UNAVAILABLE, Ordering::Release);
             self.nonce_db_healthy.store(false, Ordering::Release);
+            let _ = self.kill_switch_shm.write_state(KS_UNAVAILABLE, 0, 0);
         }
         res
     }
@@ -2683,8 +3263,20 @@ impl<
         observed_state_hash: Digest32,
         now_ns: i64,
     ) -> ExecutionDecision {
-        // Gate 0: Fail-closed kill switch e watchdog de dependências críticas (AAE-5).
-        match self.kill_switch_state.load(Ordering::Acquire) {
+        // Gate 0: Fail-closed kill switch (espelho cross-process 64B O(1) + atômico local)
+        // e watchdog de dependências críticas (AAE-5).
+        let shm_ks = match self.kill_switch_shm.read_state() {
+            Ok((state, _epoch)) => {
+                self.kill_switch_state.store(state, Ordering::Release);
+                state
+            }
+            Err(_) => {
+                self.kill_switch_state
+                    .store(KS_UNAVAILABLE, Ordering::Release);
+                KS_UNAVAILABLE
+            }
+        };
+        match shm_ks {
             KS_DISENGAGED => {}
             KS_ENGAGED => {
                 return ExecutionDecision::Blocked {
