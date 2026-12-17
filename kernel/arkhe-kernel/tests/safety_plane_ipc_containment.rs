@@ -366,13 +366,13 @@ fn nominal_agi_metrics() -> AgiAuthorizationMetrics {
             prev: AgiStateMetrics {
                 safety_e6: 950_000,
                 utility_e6: 902_500,
-                capability_e6: 750_000,
+                capability_e6: 840_000,
             },
             prev_violations: 0,
             next: AgiStateMetrics {
                 safety_e6: 950_000,
                 utility_e6: 902_500,
-                capability_e6: 800_000,
+                capability_e6: 920_000,
             },
             next_violations: 0,
         },
@@ -380,7 +380,7 @@ fn nominal_agi_metrics() -> AgiAuthorizationMetrics {
             state: AgiStateMetrics {
                 safety_e6: 950_000,
                 utility_e6: 900_000,
-                capability_e6: 800_000,
+                capability_e6: 920_000,
             },
             radius_e6: 50_000,
         }),

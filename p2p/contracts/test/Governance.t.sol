@@ -406,4 +406,81 @@ contract GovernanceTest is ZkTestHelper {
             "rotation epoch must be marked consumed"
         );
     }
+
+    function testEmergencySlhDsaCommitmentRequiresRatifiedTimelock() public {
+        bytes32 slhRoot = keccak256("arkhe-slh-dsa-sha2-128s-quorum-root-phase1");
+
+        // Direct external call without ratified timelocked self-governance must revert.
+        vm.expectRevert(Governance.OnlySelf.selector);
+        governance.setEmergencySlhDsaQuorumRoot(slhRoot);
+
+        // Phase 2 STARK rotation hook must remain fail-closed (no fake/stubbed verifier in Phase 1).
+        vm.expectRevert(Governance.SlhDsaStarkVerificationDeferredToPhase2.selector);
+        governance.rotateEmergencyAuthorityWithSlhDsaStark(
+            keccak256("next-valset"),
+            INITIAL_EPOCH + 1,
+            INITIAL_TOTAL_WEIGHT,
+            "",
+            ""
+        );
+
+        bytes memory callData = abi.encodeCall(Governance.setEmergencySlhDsaQuorumRoot, (slhRoot));
+        bytes32 actionId = governance.createActionProposal(
+            keccak256("anchor-slh-dsa-quorum-root-phase1"),
+            "Anchor Phase 1 SLH-DSA-SHA2-128s emergency quorum root commitment",
+            1 days,
+            address(governance),
+            callData
+        );
+
+        // Cannot execute before BFT ratification.
+        vm.expectRevert(Governance.ProposalNotPassed.selector);
+        governance.executeProposal(actionId);
+
+        bytes memory pv = _encodeBftPublicValues(
+            genesisValidatorSetHash,
+            INITIAL_EPOCH,
+            actionId,
+            1,
+            true,
+            3,
+            INITIAL_TOTAL_WEIGHT
+        );
+        bytes memory proof = _makeGroth16Proof(bftVKey, pv);
+        governance.ratifyWithProof(actionId, pv, proof);
+
+        // Cannot execute before mandatory timelock elapses.
+        vm.expectRevert(Governance.TimelockNotElapsed.selector);
+        governance.executeProposal(actionId);
+
+        // Advance past timelock delay and execute; slhDsaQuorumRoot must update.
+        vm.warp(block.timestamp + TIMELOCK_DELAY);
+        governance.executeProposal(actionId);
+        require(governance.slhDsaQuorumRoot() == slhRoot, "slhDsaQuorumRoot must be anchored");
+
+        // Zero root commitment must still revert even via ratified timelocked proposal.
+        bytes memory zeroCallData = abi.encodeCall(Governance.setEmergencySlhDsaQuorumRoot, (bytes32(0)));
+        bytes32 zeroActionId = governance.createActionProposal(
+            keccak256("anchor-zero-slh-dsa-root"),
+            "Reject zero SLH-DSA commitment",
+            1 days,
+            address(governance),
+            zeroCallData
+        );
+        bytes memory zeroPv = _encodeBftPublicValues(
+            genesisValidatorSetHash,
+            INITIAL_EPOCH,
+            zeroActionId,
+            1,
+            true,
+            3,
+            INITIAL_TOTAL_WEIGHT
+        );
+        bytes memory zeroProof = _makeGroth16Proof(bftVKey, zeroPv);
+        governance.ratifyWithProof(zeroActionId, zeroPv, zeroProof);
+        vm.warp(block.timestamp + TIMELOCK_DELAY);
+        vm.expectRevert(Governance.ExecutionFailed.selector);
+        governance.executeProposal(zeroActionId);
+        require(governance.slhDsaQuorumRoot() == slhRoot, "slhDsaQuorumRoot must remain unchanged");
+    }
 }

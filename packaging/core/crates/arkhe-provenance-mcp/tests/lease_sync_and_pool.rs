@@ -727,3 +727,497 @@ async fn pg_api_key_verify_benchmark_warm_cache_vs_cold_lookup() {
         "expected warm cached verify throughput >= 10x faster than cold PG lookup, got {speedup:.1}x"
     );
 }
+
+struct RecordingAlertNotifier {
+    notifications: Mutex<Vec<arkhe_provenance_mcp::meter_worker::QuotaAlertNotification>>,
+}
+
+impl RecordingAlertNotifier {
+    fn new() -> Self {
+        Self {
+            notifications: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.notifications.lock().unwrap().len()
+    }
+}
+
+impl arkhe_provenance_mcp::meter_worker::AlertNotifier for RecordingAlertNotifier {
+    fn notify(&self, notification: &arkhe_provenance_mcp::meter_worker::QuotaAlertNotification) {
+        self.notifications
+            .lock()
+            .unwrap()
+            .push(notification.clone());
+    }
+}
+
+async fn seed_quota_alert_rules_rls(
+    pool: &sqlx::PgPool,
+    tenant_id: &str,
+    rules: &[billing_api::QuotaAlertRow],
+) {
+    let mut tx = pool.begin().await.expect("begin alert seed tx");
+    sqlx::query(billing_api::SQL_SET_LOCAL_TENANT)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await
+        .expect("set local tenant for alert seed");
+    for r in rules {
+        sqlx::query(
+            "INSERT INTO billing_quota_alerts (
+                 tenant_id, threshold_percent, enabled, channel, destination, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, clock_timestamp())
+             ON CONFLICT (tenant_id, threshold_percent) DO UPDATE SET
+                 enabled = EXCLUDED.enabled,
+                 channel = EXCLUDED.channel,
+                 destination = EXCLUDED.destination,
+                 updated_at = clock_timestamp()",
+        )
+        .bind(tenant_id)
+        .bind(i16::from(r.threshold_percent))
+        .bind(r.enabled)
+        .bind(&r.channel)
+        .bind(&r.destination)
+        .execute(&mut *tx)
+        .await
+        .expect("upsert billing_quota_alerts");
+    }
+    tx.commit().await.expect("commit alert seed tx");
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL with migrations 001..008 (set ARKHE_TEST_BILLING_DATABASE_URL)"]
+async fn quota_alert_evaluator_uses_single_read_tx_per_tenant() {
+    let url = std::env::var("ARKHE_TEST_BILLING_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .expect("ARKHE_TEST_BILLING_DATABASE_URL or DATABASE_URL must be set");
+    let seed_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(url.trim())
+        .await
+        .expect("connect seed pool");
+    let observer_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(url.trim())
+        .await
+        .expect("connect observer pool");
+
+    let n: usize = 20;
+    let suffix = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let now = Utc::now();
+    let ledger = Arc::new(BillingLedger::new());
+    let alerts = Arc::new(arkhe_provenance_mcp::QuotaAlertStore::new());
+
+    // Plan with included_units = 2 so 1 unit = 50% (below 80%/90%) and 2 units = 100% (crosses both).
+    let mut plans =
+        arkhe_platform::commercial_plans("USD", String::new(), String::new(), String::new());
+    for plan in &mut plans {
+        if plan.plan_tier == "starter" {
+            plan.included_units = 2;
+        }
+    }
+
+    let mut tenant_ids = Vec::with_capacity(n);
+    for i in 0..n {
+        let tid = format!("tenant-txconsol-{suffix}-{i:02}");
+        let acc = TenantBillingAccount {
+            tenant_id: tid.clone(),
+            stripe_customer_id: format!("cus_txconsol_{suffix}_{i:02}"),
+            stripe_subscription_id: Some(format!("sub_txconsol_{suffix}_{i:02}")),
+            plan_tier: "starter".into(),
+            status: "active".into(),
+            updated_at: now,
+        };
+        billing_api::pg_upsert_billing_account(&seed_pool, &acc)
+            .await
+            .expect("upsert billing account");
+        ledger.upsert_account(acc).unwrap();
+
+        let rules = vec![
+            billing_api::QuotaAlertRow {
+                tenant_id: tid.clone(),
+                threshold_percent: 80,
+                enabled: true,
+                channel: "email".into(),
+                destination: format!("ops-{i}@example.com"),
+                last_triggered_cycle: None,
+                last_triggered_at: None,
+            },
+            billing_api::QuotaAlertRow {
+                tenant_id: tid.clone(),
+                threshold_percent: 90,
+                enabled: true,
+                channel: "webhook".into(),
+                destination: format!("https://hooks.example.com/{i}"),
+                last_triggered_cycle: None,
+                last_triggered_at: None,
+            },
+        ];
+        seed_quota_alert_rules_rls(&seed_pool, &tid, &rules).await;
+        alerts.set_rules(
+            &tid,
+            rules
+                .into_iter()
+                .map(|r| arkhe_provenance_mcp::meter_worker::QuotaAlertRule {
+                    threshold_percent: r.threshold_percent,
+                    enabled: r.enabled,
+                    channel: r.channel,
+                    destination: r.destination,
+                    last_triggered_cycle: None,
+                    last_triggered_at: None,
+                })
+                .collect(),
+        );
+
+        // Seed 1 unit = 50% usage (below 80% and 90% thresholds -> pure read pass).
+        let ev1_key = format!("txconsol-ev1-{suffix}-{i}");
+        billing_api::pg_record_meter_event(
+            &seed_pool,
+            &LedgerMeterEvent {
+                tenant_id: tid.clone(),
+                seat: "seat-1".into(),
+                idempotency_key: ev1_key.clone(),
+                receipt_id: format!("{:064x}", 10_000 + i),
+                overall: "PASS".into(),
+                units: 1,
+                recorded_at: now,
+                stripe_usage_record_id: None,
+            },
+        )
+        .await
+        .expect("record initial meter event");
+        billing_api::pg_mark_meter_events_synced_batch(
+            &seed_pool,
+            &tid,
+            &[(ev1_key, format!("mtr_txconsol_1_{suffix}_{i}"))],
+        )
+        .await
+        .expect("mark initial meter event synced");
+        tenant_ids.push(tid);
+    }
+
+    // Flush seed_pool backend stats by closing before measuring.
+    seed_pool.close().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Pass 1: Read-only evaluation (0 thresholds crossed).
+    // Consolidated helper must open at most N read transactions (instead of 3 * N).
+    let read_pool = PgPoolConfig::from_lookup(|_| None)
+        .build_options()
+        .min_connections(2)
+        .connect(url.trim())
+        .await
+        .expect("connect read pool");
+    let notifier = Arc::new(RecordingAlertNotifier::new());
+    let metrics = Arc::new(MetricsRegistry::default());
+    let evaluator = arkhe_provenance_mcp::QuotaAlertEvaluator::new(
+        Some(read_pool.clone()),
+        ledger.clone(),
+        plans.clone(),
+        alerts.clone(),
+        notifier.clone(),
+        metrics.clone(),
+    );
+
+    let xact_before: i64 = sqlx::query_scalar(
+        "SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()",
+    )
+    .fetch_one(&observer_pool)
+    .await
+    .expect("read xact_commit before read pass");
+
+    let read_report = evaluator.evaluate_at(now).await;
+    read_pool.close().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let xact_after: i64 = sqlx::query_scalar(
+        "SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()",
+    )
+    .fetch_one(&observer_pool)
+    .await
+    .expect("read xact_commit after read pass");
+
+    let read_xacts = (xact_after - xact_before - 1).max(0);
+    assert_eq!(read_report.tenants_checked, n as u64);
+    assert_eq!(read_report.alerts_triggered, 0);
+    assert!(
+        read_xacts <= (n as i64) + 5,
+        "expected at most ~{n} read transactions (1 per tenant), got {read_xacts} (3*N would be {})",
+        3 * n
+    );
+
+    // Seed a second unit per tenant so usage = 2/2 = 100% (crosses both 80% and 90%).
+    let seed_pool_2 = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(url.trim())
+        .await
+        .expect("connect seed pool 2");
+    for (i, tid) in tenant_ids.iter().enumerate() {
+        let ev2_key = format!("txconsol-ev2-{suffix}-{i}");
+        billing_api::pg_record_meter_event(
+            &seed_pool_2,
+            &LedgerMeterEvent {
+                tenant_id: tid.clone(),
+                seat: "seat-1".into(),
+                idempotency_key: ev2_key.clone(),
+                receipt_id: format!("{:064x}", 20_000 + i),
+                overall: "PASS".into(),
+                units: 1,
+                recorded_at: now,
+                stripe_usage_record_id: None,
+            },
+        )
+        .await
+        .expect("record threshold-crossing meter event");
+        billing_api::pg_mark_meter_events_synced_batch(
+            &seed_pool_2,
+            tid,
+            &[(ev2_key, format!("mtr_txconsol_2_{suffix}_{i}"))],
+        )
+        .await
+        .expect("mark second meter event synced");
+    }
+    seed_pool_2.close().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Pass 2: Both thresholds crossed per tenant -> 1 read tx + 1 batched write tx per tenant (<= 2 * N),
+    // instead of 3 * N reads + 2 * N writes = 5 * N.
+    let write_pool = PgPoolConfig::from_lookup(|_| None)
+        .build_options()
+        .min_connections(2)
+        .connect(url.trim())
+        .await
+        .expect("connect write pool");
+    let evaluator_2 = arkhe_provenance_mcp::QuotaAlertEvaluator::new(
+        Some(write_pool.clone()),
+        ledger.clone(),
+        plans.clone(),
+        alerts.clone(),
+        notifier.clone(),
+        metrics.clone(),
+    );
+
+    let xact_before_2: i64 = sqlx::query_scalar(
+        "SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()",
+    )
+    .fetch_one(&observer_pool)
+    .await
+    .expect("read xact_commit before trigger pass");
+
+    let trigger_report = evaluator_2.evaluate_at(now).await;
+    write_pool.close().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let xact_after_2: i64 = sqlx::query_scalar(
+        "SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()",
+    )
+    .fetch_one(&observer_pool)
+    .await
+    .expect("read xact_commit after trigger pass");
+
+    let trigger_xacts = (xact_after_2 - xact_before_2 - 1).max(0);
+    assert_eq!(trigger_report.tenants_checked, n as u64);
+    assert_eq!(trigger_report.alerts_triggered, (2 * n) as u64);
+    assert_eq!(trigger_report.alerts_skipped_idempotent, 0);
+    assert_eq!(notifier.count(), 2 * n);
+    assert_eq!(
+        metrics.quota_alerts_triggered.load(Ordering::Relaxed),
+        (2 * n) as u64
+    );
+    assert!(
+        trigger_xacts <= (2 * n as i64) + 6,
+        "expected at most ~{} transactions (1 read + 1 batched write per tenant), got {trigger_xacts} (5*N would be {})",
+        2 * n,
+        5 * n
+    );
+
+    // Pass 3: Idempotent re-evaluation triggers 0 new notifications and skips all 2 * N.
+    let idem_pool = PgPoolConfig::from_lookup(|_| None)
+        .build_options()
+        .connect(url.trim())
+        .await
+        .expect("connect idempotency pool");
+    let evaluator_3 = arkhe_provenance_mcp::QuotaAlertEvaluator::new(
+        Some(idem_pool.clone()),
+        ledger,
+        plans,
+        alerts,
+        notifier.clone(),
+        metrics,
+    );
+    let idem_report = evaluator_3.evaluate_at(now).await;
+    assert_eq!(idem_report.tenants_checked, n as u64);
+    assert_eq!(idem_report.alerts_triggered, 0);
+    assert_eq!(idem_report.alerts_skipped_idempotent, (2 * n) as u64);
+    assert_eq!(notifier.count(), 2 * n);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL with migrations 001..008 (set ARKHE_TEST_BILLING_DATABASE_URL)"]
+async fn billing_loops_bound_db_concurrency_without_pool_starvation() {
+    let url = std::env::var("ARKHE_TEST_BILLING_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .expect("ARKHE_TEST_BILLING_DATABASE_URL or DATABASE_URL must be set");
+
+    // Default 5-connection pool with tight 500ms acquire_timeout to surface any starvation immediately.
+    let cfg = PgPoolConfig {
+        max_connections: 5,
+        acquire_timeout: Duration::from_millis(500),
+        idle_timeout: Duration::from_secs(60),
+        max_lifetime: Duration::from_secs(300),
+    };
+    let pool = cfg
+        .build_options()
+        .min_connections(5)
+        .connect(url.trim())
+        .await
+        .expect("connect 5-connection pool");
+
+    let n: usize = 80;
+    let suffix = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let now = Utc::now();
+    let ledger = Arc::new(BillingLedger::new());
+    let alerts = Arc::new(arkhe_provenance_mcp::QuotaAlertStore::new());
+    let mut tenant_ids = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let tid = format!("tenant-conc-{suffix}-{i:03}");
+        let acc = TenantBillingAccount {
+            tenant_id: tid.clone(),
+            stripe_customer_id: format!("cus_conc_{suffix}_{i:03}"),
+            stripe_subscription_id: Some(format!("sub_conc_{suffix}_{i:03}")),
+            plan_tier: "pro".into(),
+            status: "active".into(),
+            updated_at: now,
+        };
+        billing_api::pg_upsert_billing_account(&pool, &acc)
+            .await
+            .expect("upsert billing account");
+        ledger.upsert_account(acc).unwrap();
+
+        let rules = vec![billing_api::QuotaAlertRow {
+            tenant_id: tid.clone(),
+            threshold_percent: 80,
+            enabled: true,
+            channel: "email".into(),
+            destination: format!("conc-{i}@example.com"),
+            last_triggered_cycle: None,
+            last_triggered_at: None,
+        }];
+        seed_quota_alert_rules_rls(&pool, &tid, &rules).await;
+        alerts.set_rules(
+            &tid,
+            vec![arkhe_provenance_mcp::meter_worker::QuotaAlertRule {
+                threshold_percent: 80,
+                enabled: true,
+                channel: "email".into(),
+                destination: format!("conc-{i}@example.com"),
+                last_triggered_cycle: None,
+                last_triggered_at: None,
+            }],
+        );
+        let ev_key = format!("conc-ev-{suffix}-{i}");
+        billing_api::pg_record_meter_event(
+            &pool,
+            &LedgerMeterEvent {
+                tenant_id: tid.clone(),
+                seat: "seat-1".into(),
+                idempotency_key: ev_key.clone(),
+                receipt_id: format!("{:064x}", 30_000 + i),
+                overall: "PASS".into(),
+                units: 1,
+                recorded_at: now,
+                stripe_usage_record_id: None,
+            },
+        )
+        .await
+        .expect("record meter event");
+        billing_api::pg_mark_meter_events_synced_batch(
+            &pool,
+            &tid,
+            &[(ev_key, format!("mtr_conc_{suffix}_{i}"))],
+        )
+        .await
+        .expect("mark meter event synced");
+        tenant_ids.push(tid);
+    }
+
+    // 1. Measure sequential baseline (1 tenant at a time) vs concurrent bounded JoinSet hydration.
+    let seq_cache = arkhe_platform::EntitlementCache::new();
+    let seq_start = std::time::Instant::now();
+    for tid in &tenant_ids {
+        let count = arkhe_provenance_mcp::cloud::hydrate_entitlement_cache_from_db(
+            &pool,
+            &seq_cache,
+            std::slice::from_ref(tid),
+        )
+        .await;
+        assert_eq!(count, 1);
+    }
+    let seq_elapsed = seq_start.elapsed();
+
+    let conc_cache = arkhe_platform::EntitlementCache::new();
+    let conc_start = std::time::Instant::now();
+    let hydrated = arkhe_provenance_mcp::cloud::hydrate_entitlement_cache_from_db(
+        &pool,
+        &conc_cache,
+        &tenant_ids,
+    )
+    .await;
+    let conc_elapsed = conc_start.elapsed();
+    assert_eq!(hydrated, n);
+    assert!(
+        conc_elapsed < seq_elapsed.mul_f64(0.85),
+        "expected bounded concurrent hydration ({conc_elapsed:?}) to beat sequential execution ({seq_elapsed:?}) with MAX_CONCURRENT_DB_OPS={}",
+        arkhe_provenance_mcp::meter_worker::MAX_CONCURRENT_DB_OPS
+    );
+
+    // 2. Run hydrate_entitlement_cache_from_db + QuotaAlertEvaluator::evaluate_at concurrently
+    //    with 40 simulated HTTP handler queries on the SAME 5-connection PgPool.
+    let evaluator = arkhe_provenance_mcp::QuotaAlertEvaluator::new(
+        Some(pool.clone()),
+        ledger,
+        arkhe_platform::commercial_plans("USD", String::new(), String::new(), String::new()),
+        alerts,
+        Arc::new(arkhe_provenance_mcp::LoggingAlertNotifier),
+        Arc::new(MetricsRegistry::default()),
+    );
+
+    let hydrate_pool = pool.clone();
+    let hydrate_tenants = tenant_ids.clone();
+    let hydrate_task = tokio::spawn(async move {
+        let cache = arkhe_platform::EntitlementCache::new();
+        arkhe_provenance_mcp::cloud::hydrate_entitlement_cache_from_db(
+            &hydrate_pool,
+            &cache,
+            &hydrate_tenants,
+        )
+        .await
+    });
+
+    let eval_task = tokio::spawn(async move { evaluator.evaluate_at(now).await });
+
+    let mut http_tasks = tokio::task::JoinSet::new();
+    for i in 0..40 {
+        let p = pool.clone();
+        let tid = tenant_ids[i % tenant_ids.len()].clone();
+        http_tasks.spawn(async move {
+            let acc = billing_api::pg_get_billing_account(&p, &tid).await?;
+            assert!(acc.is_some());
+            Ok::<(), anyhow::Error>(())
+        });
+    }
+
+    while let Some(res) = http_tasks.join_next().await {
+        res.unwrap().expect(
+            "concurrent HTTP query must not hit PgPool acquire timeout during billing loops",
+        );
+    }
+
+    let hydrated_concurrent = hydrate_task.await.unwrap();
+    let eval_report = eval_task.await.unwrap();
+    assert_eq!(hydrated_concurrent, n);
+    assert_eq!(eval_report.tenants_checked, n as u64);
+}

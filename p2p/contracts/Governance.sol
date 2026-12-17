@@ -126,6 +126,7 @@ contract Governance {
     error EmergencyEnvelopeAlreadyConsumed();
     error EmergencyRotationEpochAlreadyConsumed();
     error EmergencyValidatorSetMismatch();
+    error SlhDsaStarkVerificationDeferredToPhase2();
 
     event ProposalCreated(
         bytes32 indexed proposalId,
@@ -166,6 +167,12 @@ contract Governance {
         uint256 nextTotalWeight,
         bytes32 envelopeHash,
         uint256 eta
+    );
+    event EmergencySlhDsaCommitmentUpdated(
+        bytes32 indexed previousRoot,
+        bytes32 indexed newRoot,
+        uint64 indexed epoch,
+        uint256 timestamp
     );
 
     modifier onlySelf() {
@@ -559,6 +566,34 @@ contract Governance {
             newProgramVKey,
             enableStarkVerification
         );
+    }
+
+    /**
+     * @notice Anchors the Phase 1 emergency SLH-DSA-SHA2-128s quorum root commitment (I-WG-06)
+     *         via ratified, timelocked self-governance (`onlySelf`).
+     * @dev Off-chain L4 verification validates SLH-DSA-SHA2-128s envelopes via `arkhe-pqc-core`
+     *      and commits the 32-byte digest here; on-chain PQ-STARK verification is deferred to Phase 2.
+     */
+    function setEmergencySlhDsaQuorumRoot(bytes32 newSlhDsaQuorumRoot) external onlySelf {
+        if (newSlhDsaQuorumRoot == bytes32(0)) revert InvalidSlhDsaQuorumRoot();
+        bytes32 previous = slhDsaQuorumRoot;
+        slhDsaQuorumRoot = newSlhDsaQuorumRoot;
+        emit EmergencySlhDsaCommitmentUpdated(previous, newSlhDsaQuorumRoot, epoch, block.timestamp);
+    }
+
+    /**
+     * @notice Explicit Phase 2 hook for trustless on-chain PQ-STARK verification over `slhDsaQuorumRoot`.
+     * @dev Phase 1 intentionally ships NO stubbed or mocked STARK verifier; this hook always reverts
+     *      fail-closed until the PQ-STARK verifier soundness fix is delivered.
+     */
+    function rotateEmergencyAuthorityWithSlhDsaStark(
+        bytes32,
+        uint64,
+        uint256,
+        bytes calldata,
+        bytes calldata
+    ) external pure {
+        revert SlhDsaStarkVerificationDeferredToPhase2();
     }
 
     function _createProposal(
