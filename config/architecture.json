@@ -894,5 +894,6 @@
       "path": "verification/spdx-zk-guest",
       "reason": "Programa guest zkVM SPDX com workspace e lockfile próprios para isolamento de compilação zkVM."
     }
-  ]
+  ],
+  "boundary_waivers": []
 }
