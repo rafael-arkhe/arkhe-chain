@@ -71,6 +71,32 @@ pub fn edge_adapter_routes<S: Clone + Send + Sync + 'static>(
     )
 }
 
+pub(crate) fn cognition_routes_raw<S: Clone + Send + Sync + 'static>(
+    simulate: MethodRouter<S>,
+    plan: MethodRouter<S>,
+    shadow_rsi: MethodRouter<S>,
+    rag_ground: MethodRouter<S>,
+) -> Router<S> {
+    Router::new()
+        .route("/v1/cognition/simulate", simulate)
+        .route("/v1/cognition/plan", plan)
+        .route("/v1/cognition/shadow-rsi", shadow_rsi)
+        .route("/v1/cognition/rag/ground", rag_ground)
+}
+
+/// Rotas versionadas e autenticadas dos motores cognitivos determinísticos no `arkhe-runtime`.
+pub fn cognition_routes<S: Clone + Send + Sync + 'static>(
+    simulate: MethodRouter<S>,
+    plan: MethodRouter<S>,
+    shadow_rsi: MethodRouter<S>,
+    rag_ground: MethodRouter<S>,
+) -> Router<S> {
+    arkhe_observability::instrument_router(
+        cognition_routes_raw(simulate, plan, shadow_rsi, rag_ground),
+        "arkhe-runtime",
+    )
+}
+
 /// Instruments a finalized Axum router with the shared Prometheus `/metrics`
 /// endpoint and low-cardinality `http_requests_total` / `http_request_duration_seconds`
 /// middleware from `arkhe-observability`.
