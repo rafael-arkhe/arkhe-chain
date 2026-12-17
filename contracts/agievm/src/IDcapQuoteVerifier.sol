@@ -7,8 +7,8 @@ interface IDcapQuoteVerifier {
     /// @notice Verifica uma citação Intel DCAP bruta contra `expectedReportDataHead`, `expectedMrEnclave` e `expectedMrSigner`.
     /// @param rawQuote Bytes brutos da citação Intel DCAP.
     /// @param expectedReportDataHead Primeiros 32 bytes esperados de `reportData`.
-    /// @param expectedMrEnclave Medição MRENCLAVE esperada do enclave.
-    /// @param expectedMrSigner Medição MRSIGNER esperada do assinante do enclave.
+    /// @param expectedMrEnclave Em SGX, medição `MRENCLAVE` (32 bytes); em TDX, `keccak256` sobre os 48 bytes completos de `MRTD`.
+    /// @param expectedMrSigner Em SGX, medição `MRSIGNER` (32 bytes); em TDX, `keccak256` sobre os 48 bytes completos de `MRSIGNERSEAM`.
     /// @return valid Verdadeiro somente se a citação DCAP for válida e vinculada aos parâmetros esperados.
     /// @return tcbStatusHash Resumo `keccak256` do status TCB verificado na citação DCAP.
     function verifyQuote(
