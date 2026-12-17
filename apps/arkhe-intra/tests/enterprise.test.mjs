@@ -260,6 +260,30 @@ test('Enterprise: authenticated onboarding, verified ICP-Brasil + RFC 3161 repre
     assert.equal((await request('enterprise', 'owner')).value.profile, null);
   });
 
+  await t.test('GET /api/enterprise hydrates unexpired pendingPreview for owner only and clears it on commit', async () => {
+    db().prepare('DELETE FROM enterprise_previews').run();
+    const created = await request('enterprise/preview', 'owner', configuration);
+    assert.equal(created.status, 200);
+
+    const ownerState = await request('enterprise', 'owner');
+    assert.equal(ownerState.status, 200);
+    assert.deepEqual(ownerState.value.pendingPreview, created.value);
+
+    const authorState = await request('enterprise', 'author');
+    assert.equal(authorState.status, 200);
+    assert.equal(authorState.value.pendingPreview, null);
+
+    const otherOwnerState = await request('enterprise', 'ownerB');
+    assert.equal(otherOwnerState.status, 200);
+    assert.equal(otherOwnerState.value.pendingPreview, null);
+
+    db().prepare('UPDATE enterprise_previews SET expires=?').run(Date.now() - 1000);
+    const expiredState = await request('enterprise', 'owner');
+    assert.equal(expiredState.status, 200);
+    assert.equal(expiredState.value.pendingPreview, null);
+    db().prepare('DELETE FROM enterprise_previews').run();
+  });
+
   await t.test('commit requires exact, unexpired, owner-bound preview and acknowledgement', async () => {
     assert.equal((await request('enterprise/commit', 'owner', { previewHash: 'fake', confirm: true })).status, 409);
     const first = await request('enterprise/preview', 'owner', configuration);
@@ -408,6 +432,8 @@ test('Enterprise: authenticated onboarding, verified ICP-Brasil + RFC 3161 repre
     assert.equal(confirmedEvents[0].event.details.externalTimestamp, true);
     assert.equal(confirmedEvents[0].event.details.custodyReceiptId, committed.representation_basis.custody.receipt_id);
     assert.equal(auditIntegrity(), true);
+    assert.equal((await request('enterprise', 'owner')).value.pendingPreview, null);
+    assert.equal((await request('enterprise', 'ownerB')).value.pendingPreview, null);
     assert.throws(() => db().prepare('UPDATE enterprise_profile SET value=?').run('{}'), /immutable/);
     assert.throws(() => db().prepare('DELETE FROM enterprise_profile').run(), /immutable/);
   });
