@@ -226,6 +226,25 @@
       "type": "function"
     },
     {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "name": "authorizedAttendants",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [],
       "name": "authorizedGate",
       "outputs": [
@@ -800,6 +819,25 @@
     {
       "inputs": [
         {
+          "internalType": "address",
+          "name": "attendant",
+          "type": "address"
+        }
+      ],
+      "name": "isAuthorizedAttendant",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "bytes32",
           "name": "scope",
           "type": "bytes32"
@@ -1082,6 +1120,19 @@
     {
       "inputs": [
         {
+          "internalType": "address",
+          "name": "attendant",
+          "type": "address"
+        }
+      ],
+      "name": "revokeAuthorizedAttendant",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "bytes32",
           "name": "scope",
           "type": "bytes32"
@@ -1106,6 +1157,24 @@
         }
       ],
       "name": "setActivePolicy",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "attendant",
+          "type": "address"
+        },
+        {
+          "internalType": "bool",
+          "name": "allowed",
+          "type": "bool"
+        }
+      ],
+      "name": "setAuthorizedAttendant",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -1462,6 +1531,25 @@
         }
       ],
       "name": "ActivePolicyUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "attendant",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "allowed",
+          "type": "bool"
+        }
+      ],
+      "name": "AuthorizedAttendantUpdated",
       "type": "event"
     },
     {
@@ -2013,7 +2101,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "26f92f92cfeadeb8d443bde8c017b1ca7cf639b8dc1f8eb202fe71c77eebe01c",
+  "abi_sha256": "da9b33165483dfade8682d9f1af8b491c48ebde41cedf7f02435eefc1d08abd1",
   "contract": "SafetyPlane",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

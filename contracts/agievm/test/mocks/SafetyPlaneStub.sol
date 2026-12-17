@@ -9,12 +9,14 @@ import {ReasonCodes} from "../../src/ReasonCodes.sol";
 /// @dev Aprova ações por padrão; expõe controles restritos ao deployer para simular vetos em testes.
 contract SafetyPlaneStub is ISafetyPlaneV2 {
     error Unauthorized();
+    error ZeroAddress();
     error InvalidVetoSignature();
     error SignedVetoIrreversible(bytes32 proposalHash);
 
     event VetoAllUpdated(bool vetoed);
     event ProposalVetoUpdated(bytes32 indexed proposalHash, bool vetoed);
     event ModelVetoUpdated(bytes32 indexed modelId, bool vetoed);
+    event AuthorizedAttendantUpdated(address indexed attendant, bool allowed);
 
     /// @notice Declaração explícita de que este contrato é um stub do Stage 0.
     bool public constant IS_STAGE0_STUB = true;
@@ -25,6 +27,7 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
     mapping(bytes32 => bool) public vetoedModel;
     mapping(bytes32 => bool) public permanentSafetyVeto;
     mapping(bytes32 => SignedSafetyVeto) private _signedSafetyVetos;
+    mapping(address => bool) public authorizedAttendants;
 
     constructor() {
         deployer = msg.sender;
@@ -55,6 +58,20 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
     function setModelVeto(bytes32 modelId, bool veto) external onlyDeployer {
         vetoedModel[modelId] = veto;
         emit ModelVetoUpdated(modelId, veto);
+    }
+
+    /// @notice Autoriza ou revoga um atendente humano na lista governada de testes do stub.
+    function setAuthorizedAttendant(address attendant, bool allowed) external onlyDeployer {
+        if (attendant == address(0)) revert ZeroAddress();
+        authorizedAttendants[attendant] = allowed;
+        emit AuthorizedAttendantUpdated(attendant, allowed);
+    }
+
+    /// @notice Revoga imediatamente um atendente humano na lista governada de testes do stub.
+    function revokeAuthorizedAttendant(address attendant) external onlyDeployer {
+        if (attendant == address(0)) revert ZeroAddress();
+        authorizedAttendants[attendant] = false;
+        emit AuthorizedAttendantUpdated(attendant, false);
     }
 
     /// @notice Calcula o digest canônico separado por domínio para assinatura de `SAFETY_VETO`.
@@ -168,6 +185,11 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
     /// @inheritdoc ISafetyPlane
     function prohibitedPiiScopes(bytes32) external pure override returns (bool) {
         return false;
+    }
+
+    /// @inheritdoc ISafetyPlane
+    function isAuthorizedAttendant(address attendant) external view override returns (bool) {
+        return attendant != address(0) && authorizedAttendants[attendant];
     }
 
     /// @inheritdoc ISafetyPlane

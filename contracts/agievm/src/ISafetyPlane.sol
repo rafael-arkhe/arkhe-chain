@@ -89,6 +89,10 @@ interface ISafetyPlane {
     /// @param scope Identificador `bytes32` do escopo de consentimento consultado.
     function prohibitedPiiScopes(bytes32 scope) external view returns (bool);
 
+    /// @notice Retorna verdadeiro se o endereço `attendant` estiver autorizado a assinar decisões humanas (`HumanDecision`).
+    /// @param attendant Endereço do atendente humano consultado.
+    function isAuthorizedAttendant(address attendant) external view returns (bool);
+
     /// @notice Avalia conformidade M6 (LGPD, guarda de PII bruto, `consentScope` e Decreto 13.135/2026).
     /// @param proposalHash Hash canônico da proposta de ação.
     /// @param modelId Identificador imutável do modelo no ModelRegistry.

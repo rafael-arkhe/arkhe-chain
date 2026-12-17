@@ -52,6 +52,7 @@ contract SafetyPlane is ISafetyPlaneV2 {
     event ConsentScopeRevoked(bytes32 indexed scope, address indexed guardian);
     event ProhibitedPiiScopeUpdated(bytes32 indexed scope, bool prohibited);
     event StrictConsentRegistryUpdated(bool enabled);
+    event AuthorizedAttendantUpdated(address indexed attendant, bool allowed);
 
     struct ConsentScopePolicy {
         bool registered;
@@ -122,6 +123,7 @@ contract SafetyPlane is ISafetyPlaneV2 {
     bool public override strictConsentRegistry;
     mapping(bytes32 => ConsentScopePolicy) private _consentScopes;
     mapping(bytes32 => bool) public override prohibitedPiiScopes;
+    mapping(address => bool) public authorizedAttendants;
 
     constructor(AegisPolicyRegistry policyRegistry_) {
         if (address(policyRegistry_) == address(0)) revert ZeroAddress();
@@ -146,6 +148,25 @@ contract SafetyPlane is ISafetyPlaneV2 {
         if (guardian == address(0)) revert ZeroAddress();
         guardians[guardian] = enabled;
         emit GuardianUpdated(guardian, enabled);
+    }
+
+    /// @notice Autoriza ou revoga um atendente humano na lista governada central do `SafetyPlane`.
+    function setAuthorizedAttendant(address attendant, bool allowed) external onlyAdmin {
+        if (attendant == address(0)) revert ZeroAddress();
+        authorizedAttendants[attendant] = allowed;
+        emit AuthorizedAttendantUpdated(attendant, allowed);
+    }
+
+    /// @notice Revoga imediatamente um atendente humano sob autoridade de guardião (fail-closed).
+    function revokeAuthorizedAttendant(address attendant) external onlyGuardian {
+        if (attendant == address(0)) revert ZeroAddress();
+        authorizedAttendants[attendant] = false;
+        emit AuthorizedAttendantUpdated(attendant, false);
+    }
+
+    /// @inheritdoc ISafetyPlane
+    function isAuthorizedAttendant(address attendant) external view override returns (bool) {
+        return attendant != address(0) && authorizedAttendants[attendant];
     }
 
     /// @notice Vincula o ActionGate autorizado a consumir orçamento de ações por janela.

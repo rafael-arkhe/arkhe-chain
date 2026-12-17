@@ -39,8 +39,8 @@ contract MetacognitiveGate {
     error MandateExpired();
     error ModelVersionRegistryNotSet();
     error EmptyAllowedScopes();
-    error ForbiddenScope(string scope);
     error InvalidGatePolicy();
+    error ForbiddenScope(string scope);
     error InvalidSignerPubkey();
     error EmptyAuthorizedSigners();
 
@@ -206,7 +206,8 @@ contract MetacognitiveGate {
 
         if (
             policy_.maxDeltaNorm == 0 || policy_.maxCumulativeDeltaNorm < policy_.maxDeltaNorm
-                || policy_.maxBudgetRatio > FIXED_POINT_SCALE || policy_.maxForgettingTolerance > FIXED_POINT_SCALE
+                || policy_.maxBudgetRatio == 0 || policy_.maxBudgetRatio > FIXED_POINT_SCALE
+                || policy_.maxForgettingTolerance > FIXED_POINT_SCALE || policy_.deltaTolerance > policy_.maxDeltaNorm
         ) {
             revert InvalidGatePolicy();
         }
