@@ -126,11 +126,11 @@ mod tests {
             let mut bad = b.clone();
             bad.root = "00".repeat(32);
             assert!(verify(&bad, &b.root).is_err());
-            if let Some(step) = bad.proof.first_mut() {
-                step.hash[0] ^= 1;
+            if let Some(hash) = bad.proof.hashes.first_mut() {
+                hash[0] ^= 1;
             }
             bad.root = b.root.clone();
-            if !bad.proof.is_empty() {
+            if !bad.proof.hashes.is_empty() {
                 assert!(verify(&bad, &b.root).is_err());
             }
         }
