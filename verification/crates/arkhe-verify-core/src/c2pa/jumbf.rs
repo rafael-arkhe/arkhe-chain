@@ -9,6 +9,7 @@ use crate::c2pa::cose::{
     encode_cose_sign1, parse_cose_sign1_asset, parse_pem_trust_anchors, verify_cose_and_x509,
     CborValue,
 };
+use crate::cbor::canonical::encode_json;
 use crate::error::VerifyError;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
@@ -995,6 +996,11 @@ pub fn verify_c2pa_asset_offline(
         ));
     }
 
+    let claim_cbor_sha256 = Some(hex::encode(Sha256::digest(claim_cbor_raw)));
+    let claim_canonical_sha256 = cbor_value_to_json(&claim_val)
+        .and_then(|claim_json| encode_json(&claim_json).ok())
+        .map(|canonical| hex::encode(Sha256::digest(&canonical)));
+
     let mut findings = cose_outcome.findings;
     findings.push(
         "standard C2PA COSE_Sign1, X.509 trust chain, and JUMBF manifest verified offline".into(),
@@ -1007,8 +1013,8 @@ pub fn verify_c2pa_asset_offline(
         signer_subject: cose_outcome.signer_subject,
         issuer: cose_outcome.signer_issuer,
         signature_algorithm: sig_alg,
-        claim_canonical_sha256: None,
-        claim_cbor_sha256: None,
+        claim_canonical_sha256,
+        claim_cbor_sha256,
         trust_chain_valid: true,
         findings,
     })
