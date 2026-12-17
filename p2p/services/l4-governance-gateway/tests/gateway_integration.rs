@@ -1,17 +1,20 @@
 use arkhe_ann_spec::{
-    ConvergenceBounds, RsiEvidenceBundle, RsiNostrEvent, RsiVerificationPolicy, FIXED_POINT_SCALE,
+    compute_bundle_header_digest, compute_nostr_state_digest, ConvergenceBounds, RsiEvidenceBundle,
+    RsiNostrEvent, RsiVerificationPolicy, WindingAccumulatorState, FIXED_POINT_SCALE,
 };
-use arkhe_core::Digest32;
-use arkhe_crypto::GatewayTrustPolicy;
+use arkhe_core::{hash_blake3, Digest32};
+use arkhe_crypto::{CryptoError, GatewayTrustPolicy, GatewayTrustRoot, RsiAdmissionCertificate};
 use arkhe_openclaw::ProposalScope;
 use axum::http::StatusCode;
 use l4_governance_gateway::{
-    build_router, GatewayError, HttpGatewayState, IngestRsiRequest, IngestRsiResponse,
-    IsolatedGatewayKeystore, L4GatewayService, ReplayError, WeightArtifactManifest,
+    build_router, GatewayError, GatewayKeyProvider, HttpGatewayState, IngestRsiRequest,
+    IngestRsiResponse, IsolatedGatewayKeystore, L4GatewayService, ReplayError,
+    WeightArtifactManifest,
 };
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const REAL_RSI_FIXTURE: &str =
     include_str!("../../../tests/fixtures/rsi_step_delta_v3_3_sharp.json");
@@ -237,10 +240,10 @@ async fn test_http_ingestion_endpoint_auth_and_error_codes() {
         )
         .unwrap(),
     );
-    let app = build_router(HttpGatewayState {
+    let app = build_router(HttpGatewayState::new(
         service,
-        bearer_token: "secret-gateway-token-v2".to_string(),
-    });
+        "secret-gateway-token-v2".to_string(),
+    ));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -422,31 +425,35 @@ fn test_gateway_sqlite_wal_blocks_concurrent_multi_worker_replay() {
 
 struct SlowSignKeystore {
     inner: IsolatedGatewayKeystore,
-    sign_delay: std::time::Duration,
-    active_signers: Arc<std::sync::atomic::AtomicUsize>,
-    peak_signers: Arc<std::sync::atomic::AtomicUsize>,
-    entered_signers: Arc<std::sync::atomic::AtomicUsize>,
+    sign_delay: Duration,
+    active_signers: Arc<AtomicUsize>,
+    peak_signers: Arc<AtomicUsize>,
+    entered_signers: Arc<AtomicUsize>,
 }
 
 impl SlowSignKeystore {
-    fn new(gateway_id: &str, sign_delay: std::time::Duration) -> Self {
+    fn new(gateway_id: &str, sign_delay: Duration) -> Self {
         Self {
             inner: IsolatedGatewayKeystore::generate(gateway_id),
             sign_delay,
-            active_signers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            peak_signers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            entered_signers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            active_signers: Arc::new(AtomicUsize::new(0)),
+            peak_signers: Arc::new(AtomicUsize::new(0)),
+            entered_signers: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
 
-impl l4_governance_gateway::GatewayKeyProvider for SlowSignKeystore {
+impl GatewayKeyProvider for SlowSignKeystore {
     fn gateway_id(&self) -> &str {
         self.inner.gateway_id()
     }
 
-    fn trust_root(&self) -> arkhe_crypto::GatewayTrustRoot {
+    fn trust_root(&self) -> GatewayTrustRoot {
         self.inner.trust_root()
+    }
+
+    fn is_ready(&self) -> bool {
+        self.inner.is_ready()
     }
 
     fn issue_certificate(
@@ -458,8 +465,7 @@ impl l4_governance_gateway::GatewayKeyProvider for SlowSignKeystore {
         certified_scope: ProposalScope,
         manifest_digest: Digest32,
         issued_at: u64,
-    ) -> Result<arkhe_crypto::RsiAdmissionCertificate, arkhe_crypto::CryptoError> {
-        use std::sync::atomic::Ordering;
+    ) -> Result<RsiAdmissionCertificate, CryptoError> {
         self.entered_signers.fetch_add(1, Ordering::AcqRel);
         let current = self.active_signers.fetch_add(1, Ordering::AcqRel) + 1;
         let _ = self.peak_signers.fetch_max(current, Ordering::AcqRel);
@@ -478,67 +484,96 @@ impl l4_governance_gateway::GatewayKeyProvider for SlowSignKeystore {
     }
 }
 
-fn make_unique_signed_bundle(seed_byte: u8) -> (RsiEvidenceBundle, String) {
-    use arkhe_ann_spec::rsi_evidence::{compute_bundle_header_digest, compute_nostr_state_digest};
-    use arkhe_core::hash_blake3;
-
+fn build_distinct_signed_bundle(index: usize) -> (RsiEvidenceBundle, String) {
     let mut bundle = load_fixture();
-    let privkey = [seed_byte; 32];
-    let mut param_bytes = [seed_byte; 32];
-    param_bytes[0] = seed_byte.wrapping_add(1);
-    bundle.steps[0].payload.param_delta_hash = hex::encode(param_bytes);
+    let mut privkey = [0u8; 32];
+    privkey.fill(0x21u8.wrapping_add(index as u8));
+    let signing_key =
+        k256::schnorr::SigningKey::from_bytes((&privkey).into()).expect("chave BIP-340");
+    let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
 
-    let mut prev_hash = Digest32::ZERO;
-    let mut winding_index: u64 = 0;
+    let unique_param_hash = hash_blake3(format!("param-delta-concurrent-{index}").as_bytes());
+    bundle.steps[0].payload.param_delta_hash = unique_param_hash.to_hex();
+
+    let mut acc = WindingAccumulatorState::try_new(
+        bundle.quasi_periodic_modulus,
+        bundle.steps.len(),
+        bundle.convergence_bounds,
+    )
+    .expect("inicializar acumulador");
     let mut concatenated_delta_digests = Vec::with_capacity(bundle.steps.len() * 32);
 
-    for record in &mut bundle.steps {
-        record.payload.metric_delta_hash =
-            record.payload.compute_metric_delta_hash().unwrap().to_hex();
-        let canonical_delta = record.payload.to_canonical_json_bytes().unwrap();
+    for (idx, record) in bundle.steps.iter_mut().enumerate() {
+        let step = (idx + 1) as u64;
+        let canonical_delta = record
+            .payload
+            .to_canonical_json_bytes()
+            .expect("json canônico do passo");
         let delta_digest = hash_blake3(&canonical_delta);
+        record.delta_digest = delta_digest.to_hex();
         concatenated_delta_digests.extend_from_slice(delta_digest.as_bytes());
 
-        winding_index = (winding_index + 1) % bundle.quasi_periodic_modulus;
-        let mut transition_input = Vec::with_capacity(32 + 8 + canonical_delta.len());
-        transition_input.extend_from_slice(prev_hash.as_bytes());
-        transition_input.extend_from_slice(&winding_index.to_be_bytes());
-        transition_input.extend_from_slice(&canonical_delta);
-        let next_hash = hash_blake3(&transition_input);
-
+        let prev_hash = acc.accumulator_hash();
         record.previous_accumulator_hash = prev_hash.to_hex();
-        record.delta_digest = delta_digest.to_hex();
-        record.winding_index = winding_index;
+        let metrics = record.payload.to_step_metrics(step).expect("métricas");
+        let next_hash = acc
+            .wind_step(&canonical_delta, &metrics)
+            .expect("transição do acumulador");
+        record.winding_index = acc.winding_index();
         record.accumulator_hash = next_hash.to_hex();
-        prev_hash = next_hash;
     }
 
-    bundle.final_accumulator_hash = prev_hash.to_hex();
-    let mut content = bundle.nostr_event.parsed_content().unwrap();
-    content.accumulator_hash = Some(prev_hash.to_hex());
-    content.delta_bundle_digest = Some(hash_blake3(&concatenated_delta_digests).to_hex());
-    content.bundle_header_digest = compute_bundle_header_digest(&bundle).unwrap().to_hex();
-    content.state_digest = Some(compute_nostr_state_digest(&content).unwrap().to_hex());
-    let created_at = bundle.nostr_event.created_at + u64::from(seed_byte);
-    let tags = bundle.nostr_event.tags.clone();
-    bundle.nostr_event = RsiNostrEvent::sign_nip01(&content, &privkey, created_at, tags).unwrap();
-    let pubkey = bundle.nostr_event.pubkey.clone();
-    (bundle, pubkey)
+    let final_acc_hex = acc.accumulator_hash().to_hex();
+    let delta_bundle_digest = hash_blake3(&concatenated_delta_digests).to_hex();
+    bundle.final_accumulator_hash = final_acc_hex.clone();
+
+    let mut content = bundle
+        .nostr_event
+        .parsed_content()
+        .expect("conteúdo Nostr do fixture");
+    content.accumulator_hash = Some(final_acc_hex);
+    content.delta_bundle_digest = Some(delta_bundle_digest);
+    content.bundle_header_digest = compute_bundle_header_digest(&bundle)
+        .expect("digest do cabeçalho")
+        .to_hex();
+    content.state_digest = Some(
+        compute_nostr_state_digest(&content)
+            .expect("digest de estado")
+            .to_hex(),
+    );
+
+    let created_at = bundle.nostr_event.created_at + index as u64 + 1;
+    bundle.nostr_event = RsiNostrEvent::sign_nip01(
+        &content,
+        &privkey,
+        created_at,
+        bundle.nostr_event.tags.clone(),
+    )
+    .expect("assinar evento NIP-01");
+
+    (bundle, pubkey_hex)
 }
 
-async fn send_raw_http_request(
+async fn send_raw_http_post(
     addr: std::net::SocketAddr,
-    request: String,
-) -> (u16, String, std::time::Duration) {
+    path: &str,
+    auth: Option<&str>,
+    body: &str,
+) -> (u16, String) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
-    let start = std::time::Instant::now();
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream.write_all(request.as_bytes()).await.unwrap();
+    let auth_hdr = auth
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{auth_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
     let mut raw = String::new();
     stream.read_to_string(&mut raw).await.unwrap();
-    let elapsed = start.elapsed();
     let status: u16 = raw
         .lines()
         .next()
@@ -552,87 +587,131 @@ async fn send_raw_http_request(
         .split_once("\r\n\r\n")
         .map(|(_, b)| b.to_string())
         .unwrap_or_default();
-    (status, resp_body, elapsed)
+    (status, resp_body)
+}
+
+async fn send_raw_http_get(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).await.unwrap();
+    let status: u16 = raw
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("0")
+        .parse()
+        .unwrap_or(0);
+    let resp_body = raw
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    (status, resp_body)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_concurrent_ingest_does_not_starve_health_and_readiness_probes() {
-    use std::sync::atomic::Ordering;
-    use std::time::Duration;
     use tokio::net::TcpListener;
 
-    let store_path = temp_store_path("non_starving_probes").with_extension("sqlite");
+    let store_path = temp_store_path("concurrent_probe_starvation").with_extension("sqlite");
     let mut bundles = Vec::with_capacity(4);
     let mut pubkeys = Vec::with_capacity(4);
-    for i in 0..4u8 {
-        let (b, pk) = make_unique_signed_bundle(0x30 + i);
-        bundles.push(b);
-        pubkeys.push(pk);
+    for idx in 0..4 {
+        let (bundle, pubkey) = build_distinct_signed_bundle(idx);
+        bundles.push(bundle);
+        pubkeys.push(pubkey);
     }
 
-    let keystore = SlowSignKeystore::new("gw-slow-probes", Duration::from_millis(400));
-    let entered_signers = Arc::clone(&keystore.entered_signers);
+    let keystore = SlowSignKeystore::new("gw-slow-sign", Duration::from_millis(400));
+    let entered = Arc::clone(&keystore.entered_signers);
     let policy = RsiVerificationPolicy::with_training_defaults(pubkeys);
     let service = Arc::new(L4GatewayService::new(keystore, policy, &store_path).unwrap());
+    let app = build_router(HttpGatewayState::with_concurrency(
+        Arc::clone(&service),
+        "probe-starvation-token".to_string(),
+        4,
+    ));
 
-    let app = build_router(HttpGatewayState {
-        service: Arc::clone(&service),
-        bearer_token: "probe-token".to_string(),
-    });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
     });
 
-    let mut ingest_tasks = Vec::with_capacity(4);
-    for (i, bundle) in bundles.into_iter().enumerate() {
-        let body = serde_json::to_string(&IngestRsiRequest {
+    let mut ingest_handles = Vec::with_capacity(4);
+    for (idx, bundle) in bundles.into_iter().enumerate() {
+        let req = IngestRsiRequest {
             bundle,
-            proposer_id: format!("trainer-starve-{i}"),
-            description: format!("slow sign ingest {i}"),
-            new_weights_cid: format!("bafk2-blake3-starve-{i}"),
+            proposer_id: format!("trainer-concurrent-{idx}"),
+            description: format!("concurrent ingest {idx}"),
+            new_weights_cid: format!("bafk2-blake3-concurrent-{idx}"),
             scope: ProposalScope::ProtectedWeights,
             artifact_manifest: None,
-        })
-        .unwrap();
-        ingest_tasks.push(tokio::spawn(async move {
-            let req = format!(
-                "POST /v2/rsi/ingest HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nAuthorization: Bearer probe-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            send_raw_http_request(addr, req).await
+        };
+        let body = serde_json::to_string(&req).unwrap();
+        ingest_handles.push(tokio::spawn(async move {
+            send_raw_http_post(
+                addr,
+                "/v2/rsi/ingest",
+                Some("probe-starvation-token"),
+                &body,
+            )
+            .await
         }));
     }
 
-    // Aguarda até que pelo menos 2 requisições tenham entrado na assinatura lenta de 400 ms.
-    let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while entered_signers.load(Ordering::Acquire) < 2 && std::time::Instant::now() < wait_deadline {
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    // Aguarda pelo menos duas ingestões entrarem na assinatura lenta (400 ms) para garantir
+    // que todas as 2 threads worker do Tokio ficariam bloqueadas se o handler fosse inline.
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while entered.load(Ordering::Acquire) < 2 {
+        assert!(
+            Instant::now() < wait_deadline,
+            "ingestões concorrentes não entraram em issue_certificate dentro do prazo"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(
-        entered_signers.load(Ordering::Acquire) >= 2,
-        "pelo menos 2 requisições de ingestão devem estar em assinatura concorrente"
-    );
 
-    // Enquanto os 4 ingests executam assinatura lenta, todas as sondas devem responder 200 em < 150 ms.
     for path in ["/healthz", "/readyz", "/v1/trust-root"] {
-        let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-        let (status, _body, elapsed) = send_raw_http_request(addr, req).await;
-        assert_eq!(status, StatusCode::OK.as_u16(), "sonda {path} falhou");
+        let started = Instant::now();
+        let (status, body) = tokio::time::timeout(
+            Duration::from_millis(150),
+            send_raw_http_get(addr, path),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "sonda {path} excedeu 150 ms durante rajada concorrente de ingestão (starvation do runtime Tokio)"
+            )
+        });
+        let elapsed = started.elapsed();
+        assert_eq!(
+            status,
+            StatusCode::OK.as_u16(),
+            "sonda {path} retornou status inesperado {status}: {body}"
+        );
         assert!(
             elapsed < Duration::from_millis(150),
-            "sonda {path} sofreu starvation: {elapsed:?} >= 150ms"
+            "sonda {path} levou {elapsed:?} (>= 150 ms) durante ingestão concorrente"
         );
     }
 
-    for task in ingest_tasks {
-        let (status, _body, _elapsed) = task.await.unwrap();
-        assert_eq!(status, StatusCode::OK.as_u16());
+    for handle in ingest_handles {
+        let (status, body) = handle.await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK.as_u16(),
+            "ingestão concorrente falhou com status {status}: {body}"
+        );
     }
     assert_eq!(service.verified_event_count(), 4);
 
-    server.abort();
+    server_task.abort();
     let _ = std::fs::remove_file(&store_path);
     let _ = std::fs::remove_file(store_path.with_extension("sqlite-wal"));
     let _ = std::fs::remove_file(store_path.with_extension("sqlite-shm"));
@@ -640,17 +719,15 @@ async fn test_concurrent_ingest_does_not_starve_health_and_readiness_probes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_concurrent_ingest_overlaps_signing_with_journal_commits() {
-    use std::sync::atomic::Ordering;
-    use std::time::Duration;
     use tokio::net::TcpListener;
 
     let store_path = temp_store_path("overlap_signing").with_extension("sqlite");
     let mut bundles = Vec::with_capacity(4);
     let mut pubkeys = Vec::with_capacity(4);
-    for i in 0..4u8 {
-        let (b, pk) = make_unique_signed_bundle(0x40 + i);
-        bundles.push(b);
-        pubkeys.push(pk);
+    for idx in 0..4 {
+        let (bundle, pubkey) = build_distinct_signed_bundle(20 + idx);
+        bundles.push(bundle);
+        pubkeys.push(pubkey);
     }
 
     let keystore = SlowSignKeystore::new("gw-overlap-sign", Duration::from_millis(250));
@@ -658,40 +735,41 @@ async fn test_concurrent_ingest_overlaps_signing_with_journal_commits() {
     let policy = RsiVerificationPolicy::with_training_defaults(pubkeys);
     let service = Arc::new(L4GatewayService::new(keystore, policy, &store_path).unwrap());
 
-    let app = build_router(HttpGatewayState {
-        service: Arc::clone(&service),
-        bearer_token: "overlap-token".to_string(),
-    });
+    let app = build_router(HttpGatewayState::with_concurrency(
+        Arc::clone(&service),
+        "overlap-token".to_string(),
+        4,
+    ));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
 
-    let batch_start = std::time::Instant::now();
+    let batch_start = Instant::now();
     let mut ingest_tasks = Vec::with_capacity(4);
-    for (i, bundle) in bundles.into_iter().enumerate() {
+    for (idx, bundle) in bundles.into_iter().enumerate() {
         let body = serde_json::to_string(&IngestRsiRequest {
             bundle,
-            proposer_id: format!("trainer-overlap-{i}"),
-            description: format!("overlap ingest {i}"),
-            new_weights_cid: format!("bafk2-blake3-overlap-{i}"),
+            proposer_id: format!("trainer-overlap-{idx}"),
+            description: format!("overlap ingest {idx}"),
+            new_weights_cid: format!("bafk2-blake3-overlap-{idx}"),
             scope: ProposalScope::ProtectedWeights,
             artifact_manifest: None,
         })
         .unwrap();
         ingest_tasks.push(tokio::spawn(async move {
-            let req = format!(
-                "POST /v2/rsi/ingest HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nAuthorization: Bearer overlap-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            send_raw_http_request(addr, req).await
+            send_raw_http_post(addr, "/v2/rsi/ingest", Some("overlap-token"), &body).await
         }));
     }
 
     for task in ingest_tasks {
-        let (status, _body, _elapsed) = task.await.unwrap();
-        assert_eq!(status, StatusCode::OK.as_u16());
+        let (status, body) = task.await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK.as_u16(),
+            "ingestão concorrente falhou com status {status}: {body}"
+        );
     }
     let batch_elapsed = batch_start.elapsed();
     let peak = peak_signers.load(Ordering::Acquire);
@@ -707,6 +785,98 @@ async fn test_concurrent_ingest_overlaps_signing_with_journal_commits() {
     );
 
     server.abort();
+    let _ = std::fs::remove_file(&store_path);
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-wal"));
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-shm"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_ingest_backpressure_timeout_and_unauthenticated_bypass() {
+    use tokio::net::TcpListener;
+
+    let store_path = temp_store_path("backpressure_timeout").with_extension("sqlite");
+    let (bundle1, pubkey1) = build_distinct_signed_bundle(10);
+    let (bundle2, pubkey2) = build_distinct_signed_bundle(11);
+
+    let keystore = SlowSignKeystore::new("gw-backpressure", Duration::from_millis(400));
+    let entered = Arc::clone(&keystore.entered_signers);
+    let policy = RsiVerificationPolicy::with_training_defaults(vec![pubkey1, pubkey2]);
+    let service = Arc::new(L4GatewayService::new(keystore, policy, &store_path).unwrap());
+    let app = build_router(
+        HttpGatewayState::with_concurrency(service, "backpressure-token".to_string(), 1)
+            .with_ingest_permit_timeout(Duration::from_millis(80)),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let body1 = serde_json::to_string(&IngestRsiRequest {
+        bundle: bundle1,
+        proposer_id: "trainer-bp-1".into(),
+        description: "permit holder".into(),
+        new_weights_cid: "bafk2-blake3-bp-1".into(),
+        scope: ProposalScope::ProtectedWeights,
+        artifact_manifest: None,
+    })
+    .unwrap();
+    let body2 = serde_json::to_string(&IngestRsiRequest {
+        bundle: bundle2,
+        proposer_id: "trainer-bp-2".into(),
+        description: "queued request".into(),
+        new_weights_cid: "bafk2-blake3-bp-2".into(),
+        scope: ProposalScope::ProtectedWeights,
+        artifact_manifest: None,
+    })
+    .unwrap();
+
+    let first_handle = tokio::spawn(async move {
+        send_raw_http_post(addr, "/v2/rsi/ingest", Some("backpressure-token"), &body1).await
+    });
+
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while entered.load(Ordering::Acquire) < 1 {
+        assert!(Instant::now() < wait_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 1. Requisição sem bearer token deve retornar 401 imediatamente sem consumir permissão.
+    let unauth_start = Instant::now();
+    let (unauth_status, _) = send_raw_http_post(addr, "/v2/rsi/ingest", None, &body2).await;
+    assert_eq!(unauth_status, StatusCode::UNAUTHORIZED.as_u16());
+    assert!(
+        unauth_start.elapsed() < Duration::from_millis(80),
+        "401 não deve aguardar semáforo de ingestão"
+    );
+
+    // 2. /readyz permanece independente do semáforo de ingestão.
+    let (readyz_status, _) = tokio::time::timeout(
+        Duration::from_millis(150),
+        send_raw_http_get(addr, "/readyz"),
+    )
+    .await
+    .expect("/readyz deve responder sem bloquear no semáforo de ingestão");
+    assert_eq!(readyz_status, StatusCode::OK.as_u16());
+
+    // 3. Segunda requisição autenticada excede o timeout de backpressure e falha fechada com 503.
+    let (overflow_status, overflow_body) =
+        send_raw_http_post(addr, "/v2/rsi/ingest", Some("backpressure-token"), &body2).await;
+    assert_eq!(
+        overflow_status,
+        StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+        "esperado HTTP 503 por backpressure, recebido {overflow_status}: {overflow_body}"
+    );
+
+    let (first_status, first_body) = first_handle.await.unwrap();
+    assert_eq!(
+        first_status,
+        StatusCode::OK.as_u16(),
+        "primeira ingestão deve concluir com 200: {first_body}"
+    );
+
+    server_task.abort();
     let _ = std::fs::remove_file(&store_path);
     let _ = std::fs::remove_file(store_path.with_extension("sqlite-wal"));
     let _ = std::fs::remove_file(store_path.with_extension("sqlite-shm"));

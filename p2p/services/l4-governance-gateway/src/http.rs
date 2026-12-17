@@ -10,16 +10,60 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
 use tracing::Instrument;
 
 const READINESS_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+pub const MIN_CONCURRENT_INGEST: usize = 2;
+pub const MAX_CONCURRENT_INGEST: usize = 16;
+pub const DEFAULT_INGEST_PERMIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Calcula o limite padrão de ingestões concorrentes com base no paralelismo disponível,
+/// limitado ao intervalo `[MIN_CONCURRENT_INGEST, MAX_CONCURRENT_INGEST]`.
+pub fn default_max_concurrent_ingest() -> usize {
+    std::thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(MIN_CONCURRENT_INGEST)
+        .clamp(MIN_CONCURRENT_INGEST, MAX_CONCURRENT_INGEST)
+}
 
 pub struct HttpGatewayState<K: GatewayKeyProvider> {
     pub service: Arc<L4GatewayService<K>>,
     pub bearer_token: String,
+    pub ingest_semaphore: Arc<Semaphore>,
+    pub ingest_permit_timeout: Duration,
+}
+
+impl<K: GatewayKeyProvider> HttpGatewayState<K> {
+    /// Cria o estado HTTP do gateway com o limite padrão de concorrência de ingestão.
+    pub fn new(service: Arc<L4GatewayService<K>>, bearer_token: String) -> Self {
+        Self::with_concurrency(service, bearer_token, default_max_concurrent_ingest())
+    }
+
+    /// Cria o estado HTTP do gateway com um limite explícito de ingestões concorrentes.
+    pub fn with_concurrency(
+        service: Arc<L4GatewayService<K>>,
+        bearer_token: String,
+        max_concurrent_ingest: usize,
+    ) -> Self {
+        let permits = max_concurrent_ingest.max(1);
+        Self {
+            service,
+            bearer_token,
+            ingest_semaphore: Arc::new(Semaphore::new(permits)),
+            ingest_permit_timeout: DEFAULT_INGEST_PERMIT_TIMEOUT,
+        }
+    }
+
+    /// Configura o tempo máximo de espera por uma permissão do semáforo de ingestão.
+    pub fn with_ingest_permit_timeout(mut self, timeout: Duration) -> Self {
+        self.ingest_permit_timeout = timeout;
+        self
+    }
 }
 
 impl<K: GatewayKeyProvider> Clone for HttpGatewayState<K> {
@@ -27,6 +71,8 @@ impl<K: GatewayKeyProvider> Clone for HttpGatewayState<K> {
         Self {
             service: Arc::clone(&self.service),
             bearer_token: self.bearer_token.clone(),
+            ingest_semaphore: Arc::clone(&self.ingest_semaphore),
+            ingest_permit_timeout: self.ingest_permit_timeout,
         }
     }
 }
@@ -217,6 +263,32 @@ async fn ingest_handler<K: GatewayKeyProvider + 'static>(
         ));
     }
 
+    let _permit = match tokio::time::timeout(
+        state.ingest_permit_timeout,
+        Arc::clone(&state.ingest_semaphore).acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse {
+                    error: "fila de ingestão indisponível no momento".to_string(),
+                }),
+            ));
+        }
+        Err(_) => {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse {
+                    error: "capacidade de ingestão temporariamente esgotada; tente novamente mais tarde"
+                        .to_string(),
+                }),
+            ));
+        }
+    };
+
     match state.service.ingest_and_certify_async(payload).await {
         Ok(resp) => Ok(Json(resp)),
         Err(err) => {
@@ -346,10 +418,7 @@ mod probe_tests {
             )
             .unwrap(),
         );
-        let state = HttpGatewayState {
-            service: Arc::clone(&service),
-            bearer_token: "test-token".to_string(),
-        };
+        let state = HttpGatewayState::new(Arc::clone(&service), "test-token".to_string());
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -422,10 +491,7 @@ mod probe_tests {
         ));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = build_router(HttpGatewayState {
-            service,
-            bearer_token: "test-token".to_string(),
-        });
+        let app = build_router(HttpGatewayState::new(service, "test-token".to_string()));
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
@@ -462,10 +528,10 @@ mod probe_tests {
         ));
         let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr2 = listener2.local_addr().unwrap();
-        let app2 = build_router(HttpGatewayState {
-            service: closed_service,
-            bearer_token: "test-token".to_string(),
-        });
+        let app2 = build_router(HttpGatewayState::new(
+            closed_service,
+            "test-token".to_string(),
+        ));
         let server2 = tokio::spawn(async move {
             let _ = axum::serve(listener2, app2).await;
         });
