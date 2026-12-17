@@ -54,7 +54,7 @@ interface KeyFunctionChip {
               </span>
             </div>
             <p class="text-xs text-slate-400">
-              Pipeline Forense de Autoria e Similaridade Melódica &bull; Caso Ativo: {{ activePreset().name }}
+              Pipeline Forense de Autoria e Similaridade Melódica &bull; Caso Ativo: {{ sessionCaseTitle() }}
             </p>
           </div>
         </div>
@@ -180,6 +180,13 @@ export class ScriptViewerModal {
       this.pipeline.presets().find((p) => p.id === this.pipeline.activePresetId()) ||
       this.pipeline.presets()[0]
     );
+  }
+
+  sessionCaseTitle(): string {
+    if (this.pipeline.isCustomSession()) {
+      return `${this.pipeline.activeTargetA().title} × ${this.pipeline.activeTargetB().title}`;
+    }
+    return this.activePreset().name;
   }
 
   readonly pythonCode = signal('');
