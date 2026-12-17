@@ -3,17 +3,12 @@
 from __future__ import annotations
 
 import hashlib
-import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from arkhe_rsi_jax import rsi_evidence as re_mod
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-import rsi_evidence as re_mod
 
 
 def _make_state(val: float, dim: int = 2) -> SimpleNamespace:

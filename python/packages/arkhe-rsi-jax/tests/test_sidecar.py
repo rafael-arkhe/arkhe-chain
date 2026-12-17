@@ -3,26 +3,22 @@
 from __future__ import annotations
 
 import os
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-SIDECAR_DIR = Path(__file__).resolve().parent.parent
-if str(SIDECAR_DIR) not in sys.path:
-    sys.path.insert(0, str(SIDECAR_DIR))
-
-import sidecar  # noqa: E402
+from arkhe_rsi_jax import sidecar
 
 
 class TestJaxSidecar(unittest.TestCase):
     def test_sanitize_environment_strips_host_secrets(self) -> None:
+        sample_pythonpath = str(Path(__file__).resolve().parents[1] / "src")
         dirty = {
             "DATABASE_URL": "postgres://secret@db/arkhe",
             "ARKHE_SIGNING_KEY": "deadbeef",
             "AWS_SECRET_ACCESS_KEY": "topsecret",
             "HOME": "/root",
-            "PYTHONPATH": str(SIDECAR_DIR),
+            "PYTHONPATH": sample_pythonpath,
             "ARKHE_SIDECAR_MAX_MEMORY_MB": "512",
         }
         clean = sidecar.sanitize_environment(dirty)
@@ -30,7 +26,7 @@ class TestJaxSidecar(unittest.TestCase):
         self.assertNotIn("ARKHE_SIGNING_KEY", clean)
         self.assertNotIn("AWS_SECRET_ACCESS_KEY", clean)
         self.assertNotIn("HOME", clean)
-        self.assertEqual(clean["PYTHONPATH"], str(SIDECAR_DIR))
+        self.assertEqual(clean["PYTHONPATH"], sample_pythonpath)
         self.assertEqual(clean["ARKHE_SIDECAR_MAX_MEMORY_MB"], "512")
 
     def test_sidecar_serves_multiple_consecutive_proposals_without_reloading_python(self) -> None:
