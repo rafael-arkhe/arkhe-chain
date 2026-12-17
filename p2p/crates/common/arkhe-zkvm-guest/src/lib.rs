@@ -842,23 +842,10 @@ pub fn verify_inference_claim(
             }
         }
         GuestProvenanceRoute::TeeAccelerated => {
-            if input.measurement_digest == [0u8; 32] {
-                return Err(GuestError::InvalidInferenceClaim(
-                    "medição MRTD Intel TDX ausente".into(),
-                ));
-            }
-            if hash_blake3(&input.signature_or_evidence) != input.proof_digest {
-                return Err(GuestError::InvalidInferenceClaim(
-                    "resumo BLAKE3 da cotação Intel TDX divergente".into(),
-                ));
-            }
+            verify_tdx_claim(input)?;
         }
         GuestProvenanceRoute::ZkmlCertified => {
-            if hash_blake3(&input.signature_or_evidence) != input.proof_digest {
-                return Err(GuestError::InvalidInferenceClaim(
-                    "resumo BLAKE3 da prova ZKML divergente".into(),
-                ));
-            }
+            verify_zkml_claim(input)?;
         }
     }
 
@@ -871,6 +858,166 @@ pub fn verify_inference_claim(
         proof_digest: input.proof_digest,
         measurement_digest: input.measurement_digest,
         prover_pubkey_hash: hash_blake3(&input.prover_pubkey),
+    })
+}
+
+fn verify_tdx_claim(input: &InferenceClaimInput) -> Result<(), GuestError> {
+    if input.measurement_digest == [0u8; 32] {
+        return Err(GuestError::InvalidTdxQuote(
+            "medição MRTD Intel TDX ausente ou zerada".into(),
+        ));
+    }
+    if input.signature_or_evidence.is_empty()
+        || hash_blake3(&input.signature_or_evidence) != input.proof_digest
+    {
+        return Err(GuestError::InvalidTdxQuote(
+            "cotação Intel TDX ausente ou com resumo BLAKE3 divergente".into(),
+        ));
+    }
+
+    let collateral = input.tdx_collateral.as_ref().ok_or_else(|| {
+        GuestError::InvalidTdxQuote("colateral Intel TDX DCAP estruturado ausente".into())
+    })?;
+    if collateral.pinned_intel_root_ca_digest == [0u8; 32] {
+        return Err(GuestError::InvalidTdxQuote(
+            "Intel Root CA não fixado no colateral TDX".into(),
+        ));
+    }
+    if collateral.pck_certificate_chain.is_empty()
+        || collateral.tcb_info.is_empty()
+        || collateral.tcb_info_signature.is_empty()
+        || collateral.qe_identity.is_empty()
+        || collateral.qe_identity_signature.is_empty()
+    {
+        return Err(GuestError::InvalidTdxQuote(
+            "colateral PCK/TCB/QE Intel TDX incompleto".into(),
+        ));
+    }
+    if collateral.collateral_not_after_unix_secs == 0
+        || collateral.reference_time_unix_secs == 0
+        || collateral.reference_time_unix_secs >= collateral.collateral_not_after_unix_secs
+    {
+        return Err(GuestError::InvalidTdxQuote(
+            "colateral TCB Intel TDX expirado ou sem janela de validade válida".into(),
+        ));
+    }
+
+    let quote = &input.signature_or_evidence;
+    if quote.len() < TDX_DCAP_MIN_QUOTE_LEN + 4 {
+        return Err(GuestError::InvalidTdxQuote(
+            "cotação Intel TDX DCAP truncada abaixo do tamanho mínimo v4 (636 bytes)".into(),
+        ));
+    }
+
+    let version = u16::from_le_bytes([quote[0], quote[1]]);
+    if version != TDX_DCAP_QUOTE_VERSION_4 {
+        return Err(GuestError::InvalidTdxQuote(format!(
+            "versão de cotação DCAP não suportada: {version} (esperado {TDX_DCAP_QUOTE_VERSION_4})"
+        )));
+    }
+    let att_key_type = u16::from_le_bytes([quote[2], quote[3]]);
+    if att_key_type != TDX_DCAP_ATT_KEY_TYPE_ECDSA_P256 {
+        return Err(GuestError::InvalidTdxQuote(format!(
+            "tipo de chave de atestação DCAP inválido: {att_key_type} (esperado {TDX_DCAP_ATT_KEY_TYPE_ECDSA_P256})"
+        )));
+    }
+    let tee_type = u32::from_le_bytes([quote[4], quote[5], quote[6], quote[7]]);
+    if tee_type != TDX_DCAP_TEE_TYPE_TDX {
+        return Err(GuestError::InvalidTdxQuote(format!(
+            "tipo TEE da cotação DCAP não é Intel TDX: 0x{tee_type:08x}"
+        )));
+    }
+
+    let auth_data_len = u32::from_le_bytes([
+        quote[TDX_DCAP_MIN_QUOTE_LEN],
+        quote[TDX_DCAP_MIN_QUOTE_LEN + 1],
+        quote[TDX_DCAP_MIN_QUOTE_LEN + 2],
+        quote[TDX_DCAP_MIN_QUOTE_LEN + 3],
+    ]) as usize;
+    let total_required = (TDX_DCAP_MIN_QUOTE_LEN + 4).checked_add(auth_data_len);
+    if auth_data_len == 0 || total_required.is_none_or(|req| quote.len() < req) {
+        return Err(GuestError::InvalidTdxQuote(
+            "seção de dados de autenticação ECDSA/PCK da cotação TDX ausente ou truncada".into(),
+        ));
+    }
+
+    let mrtd = &quote[TDX_DCAP_MRTD_OFFSET..TDX_DCAP_MRTD_OFFSET + TDX_DCAP_MRTD_LEN];
+    if mrtd.iter().all(|&b| b == 0) || hash_blake3(mrtd) != input.measurement_digest {
+        return Err(GuestError::InvalidTdxQuote(
+            "MRTD extraído da cotação Intel TDX diverge do measurement_digest declarado".into(),
+        ));
+    }
+
+    let report_data =
+        &quote[TDX_DCAP_REPORT_DATA_OFFSET..TDX_DCAP_REPORT_DATA_OFFSET + TDX_DCAP_REPORT_DATA_LEN];
+    let expected_report_data = tdx_report_data_commitment(
+        input.chain_id,
+        &input.verifying_contract,
+        &input.inference_root,
+        &input.model_weights_cid_hash,
+    );
+    if report_data != expected_report_data.as_slice() {
+        return Err(GuestError::InvalidTdxQuote(
+            "report_data da cotação TDX não vincula (chain_id, verifying_contract, inference_root, model_weights_cid_hash)".into(),
+        ));
+    }
+
+    // Fail-closed: a verificação criptográfica completa da assinatura ECDSA e da cadeia PCK
+    // contra o Intel Root CA fixado ainda não está habilitada no guest zkVM até a validação
+    // em hardware TDX real (p2p/docs/TDX_HARDWARE_VALIDATION_CHECKLIST.md).
+    Err(GuestError::UnsupportedProvenanceRoute {
+        route: GuestProvenanceRoute::TeeAccelerated,
+        reason: "verificação criptográfica completa ECDSA/PCK Intel TDX DCAP no guest zkVM está desabilitada até a conclusão da validação em hardware TDX real (p2p/docs/TDX_HARDWARE_VALIDATION_CHECKLIST.md)".into(),
+    })
+}
+
+fn verify_zkml_claim(input: &InferenceClaimInput) -> Result<(), GuestError> {
+    if input.signature_or_evidence.is_empty()
+        || hash_blake3(&input.signature_or_evidence) != input.proof_digest
+    {
+        return Err(GuestError::InvalidZkmlProof(
+            "prova ZKML ausente ou com resumo BLAKE3 divergente".into(),
+        ));
+    }
+
+    let zkml = input.zkml_input.as_ref().ok_or_else(|| {
+        GuestError::InvalidZkmlProof(
+            "entrada estruturada de chave de verificação e entradas públicas ZKML ausente".into(),
+        )
+    })?;
+    if zkml.proof_system.trim().is_empty() {
+        return Err(GuestError::InvalidZkmlProof(
+            "sistema de prova ZKML não informado".into(),
+        ));
+    }
+    if zkml.verifying_key_digest == [0u8; 32] || zkml.verifying_key_bytes.is_empty() {
+        return Err(GuestError::InvalidZkmlProof(
+            "chave de verificação fixada do circuito ZKML ausente".into(),
+        ));
+    }
+    if hash_blake3(&zkml.verifying_key_bytes) != zkml.verifying_key_digest {
+        return Err(GuestError::InvalidZkmlProof(
+            "chave de verificação ZKML diverge do verifying_key_digest fixado".into(),
+        ));
+    }
+
+    let expected_commitment = zkml_public_inputs_commitment(
+        input.chain_id,
+        &input.verifying_contract,
+        &input.inference_root,
+        &input.model_weights_cid_hash,
+    );
+    if zkml.public_inputs_commitment != expected_commitment {
+        return Err(GuestError::InvalidZkmlProof(
+            "compromisso de entradas públicas ZKML não vincula (chain_id, verifying_contract, inference_root, model_weights_cid_hash)".into(),
+        ));
+    }
+
+    // Fail-closed: nenhum verificador criptográfico SNARK/STARK ZKML auditado está habilitado
+    // para produção dentro do guest zkVM.
+    Err(GuestError::UnsupportedProvenanceRoute {
+        route: GuestProvenanceRoute::ZkmlCertified,
+        reason: "verificador criptográfico SNARK/STARK ZKML embutido no guest zkVM não está habilitado para produção".into(),
     })
 }
 
