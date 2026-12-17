@@ -21,12 +21,7 @@ from typing import Any
 
 import numpy as np
 
-_SCRIPT_DIR = Path(__file__).resolve().parent
-if str(_SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPT_DIR))
-
-import agi_params  # noqa: E402
-import neural_certificate  # noqa: E402
+from arkhe_rsi_jax import agi_params, neural_certificate
 
 try:
     import z3 as _z3  # type: ignore[import-not-found]

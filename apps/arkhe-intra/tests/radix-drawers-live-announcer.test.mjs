@@ -65,6 +65,24 @@ test('bancada, desenvolvimento, and shell announce polled status transitions via
   assert.equal(shell.includes('useAnnounce'), false);
 });
 
+test('desenvolvimento announces selected layer title and status via LiveStatus', () => {
+  const dev = readFileSync(join(root, 'app/desenvolvimento/page.tsx'), 'utf8');
+
+  assert.match(
+    dev,
+    /<LiveStatus[\s\S]*?visuallyHidden[\s\S]*?selectedLayerView\s*\?\s*`Limite \$\{selectedLayerView\.title\}: \$\{selectedLayerView\.line\}`\s*:\s*''/,
+    'desenvolvimento/page.tsx must mount a persistent visuallyHidden LiveStatus announcing selectedLayerView.title and selectedLayerView.line',
+  );
+
+  assert.equal(
+    /<span[^>]*className="bench-status"[^>]*role="status"|<span[^>]*role="status"[^>]*className="bench-status"/.test(
+      dev,
+    ),
+    false,
+    'desenvolvimento/page.tsx must remove inline role="status" from .bench-status badge to prevent duplicate or missed announcements',
+  );
+});
+
 test('.nav-section uses --arkhe-sidebar-muted for >= 4.5:1 contrast against .sidebar', () => {
   const css = readFileSync(join(root, 'app/development.css'), 'utf8');
   assert.match(css, /\.nav-section\{[^}]*color:var\(--arkhe-sidebar-muted\)/);
