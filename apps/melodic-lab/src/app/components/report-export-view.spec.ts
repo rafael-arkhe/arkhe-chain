@@ -42,9 +42,10 @@ describe('ReportExportView', () => {
     );
     expect(initialPreflight).not.toContain('data/audio/taj_mahal_1972.wav');
 
+    await pipeline.ensureAllPresetsLoaded();
     const secondPreset = pipeline.presets().find((p) => p.id !== pipeline.activePresetId());
     expect(secondPreset).toBeDefined();
-    pipeline.selectPreset(secondPreset!.id);
+    await pipeline.selectPreset(secondPreset!.id);
     fixture.detectChanges();
 
     const updatedReport = pipeline.generatedReport();
