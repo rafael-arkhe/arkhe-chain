@@ -10,6 +10,7 @@ import {IChatModel} from "../src/IChatModel.sol";
 import {IOpenACVerifier} from "../src/IOpenACVerifier.sol";
 import {IProofSchemeVerifier} from "../src/IProofSchemeVerifier.sol";
 import {ISafetyPlane} from "../src/ISafetyPlane.sol";
+import {ISeamS6} from "../src/ISeamS6.sol";
 import {LeanIMTPlus} from "../src/LeanIMTPlus.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
@@ -59,6 +60,42 @@ contract ApprovingProofSchemeStub is IProofSchemeVerifier {
         returns (bool valid, bytes32 reasonCode)
     {
         return (true, ReasonCodes.APPROVED);
+    }
+}
+
+contract MockSeamS6 is ISeamS6 {
+    bytes32 public override constitutionalRoot;
+    bool public allowed = true;
+    bytes32 public reasonCode = ReasonCodes.APPROVED;
+    bytes32 public quorumDigest = keccak256("l7-quorum-digest-v1");
+    uint256 public evalCount;
+
+    constructor(bytes32 root_) {
+        constitutionalRoot = root_;
+    }
+
+    function setEvaluation(bool allowed_, bytes32 reasonCode_, bytes32 root_, bytes32 quorumDigest_) external {
+        allowed = allowed_;
+        reasonCode = reasonCode_;
+        constitutionalRoot = root_;
+        quorumDigest = quorumDigest_;
+    }
+
+    function evaluateSeamS6(bytes32, bytes32, bytes32) external override returns (SeamS6Evaluation memory evaluation) {
+        evalCount++;
+        return SeamS6Evaluation({
+            allowed: allowed, reasonCode: reasonCode, constitutionalRoot: constitutionalRoot, quorumDigest: quorumDigest
+        });
+    }
+}
+
+contract RevertingSeamS6 is ISeamS6 {
+    function constitutionalRoot() external pure override returns (bytes32) {
+        revert("SEAM_S6_UNAVAILABLE");
+    }
+
+    function evaluateSeamS6(bytes32, bytes32, bytes32) external pure override returns (SeamS6Evaluation memory) {
+        revert("SEAM_S6_UNAVAILABLE");
     }
 }
 
@@ -1360,5 +1397,69 @@ contract ActionGateTest is Test {
         assertTrue(resOk.approved);
         assertEq(resOk.reasonCode, ReasonCodes.APPROVED);
         assertTrue(leanImt.isNullifierConsumed(address(gate), POLICY_ID, nullifierWin));
+    }
+
+    /// Seam S6: estado HOLD interrompe o pré-voo antes de M1 e IChatModel.chat sem consumir nonce.
+    function test_seamS6_hold_short_circuits_before_chat() public {
+        bytes32 canonicalRoot = 0xc5106310c5b7c1320bd88d6a0204aa25107d18bfc0c7b3214cf74aff054edc4e;
+        MockSeamS6 mockS6 = new MockSeamS6(canonicalRoot);
+        mockS6.setEvaluation(false, ReasonCodes.WARDEN_HOLD, canonicalRoot, keccak256("quorum-hold-1"));
+
+        gate.setSeamS6(mockS6);
+        gate.setSeamS6Required(true);
+        gate.setExpectedConstitutionalRoot(canonicalRoot);
+
+        (ActionGate.ActionRequestV2 memory req,) = _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, req.pubkey));
+
+        uint256 safetyCallsBefore = safetyPlane.evaluateActionCalls();
+        ActionGate.GateResult memory res = gate.executeRequestV2(req);
+
+        assertFalse(res.approved);
+        assertEq(res.reasonCode, ReasonCodes.WARDEN_HOLD);
+        assertEq(res.receiptHash, bytes32(0));
+        assertEq(res.reply.length, 0);
+        assertEq(gate.lastNonce(signerKey), 0);
+        assertEq(mockS6.evalCount(), 1);
+        assertEq(safetyPlane.evaluateActionCalls(), safetyCallsBefore);
+    }
+
+    /// Seam S6: divergência de raiz constitucional bloqueia fail-closed com REJECTED_AXIOMATIC_INVARIANT.
+    function test_seamS6_axiomatic_root_mismatch_reverts_fail_closed() public {
+        bytes32 canonicalRoot = 0xc5106310c5b7c1320bd88d6a0204aa25107d18bfc0c7b3214cf74aff054edc4e;
+        bytes32 forgedRoot = keccak256("forged-constitutional-root");
+        MockSeamS6 mockS6 = new MockSeamS6(forgedRoot);
+        mockS6.setEvaluation(true, ReasonCodes.APPROVED, forgedRoot, keccak256("quorum-forged"));
+
+        gate.setSeamS6(mockS6);
+        gate.setSeamS6Required(true);
+        gate.setExpectedConstitutionalRoot(canonicalRoot);
+
+        (ActionGate.ActionRequestV2 memory req,) = _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, req.pubkey));
+
+        ActionGate.GateResult memory res = gate.executeRequestV2(req);
+
+        assertFalse(res.approved);
+        assertEq(res.reasonCode, ReasonCodes.REJECTED_AXIOMATIC_INVARIANT);
+        assertEq(gate.lastNonce(signerKey), 0);
+        assertEq(mockS6.evalCount(), 1);
+    }
+
+    /// Seam S6: dependência indisponível (revert ou address(0) com seamS6Required) falha fechado.
+    function test_seamS6_unavailable_fails_closed() public {
+        gate.setSeamS6Required(true);
+        (ActionGate.ActionRequestV2 memory req,) = _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+
+        ActionGate.GateResult memory resMissing = gate.executeRequestV2(req);
+        assertFalse(resMissing.approved);
+        assertEq(resMissing.reasonCode, ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE);
+
+        RevertingSeamS6 revS6 = new RevertingSeamS6();
+        gate.setSeamS6(revS6);
+
+        ActionGate.GateResult memory resRev = gate.executeRequestV2(req);
+        assertFalse(resRev.approved);
+        assertEq(resRev.reasonCode, ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE);
     }
 }
