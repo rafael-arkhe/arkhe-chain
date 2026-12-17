@@ -1,5 +1,10 @@
 name: bugbounty-persistence-and-besu-b0
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -8,7 +13,37 @@ concurrency:
 permissions:
   contents: read
 jobs:
+  changes:
+    name: Detect affected crates and paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      affected: ${{ steps.detect.outputs.affected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve Cargo dependency graph and extra paths
+        id: detect
+        uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
+        with:
+          manifests: |
+            orchestration/arkhe-runtime/Cargo.toml
+            integration/arkhe-bugbounty/Cargo.toml
+            kernel/arkhe-core/Cargo.toml
+            kernel/arkhe-kernel/Cargo.toml
+            storage/sql/crates/arkhe-sql/Cargo.toml
+            verification/crates/arkhe-verify-wasm/Cargo.toml
+          extra-paths: |
+            scripts/besu_b0.py
+            scripts/bugbounty_restart_probe.py
+            scripts/record_gate.py
+            .github/workflows/besu-b0.yml
+
   persistent-bugbounty-and-b0:
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
@@ -32,6 +67,8 @@ jobs:
       NODE_PATH: ${{ github.workspace }}/ops/local/besu-tools/node_modules
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Setup Rust CI (1.100.1 + wasm32 + wasm-pack + rust-cache + sccache)
         uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
         with:
@@ -50,7 +87,6 @@ jobs:
       - run: python scripts/record_gate.py postgres-bugbounty -- cargo test -p arkhe-bugbounty -p arkhe-core -p arkhe-kernel -p arkhe-sql --features arkhe-bugbounty/postgres-integration,arkhe-sql/postgres-integration --locked
       - run: cargo build -p arkhe-bugbounty --example persistence_probe --locked
       - run: python scripts/record_gate.py real-restart-durability -- python scripts/bugbounty_restart_probe.py --engine docker --container "${{ job.services.postgres.id }}"
-      - uses: taiki-e/install-action@1ca34dc1fe65cd20cd632d20994843d5fe5f9ea3 # wasm-pack
       - run: wasm-pack build verification/crates/arkhe-verify-wasm --target nodejs --out-dir pkg --locked
       - run: npm install --prefix ops/local/besu-tools --no-save --package-lock=false ethers@6.16.0 solc@0.8.30
       - run: python scripts/record_gate.py besu-version-and-qbft -- python scripts/besu_b0.py up --engine docker

@@ -26,8 +26,9 @@ use stylus_sdk::prelude::*;
 
 use crate::fixed_point::{
     compute_proposal_signing_digest, compute_scope_hash_bytes, compute_weights_hash_fp_packed,
-    is_forbidden_scope_bytes, recompute_l2_delta_fp_packed, verify_ed25519_strict,
-    within_tolerance_fp, STATUS_AUTHORIZED_FOR_INTEGRATION, STATUS_REJECTED_AUTHORITY_VIOLATION,
+    is_forbidden_scope_bytes, recompute_l2_delta_fp_packed, validate_gate_policy_thresholds,
+    verify_ed25519_strict, verify_l2_delta_with_commitments_fp_packed, within_tolerance_fp,
+    STATUS_AUTHORIZED_FOR_INTEGRATION, STATUS_REJECTED_AUTHORITY_VIOLATION,
     STATUS_REJECTED_BUDGET_EXHAUSTED, STATUS_REJECTED_CATASTROPHIC_FORGETTING_RISK,
     STATUS_REJECTED_CUMULATIVE_BUDGET_EXCEEDED, STATUS_REJECTED_DELTA_NORM_VIOLATION,
     STATUS_REJECTED_FALSIFIED_METRICS, STATUS_REJECTED_INVALID_METRICS,
@@ -101,8 +102,19 @@ pub fn evaluate_stateless_transition(
         );
     }
 
-    // 2. Validação estrutural básica de identificadores e endereço.
-    if proposal_id.is_zero() || model_id_after.is_zero() || target_model_address.is_zero() {
+    // 2. Validação estrutural básica de identificadores, endereço e política MG-6.
+    if proposal_id.is_zero()
+        || model_id_after.is_zero()
+        || target_model_address.is_zero()
+        || validate_gate_policy_thresholds(
+            max_delta_norm_fp,
+            max_budget_ratio_fp,
+            max_forgetting_tolerance_fp,
+            max_cumulative_delta_norm_fp,
+            delta_tolerance_fp,
+        )
+        .is_err()
+    {
         return (
             false,
             STATUS_REJECTED_INVALID_METRICS,
@@ -255,34 +267,15 @@ pub fn evaluate_l2_delta(
     weights_before_raw: &[u8],
     weights_after_raw: &[u8],
 ) -> (bool, U256) {
-    if weights_before_raw.is_empty()
-        || weights_after_raw.is_empty()
-        || !weights_before_raw.len().is_multiple_of(8)
-        || !weights_after_raw.len().is_multiple_of(8)
-        || weights_before_raw.len() != weights_after_raw.len()
-        || model_hash_before.is_zero()
-        || model_hash_after.is_zero()
-    {
-        return (false, U256::ZERO);
+    match verify_l2_delta_with_commitments_fp_packed(
+        &model_hash_before.0,
+        &model_hash_after.0,
+        weights_before_raw,
+        weights_after_raw,
+    ) {
+        Some(recomputed_delta_fp) => (true, U256::from(recomputed_delta_fp)),
+        None => (false, U256::ZERO),
     }
-
-    let Some(computed_before) = compute_weights_hash_fp_packed(weights_before_raw) else {
-        return (false, U256::ZERO);
-    };
-    let Some(computed_after) = compute_weights_hash_fp_packed(weights_after_raw) else {
-        return (false, U256::ZERO);
-    };
-    if computed_before != model_hash_before.0 || computed_after != model_hash_after.0 {
-        return (false, U256::ZERO);
-    }
-
-    let Some(recomputed_delta_fp) =
-        recompute_l2_delta_fp_packed(weights_before_raw, weights_after_raw)
-    else {
-        return (false, U256::ZERO);
-    };
-
-    (true, U256::from(recomputed_delta_fp))
 }
 
 #[public]

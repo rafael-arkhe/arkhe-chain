@@ -1053,6 +1053,42 @@ impl<S: ReplayProtectionStore> GovernanceExecutionGate<S> {
         )
     }
 
+    /// Verifica um [`SignedRsiEvidenceEnvelope`] completo (v2 ou v3 com certificado neural)
+    /// em modo fail-closed usando [`CanonicalRsiVerifier`] e valida o vínculo com `eval_verdict_hash`.
+    pub fn verify_signed_rsi_envelope(
+        envelope: &crate::SignedRsiEvidenceEnvelope,
+        policy: &VerifierPolicy,
+        expected_eval_verdict_hash: Digest32,
+    ) -> Result<arkhe_ann_spec::WindingAccumulatorState, GovernanceGateError> {
+        let verifier = CanonicalRsiVerifier::new(policy.clone());
+        let verified_acc = verifier
+            .verify_envelope(envelope)
+            .map_err(|err| match err {
+                RsiVerifierError::CanonicalEvidence(inner) => {
+                    GovernanceGateError::InvalidRsiEvidence(inner)
+                }
+                RsiVerifierError::EmptyTrustedNostrPubkeys => {
+                    GovernanceGateError::EmptyTrustedTelemetryPubkeys
+                }
+                RsiVerifierError::UnsupportedBundleSchemaVersion { expected, actual } => {
+                    GovernanceGateError::InvalidRsiEvidence(
+                        RsiEvidenceError::UnsupportedSchemaVersion { expected, actual },
+                    )
+                }
+                other => GovernanceGateError::InvalidRsiEvidence(
+                    RsiEvidenceError::UnsignedOrUnboundTelemetry(other.to_string()),
+                ),
+            })?;
+        let actual = verified_acc.accumulator_hash();
+        if expected_eval_verdict_hash != actual {
+            return Err(GovernanceGateError::RsiEvidenceHashMismatch {
+                expected: actual,
+                actual: expected_eval_verdict_hash,
+            });
+        }
+        Ok(verified_acc)
+    }
+
     pub(crate) fn verify_envelope_stateless_internal(
         envelope: &SignedGovernanceEnvelope,
         validator_set: &ValidatorSet,
@@ -2825,5 +2861,48 @@ mod tests {
             gate.verify_attestation(&tampered_proposal, &vset, &att, TEST_NOW),
             Err(GovernanceGateError::InvalidProposalId { .. })
         ));
+    }
+
+    #[test]
+    fn test_gate_verify_signed_rsi_envelope_accepts_real_python_v3_and_rejects_tampering() {
+        const REAL_V3_3_ENVELOPE_JSON: &str =
+            include_str!("../tests/fixtures/real_v3_3_signed_envelope.json");
+
+        let envelope: crate::SignedRsiEvidenceEnvelope =
+            serde_json::from_str(REAL_V3_3_ENVELOPE_JSON)
+                .expect("envelope v3 real deve desserializar");
+        let ed_pubkey_bytes: [u8; 32] = *Digest32::from_hex(&envelope.attestation.public_key_hex)
+            .unwrap()
+            .as_bytes();
+        let expected_hash = Digest32::from_hex(&envelope.bundle.final_accumulator_hash).unwrap();
+        let policy = VerifierPolicy::new(
+            vec![ed_pubkey_bytes],
+            vec![envelope.bundle.nostr_event.pubkey.clone()],
+            envelope.bundle.convergence_bounds,
+        );
+
+        let acc = GovernanceExecutionGate::<InMemoryReplayStore>::verify_signed_rsi_envelope(
+            &envelope,
+            &policy,
+            expected_hash,
+        )
+        .expect("gate deve aceitar envelope v3 real completo");
+        assert_eq!(acc.accumulator_hash(), expected_hash);
+
+        let mut tampered = envelope;
+        tampered
+            .neural_abstraction_certificate
+            .as_mut()
+            .unwrap()
+            .bounds_e6
+            .meta_drift_e6 += 1;
+        assert!(
+            GovernanceExecutionGate::<InMemoryReplayStore>::verify_signed_rsi_envelope(
+                &tampered,
+                &policy,
+                expected_hash,
+            )
+            .is_err()
+        );
     }
 }
