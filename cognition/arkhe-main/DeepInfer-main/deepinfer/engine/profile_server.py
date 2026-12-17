@@ -24,6 +24,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field
 from datetime import datetime
 from http import HTTPStatus
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -102,6 +103,11 @@ def _fmt_error(e: Exception) -> str:
     if not callable(errors):
         return str(e)
     return "; ".join(f"{'.'.join(str(x) for x in d['loc'])}: {d['msg']}" for d in errors())
+
+
+def resolve_confined_output_dir(requested: str | None, base_dir: str) -> Path:
+    """Resolve requested output_dir strictly inside base_dir, rejecting traversal or symlink escapes."""
+    raise NotImplementedError("resolve_confined_output_dir is not yet implemented")
 
 
 class ProfileManager:
