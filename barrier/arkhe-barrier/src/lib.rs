@@ -9,9 +9,9 @@ pub mod host_isolation;
 pub mod preempt;
 
 pub use host_isolation::{
-    enforce_host_isolation, parse_sealed_digest_hex, verify_sealed_qualification_digest,
-    FirecrackerPolicy, HostIsolationAttestation, HostIsolationPolicy, LandlockPolicy,
-    MIN_LANDLOCK_NET_ABI_VERSION,
+    enforce_host_isolation, parse_sealed_digest_hex, validate_landlock_abi,
+    verify_sealed_qualification_digest, FirecrackerPolicy, HostIsolationAttestation,
+    HostIsolationPolicy, LandlockPolicy, MIN_LANDLOCK_NET_ABI_VERSION,
 };
 
 use container::ContainerIsolationSpec;

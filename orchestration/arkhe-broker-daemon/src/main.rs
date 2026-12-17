@@ -9,7 +9,7 @@
 //! reconciler worker, and processes fenced jobs through configured external
 //! provider adapters (failing closed on unmapped actions/scopes).
 
-use arkhe_barrier::{container::OsPreemptionDriver, enforce_host_isolation};
+use arkhe_barrier::container::OsPreemptionDriver;
 use arkhe_broker_daemon::{
     ap2_payment::{Ap2PaymentExecutor, UnifiedBrokerProvider},
     config::BrokerDaemonConfig,
@@ -220,11 +220,7 @@ async fn run() -> Result<(), String> {
         );
     }
     config.verify_sealed_qualification()?;
-    let host_policy = config.host_isolation.as_ref().ok_or_else(|| {
-        "FAIL_CLOSED: host_isolation (landlock_lsm or firecracker_micro_vm) is required in BrokerDaemonConfig"
-            .to_owned()
-    })?;
-    let isolation_attestation = enforce_host_isolation(host_policy)?;
+    let isolation_attestation = config.enforce_host_isolation()?;
     let receipt_signer = resolve_kms_signer(&args, &config)?;
 
     // 2. Build configurable external provider adapter registry (fail-closed on unmapped actions).
@@ -319,6 +315,9 @@ async fn run() -> Result<(), String> {
         event = "broker_daemon_started",
         uid,
         isolation_backend = %isolation_attestation.backend,
+        isolation_enforced = isolation_attestation.enforced,
+        isolation_network_restricted = isolation_attestation.network_restricted,
+        isolation_landlock_abi = ?isolation_attestation.landlock_abi_version,
         kms_key_id = receipt_signer.key_id().unwrap_or("unknown"),
         provider_adapters = provider_registry.len(),
         ap2_payment_channels = ap2_channel_count,
