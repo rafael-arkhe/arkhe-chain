@@ -26,8 +26,18 @@ pub const MCU_RING_CAPACITY: usize = 1024;
 
 /// Temporizador de tempo real injetável para controle de cadência do loop proprioceptivo de 1 kHz.
 pub trait RealTimePacer: Send {
-    /// Aguarda até `deadline_ns` no relógio monotônico comum, interrompendo imediatamente se `running` for falso.
-    fn sleep_until_ns(&mut self, clock: &MonotonicClock, deadline_ns: u64, running: &AtomicBool);
+    /// Configura a thread proprioceptiva antes do início do loop de tempo real
+    /// (por exemplo, redução de `timer_slack` e calibração do teto de margem para `period_ns`).
+    fn prepare_thread(&mut self, _period_ns: u64) {}
+
+    /// Aguarda até `deadline_ns` no relógio monotônico comum, interrompendo imediatamente se
+    /// `running` for falso. Retorna o overshoot de wakeup observado em nanossegundos.
+    fn sleep_until_ns(
+        &mut self,
+        clock: &MonotonicClock,
+        deadline_ns: u64,
+        running: &AtomicBool,
+    ) -> u64;
 }
 
 /// Temporizador de tempo real em Linux/Orin usando `clock_nanosleep(CLOCK_MONOTONIC)` via
@@ -37,7 +47,12 @@ pub struct PosixRealTimePacer;
 
 impl RealTimePacer for PosixRealTimePacer {
     #[inline]
-    fn sleep_until_ns(&mut self, clock: &MonotonicClock, deadline_ns: u64, running: &AtomicBool) {
+    fn sleep_until_ns(
+        &mut self,
+        clock: &MonotonicClock,
+        deadline_ns: u64,
+        running: &AtomicBool,
+    ) -> u64 {
         let after_ns = clock.now_ns();
         if deadline_ns > after_ns {
             let remaining_ns = deadline_ns - after_ns;
@@ -50,7 +65,11 @@ impl RealTimePacer for PosixRealTimePacer {
             while running.load(Ordering::Acquire) && clock.now_ns() < deadline_ns {
                 std::hint::spin_loop();
             }
+            if running.load(Ordering::Acquire) {
+                return clock.now_ns().saturating_sub(deadline_ns);
+            }
         }
+        0
     }
 }
 
@@ -65,7 +84,12 @@ pub struct StdRealTimePacer;
 
 impl RealTimePacer for StdRealTimePacer {
     #[inline]
-    fn sleep_until_ns(&mut self, clock: &MonotonicClock, deadline_ns: u64, running: &AtomicBool) {
+    fn sleep_until_ns(
+        &mut self,
+        clock: &MonotonicClock,
+        deadline_ns: u64,
+        running: &AtomicBool,
+    ) -> u64 {
         let after_ns = clock.now_ns();
         if deadline_ns > after_ns {
             let remaining_ns = deadline_ns - after_ns;
@@ -76,7 +100,11 @@ impl RealTimePacer for StdRealTimePacer {
             while running.load(Ordering::Acquire) && clock.now_ns() < deadline_ns {
                 std::hint::spin_loop();
             }
+            if running.load(Ordering::Acquire) {
+                return clock.now_ns().saturating_sub(deadline_ns);
+            }
         }
+        0
     }
 }
 /// Configuração do núcleo dual-tier de percepção.
@@ -127,6 +155,8 @@ pub struct EngineRunMetrics {
     pub duration_ns: u64,
     pub ekf_cycles: u64,
     pub ekf_effective_hz: f64,
+    pub deadline_overruns: u64,
+    pub max_wakeup_overshoot_ns: u64,
     pub vision_frames_processed: u64,
     pub mcu_packets_produced: u64,
     pub mcu_packets_overwritten: u64,
@@ -164,6 +194,8 @@ pub struct DualTierPerceptionEngine {
 #[cfg(not(target_arch = "wasm32"))]
 struct ProprioThreadReport {
     cycles: u64,
+    deadline_overruns: u64,
+    max_wakeup_overshoot_ns: u64,
     capture_to_timestamp_ns: Vec<u64>,
     cycle_latencies_ns: Vec<u64>,
 }
@@ -214,6 +246,26 @@ impl DualTierPerceptionEngine {
         frame_source: Box<dyn StereoFrameSource>,
         imu_source: Box<dyn ImuFrameSource>,
     ) -> Self {
+        Self::start_with_pacer(
+            config,
+            initial_fault,
+            pipeline,
+            frame_source,
+            imu_source,
+            default_realtime_pacer(),
+        )
+    }
+
+    /// Inicia o motor dual-tier com injeção explícita de `RealTimePacer`, `ImuFrameSource`,
+    /// `VisionPipeline` e `StereoFrameSource` (costura determinística para testes de pacing).
+    pub fn start_with_pacer(
+        config: DualTierConfig,
+        initial_fault: CameraFaultMode,
+        pipeline: VisionPipeline,
+        frame_source: Box<dyn StereoFrameSource>,
+        imu_source: Box<dyn ImuFrameSource>,
+        pacer: Box<dyn RealTimePacer>,
+    ) -> Self {
         let (mode_code, delay_ms) = encode_fault_mode(initial_fault);
         let shared = Arc::new(SharedBusState {
             clock: MonotonicClock::new(),
@@ -232,7 +284,6 @@ impl DualTierPerceptionEngine {
         // Thread dedicada do tier proprioceptivo (1 kHz): ZERO locks compartilhados, ZERO alocação por ciclo,
         // ZERO transferências GPU ou sincronização de stream CUDA.
         let proprio_shared = Arc::clone(&shared);
-        let pacer = default_realtime_pacer();
         let proprio_handle = std::thread::Builder::new()
             .name("arkhe-perception-proprio-1khz".into())
             .spawn(move || run_proprioceptive_loop(proprio_shared, config, pacer, imu_source))
@@ -338,6 +389,8 @@ impl DualTierPerceptionEngine {
             duration_ns,
             ekf_cycles: proprio.cycles,
             ekf_effective_hz,
+            deadline_overruns: proprio.deadline_overruns,
+            max_wakeup_overshoot_ns: proprio.max_wakeup_overshoot_ns,
             vision_frames_processed: vision.frames_processed,
             mcu_packets_produced: self.shared.mcu_ring.produced_count(),
             mcu_packets_overwritten: self.shared.mcu_ring.overwritten_count(),
@@ -388,9 +441,12 @@ fn run_proprioceptive_loop(
         .proprioceptive_period_us
         .saturating_mul(1_000)
         .max(100_000);
+    pacer.prepare_thread(period_ns);
     let mut next_deadline_ns = shared.clock.now_ns();
     let mut prev_imu_ns: Option<u64> = None;
     let mut cycles = 0u64;
+    let deadline_overruns = 0u64;
+    let mut max_wakeup_overshoot_ns = 0u64;
 
     while shared.running.load(Ordering::Acquire) {
         let cycle_start_ns = shared.clock.now_ns();
@@ -435,7 +491,9 @@ fn run_proprioceptive_loop(
         next_deadline_ns = next_deadline_ns.saturating_add(period_ns);
         let after_ns = shared.clock.now_ns();
         if next_deadline_ns > after_ns {
-            pacer.sleep_until_ns(&shared.clock, next_deadline_ns, &shared.running);
+            let overshoot_ns =
+                pacer.sleep_until_ns(&shared.clock, next_deadline_ns, &shared.running);
+            max_wakeup_overshoot_ns = max_wakeup_overshoot_ns.max(overshoot_ns);
         } else if after_ns.saturating_sub(next_deadline_ns) > period_ns * 4 {
             next_deadline_ns = after_ns;
         }
@@ -443,6 +501,8 @@ fn run_proprioceptive_loop(
 
     ProprioThreadReport {
         cycles,
+        deadline_overruns,
+        max_wakeup_overshoot_ns,
         capture_to_timestamp_ns,
         cycle_latencies_ns,
     }
