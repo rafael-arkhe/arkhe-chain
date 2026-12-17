@@ -333,6 +333,28 @@ contract DualFactorBn254TeeTest is Test {
         bridge.settleBlockWithProof(blockNum, stateRoot, schemeId, a, b, c, inputs, validTee);
         assertEq(bridge.settledBlocks(blockNum), stateRoot);
 
+        // Esquema não-BN254 ativo (ex.: BLS12-381) não pode liquidar pela entrada legada BN254.
+        bridge.registerProofScheme(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16);
+        bytes32 blsDigest =
+            bridge.computeSettlementDigest(blockNum + 1, stateRoot, ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16);
+        bytes memory blsTee = _makeTeeAttestation(
+            blsDigest,
+            PINNED_MR_ENCLAVE,
+            PINNED_MR_SIGNER,
+            uint64(block.timestamp - 60),
+            TCB_UP_TO_DATE,
+            WAVS_PK_1,
+            WAVS_PK_2
+        );
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ArkheValidityBridge.SettlementRejected.selector, bridge.REJECTED_UNSUPPORTED_PROOF_SCHEME()
+            )
+        );
+        bridge.settleBlockWithProof(
+            blockNum + 1, stateRoot, ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, a, b, c, inputs, blsTee
+        );
+
         // Depreciação de esquema sob governança bloqueia liquidações futuras
         bridge.deprecateProofScheme(schemeId);
         uint256 blockNum2 = 101;
@@ -350,6 +372,15 @@ contract DualFactorBn254TeeTest is Test {
             WAVS_PK_2
         );
 
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ArkheValidityBridge.DeprecatedProofScheme.selector, schemeId, bridge.REJECTED_DEPRECATED_PROOF_SCHEME()
+            )
+        );
+        bridge.settleBlockWithProof(blockNum2, stateRoot2, schemeId, a2, b2, c2, inputs2, tee2);
+
+        // Revogação também permanece bloqueada fail-closed com REJECTED_DEPRECATED_PROOF_SCHEME.
+        bridge.revokeProofScheme(schemeId);
         vm.expectRevert(
             abi.encodeWithSelector(
                 ArkheValidityBridge.DeprecatedProofScheme.selector, schemeId, bridge.REJECTED_DEPRECATED_PROOF_SCHEME()
@@ -545,6 +576,181 @@ contract DualFactorBn254TeeTest is Test {
         assertFalse(res.approved);
         assertEq(res.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
         assertEq(gate.lastNonce(signerKey), 0);
+    }
+
+    /// 5b. ActionGate rejeita downgrade via CAP_DUAL_FACTOR_BN254_TEE em modelos BLS12-381/PQ STARK
+    ///     e rejeita BN254 depreciado/revogado mesmo em modelos sem vínculo explícito de esquema.
+    function test_action_gate_rejects_dual_factor_downgrade_and_deprecated_bn254() public {
+        bytes memory pubkey = abi.encodePacked(agentSigner);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+
+        bytes32 modelBls = keccak256("model-bls12-381-active");
+        bytes32 modelPq = keccak256("model-pq-stark-active");
+        bytes32 modelUnbound = keccak256("model-unbound-legacy");
+
+        registry.registerProofScheme(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, true);
+        registry.registerProofScheme(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, true);
+        registry.setModelWithScheme(modelBls, address(mockModel), ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16);
+        registry.setModelWithScheme(modelPq, address(mockModel), ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH);
+        registry.setModel(modelUnbound, address(mockModel));
+
+        // 1. Modelo vinculado a BLS12-381 tentando executar via CAP_DUAL_FACTOR_BN254_TEE (com proofSchemeId BLS ou 0).
+        {
+            (ActionGate.ActionRequestV2 memory reqBls, bytes32 msgBls) = _buildDualFactorRequestV2(
+                AGENT_PK,
+                PROPOSAL_HASH,
+                modelBls,
+                1,
+                PROMPT,
+                gate.CAP_DUAL_FACTOR_BN254_TEE(),
+                bytes32(0),
+                bytes32(0),
+                ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16
+            );
+            uint256[2] memory inputs = [uint256(msgBls) % BN254_R, uint256(modelBls) % BN254_R];
+            (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) = _makeValidProof(inputs[0], inputs[1]);
+            bytes memory tee = _makeTeeAttestation(
+                msgBls,
+                PINNED_MR_ENCLAVE,
+                PINNED_MR_SIGNER,
+                uint64(block.timestamp - 30),
+                TCB_UP_TO_DATE,
+                WAVS_PK_1,
+                WAVS_PK_2
+            );
+            reqBls.dualFactor =
+                ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: inputs, teeAttestation: tee});
+            ActionGate.GateResult memory resBls = gate.executeRequestV2(reqBls);
+            assertFalse(resBls.approved);
+            assertEq(resBls.reasonCode, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+            assertEq(gate.lastNonce(signerKey), 0);
+
+            (ActionGate.ActionRequestV2 memory reqBlsZero, bytes32 msgBlsZero) = _buildDualFactorRequestV2(
+                AGENT_PK,
+                PROPOSAL_HASH,
+                modelBls,
+                1,
+                PROMPT,
+                gate.CAP_DUAL_FACTOR_BN254_TEE(),
+                bytes32(0),
+                bytes32(0),
+                bytes32(0)
+            );
+            uint256[2] memory inputsZero = [uint256(msgBlsZero) % BN254_R, uint256(modelBls) % BN254_R];
+            (uint256[2] memory az, uint256[2][2] memory bz, uint256[2] memory cz) =
+                _makeValidProof(inputsZero[0], inputsZero[1]);
+            bytes memory teeZero = _makeTeeAttestation(
+                msgBlsZero,
+                PINNED_MR_ENCLAVE,
+                PINNED_MR_SIGNER,
+                uint64(block.timestamp - 30),
+                TCB_UP_TO_DATE,
+                WAVS_PK_1,
+                WAVS_PK_2
+            );
+            reqBlsZero.dualFactor =
+                ActionGate.DualFactorProof({a: az, b: bz, c: cz, publicInputs: inputsZero, teeAttestation: teeZero});
+            ActionGate.GateResult memory resBlsZero = gate.executeRequestV2(reqBlsZero);
+            assertFalse(resBlsZero.approved);
+            assertEq(resBlsZero.reasonCode, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+            assertEq(gate.lastNonce(signerKey), 0);
+        }
+
+        // 2. Modelo vinculado a PQ STARK tentando executar via CAP_DUAL_FACTOR_BN254_TEE.
+        {
+            (ActionGate.ActionRequestV2 memory reqPq, bytes32 msgPq) = _buildDualFactorRequestV2(
+                AGENT_PK,
+                PROPOSAL_HASH,
+                modelPq,
+                1,
+                PROMPT,
+                gate.CAP_DUAL_FACTOR_BN254_TEE(),
+                bytes32(0),
+                bytes32(0),
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+            );
+            uint256[2] memory inputs = [uint256(msgPq) % BN254_R, uint256(modelPq) % BN254_R];
+            (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) = _makeValidProof(inputs[0], inputs[1]);
+            bytes memory tee = _makeTeeAttestation(
+                msgPq,
+                PINNED_MR_ENCLAVE,
+                PINNED_MR_SIGNER,
+                uint64(block.timestamp - 30),
+                TCB_UP_TO_DATE,
+                WAVS_PK_1,
+                WAVS_PK_2
+            );
+            reqPq.dualFactor = ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: inputs, teeAttestation: tee});
+            ActionGate.GateResult memory resPq = gate.executeRequestV2(reqPq);
+            assertFalse(resPq.approved);
+            assertEq(resPq.reasonCode, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+            assertEq(gate.lastNonce(signerKey), 0);
+        }
+
+        // 3. Modelo sem vínculo explícito de esquema com req.proofSchemeId não-BN254 é rejeitado.
+        {
+            (ActionGate.ActionRequestV2 memory reqUnboundBls, bytes32 msgUnboundBls) = _buildDualFactorRequestV2(
+                AGENT_PK,
+                PROPOSAL_HASH,
+                modelUnbound,
+                1,
+                PROMPT,
+                gate.CAP_DUAL_FACTOR_BN254_TEE(),
+                bytes32(0),
+                bytes32(0),
+                ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16
+            );
+            uint256[2] memory inputs = [uint256(msgUnboundBls) % BN254_R, uint256(modelUnbound) % BN254_R];
+            (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) = _makeValidProof(inputs[0], inputs[1]);
+            bytes memory tee = _makeTeeAttestation(
+                msgUnboundBls,
+                PINNED_MR_ENCLAVE,
+                PINNED_MR_SIGNER,
+                uint64(block.timestamp - 30),
+                TCB_UP_TO_DATE,
+                WAVS_PK_1,
+                WAVS_PK_2
+            );
+            reqUnboundBls.dualFactor =
+                ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: inputs, teeAttestation: tee});
+            ActionGate.GateResult memory resUnboundBls = gate.executeRequestV2(reqUnboundBls);
+            assertFalse(resUnboundBls.approved);
+            assertEq(resUnboundBls.reasonCode, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+            assertEq(gate.lastNonce(signerKey), 0);
+        }
+
+        // 4. Modelo sem vínculo explícito executando via CAP_DUAL_FACTOR_BN254_TEE é bloqueado após depreciação BN254.
+        registry.deprecateProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
+        {
+            (ActionGate.ActionRequestV2 memory reqDeprecated, bytes32 msgDeprecated) = _buildDualFactorRequestV2(
+                AGENT_PK,
+                PROPOSAL_HASH,
+                modelUnbound,
+                1,
+                PROMPT,
+                gate.CAP_DUAL_FACTOR_BN254_TEE(),
+                bytes32(0),
+                bytes32(0),
+                bytes32(0)
+            );
+            uint256[2] memory inputs = [uint256(msgDeprecated) % BN254_R, uint256(modelUnbound) % BN254_R];
+            (uint256[2] memory a, uint256[2][2] memory b, uint256[2] memory c) = _makeValidProof(inputs[0], inputs[1]);
+            bytes memory tee = _makeTeeAttestation(
+                msgDeprecated,
+                PINNED_MR_ENCLAVE,
+                PINNED_MR_SIGNER,
+                uint64(block.timestamp - 30),
+                TCB_UP_TO_DATE,
+                WAVS_PK_1,
+                WAVS_PK_2
+            );
+            reqDeprecated.dualFactor =
+                ActionGate.DualFactorProof({a: a, b: b, c: c, publicInputs: inputs, teeAttestation: tee});
+            ActionGate.GateResult memory resDeprecated = gate.executeRequestV2(reqDeprecated);
+            assertFalse(resDeprecated.approved);
+            assertEq(resDeprecated.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
+            assertEq(gate.lastNonce(signerKey), 0);
+        }
     }
 
     /// 6. Matriz cruzada: executeRequestV2 combina trust decay + skill pin + duplo fator BN254 + TEE.

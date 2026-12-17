@@ -177,6 +177,7 @@ def test_rpc_execute_action_uses_execute_request_v2_with_htn_metadata(monkeypatc
     reply_hash = keccak256_hex(reply)
     mmr_root = keccak256_hex(b"mmr-root-v2")
     tx_hash = keccak256_hex(b"tx-v2-rpc")
+    gate_addr = "0x000000000000000000000000000000000000beef"
     anchor_addr = "0x000000000000000000000000000000000000a11c"
     model_id = keccak256_hex(b"chatevm-mock-v0")
     parent_receipt_hash = keccak256_hex(b"parent-receipt-rpc")
@@ -212,9 +213,12 @@ def test_rpc_execute_action_uses_execute_request_v2_with_htn_metadata(monkeypatc
             )
             return {
                 "status": "0x1",
+                "transactionHash": tx_hash,
+                "to": gate_addr,
                 "logs": [
                     {
                         "address": anchor_addr,
+                        "transactionHash": tx_hash,
                         "topics": [
                             RECEIPT_ANCHORED_TOPIC0,
                             receipt_hash,
@@ -231,7 +235,7 @@ def test_rpc_execute_action_uses_execute_request_v2_with_htn_metadata(monkeypatc
 
     client = ActionGateClient(
         rpc_url="http://127.0.0.1:8545",
-        gate_address="0x000000000000000000000000000000000000beef",
+        gate_address=gate_addr,
         anchor_address=anchor_addr,
         model_id=model_id,
         private_key="0x" + (0xA11CE).to_bytes(32, "big").hex(),

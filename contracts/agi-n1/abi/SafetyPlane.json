@@ -39,6 +39,71 @@
     },
     {
       "inputs": [],
+      "name": "RECOVERY_APPROVAL_TTL",
+      "outputs": [
+        {
+          "internalType": "uint64",
+          "name": "",
+          "type": "uint64"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "RECOVERY_DISARM_CIRCUIT_BREAKER",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "RECOVERY_RELEASE_HOLD",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "RECOVERY_ROTATE_WARDEN",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "RECOVERY_UNPAUSE_MODEL",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "VETO_REASON_CONSENT_SCOPE_EXPIRED",
       "outputs": [
         {
@@ -169,6 +234,19 @@
     },
     {
       "inputs": [],
+      "name": "WARDEN_QUORUM",
+      "outputs": [
+        {
+          "internalType": "uint8",
+          "name": "",
+          "type": "uint8"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "activePolicyId",
       "outputs": [
         {
@@ -223,6 +301,19 @@
         }
       ],
       "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "actionHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "approveRecoveryAction",
+      "outputs": [],
+      "stateMutability": "nonpayable",
       "type": "function"
     },
     {
@@ -303,6 +394,35 @@
       "inputs": [
         {
           "internalType": "bytes32",
+          "name": "actionType",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "targetId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint256",
+          "name": "nonce",
+          "type": "uint256"
+        }
+      ],
+      "name": "computeRecoveryActionHash",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
           "name": "proposalHash",
           "type": "bytes32"
         },
@@ -321,6 +441,29 @@
         }
       ],
       "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "warden1",
+          "type": "address"
+        },
+        {
+          "internalType": "address",
+          "name": "warden2",
+          "type": "address"
+        },
+        {
+          "internalType": "address",
+          "name": "warden3",
+          "type": "address"
+        }
+      ],
+      "name": "configureWardenTriumvirate",
+      "outputs": [],
+      "stateMutability": "nonpayable",
       "type": "function"
     },
     {
@@ -366,6 +509,13 @@
         }
       ],
       "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "disarmCircuitBreaker",
+      "outputs": [],
+      "stateMutability": "nonpayable",
       "type": "function"
     },
     {
@@ -595,6 +745,63 @@
     {
       "inputs": [
         {
+          "internalType": "enum IGuardianHierarchy.GuardianRole",
+          "name": "role",
+          "type": "uint8"
+        }
+      ],
+      "name": "getGuardianAi",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "account",
+          "type": "address"
+        }
+      ],
+      "name": "getGuardianRole",
+      "outputs": [
+        {
+          "internalType": "enum IGuardianHierarchy.GuardianRole",
+          "name": "",
+          "type": "uint8"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "getProposalHoldState",
+      "outputs": [
+        {
+          "internalType": "enum IGuardianHierarchy.ProposalHoldState",
+          "name": "",
+          "type": "uint8"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "bytes32",
           "name": "proposalHash",
           "type": "bytes32"
@@ -649,6 +856,19 @@
       "type": "function"
     },
     {
+      "inputs": [],
+      "name": "getWardenTriumvirate",
+      "outputs": [
+        {
+          "internalType": "address[3]",
+          "name": "",
+          "type": "address[3]"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [
         {
           "internalType": "bytes32",
@@ -677,19 +897,39 @@
       "type": "function"
     },
     {
-      "inputs": [
+      "inputs": [],
+      "name": "guardianAlpha",
+      "outputs": [
         {
           "internalType": "address",
           "name": "",
           "type": "address"
         }
       ],
-      "name": "guardians",
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "guardianBeta",
       "outputs": [
         {
-          "internalType": "bool",
+          "internalType": "address",
           "name": "",
-          "type": "bool"
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "guardianGamma",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
         }
       ],
       "stateMutability": "view",
@@ -855,8 +1095,46 @@
       "type": "function"
     },
     {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "account",
+          "type": "address"
+        }
+      ],
+      "name": "isGuardianOrWarden",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [],
       "name": "isHeartbeatFresh",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "account",
+          "type": "address"
+        }
+      ],
+      "name": "isWarden",
       "outputs": [
         {
           "internalType": "bool",
@@ -948,6 +1226,19 @@
       "inputs": [
         {
           "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "pauseModel",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
           "name": "",
           "type": "bytes32"
         }
@@ -983,6 +1274,24 @@
       "type": "function"
     },
     {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "reasonCode",
+          "type": "bytes32"
+        }
+      ],
+      "name": "placeProposalHold",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
       "inputs": [],
       "name": "policyRegistry",
       "outputs": [
@@ -1009,6 +1318,25 @@
           "internalType": "bool",
           "name": "",
           "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "proposalHoldReason",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
         }
       ],
       "stateMutability": "view",
@@ -1077,6 +1405,19 @@
       "type": "function"
     },
     {
+      "inputs": [],
+      "name": "recoveryNonce",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [
         {
           "internalType": "bytes32",
@@ -1100,6 +1441,19 @@
         }
       ],
       "name": "registerConsentScope",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "releaseProposalHold",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -1159,6 +1513,24 @@
     {
       "inputs": [
         {
+          "internalType": "uint8",
+          "name": "index",
+          "type": "uint8"
+        },
+        {
+          "internalType": "address",
+          "name": "newWarden",
+          "type": "address"
+        }
+      ],
+      "name": "rotateWarden",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "bytes32",
           "name": "policyId",
           "type": "bytes32"
@@ -1208,19 +1580,6 @@
     {
       "inputs": [
         {
-          "internalType": "bool",
-          "name": "tripped",
-          "type": "bool"
-        }
-      ],
-      "name": "setCircuitBreaker",
-      "outputs": [],
-      "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
           "internalType": "uint256",
           "name": "maxGas",
           "type": "uint256"
@@ -1234,17 +1593,17 @@
     {
       "inputs": [
         {
-          "internalType": "address",
-          "name": "guardian",
-          "type": "address"
+          "internalType": "enum IGuardianHierarchy.GuardianRole",
+          "name": "role",
+          "type": "uint8"
         },
         {
-          "internalType": "bool",
-          "name": "enabled",
-          "type": "bool"
+          "internalType": "address",
+          "name": "account",
+          "type": "address"
         }
       ],
-      "name": "setGuardian",
+      "name": "setGuardianAi",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -1324,24 +1683,6 @@
           "type": "bytes32"
         },
         {
-          "internalType": "bool",
-          "name": "paused",
-          "type": "bool"
-        }
-      ],
-      "name": "setModelPaused",
-      "outputs": [],
-      "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "bytes32",
-          "name": "modelId",
-          "type": "bytes32"
-        },
-        {
           "internalType": "uint256",
           "name": "budget",
           "type": "uint256"
@@ -1366,24 +1707,6 @@
         }
       ],
       "name": "setProhibitedPiiScope",
-      "outputs": [],
-      "stateMutability": "nonpayable",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "bytes32",
-          "name": "proposalHash",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bool",
-          "name": "vetoed",
-          "type": "bool"
-        }
-      ],
-      "name": "setProposalVeto",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -1482,6 +1805,39 @@
         }
       ],
       "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "tripCircuitBreaker",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "triumvirateConfigured",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "unpauseModel",
+      "outputs": [],
+      "stateMutability": "nonpayable",
       "type": "function"
     },
     {
@@ -1684,18 +2040,24 @@
       "inputs": [
         {
           "indexed": true,
+          "internalType": "enum IGuardianHierarchy.GuardianRole",
+          "name": "role",
+          "type": "uint8"
+        },
+        {
+          "indexed": true,
           "internalType": "address",
-          "name": "guardian",
+          "name": "previousAccount",
           "type": "address"
         },
         {
-          "indexed": false,
-          "internalType": "bool",
-          "name": "enabled",
-          "type": "bool"
+          "indexed": true,
+          "internalType": "address",
+          "name": "newAccount",
+          "type": "address"
         }
       ],
-      "name": "GuardianUpdated",
+      "name": "GuardianAiUpdated",
       "type": "event"
     },
     {
@@ -1884,6 +2246,87 @@
           "type": "bytes32"
         },
         {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "vetoHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "warden",
+          "type": "address"
+        }
+      ],
+      "name": "ProposalHoldEscalated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "actor",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "enum IGuardianHierarchy.GuardianRole",
+          "name": "role",
+          "type": "uint8"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "reasonCode",
+          "type": "bytes32"
+        }
+      ],
+      "name": "ProposalHoldPlaced",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "actionHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "executor",
+          "type": "address"
+        }
+      ],
+      "name": "ProposalHoldReleased",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
           "indexed": false,
           "internalType": "bool",
           "name": "vetoed",
@@ -2029,6 +2472,93 @@
       "anonymous": false,
       "inputs": [
         {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "actionHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "warden",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint8",
+          "name": "approvalCount",
+          "type": "uint8"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint64",
+          "name": "expiresAt",
+          "type": "uint64"
+        }
+      ],
+      "name": "TriumvirateApprovalRecorded",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "uint8",
+          "name": "index",
+          "type": "uint8"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "previousWarden",
+          "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "newWarden",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "actionHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "WardenRotated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "warden1",
+          "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "warden2",
+          "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "warden3",
+          "type": "address"
+        }
+      ],
+      "name": "WardenTriumvirateConfigured",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
           "indexed": false,
           "internalType": "uint64",
           "name": "windowDuration",
@@ -2047,6 +2577,27 @@
     {
       "inputs": [
         {
+          "internalType": "bytes32",
+          "name": "actionHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "address",
+          "name": "warden",
+          "type": "address"
+        }
+      ],
+      "name": "AlreadyApproved",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "DuplicateWarden",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "uint64",
           "name": "providedTimestamp",
           "type": "uint64"
@@ -2061,13 +2612,45 @@
       "type": "error"
     },
     {
+      "inputs": [
+        {
+          "internalType": "enum IGuardianHierarchy.GuardianRole",
+          "name": "role",
+          "type": "uint8"
+        }
+      ],
+      "name": "InvalidGuardianRole",
+      "type": "error"
+    },
+    {
       "inputs": [],
       "name": "InvalidHeartbeat",
       "type": "error"
     },
     {
       "inputs": [],
+      "name": "InvalidProposalHash",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidRecoveryAction",
+      "type": "error"
+    },
+    {
+      "inputs": [],
       "name": "InvalidVetoSignature",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "uint8",
+          "name": "index",
+          "type": "uint8"
+        }
+      ],
+      "name": "InvalidWardenIndex",
       "type": "error"
     },
     {
@@ -2079,6 +2662,27 @@
         }
       ],
       "name": "PolicyNotActive",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "actionHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint8",
+          "name": "currentApprovals",
+          "type": "uint8"
+        },
+        {
+          "internalType": "uint8",
+          "name": "requiredApprovals",
+          "type": "uint8"
+        }
+      ],
+      "name": "QuorumNotReached",
       "type": "error"
     },
     {
@@ -2131,6 +2735,11 @@
     },
     {
       "inputs": [],
+      "name": "TriumvirateAlreadyConfigured",
+      "type": "error"
+    },
+    {
+      "inputs": [],
       "name": "Unauthorized",
       "type": "error"
     },
@@ -2140,7 +2749,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "e3008b218abc9f7871801bbc931d5328853751841d11e02df4495197c4236def",
+  "abi_sha256": "0191b056cf8294ac5d79047ef8c1c47a1dbdf338e68edfdf6b1e252542bf643b",
   "contract": "SafetyPlane",
   "evm_version": "cancun",
   "schema_version": "agi-n1-abi-v1",

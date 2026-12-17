@@ -10,8 +10,10 @@ use crate::{valid_id, valid_key, CallerAuthKey, CallerToken};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::path::Path;
-use std::sync::Mutex;
+use std::pin::Pin;
+use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 pub const KMS_KEYRING_SCHEMA: &str = "arkhe-kms-keyring/v1";
 pub const OIDC_CONFIG_SCHEMA: &str = "arkhe-oidc-config/v1";
@@ -307,6 +309,36 @@ pub fn verify_oidc_jwt(
     Ok(claims)
 }
 
+/// Future boxed usado pelas interfaces assíncronas de sincronização de revogações.
+pub type RevocationBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Registro serializável de revogação de token (`jti` ou `nonce`) usado tanto
+/// na hidratação em lote a partir do banco quanto em eventos `LISTEN/NOTIFY`.
+///
+/// `expires_at == 0` representa uma revogação permanente de operador.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RevocationEntry {
+    pub tenant_id: String,
+    pub token_id: String,
+    pub expires_at: i64,
+    #[serde(default)]
+    pub is_global: bool,
+}
+
+/// Contrato de persistência e hidratação distribuída de tokens revogados.
+pub trait RevocationSyncBackend: Send + Sync {
+    /// Carrega todas as revogações ativas (não expiradas e permanentes).
+    fn load_active_revocations(
+        &self,
+    ) -> RevocationBoxFuture<'_, anyhow::Result<Vec<RevocationEntry>>>;
+
+    /// Persiste uma revogação de forma durável e notifica réplicas irmãs.
+    fn persist_revocation<'a>(
+        &'a self,
+        entry: &'a RevocationEntry,
+    ) -> RevocationBoxFuture<'a, anyhow::Result<()>>;
+}
+
 #[derive(Debug, Default)]
 struct RevocationEntries {
     global: HashMap<String, i64>,
@@ -321,7 +353,7 @@ struct RevocationEntries {
 /// [`Self::revoke_for_tenant`] match only requests belonging to that tenant.
 #[derive(Debug, Default)]
 pub struct RevocationList {
-    entries: Mutex<RevocationEntries>,
+    entries: RwLock<RevocationEntries>,
 }
 
 impl RevocationList {
@@ -329,8 +361,51 @@ impl RevocationList {
         Self::default()
     }
 
+    fn read_entries(&self) -> RwLockReadGuard<'_, RevocationEntries> {
+        self.entries.read().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn write_entries(&self) -> RwLockWriteGuard<'_, RevocationEntries> {
+        self.entries.write().unwrap_or_else(|err| err.into_inner())
+    }
+
     fn is_entry_active(expires_at: i64, now_unix: i64) -> bool {
         expires_at == 0 || now_unix < expires_at
+    }
+
+    fn validate_entry(entry: &RevocationEntry) -> anyhow::Result<()> {
+        if !valid_key(&entry.token_id) {
+            anyhow::bail!("invalid revocation token id");
+        }
+        if !entry.is_global && !valid_key(&entry.tenant_id) {
+            anyhow::bail!("invalid revocation tenant id");
+        }
+        if entry.expires_at < 0 {
+            anyhow::bail!("invalid revocation expires_at");
+        }
+        Ok(())
+    }
+
+    fn insert_entry_locked(
+        guard: &mut RevocationEntries,
+        entry: &RevocationEntry,
+        now_unix: i64,
+    ) -> bool {
+        if !Self::is_entry_active(entry.expires_at, now_unix) {
+            return false;
+        }
+        if entry.is_global {
+            guard
+                .global
+                .insert(entry.token_id.clone(), entry.expires_at);
+        } else {
+            guard
+                .by_tenant
+                .entry(entry.tenant_id.clone())
+                .or_default()
+                .insert(entry.token_id.clone(), entry.expires_at);
+        }
+        true
     }
 
     /// Revoke a token identifier (`jti` or `nonce`) globally across all tenants
@@ -339,7 +414,7 @@ impl RevocationList {
         if !valid_key(token_id) {
             anyhow::bail!("invalid revocation token id");
         }
-        let mut guard = self.entries.lock().expect("revocation lock");
+        let mut guard = self.write_entries();
         guard.global.insert(token_id.to_string(), expires_at);
         Ok(())
     }
@@ -358,7 +433,7 @@ impl RevocationList {
         if !valid_key(token_id) {
             anyhow::bail!("invalid revocation token id");
         }
-        let mut guard = self.entries.lock().expect("revocation lock");
+        let mut guard = self.write_entries();
         guard
             .by_tenant
             .entry(tenant_id.to_string())
@@ -367,9 +442,49 @@ impl RevocationList {
         Ok(())
     }
 
+    /// Aplica uma única entrada de revogação (por exemplo, recebida via `NOTIFY`).
+    /// Retorna `true` se a entrada estava ativa em `now_unix` e foi aplicada.
+    pub fn apply_entry(&self, entry: &RevocationEntry, now_unix: i64) -> anyhow::Result<bool> {
+        Self::validate_entry(entry)?;
+        let mut guard = self.write_entries();
+        Ok(Self::insert_entry_locked(&mut guard, entry, now_unix))
+    }
+
+    /// Hidrata em lote a lista local de revogações a partir de um iterador de
+    /// [`RevocationEntry`], aplicando apenas entradas ativas em `now_unix` e
+    /// removendo entradas expiradas sob um único lock de escrita.
+    pub fn hydrate_entries<I>(&self, entries: I, now_unix: i64) -> anyhow::Result<usize>
+    where
+        I: IntoIterator<Item = RevocationEntry>,
+    {
+        let validated: Vec<RevocationEntry> = entries
+            .into_iter()
+            .map(|entry| {
+                Self::validate_entry(&entry)?;
+                Ok(entry)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+
+        let mut guard = self.write_entries();
+        let mut applied = 0usize;
+        for entry in &validated {
+            if Self::insert_entry_locked(&mut guard, entry, now_unix) {
+                applied += 1;
+            }
+        }
+        guard
+            .global
+            .retain(|_, exp| Self::is_entry_active(*exp, now_unix));
+        for tenant_entries in guard.by_tenant.values_mut() {
+            tenant_entries.retain(|_, exp| Self::is_entry_active(*exp, now_unix));
+        }
+        guard.by_tenant.retain(|_, entries| !entries.is_empty());
+        Ok(applied)
+    }
+
     /// Returns true if `token_id` is currently revoked globally at `now_unix`.
     pub fn is_revoked(&self, token_id: &str, now_unix: i64) -> bool {
-        let guard = self.entries.lock().expect("revocation lock");
+        let guard = self.read_entries();
         guard
             .global
             .get(token_id)
@@ -379,7 +494,7 @@ impl RevocationList {
     /// Returns true if `token_id` is currently revoked at `now_unix` either
     /// globally (operator revocation) or specifically for `tenant_id`.
     pub fn is_revoked_for_tenant(&self, tenant_id: &str, token_id: &str, now_unix: i64) -> bool {
-        let guard = self.entries.lock().expect("revocation lock");
+        let guard = self.read_entries();
         if guard
             .global
             .get(token_id)
@@ -396,7 +511,7 @@ impl RevocationList {
 
     /// Prune expired revocation entries across global and tenant buckets to bound memory.
     pub fn prune_expired(&self, now_unix: i64) -> usize {
-        let mut guard = self.entries.lock().expect("revocation lock");
+        let mut guard = self.write_entries();
         let before_global = guard.global.len();
         guard
             .global
@@ -700,5 +815,137 @@ mod tests {
         assert!(!list.is_revoked_for_tenant("tenant-a", "jti-shared", 999));
         assert!(list.is_revoked_for_tenant("tenant-b", "jti-global", 1_500));
         assert_eq!(list.prune_expired(2_000), 1);
+    }
+
+    #[test]
+    fn revocation_list_hydrate_entries_handles_global_permanent_tenant_and_expired() {
+        let list = RevocationList::new();
+        // Pre-existing expired entry must be pruned during hydration.
+        list.revoke_for_tenant("tenant-old", "jti-stale", 500)
+            .unwrap();
+
+        let hydrated = list
+            .hydrate_entries(
+                vec![
+                    RevocationEntry {
+                        tenant_id: "tenant-a".into(),
+                        token_id: "jti-a".into(),
+                        expires_at: 2_000,
+                        is_global: false,
+                    },
+                    RevocationEntry {
+                        tenant_id: "operator-tenant".into(),
+                        token_id: "jti-global-perm".into(),
+                        expires_at: 0,
+                        is_global: true,
+                    },
+                    RevocationEntry {
+                        tenant_id: "tenant-a".into(),
+                        token_id: "jti-already-expired".into(),
+                        expires_at: 999,
+                        is_global: false,
+                    },
+                ],
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(hydrated, 2);
+
+        // Tenant-scoped entry only blocks tenant-a.
+        assert!(list.is_revoked_for_tenant("tenant-a", "jti-a", 1_500));
+        assert!(!list.is_revoked_for_tenant("tenant-b", "jti-a", 1_500));
+
+        // Permanent global entry blocks any tenant even far in the future and survives pruning.
+        assert!(list.is_revoked_for_tenant("tenant-a", "jti-global-perm", i64::MAX - 1));
+        assert!(list.is_revoked_for_tenant("tenant-b", "jti-global-perm", i64::MAX - 1));
+        assert!(list.is_revoked("jti-global-perm", i64::MAX - 1));
+
+        // Expired entries were filtered and stale entries pruned.
+        assert!(!list.is_revoked_for_tenant("tenant-a", "jti-already-expired", 1_000));
+        assert!(!list.is_revoked_for_tenant("tenant-old", "jti-stale", 400));
+
+        // Invalid entries fail validation without mutating the list.
+        let err = list.hydrate_entries(
+            vec![RevocationEntry {
+                tenant_id: "".into(),
+                token_id: "jti-bad".into(),
+                expires_at: 2_000,
+                is_global: false,
+            }],
+            1_000,
+        );
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn revocation_list_recovers_from_poisoned_rwlock() {
+        let list = std::sync::Arc::new(RevocationList::new());
+        list.revoke("jti-before-panic", 5_000).unwrap();
+
+        let cloned = std::sync::Arc::clone(&list);
+        let _ = std::thread::spawn(move || {
+            let _guard = cloned.entries.write().unwrap();
+            panic!("simulated panic while holding revocation write lock");
+        })
+        .join();
+
+        assert!(list.entries.is_poisoned());
+        // Read and write paths must remain operational after poison.
+        assert!(list.is_revoked("jti-before-panic", 1_000));
+        list.revoke_for_tenant("tenant-a", "jti-after-panic", 5_000)
+            .unwrap();
+        assert!(list.is_revoked_for_tenant("tenant-a", "jti-after-panic", 1_000));
+    }
+
+    #[tokio::test]
+    async fn revocation_sync_backend_trait_hydrates_and_persists() {
+        struct InMemoryRevocationBackend {
+            stored: Mutex<Vec<RevocationEntry>>,
+        }
+
+        impl RevocationSyncBackend for InMemoryRevocationBackend {
+            fn load_active_revocations(
+                &self,
+            ) -> RevocationBoxFuture<'_, anyhow::Result<Vec<RevocationEntry>>> {
+                Box::pin(async move {
+                    let entries = self
+                        .stored
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    Ok(entries)
+                })
+            }
+
+            fn persist_revocation<'a>(
+                &'a self,
+                entry: &'a RevocationEntry,
+            ) -> RevocationBoxFuture<'a, anyhow::Result<()>> {
+                Box::pin(async move {
+                    self.stored
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(entry.clone());
+                    Ok(())
+                })
+            }
+        }
+
+        let backend = InMemoryRevocationBackend {
+            stored: Mutex::new(Vec::new()),
+        };
+        let entry = RevocationEntry {
+            tenant_id: "tenant-x".into(),
+            token_id: "jti-sync-1".into(),
+            expires_at: 3_000,
+            is_global: false,
+        };
+        backend.persist_revocation(&entry).await.unwrap();
+
+        let loaded = backend.load_active_revocations().await.unwrap();
+        let list = RevocationList::new();
+        assert_eq!(list.hydrate_entries(loaded, 1_000).unwrap(), 1);
+        assert!(list.is_revoked_for_tenant("tenant-x", "jti-sync-1", 2_000));
+        assert!(!list.is_revoked_for_tenant("tenant-y", "jti-sync-1", 2_000));
     }
 }
