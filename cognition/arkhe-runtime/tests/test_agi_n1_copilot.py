@@ -129,7 +129,7 @@ class _StubJsonRpcGateServer:
     def __init__(self) -> None:
         abi_bundle = load_action_gate_abi()
         self.compute_digest_selector: bytes = abi_bundle["selectors"]["computeSigningDigest"]
-        self.evaluate_selector: bytes = abi_bundle["selectors"]["evaluateProposal"]
+        self.evaluate_selector: bytes = abi_bundle["selectors"]["evaluateProposalWithCompliance"]
         self.receipt_sealed_topic0: str = abi_bundle["event_topics"]["AgiN1ReceiptSealed"]
         self.policy_id = keccak256_hex(b"agi-n1-stage0-policy-v1")
         self.policy_version = "2026.01-stage0"
@@ -344,7 +344,7 @@ class AgiN1CopilotShimContractTests(unittest.TestCase):
         bundled_abi = copilot_shim.load_action_gate_abi()
         self.assertEqual(bundled_abi["contract"], "AgiN1GateFacade")
         for bundle in (agi_core_bundle, bundled_abi):
-            for fn_name in ("computeSigningDigest", "evaluateProposal"):
+            for fn_name in ("computeSigningDigest", "evaluateProposalWithCompliance"):
                 self.assertEqual(
                     bundle["selectors"][fn_name],
                     canonical_selectors[fn_name],

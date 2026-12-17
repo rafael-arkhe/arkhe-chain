@@ -402,6 +402,7 @@ fn weights_hash_hex(weights: &[i64]) -> String {
 
 #[test]
 fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
+    use arkhe_gate_fp_core::compute_weights_hash_fp;
     use metacognitive_gate::contract::{
         AUTHORIZED_FOR_INTEGRATION, REJECTED_APPROVAL_REPLAY, REJECTED_AUTHORITY_VIOLATION,
         REJECTED_BUDGET_EXHAUSTED, REJECTED_CATASTROPHIC_FORGETTING_RISK,
@@ -413,6 +414,26 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
         GateStateResponse, FIXED_POINT_SCALE,
     };
 
+    let hash_hex = |weights: &[i64]| -> String {
+        let digest = compute_weights_hash_fp(weights).expect("vetor de pesos não vazio");
+        let mut out = String::with_capacity(66);
+        out.push_str("0x");
+        for b in digest {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    };
+
+    let h0 = hash_hex(&[0]);
+    let h_one = hash_hex(&[1_000_000]);
+    let h_over = hash_hex(&[5_000_001]);
+    let h_stale = hash_hex(&[1]);
+    let h1 = hash_hex(&[4_000_000]);
+    let h_budget = hash_hex(&[8_500_000]);
+    let h2 = hash_hex(&[8_000_000]);
+    let h3 = hash_hex(&[11_000_000]);
+
     let mut deps = mock_dependencies();
     let mut env = mock_env();
     env.block.chain_id = "uni-7".to_string();
@@ -423,17 +444,78 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
     let agents_dao = deps.api.addr_make("agentsdao");
     let relayer = deps.api.addr_make("relayer");
 
-    let h0 = weights_hash_hex(&[0]);
-    let h_mg1_before = weights_hash_hex(&[0, 0]);
-    let h_mg1_after = weights_hash_hex(&[2_000_000, 0]);
-    let h_stale_before = weights_hash_hex(&[999_999]);
-    let h_stale_after = weights_hash_hex(&[1_999_999]);
-    let h_delta_over = weights_hash_hex(&[5_000_001]);
-    let h_forget = weights_hash_hex(&[1_000_000]);
-    let h1 = weights_hash_hex(&[4_000_000]);
-    let h_budget_over = weights_hash_hex(&[8_500_000]);
-    let h2 = weights_hash_hex(&[8_000_000]);
-    let h3 = weights_hash_hex(&[11_000_000]);
+    // Rejeita instanciação com limiares inválidos MG-6 (max_delta_norm == 0, max_cumulative < max_delta, max_budget == 0 ou > 1e6, delta_tolerance > max_delta).
+    for invalid_policy in [
+        GatePolicyMsg {
+            max_delta_norm: 0,
+            max_budget_ratio: 800_000,
+            max_forgetting_tolerance: 150_000,
+            max_cumulative_delta_norm: 10 * FIXED_POINT_SCALE,
+            delta_tolerance: 0,
+            allowed_scopes: vec!["lifelong_projector.encoder".to_string()],
+        },
+        GatePolicyMsg {
+            max_delta_norm: 5 * FIXED_POINT_SCALE,
+            max_budget_ratio: 800_000,
+            max_forgetting_tolerance: 150_000,
+            max_cumulative_delta_norm: 4 * FIXED_POINT_SCALE,
+            delta_tolerance: 1,
+            allowed_scopes: vec!["lifelong_projector.encoder".to_string()],
+        },
+        GatePolicyMsg {
+            max_delta_norm: 5 * FIXED_POINT_SCALE,
+            max_budget_ratio: 0,
+            max_forgetting_tolerance: 150_000,
+            max_cumulative_delta_norm: 10 * FIXED_POINT_SCALE,
+            delta_tolerance: 1,
+            allowed_scopes: vec!["lifelong_projector.encoder".to_string()],
+        },
+        GatePolicyMsg {
+            max_delta_norm: 5 * FIXED_POINT_SCALE,
+            max_budget_ratio: FIXED_POINT_SCALE + 1,
+            max_forgetting_tolerance: 150_000,
+            max_cumulative_delta_norm: 10 * FIXED_POINT_SCALE,
+            delta_tolerance: 1,
+            allowed_scopes: vec!["lifelong_projector.encoder".to_string()],
+        },
+        GatePolicyMsg {
+            max_delta_norm: 5 * FIXED_POINT_SCALE,
+            max_budget_ratio: 800_000,
+            max_forgetting_tolerance: FIXED_POINT_SCALE + 1,
+            max_cumulative_delta_norm: 10 * FIXED_POINT_SCALE,
+            delta_tolerance: 1,
+            allowed_scopes: vec!["lifelong_projector.encoder".to_string()],
+        },
+        GatePolicyMsg {
+            max_delta_norm: 5 * FIXED_POINT_SCALE,
+            max_budget_ratio: 800_000,
+            max_forgetting_tolerance: 150_000,
+            max_cumulative_delta_norm: 10 * FIXED_POINT_SCALE,
+            delta_tolerance: 5 * FIXED_POINT_SCALE + 1,
+            allowed_scopes: vec!["lifelong_projector.encoder".to_string()],
+        },
+    ] {
+        let err = instantiate(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            InstantiateMsg {
+                evm_hub_chain_id: EVM_HUB_CHAIN_ID,
+                evm_hub_contract: EVM_HUB_CONTRACT.to_string(),
+                validator_pubkeys: pubkeys_from(&keys),
+                quorum_threshold: 2,
+                initial_model_id: "arkhe-core@1.0.0".to_string(),
+                initial_model_address: INITIAL_MODEL_ADDR.to_string(),
+                initial_model_hash: h0.clone(),
+                gate_policy: Some(invalid_policy),
+                dao_dao_authority: Some(daodao.to_string()),
+                agents_dao_authority: Some(agents_dao.to_string()),
+                enforce_uni7_pilot: true,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContractError::InvalidPolicy { .. }));
+    }
 
     // Rejeita instanciação com escopo proibido (MG-6) ou autoridades DAO idênticas.
     let bad_policy = GatePolicyMsg {
@@ -585,7 +667,7 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
                 "p-wrong-chain",
                 "m1",
                 &h0,
-                &h_forget,
+                &h_one,
                 vec![0],
                 vec![1_000_000],
                 1_000_000,
@@ -597,7 +679,9 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
     .unwrap_err();
     assert!(matches!(err, ContractError::WrongPilotChain { .. }));
 
-    // MG-1: delta falsificado (vetores dão 2.0, declara 1.0).
+    // MG-1: delta falsificado (vetores dão 2.0, declara 1.0, hashes coerentes com os vetores).
+    let h0_2d = hash_hex(&[0, 0]);
+    let h2_2d = hash_hex(&[2_000_000, 0]);
     let res = execute(
         deps.as_mut(),
         env.clone(),
@@ -606,8 +690,8 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
             proposal: make_prop(
                 "p-mg1",
                 "m1",
-                &h_mg1_before,
-                &h_mg1_after,
+                &h0_2d,
+                &h2_2d,
                 vec![0, 0],
                 vec![2_000_000, 0],
                 1_000_000,
@@ -623,12 +707,37 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
     assert_eq!(dec.recomputed_delta_norm, Some(2_000_000));
     assert_eq!(dec.proof_hash.len(), 64);
 
+    // MG-1/MG-4: pesos sintéticos divergentes do model_hash_after -> REJECTED_FALSIFIED_METRICS (fail-closed).
+    let res_synth = execute(
+        deps.as_mut(),
+        env.clone(),
+        message_info(&relayer, &[]),
+        ExecuteMsg::EvaluateAndPromote {
+            proposal: make_prop(
+                "p-mg1-synthetic-weights",
+                "m1",
+                &h0,
+                &h1,
+                vec![0],
+                vec![1_000_000],
+                1_000_000,
+                100_000,
+                10_000,
+            ),
+        },
+    )
+    .unwrap();
+    let dec_synth: GateDecisionMsg = from_json(res_synth.data.unwrap()).unwrap();
+    assert!(!dec_synth.approved);
+    assert_eq!(dec_synth.status, REJECTED_FALSIFIED_METRICS);
+    assert_eq!(dec_synth.recomputed_delta_norm, None);
+
     // MG-6: escopo proibido.
     let mut p_scope = make_prop(
         "p-mg6",
         "m1",
         &h0,
-        &h_forget,
+        &h_one,
         vec![0],
         vec![1_000_000],
         1_000_000,
@@ -646,7 +755,7 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
     let dec: GateDecisionMsg = from_json(res.data.unwrap()).unwrap();
     assert_eq!(dec.status, REJECTED_AUTHORITY_VIOLATION);
 
-    // MG-4: predecessor obsoleto (vetores consistentes com seus hashes, porém divergentes de active_model_hash).
+    // MG-4: predecessor obsoleto (compromisso dos pesos é válido, mas model_hash_before != active_model_hash).
     let res = execute(
         deps.as_mut(),
         env.clone(),
@@ -655,11 +764,11 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
             proposal: make_prop(
                 "p-mg4",
                 "m1",
-                &h_stale_before,
-                &h_stale_after,
-                vec![999_999],
-                vec![1_999_999],
-                1_000_000,
+                &h_stale,
+                &h_one,
+                vec![1],
+                vec![1_000_000],
+                999_999,
                 100_000,
                 10_000,
             ),
@@ -679,7 +788,7 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
                 "p-mg3-delta",
                 "m1",
                 &h0,
-                &h_delta_over,
+                &h_over,
                 vec![0],
                 vec![5_000_001],
                 5_000_001,
@@ -701,7 +810,7 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
                 "p-mg3-forget",
                 "m1",
                 &h0,
-                &h_forget,
+                &h_one,
                 vec![0],
                 vec![1_000_000],
                 1_000_000,
@@ -792,7 +901,7 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
                 "p-recomp-budget",
                 "m2",
                 &h1,
-                &h_budget_over,
+                &h_budget,
                 vec![4_000_000],
                 vec![8_500_000],
                 4_500_000,
@@ -953,7 +1062,7 @@ fn gate_mg1_to_mg7_dual_dao_zero_delta_replay_and_uni7_pilot() {
     assert_eq!(gate_state.active_model_hash, h2);
     assert_eq!(gate_state.cumulative_delta_norm, 8_000_000);
     assert_eq!(gate_state.bridge_nonce, 3);
-    assert!(gate_state.gate_ledger_length >= 10);
+    assert!(gate_state.gate_ledger_length >= 11);
 
     let entry0: GateLedgerEntryResponse = from_json(
         query(

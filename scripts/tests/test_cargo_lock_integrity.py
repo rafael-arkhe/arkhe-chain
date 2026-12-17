@@ -1,4 +1,5 @@
 import ast
+import re
 import sys
 import tempfile
 import tomllib
@@ -15,6 +16,41 @@ import check_cargo_manifests  # noqa: E402
 CARGO_LOCK = REPO_ROOT / "Cargo.lock"
 CARGO_TOML = REPO_ROOT / "Cargo.toml"
 COGNITION_CONFORMANCE = REPO_ROOT / "scripts" / "cognition_conformance.py"
+
+MIN_HICKORY_VERSION = (0, 26, 2)
+_SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([^+]+))?(?:\+.+)?$")
+
+
+def _is_version_below(version: str, minimum: tuple[int, int, int]) -> bool:
+    match = _SEMVER_RE.match(version)
+    if not match:
+        return True
+    core = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    prerelease = match.group(4)
+    if core != minimum:
+        return core < minimum
+    return prerelease is not None
+
+
+def find_forbidden_lockfile_packages(lockfile_data: dict) -> list[str]:
+    """Return human-readable errors for forbidden libp2p umbrella or vulnerable hickory entries."""
+    errors: list[str] = []
+    for pkg in lockfile_data.get("package", []):
+        name = pkg.get("name", "")
+        version = pkg.get("version", "")
+        if name == "libp2p":
+            errors.append(
+                f"forbidden umbrella crate {name} {version} "
+                "(use direct libp2p-* sub-crates instead)"
+            )
+        elif name in ("hickory-proto", "hickory-resolver") and _is_version_below(
+            version, MIN_HICKORY_VERSION
+        ):
+            min_str = ".".join(str(part) for part in MIN_HICKORY_VERSION)
+            errors.append(
+                f"vulnerable {name} {version} (< {min_str}) is forbidden in root Cargo.lock"
+            )
+    return errors
 
 
 def find_ambiguous_lockfile_dependencies(lockfile_data: dict) -> list[str]:
@@ -69,6 +105,59 @@ class CargoLockIntegrityTests(unittest.TestCase):
             [],
             "Found ambiguous Cargo.lock dependency entries:\n" + "\n".join(errors),
         )
+
+    def test_repository_cargo_lock_excludes_libp2p_umbrella_and_vulnerable_hickory(self):
+        lockfile_data = tomllib.loads(CARGO_LOCK.read_text(encoding="utf-8"))
+        self.assertGreater(len(lockfile_data.get("package", [])), 0)
+        errors = find_forbidden_lockfile_packages(lockfile_data)
+        self.assertEqual(
+            errors,
+            [],
+            "Found forbidden Cargo.lock package entries:\n" + "\n".join(errors),
+        )
+
+    def test_rejects_libp2p_umbrella_and_old_hickory_versions(self):
+        vulnerable_sample = tomllib.loads(
+            """
+            version = 4
+
+            [[package]]
+            name = "libp2p"
+            version = "0.56.0"
+
+            [[package]]
+            name = "hickory-proto"
+            version = "0.25.2"
+
+            [[package]]
+            name = "hickory-resolver"
+            version = "0.25.2"
+            """
+        )
+        errors = find_forbidden_lockfile_packages(vulnerable_sample)
+        self.assertEqual(len(errors), 3)
+        self.assertIn("libp2p 0.56.0", errors[0])
+        self.assertIn("hickory-proto 0.25.2", errors[1])
+        self.assertIn("hickory-resolver 0.25.2", errors[2])
+
+        clean_sample = tomllib.loads(
+            """
+            version = 4
+
+            [[package]]
+            name = "libp2p-swarm"
+            version = "0.47.0"
+
+            [[package]]
+            name = "hickory-proto"
+            version = "0.26.4"
+
+            [[package]]
+            name = "hickory-resolver"
+            version = "0.26.4"
+            """
+        )
+        self.assertEqual(find_forbidden_lockfile_packages(clean_sample), [])
 
     def test_accepts_qualified_multi_version_and_unqualified_single_version_entries(
         self,
