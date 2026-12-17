@@ -15,8 +15,42 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect affected crates and paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      affected: ${{ steps.detect.outputs.affected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve Cargo dependency graph and extra paths
+        id: detect
+        uses: rafael-arkhe/arkhe/.github/actions/cargo-affected-changes@0f65e1f467c0dc206b97f27cfe8e9db6af6b9013
+        with:
+          manifests: |
+            integration/arkhe-ollama/Cargo.toml
+            verification/crates/arkhe-verify-cli/Cargo.toml
+            verification/crates/arkhe-verify-wasm/Cargo.toml
+          extra-paths: |
+            packaging/windows/**
+            apps/arkhe-intra/**
+            packages/**
+            scripts/build_verifier.py
+            scripts/ensure_verifier_wasm.mjs
+            config/ollama.json
+            config/architecture.json
+            package.json
+            pnpm-lock.yaml
+            pnpm-workspace.yaml
+            .github/workflows/windows-msi.yml
+
   windows-msi:
     name: windows-msi-unsigned-ci-verify
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -44,10 +78,6 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: "8.0.x"
-      - name: Install wasm-pack
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
-        with:
-          tool: wasm-pack@0.14.0
       - name: Install WiX 5.0.2
         shell: pwsh
         run: |
