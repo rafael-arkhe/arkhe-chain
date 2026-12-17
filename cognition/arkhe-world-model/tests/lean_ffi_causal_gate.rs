@@ -80,7 +80,7 @@ fn causal_simulator_accepts_safe_intervention_via_lean_ffi() {
         .simulate_causal(&scenario)
         .expect("intervenção causal segura deve ser aprovada pelo núcleo Lean 4");
     assert_eq!(outcome.predicted_value_bps, 5_000);
-    assert_eq!(outcome.uncertainty_bps, 400);
+    assert_eq!(outcome.uncertainty_bps, Some(400));
     assert_eq!(wer.module_id, "arkhe-world-model");
 }
 
