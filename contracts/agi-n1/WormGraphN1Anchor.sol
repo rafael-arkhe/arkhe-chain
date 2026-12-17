@@ -30,6 +30,7 @@ contract WormGraphN1Anchor is IWormGraphN1Anchor {
     error ProhibitedPiiScope(bytes32 consentScope);
     error ProposalNotAnchored(bytes32 receiptHash);
     error HumanDecisionAlreadyRecorded(bytes32 receiptHash);
+    error UnauthorizedAttendant(address attendant);
     error InvalidAttendantSignature();
     error InvalidDecisionKind();
 
@@ -197,6 +198,7 @@ contract WormGraphN1Anchor is IWormGraphN1Anchor {
         bytes calldata attendantSignature
     ) external returns (HumanDecisionRecord memory record) {
         if (attendant == address(0)) revert ZeroAddress();
+        if (!safetyPlane.isAuthorizedAttendant(attendant)) revert UnauthorizedAttendant(attendant);
         if (decisionKind == bytes32(0) || finalActionHash == bytes32(0)) {
             revert InvalidDecisionKind();
         }

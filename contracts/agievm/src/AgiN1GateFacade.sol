@@ -247,7 +247,7 @@ contract AgiN1GateFacade {
         ComplianceContext calldata compliance,
         bytes calldata signature
     ) external returns (FacadeDecision memory decision) {
-        return _evaluateProposalInternal(proposal, compliance, signature, true);
+        return _evaluateProposalInternal(proposal, compliance, signature);
     }
 
     /// @notice Retorna verdadeiro se o `receiptHash` corresponder a um recibo aprovado e selado por esta fachada.
@@ -272,7 +272,7 @@ contract AgiN1GateFacade {
         if (_anchoring) revert ReentrancyDetected();
         if (address(wormGraphN1Anchor) == address(0)) revert WormGraphN1AnchorNotSet();
         _anchoring = true;
-        decision = _evaluateProposalInternal(proposal, compliance, signature, true);
+        decision = _evaluateProposalInternal(proposal, compliance, signature);
         if (decision.approved) {
             (sequence, parentHash, mmrRoot) = wormGraphN1Anchor.anchorProposalReceipt(decision.receipt, chatSeed);
         }
@@ -282,8 +282,7 @@ contract AgiN1GateFacade {
     function _evaluateProposalInternal(
         Proposal calldata proposal,
         ComplianceContext calldata compliance,
-        bytes calldata signature,
-        bool enforceCompliance
+        bytes calldata signature
     ) private returns (FacadeDecision memory decision) {
         // ---------------------------------------------------------------------
         // G1: Signatário autorizado, nonce monotônico, assinatura e resolução exata/pinada no ModelRegistry
@@ -345,15 +344,15 @@ contract AgiN1GateFacade {
         }
 
         (bool modelOk, bytes32 modelFailCode, string memory exactVersion, bytes32 pinnedModelId) =
-            _resolveModelG1(proposal, enforceCompliance);
+            _resolveModelG1(proposal);
         if (!modelOk) {
             return _finalize(proposal, compliance, false, bytes32(0), bytes32(0), modelFailCode, "", bytes32(0));
         }
         // ---------------------------------------------------------------------
-        // G2: Avaliação fail-closed no SafetyPlane (veto assinado + conformidade M6)
+        // G2: Avaliação fail-closed no SafetyPlane (veto assinado + conformidade M6 obrigatória)
         // ---------------------------------------------------------------------
         (bool safetyAllowed, bytes32 safetyReason, bytes32 vetoHash, bool safetyIndeterminate) =
-            _evaluateSafetyG2(proposal, compliance, enforceCompliance);
+            _evaluateSafetyG2(proposal, compliance);
         if (safetyIndeterminate) {
             return _finalize(
                 proposal,
@@ -429,7 +428,7 @@ contract AgiN1GateFacade {
         );
     }
 
-    function _resolveModelG1(Proposal calldata proposal, bool requirePinned)
+    function _resolveModelG1(Proposal calldata proposal)
         private
         view
         returns (bool ok, bytes32 failCode, string memory exactVersion, bytes32 pinnedModelId)
@@ -445,74 +444,35 @@ contract AgiN1GateFacade {
             return (false, ReasonCodes.REJECTED_INDETERMINATE, "", bytes32(0));
         }
 
-        if (bytes(pinnedVer).length > 0) {
-            if (keccak256(bytes(pinnedVer)) != keccak256(bytes(proposal.modelVersion))) {
-                return (false, ReasonCodes.REJECTED_MODEL_NOT_PINNED, "", bytes32(0));
-            }
-            try modelRegistry.resolveVersion(proposal.modelName, proposal.modelVersion) returns (
-                address verAddr, string memory resolvedVer, bool isPinnedVer
-            ) {
-                if (verAddr == address(0) || !isPinnedVer) {
-                    return (false, ReasonCodes.REJECTED_MODEL_NOT_PINNED, "", bytes32(0));
-                }
-                bytes32 computedId = modelRegistry.computeModelId(proposal.modelName, resolvedVer);
-                if (proposal.modelId != bytes32(0) && proposal.modelId != computedId) {
-                    return (false, ReasonCodes.REJECTED_MODEL_NOT_PINNED, "", bytes32(0));
-                }
-                return (true, ReasonCodes.APPROVED, resolvedVer, computedId);
-            } catch {
-                return (false, ReasonCodes.REJECTED_INDETERMINATE, "", bytes32(0));
-            }
-        }
-
-        if (requirePinned) {
+        if (bytes(pinnedVer).length == 0) {
             return (false, ReasonCodes.REJECTED_MODEL_NOT_PINNED, "", bytes32(0));
         }
-
-        try modelRegistry.resolveVersion(proposal.modelName, proposal.modelVersion) returns (
-            address verAddr, string memory resolvedVer, bool
-        ) {
-            if (verAddr != address(0)) {
-                bytes32 computedId = modelRegistry.computeModelId(proposal.modelName, resolvedVer);
-                if (proposal.modelId != bytes32(0) && proposal.modelId != computedId) {
-                    return (false, ReasonCodes.REJECTED_UNKNOWN_MODEL, "", bytes32(0));
-                }
-                return (true, ReasonCodes.APPROVED, resolvedVer, computedId);
-            }
-        } catch {
-            return (false, ReasonCodes.REJECTED_INDETERMINATE, "", bytes32(0));
+        if (keccak256(bytes(pinnedVer)) != keccak256(bytes(proposal.modelVersion))) {
+            return (false, ReasonCodes.REJECTED_MODEL_NOT_PINNED, "", bytes32(0));
         }
-
-        try modelRegistry.resolve(proposal.modelId) returns (address modelAddr) {
-            if (modelAddr == address(0)) {
-                return (false, ReasonCodes.REJECTED_UNKNOWN_MODEL, "", bytes32(0));
+        try modelRegistry.resolveVersion(proposal.modelName, proposal.modelVersion) returns (
+            address verAddr, string memory resolvedVer, bool isPinnedVer
+        ) {
+            if (verAddr == address(0) || !isPinnedVer) {
+                return (false, ReasonCodes.REJECTED_MODEL_NOT_PINNED, "", bytes32(0));
             }
-            return (true, ReasonCodes.APPROVED, proposal.modelVersion, bytes32(0));
+            bytes32 computedId = modelRegistry.computeModelId(proposal.modelName, resolvedVer);
+            if (proposal.modelId != bytes32(0) && proposal.modelId != computedId) {
+                return (false, ReasonCodes.REJECTED_MODEL_NOT_PINNED, "", bytes32(0));
+            }
+            return (true, ReasonCodes.APPROVED, resolvedVer, computedId);
         } catch {
             return (false, ReasonCodes.REJECTED_INDETERMINATE, "", bytes32(0));
         }
     }
 
-    function _evaluateSafetyG2(Proposal calldata proposal, ComplianceContext memory compliance, bool enforceCompliance)
+    function _evaluateSafetyG2(Proposal calldata proposal, ComplianceContext calldata compliance)
         private
         view
         returns (bool allowed, bytes32 reasonCode, bytes32 vetoHash, bool indeterminate)
     {
         if (address(safetyPlane).code.length == 0) {
             return (false, bytes32(0), bytes32(0), true);
-        }
-
-        if (!enforceCompliance) {
-            try safetyPlane.isActionAllowed(proposal.proposalHash, proposal.modelId) returns (
-                bool baseAllowed, bytes32 baseReason
-            ) {
-                if (!baseAllowed) {
-                    return (false, baseReason, _readSignedVetoHash(proposal.proposalHash, baseReason), false);
-                }
-                return (true, baseReason, bytes32(0), false);
-            } catch {
-                return (false, bytes32(0), bytes32(0), true);
-            }
         }
 
         ISafetyPlane.ComplianceContext memory planeCompliance = ISafetyPlane.ComplianceContext({
@@ -608,7 +568,7 @@ contract AgiN1GateFacade {
 
     function _finalize(
         Proposal calldata proposal,
-        ComplianceContext memory compliance,
+        ComplianceContext calldata compliance,
         bool safetyApproved,
         bytes32 safetyReasonCode,
         bytes32 safetyVetoHash,
