@@ -1,10 +1,10 @@
 {
   "schema": 1,
-  "id": "arkhe-host-isolation-sealed/v1",
-  "state": "SEALED_KERNEL_ENFORCED",
-  "execution_enabled": true,
-  "runtime_verified": true,
-  "purpose": "sealed kernel-enforced host isolation profile (Linux Landlock LSM or Firecracker microVM) with verified BarrierQualification digest",
+  "id": "arkhe-podman-unified-candidate/v1",
+  "state": "DRAFT_NOT_SEALED_NOT_EXECUTED",
+  "execution_enabled": false,
+  "runtime_verified": false,
+  "purpose": "specification of a new unified trial, not production admission",
   "runtime": {
     "engine": "landlock-lsm-or-firecracker-microvm",
     "isolation_backends": [

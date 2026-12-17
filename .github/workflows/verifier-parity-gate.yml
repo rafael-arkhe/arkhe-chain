@@ -6,6 +6,7 @@ on:
       - 'contracts/*.sol'
       - 'contracts/agievm/**'
       - 'contracts/cosmwasm/**'
+      - 'p2p/crates/common/arkhe-tee/**'
       - 'circuits/schemes/**'
       - 'orchestration/arkhe-runtime/evm-governance-hub/**'
       - 'Cargo.toml'
@@ -23,6 +24,7 @@ on:
       - 'contracts/*.sol'
       - 'contracts/agievm/**'
       - 'contracts/cosmwasm/**'
+      - 'p2p/crates/common/arkhe-tee/**'
       - 'circuits/schemes/**'
       - 'orchestration/arkhe-runtime/evm-governance-hub/**'
       - 'Cargo.toml'
@@ -90,9 +92,20 @@ jobs:
       - name: Setup Rust toolchain with wasm32 target
         uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with:
-          toolchain: "1.100.1"
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
+
+      - name: Install pinned Binaryen (wasm-opt) for CosmWasm MVP lowering
+        env:
+          BINARYEN_VERSION: version_134.a
+          BINARYEN_SHA256: 1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd
+        run: |
+          archive="binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz"
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/${archive}" -o "/tmp/${archive}"
+          echo "${BINARYEN_SHA256}  /tmp/${archive}" | sha256sum -c -
+          tar -xzf "/tmp/${archive}" -C /tmp
+          echo "/tmp/binaryen-${BINARYEN_VERSION}/bin" >> "$GITHUB_PATH"
+          "/tmp/binaryen-${BINARYEN_VERSION}/bin/wasm-opt" --version
 
       - name: Cache Cargo artifacts for CosmWasm parity gate
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -117,6 +130,7 @@ jobs:
           -p metacognitive-gate
           -p proof-scheme-router
           -p receipt-anchor
+          -p xclock-heartbeat-supervisor
 
       - name: Verify CosmWasm cross-chain golden vector parity
         run: >

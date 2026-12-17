@@ -297,7 +297,7 @@ contract Stage3IntegrationTest {
     function test_m1_veto_circuit_breaker_blocks_before_verifier_and_chat() public {
         bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
         bytes memory sig = _signEcdsa(EOA_PK, digest);
-        safetyPlane.setCircuitBreaker(true);
+        safetyPlane.tripCircuitBreaker();
         _assertVetoBlocksM1(
             PROPOSAL_HASH, MODEL_ID, 1, sig, abi.encodePacked(eoaSigner), ReasonCodes.REJECTED_CIRCUIT_BREAKER
         );
@@ -307,20 +307,18 @@ contract Stage3IntegrationTest {
     function test_m1_veto_paused_model_blocks_before_verifier_and_chat() public {
         bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
         bytes memory sig = _signEcdsa(EOA_PK, digest);
-        safetyPlane.setModelPaused(MODEL_ID, true);
+        safetyPlane.pauseModel(MODEL_ID);
         _assertVetoBlocksM1(
             PROPOSAL_HASH, MODEL_ID, 1, sig, abi.encodePacked(eoaSigner), ReasonCodes.REJECTED_SAFETY_PLANE
         );
     }
 
-    /// 2.3 Ordem M1: proposta vetada por guardião bloqueia antes do verificador e de chat().
+    /// 2.3 Ordem M1: proposta em HOLD por guardião bloqueia antes do verificador e de chat().
     function test_m1_veto_proposal_blocks_before_verifier_and_chat() public {
         bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
         bytes memory sig = _signEcdsa(EOA_PK, digest);
-        safetyPlane.setProposalVeto(PROPOSAL_HASH, true);
-        _assertVetoBlocksM1(
-            PROPOSAL_HASH, MODEL_ID, 1, sig, abi.encodePacked(eoaSigner), ReasonCodes.REJECTED_SAFETY_PLANE
-        );
+        safetyPlane.placeProposalHold(PROPOSAL_HASH, ReasonCodes.SAFETY_HOLD);
+        _assertVetoBlocksM1(PROPOSAL_HASH, MODEL_ID, 1, sig, abi.encodePacked(eoaSigner), ReasonCodes.SAFETY_HOLD);
     }
 
     /// 2.4 Ordem M1: modelo fora da allowlist bloqueia antes do verificador e de chat().
@@ -471,13 +469,13 @@ contract Stage3IntegrationTest {
         assert(!stubVeto.active && stubVeto.vetoHash == bytes32(0));
     }
 
-    /// 4. Roteador rejeita esquemas não suportados (ED25519 e desconhecidos) sem invocar chat().
+    /// 4. Roteador rejeita esquemas não suportados (ex.: FN-DSA adiado) sem invocar chat().
     function test_router_rejects_unsupported_schemes() public {
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
 
-        ActionGate.GateResult memory res = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, hex"deadbeef", hex"1234", ReasonCodes.SCHEME_ED25519
-        );
+        bytes32 unsupportedScheme = keccak256("SCHEME_FN_DSA_DEFERRED");
+        ActionGate.GateResult memory res =
+            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, hex"deadbeef", hex"1234", unsupportedScheme);
 
         assert(!res.approved);
         assert(res.reasonCode == ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
@@ -622,13 +620,13 @@ contract Stage3IntegrationTest {
         safetyPlane.setHeartbeatConfig(true, 60);
         // Sem heartbeat -> normalmente REJECTED_INDETERMINATE.
         safetyPlane.setModelAllowed(MODEL_ID, false);
-        safetyPlane.setModelPaused(MODEL_ID, true);
+        safetyPlane.pauseModel(MODEL_ID);
         (bool allowedStale, bytes32 reasonStale) = safetyPlane.isActionAllowed(PROPOSAL_HASH, MODEL_ID);
         assert(!allowedStale);
         assert(reasonStale == ReasonCodes.REJECTED_INDETERMINATE);
 
         // Circuit breaker tem prioridade sobre heartbeat vencido.
-        safetyPlane.setCircuitBreaker(true);
+        safetyPlane.tripCircuitBreaker();
         (bool allowedCb, bytes32 reasonCb) = safetyPlane.isActionAllowed(PROPOSAL_HASH, MODEL_ID);
         assert(!allowedCb);
         assert(reasonCb == ReasonCodes.REJECTED_CIRCUIT_BREAKER);
@@ -637,7 +635,7 @@ contract Stage3IntegrationTest {
         safetyPlane.setSignatureVerifier(ecdsaVerifier);
         bytes32 vetoDigest = safetyPlane.computeSignedVetoDigest(PROPOSAL_HASH, ReasonCodes.SAFETY_VETO);
         bytes memory vetoSig = _signEcdsa(EOA_PK, vetoDigest);
-        safetyPlane.setGuardian(eoaSigner, true);
+        safetyPlane.configureWardenTriumvirate(eoaSigner, address(0x2002), address(0x2003));
         safetyPlane.recordSignedSafetyVeto(
             PROPOSAL_HASH,
             ReasonCodes.SAFETY_VETO,
@@ -672,7 +670,6 @@ contract Stage3IntegrationTest {
         assert(okValid);
         assert(okReason == ReasonCodes.APPROVED);
 
-        gate.setVerifier(ReasonCodes.SCHEME_ED25519, address(router));
         vm.recordLogs();
         ActionGate.GateResult memory res =
             gate.executeAction(PROPOSAL_HASH, MODEL_ID, 42, PROMPT, sig, ed25519Pubkey, ReasonCodes.SCHEME_ED25519);
