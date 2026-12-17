@@ -1,6 +1,6 @@
 [package]
 name = "arkhe-tee"
-version = "0.1.1"
+version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "arkhe-tee — TDX/RTMR attestation primitives: quote metadata (MRTD/MR* + RTMR0-3 + report_data), domain-tagged report_data derivation, PCCS collateral acquisition with a TTL cache, RTMR extension driver, and a local provenance binding. A member of the safe-core-monorepo workspace; the standalone [workspace] table it once carried was vestigial (its premise — the root workspace does not resolve — is obsolete: the absent crates the root members list once named are commented out there). Same erratum pattern as arkhe-monorepo/packages/arkhe-core. Uses dcap-qvl 0.6.3 (MIT). Deliberately does NOT depend on `tdx-quote` (AGPL-3.0-or-later). No line of this crate has been validated on TDX hardware."
@@ -15,30 +15,34 @@ publish = false
 # would need a cross C toolchain. `rustcrypto` is pure Rust, so the crate pins the
 # rustcrypto-only feature set. With `ring` unenabled, dcap-qvl's top-level
 # `verify::verify` resolves to the rustcrypto backend.
-dcap-qvl = { version = "0.6.3", default-features = false, features = [
+dcap-qvl = { version = "0.6.3", default-features = false, optional = true, features = [
     "std",
     "rustcrypto",
     "default-x509",
 ] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", optional = true }
 thiserror = "1"
 blake3 = "1"
 sha2 = "0.10"
 hex = "0.4"
-chrono = { version = "0.4", features = ["serde"] }
-tokio = { version = "1", features = ["rt", "time", "net"] }
+chrono = { version = "0.4", features = ["serde"], optional = true }
+tokio = { version = "1", features = ["rt", "time", "net"], optional = true }
 
 [features]
-default = ["pccs"]
+default = ["tdx", "pccs"]
+# Módulo leve de co-atestação TEE (`ARKHE-TEE-COATTEST-V2` via SHA-256), compatível com CosmWasm/WASM.
+co-attestation = []
+# Verificação de quotes TDX/SGX DCAP, cache de colateral e driver RTMR.
+tdx = ["dep:dcap-qvl", "dep:serde_json", "dep:chrono", "dep:tokio"]
 # The live PCCS collateral client (`dcap_qvl::collateral::CollateralClient`).
 # This is the only thing in the dependency graph that pulls a TLS stack:
 # dcap-qvl's `report` feature -> reqwest -> rustls -> `aws-lc-sys`, a C library
 # that needs a target C compiler. Disabling this feature therefore yields a
 # cache-only, offline verifier that builds for any target with no C toolchain
-# (`cargo check --target x86_64-unknown-linux-gnu --no-default-features`), while
+# (`cargo check --target x86_64-unknown-linux-gnu --no-default-features --features tdx`), while
 # quote verification itself stays fully available.
-pccs = ["dcap-qvl/report"]
+pccs = ["tdx", "dcap-qvl/report"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

@@ -547,10 +547,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ChainError> 
         .map_err(|_| ChainError::Snapshot)?;
     // Own and clean up only the temporary path created by this call. An
     // existing path is refused, including a stale file or a symbolic link.
-    // Compatible with both tempfile 3.15.x (where try_from_path does not exist)
-    // and tempfile >= 3.19 (where from_path is deprecated).
-    #[allow(deprecated)]
-    let temporary = tempfile::TempPath::from_path(tmp);
+    let temporary = tempfile::TempPath::from_path(&tmp);
     file.write_all(bytes).map_err(|_| ChainError::Snapshot)?;
     file.sync_all().map_err(|_| ChainError::Snapshot)?;
     drop(file);
