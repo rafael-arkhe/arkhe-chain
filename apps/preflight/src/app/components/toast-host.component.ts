@@ -15,16 +15,18 @@ const MAX_VISIBLE_TOASTS = 3;
   template: `
     @if (visibleToasts().length > 0) {
       <div
+        role="region"
         data-testid="preflight-toast-host"
         aria-label="Notificações do sistema"
         class="fixed top-20 right-6 z-50 flex flex-col gap-2.5 w-80 max-w-[calc(100vw-2rem)] pointer-events-none">
         @for (toast of visibleToasts(); track toast.id) {
           <div
-            [attr.role]="toast.severity === 'error' ? 'alert' : 'status'"
-            [attr.aria-live]="toast.severity === 'error' ? 'assertive' : 'polite'"
-            aria-atomic="true"
             [attr.data-testid]="'toast-item-' + toast.severity"
             [attr.data-toast-id]="toast.id"
+            (mouseenter)="notifications.pause(toast.id)"
+            (mouseleave)="onToastMouseLeave(toast.id, $event)"
+            (focusin)="notifications.pause(toast.id)"
+            (focusout)="onToastFocusOut(toast.id, $event)"
             class="pointer-events-auto flex items-start gap-3 p-3.5 rounded-xl border shadow-2xl backdrop-blur-md text-xs transition-all"
             [class.bg-rose-950/95]="toast.severity === 'error'"
             [class.border-rose-500/50]="toast.severity === 'error'"
@@ -69,9 +71,47 @@ const MAX_VISIBLE_TOASTS = 3;
 export class ToastHostComponent {
   readonly notifications = inject(PreflightNotificationService);
 
-  readonly visibleToasts = computed(() =>
-    this.notifications.toasts().slice(-MAX_VISIBLE_TOASTS),
-  );
+  readonly visibleToasts = computed(() => {
+    const all = this.notifications.toasts();
+    if (all.length <= MAX_VISIBLE_TOASTS) {
+      return all;
+    }
+
+    const persistentErrors = all.filter(
+      toast => toast.severity === 'error' && toast.durationMs <= 0,
+    );
+    if (persistentErrors.length >= MAX_VISIBLE_TOASTS) {
+      return persistentErrors.slice(-MAX_VISIBLE_TOASTS);
+    }
+
+    const remainingSlots = MAX_VISIBLE_TOASTS - persistentErrors.length;
+    const nonPersistent = all.filter(
+      toast => !(toast.severity === 'error' && toast.durationMs <= 0),
+    );
+    const selectedIds = new Set([
+      ...persistentErrors.map(toast => toast.id),
+      ...nonPersistent.slice(-remainingSlots).map(toast => toast.id),
+    ]);
+    return all.filter(toast => selectedIds.has(toast.id));
+  });
+
+  onToastMouseLeave(id: string, event: MouseEvent): void {
+    const hostEl = event.currentTarget as HTMLElement | null;
+    const activeEl = hostEl?.ownerDocument?.activeElement;
+    if (hostEl && activeEl && hostEl.contains(activeEl)) {
+      return;
+    }
+    this.notifications.resume(id);
+  }
+
+  onToastFocusOut(id: string, event: FocusEvent): void {
+    const hostEl = event.currentTarget as HTMLElement | null;
+    const nextFocus = event.relatedTarget as Node | null;
+    if (hostEl && nextFocus && hostEl.contains(nextFocus)) {
+      return;
+    }
+    this.notifications.resume(id);
+  }
 
   iconFor(severity: PreflightToastSeverity): PreflightIconName {
     switch (severity) {
