@@ -426,27 +426,9 @@ pub fn enforce_host_isolation(
                 policy_digest,
             })
         }
-        HostIsolationPolicy::FirecrackerMicroVm(fc) => {
-            if !fc.jailer_binary.is_file() {
-                return Err(format!(
-                    "FAIL_CLOSED: Firecracker jailer binary not found at {}",
-                    fc.jailer_binary.display()
-                ));
-            }
-            if !fc.firecracker_binary.is_file() {
-                return Err(format!(
-                    "FAIL_CLOSED: Firecracker VMM binary not found at {}",
-                    fc.firecracker_binary.display()
-                ));
-            }
-            Ok(HostIsolationAttestation {
-                backend: "firecracker-microvm".into(),
-                enforced: true,
-                network_restricted: false,
-                kernel_lsm_list: lsms,
-                landlock_abi_version: probe_landlock_abi(),
-                policy_digest,
-            })
-        }
+        HostIsolationPolicy::FirecrackerMicroVm(_) => Err(
+            "FAIL_CLOSED: Firecracker microVM jailer launcher is not implemented; refusing to emit false confinement attestation"
+                .to_owned(),
+        ),
     }
 }

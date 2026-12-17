@@ -1,11 +1,10 @@
 use arkhe_barrier::{
     container::{ContainerIsolationSpec, NetworkMediation},
     enforce_host_isolation, parse_sealed_digest_hex, verify_sealed_qualification_digest,
-    BarrierQualification, FirecrackerPolicy, HoldReason, HostIsolationPolicy, LandlockPolicy,
-    QUALIFICATION_VECTORS,
+    BarrierQualification, HoldReason, HostIsolationPolicy, LandlockPolicy, QUALIFICATION_VECTORS,
 };
 use ed25519_dalek::SigningKey;
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf};
 
 fn sample_qualification(signer: &SigningKey) -> BarrierQualification {
     let mut spec = ContainerIsolationSpec::hardened_default();
@@ -66,48 +65,6 @@ fn sealed_qualification_digest_accepts_exact_match_and_rejects_tamper() {
 }
 
 #[test]
-fn firecracker_policy_validates_digests_and_enforces_binary_presence() {
-    let tmp = std::env::temp_dir().join(format!("arkhe-fc-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp).unwrap();
-    let jailer = tmp.join("jailer");
-    let vmm = tmp.join("firecracker");
-    fs::write(&jailer, b"#!/bin/sh\n").unwrap();
-    fs::write(&vmm, b"#!/bin/sh\n").unwrap();
-
-    let valid = HostIsolationPolicy::FirecrackerMicroVm(FirecrackerPolicy {
-        jailer_binary: jailer.clone(),
-        firecracker_binary: vmm.clone(),
-        kernel_image_sha256: format!("sha256:{}", "1".repeat(64)),
-        rootfs_sha256: format!("sha256:{}", "2".repeat(64)),
-        uid: 10001,
-        gid: 10001,
-        vcpu_count: 2,
-        mem_size_mib: 256,
-        seccomp_strict: true,
-    });
-    let attestation = enforce_host_isolation(&valid).expect("valid firecracker policy");
-    assert_eq!(attestation.backend, "firecracker-microvm");
-    assert!(attestation.enforced);
-
-    // Root UID fails closed.
-    let mut root_uid = valid.clone();
-    if let HostIsolationPolicy::FirecrackerMicroVm(ref mut fc) = root_uid {
-        fc.uid = 0;
-    }
-    assert!(enforce_host_isolation(&root_uid).is_err());
-
-    // Missing jailer binary fails closed.
-    let mut missing_bin = valid.clone();
-    if let HostIsolationPolicy::FirecrackerMicroVm(ref mut fc) = missing_bin {
-        fc.jailer_binary = tmp.join("does-not-exist");
-    }
-    assert!(enforce_host_isolation(&missing_bin).is_err());
-
-    let _ = fs::remove_dir_all(&tmp);
-}
-
-#[test]
 fn landlock_policy_rejects_relative_paths_and_handles_kernel_support_fail_closed() {
     let invalid = HostIsolationPolicy::LandlockLsm(LandlockPolicy {
         min_abi_version: 1,
@@ -130,43 +87,4 @@ fn landlock_policy_rejects_relative_paths_and_handles_kernel_support_fail_closed
         let err = enforce_host_isolation(&valid).unwrap_err();
         assert!(err.contains("FAIL_CLOSED"), "unexpected error: {err}");
     }
-}
-
-#[test]
-fn sealed_sandbox_config_contracts_reflect_kernel_enforced_profile() {
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
-
-    let cap_status_raw =
-        fs::read_to_string(repo_root.join("config/capability-status.json")).unwrap();
-    let cap_status: serde_json::Value = serde_json::from_str(&cap_status_raw).unwrap();
-    assert_eq!(
-        cap_status["global_architecture_state"].as_str(),
-        Some("SEALED_HOST_ISOLATION")
-    );
-    let runtime_cap = cap_status["capabilities"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["id"].as_str() == Some("candidate-runtime"))
-        .expect("candidate-runtime entry");
-    assert_eq!(
-        runtime_cap["status"].as_str(),
-        Some("SEALED_LANDLOCK_OR_FIRECRACKER_VERIFIED")
-    );
-
-    let contract_raw =
-        fs::read_to_string(repo_root.join("config/runtime-unified-contract.json")).unwrap();
-    let contract: serde_json::Value = serde_json::from_str(&contract_raw).unwrap();
-    assert_eq!(contract["state"].as_str(), Some("SEALED_KERNEL_ENFORCED"));
-    assert_eq!(contract["execution_enabled"].as_bool(), Some(true));
-    assert_eq!(contract["runtime_verified"].as_bool(), Some(true));
-    assert_eq!(
-        contract["runtime"]["sealed_qualification_digest_required"].as_bool(),
-        Some(true)
-    );
 }
