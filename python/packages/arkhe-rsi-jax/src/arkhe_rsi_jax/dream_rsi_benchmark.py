@@ -30,15 +30,13 @@ from typing import Any
 
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
-import agi_params
-import arkhe_chain_bridge
 import blake3
 import jax
 import jax.numpy as jnp
 import numpy as np
-import rsi_evidence
-import rsi_numeric_guards
 from jax import jit, random, value_and_grad
+
+from arkhe_rsi_jax import agi_params, arkhe_chain_bridge, rsi_evidence, rsi_numeric_guards
 
 BENCHMARK_SCHEMA_VERSION = "arkhe.dream_rsi.benchmark.v1"
 DEFAULT_SCENARIO_TEXT = "arkhe:dream-rsi:world-model:consolidation:v1:seed=42"

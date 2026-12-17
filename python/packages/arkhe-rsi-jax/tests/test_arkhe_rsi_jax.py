@@ -1,7 +1,7 @@
 """Verification tests for PRNG hygiene, held-out evaluation, sidecar metadata,
 and deterministic reproducibility in arkhe-rsi-jax scripts."""
 
-import importlib.util
+import importlib
 import subprocess
 import sys
 import tempfile
@@ -11,8 +11,6 @@ import numpy as np
 import pytest
 
 jax = pytest.importorskip("jax")
-
-RSI_DIR = Path(__file__).resolve().parents[1]
 
 EXPECTED_NPZ_KEYS = {"B", "W1", "b1", "W2", "b2", "Lambda", "I", "J", "dim"}
 REQUIRED_META_KEYS = {
@@ -42,12 +40,8 @@ REQUIRED_META_KEYS = {
 REQUIRED_VERSION_KEYS = {"python", "jax", "jaxlib", "numpy"}
 
 
-def _load_module(name: str, filename: str):
-    spec = importlib.util.spec_from_file_location(name, RSI_DIR / filename)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
+def _load_module(module_name: str):
+    return importlib.import_module(f"arkhe_rsi_jax.{module_name}")
 
 
 def _key_id(key) -> tuple:
@@ -61,7 +55,7 @@ def _is_tracer(x) -> bool:
 
 @pytest.mark.fast
 def test_v3_1_train_splits_loss_pair_and_eval_keys(monkeypatch):
-    mod = _load_module("arkhe_rsi_v3_1_test", "arkhe_rsi_v3_1.py")
+    mod = _load_module("arkhe_rsi_v3_1")
 
     loss_keys = []
     pair_keys = []
@@ -127,7 +121,7 @@ def test_v3_1_train_splits_loss_pair_and_eval_keys(monkeypatch):
     ],
 )
 def test_v3_3_train_never_overlaps_loss_and_eval_keys(monkeypatch, mode, train_key_mode):
-    mod = _load_module(f"arkhe_rsi_v3_3_{mode}_{train_key_mode}", "arkhe_rsi_v3_3.py")
+    mod = _load_module("arkhe_rsi_v3_3")
 
     loss_keys = []
     pair_keys = []
@@ -195,7 +189,7 @@ def test_v3_3_train_never_overlaps_loss_and_eval_keys(monkeypatch, mode, train_k
 
 @pytest.mark.fast
 def test_v3_0_main_uses_distinct_split_keys(monkeypatch):
-    mod = _load_module("arkhe_rsi_v3_0_test", "arkhe_rsi_v3_0.py")
+    mod = _load_module("arkhe_rsi_v3_0")
     monkeypatch.setattr(mod, "_HAVE_MPL", False)
     monkeypatch.setattr(mod, "_MPL_ERR", None, raising=False)
 
@@ -236,8 +230,8 @@ def test_v3_0_main_uses_distinct_split_keys(monkeypatch):
 
 @pytest.mark.fast
 def test_git_commit_degrades_gracefully_outside_repo():
-    mod_31 = _load_module("arkhe_rsi_v3_1_git", "arkhe_rsi_v3_1.py")
-    mod_33 = _load_module("arkhe_rsi_v3_3_git", "arkhe_rsi_v3_3.py")
+    mod_31 = _load_module("arkhe_rsi_v3_1")
+    mod_33 = _load_module("arkhe_rsi_v3_3")
     with tempfile.TemporaryDirectory() as tmpdir:
         assert mod_31._get_git_commit(tmpdir) == "unknown"
         assert mod_33._get_git_commit(tmpdir) == "unknown"
@@ -275,7 +269,8 @@ def test_checkpoints_and_metadata_sidecars(
 ):
     cmd = [
         sys.executable,
-        str(RSI_DIR / script),
+        "-m",
+        f"arkhe_rsi_jax.{Path(script).stem}",
         "--steps",
         "4",
         "--dim",
@@ -306,7 +301,7 @@ def test_checkpoints_and_metadata_sidecars(
 
     meta_path = tmp_path / f"{npz_path.stem}_metadata.json"
     assert meta_path.exists()
-    rsi_evidence = _load_module("rsi_evidence_check", "rsi_evidence.py")
+    rsi_evidence = _load_module("rsi_evidence")
     meta = rsi_evidence.load_and_validate_provenance_file(meta_path)
     assert REQUIRED_META_KEYS.issubset(meta.keys())
     assert REQUIRED_VERSION_KEYS.issubset(meta["versions"].keys())
@@ -334,7 +329,8 @@ def test_v3_3_deterministic_reproducibility(tmp_path, mode):
     out_b = tmp_path / "run_b"
     base_cmd = [
         sys.executable,
-        str(RSI_DIR / "arkhe_rsi_v3_3.py"),
+        "-m",
+        "arkhe_rsi_jax.arkhe_rsi_v3_3",
         "--mode",
         mode,
         "--steps",

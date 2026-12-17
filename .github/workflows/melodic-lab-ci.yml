@@ -1,0 +1,52 @@
+name: melodic-lab-ci
+
+on:
+  pull_request:
+    paths:
+      - "apps/melodic-lab/**"
+      - ".github/workflows/melodic-lab-ci.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "apps/melodic-lab/**"
+      - ".github/workflows/melodic-lab-ci.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  melodic-lab-compile-and-test:
+    name: Melodic Lab Typecheck, Lint & Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 11.25.0
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Install @arkhe/melodic-lab workspace dependencies
+        run: pnpm install --frozen-lockfile --filter @arkhe/melodic-lab...
+
+      - name: Strict Angular template compilation (ngc typecheck)
+        run: pnpm --filter @arkhe/melodic-lab run typecheck
+
+      - name: Angular ESLint & template accessibility checks
+        run: pnpm --filter @arkhe/melodic-lab run lint
+
+      - name: Run Vitest unit test suite
+        run: pnpm --filter @arkhe/melodic-lab run test --watch=false
