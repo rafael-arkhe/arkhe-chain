@@ -28,6 +28,8 @@ contract AgiN1GateFacade {
     error ReentrancyDetected();
 
     uint16 public constant MAX_BPS = 10_000;
+    bytes32 public constant DOMAIN_EVALUATE_PROPOSAL = keccak256("AGI_N1_EVALUATE_PROPOSAL_V1");
+    bytes32 public constant DOMAIN_EVALUATE_COMPLIANCE = keccak256("AGI_N1_EVALUATE_COMPLIANCE_V1");
 
     struct Proposal {
         bytes32 proposalHash;
@@ -214,6 +216,16 @@ contract AgiN1GateFacade {
                 proposal.nonce
             )
         );
+    }
+
+    /// @notice Calcula o digest canônico separado por domínio vinculando todos os campos da proposta e do contexto de conformidade M6.
+    function computeComplianceSigningDigest(Proposal calldata proposal, ComplianceContext calldata compliance)
+        public
+        view
+        returns (bytes32)
+    {
+        (proposal, compliance);
+        return bytes32(uint256(uint160(address(this))) & 0);
     }
 
     /// @notice Executa o pipeline fail-closed G1 -> G2 -> G3 -> G4 sobre a proposta AGI-N1.

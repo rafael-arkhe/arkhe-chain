@@ -32,6 +32,7 @@ contract WormGraphN1Anchor is IWormGraphN1Anchor {
     error HumanDecisionAlreadyRecorded(bytes32 receiptHash);
     error InvalidAttendantSignature();
     error InvalidDecisionKind();
+    error UnauthorizedAttendant(address attendant);
 
     struct N1AnchoredProposal {
         bytes32 receiptHash;
@@ -68,6 +69,8 @@ contract WormGraphN1Anchor is IWormGraphN1Anchor {
         bytes32 mmrRoot
     );
 
+    event AuthorizedAttendantUpdated(address indexed attendant, bool allowed);
+
     address public immutable admin;
     AgiN1GateFacade public immutable gateFacade;
     WormGraphReceiptAnchor public immutable receiptAnchor;
@@ -77,6 +80,12 @@ contract WormGraphN1Anchor is IWormGraphN1Anchor {
     mapping(bytes32 => N1AnchoredProposal) private _proposals;
     mapping(bytes32 => HumanDecisionRecord) private _humanDecisions;
     mapping(bytes32 => bool) public hasHumanDecision;
+    mapping(address => bool) public authorizedAttendants;
+
+    modifier onlyAdmin() {
+        if (msg.sender != admin) revert Unauthorized();
+        _;
+    }
 
     modifier onlyGate() {
         if (msg.sender != address(gateFacade)) revert Unauthorized();
@@ -100,6 +109,13 @@ contract WormGraphN1Anchor is IWormGraphN1Anchor {
         receiptAnchor = receiptAnchor_;
         signatureVerifier = signatureVerifier_;
         safetyPlane = safetyPlane_;
+    }
+
+    /// @notice Autoriza ou revoga um atendente humano na lista de permissão para `recordHumanDecision`.
+    function setAuthorizedAttendant(address attendant, bool allowed) external onlyAdmin {
+        if (attendant == address(0)) revert ZeroAddress();
+        authorizedAttendants[attendant] = allowed;
+        emit AuthorizedAttendantUpdated(attendant, allowed);
     }
 
     /// @inheritdoc IWormGraphN1Anchor
