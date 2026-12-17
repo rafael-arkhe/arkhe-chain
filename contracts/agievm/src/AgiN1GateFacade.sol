@@ -28,6 +28,7 @@ contract AgiN1GateFacade {
     error ReentrancyDetected();
 
     uint16 public constant MAX_BPS = 10_000;
+    bytes32 public constant COMPLIANCE_PROPOSAL_DIGEST_DOMAIN = keccak256("AGI_N1_COMPLIANCE_PROPOSAL_V2");
 
     struct Proposal {
         bytes32 proposalHash;
@@ -191,13 +192,15 @@ contract AgiN1GateFacade {
         emit WormGraphN1AnchorConfigured(address(anchor));
     }
 
-    /// @notice Calcula o digest canônico separado por domínio vinculando todos os campos de segurança da proposta AGI-N1.
-    function computeSigningDigest(Proposal calldata proposal) public view returns (bytes32) {
-        return keccak256(
+    /// @notice Calcula o digest canônico separado por domínio vinculando todos os campos da proposta AGI-N1
+    ///         e os 7 campos de `ComplianceContext`.
+    function computeSigningDigest(Proposal calldata proposal, ComplianceContext calldata compliance)
+        public
+        view
+        returns (bytes32)
+    {
+        bytes32 proposalFieldsHash = keccak256(
             abi.encode(
-                block.chainid,
-                address(this),
-                policyId,
                 proposal.proposalHash,
                 proposal.modelId,
                 keccak256(bytes(proposal.modelName)),
@@ -214,30 +217,30 @@ contract AgiN1GateFacade {
                 proposal.nonce
             )
         );
-    }
-
-    /// @notice Executa o pipeline fail-closed G1 -> G2 -> G3 -> G4 sobre a proposta AGI-N1.
-    function evaluateProposal(Proposal calldata proposal, bytes calldata signature)
-        external
-        returns (FacadeDecision memory decision)
-    {
-        return _evaluateProposalInternal(
-            proposal,
-            ComplianceContext({
-                consentScope: bytes32(0),
-                piiCommitment: bytes32(0),
-                regulatoryTrailHash: bytes32(0),
-                piiExposed: false,
-                piiSanitized: true,
-                decree13135HumanOversight: true,
-                lgpdAnonymizationOpinion: false
-            }),
-            signature,
-            false
+        bytes32 complianceFieldsHash = keccak256(
+            abi.encode(
+                compliance.consentScope,
+                compliance.piiCommitment,
+                compliance.regulatoryTrailHash,
+                compliance.piiExposed,
+                compliance.piiSanitized,
+                compliance.decree13135HumanOversight,
+                compliance.lgpdAnonymizationOpinion
+            )
+        );
+        return keccak256(
+            abi.encode(
+                COMPLIANCE_PROPOSAL_DIGEST_DOMAIN,
+                block.chainid,
+                address(this),
+                policyId,
+                proposalFieldsHash,
+                complianceFieldsHash
+            )
         );
     }
 
-    /// @notice Executa o pipeline fail-closed G1 -> G2 -> G3 -> G4 com contexto de conformidade M6
+    /// @notice Executa o pipeline fail-closed G1 -> G2 -> G3 -> G4 com contexto de conformidade M6 obrigatório
     ///         (LGPD, `consentScope`, compromisso de PII sanitizado e Decreto 13.135/2026).
     function evaluateProposalWithCompliance(
         Proposal calldata proposal,
@@ -278,7 +281,7 @@ contract AgiN1GateFacade {
 
     function _evaluateProposalInternal(
         Proposal calldata proposal,
-        ComplianceContext memory compliance,
+        ComplianceContext calldata compliance,
         bytes calldata signature,
         bool enforceCompliance
     ) private returns (FacadeDecision memory decision) {
@@ -310,7 +313,7 @@ contract AgiN1GateFacade {
             );
         }
 
-        bytes32 digest = computeSigningDigest(proposal);
+        bytes32 digest = computeSigningDigest(proposal, compliance);
         try signatureVerifier.verify(digest, signature, proposal.pubkey, proposal.signatureScheme) returns (
             bool validSig, bytes32 verifyReason
         ) {
