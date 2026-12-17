@@ -426,6 +426,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         cognition_bridge: None,
         formal_verifier: None,
         telemetry_verifying_key: None,
+        domain_evidence_verifying_key: None,
         federation: None,
     }));
 
