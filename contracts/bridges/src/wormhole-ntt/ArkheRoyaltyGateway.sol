@@ -5,10 +5,22 @@ import {AccessControl} from "@openzeppelin/contracts/access/AccessControl.sol";
 import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 
-/// @notice Minimal Wormhole NTT Manager interface for cross-chain lock/burn transfers.
+/// @notice Minimal Wormhole NTT Manager v2 interface for cross-chain lock/burn transfers and inbound queue.
 interface INttManager {
+    struct TrimmedAmount {
+        uint64 amount;
+        uint8 decimals;
+    }
+
+    struct InboundQueuedTransfer {
+        TrimmedAmount amount;
+        address recipient;
+        uint64 txTimestamp;
+    }
+
     function transfer(
         uint256 amount,
         uint16 recipientChain,
@@ -18,7 +30,23 @@ interface INttManager {
         bytes memory transceiverInstructions
     ) external payable returns (uint64 msgId);
 
+    function transfer(
+        uint256 amount,
+        uint16 recipientChain,
+        bytes32 recipient,
+        bytes32 refundAddress,
+        bool shouldQueue,
+        bytes memory transceiverInstructions,
+        bytes memory additionalPayload
+    ) external payable returns (uint64 msgId);
+
     function getCurrentOutboundCapacity() external view returns (uint256);
+
+    function isMessageExecuted(bytes32 digest) external view returns (bool);
+
+    function getInboundQueuedTransfer(bytes32 digest) external view returns (InboundQueuedTransfer memory);
+
+    function rateLimitDuration() external view returns (uint64);
 
     function completeInboundQueuedTransfer(bytes32 digest) external;
 }
@@ -69,9 +97,50 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
     /// @notice Exact byte length of an ABI-encoded ARKHE_NTT_PAYLOAD_V1 envelope (7 x 32-byte words).
     uint256 public constant ARKHE_NTT_PAYLOAD_V1_LEN = 224;
 
+    /// @notice Official Wormhole NTT TransceiverMessage prefix (`0x9945ff10`).
+    bytes4 public constant WH_TRANSCEIVER_PAYLOAD_PREFIX = 0x9945ff10;
+
+    /// @notice Official Wormhole NTT NativeTokenTransfer payload prefix (`0x994e5454`).
+    bytes4 public constant NATIVE_TOKEN_TRANSFER_PREFIX = 0x994e5454;
+
     enum NttMode {
         LOCKING,
         BURNING
+    }
+
+    struct TransceiverMessage {
+        bytes32 sourceNttManagerAddress;
+        bytes32 recipientNttManagerAddress;
+        bytes nttManagerPayload;
+        bytes transceiverPayload;
+    }
+
+    struct NttManagerMessage {
+        bytes32 id;
+        bytes32 sender;
+        bytes payload;
+    }
+
+    struct NativeTokenTransfer {
+        uint8 trimmedDecimals;
+        uint64 trimmedAmount;
+        bytes32 sourceToken;
+        bytes32 to;
+        uint16 toChain;
+        bytes additionalPayload;
+    }
+
+    struct PendingQueuedSettlement {
+        bytes32 vaaHash;
+        bytes32 nttManagerMessageDigest;
+        bytes32 workId;
+        bytes32 provenanceHash;
+        uint16 emitterChainId;
+        bytes32 emitterAddress;
+        uint64 sequence;
+        uint256 amount;
+        address recipient;
+        uint64 queuedAt;
     }
 
     struct OutboundTransfer {
@@ -101,6 +170,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
     }
 
     IERC20 public immutable royaltyToken;
+    uint8 public immutable royaltyTokenDecimals;
     INttManager public nttManager;
     IWormholeCore public wormhole;
     IWormholeTransceiver public wormholeTransceiver;
@@ -113,6 +183,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
 
     mapping(bytes32 => bool) public consumedVaas;
     mapping(bytes32 => InboundVaaSettlement) public inboundSettlements;
+    mapping(bytes32 => PendingQueuedSettlement) public pendingQueuedSettlements;
 
     error ZeroAddress();
     error ZeroAmount();
@@ -129,6 +200,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
     error ProvenanceBindingMismatch(bytes32 expectedWorkId, bytes32 expectedProvenanceHash);
     error InvalidNttPayload(string reason);
     error TokenDeliveryFailed(address recipient, uint256 expected, uint256 actual);
+    error TransferAlreadyQueued(bytes32 nttManagerMessageDigest);
+    error QueuedSettlementNotFound(bytes32 nttManagerMessageDigest);
 
     event RoyaltyTokensBridged(
         bytes32 indexed transferId,
@@ -152,6 +225,16 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         uint256 amount,
         address recipient,
         address relayer
+    );
+
+    event WormholeRoyaltyQueued(
+        bytes32 indexed vaaHash,
+        bytes32 indexed nttManagerMessageDigest,
+        bytes32 indexed workId,
+        bytes32 provenanceHash,
+        address recipient,
+        uint256 amount,
+        uint64 queuedAt
     );
 
     event TrustedEmitterUpdated(uint16 indexed chainId, bytes32 emitterAddress);
@@ -220,6 +303,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         _grantRole(GOVERNANCE_ROLE, admin);
 
         royaltyToken = IERC20(token);
+        royaltyTokenDecimals = IERC20Metadata(token).decimals();
         nttManager = INttManager(manager);
         wormhole = IWormholeCore(wormholeCore);
         wormholeTransceiver = IWormholeTransceiver(transceiver);
