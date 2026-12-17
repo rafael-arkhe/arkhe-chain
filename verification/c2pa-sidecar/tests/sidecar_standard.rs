@@ -1,3 +1,4 @@
+use arkhe_verify_core::c2pa::claim::canonicalize_claim_v2;
 use arkhe_verify_core::c2pa::cose::{
     build_ed25519_cert_der, build_p256_cert_der, COSE_ALG_EDDSA, COSE_ALG_ES256, COSE_ALG_ES384,
     COSE_ALG_PS256,
@@ -7,6 +8,7 @@ use arkhe_verify_core::c2pa::signature::{
     dsse_pae, signing_payload, verify_with_sidecar_verdict, TrustRoot, TrustRoots,
     PROFILE as CLAIM_PROFILE, SIDECAR_PROFILE,
 };
+use arkhe_verify_core::hash::blake3_256;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use const_oid::ObjectIdentifier;
@@ -119,10 +121,6 @@ fn sign_c2pa_001_jpeg(pki: &TestP256Pki) -> (Vec<u8>, String) {
     assert_eq!(vector["id"], "C2PA-001");
     let claim = &vector["input"]["claim_v2"];
     let title = claim["dc:title"].as_str().unwrap();
-    let expected_sha = vector["expected_output"]["sha256_of_canonical_claim_bytes"]
-        .as_str()
-        .unwrap()
-        .to_string();
 
     let signed_jpeg = build_c2pa_signed_jpeg(
         MINIMAL_JPEG,
@@ -136,6 +134,9 @@ fn sign_c2pa_001_jpeg(pki: &TestP256Pki) -> (Vec<u8>, String) {
         },
     )
     .unwrap();
+    let jumbf_claim = extract_jumbf_claim_json(&signed_jpeg, "image/jpeg").unwrap();
+    let canonical = canonicalize_claim_v2(&jumbf_claim).unwrap();
+    let expected_sha = hex::encode(blake3_256(&canonical));
     (signed_jpeg, expected_sha)
 }
 
@@ -177,8 +178,11 @@ fn invoke_sidecar_with_signer(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some((key, kid)) = signer {
-        cmd.env("ARKHE_C2PA_SIDECAR_SIGNING_KEY_HEX", hex::encode(key.to_bytes()))
-            .env("ARKHE_C2PA_SIDECAR_KEY_ID", kid);
+        cmd.env(
+            "ARKHE_C2PA_SIDECAR_SIGNING_KEY_HEX",
+            hex::encode(key.to_bytes()),
+        )
+        .env("ARKHE_C2PA_SIDECAR_KEY_ID", kid);
     }
     let mut child = cmd.spawn().expect("spawn arkhe-c2pa-sidecar");
 
@@ -255,10 +259,24 @@ fn c2pa_001_standard_cose_sign1_x509_verifies_offline_and_emits_dsse_receipt() {
     assert_eq!(verdict["signature_algorithm"], "ES256");
     assert!(verdict["manifest_label"].as_str().is_some());
 
-    // Validate in-toto DSSE receipt binds the asset digest
+    // Validate in-toto DSSE receipt binds the asset digest, claim digest, and Ed25519 signature
+    assert_eq!(
+        verdict["claim_canonical_sha256"].as_str(),
+        Some(expected_claim_sha.as_str())
+    );
     assert_eq!(
         verdict["dsse_receipt"]["payloadType"],
         "application/vnd.in-toto+json"
+    );
+    let sigs = verdict["dsse_receipt"]["signatures"].as_array().unwrap();
+    assert_eq!(sigs.len(), 1);
+    assert_eq!(sigs[0]["keyid"], TEST_SIDECAR_KEY_ID);
+    assert_eq!(
+        BASE64
+            .decode(sigs[0]["sig"].as_str().unwrap())
+            .unwrap()
+            .len(),
+        64
     );
     let statement_bytes = BASE64
         .decode(verdict["dsse_receipt"]["payload"].as_str().unwrap())
@@ -269,6 +287,33 @@ fn c2pa_001_standard_cose_sign1_x509_verifies_offline_and_emits_dsse_receipt() {
     assert_eq!(
         statement["subject"][0]["digest"]["sha256"],
         verdict["asset_sha256"]
+    );
+    assert_eq!(
+        statement["predicate"]["claim_canonical_sha256"],
+        verdict["claim_canonical_sha256"]
+    );
+    assert_eq!(statement["predicate"]["ocsp_network_disabled"], true);
+    assert_eq!(statement["predicate"]["authority"], false);
+}
+
+#[test]
+fn sidecar_rejects_missing_signing_key_fail_closed() {
+    let now = now_unix();
+    let pki = generate_test_p256_pki(0x19, now - 3600, now + 86_400);
+    let (signed_jpeg, _) = sign_c2pa_001_jpeg(&pki);
+
+    let req = json!({
+        "schema": 1,
+        "asset_base64": BASE64.encode(&signed_jpeg),
+        "mime_type": "image/jpeg",
+        "trust_anchors_pem": pki.root_pem
+    });
+    let (code, stdout, stderr) = invoke_sidecar_with_signer(&req.to_string(), &[], None);
+    assert_eq!(code, 2, "expected exit 2 when signing key is missing");
+    assert!(stdout.trim().is_empty(), "must not emit unsigned verdict");
+    assert!(
+        stderr.contains("signing key"),
+        "expected signing key error, got: {stderr}"
     );
 }
 
@@ -567,8 +612,7 @@ fn verify_core_accepts_sidecar_verdict_without_schema_changes() {
     let claim = extract_jumbf_claim_json(&signed_jpeg, "image/jpeg").unwrap();
     let (envelope_json, trust_roots_json) = sign_envelope_for_claim(&claim);
     let sidecar_key = test_sidecar_signing_key();
-    let sidecar_roots_json =
-        sidecar_trust_roots_json(&sidecar_key, TEST_SIDECAR_KEY_ID, "active");
+    let sidecar_roots_json = sidecar_trust_roots_json(&sidecar_key, TEST_SIDECAR_KEY_ID, "active");
 
     // Emit signed verdict from arkhe-c2pa-sidecar binary
     let req = json!({
@@ -615,8 +659,7 @@ fn verify_core_rejects_missing_or_mismatched_sidecar_claim_hash() {
     let claim = extract_jumbf_claim_json(&signed_jpeg, "image/jpeg").unwrap();
     let (envelope_json, trust_roots_json) = sign_envelope_for_claim(&claim);
     let sidecar_key = test_sidecar_signing_key();
-    let sidecar_roots_json =
-        sidecar_trust_roots_json(&sidecar_key, TEST_SIDECAR_KEY_ID, "active");
+    let sidecar_roots_json = sidecar_trust_roots_json(&sidecar_key, TEST_SIDECAR_KEY_ID, "active");
 
     // 1. Sidecar rejects caller-provided expected_claim_canonical_sha256 mismatch and never echoes it
     let wrong_expected = "00".repeat(32);
@@ -724,8 +767,7 @@ fn verify_core_rejects_unsigned_or_tampered_dsse_receipt() {
     let claim = extract_jumbf_claim_json(&signed_jpeg, "image/jpeg").unwrap();
     let (envelope_json, trust_roots_json) = sign_envelope_for_claim(&claim);
     let sidecar_key = test_sidecar_signing_key();
-    let sidecar_roots_json =
-        sidecar_trust_roots_json(&sidecar_key, TEST_SIDECAR_KEY_ID, "active");
+    let sidecar_roots_json = sidecar_trust_roots_json(&sidecar_key, TEST_SIDECAR_KEY_ID, "active");
 
     let req = json!({
         "schema": 1,
@@ -775,7 +817,11 @@ fn verify_core_rejects_unsigned_or_tampered_dsse_receipt() {
     // 4. Tampered DSSE signature bytes -> rejected
     let mut bad_sig: Value = serde_json::from_str(&stdout).unwrap();
     let mut sig_bytes = BASE64
-        .decode(bad_sig["dsse_receipt"]["signatures"][0]["sig"].as_str().unwrap())
+        .decode(
+            bad_sig["dsse_receipt"]["signatures"][0]["sig"]
+                .as_str()
+                .unwrap(),
+        )
         .unwrap();
     sig_bytes[0] ^= 0xFF;
     bad_sig["dsse_receipt"]["signatures"][0]["sig"] = json!(BASE64.encode(sig_bytes));

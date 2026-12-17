@@ -480,7 +480,7 @@ const MAX_DSSE_SIGNATURES: usize = 8;
 
 fn decode_base64_standard(input: &str) -> Result<Vec<u8>, VerifyError> {
     let bytes = input.as_bytes();
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return Err(VerifyError::InvalidInput(
             "DSSE base64 input has invalid length".into(),
         ));
@@ -639,9 +639,8 @@ fn verify_sidecar_dsse_receipt(
         ));
     }
 
-    let statement: Value = serde_json::from_slice(&payload_bytes).map_err(|_| {
-        VerifyError::InvalidInput("DSSE receipt payload is not valid JSON".into())
-    })?;
+    let statement: Value = serde_json::from_slice(&payload_bytes)
+        .map_err(|_| VerifyError::InvalidInput("DSSE receipt payload is not valid JSON".into()))?;
     if statement.get("_type").and_then(Value::as_str) != Some(IN_TOTO_STATEMENT_TYPE) {
         return Err(VerifyError::InvalidInput(
             "DSSE statement _type must be in-toto Statement v1".into(),
@@ -709,7 +708,11 @@ fn verify_sidecar_dsse_receipt(
             "DSSE statement trust_anchors_sha256 does not match sidecar verdict".into(),
         ));
     }
-    if predicate.get("ocsp_network_disabled").and_then(Value::as_bool) != Some(true) {
+    if predicate
+        .get("ocsp_network_disabled")
+        .and_then(Value::as_bool)
+        != Some(true)
+    {
         return Err(VerifyError::InvalidInput(
             "DSSE statement must confirm ocsp_network_disabled: true".into(),
         ));
@@ -827,6 +830,7 @@ pub fn verify_with_sidecar_verdict(
 #[cfg(all(test, not(feature = "c2pa-standard")))]
 mod tests {
     use super::*;
+    use ed25519_dalek::{Signer as _, SigningKey};
 
     #[test]
     fn standard_profile_rejected_without_c2pa_standard_feature() {
@@ -840,5 +844,132 @@ mod tests {
         let err =
             verify(&envelope, "{}").expect_err("must reject standard profile without feature");
         assert!(matches!(err, VerifyError::Unsupported(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn wasm_verifier_verifies_sidecar_dsse_without_c2pa_standard_feature() {
+        let claim = json!({
+            "instanceID": "urn:arkhe:wasm-test",
+            "claim_generator_info": [{"name": "Arkhe", "version": "1.0"}],
+            "signature": "self#jumbf=c2pa.signature",
+            "created_assertions": []
+        });
+        let env_key = SigningKey::from_bytes(&[0x11u8; 32]);
+        let payload = signing_payload(&claim, "env-1", "arkhe.test", "Ed25519").unwrap();
+        let env_json = json!({
+            "schema": 1,
+            "profile": PROFILE,
+            "claim": claim,
+            "signer": {"kid": "env-1", "issuer": "arkhe.test", "alg": "Ed25519"},
+            "signature_hex": hex::encode(env_key.sign(&payload).to_bytes()),
+        })
+        .to_string();
+        let env_roots = serde_json::to_string(&TrustRoots {
+            schema: 1,
+            profile: PROFILE.into(),
+            roots: vec![TrustRoot {
+                kid: "env-1".into(),
+                issuer: "arkhe.test".into(),
+                public_key_hex: hex::encode(env_key.verifying_key().to_bytes()),
+                status: "active".into(),
+            }],
+        })
+        .unwrap();
+
+        let base = verify(&env_json, &env_roots).unwrap();
+        let claim_sha = base.claim_canonical_sha256.unwrap();
+
+        let sidecar_key = SigningKey::from_bytes(&[0x22u8; 32]);
+        let sidecar_roots = serde_json::to_string(&TrustRoots {
+            schema: 1,
+            profile: SIDECAR_PROFILE.into(),
+            roots: vec![TrustRoot {
+                kid: "sidecar-1".into(),
+                issuer: "arkhe.sidecar".into(),
+                public_key_hex: hex::encode(sidecar_key.verifying_key().to_bytes()),
+                status: "active".into(),
+            }],
+        })
+        .unwrap();
+
+        let asset_sha = "ab".repeat(32);
+        let anchors_sha = "cd".repeat(32);
+        let stmt = json!({
+            "_type": IN_TOTO_STATEMENT_TYPE,
+            "subject": [{"name": "wasm", "digest": {"sha256": asset_sha}}],
+            "predicateType": SIDECAR_PREDICATE_TYPE,
+            "predicate": {
+                "profile": SIDECAR_PROFILE,
+                "c2pa_standard_validation": "VALID",
+                "provenance_verification": "VERIFIED",
+                "claim_canonical_sha256": claim_sha,
+                "manifest_label": "urn:c2pa:wasm",
+                "trust_anchors_sha256": anchors_sha,
+                "ocsp_network_disabled": true,
+                "authority": false
+            }
+        });
+        let stmt_bytes = serde_json::to_vec(&stmt).unwrap();
+        let pae = dsse_pae(IN_TOTO_DSSE_PAYLOAD_TYPE, &stmt_bytes);
+        let sig = sidecar_key.sign(&pae);
+
+        fn b64(data: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in data.chunks(3) {
+                let b0 = chunk[0] as u32;
+                let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+                let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                out.push(TABLE[((n >> 12) & 63) as usize] as char);
+                out.push(if chunk.len() > 1 {
+                    TABLE[((n >> 6) & 63) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    TABLE[(n & 63) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        }
+
+        let verdict = json!({
+            "schema": 1,
+            "profile": SIDECAR_PROFILE,
+            "status": "C2PA_STANDARD_VALID",
+            "c2pa_standard_validation": "VALID",
+            "provenance_verification": "VERIFIED",
+            "asset_sha256": asset_sha,
+            "trust_anchors_sha256": anchors_sha,
+            "claim_canonical_sha256": claim_sha,
+            "manifest_label": "urn:c2pa:wasm",
+            "trust_chain_valid": true,
+            "ocsp_network_disabled": true,
+            "dsse_receipt": {
+                "payloadType": IN_TOTO_DSSE_PAYLOAD_TYPE,
+                "payload": b64(&stmt_bytes),
+                "signatures": [{"keyid": "sidecar-1", "sig": b64(&sig.to_bytes())}]
+            },
+            "authority": false,
+            "findings": []
+        })
+        .to_string();
+
+        let verified = verify_with_sidecar_verdict(
+            &env_json,
+            &env_roots,
+            Some(&verdict),
+            Some(&sidecar_roots),
+        )
+        .unwrap();
+        assert_eq!(verified.status, "SIGNATURE_VALID");
+        assert!(verified.signature_verified);
+        assert_eq!(verified.c2pa_standard_validation, "VALID");
+        assert!(!verified.authority);
     }
 }

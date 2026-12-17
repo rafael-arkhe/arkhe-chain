@@ -1083,8 +1083,8 @@ pub fn extract_jumbf_claim_json(
     let extracted =
         extract_jumbf_from_asset(asset_bytes, mime_type).map_err(VerifyError::InvalidInput)?;
     let mut box_counter = 0usize;
-    let top_boxes =
-        parse_raw_boxes(&extracted.jumbf_bytes, &mut box_counter).map_err(VerifyError::InvalidInput)?;
+    let top_boxes = parse_raw_boxes(&extracted.jumbf_bytes, &mut box_counter)
+        .map_err(VerifyError::InvalidInput)?;
     let store_box = top_boxes
         .first()
         .filter(|b| &b.tbox == b"jumb")
@@ -1126,13 +1126,15 @@ pub fn extract_jumbf_claim_json(
                 Some("c2pa.claim") | Some("c2pa.claim.v2")
             )
         {
-            let claim_cbor_box = sb
-                .children
-                .iter()
-                .find(|b| &b.tbox == b"cbor")
-                .ok_or_else(|| {
-                    VerifyError::InvalidInput("C2PA claim superbox missing cbor content box".into())
-                })?;
+            let claim_cbor_box =
+                sb.children
+                    .iter()
+                    .find(|b| &b.tbox == b"cbor")
+                    .ok_or_else(|| {
+                        VerifyError::InvalidInput(
+                            "C2PA claim superbox missing cbor content box".into(),
+                        )
+                    })?;
             let claim_val = decode_cbor_asset(claim_cbor_box.body, false)?;
             return cbor_value_to_json(&claim_val);
         }
