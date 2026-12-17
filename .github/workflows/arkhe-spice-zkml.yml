@@ -5,7 +5,9 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - "kernel/arkhe-core/**"
       - "p2p/crates/common/arkhe-p2p-core/**"
+      - "p2p/crates/common/arkhe-tee/**"
       - "p2p/crates/l2-provenance/arkhe-spice/**"
       - ".github/workflows/arkhe-spice-zkml.yml"
   push:
@@ -14,7 +16,9 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - "kernel/arkhe-core/**"
       - "p2p/crates/common/arkhe-p2p-core/**"
+      - "p2p/crates/common/arkhe-tee/**"
       - "p2p/crates/l2-provenance/arkhe-spice/**"
       - ".github/workflows/arkhe-spice-zkml.yml"
   workflow_dispatch:

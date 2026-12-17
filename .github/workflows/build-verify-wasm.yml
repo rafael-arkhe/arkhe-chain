@@ -4,8 +4,24 @@ on:
   push:
     branches: ['main']
     paths:
-      - 'verification/**'
+      - 'barrier/arkhe-barrier/**'
+      - 'cognition/arkhe-cognition-sdk/**'
+      - 'evidence/arkhe-wormgraph/**'
+      - 'firmware/arkhe-safety-mcu/**'
+      - 'firmware/arkhe-safety-mcu-stm32h7-hal/**'
+      - 'governance/arkhe-governance/**'
+      - 'integration/arkhe-ethercat-bus/**'
+      - 'integration/arkhe-mcu-audit-adapter/**'
       - 'integration/auth-md/**'
+      - 'kernel/arkhe-core/**'
+      - 'kernel/arkhe-gate/**'
+      - 'kernel/arkhe-kernel/**'
+      - 'kernel/arkhe-safety-core/**'
+      - 'kernel/arkhe-safety-protocol/**'
+      - 'kernel/arkhe-safety-transport/**'
+      - 'p2p/crates/common/arkhe-tee/**'
+      - 'storage/sql/crates/arkhe-sql/**'
+      - 'verification/**'
       - '.github/workflows/build-verify-wasm.yml'
     tags:
       - 'v*'
@@ -13,8 +29,24 @@ on:
   pull_request:
     branches: ['main']
     paths:
-      - 'verification/**'
+      - 'barrier/arkhe-barrier/**'
+      - 'cognition/arkhe-cognition-sdk/**'
+      - 'evidence/arkhe-wormgraph/**'
+      - 'firmware/arkhe-safety-mcu/**'
+      - 'firmware/arkhe-safety-mcu-stm32h7-hal/**'
+      - 'governance/arkhe-governance/**'
+      - 'integration/arkhe-ethercat-bus/**'
+      - 'integration/arkhe-mcu-audit-adapter/**'
       - 'integration/auth-md/**'
+      - 'kernel/arkhe-core/**'
+      - 'kernel/arkhe-gate/**'
+      - 'kernel/arkhe-kernel/**'
+      - 'kernel/arkhe-safety-core/**'
+      - 'kernel/arkhe-safety-protocol/**'
+      - 'kernel/arkhe-safety-transport/**'
+      - 'p2p/crates/common/arkhe-tee/**'
+      - 'storage/sql/crates/arkhe-sql/**'
+      - 'verification/**'
       - '.github/workflows/build-verify-wasm.yml'
   workflow_dispatch:
 

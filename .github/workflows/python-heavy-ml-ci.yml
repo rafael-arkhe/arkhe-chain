@@ -11,6 +11,7 @@ on:
       - "python/packages/cross-verification/**"
       - "python/arkhe-native/**"
       - "python/arkhe-validators/**"
+      - "cognition/arkhe-cognition-bridge/**"
       - "cognition/arkhe-cognition-sdk/**"
       - "cognition/arkhe-metacognition/**"
       - "kernel/arkhe-core/**"
