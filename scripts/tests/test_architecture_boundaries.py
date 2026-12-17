@@ -10,6 +10,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from check_architecture import (  # noqa: E402
+    CONTAINER_TOOLCHAIN_FILES,
+    check_container_rust_toolchain_parity,
     check_migration_manifest,
     check_migration_prefixes,
     check_preflight_verifier,
@@ -546,6 +548,55 @@ class ArchitectureBoundariesTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
         self.assertIn("expired boundary waiver", proc.stdout + proc.stderr)
+
+    def test_container_rust_toolchain_parity_passes_and_rejects_drift(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "validate_cloud_manifests_toolchain",
+            ROOT / "packaging/core/deploy/cloud/validate_cloud_manifests.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # Real repository must pass both validators.
+        self.assertEqual(check_container_rust_toolchain_parity(ROOT), [])
+        self.assertEqual(mod.check_container_rust_toolchain_parity(ROOT), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "rust-toolchain.toml").write_text(
+                '[toolchain]\nchannel = "1.100.1"\n', encoding="utf-8"
+            )
+            for rel_path in CONTAINER_TOOLCHAIN_FILES:
+                target = root / rel_path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(
+                    "FROM docker.io/library/rust:1.100.1-bookworm AS build\n",
+                    encoding="utf-8",
+                )
+            self.assertEqual(check_container_rust_toolchain_parity(root), [])
+            self.assertEqual(mod.check_container_rust_toolchain_parity(root), [])
+
+            # Mutate one Dockerfile to 1.96-bookworm; both validators must fail closed.
+            drifted = root / "packaging/core/deploy/Dockerfile"
+            drifted.write_text("FROM rust:1.96.0-bookworm AS build\n", encoding="utf-8")
+            arch_errors = check_container_rust_toolchain_parity(root)
+            cloud_errors = mod.check_container_rust_toolchain_parity(root)
+            self.assertTrue(
+                any(
+                    "packaging/core/deploy/Dockerfile" in e and "1.96.0-bookworm" in e
+                    for e in arch_errors
+                ),
+                arch_errors,
+            )
+            self.assertTrue(
+                any(
+                    "packaging/core/deploy/Dockerfile" in e and "1.96.0-bookworm" in e
+                    for e in cloud_errors
+                ),
+                cloud_errors,
+            )
 
 
 if __name__ == "__main__":
