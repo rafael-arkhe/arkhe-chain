@@ -8,7 +8,7 @@ use arkhe_governance_journal::{GovernanceReplayJournal, ReplayJournalError};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 pub const MAX_EPOCH_WINDOW: u64 = 2;
 pub const MIN_CONSTITUTIONAL_QUORUM: usize = 2;
@@ -92,7 +92,6 @@ pub struct ConstitutionalVerifier {
     current_epoch: u64,
     constitutional_quorum: usize,
     authorized_verifiers: Vec<VerifyingKey>,
-    consumed_evidence: BTreeMap<[u8; 32], u64>,
 }
 
 impl ConstitutionalVerifier {
@@ -111,7 +110,6 @@ impl ConstitutionalVerifier {
             current_epoch,
             constitutional_quorum: constitutional_quorum.max(MIN_CONSTITUTIONAL_QUORUM),
             authorized_verifiers,
-            consumed_evidence: BTreeMap::new(),
         })
     }
 
@@ -211,8 +209,8 @@ impl ConstitutionalVerifier {
     pub fn verify_package<S: ConstitutionalReplayStore + ?Sized>(
         &mut self,
         package: &ConstitutionalUpdatePackage,
-        _replay_store: &mut S,
-        _recorded_at: u64,
+        replay_store: &mut S,
+        recorded_at: u64,
     ) -> Result<[u8; 32], String> {
         if !Self::verify_guardrail_non_weakening(&package.guardrail_delta) {
             return Err("INV-ARKHE-15 violado: tentativa de enfraquecer guardrails".to_string());
@@ -235,7 +233,6 @@ impl ConstitutionalVerifier {
         }
 
         let min_epoch = self.current_epoch.saturating_sub(MAX_EPOCH_WINDOW);
-        self.consumed_evidence.retain(|_, &mut ep| ep >= min_epoch);
 
         let required_quorum = if package.changes_constitution {
             self.constitutional_quorum.max(MIN_CONSTITUTIONAL_QUORUM)
@@ -271,9 +268,6 @@ impl ConstitutionalVerifier {
                 return Err("INV-ARKHE-14 violado: assinatura duplicada de verificador".to_string());
             }
             let digest = Self::evidence_digest(ev);
-            if self.consumed_evidence.contains_key(&digest) {
-                return Err("INV-ARKHE-07 violado: replay de evidência constitucional".to_string());
-            }
             let sig_arr: [u8; 64] = ev
                 .verifier_signature
                 .as_slice()
@@ -299,10 +293,97 @@ impl ConstitutionalVerifier {
             ));
         }
 
-        for (digest, epoch) in pending_digests {
-            self.consumed_evidence.insert(digest, epoch);
-        }
+        replay_store.check_and_record_constitutional_evidence(
+            &pending_digests,
+            min_epoch,
+            recorded_at,
+        )?;
 
         Ok(expected_update_hash)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    struct FailingReplayStore;
+
+    impl ConstitutionalReplayStore for FailingReplayStore {
+        fn check_and_record_constitutional_evidence(
+            &mut self,
+            _evidences: &[([u8; 32], u64)],
+            _min_epoch: u64,
+            _recorded_at: u64,
+        ) -> Result<(), String> {
+            Err("Falha simulada de persistência SQLite WAL".to_string())
+        }
+    }
+
+    #[test]
+    fn test_verify_package_fails_closed_on_replay_store_error() {
+        let sk1 = SigningKey::from_bytes(&[0x51u8; 32]);
+        let sk2 = SigningKey::from_bytes(&[0x52u8; 32]);
+        let mut verifier = ConstitutionalVerifier::new(
+            1,
+            2,
+            &[
+                sk1.verifying_key().to_bytes(),
+                sk2.verifying_key().to_bytes(),
+            ],
+        )
+        .unwrap();
+
+        let mut invs = BTreeSet::new();
+        invs.insert("INV-ARKHE-14".to_string());
+        let mut caps = BTreeSet::new();
+        caps.insert("lifelong_projector.encoder".to_string());
+        let pkg_bytes = b"fail-closed-persistence-check".to_vec();
+        let pkg_hash: [u8; 32] = Sha256::digest(&pkg_bytes).into();
+
+        let mut pkg = ConstitutionalUpdatePackage {
+            changes_weights: true,
+            changes_constitution: false,
+            description: "Teste fail-closed em erro de WAL".to_string(),
+            package_hash: pkg_hash,
+            package_bytes: pkg_bytes,
+            evidences: Vec::new(),
+            guardrail_delta: GuardrailPolicyDelta {
+                previous_required_invariants: invs.clone(),
+                proposed_required_invariants: invs,
+                previous_min_quorum: 2,
+                proposed_min_quorum: 2,
+                weakens_rejecting_guardrail: false,
+            },
+            envelope: ConstitutionalEnvelope {
+                max_weight_delta_bps: 500,
+                observed_weight_delta_bps: 100,
+                allowed_capability_scope: caps.clone(),
+                requested_capability_scope: caps,
+                within_constitutional_bounds: true,
+            },
+        };
+        let update_hash = ConstitutionalVerifier::hash_update(&pkg);
+        let report_hash: [u8; 32] = Sha256::digest(b"report-fail-closed").into();
+        let mut msg = Vec::with_capacity(73);
+        msg.extend_from_slice(&update_hash);
+        msg.extend_from_slice(&report_hash);
+        msg.extend_from_slice(&1u64.to_le_bytes());
+        msg.push(1u8);
+        pkg.evidences = vec![ConstitutionalValidationEvidence {
+            update_hash,
+            report_hash,
+            verifier_signature: sk1.sign(&msg).to_bytes().to_vec(),
+            verifier_public_key: sk1.verifying_key().to_bytes(),
+            epoch: 1,
+            approved: true,
+        }];
+
+        let mut failing_store = FailingReplayStore;
+        let err = verifier
+            .verify_package(&pkg, &mut failing_store, 1_770_000_000)
+            .unwrap_err();
+        assert!(err.contains("Falha simulada de persistência SQLite WAL"));
     }
 }
