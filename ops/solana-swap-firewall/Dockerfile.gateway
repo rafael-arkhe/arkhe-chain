@@ -1,5 +1,5 @@
 # Build context: repository root (d:\arkhe)
-FROM docker.io/library/rust:1.96-bookworm AS builder
+FROM docker.io/library/rust:1.100.1-bookworm AS builder
 WORKDIR /src
 COPY . .
 RUN cargo build --release --locked -p arkhe-runtime --features sqlite-activation --bin arkhe-solana-swap-gateway

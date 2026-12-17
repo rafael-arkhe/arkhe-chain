@@ -30,7 +30,7 @@ interface ITokenMessenger {
         uint256 maxFee,
         uint32 minFinalityThreshold,
         bytes calldata hookData
-    ) external returns (uint64 nonce);
+    ) external;
 }
 
 /// @notice Minimal Circle CCTP MessageTransmitter interface for attestation-verified minting.
@@ -83,7 +83,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         uint32 destinationDomain;
         bytes32 mintRecipient;
         bytes32 destinationCaller;
-        uint64 cctpNonce;
+        bytes32 clientNonce;
         bytes32 splitsHash;
         uint64 timestamp;
     }
@@ -94,7 +94,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         bytes32 provenanceHash;
         bytes32 sourceTxHash;
         uint32 sourceDomain;
-        uint64 sourceNonce;
+        bytes32 sourceNonce;
         address relayer;
         uint64 settledAt;
     }
@@ -128,7 +128,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
     error CctpMessageReceiveFailed();
     error InvalidCctpMessage(string reason);
     error CctpSourceDomainMismatch(uint32 expected, uint32 actual);
-    error CctpNonceMismatch(uint64 expected, uint64 actual);
+    error CctpNonceMismatch(bytes32 expected, bytes32 actual);
     error CctpProvenanceMismatch(
         bytes32 expectedWorkId, bytes32 actualWorkId, bytes32 expectedProvenanceHash, bytes32 actualProvenanceHash
     );
@@ -143,7 +143,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         uint32 destinationDomain,
         bytes32 mintRecipient,
         bytes32 destinationCaller,
-        uint64 cctpNonce,
+        bytes32 clientNonce,
         bytes32 splitsHash
     );
 
@@ -152,7 +152,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         bytes32 indexed workId,
         bytes32 indexed provenanceHash,
         uint32 sourceDomain,
-        uint64 sourceNonce,
+        bytes32 sourceNonce,
         bytes32 sourceTxHash,
         address relayer
     );
@@ -192,7 +192,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         bytes32 destinationCaller,
         RoyaltySplit[] calldata splits,
         bytes32 clientNonce
-    ) external nonReentrant whenNotPaused returns (bytes32 settlementId, uint64 cctpNonce) {
+    ) external nonReentrant whenNotPaused returns (bytes32 settlementId) {
         if (workId == bytes32(0)) revert InvalidWorkId();
         if (provenanceHash == bytes32(0)) revert InvalidProvenanceHash();
         if (amount == 0) revert ZeroAmount();
@@ -222,7 +222,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
 
         bytes memory hookData = encodeHookData(workId, provenanceHash, splitsHash);
 
-        cctpNonce = tokenMessenger.depositForBurnWithHook(
+        tokenMessenger.depositForBurnWithHook(
             amount,
             destinationDomain,
             mintRecipient,
@@ -242,7 +242,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
             destinationDomain: destinationDomain,
             mintRecipient: mintRecipient,
             destinationCaller: destinationCaller,
-            cctpNonce: cctpNonce,
+            clientNonce: clientNonce,
             splitsHash: splitsHash,
             timestamp: uint64(block.timestamp)
         });
@@ -256,7 +256,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
             destinationDomain,
             mintRecipient,
             destinationCaller,
-            cctpNonce,
+            clientNonce,
             splitsHash
         );
     }
@@ -271,7 +271,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         bytes32 workId,
         bytes32 provenanceHash,
         uint32 sourceDomain,
-        uint64 sourceNonce,
+        bytes32 sourceNonce,
         bytes32 sourceTxHash
     ) external nonReentrant whenNotPaused onlyRole(RELAYER_ROLE) returns (bytes32 receiptId) {
         if (workId == bytes32(0)) revert InvalidWorkId();
@@ -319,7 +319,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         bytes32 expectedWorkId,
         bytes32 expectedProvenanceHash,
         uint32 expectedSourceDomain,
-        uint64 expectedSourceNonce
+        bytes32 expectedSourceNonce
     ) internal view {
         if (cctpMessage.length < CCTP_V2_HOOK_OFFSET + ARKHE_HOOK_DATA_LEN) {
             revert InvalidCctpMessage("message shorter than CCTP V2 BurnMessage with Arkhe hook");
@@ -334,11 +334,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
             revert CctpSourceDomainMismatch(expectedSourceDomain, msgSourceDomain);
         }
 
-        uint256 nonceUint = uint256(bytes32(cctpMessage[12:44]));
-        if (nonceUint > type(uint64).max) {
-            revert InvalidCctpMessage("CCTP nonce exceeds uint64 range");
-        }
-        uint64 msgNonce = uint64(nonceUint);
+        bytes32 msgNonce = bytes32(cctpMessage[12:44]);
         if (msgNonce != expectedSourceNonce) {
             revert CctpNonceMismatch(expectedSourceNonce, msgNonce);
         }
@@ -401,7 +397,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         bytes32 workId,
         bytes32 provenanceHash,
         uint32 sourceDomain,
-        uint64 sourceNonce,
+        bytes32 sourceNonce,
         bytes32 sourceTxHash
     ) public pure returns (bytes32) {
         return keccak256(

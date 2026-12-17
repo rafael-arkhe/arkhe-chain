@@ -20,9 +20,12 @@ use arkhe_safety_daemon::{
     watchdog::{MockMonotonicClock, WatchdogThresholds},
 };
 use arkhe_safety_gateway::{
-    admin_socket::{send_admin_command, serve_admin_socket, AdminEndpoint, GatewayAdminCommand},
+    admin_socket::{
+        send_admin_command, serve_admin_socket, AdminEndpoint, GatewayAdminCommand,
+        DEFAULT_ADMIN_DRAIN_TIMEOUT, DEFAULT_ADMIN_READ_TIMEOUT,
+    },
     daemon_client::SafetyDaemonClient,
-    jules_bridge::{serve_jules_bridge, JulesBridge},
+    jules_bridge::{serve_jules_bridge, JulesBridge, DEFAULT_BRIDGE_DRAIN_TIMEOUT},
     jules_wire::{
         read_frame, write_frame, ContentHash, Did, JulesWorkIntent, RequestIdentity,
         SafetyClearance, SidecarEvalRequest, SidecarEvalResponse, Timestamp, WorkIntentType,
@@ -205,13 +208,12 @@ async fn federated_gateway_enforces_nominal_estop_and_fail_closed_crash_behavior
     let uid = current_uid();
     let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
     let daemon_key = SigningKey::from_bytes(&[0x61u8; 32]);
-    let (daemon_journal, _daemon_writer) =
-        arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
-            dir.join("daemon-audit.ndjson"),
-            daemon_key.clone(),
-            arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
-        )
-        .unwrap();
+    let (daemon_journal, _daemon_writer) = arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+        dir.join("daemon-audit.ndjson"),
+        daemon_key.clone(),
+        arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .unwrap();
     let engine = Arc::new(
         SafetyPlaneEngine::new(
             SafetyPlaneConfig {
@@ -250,12 +252,26 @@ async fn federated_gateway_enforces_nominal_estop_and_fail_closed_crash_behavior
         "gateway-1",
         ContentHash::hash(b"gateway-model"),
     ));
-    let gateway_handle = serve_jules_bridge(&gateway_sock, bridge).await.unwrap();
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let gateway_handle = serve_jules_bridge(
+        &gateway_sock,
+        bridge,
+        shutdown_rx.clone(),
+        DEFAULT_BRIDGE_DRAIN_TIMEOUT,
+    )
+    .await
+    .unwrap();
 
     let admin_ep = Arc::new(AdminEndpoint::new(daemon_client.clone(), vec![uid]));
-    let admin_handle = serve_admin_socket(&admin_sock, admin_ep.clone())
-        .await
-        .unwrap();
+    let admin_handle = serve_admin_socket(
+        &admin_sock,
+        admin_ep.clone(),
+        shutdown_rx,
+        DEFAULT_ADMIN_READ_TIMEOUT,
+        DEFAULT_ADMIN_DRAIN_TIMEOUT,
+    )
+    .await
+    .unwrap();
 
     // 1. Nominal: daemon nominal + sidecar aprova -> Cleared.
     let req = sample_jules_request("fix bug in parser");
@@ -355,13 +371,12 @@ async fn relayer_syncs_heartbeat_and_triggers_global_estop_on_ttl_expiry() {
     let clock = Arc::new(MockMonotonicClock::new(10_000_000_000));
     let daemon_key = SigningKey::from_bytes(&[0x62u8; 32]);
     let daemon_vk = daemon_key.verifying_key();
-    let (daemon_journal, _daemon_writer) =
-        arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
-            dir.join("daemon-relayer-audit.ndjson"),
-            daemon_key.clone(),
-            arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
-        )
-        .unwrap();
+    let (daemon_journal, _daemon_writer) = arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+        dir.join("daemon-relayer-audit.ndjson"),
+        daemon_key.clone(),
+        arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .unwrap();
     let engine = Arc::new(
         SafetyPlaneEngine::new(
             SafetyPlaneConfig {
@@ -399,9 +414,25 @@ async fn relayer_syncs_heartbeat_and_triggers_global_estop_on_ttl_expiry() {
         "gateway-relayer",
         ContentHash::hash(b"gateway-model"),
     ));
-    let gateway_handle = serve_jules_bridge(&gateway_sock, bridge).await.unwrap();
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let gateway_handle = serve_jules_bridge(
+        &gateway_sock,
+        bridge,
+        shutdown_rx.clone(),
+        DEFAULT_BRIDGE_DRAIN_TIMEOUT,
+    )
+    .await
+    .unwrap();
     let admin_ep = Arc::new(AdminEndpoint::new(daemon_client.clone(), vec![uid]));
-    let admin_handle = serve_admin_socket(&admin_sock, admin_ep).await.unwrap();
+    let admin_handle = serve_admin_socket(
+        &admin_sock,
+        admin_ep,
+        shutdown_rx,
+        DEFAULT_ADMIN_READ_TIMEOUT,
+        DEFAULT_ADMIN_DRAIN_TIMEOUT,
+    )
+    .await
+    .unwrap();
 
     let supervisor = Arc::new(MockXClockSupervisor {
         state: Mutex::new(Ok(HeartbeatStateResponse {
@@ -485,5 +516,422 @@ async fn relayer_syncs_heartbeat_and_triggers_global_estop_on_ttl_expiry() {
     admin_handle.abort();
     sidecar_handle.abort();
     daemon_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn coherence_drop_triggers_network_quarantine_across_peers() {
+    use arkhe_federation_proto::{
+        sign_coherence_report, sign_quarantine_ack, verify_quarantine_order, CoherenceReport,
+        FederationQuarantineService, FederationQuarantineServiceServer, MtlsMaterials,
+        NetworkQuarantineOrder, QuarantineAck, PROTOCOL_VERSION,
+    };
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+        SanType,
+    };
+    use std::sync::atomic::AtomicBool;
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::{transport::Server, Request, Response, Status};
+
+    struct PeerQuarantineServer {
+        peer_id: String,
+        region_id: String,
+        peer_key: SigningKey,
+        trusted_gateway: ed25519_dalek::VerifyingKey,
+        quarantined: Arc<AtomicBool>,
+        received_orders: Arc<Mutex<Vec<NetworkQuarantineOrder>>>,
+    }
+
+    #[tonic::async_trait]
+    impl FederationQuarantineService for PeerQuarantineServer {
+        async fn report_coherence(
+            &self,
+            _request: Request<CoherenceReport>,
+        ) -> Result<Response<QuarantineAck>, Status> {
+            Err(Status::unimplemented("peer only receives quarantine orders"))
+        }
+
+        async fn propagate_quarantine(
+            &self,
+            request: Request<NetworkQuarantineOrder>,
+        ) -> Result<Response<QuarantineAck>, Status> {
+            let order = request.into_inner();
+            verify_quarantine_order(&order, &self.trusted_gateway)
+                .map_err(|e| Status::permission_denied(format!("invalid quarantine order: {e}")))?;
+            self.quarantined.store(true, Ordering::SeqCst);
+            self.received_orders.lock().unwrap().push(order.clone());
+            let mut ack = QuarantineAck {
+                protocol_version: PROTOCOL_VERSION.into(),
+                hub_id: self.peer_id.clone(),
+                region_id: self.region_id.clone(),
+                order_id: order.order_id,
+                quarantine_active: true,
+                acked_at_unix: 1_735_000_201,
+                signer_public_key: Vec::new(),
+                signature: Vec::new(),
+            };
+            sign_quarantine_ack(&mut ack, &self.peer_key);
+            Ok(Response::new(ack))
+        }
+    }
+
+    // Issue ephemeral mTLS PKI for gateway + 2 peer hubs.
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let mut ca_dn = DistinguishedName::new();
+    ca_dn.push(DnType::CommonName, "arkhe-gateway-quarantine-ca");
+    ca_params.distinguished_name = ca_dn;
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_pem = ca_cert.pem().into_bytes();
+    let issuer = Issuer::new(ca_params, ca_key);
+
+    let issue_mtls = |dns: &str| -> MtlsMaterials {
+        let mut p = CertificateParams::default();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, dns);
+        p.distinguished_name = dn;
+        p.subject_alt_names = vec![
+            SanType::DnsName(dns.try_into().unwrap()),
+            SanType::DnsName("localhost".try_into().unwrap()),
+        ];
+        let k = KeyPair::generate().unwrap();
+        let c = p.signed_by(&k, &issuer).unwrap();
+        MtlsMaterials {
+            ca_cert_pem: ca_pem.clone(),
+            cert_pem: c.pem().into_bytes(),
+            key_pem: k.serialize_pem().into_bytes(),
+        }
+    };
+
+    let dir = unique_dir("coherence-quarantine");
+    let daemon_sock = dir.join("daemon.sock");
+    let uid = current_uid();
+    let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
+    let daemon_key = SigningKey::from_bytes(&[0x62u8; 32]);
+    let daemon_vk = daemon_key.verifying_key();
+    let (daemon_journal, _daemon_writer) =
+        arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+            dir.join("daemon-audit.ndjson"),
+            daemon_key.clone(),
+            arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+        )
+        .unwrap();
+    let engine = Arc::new(
+        SafetyPlaneEngine::new(
+            SafetyPlaneConfig {
+                arkhe_uids: vec![uid],
+                operator_uids: vec![uid],
+                limits: HashMap::new(),
+                initial_joints: vec![],
+                verifying_key: None,
+                watchdog_thresholds: WatchdogThresholds::default(),
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: None,
+                capabilities: vec![],
+            },
+            clock,
+            daemon_key,
+            daemon_journal,
+        )
+        .unwrap(),
+    );
+    let daemon_handle = serve_unix_socket(&daemon_sock, engine.clone())
+        .await
+        .unwrap();
+
+    let gateway_key = SigningKey::from_bytes(&[0x44u8; 32]);
+    let peer1_key = SigningKey::from_bytes(&[0x45u8; 32]);
+    let peer2_key = SigningKey::from_bytes(&[0x46u8; 32]);
+    let reporter_key = SigningKey::from_bytes(&[0x47u8; 32]);
+
+    let peer1_quarantined = Arc::new(AtomicBool::new(false));
+    let peer1_orders = Arc::new(Mutex::new(Vec::new()));
+    let peer1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer1_addr = peer1_listener.local_addr().unwrap();
+    let peer1_tls = issue_mtls("peer-eu.arkhe.local");
+    let peer1_svc = PeerQuarantineServer {
+        peer_id: "hub-eu-west".into(),
+        region_id: "eu-west-1".into(),
+        peer_key: peer1_key.clone(),
+        trusted_gateway: gateway_key.verifying_key(),
+        quarantined: peer1_quarantined.clone(),
+        received_orders: peer1_orders.clone(),
+    };
+    let peer1_handle = tokio::spawn(async move {
+        Server::builder()
+            .tls_config(peer1_tls.server_tls_config())
+            .unwrap()
+            .add_service(FederationQuarantineServiceServer::new(peer1_svc))
+            .serve_with_incoming(TcpListenerStream::new(peer1_listener))
+            .await
+            .unwrap();
+    });
+
+    let peer2_quarantined = Arc::new(AtomicBool::new(false));
+    let peer2_orders = Arc::new(Mutex::new(Vec::new()));
+    let peer2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer2_addr = peer2_listener.local_addr().unwrap();
+    let peer2_tls = issue_mtls("peer-ap.arkhe.local");
+    let peer2_svc = PeerQuarantineServer {
+        peer_id: "hub-ap-south".into(),
+        region_id: "ap-south-1".into(),
+        peer_key: peer2_key.clone(),
+        trusted_gateway: gateway_key.verifying_key(),
+        quarantined: peer2_quarantined.clone(),
+        received_orders: peer2_orders.clone(),
+    };
+    let peer2_handle = tokio::spawn(async move {
+        Server::builder()
+            .tls_config(peer2_tls.server_tls_config())
+            .unwrap()
+            .add_service(FederationQuarantineServiceServer::new(peer2_svc))
+            .serve_with_incoming(TcpListenerStream::new(peer2_listener))
+            .await
+            .unwrap();
+    });
+
+    let supervisor = Arc::new(MockXClockSupervisor {
+        state: Mutex::new(Ok(HeartbeatStateResponse {
+            tick_count: 1,
+            last_block_height: 100,
+            last_block_time: 1_700_000_000,
+            last_hash: "block-hash-100".into(),
+            unjail_count: 0,
+            last_unjail_height: 0,
+            last_unjail_time: 0,
+        })),
+    });
+    let onchain = Arc::new(MockSafetyPlaneOnChain {
+        status: Mutex::new(OnChainSafetyStatus {
+            heartbeat_fresh: true,
+            circuit_breaker_tripped: false,
+            last_heartbeat_block_height: 99,
+            last_heartbeat_timestamp: 1_699_999_990,
+            heartbeat_ttl_seconds: 30,
+        }),
+        recorded: Mutex::new(Vec::new()),
+    });
+    let daemon_client = SafetyDaemonClient::new(&daemon_sock, Duration::from_millis(300));
+    let relayer = HeartbeatRelayer::new(
+        supervisor,
+        onchain,
+        daemon_client,
+        RelayerConfig {
+            heartbeat_ttl_secs: 30,
+            poll_interval: Duration::from_secs(5),
+        },
+    )
+    .with_quarantine_mesh(arkhe_safety_gateway::relayer::QuarantineMeshConfig {
+        issuer_hub_id: "gateway-us-east".into(),
+        region_id: "us-east-1".into(),
+        signing_key: gateway_key,
+        trusted_coherence_signers: vec![reporter_key.verifying_key()],
+        mtls: issue_mtls("gateway.arkhe.local"),
+        peers: vec![
+            arkhe_safety_gateway::relayer::QuarantinePeerEndpoint {
+                hub_id: "hub-eu-west".into(),
+                region_id: "eu-west-1".into(),
+                url: format!("https://{peer1_addr}"),
+                server_domain: "peer-eu.arkhe.local".into(),
+                verifying_key: peer1_key.verifying_key(),
+            },
+            arkhe_safety_gateway::relayer::QuarantinePeerEndpoint {
+                hub_id: "hub-ap-south".into(),
+                region_id: "ap-south-1".into(),
+                url: format!("https://{peer2_addr}"),
+                server_domain: "peer-ap.arkhe.local".into(),
+                verifying_key: peer2_key.verifying_key(),
+            },
+        ],
+        quarantine_ttl_secs: 3600,
+        rpc_timeout: Duration::from_secs(3),
+    });
+
+    // Submit a signed CoherenceReport below threshold (420_000 < 750_000).
+    let mut report = CoherenceReport {
+        protocol_version: PROTOCOL_VERSION.into(),
+        hub_id: "hub-us-east".into(),
+        region_id: "us-east-1".into(),
+        instance_id: "inst-us-east-1".into(),
+        coherence_score_e6: 420_000,
+        threshold_e6: 750_000,
+        circuit_breaker_tripped: false,
+        reported_at_unix: 1_735_000_200,
+        reason: "epistemic coherence drop detected".into(),
+        canonical_digest: Vec::new(),
+        signer_public_key: Vec::new(),
+        signature: Vec::new(),
+    };
+    sign_coherence_report(&mut report, &reporter_key);
+
+    let acks = relayer
+        .report_coherence(report)
+        .await
+        .expect("coherence drop must trigger quarantine broadcast");
+    assert_eq!(acks.len(), 2);
+    assert!(acks.iter().all(|a| a.quarantine_active));
+
+    // Local safety daemon must be in E-stop.
+    let kernel_client =
+        UnixSocketSafetyPlaneClient::new(daemon_sock.clone(), Duration::from_millis(300))
+            .with_verifying_key(daemon_vk);
+    let local_status = kernel_client.fetch_status().await.unwrap();
+    assert!(!local_status.is_nominal_for_actuation());
+
+    // Both remote peers must have received signed NetworkQuarantineOrder and entered quarantine.
+    assert!(peer1_quarantined.load(Ordering::SeqCst));
+    assert!(peer2_quarantined.load(Ordering::SeqCst));
+    assert_eq!(peer1_orders.lock().unwrap().len(), 1);
+    assert_eq!(peer2_orders.lock().unwrap().len(), 1);
+
+    peer1_handle.abort();
+    peer2_handle.abort();
+    daemon_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gateway_rejects_startup_without_signing_key() {
+    let dir = unique_dir("missing-key");
+    let bin = env!("CARGO_BIN_EXE_arkhe-safety-gateway");
+    let output = std::process::Command::new(bin)
+        .env_remove("ARKHE_SAFETY_GATEWAY_SIGNING_KEY_HEX")
+        .env_remove("ARKHE_SAFETY_GATEWAY_SIGNING_KEY_FILE")
+        .arg("--daemon-socket")
+        .arg(dir.join("daemon.sock"))
+        .arg("--gateway-socket")
+        .arg(dir.join("gateway.sock"))
+        .arg("--sidecar-socket")
+        .arg(dir.join("sidecar.sock"))
+        .arg("--admin-socket")
+        .arg(dir.join("admin.sock"))
+        .output()
+        .expect("run arkhe-safety-gateway without signing key");
+    assert!(
+        !output.status.success(),
+        "arkhe-safety-gateway must fail closed when no Ed25519 signing key is configured"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn gateway_drains_inflight_estop_and_times_out_stalled_admin_peer() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let dir = unique_dir("drain-timeout");
+    let mock_daemon_sock = dir.join("slow-daemon.sock");
+    let admin_sock = dir.join("admin.sock");
+    let uid = current_uid();
+
+    // Mock daemon that signals when it receives a TriggerEStop request and delays its reply.
+    let inflight_started = Arc::new(tokio::sync::Notify::new());
+    let inflight_started_bg = Arc::clone(&inflight_started);
+    let release_reply = Arc::new(tokio::sync::Notify::new());
+    let release_reply_bg = Arc::clone(&release_reply);
+    let mock_listener = UnixListener::bind(&mock_daemon_sock).unwrap();
+    let mock_daemon_handle = tokio::spawn(async move {
+        if let Ok((stream, _)) = mock_listener.accept().await {
+            let (reader, mut writer) = stream.into_split();
+            let mut line = String::new();
+            let mut br = BufReader::new(reader);
+            let _ = br.read_line(&mut line).await;
+            inflight_started_bg.notify_one();
+            release_reply_bg.notified().await;
+            let reply = arkhe_safety_daemon::ipc::SafetyIpcResponse {
+                ok: true,
+                allowed: true,
+                code: "OK_ESTOP_TRIGGERED".into(),
+                safety_state: EStopState::ActiveStop,
+                watchdog_level: arkhe_safety_daemon::watchdog::WatchdogLevel::ActiveStopEscalated,
+                watchdog_stage: Some("Stage1ActiveStop".into()),
+                hardware_estop_active: true,
+                sto_latched: true,
+                quick_stop_latched: false,
+                audit_healthy: true,
+                clamps_active: true,
+                onchain_heartbeat_fresh: true,
+                onchain_heartbeat_ttl_remaining_ms: None,
+                pinned_cpu: None,
+                peer_uid: None,
+                audit_events: 1,
+                external_heartbeat_fresh: false,
+                external_heartbeat_ttl_remaining_secs: None,
+                command_evaluation: None,
+                active_stop_telemetry: None,
+                capability_decision: None,
+                receipt: None,
+                error: None,
+            };
+            let mut bytes = serde_json::to_vec(&reply).unwrap();
+            bytes.push(b'\n');
+            let _ = writer.write_all(&bytes).await;
+            let _ = writer.flush().await;
+        }
+    });
+
+    let daemon_client = SafetyDaemonClient::new(&mock_daemon_sock, Duration::from_secs(3));
+    let admin_ep = Arc::new(AdminEndpoint::new(daemon_client, vec![uid]));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let admin_handle = serve_admin_socket(
+        &admin_sock,
+        admin_ep,
+        shutdown_rx,
+        Duration::from_millis(120),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+
+    // 1. Stalled admin peer sends nothing -> server closes connection after read_timeout.
+    let mut stalled_peer = UnixStream::connect(&admin_sock).await.unwrap();
+    let mut buf = [0u8; 16];
+    let read_res = tokio::time::timeout(Duration::from_secs(1), stalled_peer.read(&mut buf))
+        .await
+        .expect("stalled admin peer must be closed on read timeout, not hang forever")
+        .expect("read from stalled peer");
+    assert_eq!(
+        read_res, 0,
+        "stalled admin peer must observe EOF when read timeout expires"
+    );
+
+    // 2. Start an in-flight TriggerEStop, trigger shutdown while it is in progress, then release
+    //    the mock daemon reply -> request completes and server drains cleanly without abort().
+    let admin_sock_req = admin_sock.clone();
+    let estop_task = tokio::spawn(async move {
+        send_admin_command(
+            &admin_sock_req,
+            &GatewayAdminCommand::TriggerEStop {
+                reason: "drain_test_estop".into(),
+            },
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), inflight_started.notified())
+        .await
+        .expect("TriggerEStop request should reach mock daemon");
+
+    // Signal graceful shutdown while TriggerEStop is still in-flight.
+    let _ = shutdown_tx.send(true);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    release_reply.notify_one();
+
+    let estop_resp = tokio::time::timeout(Duration::from_secs(2), estop_task)
+        .await
+        .expect("in-flight TriggerEStop must complete during drain")
+        .expect("estop task join")
+        .expect("TriggerEStop must return valid response during graceful drain");
+    assert!(estop_resp.estop_active);
+    assert_eq!(estop_resp.code, "OK_ESTOP_TRIGGERED");
+
+    tokio::time::timeout(Duration::from_secs(2), admin_handle)
+        .await
+        .expect("serve_admin_socket must exit cleanly after draining")
+        .expect("admin_handle join");
+
+    let _ = mock_daemon_handle.await;
     let _ = std::fs::remove_dir_all(&dir);
 }

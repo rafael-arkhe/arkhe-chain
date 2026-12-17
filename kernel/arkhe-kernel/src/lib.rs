@@ -2794,6 +2794,10 @@ pub mod constitutional_matrix;
 pub mod governed_execution;
 pub mod host_telemetry;
 pub mod kill_switch_model;
+#[cfg(feature = "sqlite-broker")]
+pub mod kill_switch_shm;
+#[cfg(feature = "sqlite-broker")]
+pub mod mcu_unix_transport;
 pub mod safety_client;
 pub mod safety_lease;
 #[cfg(feature = "sqlite-activation")]
