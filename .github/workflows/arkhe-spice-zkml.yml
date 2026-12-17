@@ -8,6 +8,8 @@ on:
       - "p2p/crates/common/arkhe-p2p-core/**"
       - "p2p/crates/l2-provenance/arkhe-spice/**"
       - ".github/workflows/arkhe-spice-zkml.yml"
+      - "kernel/arkhe-core/**"
+      - "p2p/crates/common/arkhe-tee/**"
   push:
     branches:
       - main
@@ -17,6 +19,8 @@ on:
       - "p2p/crates/common/arkhe-p2p-core/**"
       - "p2p/crates/l2-provenance/arkhe-spice/**"
       - ".github/workflows/arkhe-spice-zkml.yml"
+      - "kernel/arkhe-core/**"
+      - "p2p/crates/common/arkhe-tee/**"
   workflow_dispatch:
 
 concurrency:

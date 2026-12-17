@@ -16,11 +16,11 @@ on:
       - "kernel/arkhe-core/**"
       - "kernel/arkhe-l10n/**"
       - "kernel/arkhe-safety-core/**"
-      - "kernel/arkhe-telemetry/**"
       - "p2p/crates/common/arkhe-tee/**"
       - "probes/arkhe-observability/**"
       - "storage/sql/crates/arkhe-sql/**"
       - ".github/workflows/unified-golden-vectors.yml"
+      - "orchestration/arkhe-telemetry/**"
   pull_request:
     paths:
       - "tests/vectors/akg_unified_v1.json"
@@ -35,11 +35,11 @@ on:
       - "kernel/arkhe-core/**"
       - "kernel/arkhe-l10n/**"
       - "kernel/arkhe-safety-core/**"
-      - "kernel/arkhe-telemetry/**"
       - "p2p/crates/common/arkhe-tee/**"
       - "probes/arkhe-observability/**"
       - "storage/sql/crates/arkhe-sql/**"
       - ".github/workflows/unified-golden-vectors.yml"
+      - "orchestration/arkhe-telemetry/**"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

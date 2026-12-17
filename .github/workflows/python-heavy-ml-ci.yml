@@ -20,6 +20,7 @@ on:
       - "pyproject.toml"
       - "uv.lock"
       - ".github/workflows/python-heavy-ml-ci.yml"
+      - "cognition/arkhe-cognition-bridge/**"
   schedule:
     - cron: "0 4 * * 0"
   workflow_dispatch:

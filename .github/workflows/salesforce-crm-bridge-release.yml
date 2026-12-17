@@ -19,6 +19,7 @@ on:
       - "verification/crates/arkhe-spdx-eval/**"
       - "verification/crates/arkhe-verify-core/**"
       - ".github/workflows/salesforce-crm-bridge-release.yml"
+      - "p2p/crates/common/arkhe-tee/**"
   schedule:
     - cron: "0 6 * * 1"
   workflow_dispatch:

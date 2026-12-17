@@ -23,7 +23,6 @@ on:
       - "barrier/arkhe-barrier/**"
       - "evidence/arkhe-wormgraph/**"
       - "governance/arkhe-governance/**"
-      - "kernel/arkhe-agi-lean-bridge/**"
       - "kernel/arkhe-core/**"
       - "kernel/arkhe-gate/**"
       - "kernel/arkhe-kernel/**"
@@ -35,6 +34,12 @@ on:
       - "verification/crates/arkhe-spdx-eval/**"
       - "verification/crates/arkhe-verify-core/**"
       - ".github/workflows/humanoid-conformance-gate.yml"
+      - "cognition/arkhe-cognition-bridge/**"
+      - "cognition/arkhe-perception-posix/**"
+      - "firmware/arkhe-safety-mcu-stm32h7-hal/**"
+      - "kernel/arkhe-safety-protocol/**"
+      - "kernel/arkhe-safety-transport/**"
+      - "p2p/crates/common/arkhe-tee/**"
   push:
     branches:
       - main

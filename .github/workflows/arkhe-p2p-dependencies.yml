@@ -4,10 +4,24 @@ on:
     paths:
       - 'integration/arkhe-p2p/**'
       - '.github/workflows/arkhe-p2p-dependencies.yml'
+      - 'governance/arkhe-rsi-verifier/**'
+      - 'kernel/arkhe-consensus-core/**'
+      - 'kernel/arkhe-core/**'
+      - 'p2p/crates/common/arkhe-crypto/**'
+      - 'p2p/crates/common/arkhe-p2p-core/**'
+      - 'p2p/crates/l4-governance/arkhe-ann-spec/**'
+      - 'p2p/crates/l4-governance/arkhe-openclaw/**'
   pull_request:
     paths:
       - 'integration/arkhe-p2p/**'
       - '.github/workflows/arkhe-p2p-dependencies.yml'
+      - 'governance/arkhe-rsi-verifier/**'
+      - 'kernel/arkhe-consensus-core/**'
+      - 'kernel/arkhe-core/**'
+      - 'p2p/crates/common/arkhe-crypto/**'
+      - 'p2p/crates/common/arkhe-p2p-core/**'
+      - 'p2p/crates/l4-governance/arkhe-ann-spec/**'
+      - 'p2p/crates/l4-governance/arkhe-openclaw/**'
   workflow_dispatch:
 
 concurrency:

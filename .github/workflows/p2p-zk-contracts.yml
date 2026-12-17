@@ -7,9 +7,7 @@ on:
       - "Cargo.lock"
       - "cognition/arkhe-cognition-sdk/**"
       - "cognition/arkhe-metacognition/**"
-      - "contracts/p2p/**"
       - "integration/arkhe-p2p/**"
-      - "kernel/arkhe-agi-lean-bridge/**"
       - "kernel/arkhe-consensus-core/**"
       - "kernel/arkhe-core/**"
       - "kernel/arkhe-p2p-guard/**"
@@ -40,15 +38,17 @@ on:
       - ".github/actions/setup-foundry/**"
       - ".github/workflows/p2p-zk-contracts.yml"
       - ".github/workflows/reusable-foundry-ci.yml"
+      - "cognition/arkhe-cognition-bridge/**"
+      - "governance/arkhe-rsi-verifier/**"
+      - "verification/crates/arkhe-spdx-eval/**"
+      - "verification/crates/arkhe-verify-core/**"
   pull_request:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
       - "cognition/arkhe-cognition-sdk/**"
       - "cognition/arkhe-metacognition/**"
-      - "contracts/p2p/**"
       - "integration/arkhe-p2p/**"
-      - "kernel/arkhe-agi-lean-bridge/**"
       - "kernel/arkhe-consensus-core/**"
       - "kernel/arkhe-core/**"
       - "kernel/arkhe-p2p-guard/**"
@@ -79,6 +79,10 @@ on:
       - ".github/actions/setup-foundry/**"
       - ".github/workflows/p2p-zk-contracts.yml"
       - ".github/workflows/reusable-foundry-ci.yml"
+      - "cognition/arkhe-cognition-bridge/**"
+      - "governance/arkhe-rsi-verifier/**"
+      - "verification/crates/arkhe-spdx-eval/**"
+      - "verification/crates/arkhe-verify-core/**"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

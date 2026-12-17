@@ -11,7 +11,6 @@ on:
       - "integration/arkhe-ethercat-bus/**"
       - "kernel/arkhe-core/**"
       - "kernel/arkhe-kernel/**"
-      - "kernel/arkhe-agi-lean-bridge/**"
       - "kernel/arkhe-gate/**"
       - "kernel/arkhe-safety-core/**"
       - "storage/sql/crates/arkhe-sql/**"
@@ -20,6 +19,12 @@ on:
       - "verification/arkhe-native-control-lab/**"
       - "formal/proof/kill_switch/**"
       - ".github/workflows/arkhe-native-control-lab-l1.yml"
+      - "cognition/arkhe-cognition-sdk/**"
+      - "firmware/arkhe-safety-mcu-stm32h7-hal/**"
+      - "integration/arkhe-mcu-audit-adapter/**"
+      - "kernel/arkhe-safety-protocol/**"
+      - "kernel/arkhe-safety-transport/**"
+      - "p2p/crates/common/arkhe-tee/**"
   pull_request:
     paths:
       - "Cargo.toml"
@@ -31,7 +36,6 @@ on:
       - "integration/arkhe-ethercat-bus/**"
       - "kernel/arkhe-core/**"
       - "kernel/arkhe-kernel/**"
-      - "kernel/arkhe-agi-lean-bridge/**"
       - "kernel/arkhe-gate/**"
       - "kernel/arkhe-safety-core/**"
       - "storage/sql/crates/arkhe-sql/**"
@@ -40,6 +44,12 @@ on:
       - "verification/arkhe-native-control-lab/**"
       - "formal/proof/kill_switch/**"
       - ".github/workflows/arkhe-native-control-lab-l1.yml"
+      - "cognition/arkhe-cognition-sdk/**"
+      - "firmware/arkhe-safety-mcu-stm32h7-hal/**"
+      - "integration/arkhe-mcu-audit-adapter/**"
+      - "kernel/arkhe-safety-protocol/**"
+      - "kernel/arkhe-safety-transport/**"
+      - "p2p/crates/common/arkhe-tee/**"
   workflow_dispatch:
 
 concurrency:

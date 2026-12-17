@@ -9,7 +9,6 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
-      - "formal/agi_params.json"
       - "scripts/sync_agi_params.py"
       - "cognition/arkhe-cognition-sdk/**"
       - "cognition/arkhe-cognition-bridge/**"
@@ -17,11 +16,14 @@ on:
       - "cognition/arkhe-learning/**"
       - "cognition/arkhe-metacognition/**"
       - ".github/workflows/cognition-lean-ffi.yml"
+      - "kernel/arkhe-core/**"
+      - "p2p/crates/common/arkhe-tee/**"
+      - "verification/crates/arkhe-spdx-eval/**"
+      - "verification/crates/arkhe-verify-core/**"
   pull_request:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
-      - "formal/agi_params.json"
       - "scripts/sync_agi_params.py"
       - "cognition/arkhe-cognition-sdk/**"
       - "cognition/arkhe-cognition-bridge/**"
@@ -29,6 +31,10 @@ on:
       - "cognition/arkhe-learning/**"
       - "cognition/arkhe-metacognition/**"
       - ".github/workflows/cognition-lean-ffi.yml"
+      - "kernel/arkhe-core/**"
+      - "p2p/crates/common/arkhe-tee/**"
+      - "verification/crates/arkhe-spdx-eval/**"
+      - "verification/crates/arkhe-verify-core/**"
   workflow_dispatch:
 
 concurrency:

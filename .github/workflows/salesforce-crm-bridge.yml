@@ -11,6 +11,7 @@ on:
       - "verification/crates/arkhe-spdx-eval/**"
       - "verification/crates/arkhe-verify-core/**"
       - ".github/workflows/salesforce-crm-bridge.yml"
+      - "p2p/crates/common/arkhe-tee/**"
   push:
     branches:
       - "main"
@@ -23,6 +24,7 @@ on:
       - "verification/crates/arkhe-spdx-eval/**"
       - "verification/crates/arkhe-verify-core/**"
       - ".github/workflows/salesforce-crm-bridge.yml"
+      - "p2p/crates/common/arkhe-tee/**"
   workflow_dispatch:
     inputs:
       run_sandbox:
