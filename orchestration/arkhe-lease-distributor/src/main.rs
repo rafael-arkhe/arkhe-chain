@@ -3,8 +3,8 @@ use arkhe_kernel::safety_lease::{
     SharedMemoryLeaseBus, DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_SAFETY_LEASE_BUS_PATH,
 };
 use arkhe_lease_distributor::{
-    CosmWasmXClockObserver, EvmJsonRpcSafetyPlaneClient, LeaseDistributor, LeaseDistributorConfig,
-    LeaseSignerEntry, PublishOutcome,
+    run_distributor_loop, CosmWasmXClockObserver, EvmJsonRpcSafetyPlaneClient, LeaseDistributor,
+    LeaseDistributorConfig, LeaseSignerEntry,
 };
 use clap::Parser;
 use ed25519_dalek::SigningKey;
@@ -59,6 +59,14 @@ struct Args {
     /// Poll interval in milliseconds.
     #[arg(long, default_value_t = 2000)]
     poll_interval_ms: u64,
+
+    /// Optional heartbeat timestamp file updated on healthy cycles for arkhe-health-agent.
+    #[arg(long)]
+    heartbeat_file: Option<PathBuf>,
+
+    /// Optional loopback address (e.g. `127.0.0.1:9101`) to expose synchronous `/metrics` without axum.
+    #[arg(long)]
+    metrics_addr: Option<String>,
 }
 
 fn require_arg_or_env(arg: Option<String>, env_var: &str) -> Result<String> {
@@ -72,11 +80,36 @@ fn require_arg_or_env(arg: Option<String>, env_var: &str) -> Result<String> {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+async fn main() {
+    let telemetry = match arkhe_telemetry::init(
+        "arkhe-lease-distributor",
+        "info,arkhe_lease_distributor=info",
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err(err) => {
+            eprintln!("arkhe-lease-distributor (telemetry init failed): {err}");
+            std::process::exit(1);
+        }
+    };
 
+    let result = run().await;
+    if let Err(err) = &result {
+        tracing::error!(
+            service = "arkhe-lease-distributor",
+            error = %err,
+            "arkhe-lease-distributor exited with error"
+        );
+        eprintln!("arkhe-lease-distributor: {err}");
+    }
+    arkhe_telemetry::shutdown(telemetry).await;
+    if result.is_err() {
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<()> {
     let args = Args::parse();
     let juno_lcd_url = require_arg_or_env(args.juno_lcd_url, "ARKHE_JUNO_LCD_URL")?;
     let xclock_contract = require_arg_or_env(args.xclock_contract, "ARKHE_XCLOCK_CONTRACT")?;
@@ -107,6 +140,18 @@ async fn main() -> Result<()> {
         .map_err(|_| anyhow::anyhow!("signing key seed must be exactly 32 bytes"))?;
     let signing_key = SigningKey::from_bytes(&seed_arr);
 
+    let metrics_handle = if let Some(ref addr) = args.metrics_addr {
+        Some(
+            arkhe_observability::spawn_loopback_sync_metrics_server(
+                addr,
+                "arkhe-lease-distributor",
+            )
+            .with_context(|| format!("failed to bind loopback /metrics server on {addr}"))?,
+        )
+    } else {
+        None
+    };
+
     let xclock = Arc::new(CosmWasmXClockObserver::new(juno_lcd_url, xclock_contract));
     let evm = Arc::new(EvmJsonRpcSafetyPlaneClient::new(
         evm_rpc_url,
@@ -126,43 +171,24 @@ async fn main() -> Result<()> {
     };
     let distributor = LeaseDistributor::new(xclock, evm, bus, config)?;
 
-    let mut interval = tokio::time::interval(Duration::from_millis(args.poll_interval_ms.max(100)));
-    loop {
-        tokio::select! {
-            _ = interval.tick() => {
-                match distributor.publish_once().await {
-                    Ok(PublishOutcome::PublishedNominal { lease, relayed_on_chain }) => {
-                        tracing::info!(
-                            epoch_id = lease.epoch_id,
-                            height = lease.juno_block_height,
-                            relayed_on_chain,
-                            "published nominal SafetyEpochLease"
-                        );
-                    }
-                    Ok(PublishOutcome::PublishedRevocation { lease, reason }) => {
-                        tracing::warn!(
-                            epoch_id = lease.epoch_id,
-                            reason = %reason,
-                            "published global E-stop/veto SafetyEpochLease revocation"
-                        );
-                    }
-                    Ok(PublishOutcome::RenewalHaltedStalled { last_height, stalled_for_secs }) => {
-                        tracing::error!(
-                            last_height,
-                            stalled_for_secs,
-                            "xclock-heartbeat-supervisor stalled; halting lease renewals for fail-closed expiry"
-                        );
-                    }
-                    Err(err) => {
-                        tracing::error!(error = %err, "lease distributor cycle failed; fail-closed TTL will expire");
-                    }
-                }
-            }
-            _ = tokio::signal::ctrl_c() => {
-                tracing::info!("arkhe-lease-distributor shutting down");
-                break;
-            }
-        }
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let signal_task = tokio::spawn(async move {
+        arkhe_telemetry::shutdown_signal().await;
+        tracing::info!("arkhe-lease-distributor shutting down");
+        let _ = shutdown_tx.send(true);
+    });
+
+    run_distributor_loop(
+        &distributor,
+        Duration::from_millis(args.poll_interval_ms.max(100)),
+        args.heartbeat_file.as_deref(),
+        shutdown_rx,
+    )
+    .await;
+
+    signal_task.abort();
+    if let Some(handle) = metrics_handle {
+        handle.shutdown();
     }
     Ok(())
 }
