@@ -1,3 +1,5 @@
+pub mod key_custody;
+
 use arkhe_core::Digest32;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 pub use ed25519_dalek::{
@@ -74,6 +76,9 @@ pub fn verify_ed25519_against(
 
 /// Byte length of a FIPS 204 ML-DSA-65 public key.
 pub const MLDSA65_PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
+
+/// Byte length of a FIPS 204 ML-DSA-65 private key.
+pub const MLDSA65_PRIVATE_KEY_LEN: usize = ml_dsa_65::SK_LEN;
 
 /// Byte length of a FIPS 204 ML-DSA-65 signature.
 pub const MLDSA65_SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
@@ -318,6 +323,31 @@ impl MlDsa65KeyPair {
             },
             private: sk,
         }
+    }
+
+    /// Reconstructs an ML-DSA-65 keypair from serialized public and private key bytes.
+    pub fn from_bytes(pk_bytes: &[u8], sk_bytes: &[u8]) -> Result<Self, CryptoError> {
+        let pk_arr: [u8; ml_dsa_65::PK_LEN] = pk_bytes
+            .try_into()
+            .map_err(|_| CryptoError::InvalidPqcKeyLength)?;
+        let sk_arr: [u8; ml_dsa_65::SK_LEN] = sk_bytes
+            .try_into()
+            .map_err(|_| CryptoError::InvalidPqcKeyLength)?;
+        let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr)
+            .map_err(|_| CryptoError::InvalidPqcKeyLength)?;
+        let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr)
+            .map_err(|_| CryptoError::InvalidPqcKeyLength)?;
+        Ok(Self {
+            public: MlDsa65PublicKey {
+                key_bytes: pk.into_bytes().to_vec(),
+            },
+            private: sk,
+        })
+    }
+
+    /// Exports the serialized ML-DSA-65 private key bytes for controlled `0600` storage.
+    pub fn private_key_bytes(&self) -> Vec<u8> {
+        self.private.clone().into_bytes().to_vec()
     }
 
     pub fn sign(&self, message: &[u8]) -> MlDsa65Signature {
