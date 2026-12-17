@@ -3,6 +3,10 @@ use thiserror::Error;
 
 /// Código canônico de rejeição para assinatura secp256k1 maleável (high-`s`).
 pub const CODE_REJECTED_HIGH_S_SIGNATURE: &str = "REJECTED_HIGH_S_SIGNATURE";
+/// Código canônico de rejeição para esquema de prova depreciado, revogado ou expirado.
+pub const CODE_REJECTED_DEPRECATED_PROOF_SCHEME: &str = "REJECTED_DEPRECATED_PROOF_SCHEME";
+/// Código canônico de rejeição para esquema de prova não suportado pelo verificador BN254.
+pub const CODE_REJECTED_UNSUPPORTED_PROOF_SCHEME: &str = "REJECTED_UNSUPPORTED_PROOF_SCHEME";
 
 /// Códigos de erro fail-closed do verificador CosmWasm BN254 + TEE.
 #[derive(Error, Debug, PartialEq)]
@@ -35,6 +39,9 @@ pub enum ContractError {
 
     #[error("REJECTED_DEPRECATED_PROOF_SCHEME: esquema de prova '{scheme_id}' não está ativo")]
     DeprecatedProofScheme { scheme_id: String },
+
+    #[error("REJECTED_UNSUPPORTED_PROOF_SCHEME: esquema de prova '{scheme_id}' não é suportado pelo verificador BN254")]
+    UnsupportedProofScheme { scheme_id: String },
 
     #[error("Esquema de prova já registrado: {scheme_id}")]
     ProofSchemeAlreadyRegistered { scheme_id: String },

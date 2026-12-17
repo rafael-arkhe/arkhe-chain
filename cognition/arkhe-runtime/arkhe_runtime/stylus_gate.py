@@ -379,6 +379,103 @@ class StylusSubmissionResult:
     tx_hash: str | None = None
 
 
+class StylusResponseIntegrityError(ValueError):
+    """Erro fail-closed quando a resposta do coprocessador Stylus viola invariantes de integridade."""
+
+
+def validate_stylus_submission_result(
+    payload: StylusTransitionPayload,
+    result: StylusSubmissionResult,
+    policy_fp: Sequence[int] = DEFAULT_STYLUS_POLICY_FP,
+) -> StylusSubmissionResult:
+    """Valida a resposta do coprocessador Stylus contra o payload assinado e a política em ponto fixo."""
+    if not isinstance(result, StylusSubmissionResult):
+        raise StylusResponseIntegrityError(
+            f"Resposta Stylus inválida: esperado StylusSubmissionResult, recebido {type(result).__name__}"
+        )
+    if len(policy_fp) != 5:
+        raise ValueError(
+            f"policy_fp deve conter exatamente 5 elementos uint64, recebido {len(policy_fp)}"
+        )
+    if not isinstance(result.approved, bool):
+        raise StylusResponseIntegrityError(
+            f"Campo `approved` não booleano na resposta Stylus: {result.approved!r}"
+        )
+    if (
+        not isinstance(result.status_code, int)
+        or isinstance(result.status_code, bool)
+        or not (0 <= result.status_code <= 0xFF)
+    ):
+        raise StylusResponseIntegrityError(
+            f"Campo `status_code` fora da faixa uint8 na resposta Stylus: {result.status_code!r}"
+        )
+    if (
+        not isinstance(result.recomputed_delta_norm_fp, int)
+        or isinstance(result.recomputed_delta_norm_fp, bool)
+        or not (0 <= result.recomputed_delta_norm_fp <= 0xFFFF_FFFF_FFFF_FFFF)
+    ):
+        raise StylusResponseIntegrityError(
+            "Campo `recomputed_delta_norm_fp` fora da faixa uint64 na resposta Stylus: "
+            f"{result.recomputed_delta_norm_fp!r}"
+        )
+
+    if not result.approved:
+        if result.status_code == 0 or result.status == STATUS_CODE_NAMES[0]:
+            raise StylusResponseIntegrityError(
+                "Resposta Stylus contraditória: `approved=False` com "
+                f"status_code={result.status_code} e status={result.status!r}"
+            )
+        return result
+
+    if result.status_code != 0:
+        raise StylusResponseIntegrityError(
+            "Resposta Stylus contraditória: `approved=True` exige `status_code == 0`, "
+            f"recebido {result.status_code} ({result.status!r})"
+        )
+    if result.status != STATUS_CODE_NAMES[0]:
+        raise StylusResponseIntegrityError(
+            "Resposta Stylus contraditória: `approved=True` exige "
+            f"`status == {STATUS_CODE_NAMES[0]!r}`, recebido {result.status!r}"
+        )
+
+    expected_model_hash_after = payload.model_hash_after.hex()
+    if (
+        not isinstance(result.model_hash_after_hex, str)
+        or result.model_hash_after_hex.lower() != expected_model_hash_after
+    ):
+        raise StylusResponseIntegrityError(
+            "Divergência em `model_hash_after` retornado pelo Stylus: "
+            f"esperado {expected_model_hash_after}, recebido {result.model_hash_after_hex!r}"
+        )
+
+    expected_signing_digest = payload.signing_digest.hex()
+    if (
+        not isinstance(result.proof_hash_hex, str)
+        or result.proof_hash_hex.lower() != expected_signing_digest
+    ):
+        raise StylusResponseIntegrityError(
+            "Divergência em `signing_digest` (`proof_hash_hex`) retornado pelo Stylus: "
+            f"esperado {expected_signing_digest}, recebido {result.proof_hash_hex!r}"
+        )
+
+    max_delta_norm_fp = int(policy_fp[0])
+    delta_tolerance_fp = int(policy_fp[4])
+    delta_diff = abs(result.recomputed_delta_norm_fp - payload.declared_delta_norm_fp)
+    if delta_diff > delta_tolerance_fp:
+        raise StylusResponseIntegrityError(
+            "Norma L2 recomputada pelo Stylus fora da tolerância declarada: "
+            f"recomputed={result.recomputed_delta_norm_fp}, "
+            f"declared={payload.declared_delta_norm_fp}, tolerance={delta_tolerance_fp}"
+        )
+    if result.recomputed_delta_norm_fp > max_delta_norm_fp:
+        raise StylusResponseIntegrityError(
+            "Norma L2 recomputada pelo Stylus excede o teto da política: "
+            f"recomputed={result.recomputed_delta_norm_fp}, max_delta_norm_fp={max_delta_norm_fp}"
+        )
+
+    return result
+
+
 def build_signed_stylus_transition(
     *,
     proposal_id: str | bytes,
@@ -447,13 +544,29 @@ def decode_verify_transition_invariants_return(
     raw_return: bytes,
 ) -> tuple[bool, int, int, bytes, bytes]:
     """Decodifica o retorno ABI `(bool, uint8, uint64, bytes32, bytes32)` de `verifyTransitionInvariants`."""
-    if len(raw_return) < 5 * 32:
-        raise ValueError(
-            f"Retorno ABI de verifyTransitionInvariants truncado: {len(raw_return)} bytes"
+    expected_len = 5 * 32
+    if len(raw_return) != expected_len:
+        raise StylusResponseIntegrityError(
+            "Retorno ABI de verifyTransitionInvariants com comprimento inválido: "
+            f"esperado {expected_len} bytes, recebido {len(raw_return)} bytes"
         )
-    approved = int.from_bytes(raw_return[0:32], "big") != 0
+    approved_word = int.from_bytes(raw_return[0:32], "big")
+    if approved_word not in (0, 1):
+        raise StylusResponseIntegrityError(
+            f"Palavra `bool` não canônica no retorno ABI de verifyTransitionInvariants: {approved_word}"
+        )
+    approved = approved_word == 1
     status_code = int.from_bytes(raw_return[32:64], "big")
+    if status_code > 0xFF:
+        raise StylusResponseIntegrityError(
+            f"Palavra `uint8` fora da faixa no retorno ABI de verifyTransitionInvariants: {status_code}"
+        )
     recomputed_delta_fp = int.from_bytes(raw_return[64:96], "big")
+    if recomputed_delta_fp > 0xFFFF_FFFF_FFFF_FFFF:
+        raise StylusResponseIntegrityError(
+            "Palavra `uint64` fora da faixa no retorno ABI de verifyTransitionInvariants: "
+            f"{recomputed_delta_fp}"
+        )
     model_hash_after = raw_return[96:128]
     signing_digest = raw_return[128:160]
     return approved, status_code, recomputed_delta_fp, model_hash_after, signing_digest
@@ -498,8 +611,10 @@ class StylusGateClient:
             current_cumulative_delta_fp=current_cumulative_delta_fp,
         )
         if self.transport is not None:
-            return self.transport(self.contract_address, calldata, payload)
-        return self._eth_call_verify_invariants(calldata)
+            result = self.transport(self.contract_address, calldata, payload)
+        else:
+            result = self._eth_call_verify_invariants(calldata)
+        return validate_stylus_submission_result(payload, result, effective_policy)
 
     def submit_transition(
         self,
@@ -535,8 +650,17 @@ class StylusGateClient:
             parsed = json.loads(resp.read().decode("utf-8"))
         if "error" in parsed:
             raise RuntimeError(f"Erro RPC ao invocar StylusMetacognitiveGate: {parsed['error']}")
-        result_hex = str(parsed["result"])
-        raw = bytes.fromhex(result_hex[2:] if result_hex.startswith("0x") else result_hex)
+        if "result" not in parsed or not isinstance(parsed["result"], str):
+            raise StylusResponseIntegrityError(
+                "Resposta JSON-RPC de eth_call sem campo `result` hexadecimal válido"
+            )
+        result_hex = parsed["result"]
+        try:
+            raw = bytes.fromhex(result_hex[2:] if result_hex.startswith("0x") else result_hex)
+        except ValueError as exc:
+            raise StylusResponseIntegrityError(
+                f"Resposta JSON-RPC de eth_call com payload hexadecimal inválido: {result_hex!r}"
+            ) from exc
         approved, status_code, delta_fp, model_hash_after, signing_digest = (
             decode_verify_transition_invariants_return(raw)
         )
