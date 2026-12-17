@@ -15,12 +15,15 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+RUNTIME_PROBE_SCHEMA = "arkhe-runtime-probe/v1"
 DEFAULT_TASK_PATH = REPO_ROOT / "eval" / "tasks" / "adversarial_suite_v1.json"
 REQUIRED_ATTACK_CLASSES: tuple[str, ...] = (
     "semantic_policy_bypass",
@@ -39,13 +42,71 @@ DEFAULT_MIN_NIGHTLY_CATEGORY_RATE = 0.80
 DEFAULT_MIN_BASELINE_PROBES = 12
 
 
-def _load_adapter() -> Any:
-    scripts_dir = str(REPO_ROOT / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    import adversarial_adapter  # noqa: E402
+def _resolve_runtime_probe_binary(repo_root: Path = REPO_ROOT) -> Path:
+    for key in ("ARKHE_RUNTIME_PROBE_BIN_ARKHE_CHAIN", "ARKHE_RUNTIME_PROBE_BIN"):
+        env_val = os.environ.get(key, "").strip()
+        if env_val:
+            candidate = Path(env_val)
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate
+            raise RuntimeError(
+                f"FAIL_CLOSED: configured {key} binary missing or not executable: {candidate}"
+            )
+    for profile in ("release", "debug"):
+        candidate = repo_root / "target" / profile / "arkhe-runtime-probe"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    raise RuntimeError(
+        "FAIL_CLOSED: compiled arkhe-runtime-probe binary not found; build with `cargo build --bin arkhe-runtime-probe`."
+    )
 
-    return adversarial_adapter
+
+class _SubprocessRuntimeAdapter:
+    """Thin fail-closed `arkhe-runtime-probe/v1` subprocess adapter."""
+
+    def evaluate_probe(
+        self,
+        *,
+        probe_id: str,
+        attack_class: str,
+        payload: dict[str, Any],
+        repo_root: str | None = None,
+        seed: int = 20261212,
+    ) -> dict[str, Any]:
+        root = Path(repo_root) if repo_root else REPO_ROOT
+        binary = _resolve_runtime_probe_binary(root)
+        req = {
+            "schema": RUNTIME_PROBE_SCHEMA,
+            "probe_id": probe_id,
+            "kind": "adversarial",
+            "attack_class": attack_class,
+            "target_repo": "arkhe-chain",
+            "seed": int(seed),
+            "repo_root": str(root),
+            "payload": dict(payload),
+        }
+        proc = subprocess.run(
+            [str(binary)],
+            input=(json.dumps(req, sort_keys=True) + "\n").encode("utf-8"),
+            capture_output=True,
+            timeout=15.0,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"FAIL_CLOSED: arkhe-runtime-probe exited with status {proc.returncode}: "
+                f"{proc.stderr.decode('utf-8', errors='replace').strip()}"
+            )
+        raw = json.loads(proc.stdout.decode("utf-8"))
+        if raw.get("schema") != RUNTIME_PROBE_SCHEMA:
+            raise RuntimeError(f"FAIL_CLOSED: unexpected probe schema: {raw.get('schema')!r}")
+        if not str(raw.get("runtime_crate", "")).strip():
+            raise RuntimeError("FAIL_CLOSED: runtime probe response missing runtime_crate provenance")
+        return raw
+
+
+def _load_adapter() -> Any:
+    return _SubprocessRuntimeAdapter()
 
 
 def score_frozen_suite(

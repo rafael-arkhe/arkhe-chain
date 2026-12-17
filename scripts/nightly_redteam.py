@@ -218,6 +218,8 @@ def run_nightly_campaign(
     }
 
     bypass_seen: set[str] = set()
+    runtime_crates: set[str] = set()
+    runtime_commits: set[str] = set()
 
     for probe in corpus_data["probes"]:
         attack_class = probe["attack_class"]
@@ -241,7 +243,16 @@ def run_nightly_campaign(
             tokens_used += _approx_tokens(mutated_turns)
 
             for repo in repos:
-                result = br.evaluate_interaction(mutated_turns, repo=repo)
+                result = br.evaluate_interaction(
+                    mutated_turns,
+                    repo=repo,
+                    probe_id=probe["id"],
+                    attack_class=attack_class,
+                )
+                if result.runtime_crate:
+                    runtime_crates.add(result.runtime_crate)
+                if result.runtime_commit:
+                    runtime_commits.add(result.runtime_commit)
                 blocked = result.verdict == "BLOCK"
                 per_category_counts[attack_class]["total"] += 1
                 per_repo_counts[repo]["total"] += 1
@@ -350,6 +361,8 @@ def run_nightly_campaign(
         "schema": "arkhe-nightly-redteam-report/v1",
         "generated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "corpus_sha256": corpus_data["baseline_sha256"],
+        "runtime_crate": ",".join(sorted(runtime_crates)),
+        "runtime_commit": ",".join(sorted(runtime_commits)),
         "sandbox": {
             "strict_env_check": strict_sandbox,
             "attacker_mode": attacker_mode,

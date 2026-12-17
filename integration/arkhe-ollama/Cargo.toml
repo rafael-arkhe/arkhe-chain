@@ -5,11 +5,19 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
+arkhe-gate = { path = "../../kernel/arkhe-gate" }
+arkhe-rag = { path = "../../cognition/arkhe-rag" }
+arkhe-rsi-verifier = { path = "../../governance/arkhe-rsi-verifier" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+[[bin]]
+name = "arkhe-runtime-probe"
+path = "src/bin/arkhe_runtime_probe.rs"
 
 [dev-dependencies]
 axum.workspace = true

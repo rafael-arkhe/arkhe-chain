@@ -2093,6 +2093,10 @@ dependencies = [
 name = "arkhe-ollama"
 version = "0.1.0"
 dependencies = [
+ "arkhe-cognition-sdk",
+ "arkhe-gate",
+ "arkhe-rag",
+ "arkhe-rsi-verifier",
  "axum 0.8.9",
  "reqwest 0.12.28",
  "serde",
