@@ -6,6 +6,9 @@ license.workspace = true
 description = "Diário transacional SQLite WAL de proteção contra repetição para envelopes, permissões e eventos de governança L4."
 
 [dependencies]
+arkhe-crypto.workspace = true
+blake3.workspace = true
+hex.workspace = true
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde.workspace = true
 thiserror.workspace = true
