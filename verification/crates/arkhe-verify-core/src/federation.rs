@@ -279,6 +279,21 @@ fn push_bool(buf: &mut Vec<u8>, b: bool) {
     buf.push(u8::from(b));
 }
 
+fn push_logical_clock(buf: &mut Vec<u8>, clock: Option<&LogicalClockClaim>) {
+    match clock {
+        Some(c) => {
+            buf.push(1);
+            push_u64(buf, c.lamport);
+            push_u32(buf, c.vector.len() as u32);
+            for entry in &c.vector {
+                push_str(buf, &entry.node_id);
+                push_u64(buf, entry.counter);
+            }
+        }
+        None => buf.push(0),
+    }
+}
+
 fn blake3_domain(domain: &[u8], payload: &[u8]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(domain);
@@ -348,6 +363,9 @@ pub fn verify_federated_execution_receipt(
 ) -> Result<VerifiedFederatedReceipt, FederationVerifyError> {
     // 1. WorkIntent
     check_version("WorkIntent", &bundle.intent.protocol_version)?;
+    let intent_clock = bundle.intent.logical_clock.as_ref().ok_or(
+        FederationVerifyError::NonMonotonicLogicalClock("missing intent.logical_clock"),
+    )?;
     let mut ibuf = Vec::new();
     push_str(&mut ibuf, &bundle.intent.protocol_version);
     push_str(&mut ibuf, &bundle.intent.requested_by);
@@ -361,6 +379,7 @@ pub fn verify_federated_execution_receipt(
     push_len_prefixed(&mut ibuf, &bundle.intent.request_identity);
     push_i64(&mut ibuf, bundle.intent.claimed_created_at);
     push_str(&mut ibuf, &bundle.intent.prompt);
+    push_logical_clock(&mut ibuf, bundle.intent.logical_clock.as_ref());
     let intent_digest = verify_layer(
         "WorkIntent",
         DOMAIN_WORK_INTENT,
@@ -373,6 +392,14 @@ pub fn verify_federated_execution_receipt(
 
     // 2. CognitiveProposal
     check_version("CognitiveProposal", &bundle.proposal.protocol_version)?;
+    let proposal_clock = bundle.proposal.logical_clock.as_ref().ok_or(
+        FederationVerifyError::NonMonotonicLogicalClock("missing proposal.logical_clock"),
+    )?;
+    if intent_clock.lamport >= proposal_clock.lamport {
+        return Err(FederationVerifyError::NonMonotonicLogicalClock(
+            "intent.logical_clock >= proposal.logical_clock",
+        ));
+    }
     let mut pbuf = Vec::new();
     push_str(&mut pbuf, &bundle.proposal.protocol_version);
     push_str(&mut pbuf, &bundle.proposal.proposal_id);
@@ -389,6 +416,7 @@ pub fn verify_federated_execution_receipt(
     push_u32(&mut pbuf, bundle.proposal.confidence_bps);
     push_str(&mut pbuf, &bundle.proposal.model_id);
     push_i64(&mut pbuf, bundle.proposal.created_at_unix);
+    push_logical_clock(&mut pbuf, bundle.proposal.logical_clock.as_ref());
     let proposal_digest = verify_layer(
         "CognitiveProposal",
         DOMAIN_COGNITIVE_PROPOSAL,
@@ -404,8 +432,30 @@ pub fn verify_federated_execution_receipt(
         ));
     }
 
-    // 3. FormalVerdict
+    // 3a. FormalVerdict — enforce lean4-ffi fail-closed before accepting any digest/signature.
     check_version("FormalVerdict", &bundle.verdict.protocol_version)?;
+    if bundle.verdict.kernel_mode != REQUIRED_LEAN_KERNEL_MODE {
+        return Err(FederationVerifyError::InvalidKernelMode {
+            expected: REQUIRED_LEAN_KERNEL_MODE,
+            actual: bundle.verdict.kernel_mode.clone(),
+        });
+    }
+    let verdict_key_bytes: [u8; 32] = bundle
+        .verdict
+        .signer_public_key
+        .as_slice()
+        .try_into()
+        .map_err(|_| FederationVerifyError::InvalidLength {
+            layer: "FormalVerdict",
+            field: "signer_public_key",
+        })?;
+    let verdict_pinned_key = trust
+        .verifier_quorum_keys
+        .iter()
+        .find(|k| k.to_bytes() == verdict_key_bytes)
+        .ok_or(FederationVerifyError::UntrustedSigner {
+            layer: "FormalVerdict",
+        })?;
     let mut vbuf = Vec::new();
     push_str(&mut vbuf, &bundle.verdict.protocol_version);
     push_str(&mut vbuf, &bundle.verdict.verdict_id);
@@ -417,6 +467,7 @@ pub fn verify_federated_execution_receipt(
     push_str(&mut vbuf, &bundle.verdict.kernel_mode);
     push_str(&mut vbuf, &bundle.verdict.reason);
     push_i64(&mut vbuf, bundle.verdict.evaluated_at_unix);
+    push_logical_clock(&mut vbuf, bundle.verdict.logical_clock.as_ref());
     let verdict_digest = verify_layer(
         "FormalVerdict",
         DOMAIN_FORMAL_VERDICT,
@@ -424,7 +475,7 @@ pub fn verify_federated_execution_receipt(
         &bundle.verdict.canonical_digest,
         &bundle.verdict.signer_public_key,
         &bundle.verdict.signature,
-        &trust.verifier_key,
+        verdict_pinned_key,
     )?;
     if bundle.verdict.intent_digest.as_slice() != intent_digest.as_slice() {
         return Err(FederationVerifyError::CausalBindingMismatch(
@@ -441,6 +492,181 @@ pub fn verify_federated_execution_receipt(
             code: bundle.verdict.verdict_code,
             approved: bundle.verdict.approved,
         });
+    }
+
+    // 3b. CommitCertificate — k-of-n distinct pinned verifier signatures + monotonic logical clock.
+    check_version(
+        "CommitCertificate",
+        &bundle.commit_certificate.protocol_version,
+    )?;
+    let commit_clock = bundle.commit_certificate.commit_clock.as_ref().ok_or(
+        FederationVerifyError::NonMonotonicLogicalClock("missing commit_certificate.commit_clock"),
+    )?;
+    if proposal_clock.lamport >= commit_clock.lamport {
+        return Err(FederationVerifyError::NonMonotonicLogicalClock(
+            "proposal.logical_clock >= commit_certificate.commit_clock",
+        ));
+    }
+    if bundle.commit_certificate.intent_digest.as_slice() != intent_digest.as_slice() {
+        return Err(FederationVerifyError::CausalBindingMismatch(
+            "commit_certificate.intent_digest != intent_digest",
+        ));
+    }
+    if bundle.commit_certificate.proposal_digest.as_slice() != proposal_digest.as_slice() {
+        return Err(FederationVerifyError::CausalBindingMismatch(
+            "commit_certificate.proposal_digest != proposal_digest",
+        ));
+    }
+    let mut cbuf = Vec::new();
+    push_str(&mut cbuf, &bundle.commit_certificate.protocol_version);
+    push_u64(&mut cbuf, bundle.commit_certificate.round);
+    push_len_prefixed(&mut cbuf, &bundle.commit_certificate.intent_digest);
+    push_len_prefixed(&mut cbuf, &bundle.commit_certificate.proposal_digest);
+    push_u32(&mut cbuf, bundle.commit_certificate.quorum_threshold);
+    push_u32(&mut cbuf, bundle.commit_certificate.total_verifiers);
+    push_logical_clock(&mut cbuf, bundle.commit_certificate.commit_clock.as_ref());
+    push_u32(&mut cbuf, bundle.commit_certificate.votes.len() as u32);
+    for vote in &bundle.commit_certificate.votes {
+        push_len_prefixed(&mut cbuf, &vote.canonical_digest);
+        push_len_prefixed(&mut cbuf, &vote.signer_public_key);
+        push_len_prefixed(&mut cbuf, &vote.signature);
+    }
+    let commit_certificate_digest = blake3_domain(DOMAIN_COMMIT_CERTIFICATE, &cbuf);
+    if bundle.commit_certificate.canonical_digest.len() != 32 {
+        return Err(FederationVerifyError::InvalidLength {
+            layer: "CommitCertificate",
+            field: "canonical_digest",
+        });
+    }
+    if bundle.commit_certificate.canonical_digest.as_slice() != commit_certificate_digest.as_slice()
+    {
+        return Err(FederationVerifyError::DigestMismatch {
+            layer: "CommitCertificate",
+        });
+    }
+
+    let mut seen_verifiers: Vec<[u8; 32]> = Vec::new();
+    let mut valid_votes: u32 = 0;
+    for vote in &bundle.commit_certificate.votes {
+        check_version("PrepareVote", &vote.protocol_version)?;
+        if vote.kernel_mode != REQUIRED_LEAN_KERNEL_MODE {
+            return Err(FederationVerifyError::InvalidKernelMode {
+                expected: REQUIRED_LEAN_KERNEL_MODE,
+                actual: vote.kernel_mode.clone(),
+            });
+        }
+        if vote.round != bundle.commit_certificate.round
+            || vote.intent_digest.as_slice() != intent_digest.as_slice()
+            || vote.proposal_digest.as_slice() != proposal_digest.as_slice()
+        {
+            return Err(FederationVerifyError::CausalBindingMismatch(
+                "prepare_vote causal binding mismatch",
+            ));
+        }
+        if !vote.approved || vote.verdict_code != 0 {
+            continue;
+        }
+        let vote_clock =
+            vote.logical_clock
+                .as_ref()
+                .ok_or(FederationVerifyError::NonMonotonicLogicalClock(
+                    "missing prepare_vote.logical_clock",
+                ))?;
+        if proposal_clock.lamport >= vote_clock.lamport || vote_clock.lamport > commit_clock.lamport
+        {
+            return Err(FederationVerifyError::NonMonotonicLogicalClock(
+                "prepare_vote.logical_clock outside (proposal, commit]",
+            ));
+        }
+        let vk_bytes: [u8; 32] = vote.signer_public_key.as_slice().try_into().map_err(|_| {
+            FederationVerifyError::InvalidLength {
+                layer: "PrepareVote",
+                field: "signer_public_key",
+            }
+        })?;
+        let pinned_vk = trust
+            .verifier_quorum_keys
+            .iter()
+            .find(|k| k.to_bytes() == vk_bytes)
+            .ok_or(FederationVerifyError::UntrustedSigner {
+                layer: "PrepareVote",
+            })?;
+        if seen_verifiers.contains(&vk_bytes) {
+            return Err(FederationVerifyError::DuplicateVerifierSignature);
+        }
+        seen_verifiers.push(vk_bytes);
+
+        let mut pvbuf = Vec::new();
+        push_str(&mut pvbuf, &vote.protocol_version);
+        push_u64(&mut pvbuf, vote.round);
+        push_len_prefixed(&mut pvbuf, &vote.intent_digest);
+        push_len_prefixed(&mut pvbuf, &vote.proposal_digest);
+        push_i64(&mut pvbuf, i64::from(vote.verdict_code));
+        push_bool(&mut pvbuf, vote.approved);
+        push_u64(&mut pvbuf, vote.kernel_scale);
+        push_str(&mut pvbuf, &vote.kernel_mode);
+        push_str(&mut pvbuf, &vote.reason);
+        push_logical_clock(&mut pvbuf, vote.logical_clock.as_ref());
+        verify_layer(
+            "PrepareVote",
+            DOMAIN_PREPARE_VOTE,
+            blake3_domain(DOMAIN_PREPARE_VOTE, &pvbuf),
+            &vote.canonical_digest,
+            &vote.signer_public_key,
+            &vote.signature,
+            pinned_vk,
+        )?;
+        valid_votes = valid_votes.saturating_add(1);
+    }
+    let required_quorum = trust
+        .quorum_threshold
+        .max(bundle.commit_certificate.quorum_threshold)
+        .max(1);
+    if valid_votes < required_quorum {
+        return Err(FederationVerifyError::InsufficientQuorum {
+            required: required_quorum,
+            valid: valid_votes,
+        });
+    }
+
+    // 3c. AuthorityToken — conditioned on approved lean4-ffi FormalVerdict + CommitCertificate.
+    check_version("AuthorityToken", &bundle.authority_token.protocol_version)?;
+    if bundle.authority_token.kernel_mode != REQUIRED_LEAN_KERNEL_MODE {
+        return Err(FederationVerifyError::InvalidKernelMode {
+            expected: REQUIRED_LEAN_KERNEL_MODE,
+            actual: bundle.authority_token.kernel_mode.clone(),
+        });
+    }
+    let mut abuf = Vec::new();
+    push_str(&mut abuf, &bundle.authority_token.protocol_version);
+    push_str(&mut abuf, &bundle.authority_token.token_id);
+    push_len_prefixed(&mut abuf, &bundle.authority_token.intent_digest);
+    push_len_prefixed(&mut abuf, &bundle.authority_token.proposal_digest);
+    push_len_prefixed(&mut abuf, &bundle.authority_token.verdict_digest);
+    push_len_prefixed(&mut abuf, &bundle.authority_token.commit_certificate_digest);
+    push_len_prefixed(&mut abuf, &bundle.authority_token.policy_digest);
+    push_str(&mut abuf, &bundle.authority_token.kernel_mode);
+    push_logical_clock(&mut abuf, bundle.authority_token.issued_clock.as_ref());
+    let authority_token_digest = verify_layer(
+        "AuthorityToken",
+        DOMAIN_AUTHORITY_TOKEN,
+        blake3_domain(DOMAIN_AUTHORITY_TOKEN, &abuf),
+        &bundle.authority_token.canonical_digest,
+        &bundle.authority_token.signer_public_key,
+        &bundle.authority_token.signature,
+        &trust.runtime_key,
+    )?;
+    if bundle.authority_token.intent_digest.as_slice() != intent_digest.as_slice()
+        || bundle.authority_token.proposal_digest.as_slice() != proposal_digest.as_slice()
+        || bundle.authority_token.verdict_digest.as_slice() != verdict_digest.as_slice()
+        || bundle.authority_token.commit_certificate_digest.as_slice()
+            != commit_certificate_digest.as_slice()
+        || bundle.authority_token.policy_digest.as_slice()
+            != trust.expected_policy_digest.as_slice()
+    {
+        return Err(FederationVerifyError::InvalidAuthorityToken(
+            "AuthorityToken causal digest binding mismatch",
+        ));
     }
 
     // 4. EvidenceEnvelope
@@ -495,6 +721,14 @@ pub fn verify_federated_execution_receipt(
 
     // 5. ExecutionReceipt
     check_version("ExecutionReceipt", &bundle.receipt.protocol_version)?;
+    let receipt_clock = bundle.receipt.logical_clock.as_ref().ok_or(
+        FederationVerifyError::NonMonotonicLogicalClock("missing receipt.logical_clock"),
+    )?;
+    if commit_clock.lamport > receipt_clock.lamport {
+        return Err(FederationVerifyError::NonMonotonicLogicalClock(
+            "commit.logical_clock > receipt.logical_clock",
+        ));
+    }
     let mut rbuf = Vec::new();
     push_str(&mut rbuf, &bundle.receipt.protocol_version);
     push_str(&mut rbuf, &bundle.receipt.receipt_id);
@@ -508,6 +742,9 @@ pub fn verify_federated_execution_receipt(
     push_len_prefixed(&mut rbuf, &bundle.receipt.evidence_anchor_digest);
     push_str(&mut rbuf, &bundle.receipt.status);
     push_i64(&mut rbuf, bundle.receipt.executed_at_unix);
+    push_logical_clock(&mut rbuf, bundle.receipt.logical_clock.as_ref());
+    push_len_prefixed(&mut rbuf, &bundle.receipt.commit_certificate_digest);
+    push_len_prefixed(&mut rbuf, &bundle.receipt.authority_token_digest);
     let receipt_digest = verify_layer(
         "ExecutionReceipt",
         DOMAIN_EXECUTION_RECEIPT,
@@ -532,6 +769,16 @@ pub fn verify_federated_execution_receipt(
             "receipt.verdict_digest != verdict_digest",
         ));
     }
+    if bundle.receipt.commit_certificate_digest.as_slice() != commit_certificate_digest.as_slice() {
+        return Err(FederationVerifyError::CausalBindingMismatch(
+            "receipt.commit_certificate_digest != commit_certificate_digest",
+        ));
+    }
+    if bundle.receipt.authority_token_digest.as_slice() != authority_token_digest.as_slice() {
+        return Err(FederationVerifyError::CausalBindingMismatch(
+            "receipt.authority_token_digest != authority_token_digest",
+        ));
+    }
     if bundle.receipt.evidence_record_hash != bundle.evidence.record_hash {
         return Err(FederationVerifyError::CausalBindingMismatch(
             "receipt.evidence_record_hash != evidence.record_hash",
@@ -552,6 +799,8 @@ pub fn verify_federated_execution_receipt(
         intent_digest,
         proposal_digest,
         verdict_digest,
+        commit_certificate_digest,
+        authority_token_digest,
         evidence_digest,
         receipt_digest,
     })

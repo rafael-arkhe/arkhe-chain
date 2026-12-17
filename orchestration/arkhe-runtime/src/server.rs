@@ -1944,6 +1944,13 @@ async fn federated_work(
         canonical_digest: decode_hex(&payload.canonical_digest_hex)?,
         signer_public_key: decode_hex(&payload.signer_public_key_hex)?,
         signature: decode_hex(&payload.signature_hex)?,
+        logical_clock: Some(arkhe_federation_proto::LogicalClock {
+            lamport: 1,
+            vector: vec![arkhe_federation_proto::VectorClockEntry {
+                node_id: "http-gateway".to_string(),
+                counter: 1,
+            }],
+        }),
     };
     let (_, executor) = s.require_sync_dispatch(locale)?;
     let outcome = coordinator
@@ -2459,7 +2466,7 @@ mod probe_tests {
     }
 
     fn build_test_federation_coordinator() -> Arc<FederationCoordinator> {
-        use crate::federation::FederationConfig;
+        use crate::federation::{FederationConfig, VerifierEndpoint};
         use arkhe_federation_proto::MtlsMaterials;
         use ed25519_dalek::SigningKey;
 
@@ -2469,9 +2476,12 @@ mod probe_tests {
             cognition_url: "https://127.0.0.1:50051".into(),
             cognition_server_domain: "cognition.local".into(),
             cognition_verifying_key: vk,
-            verifier_url: "https://127.0.0.1:50052".into(),
-            verifier_server_domain: "verifier.local".into(),
-            verifier_verifying_key: vk,
+            verifier_quorum: vec![VerifierEndpoint {
+                url: "https://127.0.0.1:50052".into(),
+                server_domain: "verifier.local".into(),
+                verifying_key: vk,
+            }],
+            quorum_threshold: 1,
             evidence_anchor: None,
             gateway_verifying_key: vk,
             runtime_signing_key: key,

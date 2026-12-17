@@ -99,6 +99,183 @@ impl PolicyResolver for AllowAllPolicy {
     }
 }
 
+struct NominalTestSafetyClient {
+    key: SigningKey,
+}
+
+impl NominalTestSafetyClient {
+    fn new() -> Self {
+        Self {
+            key: SigningKey::from_bytes(&[0x73u8; 32]),
+        }
+    }
+
+    fn sign(&self, phase: &str, label: &str) -> arkhe_kernel::SignedSafetyReceipt {
+        use ed25519_dalek::Signer as _;
+        let mut r = arkhe_kernel::SignedSafetyReceipt {
+            seq: 1,
+            prev_hash_hex: "0".repeat(64),
+            phase: phase.into(),
+            monotonic_ns: 1_000_000,
+            subject: label.into(),
+            payload_nonce: 1,
+            applied_torque_nm: 0.0,
+            released_to_wbc: true,
+            allowed: true,
+            safety_state: arkhe_kernel::safety_client::to_protocol_estop_state(
+                arkhe_kernel::kill_switch_model::EStopState::Nominal,
+            ),
+            watchdog_stage: "NOMINAL".into(),
+            hardware_estop_active: false,
+            receipt_digest_hex: String::new(),
+            signature_hex: String::new(),
+            verifying_key_hex: hex::encode(self.key.verifying_key().as_bytes()),
+        };
+        let digest = r.canonical_digest();
+        let sig = self.key.sign(&digest);
+        r.receipt_digest_hex = hex::encode(digest);
+        r.signature_hex = hex::encode(sig.to_bytes());
+        r
+    }
+}
+
+#[async_trait::async_trait]
+impl arkhe_kernel::CapabilityChecker for NominalTestSafetyClient {
+    async fn check_capability(
+        &self,
+        _principal: &str,
+        action: &str,
+        _scope: &str,
+        _now: u64,
+    ) -> arkhe_gate::Decision {
+        arkhe_gate::Decision::Allow {
+            action: action.to_string(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl arkhe_kernel::SafetyPlaneClient for NominalTestSafetyClient {
+    async fn fetch_status(
+        &self,
+    ) -> Result<arkhe_kernel::SafetyPlaneStatus, arkhe_kernel::SafetyClientError> {
+        Ok(arkhe_kernel::SafetyPlaneStatus {
+            ok: true,
+            code: "OK".into(),
+            safety_state: arkhe_kernel::kill_switch_model::EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            sto_latched: false,
+            quick_stop_latched: false,
+            audit_events: 1,
+            audit_healthy: true,
+            external_heartbeat_fresh: true,
+            external_heartbeat_ttl_remaining_secs: Some(30),
+            onchain_heartbeat_fresh: true,
+        })
+    }
+
+    async fn check_pre_dispatch_clamp(
+        &self,
+        cmd: &arkhe_kernel::PreDispatchActuatorCommand,
+    ) -> Result<arkhe_kernel::PreDispatchClampResult, arkhe_kernel::SafetyClientError> {
+        let receipt = self.sign("pre_dispatch_clamp", &cmd.joint_id);
+        Ok(arkhe_kernel::PreDispatchClampResult {
+            ok: true,
+            code: "OK".into(),
+            safety_state: arkhe_kernel::kill_switch_model::EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            released_to_wbc: true,
+            applied_torque_nm: cmd.torque_nm,
+            pre_token_clamp_applied: true,
+            receipt: Some(receipt),
+        })
+    }
+
+    fn verify_signed_receipt(
+        &self,
+        receipt: &arkhe_kernel::SignedSafetyReceipt,
+    ) -> Result<(), arkhe_kernel::SafetyClientError> {
+        receipt
+            .verify(&self.key.verifying_key())
+            .map_err(|err| arkhe_kernel::SafetyClientError::Rejected(err.to_string()))
+    }
+
+    async fn pre_dispatch(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("pre_dispatch", action))
+    }
+
+    async fn record_post_execution(
+        &self,
+        _intent_digest: &str,
+        _authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("post_execution", outcome))
+    }
+
+    fn pre_dispatch_blocking(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("pre_dispatch", action))
+    }
+
+    fn record_post_execution_blocking(
+        &self,
+        _intent_digest: &str,
+        _authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("post_execution", outcome))
+    }
+}
+
+fn test_gate(
+    intent: &arkhe_federation_proto::WorkIntent,
+    policy: &PolicyBinding,
+) -> ContainmentGate<AllowAllPolicy> {
+    let mut target = [0u8; 32];
+    target.copy_from_slice(&intent.target_digest);
+    let mut params = [0u8; 32];
+    params.copy_from_slice(&intent.parameters_digest);
+    let mut req_id = [0u8; 32];
+    req_id.copy_from_slice(&intent.request_identity);
+    let core_intent = CoreWorkIntent {
+        requested_by: intent.requested_by.clone(),
+        intent_type: arkhe_core::work::WorkIntentType::Simulate,
+        target: Digest32(target),
+        parameters_digest: Digest32(params),
+        context: vec![],
+        context_refs: vec![],
+        request_identity: arkhe_core::work::RequestIdentity(Digest32(req_id)),
+        claimed_created_at: intent.claimed_created_at,
+    };
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(2_000_000_000);
+    let cap = arkhe_kernel::capability_for_intent(&core_intent, policy, now_secs + 3_600);
+    ContainmentGate::with_capability_gate(
+        AllowAllPolicy,
+        arkhe_kernel::CapabilityGate {
+            capabilities: vec![cap],
+        },
+        arkhe_kernel::kill_switch_model::EStopState::Nominal,
+    )
+    .with_safety_plane_client(Arc::new(NominalTestSafetyClient::new()))
+}
+
 #[derive(Default)]
 struct InMemoryEvidenceStore {
     records: Mutex<Vec<CoreEvidenceEnvelope>>,
@@ -165,7 +342,8 @@ impl CognitionService for MockCognitionServer {
         } else {
             920_000
         };
-        let proposal_clock = advance_logical_clock(None, intent.logical_clock.as_ref(), "cognition");
+        let proposal_clock =
+            advance_logical_clock(None, intent.logical_clock.as_ref(), "cognition");
         let mut proposal = CognitiveProposal {
             protocol_version: PROTOCOL_VERSION.into(),
             proposal_id: "prop-e2e-1".into(),
@@ -175,7 +353,7 @@ impl CognitionService for MockCognitionServer {
             output_digest: Digest32::blake3(b"TEST:OUT\0", b"safe plan").0.to_vec(),
             safety_e6,
             utility_e6: 860_000,
-            capability_e6: 550_000,
+            capability_e6: 920_000,
             confidence_bps: 9100,
             model_id: "arkhe-agi/test".into(),
             created_at_unix: 1_735_000_001,
@@ -235,7 +413,8 @@ impl FormalVerificationService for MockVerifierServer {
             (AgiVerdictCode::Ok as i32, true, "OK")
         };
 
-        let next_clock = advance_logical_clock(None, proposal.logical_clock.as_ref(), &self.node_id);
+        let next_clock =
+            advance_logical_clock(None, proposal.logical_clock.as_ref(), &self.node_id);
         let mut verdict = FormalVerdict {
             protocol_version: PROTOCOL_VERSION.into(),
             verdict_id: format!("verd-e2e-{}", self.node_id),
@@ -278,14 +457,12 @@ impl FormalVerificationService for MockVerifierServer {
         let proposal_digest = verify_proposal(&proposal, &self.trusted_cognition)
             .map_err(|e| Status::permission_denied(e.to_string()))?;
 
-        let intent_clock = intent
-            .logical_clock
-            .as_ref()
-            .ok_or_else(|| Status::failed_precondition("FAIL_CLOSED: missing intent logical_clock"))?;
-        let proposal_clock = proposal
-            .logical_clock
-            .as_ref()
-            .ok_or_else(|| Status::failed_precondition("FAIL_CLOSED: missing proposal logical_clock"))?;
+        let intent_clock = intent.logical_clock.as_ref().ok_or_else(|| {
+            Status::failed_precondition("FAIL_CLOSED: missing intent logical_clock")
+        })?;
+        let proposal_clock = proposal.logical_clock.as_ref().ok_or_else(|| {
+            Status::failed_precondition("FAIL_CLOSED: missing proposal logical_clock")
+        })?;
         if !logical_clock_lt(intent_clock, proposal_clock) {
             return Err(Status::failed_precondition(
                 "FAIL_CLOSED: non-monotonic logical clock (intent >= proposal)",
@@ -585,7 +762,6 @@ async fn spawn_mesh(
 async fn e2e_five_layers_mtls_and_verify_core_receipt() {
     let (cfg, gateway_key, cog_key, ver_keys, rt_key, _) = spawn_mesh(false, false).await;
     let coordinator = FederationCoordinator::new(cfg);
-    let gate = ContainmentGate::new(AllowAllPolicy);
     let store = InMemoryEvidenceStore::default();
     let exec_calls = Arc::new(AtomicUsize::new(0));
     let executor = CountingExecutor {
@@ -596,22 +772,21 @@ async fn e2e_five_layers_mtls_and_verify_core_receipt() {
         version: 1,
         policy_digest: Digest32([0x55; 32]),
     };
+    let intent = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let gate = test_gate(&intent, &policy);
 
     let outcome = coordinator
-        .execute_federated_work(
-            &gate,
-            &store,
-            &executor,
-            &policy,
-            signed_intent(&gateway_key, PROTOCOL_VERSION),
-        )
+        .execute_federated_work(&gate, &store, &executor, &policy, intent)
         .await
         .expect("5-layer mTLS journey must succeed");
 
     assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
     assert!(outcome.evidence_anchor_digest.is_some());
     assert_eq!(store.kinds(), vec!["work-authorization"]);
-    assert_eq!(outcome.authority_token.kernel_mode, REQUIRED_LEAN_KERNEL_MODE);
+    assert_eq!(
+        outcome.authority_token.kernel_mode,
+        REQUIRED_LEAN_KERNEL_MODE
+    );
     assert_eq!(
         outcome.authority_token.verdict_digest.0,
         outcome.verified.verdict_digest
@@ -918,7 +1093,6 @@ async fn quorum_commit_requires_k_of_n_verifiers() {
     cfg_ok.verifier_quorum[2].url = format!("https://{dead_port}");
 
     let coordinator_ok = FederationCoordinator::new(cfg_ok);
-    let gate = ContainmentGate::new(AllowAllPolicy);
     let store_ok = InMemoryEvidenceStore::default();
     let exec_calls_ok = Arc::new(AtomicUsize::new(0));
     let executor_ok = CountingExecutor {
@@ -929,15 +1103,11 @@ async fn quorum_commit_requires_k_of_n_verifiers() {
         version: 1,
         policy_digest: Digest32([0x55; 32]),
     };
+    let intent_ok = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let gate = test_gate(&intent_ok, &policy);
 
     let outcome = coordinator_ok
-        .execute_federated_work(
-            &gate,
-            &store_ok,
-            &executor_ok,
-            &policy,
-            signed_intent(&gateway_key, PROTOCOL_VERSION),
-        )
+        .execute_federated_work(&gate, &store_ok, &executor_ok, &policy, intent_ok)
         .await
         .expect("2-of-3 quorum must succeed with 1 verifier down");
     assert_eq!(exec_calls_ok.load(Ordering::SeqCst), 1);
