@@ -4,6 +4,28 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadFixture, loginAs, privateKeyPath } from './helpers.mjs';
 
+function parseRgb(color) {
+  const match = /rgba?\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)/.exec(color);
+  if (!match) throw new Error(`Unsupported color format: ${color}`);
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function relativeLuminance([r, g, b]) {
+  const toLinear = (c) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+}
+
+function contrastRatio(c1, c2) {
+  const l1 = relativeLuminance(parseRgb(c1));
+  const l2 = relativeLuminance(parseRgb(c2));
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
 test.describe('Arkhe GovTech approval and simulator flow', () => {
   test('creates proposal, submits, signs review in browser with Web Crypto Ed25519, and executes in simulator', async ({ page, browserName }) => {
     const pageErrors = [];
@@ -22,6 +44,10 @@ test.describe('Arkhe GovTech approval and simulator flow', () => {
     }
 
     await page.getByRole('button', { name: /Novo processo/i }).first().click();
+    // SC 1.3.1: GovNewCase must not skip h2 between h1 and section heading
+    await expect(page.locator('.gov-create h2')).toContainText(/Itens da despesa/i);
+    await expect(page.locator('.gov-create h3')).toHaveCount(0);
+
     await page.locator('input[name="title"]').fill(title);
     await page.locator('input[name="reference"]').fill(uniqueRef);
     await page.locator('textarea[name="body"]').fill(
@@ -36,15 +62,67 @@ test.describe('Arkhe GovTech approval and simulator flow', () => {
     await page.getByRole('button', { name: /Enviar para revisão/i }).click();
     await expect(page.locator('.gov-message')).toContainText(/Enviado para revisão/i);
 
+    // SC 2.5.8: Alert dismiss button must be at least 24x24 CSS px
+    const dismissBox = await page.locator('.gov-message button').boundingBox();
+    expect(dismissBox).toBeTruthy();
+    expect(dismissBox.width).toBeGreaterThanOrEqual(24);
+    expect(dismissBox.height).toBeGreaterThanOrEqual(24);
+
     // 2. Reviewer logs in, opens the proposal, and signs approval using Web Crypto Ed25519
     await loginAs(page, 'reviewer');
     await expect(page.locator('.gov-app')).toBeVisible();
     await page.getByRole('button', { name: 'Processos', exact: true }).click();
+
+    // SC 1.4.11: Filter label and select borders must achieve >= 3:1 non-text contrast
+    const filterColors = await page.evaluate(() => {
+      const label = document.querySelector('.gov-filters > label');
+      const select = document.querySelector('.gov-filters select');
+      const ls = getComputedStyle(label);
+      const ss = getComputedStyle(select);
+      return {
+        labelBorder: ls.borderTopColor,
+        labelBg: ls.backgroundColor,
+        selectBorder: ss.borderTopColor,
+        selectBg: ss.backgroundColor,
+      };
+    });
+    expect(contrastRatio(filterColors.labelBorder, filterColors.labelBg)).toBeGreaterThanOrEqual(3);
+    expect(contrastRatio(filterColors.selectBorder, filterColors.selectBg)).toBeGreaterThanOrEqual(3);
+
+    // SC 1.3.1: Empty cases state must render h2 when no parent h2 exists in the cases panel
+    await page.getByLabel('Buscar processos').fill('__sem-correspondencia-e2e__');
+    await expect(page.locator('.gov-empty h2')).toContainText(/Nenhum processo por aqui/i);
+    await expect(page.locator('.gov-empty h3')).toHaveCount(0);
+    await page.getByRole('button', { name: /Limpar/i }).click();
+
     await page.getByRole('button', { name: title }).first().click();
     await expect(page.locator('.gov-detail-title')).toContainText(title);
 
-    await page.getByRole('button', { name: /Revisar e assinar/i }).click();
+    // SC 2.4.3: GovInspect modal must use unique aria-labelledby and restore focus on close
+    const inspectBtn = page.getByRole('button', { name: /Inspecionar dossiê/i });
+    await inspectBtn.click();
+    const inspectDialog = page.locator('dialog.gov-modal');
+    await expect(inspectDialog).toBeVisible();
+    const inspectLabelId = await inspectDialog.getAttribute('aria-labelledby');
+    expect(inspectLabelId).toBeTruthy();
+    expect(inspectLabelId).not.toBe('gov-dialog-title');
+    await page.keyboard.press('Escape');
+    await expect(inspectDialog).toBeHidden();
+    await expect(inspectBtn).toBeFocused();
+
+    // SC 2.4.3: GovReview modal must share GovDialog focus restoration and unique heading ID
+    const reviewBtn = page.getByRole('button', { name: /Revisar e assinar/i });
+    await reviewBtn.click();
     const dialog = page.locator('dialog.gov-modal');
+    await expect(dialog).toBeVisible();
+    const reviewLabelId = await dialog.getAttribute('aria-labelledby');
+    expect(reviewLabelId).toBeTruthy();
+    expect(reviewLabelId).not.toBe('gov-dialog-title');
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    await expect(reviewBtn).toBeFocused();
+
+    await reviewBtn.click();
     await expect(dialog).toBeVisible();
     await dialog.locator('input[type="file"]').setInputFiles(privateKeyPath('reviewer'));
     await dialog.getByRole('button', { name: /Assinar aprovação/i }).click();
@@ -57,12 +135,44 @@ test.describe('Arkhe GovTech approval and simulator flow', () => {
     await page.getByRole('button', { name: title }).first().click();
     await expect(page.locator('.gov-detail-title')).toContainText(title);
 
-    await page.getByRole('button', { name: /Executar no simulador/i }).click();
+    const execBtn = page.getByRole('button', { name: /Executar no simulador/i });
+    await execBtn.click();
     const confirmDialog = page.locator('dialog.gov-modal');
+    await expect(confirmDialog).toBeVisible();
+    const confirmLabelId = await confirmDialog.getAttribute('aria-labelledby');
+    expect(confirmLabelId).toBeTruthy();
+    expect(confirmLabelId).not.toBe('gov-dialog-title');
+    await page.keyboard.press('Escape');
+    await expect(confirmDialog).toBeHidden();
+    await expect(execBtn).toBeFocused();
+
+    await execBtn.click();
     await expect(confirmDialog).toBeVisible();
     await confirmDialog.getByRole('button', { name: /Confirmar/i }).click();
 
     await expect(page.locator('.gov-proof', { hasText: /Recibo do simulador persistido/i })).toBeVisible();
+
+    // SC 4.1.2: Pilot progress bar must expose progressbar role and value attributes
+    await page.getByRole('button', { name: 'Plano do piloto', exact: true }).click();
+    const progressbar = page.locator('.gov-progress');
+    await expect(progressbar).toHaveAttribute('role', 'progressbar');
+    await expect(progressbar).toHaveAttribute('aria-valuemin', '0');
+    await expect(progressbar).toHaveAttribute('aria-valuemax', '5');
+    await expect(progressbar).toHaveAttribute('aria-valuenow', /^[0-5]$/);
+    await expect(progressbar).toHaveAttribute('aria-label', /de 5 controles documentados/);
+
+    if (process.env.ARKHE_E2E_SCREENSHOTS && browserName === 'chromium') {
+      await page.screenshot({ path: '/tmp/e2e-govtech-pilot.png', fullPage: true });
+    }
+
+    // SC 1.4.11: Upload dropzone border must achieve >= 3:1 non-text contrast
+    await page.getByRole('button', { name: 'Verificar pacote', exact: true }).click();
+    const uploadColors = await page.evaluate(() => {
+      const el = document.querySelector('.gov-upload');
+      const s = getComputedStyle(el);
+      return { border: s.borderTopColor, bg: s.backgroundColor };
+    });
+    expect(contrastRatio(uploadColors.border, uploadColors.bg)).toBeGreaterThanOrEqual(3);
 
     // Verify Evidence tab shows chain integrity and local journal entry
     await page.getByRole('button', { name: 'Evidências', exact: true }).click();

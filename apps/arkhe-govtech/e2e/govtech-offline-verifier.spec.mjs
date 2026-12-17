@@ -3,6 +3,28 @@ import { createHash, sign } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { credentialFor, loadFixture, privateKeyPath } from './helpers.mjs';
 
+function parseRgb(color) {
+  const match = /rgba?\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)/.exec(color);
+  if (!match) throw new Error(`Unsupported color format: ${color}`);
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function relativeLuminance([r, g, b]) {
+  const toLinear = (c) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+}
+
+function contrastRatio(c1, c2) {
+  const l1 = relativeLuminance(parseRgb(c1));
+  const l2 = relativeLuminance(parseRgb(c2));
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
 async function apiJson(origin, path, cookie, body) {
   const res = await fetch(`${origin}/api/${path}`, {
     method: body === undefined ? 'GET' : 'POST',
@@ -74,6 +96,24 @@ test.describe('GovTech Offline Web Crypto verifier', () => {
 
     await page.goto('/govtech/offline.html');
     await expect(page.locator('h1')).toContainText(/Verifique a evidência/i);
+
+    // SC 1.4.11: Input borders must achieve >= 3:1 contrast against input and main backgrounds
+    const offlineColors = await page.evaluate(() => {
+      const mainBg = getComputedStyle(document.querySelector('main')).backgroundColor;
+      const fileStyle = getComputedStyle(document.querySelector('#file'));
+      const checkpointStyle = getComputedStyle(document.querySelector('#checkpoint'));
+      return {
+        mainBg,
+        fileBorder: fileStyle.borderTopColor,
+        fileBg: fileStyle.backgroundColor,
+        checkpointBorder: checkpointStyle.borderTopColor,
+        checkpointBg: checkpointStyle.backgroundColor,
+      };
+    });
+    expect(contrastRatio(offlineColors.fileBorder, offlineColors.fileBg)).toBeGreaterThanOrEqual(3);
+    expect(contrastRatio(offlineColors.fileBorder, offlineColors.mainBg)).toBeGreaterThanOrEqual(3);
+    expect(contrastRatio(offlineColors.checkpointBorder, offlineColors.checkpointBg)).toBeGreaterThanOrEqual(3);
+    expect(contrastRatio(offlineColors.checkpointBorder, offlineColors.mainBg)).toBeGreaterThanOrEqual(3);
 
     await page.locator('#file').setInputFiles({
       name: 'govtech-bundle.json',
