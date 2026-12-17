@@ -21,6 +21,24 @@ const FAULT_NOMINAL: u8 = 0;
 const FAULT_DELAYED: u8 = 1;
 const FAULT_OFFLINE: u8 = 2;
 
+/// Período padrão do loop proprioceptivo (1 ms = 1 kHz).
+const DEFAULT_PROPRIOCEPTIVE_PERIOD_NS: u64 = 1_000_000;
+/// Margem mínima de spin do pacer adaptativo (100 us, preservando baixa CPU em `PREEMPT_RT`).
+const MIN_ADAPTIVE_SPIN_MARGIN_NS: u64 = 100_000;
+/// Fração máxima do período alocável à margem de spin adaptativa (70% -> 700 us em 1 ms).
+const MAX_SPIN_MARGIN_NUMERATOR: u64 = 7;
+const MAX_SPIN_MARGIN_DENOMINATOR: u64 = 10;
+/// Duração mínima de sono que compensa o custo da syscall `clock_nanosleep`.
+const MIN_SLEEP_DURATION_NS: u64 = 50_000;
+/// Folga de segurança adicionada acima do overshoot observado no wakeup do kernel.
+const OVERSHOOT_HEADROOM_NS: u64 = 40_000;
+/// Divisor EWMA inteiro para decaimento gradual da margem quando o jitter cessa.
+const SPIN_MARGIN_DECAY_DIVISOR: u64 = 16;
+/// Passo mínimo de decaimento por ciclo calmo (1 us).
+const MIN_SPIN_MARGIN_DECAY_STEP_NS: u64 = 1_000;
+/// Limite de períodos compensáveis após atrasos curtos no loop proprioceptivo.
+const MAX_CATCHUP_PERIODS: u64 = 16;
+
 /// Capacidade do canal ring buffer entregue ao MCU central (potência de 2).
 pub const MCU_RING_CAPACITY: usize = 1024;
 
@@ -40,12 +58,119 @@ pub trait RealTimePacer: Send {
     ) -> u64;
 }
 
-/// Temporizador de tempo real em Linux/Orin usando `clock_nanosleep(CLOCK_MONOTONIC)` via
-/// `arkhe-perception-posix` (preservando `#![forbid(unsafe_code)]` em `arkhe-perception`).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct PosixRealTimePacer;
+/// Temporizador de tempo real em Linux/Orin usando `clock_nanosleep(CLOCK_MONOTONIC)` e
+/// `prctl(PR_SET_TIMERSLACK, 1)` via `arkhe-perception-posix` com margem de spin adaptativa
+/// (preservando `#![forbid(unsafe_code)]` em `arkhe-perception`).
+#[derive(Debug, Clone, Copy)]
+pub struct PosixRealTimePacer {
+    spin_margin_ns: u64,
+    min_spin_margin_ns: u64,
+    max_spin_margin_ns: u64,
+    max_wakeup_overshoot_ns: u64,
+    timer_slack_configured: bool,
+}
+
+impl Default for PosixRealTimePacer {
+    fn default() -> Self {
+        Self::new(DEFAULT_PROPRIOCEPTIVE_PERIOD_NS)
+    }
+}
+
+impl PosixRealTimePacer {
+    /// Cria um pacer adaptativo calibrado para `period_ns` (ex.: `1_000_000` ns para 1 kHz).
+    pub fn new(period_ns: u64) -> Self {
+        let (min_spin_margin_ns, max_spin_margin_ns) = Self::margin_bounds_for_period(period_ns);
+        Self {
+            spin_margin_ns: min_spin_margin_ns,
+            min_spin_margin_ns,
+            max_spin_margin_ns,
+            max_wakeup_overshoot_ns: 0,
+            timer_slack_configured: false,
+        }
+    }
+
+    #[inline]
+    fn margin_bounds_for_period(period_ns: u64) -> (u64, u64) {
+        let max_margin = period_ns
+            .saturating_mul(MAX_SPIN_MARGIN_NUMERATOR)
+            .checked_div(MAX_SPIN_MARGIN_DENOMINATOR)
+            .unwrap_or(MIN_ADAPTIVE_SPIN_MARGIN_NS)
+            .max(1);
+        let min_margin = MIN_ADAPTIVE_SPIN_MARGIN_NS.min(max_margin);
+        (min_margin, max_margin)
+    }
+
+    /// Atualiza os limites de margem adaptativa para o período efetivo do loop.
+    pub fn configure_period(&mut self, period_ns: u64) {
+        let (min_margin, max_margin) = Self::margin_bounds_for_period(period_ns);
+        self.min_spin_margin_ns = min_margin;
+        self.max_spin_margin_ns = max_margin;
+        self.spin_margin_ns = self.spin_margin_ns.clamp(min_margin, max_margin);
+    }
+
+    /// Retorna a margem de spin adaptativa atual em nanossegundos.
+    #[inline]
+    pub fn spin_margin_ns(&self) -> u64 {
+        self.spin_margin_ns
+    }
+
+    /// Retorna o piso da margem de spin adaptativa em nanossegundos.
+    #[inline]
+    pub fn min_spin_margin_ns(&self) -> u64 {
+        self.min_spin_margin_ns
+    }
+
+    /// Retorna o teto da margem de spin adaptativa em nanossegundos.
+    #[inline]
+    pub fn max_spin_margin_ns(&self) -> u64 {
+        self.max_spin_margin_ns
+    }
+
+    /// Retorna o maior overshoot de wakeup observado até o momento em nanossegundos.
+    #[inline]
+    pub fn max_wakeup_overshoot_ns(&self) -> u64 {
+        self.max_wakeup_overshoot_ns
+    }
+
+    /// Indica se `prctl(PR_SET_TIMERSLACK, 1)` foi aplicado com sucesso na thread.
+    #[inline]
+    pub fn timer_slack_configured(&self) -> bool {
+        self.timer_slack_configured
+    }
+
+    /// Atualiza a margem adaptativa com base no overshoot observado em um wakeup de sono:
+    /// ataque rápido sob jitter para proteger a cadência e decaimento gradual quando o jitter cessa.
+    #[inline]
+    pub fn observe_wakeup_overshoot(&mut self, overshoot_ns: u64) {
+        self.max_wakeup_overshoot_ns = self.max_wakeup_overshoot_ns.max(overshoot_ns);
+        let target_margin_ns = overshoot_ns
+            .saturating_add(OVERSHOOT_HEADROOM_NS)
+            .clamp(self.min_spin_margin_ns, self.max_spin_margin_ns);
+
+        if target_margin_ns > self.spin_margin_ns {
+            self.spin_margin_ns = target_margin_ns;
+        } else if target_margin_ns < self.spin_margin_ns {
+            let diff = self.spin_margin_ns - target_margin_ns;
+            let step = (diff / SPIN_MARGIN_DECAY_DIVISOR)
+                .max(MIN_SPIN_MARGIN_DECAY_STEP_NS)
+                .min(diff);
+            self.spin_margin_ns = self
+                .spin_margin_ns
+                .saturating_sub(step)
+                .max(self.min_spin_margin_ns);
+        }
+    }
+}
 
 impl RealTimePacer for PosixRealTimePacer {
+    fn prepare_thread(&mut self, period_ns: u64) {
+        self.configure_period(period_ns);
+        #[cfg(feature = "posix-ipc")]
+        {
+            self.timer_slack_configured = arkhe_perception_posix::configure_low_timer_slack();
+        }
+    }
+
     #[inline]
     fn sleep_until_ns(
         &mut self,
@@ -53,29 +178,45 @@ impl RealTimePacer for PosixRealTimePacer {
         deadline_ns: u64,
         running: &AtomicBool,
     ) -> u64 {
-        let after_ns = clock.now_ns();
-        if deadline_ns > after_ns {
-            let remaining_ns = deadline_ns - after_ns;
-            if remaining_ns > 180_000 {
-                #[cfg(feature = "posix-ipc")]
-                arkhe_perception_posix::sleep_monotonic_nanos(remaining_ns - 100_000);
-                #[cfg(all(not(feature = "posix-ipc"), not(target_arch = "wasm32")))]
-                std::thread::sleep(std::time::Duration::from_nanos(remaining_ns - 120_000));
-            }
-            while running.load(Ordering::Acquire) && clock.now_ns() < deadline_ns {
-                std::hint::spin_loop();
-            }
-            if running.load(Ordering::Acquire) {
-                return clock.now_ns().saturating_sub(deadline_ns);
-            }
+        let before_ns = clock.now_ns();
+        if deadline_ns <= before_ns {
+            let late_ns = before_ns.saturating_sub(deadline_ns);
+            self.max_wakeup_overshoot_ns = self.max_wakeup_overshoot_ns.max(late_ns);
+            return late_ns;
         }
-        0
+
+        let sleep_target_ns = deadline_ns.saturating_sub(self.spin_margin_ns);
+        let sleep_duration_ns = sleep_target_ns.saturating_sub(before_ns);
+        let mut observed_overshoot_ns = 0u64;
+
+        if sleep_duration_ns >= MIN_SLEEP_DURATION_NS {
+            #[cfg(feature = "posix-ipc")]
+            arkhe_perception_posix::sleep_monotonic_nanos(sleep_duration_ns);
+            #[cfg(all(not(feature = "posix-ipc"), not(target_arch = "wasm32")))]
+            std::thread::sleep(std::time::Duration::from_nanos(sleep_duration_ns));
+
+            let wakeup_ns = clock.now_ns();
+            observed_overshoot_ns = wakeup_ns.saturating_sub(sleep_target_ns);
+            self.observe_wakeup_overshoot(observed_overshoot_ns);
+        }
+
+        while running.load(Ordering::Acquire) && clock.now_ns() < deadline_ns {
+            std::hint::spin_loop();
+        }
+
+        if running.load(Ordering::Acquire) {
+            let final_overshoot_ns = clock.now_ns().saturating_sub(deadline_ns);
+            let reported = observed_overshoot_ns.max(final_overshoot_ns);
+            self.max_wakeup_overshoot_ns = self.max_wakeup_overshoot_ns.max(reported);
+            return reported;
+        }
+        observed_overshoot_ns
     }
 }
 
 /// Constrói o temporizador de tempo real padrão para a plataforma atual.
 pub fn default_realtime_pacer() -> Box<dyn RealTimePacer> {
-    Box::new(PosixRealTimePacer)
+    Box::new(PosixRealTimePacer::default())
 }
 
 /// Temporizador portátil baseado em `std::thread::sleep` + spin curto (fallback não-POSIX).
@@ -445,7 +586,7 @@ fn run_proprioceptive_loop(
     let mut next_deadline_ns = shared.clock.now_ns();
     let mut prev_imu_ns: Option<u64> = None;
     let mut cycles = 0u64;
-    let deadline_overruns = 0u64;
+    let mut deadline_overruns = 0u64;
     let mut max_wakeup_overshoot_ns = 0u64;
 
     while shared.running.load(Ordering::Acquire) {
@@ -487,15 +628,30 @@ fn run_proprioceptive_loop(
         }
         cycles += 1;
 
-        // Temporização determinística de 1 kHz via `RealTimePacer` (`clock_nanosleep` em Linux).
+        // Temporização determinística de 1 kHz via `RealTimePacer` (`clock_nanosleep` e
+        // `timer_slack` reduzido no Linux), com telemetria explícita de overrun/overshoot.
         next_deadline_ns = next_deadline_ns.saturating_add(period_ns);
         let after_ns = shared.clock.now_ns();
         if next_deadline_ns > after_ns {
             let overshoot_ns =
                 pacer.sleep_until_ns(&shared.clock, next_deadline_ns, &shared.running);
             max_wakeup_overshoot_ns = max_wakeup_overshoot_ns.max(overshoot_ns);
-        } else if after_ns.saturating_sub(next_deadline_ns) > period_ns * 4 {
-            next_deadline_ns = after_ns;
+        } else {
+            let overrun_ns = after_ns.saturating_sub(next_deadline_ns);
+            deadline_overruns = deadline_overruns.saturating_add(1);
+            max_wakeup_overshoot_ns = max_wakeup_overshoot_ns.max(overrun_ns);
+
+            // Compensação limitada de atrasos curtos sem descarte silencioso de ciclos:
+            // permite recuperar até `MAX_CATCHUP_PERIODS` períodos e contabiliza qualquer
+            // excedente em `deadline_overruns`.
+            let max_catchup_ns = period_ns.saturating_mul(MAX_CATCHUP_PERIODS);
+            if overrun_ns > max_catchup_ns {
+                let clamped_deadline_ns = after_ns.saturating_sub(max_catchup_ns);
+                let skipped_periods =
+                    clamped_deadline_ns.saturating_sub(next_deadline_ns) / period_ns;
+                deadline_overruns = deadline_overruns.saturating_add(skipped_periods);
+                next_deadline_ns = clamped_deadline_ns;
+            }
         }
     }
 
@@ -580,5 +736,129 @@ fn run_vision_loop(
         frames_processed,
         capture_to_timestamp_ns,
         pipeline_latencies_ns,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pacer_adaptativo_cresce_sob_jitter_e_decai_quando_jitter_cessa() {
+        let mut pacer = PosixRealTimePacer::new(1_000_000);
+        assert_eq!(pacer.min_spin_margin_ns(), 100_000);
+        assert_eq!(pacer.max_spin_margin_ns(), 700_000);
+        assert_eq!(pacer.spin_margin_ns(), 100_000);
+
+        // Jitter simulado de 260 us deve expandir rapidamente a margem acima do overshoot.
+        pacer.observe_wakeup_overshoot(260_000);
+        let after_jitter = pacer.spin_margin_ns();
+        assert!(
+            (300_000..=700_000).contains(&after_jitter),
+            "margem adaptativa deveria crescer sob jitter de 260 us (obtido: {after_jitter} ns)"
+        );
+
+        // Pico extremo de 950 us deve respeitar o teto de 700 us (70% do período de 1 ms).
+        pacer.observe_wakeup_overshoot(950_000);
+        assert_eq!(
+            pacer.spin_margin_ns(),
+            700_000,
+            "margem adaptativa deve ser limitada ao teto de 700 us"
+        );
+        assert_eq!(pacer.max_wakeup_overshoot_ns(), 950_000);
+
+        // Quando o jitter cessa (overshoot típico RT de 10 us), a margem deve decair gradualmente.
+        let mut prev_margin = pacer.spin_margin_ns();
+        for _ in 0..160 {
+            pacer.observe_wakeup_overshoot(10_000);
+            let current = pacer.spin_margin_ns();
+            assert!(
+                current <= prev_margin,
+                "margem adaptativa não deve crescer durante ciclos calmos ({prev_margin} -> {current})"
+            );
+            prev_margin = current;
+        }
+        assert_eq!(
+            pacer.spin_margin_ns(),
+            100_000,
+            "margem adaptativa deve convergir de volta ao piso de 100 us quando o jitter cessa"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn start_with_pacer_registra_deadline_overruns_e_max_wakeup_overshoot_ns() {
+        struct DeterministicJitterPacer {
+            prepared_period_ns: Arc<AtomicU64>,
+            calls: u64,
+        }
+
+        impl RealTimePacer for DeterministicJitterPacer {
+            fn prepare_thread(&mut self, period_ns: u64) {
+                self.prepared_period_ns.store(period_ns, Ordering::Release);
+            }
+
+            fn sleep_until_ns(
+                &mut self,
+                clock: &MonotonicClock,
+                deadline_ns: u64,
+                running: &AtomicBool,
+            ) -> u64 {
+                self.calls += 1;
+                if self.calls == 2 {
+                    // Simula um atraso de 3 ms para forçar deadline_overruns no loop.
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                    return 2_000_000;
+                }
+                while running.load(Ordering::Acquire) && clock.now_ns() < deadline_ns {
+                    std::hint::spin_loop();
+                }
+                35_000
+            }
+        }
+
+        let prepared_period_ns = Arc::new(AtomicU64::new(0));
+        let pacer = Box::new(DeterministicJitterPacer {
+            prepared_period_ns: Arc::clone(&prepared_period_ns),
+            calls: 0,
+        });
+        let config = DualTierConfig::default();
+        let camera: Box<dyn StereoFrameSource> = Box::new(StereoCameraCaptureAdapter::new(
+            config.frame_width,
+            config.frame_height,
+            0.12,
+            320.0,
+        ));
+        let engine = DualTierPerceptionEngine::start_with_pacer(
+            config,
+            CameraFaultMode::Nominal,
+            VisionPipeline::default(),
+            camera,
+            Box::new(RecordedImuFrameSource::calibrated_stationary()),
+            pacer,
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let metrics = engine.stop();
+
+        assert_eq!(
+            prepared_period_ns.load(Ordering::Acquire),
+            1_000_000,
+            "prepare_thread deve receber o período configurado de 1 ms"
+        );
+        assert!(
+            metrics.ekf_cycles >= 10,
+            "loop EKF deveria executar ciclos com pacer injetado (obtido: {})",
+            metrics.ekf_cycles
+        );
+        assert!(
+            metrics.deadline_overruns >= 1,
+            "atraso injetado deve registrar deadline_overruns > 0 (obtido: {})",
+            metrics.deadline_overruns
+        );
+        assert!(
+            metrics.max_wakeup_overshoot_ns >= 2_000_000,
+            "overshoot injetado deve ser refletido em max_wakeup_overshoot_ns (obtido: {})",
+            metrics.max_wakeup_overshoot_ns
+        );
     }
 }
