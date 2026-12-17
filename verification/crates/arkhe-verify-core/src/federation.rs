@@ -17,6 +17,10 @@ pub const DOMAIN_COGNITIVE_PROPOSAL: &[u8] = b"AKG:FEDERATION:PROPOSAL:v1\0";
 pub const DOMAIN_FORMAL_VERDICT: &[u8] = b"AKG:FEDERATION:VERDICT:v1\0";
 pub const DOMAIN_EVIDENCE_ENVELOPE: &[u8] = b"AKG:FEDERATION:EVIDENCE:v1\0";
 pub const DOMAIN_EXECUTION_RECEIPT: &[u8] = b"AKG:FEDERATION:RECEIPT:v1\0";
+pub const DOMAIN_PREPARE_VOTE: &[u8] = b"AKG:FEDERATION:PREPARE_VOTE:v1\0";
+pub const DOMAIN_COMMIT_CERTIFICATE: &[u8] = b"AKG:FEDERATION:COMMIT_CERT:v1\0";
+pub const DOMAIN_AUTHORITY_TOKEN: &[u8] = b"AKG:FEDERATION:AUTHORITY_TOKEN:v1\0";
+pub const REQUIRED_LEAN_KERNEL_MODE: &str = "lean4-ffi";
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum FederationVerifyError {
@@ -41,8 +45,33 @@ pub enum FederationVerifyError {
     InvalidSignature { layer: &'static str },
     #[error("FAIL_CLOSED: formal verdict rejected execution (code={code}, approved={approved})")]
     FormalVerdictRejected { code: i32, approved: bool },
+    #[error("FAIL_CLOSED: invalid formal kernel_mode: expected '{expected}', got '{actual}'")]
+    InvalidKernelMode {
+        expected: &'static str,
+        actual: String,
+    },
+    #[error("FAIL_CLOSED: insufficient verifier quorum: required {required}, valid {valid}")]
+    InsufficientQuorum { required: u32, valid: u32 },
+    #[error("FAIL_CLOSED: duplicate verifier signature in CommitCertificate")]
+    DuplicateVerifierSignature,
+    #[error("FAIL_CLOSED: non-monotonic logical clock: {0}")]
+    NonMonotonicLogicalClock(&'static str),
+    #[error("FAIL_CLOSED: invalid AuthorityToken: {0}")]
+    InvalidAuthorityToken(&'static str),
     #[error("FAIL_CLOSED: causal binding mismatch: {0}")]
     CausalBindingMismatch(&'static str),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VectorClockEntryClaim {
+    pub node_id: String,
+    pub counter: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogicalClockClaim {
+    pub lamport: u64,
+    pub vector: Vec<VectorClockEntryClaim>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +88,8 @@ pub struct FederatedIntentClaim {
     pub canonical_digest: Vec<u8>,
     pub signer_public_key: Vec<u8>,
     pub signature: Vec<u8>,
+    #[serde(default)]
+    pub logical_clock: Option<LogicalClockClaim>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +106,57 @@ pub struct CognitiveProposalClaim {
     pub confidence_bps: u32,
     pub model_id: String,
     pub created_at_unix: i64,
+    pub canonical_digest: Vec<u8>,
+    pub signer_public_key: Vec<u8>,
+    pub signature: Vec<u8>,
+    #[serde(default)]
+    pub logical_clock: Option<LogicalClockClaim>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrepareVoteClaim {
+    pub protocol_version: String,
+    pub round: u64,
+    pub intent_digest: Vec<u8>,
+    pub proposal_digest: Vec<u8>,
+    pub verdict_code: i32,
+    pub approved: bool,
+    pub kernel_scale: u64,
+    pub kernel_mode: String,
+    pub reason: String,
+    #[serde(default)]
+    pub logical_clock: Option<LogicalClockClaim>,
+    pub canonical_digest: Vec<u8>,
+    pub signer_public_key: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommitCertificateClaim {
+    pub protocol_version: String,
+    pub round: u64,
+    pub intent_digest: Vec<u8>,
+    pub proposal_digest: Vec<u8>,
+    pub quorum_threshold: u32,
+    pub total_verifiers: u32,
+    #[serde(default)]
+    pub commit_clock: Option<LogicalClockClaim>,
+    pub votes: Vec<PrepareVoteClaim>,
+    pub canonical_digest: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthorityTokenClaim {
+    pub protocol_version: String,
+    pub token_id: String,
+    pub intent_digest: Vec<u8>,
+    pub proposal_digest: Vec<u8>,
+    pub verdict_digest: Vec<u8>,
+    pub commit_certificate_digest: Vec<u8>,
+    pub policy_digest: Vec<u8>,
+    pub kernel_mode: String,
+    #[serde(default)]
+    pub issued_clock: Option<LogicalClockClaim>,
     pub canonical_digest: Vec<u8>,
     pub signer_public_key: Vec<u8>,
     pub signature: Vec<u8>,
@@ -95,6 +177,8 @@ pub struct FormalVerdictClaim {
     pub canonical_digest: Vec<u8>,
     pub signer_public_key: Vec<u8>,
     pub signature: Vec<u8>,
+    #[serde(default)]
+    pub logical_clock: Option<LogicalClockClaim>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +214,12 @@ pub struct ExecutionReceiptClaim {
     pub canonical_digest: Vec<u8>,
     pub signer_public_key: Vec<u8>,
     pub signature: Vec<u8>,
+    #[serde(default)]
+    pub logical_clock: Option<LogicalClockClaim>,
+    #[serde(default)]
+    pub commit_certificate_digest: Vec<u8>,
+    #[serde(default)]
+    pub authority_token_digest: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,6 +227,8 @@ pub struct FederatedReceiptBundle {
     pub intent: FederatedIntentClaim,
     pub proposal: CognitiveProposalClaim,
     pub verdict: FormalVerdictClaim,
+    pub commit_certificate: CommitCertificateClaim,
+    pub authority_token: AuthorityTokenClaim,
     pub evidence: EvidenceEnvelopeClaim,
     pub receipt: ExecutionReceiptClaim,
 }
@@ -145,7 +237,8 @@ pub struct FederatedReceiptBundle {
 pub struct FederatedTrustAnchor {
     pub gateway_key: VerifyingKey,
     pub cognition_key: VerifyingKey,
-    pub verifier_key: VerifyingKey,
+    pub verifier_quorum_keys: Vec<VerifyingKey>,
+    pub quorum_threshold: u32,
     pub runtime_key: VerifyingKey,
     pub expected_policy_digest: [u8; 32],
 }
@@ -155,6 +248,8 @@ pub struct VerifiedFederatedReceipt {
     pub intent_digest: [u8; 32],
     pub proposal_digest: [u8; 32],
     pub verdict_digest: [u8; 32],
+    pub commit_certificate_digest: [u8; 32],
+    pub authority_token_digest: [u8; 32],
     pub evidence_digest: [u8; 32],
     pub receipt_digest: [u8; 32],
 }
