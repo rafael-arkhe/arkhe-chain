@@ -5,7 +5,7 @@ use crate::actuators::{JointCommand, JointFeedback, JointId, DOF_COUNT};
 use crate::ring::{RingCycleReport, TransportMode};
 use arkhe_safety_core::WatchdogStage;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Capacidade fixa do buffer circular de evidências de falha de anel (zero alocação no laço RT).
@@ -46,7 +46,7 @@ pub struct BusTelemetrySnapshot {
 
 /// Estado de telemetria de tamanho fixo (`Copy`, zero alocação no heap) produzido
 /// pela thread RT de 1 kHz e materializado em [`BusTelemetrySnapshot`] fora do caminho crítico.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RtTelemetryState {
     pub cycle_seq: u64,
     pub transport_mode: TransportMode,
@@ -102,6 +102,97 @@ impl RtTelemetryState {
 impl From<RtTelemetryState> for BusTelemetrySnapshot {
     fn from(state: RtTelemetryState) -> Self {
         state.into_snapshot()
+    }
+}
+
+const TELEMETRY_STATE_WORDS: usize =
+    std::mem::size_of::<RtTelemetryState>().div_ceil(std::mem::size_of::<u64>());
+
+const _: () = assert!(
+    std::mem::align_of::<RtTelemetryState>() <= std::mem::align_of::<u64>(),
+    "RtTelemetryState alignment must fit in u64 words for TelemetrySeqlock"
+);
+
+#[inline]
+fn pack_rt_telemetry_words(state: RtTelemetryState) -> [u64; TELEMETRY_STATE_WORDS] {
+    let mut raw = [0u64; TELEMETRY_STATE_WORDS];
+    // SAFETY: `raw` tem alinhamento >= align_of::<RtTelemetryState>() (8 bytes) e
+    // tamanho >= size_of::<RtTelemetryState>() em bytes.
+    unsafe {
+        std::ptr::write(raw.as_mut_ptr().cast::<RtTelemetryState>(), state);
+    }
+    raw
+}
+
+#[inline]
+unsafe fn unpack_rt_telemetry_words(raw: &[u64; TELEMETRY_STATE_WORDS]) -> RtTelemetryState {
+    // SAFETY: O chamador garante que `raw` contém os bytes consistentes gravados por
+    // `pack_rt_telemetry_words` após validação de sequência par do seqlock com `fence(Acquire)`.
+    std::ptr::read(raw.as_ptr().cast::<RtTelemetryState>())
+}
+
+/// Publicador lock-free baseado em seqlock para [`RtTelemetryState`].
+///
+/// - Escritor único (thread RT de 1 kHz): incrementa `seq` para ímpar, aplica `fence(Release)`,
+///   grava todas as palavras em `AtomicU64` (`Relaxed`) e publica `seq` par com `Ordering::Release`.
+/// - Leitores concorrentes (threads IPC não-RT): leem `seq` par com `Ordering::Acquire`,
+///   copiam as palavras em `AtomicU64` (`Relaxed`), aplicam `fence(Acquire)` e validam
+///   `s1 == s2` antes de materializar [`RtTelemetryState`].
+pub struct TelemetrySeqlock {
+    seq: AtomicU64,
+    words: [AtomicU64; TELEMETRY_STATE_WORDS],
+}
+
+impl TelemetrySeqlock {
+    /// Cria um novo seqlock inicializado com o estado de telemetria fornecido.
+    pub fn new(initial: RtTelemetryState) -> Self {
+        let raw = pack_rt_telemetry_words(initial);
+        Self {
+            seq: AtomicU64::new(0),
+            words: core::array::from_fn(|i| AtomicU64::new(raw[i])),
+        }
+    }
+
+    /// Publica um novo [`RtTelemetryState`] em O(1) sem bloquear nem alocar (chamador único RT).
+    #[inline]
+    pub fn publish(&self, state: RtTelemetryState) {
+        let raw = pack_rt_telemetry_words(state);
+        let s = self.seq.load(Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        for (slot, word) in self.words.iter().zip(raw.iter()) {
+            slot.store(*word, Ordering::Relaxed);
+        }
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Lê um [`RtTelemetryState`] consistente sem bloquear o escritor RT nem alocar no heap.
+    #[inline]
+    pub fn read(&self) -> RtTelemetryState {
+        let mut raw = [0u64; TELEMETRY_STATE_WORDS];
+        loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            for (dst, slot) in raw.iter_mut().zip(self.words.iter()) {
+                *dst = slot.load(Ordering::Relaxed);
+            }
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                // SAFETY: `s1 == s2` e par após `fence(Acquire)` garante ausência de torn read.
+                return unsafe { unpack_rt_telemetry_words(&raw) };
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Retorna o contador atual de sequência do seqlock (sempre par quando estável).
+    #[inline]
+    pub fn sequence(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
     }
 }
 

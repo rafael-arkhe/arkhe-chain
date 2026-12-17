@@ -12,6 +12,17 @@ ROOT = Path(__file__).resolve().parents[1]
 PREFLIGHT_VERSION_RE = re.compile(r"Arkhe Preflight v(\d+)")
 VERSIONED_PREFLIGHT_SCRIPT_RE = re.compile(r"^arkhe_preflight_v\d+\.py$")
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+RUST_BUILDER_FROM_RE = re.compile(
+    r"^\s*FROM\s+(?:--\S+\s+)*(?:docker\.io/library/)?rust:([^\s@]+)",
+    re.IGNORECASE,
+)
+CONTAINER_TOOLCHAIN_FILES = (
+    "packaging/core/deploy/Dockerfile",
+    "packaging/sandbox/Containerfile",
+    "ops/solana-swap-firewall/Dockerfile.gateway",
+    "ops/health-agent/Dockerfile",
+    "ops/runtime/Dockerfile",
+)
 REQUIRED_WAIVER_FIELDS = ("id", "path", "owner", "reason", "expires_on")
 KNOWN_WAIVER_RULES = frozenset(
     {
@@ -24,6 +35,48 @@ KNOWN_WAIVER_RULES = frozenset(
         "workspace_membership",
     }
 )
+
+
+def check_container_rust_toolchain_parity(root=ROOT):
+    """Fail closed if any container Rust builder FROM tag diverges from rust-toolchain.toml."""
+    errors = []
+    toolchain_path = root / "rust-toolchain.toml"
+    if not toolchain_path.is_file():
+        return ["missing rust-toolchain.toml"]
+    try:
+        toolchain_data = tomllib.loads(toolchain_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"invalid rust-toolchain.toml: {exc}"]
+
+    channel = toolchain_data.get("toolchain", {}).get("channel")
+    if not isinstance(channel, str) or not channel.strip():
+        return ["rust-toolchain.toml missing non-empty [toolchain].channel"]
+    channel = channel.strip()
+
+    for rel_path in CONTAINER_TOOLCHAIN_FILES:
+        container_path = root / rel_path
+        if not container_path.is_file():
+            errors.append(f"missing container file for rust toolchain parity: {rel_path}")
+            continue
+        found_rust_from = False
+        for lineno, raw_line in enumerate(
+            container_path.read_text(encoding="utf-8").splitlines(),
+            start=1,
+        ):
+            match = RUST_BUILDER_FROM_RE.match(raw_line)
+            if not match:
+                continue
+            found_rust_from = True
+            tag = match.group(1)
+            version_part = tag.split("-", 1)[0]
+            if version_part != channel:
+                errors.append(
+                    f"container rust toolchain drift in {rel_path}:{lineno}: "
+                    f"found rust:{tag}, expected channel {channel} from rust-toolchain.toml"
+                )
+        if not found_rust_from:
+            errors.append(f"no Rust builder FROM line found in {rel_path}")
+    return errors
 
 
 def _waiver_today(today=None):
@@ -991,6 +1044,7 @@ def main():
                         not any(value in text for value in obsolete),
                         "obsolete source path in " + str(path.relative_to(ROOT)),
                     )
+    errors.extend(check_container_rust_toolchain_parity(ROOT))
     errors.extend(check_preflight_verifier(ROOT))
     if errors:
         for error in errors:

@@ -14,16 +14,19 @@ pub use actuators::{
     ActuatorGroup, ActuatorMap, JointCommand, JointFeedback, JointId, JointLimits, JointSpec,
     SafetyViolation, DOF_COUNT, LOWER_DOF_COUNT, UPPER_DOF_COUNT,
 };
-#[cfg(any(test, feature = "sim-test-only"))]
+#[cfg(feature = "sim-test-only")]
 pub use barrier::SimulatedFsoePlcBridge;
 pub use barrier::{
     BarrierError, BarrierSupervisor, EtherCatPreemptionDriver, EtherCatPreemptionTransport,
     FailClosedDisconnectedTransport, FailClosedFsoePlcBridge, ReconciliationRecord,
     RedundantRingPreemptionTransport, SafeStopMode, WatchdogEscalationStage,
-    MAX_RECONCILIATION_LOG_CAPACITY,
+    RECONCILIATION_RING_CAPACITY,
 };
 pub use cia402::{Cia402State, OperationMode, RxPdo, TxPdo, RX_PDO_BYTES, TX_PDO_BYTES};
-pub use daemon::{DaemonConfig, DaemonError, EtherCatDaemonHandle, MAX_IPC_COMMANDS_PER_TICK};
+pub use daemon::{
+    DaemonConfig, DaemonError, EtherCatDaemonHandle, IPC_COMMAND_POOL_SLOTS,
+    MAX_CONTROL_SLOTS_PER_TICK, MAX_STEP_ACTIONS_PER_TICK,
+};
 pub use ipc::{
     AuthorizationRequest, AuthorizedStepRequest, IpcRequest, IpcResponse, PreemptionSummary,
     DEFAULT_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
@@ -49,6 +52,7 @@ pub use sdo::{
     coe_index, SdoAddress, SdoChannel, SdoError, SdoOperation, SdoRequest, SdoResponse, SdoValue,
 };
 pub use telemetry::{
-    BusTelemetrySnapshot, NonBlockingBusMailbox, RtTelemetryState, EVIDENCE_RING_CAPACITY,
-    MAX_JITTER_BUDGET_NS, MAX_TRANSPORT_KIND_BYTES, NOMINAL_CYCLE_PERIOD_US,
+    BusTelemetrySnapshot, NonBlockingBusMailbox, RtTelemetryState, TelemetrySeqlock,
+    EVIDENCE_RING_CAPACITY, MAX_JITTER_BUDGET_NS, MAX_TRANSPORT_KIND_BYTES,
+    NOMINAL_CYCLE_PERIOD_US,
 };

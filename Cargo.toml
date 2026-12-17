@@ -21,10 +21,12 @@ members = [
   "probes/arkhe-probes",
   "probes/arkhe-observability",
 
-  # Evidence & Provenance (AKG-MMR-v2 + WormGraph + Memory)
+  # Evidence & Provenance (AKG-MMR-v2 + WormGraph + Memory + SPICE)
   "evidence/arkhe-wormgraph",
   "evidence/arkhe-evidential-daemon",
   "evidence/arkhe-memory",
+  "evidence/arkhe-spice",
+  "evidence/arkhe-spice-halo2",
 
   # Governance & Policy
   "governance/arkhe-governance",
@@ -52,6 +54,7 @@ members = [
   "orchestration/arkhe-attestation-daemon",
   "orchestration/arkhe-health",
   "orchestration/arkhe-telemetry",
+  "orchestration/arkhe-runtime-client",
   "orchestration/arkhe-runtime",
   "orchestration/arkhe-runtime/onchain-client",
   "orchestration/arkhe-runtime/evm-governance-hub",
@@ -130,7 +133,6 @@ members = [
   "p2p/crates/l1-distribution/arkhe-omninode-client",
   "p2p/crates/l1-distribution/arkhe-hyperspace-sdk",
   "p2p/crates/l1-distribution/arkhe-petals-adapter",
-  "p2p/crates/l2-provenance/arkhe-spice",
   "p2p/crates/l2-provenance/arkhe-afir",
   "p2p/crates/l2-provenance/arkhe-inference-router",
   "p2p/crates/l3-evidence/arkhe-mobile-wer",
@@ -199,7 +201,8 @@ arkhe-test-utils = { path = "p2p/crates/common/arkhe-test-utils" }
 arkhe-omninode-client = { path = "p2p/crates/l1-distribution/arkhe-omninode-client" }
 arkhe-hyperspace-sdk = { path = "p2p/crates/l1-distribution/arkhe-hyperspace-sdk" }
 arkhe-petals-adapter = { path = "p2p/crates/l1-distribution/arkhe-petals-adapter" }
-arkhe-spice = { path = "p2p/crates/l2-provenance/arkhe-spice" }
+arkhe-spice = { path = "evidence/arkhe-spice" }
+arkhe-spice-halo2 = { path = "evidence/arkhe-spice-halo2", default-features = false }
 arkhe-afir = { path = "p2p/crates/l2-provenance/arkhe-afir" }
 arkhe-inference-router = { path = "p2p/crates/l2-provenance/arkhe-inference-router" }
 arkhe-mobile-wer = { path = "p2p/crates/l3-evidence/arkhe-mobile-wer" }

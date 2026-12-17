@@ -136,6 +136,7 @@ jobs:
           else
             validation_summary="- \`python3 scripts/check_architecture_registry.py --repo ${TARGET_REPO}\` detectou drift pré-existente (código de saída \`${validation_rc}\`, política \`${DRIFT_POLICY}\`). O PR foi aberto para atualizar os pinos e expor o diagnóstico abaixo."
             drift_excerpt="$(head -n 80 "${DRIFT_REPORT_FILE}" | cut -c1-4000)"
+            # shellcheck disable=SC2016
             drift_section="$(printf '\n### Diagnóstico de drift detectado\n\n```text\n%s\n```\n' "${drift_excerpt}")"
           fi
 
