@@ -310,8 +310,22 @@ pub fn spawn_sync_metrics_server(
 }
 
 /// Atomically updates a heartbeat timestamp file for `arkhe-health-agent` probes.
-pub fn touch_heartbeat_file(_path: &std::path::Path) -> std::io::Result<()> {
-    Ok(())
+pub fn touch_heartbeat_file(path: &std::path::Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let payload = format!("{now}\n");
+    let tmp = path.with_extension("heartbeat.tmp");
+    if std::fs::write(&tmp, &payload).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        return Ok(());
+    }
+    std::fs::write(path, payload)
 }
 
 /// Spawns a synchronous HTTP `/metrics` listener strictly bound to a loopback address.

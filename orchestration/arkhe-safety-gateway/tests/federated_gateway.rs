@@ -208,13 +208,12 @@ async fn federated_gateway_enforces_nominal_estop_and_fail_closed_crash_behavior
     let uid = current_uid();
     let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
     let daemon_key = SigningKey::from_bytes(&[0x61u8; 32]);
-    let (daemon_journal, _daemon_writer) =
-        arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
-            dir.join("daemon-audit.ndjson"),
-            daemon_key.clone(),
-            arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
-        )
-        .unwrap();
+    let (daemon_journal, _daemon_writer) = arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+        dir.join("daemon-audit.ndjson"),
+        daemon_key.clone(),
+        arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .unwrap();
     let engine = Arc::new(
         SafetyPlaneEngine::new(
             SafetyPlaneConfig {
@@ -372,13 +371,12 @@ async fn relayer_syncs_heartbeat_and_triggers_global_estop_on_ttl_expiry() {
     let clock = Arc::new(MockMonotonicClock::new(10_000_000_000));
     let daemon_key = SigningKey::from_bytes(&[0x62u8; 32]);
     let daemon_vk = daemon_key.verifying_key();
-    let (daemon_journal, _daemon_writer) =
-        arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
-            dir.join("daemon-relayer-audit.ndjson"),
-            daemon_key.clone(),
-            arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
-        )
-        .unwrap();
+    let (daemon_journal, _daemon_writer) = arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+        dir.join("daemon-relayer-audit.ndjson"),
+        daemon_key.clone(),
+        arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .unwrap();
     let engine = Arc::new(
         SafetyPlaneEngine::new(
             SafetyPlaneConfig {
@@ -568,18 +566,31 @@ async fn gateway_drains_inflight_estop_and_times_out_stalled_admin_peer() {
             let _ = br.read_line(&mut line).await;
             inflight_started_bg.notify_one();
             release_reply_bg.notified().await;
-            let reply = serde_json::json!({
-                "ok": true,
-                "code": "OK_ESTOP_TRIGGERED",
-                "safety_state": "ActiveStop",
-                "watchdog_level": "Emergency",
-                "watchdog_stage": "Stage1ActiveStop",
-                "hardware_estop_active": true,
-                "sto_latched": true,
-                "external_heartbeat_fresh": false,
-                "external_heartbeat_ttl_remaining_secs": null,
-                "error": null
-            });
+            let reply = arkhe_safety_daemon::ipc::SafetyIpcResponse {
+                ok: true,
+                allowed: true,
+                code: "OK_ESTOP_TRIGGERED".into(),
+                safety_state: EStopState::ActiveStop,
+                watchdog_level: arkhe_safety_daemon::watchdog::WatchdogLevel::ActiveStopEscalated,
+                watchdog_stage: Some("Stage1ActiveStop".into()),
+                hardware_estop_active: true,
+                sto_latched: true,
+                quick_stop_latched: false,
+                audit_healthy: true,
+                clamps_active: true,
+                onchain_heartbeat_fresh: true,
+                onchain_heartbeat_ttl_remaining_ms: None,
+                pinned_cpu: None,
+                peer_uid: None,
+                audit_events: 1,
+                external_heartbeat_fresh: false,
+                external_heartbeat_ttl_remaining_secs: None,
+                command_evaluation: None,
+                active_stop_telemetry: None,
+                capability_decision: None,
+                receipt: None,
+                error: None,
+            };
             let mut bytes = serde_json::to_vec(&reply).unwrap();
             bytes.push(b'\n');
             let _ = writer.write_all(&bytes).await;

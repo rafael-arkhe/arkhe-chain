@@ -548,7 +548,8 @@ pub async fn run_distributor_loop(
     heartbeat_file: Option<&std::path::Path>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
-    let mut interval = tokio::time::interval(poll_interval.max(std::time::Duration::from_millis(50)));
+    let mut interval =
+        tokio::time::interval(poll_interval.max(std::time::Duration::from_millis(50)));
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -565,6 +566,11 @@ pub async fn run_distributor_loop(
                             relayed_on_chain,
                             "published nominal SafetyEpochLease"
                         );
+                        metrics::counter!(
+                            "arkhe_lease_distributor_cycles_total",
+                            "outcome" => "nominal"
+                        )
+                        .increment(1);
                         if let Some(hb) = heartbeat_file {
                             let _ = arkhe_observability::touch_heartbeat_file(hb);
                         }
@@ -575,11 +581,21 @@ pub async fn run_distributor_loop(
                             reason = %reason,
                             "published global E-stop/veto SafetyEpochLease revocation"
                         );
+                        metrics::counter!(
+                            "arkhe_lease_distributor_cycles_total",
+                            "outcome" => "revocation"
+                        )
+                        .increment(1);
                         if let Some(hb) = heartbeat_file {
                             let _ = arkhe_observability::touch_heartbeat_file(hb);
                         }
                     }
                     Ok(PublishOutcome::RenewalHaltedStalled { last_height, stalled_for_secs }) => {
+                        metrics::counter!(
+                            "arkhe_lease_distributor_cycles_total",
+                            "outcome" => "stalled"
+                        )
+                        .increment(1);
                         tracing::error!(
                             last_height,
                             stalled_for_secs,
@@ -587,6 +603,11 @@ pub async fn run_distributor_loop(
                         );
                     }
                     Err(err) => {
+                        metrics::counter!(
+                            "arkhe_lease_distributor_cycles_total",
+                            "outcome" => "error"
+                        )
+                        .increment(1);
                         tracing::error!(error = %err, "lease distributor cycle failed; fail-closed TTL will expire");
                     }
                 }

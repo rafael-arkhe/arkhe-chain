@@ -484,7 +484,7 @@ async fn default_build_rejects_forgeable_zero_or_unverified_anchor_proof() {
 }
 
 struct DelayedSignedAnchor {
-    signer: MlDsa65DaemonSigner,
+    inner: arkhe_evidential_daemon::FileLedgerEvidenceAnchor,
     started: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
 }
@@ -495,31 +495,9 @@ impl EvidenceAnchor for DelayedSignedAnchor {
         &self,
         commitment: &AnchorCommitment,
     ) -> Result<AnchorProof, EvidentialError> {
-        use arkhe_evidential_daemon::protocol::DaemonReceiptSigner;
-
         self.started.notify_one();
         self.release.notified().await;
-        let proof_digest_hex = blake3::hash(commitment.record_hash.as_bytes())
-            .to_hex()
-            .to_string();
-        let mut proof = AnchorProof {
-            anchor_id: "delayed-drain-anchor".into(),
-            record_hash_hex: commitment.record_hash.to_hex(),
-            mmr_root_hex: commitment.prospective_mmr_root.to_hex(),
-            leaf_count: commitment.prospective_leaf_count,
-            proof_digest_hex,
-            authority_public_key_hex: self.signer.public_key_hex(),
-            fips204_context_hex: hex::encode(
-                arkhe_evidential_daemon::protocol::FIPS204_ANCHOR_CONTEXT,
-            ),
-            authority_signature_hex: String::new(),
-        };
-        let payload = proof.signing_payload();
-        proof.authority_signature_hex = self.signer.sign_raw_with_context(
-            &payload,
-            arkhe_evidential_daemon::protocol::FIPS204_ANCHOR_CONTEXT,
-        )?;
-        Ok(proof)
+        self.inner.anchor_commitment(commitment).await
     }
 }
 
@@ -541,12 +519,16 @@ async fn evidential_daemon_drains_inflight_append_and_times_out_idle_peer() {
 
     let daemon_signer =
         Arc::new(MlDsa65DaemonSigner::from_seed_hex(&hex::encode(daemon_seed)).unwrap());
-    let anchor_signer =
-        MlDsa65DaemonSigner::from_seed_hex(&hex::encode(anchor_seed)).unwrap();
+    let anchor_signer = MlDsa65DaemonSigner::from_seed_hex(&hex::encode(anchor_seed)).unwrap();
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
+    let anchor_ledger = tmp.path().join("drain-anchor.ndjson");
     let anchor = Arc::new(DelayedSignedAnchor {
-        signer: anchor_signer,
+        inner: arkhe_evidential_daemon::FileLedgerEvidenceAnchor::new(
+            "delayed-drain-anchor",
+            &anchor_ledger,
+            anchor_signer,
+        ),
         started: Arc::clone(&started),
         release: Arc::clone(&release),
     });

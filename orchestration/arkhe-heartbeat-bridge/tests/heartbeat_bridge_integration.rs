@@ -38,13 +38,12 @@ async fn bridge_updates_safety_plane_sol_and_relayer_stop_triggers_daemon_fail_c
     let receipt_key = SigningKey::from_bytes(&[0x72u8; 32]);
     let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
 
-    let (daemon_journal, _daemon_writer) =
-        arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
-            dir.join("daemon-audit.ndjson"),
-            receipt_key.clone(),
-            arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
-        )
-        .unwrap();
+    let (daemon_journal, _daemon_writer) = arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+        dir.join("daemon-audit.ndjson"),
+        receipt_key.clone(),
+        arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .unwrap();
     let engine = Arc::new(
         SafetyPlaneEngine::new(
             SafetyPlaneConfig {
@@ -174,13 +173,12 @@ fn restricted_heartbeat_bridge_uid_cannot_disable_safety_or_modify_limits() {
 
     let dir = unique_dir("arkhe-hb-restricted");
     let receipt_key = SigningKey::from_bytes(&[0x74u8; 32]);
-    let (daemon_journal, _daemon_writer) =
-        arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
-            dir.join("restricted-audit.ndjson"),
-            receipt_key.clone(),
-            arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
-        )
-        .unwrap();
+    let (daemon_journal, _daemon_writer) = arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+        dir.join("restricted-audit.ndjson"),
+        receipt_key.clone(),
+        arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .unwrap();
     let engine = SafetyPlaneEngine::new(
         SafetyPlaneConfig {
             arkhe_uids: vec![arkhe_uid],
@@ -235,13 +233,12 @@ async fn daemon_updates_heartbeat_file_and_serves_sync_metrics() {
     let bridge_key = SigningKey::from_bytes(&[0x75u8; 32]);
     let receipt_key = SigningKey::from_bytes(&[0x76u8; 32]);
     let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
-    let (daemon_journal, _daemon_writer) =
-        arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
-            dir.join("probe-audit.ndjson"),
-            receipt_key.clone(),
-            arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
-        )
-        .unwrap();
+    let (daemon_journal, _daemon_writer) = arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+        dir.join("probe-audit.ndjson"),
+        receipt_key.clone(),
+        arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .unwrap();
     let engine = Arc::new(
         SafetyPlaneEngine::new(
             SafetyPlaneConfig {

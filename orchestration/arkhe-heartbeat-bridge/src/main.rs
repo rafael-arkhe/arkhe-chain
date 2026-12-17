@@ -79,18 +79,16 @@ fn load_signing_key(hex_arg: Option<&String>) -> Result<SigningKey, String> {
 
 #[tokio::main]
 async fn main() {
-    let telemetry = match arkhe_telemetry::init(
-        "arkhe-heartbeat-bridge",
-        "info,arkhe_heartbeat_bridge=info",
-    )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(err) => {
-            eprintln!("arkhe-heartbeat-bridge (telemetry init failed): {err}");
-            std::process::exit(1);
-        }
-    };
+    let telemetry =
+        match arkhe_telemetry::init("arkhe-heartbeat-bridge", "info,arkhe_heartbeat_bridge=info")
+            .await
+        {
+            Ok(guard) => guard,
+            Err(err) => {
+                eprintln!("arkhe-heartbeat-bridge (telemetry init failed): {err}");
+                std::process::exit(1);
+            }
+        };
 
     let result = run().await;
     if let Err(err) = &result {

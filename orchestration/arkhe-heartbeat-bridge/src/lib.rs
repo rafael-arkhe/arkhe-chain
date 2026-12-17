@@ -596,16 +596,31 @@ pub async fn run_bridge_loop(
                             ?daemon_ttl_remaining_ms,
                             "heartbeat on-chain confirmado e TTL atualizado no daemon"
                         );
+                        metrics::counter!(
+                            "arkhe_heartbeat_bridge_cycles_total",
+                            "outcome" => "relayed"
+                        )
+                        .increment(1);
                         if let Some(hb) = heartbeat_file {
                             let _ = arkhe_observability::touch_heartbeat_file(hb);
                         }
                     }
                     Ok(RelayOutcome::NoNewTick { .. }) => {
+                        metrics::counter!(
+                            "arkhe_heartbeat_bridge_cycles_total",
+                            "outcome" => "no_new_tick"
+                        )
+                        .increment(1);
                         if let Some(hb) = heartbeat_file {
                             let _ = arkhe_observability::touch_heartbeat_file(hb);
                         }
                     }
                     Err(err) => {
+                        metrics::counter!(
+                            "arkhe_heartbeat_bridge_cycles_total",
+                            "outcome" => "error"
+                        )
+                        .increment(1);
                         tracing::error!(
                             error = %err,
                             "falha no ciclo de relay de heartbeat (daemon entrará em fail-closed ao vencer o TTL)"

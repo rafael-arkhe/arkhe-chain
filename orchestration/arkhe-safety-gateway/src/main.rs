@@ -88,18 +88,15 @@ struct Cli {
 
 #[tokio::main]
 async fn main() {
-    let telemetry = match arkhe_telemetry::init(
-        "arkhe-safety-gateway",
-        "info,arkhe_safety_gateway=info",
-    )
-    .await
-    {
-        Ok(guard) => guard,
-        Err(err) => {
-            eprintln!("arkhe-safety-gateway (telemetry init failed): {err}");
-            std::process::exit(1);
-        }
-    };
+    let telemetry =
+        match arkhe_telemetry::init("arkhe-safety-gateway", "info,arkhe_safety_gateway=info").await
+        {
+            Ok(guard) => guard,
+            Err(err) => {
+                eprintln!("arkhe-safety-gateway (telemetry init failed): {err}");
+                std::process::exit(1);
+            }
+        };
 
     let result = run().await;
     if let Err(err) = &result {
