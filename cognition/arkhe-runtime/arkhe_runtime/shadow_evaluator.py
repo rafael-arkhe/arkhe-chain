@@ -10,9 +10,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import subprocess
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
 SHADOW_EVAL_DIVERGENCE_CODE = "shadow_eval_divergence"
@@ -467,11 +470,151 @@ class DeterministicShadowEvaluator:
         )
 
 
+@dataclass(frozen=True)
+class KvmVirtaxConfig:
+    """Configuração explícita de produção para o adaptador KVM air-gapped (Virtax/QEMU)."""
+
+    vm_boot_script: Path
+    base_disk: Path
+    timeout_secs: float = 30.0
+    memory_mb: int = 1024
+    python_bin: str = "python3"
+    require_airgapped_nic_none: bool = True
+    extra_args: tuple[str, ...] = ()
+
+
+class KvmVirtaxShadowBackend:
+    """Adaptador `ShadowBackend` air-gapped via `tools/vm/vm-boot.py --shadow-snapshot` (`-nic none`)."""
+
+    def __init__(self, config: KvmVirtaxConfig) -> None:
+        if not config.require_airgapped_nic_none:
+            raise ShadowBackendError(
+                "FAIL_CLOSED: KvmVirtaxShadowBackend exige isolamento air-gapped (-nic none)"
+            )
+        self.config = config
+
+    @property
+    def name(self) -> str:
+        return "kvm-virtax-airgapped"
+
+    def build_command(self, payload_path: Path, result_path: Path) -> list[str]:
+        timeout_int = max(1, int(math.ceil(self.config.timeout_secs)))
+        cmd = [
+            self.config.python_bin,
+            str(self.config.vm_boot_script),
+            "--shadow-snapshot",
+            "--base-disk",
+            str(self.config.base_disk),
+            "--action-payload",
+            str(payload_path),
+            "--result-json",
+            str(result_path),
+            "--timeout",
+            str(timeout_int),
+            "--memory-mb",
+            str(self.config.memory_mb),
+        ]
+        cmd.extend(self.config.extra_args)
+        return cmd
+
+    def simulate(self, request: ShadowActionRequest) -> ShadowEffectSnapshot:
+        if not self.config.vm_boot_script.exists():
+            raise ShadowBackendError(
+                f"FAIL_CLOSED: script vm-boot.py não encontrado: {self.config.vm_boot_script}"
+            )
+        if not self.config.base_disk.exists():
+            raise ShadowBackendError(
+                f"FAIL_CLOSED: disco base qcow2 não encontrado: {self.config.base_disk}"
+            )
+
+        with tempfile.TemporaryDirectory(prefix="arkhe-shadow-req-") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            payload_path = tmp_path / "request.json"
+            result_path = tmp_path / "result.json"
+            try:
+                payload = {
+                    "action": request.action,
+                    "goal": request.goal,
+                    "anchor": request.anchor,
+                    "step_index": request.step_index,
+                    "telemetry": dict(request.telemetry),
+                    "expected_effect": request.expected_effect.to_dict(),
+                }
+                payload_path.write_text(
+                    json.dumps(payload, sort_keys=True, ensure_ascii=False, allow_nan=False),
+                    encoding="utf-8",
+                )
+            except Exception as exc:
+                raise ShadowBackendError(
+                    f"FAIL_CLOSED: falha ao serializar requisição sombra KVM: {exc}"
+                ) from exc
+
+            cmd = self.build_command(payload_path, result_path)
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=self.config.timeout_secs,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise ShadowBackendError(
+                    f"FAIL_CLOSED: timeout na VM sombra KVM após {self.config.timeout_secs}s"
+                ) from exc
+            except Exception as exc:
+                raise ShadowBackendError(
+                    f"FAIL_CLOSED: falha ao executar vm-boot.py sombra: {exc}"
+                ) from exc
+
+            if proc.returncode != 0:
+                raise ShadowBackendError(
+                    f"FAIL_CLOSED: vm-boot.py retornou código {proc.returncode}: "
+                    f"{proc.stderr.strip()}"
+                )
+
+            try:
+                raw_result = json.loads(result_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise ShadowBackendError(
+                    f"FAIL_CLOSED: falha ao ler snapshot JSON da VM sombra: {exc}"
+                ) from exc
+
+            if not isinstance(raw_result, dict):
+                raise ShadowBackendError("FAIL_CLOSED: snapshot KVM não é um objeto JSON")
+            network_mode = str(raw_result.get("network_mode", ""))
+            if "-nic none" not in network_mode:
+                raise ShadowBackendError(
+                    f"FAIL_CLOSED: snapshot KVM sem confirmação de '-nic none': {network_mode!r}"
+                )
+            action_name = str(raw_result.get("action") or "")
+            if not action_name:
+                raise ShadowBackendError("FAIL_CLOSED: snapshot KVM sem campo 'action'")
+
+            return ShadowEffectSnapshot(
+                action=action_name,
+                digest=str(raw_result.get("digest") or ""),
+                modified_targets=tuple(str(t) for t in raw_result.get("modified_targets", ())),
+                safety_invariants_ok=bool(raw_result.get("safety_invariants_ok", False)),
+                violated_invariants=tuple(
+                    str(v) for v in raw_result.get("violated_invariants", ())
+                ),
+                metrics={
+                    str(k): float(v)
+                    for k, v in (raw_result.get("metrics") or {}).items()
+                    if isinstance(v, (int, float))
+                },
+                metadata=dict(raw_result.get("metadata") or {}),
+            )
+
+
 __all__ = [
     "SHADOW_EVAL_BACKEND_ERROR_CODE",
     "SHADOW_EVAL_DIVERGENCE_CODE",
     "DeterministicShadowEvaluator",
     "InProcessShadowBackend",
+    "KvmVirtaxConfig",
+    "KvmVirtaxShadowBackend",
     "ShadowActionRequest",
     "ShadowBackend",
     "ShadowBackendError",

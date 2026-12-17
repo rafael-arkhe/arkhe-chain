@@ -769,3 +769,88 @@ def test_step_shadow_backend_error_fails_closed_before_action_gate():
         assert len(gate_client.calls) == 0
         assert cycle.step_index == step_before
         assert np.array_equal(cycle.projector.W1, w1_before)
+
+
+def test_kvm_virtax_shadow_backend_enforces_airgap_and_fails_closed(tmp_path):
+    import sys
+
+    from arkhe_runtime.shadow_evaluator import (
+        DeterministicShadowEvaluator,
+        KvmVirtaxConfig,
+        KvmVirtaxShadowBackend,
+        ShadowActionRequest,
+        ShadowBackendError,
+        ShadowEffectSnapshot,
+        canonical_effect_digest,
+    )
+
+    fake_disk = tmp_path / "base.qcow2"
+    fake_disk.write_bytes(b"FAKE_QCOW2")
+
+    # Script mock representando vm-boot.py --shadow-snapshot com confirmação de -nic none
+    mock_vm_boot = tmp_path / "vm-boot.py"
+    mock_vm_boot.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "assert '--shadow-snapshot' in args\n"
+        "payload_path = Path(args[args.index('--action-payload') + 1])\n"
+        "result_path = Path(args[args.index('--result-json') + 1])\n"
+        "req = json.loads(payload_path.read_text(encoding='utf-8'))\n"
+        "snap = dict(req['expected_effect'])\n"
+        "snap['network_mode'] = 'airgapped (-nic none)'\n"
+        "result_path.write_text(json.dumps(snap), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    cfg = KvmVirtaxConfig(
+        vm_boot_script=mock_vm_boot,
+        base_disk=fake_disk,
+        timeout_secs=10.0,
+        python_bin=sys.executable,
+    )
+    backend = KvmVirtaxShadowBackend(cfg)
+    evaluator = DeterministicShadowEvaluator(backend)
+
+    digest = canonical_effect_digest(
+        action="THROTTLE_INGRESS",
+        modified_targets=("body.telemetry",),
+        safety_invariants_ok=True,
+    )
+    req = ShadowActionRequest(
+        action="THROTTLE_INGRESS",
+        goal="STABILIZE",
+        anchor="NOMINAL",
+        step_index=1,
+        telemetry=dict(NOMINAL),
+        expected_effect=ShadowEffectSnapshot(
+            action="THROTTLE_INGRESS",
+            digest=digest,
+            modified_targets=("body.telemetry",),
+            safety_invariants_ok=True,
+        ),
+    )
+
+    verdict = evaluator.evaluate(req)
+    assert verdict.is_converged is True
+    assert verdict.backend_name == "kvm-virtax-airgapped"
+
+    # Exigência de -nic none não pode ser desabilitada
+    with pytest.raises(ShadowBackendError, match="-nic none"):
+        KvmVirtaxShadowBackend(
+            KvmVirtaxConfig(
+                vm_boot_script=mock_vm_boot,
+                base_disk=fake_disk,
+                require_airgapped_nic_none=False,
+            )
+        )
+
+    # Disco base inexistente falha fechado
+    missing_backend = KvmVirtaxShadowBackend(
+        KvmVirtaxConfig(
+            vm_boot_script=mock_vm_boot,
+            base_disk=tmp_path / "missing.qcow2",
+        )
+    )
+    with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
+        missing_backend.simulate(req)
