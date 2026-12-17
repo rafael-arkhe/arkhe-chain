@@ -145,6 +145,7 @@ contract SafetyPlane is ISafetyPlane {
 
     /// @notice Vincula o ActionGate autorizado a consumir orçamento de ações por janela.
     function setAuthorizedGate(address gate) external onlyAdmin {
+        if (gate == address(0)) revert ZeroAddress();
         authorizedGate = gate;
         emit AuthorizedGateUpdated(gate);
     }
@@ -422,7 +423,7 @@ contract SafetyPlane is ISafetyPlane {
     }
 
     /// @inheritdoc ISafetyPlane
-    /// @dev Emite SafetyVetoRecorded em caso de rejeição e contabiliza orçamento quando aprovada.
+    /// @dev Emite SafetyVetoRecorded em caso de rejeição e não muta orçamento de ações.
     function evaluateAction(bytes32 proposalHash, bytes32 modelId, bytes32)
         external
         override
@@ -434,9 +435,29 @@ contract SafetyPlane is ISafetyPlane {
             return (false, reasonCode);
         }
 
+        return (true, ReasonCodes.APPROVED);
+    }
+
+    /// @inheritdoc ISafetyPlane
+    /// @dev Consome orçamento de ações por janela pós-autenticação exclusivamente via `authorizedGate`.
+    function consumeActionBudget(bytes32 proposalHash, bytes32 modelId, bytes32)
+        external
+        override
+        returns (bool allowed, bytes32 reasonCode)
+    {
+        if (authorizedGate == address(0) || msg.sender != authorizedGate) {
+            revert Unauthorized();
+        }
+
         uint256 budget = _effectiveBudget(modelId);
-        if (windowDuration > 0 && budget > 0 && (authorizedGate == address(0) || msg.sender == authorizedGate)) {
+        if (windowDuration > 0 && budget > 0) {
             uint256 windowId = block.timestamp / windowDuration;
+            if (windowActionCount[modelId][windowId] >= budget) {
+                emit SafetyVetoRecorded(
+                    proposalHash, modelId, activePolicyId, activePolicyVersion, ReasonCodes.REJECTED_RATE_LIMIT
+                );
+                return (false, ReasonCodes.REJECTED_RATE_LIMIT);
+            }
             windowActionCount[modelId][windowId] += 1;
         }
 

@@ -570,6 +570,15 @@ contract ActionGate {
             return _rejected(hvReason);
         }
 
+        // 6b. Consumo pós-autenticação do orçamento de ações no SafetyPlane
+        {
+            (bool budgetAllowed, bytes32 budgetReason) =
+                safetyPlane.consumeActionBudget(req.proposalHash, req.modelId, signerKey);
+            if (!budgetAllowed) {
+                return _rejected(budgetReason);
+            }
+        }
+
         // 7. Registro do nonce monotônico e invocação de IChatModel.chat(bytes)
         lastNonce[signerKey] = req.nonce;
         IChatModel.Answer memory answer = IChatModel(modelAddr).chat(req.prompt);
