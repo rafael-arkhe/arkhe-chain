@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+import yaml
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 if str(SCRIPTS_DIR) not in sys.path:
@@ -192,6 +195,106 @@ jobs:
             [],
             msg="\n".join(v.format() for v in violations),
         )
+
+    def test_sbom_workflows_install_pinned_cargo_deny_and_cargo_sbom(self) -> None:
+        sbom_script = (REPO_ROOT / "scripts" / "generate-sbom.sh").read_text(encoding="utf-8")
+        sbom_match = re.search(
+            r"cargo-sbom\s+(v[0-9.]+):\s*sha256=([0-9a-f]{64})",
+            sbom_script,
+        )
+        deny_match = re.search(
+            r"cargo-deny\s+([0-9.]+):\s*sha256=([0-9a-f]{64})",
+            sbom_script,
+        )
+        self.assertIsNotNone(
+            sbom_match, "scripts/generate-sbom.sh must document pinned cargo-sbom SHA-256"
+        )
+        self.assertIsNotNone(
+            deny_match, "scripts/generate-sbom.sh must document pinned cargo-deny SHA-256"
+        )
+        assert sbom_match is not None and deny_match is not None
+
+        sbom_version, sbom_sha256 = sbom_match.groups()
+        deny_version, deny_sha256 = deny_match.groups()
+
+        workflows_dir = REPO_ROOT / ".github" / "workflows"
+        workflow_files = sorted(
+            list(workflows_dir.glob("*.yml")) + list(workflows_dir.glob("*.yaml"))
+        )
+        checked_jobs: list[str] = []
+        missing: list[str] = []
+
+        for wf_path in workflow_files:
+            doc = yaml.safe_load(wf_path.read_text(encoding="utf-8")) or {}
+            jobs = doc.get("jobs") or {}
+            if not isinstance(jobs, dict):
+                continue
+
+            for job_name, job_cfg in jobs.items():
+                if not isinstance(job_cfg, dict):
+                    continue
+                steps = job_cfg.get("steps") or []
+                if not isinstance(steps, list):
+                    continue
+
+                for idx, step in enumerate(steps):
+                    if not isinstance(step, dict):
+                        continue
+                    run_cmd = str(step.get("run") or "")
+                    if "scripts/generate-sbom.sh" not in run_cmd:
+                        continue
+
+                    rel_wf = wf_path.relative_to(REPO_ROOT).as_posix()
+                    job_ref = f"{rel_wf} [job: {job_name}]"
+                    checked_jobs.append(job_ref)
+                    prior_steps = [s for s in steps[:idx] if isinstance(s, dict)]
+
+                    has_cargo_sbom = any(
+                        sbom_version in str(s.get("run") or "")
+                        and sbom_sha256 in str(s.get("run") or "")
+                        and "sha256sum -c -" in str(s.get("run") or "")
+                        for s in prior_steps
+                    )
+                    has_cargo_deny_binary = any(
+                        deny_version in str(s.get("run") or "")
+                        and deny_sha256 in str(s.get("run") or "")
+                        and "sha256sum -c -" in str(s.get("run") or "")
+                        for s in prior_steps
+                    )
+                    has_cargo_deny_action = False
+                    for s in prior_steps:
+                        uses_ref = str(s.get("uses") or "")
+                        with_cfg = s.get("with")
+                        if uses_ref.startswith("taiki-e/install-action@") and isinstance(
+                            with_cfg, dict
+                        ):
+                            tools = [
+                                t.strip()
+                                for t in re.split(r"[,\s]+", str(with_cfg.get("tool") or ""))
+                                if t.strip()
+                            ]
+                            if f"cargo-deny@{deny_version}" in tools:
+                                has_cargo_deny_action = True
+                                break
+
+                    if not has_cargo_sbom:
+                        missing.append(
+                            f"{job_ref}: missing pinned cargo-sbom {sbom_version} "
+                            f"(sha256={sbom_sha256}) before scripts/generate-sbom.sh"
+                        )
+                    if not (has_cargo_deny_binary or has_cargo_deny_action):
+                        missing.append(
+                            f"{job_ref}: missing pinned cargo-deny {deny_version} "
+                            f"(sha256={deny_sha256} or taiki-e/install-action cargo-deny@{deny_version}) "
+                            "before scripts/generate-sbom.sh"
+                        )
+
+        self.assertGreater(
+            len(checked_jobs),
+            0,
+            "Expected at least one workflow job invoking scripts/generate-sbom.sh",
+        )
+        self.assertEqual(missing, [], msg="\n".join(missing))
 
 
 if __name__ == "__main__":

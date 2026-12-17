@@ -3,9 +3,12 @@ use arkhe_omninode_client::{
     Libp2pKeypair, P2pGuardPolicy, PeerId, CHUNK_FETCH_PROTOCOL,
 };
 use futures::StreamExt;
-use libp2p::request_response::{self, ProtocolSupport};
-use libp2p::swarm::SwarmEvent;
-use libp2p::{noise, tcp, yamux, StreamProtocol, SwarmBuilder};
+use libp2p_core::{upgrade, Transport};
+use libp2p_noise as noise;
+use libp2p_request_response::{self as request_response, ProtocolSupport};
+use libp2p_swarm::{self as swarm, StreamProtocol, Swarm, SwarmEvent};
+use libp2p_tcp as tcp;
+use libp2p_yamux as yamux;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
@@ -152,26 +155,22 @@ async fn test_libp2p_chunk_server_rejects_unlisted_peer_and_enforces_connection_
     let server_peer_id = server.peer_id();
     let server_addr = server.listen_addr().clone();
     let holder_task = tokio::spawn(async move {
-        let mut holder_swarm = SwarmBuilder::with_existing_identity(holder_key)
-            .with_tokio()
-            .with_tcp(
-                tcp::Config::default(),
-                noise::Config::new,
-                yamux::Config::default,
-            )
-            .expect("holder tcp")
-            .with_behaviour(|_| {
-                request_response::cbor::Behaviour::<(), ()>::new(
-                    [(
-                        StreamProtocol::new(CHUNK_FETCH_PROTOCOL),
-                        ProtocolSupport::Outbound,
-                    )],
-                    request_response::Config::default(),
-                )
-            })
-            .expect("holder behaviour")
-            .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::from_secs(30)))
-            .build();
+        let holder_peer_id = holder_key.public().to_peer_id();
+        let transport = tcp::tokio::Transport::new(tcp::Config::default())
+            .upgrade(upgrade::Version::V1Lazy)
+            .authenticate(noise::Config::new(&holder_key).expect("holder noise"))
+            .multiplex(yamux::Config::default())
+            .boxed();
+        let behaviour = request_response::cbor::Behaviour::<(), ()>::new(
+            [(
+                StreamProtocol::new(CHUNK_FETCH_PROTOCOL),
+                ProtocolSupport::Outbound,
+            )],
+            request_response::Config::default(),
+        );
+        let config = swarm::Config::with_tokio_executor()
+            .with_idle_connection_timeout(Duration::from_secs(30));
+        let mut holder_swarm = Swarm::new(transport, behaviour, holder_peer_id, config);
         holder_swarm.add_peer_address(server_peer_id, server_addr.clone());
         holder_swarm.dial(server_addr).expect("holder dial");
         let mut notified = Some(connected_tx);

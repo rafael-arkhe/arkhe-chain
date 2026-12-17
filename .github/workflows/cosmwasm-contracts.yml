@@ -34,36 +34,34 @@ jobs:
     name: Build WASM, Test & Verify Registry (contracts/cosmwasm)
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      COSMWASM_VM_TOOLCHAIN: "1.88.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Setup legacy Rust toolchain for CosmWasm VM tests (wasmer-vm 4.3.7)
-        uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.88.0
-        with:
-          toolchain: "1.88.0"
-          targets: wasm32-unknown-unknown
-
       - name: Setup Rust toolchain with wasm32 target
         uses: dtolnay/rust-toolchain@9681addb66443584de5037dd6593c03758c0f8d0 # 1.100.1
         with:
-          toolchain: "1.100.1"
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
 
-      - name: Install binaryen (wasm-opt) for CosmWasm MVP lowering
+      - name: Install pinned Binaryen (wasm-opt) for CosmWasm MVP lowering
+        env:
+          BINARYEN_VERSION: version_134.a
+          BINARYEN_SHA256: 1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends binaryen
+          archive="binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz"
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/${archive}" -o "/tmp/${archive}"
+          echo "${BINARYEN_SHA256}  /tmp/${archive}" | sha256sum -c -
+          tar -xzf "/tmp/${archive}" -C /tmp
+          echo "/tmp/binaryen-${BINARYEN_VERSION}/bin" >> "$GITHUB_PATH"
+          "/tmp/binaryen-${BINARYEN_VERSION}/bin/wasm-opt" --version
 
       - name: Cache Cargo artifacts for root workspace
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: contracts-cosmwasm-vm-1.88.0
+          key: contracts-cosmwasm-vm-1.100.1
 
       - name: Run CosmWasm unit and multi-test suite
         run: |
@@ -75,8 +73,8 @@ jobs:
             -p receipt-anchor
           cargo test --locked -p xclock-heartbeat-supervisor --lib
 
-      - name: Run CosmWasm VM integration test (legacy toolchain for wasmer-vm 4.3.7)
-        run: cargo +"${COSMWASM_VM_TOOLCHAIN}" test --locked -p xclock-heartbeat-supervisor --test vm_gas_and_unjail -- --nocapture
+      - name: Run CosmWasm VM integration test
+        run: cargo test --locked -p xclock-heartbeat-supervisor --test vm_gas_and_unjail -- --nocapture
 
       - name: Build all 5 CosmWasm contracts for wasm32-unknown-unknown
         env:
