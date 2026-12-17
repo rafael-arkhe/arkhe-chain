@@ -2,6 +2,7 @@ use omninode_service::health::{spawn_loopback_health_server, OmniNodeHealthMonit
 use omninode_service::server::OmniNodeServer;
 use omninode_service::storage::ChunkStorage;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 fn parse_allow_volatile_flag() -> Result<bool, String> {
     let mut allow_volatile = false;
@@ -30,30 +31,63 @@ async fn main() {
         }
     };
 
-    if !allow_volatile {
-        let msg = "Inicialização bloqueada (fail-closed): o OmniNode ainda usa armazenamento de chunks em memória volátil até a Fase 2 (SQLite WAL). Passe --allow-volatile-state explicitamente para autorizar execução volátil.";
+    let storage_path: Option<PathBuf> = std::env::var("OMNINODE_STORAGE_PATH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    let storage = if let Some(ref path) = storage_path {
+        match ChunkStorage::open(path) {
+            Ok(storage) => storage,
+            Err(err) => {
+                tracing::error!(
+                    service = "omninode",
+                    storage_path = %path.display(),
+                    error = %err,
+                    "Falha ao abrir armazenamento SQLite WAL de chunks do OmniNode"
+                );
+                eprintln!(
+                    "Falha ao abrir armazenamento SQLite WAL de chunks do OmniNode '{}': {err}",
+                    path.display()
+                );
+                telemetry.shutdown().await;
+                std::process::exit(1);
+            }
+        }
+    } else if allow_volatile {
+        tracing::warn!(
+            service = "omninode",
+            "Iniciando serviço Arkhe OmniNode em modo volátil explícito (--allow-volatile-state); defina OMNINODE_STORAGE_PATH para persistência durável SQLite WAL"
+        );
+        ChunkStorage::new()
+    } else {
+        let msg = "Inicialização bloqueada (fail-closed): defina OMNINODE_STORAGE_PATH para persistência durável SQLite WAL ou passe --allow-volatile-state explicitamente para autorizar execução volátil.";
         tracing::error!(service = "omninode", "{msg}");
         eprintln!("{msg}");
         telemetry.shutdown().await;
         std::process::exit(1);
-    }
-
-    tracing::warn!(
-        service = "omninode",
-        "Iniciando serviço Arkhe OmniNode em modo volátil explícito (--allow-volatile-state); persistência durável pendente da Fase 2 (SQLite WAL)"
-    );
+    };
 
     let port: u16 = std::env::var("OMNINODE_PORT")
         .unwrap_or_else(|_| "9001".into())
         .parse()
         .expect("OMNINODE_PORT deve ser um número de porta u16 válido");
 
+    let bind_addr: Option<SocketAddr> = std::env::var("OMNINODE_BIND_ADDR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|v| {
+            v.parse()
+                .expect("OMNINODE_BIND_ADDR deve ser um SocketAddr válido")
+        });
+
     let health_addr: SocketAddr = std::env::var("OMNINODE_HEALTH_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:9002".into())
         .parse()
         .expect("OMNINODE_HEALTH_ADDR deve ser um SocketAddr válido");
 
-    let storage = ChunkStorage::new();
     let server = OmniNodeServer::new(storage, port);
     if let Ok(raw_clients) = std::env::var("OMNINODE_ALLOWED_CLIENTS") {
         for entry in raw_clients
@@ -103,9 +137,35 @@ async fn main() {
         }
     };
 
-    tracing::info!(service = "omninode", port, "Servidor OmniNode inicializado");
+    let listener = match if let Some(addr) = bind_addr {
+        tokio::net::TcpListener::bind(addr).await
+    } else {
+        server.bind().await
+    } {
+        Ok(listener) => listener,
+        Err(err) => {
+            health.mark_unhealthy();
+            health_task.abort();
+            tracing::error!(
+                service = "omninode",
+                error = %err,
+                "Erro ao abrir listener TCP do OmniNode"
+            );
+            telemetry.shutdown().await;
+            std::process::exit(1);
+        }
+    };
+
+    let local_addr = listener.local_addr().ok();
+    tracing::info!(
+        service = "omninode",
+        listen = ?local_addr,
+        storage_path = ?storage_path,
+        "Servidor OmniNode inicializado"
+    );
+
     let exit_code = if let Err(err) = server
-        .run_with_shutdown(&health, arkhe_telemetry::shutdown_signal())
+        .serve_with_health_and_shutdown(listener, arkhe_telemetry::shutdown_signal(), &health)
         .await
     {
         health.mark_unhealthy();
