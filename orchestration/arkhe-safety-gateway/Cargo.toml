@@ -32,3 +32,4 @@ tracing.workspace = true
 arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-gate = { path = "../../kernel/arkhe-gate" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
+arkhe-safety-daemon = { path = "../arkhe-safety-daemon", features = ["sim-test-only"] }

@@ -20,7 +20,7 @@ use arkhe_kernel::{
     safety_client::SignedSafetyReceipt,
     safety_lease::{SafetyEpochLeaseVerifier, SafetyLeaseError, SharedMemoryLeaseBus},
 };
-use arkhe_safety_protocol::{SignedHeartbeatUpdate, GENESIS_RECEIPT_HASH_HEX};
+use arkhe_safety_protocol::{SafetyReceiptInput, SignedHeartbeatUpdate, GENESIS_RECEIPT_HASH_HEX};
 use arkhe_safety_transport::{
     bind_restricted_unix_listener, read_peer_credentials, PeerRole, PeerUidPolicy,
 };
@@ -297,36 +297,6 @@ impl SafetyPlaneEngine {
         self
     }
 
-    /// Configures restricted `SO_PEERCRED` credentials and Ed25519 verifying key for
-    /// `arkhe-heartbeat-bridge` on-chain TTL supervision (fail-closed on TTL expiry).
-    pub fn with_heartbeat_bridge(
-        mut self,
-        bridge_uids: Vec<u32>,
-        verifying_key: VerifyingKey,
-        initial_ttl_ms: Option<u64>,
-    ) -> Self {
-        self.heartbeat_bridge_uids = bridge_uids;
-        self.heartbeat_bridge_verifying_key = Some(verifying_key);
-        self.onchain_heartbeat_enforced = true;
-        let now_ns = self.clock.now_ns();
-        if let Ok(mut inner) = self.inner.lock() {
-            if let Some(ttl_ms) = initial_ttl_ms {
-                inner.onchain_ttl_deadline_ns =
-                    Some(now_ns.saturating_add(ttl_ms.saturating_mul(1_000_000)));
-                inner.onchain_heartbeat_fresh = true;
-            } else {
-                inner.onchain_ttl_deadline_ns = None;
-                inner.onchain_heartbeat_fresh = false;
-            }
-        }
-        self
-    }
-
-    /// Verifica se o UID autenticado via `SO_PEERCRED` pertence à ponte de heartbeat autorizada.
-    pub fn is_authorized_heartbeat_bridge(&self, uid: u32) -> bool {
-        self.heartbeat_bridge_uids.contains(&uid)
-    }
-
     /// Attaches a fail-closed [`SafetyEpochLeaseVerifier`] (and its bound shared-memory bus, if any)
     /// so every actuation, receipt, capability check, and readiness query requires a valid nominal
     /// `SafetyEpochLease` from local shared memory without network I/O.
@@ -344,6 +314,37 @@ impl SafetyPlaneEngine {
     pub fn with_lease_bus(mut self, bus: Arc<SharedMemoryLeaseBus>) -> Self {
         self.lease_bus = Some(bus);
         self
+    }
+
+    /// Configura a validação fail-closed de heartbeats on-chain assinados pelo bridge (`SO_PEERCRED` + Ed25519).
+    pub fn with_onchain_heartbeat_bridge(
+        mut self,
+        bridge_uids: Vec<u32>,
+        verifying_key: VerifyingKey,
+        initial_ttl_ms: Option<u64>,
+    ) -> Self {
+        self.heartbeat_bridge_uids = bridge_uids;
+        self.heartbeat_bridge_verifying_key = Some(verifying_key);
+        self.onchain_heartbeat_enforced = true;
+        let now_ns = self.clock.now_ns();
+        if let Ok(mut inner) = self.inner.lock() {
+            if let Some(ttl_ms) = initial_ttl_ms {
+                inner.onchain_ttl_deadline_ns =
+                    Some(now_ns.saturating_add(ttl_ms.saturating_mul(1_000_000)));
+                inner.onchain_heartbeat_fresh = true;
+                inner.onchain_expiry_escalated = false;
+            } else {
+                inner.onchain_ttl_deadline_ns = None;
+                inner.onchain_heartbeat_fresh = false;
+            }
+        }
+        self
+    }
+
+    /// Retorna `true` somente se `uid` estiver autorizado a submeter atualizações de heartbeat on-chain.
+    pub fn is_authorized_heartbeat_bridge(&self, uid: u32) -> bool {
+        self.uid_policy.is_authorized(uid)
+            && (self.heartbeat_bridge_uids.is_empty() || self.heartbeat_bridge_uids.contains(&uid))
     }
 
     /// Evaluates the local shared-memory `SafetyEpochLease` in O(1) without network I/O.
@@ -445,18 +446,20 @@ impl SafetyPlaneEngine {
         let next_seq = inner.receipt_seq.saturating_add(1);
         let receipt = sign_safety_receipt(
             &self.receipt_signing_key,
-            next_seq,
-            &inner.last_receipt_hash,
-            phase,
-            monotonic_ns,
-            subject,
-            payload_nonce,
-            applied_torque_nm,
-            released_to_wbc,
-            allowed,
-            inner.safety_state,
-            inner.watchdog_stage.as_str(),
-            hw_estop,
+            SafetyReceiptInput {
+                seq: next_seq,
+                prev_hash_hex: inner.last_receipt_hash.clone(),
+                phase: phase.to_string(),
+                monotonic_ns,
+                subject: subject.to_string(),
+                payload_nonce,
+                applied_torque_nm,
+                released_to_wbc,
+                allowed,
+                safety_state: arkhe_kernel::to_protocol_estop_state(inner.safety_state),
+                watchdog_stage: inner.watchdog_stage.as_str().to_string(),
+                hardware_estop_active: hw_estop,
+            },
         );
         inner.receipt_seq = next_seq;
         inner.last_receipt_hash = receipt.receipt_digest_hex.clone();
@@ -1085,7 +1088,8 @@ impl SafetyPlaneEngine {
                 intent_digest,
                 action,
                 principal,
-                ..
+                policy_digest: _,
+                semantic_payload: _,
             } => {
                 let hw_estop = self.hardware_driver.is_hardware_estop_asserted();
                 let sto_latched = self.hardware_driver.is_sto_latched();
@@ -1166,16 +1170,23 @@ impl SafetyPlaneEngine {
                     hw_estop,
                 );
                 let telemetry = inner.last_active_stop.clone();
+                let err_msg = if allowed {
+                    None
+                } else if let Some(err) = lease_err {
+                    Some(format!("safety_epoch_lease_rejected:{err}"))
+                } else {
+                    Some(code.clone())
+                };
                 self.build_response(
                     &inner,
                     allowed,
-                    code.clone(),
+                    code,
                     Some(peer_uid),
                     None,
                     telemetry,
                     None,
                     Some(receipt),
-                    if allowed { None } else { Some(code) },
+                    err_msg,
                 )
             }
             SafetyIpcCommand::PostExecution {

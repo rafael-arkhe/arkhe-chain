@@ -66,7 +66,7 @@ async fn bridge_updates_safety_plane_sol_and_relayer_stop_triggers_daemon_fail_c
             daemon_journal,
         )
         .unwrap()
-        .with_heartbeat_bridge(vec![uid], bridge_key.verifying_key(), Some(5_000)),
+        .with_onchain_heartbeat_bridge(vec![uid], bridge_key.verifying_key(), Some(5_000)),
     );
 
     let server = serve_unix_socket(&sock, engine.clone())
@@ -196,7 +196,7 @@ fn restricted_heartbeat_bridge_uid_cannot_disable_safety_or_modify_limits() {
         daemon_journal,
     )
     .unwrap()
-    .with_heartbeat_bridge(vec![bridge_uid], bridge_key.verifying_key(), Some(5_000));
+    .with_onchain_heartbeat_bridge(vec![bridge_uid], bridge_key.verifying_key(), Some(5_000));
 
     let disable_resp = engine.handle_command(
         bridge_uid,
