@@ -54,6 +54,33 @@ def test_default_instantiation_succeeds_without_errors() -> None:
     assert report["plan"]["selected_action"] is not None
 
 
+def test_default_body_fails_closed_when_simulation_fallback_disabled_and_socket_missing() -> None:
+    from pathlib import Path
+    from unittest import mock
+
+    import pytest
+    from arkhe_runtime import embodiment as emb_mod
+    from arkhe_runtime.embodiment import EtherCatTransportError
+
+    with (
+        mock.patch.object(
+            emb_mod,
+            "_discover_bridge_library",
+            return_value=Path("/tmp/libarkhe_python_bridge_missing_daemon.so"),
+        ),
+        mock.patch.object(
+            emb_mod,
+            "_RustEtherCatBridge",
+            side_effect=EtherCatTransportError(
+                "daemon arkhe-ethercat-daemon inacessível no socket "
+                "'/run/arkhe-broker/ethercat-bridge.sock'"
+            ),
+        ),
+    ):
+        with pytest.raises(EtherCatTransportError):
+            AgenticCognitiveCycle(allow_simulation_fallback=False)
+
+
 def test_unified_htn_method_accepts_both_task_and_goal_signatures() -> None:
     functional = HTNMethod(
         name="fn_method",

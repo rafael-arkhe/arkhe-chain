@@ -15,6 +15,12 @@ pub const SP1_PREFIXED_GROTH16_PROOF_LEN: usize = SP1_VERIFIER_SELECTOR_LEN + GR
 /// Separador de domínio canônico de liquidação alinhado com `arkhe-zkvm-guest` e `arkhe-hyperspace-sdk`.
 pub const SETTLEMENT_DOMAIN: &[u8] = b"arkhe.hyperspace.payment_settlement.v2";
 
+/// Separador de domínio canônico para `report_data` Intel TDX alinhado com `arkhe-zkvm-guest`.
+pub const TDX_REPORT_DATA_DOMAIN: &[u8] = b"ARKHE:TDX:INFERENCE_CLAIM:v1";
+
+/// Separador de domínio canônico para entradas públicas ZKML alinhado com `arkhe-zkvm-guest`.
+pub const ZKML_PUBLIC_INPUTS_DOMAIN: &[u8] = b"ARKHE:ZKML:INFERENCE_CLAIM:v1";
+
 /// Voucher ML-DSA-65 compatível com o formato CBOR de `arkhe-zkvm-guest::SettlementVoucher`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettlementVoucher {
@@ -95,6 +101,30 @@ pub enum GuestProvenanceRoute {
     ZkmlCertified = 2,
 }
 
+/// Colateral Intel TDX DCAP estruturado compatível com `arkhe-zkvm-guest::TdxQuoteCollateralInput`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TdxQuoteCollateralInput {
+    pub pck_certificate_chain: Vec<u8>,
+    pub tcb_info: Vec<u8>,
+    pub tcb_info_signature: Vec<u8>,
+    pub qe_identity: Vec<u8>,
+    pub qe_identity_signature: Vec<u8>,
+    pub root_ca_crl: Vec<u8>,
+    pub pck_crl: Vec<u8>,
+    pub pinned_intel_root_ca_digest: [u8; 32],
+    pub collateral_not_after_unix_secs: u64,
+    pub reference_time_unix_secs: u64,
+}
+
+/// Entrada estruturada de verificação ZKML compatível com `arkhe-zkvm-guest::ZkmlVerificationInput`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZkmlVerificationInput {
+    pub proof_system: String,
+    pub verifying_key_digest: [u8; 32],
+    pub verifying_key_bytes: Vec<u8>,
+    pub public_inputs_commitment: [u8; 32],
+}
+
 /// Entrada de reivindicação de inferência compatível com `arkhe-zkvm-guest::InferenceClaimInput`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InferenceClaimInput {
@@ -107,6 +137,45 @@ pub struct InferenceClaimInput {
     pub measurement_digest: [u8; 32],
     pub prover_pubkey: Vec<u8>,
     pub signature_or_evidence: Vec<u8>,
+    #[serde(default)]
+    pub tdx_collateral: Option<TdxQuoteCollateralInput>,
+    #[serde(default)]
+    pub zkml_input: Option<ZkmlVerificationInput>,
+}
+
+/// Deriva o `report_data` canônico de 64 bytes esperado por `arkhe-zkvm-guest::tdx_report_data_commitment`.
+pub fn tdx_report_data_commitment(
+    chain_id: u64,
+    verifying_contract: &[u8; 20],
+    inference_root: &[u8; 32],
+    model_weights_cid_hash: &[u8; 32],
+) -> [u8; 64] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(TDX_REPORT_DATA_DOMAIN);
+    hasher.update(&chain_id.to_be_bytes());
+    hasher.update(verifying_contract);
+    hasher.update(inference_root);
+    hasher.update(model_weights_cid_hash);
+    let mut out = [0u8; 64];
+    hasher.finalize_xof().fill(&mut out);
+    out
+}
+
+/// Deriva o compromisso canônico de 32 bytes das entradas públicas ZKML esperado por
+/// `arkhe-zkvm-guest::zkml_public_inputs_commitment`.
+pub fn zkml_public_inputs_commitment(
+    chain_id: u64,
+    verifying_contract: &[u8; 20],
+    inference_root: &[u8; 32],
+    model_weights_cid_hash: &[u8; 32],
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(ZKML_PUBLIC_INPUTS_DOMAIN);
+    hasher.update(&chain_id.to_be_bytes());
+    hasher.update(verifying_contract);
+    hasher.update(inference_root);
+    hasher.update(model_weights_cid_hash);
+    *hasher.finalize().as_bytes()
 }
 
 /// Requisição unificada enviada via `SP1Stdin::write_vec` ao guest `arkhe-zkvm-guest`.

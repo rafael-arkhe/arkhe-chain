@@ -700,4 +700,55 @@ contract AgiN1GovernanceComplianceTest is Test {
         );
         assertFalse(secondN1Anchor.hasHumanDecision(d2.receipt.receiptHash));
     }
+
+    /// 13. Apenas admin gerencia `authorizedAttendants` no SafetyPlane, rejeitando endereço zero,
+    ///     preservando decisões já ancoradas e aplicando revogação imediata.
+    function test_set_authorized_attendant_admin_controls_and_revocation() public {
+        address nonAdmin = address(0xBAD003);
+        address candidate = address(0xCAFE01);
+
+        // Chamador não-admin é rejeitado com Unauthorized().
+        vm.prank(nonAdmin);
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.setAuthorizedAttendant(candidate, true);
+        assertFalse(safetyPlane.isAuthorizedAttendant(candidate));
+
+        // Endereço zero é rejeitado com ZeroAddress().
+        vm.expectRevert(SafetyPlane.ZeroAddress.selector);
+        safetyPlane.setAuthorizedAttendant(address(0), true);
+
+        // Ancora primeira proposta e registra decisão enquanto o atendente está autorizado.
+        AgiN1GateFacade.Proposal memory p1 = _baseProposal(keccak256("m6-prop-before-revoke"));
+        AgiN1GateFacade.ComplianceContext memory ctx = _validCompliance();
+        (AgiN1GateFacade.FacadeDecision memory d1,,,) =
+            gate.evaluateAndAnchorWithCompliance(p1, ctx, _signProposal(p1, ctx), keccak256("chat-seed-before-revoke"));
+        bytes memory sig1 =
+            _signHumanDecision(d1.receipt.receiptHash, HUMAN_DECISION_APPROVED, FINAL_ACTION_HASH, 30_000);
+        HumanDecisionRecord memory hd1 = n1Anchor.recordHumanDecision(
+            d1.receipt.receiptHash, attendant, HUMAN_DECISION_APPROVED, FINAL_ACTION_HASH, 30_000, sig1
+        );
+        assertTrue(n1Anchor.hasHumanDecision(d1.receipt.receiptHash));
+
+        // Revogação pelo admin emite AuthorizedAttendantUpdated e atualiza o mapeamento central.
+        vm.expectEmit(true, false, false, true, address(safetyPlane));
+        emit SafetyPlane.AuthorizedAttendantUpdated(attendant, false);
+        safetyPlane.setAuthorizedAttendant(attendant, false);
+        assertFalse(safetyPlane.isAuthorizedAttendant(attendant));
+
+        // Decisão já ancorada permanece preservada após a revogação.
+        assertTrue(n1Anchor.hasHumanDecision(d1.receipt.receiptHash));
+        assertEq(n1Anchor.getHumanDecision(d1.receipt.receiptHash).decision_hash, hd1.decision_hash);
+
+        // Novas chamadas do atendente revogado são bloqueadas imediatamente com UnauthorizedAttendant.
+        AgiN1GateFacade.Proposal memory p2 = _baseProposal(keccak256("m6-prop-after-revoke"));
+        (AgiN1GateFacade.FacadeDecision memory d2,,,) =
+            gate.evaluateAndAnchorWithCompliance(p2, ctx, _signProposal(p2, ctx), keccak256("chat-seed-after-revoke"));
+        bytes memory sig2 =
+            _signHumanDecision(d2.receipt.receiptHash, HUMAN_DECISION_APPROVED, FINAL_ACTION_HASH, 35_000);
+        vm.expectRevert(abi.encodeWithSelector(WormGraphN1Anchor.UnauthorizedAttendant.selector, attendant));
+        n1Anchor.recordHumanDecision(
+            d2.receipt.receiptHash, attendant, HUMAN_DECISION_APPROVED, FINAL_ACTION_HASH, 35_000, sig2
+        );
+        assertFalse(n1Anchor.hasHumanDecision(d2.receipt.receiptHash));
+    }
 }

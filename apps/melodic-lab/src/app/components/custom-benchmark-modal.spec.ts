@@ -546,4 +546,133 @@ describe('Custom melody input and MIDI upload', () => {
     expect(populatedLabelB?.className).toContain('focus-within:outline-offset-2');
     expect(el.querySelectorAll('input').length).toBe(8);
   });
+
+  it('announces intake status, restores focus on cancel/clear/manual edit, and meets AA contrast in CustomBenchmarkModal', async () => {
+    const writeTextSpy = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: writeTextSpy },
+      configurable: true,
+    });
+
+    const ingestion = TestBed.inject(MediaIngestionService) as TestableMediaIngestionService;
+    const fixture = TestBed.createComponent(CustomBenchmarkModal);
+    const component = fixture.componentInstance;
+    fixture.detectChanges();
+    const el = fixture.nativeElement as HTMLElement;
+
+    // Persistent visually-hidden live regions mounted upfront on both cards
+    const liveRegions = el.querySelectorAll('arkhe-status-region[data-testid="media-intake-status-live"]');
+    expect(liveRegions.length).toBe(2);
+    const liveRegionA = liveRegions[0].querySelector('[role="status"][aria-live="polite"]');
+    const liveRegionB = liveRegions[1].querySelector('[role="status"][aria-live="polite"]');
+    expect(liveRegionA).toBeTruthy();
+    expect(liveRegionB).toBeTruthy();
+
+    // SC 1.4.11: empty dropzone uses shared .arkhe-file-upload-dropzone without border-slate-700
+    const emptyLabelA = el.querySelector<HTMLLabelElement>('label[for="custom-midi-a"]');
+    expect(emptyLabelA?.classList.contains('arkhe-file-upload-dropzone')).toBe(true);
+    expect(emptyLabelA?.className).not.toContain('border-slate-700');
+
+    // In-flight ingestion: verify contrast tokens, discrete stage announcements, and cancel focus restoration
+    let capturedOnProgress: ((p: { stage: 'hashing' | 'decoding' | 'tracking'; progress: number; label: string }) => void) | undefined;
+    const cancelSpy = vi.spyOn(ingestion, 'ingestFile').mockImplementation(
+      (_file, options) => {
+        capturedOnProgress = options?.onProgress;
+        return new Promise((_resolve, reject) => {
+          options?.signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('Análise cancelada pelo usuário.', 'AbortError')),
+            { once: true },
+          );
+        });
+      },
+    );
+
+    const wavFileA = createFileFromBytes(new Uint8Array([1, 2, 3, 4]), 'cancel_test.wav', 'audio/wav');
+    const pendingCancel = component.handleMediaFile('A', wavFileA);
+    fixture.detectChanges();
+
+    // SC 1.4.3: pending step pills use text-slate-400 (not text-slate-500)
+    const progressPanel = el.querySelector('[data-testid="ingestion-progress-panel"]');
+    expect(progressPanel).toBeTruthy();
+    expect(progressPanel?.innerHTML).not.toContain('text-slate-500');
+    expect(progressPanel?.innerHTML).toContain('text-slate-400');
+
+    // SC 1.4.11: progressbar track has border-slate-500 boundary
+    const progressBar = progressPanel?.querySelector('[role="progressbar"]');
+    expect(progressBar?.className).toContain('border-slate-500');
+
+    // Discrete stage announcement without numeric % ticks
+    capturedOnProgress?.({ stage: 'decoding', progress: 0.4, label: 'Decodificando áudio localmente…' });
+    fixture.detectChanges();
+    expect(liveRegionA?.textContent).toContain('Decodificando áudio localmente…');
+    expect(liveRegionA?.textContent).not.toMatch(/\d+%/);
+
+    // Clicking Cancelar aborts, announces cancellation, and restores focus to #custom-midi-a after render
+    const cancelBtn = progressPanel?.querySelector<HTMLButtonElement>('[data-testid="cancel-ingestion-btn"]');
+    expect(cancelBtn).toBeTruthy();
+    cancelBtn?.click();
+    await pendingCancel;
+    fixture.detectChanges();
+    await fixture.whenStable();
+
+    expect(liveRegionA?.textContent).toMatch(/cancelad/i);
+    expect(document.activeElement?.id).toBe('custom-midi-a');
+
+    // Low-voicing completion on Target B: rose waveform bars at 0.65 alpha, no conditional role="status", manual edit focus, copy CLI live announcement, clear focus restoration
+    cancelSpy.mockResolvedValueOnce({
+      kind: 'audio',
+      fileName: 'dense_band_b.wav',
+      sha256: 'b'.repeat(64),
+      bpm: 120,
+      durationSeconds: 6.0,
+      voicedFrameRatio: 0.12,
+      waveformPeaks: [0.3, 0.7, 0.5, 0.9],
+      notes: [
+        { pitch: 65, pitchName: 'F4', onset: 0, duration: 1, velocity: 90 },
+        { pitch: 69, pitchName: 'A4', onset: 1, duration: 1, velocity: 95 },
+      ],
+    });
+
+    const wavFileB = createFileFromBytes(new Uint8Array([5, 6, 7, 8]), 'dense_band_b.wav', 'audio/wav');
+    await component.handleMediaFile('B', wavFileB);
+    fixture.detectChanges();
+
+    // SC 1.4.11: Target B rose SVG bars use 0.65 alpha
+    const roseBars = el.querySelectorAll('app-media-intake-card:last-of-type [data-testid="waveform-bar"]');
+    expect(roseBars.length).toBeGreaterThan(0);
+    expect(roseBars[0].getAttribute('fill')).toBe('rgba(251, 113, 133, 0.65)');
+
+    // SC 4.1.3: low-voicing banner does NOT mount conditional role="status"; persistent live region announces it
+    const lowVoicingBanner = el.querySelector('[data-testid="low-voicing-fallback"]');
+    expect(lowVoicingBanner).toBeTruthy();
+    expect(lowVoicingBanner?.getAttribute('role')).toBeNull();
+    expect(liveRegionB?.textContent).toContain('12%');
+
+    // SC 2.4.3: clicking "Editar notas manualmente" reveals panel and moves focus to #custom-notes-b after render
+    const manualBtn = lowVoicingBanner?.querySelector<HTMLButtonElement>('[data-testid="fallback-manual-notes-btn"]');
+    manualBtn?.click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    const notesPanelB = el.querySelector('#manual-notes-panel-b');
+    expect(notesPanelB?.classList.contains('hidden')).toBe(false);
+    expect(document.activeElement?.id).toBe('custom-notes-b');
+
+    // SC 4.1.3: clicking copy CLI announces confirmation in persistent live region
+    const copyBtn = lowVoicingBanner?.querySelector<HTMLButtonElement>('[data-testid="fallback-copy-cli-btn"]');
+    copyBtn?.click();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    expect(liveRegionB?.textContent).toMatch(/copiado/i);
+
+    // SC 2.4.3 & 4.1.3: clicking remove file announces removal and moves focus to #custom-midi-b after render
+    const clearBtnB = el.querySelector<HTMLButtonElement>('button[aria-label="Remover arquivo do Alvo B"]');
+    expect(clearBtnB).toBeTruthy();
+    clearBtnB?.click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    expect(liveRegionB?.textContent).toMatch(/removido/i);
+    expect(document.activeElement?.id).toBe('custom-midi-b');
+    expect(el.querySelectorAll('input').length).toBe(8);
+  });
 });

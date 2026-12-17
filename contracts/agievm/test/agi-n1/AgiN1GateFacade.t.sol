@@ -668,4 +668,135 @@ contract AgiN1GateFacadeTest is Test {
         assertFalse(dUnpinned.approved);
         assertEq(dUnpinned.reasonCode, ReasonCodes.REJECTED_MODEL_NOT_PINNED);
     }
+
+    /// 13. Vetores dourados canônicos de 19 campos (`contracts/golden-vectors/agi-n1-receipt-v1.json`)
+    ///     cobrindo APPROVED, REJECTED_SAFETY_VETO, REJECTED_INVALID_SIGNATURE e REJECTED_INDETERMINATE.
+    function test_golden_vectors_agi_n1_receipt_v1() public {
+        vm.chainId(31_337);
+
+        assertEq(
+            AgiN1GateFacade.AgiN1ReceiptSealed.selector,
+            bytes32(0x214404b533b3f99d26f68b9be33bdbffcd7972f041e24c54b878f4cdad71a31d)
+        );
+
+        address safetyDeployer = address(0xD003);
+        vm.setNonce(safetyDeployer, 0);
+        vm.startPrank(safetyDeployer);
+        SafetyPlane goldenSafetyPlane = new SafetyPlane(policyRegistry);
+        goldenSafetyPlane.setActivePolicy(POLICY_ID, 1);
+        goldenSafetyPlane.setModelAllowed(modelId, true);
+        goldenSafetyPlane.setWindowConfig(3600, 100);
+        goldenSafetyPlane.setSignatureVerifier(verifier);
+        goldenSafetyPlane.setGuardian(guardian, true);
+        vm.stopPrank();
+
+        address facadeDeployer = address(0xD001);
+        vm.setNonce(facadeDeployer, 0);
+        vm.startPrank(facadeDeployer);
+        AgiN1GateFacade goldenFacade = new AgiN1GateFacade(
+            verifier,
+            modelRegistry,
+            goldenSafetyPlane,
+            POLICY_ID,
+            POLICY_VERSION,
+            MAX_RISK_SCORE,
+            MIN_EVIDENCE_COVERAGE,
+            MIN_EVIDENCE_REFS
+        );
+        goldenFacade.setWriteActionAllowed(ACTION_WRITE_ALLOWED, true);
+        goldenFacade.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(proposer), true);
+        vm.stopPrank();
+
+        vm.prank(safetyDeployer);
+        goldenSafetyPlane.setAuthorizedGate(address(goldenFacade));
+
+        address indetDeployer = address(0xD002);
+        vm.setNonce(indetDeployer, 0);
+        vm.startPrank(indetDeployer);
+        AgiN1GateFacade goldenIndetFacade = new AgiN1GateFacade(
+            verifier,
+            modelRegistry,
+            ISafetyPlane(address(0xDEAD)),
+            POLICY_ID,
+            POLICY_VERSION,
+            MAX_RISK_SCORE,
+            MIN_EVIDENCE_COVERAGE,
+            MIN_EVIDENCE_REFS
+        );
+        goldenIndetFacade.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(proposer), true);
+        vm.stopPrank();
+
+        AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
+
+        // 1. APPROVED
+        {
+            AgiN1GateFacade.Proposal memory pApproved = _defaultProposal();
+            bytes memory sigApproved = _signProposal(goldenFacade, PROPOSER_PK, pApproved, ctx);
+            AgiN1GateFacade.FacadeDecision memory dApproved =
+                goldenFacade.evaluateProposalWithCompliance(pApproved, ctx, sigApproved);
+            assertTrue(dApproved.approved);
+            assertEq(dApproved.receipt.decisionCode, ReasonCodes.APPROVED);
+            assertEq(
+                dApproved.receipt.receiptHash,
+                bytes32(0x7ca8f08427d97ac3a5edfb761ee7c13b85679453f8cd3b5dacc6ed33adbc68cb)
+            );
+        }
+
+        // 2. REJECTED_SAFETY_VETO
+        {
+            AgiN1GateFacade.Proposal memory pVeto = _defaultProposal();
+            pVeto.proposalHash = keccak256("agi-n1-proposal-veto-golden");
+            pVeto.nonce = 2;
+            bytes32 vetoDigest = goldenSafetyPlane.computeSignedVetoDigest(pVeto.proposalHash, ReasonCodes.SAFETY_VETO);
+            (uint8 vv, bytes32 vr, bytes32 vs) = vm.sign(GUARDIAN_PK, vetoDigest);
+            bytes32 vetoHash = goldenSafetyPlane.recordSignedSafetyVeto(
+                pVeto.proposalHash,
+                ReasonCodes.SAFETY_VETO,
+                abi.encodePacked(vr, vs, vv),
+                abi.encodePacked(guardian),
+                ReasonCodes.SCHEME_ECDSA_SECP256K1
+            );
+            assertEq(vetoHash, bytes32(0xcc9b211dddf4164101275400452308cdd168a8307edbd8f1b80ea1d7a0c76e23));
+
+            bytes memory sigVeto = _signProposal(goldenFacade, PROPOSER_PK, pVeto, ctx);
+            AgiN1GateFacade.FacadeDecision memory dVeto =
+                goldenFacade.evaluateProposalWithCompliance(pVeto, ctx, sigVeto);
+            assertFalse(dVeto.approved);
+            assertEq(dVeto.receipt.decisionCode, ReasonCodes.SAFETY_VETO);
+            assertEq(dVeto.receipt.safetyVetoHash, vetoHash);
+            assertEq(
+                dVeto.receipt.receiptHash, bytes32(0x2691fb6ce47a95b575baa78648af1e8e01609937ced666fa80a2c570b63e9de1)
+            );
+        }
+
+        // 3. REJECTED_INVALID_SIGNATURE
+        {
+            AgiN1GateFacade.Proposal memory pBadSig = _defaultProposal();
+            pBadSig.proposalHash = keccak256("agi-n1-proposal-bad-sig-golden");
+            pBadSig.nonce = 3;
+            bytes memory wrongSig = _signProposal(goldenFacade, ATTACKER_PK, pBadSig, ctx);
+            AgiN1GateFacade.FacadeDecision memory dBadSig =
+                goldenFacade.evaluateProposalWithCompliance(pBadSig, ctx, wrongSig);
+            assertFalse(dBadSig.approved);
+            assertEq(dBadSig.receipt.decisionCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
+            assertEq(
+                dBadSig.receipt.receiptHash, bytes32(0x977d190a6b796c7c4ed1c36bc220119caa03c05be05a8e82026752ea7c07bd20)
+            );
+        }
+
+        // 4. REJECTED_INDETERMINATE
+        {
+            AgiN1GateFacade.Proposal memory pIndet = _defaultProposal();
+            pIndet.proposalHash = keccak256("agi-n1-proposal-indeterminate-golden");
+            pIndet.nonce = 1;
+            bytes memory sigIndet = _signProposal(goldenIndetFacade, PROPOSER_PK, pIndet, ctx);
+            AgiN1GateFacade.FacadeDecision memory dIndet =
+                goldenIndetFacade.evaluateProposalWithCompliance(pIndet, ctx, sigIndet);
+            assertFalse(dIndet.approved);
+            assertEq(dIndet.receipt.decisionCode, ReasonCodes.REJECTED_INDETERMINATE);
+            assertEq(
+                dIndet.receipt.receiptHash, bytes32(0x7bc57795c642639007c21a7d49ae68675b00d2cbb60cd58e267faca44792daba)
+            );
+        }
+    }
 }
