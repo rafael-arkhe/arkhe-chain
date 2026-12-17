@@ -2989,7 +2989,7 @@ def build_extensions_attachment(
             coupled_trajectory
         ).to_dict()
     if neural_abstraction_certificate is not None:
-        import neural_certificate as _neural_certificate
+        from arkhe_rsi_jax import neural_certificate as _neural_certificate
 
         try:
             _neural_certificate.verify_neural_certificate(neural_abstraction_certificate)
@@ -3079,7 +3079,7 @@ def validate_extensions_attachment(
                 "neural_abstraction_certificate deve ser um objeto JSON",
                 reason="invalid_neural_abstraction_certificate",
             )
-        import neural_certificate as _neural_certificate
+        from arkhe_rsi_jax import neural_certificate as _neural_certificate
 
         try:
             _neural_certificate.verify_neural_certificate(

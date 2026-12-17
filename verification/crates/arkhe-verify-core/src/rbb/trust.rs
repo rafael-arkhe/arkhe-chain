@@ -1,9 +1,10 @@
 //! Offline verification in TRUSTED_ATTESTATION mode. Trust is supplied by the host,
 //! never bootstrapped from witness keys or configuration inside an untrusted bundle.
 use super::{keccak, Envelope, Error, MLDSA_CONTEXT, PROFILE_ML_DSA_65};
+use crate::pqc::{self, PqcError};
 use arkhe_verify_primitives::{
-    verify_ed25519_strict, verify_ml_dsa_65_with_context_bytes, SignatureError, SuiteId,
-    SuitePolicy, ED25519_SIGNATURE_LEN, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN,
+    verify_ed25519_strict, SignatureError, SuiteId, SuitePolicy, ED25519_SIGNATURE_LEN,
+    ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -13,26 +14,25 @@ pub const ATTEST_CONTEXT: &[u8] = b"ARKHE_RBB_ATTEST_V1";
 /// Registro canônico de contextos FIPS 204 compartilhado com `arkhe-verify-primitives`.
 pub use arkhe_verify_primitives::Fips204Context;
 
-/// Verifica assinatura ML-DSA-65 isolada usando um contexto registrado em [`Fips204Context`].
+/// Verifica assinatura ML-DSA-65 isolada usando um contexto registrado em [`Fips204Context`]
+/// por meio da fachada compartilhada [`crate::pqc`].
 pub fn verify_mldsa65(
     pk_bytes: &[u8],
     message: &[u8],
     sig_bytes: &[u8],
     ctx: &[u8],
 ) -> Result<(), Error> {
-    if !Fips204Context::is_registered(ctx) {
-        return Err(Error::Signature);
-    }
-    if pk_bytes.len() != ML_DSA_65_PUBLIC_KEY_LEN || sig_bytes.len() != ML_DSA_65_SIGNATURE_LEN {
-        return Err(Error::SignatureLength);
-    }
-    verify_ml_dsa_65_with_context_bytes(message, sig_bytes, pk_bytes, ctx).map_err(
-        |err| match err {
-            SignatureError::WrongPublicKeyLength { .. }
-            | SignatureError::WrongSignatureLength { .. } => Error::SignatureLength,
-            _ => Error::Signature,
-        },
-    )
+    pqc::verify_mldsa65_with_context_bytes(pk_bytes, message, sig_bytes, ctx).map_err(|err| {
+        match err {
+            PqcError::WrongPublicKeyLength { .. } | PqcError::WrongSignatureLength { .. } => {
+                Error::SignatureLength
+            }
+            PqcError::PolicyRejected => Error::Profile,
+            PqcError::UnregisteredContext
+            | PqcError::InvalidPublicKey
+            | PqcError::InvalidSignature => Error::Signature,
+        }
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,22 +63,16 @@ pub fn verify_hybrid_with_policy(
         _ => Error::Signature,
     })?;
 
-    let pqc_result = match suite {
-        SuiteId::MlDsa65 => {
-            if ml.len() != ML_DSA_65_SIGNATURE_LEN || key.mldsa.len() != ML_DSA_65_PUBLIC_KEY_LEN {
-                return Err(Error::SignatureLength);
+    pqc::verify_mldsa65_with_policy(&key.mldsa, digest, ml, ctx, suite, policy).map_err(|err| {
+        match err {
+            PqcError::WrongPublicKeyLength { .. } | PqcError::WrongSignatureLength { .. } => {
+                Error::SignatureLength
             }
-            verify_ml_dsa_65_with_context_bytes(digest, ml, &key.mldsa, ctx)
+            PqcError::PolicyRejected => Error::Profile,
+            PqcError::UnregisteredContext
+            | PqcError::InvalidPublicKey
+            | PqcError::InvalidSignature => Error::Signature,
         }
-        SuiteId::MlDsa44 | SuiteId::Ed25519 | SuiteId::SlhDsaSha2_128s => {
-            return Err(Error::Profile)
-        }
-    };
-
-    pqc_result.map_err(|err| match err {
-        SignatureError::WrongPublicKeyLength { .. }
-        | SignatureError::WrongSignatureLength { .. } => Error::SignatureLength,
-        _ => Error::Signature,
     })
 }
 
@@ -321,9 +315,8 @@ pub struct CheckpointReport {
 }
 
 /// Verifies checkpoint identity, hybrid signatures and attested institutional/anchor binding
-/// using the RBB compatibility suite policy (`MlDsa65` and legacy `MlDsa44`).
-/// For strict post-quantum enforcement (`SuitePolicy::mldsa65_only()`), call
-/// [`verify_attested_checkpoint_with_policy`].
+/// using the strict post-quantum default policy (`SuitePolicy::mldsa65_only()`).
+/// For custom policies, call [`verify_attested_checkpoint_with_policy`].
 pub fn verify_attested_checkpoint(
     env: &Envelope,
     keyset: &Keyset,
@@ -339,7 +332,7 @@ pub fn verify_attested_checkpoint(
         votes,
         trust,
         now,
-        &SuitePolicy::rbb_compat(),
+        &pqc::default_policy(),
     )
 }
 

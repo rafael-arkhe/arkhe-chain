@@ -41,7 +41,7 @@ jobs:
             p2p/services/hyperspace-node/Cargo.toml
             p2p/services/governance-sidecar/Cargo.toml
             p2p/services/omninode/Cargo.toml
-            p2p/crates/l2-provenance/arkhe-spice/Cargo.toml
+            evidence/arkhe-spice/Cargo.toml
           extra-paths: |
             p2p/contracts/**
             p2p/scripts/**

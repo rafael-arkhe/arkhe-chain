@@ -26,12 +26,15 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-import agi_params
-import interference_transformer
-import neural_certificate
 import numpy as np
-import rsi_evidence
 from arkhe_validators import agi_validators
+
+from arkhe_rsi_jax import (
+    agi_params,
+    interference_transformer,
+    neural_certificate,
+    rsi_evidence,
+)
 
 EXPECTED_NPZ_KEYS = frozenset({"B", "W1", "b1", "W2", "b2", "Lambda", "I", "J", "dim"})
 MATRIX_KEYS = ("B", "W1", "W2")

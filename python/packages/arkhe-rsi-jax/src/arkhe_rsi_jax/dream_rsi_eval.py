@@ -30,23 +30,16 @@ import datetime
 import json
 import math
 import os
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-if _SCRIPT_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPT_DIR)
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax import jit, random, value_and_grad, vmap
 
-import agi_params  # noqa: E402
-import arkhe_chain_handoff  # noqa: E402
-import jax  # noqa: E402
-import jax.numpy as jnp  # noqa: E402
-import numpy as np  # noqa: E402
-import rsi_evidence  # noqa: E402
-import rsi_numeric_guards  # noqa: E402
-from jax import jit, random, value_and_grad, vmap  # noqa: E402
+from arkhe_rsi_jax import agi_params, arkhe_chain_handoff, rsi_evidence, rsi_numeric_guards
 
 SCRIPT_VERSION = "Dream-RSI-v1.0"
 DEFAULT_DIM = 16

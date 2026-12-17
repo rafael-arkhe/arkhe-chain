@@ -35,16 +35,7 @@ Notas de implementacao (correcoes sobre o rascunho v3.1):
 
 import argparse
 import os
-import sys
 import warnings
-
-_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-if _SCRIPT_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPT_DIR)
-
-import rsi_core  # noqa: E402
-import rsi_evidence  # noqa: E402
-import rsi_provenance as rsi_provenance  # noqa: E402
 
 warnings.filterwarnings("ignore", category=UserWarning, module="matplotlib")
 
@@ -52,7 +43,10 @@ import jax  # noqa: E402, F401
 import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
 from jax import jit, random, value_and_grad, vmap  # noqa: E402, F401
-from rsi_core import (  # noqa: E402, F401
+
+from arkhe_rsi_jax import rsi_core, rsi_evidence  # noqa: E402
+from arkhe_rsi_jax import rsi_provenance as rsi_provenance  # noqa: E402
+from arkhe_rsi_jax.rsi_core import (  # noqa: E402, F401
     DEFAULT_CLIP_NORM,
     DEFAULT_DIM,
     DEFAULT_ENSEMBLE_N,

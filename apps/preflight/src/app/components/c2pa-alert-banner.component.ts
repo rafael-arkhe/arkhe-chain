@@ -49,14 +49,31 @@ import {C2paInspectionStore} from '../services/c2pa-inspection.store';
             }
           </div>
         </div>
-        <button
-          type="button"
-          data-testid="dismiss-remediation-btn"
-          aria-label="Fechar instruções de remediação C2PA"
-          (click)="store.dismissBackendRemediation()"
-          class="p-1 rounded-lg text-amber-200 hover:text-white hover:bg-amber-900/60 transition-colors cursor-pointer shrink-0">
-          <mat-icon class="text-[16px]" aria-hidden="true" svgIcon="close"></mat-icon>
-        </button>
+        <div class="flex items-center gap-2 shrink-0">
+          @if (!store.c2paBackendAvailable()) {
+            <button
+              type="button"
+              data-testid="recheck-c2pa-verifier-btn"
+              [disabled]="store.isProbingStatus()"
+              (click)="store.probeBackendStatus({forceRefresh: true})"
+              class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-100 text-xs font-medium flex items-center gap-1.5 transition-colors shrink-0 cursor-pointer disabled:opacity-50">
+              <mat-icon
+                class="text-sm text-amber-300"
+                [class.animate-spin]="store.isProbingStatus()"
+                aria-hidden="true"
+                svgIcon="refresh"></mat-icon>
+              <span>Verificar novamente</span>
+            </button>
+          }
+          <button
+            type="button"
+            data-testid="dismiss-remediation-btn"
+            aria-label="Fechar instruções de remediação C2PA"
+            (click)="store.dismissBackendRemediation()"
+            class="p-1 rounded-lg text-amber-200 hover:text-white hover:bg-amber-900/60 transition-colors cursor-pointer shrink-0">
+            <mat-icon class="text-[16px]" aria-hidden="true" svgIcon="close"></mat-icon>
+          </button>
+        </div>
       </div>
     }
   `,
