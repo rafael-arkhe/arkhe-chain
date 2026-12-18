@@ -355,6 +355,15 @@ pub struct Lean4RefinementPolicy {
     pub quorum_threshold: u32,
     pub total_verifiers: u32,
     pub policy_digest: Digest32,
+    pub trusted_verifiers: BTreeMap<String, [u8; 32]>,
+}
+
+/// Assinatura Ed25519 de um verificador confiável do quórum Lean 4 (`lean4-ffi`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lean4VerifierSignature {
+    pub verifier_id: String,
+    pub signature: Vec<u8>,
 }
 
 /// Prova de refinamento formal emitida pelo quórum Lean 4 (`lean4-ffi`) vinculada ao relógio lógico.
@@ -370,11 +379,42 @@ pub struct Lean4RefinementProof {
     pub verdict_code: i32,
     pub approved: bool,
     pub commit_lamport: u64,
-    pub valid_quorum_signatures: u32,
+    pub quorum_signatures: Vec<Lean4VerifierSignature>,
 }
 impl Lean4RefinementProof {
     pub fn digest(&self) -> Digest32 {
         commitment(b"AKG:LEAN4:REFINEMENT:v1\0", self)
+    }
+
+    /// Calcula o digest canônico assinado pelos verificadores do quórum Lean 4,
+    /// cobrindo todos os campos exceto `quorum_signatures`.
+    pub fn signing_digest(&self) -> Digest32 {
+        #[derive(Serialize)]
+        struct SigningPayload<'a> {
+            intent_digest: Digest32,
+            proposal_digest: Digest32,
+            verdict_digest: Digest32,
+            commit_certificate_digest: Digest32,
+            policy_digest: Digest32,
+            kernel_mode: &'a str,
+            verdict_code: i32,
+            approved: bool,
+            commit_lamport: u64,
+        }
+        commitment(
+            b"AKG:LEAN4:REFINEMENT:SIGN:v1\0",
+            &SigningPayload {
+                intent_digest: self.intent_digest,
+                proposal_digest: self.proposal_digest,
+                verdict_digest: self.verdict_digest,
+                commit_certificate_digest: self.commit_certificate_digest,
+                policy_digest: self.policy_digest,
+                kernel_mode: &self.kernel_mode,
+                verdict_code: self.verdict_code,
+                approved: self.approved,
+                commit_lamport: self.commit_lamport,
+            },
+        )
     }
 }
 

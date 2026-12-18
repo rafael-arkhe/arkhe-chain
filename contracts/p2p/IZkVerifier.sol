@@ -15,11 +15,10 @@ interface IZkVerifier {
      * @param proofBytes Serialized Groth16 proof bytes (A, B, C on BN254).
      * @return valid True if the SNARK proof is cryptographically valid.
      */
-    function verifyProof(
-        bytes32 programVKey,
-        bytes calldata publicValues,
-        bytes calldata proofBytes
-    ) external view returns (bool valid);
+    function verifyProof(bytes32 programVKey, bytes calldata publicValues, bytes calldata proofBytes)
+        external
+        view
+        returns (bool valid);
 
     /**
      * @notice Returns the currently active verification key for a named program ID.

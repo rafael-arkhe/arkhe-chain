@@ -292,7 +292,10 @@ def test_dashboard_security_headers_and_csp_nonce(tmp_path, monkeypatch) -> None
     assert status_resp.headers.get("X-Content-Type-Options") == "nosniff"
 
     template_path = Path(__file__).resolve().parents[1] / "dashboard" / "templates" / "dashboard.html"
-    assert ".innerHTML" not in template_path.read_text(encoding="utf-8")
+    template_text = template_path.read_text(encoding="utf-8")
+    assert ".innerHTML" not in template_text
+    assert 'toLocaleTimeString("pt-BR")' in template_text
+    assert "toLocaleTimeString()" not in template_text
 
 
 def test_dashboard_xss_payloads_rendered_as_text(tmp_path, monkeypatch) -> None:

@@ -806,16 +806,17 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
     def test_wave2_sunset_dates_schema_and_dead_entries_removed(self) -> None:
         registry = check_architecture_registry.load_registry(REGISTRY_PATH)
 
-        # As 4 entradas mortas não devem mais existir no registro canônico.
+        # As entradas consolidadas não devem mais existir em deprecated_duplicates.
         self.assertNotIn("arkhe-os-governance", registry.get("domain_crates", {}))
         deprecated = registry.get("deprecated_duplicates", {})
         self.assertNotIn("arkhe-mmr", deprecated)
         self.assertNotIn("arkhe-pea", deprecated)
+        self.assertNotIn("arkhe-observability", deprecated)
+        self.assertIn("arkhe-observability", registry.get("reserved_crates", {}))
 
-        # Todos os 8 crates da Onda 2 + arkhe-tee devem declarar sunset_date e consolidation_status.
+        # Todos os 7 crates remanescentes da Onda 2 + arkhe-tee devem declarar sunset_date e consolidation_status.
         wave2_crates = [
             "arkhe-l10n",
-            "arkhe-observability",
             "arkhe-storage",
             "arkhe-memory",
             "arkhe-network",

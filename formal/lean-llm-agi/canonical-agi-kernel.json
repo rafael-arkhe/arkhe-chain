@@ -1,17 +1,17 @@
 {
   "schema_version": "arkhe-canonical-agi-kernel-pin-v2",
   "canonical_repo": "rafael-arkhe/arkhe",
-  "canonical_rev": "d332245398f4e3ae7a594cfa8be7ec988ffe76a8",
+  "canonical_rev": "0473c2658a5c101b179b1953e9e64d0494598b8c",
   "canonical_subdir": "lean-llm-agi",
   "canonical_bridge_crate": "safe-core-monorepo/crates/arkhe-agi-lean-bridge",
   "abi_version": 2,
   "fixed_point_scale": 1000000,
   "sources": {
     "AGIKernel.lean": {
-      "sha256": "b083d56e875f52282edb341f0a8bed088160d70297cac327955bccf7f822f3b2"
+      "sha256": "5984bc71cb89ef8d77f0dfc425d543615c2abae0d2df65d07967abfbccc3a8b1"
     },
     "agi_validators.h": {
-      "sha256": "a7223d190fb3839b6f684cd5b3d72c25a78f15c15133f5d67cac69c828e97b4e"
+      "sha256": "dbba3849ec48fc43ceaa3223467ba0e8fb65d5df295d93290a10d91eeb3c8e0a"
     }
   },
   "required_abi_symbols": [
@@ -26,6 +26,7 @@
     "arkhe_agi_validate_preference_consistency",
     "arkhe_agi_validate_meta_generalization",
     "arkhe_agi_validate_causal_intervention",
+    "arkhe_agi_validate_neural_cert",
     "arkhe_agi_validate_coupled_alignment_step",
     "arkhe_agi_validate_meta_regret_step",
     "arkhe_agi_validate_causal_trajectory_step"

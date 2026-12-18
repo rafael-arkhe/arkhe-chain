@@ -22,8 +22,7 @@ import {IZkVerifier} from "./IZkVerifier.sol";
  */
 contract ArkheZkVerifier is IZkVerifier {
     /// @dev BN254 base field prime p.
-    uint256 public constant PRIME_Q =
-        21888242871839275222246405745257275088696311157297823662689037894645226208583;
+    uint256 public constant PRIME_Q = 21888242871839275222246405745257275088696311157297823662689037894645226208583;
 
     /// @dev BN254 scalar field order r.
     uint256 public constant SNARK_SCALAR_FIELD =
@@ -34,8 +33,7 @@ contract ArkheZkVerifier is IZkVerifier {
         0xe6feef13db7aed4a731c7b0852de1f5c89b137726073f625d05333184d3a551d;
 
     /// @dev RISC Zero 3.1.0 (`risc0-circuit-recursion 4.1.0`) BN254_IDENTITY_CONTROL_ID.
-    bytes32 public constant RISC0_BN254_CONTROL_ID =
-        0xde81d091ba14062acb5023b3b36deee95624e3fd47475cb7ff64aed5f9eac20a;
+    bytes32 public constant RISC0_BN254_CONTROL_ID = 0xde81d091ba14062acb5023b3b36deee95624e3fd47475cb7ff64aed5f9eac20a;
 
     /// @dev RISC Zero 3.1.0 `bytes4(Groth16ReceiptVerifierParameters::default().digest())`.
     bytes4 public constant RISC0_SELECTOR = 0xe71e6620;
@@ -104,12 +102,7 @@ contract ArkheZkVerifier is IZkVerifier {
     error InvalidVerifyingKey();
 
     event GovernanceUpdated(address indexed previousGovernance, address indexed newGovernance);
-    event ProgramVKeyRotated(
-        bytes32 indexed programId,
-        uint256 indexed version,
-        bytes32 previousVKey,
-        bytes32 newVKey
-    );
+    event ProgramVKeyRotated(bytes32 indexed programId, uint256 indexed version, bytes32 previousVKey, bytes32 newVKey);
 
     modifier onlyGovernance() {
         if (msg.sender != governance) revert UnauthorizedGovernance();
@@ -119,20 +112,10 @@ contract ArkheZkVerifier is IZkVerifier {
     constructor(address initialGovernance, VerifyingKey memory vk) {
         if (initialGovernance == address(0)) revert ZeroAddress();
         if (
-            vk.alpha1[0] >= PRIME_Q ||
-            vk.alpha1[1] >= PRIME_Q ||
-            vk.ic0[0] >= PRIME_Q ||
-            vk.ic0[1] >= PRIME_Q ||
-            vk.ic1[0] >= PRIME_Q ||
-            vk.ic1[1] >= PRIME_Q ||
-            vk.ic2[0] >= PRIME_Q ||
-            vk.ic2[1] >= PRIME_Q ||
-            vk.ic3[0] >= PRIME_Q ||
-            vk.ic3[1] >= PRIME_Q ||
-            vk.ic4[0] >= PRIME_Q ||
-            vk.ic4[1] >= PRIME_Q ||
-            vk.ic5[0] >= PRIME_Q ||
-            vk.ic5[1] >= PRIME_Q
+            vk.alpha1[0] >= PRIME_Q || vk.alpha1[1] >= PRIME_Q || vk.ic0[0] >= PRIME_Q || vk.ic0[1] >= PRIME_Q
+                || vk.ic1[0] >= PRIME_Q || vk.ic1[1] >= PRIME_Q || vk.ic2[0] >= PRIME_Q || vk.ic2[1] >= PRIME_Q
+                || vk.ic3[0] >= PRIME_Q || vk.ic3[1] >= PRIME_Q || vk.ic4[0] >= PRIME_Q || vk.ic4[1] >= PRIME_Q
+                || vk.ic5[0] >= PRIME_Q || vk.ic5[1] >= PRIME_Q
         ) {
             revert InvalidVerifyingKey();
         }
@@ -146,9 +129,7 @@ contract ArkheZkVerifier is IZkVerifier {
         controlRoot = vk.controlRoot;
         bn254ControlId = vk.bn254ControlId;
         selector = vk.selector;
-        systemStateZeroDigest = sha256(
-            abi.encodePacked(TAG_SYSTEM_STATE, bytes32(0), bytes4(0), bytes2(0x0100))
-        );
+        systemStateZeroDigest = sha256(abi.encodePacked(TAG_SYSTEM_STATE, bytes32(0), bytes4(0), bytes2(0x0100)));
 
         _alpha1X = vk.alpha1[0];
         _alpha1Y = vk.alpha1[1];
@@ -299,14 +280,8 @@ contract ArkheZkVerifier is IZkVerifier {
     /**
      * @notice Computes the canonical RISC Zero `ReceiptClaim::ok(imageId, journalDigest).digest()`.
      */
-    function computeClaimDigest(bytes32 imageId, bytes32 journalDigest)
-        public
-        view
-        returns (bytes32)
-    {
-        bytes32 outputDigest = sha256(
-            abi.encodePacked(TAG_OUTPUT, journalDigest, bytes32(0), bytes2(0x0200))
-        );
+    function computeClaimDigest(bytes32 imageId, bytes32 journalDigest) public view returns (bytes32) {
+        bytes32 outputDigest = sha256(abi.encodePacked(TAG_OUTPUT, journalDigest, bytes32(0), bytes2(0x0200)));
         return sha256(
             abi.encodePacked(
                 TAG_RECEIPT_CLAIM,
@@ -327,11 +302,12 @@ contract ArkheZkVerifier is IZkVerifier {
      *      - 260-byte canonical seal: `selector(4) || proof(256)` (verifies `selector == this.selector`)
      *      - 256-byte raw Groth16 proof: `(A.x, A.y, B.x1, B.x2, B.y1, B.y2, C.x, C.y)`
      */
-    function verifyProof(
-        bytes32 programVKey,
-        bytes calldata publicValues,
-        bytes calldata proofBytes
-    ) external view override returns (bool) {
+    function verifyProof(bytes32 programVKey, bytes calldata publicValues, bytes calldata proofBytes)
+        external
+        view
+        override
+        returns (bool)
+    {
         if (programVKey == bytes32(0)) {
             return false;
         }
@@ -441,11 +417,7 @@ contract ArkheZkVerifier is IZkVerifier {
         }
     }
 
-    function _ecMul(uint256[2] memory p, uint256 s)
-        internal
-        view
-        returns (bool success, uint256[2] memory result)
-    {
+    function _ecMul(uint256[2] memory p, uint256 s) internal view returns (bool success, uint256[2] memory result) {
         uint256[3] memory input;
         input[0] = p[0];
         input[1] = p[1];
