@@ -167,17 +167,45 @@ pub trait ConsensusStateStore: Send + Sync {
     fn health_check(&self) -> Result<(), ConsensusStateError>;
 }
 
+/// Modo de durabilidade SQLite WAL para [`SqliteConsensusStateStore`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SqliteDurabilityMode {
+    /// Durabilidade estrita com `PRAGMA synchronous = FULL` (padrão fail-closed).
+    #[default]
+    Full,
+    /// `PRAGMA synchronous = NORMAL` em modo WAL para ambientes com checkpoint controlado.
+    WalNormal,
+}
+
+impl SqliteDurabilityMode {
+    fn pragma_synchronous(self) -> &'static str {
+        match self {
+            Self::Full => "FULL",
+            Self::WalNormal => "NORMAL",
+        }
+    }
+}
+
 /// Implementação SQLite WAL durável de [`ConsensusStateStore`] usando `PRAGMA journal_mode = WAL`,
-/// `PRAGMA synchronous = FULL` e transações `BEGIN IMMEDIATE`.
+/// `PRAGMA synchronous` configurável via [`SqliteDurabilityMode`] e transações `BEGIN IMMEDIATE`.
 pub struct SqliteConsensusStateStore {
     path: Option<PathBuf>,
+    durability: SqliteDurabilityMode,
     conn: Mutex<Connection>,
     healthy: AtomicBool,
 }
 
 impl SqliteConsensusStateStore {
-    /// Abre (ou cria) o banco SQLite WAL de consenso em `path`.
+    /// Abre (ou cria) o banco SQLite WAL de consenso em `path` com durabilidade padrão [`SqliteDurabilityMode::Full`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ConsensusStateError> {
+        Self::open_with_durability(path, SqliteDurabilityMode::Full)
+    }
+
+    /// Abre (ou cria) o banco SQLite WAL de consenso em `path` com o [`SqliteDurabilityMode`] especificado.
+    pub fn open_with_durability(
+        path: impl AsRef<Path>,
+        durability: SqliteDurabilityMode,
+    ) -> Result<Self, ConsensusStateError> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -187,31 +215,37 @@ impl SqliteConsensusStateStore {
         }
         let conn =
             Connection::open(&path).map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
-        Self::configure_and_init(conn, Some(path))
+        Self::configure_and_init(conn, Some(path), durability)
     }
 
-    /// Cria um banco SQLite em memória (para testes unitários efêmeros).
+    /// Cria um banco SQLite em memória (para testes unitários efêmeros) com durabilidade padrão [`SqliteDurabilityMode::Full`].
     pub fn in_memory() -> Result<Self, ConsensusStateError> {
+        Self::in_memory_with_durability(SqliteDurabilityMode::Full)
+    }
+
+    /// Cria um banco SQLite em memória com o [`SqliteDurabilityMode`] especificado.
+    pub fn in_memory_with_durability(
+        durability: SqliteDurabilityMode,
+    ) -> Result<Self, ConsensusStateError> {
         let conn = Connection::open_in_memory()
             .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
-        Self::configure_and_init(conn, None)
+        Self::configure_and_init(conn, None, durability)
     }
 
     fn configure_and_init(
         conn: Connection,
         path: Option<PathBuf>,
+        durability: SqliteDurabilityMode,
     ) -> Result<Self, ConsensusStateError> {
         conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
             .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
 
-        conn.execute_batch(
-            "
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = FULL;
-            PRAGMA foreign_keys = ON;
-            ",
-        )
-        .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
+        let pragmas = format!(
+            "PRAGMA journal_mode = WAL;\nPRAGMA synchronous = {};\nPRAGMA foreign_keys = ON;",
+            durability.pragma_synchronous()
+        );
+        conn.execute_batch(&pragmas)
+            .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
 
         conn.execute_batch(
             "
@@ -257,6 +291,7 @@ impl SqliteConsensusStateStore {
 
         Ok(Self {
             path,
+            durability,
             conn: Mutex::new(conn),
             healthy: AtomicBool::new(true),
         })
@@ -268,6 +303,11 @@ impl SqliteConsensusStateStore {
 
     fn record_health<T>(&self, result: &Result<T, ConsensusStateError>) {
         self.healthy.store(result.is_ok(), Ordering::Release);
+    }
+
+    /// Retorna o modo de durabilidade SQLite WAL configurado nesta instância.
+    pub fn durability_mode(&self) -> SqliteDurabilityMode {
+        self.durability
     }
 }
 
@@ -2008,13 +2048,29 @@ impl MysticetiConsensusEngine {
                         health.beat();
                     }
                     _ = replay_prune_ticker.tick() => {
-                        if let Err(err) = engine.prune_expired_replay_entries() {
-                            tracing::warn!(
-                                service = "hyperspace-node",
-                                node_id = %engine.node_id,
-                                error = %err,
-                                "Falha na poda periódica TTL de replay_entries"
-                            );
+                        let prune_engine = engine.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            prune_engine.prune_expired_replay_entries()
+                        })
+                        .await
+                        {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(err)) => {
+                                tracing::warn!(
+                                    service = "hyperspace-node",
+                                    node_id = %engine.node_id,
+                                    error = %err,
+                                    "Falha na poda periódica TTL de replay_entries"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    service = "hyperspace-node",
+                                    node_id = %engine.node_id,
+                                    error = %err,
+                                    "Tarefa bloqueante de poda periódica TTL de replay_entries interrompida"
+                                );
+                            }
                         }
                     }
                     accepted = listener.accept() => {
@@ -4320,6 +4376,225 @@ mod tests {
         assert!(
             !engine.is_state_store_healthy(),
             "falha em persist_frame_atomic deve marcar state_store como indisponível"
+        );
+    }
+
+    #[test]
+    fn test_sqlite_durability_mode_configures_synchronous_pragma() {
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-hyperspace-durability-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let full_path = dir.join("full.db");
+        let full_store = SqliteConsensusStateStore::open(&full_path).unwrap();
+        assert_eq!(full_store.durability_mode(), SqliteDurabilityMode::Full);
+        let full_sync: i64 = full_store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA synchronous;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            full_sync, 2,
+            "modo Full deve configurar synchronous = FULL (2)"
+        );
+
+        let normal_path = dir.join("wal_normal.db");
+        let normal_store = SqliteConsensusStateStore::open_with_durability(
+            &normal_path,
+            SqliteDurabilityMode::WalNormal,
+        )
+        .unwrap();
+        assert_eq!(
+            normal_store.durability_mode(),
+            SqliteDurabilityMode::WalNormal
+        );
+        let normal_sync: i64 = normal_store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA synchronous;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            normal_sync, 1,
+            "modo WalNormal deve configurar synchronous = NORMAL (1)"
+        );
+
+        let mem_normal =
+            SqliteConsensusStateStore::in_memory_with_durability(SqliteDurabilityMode::WalNormal)
+                .unwrap();
+        assert_eq!(
+            mem_normal.durability_mode(),
+            SqliteDurabilityMode::WalNormal
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_async_state_store_writes_release_locks_and_use_spawn_blocking() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread::ThreadId;
+
+        struct SpyStateStore {
+            inner: SqliteConsensusStateStore,
+            worker_thread: ThreadId,
+            dag_lock: Mutex<Option<Arc<Mutex<MysticetiDagState>>>>,
+            replay_lock: Mutex<Option<Arc<Mutex<AfirReplayGuard>>>>,
+            blocking_calls: AtomicUsize,
+        }
+
+        impl SpyStateStore {
+            fn assert_offloaded_and_locks_released(&self, op: &str) {
+                assert_ne!(
+                    std::thread::current().id(),
+                    self.worker_thread,
+                    "{op} deve executar em pool spawn_blocking fora da thread worker Tokio"
+                );
+                if let Some(dag) = self.dag_lock.lock().unwrap().as_ref() {
+                    assert!(
+                        dag.try_lock().is_ok(),
+                        "self.dag não pode permanecer bloqueado durante {op}"
+                    );
+                }
+                if let Some(replay) = self.replay_lock.lock().unwrap().as_ref() {
+                    assert!(
+                        replay.try_lock().is_ok(),
+                        "self.replay_guard não pode permanecer bloqueado durante {op}"
+                    );
+                }
+                self.blocking_calls.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        impl ConsensusStateStore for SpyStateStore {
+            fn load_snapshot(&self) -> Result<ConsensusStateSnapshot, ConsensusStateError> {
+                self.inner.load_snapshot()
+            }
+
+            fn save_committee(
+                &self,
+                committee: &BTreeMap<String, MlDsa65PublicKey>,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner.save_committee(committee)
+            }
+
+            fn append_dag_block(&self, block: &DagBlock) -> Result<(), ConsensusStateError> {
+                self.assert_offloaded_and_locks_released("append_dag_block");
+                self.inner.append_dag_block(block)
+            }
+
+            fn record_replay_entry(
+                &self,
+                sender: [u8; 32],
+                message_id: [u8; 32],
+                timestamp_secs: u64,
+            ) -> Result<(), ConsensusStateError> {
+                self.assert_offloaded_and_locks_released("record_replay_entry");
+                self.inner
+                    .record_replay_entry(sender, message_id, timestamp_secs)
+            }
+
+            fn prune_replay_entries(&self, cutoff_secs: u64) -> Result<usize, ConsensusStateError> {
+                self.inner.prune_replay_entries(cutoff_secs)
+            }
+
+            fn put_anchored_afir_root(
+                &self,
+                inference_root: Digest32,
+                block_hash: Digest32,
+            ) -> Result<(), ConsensusStateError> {
+                self.assert_offloaded_and_locks_released("put_anchored_afir_root");
+                self.inner
+                    .put_anchored_afir_root(inference_root, block_hash)
+            }
+
+            fn put_anchored_mmr_root(
+                &self,
+                bagged_peak_hash: Digest32,
+                block_hash: Digest32,
+            ) -> Result<(), ConsensusStateError> {
+                self.assert_offloaded_and_locks_released("put_anchored_mmr_root");
+                self.inner
+                    .put_anchored_mmr_root(bagged_peak_hash, block_hash)
+            }
+
+            fn put_admitted_proposal(
+                &self,
+                proposal: &SelfImprovementProposal,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner.put_admitted_proposal(proposal)
+            }
+
+            fn health_check(&self) -> Result<(), ConsensusStateError> {
+                self.inner.health_check()
+            }
+        }
+
+        let spy = Arc::new(SpyStateStore {
+            inner: SqliteConsensusStateStore::in_memory_with_durability(
+                SqliteDurabilityMode::WalNormal,
+            )
+            .unwrap(),
+            worker_thread: std::thread::current().id(),
+            dag_lock: Mutex::new(None),
+            replay_lock: Mutex::new(None),
+            blocking_calls: AtomicUsize::new(0),
+        });
+
+        let engine = MysticetiConsensusEngine::with_state_store(
+            "node-blocking-check".into(),
+            SigningKey::generate(&mut OsRng),
+            AfirReplayPolicy::default(),
+            None,
+            Arc::clone(&spy) as Arc<dyn ConsensusStateStore>,
+        )
+        .unwrap();
+        *spy.dag_lock.lock().unwrap() = Some(Arc::clone(&engine.dag));
+        *spy.replay_lock.lock().unwrap() = Some(Arc::clone(&engine.replay_guard));
+
+        let client_sk = SigningKey::generate(&mut OsRng);
+        engine.allow_client(client_sk.verifying_key().to_bytes());
+        let mmr_pqc = MlDsa65KeyPair::generate();
+        let mmr_ed = SigningKey::generate(&mut OsRng);
+        engine
+            .add_trusted_mmr_keys(mmr_pqc.public.clone(), mmr_ed.verifying_key().to_bytes())
+            .unwrap();
+
+        let now = MysticetiConsensusEngine::now_unix_secs();
+        let peak = arkhe_core::hash_blake3(b"peak-spawn-blocking");
+        let msg = HyperspaceMessage::SubmitMmrAnchor {
+            commitment: MmrAnchorCommitment::new_signed(
+                "dev-blocking".into(),
+                1,
+                peak,
+                8,
+                &mmr_pqc,
+                &mmr_ed,
+            ),
+        };
+        let frame = sign_frame(
+            "client-blocking",
+            &client_sk,
+            serde_json::to_vec(&msg).unwrap(),
+            now,
+        );
+
+        let resp = engine.process_authenticated_frame(&frame, now).await;
+        assert!(
+            matches!(resp, HyperspaceResponse::Anchored { round: 1, .. }),
+            "SubmitMmrAnchor deve ancorar via spawn_blocking sem segurar locks, obteve {resp:?}"
+        );
+        assert_eq!(
+            spy.blocking_calls.load(Ordering::SeqCst),
+            3,
+            "esperadas 3 escritas SQLite em spawn_blocking (record_replay_entry, append_dag_block, put_anchored_mmr_root)"
         );
     }
 }

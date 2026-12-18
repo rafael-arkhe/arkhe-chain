@@ -118,6 +118,9 @@ export default function Credentials() {
   const [confirmAction, setConfirmAction] = useState<CredentialsConfirmAction | null>(null);
   const [confirmError, setConfirmError] = useState('');
   const confirmTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const confirmFallbackRef = useRef<HTMLElement | null>(null);
+  const invitationsHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const activationsHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const pending = overview.data?.requests.filter(row => row.status === 'pending') || [];
   const invitations = overview.data?.invitations || [];
   const reviewing = pending.find(row => row.id === selected);
@@ -281,7 +284,9 @@ export default function Credentials() {
               >
                 <div className="directory-header">
                   <div className="directory-title-group">
-                    <h2 id="issued-invitations-heading">Convites emitidos</h2>
+                    <h2 id="issued-invitations-heading" ref={invitationsHeadingRef} tabIndex={-1}>
+                      Convites emitidos
+                    </h2>
                     <span className="directory-count">{invitations.length}</span>
                   </div>
                 </div>
@@ -327,6 +332,7 @@ export default function Credentials() {
                                   disabled={busy}
                                   onClick={event => {
                                     confirmTriggerRef.current = event.currentTarget;
+                                    confirmFallbackRef.current = invitationsHeadingRef.current;
                                     setConfirmError('');
                                     setConfirmAction({
                                       kind: 'revoke-invitation',
@@ -505,7 +511,7 @@ export default function Credentials() {
 
               <section className="credential-requests">
                 <div className="section-heading">
-                  <h2>
+                  <h2 ref={activationsHeadingRef} tabIndex={-1}>
                     <Clock3 size={20} />
                     Solicitações de ativação
                   </h2>
@@ -624,6 +630,7 @@ export default function Credentials() {
                           disabled={busy}
                           onClick={event => {
                             confirmTriggerRef.current = event.currentTarget;
+                            confirmFallbackRef.current = activationsHeadingRef.current;
                             setConfirmError('');
                             setConfirmAction({
                               kind: 'reject-activation',
@@ -774,6 +781,7 @@ export default function Credentials() {
         busy={busy}
         error={confirmError}
         returnFocusTo={confirmTriggerRef}
+        fallbackFocusRef={confirmFallbackRef}
         onConfirm={executeConfirmAction}
       />
     </>

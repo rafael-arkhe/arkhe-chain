@@ -80,17 +80,17 @@ export type TeamReadiness = { activeAuthors: number; activeReviewers: number; pe
 export type Dashboard = { documents: Document[]; tasks: Document[]; counts: { documents: number; published: number; pending: number; events: number }; team?: TeamReadiness | null; auditIntegrity: boolean; rekorConfigured: boolean };
 export type AuditEvent = { seq: number; previous: string; hash: string; event: { at: string; actor: string; action: string; documentId: string | null; details: Record<string, unknown> } };
 export type AuditFilters = { q: string; actor: string; action: string; from: string; to: string };
-export type AuditPageResponse = {
-  items: AuditEvent[];
+export type AuditQueryResponse = {
+  events: AuditEvent[];
   page: number;
   pageSize: number;
   total: number;
   totalPages: number;
-  order: 'asc' | 'desc';
-  filters: AuditFilters;
   facets: { actors: string[]; actions: string[] };
-  summary: { totalEvents: number; documentCount: number; latestAt: string | null };
+  summary: { totalEvents: number; distinctDocuments: number; latestAt: string | null };
+  auditIntegrity: boolean;
 };
+export type AuditPageResponse = AuditQueryResponse;
 export type AuditExportFormat = 'bundle-json' | 'csv' | 'jsonl';
 export type AuditExportJob = {
   id: string;

@@ -812,14 +812,14 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
         self.assertNotIn("arkhe-mmr", deprecated)
         self.assertNotIn("arkhe-pea", deprecated)
         self.assertNotIn("arkhe-observability", deprecated)
+        self.assertNotIn("arkhe-memory", deprecated)
+        self.assertNotIn("arkhe-network", deprecated)
+        self.assertNotIn("arkhe-storage", deprecated)
         self.assertIn("arkhe-observability", registry.get("reserved_crates", {}))
 
-        # Todos os 7 crates remanescentes da Onda 2 + arkhe-tee devem declarar sunset_date e consolidation_status.
+        # Todos os 4 crates remanescentes da Onda 2 + arkhe-tee devem declarar sunset_date e consolidation_status.
         wave2_crates = [
             "arkhe-l10n",
-            "arkhe-storage",
-            "arkhe-memory",
-            "arkhe-network",
             "arkhe-boot",
             "arkhe-evidence-client",
             "arkhe-evidence-service",

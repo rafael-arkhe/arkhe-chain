@@ -2823,6 +2823,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "libc",
+ "metrics",
  "rcgen",
  "serde",
  "serde_json",
