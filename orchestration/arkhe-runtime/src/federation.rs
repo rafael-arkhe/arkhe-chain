@@ -310,9 +310,9 @@ impl FederationConfig {
                     let parts: Vec<&str> = entry.split('|').collect();
                     if parts.len() != 3 {
                         return Err(
-                            "FAIL_CLOSED: ARKHE_VERIFIER_QUORUM entries must be url|domain|pubkey_hex"
-                                .into(),
-                        );
+                        "FAIL_CLOSED: ARKHE_VERIFIER_QUORUM entries must be url|domain|pubkey_hex"
+                            .into(),
+                    );
                     }
                     let key_bytes = hex::decode(parts[2].trim())
                         .map_err(|e| format!("FAIL_CLOSED: invalid quorum pubkey hex: {e}"))?;
@@ -516,6 +516,61 @@ impl FederationCoordinator {
         })
     }
 
+    /// Constructs a validated multi-hub [`FederationCoordinator`] attached to `sink` and
+    /// rehydrates `(logical_clock, last_audit_hash)` from `sink` before serving requests.
+    pub async fn try_new_with_audit_sink(
+        config: FederationConfig,
+        sink: Arc<dyn CorrelatedAuditSink>,
+    ) -> Result<Self, FederationError> {
+        config.validate()?;
+        let tail = sink
+            .latest_tail(&config.instance_id)
+            .await
+            .map_err(FederationError::AuditSinkFailed)?;
+        let (logical_clock, last_audit_hash) = tail.unwrap_or((0, [0u8; 32]));
+        Ok(Self {
+            config,
+            round_counter: AtomicU64::new(1),
+            audit_sink: sink,
+            emergent_aggregator: Arc::new(FleetEmergentEffectAggregator::new(
+                EmergentPolicyBudget::default(),
+            )),
+            effect_profile: EffectProfile::default(),
+            quarantine_state: RwLock::new(None),
+            logical_clock: AtomicU64::new(logical_clock),
+            last_audit_hash: Mutex::new(last_audit_hash),
+        })
+    }
+
+    /// Rehydrates `logical_clock` and `last_audit_hash` from the attached [`CorrelatedAuditSink`]
+    /// for this coordinator's `instance_id`.
+    pub async fn rehydrate_audit_tail(&self) -> Result<Option<(u64, [u8; 32])>, FederationError> {
+        let tail = self
+            .audit_sink
+            .latest_tail(&self.config.instance_id)
+            .await
+            .map_err(FederationError::AuditSinkFailed)?;
+        if let Some((clock, hash)) = tail {
+            self.logical_clock.store(clock, Ordering::Release);
+            let mut guard = self
+                .last_audit_hash
+                .lock()
+                .map_err(|_| FederationError::AuditSinkFailed("audit hash lock poisoned".into()))?;
+            *guard = hash;
+        }
+        Ok(tail)
+    }
+
+    /// Attaches a durable append-only [`CorrelatedAuditSink`] and rehydrates tail chain state.
+    pub async fn with_audit_sink_rehydrated(
+        mut self,
+        sink: Arc<dyn CorrelatedAuditSink>,
+    ) -> Result<Self, FederationError> {
+        self.audit_sink = sink;
+        self.rehydrate_audit_tail().await?;
+        Ok(self)
+    }
+
     /// Attaches a durable append-only [`CorrelatedAuditSink`].
     #[must_use]
     pub fn with_audit_sink(mut self, sink: Arc<dyn CorrelatedAuditSink>) -> Self {
@@ -572,8 +627,8 @@ impl FederationCoordinator {
                 trusted.push(hub.hub_verifying_key);
             }
         }
-        let (order_digest, _) = verify_quarantine_order_any_trusted(&order, &trusted).map_err(
-            |err| match err {
+        let (order_digest, _) =
+            verify_quarantine_order_any_trusted(&order, &trusted).map_err(|err| match err {
                 ContractError::ProtocolVersionMismatch { expected, actual } => {
                     FederationError::ProtocolVersionMismatch { expected, actual }
                 }
@@ -581,17 +636,17 @@ impl FederationCoordinator {
                     stage: "network_quarantine",
                     reason: other.to_string(),
                 },
-            },
-        )?;
+            })?;
 
         let active = order.expires_at_unix > now_unix;
         if active {
-            let mut guard = self.quarantine_state.write().map_err(|_| {
-                FederationError::ContractRejected {
-                    stage: "network_quarantine",
-                    reason: "quarantine_state lock poisoned".into(),
-                }
-            })?;
+            let mut guard =
+                self.quarantine_state
+                    .write()
+                    .map_err(|_| FederationError::ContractRejected {
+                        stage: "network_quarantine",
+                        reason: "quarantine_state lock poisoned".into(),
+                    })?;
             *guard = Some(order.clone());
         }
 
@@ -818,12 +873,11 @@ impl FederationCoordinator {
         let (proposal, proposal_digest, cognition_vk) = match selected_proposal {
             Some(p) => p,
             None => {
-                let err = last_cognition_err.unwrap_or_else(|| {
-                    FederationError::ServiceUnavailable {
+                let err =
+                    last_cognition_err.unwrap_or_else(|| FederationError::ServiceUnavailable {
                         stage: "cognition",
                         reason: "no regional cognition hub available".into(),
-                    }
-                });
+                    });
                 self.record_block(
                     store,
                     &correlation_id,
@@ -1556,12 +1610,14 @@ impl FederationCoordinator {
         {
             return Err(FederationError::ProtocolVersionMismatch { expected, actual });
         }
-        let proposal = cog_resp.proposal.ok_or_else(|| FederationError::ContractRejected {
-            stage: "cognition",
-            reason: format!("hub={}: missing CognitiveProposal in response", hub.hub_id),
-        })?;
-        let proposal_digest = verify_proposal(&proposal, &hub.cognition_verifying_key).map_err(
-            |e| match e {
+        let proposal = cog_resp
+            .proposal
+            .ok_or_else(|| FederationError::ContractRejected {
+                stage: "cognition",
+                reason: format!("hub={}: missing CognitiveProposal in response", hub.hub_id),
+            })?;
+        let proposal_digest =
+            verify_proposal(&proposal, &hub.cognition_verifying_key).map_err(|e| match e {
                 ContractError::ProtocolVersionMismatch { expected, actual } => {
                     FederationError::ProtocolVersionMismatch { expected, actual }
                 }
@@ -1569,8 +1625,7 @@ impl FederationCoordinator {
                     stage: "cognition",
                     reason: format!("hub={}: {other}", hub.hub_id),
                 },
-            },
-        )?;
+            })?;
         if proposal.intent_digest.as_slice() != intent_digest.as_slice() {
             return Err(FederationError::ContractRejected {
                 stage: "cognition",

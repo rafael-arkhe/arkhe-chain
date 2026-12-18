@@ -1077,3 +1077,335 @@ impl DispatchJournal for PgDispatchJournal {
         })
     }
 }
+
+/// Default bounded query timeout enforced on [`PgCorrelatedAuditSink`] operations so
+/// PostgreSQL stalls fail closed promptly instead of hanging federated execution.
+pub const DEFAULT_CORRELATED_AUDIT_QUERY_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
+/// Durable, tenant-isolated PostgreSQL implementation of
+/// [`crate::emergent_aggregator::CorrelatedAuditSink`].
+///
+/// Uses `arkhe-sql` transaction-local tenant binding (`set_tenant`) with
+/// `FORCE ROW LEVEL SECURITY` under the least-privilege `arkhe_append` / `arkhe_read`
+/// roles and rejects login roles with `SUPERUSER`, `BYPASSRLS`, `CREATEROLE`, or `CREATEDB`.
+pub struct PgCorrelatedAuditSink {
+    pool: PgPool,
+    tenant: String,
+    query_timeout: std::time::Duration,
+}
+
+impl PgCorrelatedAuditSink {
+    /// Connects to PostgreSQL using a restricted login role and verifies schema and
+    /// least-privilege role access before serving.
+    pub async fn connect(url: &str, tenant: &str) -> Result<Self, String> {
+        if tenant.trim().is_empty() {
+            return Err("tenant is required".into());
+        }
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .acquire_timeout(DEFAULT_CORRELATED_AUDIT_QUERY_TIMEOUT)
+            .connect(url)
+            .await
+            .map_err(|e| e.to_string())?;
+        Self::from_pool(pool, tenant).await
+    }
+
+    /// Wraps an existing [`PgPool`] after rejecting privileged roles and probing
+    /// `arkhe_append` / `arkhe_read` access on `federation_correlated_audit_records`.
+    pub async fn from_pool(pool: PgPool, tenant: &str) -> Result<Self, String> {
+        if tenant.trim().is_empty() {
+            return Err("tenant is required".into());
+        }
+        let privileged: bool = tokio::time::timeout(
+            DEFAULT_CORRELATED_AUDIT_QUERY_TIMEOUT,
+            sqlx::query_scalar(
+                "SELECT rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb
+                 FROM pg_roles WHERE rolname = current_user",
+            )
+            .fetch_one(&pool),
+        )
+        .await
+        .map_err(|_| "FAIL_CLOSED: correlated audit role privilege check timed out".to_string())?
+        .map_err(|e| e.to_string())?;
+        if privileged {
+            return Err(
+                "correlated audit database role must not have administrative or RLS-bypass privileges"
+                    .into(),
+            );
+        }
+
+        let sink = Self {
+            pool,
+            tenant: tenant.to_owned(),
+            query_timeout: DEFAULT_CORRELATED_AUDIT_QUERY_TIMEOUT,
+        };
+        for role in ["arkhe_append", "arkhe_read"] {
+            let mut tx = sink.begin_audit_tx(role).await?;
+            tokio::time::timeout(
+                sink.query_timeout,
+                sqlx::query(
+                    "SELECT logical_clock FROM federation_correlated_audit_records LIMIT 0",
+                )
+                .execute(&mut *tx),
+            )
+            .await
+            .map_err(|_| {
+                format!("FAIL_CLOSED: correlated audit startup probe timed out for role '{role}'")
+            })?
+            .map_err(|e| e.to_string())?;
+            tx.commit().await.map_err(|e| e.to_string())?;
+        }
+        Ok(sink)
+    }
+
+    /// Overrides the bounded query timeout enforced on sink operations.
+    #[must_use]
+    pub fn with_query_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.query_timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub fn tenant(&self) -> &str {
+        &self.tenant
+    }
+
+    #[must_use]
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    async fn begin_audit_tx(&self, role: &str) -> Result<Transaction<'_, Postgres>, String> {
+        let stmt = match role {
+            "arkhe_append" => "SET LOCAL ROLE arkhe_append",
+            "arkhe_read" => "SET LOCAL ROLE arkhe_read",
+            _ => return Err(format!("invalid correlated audit storage role: {role}")),
+        };
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query(stmt)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        arkhe_sql::tenant::set_tenant(&mut tx, &self.tenant)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(tx)
+    }
+
+    /// Reads all persisted correlated audit records for the bound tenant in append order.
+    pub async fn read_all_records(
+        &self,
+    ) -> Result<Vec<arkhe_federation_proto::CorrelatedAuditRecord>, String> {
+        let timeout = self.query_timeout;
+        tokio::time::timeout(timeout, async {
+            let mut tx = self.begin_audit_tx("arkhe_read").await?;
+            let rows = sqlx::query(
+                "SELECT protocol_version, instance_id, region_id, correlation_id,
+                        logical_clock, source_component, stage, intent_digest,
+                        error_code, payload_digest, prev_hash, canonical_digest,
+                        signer_public_key, signature
+                 FROM federation_correlated_audit_records
+                 WHERE tenant_id = $1
+                 ORDER BY seq ASC, logical_clock ASC",
+            )
+            .bind(&self.tenant)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| format!("failed to read correlated audit records: {e}"))?;
+            tx.commit().await.map_err(|e| e.to_string())?;
+
+            let mut records = Vec::with_capacity(rows.len());
+            for row in rows {
+                let clock_raw: i64 = row.get("logical_clock");
+                let logical_clock = u64::try_from(clock_raw).map_err(|_| {
+                    format!("FAIL_CLOSED: negative logical_clock {clock_raw} in PostgreSQL")
+                })?;
+                records.push(arkhe_federation_proto::CorrelatedAuditRecord {
+                    protocol_version: row.get("protocol_version"),
+                    instance_id: row.get("instance_id"),
+                    region_id: row.get("region_id"),
+                    correlation_id: row.get("correlation_id"),
+                    logical_clock,
+                    source_component: row.get("source_component"),
+                    stage: row.get("stage"),
+                    intent_digest: row.get("intent_digest"),
+                    error_code: row.get("error_code"),
+                    payload_digest: row.get("payload_digest"),
+                    prev_hash: row.get("prev_hash"),
+                    canonical_digest: row.get("canonical_digest"),
+                    signer_public_key: row.get("signer_public_key"),
+                    signature: row.get("signature"),
+                });
+            }
+            Ok(records)
+        })
+        .await
+        .map_err(|_| {
+            format!(
+                "FAIL_CLOSED: correlated audit read timed out after {}ms",
+                timeout.as_millis()
+            )
+        })?
+    }
+
+    /// Exports all tenant audit records as canonical NDJSON lines compatible with
+    /// [`crate::emergent_aggregator::verify_correlated_audit_log`].
+    pub async fn export_ndjson_string(&self) -> Result<String, String> {
+        let records = self.read_all_records().await?;
+        let mut out = String::new();
+        for record in &records {
+            let persisted =
+                crate::emergent_aggregator::PersistedCorrelatedAuditLine::from_proto(record);
+            let line = serde_json::to_string(&persisted)
+                .map_err(|e| format!("failed to serialize correlated audit line: {e}"))?;
+            out.push_str(&line);
+            out.push('\n');
+        }
+        Ok(out)
+    }
+
+    /// Exports all tenant audit records to an NDJSON file for offline verification via
+    /// [`crate::emergent_aggregator::verify_correlated_audit_log`].
+    pub async fn export_ndjson_to_path(&self, path: &std::path::Path) -> Result<usize, String> {
+        use std::io::Write;
+
+        let records = self.read_all_records().await?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create export directory: {e}"))?;
+            }
+        }
+        let mut file = std::fs::File::create(path)
+            .map_err(|e| format!("failed to create export file {}: {e}", path.display()))?;
+        for record in &records {
+            let persisted =
+                crate::emergent_aggregator::PersistedCorrelatedAuditLine::from_proto(record);
+            let mut line = serde_json::to_string(&persisted)
+                .map_err(|e| format!("failed to serialize correlated audit line: {e}"))?;
+            line.push('\n');
+            file.write_all(line.as_bytes())
+                .map_err(|e| format!("failed to write exported audit line: {e}"))?;
+        }
+        file.flush()
+            .map_err(|e| format!("failed to flush exported audit log: {e}"))?;
+        file.sync_data()
+            .map_err(|e| format!("failed to sync exported audit log: {e}"))?;
+        Ok(records.len())
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::emergent_aggregator::CorrelatedAuditSink for PgCorrelatedAuditSink {
+    async fn append_record(
+        &self,
+        record: arkhe_federation_proto::CorrelatedAuditRecord,
+    ) -> Result<(), String> {
+        let logical_clock = i64::try_from(record.logical_clock).map_err(|_| {
+            format!(
+                "FAIL_CLOSED: logical_clock {} exceeds PostgreSQL bigint",
+                record.logical_clock
+            )
+        })?;
+        if record.intent_digest.len() != 32
+            || record.payload_digest.len() != 32
+            || record.prev_hash.len() != 32
+            || record.canonical_digest.len() != 32
+            || record.signer_public_key.len() != 32
+            || record.signature.len() != 64
+        {
+            return Err(
+                "FAIL_CLOSED: malformed correlated audit cryptographic field length".into(),
+            );
+        }
+
+        let timeout = self.query_timeout;
+        tokio::time::timeout(timeout, async {
+            let mut tx = self.begin_audit_tx("arkhe_append").await?;
+            sqlx::query(
+                "INSERT INTO federation_correlated_audit_records (
+                    tenant_id, protocol_version, instance_id, region_id, correlation_id,
+                    logical_clock, source_component, stage, intent_digest, error_code,
+                    payload_digest, prev_hash, canonical_digest, signer_public_key, signature
+                 ) VALUES (
+                    $1, $2, $3, $4, $5,
+                    $6, $7, $8, $9, $10,
+                    $11, $12, $13, $14, $15
+                 )",
+            )
+            .bind(&self.tenant)
+            .bind(&record.protocol_version)
+            .bind(&record.instance_id)
+            .bind(&record.region_id)
+            .bind(&record.correlation_id)
+            .bind(logical_clock)
+            .bind(&record.source_component)
+            .bind(&record.stage)
+            .bind(&record.intent_digest)
+            .bind(&record.error_code)
+            .bind(&record.payload_digest)
+            .bind(&record.prev_hash)
+            .bind(&record.canonical_digest)
+            .bind(&record.signer_public_key)
+            .bind(&record.signature)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("FAIL_CLOSED: failed to persist correlated audit record: {e}"))?;
+            tx.commit().await.map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| {
+            format!(
+                "FAIL_CLOSED: correlated audit append timed out after {}ms",
+                timeout.as_millis()
+            )
+        })?
+    }
+
+    async fn latest_tail(&self, instance_id: &str) -> Result<Option<(u64, [u8; 32])>, String> {
+        if instance_id.trim().is_empty() {
+            return Err("FAIL_CLOSED: instance_id is required for tail recovery".into());
+        }
+        let timeout = self.query_timeout;
+        tokio::time::timeout(timeout, async {
+            let mut tx = self.begin_audit_tx("arkhe_read").await?;
+            let row = sqlx::query(
+                "SELECT logical_clock, canonical_digest
+                 FROM federation_correlated_audit_records
+                 WHERE tenant_id = $1 AND instance_id = $2
+                 ORDER BY logical_clock DESC
+                 LIMIT 1",
+            )
+            .bind(&self.tenant)
+            .bind(instance_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("FAIL_CLOSED: failed to query correlated audit tail: {e}"))?;
+            tx.commit().await.map_err(|e| e.to_string())?;
+
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let clock_raw: i64 = row.get("logical_clock");
+            let logical_clock = u64::try_from(clock_raw).map_err(|_| {
+                format!("FAIL_CLOSED: negative logical_clock {clock_raw} in PostgreSQL")
+            })?;
+            let digest_bytes: Vec<u8> = row.get("canonical_digest");
+            let digest: [u8; 32] = digest_bytes.try_into().map_err(|_| {
+                format!(
+                    "FAIL_CLOSED: corrupted canonical_digest length for instance '{instance_id}'"
+                )
+            })?;
+            Ok(Some((logical_clock, digest)))
+        })
+        .await
+        .map_err(|_| {
+            format!(
+                "FAIL_CLOSED: correlated audit tail recovery timed out after {}ms",
+                timeout.as_millis()
+            )
+        })?
+    }
+}

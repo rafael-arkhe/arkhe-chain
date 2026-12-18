@@ -2107,3 +2107,272 @@ async fn pg_correlated_audit_schema_and_rls_contract() {
 
     pool.close().await;
 }
+
+#[cfg(feature = "postgres-integration")]
+#[tokio::test]
+async fn pg_federated_audit_sink_preserves_chain_across_restart() {
+    use arkhe_runtime::{
+        emergent_aggregator::verify_correlated_audit_log, pg_broker::PgCorrelatedAuditSink,
+    };
+    use std::collections::HashMap;
+
+    let runtime_url = std::env::var("ARKHE_TEST_DATABASE_URL")
+        .expect("ARKHE_TEST_DATABASE_URL must be set for postgres-integration restart test");
+    let tenant_id = format!("fed-audit-restart-{}", uuid::Uuid::new_v4().simple());
+
+    let (cfg, gateway_key, _, _, rt_key, _) = spawn_mesh(false, false).await;
+
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+
+    // Process 1: starts fresh, executes intent 1, persists correlated audit record(s) to PostgreSQL.
+    let sink_before_restart = Arc::new(
+        PgCorrelatedAuditSink::connect(&runtime_url, &tenant_id)
+            .await
+            .expect("connect PgCorrelatedAuditSink before restart"),
+    );
+    let coord_before_restart =
+        FederationCoordinator::try_new_with_audit_sink(cfg.clone(), sink_before_restart)
+            .await
+            .expect("initialize coordinator before restart");
+
+    let intent_1 = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    coord_before_restart
+        .execute_federated_work(&gate, &store, &executor, &policy, intent_1)
+        .await
+        .expect("first federated execution must succeed");
+    drop(coord_before_restart);
+
+    // Process 2 (simulated container replacement): reconnects to PostgreSQL for the same instance_id,
+    // rehydrates (logical_clock, last_audit_hash), and executes intent 2.
+    let sink_after_restart = Arc::new(
+        PgCorrelatedAuditSink::connect(&runtime_url, &tenant_id)
+            .await
+            .expect("connect PgCorrelatedAuditSink after restart"),
+    );
+    let coord_after_restart =
+        FederationCoordinator::try_new_with_audit_sink(cfg.clone(), sink_after_restart.clone())
+            .await
+            .expect("initialize coordinator after restart with tail rehydration");
+
+    let mut intent_2 = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent_2.request_identity = vec![9u8; 32];
+    sign_work_intent(&mut intent_2, &gateway_key);
+    coord_after_restart
+        .execute_federated_work(&gate, &store, &executor, &policy, intent_2)
+        .await
+        .expect("second federated execution after restart must succeed");
+
+    // Export tenant rows to NDJSON and verify offline with verify_correlated_audit_log.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "arkhe-pg-fed-audit-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let export_path = tmp_dir.join("exported_correlated_audit.ndjson");
+
+    let exported_count = sink_after_restart
+        .export_ndjson_to_path(&export_path)
+        .await
+        .expect("export PostgreSQL audit rows to NDJSON");
+    assert!(
+        exported_count >= 2,
+        "expected at least 2 exported audit records across restart, got {exported_count}"
+    );
+
+    let mut trusted_keys = HashMap::new();
+    trusted_keys.insert(cfg.instance_id.clone(), rt_key.verifying_key());
+
+    let verified = verify_correlated_audit_log(&export_path, &trusted_keys)
+        .expect("offline verification across restart must succeed with unbroken prev_hash chain");
+    assert_eq!(verified.len(), exported_count);
+    assert_eq!(verified[0].prev_hash, vec![0u8; 32]);
+    assert_eq!(verified[1].prev_hash, verified[0].canonical_digest);
+    assert!(
+        verified[1].logical_clock > verified[0].logical_clock,
+        "logical_clock must strictly increase across restart"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[cfg(feature = "postgres-integration")]
+#[tokio::test]
+async fn pg_correlated_audit_sink_enforces_tenant_rls() {
+    use arkhe_federation_proto::{sign_correlated_audit_record, CorrelatedAuditRecord};
+    use arkhe_runtime::{
+        emergent_aggregator::CorrelatedAuditSink, pg_broker::PgCorrelatedAuditSink,
+    };
+
+    let runtime_url = std::env::var("ARKHE_TEST_DATABASE_URL")
+        .expect("ARKHE_TEST_DATABASE_URL must be set for postgres-integration RLS test");
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let tenant_a = format!("tenant-a-{suffix}");
+    let tenant_b = format!("tenant-b-{suffix}");
+    let instance_id = format!("inst-rls-{suffix}");
+
+    let sink_a = PgCorrelatedAuditSink::connect(&runtime_url, &tenant_a)
+        .await
+        .expect("connect sink_a");
+    let sink_b = PgCorrelatedAuditSink::connect(&runtime_url, &tenant_b)
+        .await
+        .expect("connect sink_b");
+
+    let key = SigningKey::from_bytes(&[41u8; 32]);
+    let mut rec = CorrelatedAuditRecord {
+        protocol_version: PROTOCOL_VERSION.into(),
+        instance_id: instance_id.clone(),
+        region_id: "us-east-1".into(),
+        correlation_id: format!("corr-rls-{suffix}"),
+        logical_clock: 1,
+        source_component: "arkhe-runtime".into(),
+        stage: "federated_execution".into(),
+        intent_digest: vec![0x31; 32],
+        error_code: String::new(),
+        payload_digest: vec![0x32; 32],
+        prev_hash: vec![0u8; 32],
+        canonical_digest: Vec::new(),
+        signer_public_key: Vec::new(),
+        signature: Vec::new(),
+    };
+    let digest = sign_correlated_audit_record(&mut rec, &key);
+
+    sink_a
+        .append_record(rec.clone())
+        .await
+        .expect("tenant A append must succeed");
+
+    // Tenant A reads its own tail and records.
+    assert_eq!(
+        sink_a.latest_tail(&instance_id).await.unwrap(),
+        Some((1, digest))
+    );
+    assert_eq!(sink_a.read_all_records().await.unwrap().len(), 1);
+
+    // Tenant B must not see tenant A's records or tail.
+    assert_eq!(sink_b.latest_tail(&instance_id).await.unwrap(), None);
+    assert!(
+        sink_b.read_all_records().await.unwrap().is_empty(),
+        "tenant B must not read tenant A audit records"
+    );
+
+    // Tenant B attempting to forge an INSERT into tenant A's chain must be rejected by FORCE RLS.
+    let mut tx = sink_b.pool().begin().await.unwrap();
+    sqlx::query("SET LOCAL ROLE arkhe_append")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    arkhe_sql::tenant::set_tenant(&mut tx, &tenant_b)
+        .await
+        .unwrap();
+    let cross_tenant_insert = sqlx::query(
+        "INSERT INTO federation_correlated_audit_records (
+            tenant_id, protocol_version, instance_id, region_id, correlation_id,
+            logical_clock, source_component, stage, intent_digest, error_code,
+            payload_digest, prev_hash, canonical_digest, signer_public_key, signature
+         ) VALUES (
+            $1, $2, $3, $4, $5,
+            $6, $7, $8, $9, $10,
+            $11, $12, $13, $14, $15
+         )",
+    )
+    .bind(&tenant_a)
+    .bind(&rec.protocol_version)
+    .bind(&rec.instance_id)
+    .bind(&rec.region_id)
+    .bind("forged-cross-tenant")
+    .bind(2_i64)
+    .bind(&rec.source_component)
+    .bind(&rec.stage)
+    .bind(&rec.intent_digest)
+    .bind(&rec.error_code)
+    .bind(&rec.payload_digest)
+    .bind(&rec.canonical_digest)
+    .bind(&rec.canonical_digest)
+    .bind(&rec.signer_public_key)
+    .bind(&rec.signature)
+    .execute(&mut *tx)
+    .await;
+    assert!(
+        cross_tenant_insert.is_err(),
+        "RLS WITH CHECK must reject tenant B inserting into tenant A's audit chain"
+    );
+    let _ = tx.rollback().await;
+}
+
+#[cfg(feature = "postgres-integration")]
+#[tokio::test]
+async fn pg_correlated_audit_sink_rejects_privileged_role() {
+    use arkhe_runtime::pg_broker::PgCorrelatedAuditSink;
+    use sqlx::PgPool;
+
+    let admin_url = std::env::var("ARKHE_TEST_ADMIN_DATABASE_URL")
+        .or_else(|_| std::env::var("ARKHE_TEST_PREVIEW_ADMIN_DATABASE_URL"))
+        .expect("ARKHE_TEST_ADMIN_DATABASE_URL must be set for privileged role rejection test");
+
+    // 1. SUPERUSER role must be rejected fail-closed.
+    let super_err = PgCorrelatedAuditSink::connect(&admin_url, "tenant-priv")
+        .await
+        .err()
+        .expect("SUPERUSER role must be rejected");
+    assert!(
+        super_err.contains("administrative or RLS-bypass"),
+        "unexpected error for SUPERUSER role: {super_err}"
+    );
+
+    // 2. Non-superuser role with BYPASSRLS must also be rejected fail-closed.
+    let admin_pool = PgPool::connect(&admin_url).await.unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let bypass_role = format!("audit_bypassrls_{suffix}");
+    let bypass_pass = format!("pw_{suffix}");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE ROLE {bypass_role} LOGIN PASSWORD '{bypass_pass}' NOSUPERUSER BYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT"
+    )))
+    .execute(&admin_pool)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "GRANT arkhe_append, arkhe_read TO {bypass_role}"
+    )))
+    .execute(&admin_pool)
+    .await
+    .unwrap();
+
+    // Build URL with bypass_role credentials using the admin host/port/db.
+    let after_scheme = admin_url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .expect("valid postgres URL");
+    let host_and_db = after_scheme
+        .split_once('@')
+        .map(|(_, rhs)| rhs)
+        .unwrap_or(after_scheme);
+    let bypass_url = format!("postgresql://{bypass_role}:{bypass_pass}@{host_and_db}");
+
+    let bypass_result = PgCorrelatedAuditSink::connect(&bypass_url, "tenant-priv").await;
+
+    // Clean up temporary role before asserting.
+    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP ROLE IF EXISTS {bypass_role}"
+    )))
+    .execute(&admin_pool)
+    .await;
+    admin_pool.close().await;
+
+    let bypass_err = bypass_result
+        .err()
+        .expect("BYPASSRLS role must be rejected");
+    assert!(
+        bypass_err.contains("administrative or RLS-bypass"),
+        "unexpected error for BYPASSRLS role: {bypass_err}"
+    );
+}
