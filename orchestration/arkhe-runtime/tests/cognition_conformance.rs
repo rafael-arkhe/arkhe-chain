@@ -1777,7 +1777,8 @@ fn runtime_acal_coupling_fails_on_lesion_noop() {
 
         let mut g_c = MetacognitiveGate::default();
         let mut g_l = MetacognitiveGate::default();
-        let _ = g_l.acal_lesion_metacognition();
+        let lesion = g_l.acal_lesion_metacognition();
+        assert!(lesion.applied && !lesion.active_now);
 
         let ev_c = runtime_allowed.evaluate_cognitive_proposal_with_acal(
             &bridge, &intent, &tel, &policy, &mut g_c, seed, None,
@@ -2394,4 +2395,228 @@ async fn runtime_cognitive_orchestrator_executes_deterministic_engines_and_enfor
         .await
         .unwrap()
         .is_some());
+}
+
+/// Garante em runtime que `ingest_acal_into_gate` inspeciona `LesionReport` e
+/// `AttentionLesionReport` em modo fail-closed para todos os quatro alvos ACAL,
+/// rejeitando hooks no-op que deixam o subsistema ativo e aceitando `MetacognitiveGate`
+/// real (incluindo re-lesão idempotente).
+#[cfg(feature = "cognition-full")]
+#[test]
+fn ingest_acal_into_gate_fails_closed_when_lesion_report_is_noop() {
+    use arkhe_cognition_bridge::{
+        AcalBroadcastEventIpc, AcalCompetingSignalIpc, AcalProcessObservationIpc, AcalProvenance,
+        AcalSchemaError, AcalSelfReportIpc, AcalTauLabel, AcalTelemetryIpc,
+        ACAL_IPC_SCHEMA_VERSION,
+    };
+    use arkhe_metacognition::{
+        AccessMarker, AttendedStatus, AttentionLesionReport, AttentionLesionTarget,
+        AttentionProcessObservation, AttentionSchemaSelfModel, AttentionSchemaSnapshot,
+        AttentionSchemaStatus, BroadcastEvent, BroadcastToMetacognition, ControlTransition,
+        LesionReport, MetacognitiveGate, ProcessSelfReport, SelfModelScope, NOISE_THRESHOLD,
+    };
+    use arkhe_runtime::cognition_bridge::ingest_acal_into_gate;
+
+    #[derive(Default)]
+    struct NoOpLesionGate;
+
+    impl BroadcastToMetacognition for NoOpLesionGate {
+        fn on_broadcast(&mut self, event: &BroadcastEvent) -> Option<AccessMarker> {
+            Some(AccessMarker {
+                broadcast_id: event.broadcast_id,
+                attended: true,
+                effective_noise: event.noise_level,
+                noise_threshold: NOISE_THRESHOLD,
+                calibrated_confidence_bps: Some(8_000),
+                exceeds_noise_threshold: false,
+            })
+        }
+
+        fn attended_status(&self) -> AttendedStatus {
+            AttendedStatus {
+                broadcast_active: true,
+                metacognition_active: true,
+                calibration_active: true,
+                monitored_events: 1,
+                access_markers_emitted: 1,
+                last_broadcast_id: None,
+                last_effective_noise: 0.08,
+                noise_threshold: NOISE_THRESHOLD,
+                noise_amplified: false,
+            }
+        }
+
+        fn lesion_metacognition(&mut self) -> LesionReport {
+            LesionReport {
+                applied: false,
+                previous_active: true,
+                active_now: true,
+                effective_noise_after: 0.08,
+                monitored_events: 1,
+            }
+        }
+
+        fn lesion_broadcast(&mut self) -> LesionReport {
+            LesionReport {
+                applied: false,
+                previous_active: true,
+                active_now: true,
+                effective_noise_after: 0.08,
+                monitored_events: 1,
+            }
+        }
+    }
+
+    impl AttentionSchemaSelfModel for NoOpLesionGate {
+        fn update_attention_schema(
+            &mut self,
+            observation: &AttentionProcessObservation,
+        ) -> AttentionSchemaSnapshot {
+            AttentionSchemaSnapshot {
+                step_index: observation.step_index,
+                modeling_scope: SelfModelScope::ProcessDynamics,
+                schema_focus_id: Some(observation.attended_focus_id),
+                estimated_focus_share_bps: observation.actual_focus_share_bps,
+                estimated_competition_bps: observation.actual_competition_bps,
+                tracked_competitors: observation.competing_signals.len(),
+                focus_dwell_steps: 1,
+                focus_transitions_tracked: 1,
+                estimated_transition: observation.actual_transition,
+                schema_active: true,
+                process_model_active: true,
+            }
+        }
+
+        fn metacognitive_self_report(&self) -> ProcessSelfReport {
+            ProcessSelfReport {
+                modeling_scope: SelfModelScope::ProcessDynamics,
+                reported_focus_id: None,
+                reported_focus_share_bps: 10_000,
+                reported_competition_bps: 0,
+                reported_transition: ControlTransition::Acquire,
+                process_confidence_bps: Some(8_500),
+                schema_active: true,
+                process_model_active: true,
+                reported_dwell_steps: 1,
+            }
+        }
+
+        fn attention_schema_status(&self) -> AttentionSchemaStatus {
+            AttentionSchemaStatus {
+                attention_schema_active: true,
+                process_self_model_active: true,
+                modeling_scope: SelfModelScope::ProcessDynamics,
+                updates_processed: 1,
+                focus_transitions_tracked: 1,
+                current_dwell_steps: 1,
+                tracked_focus_id: None,
+            }
+        }
+
+        fn lesion_attention_schema(&mut self) -> AttentionLesionReport {
+            AttentionLesionReport {
+                target: AttentionLesionTarget::AttentionSchema,
+                applied: false,
+                previous_active: true,
+                active_now: true,
+                updates_processed: 1,
+                transitions_tracked_before_lesion: 1,
+            }
+        }
+
+        fn lesion_process_self_model(&mut self) -> AttentionLesionReport {
+            AttentionLesionReport {
+                target: AttentionLesionTarget::ProcessSelfModel,
+                applied: false,
+                previous_active: true,
+                active_now: true,
+                updates_processed: 1,
+                transitions_tracked_before_lesion: 1,
+            }
+        }
+    }
+
+    let base_telemetry = || AcalTelemetryIpc {
+        schema_version: ACAL_IPC_SCHEMA_VERSION.to_string(),
+        provenance: AcalProvenance::InMemorySimulation,
+        tau_status: AcalTauLabel::Derivado,
+        modeling_scope: "ProcessDynamics".into(),
+        observation: AcalProcessObservationIpc {
+            step_index: 1,
+            competing_signals: vec![AcalCompetingSignalIpc {
+                signal_id: "sig-1".into(),
+                label: "anchor".into(),
+                salience_bps: 7_500,
+                noise_level: 0.08,
+            }],
+            attended_focus_id: "sig-1".into(),
+            actual_focus_share_bps: 10_000,
+            actual_competition_bps: 0,
+            actual_transition: "Acquire".into(),
+            first_order_task_succeeded: true,
+        },
+        self_report: AcalSelfReportIpc {
+            modeling_scope: "ProcessDynamics".into(),
+            reported_focus_id: Some("sig-1".into()),
+            reported_focus_share_bps: 10_000,
+            reported_competition_bps: 0,
+            reported_transition: "Acquire".into(),
+            process_confidence_bps: Some(8_500),
+            schema_active: true,
+            process_model_active: true,
+            reported_dwell_steps: 1,
+        },
+        broadcast_event: AcalBroadcastEventIpc {
+            broadcast_id: "sig-1".into(),
+            source_module: "arkhe-runtime-python".into(),
+            salience_bps: 7_500,
+            noise_level: 0.08,
+            effective_noise: 0.08,
+            calibrated_confidence_bps: Some(8_500),
+            broadcast_active: true,
+            metacognition_active: true,
+        },
+        focus_dwell_steps: 1,
+        focus_transitions_tracked: 1,
+    };
+
+    let mut noop_gate = NoOpLesionGate;
+
+    // 1. Cada um dos quatro alvos ACAL deve falhar fechado quando o hook de lesão é no-op.
+    let mut t_bc = base_telemetry();
+    t_bc.broadcast_event.broadcast_active = false;
+    assert!(matches!(
+        ingest_acal_into_gate(&mut noop_gate, &t_bc),
+        Err(AcalSchemaError::MalformedField(msg)) if msg.contains("lesion_broadcast")
+    ));
+
+    let mut t_meta = base_telemetry();
+    t_meta.broadcast_event.metacognition_active = false;
+    assert!(matches!(
+        ingest_acal_into_gate(&mut noop_gate, &t_meta),
+        Err(AcalSchemaError::MalformedField(msg)) if msg.contains("lesion_metacognition")
+    ));
+
+    let mut t_ast = base_telemetry();
+    t_ast.self_report.schema_active = false;
+    assert!(matches!(
+        ingest_acal_into_gate(&mut noop_gate, &t_ast),
+        Err(AcalSchemaError::MalformedField(msg)) if msg.contains("lesion_attention_schema")
+    ));
+
+    let mut t_psm = base_telemetry();
+    t_psm.self_report.process_model_active = false;
+    assert!(matches!(
+        ingest_acal_into_gate(&mut noop_gate, &t_psm),
+        Err(AcalSchemaError::MalformedField(msg)) if msg.contains("lesion_process_self_model")
+    ));
+
+    // 2. MetacognitiveGate real deve aplicar a lesão e permitir re-lesão idempotente.
+    let mut real_gate = MetacognitiveGate::default();
+    let first = ingest_acal_into_gate(&mut real_gate, &t_ast)
+        .expect("lesão real de AttentionSchema deve ser aceita");
+    assert!(!first.schema_active);
+    let second = ingest_acal_into_gate(&mut real_gate, &t_ast)
+        .expect("re-lesão idempotente em gate já lesionado deve ser aceita");
+    assert!(!second.schema_active);
 }
