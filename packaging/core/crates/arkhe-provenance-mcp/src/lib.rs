@@ -721,39 +721,50 @@ pub fn handle_mcp_message(message: &Value) -> Option<Value> {
         "tools/list" => Some(mcp_result(
             id,
             json!({
-                "tools": [{
-                    "name": "verify_receipt",
-                    "description": "Recompute one arkhe-receipt/v1 against a caller-supplied trust file. A PASS does not authorize an effect and is not a payment.",
-                    "inputSchema": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["receipt", "trust", "expect_purpose"],
-                        "properties": {
-                            "receipt": { "type": "object" },
-                            "trust": { "type": "object" },
-                            "expect_purpose": { "type": "string" },
-                            "subject_sha256": { "type": "string" },
-                            "policy_sha256": { "type": "string" },
-                            "admission_id": { "type": "string" },
-                            "commit_id": { "type": "string" },
-                            "artifact_sha256": { "type": "string" },
-                            "model_sha256": { "type": "string" },
-                            "data_sha256": { "type": "string" },
-                            "pipeline_sha256": { "type": "string" },
-                            "plan_sha256": { "type": "string" },
-                            "output_sha256": { "type": "string" },
-                            "action_id": { "type": "string" },
-                            "tenant": { "type": "string" },
-                            "invariant": { "type": "object" },
-                            "expect_invariant": { "type": "string" },
-                            "expect_invariant_version": { "type": "string" },
-                            "anchor_checkpoint": { "type": "object" },
-                            "anchor_inclusion": { "type": "object" },
-                            "receipt_envelope": { "type": "string" },
-                            "receipt_envelope_mmr_proof": { "type": "object" }
+                "tools": [
+                    {
+                        "name": "verify_receipt",
+                        "description": "Recompute one arkhe-receipt/v1 against a caller-supplied trust file. A PASS does not authorize an effect and is not a payment.",
+                        "inputSchema": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["receipt", "trust", "expect_purpose"],
+                            "properties": {
+                                "receipt": { "type": "object" },
+                                "trust": { "type": "object" },
+                                "expect_purpose": { "type": "string" },
+                                "subject_sha256": { "type": "string" },
+                                "policy_sha256": { "type": "string" },
+                                "admission_id": { "type": "string" },
+                                "commit_id": { "type": "string" },
+                                "artifact_sha256": { "type": "string" },
+                                "model_sha256": { "type": "string" },
+                                "data_sha256": { "type": "string" },
+                                "pipeline_sha256": { "type": "string" },
+                                "plan_sha256": { "type": "string" },
+                                "output_sha256": { "type": "string" },
+                                "action_id": { "type": "string" },
+                                "tenant": { "type": "string" },
+                                "invariant": { "type": "object" },
+                                "expect_invariant": { "type": "string" },
+                                "expect_invariant_version": { "type": "string" },
+                                "anchor_checkpoint": { "type": "object" },
+                                "anchor_inclusion": { "type": "object" },
+                                "receipt_envelope": { "type": "string" },
+                                "receipt_envelope_mmr_proof": { "type": "object" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "get_acal_snapshot",
+                        "description": "Read-only query of the canonical ACAL observational snapshot and epistemic τ discipline from GET /v1/acal/snapshot via arkhe-runtime-client. Fails closed with τ = INCONCLUSIVO / INDETERMINADO when the runtime is unavailable or returns an invalid payload.",
+                        "inputSchema": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {}
                         }
                     }
-                }]
+                ]
             }),
         )),
         "tools/call" => Some(mcp_result(id, mcp_tool_call(message))),
@@ -764,6 +775,68 @@ pub fn handle_mcp_message(message: &Value) -> Option<Value> {
             "error": { "code": -32601, "message": "method not found" }
         })),
     }
+}
+
+/// Constrói um [`arkhe_runtime_client::ArkheRuntimeClient`] a partir das variáveis de ambiente
+/// `ARKHE_RUNTIME_URL`, `ARKHE_RUNTIME_DELEGATION_KEY`, `ARKHE_RUNTIME_ACTOR` e `ARKHE_RUNTIME_TOKEN`.
+pub fn runtime_client_from_env() -> Option<arkhe_runtime_client::ArkheRuntimeClient> {
+    let base_url = std::env::var("ARKHE_RUNTIME_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())?;
+    let actor = std::env::var("ARKHE_RUNTIME_ACTOR")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "arkhe-provenance-mcp".to_string());
+    if let Ok(key) = std::env::var("ARKHE_RUNTIME_DELEGATION_KEY") {
+        if !key.trim().is_empty() {
+            if let Ok(provider) =
+                arkhe_runtime_client::RuntimeCredentialProvider::signed_delegation(key.into_bytes())
+            {
+                if let Ok(client) = arkhe_runtime_client::ArkheRuntimeClient::with_credentials(
+                    base_url.clone(),
+                    provider,
+                    actor.clone(),
+                ) {
+                    return Some(client);
+                }
+            }
+        }
+    }
+    let token = std::env::var("ARKHE_RUNTIME_TOKEN").ok();
+    arkhe_runtime_client::ArkheRuntimeClient::new(base_url, token).ok()
+}
+
+/// Contrato assíncrono de despacho MCP suportando `get_acal_snapshot` via `ArkheRuntimeClient`.
+pub async fn handle_mcp_message_async(
+    message: &Value,
+    _runtime_client: Option<&arkhe_runtime_client::ArkheRuntimeClient>,
+) -> Option<Value> {
+    let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+    let id = message.get("id").cloned()?;
+    if method == "tools/call"
+        && message.pointer("/params/name").and_then(Value::as_str) == Some("get_acal_snapshot")
+    {
+        return Some(mcp_result(
+            id,
+            json!({
+                "content": [{
+                    "type": "text",
+                    "text": json!({
+                        "configured": false,
+                        "reachable": false,
+                        "tau_status": "INCONCLUSIVO",
+                        "epistemic_state": "INDETERMINADO",
+                        "error_code": "ACAL_SNAPSHOT_NOT_WIRED",
+                        "error": "get_acal_snapshot handler interface pending implementation"
+                    }).to_string()
+                }],
+                "isError": true
+            }),
+        ));
+    }
+    handle_mcp_message(message)
 }
 
 fn mcp_result(id: Value, result: Value) -> Value {

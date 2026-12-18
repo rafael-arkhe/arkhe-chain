@@ -2588,6 +2588,7 @@ dependencies = [
  "arkhe-l10n",
  "arkhe-observability",
  "arkhe-platform",
+ "arkhe-runtime-client",
  "arkhe-telemetry",
  "arkhe-verify-core",
  "arkhe-verify-primitives",

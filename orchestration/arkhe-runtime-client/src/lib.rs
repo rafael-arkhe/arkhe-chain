@@ -5,8 +5,8 @@
 //! `FederatedWorkRequest`, `AgiPipelineReceiptBundle`, `WorkExecutionResponse`),
 //! autenticação delegada HMAC-SHA256 (`RuntimeCredentialProvider`) e o cliente
 //! assíncrono `ArkheRuntimeClient` para `/v1/work`, `/v1/work/simple`,
-//! `/v1/cognition/handoff`, `/v1/federated/work`, `/v1/evidence/{digest}` e
-//! `/v1/objects/{kind}/{digest}`.
+//! `/v1/cognition/handoff`, `/v1/federated/work`, `/v1/evidence/{digest}`,
+//! `/v1/objects/{kind}/{digest}` e `/v1/acal/snapshot`.
 
 #![deny(unsafe_code)]
 
@@ -814,6 +814,133 @@ pub struct WorkExecutionResponse {
     pub output_tokens: Option<usize>,
 }
 
+/// Rótulo epistemológico explícito (`τ`) canônico do protocolo ACAL.
+///
+/// Sincronizado com `arkhe_cognition_bridge::acal::AcalTauLabel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AcalTauLabel {
+    #[serde(rename = "CONFIRMADO")]
+    Confirmado,
+    #[serde(rename = "REPORTADO")]
+    Reportado,
+    #[serde(rename = "DERIVADO")]
+    Derivado,
+    #[serde(rename = "HIPÓTESE")]
+    Hipotese,
+    #[serde(rename = "NÃO ENCONTRADO")]
+    NaoEncontrado,
+}
+
+impl AcalTauLabel {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirmado => "CONFIRMADO",
+            Self::Reportado => "REPORTADO",
+            Self::Derivado => "DERIVADO",
+            Self::Hipotese => "HIPÓTESE",
+            Self::NaoEncontrado => "NÃO ENCONTRADO",
+        }
+    }
+}
+
+impl std::fmt::Display for AcalTauLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Proveniência estrutural da telemetria ACAL (`acal-ipc/v2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "provenance", rename_all = "snake_case")]
+pub enum AcalProvenance {
+    InMemorySimulation,
+    HardwareAttested {
+        #[serde(default)]
+        attestation_digest: String,
+    },
+}
+
+/// Resumo determinístico do último relatório ACAL ingerido pelo `arkhe-runtime`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AcalBridgeIngestReport {
+    pub provenance: AcalProvenance,
+    pub tau_status: AcalTauLabel,
+    pub modeling_scope: String,
+    pub broadcast_attended: bool,
+    pub effective_noise: f64,
+    pub calibrated_confidence_bps: Option<u16>,
+    pub exceeds_noise_threshold: bool,
+    #[serde(default)]
+    pub actual_focus_share_bps: u16,
+    pub reported_focus_share_bps: u16,
+    pub reported_competition_bps: u16,
+    pub reported_transition: String,
+    pub process_confidence_bps: Option<u16>,
+    pub schema_active: bool,
+    pub process_model_active: bool,
+    pub focus_dwell_steps: u64,
+    pub focus_transitions_tracked: u64,
+}
+
+/// Snapshot observacional retornado por `GET /v1/acal/snapshot` no `arkhe-runtime`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AcalMonitorSnapshot {
+    pub step_index: u64,
+    pub previous_focus: Option<String>,
+    pub monitored_evaluations: u64,
+    pub last_report: Option<AcalBridgeIngestReport>,
+    pub last_derived_noise_level: Option<f64>,
+    pub last_tau_label: Option<String>,
+    pub schema_active: bool,
+    pub process_model_active: bool,
+    pub broadcast_active: bool,
+    pub metacognition_active: bool,
+    pub monitoring_authority: String,
+}
+
+impl AcalMonitorSnapshot {
+    /// Valida invariantes mínimos de integridade e disciplina `τ` em modo fail-closed.
+    pub fn validate(&self) -> Result<(), RuntimeClientError> {
+        if self.monitoring_authority.trim().is_empty() {
+            return Err(RuntimeClientError::InvalidResponse(
+                "snapshot ACAL com monitoring_authority vazio".into(),
+            ));
+        }
+        if let Some(noise) = self.last_derived_noise_level {
+            if !noise.is_finite() || noise < 0.0 {
+                return Err(RuntimeClientError::InvalidResponse(
+                    "snapshot ACAL com last_derived_noise_level inválido".into(),
+                ));
+            }
+        }
+        if let Some(report) = &self.last_report {
+            match &report.provenance {
+                AcalProvenance::InMemorySimulation => {
+                    if !matches!(
+                        report.tau_status,
+                        AcalTauLabel::Derivado | AcalTauLabel::Hipotese
+                    ) {
+                        return Err(RuntimeClientError::InvalidResponse(format!(
+                            "snapshot ACAL inválido: simulação em memória não pode declarar τ={}",
+                            report.tau_status
+                        )));
+                    }
+                }
+                AcalProvenance::HardwareAttested { attestation_digest } => {
+                    if attestation_digest.trim().is_empty() {
+                        return Err(RuntimeClientError::InvalidResponse(
+                            "snapshot ACAL inválido: hardware_attested exige attestation_digest"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Erros retornados pelo `ArkheRuntimeClient`.
 #[derive(Debug, Error)]
 pub enum RuntimeClientError {
@@ -1209,6 +1336,31 @@ impl ArkheRuntimeClient {
             })?;
         parse_json_response(resp).await
     }
+
+    /// Consulta o snapshot observacional ACAL em `GET /v1/acal/snapshot` no `arkhe-runtime`.
+    pub async fn get_acal_snapshot(&self) -> Result<AcalMonitorSnapshot, RuntimeClientError> {
+        self.get_acal_snapshot_for_actor(&self.default_actor).await
+    }
+
+    /// Consulta `GET /v1/acal/snapshot` autenticando como `actor` e validando o payload fail-closed.
+    pub async fn get_acal_snapshot_for_actor(
+        &self,
+        actor: &str,
+    ) -> Result<AcalMonitorSnapshot, RuntimeClientError> {
+        let url = format!("{}/v1/acal/snapshot", self.base_url);
+        let resp = self
+            .apply_auth(self.http.get(&url), actor)
+            .await?
+            .send()
+            .await
+            .map_err(|source| RuntimeClientError::Transport {
+                url: url.clone(),
+                source,
+            })?;
+        let snapshot: AcalMonitorSnapshot = parse_json_response(resp).await?;
+        snapshot.validate()?;
+        Ok(snapshot)
+    }
 }
 
 fn build_http_client(timeout: Duration) -> Result<reqwest::Client, RuntimeClientError> {
@@ -1437,6 +1589,28 @@ mod tests {
                 get(|Path((kind, _digest)): Path<(String, String)>| async move {
                     format!("canonical:{kind}").into_bytes()
                 }),
+            )
+            .route(
+                "/v1/acal/snapshot",
+                get(|headers: HeaderMap| async move {
+                    assert_eq!(
+                        headers.get("authorization").and_then(|v| v.to_str().ok()),
+                        Some("Bearer secret-token")
+                    );
+                    Json(AcalMonitorSnapshot {
+                        step_index: 3,
+                        previous_focus: Some("cc".repeat(32)),
+                        monitored_evaluations: 3,
+                        last_report: None,
+                        last_derived_noise_level: Some(0.12),
+                        last_tau_label: Some("DERIVADO".into()),
+                        schema_active: true,
+                        process_model_active: true,
+                        broadcast_active: true,
+                        metacognition_active: true,
+                        monitoring_authority: "observational_only".into(),
+                    })
+                }),
             );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1460,6 +1634,69 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(obj_bytes, b"canonical:WorkIntent");
+
+        let acal_snap = client.get_acal_snapshot().await.unwrap();
+        assert_eq!(acal_snap.step_index, 3);
+        assert_eq!(acal_snap.monitored_evaluations, 3);
+        assert_eq!(acal_snap.last_tau_label.as_deref(), Some("DERIVADO"));
+        assert!(acal_snap.schema_active);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn client_get_acal_snapshot_fails_closed_on_invalid_payload_or_forged_tau() {
+        let app = Router::new().route(
+            "/v1/acal/snapshot",
+            get(|| async {
+                Json(serde_json::json!({
+                    "step_index": 1,
+                    "previous_focus": null,
+                    "monitored_evaluations": 1,
+                    "last_report": {
+                        "provenance": "in_memory_simulation",
+                        "tau_status": "CONFIRMADO",
+                        "modeling_scope": "ProcessDynamics",
+                        "broadcast_attended": true,
+                        "effective_noise": 0.1,
+                        "calibrated_confidence_bps": 9000,
+                        "exceeds_noise_threshold": false,
+                        "actual_focus_share_bps": 8000,
+                        "reported_focus_share_bps": 8000,
+                        "reported_competition_bps": 2000,
+                        "reported_transition": "Maintain",
+                        "process_confidence_bps": 8500,
+                        "schema_active": true,
+                        "process_model_active": true,
+                        "focus_dwell_steps": 1,
+                        "focus_transitions_tracked": 1
+                    },
+                    "last_derived_noise_level": 0.1,
+                    "last_tau_label": "CONFIRMADO",
+                    "schema_active": true,
+                    "process_model_active": true,
+                    "broadcast_active": true,
+                    "metacognition_active": true,
+                    "monitoring_authority": "observational_only"
+                }))
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = ArkheRuntimeClient::new(format!("http://{addr}"), None).unwrap();
+        let err = client
+            .get_acal_snapshot()
+            .await
+            .expect_err("simulação em memória com CONFIRMADO deve falhar fechado");
+        assert!(
+            matches!(err, RuntimeClientError::InvalidResponse(_)),
+            "esperado InvalidResponse, obtido {err:?}"
+        );
 
         server.abort();
     }
