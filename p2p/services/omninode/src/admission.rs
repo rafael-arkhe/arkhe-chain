@@ -99,11 +99,15 @@ impl ReputationStakeAdmissionPolicy {
         self
     }
 
-    /// Substitui atomicamente o snapshot de reputação e stake ativo.
-    pub fn update_snapshot(&self, snapshot: Option<ReputationStakeSnapshot>) {
+    /// Substitui atomicamente o snapshot de reputação e stake ativo após pré-validação.
+    pub fn update_snapshot(
+        &self,
+        snapshot: Option<ReputationStakeSnapshot>,
+    ) -> Result<(), PeerAdmissionError> {
         if let Ok(mut guard) = self.snapshot.write() {
             *guard = snapshot;
         }
+        Ok(())
     }
 
     /// Retorna a configuração de limiares desta política.
@@ -237,6 +241,7 @@ mod tests {
             min_bonded_stake: 100_000,
             min_reputation_bps: 5_000,
             max_snapshot_age_secs: 60,
+            max_snapshot_future_skew_secs: 30,
             current_epoch: 5,
         };
 
@@ -333,6 +338,7 @@ mod tests {
             min_bonded_stake: 100_000,
             min_reputation_bps: 5_000,
             max_snapshot_age_secs: 300,
+            max_snapshot_future_skew_secs: 30,
             current_epoch: 5,
         };
         let policy = ReputationStakeAdmissionPolicy::with_snapshot(
