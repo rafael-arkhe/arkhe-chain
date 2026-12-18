@@ -21,6 +21,11 @@ pub struct SidecarRequest {
     pub schema: u32,
     pub asset_base64: String,
     pub mime_type: String,
+    /// Âncoras de confiança PEM (certificados X.509) fornecidas via stdin.
+    ///
+    /// Rejeitado explicitamente (fail-closed) quando `--trust-anchors` estiver
+    /// configurado pelo operador, impedindo que o payload stdin sobrescreva
+    /// as âncoras de confiança fixadas na linha de comando.
     #[serde(default)]
     pub trust_anchors_pem: Option<String>,
     #[serde(default)]
@@ -120,6 +125,12 @@ fn build_dsse_receipt(
         }],
     }
 }
+/// Verifica uma requisição do sidecar C2PA de forma offline.
+///
+/// Quando `cli_trust_anchors_pem` (`--trust-anchors`) estiver configurado pelo
+/// operador, o fornecimento de `req.trust_anchors_pem` no payload stdin é
+/// rejeitado explicitamente com erro para evitar sobrescrita das âncoras
+/// fixadas pelo operador.
 pub fn verify_request(
     req: &SidecarRequest,
     cli_trust_anchors_pem: Option<&str>,
