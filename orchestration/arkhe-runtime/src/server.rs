@@ -3290,4 +3290,50 @@ mod probe_tests {
         assert_eq!(body["code"], "TELEMETRY_ATTESTATION_REQUIRED");
         assert_eq!(body["decision"], "EXCLUDED");
     }
+
+    #[tokio::test]
+    async fn federated_work_with_coordinator_rejects_missing_telemetry_attestation() {
+        use ed25519_dalek::SigningKey;
+
+        let telemetry_sk = SigningKey::from_bytes(&[0x78; 32]);
+        let mut state = build_test_live_state(None, Some(build_test_federation_coordinator()));
+        Arc::get_mut(&mut state)
+            .expect("fresh Arc<LiveState> should be uniquely owned")
+            .telemetry_verifying_key = Some(telemetry_sk.verifying_key());
+
+        let app = build_router(state);
+        let digest_hex = "11".repeat(32);
+        let sig_hex = "22".repeat(64);
+        let payload = json!({
+            "protocol_version": "arkhe.federation.v1",
+            "requested_by": "agent-test",
+            "intent_type": "Publish",
+            "target_digest_hex": digest_hex,
+            "parameters_digest_hex": digest_hex,
+            "context_refs_hex": [],
+            "request_identity_hex": digest_hex,
+            "claimed_created_at": 100,
+            "prompt": "test federated missing telemetry_attestation",
+            "canonical_digest_hex": digest_hex,
+            "signer_public_key_hex": digest_hex,
+            "signature_hex": sig_hex
+        });
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/federated/work")
+                    .header("authorization", "Bearer test-bearer-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["code"], "TELEMETRY_ATTESTATION_REQUIRED");
+    }
 }

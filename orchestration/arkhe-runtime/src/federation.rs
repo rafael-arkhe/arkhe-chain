@@ -721,6 +721,7 @@ impl FederationCoordinator {
 
     /// Executes the full 5-layer multi-hub `k-of-n` pipeline with collective quarantine,
     /// fail-closed emergent effect aggregation, and durable correlated auditing.
+    #[allow(clippy::too_many_arguments)]
     pub async fn execute_federated_work<
         R: PolicyResolver,
         S: EvidenceCommitter,
