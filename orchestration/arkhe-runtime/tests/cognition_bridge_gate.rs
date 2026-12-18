@@ -445,6 +445,7 @@ async fn acal_monitor_service_preserves_state_across_async_http_evaluations() {
         jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
         calibration: None,
         cognition_orchestrator: None,
+        trusted_evaluator_keys: std::collections::HashMap::new(),
         acal_monitor: Arc::clone(&monitor),
     });
 

@@ -1941,12 +1941,20 @@ async fn runtime_cognitive_orchestrator_executes_deterministic_engines_and_enfor
     let mut cal_provider = InMemoryCalibrationProvider::new();
     cal_provider.insert("scm-prod-cohort", cal_report, vec![report_env]);
 
+    let signing_key = SigningKey::from_bytes(&[9u8; 32]);
+    let evaluator_key_id = "eval-conformance-1".to_string();
+    let trusted_evaluator_keys = std::collections::HashMap::from([(
+        evaluator_key_id.clone(),
+        signing_key.verifying_key().to_bytes(),
+    )]);
+
     let orchestrator = Arc::new(
         DeterministicCognitiveOrchestrator::new(
             nominal_gate(PolicyVerdict::Allow),
             Arc::clone(&store),
         )
-        .with_calibration_provider(Arc::new(cal_provider)),
+        .with_calibration_provider(Arc::new(cal_provider))
+        .with_trusted_evaluator_keys(trusted_evaluator_keys),
     );
     let token = "tok-cognition-conformance-secret";
     let app = cognition_router(Arc::new(CognitiveEndpoint::new(orchestrator, token)));
@@ -2240,8 +2248,6 @@ async fn runtime_cognitive_orchestrator_executes_deterministic_engines_and_enfor
     assert_eq!(protected_plan_resp.status(), StatusCode::FORBIDDEN);
 
     // 5. Dream-RSI em modo sombra via /v1/cognition/shadow-rsi (atestação Ed25519 + rollback).
-    let signing_key = SigningKey::from_bytes(&[9u8; 32]);
-    let eval_pk_hex = hex::encode(signing_key.verifying_key().to_bytes());
     let commit_leaf = |kind: &str, seed: &[u8]| {
         let payload = Digest32::blake3(b"TEST:RT:RSI:LEAF:v1\0", seed);
         let mut env = EvidenceEnvelope {
@@ -2330,7 +2336,7 @@ async fn runtime_cognitive_orchestrator_executes_deterministic_engines_and_enfor
                 rollback_ref,
                 baseline_traces: vec![base_trace.clone()],
                 candidate_traces: vec![bad_trace],
-                evaluator_public_key_hex: eval_pk_hex.clone(),
+                evaluator_key_id: evaluator_key_id.clone(),
                 min_accuracy_gain_bps: 1_000,
                 max_ece_regression_bps: 500,
                 cohort_id: None,
@@ -2356,7 +2362,7 @@ async fn runtime_cognitive_orchestrator_executes_deterministic_engines_and_enfor
                 rollback_ref,
                 baseline_traces: vec![base_trace],
                 candidate_traces: vec![cand_trace],
-                evaluator_public_key_hex: eval_pk_hex,
+                evaluator_key_id,
                 min_accuracy_gain_bps: 1_000,
                 max_ece_regression_bps: 500,
                 cohort_id: Some("scm-prod-cohort".into()),

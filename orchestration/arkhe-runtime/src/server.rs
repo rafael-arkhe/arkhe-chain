@@ -477,6 +477,7 @@ pub struct LiveState {
     pub jti_replay_cache: Arc<crate::http_auth::JtiReplayCache>,
     pub calibration: Option<Arc<CalibrationProjectionService>>,
     pub cognition_orchestrator: Option<Arc<dyn CognitiveOrchestrationEngine>>,
+    pub trusted_evaluator_keys: std::collections::HashMap<String, [u8; 32]>,
     pub acal_monitor: Arc<AcalMonitorService>,
 }
 
@@ -514,7 +515,8 @@ impl LiveState {
                     WeakLiveStateGate(weak_state.clone()),
                     store,
                 )
-                .with_calibration_provider(calibration.clone()),
+                .with_calibration_provider(calibration.clone())
+                .with_trusted_evaluator_keys(self.trusted_evaluator_keys.clone()),
             );
             Self {
                 calibration: Some(calibration),
@@ -2283,7 +2285,8 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
                     WeakLiveStateGate(Arc::downgrade(&state)),
                     state.store.clone(),
                 )
-                .with_calibration_provider(calibration_service.clone()),
+                .with_calibration_provider(calibration_service.clone())
+                .with_trusted_evaluator_keys(state.trusted_evaluator_keys.clone()),
             )
         });
     let calibration_routes = calibration::router_raw(Arc::new(CalibrationEndpoint {
@@ -2798,6 +2801,7 @@ mod probe_tests {
             jti_replay_cache: Arc::new(crate::http_auth::JtiReplayCache::default()),
             calibration: None,
             cognition_orchestrator: None,
+            trusted_evaluator_keys: std::collections::HashMap::new(),
             acal_monitor: Arc::new(AcalMonitorService::new()),
         })
     }

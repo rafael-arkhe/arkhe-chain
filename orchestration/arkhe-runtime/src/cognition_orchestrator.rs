@@ -45,9 +45,89 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
+
+/// Variável de ambiente que define a allowlist de chaves públicas Ed25519
+/// confiáveis para validação de traces em `POST /v1/cognition/shadow-rsi`.
+///
+/// Formatos aceitos:
+/// - Objeto JSON: `{"eval-1": "<64-hex>", "eval-2": "<64-hex>"}`
+/// - Pares separados por vírgula: `eval-1=<64-hex>,eval-2=<64-hex>`
+pub const SHADOW_RSI_EVALUATOR_PUBKEYS_ENV: &str = "ARKHE_SHADOW_RSI_EVALUATOR_PUBKEYS";
+
+fn decode_ed25519_pubkey_hex(key_id: &str, hex_value: &str) -> Result<[u8; 32], String> {
+    if key_id.is_empty() || key_id != key_id.trim() {
+        return Err(format!(
+            "{SHADOW_RSI_EVALUATOR_PUBKEYS_ENV}: evaluator_key_id deve ser não vazio e sem espaços nas extremidades"
+        ));
+    }
+    let raw = hex::decode(hex_value.trim())
+        .map_err(|e| format!("{SHADOW_RSI_EVALUATOR_PUBKEYS_ENV}[{key_id}]: hex inválido ({e})"))?;
+    let bytes: [u8; 32] = raw.try_into().map_err(|_| {
+        format!("{SHADOW_RSI_EVALUATOR_PUBKEYS_ENV}[{key_id}]: chave pública deve conter exatamente 32 bytes")
+    })?;
+    ed25519_dalek::VerifyingKey::from_bytes(&bytes).map_err(|e| {
+        format!(
+            "{SHADOW_RSI_EVALUATOR_PUBKEYS_ENV}[{key_id}]: chave pública Ed25519 inválida ({e})"
+        )
+    })?;
+    Ok(bytes)
+}
+
+/// Faz o parsing estrito de `ARKHE_SHADOW_RSI_EVALUATOR_PUBKEYS` em um mapa
+/// `evaluator_key_id -> [u8; 32]`.
+pub fn parse_shadow_rsi_evaluator_pubkeys(raw: &str) -> Result<HashMap<String, [u8; 32]>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut keys = HashMap::new();
+    if trimmed.starts_with('{') {
+        let parsed: BTreeMap<String, String> = serde_json::from_str(trimmed).map_err(|e| {
+            format!("{SHADOW_RSI_EVALUATOR_PUBKEYS_ENV}: JSON inválido para mapa de chaves ({e})")
+        })?;
+        for (key_id, hex_value) in parsed {
+            let pubkey = decode_ed25519_pubkey_hex(&key_id, &hex_value)?;
+            keys.insert(key_id, pubkey);
+        }
+        return Ok(keys);
+    }
+
+    for entry in trimmed.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (key_id, hex_value) = entry.split_once('=').ok_or_else(|| {
+            format!(
+                "{SHADOW_RSI_EVALUATOR_PUBKEYS_ENV}: entrada inválida '{entry}' (esperado 'key_id=<64-hex>')"
+            )
+        })?;
+        let key_id = key_id.trim();
+        let pubkey = decode_ed25519_pubkey_hex(key_id, hex_value)?;
+        if keys.insert(key_id.to_string(), pubkey).is_some() {
+            return Err(format!(
+                "{SHADOW_RSI_EVALUATOR_PUBKEYS_ENV}: evaluator_key_id duplicado '{key_id}'"
+            ));
+        }
+    }
+    Ok(keys)
+}
+
+/// Carrega a allowlist de chaves de avaliadores shadow-rsi a partir de
+/// `ARKHE_SHADOW_RSI_EVALUATOR_PUBKEYS`. Quando ausente, retorna mapa vazio
+/// (fail-closed: `/v1/cognition/shadow-rsi` responderá HTTP 503).
+pub fn load_shadow_rsi_evaluator_pubkeys_from_env() -> Result<HashMap<String, [u8; 32]>, String> {
+    match std::env::var(SHADOW_RSI_EVALUATOR_PUBKEYS_ENV) {
+        Ok(raw) => parse_shadow_rsi_evaluator_pubkeys(&raw),
+        Err(std::env::VarError::NotPresent) => Ok(HashMap::new()),
+        Err(err) => Err(format!(
+            "falha ao ler {SHADOW_RSI_EVALUATOR_PUBKEYS_ENV}: {err}"
+        )),
+    }
+}
 
 /// Resumo serializável da observação determinística produzida por `arkhe-perception`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +199,10 @@ pub enum CognitiveOrchestrationError {
     InvalidInput(String),
     #[error("isolamento de tenant violado: {0}")]
     TenantViolation(String),
+    #[error("allowlist de chaves de avaliador shadow-rsi não configurada no servidor: {0}")]
+    EvaluatorAllowlistUnconfigured(String),
+    #[error("identificador de avaliador não autorizado na allowlist do servidor: {0}")]
+    UntrustedEvaluatorKey(String),
     #[error("saída protegida rejeitada pelo ContainmentGate: {0}")]
     ContainmentRejected(String),
     #[error("falha no motor cognitivo determinístico: {0}")]
@@ -240,8 +324,8 @@ pub struct ShadowRsiRequest {
     pub rollback_ref: Digest32,
     pub baseline_traces: Vec<ShadowTraceEntry>,
     pub candidate_traces: Vec<ShadowTraceEntry>,
-    /// Chave pública Ed25519 do avaliador isolado do host (hex de 32 bytes).
-    pub evaluator_public_key_hex: String,
+    /// Identificador da chave pública Ed25519 do avaliador isolado na allowlist do servidor.
+    pub evaluator_key_id: String,
     #[serde(default)]
     pub min_accuracy_gain_bps: i32,
     #[serde(default)]
@@ -556,6 +640,7 @@ where
     simulator: LinearScmBaselineSimulator,
     planner: TopologicalDagPlanner,
     calibration: Option<Arc<dyn CohortCalibrationProvider>>,
+    trusted_evaluator_keys: HashMap<String, [u8; 32]>,
 }
 
 impl<R, S> DeterministicCognitiveOrchestrator<ContainmentGate<R>, S>
@@ -580,7 +665,16 @@ where
             simulator: LinearScmBaselineSimulator::new(),
             planner: TopologicalDagPlanner,
             calibration: None,
+            trusted_evaluator_keys: HashMap::new(),
         }
+    }
+
+    pub fn with_trusted_evaluator_keys(
+        mut self,
+        trusted_evaluator_keys: HashMap<String, [u8; 32]>,
+    ) -> Self {
+        self.trusted_evaluator_keys = trusted_evaluator_keys;
+        self
     }
 
     pub fn with_simulator(mut self, simulator: LinearScmBaselineSimulator) -> Self {
@@ -785,16 +879,12 @@ where
         &self,
         request: ShadowRsiRequest,
     ) -> Result<ShadowRsiResponse, CognitiveOrchestrationError> {
-        let pk_bytes = hex::decode(request.evaluator_public_key_hex.trim()).map_err(|_| {
-            CognitiveOrchestrationError::InvalidInput(
-                "evaluator_public_key_hex inválido (hex esperado)".into(),
-            )
-        })?;
-        let evaluator_pk: [u8; 32] = pk_bytes.try_into().map_err(|_| {
-            CognitiveOrchestrationError::InvalidInput(
-                "evaluator_public_key_hex deve conter exatamente 32 bytes".into(),
-            )
-        })?;
+        let _ = &request.evaluator_key_id;
+        return Err(CognitiveOrchestrationError::EvaluatorAllowlistUnconfigured(
+            "resolução de evaluator_key_id pendente de implementação fail-closed".into(),
+        ));
+        #[allow(unreachable_code)]
+        let evaluator_pk: [u8; 32] = [0u8; 32];
 
         let mut all_refs = request.evidence_refs.clone();
         all_refs.push(request.baseline_ref);
@@ -1059,6 +1149,13 @@ fn map_http_error(err: CognitiveOrchestrationError, locale: Locale) -> HttpApiEr
         }
         CognitiveOrchestrationError::TenantViolation(_) => {
             (StatusCode::FORBIDDEN, "COGNITION_TENANT_VIOLATION")
+        }
+        CognitiveOrchestrationError::EvaluatorAllowlistUnconfigured(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "COGNITION_EVALUATOR_ALLOWLIST_UNCONFIGURED",
+        ),
+        CognitiveOrchestrationError::UntrustedEvaluatorKey(_) => {
+            (StatusCode::FORBIDDEN, "COGNITION_UNTRUSTED_EVALUATOR_KEY")
         }
         CognitiveOrchestrationError::ContainmentRejected(_) => {
             (StatusCode::FORBIDDEN, "COGNITION_CONTAINMENT_REJECTED")
