@@ -1356,23 +1356,29 @@ impl DispatchJournalHandle {
 }
 
 /// Pluggable durable journal backend for `arkhe-capability-broker`, supporting
-/// both single-node SQLite WAL and multi-node PostgreSQL with FORCE RLS.
+/// both single-node SQLite WAL (via dedicated actor thread) and multi-node
+/// PostgreSQL with FORCE RLS.
 pub enum BrokerJournal {
-    Sqlite(std::sync::Mutex<SqliteDispatchJournal>),
+    Sqlite(DispatchJournalHandle),
     Postgres(PgDispatchJournal),
 }
 
 impl BrokerJournal {
     pub fn sqlite(journal: SqliteDispatchJournal) -> Self {
-        Self::Sqlite(std::sync::Mutex::new(journal))
+        Self::Sqlite(DispatchJournalHandle::spawn(journal))
+    }
+
+    /// Encerra de forma ordenada o ator SQLite (quando ativo), drenando escritas
+    /// e executando `PRAGMA wal_checkpoint(TRUNCATE)`.
+    pub async fn shutdown(&self) {
+        if let Self::Sqlite(handle) = self {
+            handle.shutdown().await;
+        }
     }
 
     pub async fn global_kill_switch_state(&self) -> Result<GlobalKillSwitchState, String> {
         match self {
-            Self::Sqlite(j) => j
-                .lock()
-                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
-                .global_kill_switch_state(),
+            Self::Sqlite(j) => j.global_kill_switch_state().await,
             Self::Postgres(j) => j.global_kill_switch_state().await.map(pg_ks_to_global),
         }
     }
@@ -1384,10 +1390,10 @@ impl BrokerJournal {
         now_ns: i64,
     ) -> Result<GlobalKillSwitchState, String> {
         match self {
-            Self::Sqlite(j) => j
-                .lock()
-                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
-                .engage_global_kill_switch_as(operator, reason, now_ns),
+            Self::Sqlite(j) => {
+                j.engage_global_kill_switch_as(operator, reason, now_ns)
+                    .await
+            }
             Self::Postgres(j) => j
                 .engage_global_kill_switch(operator.as_str(), reason, now_ns)
                 .await
@@ -1402,10 +1408,10 @@ impl BrokerJournal {
         now_ns: i64,
     ) -> Result<GlobalKillSwitchState, String> {
         match self {
-            Self::Sqlite(j) => j
-                .lock()
-                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
-                .disengage_global_kill_switch_as(operator, reason, now_ns),
+            Self::Sqlite(j) => {
+                j.disengage_global_kill_switch_as(operator, reason, now_ns)
+                    .await
+            }
             Self::Postgres(j) => j
                 .disengage_global_kill_switch(operator.as_str(), reason, now_ns)
                 .await
@@ -1415,10 +1421,7 @@ impl BrokerJournal {
 
     pub async fn kill_switch_audit_log(&self) -> Result<Vec<KillSwitchAuditEntry>, String> {
         match self {
-            Self::Sqlite(j) => j
-                .lock()
-                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
-                .kill_switch_audit_log(),
+            Self::Sqlite(j) => j.kill_switch_audit_log().await,
             Self::Postgres(j) => j
                 .kill_switch_audit_log()
                 .await
@@ -1430,10 +1433,7 @@ impl BrokerJournal {
 impl DispatchJournal for BrokerJournal {
     fn check_global_kill_switch(&self) -> Result<(), String> {
         match self {
-            Self::Sqlite(j) => j
-                .lock()
-                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
-                .check_global_kill_switch(),
+            Self::Sqlite(j) => j.check_global_kill_switch_blocking(),
             Self::Postgres(j) => DispatchJournal::check_global_kill_switch(j),
         }
     }
@@ -1446,10 +1446,7 @@ impl DispatchJournal for BrokerJournal {
         nonce: Digest32,
     ) -> Result<Reservation, String> {
         match self {
-            Self::Sqlite(j) => j
-                .get_mut()
-                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
-                .reserve_authenticated(caller, operation, binding, nonce),
+            Self::Sqlite(j) => j.reserve_authenticated_blocking(caller, operation, binding, nonce),
             Self::Postgres(j) => j.reserve_authenticated(caller, operation, binding, nonce),
         }
     }
@@ -1463,10 +1460,9 @@ impl DispatchJournal for BrokerJournal {
         nonce: Option<Digest32>,
     ) -> Result<Reservation, String> {
         match self {
-            Self::Sqlite(j) => j
-                .get_mut()
-                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
-                .reserve_payment(caller, operation, binding, closed_mandate, nonce),
+            Self::Sqlite(j) => {
+                j.reserve_payment_blocking(caller, operation, binding, closed_mandate, nonce)
+            }
             Self::Postgres(j) => {
                 j.reserve_payment(caller, operation, binding, closed_mandate, nonce)
             }
@@ -1482,10 +1478,13 @@ impl DispatchJournal for BrokerJournal {
         nonce: Digest32,
     ) -> Result<Reservation, String> {
         match self {
-            Self::Sqlite(j) => j
-                .get_mut()
-                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
-                .reserve_payment_authenticated(caller, operation, binding, closed_mandate, nonce),
+            Self::Sqlite(j) => j.reserve_payment_authenticated_blocking(
+                caller,
+                operation,
+                binding,
+                closed_mandate,
+                nonce,
+            ),
             Self::Postgres(j) => {
                 j.reserve_payment_authenticated(caller, operation, binding, closed_mandate, nonce)
             }
@@ -1499,10 +1498,7 @@ impl DispatchJournal for BrokerJournal {
         binding: Digest32,
     ) -> Result<Reservation, String> {
         match self {
-            Self::Sqlite(j) => j
-                .get_mut()
-                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
-                .reserve(caller, operation, binding),
+            Self::Sqlite(j) => j.reserve_blocking(caller, operation, binding),
             Self::Postgres(j) => j.reserve(caller, operation, binding),
         }
     }
@@ -1515,10 +1511,7 @@ impl DispatchJournal for BrokerJournal {
         receipt: &[u8],
     ) -> Result<(), String> {
         match self {
-            Self::Sqlite(j) => j
-                .get_mut()
-                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
-                .complete(caller, operation, binding, receipt),
+            Self::Sqlite(j) => j.complete_blocking(caller, operation, binding, receipt),
             Self::Postgres(j) => j.complete(caller, operation, binding, receipt),
         }
     }
@@ -1532,10 +1525,9 @@ impl DispatchJournal for BrokerJournal {
         receipt: &[u8],
     ) -> Result<(), String> {
         match self {
-            Self::Sqlite(j) => j
-                .get_mut()
-                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
-                .complete_reconciled(caller, operation, binding, expected_fence, receipt),
+            Self::Sqlite(j) => {
+                j.complete_reconciled_blocking(caller, operation, binding, expected_fence, receipt)
+            }
             Self::Postgres(j) => {
                 j.complete_reconciled(caller, operation, binding, expected_fence, receipt)
             }
@@ -1551,10 +1543,13 @@ impl DispatchJournal for BrokerJournal {
         reason: &str,
     ) -> Result<(), String> {
         match self {
-            Self::Sqlite(j) => j
-                .get_mut()
-                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
-                .escalate_manual_reconciliation(caller, operation, binding, expected_fence, reason),
+            Self::Sqlite(j) => j.escalate_manual_reconciliation_blocking(
+                caller,
+                operation,
+                binding,
+                expected_fence,
+                reason,
+            ),
             Self::Postgres(j) => {
                 j.escalate_manual_reconciliation(caller, operation, binding, expected_fence, reason)
             }
@@ -1566,10 +1561,7 @@ impl DispatchJournal for BrokerJournal {
 impl AsyncDispatchJournal for BrokerJournal {
     async fn check_global_kill_switch(&self) -> Result<(), String> {
         match self {
-            Self::Sqlite(j) => j
-                .lock()
-                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
-                .check_global_kill_switch(),
+            Self::Sqlite(j) => j.check_global_kill_switch().await,
             Self::Postgres(j) => AsyncDispatchJournal::check_global_kill_switch(j).await,
         }
     }
@@ -1582,10 +1574,10 @@ impl AsyncDispatchJournal for BrokerJournal {
         nonce: Digest32,
     ) -> Result<Reservation, String> {
         match self {
-            Self::Sqlite(j) => j
-                .lock()
-                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
-                .reserve_authenticated(caller, operation, binding, nonce),
+            Self::Sqlite(j) => {
+                j.reserve_authenticated(caller, operation, binding, nonce)
+                    .await
+            }
             Self::Postgres(j) => {
                 AsyncDispatchJournal::reserve_authenticated(j, caller, operation, binding, nonce)
                     .await
@@ -1602,10 +1594,10 @@ impl AsyncDispatchJournal for BrokerJournal {
         nonce: Option<Digest32>,
     ) -> Result<Reservation, String> {
         match self {
-            Self::Sqlite(j) => j
-                .lock()
-                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
-                .reserve_payment(caller, operation, binding, closed_mandate, nonce),
+            Self::Sqlite(j) => {
+                j.reserve_payment(caller, operation, binding, closed_mandate, nonce)
+                    .await
+            }
             Self::Postgres(j) => {
                 AsyncDispatchJournal::reserve_payment(
                     j,
@@ -1629,10 +1621,10 @@ impl AsyncDispatchJournal for BrokerJournal {
         nonce: Digest32,
     ) -> Result<Reservation, String> {
         match self {
-            Self::Sqlite(j) => j
-                .lock()
-                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
-                .reserve_payment_authenticated(caller, operation, binding, closed_mandate, nonce),
+            Self::Sqlite(j) => {
+                j.reserve_payment_authenticated(caller, operation, binding, closed_mandate, nonce)
+                    .await
+            }
             Self::Postgres(j) => {
                 AsyncDispatchJournal::reserve_payment_authenticated(
                     j,
@@ -1654,10 +1646,7 @@ impl AsyncDispatchJournal for BrokerJournal {
         binding: Digest32,
     ) -> Result<Reservation, String> {
         match self {
-            Self::Sqlite(j) => j
-                .lock()
-                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
-                .reserve(caller, operation, binding),
+            Self::Sqlite(j) => j.reserve(caller, operation, binding).await,
             Self::Postgres(j) => AsyncDispatchJournal::reserve(j, caller, operation, binding).await,
         }
     }
@@ -1670,10 +1659,7 @@ impl AsyncDispatchJournal for BrokerJournal {
         receipt: &[u8],
     ) -> Result<(), String> {
         match self {
-            Self::Sqlite(j) => j
-                .lock()
-                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
-                .complete(caller, operation, binding, receipt),
+            Self::Sqlite(j) => j.complete(caller, operation, binding, receipt).await,
             Self::Postgres(j) => {
                 AsyncDispatchJournal::complete(j, caller, operation, binding, receipt).await
             }
@@ -1689,10 +1675,10 @@ impl AsyncDispatchJournal for BrokerJournal {
         receipt: &[u8],
     ) -> Result<(), String> {
         match self {
-            Self::Sqlite(j) => j
-                .lock()
-                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
-                .complete_reconciled(caller, operation, binding, expected_fence, receipt),
+            Self::Sqlite(j) => {
+                j.complete_reconciled(caller, operation, binding, expected_fence, receipt)
+                    .await
+            }
             Self::Postgres(j) => {
                 AsyncDispatchJournal::complete_reconciled(
                     j,
@@ -1716,10 +1702,10 @@ impl AsyncDispatchJournal for BrokerJournal {
         reason: &str,
     ) -> Result<(), String> {
         match self {
-            Self::Sqlite(j) => j
-                .lock()
-                .map_err(|_| "sqlite journal mutex poisoned".to_string())?
-                .escalate_manual_reconciliation(caller, operation, binding, expected_fence, reason),
+            Self::Sqlite(j) => {
+                j.escalate_manual_reconciliation(caller, operation, binding, expected_fence, reason)
+                    .await
+            }
             Self::Postgres(j) => {
                 AsyncDispatchJournal::escalate_manual_reconciliation(
                     j,
@@ -1830,6 +1816,12 @@ impl<R: PolicyResolver, X: AsyncCapabilityExecutor> BrokerDaemonState<R, X> {
             backend_description: format!("postgres:{tenant_id}"),
             allowed_admin_uids,
         })
+    }
+
+    /// Encerra de forma cooperativa o backend de journal (ex.: dreno e
+    /// `PRAGMA wal_checkpoint(TRUNCATE)` no ator SQLite).
+    pub async fn shutdown(&self) {
+        self.broker.journal().shutdown().await;
     }
 
     pub async fn handle_admin_request(
