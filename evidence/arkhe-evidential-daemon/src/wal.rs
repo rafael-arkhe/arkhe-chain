@@ -189,11 +189,9 @@ impl SqliteEvidentialWal {
             )));
         }
         let _ = conn
-            .query_row(
-                "SELECT 1 FROM evidential_wal_entries LIMIT 1",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
+            .query_row("SELECT 1 FROM evidential_wal_entries LIMIT 1", [], |row| {
+                row.get::<_, i64>(0)
+            })
             .optional()
             .map_err(|e| {
                 EvidentialError::Wal(format!("falha na sonda de leitura do WAL SQLite: {e}"))

@@ -1353,19 +1353,13 @@ async fn evidential_daemon_readyz_enforces_bound_handle_and_wal_probe() {
     let (status_wal_down, json_wal_down) = get_readyz(addr).await;
     assert_eq!(status_wal_down, 503);
     assert_eq!(json_wal_down["ready"], false);
-    assert_eq!(
-        json_wal_down["components"]["evidential_wal"],
-        "unavailable"
-    );
+    assert_eq!(json_wal_down["components"]["evidential_wal"], "unavailable");
 
     // 4. mark_draining() marca evidential_socket como unavailable.
     readiness.mark_draining();
     let (status_drain, json_drain) = get_readyz(addr).await;
     assert_eq!(status_drain, 503);
-    assert_eq!(
-        json_drain["components"]["evidential_socket"],
-        "unavailable"
-    );
+    assert_eq!(json_drain["components"]["evidential_socket"], "unavailable");
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), admin_handle).await;

@@ -294,8 +294,9 @@ mod tests {
 
         // 8. Modo socket bound permanece pronto além de max_age e falha fechado em drenagem.
         let socket_handle = DaemonReadinessHandle::new_pending(Duration::from_millis(30), 2);
-        let socket_registry = HealthRegistry::new("socket-daemon")
-            .with_check(DaemonReadinessCheck::new("socket", Arc::clone(&socket_handle)));
+        let socket_registry = HealthRegistry::new("socket-daemon").with_check(
+            DaemonReadinessCheck::new("socket", Arc::clone(&socket_handle)),
+        );
         assert!(!socket_registry.readiness().await.ready);
         socket_handle.mark_bound();
         tokio::time::sleep(Duration::from_millis(50)).await;

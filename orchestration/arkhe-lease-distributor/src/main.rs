@@ -210,12 +210,9 @@ async fn run(args: Args) -> Result<()> {
         DEFAULT_MAX_CONSECUTIVE_ERRORS,
     );
     let admin_server = if let Some(bind_addr) = admin_listen {
-        let registry = Arc::new(
-            HealthRegistry::new("arkhe-lease-distributor").with_check(DaemonReadinessCheck::new(
-                "lease_publisher",
-                Arc::clone(&readiness),
-            )),
-        );
+        let registry = Arc::new(HealthRegistry::new("arkhe-lease-distributor").with_check(
+            DaemonReadinessCheck::new("lease_publisher", Arc::clone(&readiness)),
+        ));
         let (local_addr, handle) =
             spawn_loopback_admin_server(bind_addr, registry, shutdown_rx.clone())
                 .await

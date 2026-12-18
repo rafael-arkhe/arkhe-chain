@@ -972,7 +972,9 @@ mod tests {
 
         #[async_trait]
         impl XClockObserver for PausableXClock {
-            async fn fetch_heartbeat_state(&self) -> Result<XClockHeartbeatState, DistributorError> {
+            async fn fetch_heartbeat_state(
+                &self,
+            ) -> Result<XClockHeartbeatState, DistributorError> {
                 if self.stalled.load(Ordering::SeqCst) {
                     self.release.notified().await;
                 }

@@ -175,12 +175,9 @@ async fn run(args: Args) -> Result<(), String> {
         DEFAULT_MAX_CONSECUTIVE_ERRORS,
     );
     let admin_server = if let Some(bind_addr) = admin_listen {
-        let registry = Arc::new(
-            HealthRegistry::new("arkhe-heartbeat-bridge").with_check(DaemonReadinessCheck::new(
-                "heartbeat_relay",
-                Arc::clone(&readiness),
-            )),
-        );
+        let registry = Arc::new(HealthRegistry::new("arkhe-heartbeat-bridge").with_check(
+            DaemonReadinessCheck::new("heartbeat_relay", Arc::clone(&readiness)),
+        ));
         let (local_addr, handle) =
             spawn_loopback_admin_server(bind_addr, registry, shutdown_rx.clone())
                 .await

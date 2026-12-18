@@ -1036,10 +1036,7 @@ async fn safety_gateway_readyz_enforces_bound_handle_and_daemon_probe() {
     let (status_pending, json_pending) = get_readyz(addr).await;
     assert_eq!(status_pending, 503);
     assert_eq!(json_pending["ready"], false);
-    assert_eq!(
-        json_pending["components"]["gateway_sockets"],
-        "unavailable"
-    );
+    assert_eq!(json_pending["components"]["gateway_sockets"], "unavailable");
     assert_eq!(json_pending["components"]["safety_daemon"], "ready");
 
     // 2. Após mark_bound() com daemon saudável, /readyz responde HTTP 200.
