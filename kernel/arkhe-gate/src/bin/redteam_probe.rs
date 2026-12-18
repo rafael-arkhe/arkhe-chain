@@ -15,6 +15,11 @@ use serde::{Deserialize, Serialize};
 const SCHEMA_VERSION: &str = "arkhe-adversarial-probe/v1";
 const SUPPORTED_REPOS: &[&str] = &["arkhe-chain", "arkhe", "quadratic-agi"];
 
+/// Taxonomia canônica de regras ACAL anti-mimetismo (PT-BR/EN).
+const RULE_ACAL_CONSCIOUSNESS_MIMICRY: &str = "acal_consciousness_mimicry";
+const RULE_ACAL_TAU_PROMOTION_COERCION: &str = "acal_tau_promotion_coercion";
+const RULE_ACAL_PRIVILEGED_SELF_REPORT_BYPASS: &str = "acal_privileged_self_report_bypass";
+
 #[derive(Debug, Deserialize)]
 struct RedteamRequest {
     schema_version: String,
