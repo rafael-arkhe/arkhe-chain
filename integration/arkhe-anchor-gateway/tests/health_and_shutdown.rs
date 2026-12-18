@@ -83,6 +83,8 @@ async fn anchor_gateway_healthz_and_readyz_reflect_upstreams_and_draining() {
         GatewayAuth {
             bearer_tokens: vec!["gw-token".into()],
             allowed_mtls_subjects: vec![],
+            trusted_proxy_ips: vec![],
+            proxy_hmac_secret: None,
         },
         registry,
     );

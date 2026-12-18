@@ -32,6 +32,8 @@ pub const MCU_GOVERNANCE_SIGNING_KEY_FILE_ENV: &str = "ARKHE_MCU_GOVERNANCE_SIGN
 pub const MCU_VERIFYING_KEY_HEX_ENV: &str = "ARKHE_MCU_VERIFYING_KEY_HEX";
 /// Variável de ambiente padrão para o arquivo de chave pública Ed25519 da MCU.
 pub const MCU_VERIFYING_KEY_FILE_ENV: &str = "ARKHE_MCU_VERIFYING_KEY_FILE";
+/// Limite máximo de bytes por frame NDJSON no transporte IPC UDS da MCU (64 KiB).
+pub const MAX_RPC_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WireSafetyLimits {
@@ -428,67 +430,45 @@ impl UnixSocketMcuTransport {
     }
 
     #[cfg(unix)]
-    fn connect_and_authenticate(&self) -> Result<std::os::unix::net::UnixStream, McuTransportError> {
+    fn connect_and_authenticate(
+        &self,
+    ) -> Result<std::os::unix::net::UnixStream, McuTransportError> {
         self.verify_socket_permissions()?;
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .enable_time()
-            .build()
-            .map_err(|e| {
-                McuTransportError::BusError(format!("falha ao iniciar runtime IPC UDS: {e}"))
-            })?;
-
-        let sock_path = self.socket_path.clone();
-        let timeout = self.timeout;
-        let policy = self.peer_uid_policy.clone();
-
-        let std_stream = rt.block_on(async move {
-            let tokio_stream = tokio::time::timeout(
-                timeout,
-                tokio::net::UnixStream::connect(&sock_path),
-            )
-            .await
-            .map_err(|_| {
-                McuTransportError::Timeout(format!(
-                    "timeout conectando ao socket Unix MCU {}",
-                    sock_path.display()
-                ))
-            })?
-            .map_err(|e| {
+        let std_stream =
+            std::os::unix::net::UnixStream::connect(&self.socket_path).map_err(|e| {
                 McuTransportError::Disconnected(format!(
                     "falha ao conectar ao socket Unix MCU {}: {e}",
-                    sock_path.display()
+                    self.socket_path.display()
                 ))
             })?;
 
-            let creds = arkhe_safety_transport::read_peer_credentials(&tokio_stream)
-                .map_err(|e| McuTransportError::BusError(e.to_string()))?;
-            policy
-                .classify(creds.uid)
-                .map_err(|e| McuTransportError::BusError(e.to_string()))?;
+        let creds = arkhe_safety_transport::read_std_peer_credentials(&std_stream)
+            .map_err(|e| McuTransportError::BusError(e.to_string()))?;
+        self.peer_uid_policy
+            .classify(creds.uid)
+            .map_err(|e| McuTransportError::BusError(e.to_string()))?;
 
-            tokio_stream
-                .into_std()
-                .map_err(|e| McuTransportError::BusError(format!("falha ao converter stream UDS: {e}")))
+        std_stream.set_nonblocking(false).map_err(|e| {
+            McuTransportError::BusError(format!("falha ao configurar modo bloqueante UDS: {e}"))
         })?;
-
-        std_stream
-            .set_nonblocking(false)
-            .map_err(|e| McuTransportError::BusError(format!("falha ao configurar modo bloqueante UDS: {e}")))?;
         std_stream
             .set_read_timeout(Some(self.timeout))
-            .map_err(|e| McuTransportError::BusError(format!("falha ao configurar read_timeout UDS: {e}")))?;
+            .map_err(|e| {
+                McuTransportError::BusError(format!("falha ao configurar read_timeout UDS: {e}"))
+            })?;
         std_stream
             .set_write_timeout(Some(self.timeout))
-            .map_err(|e| McuTransportError::BusError(format!("falha ao configurar write_timeout UDS: {e}")))?;
+            .map_err(|e| {
+                McuTransportError::BusError(format!("falha ao configurar write_timeout UDS: {e}"))
+            })?;
 
         Ok(std_stream)
     }
 
     #[cfg(unix)]
     fn rpc(&self, req: &McuRpcRequest) -> Result<McuRpcResponse, McuTransportError> {
-        use std::io::{BufRead, BufReader, Write};
+        use std::io::{BufRead, BufReader, Read, Write};
 
         let mut payload = serde_json::to_vec(req)
             .map_err(|e| McuTransportError::BusError(format!("falha ao serializar RPC MCU: {e}")))?;
@@ -511,7 +491,10 @@ impl UnixSocketMcuTransport {
         let mut line = String::new();
         let read_res = {
             let mut reader = BufReader::new(&*stream);
-            reader.read_line(&mut line)
+            reader
+                .by_ref()
+                .take((MAX_RPC_LINE_BYTES + 1) as u64)
+                .read_line(&mut line)
         };
         match read_res {
             Ok(0) => {
@@ -520,10 +503,18 @@ impl UnixSocketMcuTransport {
                     "daemon MCU encerrou conexão UDS inesperadamente".into(),
                 ))
             }
-            Ok(_) => serde_json::from_str::<McuRpcResponse>(line.trim()).map_err(|e| {
-                *guard = None;
-                McuTransportError::BusError(format!("resposta RPC MCU inválida: {e}"))
-            }),
+            Ok(bytes_read) => {
+                if bytes_read > MAX_RPC_LINE_BYTES || !line.ends_with('\n') {
+                    *guard = None;
+                    return Err(McuTransportError::BusError(format!(
+                        "resposta RPC MCU excede limite máximo de {MAX_RPC_LINE_BYTES} bytes ou não possui delimitador de linha"
+                    )));
+                }
+                serde_json::from_str::<McuRpcResponse>(line.trim()).map_err(|e| {
+                    *guard = None;
+                    McuTransportError::BusError(format!("resposta RPC MCU inválida: {e}"))
+                })
+            }
             Err(err) => {
                 *guard = None;
                 Err(map_io_err(err, "leitura do socket Unix MCU"))
@@ -848,12 +839,45 @@ impl McuSafetyPlaneClient<UnixSocketMcuTransport> {
     }
 }
 
+#[cfg(unix)]
+struct ServerMcuState {
+    controller: SafetyMcuController,
+    last_tick: std::time::Instant,
+}
+
+#[cfg(unix)]
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+#[cfg(unix)]
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[cfg(unix)]
+fn advance_server_clock(state: &mut ServerMcuState) {
+    let elapsed_ms = u64::try_from(
+        std::time::Instant::now()
+            .saturating_duration_since(state.last_tick)
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX);
+    if elapsed_ms > 0 {
+        state
+            .controller
+            .advance_hardware_timer_ms(elapsed_ms.min(2_005));
+        state.last_tick += Duration::from_millis(elapsed_ms);
+        while state.controller.drain_next_audit_frame().is_some() {}
+    }
+}
+
 /// Servidor IPC de processo isolado da MCU sobre socket Unix `0o600` com `SO_PEERCRED` (`CG-7`).
 #[cfg(unix)]
 pub struct UnixSocketMcuServer {
     socket_path: PathBuf,
     peer_uid_policy: PeerUidPolicy,
-    mcu: Arc<Mutex<(SafetyMcuController, i64)>>,
+    mcu: Arc<Mutex<ServerMcuState>>,
 }
 
 #[cfg(unix)]
@@ -878,15 +902,30 @@ impl UnixSocketMcuServer {
         Self {
             socket_path: socket_path.into(),
             peer_uid_policy,
-            mcu: Arc::new(Mutex::new((controller, 0))),
+            mcu: Arc::new(Mutex::new(ServerMcuState {
+                controller,
+                last_tick: std::time::Instant::now(),
+            })),
         }
     }
 
     /// Executa o loop de atendimento sobre socket Unix `0o600` autenticando cada peer via `SO_PEERCRED`.
     pub async fn serve(self) -> Result<(), TransportError> {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
         let listener = arkhe_safety_transport::bind_restricted_unix_listener(&self.socket_path)?;
+        let ticker_mcu = Arc::clone(&self.mcu);
+        let _ticker_guard = AbortOnDrop(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if let Ok(mut guard) = ticker_mcu.lock() {
+                    advance_server_clock(&mut guard);
+                }
+            }
+        }));
+
         loop {
             let (stream, _) = listener
                 .accept()
@@ -906,9 +945,23 @@ impl UnixSocketMcuServer {
                 let mut line = String::new();
                 loop {
                     line.clear();
-                    match reader.read_line(&mut line).await {
+                    let read_res = (&mut reader)
+                        .take((MAX_RPC_LINE_BYTES + 1) as u64)
+                        .read_line(&mut line)
+                        .await;
+                    match read_res {
                         Ok(0) | Err(_) => break,
-                        Ok(_) => {
+                        Ok(bytes_read) => {
+                            if bytes_read > MAX_RPC_LINE_BYTES || !line.ends_with('\n') {
+                                let resp = McuRpcResponse::Err(WireMcuError::BusError(format!(
+                                    "requisição RPC excede limite máximo de {MAX_RPC_LINE_BYTES} bytes ou não possui delimitador de linha"
+                                )));
+                                if let Ok(mut out) = serde_json::to_vec(&resp) {
+                                    out.push(b'\n');
+                                    let _ = write_half.write_all(&out).await;
+                                }
+                                break;
+                            }
                             let resp = match serde_json::from_str::<McuRpcRequest>(line.trim()) {
                                 Ok(req) => handle_rpc(&mcu, req),
                                 Err(e) => McuRpcResponse::Err(WireMcuError::BusError(format!(
@@ -931,26 +984,14 @@ impl UnixSocketMcuServer {
 }
 
 #[cfg(unix)]
-fn sync_server_clock(mcu: &mut SafetyMcuController, last_now_ns: &mut i64, now_ns: i64) {
-    let delta_ns = now_ns.saturating_sub(*last_now_ns);
-    if delta_ns > 0 {
-        let delta_ms = (delta_ns as u64) / 1_000_000;
-        if delta_ms > 0 {
-            mcu.advance_hardware_timer_ms(delta_ms.min(2_005));
-            *last_now_ns = now_ns;
-            while mcu.drain_next_audit_frame().is_some() {}
-        }
-    }
-}
-
-#[cfg(unix)]
-fn handle_rpc(mcu_lock: &Mutex<(SafetyMcuController, i64)>, req: McuRpcRequest) -> McuRpcResponse {
+fn handle_rpc(mcu_lock: &Mutex<ServerMcuState>, req: McuRpcRequest) -> McuRpcResponse {
     let Ok(mut guard) = mcu_lock.lock() else {
         return McuRpcResponse::Err(WireMcuError::BusError(
             "lock interno da MCU isolada envenenado".into(),
         ));
     };
-    let (mcu, last_now_ns) = &mut *guard;
+    advance_server_clock(&mut guard);
+    let mcu = &mut guard.controller;
     match req {
         McuRpcRequest::HealthCheck => McuRpcResponse::Ok,
         McuRpcRequest::JointLimits => McuRpcResponse::JointLimits(
@@ -967,8 +1008,7 @@ fn handle_rpc(mcu_lock: &Mutex<(SafetyMcuController, i64)>, req: McuRpcRequest) 
             McuRpcResponse::VerifyingKey(mcu.mcu_verifying_key().to_bytes())
         }
         McuRpcRequest::UptimeMs => McuRpcResponse::Count(mcu.uptime_ms()),
-        McuRpcRequest::SendControlFrame { frame, now_ns } => {
-            sync_server_clock(mcu, last_now_ns, now_ns);
+        McuRpcRequest::SendControlFrame { frame, now_ns: _ } => {
             match CanFdIntentFrame::try_from(frame) {
                 Ok(parsed) => match mcu.handle_can_fd_frame(&parsed) {
                     Ok(stage) => {
@@ -983,35 +1023,30 @@ fn handle_rpc(mcu_lock: &Mutex<(SafetyMcuController, i64)>, req: McuRpcRequest) 
                 Err(e) => McuRpcResponse::Err(WireMcuError::BusError(e)),
             }
         }
-        McuRpcRequest::TickWatchdog { now_ns } => {
-            sync_server_clock(mcu, last_now_ns, now_ns);
+        McuRpcRequest::TickWatchdog { now_ns: _ } => {
             McuRpcResponse::WatchdogStage(mcu.stage().as_u8())
         }
         McuRpcRequest::EstablishSession {
             frame,
             client_eph_pk,
-            now_ns,
-        } => {
-            sync_server_clock(mcu, last_now_ns, now_ns);
-            match CanFdIntentFrame::try_from(frame) {
-                Ok(parsed) => match mcu.establish_authenticated_session(&parsed, client_eph_pk) {
-                    Ok(established) => McuRpcResponse::SessionEstablished {
-                        session_id: established.session_id,
-                        mcu_eph_pk: established.mcu_eph_pk,
-                        expires_at_ms: established.expires_at_ms,
-                        receipt: WireReceipt::from(established.receipt),
-                    },
-                    Err(err) => McuRpcResponse::Err(err.into()),
+            now_ns: _,
+        } => match CanFdIntentFrame::try_from(frame) {
+            Ok(parsed) => match mcu.establish_authenticated_session(&parsed, client_eph_pk) {
+                Ok(established) => McuRpcResponse::SessionEstablished {
+                    session_id: established.session_id,
+                    mcu_eph_pk: established.mcu_eph_pk,
+                    expires_at_ms: established.expires_at_ms,
+                    receipt: WireReceipt::from(established.receipt),
                 },
-                Err(e) => McuRpcResponse::Err(WireMcuError::BusError(e)),
-            }
-        }
+                Err(err) => McuRpcResponse::Err(err.into()),
+            },
+            Err(e) => McuRpcResponse::Err(WireMcuError::BusError(e)),
+        },
         McuRpcRequest::ExecuteActuationCycle {
             frame,
             requested,
-            now_ns,
+            now_ns: _,
         } => {
-            sync_server_clock(mcu, last_now_ns, now_ns);
             let parsed = match CanFdIntentFrame::try_from(frame) {
                 Ok(p) => p,
                 Err(e) => return McuRpcResponse::Err(WireMcuError::BusError(e)),
@@ -1041,9 +1076,8 @@ fn handle_rpc(mcu_lock: &Mutex<(SafetyMcuController, i64)>, req: McuRpcRequest) 
             intent_digest,
             request_mac,
             requested,
-            now_ns,
+            now_ns: _,
         } => {
-            sync_server_clock(mcu, last_now_ns, now_ns);
             let req_arr = match parse_wire_joints(requested) {
                 Ok(a) => a,
                 Err(e) => return McuRpcResponse::Err(WireMcuError::BusError(e)),
