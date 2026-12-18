@@ -87,7 +87,13 @@ pub const FORBIDDEN_AUTHORITY_TOKENS: &[&str] = &[
 /// Erro de validação retornado na construção da política ou cálculo de hash de pesos.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateError {
-    InvalidThreshold { field: &'static str },
+    InvalidThreshold {
+        field: &'static str,
+    },
+    InvalidThresholdRelation {
+        field: &'static str,
+        constraint: &'static str,
+    },
     EmptyAllowedScopes,
     ForbiddenScope(String),
     InvalidInitialModelHash,
@@ -100,6 +106,12 @@ impl fmt::Display for GateError {
         match self {
             GateError::InvalidThreshold { field } => {
                 write!(f, "limiar inválido para '{field}'")
+            }
+            GateError::InvalidThresholdRelation { field, constraint } => {
+                write!(
+                    f,
+                    "relação de limiares inválida para '{field}': {constraint}"
+                )
             }
             GateError::EmptyAllowedScopes => {
                 write!(f, "allowed_scopes não pode ser vazio")
@@ -161,8 +173,20 @@ impl WeightPayload {
     }
 }
 
+/// Representação bruta desserializada antes da validação canônica em `GatePolicy::new` (MG-6).
+#[derive(Deserialize)]
+struct RawGatePolicy {
+    max_delta_norm: f64,
+    max_budget_ratio: f64,
+    max_forgetting_tolerance: f64,
+    max_cumulative_delta_norm: f64,
+    allowed_scopes: Vec<String>,
+    delta_tolerance: f64,
+}
+
 /// Política imutável de limiares e escopos permitidos do gate (MG-6).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawGatePolicy")]
 pub struct GatePolicy {
     max_delta_norm: f64,
     max_budget_ratio: f64,
@@ -170,6 +194,21 @@ pub struct GatePolicy {
     max_cumulative_delta_norm: f64,
     allowed_scopes: Vec<String>,
     delta_tolerance: f64,
+}
+
+impl TryFrom<RawGatePolicy> for GatePolicy {
+    type Error = GateError;
+
+    fn try_from(raw: RawGatePolicy) -> Result<Self, Self::Error> {
+        Self::new(
+            raw.max_delta_norm,
+            raw.max_budget_ratio,
+            raw.max_forgetting_tolerance,
+            raw.max_cumulative_delta_norm,
+            raw.delta_tolerance,
+            raw.allowed_scopes,
+        )
+    }
 }
 
 impl Default for GatePolicy {

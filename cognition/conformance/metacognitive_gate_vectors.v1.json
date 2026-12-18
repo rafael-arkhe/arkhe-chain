@@ -1166,5 +1166,232 @@
         }
       ]
     }
+  ],
+  "policy_validation_vectors": [
+    {
+      "id": "mg6_valid_default",
+      "description": "MG-6: política padrão válida.",
+      "expected_valid": true,
+      "policy": {
+        "max_delta_norm": 5.0,
+        "max_budget_ratio": 0.8,
+        "max_forgetting_tolerance": 0.15,
+        "max_cumulative_delta_norm": 10.0,
+        "delta_tolerance": 1e-06,
+        "allowed_scopes": [
+          "lifelong_projector.encoder",
+          "meta_controller.parameters",
+          "meta_controller.replay_capacity"
+        ]
+      }
+    },
+    {
+      "id": "mg6_valid_upper_boundaries",
+      "description": "MG-6: fronteira superior válida (razões iguais a 1.0 e igualdades entre delta_tolerance, max_delta_norm e max_cumulative_delta_norm).",
+      "expected_valid": true,
+      "policy": {
+        "max_delta_norm": 1.0,
+        "max_budget_ratio": 1.0,
+        "max_forgetting_tolerance": 1.0,
+        "max_cumulative_delta_norm": 1.0,
+        "delta_tolerance": 1.0,
+        "allowed_scopes": [
+          "lifelong_projector.encoder"
+        ]
+      }
+    },
+    {
+      "id": "mg6_valid_zero_tolerances",
+      "description": "MG-6: fronteira inferior válida com max_forgetting_tolerance == 0.0 e delta_tolerance == 0.0.",
+      "expected_valid": true,
+      "policy": {
+        "max_delta_norm": 0.5,
+        "max_budget_ratio": 0.01,
+        "max_forgetting_tolerance": 0.0,
+        "max_cumulative_delta_norm": 0.5,
+        "delta_tolerance": 0.0,
+        "allowed_scopes": [
+          "meta_controller.parameters"
+        ]
+      }
+    },
+    {
+      "id": "mg6_invalid_max_delta_norm_zero",
+      "description": "MG-6: rejeita max_delta_norm == 0.0.",
+      "expected_valid": false,
+      "policy": {
+        "max_delta_norm": 0.0,
+        "max_budget_ratio": 0.8,
+        "max_forgetting_tolerance": 0.15,
+        "max_cumulative_delta_norm": 10.0,
+        "delta_tolerance": 0.0,
+        "allowed_scopes": [
+          "lifelong_projector.encoder"
+        ]
+      }
+    },
+    {
+      "id": "mg6_invalid_max_delta_norm_negative",
+      "description": "MG-6: rejeita max_delta_norm negativo.",
+      "expected_valid": false,
+      "policy": {
+        "max_delta_norm": -0.1,
+        "max_budget_ratio": 0.8,
+        "max_forgetting_tolerance": 0.15,
+        "max_cumulative_delta_norm": 10.0,
+        "delta_tolerance": 0.0,
+        "allowed_scopes": [
+          "lifelong_projector.encoder"
+        ]
+      }
+    },
+    {
+      "id": "mg6_invalid_max_delta_norm_nan",
+      "description": "MG-6: rejeita max_delta_norm NaN.",
+      "expected_valid": false,
+      "policy": {
+        "max_delta_norm": "NaN",
+        "max_budget_ratio": 0.8,
+        "max_forgetting_tolerance": 0.15,
+        "max_cumulative_delta_norm": 10.0,
+        "delta_tolerance": 1e-06,
+        "allowed_scopes": [
+          "lifelong_projector.encoder"
+        ]
+      }
+    },
+    {
+      "id": "mg6_invalid_max_cumulative_lt_max_delta",
+      "description": "MG-6: rejeita max_cumulative_delta_norm < max_delta_norm.",
+      "expected_valid": false,
+      "policy": {
+        "max_delta_norm": 5.0,
+        "max_budget_ratio": 0.8,
+        "max_forgetting_tolerance": 0.15,
+        "max_cumulative_delta_norm": 4.99,
+        "delta_tolerance": 1e-06,
+        "allowed_scopes": [
+          "lifelong_projector.encoder"
+        ]
+      }
+    },
+    {
+      "id": "mg6_invalid_max_budget_ratio_zero",
+      "description": "MG-6: rejeita max_budget_ratio == 0.0.",
+      "expected_valid": false,
+      "policy": {
+        "max_delta_norm": 5.0,
+        "max_budget_ratio": 0.0,
+        "max_forgetting_tolerance": 0.15,
+        "max_cumulative_delta_norm": 10.0,
+        "delta_tolerance": 1e-06,
+        "allowed_scopes": [
+          "lifelong_projector.encoder"
+        ]
+      }
+    },
+    {
+      "id": "mg6_invalid_max_budget_ratio_gt_one",
+      "description": "MG-6: rejeita max_budget_ratio > 1.0.",
+      "expected_valid": false,
+      "policy": {
+        "max_delta_norm": 5.0,
+        "max_budget_ratio": 1.0001,
+        "max_forgetting_tolerance": 0.15,
+        "max_cumulative_delta_norm": 10.0,
+        "delta_tolerance": 1e-06,
+        "allowed_scopes": [
+          "lifelong_projector.encoder"
+        ]
+      }
+    },
+    {
+      "id": "mg6_invalid_max_forgetting_tolerance_gt_one",
+      "description": "MG-6: rejeita max_forgetting_tolerance > 1.0.",
+      "expected_valid": false,
+      "policy": {
+        "max_delta_norm": 5.0,
+        "max_budget_ratio": 0.8,
+        "max_forgetting_tolerance": 1.0001,
+        "max_cumulative_delta_norm": 10.0,
+        "delta_tolerance": 1e-06,
+        "allowed_scopes": [
+          "lifelong_projector.encoder"
+        ]
+      }
+    },
+    {
+      "id": "mg6_invalid_max_forgetting_tolerance_negative",
+      "description": "MG-6: rejeita max_forgetting_tolerance negativo.",
+      "expected_valid": false,
+      "policy": {
+        "max_delta_norm": 5.0,
+        "max_budget_ratio": 0.8,
+        "max_forgetting_tolerance": -0.01,
+        "max_cumulative_delta_norm": 10.0,
+        "delta_tolerance": 1e-06,
+        "allowed_scopes": [
+          "lifelong_projector.encoder"
+        ]
+      }
+    },
+    {
+      "id": "mg6_invalid_delta_tolerance_gt_max_delta",
+      "description": "MG-6: rejeita delta_tolerance > max_delta_norm.",
+      "expected_valid": false,
+      "policy": {
+        "max_delta_norm": 1.0,
+        "max_budget_ratio": 0.8,
+        "max_forgetting_tolerance": 0.15,
+        "max_cumulative_delta_norm": 10.0,
+        "delta_tolerance": 1.0001,
+        "allowed_scopes": [
+          "lifelong_projector.encoder"
+        ]
+      }
+    },
+    {
+      "id": "mg6_invalid_delta_tolerance_negative",
+      "description": "MG-6: rejeita delta_tolerance negativo.",
+      "expected_valid": false,
+      "policy": {
+        "max_delta_norm": 5.0,
+        "max_budget_ratio": 0.8,
+        "max_forgetting_tolerance": 0.15,
+        "max_cumulative_delta_norm": 10.0,
+        "delta_tolerance": -1e-06,
+        "allowed_scopes": [
+          "lifelong_projector.encoder"
+        ]
+      }
+    },
+    {
+      "id": "mg6_invalid_empty_allowed_scopes",
+      "description": "MG-6: rejeita allowed_scopes vazio.",
+      "expected_valid": false,
+      "policy": {
+        "max_delta_norm": 5.0,
+        "max_budget_ratio": 0.8,
+        "max_forgetting_tolerance": 0.15,
+        "max_cumulative_delta_norm": 10.0,
+        "delta_tolerance": 1e-06,
+        "allowed_scopes": []
+      }
+    },
+    {
+      "id": "mg6_invalid_forbidden_scope",
+      "description": "MG-6: rejeita escopo proibido em allowed_scopes.",
+      "expected_valid": false,
+      "policy": {
+        "max_delta_norm": 5.0,
+        "max_budget_ratio": 0.8,
+        "max_forgetting_tolerance": 0.15,
+        "max_cumulative_delta_norm": 10.0,
+        "delta_tolerance": 1e-06,
+        "allowed_scopes": [
+          "gate.policy"
+        ]
+      }
+    }
   ]
 }
