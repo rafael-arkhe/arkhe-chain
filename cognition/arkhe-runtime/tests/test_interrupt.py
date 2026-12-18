@@ -18,32 +18,33 @@ from arkhe_runtime.registry import Registry
 
 
 def test_interrupt_authority():
-    authority = InterruptAuthority()
-
-    # Awareness PASS, Recovery FAIL -> Needs interrupt (rollback)
-    profile_bad = MetacognitiveProfile(
-        metacognitive_accuracy=VerificationOutcome.PASS,
-        error_recovery=VerificationOutcome.FAIL,
-    )
-    signal = authority.analyze_profile(profile_bad)
-    assert signal.requires_interrupt is True
-    assert signal.suggested_action == "rollback"
-
     # Awareness PASS, Recovery PASS -> OK
+    authority_ok = InterruptAuthority()
     profile_good = MetacognitiveProfile(
         metacognitive_accuracy=VerificationOutcome.PASS,
         error_recovery=VerificationOutcome.PASS,
     )
-    signal = authority.analyze_profile(profile_good)
+    signal = authority_ok.analyze_profile(profile_good)
     assert signal.requires_interrupt is False
     assert signal.suggested_action == "continue"
 
+    # Awareness PASS, Recovery FAIL -> Needs interrupt (rollback)
+    authority_rb = InterruptAuthority()
+    profile_bad = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.PASS,
+        error_recovery=VerificationOutcome.FAIL,
+    )
+    signal = authority_rb.analyze_profile(profile_bad)
+    assert signal.requires_interrupt is True
+    assert signal.suggested_action == "rollback"
+
     # Awareness FAIL, Recovery FAIL (blind collapse) -> Fail-closed interrupt (halt)
+    authority_halt = InterruptAuthority()
     profile_blind = MetacognitiveProfile(
         metacognitive_accuracy=VerificationOutcome.FAIL,
         error_recovery=VerificationOutcome.FAIL,
     )
-    signal = authority.analyze_profile(profile_blind)
+    signal = authority_halt.analyze_profile(profile_blind)
     assert signal.requires_interrupt is True
     assert signal.suggested_action == "halt"
 
@@ -1554,3 +1555,239 @@ def test_provisional_permission_token_is_frozen_and_revalidates_ed25519_in_is_ac
     # Revoking the approver key immediately invalidates actuation
     registry.revoke_key(pub_hex)
     assert approved.is_actuation_allowed(registry, now_unix_secs=now) is False
+
+
+def test_interrupt_authority_halt_latches_on_pass_without_ditl():
+    import time
+
+    from arkhe_runtime.metacognition.graduated_response import (
+        AuthorityKeyRegistry,
+        DitlApprovalEnvelope,
+        DitlReplayRegistry,
+        GraduatedStage,
+        ProvisionalPermissionState,
+        ProvisionalPermissionToken,
+        generate_authority_keypair,
+    )
+
+    priv_hex, pub_hex = generate_authority_keypair()
+    untrusted_priv_hex, _ = generate_authority_keypair()
+    registry = AuthorityKeyRegistry(trusted_pubkeys=[pub_hex])
+    replay_registry = DitlReplayRegistry()
+    now = time.time()
+
+    pass_profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.PASS,
+        error_recovery=VerificationOutcome.PASS,
+    )
+    fail_profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.FAIL,
+        error_recovery=VerificationOutcome.FAIL,
+    )
+
+    # 1. HALT must stay latched on (PASS, PASS) without a verified DITL token
+    authority = InterruptAuthority(epoch_id=7)
+    sig_halt = authority.analyze_profile(fail_profile)
+    assert sig_halt.stage is GraduatedStage.HALT
+    assert authority.graduated_response.current_stage is GraduatedStage.HALT
+
+    sig_pass_no_ditl = authority.analyze_profile(pass_profile)
+    assert sig_pass_no_ditl.requires_interrupt is True
+    assert sig_pass_no_ditl.stage is GraduatedStage.HALT
+    assert sig_pass_no_ditl.suggested_action == "halt"
+    assert authority.graduated_response.current_stage is GraduatedStage.HALT
+
+    # Forged / untrusted DITL token cannot unlock HALT
+    forged_env = DitlApprovalEnvelope.sign(
+        token_id="ephold-untrusted-halt",
+        operation_id="metacognitive_profile_gate",
+        epoch_id=7,
+        nonce="nonce-untrusted-halt",
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        private_key_hex=untrusted_priv_hex,
+    )
+    forged_token = ProvisionalPermissionToken(
+        token_id="ephold-untrusted-halt",
+        operation_id="metacognitive_profile_gate",
+        state=ProvisionalPermissionState.APPROVED,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        ditl_approval_hash=forged_env.approval_hash(),
+        epoch_id=7,
+        ditl_envelope=forged_env,
+    )
+    sig_forged = authority.analyze_profile(
+        pass_profile,
+        ditl_token=forged_token,
+        trusted_keys=registry,
+        now_unix_secs=now,
+    )
+    assert sig_forged.requires_interrupt is True
+    assert sig_forged.stage is GraduatedStage.HALT
+    assert authority.graduated_response.current_stage is GraduatedStage.HALT
+
+    # 2. ROLLBACK_ONLY and SANDBOX_HOLD also latch without verified DITL
+    rb_authority = InterruptAuthority(epoch_id=7)
+    rb_authority.analyze_profile(
+        MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.PASS,
+            error_recovery=VerificationOutcome.FAIL,
+        )
+    )
+    sig_rb_latched = rb_authority.analyze_profile(pass_profile)
+    assert sig_rb_latched.requires_interrupt is True
+    assert sig_rb_latched.stage is GraduatedStage.ROLLBACK_ONLY
+    assert rb_authority.graduated_response.current_stage is GraduatedStage.ROLLBACK_ONLY
+
+    hold_authority = InterruptAuthority(epoch_id=7)
+    hold_authority.analyze_profile(
+        MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.INCONCLUSIVE,
+            error_recovery=VerificationOutcome.PASS,
+        )
+    )
+    sig_hold_latched = hold_authority.analyze_profile(pass_profile)
+    assert sig_hold_latched.requires_interrupt is True
+    assert sig_hold_latched.stage is GraduatedStage.SANDBOX_HOLD
+    assert hold_authority.graduated_response.current_stage is GraduatedStage.SANDBOX_HOLD
+
+    # 3. Cryptographically verified Ed25519 DITL token allows step-by-step recovery to NOMINAL
+    pending = ProvisionalPermissionToken(
+        token_id="ephold-recovery-halt",
+        operation_id="metacognitive_profile_gate",
+        state=ProvisionalPermissionState.EPISTEMIC_HOLD,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        epoch_id=7,
+    )
+    valid_env = DitlApprovalEnvelope.sign(
+        token_id=pending.token_id,
+        operation_id=pending.operation_id,
+        epoch_id=7,
+        nonce="nonce-valid-halt-recovery",
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        private_key_hex=priv_hex,
+    )
+    approved = pending.approve_ditl(
+        valid_env,
+        key_registry=registry,
+        expected_epoch_id=7,
+        replay_registry=replay_registry,
+        now_unix_secs=now,
+    )
+    sig_recovered = authority.analyze_profile(
+        pass_profile,
+        ditl_token=approved,
+        trusted_keys=registry,
+        now_unix_secs=now,
+    )
+    assert sig_recovered.requires_interrupt is False
+    assert sig_recovered.stage is GraduatedStage.NOMINAL
+    assert sig_recovered.suggested_action == "continue"
+    assert authority.graduated_response.current_stage is GraduatedStage.NOMINAL
+    assert all(
+        abs(int(tr.next_stage) - int(tr.previous_stage)) <= 1
+        for tr in authority.graduated_response.history
+    )
+
+    # 4. Concurrent analyze_profile calls remain serialized via RLock without stage-jump races
+    concurrent_authority = InterruptAuthority(epoch_id=7)
+    errors: list[Exception] = []
+
+    def worker(profile: MetacognitiveProfile) -> None:
+        try:
+            for _ in range(25):
+                concurrent_authority.analyze_profile(profile)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=worker, args=(fail_profile,)),
+        threading.Thread(target=worker, args=(pass_profile,)),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+    assert errors == []
+    assert concurrent_authority.graduated_response.current_stage is GraduatedStage.HALT
+
+
+def test_rollback_manager_detects_silent_hook_failure_on_registry_layer():
+    class LiveLayer:
+        def __init__(self, initial):
+            self.state = dict(initial)
+
+        def capture_state(self):
+            return dict(self.state)
+
+        def restore_state(self, state):
+            self.state = dict(state)
+
+    # Case 1: Registry layer + paired restore/capture hooks where hook silently fails once
+    # -> RollbackManager must detect divergence and compensate both back to pre-rollback state
+    plugin = LiveLayer({"x": 5})
+    hook_state = {"x": 5}
+    silent_fail_once = True
+
+    def restore_hook_flaky(state):
+        nonlocal silent_fail_once
+        if silent_fail_once:
+            silent_fail_once = False
+            # Silently corrupt/ignore restore while Registry plugin restores cleanly
+            hook_state.clear()
+            hook_state.update({"x": 999})
+            return
+        hook_state.clear()
+        hook_state.update(state)
+
+    registry = Registry()
+    registry.register("layer1", plugin)
+    manager = RollbackManager(
+        restore_hooks={"layer1": restore_hook_flaky},
+        capture_hooks={"layer1": lambda: dict(hook_state)},
+        registry=registry,
+    )
+    manager.save_checkpoint("cp1", {"layer1": {"x": 1}})
+    manager.save_checkpoint("cp2", {"layer1": {"x": 5}})
+
+    with pytest.raises(RollbackVerificationError, match="divergence"):
+        manager.rollback("cp1")
+
+    assert plugin.state == {"x": 5}
+    assert hook_state == {"x": 5}
+    assert manager.current_state_id == "cp2"
+    assert manager.kill_switch_engaged is False
+
+    # When both Registry and hook restore cleanly, rollback succeeds and commits
+    handle = manager.rollback("cp1")
+    assert handle.state_id == "cp1"
+    assert plugin.state == {"x": 1}
+    assert hook_state == {"x": 1}
+    assert manager.current_state_id == "cp1"
+
+    # Case 2: Hook permanently fails silently (even on compensation) -> L2 kill switch engages
+    plugin2 = LiveLayer({"x": 5})
+    hook_state2 = {"x": 5}
+
+    def restore_hook_permanently_broken(_state):
+        hook_state2.clear()
+        hook_state2.update({"x": 999})
+
+    registry2 = Registry()
+    registry2.register("layer1", plugin2)
+    manager2 = RollbackManager(
+        restore_hooks={"layer1": restore_hook_permanently_broken},
+        capture_hooks={"layer1": lambda: dict(hook_state2)},
+        registry=registry2,
+    )
+    manager2.save_checkpoint("cp1", {"layer1": {"x": 1}})
+    manager2.save_checkpoint("cp2", {"layer1": {"x": 5}})
+
+    with pytest.raises(KillSwitchEngagedError, match="kill switch engaged"):
+        manager2.rollback("cp1")
+
+    assert manager2.kill_switch_engaged is True
+    assert manager2.current_state_id == "cp2"
