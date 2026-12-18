@@ -1208,11 +1208,19 @@ impl ArkheRuntimeClient {
     /// Consulta `GET /v1/acal/snapshot` autenticando com credencial delegada para `actor`.
     pub async fn get_acal_snapshot_for_actor(
         &self,
-        _actor: &str,
+        actor: &str,
     ) -> Result<AcalSnapshotResponse, RuntimeClientError> {
-        Err(RuntimeClientError::InvalidResponse(
-            "get_acal_snapshot_for_actor ainda não implementado".into(),
-        ))
+        let url = format!("{}/v1/acal/snapshot", self.base_url);
+        let resp = self
+            .apply_auth(self.http.get(&url), actor)
+            .await?
+            .send()
+            .await
+            .map_err(|source| RuntimeClientError::Transport {
+                url: url.clone(),
+                source,
+            })?;
+        parse_json_response(resp).await
     }
 
     /// Verifica a sonda de liveness `GET /healthz` do `arkhe-runtime`.
@@ -1593,7 +1601,10 @@ mod tests {
         let snap = client.get_acal_snapshot().await.unwrap();
         assert_eq!(snap.step_index, 3);
         assert_eq!(snap.monitored_evaluations, 3);
-        assert_eq!(snap.previous_focus.as_deref(), Some("bb".repeat(32).as_str()));
+        assert_eq!(
+            snap.previous_focus.as_deref(),
+            Some("bb".repeat(32).as_str())
+        );
         assert_eq!(snap.last_tau_label.as_deref(), Some("HIPÓTESE"));
         assert!(!snap.metacognition_active);
         assert!(snap.schema_active);

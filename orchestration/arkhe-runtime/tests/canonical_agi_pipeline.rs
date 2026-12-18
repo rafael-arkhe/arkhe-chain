@@ -866,8 +866,7 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
     let mut intent_2 = intent.clone();
     intent_2.request_identity = RequestIdentity::new(b"req-agi-canonical-2");
     intent_2.claimed_created_at = now + 1;
-    let telemetry_bundle_2 =
-        sign_host_telemetry(&sk, intent_2.digest(), 950_000, 885_000, 725_000);
+    let telemetry_bundle_2 = sign_host_telemetry(&sk, intent_2.digest(), 950_000, 885_000, 725_000);
     let payload_2 = serde_json::json!({
         "intent": intent_2,
         "worker_record": analysis,

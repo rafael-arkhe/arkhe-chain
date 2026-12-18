@@ -514,7 +514,8 @@ impl LiveState {
                     WeakLiveStateGate(weak_state.clone()),
                     store,
                 )
-                .with_calibration_provider(calibration.clone()),
+                .with_calibration_provider(calibration.clone())
+                .with_acal_monitor(Arc::clone(&self.acal_monitor)),
             );
             Self {
                 calibration: Some(calibration),
@@ -2287,7 +2288,8 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
                     WeakLiveStateGate(Arc::downgrade(&state)),
                     state.store.clone(),
                 )
-                .with_calibration_provider(calibration_service.clone()),
+                .with_calibration_provider(calibration_service.clone())
+                .with_acal_monitor(Arc::clone(&state.acal_monitor)),
             )
         });
     let calibration_routes = calibration::router_raw(Arc::new(CalibrationEndpoint {

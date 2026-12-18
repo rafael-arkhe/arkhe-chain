@@ -28,7 +28,7 @@ use arkhe_learning::dream_rsi::{evaluate_shadow_traces, ShadowRunInput, ShadowTr
 use arkhe_metacognition::{
     assess_with_snapshot,
     self_model::{CalibrationReport, HistoryStatus},
-    CalibrationSnapshotContext,
+    CalibrationSnapshotContext, TauEpistemicStatus,
 };
 use arkhe_rag::{
     ground_retrieved,
@@ -864,6 +864,16 @@ where
         }
         record.confidence_bps = assessment.confidence_bps;
         record.uncertainty_note = Some(assessment.uncertainty.clone());
+        let tau_label = match assessment.calibration_status {
+            HistoryStatus::DescriptiveMetricsAvailable => {
+                TauEpistemicStatus::DerivadoSimulacaoEmMemoria
+                    .as_tau_label()
+                    .to_string()
+            }
+            HistoryStatus::InsufficientHistory => {
+                TauEpistemicStatus::Hipotese.as_tau_label().to_string()
+            }
+        };
         let metacognitive_assessment = MetacognitiveAssessmentSummary {
             confidence_bps: assessment.confidence_bps,
             evidence_coverage_bps: assessment.evidence_coverage_bps,
@@ -873,8 +883,9 @@ where
             sample_count: assessment.sample_count,
             uncertainty: assessment.uncertainty,
             assessment_record_digest: meta_record.digest(),
-            tau_label: String::new(),
+            tau_label: tau_label.clone(),
         };
+        let acal_snapshot = Some(self.acal_monitor.snapshot());
 
         let proposal_digest = record.output_digest;
         let policy_digest = request.policy.as_ref().map(|p| p.policy_digest);
@@ -902,8 +913,8 @@ where
             cases_evaluated: comparison.candidate.total_tasks,
             uncertainty_bps: comparison.uncertainty_bps,
             metacognitive_assessment,
-            acal_snapshot: None,
-            tau_label: String::new(),
+            acal_snapshot,
+            tau_label,
             worker_record: record,
             persisted_record_hash,
             containment_decision,
