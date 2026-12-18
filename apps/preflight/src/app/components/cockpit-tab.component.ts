@@ -8,6 +8,7 @@ import {
 } from '@arkhe/preflight-a11y';
 import {ArkheLedger, PreflightVerificationReport} from '../models/arkhe.types';
 import {
+  AudioDeckMetadata,
   C2paVerifiedStatus,
   INTAKE_SEVERITY_ICONS,
   INTAKE_SEVERITY_LABELS,
@@ -457,10 +458,10 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
                     {{ c2paStore.c2paAVerified().trust }}
                   </span>
                 </div>
-                <span class="text-[10px] font-mono text-slate-400 shrink-0">{{ audioASizeKb() }} KB · 44.1kHz</span>
+                <span class="text-[10px] font-mono text-slate-400 shrink-0" data-testid="cockpit-audio-a-meta">{{ audioASizeAndRateLabel() }}</span>
               </div>
               <div class="text-sm font-medium text-white mt-1">{{ trackATitle() }}</div>
-              <div class="text-xs text-slate-400">{{ currentLedger().target_a.artist }} ({{ currentLedger().target_a.year }})</div>
+              <div class="text-xs text-slate-400" data-testid="cockpit-audio-a-subtitle">{{ audioASubtitle() }}</div>
               <div class="mt-2 text-[10px] font-mono text-slate-400 truncate">
                 SHA-256: {{ audioAComputedSha() }}
               </div>
@@ -519,10 +520,10 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
                     {{ c2paStore.c2paBVerified().trust }}
                   </span>
                 </div>
-                <span class="text-[10px] font-mono text-slate-400 shrink-0">{{ audioBSizeKb() }} KB · 44.1kHz</span>
+                <span class="text-[10px] font-mono text-slate-400 shrink-0" data-testid="cockpit-audio-b-meta">{{ audioBSizeAndRateLabel() }}</span>
               </div>
               <div class="text-sm font-medium text-white mt-1">{{ trackBTitle() }}</div>
-              <div class="text-xs text-slate-400">{{ currentLedger().target_b.artist }} ({{ currentLedger().target_b.year }})</div>
+              <div class="text-xs text-slate-400" data-testid="cockpit-audio-b-subtitle">{{ audioBSubtitle() }}</div>
               <div class="mt-2 text-[10px] font-mono text-slate-400 truncate">
                 SHA-256: {{ audioBComputedSha() }}
               </div>
@@ -594,6 +595,8 @@ export class CockpitTabComponent {
   readonly audioBName = input<string>('');
   readonly audioAIsLocalUpload = input<boolean>(false);
   readonly audioBIsLocalUpload = input<boolean>(false);
+  readonly audioAMeta = input<AudioDeckMetadata | null>(null);
+  readonly audioBMeta = input<AudioDeckMetadata | null>(null);
   readonly c2paAVerified = input<C2paVerifiedStatus | null>(null);
 
   readonly statusA = computed<C2paVerifiedStatus>(() => this.c2paStore.c2paAVerified());
@@ -614,6 +617,46 @@ export class CockpitTabComponent {
     if (notice?.fileName) return notice.fileName;
     return this.currentLedger().target_b.title || fileName || 'Alvo B';
   });
+
+  readonly audioASizeAndRateLabel = computed<string>(() =>
+    this.formatSizeAndRate(this.audioASizeKb(), this.audioAMeta(), this.audioAIsLocalUpload()),
+  );
+
+  readonly audioBSizeAndRateLabel = computed<string>(() =>
+    this.formatSizeAndRate(this.audioBSizeKb(), this.audioBMeta(), this.audioBIsLocalUpload()),
+  );
+
+  readonly audioASubtitle = computed<string>(() => {
+    if (this.audioAIsLocalUpload()) {
+      return this.formatLocalSubtitle(this.audioAMeta());
+    }
+    const target = this.currentLedger().target_a;
+    return `${target.artist} (${target.year})`;
+  });
+
+  readonly audioBSubtitle = computed<string>(() => {
+    if (this.audioBIsLocalUpload()) {
+      return this.formatLocalSubtitle(this.audioBMeta());
+    }
+    const target = this.currentLedger().target_b;
+    return `${target.artist} (${target.year})`;
+  });
+
+  private formatSizeAndRate(sizeKb: string, meta: AudioDeckMetadata | null, isLocal: boolean): string {
+    const rate = meta?.sampleRate ?? (isLocal ? null : 44100);
+    if (!rate || rate <= 0) {
+      return `${sizeKb} KB`;
+    }
+    const khz = rate % 1000 === 0 ? `${rate / 1000}kHz` : `${(rate / 1000).toFixed(1)}kHz`;
+    return `${sizeKb} KB · ${khz}`;
+  }
+
+  private formatLocalSubtitle(meta: AudioDeckMetadata | null): string {
+    if (meta?.durationSec != null && Number.isFinite(meta.durationSec) && meta.durationSec > 0) {
+      return `Arquivo local · ${meta.durationSec.toFixed(1)}s`;
+    }
+    return 'Arquivo local';
+  }
 
   readonly intakeMessagesPoliteness = computed<'polite' | 'assertive'>(() =>
     this.c2paStore.intakeMessages().some(msg => msg.level === 'error') ? 'assertive' : 'polite',
