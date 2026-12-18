@@ -549,7 +549,6 @@ pub async fn run_distributor_loop(
     readiness: Arc<arkhe_health::heartbeat::DaemonReadinessHandle>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
-    let _ = &readiness;
     let mut interval =
         tokio::time::interval(poll_interval.max(std::time::Duration::from_millis(50)));
     loop {
@@ -562,6 +561,7 @@ pub async fn run_distributor_loop(
             _ = interval.tick() => {
                 match distributor.publish_once().await {
                     Ok(PublishOutcome::PublishedNominal { lease, relayed_on_chain }) => {
+                        readiness.record_success();
                         tracing::info!(
                             epoch_id = lease.epoch_id,
                             height = lease.juno_block_height,
@@ -578,6 +578,7 @@ pub async fn run_distributor_loop(
                         }
                     }
                     Ok(PublishOutcome::PublishedRevocation { lease, reason }) => {
+                        readiness.record_success();
                         tracing::warn!(
                             epoch_id = lease.epoch_id,
                             reason = %reason,
@@ -593,6 +594,7 @@ pub async fn run_distributor_loop(
                         }
                     }
                     Ok(PublishOutcome::RenewalHaltedStalled { last_height, stalled_for_secs }) => {
+                        readiness.record_failure();
                         metrics::counter!(
                             "arkhe_lease_distributor_cycles_total",
                             "outcome" => "stalled"
@@ -605,6 +607,7 @@ pub async fn run_distributor_loop(
                         );
                     }
                     Err(err) => {
+                        readiness.record_failure();
                         metrics::counter!(
                             "arkhe_lease_distributor_cycles_total",
                             "outcome" => "error"
@@ -616,6 +619,7 @@ pub async fn run_distributor_loop(
             }
         }
     }
+    readiness.mark_draining();
 }
 
 #[cfg(test)]
@@ -953,5 +957,150 @@ mod tests {
         metrics_handle.shutdown();
         let _ = std::fs::remove_file(&lease_path);
         let _ = std::fs::remove_file(&hb_file);
+    }
+
+    #[tokio::test]
+    async fn lease_distributor_readyz_expires_on_stall_and_recovers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct PausableXClock {
+            state: Mutex<XClockHeartbeatState>,
+            stalled: AtomicBool,
+            release: tokio::sync::Notify,
+        }
+
+        #[async_trait]
+        impl XClockObserver for PausableXClock {
+            async fn fetch_heartbeat_state(&self) -> Result<XClockHeartbeatState, DistributorError> {
+                if self.stalled.load(Ordering::SeqCst) {
+                    self.release.notified().await;
+                }
+                Ok(self.state.lock().unwrap().clone())
+            }
+        }
+
+        async fn get_readyz_status(addr: std::net::SocketAddr) -> u16 {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req = "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).await.unwrap();
+            raw.lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0)
+        }
+
+        let key = SigningKey::from_bytes(&[0x7Cu8; 32]);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let lease_path = std::env::temp_dir().join(format!(
+            "arkhe-distributor-stall-lease-{}-{nanos}.json",
+            std::process::id()
+        ));
+        let bus = SharedMemoryLeaseBus::new(&lease_path);
+
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let xclock = Arc::new(PausableXClock {
+            state: Mutex::new(XClockHeartbeatState {
+                tick_count: 1,
+                last_block_height: 700,
+                last_block_time: now_secs,
+                last_hash: "blockhash700".into(),
+                unjail_count: 0,
+                last_unjail_height: 0,
+                last_unjail_time: 0,
+            }),
+            stalled: AtomicBool::new(false),
+            release: tokio::sync::Notify::new(),
+        });
+        let evm = Arc::new(MockEvm {
+            state: Mutex::new(EvmSafetyPlaneState {
+                circuit_breaker_tripped: false,
+                safety_veto_active: false,
+                heartbeat_enforced: true,
+                heartbeat_ttl_seconds: 30,
+                last_heartbeat_block_height: 699,
+                is_heartbeat_fresh: true,
+            }),
+            recorded: Mutex::new(Vec::new()),
+        });
+
+        let cfg = default_single_signer_config("dist-stall-v1", key, 30);
+        let distributor = Arc::new(
+            LeaseDistributor::new(xclock.clone(), evm, bus, cfg).expect("create distributor"),
+        );
+
+        let readiness = arkhe_health::heartbeat::DaemonReadinessHandle::new_pending(
+            std::time::Duration::from_millis(120),
+            2,
+        );
+        let registry = Arc::new(
+            arkhe_health::HealthRegistry::new("arkhe-lease-distributor").with_check(
+                arkhe_health::heartbeat::DaemonReadinessCheck::new(
+                    "lease_publisher",
+                    Arc::clone(&readiness),
+                ),
+            ),
+        );
+        let (admin_shutdown_tx, admin_shutdown_rx) = tokio::sync::watch::channel(false);
+        let (addr, admin_handle) = arkhe_health::axum::spawn_loopback_admin_server(
+            "127.0.0.1:0".parse().unwrap(),
+            registry,
+            admin_shutdown_rx,
+        )
+        .await
+        .unwrap();
+
+        // 1. Pendente antes do primeiro ciclo saudável -> HTTP 503.
+        assert_eq!(get_readyz_status(addr).await, 503);
+
+        // 2. Inicia o loop -> primeiro ciclo saudável promove /readyz para HTTP 200.
+        let (loop_shutdown_tx, loop_shutdown_rx) = tokio::sync::watch::channel(false);
+        let dist_clone = Arc::clone(&distributor);
+        let readiness_clone = Arc::clone(&readiness);
+        let loop_handle = tokio::spawn(async move {
+            run_distributor_loop(
+                &dist_clone,
+                std::time::Duration::from_millis(50),
+                None,
+                readiness_clone,
+                loop_shutdown_rx,
+            )
+            .await;
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+        assert_eq!(get_readyz_status(addr).await, 200);
+
+        // 3. Trava silenciosamente o observer além de max_age -> /readyz expira para HTTP 503.
+        xclock.stalled.store(true, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(get_readyz_status(addr).await, 503);
+
+        // 4. Libera o observer -> próximo ciclo saudável recupera /readyz para HTTP 200.
+        xclock.stalled.store(false, Ordering::SeqCst);
+        xclock.release.notify_waiters();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert_eq!(get_readyz_status(addr).await, 200);
+
+        // 5. Shutdown marca draining -> /readyz retorna HTTP 503.
+        let _ = loop_shutdown_tx.send(true);
+        tokio::time::timeout(std::time::Duration::from_secs(2), loop_handle)
+            .await
+            .expect("loop must exit on shutdown")
+            .unwrap();
+        assert_eq!(get_readyz_status(addr).await, 503);
+
+        let _ = admin_shutdown_tx.send(true);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), admin_handle).await;
+        let _ = std::fs::remove_file(&lease_path);
     }
 }

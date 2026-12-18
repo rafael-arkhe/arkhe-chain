@@ -575,7 +575,6 @@ pub async fn run_bridge_loop(
     readiness: Arc<arkhe_health::heartbeat::DaemonReadinessHandle>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
-    let _ = &readiness;
     let mut interval = tokio::time::interval(poll_interval.max(Duration::from_millis(50)));
     loop {
         tokio::select! {
@@ -592,6 +591,7 @@ pub async fn run_bridge_loop(
                         daemon_ttl_remaining_ms,
                         ..
                     }) => {
+                        readiness.record_success();
                         tracing::info!(
                             juno_height,
                             %contract_tx_hash,
@@ -608,6 +608,7 @@ pub async fn run_bridge_loop(
                         }
                     }
                     Ok(RelayOutcome::NoNewTick { .. }) => {
+                        readiness.record_success();
                         metrics::counter!(
                             "arkhe_heartbeat_bridge_cycles_total",
                             "outcome" => "no_new_tick"
@@ -618,6 +619,7 @@ pub async fn run_bridge_loop(
                         }
                     }
                     Err(err) => {
+                        readiness.record_failure();
                         metrics::counter!(
                             "arkhe_heartbeat_bridge_cycles_total",
                             "outcome" => "error"
@@ -632,6 +634,7 @@ pub async fn run_bridge_loop(
             }
         }
     }
+    readiness.mark_draining();
 }
 
 #[cfg(test)]

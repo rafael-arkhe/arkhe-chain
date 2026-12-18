@@ -1,20 +1,18 @@
-use arkhe_health::{axum::spawn_loopback_admin_server, HealthRegistry, SyncHealthCheck};
+use arkhe_health::{
+    axum::spawn_loopback_admin_server,
+    heartbeat::{DaemonReadinessCheck, DaemonReadinessHandle},
+    HealthRegistry,
+};
 use arkhe_heartbeat_bridge::{
     run_bridge_loop, CosmWasmRpcXClockSource, EvmRpcSafetyPlaneSink, HeartbeatBridge,
 };
 use arkhe_safety_protocol::DEFAULT_SAFETY_DAEMON_SOCKET;
 use clap::Parser;
 use ed25519_dalek::SigningKey;
-use std::{
-    net::SocketAddr,
-    path::PathBuf,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::watch;
+
+const DEFAULT_MAX_CONSECUTIVE_ERRORS: u32 = 3;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -171,12 +169,18 @@ async fn run(args: Args) -> Result<(), String> {
     );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let ready = Arc::new(AtomicBool::new(true));
-    let ready_flag = Arc::clone(&ready);
+    let poll_interval = Duration::from_millis(args.poll_interval_ms.max(50));
+    let readiness = DaemonReadinessHandle::new_pending(
+        poll_interval.saturating_mul(3),
+        DEFAULT_MAX_CONSECUTIVE_ERRORS,
+    );
     let admin_server = if let Some(bind_addr) = admin_listen {
-        let registry = Arc::new(HealthRegistry::new("arkhe-heartbeat-bridge").with_check(
-            SyncHealthCheck::new("heartbeat_relay", move || ready_flag.load(Ordering::SeqCst)),
-        ));
+        let registry = Arc::new(
+            HealthRegistry::new("arkhe-heartbeat-bridge").with_check(DaemonReadinessCheck::new(
+                "heartbeat_relay",
+                Arc::clone(&readiness),
+            )),
+        );
         let (local_addr, handle) =
             spawn_loopback_admin_server(bind_addr, registry, shutdown_rx.clone())
                 .await
@@ -194,21 +198,16 @@ async fn run(args: Args) -> Result<(), String> {
         let _ = signal_tx.send(true);
     });
 
-    let poll_interval = Duration::from_millis(args.poll_interval_ms.max(50));
-    let readiness_handle = arkhe_health::heartbeat::DaemonReadinessHandle::new_pending(
-        poll_interval.saturating_mul(3),
-        3,
-    );
     run_bridge_loop(
         &bridge,
         poll_interval,
         args.heartbeat_file.as_deref(),
-        readiness_handle,
+        Arc::clone(&readiness),
         shutdown_rx,
     )
     .await;
 
-    ready.store(false, Ordering::SeqCst);
+    readiness.mark_draining();
     let _ = shutdown_tx.send(true);
     signal_task.abort();
     if let Some(handle) = admin_server {

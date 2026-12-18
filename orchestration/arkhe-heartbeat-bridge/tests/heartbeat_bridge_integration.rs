@@ -397,3 +397,158 @@ async fn daemon_updates_heartbeat_file_and_serves_sync_metrics() {
     server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn heartbeat_bridge_readyz_trips_on_error_threshold() {
+    use arkhe_heartbeat_bridge::{BridgeError, XClockHeartbeatState, XClockSource};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct ToggleableXClockSource {
+        inner: Arc<InMemoryXClockSource>,
+        failing: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl XClockSource for ToggleableXClockSource {
+        async fn fetch_heartbeat_state(&self) -> Result<XClockHeartbeatState, BridgeError> {
+            if self.failing.load(Ordering::SeqCst) {
+                return Err(BridgeError::XClockQuery("injected rpc failure".into()));
+            }
+            self.inner.fetch_heartbeat_state().await
+        }
+    }
+
+    async fn get_readyz_status(addr: std::net::SocketAddr) -> u16 {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        raw.lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0)
+    }
+
+    let dir = unique_dir("arkhe-hb-readyz-err");
+    let sock = dir.join("safety.sock");
+    let uid = unsafe { libc::geteuid() };
+
+    let bridge_key = SigningKey::from_bytes(&[0x77u8; 32]);
+    let receipt_key = SigningKey::from_bytes(&[0x78u8; 32]);
+    let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
+    let (daemon_journal, _daemon_writer) = arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+        dir.join("err-audit.ndjson"),
+        receipt_key.clone(),
+        arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .unwrap();
+    let engine = Arc::new(
+        SafetyPlaneEngine::new(
+            SafetyPlaneConfig {
+                arkhe_uids: vec![uid],
+                operator_uids: vec![uid.saturating_add(1)],
+                limits: HashMap::new(),
+                initial_joints: vec![],
+                verifying_key: None,
+                watchdog_thresholds: WatchdogThresholds::default(),
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: None,
+                capabilities: vec![],
+            },
+            clock,
+            receipt_key,
+            daemon_journal,
+        )
+        .unwrap()
+        .with_heartbeat_bridge(vec![uid], bridge_key.verifying_key(), Some(5_000)),
+    );
+    let server = serve_unix_socket(&sock, engine).await.unwrap();
+
+    let inner_xclock = Arc::new(InMemoryXClockSource::new());
+    inner_xclock
+        .push_clock_end_block(301, 1_700_000_300, "block-hash-301")
+        .unwrap();
+    let xclock = Arc::new(ToggleableXClockSource {
+        inner: Arc::clone(&inner_xclock),
+        failing: AtomicBool::new(false),
+    });
+    let contract = Arc::new(SimulatedSafetyPlaneContract::new(
+        "0x3333333333333333333333333333333333333333",
+        10,
+        1_700_000_300,
+    ));
+    let bridge = Arc::new(HeartbeatBridge::new(
+        "arkhe-heartbeat-bridge-err-test",
+        bridge_key,
+        &sock,
+        5_000,
+        xclock.clone(),
+        contract,
+    ));
+
+    let readiness =
+        arkhe_health::heartbeat::DaemonReadinessHandle::new_pending(Duration::from_secs(5), 2);
+    let registry = Arc::new(
+        arkhe_health::HealthRegistry::new("arkhe-heartbeat-bridge").with_check(
+            arkhe_health::heartbeat::DaemonReadinessCheck::new(
+                "heartbeat_relay",
+                Arc::clone(&readiness),
+            ),
+        ),
+    );
+    let (admin_shutdown_tx, admin_shutdown_rx) = tokio::sync::watch::channel(false);
+    let (addr, admin_handle) = arkhe_health::axum::spawn_loopback_admin_server(
+        "127.0.0.1:0".parse().unwrap(),
+        registry,
+        admin_shutdown_rx,
+    )
+    .await
+    .unwrap();
+
+    // 1. Pendente antes do primeiro ciclo saudável -> HTTP 503.
+    assert_eq!(get_readyz_status(addr).await, 503);
+
+    // 2. Inicia o loop com fonte saudável -> /readyz retorna HTTP 200.
+    let (loop_shutdown_tx, loop_shutdown_rx) = tokio::sync::watch::channel(false);
+    let bridge_clone = Arc::clone(&bridge);
+    let readiness_clone = Arc::clone(&readiness);
+    let loop_handle = tokio::spawn(async move {
+        arkhe_heartbeat_bridge::run_bridge_loop(
+            &bridge_clone,
+            Duration::from_millis(50),
+            None,
+            readiness_clone,
+            loop_shutdown_rx,
+        )
+        .await;
+    });
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(get_readyz_status(addr).await, 200);
+
+    // 3. Injeta falhas consecutivas >= limiar (2) -> /readyz derruba para HTTP 503.
+    xclock.failing.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    assert_eq!(get_readyz_status(addr).await, 503);
+
+    // 4. Restaura fonte saudável -> /readyz recupera para HTTP 200.
+    xclock.failing.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(get_readyz_status(addr).await, 200);
+
+    // 5. Shutdown marca draining -> /readyz retorna HTTP 503.
+    let _ = loop_shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), loop_handle)
+        .await
+        .expect("run_bridge_loop must exit on shutdown")
+        .unwrap();
+    assert_eq!(get_readyz_status(addr).await, 503);
+
+    let _ = admin_shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), admin_handle).await;
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
