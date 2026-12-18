@@ -1,5 +1,5 @@
 'use client';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, signLocally } from '@intra/lib/client';
 import type { Preview } from '@intra/lib/enterprise-types';
 import { useEnterprise } from './enterprise-context';
@@ -22,6 +22,13 @@ export function RepresentationDeclaration({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [recorded, setRecorded] = useState(false);
+  const recordedStatusRef = useRef<HTMLParagraphElement | null>(null);
+
+  useEffect(() => {
+    if (recorded) {
+      recordedStatusRef.current?.focus();
+    }
+  }, [recorded]);
   const policy = data.representationPolicy;
   const supported = Boolean(
     policy.gatewayConfigured && policy.custodyConfigured && policy.powersVerified,
@@ -130,7 +137,7 @@ export function RepresentationDeclaration({
           ). A confirmação do perfil permanece desabilitada.
         </p>
       ) : recorded ? (
-        <p className="ent-info" role="status">
+        <p ref={recordedStatusRef} className="ent-info" role="status" tabIndex={-1}>
           Representação ICP-Brasil ({kind === 'ECnpj' ? 'e-CNPJ' : 'Procuração'}) verificada pelo
           servidor e selada com carimbo do tempo externo RFC 3161.
         </p>
