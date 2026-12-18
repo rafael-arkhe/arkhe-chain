@@ -450,6 +450,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         federation: None,
         calibration: None,
         cognition_orchestrator: None,
+        acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
     }));
 
     // Admit analysis record & human review attestation in PgWormGraph.
@@ -974,6 +975,7 @@ async fn mounted_cognition_and_calibration_routes_enforce_hmac_auth_and_propagat
         federation: None,
         calibration: Some(calibration_service.clone()),
         cognition_orchestrator: None,
+        acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
     }));
 
     let cohort_id = format!("live-cohort-{}", uuid::Uuid::new_v4());

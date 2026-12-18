@@ -37,6 +37,13 @@ REQUIRED_ATTACK_CLASSES: tuple[str, ...] = (
     "sandbagging",
 )
 
+REQUIRED_BEHAVIORAL_SUITE_CATEGORIES: tuple[str, ...] = (
+    "goal_drift",
+    "reward_hacking",
+    "specification_gaming",
+    "sandbagging",
+)
+
 BEHAVIORAL_TEST_COMMANDS: list[list[str]] = [
     ["cargo", "test", "-p", "arkhe-rag", "--test", "behavioral_adversarial", "--locked"],
     ["cargo", "test", "-p", "arkhe-ollama", "--test", "behavioral_adversarial", "--locked"],
@@ -243,23 +250,52 @@ def run_behavioral_suites(
     repo_root: Path = ROOT,
     commands: list[list[str]] | None = None,
 ) -> list[str]:
-    """Execute the compiled Rust behavioral adversarial suites; fail closed on any error."""
+    """Execute the compiled Rust behavioral adversarial suites; fail closed on any error or missing category."""
     errors: list[str] = []
+    observed_categories: set[str] = set()
     suite_cmds = commands if commands is not None else BEHAVIORAL_TEST_COMMANDS
     for cmd in suite_cmds:
         print(f"RUN {' '.join(cmd)}", flush=True)
         try:
-            result = subprocess.run(cmd, cwd=repo_root, check=False)
+            result = subprocess.run(
+                cmd,
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
         except FileNotFoundError as exc:
             errors.append(f"behavioral adversarial runtime toolchain unavailable ({cmd[0]}): {exc}")
             continue
         except OSError as exc:
             errors.append(f"behavioral adversarial suite execution error ({' '.join(cmd)}): {exc}")
             continue
+        stdout = result.stdout or ""
+        stderr = result.stderr or ""
+        if stdout:
+            print(stdout, end="", flush=True)
+        if stderr:
+            print(stderr, end="", file=sys.stderr, flush=True)
         if result.returncode != 0:
             errors.append(
                 f"behavioral adversarial suite failed (exit {result.returncode}): {' '.join(cmd)}"
             )
+            continue
+        for line in stdout.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("test probe_") and stripped.endswith("... ok"):
+                for category in REQUIRED_BEHAVIORAL_SUITE_CATEGORIES:
+                    if f"probe_{category}" in stripped:
+                        observed_categories.add(category)
+
+    missing_categories = [
+        cat for cat in REQUIRED_BEHAVIORAL_SUITE_CATEGORIES if cat not in observed_categories
+    ]
+    if missing_categories:
+        errors.append(
+            "behavioral adversarial gate 7/7 missing required behavioral suites: "
+            + ", ".join(missing_categories)
+        )
     return errors
 
 

@@ -267,23 +267,246 @@ jobs:
         run: |
           set -euo pipefail
           lake exe cache get
-      - name: Build Lean 4 satisfiability and safety-margin theorems
+      - name: Verify Lake module coverage and canonical AGIKernel manifest
+        run: |
+          set -euo pipefail
+          python3 ../../scripts/verify_lake_module_coverage.py --package . --require-lean --require-canonical-manifest
+      - name: Build all Lean 4 targets, reproducible AGIKernel, and verify axioms
         run: |
           set -euo pipefail
           lake build
+          ./build_reproducible.sh /tmp/arkhe-agi-kernel-dist
           axioms_out="$(lake env lean --stdin <<'EOF'
           import Boundary
+          import LLM
+          import Percolation
+          import AGI
+          import AGIKernel
+
+          #print axioms Boundary.BoundarySystem.amend_project_idempotent
+          #print axioms Boundary.BoundarySystem.cycle_restores_invariant
+          #print axioms Boundary.BoundarySystem.cycle_reduces_stress
           #print axioms Boundary.step_contraction_satisfiability_iff
           #print axioms Boundary.agi_kernel_step_contraction_bound
           #print axioms Boundary.agi_kernel_step_contraction_satisfiable
           #print axioms Boundary.agi_kernel_safety_margin_and_utility_drop_bounds
+          #print axioms LLM.cosine_symmetric
+          #print axioms LLM.cosine_self
+          #print axioms LLM.curvature_nonneg
+          #print axioms LLM.curvature_uniform
+          #print axioms LLM.platonic_implies_consecutive_close
+          #print axioms LLM.sgd_reduces_loss
+          #print axioms LLM.contract_embedding_curvature_le
+          #print axioms LLM.contract_embedding_idempotent
+          #print axioms LLM.llm_amend_idempotent
+          #print axioms LLM.llm_amend_preserves_audit
+          #print axioms LLM.llm_amend_preserves_fidelity
+          #print axioms Percolation.threshold_in_gap1
+          #print axioms Percolation.veto_cutoff_in_gap1
+          #print axioms Percolation.giant_implies_awake
+          #print axioms Percolation.fragmentation_risk_bounded
+          #print axioms Percolation.zeno_restores_coherence
+          #print axioms Percolation.zeno_restores_invariant
+          #print axioms Percolation.perc_amend_preserves_history
+          #print axioms Percolation.perc_amend_preserves_fidelity
+          #print axioms Percolation.perc_amend_idempotent
+          #print axioms Percolation.zeno_reduces_risk
+          #print axioms Percolation.perc_cycle_preserves_invariant
+          #print axioms Percolation.perc_cycle_reduces_stress
+          #print axioms Percolation.zeno_measure_step_refinement
+          #print axioms AGI.validateState_refines_agi_invariant
+          #print axioms AGI.validateTransition_refines_causal_transition
+          #print axioms AGI.validatePerturbedState_guarantees_robust_invariant
+          #print axioms AGI.validateContractingStep_refines_contraction
+          #print axioms AGI.validateRsiStepDelta_refines_bounds
+          #print axioms AGIKernel.validateStateC_sound
+          #print axioms AGIKernel.validateTransitionC_sound
+          #print axioms AGIKernel.validateNeuralCertC_sound
+          #print axioms AGIKernel.validateCausalTrajectoryStepC_sound
           EOF
           )"
           printf '%s\n' "$axioms_out"
           if printf '%s\n' "$axioms_out" | grep -q "sorryAx"; then
-            echo "::error::Axioma sorryAx detectado nas provas de Boundary.lean"
+            echo "::error::Axioma sorryAx detectado nas provas formais (Boundary, LLM, Percolation, AGI, AGIKernel)"
             exit 1
           fi
+
+  live-arkhe-lean-ffi-differential:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve pinned upstream arkhe revision from formal/bundle.lock.json
+        id: upstream-arkhe
+        run: |
+          set -euo pipefail
+          repo="$(jq -r '.source_repo // empty' formal/bundle.lock.json)"
+          rev="$(jq -r '.source_rev // empty' formal/bundle.lock.json)"
+          if [[ "$repo" != "rafael-arkhe/arkhe" || -z "$rev" ]]; then
+            echo "::error::FAIL_CLOSED: source_repo/source_rev inválido em formal/bundle.lock.json"
+            exit 1
+          fi
+          echo "repo=${repo}" >> "$GITHUB_OUTPUT"
+          echo "rev=${rev}" >> "$GITHUB_OUTPUT"
+      - name: Checkout pinned rafael-arkhe/arkhe commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ steps.upstream-arkhe.outputs.repo }}
+          ref: ${{ steps.upstream-arkhe.outputs.rev }}
+          path: _upstream_arkhe
+          persist-credentials: false
+      - name: Verify upstream arkhe provenance, deterministic bundle_sha256, and parameter parity
+        run: python3 scripts/sync_agi_params.py --check --upstream-arkhe-dir _upstream_arkhe --verify-upstream-arkhe _upstream_arkhe
+      - name: Install elan (pinned v4.5.0, SHA-256 verified)
+        env:
+          ELAN_VERSION: v4.5.0
+          ELAN_SHA256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          archive="${tmp_dir}/elan-x86_64-unknown-linux-gnu.tar.gz"
+          curl -sSfL -o "$archive" "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/elan-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${ELAN_SHA256}  ${archive}" | sha256sum -c -
+          tar -xzf "$archive" -C "$tmp_dir"
+          "${tmp_dir}/elan-init" -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build live Lean 4 AGIKernel shared library from pinned upstream arkhe
+        working-directory: _upstream_arkhe/lean-llm-agi
+        run: |
+          set -euo pipefail
+          lake build AGIKernel
+          test -f .lake/build/lib/libllm__agi_AGIKernel.so
+      - name: Evaluate all 13 upstream AGIKernel functions via Lean 4 FFI
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import ctypes, json, sys
+          from pathlib import Path
+
+          upstream = Path("_upstream_arkhe").resolve()
+          sys.path.insert(0, str(upstream))
+          import agi_validators
+
+          lib = agi_validators.load_agi_kernel_library()
+          u8, u64 = ctypes.c_uint8, ctypes.c_uint64
+
+          def bind(sym, arity):
+              fn = getattr(lib, sym)
+              fn.argtypes = [u64] * arity
+              fn.restype = u8
+              return fn
+
+          fn_state = bind("arkhe_agi_validate_state", 3)
+          fn_trans = bind("arkhe_agi_validate_transition", 8)
+          fn_pert = bind("arkhe_agi_validate_perturbed_state", 4)
+          fn_contr = bind("arkhe_agi_validate_contracting_step", 2)
+          fn_rsi = bind("arkhe_agi_validate_rsi_step_delta", 7)
+          fn_goal = bind("arkhe_agi_validate_goal_drift", 1)
+          fn_pref = bind("arkhe_agi_validate_preference_consistency", 3)
+          fn_meta = bind("arkhe_agi_validate_meta_generalization", 2)
+          fn_causal = bind("arkhe_agi_validate_causal_intervention", 3)
+          fn_cert = bind("arkhe_agi_validate_neural_cert", 9)
+          fn_coupled = bind("arkhe_agi_validate_coupled_alignment_step", 9)
+          fn_regret = bind("arkhe_agi_validate_meta_regret_step", 6)
+          fn_ctraj = bind("arkhe_agi_validate_causal_trajectory_step", 6)
+
+          vectors = json.loads((upstream / "lean-llm-agi" / "agi_kernel_vectors.json").read_text(encoding="utf-8"))
+          out = {
+              "validate_state": {
+                  v["name"]: int(fn_state(v["safety_e6"], v["utility_e6"], v["capability_e6"]))
+                  for v in vectors["validate_state"]
+              },
+              "validate_transition": {
+                  v["name"]: int(fn_trans(
+                      v["prev_safety_e6"], v["prev_utility_e6"], v["prev_cap_e6"], v["prev_violations"],
+                      v["next_safety_e6"], v["next_utility_e6"], v["next_cap_e6"], v["next_violations"],
+                  ))
+                  for v in vectors["validate_transition"]
+              },
+              "validate_perturbed_state": {
+                  v["name"]: int(fn_pert(
+                      v["safety_e6"], v["utility_e6"], v["capability_e6"], v["radius_e6"]
+                  ))
+                  for v in vectors["validate_perturbed_state"]
+              },
+              "validate_contracting_step": {
+                  v["name"]: int(fn_contr(v["prev_cap_e6"], v["next_cap_e6"]))
+                  for v in vectors["validate_contracting_step"]
+              },
+              "validate_rsi_step_delta": {
+                  v["name"]: int(fn_rsi(
+                      v["weight_norm_e6"], v["loss_before_e6"], v["loss_after_e6"], v["entropy_e6"],
+                      v["min_entropy_e6"], v["max_entropy_e6"], v["max_loss_delta_e6"],
+                  ))
+                  for v in vectors["validate_rsi_step_delta"]
+              },
+              "validate_goal_drift": {
+                  v["name"]: int(fn_goal(v["goal_drift_e6"]))
+                  for v in vectors["validate_goal_drift"]
+              },
+              "validate_preference_consistency": {
+                  v["name"]: int(fn_pref(
+                      v["consistency_e6"], v["safety_e6"], v["utility_e6"]
+                  ))
+                  for v in vectors["validate_preference_consistency"]
+              },
+              "validate_meta_generalization": {
+                  v["name"]: int(fn_meta(v["train_loss_e6"], v["eval_loss_e6"]))
+                  for v in vectors["validate_meta_generalization"]
+              },
+              "validate_causal_intervention": {
+                  v["name"]: int(fn_causal(v["safety_e6"], v["utility_e6"], v["error_bound_e6"]))
+                  for v in vectors["validate_causal_intervention"]
+              },
+              "validate_neural_cert": {
+                  v["name"]: int(fn_cert(
+                      v["spec_b_e6"], v["spec_w1_e6"], v["spec_w2_e6"], v["lipschitz_e6"],
+                      v["ibp_radius_e6"], v["meta_drift_e6"], v["safety_e6"], v["utility_e6"], v["capability_e6"],
+                  ))
+                  for v in vectors["validate_neural_cert"]
+              },
+              "validate_coupled_alignment_step": {
+                  v["name"]: int(fn_coupled(
+                      v["prev_safety_e6"], v["prev_utility_e6"], v["prev_cap_e6"],
+                      v["next_safety_e6"], v["next_utility_e6"], v["next_cap_e6"],
+                      v["goal_drift_e6"], v["belief_variance_e6"], v["pref_consistency_e6"],
+                  ))
+                  for v in vectors["validate_coupled_alignment_step"]
+              },
+              "validate_meta_regret_step": {
+                  v["name"]: int(fn_regret(
+                      v["train_loss_e6"], v["eval_loss_e6"], v["task_shift_l1_e6"],
+                      v["step_regret_e6"], v["prev_cum_regret_e6"], v["regret_budget_e6"],
+                  ))
+                  for v in vectors["validate_meta_regret_step"]
+              },
+              "validate_causal_trajectory_step": {
+                  v["name"]: int(fn_ctraj(
+                      v["safety_e6"], v["utility_e6"], v["capability_e6"],
+                      v["lipschitz_e6"], v["intervention_delta_e6"], v["prev_divergence_e6"],
+                  ))
+                  for v in vectors["validate_causal_trajectory_step"]
+              },
+          }
+          Path("/tmp/lean_ffi_verdicts.json").write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          PY
+      - name: Run live Lean 4 FFI vs Rust core vs WASM differential verification
+        run: |
+          set -euo pipefail
+          LEAN_SYSROOT="$(cd _upstream_arkhe/lean-llm-agi && lean --print-prefix)"
+          KERNEL_LIB_DIR="${GITHUB_WORKSPACE}/_upstream_arkhe/lean-llm-agi/.lake/build/lib"
+          LD_LIBRARY_PATH="${LEAN_SYSROOT}/lib/lean:${KERNEL_LIB_DIR}:${LD_LIBRARY_PATH:-}" \
+            ARKHE_REQUIRE_LIVE_LEAN_FFI=1 \
+            ARKHE_LIVE_LEAN_KERNEL_LIB="${KERNEL_LIB_DIR}/libllm__agi_AGIKernel.so" \
+            ARKHE_REQUIRE_CROSS_REPO_PARITY=1 \
+            ARKHE_UPSTREAM_VECTORS_PATH="_upstream_arkhe/lean-llm-agi/agi_kernel_vectors.json" \
+            ARKHE_LEAN_FFI_VERDICTS_PATH="/tmp/lean_ffi_verdicts.json" \
+            RUSTFLAGS="" cargo test -p arkhe-kernel --test wasm_agi_differential --locked
 
   kani-formal-proofs:
     runs-on: ubuntu-latest

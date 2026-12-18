@@ -115,3 +115,93 @@ async fn omninode_requires_volatile_flag_exits_on_sigterm_and_serves_metrics() {
         "omninode deveria encerrar com código 0 em SIGTERM, obtido: {exit_status}"
     );
 }
+
+#[test]
+fn omninode_admission_prevalidates_snapshot_and_rejects_future_timestamp() {
+    use arkhe_consensus_core::ValidatorRegistry;
+    use arkhe_openclaw::reputation::{AgentReputationTracker, ReputationStateSnapshot};
+    use arkhe_p2p_guard::{
+        ed25519_pubkey_from_keypair, PeerAdmissionError, PeerAdmissionPolicy, StakeAdmissionConfig,
+    };
+    use libp2p_identity::Keypair;
+    use omninode_service::admission::{ReputationStakeAdmissionPolicy, ReputationStakeSnapshot};
+    use std::collections::HashSet;
+
+    let kp = Keypair::generate_ed25519();
+    let peer_id = kp.public().to_peer_id();
+    let pubkey = ed25519_pubkey_from_keypair(&kp).expect("chave pública Ed25519");
+
+    let mut tracker = AgentReputationTracker::with_policy(100_000, 1);
+    tracker
+        .enroll_validator(pubkey, 250_000, 1)
+        .expect("inscrever validador")
+        .record_successes(10);
+
+    let mut registry = ValidatorRegistry::new();
+    registry
+        .onboard_bonded("val-guard", pubkey, 250_000)
+        .expect("registrar validador");
+
+    let rep_snapshot =
+        ReputationStateSnapshot::from_tracker(&tracker, &HashSet::new()).expect("snapshot");
+    let valid_root = rep_snapshot.reputation_state_root();
+
+    let config = StakeAdmissionConfig {
+        min_bonded_stake: 100_000,
+        min_reputation_bps: 5_000,
+        max_snapshot_age_secs: 60,
+        max_snapshot_future_skew_secs: 15,
+        current_epoch: 5,
+    };
+    let policy = ReputationStakeAdmissionPolicy::empty(config).with_clock(|| 1_000);
+    assert_eq!(
+        policy.check_peer(&peer_id),
+        Err(PeerAdmissionError::MissingSnapshot)
+    );
+
+    // 1. Pré-validação em update_snapshot rejeita raiz divergente imediatamente (fail-closed).
+    let wrong_root = arkhe_core::hash_blake3(b"divergent-omninode-root");
+    let invalid_snapshot = ReputationStakeSnapshot::new(
+        rep_snapshot.clone(),
+        Some(registry.clone()),
+        1_000,
+        Some(wrong_root),
+    );
+    assert_eq!(
+        policy.update_snapshot(Some(invalid_snapshot)),
+        Err(PeerAdmissionError::StateRootMismatch)
+    );
+    assert_eq!(
+        policy.check_peer(&peer_id),
+        Err(PeerAdmissionError::StateRootMismatch)
+    );
+
+    // 2. Snapshot válido dentro da janela temporal admite o par em leitura lock-free.
+    let valid_snapshot = ReputationStakeSnapshot::new(
+        rep_snapshot.clone(),
+        Some(registry.clone()),
+        1_000,
+        Some(valid_root),
+    );
+    assert_eq!(policy.update_snapshot(Some(valid_snapshot)), Ok(()));
+    assert_eq!(policy.check_peer(&peer_id), Ok(()));
+
+    // 3. Snapshot com timestamp futuro além do desvio permitido (1_016 > 1_000 + 15) é rejeitado.
+    let future_snapshot = ReputationStakeSnapshot::new(
+        rep_snapshot.clone(),
+        Some(registry.clone()),
+        1_016,
+        Some(valid_root),
+    );
+    assert_eq!(policy.update_snapshot(Some(future_snapshot)), Ok(()));
+    assert_eq!(
+        policy.check_peer(&peer_id),
+        Err(PeerAdmissionError::FutureSnapshot)
+    );
+
+    // 4. Limite exato de desvio futuro (1_015 == 1_000 + 15) continua aceito.
+    let edge_future_snapshot =
+        ReputationStakeSnapshot::new(rep_snapshot, Some(registry), 1_015, Some(valid_root));
+    assert_eq!(policy.update_snapshot(Some(edge_future_snapshot)), Ok(()));
+    assert_eq!(policy.check_peer(&peer_id), Ok(()));
+}

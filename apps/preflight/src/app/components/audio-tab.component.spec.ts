@@ -194,4 +194,65 @@ describe('AudioTabComponent', () => {
       'polite',
     );
   });
+
+  it('renders local upload identity, real sample rate, and analyzing state without unmeasured warning', () => {
+    const fixture = TestBed.createComponent(AudioTabComponent);
+    fixture.componentRef.setInput('currentlyPlaying', null);
+    fixture.componentRef.setInput('audioPlayProgress', 0);
+    fixture.componentRef.setInput('currentLedger', scenario.ledger);
+    fixture.componentRef.setInput('deckA', {
+      target: 'A',
+      source: 'local',
+      isLocalUpload: true,
+      isTampered: false,
+      title: 'master_48k_stereo.flac',
+      fileName: 'master_48k_stereo.flac',
+      mimeType: 'audio/flac',
+      formatLabel: 'FLAC',
+      subtitleLabel: 'Origem do Arquivo',
+      subtitle: 'Upload local · FLAC',
+      sizeKb: '512.0',
+      sampleRateHz: 48000,
+      sampleRateLabel: '48.000 Hz · Estéreo',
+      compactFormatLabel: '48 kHz · FLAC',
+      durationSec: 6.4,
+      durationLabel: '0s - 6.4s',
+      channelCount: 2,
+      waveformLabel: 'Forma de Onda Decodificada (0s - 6.4s)',
+      waveformPoints: [4, 24, 48],
+      computedSha: 'abcd1234',
+      declaredSha: scenario.ledger.target_a.sha256,
+    });
+    fixture.componentRef.setInput('audioMetrics', {
+      source: 'analyzing',
+      badgeLabel: 'Analisando PCM Local…',
+      methodNote: 'Aproximação PCM local em execução no Web Worker (16 kHz mono, até 30 s).',
+      cards: [
+        {id: 'rms', label: 'Distância de Energia RMS', value: '…', detail: 'PCM local', tone: 'neutral'},
+      ],
+      errorDetail: null,
+    });
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const deckAEl = el.querySelector('[data-testid="audio-deck-A"]')!;
+
+    expect(el.querySelector('[data-testid="audio-deck-A-title"]')?.textContent).toContain('master_48k_stereo.flac');
+    expect(el.querySelector('[data-testid="audio-deck-A-subtitle"]')?.textContent?.trim()).toBe('Upload local · FLAC');
+    expect(deckAEl.textContent).not.toContain(scenario.ledger.target_a.artist);
+    expect(deckAEl.textContent).not.toContain('44.100 Hz · 16-bit PCM');
+    expect(deckAEl.textContent).not.toContain('Osciloscópio PCM (0s - 3.2s)');
+    expect(el.querySelector('[data-testid="audio-deck-A-sample-rate"]')?.textContent?.trim()).toBe('48.000 Hz · Estéreo');
+    expect(el.querySelector('[data-testid="audio-deck-A-waveform-label"]')?.textContent?.trim()).toBe(
+      'Forma de Onda Decodificada (0s - 6.4s)',
+    );
+    expect(el.querySelector('[data-testid="audio-deck-A-download-btn"]')?.textContent).toContain('Baixar FLAC');
+
+    // Analyzing state shows calm analyzing banner and NEVER renders amber unmeasured warning banner
+    expect(el.querySelector('[data-testid="audio-metrics-source-badge"]')?.textContent?.trim()).toBe(
+      'Analisando PCM Local…',
+    );
+    expect(el.querySelector('[data-testid="audio-metrics-analyzing-banner"]')).toBeTruthy();
+    expect(el.querySelector('[data-testid="audio-metrics-unmeasured-banner"]')).toBeNull();
+  });
 });

@@ -280,6 +280,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         federation,
         calibration: None,
         cognition_orchestrator: None,
+        acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
     }
     .into_shared_with_cognition(calibration_service);
     let app = build_router(state).merge(control_plane_routes);

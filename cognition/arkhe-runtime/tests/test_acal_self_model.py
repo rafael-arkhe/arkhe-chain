@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import math
 import statistics
+import sys
 import time
+import types
 
 import numpy as np
 import pytest
@@ -13,6 +15,8 @@ from arkhe_runtime.embodiment import SimulatedBody
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.self_model import (
     ACAL_IPC_SCHEMA_VERSION,
+    ACAL_PROVENANCE_HARDWARE_ATTESTED,
+    ACAL_PROVENANCE_IN_MEMORY_SIMULATION,
     LIMITS,
     AblatableAcalSelfModel,
     SelfModel,
@@ -173,18 +177,68 @@ def test_self_model_process_lesion_and_rollback_snapshot() -> None:
     assert cycle.self_model.metacognitive_self_report()["schema_active"] is True
 
 
-def test_bridge_worker_exports_acal_telemetry_and_honors_lesions() -> None:
-    """Valida exportação IPC `acal_telemetry` (τ=CONFIRMADO) e lesões read-only."""
+def test_acal_ipc_v2_envelope_rejects_unattested_confirmado() -> None:
+    """Controle negativo: `export_acal_telemetry` deve rejeitar CONFIRMADO sem atestação de hardware."""
+    model = SelfModel()
+    model.broadcast(
+        [
+            {"kind": "anchor", "value": "NOMINAL_ACTIVE", "salience": 0.8, "noise_level": 0.08},
+            {"kind": "goal", "value": "VIABILITY", "salience": 0.5, "noise_level": 0.07},
+        ]
+    )
+
+    default_env = model.export_acal_telemetry()
+    assert default_env["schema_version"] == "acal-ipc/v2"
+    assert default_env["schema_version"] == ACAL_IPC_SCHEMA_VERSION
+    assert default_env["provenance"] == ACAL_PROVENANCE_IN_MEMORY_SIMULATION
+    assert default_env["tau_status"] == "DERIVADO"
+    assert "attestation_digest" not in default_env
+
+    # Controle negativo 1: in_memory_simulation NUNCA pode emitir CONFIRMADO.
+    with pytest.raises(ValueError, match="DERIVADO ou HIPÓTESE"):
+        model.export_acal_telemetry(
+            tau_status="CONFIRMADO",
+            provenance=ACAL_PROVENANCE_IN_MEMORY_SIMULATION,
+        )
+
+    # Controle negativo 2: hardware_attested sem attestation_digest não vazio falha fechado.
+    with pytest.raises(ValueError, match="attestation_digest"):
+        model.export_acal_telemetry(
+            tau_status="CONFIRMADO",
+            provenance=ACAL_PROVENANCE_HARDWARE_ATTESTED,
+            attestation_digest="",
+        )
+    with pytest.raises(ValueError, match="attestation_digest"):
+        model.export_acal_telemetry(
+            tau_status="CONFIRMADO",
+            provenance=ACAL_PROVENANCE_HARDWARE_ATTESTED,
+            attestation_digest="   ",
+        )
+
+    # Promoção explícita só com hardware_attested + attestation_digest verificável.
+    attested = model.export_acal_telemetry(
+        tau_status="CONFIRMADO",
+        provenance=ACAL_PROVENANCE_HARDWARE_ATTESTED,
+        attestation_digest="sha256:0123456789abcdef",
+    )
+    assert attested["schema_version"] == "acal-ipc/v2"
+    assert attested["provenance"] == ACAL_PROVENANCE_HARDWARE_ATTESTED
+    assert attested["attestation_digest"] == "sha256:0123456789abcdef"
+    assert attested["tau_status"] == "CONFIRMADO"
+
+
+def test_bridge_worker_exports_acal_telemetry_and_honors_lesions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valida exportação IPC `acal-ipc/v2` (τ=DERIVADO) e lesões em `agentic_cycle` e `rsi_jax`."""
     payload = {
         "op": "propose",
         "intent": {"id": "acal-test", "type": "publish"},
         "telemetry": {
-            "energy_pct": 78.0,
-            "load_avg": 0.45,
-            "thermal_c": 46.0,
-            "memory_pressure": 0.25,
-            "network_ok": True,
-            "uptime_s": 300,
+            "cpu_usage": 48.0,
+            "network_latency": 95.0,
+            "active_connections": 210.0,
+            "memory_usage": 52.0,
         },
         "deadline_ms": int((time.time() + 10.0) * 1000),
     }
@@ -192,8 +246,9 @@ def test_bridge_worker_exports_acal_telemetry_and_honors_lesions() -> None:
     coupled_resp = handle_request(payload)
     assert "action" in coupled_resp
     acal = coupled_resp["acal_telemetry"]
-    assert acal["schema_version"] == ACAL_IPC_SCHEMA_VERSION
-    assert acal["tau_status"] == "CONFIRMADO"
+    assert acal["schema_version"] == "acal-ipc/v2"
+    assert acal["provenance"] == ACAL_PROVENANCE_IN_MEMORY_SIMULATION
+    assert acal["tau_status"] == "DERIVADO"
     assert acal["modeling_scope"] == "ProcessDynamics"
     assert acal["self_report"]["schema_active"] is True
     assert acal["broadcast_event"]["metacognition_active"] is True
@@ -202,9 +257,63 @@ def test_bridge_worker_exports_acal_telemetry_and_honors_lesions() -> None:
     lesioned_resp = handle_request(lesioned_payload)
     assert "action" in lesioned_resp
     lesioned_acal = lesioned_resp["acal_telemetry"]
-    assert lesioned_acal["tau_status"] == "CONFIRMADO"
+    assert lesioned_acal["schema_version"] == "acal-ipc/v2"
+    assert lesioned_acal["provenance"] == ACAL_PROVENANCE_IN_MEMORY_SIMULATION
+    assert lesioned_acal["tau_status"] == "DERIVADO"
     assert lesioned_acal["broadcast_event"]["metacognition_active"] is False
     assert (
         lesioned_acal["broadcast_event"]["effective_noise"]
         > acal["broadcast_event"]["effective_noise"]
     )
+
+    ast_lesioned_resp = handle_request(dict(payload, acal_lesion="attention_schema"))
+    ast_acal = ast_lesioned_resp["acal_telemetry"]
+    assert ast_acal["self_report"]["schema_active"] is False
+    assert ast_acal["self_report"]["process_confidence_bps"] is None
+
+    # Backend `rsi_jax`: garante cobertura ACAL unificada e respeito a `acal_lesion`.
+    fake_bridge = types.ModuleType("arkhe_chain_bridge")
+    fake_handoff = types.ModuleType("arkhe_chain_handoff")
+
+    class _FakeForecast:
+        scenario_digest = "a" * 64
+        forecast_digest = "b" * 64
+        uncertainty_bps = 1200
+
+    def _fake_world_model_simulate(_scenario_bytes: bytes):
+        return _FakeForecast(), {"digest": "b" * 64}
+
+    def _fake_build_worker_execution_record(**kwargs):
+        return dict(kwargs)
+
+    fake_bridge.world_model_simulate = _fake_world_model_simulate  # type: ignore[attr-defined]
+    fake_handoff.build_worker_execution_record = _fake_build_worker_execution_record  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "arkhe_chain_bridge", fake_bridge)
+    monkeypatch.setitem(sys.modules, "arkhe_chain_handoff", fake_handoff)
+
+    rsi_payload = dict(payload, backend="rsi_jax")
+    rsi_coupled = handle_request(rsi_payload)
+    assert rsi_coupled["backend"] == "rsi_jax"
+    rsi_acal = rsi_coupled["acal_telemetry"]
+    assert rsi_acal["schema_version"] == "acal-ipc/v2"
+    assert rsi_acal["provenance"] == ACAL_PROVENANCE_IN_MEMORY_SIMULATION
+    assert rsi_acal["tau_status"] == "DERIVADO"
+    assert rsi_acal["modeling_scope"] == "ProcessDynamics"
+    assert rsi_acal["broadcast_event"]["metacognition_active"] is True
+    assert rsi_acal["self_report"]["schema_active"] is True
+
+    rsi_meta_lesioned = handle_request(dict(rsi_payload, acal_lesion="metacognition"))
+    rsi_meta_acal = rsi_meta_lesioned["acal_telemetry"]
+    assert rsi_meta_acal["schema_version"] == "acal-ipc/v2"
+    assert rsi_meta_acal["provenance"] == ACAL_PROVENANCE_IN_MEMORY_SIMULATION
+    assert rsi_meta_acal["tau_status"] == "DERIVADO"
+    assert rsi_meta_acal["broadcast_event"]["metacognition_active"] is False
+    assert (
+        rsi_meta_acal["broadcast_event"]["effective_noise"]
+        > rsi_acal["broadcast_event"]["effective_noise"]
+    )
+
+    rsi_ast_lesioned = handle_request(dict(rsi_payload, acal_lesion="attention_schema"))
+    rsi_ast_acal = rsi_ast_lesioned["acal_telemetry"]
+    assert rsi_ast_acal["self_report"]["schema_active"] is False
+    assert rsi_ast_acal["self_report"]["process_confidence_bps"] is None

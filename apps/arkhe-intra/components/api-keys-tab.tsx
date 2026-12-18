@@ -1,9 +1,10 @@
 'use client';
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { CheckCircle2, Copy, Eye, EyeOff, Plus, X } from 'lucide-react';
 import { api } from '@/lib/client';
 import { Empty, LoadingCards, Notice } from '@/components/ui';
+import { SlideOverDialog } from '@/components/slide-over-dialog';
 
 export type ApiKeyItem = {
   id: string;
@@ -94,6 +95,7 @@ export function ApiKeysTab() {
   const [expiresInDays, setExpiresInDays] = useState('90');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [actionError, setActionError] = useState('');
   const [reveal, setReveal] = useState<RevealBanner | null>(null);
   const [secretVisible, setSecretVisible] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -103,9 +105,7 @@ export function ApiKeysTab() {
   const [rotateGraceSeconds, setRotateGraceSeconds] = useState<number>(
     DEFAULT_ROTATE_GRACE_SECONDS,
   );
-  const actionDialogRef = useRef<HTMLDialogElement | null>(null);
-  const actionTriggerRef = useRef<HTMLElement | null>(null);
-  const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
+  const actionTriggerRef = useRef<HTMLButtonElement | null>(null);
   const newKeyButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const keys = keysQuery.data?.keys ?? [];
@@ -118,36 +118,15 @@ export function ApiKeysTab() {
     actionTriggerRef.current = trigger;
     setRotateGraceSeconds(DEFAULT_ROTATE_GRACE_SECONDS);
     setError('');
+    setActionError('');
     setPendingAction({ mode, item });
   }
 
   function closeActionDialog() {
     setPendingAction(null);
+    setActionError('');
     setRotateGraceSeconds(DEFAULT_ROTATE_GRACE_SECONDS);
-    setError('');
   }
-
-  useEffect(() => {
-    const element = actionDialogRef.current;
-    if (!pendingAction || !element) return;
-    const previous = actionTriggerRef.current;
-    if (!element.open) {
-      element.showModal();
-      cancelButtonRef.current?.focus();
-    }
-    return () => {
-      if (element.open) {
-        element.close();
-      }
-      if (
-        previous instanceof HTMLElement &&
-        previous.isConnected &&
-        !(previous instanceof HTMLButtonElement && previous.disabled)
-      ) {
-        previous.focus();
-      }
-    };
-  }, [pendingAction]);
 
   async function refresh() {
     await Promise.all([
@@ -203,7 +182,7 @@ export function ApiKeysTab() {
 
   async function handleRotate(item: ApiKeyItem, graceSeconds: number) {
     setBusy(true);
-    setError('');
+    setActionError('');
     try {
       const rotated = await api<{ key: ApiKeyItem; secret: string }>(
         `credentials/api-keys/${item.id}/rotate`,
@@ -222,7 +201,7 @@ export function ApiKeysTab() {
       closeActionDialog();
       await refresh();
     } catch (cause) {
-      setError((cause as Error).message);
+      setActionError((cause as Error).message);
     } finally {
       setBusy(false);
     }
@@ -230,7 +209,7 @@ export function ApiKeysTab() {
 
   async function handleRevoke(item: ApiKeyItem) {
     setBusy(true);
-    setError('');
+    setActionError('');
     let revoked = false;
     try {
       await api(`credentials/api-keys/${item.id}`, undefined, 'DELETE');
@@ -239,7 +218,7 @@ export function ApiKeysTab() {
       closeActionDialog();
       await refresh();
     } catch (cause) {
-      setError((cause as Error).message);
+      setActionError((cause as Error).message);
     } finally {
       setBusy(false);
       if (revoked) {
@@ -296,7 +275,7 @@ export function ApiKeysTab() {
       >
         {copyAnnouncement}
       </span>
-      {error && !pendingAction ? <Notice error>{error}</Notice> : null}
+      {error ? <Notice error>{error}</Notice> : null}
 
       {reveal ? (
         <section className="api-key-reveal-banner" aria-labelledby="api-key-reveal-title">
@@ -593,145 +572,131 @@ export function ApiKeysTab() {
         )}
       </section>
 
-      {pendingAction ? (
-        <dialog
-          ref={actionDialogRef}
-          className="directory-action-drawer"
-          aria-labelledby="api-key-action-dialog-title"
-          onCancel={event => {
-            event.preventDefault();
-            if (!busy) closeActionDialog();
-          }}
-        >
-          <div className="directory-action-drawer-header">
-            <div>
-              <p className="eyebrow">
-                {pendingAction.mode === 'revoke'
-                  ? 'CONFIRMAÇÃO DE REVOGAÇÃO'
-                  : 'ROTAÇÃO COM JANELA DE CARÊNCIA'}
-              </p>
-              <h3 id="api-key-action-dialog-title">
-                {pendingAction.mode === 'revoke'
-                  ? 'Revogar chave de API'
-                  : 'Rotacionar chave de API'}
-              </h3>
-            </div>
-            <button
-              type="button"
-              className="directory-close-btn"
-              aria-label="Fechar confirmação"
-              disabled={busy}
-              onClick={closeActionDialog}
-            >
-              <X size={16} />
-            </button>
-          </div>
-
-          {error ? <Notice error>{error}</Notice> : null}
-
-          <dl style={{ margin: '0 0 16px', fontSize: '13px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', padding: '6px 0', borderBottom: '1px solid var(--arkhe-border)' }}>
-              <dt style={{ color: 'var(--arkhe-on-surface-variant)' }}>Nome</dt>
-              <dd style={{ margin: 0, fontWeight: 600 }}>{pendingAction.item.name}</dd>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', padding: '6px 0', borderBottom: '1px solid var(--arkhe-border)' }}>
-              <dt style={{ color: 'var(--arkhe-on-surface-variant)' }}>Prefixo</dt>
-              <dd className="mono" style={{ margin: 0 }}>{pendingAction.item.keyPrefix}...</dd>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', padding: '6px 0' }}>
-              <dt style={{ color: 'var(--arkhe-on-surface-variant)' }}>Assento</dt>
-              <dd className="mono" style={{ margin: 0 }}>{pendingAction.item.seat}</dd>
-            </div>
-          </dl>
-
-          {pendingAction.mode === 'revoke' ? (
-            <>
-              <p
-                role="alert"
-                style={{
-                  margin: '0 0 18px',
-                  padding: '12px 14px',
-                  borderRadius: '8px',
-                  background: 'var(--arkhe-fail-bg)',
-                  color: 'var(--arkhe-fail)',
-                  fontSize: '13px',
-                  lineHeight: 1.5,
-                }}
-              >
-                Esta ação é irreversível. A chave perderá o acesso imediatamente para chamadas em{' '}
-                <code>POST /v1/verify</code> e não poderá ser reativada.
-              </p>
-              <div className="directory-drawer-buttons">
-                <button
-                  ref={cancelButtonRef}
-                  type="button"
-                  className="button secondary"
-                  autoFocus
-                  disabled={busy}
-                  onClick={closeActionDialog}
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="button"
-                  className="directory-action-btn danger-soft"
-                  disabled={busy}
-                  onClick={() => void handleRevoke(pendingAction.item)}
-                >
-                  {busy ? 'Revogando…' : 'Confirmar revogação'}
-                </button>
+      <SlideOverDialog
+        id="api-key-action-dialog"
+        open={Boolean(pendingAction)}
+        onOpenChange={open => {
+          if (!open && !busy) {
+            closeActionDialog();
+          }
+        }}
+        eyebrow={
+          pendingAction?.mode === 'revoke'
+            ? 'CONFIRMAÇÃO DE REVOGAÇÃO'
+            : 'ROTAÇÃO COM JANELA DE CARÊNCIA'
+        }
+        title={
+          pendingAction?.mode === 'revoke'
+            ? 'Revogar chave de API'
+            : 'Rotacionar chave de API'
+        }
+        closeLabel="Fechar confirmação"
+        className="directory-action-drawer"
+        error={actionError}
+        returnFocusTo={actionTriggerRef}
+      >
+        {pendingAction ? (
+          <>
+            <dl style={{ margin: '0 0 16px', fontSize: '13px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', padding: '6px 0', borderBottom: '1px solid var(--arkhe-border)' }}>
+                <dt style={{ color: 'var(--arkhe-on-surface-variant)' }}>Nome</dt>
+                <dd style={{ margin: 0, fontWeight: 600 }}>{pendingAction.item.name}</dd>
               </div>
-            </>
-          ) : (
-            <>
-              <p style={{ margin: '0 0 14px', fontSize: '13px', color: 'var(--arkhe-on-surface-variant)', lineHeight: 1.5 }}>
-                Uma nova chave ativa será emitida imediatamente. Escolha por quanto tempo a chave
-                anterior permanecerá válida durante a migração.
-              </p>
-              <label
-                htmlFor="api-key-rotate-grace"
-                style={{ display: 'block', fontSize: '13px', fontWeight: 500, marginBottom: '16px' }}
-              >
-                Janela de carência da chave atual
-                <select
-                  id="api-key-rotate-grace"
-                  name="graceSeconds"
-                  value={String(rotateGraceSeconds)}
-                  disabled={busy}
-                  onChange={event => setRotateGraceSeconds(Number(event.target.value))}
-                  style={{ display: 'block', width: '100%', marginTop: '6px' }}
-                >
-                  {ROTATE_GRACE_OPTIONS.map(option => (
-                    <option key={option.value} value={String(option.value)}>
-                      {option.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <div className="directory-drawer-buttons">
-                <button
-                  ref={cancelButtonRef}
-                  type="button"
-                  className="button secondary"
-                  autoFocus
-                  disabled={busy}
-                  onClick={closeActionDialog}
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="button"
-                  className="button"
-                  disabled={busy}
-                  onClick={() => void handleRotate(pendingAction.item, rotateGraceSeconds)}
-                >
-                  {busy ? 'Rotacionando…' : 'Confirmar rotação'}
-                </button>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', padding: '6px 0', borderBottom: '1px solid var(--arkhe-border)' }}>
+                <dt style={{ color: 'var(--arkhe-on-surface-variant)' }}>Prefixo</dt>
+                <dd className="mono" style={{ margin: 0 }}>{pendingAction.item.keyPrefix}...</dd>
               </div>
-            </>
-          )}
-        </dialog>
-      ) : null}
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', padding: '6px 0' }}>
+                <dt style={{ color: 'var(--arkhe-on-surface-variant)' }}>Assento</dt>
+                <dd className="mono" style={{ margin: 0 }}>{pendingAction.item.seat}</dd>
+              </div>
+            </dl>
+
+            {pendingAction.mode === 'revoke' ? (
+              <>
+                <p
+                  role="alert"
+                  style={{
+                    margin: '0 0 18px',
+                    padding: '12px 14px',
+                    borderRadius: '8px',
+                    background: 'var(--arkhe-fail-bg)',
+                    color: 'var(--arkhe-fail)',
+                    fontSize: '13px',
+                    lineHeight: 1.5,
+                  }}
+                >
+                  Esta ação é irreversível. A chave perderá o acesso imediatamente para chamadas em{' '}
+                  <code>POST /v1/verify</code> e não poderá ser reativada.
+                </p>
+                <div className="directory-drawer-buttons">
+                  <button
+                    type="button"
+                    className="button secondary"
+                    disabled={busy}
+                    onClick={closeActionDialog}
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    className="directory-action-btn danger-soft"
+                    disabled={busy}
+                    onClick={() => void handleRevoke(pendingAction.item)}
+                  >
+                    {busy ? 'Revogando…' : 'Confirmar revogação'}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p style={{ margin: '0 0 14px', fontSize: '13px', color: 'var(--arkhe-on-surface-variant)', lineHeight: 1.5 }}>
+                  Uma nova chave ativa será emitida imediatamente. Escolha por quanto tempo a chave
+                  anterior permanecerá válida durante a migração.
+                </p>
+                <label
+                  htmlFor="api-key-rotate-grace"
+                  style={{ display: 'block', fontSize: '13px', fontWeight: 500, marginBottom: '16px' }}
+                >
+                  Janela de carência da chave atual
+                  <select
+                    id="api-key-rotate-grace"
+                    name="graceSeconds"
+                    value={String(rotateGraceSeconds)}
+                    disabled={busy}
+                    onChange={event => setRotateGraceSeconds(Number(event.target.value))}
+                    style={{ display: 'block', width: '100%', marginTop: '6px' }}
+                  >
+                    {ROTATE_GRACE_OPTIONS.map(option => (
+                      <option key={option.value} value={String(option.value)}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <div className="directory-drawer-buttons">
+                  <button
+                    type="button"
+                    className="button secondary"
+                    disabled={busy}
+                    onClick={closeActionDialog}
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    className="button"
+                    disabled={busy}
+                    onClick={() => void handleRotate(pendingAction.item, rotateGraceSeconds)}
+                  >
+                    {busy ? 'Rotacionando…' : 'Confirmar rotação'}
+                  </button>
+                </div>
+              </>
+            )}
+          </>
+        ) : null}
+      </SlideOverDialog>
     </div>
   );
 }
