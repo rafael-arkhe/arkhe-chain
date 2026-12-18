@@ -242,6 +242,7 @@ fn sample_worker(intent: &WorkIntent, confidence_bps: Option<u16>) -> WorkerExec
         confidence_bps,
         uncertainty_note: Some("verified".into()),
         execution_id: "exec-probe-11".into(),
+        formal_invariant_proof: None,
     }
 }
 

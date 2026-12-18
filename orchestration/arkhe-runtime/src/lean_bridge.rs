@@ -749,6 +749,7 @@ mod tests {
             confidence_bps: None,
             uncertainty_note: None,
             execution_id: "exec-1".into(),
+            formal_invariant_proof: None,
         };
         let proposal = CognitiveProposal {
             anchor: "NOMINAL".into(),
@@ -871,6 +872,7 @@ mod tests {
             confidence_bps: Some(9_500),
             uncertainty_note: None,
             execution_id: "exec-missing-prior".into(),
+            formal_invariant_proof: None,
         };
         let proposal = CognitiveProposal {
             anchor: "NOMINAL".into(),
@@ -911,6 +913,7 @@ mod tests {
             confidence_bps: Some(9_600),
             uncertainty_note: None,
             execution_id: "exec-contractive".into(),
+            formal_invariant_proof: None,
         };
         let mut proposal = CognitiveProposal {
             anchor: "NOMINAL".into(),

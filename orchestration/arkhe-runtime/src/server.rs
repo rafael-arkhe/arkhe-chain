@@ -1556,6 +1556,7 @@ impl CognitionHandoffRecordDto {
             confidence_bps: self.confidence_bps,
             uncertainty_note: self.uncertainty_note,
             execution_id: self.execution_id,
+            formal_invariant_proof: None,
         };
         validate_handoff_record(&rec)?;
         Ok(rec)
@@ -1623,6 +1624,7 @@ async fn evaluate_unattested_handoff<C: arkhe_core::evidence::EvidenceCommitter 
         confidence_bps: record.confidence_bps,
         uncertainty_note: record.uncertainty_note.clone(),
         execution_id: record.execution_id.clone(),
+        formal_invariant_proof: None,
     };
     let decision = runtime.authorize_proposed_work(handoff_intent, &review_record, policy);
     match decision {
@@ -2137,6 +2139,7 @@ async fn federated_work(
                 confidence_bps: None,
                 uncertainty_note: Some("proposta federada roteada pelo pipeline canônico".into()),
                 execution_id: format!("federated:{}", output_digest.to_hex()),
+                formal_invariant_proof: None,
             }
         });
         let telemetry = payload
@@ -2901,6 +2904,7 @@ mod probe_tests {
             confidence_bps: None,
             uncertainty_note: None,
             execution_id: "exec-fail-closed".into(),
+            formal_invariant_proof: None,
         };
         let attestation = SignedHostTelemetryBundle {
             payload: HostTelemetryPayload {
@@ -3434,6 +3438,7 @@ mod probe_tests {
             confidence_bps: Some(9_500),
             uncertainty_note: None,
             execution_id: "exec-quarantine-403".into(),
+            formal_invariant_proof: None,
         };
         let worker_digest = quarantined_record.digest();
         let handoff_intent = WorkIntent {

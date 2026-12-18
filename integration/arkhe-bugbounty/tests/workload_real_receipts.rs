@@ -73,6 +73,7 @@ async fn attested_wrapper_requires_a_real_receipt_from_the_exact_bound_workload_
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "test-only".into(),
+        formal_invariant_proof: None,
     };
     for mode in 0..3 {
         let mut receipt = SignedWorkerReceipt {

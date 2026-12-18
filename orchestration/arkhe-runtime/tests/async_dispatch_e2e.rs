@@ -243,6 +243,7 @@ async fn postgres_concurrent_enqueue_and_work_status_e2e() {
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "exec-async-e2e-1".into(),
+        formal_invariant_proof: None,
     };
     store.commit_verified_worker(&worker).await.unwrap();
 
@@ -307,6 +308,7 @@ async fn postgres_concurrent_enqueue_and_work_status_e2e() {
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "human-review-async-1".into(),
+        formal_invariant_proof: None,
     };
     store
         .commit_verified_worker(&human_attestation)

@@ -196,6 +196,7 @@ pub fn plan_verified(
             "verified plan proposal (preconditions checked, uncertainty_bps={uncertainty_bps}); requires ContainmentGate authorization"
         )),
         execution_id: format!("agent:{}", plan_digest.to_hex()),
+        formal_invariant_proof: None,
     };
     Ok((plan, record))
 }

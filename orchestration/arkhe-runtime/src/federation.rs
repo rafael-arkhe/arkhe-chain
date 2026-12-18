@@ -1638,6 +1638,7 @@ impl FederationCoordinator {
             confidence_bps: Some(proposal.confidence_bps.min(10_000) as u16),
             uncertainty_note: None,
             execution_id: proposal.proposal_id.clone(),
+            formal_invariant_proof: None,
         };
 
         let agi_metrics = match telemetry_attestation

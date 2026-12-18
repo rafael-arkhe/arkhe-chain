@@ -467,6 +467,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "exec-publish-1".into(),
+        formal_invariant_proof: None,
     };
     store
         .commit_verified_worker(&analysis_worker)
@@ -512,6 +513,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "human-review-exec-1".into(),
+        formal_invariant_proof: None,
     };
     store
         .commit_verified_worker(&human_attestation)

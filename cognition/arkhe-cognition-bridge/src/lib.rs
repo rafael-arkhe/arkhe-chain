@@ -863,6 +863,7 @@ fn build_record(intent: &WorkIntent, proposal: &CognitiveProposal) -> WorkerExec
         confidence_bps: None,
         uncertainty_note: Some(note.into()),
         execution_id: format!("cognition-bridge:{}", proposal.proposal_digest.to_hex()),
+        formal_invariant_proof: None,
     }
 }
 

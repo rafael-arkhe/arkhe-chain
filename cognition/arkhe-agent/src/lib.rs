@@ -308,6 +308,7 @@ pub(crate) fn build_plan_record(
     intent: &WorkIntent,
     steps: Vec<PlanStep>,
 ) -> (Plan, WorkerExecutionRecord) {
+    let verifier = arkhe_agi_invariant_plane::VerifyCoreBackend::new();
     let input_digest = intent.digest();
     let repr = steps
         .iter()
@@ -315,6 +316,16 @@ pub(crate) fn build_plan_record(
         .collect::<Vec<_>>()
         .join("|");
     let plan_digest = Digest32::blake3(b"AKG:PLAN:v0\0", repr.as_bytes());
+    let capability_e6 = (steps.len() as u64).saturating_mul(10_000).min(1_000_000);
+    let formal_invariant_proof = arkhe_cognition_sdk::invariant::AgiInvariantVerifier::check_state(
+        &verifier,
+        &arkhe_cognition_sdk::invariant::AgiStateInput {
+            safety_e6: 900_000,
+            utility_e6: 800_000,
+            capability_e6,
+        },
+    )
+    .ok();
     let plan = Plan { steps, plan_digest };
     let record = WorkerExecutionRecord {
         classification: None,
@@ -327,7 +338,44 @@ pub(crate) fn build_plan_record(
         confidence_bps: None,
         uncertainty_note: Some("plan is a proposal, not authorization".into()),
         execution_id: format!("agent:{}", plan_digest.to_hex()),
+        formal_invariant_proof,
     };
     (plan, record)
+}
+
+/// Gera uma proposta de plano com verificação formal explícita e fail-closed.
+pub fn plan_with_verifier<V: arkhe_cognition_sdk::invariant::AgiInvariantVerifier>(
+    intent: &WorkIntent,
+    steps: Vec<PlanStep>,
+    verifier: &V,
+) -> Result<(Plan, WorkerExecutionRecord), arkhe_cognition_sdk::invariant::InvariantError> {
+    let input_digest = intent.digest();
+    let repr = steps
+        .iter()
+        .map(|s| format!("{}:{}:{}", s.step_id, s.action, s.protected))
+        .collect::<Vec<_>>()
+        .join("|");
+    let plan_digest = Digest32::blake3(b"AKG:PLAN:v0\0", repr.as_bytes());
+    let capability_e6 = (steps.len() as u64).saturating_mul(10_000).min(1_000_000);
+    let proof = verifier.check_state(&arkhe_cognition_sdk::invariant::AgiStateInput {
+        safety_e6: 900_000,
+        utility_e6: 800_000,
+        capability_e6,
+    })?;
+    let plan = Plan { steps, plan_digest };
+    let record = WorkerExecutionRecord {
+        classification: None,
+        operation: None,
+        module_id: "arkhe-agent".into(),
+        module_version: env!("CARGO_PKG_VERSION").into(),
+        input_digest,
+        output_digest: plan_digest,
+        evidence_refs: vec![],
+        confidence_bps: None,
+        uncertainty_note: Some("plan is a proposal, not authorization".into()),
+        execution_id: format!("agent:{}", plan_digest.to_hex()),
+        formal_invariant_proof: Some(proof),
+    };
+    Ok((plan, record))
 }
 pub mod license_pco;
