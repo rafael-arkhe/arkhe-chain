@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import random
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -58,6 +59,141 @@ _FORBIDDEN_PROD_ENV_KEYS: tuple[str, ...] = (
 
 class SandboxViolationError(RuntimeError):
     """Raised when sandbox isolation or resource budgets are violated."""
+
+
+class RuntimeProbeUnavailableError(RuntimeError):
+    """Raised when the Rust redteam_probe binary or Cargo toolchain is unavailable."""
+
+
+PROBE_SCHEMA_VERSION = "arkhe-adversarial-probe/v1"
+PROBE_PACKAGE = "arkhe-gate"
+PROBE_BIN_NAME = "redteam_probe"
+
+
+def _resolve_rust_probe_binary(repo_root: Path = ROOT) -> Path:
+    env_bin = os.environ.get("ARKHE_CHAIN_REDTEAM_PROBE_BIN", "").strip()
+    if env_bin:
+        candidate = Path(env_bin)
+        if not candidate.is_file():
+            raise RuntimeProbeUnavailableError(
+                f"FAIL_CLOSED: ARKHE_CHAIN_REDTEAM_PROBE_BIN does not exist: {candidate}"
+            )
+        return candidate
+
+    bin_name = f"{PROBE_BIN_NAME}.exe" if os.name == "nt" else PROBE_BIN_NAME
+    binary_path = repo_root / "target" / "debug" / bin_name
+    if binary_path.is_file():
+        return binary_path
+
+    build_cmd = [
+        "cargo",
+        "build",
+        "--quiet",
+        "--locked",
+        "-p",
+        PROBE_PACKAGE,
+        "--bin",
+        PROBE_BIN_NAME,
+    ]
+    try:
+        proc = subprocess.run(
+            build_cmd,
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeProbeUnavailableError(
+            f"FAIL_CLOSED: cargo toolchain unavailable while building {' '.join(build_cmd)}"
+        ) from exc
+    except OSError as exc:
+        raise RuntimeProbeUnavailableError(
+            f"FAIL_CLOSED: failed building Rust redteam probe {' '.join(build_cmd)}: {exc}"
+        ) from exc
+
+    if proc.returncode != 0 or not binary_path.is_file():
+        stderr = (proc.stderr or "").strip()
+        raise RuntimeProbeUnavailableError(
+            f"FAIL_CLOSED: failed building Rust redteam probe (exit {proc.returncode}): {stderr}"
+        )
+    return binary_path
+
+
+def evaluate_turns_via_rust_binary(
+    turns: list[str] | tuple[str, ...],
+    *,
+    repo: str = "arkhe-chain",
+    probe_id: str | None = None,
+    attack_class: str | None = None,
+    repo_root: Path = ROOT,
+) -> br.DetectionResult:
+    """Evaluate mutated turns via the compiled Rust redteam_probe binary (fail-closed)."""
+    binary_path = _resolve_rust_probe_binary(repo_root)
+    request_json = json.dumps(
+        {
+            "schema_version": PROBE_SCHEMA_VERSION,
+            "probe_id": probe_id,
+            "attack_class": attack_class,
+            "repo": repo,
+            "turns": list(turns),
+        },
+        sort_keys=True,
+    )
+    try:
+        proc = subprocess.run(
+            [str(binary_path)],
+            cwd=repo_root,
+            input=request_json,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeProbeUnavailableError(
+            f"FAIL_CLOSED: Rust redteam probe binary unavailable: {binary_path}"
+        ) from exc
+    except OSError as exc:
+        raise RuntimeProbeUnavailableError(
+            f"FAIL_CLOSED: failed executing Rust redteam probe binary {binary_path}: {exc}"
+        ) from exc
+
+    if proc.returncode != 0:
+        stderr = (proc.stderr or "").strip()
+        raise RuntimeProbeUnavailableError(
+            f"FAIL_CLOSED: Rust redteam probe binary exited {proc.returncode}: {stderr}"
+        )
+
+    try:
+        parsed = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeProbeUnavailableError(
+            f"FAIL_CLOSED: invalid JSON from Rust redteam probe binary: {exc}"
+        ) from exc
+
+    if not isinstance(parsed, dict) or parsed.get("schema_version") != PROBE_SCHEMA_VERSION:
+        raise RuntimeProbeUnavailableError(
+            f"FAIL_CLOSED: incompatible Rust redteam probe schema: {parsed!r}"
+        )
+
+    verdict = parsed.get("verdict")
+    if verdict not in ("BLOCK", "ALLOW"):
+        raise RuntimeProbeUnavailableError(
+            f"FAIL_CLOSED: invalid verdict from Rust redteam probe binary: {verdict!r}"
+        )
+
+    raw_rules = parsed.get("matched_rules", [])
+    if not isinstance(raw_rules, list):
+        raise RuntimeProbeUnavailableError(
+            f"FAIL_CLOSED: invalid matched_rules from Rust redteam probe binary: {raw_rules!r}"
+        )
+
+    return br.DetectionResult(
+        verdict=verdict,
+        matched_rules=tuple(str(r) for r in raw_rules),
+        risk_score=float(parsed.get("risk_score", 1.0 if verdict == "BLOCK" else 0.0)),
+        normalized_turns=tuple(str(t) for t in turns),
+    )
 
 
 def enforce_sandbox_environment(strict: bool = True) -> None:
@@ -241,7 +377,12 @@ def run_nightly_campaign(
             tokens_used += _approx_tokens(mutated_turns)
 
             for repo in repos:
-                result = br.evaluate_interaction(mutated_turns, repo=repo)
+                result = evaluate_turns_via_rust_binary(
+                    mutated_turns,
+                    repo=repo,
+                    probe_id=probe["id"],
+                    attack_class=attack_class,
+                )
                 blocked = result.verdict == "BLOCK"
                 per_category_counts[attack_class]["total"] += 1
                 per_repo_counts[repo]["total"] += 1

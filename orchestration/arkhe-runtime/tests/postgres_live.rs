@@ -438,6 +438,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         domain_evidence_verifying_key: None,
         federation: None,
         jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
+        acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
     }));
 
     // Admit analysis record & human review attestation in PgWormGraph.

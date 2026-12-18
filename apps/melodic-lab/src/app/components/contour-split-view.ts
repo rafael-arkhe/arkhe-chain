@@ -19,6 +19,7 @@ import type {
   ContourPitchBounds,
   ContourTableRow,
 } from './melodic-contour-d3';
+import { computeSplitPaneLayout } from './melodic-contour-chart.model';
 
 @Component({
   selector: 'app-contour-split-view',
@@ -120,12 +121,12 @@ export class ContourSplitView {
     const paneGap = 28;
     const innerWidth = Math.max(120, width - margin.left - margin.right);
     const totalInnerHeight = Math.max(160, height - margin.top - margin.bottom);
-    const paneHeight = Math.max(60, Math.floor((totalInnerHeight - paneGap) / 2));
+    const layout = computeSplitPaneLayout(margin.top, totalInnerHeight, paneGap);
 
-    const paneATop = margin.top;
-    const paneABottom = paneATop + paneHeight;
-    const paneBTop = paneABottom + paneGap;
-    const paneBBottom = paneBTop + paneHeight;
+    const paneATop = layout.paneA.top;
+    const paneABottom = layout.paneA.bottom;
+    const paneBTop = layout.paneB.top;
+    const paneBBottom = layout.paneB.bottom;
 
     const { minPitch, maxPitch } = this.pitchBounds();
     const maxBeat = Math.max(this.maxBeat(), 1);

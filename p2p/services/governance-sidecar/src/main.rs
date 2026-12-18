@@ -185,18 +185,32 @@ async fn main() {
             Ok(Ok(IpcResponse::Health {
                 validator_count,
                 ledger_len,
+                ready,
                 ..
             })) => {
-                println!(
+                if ready {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "ready": true,
+                            "service": "governance-sidecar",
+                            "validator_count": validator_count,
+                            "ledger_len": ledger_len,
+                        })
+                    );
+                    return;
+                }
+                eprintln!(
                     "{}",
                     serde_json::json!({
-                        "ready": true,
+                        "ready": false,
                         "service": "governance-sidecar",
                         "validator_count": validator_count,
                         "ledger_len": ledger_len,
+                        "error": "audit_ledger_unavailable",
                     })
                 );
-                return;
+                std::process::exit(1);
             }
             Ok(Ok(IpcResponse::Error { message })) => {
                 eprintln!(
