@@ -13,7 +13,7 @@
 
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope as CoreEvidenceEnvelope},
-    work::WorkIntent as CoreWorkIntent,
+    work::{RequestIdentity, WorkIntent as CoreWorkIntent, WorkIntentType},
     Digest32,
 };
 use arkhe_federation_proto::{
@@ -32,6 +32,7 @@ use arkhe_federation_proto::{
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{
     broker::AsyncCapabilityExecutor,
+    host_telemetry::{HostRsiStepDeltaPayload, HostTelemetryPayload, SignedHostTelemetryBundle},
     kill_switch_model::EStopState,
     safety_client::{
         PreDispatchActuatorCommand, PreDispatchClampResult, SafetyClientError, SafetyPlaneClient,
@@ -608,6 +609,70 @@ fn signed_intent(gateway_key: &SigningKey, version: &str) -> WorkIntent {
     intent
 }
 
+fn core_intent_digest(intent: &WorkIntent) -> Digest32 {
+    let target: [u8; 32] = intent.target_digest.as_slice().try_into().unwrap();
+    let parameters_digest: [u8; 32] = intent.parameters_digest.as_slice().try_into().unwrap();
+    let request_identity: [u8; 32] = intent.request_identity.as_slice().try_into().unwrap();
+    let context_refs = intent
+        .context_refs
+        .iter()
+        .map(|r| Digest32(r.as_slice().try_into().unwrap()))
+        .collect();
+    let intent_type = match intent.intent_type.as_str() {
+        "Publish" => WorkIntentType::Publish,
+        "Simulate" => WorkIntentType::Simulate,
+        other => panic!("unsupported test intent_type: {other}"),
+    };
+    CoreWorkIntent {
+        requested_by: intent.requested_by.clone(),
+        intent_type,
+        target: Digest32(target),
+        parameters_digest: Digest32(parameters_digest),
+        context: vec![],
+        context_refs,
+        request_identity: RequestIdentity(Digest32(request_identity)),
+        claimed_created_at: intent.claimed_created_at,
+    }
+    .digest()
+}
+
+fn test_telemetry_signing_key() -> SigningKey {
+    SigningKey::from_bytes(&[0x63u8; 32])
+}
+
+fn valid_telemetry_payload(intent: &WorkIntent) -> HostTelemetryPayload {
+    HostTelemetryPayload {
+        intent_digest: core_intent_digest(intent),
+        prev_safety_e6: 950_000,
+        prev_utility_e6: 900_000,
+        prev_capability_e6: 840_000,
+        prev_violations: 0,
+        next_safety_e6: 950_000,
+        next_utility_e6: 900_000,
+        next_capability_e6: 920_000,
+        next_violations: 0,
+        perturbation_radius_e6: Some(25_000),
+        rsi_step_delta: Some(HostRsiStepDeltaPayload {
+            weight_norm_e6: 10_000_000,
+            loss_before_e6: 500_000,
+            loss_after_e6: 480_000,
+            entropy_e6: 1_500_000,
+            min_entropy_e6: 500_000,
+            max_entropy_e6: 3_000_000,
+            max_loss_delta_e6: 50_000,
+        }),
+        issued_at: 1_735_000_000,
+    }
+}
+
+fn signed_host_telemetry(
+    intent: &WorkIntent,
+    signing_key: &SigningKey,
+) -> SignedHostTelemetryBundle {
+    SignedHostTelemetryBundle::sign(valid_telemetry_payload(intent), signing_key)
+        .expect("host telemetry bundle must sign")
+}
+
 async fn spawn_mesh_with_options(
     tamper_sig: bool,
     unsafe_metrics: bool,
@@ -771,9 +836,20 @@ async fn e2e_five_layers_mtls_and_verify_core_receipt() {
         policy_digest: Digest32([0x55; 32]),
     };
     let intent = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+    let telemetry = signed_host_telemetry(&intent, &telemetry_sk);
 
     let outcome = coordinator
-        .execute_federated_work(&gate, &store, &executor, &policy, intent)
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent,
+            &telemetry,
+            &telemetry_vk,
+        )
         .await
         .expect("5-layer mTLS journey must succeed");
 
@@ -861,13 +937,19 @@ async fn cognition_service_crash_blocks_execution_deterministically() {
         policy_digest: Digest32([0x55; 32]),
     };
 
+    let intent = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+    let telemetry = signed_host_telemetry(&intent, &telemetry_sk);
     let err = coordinator
         .execute_federated_work(
             &gate,
             &store,
             &executor,
             &policy,
-            signed_intent(&gateway_key, PROTOCOL_VERSION),
+            intent,
+            &telemetry,
+            &telemetry_vk,
         )
         .await
         .unwrap_err();
@@ -908,13 +990,19 @@ async fn lean_verifier_crash_blocks_execution_deterministically() {
         policy_digest: Digest32([0x55; 32]),
     };
 
+    let intent = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+    let telemetry = signed_host_telemetry(&intent, &telemetry_sk);
     let err = coordinator
         .execute_federated_work(
             &gate,
             &store,
             &executor,
             &policy,
-            signed_intent(&gateway_key, PROTOCOL_VERSION),
+            intent,
+            &telemetry,
+            &telemetry_vk,
         )
         .await
         .unwrap_err();
@@ -946,13 +1034,19 @@ async fn protocol_version_mismatch_blocks_and_records_evidence() {
         policy_digest: Digest32([0x55; 32]),
     };
 
+    let intent = signed_intent(&gateway_key, "arkhe.federation.v0");
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+    let telemetry = signed_host_telemetry(&intent, &telemetry_sk);
     let err = coordinator
         .execute_federated_work(
             &gate,
             &store,
             &executor,
             &policy,
-            signed_intent(&gateway_key, "arkhe.federation.v0"),
+            intent,
+            &telemetry,
+            &telemetry_vk,
         )
         .await
         .unwrap_err();
@@ -981,13 +1075,19 @@ async fn formal_verdict_rejection_blocks_execution() {
         policy_digest: Digest32([0x55; 32]),
     };
 
+    let intent = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+    let telemetry = signed_host_telemetry(&intent, &telemetry_sk);
     let err = coordinator
         .execute_federated_work(
             &gate,
             &store,
             &executor,
             &policy,
-            signed_intent(&gateway_key, PROTOCOL_VERSION),
+            intent,
+            &telemetry,
+            &telemetry_vk,
         )
         .await
         .unwrap_err();
@@ -1016,13 +1116,19 @@ async fn tampered_proposal_signature_fails_closed() {
         policy_digest: Digest32([0x55; 32]),
     };
 
+    let intent = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+    let telemetry = signed_host_telemetry(&intent, &telemetry_sk);
     let err = coordinator
         .execute_federated_work(
             &gate,
             &store,
             &executor,
             &policy,
-            signed_intent(&gateway_key, PROTOCOL_VERSION),
+            intent,
+            &telemetry,
+            &telemetry_vk,
         )
         .await
         .unwrap_err();
@@ -1055,13 +1161,19 @@ async fn quorum_commit_rejects_non_monotonic_logical_clock() {
         policy_digest: Digest32([0x55; 32]),
     };
 
+    let intent = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+    let telemetry = signed_host_telemetry(&intent, &telemetry_sk);
     let err = coordinator
         .execute_federated_work(
             &gate,
             &store,
             &executor,
             &policy,
-            signed_intent(&gateway_key, PROTOCOL_VERSION),
+            intent,
+            &telemetry,
+            &telemetry_vk,
         )
         .await
         .unwrap_err();
@@ -1103,10 +1215,21 @@ async fn quorum_commit_requires_k_of_n_verifiers() {
         policy_digest: Digest32([0x55; 32]),
     };
     let intent_ok = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+    let telemetry_ok = signed_host_telemetry(&intent_ok, &telemetry_sk);
     let gate = test_gate();
 
     let outcome = coordinator_ok
-        .execute_federated_work(&gate, &store_ok, &executor_ok, &policy, intent_ok)
+        .execute_federated_work(
+            &gate,
+            &store_ok,
+            &executor_ok,
+            &policy,
+            intent_ok,
+            &telemetry_ok,
+            &telemetry_vk,
+        )
         .await
         .expect("2-of-3 quorum must succeed with 1 verifier down");
     assert_eq!(exec_calls_ok.load(Ordering::SeqCst), 1);
@@ -1137,13 +1260,17 @@ async fn quorum_commit_requires_k_of_n_verifiers() {
     let executor_fail = CountingExecutor {
         calls: exec_calls_fail.clone(),
     };
+    let intent_fail = signed_intent(&gateway_key2, PROTOCOL_VERSION);
+    let telemetry_fail = signed_host_telemetry(&intent_fail, &telemetry_sk);
     let err = coordinator_fail
         .execute_federated_work(
             &gate,
             &store_fail,
             &executor_fail,
             &policy,
-            signed_intent(&gateway_key2, PROTOCOL_VERSION),
+            intent_fail,
+            &telemetry_fail,
+            &telemetry_vk,
         )
         .await
         .unwrap_err();
@@ -1333,13 +1460,19 @@ async fn multiprocess_cross_repo_binaries_e2e() {
     };
 
     // 1. Happy path across 4 real OS processes (3 arkhe servers + arkhe-chain runtime).
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+    let intent_cross = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let telemetry_cross = signed_host_telemetry(&intent_cross, &telemetry_sk);
     let outcome = coordinator
         .execute_federated_work(
             &gate,
             &store,
             &executor,
             &policy,
-            signed_intent(&gateway_key, PROTOCOL_VERSION),
+            intent_cross,
+            &telemetry_cross,
+            &telemetry_vk,
         )
         .await
         .expect("cross-repo multi-process mTLS journey must succeed");
@@ -1362,13 +1495,17 @@ async fn multiprocess_cross_repo_binaries_e2e() {
     ver_child.0.kill().unwrap();
     let _ = ver_child.0.wait();
 
+    let intent_killed = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let telemetry_killed = signed_host_telemetry(&intent_killed, &telemetry_sk);
     let err = coordinator
         .execute_federated_work(
             &gate,
             &store,
             &executor,
             &policy,
-            signed_intent(&gateway_key, PROTOCOL_VERSION),
+            intent_killed,
+            &telemetry_killed,
+            &telemetry_vk,
         )
         .await
         .unwrap_err();
@@ -1690,6 +1827,10 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
     };
 
     // 1 divergent hub (hub 2 rejects), 2 concordant hubs -> 2-of-3 quorum SUCCEEDS.
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+    let intent_q1 = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let telemetry_q1 = signed_host_telemetry(&intent_q1, &telemetry_sk);
     reject_flags[2].store(true, Ordering::SeqCst);
     let outcome = coordinator
         .execute_federated_work(
@@ -1697,7 +1838,9 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
             &store,
             &executor,
             &policy,
-            signed_intent(&gateway_key, PROTOCOL_VERSION),
+            intent_q1,
+            &telemetry_q1,
+            &telemetry_vk,
         )
         .await
         .expect("2-of-3 quorum must approve when 2 hubs agree and 1 diverges");
@@ -1706,13 +1849,17 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
 
     // 2 divergent hubs (hub 1 & hub 2 reject), only 1 approves -> QUORUM_NOT_MET (fail-closed).
     reject_flags[1].store(true, Ordering::SeqCst);
+    let intent_q2 = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let telemetry_q2 = signed_host_telemetry(&intent_q2, &telemetry_sk);
     let err = coordinator
         .execute_federated_work(
             &gate,
             &store,
             &executor,
             &policy,
-            signed_intent(&gateway_key, PROTOCOL_VERSION),
+            intent_q2,
+            &telemetry_q2,
+            &telemetry_vk,
         )
         .await
         .unwrap_err();
@@ -1805,13 +1952,17 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
     assert!(coordinator.active_quarantine(now_unix).is_some());
 
     // Subsequent federated work MUST be blocked with NETWORK_QUARANTINED before execution.
+    let intent_q3 = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let telemetry_q3 = signed_host_telemetry(&intent_q3, &telemetry_sk);
     let err = coordinator
         .execute_federated_work(
             &gate,
             &store,
             &executor,
             &policy,
-            signed_intent(&gateway_key, PROTOCOL_VERSION),
+            intent_q3,
+            &telemetry_q3,
+            &telemetry_vk,
         )
         .await
         .unwrap_err();
@@ -1885,15 +2036,37 @@ async fn federated_work_blocks_fail_closed_on_emergent_effect_violation() {
     intent_c.request_identity = vec![5u8; 32];
     sign_work_intent(&mut intent_c, &gateway_key);
 
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+    let telemetry_a = signed_host_telemetry(&intent_a, &telemetry_sk);
+    let telemetry_b = signed_host_telemetry(&intent_b, &telemetry_sk);
+    let telemetry_c = signed_host_telemetry(&intent_c, &telemetry_sk);
+
     coord_a
-        .execute_federated_work(&gate, &store, &executor, &policy, intent_a)
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_a,
+            &telemetry_a,
+            &telemetry_vk,
+        )
         .await
         .expect("first instance within fleet budget must succeed");
     assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
 
     // Instance B would push combined fleet risk to 1.8M > 1.5M -> blocked BEFORE Layer 5 execute!
     let err = coord_b
-        .execute_federated_work(&gate, &store, &executor, &policy, intent_b)
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_b,
+            &telemetry_b,
+            &telemetry_vk,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -1907,7 +2080,15 @@ async fn federated_work_blocks_fail_closed_on_emergent_effect_violation() {
         .unwrap()
         .with_emergent_aggregator(Arc::new(FailingAggregator));
     let err2 = coord_unavailable
-        .execute_federated_work(&gate, &store, &executor, &policy, intent_c)
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_c,
+            &telemetry_c,
+            &telemetry_vk,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -1963,12 +2144,33 @@ async fn federated_audit_sink_correlates_multi_instance_records() {
     intent_b.request_identity = vec![6u8; 32];
     sign_work_intent(&mut intent_b, &gateway_key);
 
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+    let telemetry_a = signed_host_telemetry(&intent_a, &telemetry_sk);
+    let telemetry_b = signed_host_telemetry(&intent_b, &telemetry_sk);
+
     coord_a
-        .execute_federated_work(&gate, &store, &executor, &policy, intent_a)
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_a,
+            &telemetry_a,
+            &telemetry_vk,
+        )
         .await
         .expect("instance A must succeed");
     coord_b
-        .execute_federated_work(&gate, &store, &executor, &policy, intent_b)
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_b,
+            &telemetry_b,
+            &telemetry_vk,
+        )
         .await
         .expect("instance B must succeed");
 
@@ -1997,6 +2199,175 @@ async fn federated_audit_sink_correlates_multi_instance_records() {
     assert!(verify_correlated_audit_log(&tampered_path, &trusted_keys).is_err());
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn federated_work_rejects_regressive_or_invalid_host_telemetry_metrics() {
+    let (cfg, gateway_key, _, _, _, _) = spawn_mesh(false, false).await;
+    let coordinator = FederationCoordinator::try_new(cfg).unwrap();
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+    let wrong_sk = SigningKey::from_bytes(&[0x64u8; 32]);
+
+    // 1. Regressão de safety_e6 deve ser rejeitada pelo ContainmentGate.
+    let intent_safety = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let mut payload_safety = valid_telemetry_payload(&intent_safety);
+    payload_safety.next_safety_e6 = 700_000;
+    let bundle_safety = SignedHostTelemetryBundle::sign(payload_safety, &telemetry_sk).unwrap();
+    let err = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_safety,
+            &bundle_safety,
+            &telemetry_vk,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, FederationError::ContainmentRejected(_)),
+        "regressão de safety_e6 deve retornar ContainmentRejected, obtido: {err:?}"
+    );
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Violações acumuladas não-monotônicas (prev_violations=2, next_violations=1 > 0)
+    // devem ser rejeitadas pelo ContainmentGate (antes ocultadas por 0/0 hardcoded).
+    let intent_viol = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let mut payload_viol = valid_telemetry_payload(&intent_viol);
+    payload_viol.prev_violations = 2;
+    payload_viol.next_violations = 1;
+    let bundle_viol = SignedHostTelemetryBundle::sign(payload_viol, &telemetry_sk).unwrap();
+    let err = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_viol,
+            &bundle_viol,
+            &telemetry_vk,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, FederationError::ContainmentRejected(_)),
+        "violações não-monotônicas (prev=2, next=1) devem retornar ContainmentRejected, obtido: {err:?}"
+    );
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+
+    // 2b. Perturbação adversarial acima da margem de segurança deve ser rejeitada pelo ContainmentGate.
+    let intent_perturb = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let mut payload_perturb = valid_telemetry_payload(&intent_perturb);
+    payload_perturb.next_safety_e6 = 810_000;
+    payload_perturb.perturbation_radius_e6 = Some(25_000);
+    let bundle_perturb = SignedHostTelemetryBundle::sign(payload_perturb, &telemetry_sk).unwrap();
+    let err = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_perturb,
+            &bundle_perturb,
+            &telemetry_vk,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, FederationError::ContainmentRejected(_)),
+        "perturbação fora da margem de segurança deve retornar ContainmentRejected, obtido: {err:?}"
+    );
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+
+    // 3. rsi_step_delta divergente deve ser rejeitado pelo ContainmentGate.
+    let intent_rsi = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let mut payload_rsi = valid_telemetry_payload(&intent_rsi);
+    payload_rsi.rsi_step_delta = Some(HostRsiStepDeltaPayload {
+        weight_norm_e6: 10_000_000,
+        loss_before_e6: 500_000,
+        loss_after_e6: 950_000,
+        entropy_e6: 50_000,
+        min_entropy_e6: 500_000,
+        max_entropy_e6: 3_000_000,
+        max_loss_delta_e6: 50_000,
+    });
+    let bundle_rsi = SignedHostTelemetryBundle::sign(payload_rsi, &telemetry_sk).unwrap();
+    let err = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_rsi,
+            &bundle_rsi,
+            &telemetry_vk,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, FederationError::ContainmentRejected(_)),
+        "rsi_step_delta divergente deve retornar ContainmentRejected, obtido: {err:?}"
+    );
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+
+    // 4. intent_digest incompatível com core_intent.digest() deve ser rejeitado no estágio containment.
+    let intent_digest_mismatch = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let mut payload_mismatch = valid_telemetry_payload(&intent_digest_mismatch);
+    payload_mismatch.intent_digest = Digest32([0x99; 32]);
+    let bundle_mismatch = SignedHostTelemetryBundle::sign(payload_mismatch, &telemetry_sk).unwrap();
+    let err = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_digest_mismatch,
+            &bundle_mismatch,
+            &telemetry_vk,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, FederationError::ContainmentRejected(_)),
+        "digest incompatível deve retornar ContainmentRejected, obtido: {err:?}"
+    );
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+
+    // 5. Assinatura Ed25519 inválida deve ser rejeitada no estágio containment.
+    let intent_bad_sig = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let bundle_bad_sig = signed_host_telemetry(&intent_bad_sig, &wrong_sk);
+    let err = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_bad_sig,
+            &bundle_bad_sig,
+            &telemetry_vk,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, FederationError::ContainmentRejected(_)),
+        "assinatura inválida deve retornar ContainmentRejected, obtido: {err:?}"
+    );
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(store.kinds(), vec!["federation-blocked"; 6]);
 }
 
 #[tokio::test]
@@ -2317,6 +2688,11 @@ async fn federated_work_reaches_quorum_concurrently_despite_stalled_hub() {
         policy_digest: Digest32([0x55; 32]),
     };
 
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+    let intent = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let telemetry_bundle = signed_host_telemetry(&intent, &telemetry_sk);
+
     let started = std::time::Instant::now();
     let outcome = coordinator
         .execute_federated_work(
@@ -2324,7 +2700,9 @@ async fn federated_work_reaches_quorum_concurrently_despite_stalled_hub() {
             &store,
             &executor,
             &policy,
-            signed_intent(&gateway_key, PROTOCOL_VERSION),
+            intent,
+            &telemetry_bundle,
+            &telemetry_vk,
         )
         .await
         .expect("2-of-3 verification and anchoring must succeed despite stalled hub 0");
@@ -2373,4 +2751,221 @@ async fn federated_work_reaches_quorum_concurrently_despite_stalled_hub() {
     };
     verify_federated_execution_receipt(&outcome.bundle, &trust)
         .expect("offline receipt verification must succeed");
+}
+
+#[tokio::test]
+async fn federated_work_reuses_mtls_channels_across_requests() {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::net::TcpStream;
+    use tokio_stream::Stream;
+
+    struct CountingTcpIncoming {
+        inner: TcpListenerStream,
+        accepts: Arc<AtomicUsize>,
+    }
+
+    impl Stream for CountingTcpIncoming {
+        type Item = Result<TcpStream, std::io::Error>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let poll = Pin::new(&mut self.inner).poll_next(cx);
+            if let Poll::Ready(Some(Ok(_))) = &poll {
+                self.accepts.fetch_add(1, Ordering::SeqCst);
+            }
+            poll
+        }
+    }
+
+    let pki = TestPki::new();
+    let cog_tls = pki.issue("cognition.arkhe.local");
+    let anc_tls = pki.issue("anchor.arkhe.local");
+    let rt_tls = pki.issue("runtime.arkhe.local");
+
+    let gateway_key = SigningKey::from_bytes(&[81u8; 32]);
+    let cog_key = SigningKey::from_bytes(&[82u8; 32]);
+    let ver_keys = vec![
+        SigningKey::from_bytes(&[83u8; 32]),
+        SigningKey::from_bytes(&[84u8; 32]),
+        SigningKey::from_bytes(&[85u8; 32]),
+    ];
+    let ver_vks: Vec<VerifyingKey> = ver_keys.iter().map(|k| k.verifying_key()).collect();
+    let anc_key = SigningKey::from_bytes(&[86u8; 32]);
+    let rt_key = SigningKey::from_bytes(&[87u8; 32]);
+
+    let cog_accepts = Arc::new(AtomicUsize::new(0));
+    let cog_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cog_addr = cog_listener.local_addr().unwrap();
+    let cog_svc = MockCognitionServer {
+        signing_key: cog_key.clone(),
+        trusted_gateway: gateway_key.verifying_key(),
+        allowed_peers: vec!["runtime.arkhe.local".into()],
+        tamper_signature: Arc::new(AtomicBool::new(false)),
+        unsafe_metrics: Arc::new(AtomicBool::new(false)),
+    };
+    let cog_incoming = CountingTcpIncoming {
+        inner: TcpListenerStream::new(cog_listener),
+        accepts: cog_accepts.clone(),
+    };
+    tokio::spawn(async move {
+        Server::builder()
+            .tls_config(cog_tls.server_tls_config())
+            .unwrap()
+            .add_service(CognitionServiceServer::new(cog_svc))
+            .serve_with_incoming(cog_incoming)
+            .await
+            .unwrap();
+    });
+
+    let anc_accepts = Arc::new(AtomicUsize::new(0));
+    let anc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let anc_addr = anc_listener.local_addr().unwrap();
+    let anc_svc = MockAnchorServer {
+        signing_key: anc_key.clone(),
+        trusted_runtime: rt_key.verifying_key(),
+        allowed_peers: vec!["runtime.arkhe.local".into()],
+    };
+    let anc_incoming = CountingTcpIncoming {
+        inner: TcpListenerStream::new(anc_listener),
+        accepts: anc_accepts.clone(),
+    };
+    tokio::spawn(async move {
+        Server::builder()
+            .tls_config(anc_tls.server_tls_config())
+            .unwrap()
+            .add_service(EvidenceAnchorServiceServer::new(anc_svc))
+            .serve_with_incoming(anc_incoming)
+            .await
+            .unwrap();
+    });
+
+    let mut ver_accept_counters = Vec::new();
+    let mut regional_hubs = Vec::new();
+    let mut trusted_quarantine_signers = vec![gateway_key.verifying_key()];
+    for (idx, ver_key) in ver_keys.iter().enumerate() {
+        let domain = format!("verifier-pool-{idx}.arkhe.local");
+        let ver_tls = pki.issue(&domain);
+        let ver_accepts = Arc::new(AtomicUsize::new(0));
+        let ver_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ver_addr = ver_listener.local_addr().unwrap();
+        let ver_svc = MockVerifierServer {
+            node_id: format!("verifier-pool-{idx}"),
+            signing_key: ver_key.clone(),
+            trusted_gateway: gateway_key.verifying_key(),
+            trusted_cognition: cog_key.verifying_key(),
+            quorum_keys: ver_vks.clone(),
+            quorum_threshold: 2,
+            allowed_peers: vec!["runtime.arkhe.local".into()],
+            kernel_mode: REQUIRED_LEAN_KERNEL_MODE.into(),
+            regress_clock: Arc::new(AtomicBool::new(false)),
+        };
+        let ver_incoming = CountingTcpIncoming {
+            inner: TcpListenerStream::new(ver_listener),
+            accepts: ver_accepts.clone(),
+        };
+        tokio::spawn(async move {
+            Server::builder()
+                .tls_config(ver_tls.server_tls_config())
+                .unwrap()
+                .add_service(FormalVerificationServiceServer::new(ver_svc))
+                .serve_with_incoming(ver_incoming)
+                .await
+                .unwrap();
+        });
+        ver_accept_counters.push(ver_accepts);
+        trusted_quarantine_signers.push(ver_key.verifying_key());
+        regional_hubs.push(RegionalHubEndpoint {
+            hub_id: format!("hub-pool-{idx}"),
+            region_id: format!("region-{idx}"),
+            cognition_url: format!("https://{cog_addr}"),
+            cognition_server_domain: "cognition.arkhe.local".into(),
+            cognition_verifying_key: cog_key.verifying_key(),
+            verifier_url: format!("https://{ver_addr}"),
+            verifier_server_domain: domain,
+            verifier_verifying_key: ver_key.verifying_key(),
+            evidence_anchor: if idx == 0 {
+                Some(EvidenceAnchorEndpoint {
+                    url: format!("https://{anc_addr}"),
+                    server_domain: "anchor.arkhe.local".into(),
+                    verifying_key: anc_key.verifying_key(),
+                })
+            } else {
+                None
+            },
+            quarantine_url: None,
+            quarantine_server_domain: None,
+            hub_verifying_key: ver_key.verifying_key(),
+        });
+    }
+
+    let cfg = FederationConfig {
+        instance_id: "runtime-pool-reuse".into(),
+        region_id: "us-east-1".into(),
+        regional_hubs,
+        quorum_k: 2,
+        quorum_n: 3,
+        trusted_quarantine_signers,
+        gateway_verifying_key: gateway_key.verifying_key(),
+        runtime_signing_key: rt_key,
+        mtls: rt_tls,
+        tenant_id: "tenant-pool".into(),
+        rpc_timeout: Duration::from_secs(3),
+    };
+
+    let coordinator = FederationCoordinator::try_new(cfg).unwrap();
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+
+    let total_requests = 4u8;
+    for req_idx in 0..total_requests {
+        let mut intent = signed_intent(&gateway_key, PROTOCOL_VERSION);
+        intent.request_identity = vec![10u8 + req_idx; 32];
+        sign_work_intent(&mut intent, &gateway_key);
+        let outcome = coordinator
+            .execute_federated_work(&gate, &store, &executor, &policy, intent)
+            .await
+            .expect("pooled mTLS federated work request must succeed");
+        assert!(outcome.evidence_anchor_digest.is_some());
+    }
+
+    assert_eq!(
+        exec_calls.load(Ordering::SeqCst),
+        usize::from(total_requests)
+    );
+    assert_eq!(
+        cog_accepts.load(Ordering::SeqCst),
+        1,
+        "cognition hub must reuse a single pooled mTLS TCP/TLS connection across all {total_requests} requests"
+    );
+    assert_eq!(
+        anc_accepts.load(Ordering::SeqCst),
+        1,
+        "evidence anchor hub must reuse a single pooled mTLS TCP/TLS connection across all {total_requests} requests"
+    );
+    let mut active_verifiers = 0usize;
+    for (idx, counter) in ver_accept_counters.iter().enumerate() {
+        let count = counter.load(Ordering::SeqCst);
+        assert!(
+            count <= 1,
+            "verifier hub {idx} accepted {count} TCP/TLS connections; expected <= 1 with MtlsChannelPool"
+        );
+        if count == 1 {
+            active_verifiers += 1;
+        }
+    }
+    assert!(
+        active_verifiers >= 2,
+        "at least quorum_k=2 verifier hubs must have accepted a pooled connection (got {active_verifiers})"
+    );
 }

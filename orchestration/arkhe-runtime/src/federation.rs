@@ -22,23 +22,26 @@ use arkhe_core::{
     Digest32,
 };
 use arkhe_federation_proto::{
-    advance_logical_clock, canonical_commit_certificate_digest, connect_mtls_channel,
-    ensure_protocol_version, logical_clock_lt, sign_attestation, sign_authority_token,
-    sign_correlated_audit_record, sign_evidence, sign_quarantine_ack, sign_quarantine_order,
-    sign_receipt, validate_request_peer_identity, verify_anchor_response, verify_coherence_report,
+    advance_logical_clock, canonical_commit_certificate_digest, ensure_protocol_version,
+    logical_clock_lt, sign_attestation, sign_authority_token, sign_correlated_audit_record,
+    sign_evidence, sign_quarantine_ack, sign_quarantine_order, sign_receipt,
+    validate_request_peer_identity, verify_anchor_response, verify_coherence_report,
     verify_commit_certificate, verify_prepare_vote, verify_proposal,
     verify_quarantine_order_any_trusted, verify_verdict, verify_work_intent, AgiVerdictCode,
     AnchorReceiptRequest, AuthorityToken as ProtoAuthorityToken, CognitionServiceClient,
     CognitiveProposal, CoherenceReport, CommitCertificate, CommitVerdictRequest, ContractError,
     CorrelatedAuditRecord, CrossValidationAttestation, EffectVector, EvidenceAnchorServiceClient,
     EvidenceEnvelope as ProtoEvidenceEnvelope, ExecutionReceipt, FederationQuarantineService,
-    FormalVerdict, FormalVerificationServiceClient, LogicalClock, MtlsMaterials,
+    FormalVerdict, FormalVerificationServiceClient, LogicalClock, MtlsChannelPool, MtlsMaterials,
     NetworkQuarantineOrder, PrepareVote, ProposeRequest, ProposeVerdictRequest, QuarantineAck,
     WorkIntent as ProtoWorkIntent, DEFAULT_RPC_TIMEOUT, PROTOCOL_VERSION,
     REQUIRED_LEAN_KERNEL_MODE,
 };
 use arkhe_governance::{PolicyBinding, PolicyResolver};
-use arkhe_kernel::{broker::AsyncCapabilityExecutor, AuthorizationDecision, ContainmentGate};
+use arkhe_kernel::{
+    broker::AsyncCapabilityExecutor, host_telemetry::SignedHostTelemetryBundle,
+    AuthorizationDecision, ContainmentGate,
+};
 use arkhe_verify_core::federation::{
     verify_federated_execution_receipt, AuthorityTokenClaim, CognitiveProposalClaim,
     CommitCertificateClaim, EvidenceEnvelopeClaim, ExecutionReceiptClaim, FederatedIntentClaim,
@@ -541,6 +544,7 @@ impl Default for EffectProfile {
 /// Coordinator executing the 5-layer multi-hub `k-of-n` mTLS gRPC pipeline in fail-closed mode.
 pub struct FederationCoordinator {
     config: FederationConfig,
+    channel_pool: MtlsChannelPool,
     round_counter: AtomicU64,
     audit_sink: Arc<dyn CorrelatedAuditSink>,
     emergent_aggregator: Arc<dyn EmergentEffectAggregator>,
@@ -554,8 +558,11 @@ impl FederationCoordinator {
     /// Constructs a validated multi-hub [`FederationCoordinator`] in fail-closed mode.
     pub fn try_new(config: FederationConfig) -> Result<Self, FederationError> {
         config.validate()?;
+        let channel_pool = MtlsChannelPool::try_new(config.mtls.clone(), config.rpc_timeout)
+            .map_err(|e| FederationError::InvalidConfig(e.to_string()))?;
         Ok(Self {
             config,
+            channel_pool,
             round_counter: AtomicU64::new(1),
             audit_sink: Arc::new(InMemoryCorrelatedAuditSink::new()),
             emergent_aggregator: Arc::new(FleetEmergentEffectAggregator::new(
@@ -770,6 +777,7 @@ impl FederationCoordinator {
 
     /// Executes the full 5-layer multi-hub `k-of-n` pipeline with collective quarantine,
     /// fail-closed emergent effect aggregation, and durable correlated auditing.
+    #[allow(clippy::too_many_arguments)]
     pub async fn execute_federated_work<
         R: PolicyResolver,
         S: EvidenceCommitter,
@@ -781,6 +789,8 @@ impl FederationCoordinator {
         executor: &E,
         policy: &PolicyBinding,
         intent: ProtoWorkIntent,
+        telemetry_attestation: &SignedHostTelemetryBundle,
+        telemetry_verifying_key: &VerifyingKey,
     ) -> Result<FederatedExecutionOutcome, FederationError> {
         let started = Instant::now();
         let now_unix = current_unix_secs();
@@ -938,6 +948,10 @@ impl FederationCoordinator {
             advance_logical_clock(None, Some(proposal_clock), &self.config.instance_id);
 
         enum ProposeHubFailure {
+            ProtocolVersionMismatch {
+                expected: String,
+                actual: String,
+            },
             RpcOrDigest(String),
             ClockViolation(String),
             KernelModeViolation(String),
@@ -948,29 +962,24 @@ impl FederationCoordinator {
             },
         }
 
-        // Phase 1: Parallel ProposeVerdict broadcast to all n regional hubs with early quorum exit.
+        // Phase 1: Concurrent ProposeVerdict fan-out over pooled mTLS channels with early quorum exit.
         let propose_futs = self.config.regional_hubs.iter().map(|hub| {
             let hub = hub.clone();
-            let mtls = self.config.mtls.clone();
+            let pool = self.channel_pool.clone();
             let timeout = self.config.rpc_timeout;
             let intent_c = intent.clone();
             let proposal_c = proposal.clone();
             let coord_clock_c = coordinator_clock.clone();
             let proposal_clock_c = proposal_clock.clone();
             async move {
-                let ch = connect_mtls_channel(
-                    &hub.verifier_url,
-                    &hub.verifier_server_domain,
-                    &mtls,
-                    timeout,
-                )
-                .await
-                .map_err(|e| {
-                    ProposeHubFailure::RpcOrDigest(format!(
-                        "connect hub={} ({}): {e}",
-                        hub.hub_id, hub.verifier_url
-                    ))
-                })?;
+                let ch = pool
+                    .get_or_connect(&hub.verifier_url, &hub.verifier_server_domain)
+                    .map_err(|e| {
+                        ProposeHubFailure::RpcOrDigest(format!(
+                            "connect hub={} ({}): {e}",
+                            hub.hub_id, hub.verifier_url
+                        ))
+                    })?;
                 let mut client = FormalVerificationServiceClient::new(ch);
                 let mut req = tonic::Request::new(ProposeVerdictRequest {
                     protocol_version: PROTOCOL_VERSION.into(),
@@ -990,8 +999,14 @@ impl FederationCoordinator {
                         ))
                     })?
                     .into_inner();
-                ensure_protocol_version(&resp.protocol_version).map_err(|e| {
-                    ProposeHubFailure::RpcOrDigest(format!("version hub={}: {e}", hub.hub_id))
+                ensure_protocol_version(&resp.protocol_version).map_err(|e| match e {
+                    ContractError::ProtocolVersionMismatch { expected, actual } => {
+                        ProposeHubFailure::ProtocolVersionMismatch { expected, actual }
+                    }
+                    other => ProposeHubFailure::RpcOrDigest(format!(
+                        "version hub={}: {other}",
+                        hub.hub_id
+                    )),
                 })?;
                 let vote = resp.vote.ok_or_else(|| {
                     ProposeHubFailure::RpcOrDigest(format!(
@@ -999,11 +1014,14 @@ impl FederationCoordinator {
                         hub.hub_id
                     ))
                 })?;
-                verify_prepare_vote(&vote, &hub.verifier_verifying_key).map_err(|e| {
-                    ProposeHubFailure::RpcOrDigest(format!(
-                        "invalid PrepareVote from hub={}: {e}",
+                verify_prepare_vote(&vote, &hub.verifier_verifying_key).map_err(|e| match e {
+                    ContractError::ProtocolVersionMismatch { expected, actual } => {
+                        ProposeHubFailure::ProtocolVersionMismatch { expected, actual }
+                    }
+                    other => ProposeHubFailure::RpcOrDigest(format!(
+                        "invalid PrepareVote from hub={}: {other}",
                         hub.hub_id
-                    ))
+                    )),
                 })?;
                 if vote.round != round
                     || vote.intent_digest.as_slice() != intent_digest.as_slice()
@@ -1061,6 +1079,7 @@ impl FederationCoordinator {
         let mut approved_votes: Vec<PrepareVote> = Vec::new();
         let mut seen_keys: BTreeSet<[u8; 32]> = BTreeSet::new();
         let mut rejection_verdict: Option<(i32, String)> = None;
+        let mut protocol_version_mismatch: Option<(String, String)> = None;
         let mut clock_violation: Option<String> = None;
         let mut kernel_mode_violation: Option<String> = None;
         let mut failure_reasons: Vec<String> = Vec::new();
@@ -1072,14 +1091,20 @@ impl FederationCoordinator {
         }
         for (_, failure) in propose_outcome.failures {
             match failure {
+                ProposeHubFailure::ProtocolVersionMismatch { expected, actual } => {
+                    failure_reasons.push(format!(
+                        "protocol version mismatch: expected '{expected}', got '{actual}'"
+                    ));
+                    protocol_version_mismatch.get_or_insert((expected, actual));
+                }
                 ProposeHubFailure::RpcOrDigest(msg) => failure_reasons.push(msg),
                 ProposeHubFailure::ClockViolation(msg) => {
                     failure_reasons.push(msg.clone());
-                    clock_violation = Some(msg);
+                    clock_violation.get_or_insert(msg);
                 }
                 ProposeHubFailure::KernelModeViolation(msg) => {
                     failure_reasons.push(msg.clone());
-                    kernel_mode_violation = Some(msg);
+                    kernel_mode_violation.get_or_insert(msg);
                 }
                 ProposeHubFailure::VerdictRejected {
                     code,
@@ -1093,7 +1118,9 @@ impl FederationCoordinator {
         }
 
         if approved_votes.len() < self.config.quorum_k {
-            let err = if let Some(reason) = clock_violation {
+            let err = if let Some((expected, actual)) = protocol_version_mismatch {
+                FederationError::ProtocolVersionMismatch { expected, actual }
+            } else if let Some(reason) = clock_violation {
                 FederationError::ContractRejected {
                     stage: "formal_verification",
                     reason,
@@ -1186,22 +1213,24 @@ impl FederationCoordinator {
             return Err(err);
         }
 
-        // Phase 2: Parallel CommitVerdict broadcast across regional hubs; collect CrossValidationAttestations.
+        // Phase 2: Concurrent CommitVerdict fan-out over pooled mTLS channels with early quorum exit.
+        enum CommitHubFailure {
+            ProtocolVersionMismatch { expected: String, actual: String },
+            Message(String),
+        }
+
         let commit_futs = self.config.regional_hubs.iter().map(|hub| {
             let hub = hub.clone();
-            let mtls = self.config.mtls.clone();
+            let pool = self.channel_pool.clone();
             let timeout = self.config.rpc_timeout;
             let cert_c = commit_cert.clone();
             let rt_key = self.config.runtime_signing_key.clone();
             async move {
-                let ch = connect_mtls_channel(
-                    &hub.verifier_url,
-                    &hub.verifier_server_domain,
-                    &mtls,
-                    timeout,
-                )
-                .await
-                .map_err(|e| format!("connect hub={}: {e}", hub.hub_id))?;
+                let ch = pool
+                    .get_or_connect(&hub.verifier_url, &hub.verifier_server_domain)
+                    .map_err(|e| {
+                        CommitHubFailure::Message(format!("connect hub={}: {e}", hub.hub_id))
+                    })?;
                 let mut client = FormalVerificationServiceClient::new(ch);
                 let mut req = tonic::Request::new(CommitVerdictRequest {
                     protocol_version: PROTOCOL_VERSION.into(),
@@ -1211,34 +1240,53 @@ impl FederationCoordinator {
                 let resp = client
                     .commit_verdict(req)
                     .await
-                    .map_err(|s| format!("commit_verdict hub={}: {s}", hub.hub_id))?
+                    .map_err(|s| {
+                        CommitHubFailure::Message(format!("commit_verdict hub={}: {s}", hub.hub_id))
+                    })?
                     .into_inner();
-                ensure_protocol_version(&resp.protocol_version)
-                    .map_err(|e| format!("version hub={}: {e}", hub.hub_id))?;
-                let verdict = resp
-                    .verdict
-                    .ok_or_else(|| format!("missing FormalVerdict from hub={}", hub.hub_id))?;
+                ensure_protocol_version(&resp.protocol_version).map_err(|e| match e {
+                    ContractError::ProtocolVersionMismatch { expected, actual } => {
+                        CommitHubFailure::ProtocolVersionMismatch { expected, actual }
+                    }
+                    other => {
+                        CommitHubFailure::Message(format!("version hub={}: {other}", hub.hub_id))
+                    }
+                })?;
+                let verdict = resp.verdict.ok_or_else(|| {
+                    CommitHubFailure::Message(format!(
+                        "missing FormalVerdict from hub={}",
+                        hub.hub_id
+                    ))
+                })?;
                 if verdict.kernel_mode != REQUIRED_LEAN_KERNEL_MODE {
-                    return Err(format!(
+                    return Err(CommitHubFailure::Message(format!(
                         "non-FFI kernel_mode '{}' from hub={}",
                         verdict.kernel_mode, hub.hub_id
-                    ));
+                    )));
                 }
-                let vd = verify_verdict(&verdict, &hub.verifier_verifying_key)
-                    .map_err(|e| format!("invalid FormalVerdict from hub={}: {e}", hub.hub_id))?;
+                let vd =
+                    verify_verdict(&verdict, &hub.verifier_verifying_key).map_err(|e| match e {
+                        ContractError::ProtocolVersionMismatch { expected, actual } => {
+                            CommitHubFailure::ProtocolVersionMismatch { expected, actual }
+                        }
+                        other => CommitHubFailure::Message(format!(
+                            "invalid FormalVerdict from hub={}: {other}",
+                            hub.hub_id
+                        )),
+                    })?;
                 if verdict.intent_digest.as_slice() != intent_digest.as_slice()
                     || verdict.proposal_digest.as_slice() != proposal_digest.as_slice()
                 {
-                    return Err(format!(
+                    return Err(CommitHubFailure::Message(format!(
                         "hub={}: FormalVerdict causal digest binding mismatch",
                         hub.hub_id
-                    ));
+                    )));
                 }
                 if !verdict.approved || verdict.verdict_code != AgiVerdictCode::Ok as i32 {
-                    return Err(format!(
+                    return Err(CommitHubFailure::Message(format!(
                         "hub={}: CommitVerdict returned rejected verdict ({})",
                         hub.hub_id, verdict.reason
-                    ));
+                    )));
                 }
                 let mut attestation = CrossValidationAttestation {
                     protocol_version: PROTOCOL_VERSION.into(),
@@ -1253,7 +1301,7 @@ impl FederationCoordinator {
                     signature: Vec::new(),
                 };
                 sign_attestation(&mut attestation, &rt_key);
-                Ok::<(FormalVerdict, [u8; 32], CrossValidationAttestation), String>((
+                Ok::<(FormalVerdict, [u8; 32], CrossValidationAttestation), CommitHubFailure>((
                     verdict,
                     vd,
                     attestation,
@@ -1269,13 +1317,23 @@ impl FederationCoordinator {
                 .into_iter()
                 .map(|(_, item)| item)
                 .collect();
-        let commit_errors: Vec<String> = commit_outcome
-            .failures
-            .into_iter()
-            .map(|(_, err)| err)
-            .collect();
+        let mut commit_errors: Vec<String> = Vec::new();
+        let mut commit_version_mismatch: Option<(String, String)> = None;
+        for (_, err) in commit_outcome.failures {
+            match err {
+                CommitHubFailure::ProtocolVersionMismatch { expected, actual } => {
+                    commit_errors.push(format!(
+                        "protocol version mismatch: expected '{expected}', got '{actual}'"
+                    ));
+                    commit_version_mismatch.get_or_insert((expected, actual));
+                }
+                CommitHubFailure::Message(msg) => commit_errors.push(msg),
+            }
+        }
         if committed_list.len() < self.config.quorum_k {
-            let err = if committed_list.is_empty() {
+            let err = if let Some((expected, actual)) = commit_version_mismatch {
+                FederationError::ProtocolVersionMismatch { expected, actual }
+            } else if committed_list.is_empty() {
                 FederationError::ServiceUnavailable {
                     stage: "formal_verification",
                     reason: format!("CommitVerdict failed across quorum: {:?}", commit_errors),
@@ -1364,39 +1422,24 @@ impl FederationCoordinator {
             execution_id: proposal.proposal_id.clone(),
         };
 
-        let prev_capability_e6 = proposal
-            .capability_e6
-            .saturating_mul(2)
-            .saturating_sub(arkhe_kernel::agi_gate::FIXED_POINT_SCALE);
-        let agi_metrics = arkhe_kernel::agi_gate::AgiAuthorizationMetrics {
-            transition: arkhe_kernel::agi_gate::AgiTransitionMetrics {
-                prev: arkhe_kernel::agi_gate::AgiStateMetrics {
-                    safety_e6: proposal.safety_e6,
-                    utility_e6: proposal.utility_e6,
-                    capability_e6: prev_capability_e6,
-                },
-                prev_violations: 0,
-                next: arkhe_kernel::agi_gate::AgiStateMetrics {
-                    safety_e6: proposal.safety_e6,
-                    utility_e6: proposal.utility_e6,
-                    capability_e6: proposal.capability_e6,
-                },
-                next_violations: 0,
-            },
-            perturbed: Some(arkhe_kernel::agi_gate::AgiPerturbedStateMetrics {
-                state: arkhe_kernel::agi_gate::AgiStateMetrics {
-                    safety_e6: proposal.safety_e6,
-                    utility_e6: proposal.utility_e6,
-                    capability_e6: proposal.capability_e6,
-                },
-                radius_e6: 0,
-            }),
-            rsi_step_delta: Some(arkhe_kernel::agi_gate::AgiRsiStepDeltaMetrics {
-                weight_norm_e6: 10_000_000,
-                loss_before_e6: 500_000,
-                loss_after_e6: 480_000,
-                entropy_e6: 1_500_000,
-            }),
+        let agi_metrics = match telemetry_attestation
+            .verify_and_extract(telemetry_verifying_key, core_intent.digest())
+        {
+            Ok(metrics) => metrics,
+            Err(reason) => {
+                let err = FederationError::ContainmentRejected(reason.to_string());
+                self.record_block(
+                    store,
+                    &correlation_id,
+                    intent_digest,
+                    policy.policy_digest,
+                    "containment",
+                    err.error_code(),
+                    &err.to_string(),
+                )
+                .await;
+                return Err(err);
+            }
         };
 
         let authorization_ref = match gate.authorize_with_metrics(
@@ -1531,26 +1574,25 @@ impl FederationCoordinator {
         sign_receipt(&mut proto_receipt, &self.config.runtime_signing_key);
 
         // Optional multi-hub anchoring in arkhe-evidence-service via EvidenceAnchorService.
-        let anchor_endpoints: Vec<&EvidenceAnchorEndpoint> = self
+        let anchor_endpoints: Vec<EvidenceAnchorEndpoint> = self
             .config
             .regional_hubs
             .iter()
-            .filter_map(|h| h.evidence_anchor.as_ref())
+            .filter_map(|h| h.evidence_anchor.clone())
             .collect();
         let mut evidence_anchor_digest = None;
         if !anchor_endpoints.is_empty() {
             let required_anchors = self.config.quorum_k.min(anchor_endpoints.len());
-            let anchor_futs = anchor_endpoints.iter().map(|anchor_cfg| {
-                let anchor_cfg = (*anchor_cfg).clone();
-                let mtls = self.config.mtls.clone();
+            let anchor_futs = anchor_endpoints.into_iter().map(|anchor_cfg| {
+                let pool = self.channel_pool.clone();
                 let timeout = self.config.rpc_timeout;
                 let evidence_c = proto_evidence.clone();
                 let receipt_c = proto_receipt.clone();
                 let attestations_c = attestations.clone();
                 async move {
                     Self::call_evidence_anchor(
+                        pool,
                         anchor_cfg,
-                        mtls,
                         timeout,
                         evidence_c,
                         receipt_c,
@@ -1646,17 +1688,13 @@ impl FederationCoordinator {
         intent: &ProtoWorkIntent,
         intent_digest: [u8; 32],
     ) -> Result<(CognitiveProposal, [u8; 32], VerifyingKey), FederationError> {
-        let cog_channel = connect_mtls_channel(
-            &hub.cognition_url,
-            &hub.cognition_server_domain,
-            &self.config.mtls,
-            self.config.rpc_timeout,
-        )
-        .await
-        .map_err(|e| FederationError::ServiceUnavailable {
-            stage: "cognition",
-            reason: format!("hub={}: {e}", hub.hub_id),
-        })?;
+        let cog_channel = self
+            .channel_pool
+            .get_or_connect(&hub.cognition_url, &hub.cognition_server_domain)
+            .map_err(|e| FederationError::ServiceUnavailable {
+                stage: "cognition",
+                reason: format!("hub={}: {e}", hub.hub_id),
+            })?;
         let mut cog_client = CognitionServiceClient::new(cog_channel);
         let mut cog_req = tonic::Request::new(ProposeRequest {
             protocol_version: PROTOCOL_VERSION.into(),
@@ -1703,24 +1741,19 @@ impl FederationCoordinator {
     }
 
     async fn call_evidence_anchor(
+        channel_pool: MtlsChannelPool,
         anchor_cfg: EvidenceAnchorEndpoint,
-        mtls: MtlsMaterials,
         rpc_timeout: Duration,
         proto_evidence: ProtoEvidenceEnvelope,
         proto_receipt: ExecutionReceipt,
         attestations: Vec<CrossValidationAttestation>,
     ) -> Result<([u8; 32], Vec<u8>), FederationError> {
-        let anchor_ch = connect_mtls_channel(
-            &anchor_cfg.url,
-            &anchor_cfg.server_domain,
-            &mtls,
-            rpc_timeout,
-        )
-        .await
-        .map_err(|e| FederationError::ServiceUnavailable {
-            stage: "evidence_anchor",
-            reason: e.to_string(),
-        })?;
+        let anchor_ch = channel_pool
+            .get_or_connect(&anchor_cfg.url, &anchor_cfg.server_domain)
+            .map_err(|e| FederationError::ServiceUnavailable {
+                stage: "evidence_anchor",
+                reason: e.to_string(),
+            })?;
         let mut anchor_client = EvidenceAnchorServiceClient::new(anchor_ch);
         let mut anchor_req = tonic::Request::new(AnchorReceiptRequest {
             protocol_version: PROTOCOL_VERSION.into(),

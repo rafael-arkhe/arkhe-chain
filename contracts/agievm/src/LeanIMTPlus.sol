@@ -2,16 +2,18 @@
 pragma solidity 0.8.28;
 
 import {IOpenACVerifier} from "./IOpenACVerifier.sol";
+import {ISignatureVerifier} from "./ISignatureVerifier.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
 /// @title LeanIMTPlus
 /// @notice Registro incremental LeanIMT+ de emissores/credenciais, revogação verificável
-///         e verificador de identidade OpenAC+ G0 (Fase 0) em modo fail-closed.
+///         e verificador de identidade OpenAC+ G0 com assinatura criptográfica do titular em modo fail-closed.
 /// @dev Totalmente desacoplado de `WormGraphReceiptAnchor` / acumulador de recibos MMR.
 ///      Controlado exclusivamente por `onlyGovernance`, mantém separação criptográfica de
 ///      domínio entre folhas (`LEAF_DOMAIN`) e nós internos (`NODE_DOMAIN`), janela explícita
-///      de histórico de raízes, revogação irreversível de emissores/folhas e consumo único
-///      de `nullifier` por escopo `(chamador, policyId)`.
+///      de histórico de raízes, revogação irreversível de emissores/folhas, vínculo de titular
+///      por folha (`leafHolder`), validação de assinatura EIP-712 delegada a `ISignatureVerifier`
+///      (sem `ecrecover` direto) e consumo único de `nullifier` por escopo `(chamador, policyId)`.
 contract LeanIMTPlus is IOpenACVerifier {
     error ZeroAddress();
     error Unauthorized();
@@ -46,13 +48,23 @@ contract LeanIMTPlus is IOpenACVerifier {
     );
     event MaxProofTtlUpdated(uint64 previousMaxTtl, uint64 newMaxTtl);
     event RootHistorySizeUpdated(uint256 previousSize, uint256 newSize);
+    event SignatureVerifierUpdated(address indexed previousVerifier, address indexed newVerifier);
+    event CredentialHolderBound(
+        bytes32 indexed issuerId, bytes32 indexed credentialLeaf, bytes32 indexed leafHash, address holder
+    );
     event IdentityNullifierConsumed(
         address indexed scope, bytes32 indexed policyId, bytes32 indexed nullifier, bytes32 issuerId, bytes32 merkleRoot
     );
 
     bytes32 public constant LEAF_DOMAIN = keccak256("ARKHE_OPENAC_LEANIMT_LEAF_V1");
     bytes32 public constant NODE_DOMAIN = keccak256("ARKHE_OPENAC_LEANIMT_NODE_V1");
-    bytes32 public constant PHASE0_PROOF_DOMAIN = keccak256("ARKHE_OPENAC_G0_PHASE0_PROOF_V1");
+    bytes32 public constant EIP712_DOMAIN_TYPEHASH =
+        keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+    bytes32 public constant EIP712_NAME_HASH = keccak256("ArkheOpenACLeanIMTPlus");
+    bytes32 public constant EIP712_VERSION_HASH = keccak256("1");
+    bytes32 public constant IDENTITY_PROOF_TYPEHASH = keccak256(
+        "IdentityProof(bytes32 nullifier,bytes32 policyId,bytes32 actionHash,bytes32 issuerId,bytes32 credentialLeaf,bytes32 merkleRoot,uint64 issuedAt,uint64 expiresAt)"
+    );
 
     uint256 public constant MAX_TREE_DEPTH = 32;
     uint256 public constant MAX_ROOT_HISTORY_SIZE = 256;
@@ -60,6 +72,7 @@ contract LeanIMTPlus is IOpenACVerifier {
     uint256 public constant DEFAULT_ROOT_HISTORY_SIZE = 32;
 
     address public governance;
+    ISignatureVerifier public signatureVerifier;
     uint64 public maxProofTtl;
     uint256 public rootHistorySize;
 
@@ -79,6 +92,7 @@ contract LeanIMTPlus is IOpenACVerifier {
     mapping(bytes32 => bool) public revokedIssuers;
     mapping(bytes32 => bool) public leafExists;
     mapping(bytes32 => bool) public revokedLeaves;
+    mapping(bytes32 => address) public leafHolder;
     mapping(bytes32 => bool) private _consumedNullifiers;
 
     modifier onlyGovernance() {
@@ -125,6 +139,14 @@ contract LeanIMTPlus is IOpenACVerifier {
         emit RootHistorySizeUpdated(previous, newSize);
     }
 
+    /// @notice Configura o verificador criptográfico de assinaturas (`ECDSAVerifier` ou roteador compatível).
+    function setSignatureVerifier(ISignatureVerifier verifier_) external onlyGovernance {
+        if (address(verifier_) == address(0)) revert ZeroAddress();
+        address previous = address(signatureVerifier);
+        signatureVerifier = verifier_;
+        emit SignatureVerifierUpdated(previous, address(verifier_));
+    }
+
     /// @notice Autoriza ou desativa um emissor de credenciais; emissores revogados não podem ser reativados.
     function setIssuer(bytes32 issuerId, bool active) external onlyGovernance {
         if (issuerId == bytes32(0)) revert InvalidIssuer();
@@ -147,17 +169,38 @@ contract LeanIMTPlus is IOpenACVerifier {
     }
 
     /// @notice Registra uma nova folha `(issuerId, credentialLeaf)` na árvore LeanIMT com atualização incremental da raiz.
+    /// @dev Folhas sem titular vinculado falham fechado na verificação G0 até que sejam registradas via `registerHolderCredentialLeaf`.
     function registerCredentialLeaf(bytes32 issuerId, bytes32 credentialLeaf)
         external
         onlyGovernance
         returns (uint256 leafIndex, bytes32 newRoot)
+    {
+        (leafIndex, newRoot,) = _registerLeaf(issuerId, credentialLeaf);
+    }
+
+    /// @notice Registra uma nova folha `(issuerId, credentialLeaf)` vinculada criptograficamente ao endereço `holder`.
+    function registerHolderCredentialLeaf(bytes32 issuerId, bytes32 credentialLeaf, address holder)
+        external
+        onlyGovernance
+        returns (uint256 leafIndex, bytes32 newRoot)
+    {
+        if (holder == address(0)) revert ZeroAddress();
+        bytes32 leafHash;
+        (leafIndex, newRoot, leafHash) = _registerLeaf(issuerId, credentialLeaf);
+        leafHolder[leafHash] = holder;
+        emit CredentialHolderBound(issuerId, credentialLeaf, leafHash, holder);
+    }
+
+    function _registerLeaf(bytes32 issuerId, bytes32 credentialLeaf)
+        internal
+        returns (uint256 leafIndex, bytes32 newRoot, bytes32 leafHash)
     {
         if (issuerId == bytes32(0)) revert InvalidIssuer();
         if (revokedIssuers[issuerId]) revert IssuerAlreadyRevoked();
         if (!authorizedIssuers[issuerId]) revert IssuerNotAuthorized();
         if (credentialLeaf == bytes32(0)) revert InvalidLeaf();
 
-        bytes32 leafHash = computeLeafHash(issuerId, credentialLeaf);
+        leafHash = computeLeafHash(issuerId, credentialLeaf);
         if (leafExists[leafHash]) revert LeafAlreadyExists();
 
         leafIndex = size;
@@ -215,9 +258,15 @@ contract LeanIMTPlus is IOpenACVerifier {
         return keccak256(abi.encodePacked(NODE_DOMAIN, left, right));
     }
 
-    /// @notice Calcula o compromisso determinístico de prova da Fase 0 vinculado a cadeia, contrato,
-    ///         nullifier, política, ação, emissor, folha, raiz e janela de TTL.
-    function computePhase0ProofCommitment(
+    /// @notice Calcula o separador de domínio EIP-712 vinculado a `block.chainid` e `address(this)`.
+    function domainSeparator() public view returns (bytes32) {
+        return keccak256(
+            abi.encode(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH, block.chainid, address(this))
+        );
+    }
+
+    /// @notice Calcula o digest EIP-712 da `IdentityProof` a ser assinado pelo titular da credencial.
+    function computeIdentityProofDigest(
         bytes32 nullifier,
         bytes32 policyId,
         bytes32 actionHash,
@@ -227,11 +276,9 @@ contract LeanIMTPlus is IOpenACVerifier {
         uint64 issuedAt,
         uint64 expiresAt
     ) public view returns (bytes32) {
-        return keccak256(
+        bytes32 structHash = keccak256(
             abi.encode(
-                PHASE0_PROOF_DOMAIN,
-                block.chainid,
-                address(this),
+                IDENTITY_PROOF_TYPEHASH,
                 nullifier,
                 policyId,
                 actionHash,
@@ -242,6 +289,21 @@ contract LeanIMTPlus is IOpenACVerifier {
                 expiresAt
             )
         );
+        return keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+    }
+
+    /// @notice Decodifica o envelope de prova assinada `(signatureScheme, pubkey, signature)`.
+    function decodeSignedProof(bytes calldata payload)
+        external
+        pure
+        returns (bytes32 signatureScheme, bytes memory pubkey, bytes memory signature)
+    {
+        return abi.decode(payload, (bytes32, bytes, bytes));
+    }
+
+    /// @inheritdoc IOpenACVerifier
+    function isProductionVerifier() external view override returns (bool) {
+        return address(signatureVerifier) != address(0);
     }
 
     /// @inheritdoc IOpenACVerifier
@@ -396,11 +458,37 @@ contract LeanIMTPlus is IOpenACVerifier {
             return (false, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
         }
 
-        if (proof.proof.length != 32) {
+        if (address(signatureVerifier) == address(0)) {
             return (false, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
         }
 
-        bytes32 expectedCommitment = computePhase0ProofCommitment(
+        address expectedHolder = leafHolder[leafHash];
+        if (expectedHolder == address(0)) {
+            return (false, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
+        }
+
+        if (proof.proof.length < 96) {
+            return (false, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
+        }
+
+        bytes32 signatureScheme;
+        bytes memory pubkey;
+        bytes memory signature;
+        try this.decodeSignedProof(proof.proof) returns (
+            bytes32 decodedScheme, bytes memory decodedPubkey, bytes memory decodedSignature
+        ) {
+            signatureScheme = decodedScheme;
+            pubkey = decodedPubkey;
+            signature = decodedSignature;
+        } catch {
+            return (false, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
+        }
+
+        if (pubkey.length != 20 || keccak256(pubkey) != keccak256(abi.encodePacked(expectedHolder))) {
+            return (false, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
+        }
+
+        bytes32 digest = computeIdentityProofDigest(
             proof.nullifier,
             proof.policyId,
             proof.actionHash,
@@ -410,8 +498,11 @@ contract LeanIMTPlus is IOpenACVerifier {
             proof.issuedAt,
             proof.expiresAt
         );
-        bytes32 providedCommitment = abi.decode(proof.proof, (bytes32));
-        if (providedCommitment != expectedCommitment) {
+        try signatureVerifier.verify(digest, signature, pubkey, signatureScheme) returns (bool sigValid, bytes32) {
+            if (!sigValid) {
+                return (false, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
+            }
+        } catch {
             return (false, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
         }
 

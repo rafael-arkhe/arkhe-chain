@@ -1,7 +1,64 @@
 export type User = { id: string; name: string; email: string; role: 'author' | 'reviewer' | 'owner'; publicKey: string };
 export type Signature = { actorId: string; action: string; statement: string; signature: string; publicKey: string; at: string; reason?: string; reasonDigest?: string };
 export type RevisionRejection = { actorId: string; reason: string; reasonDigest: string; at: string };
-export type RevisionCycle = { revision: number; digest: string; outcome: 'changes_requested'; archivedAt: string; signatures: Signature[]; rejection: RevisionRejection | null };
+export type RevisionSnapshot = { title: string; department: string; body: string };
+export type RevisionCycle = { revision: number; digest: string; outcome: 'changes_requested'; archivedAt: string; signatures: Signature[]; rejection: RevisionRejection | null; snapshot?: RevisionSnapshot };
+export type DiffLineType = 'unchanged' | 'context' | 'added' | 'removed';
+export type DiffLine = {
+  type: DiffLineType;
+  text: string;
+  oldLine: number | null;
+  newLine: number | null;
+  baseLine: number | null;
+  targetLine: number | null;
+};
+export type DiffHunk = {
+  oldStart: number;
+  oldCount: number;
+  newStart: number;
+  newCount: number;
+  baseStart: number;
+  baseCount: number;
+  targetStart: number;
+  targetCount: number;
+  lines: DiffLine[];
+};
+export type SideBySideRow = { left: DiffLine | null; right: DiffLine | null; changed: boolean };
+export type FieldDiff = { field: 'title' | 'department'; label: string; before: string; after: string; changed: boolean };
+export type RevisionDiffMode = 'line' | 'paragraph';
+export type RevisionDiffResult = {
+  mode: RevisionDiffMode;
+  granularity: RevisionDiffMode;
+  titleChanged: boolean;
+  departmentChanged: boolean;
+  bodyChanged: boolean;
+  hasChanges: boolean;
+  previousTitle: string;
+  currentTitle: string;
+  previousDepartment: string;
+  currentDepartment: string;
+  addedCount: number;
+  removedCount: number;
+  unchangedCount: number;
+  lines: DiffLine[];
+  hunks: DiffHunk[];
+  sideBySideRows: SideBySideRow[];
+  metadataDiffs: FieldDiff[];
+  stats: { added: number; removed: number; unchanged: number; totalHunks: number };
+  identical: boolean;
+  truncatedToParagraph: boolean;
+};
+export type SnapshotVerificationStatus = 'pending' | 'verified' | 'mismatch' | 'unavailable';
+export type RevisionComparatorEntry = {
+  revision: number;
+  digest: string;
+  isCurrent: boolean;
+  hasSnapshot: boolean;
+  snapshot: RevisionSnapshot | null;
+  archivedAt?: string;
+  rejection?: RevisionRejection | null;
+  signaturesCount: number;
+};
 export type Document = { id: string; title: string; body: string; department: string; authorId: string; revision: number; digest: string; state: string; createdAt: string; publishedAt?: string; signatures: Signature[]; revisionHistory?: RevisionCycle[]; receipt: Record<string, any> | null };
 export type DocumentTemplate = {
   id: string;

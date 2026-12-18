@@ -72,7 +72,7 @@ else
   : "${EMITTER_PUBKEY_HEX:?Defina EMITTER_PUBKEY_HEX com a chave pública secp256k1 do emissor}"
 fi
 
-INIT_MSG=$(printf '{"admin":"%s","allowed_relayers":["%s"],"emitter_addresses":["%s"],"rate_limit_max_receipts":%s,"rate_limit_window_secs":%s}' \
+INIT_MSG=$(printf '{"admin":"%s","allowed_relayers":["%s"],"emitter_addresses":["%s"],"rate_limit":{"max_receipts_per_epoch":%s,"epoch_duration_secs":%s}}' \
   "$ADMIN_ADDR" "$RELAYER_ADDR" "$EMITTER_PUBKEY_HEX" "$RATE_LIMIT_MAX_RECEIPTS" "$RATE_LIMIT_WINDOW_SECS")
 
 echo "==> 1. Publicando bytecode WASM ($WASM_ARTIFACT) em $JUNO_CHAIN_ID..."

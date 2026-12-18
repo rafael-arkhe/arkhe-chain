@@ -147,6 +147,30 @@ fn now_unix_secs() -> u64 {
         .as_secs()
 }
 
+fn sign_test_telemetry(
+    intent: &WorkIntent,
+    sk: &ed25519_dalek::SigningKey,
+) -> arkhe_kernel::SignedHostTelemetryBundle {
+    arkhe_kernel::SignedHostTelemetryBundle::sign(
+        arkhe_kernel::HostTelemetryPayload {
+            intent_digest: intent.digest(),
+            prev_safety_e6: 950_000,
+            prev_utility_e6: 900_000,
+            prev_capability_e6: 700_000,
+            prev_violations: 0,
+            next_safety_e6: 960_000,
+            next_utility_e6: 910_000,
+            next_capability_e6: 750_000,
+            next_violations: 0,
+            perturbation_radius_e6: None,
+            rsi_step_delta: None,
+            issued_at: now_unix_secs() as i64,
+        },
+        sk,
+    )
+    .expect("sign host telemetry bundle")
+}
+
 #[tokio::test]
 async fn runtime_authorizes_protected_intent_when_safety_daemon_grants_capability() {
     let uid = current_uid();
@@ -211,24 +235,7 @@ async fn runtime_authorizes_protected_intent_when_safety_daemon_grants_capabilit
     let (intent, worker, policy, evidence) =
         fixture("svc-runtime", WorkIntentType::Publish, "prod-policy");
 
-    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics {
-        transition: arkhe_kernel::agi_gate::AgiTransitionMetrics {
-            prev: arkhe_kernel::agi_gate::AgiStateMetrics {
-                safety_e6: 950_000,
-                utility_e6: 900_000,
-                capability_e6: 700_000,
-            },
-            prev_violations: 0,
-            next: arkhe_kernel::agi_gate::AgiStateMetrics {
-                safety_e6: 960_000,
-                utility_e6: 910_000,
-                capability_e6: 750_000,
-            },
-            next_violations: 0,
-        },
-        perturbed: None,
-        rsi_step_delta: None,
-    };
+    let attestation = sign_test_telemetry(&intent, &sk);
     let decision = runtime
         .authorize_protected_work_with_attestation(
             &evidence,
@@ -252,7 +259,7 @@ async fn runtime_authorizes_protected_intent_when_safety_daemon_grants_capabilit
         WorkIntentType::ReleaseSoftware,
         "prod-policy",
     );
-    let denied_metrics = agi_metrics.clone();
+    let denied_attestation = sign_test_telemetry(&denied_intent, &sk);
     let denied = runtime
         .authorize_protected_work_with_attestation(
             &denied_evidence,
@@ -300,24 +307,7 @@ async fn runtime_fails_closed_when_safety_daemon_is_unavailable_or_unconfigured(
             )))
             .with_telemetry_verifying_key(sk.verifying_key()),
     };
-    let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics {
-        transition: arkhe_kernel::agi_gate::AgiTransitionMetrics {
-            prev: arkhe_kernel::agi_gate::AgiStateMetrics {
-                safety_e6: 950_000,
-                utility_e6: 900_000,
-                capability_e6: 700_000,
-            },
-            prev_violations: 0,
-            next: arkhe_kernel::agi_gate::AgiStateMetrics {
-                safety_e6: 960_000,
-                utility_e6: 910_000,
-                capability_e6: 750_000,
-            },
-            next_violations: 0,
-        },
-        perturbed: None,
-        rsi_step_delta: None,
-    };
+    let attestation = sign_test_telemetry(&intent, &sk);
     let offline_decision = offline_runtime
         .authorize_protected_work_with_attestation(
             &evidence,

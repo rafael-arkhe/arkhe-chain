@@ -22,6 +22,7 @@
     "examples/sde-publication/golden-set/sources/**/README.upstream.md",
     "integration/arkhe-kya/identity/UPSTREAM-NOTICE.md",
     "integrations/cosign/test/fixtures/**",
+    "integrations/near-agent-market/LISTING.md",
     "nixpkgs-arkhe/checks/fixtures/**",
     "os/docs/en/**",
     "packaging/skills/claims-ledger-workspace/**",

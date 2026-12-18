@@ -112,7 +112,7 @@ jobs:
           bash scripts/generate-sbom.sh \
             packaging/core/dist/sbom \
             "packaging/core/dist/arkhe-verify-gate0-${{ matrix.target }}.zip" \
-            packaging/core
+            .
           cargo run --locked -p arkhe-verify-cli -- verify-spdx \
             --policy-bundle config/license-policy.signed.json \
             --trust config/license-policy-trust.json \
