@@ -37,23 +37,11 @@ contract InferenceAttestationTest is ZkTestHelper {
         zkmlVKey = _vkey("arkhe-zkml-v1");
 
         verifier = new ArkheZkVerifier(address(this), _testVerifyingKey());
-        governance = new Governance(
-            verifier,
-            bftVKey,
-            validatorSetHash,
-            INITIAL_EPOCH,
-            INITIAL_TOTAL_WEIGHT,
-            TIMELOCK_DELAY
-        );
+        governance =
+            new Governance(verifier, bftVKey, validatorSetHash, INITIAL_EPOCH, INITIAL_TOTAL_WEIGHT, TIMELOCK_DELAY);
         verifier.setGovernance(address(governance));
 
-        registry = new InferenceAttestation(
-            verifier,
-            address(governance),
-            afirVKey,
-            tdxVKey,
-            zkmlVKey
-        );
+        registry = new InferenceAttestation(verifier, address(governance), afirVKey, tdxVKey, zkmlVKey);
     }
 
     function _encodeInferencePV(
@@ -159,17 +147,12 @@ contract InferenceAttestationTest is ZkTestHelper {
     function testTimelockedGovernanceControlsVKeyRotation() public {
         bytes32 newAfirVKey = _vkey("arkhe-afir-mldsa65-v2");
         bytes memory rotateCall = abi.encodeCall(
-            InferenceAttestation.rotateRouteVKey,
-            (InferenceAttestation.ProvenanceRoute.AfirDefault, newAfirVKey)
+            InferenceAttestation.rotateRouteVKey, (InferenceAttestation.ProvenanceRoute.AfirDefault, newAfirVKey)
         );
 
         // 1. Propose vkey upgrade through Governance.sol
         bytes32 proposalId = governance.createActionProposal(
-            keccak256("rotate-afir-vkey-v2"),
-            "Rotate AFiR guest vkey to v2",
-            1 days,
-            address(registry),
-            rotateCall
+            keccak256("rotate-afir-vkey-v2"), "Rotate AFiR guest vkey to v2", 1 days, address(registry), rotateCall
         );
 
         // 2. Ratify via BFT quorum SNARK proof

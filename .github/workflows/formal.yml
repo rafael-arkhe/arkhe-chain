@@ -267,23 +267,106 @@ jobs:
         run: |
           set -euo pipefail
           lake exe cache get
-      - name: Build Lean 4 satisfiability and safety-margin theorems
+      - name: Verify Lake module coverage and canonical AGIKernel manifest
+        run: |
+          set -euo pipefail
+          python3 ../../scripts/verify_lake_module_coverage.py --package . --require-lean --require-canonical-manifest
+      - name: Build all Lean 4 targets, reproducible AGIKernel, and verify axioms
         run: |
           set -euo pipefail
           lake build
+          ./build_reproducible.sh /tmp/arkhe-agi-kernel-dist
           axioms_out="$(lake env lean --stdin <<'EOF'
           import Boundary
+          import LLM
+          import Percolation
+          import AGI
+          import AGIKernel
+
           #print axioms Boundary.step_contraction_satisfiability_iff
           #print axioms Boundary.agi_kernel_step_contraction_bound
           #print axioms Boundary.agi_kernel_step_contraction_satisfiable
           #print axioms Boundary.agi_kernel_safety_margin_and_utility_drop_bounds
+          #print axioms LLM.llm_amend_preserves_audit
+          #print axioms LLM.llm_amend_preserves_fidelity
+          #print axioms Percolation.threshold_in_gap1
+          #print axioms Percolation.zeno_restores_coherence
+          #print axioms AGI.validateState_refines_agi_invariant
+          #print axioms AGI.validateTransition_refines_causal_transition
+          #print axioms AGI.validatePerturbedState_guarantees_robust_invariant
+          #print axioms AGI.validateContractingStep_refines_contraction
+          #print axioms AGI.validateRsiStepDelta_refines_bounds
+          #print axioms AGIKernel.validateStateC_sound
+          #print axioms AGIKernel.validateTransitionC_sound
+          #print axioms AGIKernel.validateNeuralCertC_sound
+          #print axioms AGIKernel.validateCausalTrajectoryStepC_sound
           EOF
           )"
           printf '%s\n' "$axioms_out"
           if printf '%s\n' "$axioms_out" | grep -q "sorryAx"; then
-            echo "::error::Axioma sorryAx detectado nas provas de Boundary.lean"
+            echo "::error::Axioma sorryAx detectado nas provas formais (Boundary, LLM, Percolation, AGI, AGIKernel)"
             exit 1
           fi
+
+  live-arkhe-lean-ffi-differential:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve pinned upstream arkhe revision from formal/bundle.lock.json
+        id: upstream-arkhe
+        run: |
+          set -euo pipefail
+          repo="$(jq -r '.source_repo // empty' formal/bundle.lock.json)"
+          rev="$(jq -r '.source_rev // empty' formal/bundle.lock.json)"
+          if [[ "$repo" != "rafael-arkhe/arkhe" || -z "$rev" ]]; then
+            echo "::error::FAIL_CLOSED: source_repo/source_rev inválido em formal/bundle.lock.json"
+            exit 1
+          fi
+          echo "repo=${repo}" >> "$GITHUB_OUTPUT"
+          echo "rev=${rev}" >> "$GITHUB_OUTPUT"
+      - name: Checkout pinned rafael-arkhe/arkhe commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ steps.upstream-arkhe.outputs.repo }}
+          ref: ${{ steps.upstream-arkhe.outputs.rev }}
+          path: _upstream_arkhe
+          persist-credentials: false
+      - name: Verify upstream arkhe provenance and parameter parity
+        run: python3 scripts/sync_agi_params.py --check --upstream-arkhe-dir _upstream_arkhe
+      - name: Install elan (pinned v4.5.0, SHA-256 verified)
+        env:
+          ELAN_VERSION: v4.5.0
+          ELAN_SHA256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          archive="${tmp_dir}/elan-x86_64-unknown-linux-gnu.tar.gz"
+          curl -sSfL -o "$archive" "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/elan-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${ELAN_SHA256}  ${archive}" | sha256sum -c -
+          tar -xzf "$archive" -C "$tmp_dir"
+          "${tmp_dir}/elan-init" -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build live Lean 4 AGIKernel shared library from pinned upstream arkhe
+        working-directory: _upstream_arkhe/lean-llm-agi
+        run: |
+          set -euo pipefail
+          lake build AGIKernel
+          test -f .lake/build/lib/libllm__agi_AGIKernel.so
+      - name: Run live Lean 4 FFI vs Rust core vs WASM differential verification
+        run: |
+          set -euo pipefail
+          LEAN_SYSROOT="$(cd _upstream_arkhe/lean-llm-agi && lean --print-prefix)"
+          KERNEL_LIB_DIR="${GITHUB_WORKSPACE}/_upstream_arkhe/lean-llm-agi/.lake/build/lib"
+          LD_LIBRARY_PATH="${LEAN_SYSROOT}/lib/lean:${KERNEL_LIB_DIR}:${LD_LIBRARY_PATH:-}" \
+            ARKHE_REQUIRE_LIVE_LEAN_FFI=1 \
+            ARKHE_LIVE_LEAN_KERNEL_LIB="${KERNEL_LIB_DIR}/libllm__agi_AGIKernel.so" \
+            RUSTFLAGS="" cargo test -p arkhe-kernel --test wasm_agi_differential --locked
 
   kani-formal-proofs:
     runs-on: ubuntu-latest
