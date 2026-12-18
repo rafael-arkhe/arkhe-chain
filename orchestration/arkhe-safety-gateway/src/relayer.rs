@@ -23,7 +23,7 @@ pub use arkhe_lease_distributor::{
     XClockObserver,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -33,6 +33,20 @@ pub enum RelayerTickOutcome {
     Synced { juno_height: u64, ttl_secs: u64 },
     HeartbeatAlreadyCurrent { juno_height: u64 },
     EStopTriggered { reason: String },
+    EStopFailed { reason: String, ipc_error: String },
+}
+
+impl RelayerTickOutcome {
+    /// Rótulo estável de baixa cardinalidade para métricas Prometheus (`outcome`).
+    #[must_use]
+    pub fn metric_label(&self) -> &'static str {
+        match self {
+            Self::Synced { .. } => "synced",
+            Self::HeartbeatAlreadyCurrent { .. } => "already_current",
+            Self::EStopTriggered { .. } => "estop_triggered",
+            Self::EStopFailed { .. } => "estop_failed",
+        }
+    }
 }
 
 /// Configuração do relayer embutido no `arkhe-safety-gateway`.
@@ -431,6 +445,8 @@ pub struct HeartbeatRelayer {
     quarantine_mesh: Option<QuarantineMeshConfig>,
     last_relayed_height: AtomicU64,
     quarantine_seq: AtomicU64,
+    readiness: Arc<AtomicBool>,
+    estop_ipc_errors: AtomicU64,
 }
 
 impl HeartbeatRelayer {
@@ -448,6 +464,8 @@ impl HeartbeatRelayer {
             quarantine_mesh: None,
             last_relayed_height: AtomicU64::new(0),
             quarantine_seq: AtomicU64::new(0),
+            readiness: Arc::new(AtomicBool::new(true)),
+            estop_ipc_errors: AtomicU64::new(0),
         }
     }
 
@@ -456,6 +474,31 @@ impl HeartbeatRelayer {
     pub fn with_quarantine_mesh(mut self, mesh: QuarantineMeshConfig) -> Self {
         self.quarantine_mesh = Some(mesh);
         self
+    }
+
+    /// Conecta a flag compartilhada de readiness do gateway para degradação fail-closed.
+    #[must_use]
+    pub fn with_readiness_flag(mut self, readiness: Arc<AtomicBool>) -> Self {
+        self.readiness = readiness;
+        self
+    }
+
+    /// Retorna referência à flag de readiness monitorada pelo relayer.
+    #[must_use]
+    pub fn readiness_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.readiness)
+    }
+
+    /// Indica se o relayer considera o gateway pronto (`true`) ou degradado (`false`).
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.readiness.load(Ordering::SeqCst)
+    }
+
+    /// Total acumulado de falhas de IPC ao despachar `trigger_e_stop` ao daemon.
+    #[must_use]
+    pub fn estop_ipc_error_count(&self) -> u64 {
+        self.estop_ipc_errors.load(Ordering::SeqCst)
     }
 
     /// Avalia um [`CoherenceReport`] assinado e propaga [`NetworkQuarantineOrder`] para todos
