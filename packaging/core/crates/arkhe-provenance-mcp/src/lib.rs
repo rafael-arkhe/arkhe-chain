@@ -150,6 +150,45 @@ CREATE TABLE IF NOT EXISTS provenance_observations (\
   receipt_sha256 text NOT NULL\
 );";
 
+const REVOCATIONS_BOOTSTRAP_STATEMENTS: &[&str] = &[
+    "\
+CREATE TABLE IF NOT EXISTS revoked_tokens (\
+  tenant_id text NOT NULL,\
+  token_id text NOT NULL,\
+  revoked_at timestamptz NOT NULL DEFAULT clock_timestamp(),\
+  expires_at timestamptz NOT NULL,\
+  is_global boolean NOT NULL DEFAULT false,\
+  PRIMARY KEY (tenant_id, token_id)\
+);",
+    "ALTER TABLE revoked_tokens ADD COLUMN IF NOT EXISTS is_global boolean NOT NULL DEFAULT false;",
+    "CREATE INDEX IF NOT EXISTS idx_revoked_tokens_expires ON revoked_tokens (expires_at);",
+    "\
+CREATE OR REPLACE FUNCTION arkhe_list_active_revoked_tokens() \
+RETURNS TABLE (\
+  tenant_id text,\
+  token_id text,\
+  expires_at_unix bigint,\
+  is_global boolean\
+) \
+LANGUAGE sql \
+STABLE \
+SECURITY DEFINER \
+SET search_path = pg_catalog, public \
+AS $$ \
+  SELECT \
+    rt.tenant_id, \
+    rt.token_id, \
+    CASE \
+      WHEN rt.expires_at = 'infinity'::timestamptz THEN 0::bigint \
+      ELSE EXTRACT(EPOCH FROM rt.expires_at)::bigint \
+    END AS expires_at_unix, \
+    rt.is_global \
+  FROM revoked_tokens rt \
+  WHERE rt.expires_at = 'infinity'::timestamptz \
+     OR rt.expires_at > clock_timestamp(); \
+$$;",
+];
+
 /// Envelope pós-quântico unificado (`ML-DSA-65`, `AKG-MMR-v2`, `AKG-CBOR-v1`)
 /// verificado via `arkhe-verify-core`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -444,14 +483,47 @@ pub async fn connect_if_configured() -> anyhow::Result<Option<PgPool>> {
         .map_err(|error| {
             anyhow::anyhow!("DATABASE_URL is set but PostgreSQL did not connect: {error}")
         })?;
-    sqlx::query(MIGRATION)
-        .execute(&pool)
-        .await
-        .map_err(|error| {
-            anyhow::anyhow!(
-                "DATABASE_URL is set but provenance_observations was not created: {error}"
-            )
-        })?;
+    let has_observations: bool =
+        sqlx::query_scalar("SELECT to_regclass('provenance_observations') IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "DATABASE_URL is set but provenance_observations schema check failed: {error}"
+                )
+            })?;
+    if !has_observations {
+        sqlx::query(MIGRATION)
+            .execute(&pool)
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "DATABASE_URL is set but provenance_observations was not created: {error}"
+                )
+            })?;
+    }
+    let has_revocations_fn: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+            SELECT 1 FROM pg_proc p \
+            WHERE p.proname = 'arkhe_list_active_revoked_tokens' \
+              AND pg_function_is_visible(p.oid) \
+              AND p.pronargs = 0 \
+        )",
+    )
+    .fetch_one(&pool)
+    .await
+    .map_err(|error| {
+        anyhow::anyhow!(
+            "DATABASE_URL is set but arkhe_list_active_revoked_tokens schema check failed: {error}"
+        )
+    })?;
+    if !has_revocations_fn {
+        for &stmt in REVOCATIONS_BOOTSTRAP_STATEMENTS {
+            sqlx::query(stmt).execute(&pool).await.map_err(|error| {
+                anyhow::anyhow!("DATABASE_URL is set but revoked_tokens bootstrap failed: {error}")
+            })?;
+        }
+    }
     Ok(Some(pool))
 }
 

@@ -18,8 +18,8 @@ services:
   verify:
     image: arkhe-provenance-mcp:local
     build:
-      context: ..
-      dockerfile: deploy/Dockerfile
+      context: ../../..
+      dockerfile: packaging/core/deploy/Dockerfile
     environment:
       DATABASE_URL: postgres://arkhe:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in untracked .env}@postgres:5432/arkhe
       ARKHE_SEATS: /config/seats.json
