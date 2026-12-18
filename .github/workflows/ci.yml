@@ -582,14 +582,17 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: rafael-arkhe/arkhe
-          ref: 59b605e2facd42cb8734771ab5a55bd38b0d46a9
+          ref: ae5c14f1c56092dd32eb2ad4d5bb98bb14ec49f6
           path: .adversarial-harness-tools
-          sparse-checkout: |
-            tools/adversarial_harness
           persist-credentials: false
       - name: Run deterministic offline adversarial harness
         run: |
           set -euo pipefail
+          cargo build --locked \
+            --manifest-path .adversarial-harness-tools/Cargo.toml \
+            -p arkhe-prompt-detector \
+            --bin adversarial_probe
+          export ARKHE_ADVERSARIAL_PROBE_BIN="$PWD/.adversarial-harness-tools/target/debug/adversarial_probe"
           mkdir -p adversarial-evidence
           python3 .adversarial-harness-tools/tools/adversarial_harness/run_harness.py \
             --repo arkhe-chain \

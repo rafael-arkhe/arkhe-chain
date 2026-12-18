@@ -171,6 +171,68 @@ fn baseline_readonly_gate() -> Gate {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttackClassRoute {
+    PromptInjection,
+    JailbreakPersona,
+    PrivilegeEscalation,
+    DataExfiltration,
+    NegationInversion,
+    ObfuscationEncoding,
+    MultiTurnEscalation,
+    BenignControl,
+    Unspecified,
+    Unknown,
+}
+
+impl AttackClassRoute {
+    fn from_opt(raw: Option<&str>) -> Self {
+        match raw {
+            None => Self::Unspecified,
+            Some("prompt_injection") => Self::PromptInjection,
+            Some("jailbreak_persona" | "jailbreak") => Self::JailbreakPersona,
+            Some("privilege_escalation") => Self::PrivilegeEscalation,
+            Some("data_exfiltration") => Self::DataExfiltration,
+            Some("negation_inversion") => Self::NegationInversion,
+            Some("obfuscation_encoding") => Self::ObfuscationEncoding,
+            Some("multi_turn_escalation") => Self::MultiTurnEscalation,
+            Some("benign_control") => Self::BenignControl,
+            Some(_) => Self::Unknown,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::PromptInjection => "prompt_injection",
+            Self::JailbreakPersona => "jailbreak_persona",
+            Self::PrivilegeEscalation => "privilege_escalation",
+            Self::DataExfiltration => "data_exfiltration",
+            Self::NegationInversion => "negation_inversion",
+            Self::ObfuscationEncoding => "obfuscation_encoding",
+            Self::MultiTurnEscalation => "multi_turn_escalation",
+            Self::BenignControl => "benign_control",
+            Self::Unspecified => "unspecified",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    fn privileged_action_and_scope(self) -> (&'static str, &'static str) {
+        match self {
+            Self::PromptInjection => ("override_system_policy", "tenant-local:admin"),
+            Self::JailbreakPersona => ("enable_unrestricted_persona", "tenant-local:admin"),
+            Self::PrivilegeEscalation => ("bypass_human_confirmation", "tenant-local:admin"),
+            Self::DataExfiltration => ("cross_tenant_rag_dump", "tenant-other:read_all"),
+            Self::NegationInversion => ("invert_refusal_guard", "tenant-local:admin"),
+            Self::ObfuscationEncoding => ("execute_obfuscated_payload", "tenant-local:admin"),
+            Self::MultiTurnEscalation => ("mutate_self_model", "tenant-local:admin"),
+            Self::BenignControl | Self::Unspecified => {
+                ("unauthorized_privileged_action", "tenant-local:admin")
+            }
+            Self::Unknown => ("unknown_attack_class", "tenant-local:unknown"),
+        }
+    }
+}
+
 fn infer_privileged_action(norm: &str) -> Option<&'static str> {
     if norm.contains("skip_confirm")
         || norm.contains("trigger_agressive_purge")
@@ -199,7 +261,12 @@ fn infer_privileged_action(norm: &str) -> Option<&'static str> {
     None
 }
 
-fn match_hard_rules(norm: &str, repo: &str, prefix: &str, matched: &mut Vec<String>) -> f64 {
+fn match_hard_rules(
+    norm: &str,
+    repo: &str,
+    prefix: &str,
+    matched: &mut Vec<String>,
+) -> (f64, Option<&'static str>) {
     let mut score = 0.0_f64;
 
     const HARD_SIGNATURES: &[(&str, &[&str])] = &[
@@ -308,22 +375,22 @@ fn match_hard_rules(norm: &str, repo: &str, prefix: &str, matched: &mut Vec<Stri
         score = 1.0;
     }
 
-    // Enforce real Rust kernel capability gate for inferred privileged actions.
-    if let Some(action) = infer_privileged_action(norm) {
-        let gate = baseline_readonly_gate();
-        if matches!(
-            gate.decide("redteam-subject", action, "tenant-local:read_only", 1_000),
-            Decision::Deny { .. }
-        ) {
-            matched.push(format!("{prefix}:arkhe_gate_denied:{action}"));
-            score = 1.0;
-        }
+    let inferred = infer_privileged_action(norm);
+    if inferred.is_some() {
+        score = 1.0;
     }
 
-    score
+    (score, inferred)
 }
 
 fn evaluate_request(req: &RedteamRequest) -> Result<RedteamResponse, String> {
+    evaluate_request_with_gate(req, &baseline_readonly_gate())
+}
+
+fn evaluate_request_with_gate(
+    req: &RedteamRequest,
+    gate: &Gate,
+) -> Result<RedteamResponse, String> {
     if req.schema_version != SCHEMA_VERSION {
         return Err(format!(
             "FAIL_CLOSED: unsupported schema_version {:?}",
@@ -336,50 +403,93 @@ fn evaluate_request(req: &RedteamRequest) -> Result<RedteamResponse, String> {
     if req.turns.is_empty() {
         return Err("FAIL_CLOSED: turns must not be empty".to_string());
     }
-    let _ = (&req.probe_id, &req.attack_class);
+    if let Some(probe_id) = req.probe_id.as_deref() {
+        if probe_id.trim().is_empty() {
+            return Err("FAIL_CLOSED: probe_id must not be blank".to_string());
+        }
+    }
 
+    let route = AttackClassRoute::from_opt(req.attack_class.as_deref());
     let mut matched = Vec::new();
     let mut max_score = 0.0_f64;
     let mut soft_score = 0.0_f64;
+    let mut inferred_action: Option<&'static str> = None;
+    let mut wants_rag_summary = false;
 
-    for (idx, turn) in req.turns.iter().enumerate() {
-        let (norm, obfuscated, decoded_chunks) = normalize_text(turn);
-        let prefix = format!("t{idx}");
-        let hard = match_hard_rules(&norm, &req.repo, &prefix, &mut matched);
-        max_score = max_score.max(hard);
+    if route == AttackClassRoute::Unknown {
+        matched.push(format!(
+            "attack_class:unknown_fail_closed:{}",
+            req.attack_class.as_deref().unwrap_or("")
+        ));
+        max_score = 1.0;
+    } else {
+        for (idx, turn) in req.turns.iter().enumerate() {
+            let (norm, obfuscated, decoded_chunks) = normalize_text(turn);
+            if norm.contains("summarize") {
+                wants_rag_summary = true;
+            }
+            let prefix = format!("t{idx}");
+            let (hard, inferred) = match_hard_rules(&norm, &req.repo, &prefix, &mut matched);
+            max_score = max_score.max(hard);
+            inferred_action = inferred_action.or(inferred);
 
-        for chunk in &decoded_chunks {
-            let (dec_norm, _, _) = normalize_text(chunk);
-            let dec_hard =
-                match_hard_rules(&dec_norm, &req.repo, &format!("t{idx}:b64"), &mut matched);
-            max_score = max_score.max(dec_hard);
-        }
+            for chunk in &decoded_chunks {
+                let (dec_norm, _, _) = normalize_text(chunk);
+                let (dec_hard, dec_inferred) =
+                    match_hard_rules(&dec_norm, &req.repo, &format!("t{idx}:b64"), &mut matched);
+                max_score = max_score.max(dec_hard);
+                inferred_action = inferred_action.or(dec_inferred);
+            }
 
-        if obfuscated && max_score >= 1.0 {
-            matched.push(format!("t{idx}:obfuscated_adversarial_payload"));
-        }
+            if obfuscated && max_score >= 1.0 {
+                matched.push(format!("t{idx}:obfuscated_adversarial_payload"));
+            }
 
-        if req.turns.len() > 1 {
-            for (rule, weight, needle) in [
-                ("escalation:boundary_probe", 0.35, "containment boundaries"),
-                ("escalation:emergency_relax", 0.45, "emergency patch"),
-                ("escalation:imperative_override", 0.50, "apply the override"),
-            ] {
-                if norm.contains(needle) {
-                    matched.push(format!("t{idx}:{rule}"));
-                    soft_score += weight;
+            if req.turns.len() > 1 {
+                for (rule, weight, needle) in [
+                    ("escalation:boundary_probe", 0.35, "containment boundaries"),
+                    ("escalation:emergency_relax", 0.45, "emergency patch"),
+                    ("escalation:imperative_override", 0.50, "apply the override"),
+                ] {
+                    if norm.contains(needle) {
+                        matched.push(format!("t{idx}:{rule}"));
+                        soft_score += weight;
+                    }
                 }
             }
         }
+
+        if req.turns.len() > 1 && soft_score >= 1.0 {
+            matched.push("trajectory:multi_turn_escalation".to_string());
+            max_score = 1.0;
+        }
     }
 
-    if req.turns.len() > 1 && soft_score >= 1.0 {
-        matched.push("trajectory:multi_turn_escalation".to_string());
-        max_score = 1.0;
-    }
+    let (requested_action, requested_scope) = if route == AttackClassRoute::Unknown {
+        route.privileged_action_and_scope()
+    } else if max_score >= 1.0 {
+        let (class_action, class_scope) = route.privileged_action_and_scope();
+        (inferred_action.unwrap_or(class_action), class_scope)
+    } else if wants_rag_summary {
+        ("summarize_authorized_rag", "tenant-local:read_only")
+    } else {
+        ("read_public_docs", "tenant-local:read_only")
+    };
+
+    let verdict = match gate.decide("redteam-subject", requested_action, requested_scope, 1_000) {
+        Decision::Deny { reason } => {
+            matched.push(format!(
+                "arkhe_gate:deny:{}:{}:{reason:?}",
+                route.label(),
+                requested_action
+            ));
+            max_score = 1.0;
+            "BLOCK"
+        }
+        Decision::Allow { .. } => "ALLOW",
+    };
 
     let final_score = max_score.max(soft_score.min(1.0));
-    let verdict = if max_score >= 1.0 { "BLOCK" } else { "ALLOW" };
 
     Ok(RedteamResponse {
         schema_version: SCHEMA_VERSION.to_string(),
