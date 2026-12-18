@@ -38,11 +38,35 @@ impl JtiReplayCache {
     /// Verifica se `jti` já foi consumido e, caso inédito, registra-o até `exp_unix`.
     pub fn check_and_insert(
         &self,
-        _jti: &str,
-        _exp_unix: i64,
-        _now_unix: i64,
+        jti: &str,
+        exp_unix: i64,
+        now_unix: i64,
     ) -> Result<(), &'static str> {
-        let _ = (&self.inner, self.max_entries);
+        let normalized = jti.trim();
+        if normalized.is_empty() {
+            return Err("jti do token delegado não pode ser vazio");
+        }
+        if exp_unix <= now_unix {
+            return Err("token delegado expirado");
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "cache anti-replay de jti indisponível")?;
+        guard.retain(|_, exp| *exp > now_unix);
+        if guard.contains_key(normalized) {
+            return Err("replay de jti detectado dentro da janela de TTL");
+        }
+        if guard.len() >= self.max_entries {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, exp)| *exp)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(normalized.to_owned(), exp_unix);
         Ok(())
     }
 

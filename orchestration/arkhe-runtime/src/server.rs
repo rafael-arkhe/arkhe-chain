@@ -481,7 +481,7 @@ fn authenticate_with_scope(
     headers: &HeaderMap,
     state: &LiveState,
     locale: Locale,
-    _required_scope: Option<&str>,
+    required_scope: Option<&str>,
 ) -> Result<AuthenticatedActor, ApiError> {
     let unauthorized = || {
         HttpApiError::new(
@@ -507,6 +507,21 @@ fn authenticate_with_scope(
         };
         let now = current_unix_secs(locale)?;
         let claims = arkhe_runtime_client::verify_delegated_runtime_token(token, key, now)
+            .map_err(|_| unauthorized())?;
+        if let Some(scope) = required_scope {
+            if !claims.has_scope(scope) {
+                return Err(HttpApiError::new(
+                    StatusCode::FORBIDDEN,
+                    locale,
+                    "AUTHORIZATION_REJECTED",
+                    "http.error.AUTHORIZATION_REJECTED",
+                )
+                .with_field("required_scope", Value::String(scope.to_string())));
+            }
+        }
+        state
+            .jti_replay_cache
+            .check_and_insert(&claims.jti, claims.exp, now)
             .map_err(|_| unauthorized())?;
         return Ok(AuthenticatedActor {
             actor: claims.tenant_id,
@@ -623,7 +638,12 @@ async fn retention(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &s, locale)?;
+    authenticate_with_scope(
+        &headers,
+        &s,
+        locale,
+        Some(arkhe_runtime_client::RUNTIME_SCOPE_EVIDENCE_READ),
+    )?;
     Ok(Json(json!({
         "policy": s.retention,
         "storage_mode": "append-only-no-purge",
@@ -1212,7 +1232,12 @@ async fn commit(
     Json(work): Json<ProposedWork>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    let auth = authenticate(&headers, &s, locale)?;
+    let auth = authenticate_with_scope(
+        &headers,
+        &s,
+        locale,
+        Some(arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT),
+    )?;
     let response = commit_proposed_work_inner(&s, &headers, &auth.actor, locale, work).await?;
     Ok(Json(response))
 }
@@ -1319,7 +1344,12 @@ async fn commit_simple(
     Json(req): Json<SimpleWorkRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    let auth = authenticate(&headers, &s, locale)?;
+    let auth = authenticate_with_scope(
+        &headers,
+        &s,
+        locale,
+        Some(arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT),
+    )?;
     let now = current_unix_secs(locale)?;
     let input_tokens = (req.prompt.chars().count() / 4).max(1);
 
@@ -1469,7 +1499,12 @@ async fn cognition_handoff(
     Json(input): Json<CognitionHandoffInput>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    let auth = authenticate(&headers, &s, locale)?;
+    let auth = authenticate_with_scope(
+        &headers,
+        &s,
+        locale,
+        Some(arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT),
+    )?;
     let now = current_unix_secs(locale)?;
 
     let (record_dto, telemetry_attestation, review_decision, human_review) = match input {
@@ -1529,6 +1564,7 @@ async fn cognition_handoff(
     let mut formal_verdict_str: Option<String> = None;
     let mut formal_verdict_hash: Option<Digest32> = None;
     let containment_status: String;
+    let containment_decision: &'static str;
     let mut authorization_hash: Option<String> = None;
 
     // 2. Quando a atestação assinada de telemetria está presente, executa verificação formal
@@ -1648,6 +1684,7 @@ async fn cognition_handoff(
                 causal_envelopes.push(authorization_ref.to_hex());
                 authorization_hash = Some(authorization_ref.to_hex());
                 containment_status = "authorized".to_string();
+                containment_decision = "ALLOW";
             }
             AuthorizationDecision::Reject { reason } => {
                 let denial_hash = Digest32::blake3(
@@ -1699,13 +1736,17 @@ async fn cognition_handoff(
         let decision =
             s.runtime
                 .authorize_proposed_work(&handoff_intent, &review_record, &s.policy);
-        let (kind, status_label, envelope_hash) = match decision {
-            AuthorizationDecision::Allow { authorization_ref } => {
-                (KIND_WORK_AUTHORIZATION, "admitted", authorization_ref)
-            }
+        let (kind, status_label, decision_label, envelope_hash) = match decision {
+            AuthorizationDecision::Allow { authorization_ref } => (
+                KIND_WORK_AUTHORIZATION,
+                "admitted",
+                "ALLOW",
+                authorization_ref,
+            ),
             AuthorizationDecision::Reject { ref reason } => (
                 "containment-denial",
                 "quarantined",
+                "REJECT",
                 Digest32::blake3(
                     b"AKG:RUNTIME:HANDOFF_CONTAINMENT:v1\0",
                     format!("{}:{reason}", worker_digest.to_hex()).as_bytes(),
@@ -1732,10 +1773,12 @@ async fn cognition_handoff(
             })?;
         causal_envelopes.push(envelope_hash.to_hex());
         containment_status = status_label.to_string();
+        containment_decision = decision_label;
     }
 
     let mut response = json!({
         "status": containment_status,
+        "containment_decision": containment_decision,
         "record_hash": worker_digest.to_hex(),
         "worker_digest": worker_digest.to_hex(),
         "execution_id": record.execution_id,
@@ -1762,7 +1805,12 @@ async fn dispatch_status(
     Path(op_hex): Path<String>,
 ) -> Result<Json<DispatchStatusView>, ApiError> {
     let locale = resolve_locale(&headers);
-    let auth = authenticate(&headers, &s, locale)?;
+    let auth = authenticate_with_scope(
+        &headers,
+        &s,
+        locale,
+        Some(arkhe_runtime_client::RUNTIME_SCOPE_EVIDENCE_READ),
+    )?;
     let op_id = digest(&op_hex, locale)?;
     let Some((_, queue)) = s.dispatch.as_ref().and_then(|d| d.async_queue()) else {
         return Err(HttpApiError::new(
@@ -1800,7 +1848,12 @@ async fn read(
     Path(hash): Path<String>,
 ) -> Result<Json<EvidenceEnvelope>, ApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &s, locale)?;
+    authenticate_with_scope(
+        &headers,
+        &s,
+        locale,
+        Some(arkhe_runtime_client::RUNTIME_SCOPE_EVIDENCE_READ),
+    )?;
     s.store
         .get(digest(&hash, locale)?)
         .await
@@ -1829,7 +1882,12 @@ async fn object(
     Path((kind, hash)): Path<(String, String)>,
 ) -> Result<Vec<u8>, ApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &s, locale)?;
+    authenticate_with_scope(
+        &headers,
+        &s,
+        locale,
+        Some(arkhe_runtime_client::RUNTIME_SCOPE_EVIDENCE_READ),
+    )?;
     if !matches!(
         kind.as_str(),
         "WorkIntent"
@@ -1896,7 +1954,12 @@ async fn federated_work(
     Json(payload): Json<FederatedWorkPayload>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    let auth = authenticate(&headers, &s, locale)?;
+    let auth = authenticate_with_scope(
+        &headers,
+        &s,
+        locale,
+        Some(arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT),
+    )?;
     if payload.requested_by != auth.actor {
         return Err(HttpApiError::new(
             StatusCode::FORBIDDEN,
@@ -3060,13 +3123,19 @@ mod probe_tests {
                 .unwrap();
         assert_eq!(simple_body["code"], "INVALID_SIMPLE_WORK");
 
-        // /v1/cognition/handoff com token HMAC delegado válido passa pela autenticação (não 401 nem 404)
+        // /v1/cognition/handoff com novo token HMAC delegado válido passa pela autenticação (não 401 nem 404)
+        let handoff_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            jti: "jti-router-valid-handoff".into(),
+            ..claims
+        };
+        let handoff_token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&handoff_claims, &key).unwrap();
         let handoff_resp = app
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri("/v1/cognition/handoff")
-                    .header("authorization", format!("Bearer {token}"))
+                    .header("authorization", format!("Bearer {handoff_token}"))
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({

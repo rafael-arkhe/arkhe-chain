@@ -171,10 +171,23 @@ pub fn verify_delegated_runtime_token(
     let claims: DelegatedRuntimeTokenClaims = serde_json::from_slice(&payload_bytes)
         .map_err(|_| RuntimeClientError::Unauthorized("claims JSON inválidos".into()))?;
 
+    let has_valid_scope = claims.scope.split_whitespace().next().is_some();
+    let ttl_ok = claims
+        .exp
+        .checked_sub(claims.iat)
+        .is_some_and(|ttl| ttl > 0 && ttl <= MAX_DELEGATED_TOKEN_TTL_SECS);
+    let iat_skew_ok = now_unix
+        .checked_add(MAX_DELEGATED_TOKEN_IAT_SKEW_SECS)
+        .is_some_and(|max_iat| claims.iat <= max_iat);
+
     if claims.tenant_id.trim().is_empty()
+        || claims.iss.trim().is_empty()
+        || claims.jti.trim().is_empty()
+        || !has_valid_scope
         || claims.aud != RUNTIME_TOKEN_AUDIENCE
         || claims.exp <= now_unix
-        || claims.exp <= claims.iat
+        || !iat_skew_ok
+        || !ttl_ok
     {
         return Err(RuntimeClientError::Unauthorized(
             "token delegado expirado ou com claims inválidos".into(),
