@@ -5,7 +5,10 @@ Lê o lockfile canônico ``formal/bundle.lock.json``, valida o digest SHA-256 do
 bundle formal versionado ``arkhe-formal-bundle`` (suportando builds offline via
 ``cache_path`` ou download explícito com ``--fetch``), calcula o ``params_digest``
 BLAKE3 canônico sobre as 26 chaves de ``agi_params.json`` e gera ou verifica:
+  - ``formal/lean-llm-agi/AGIParams.lean``
   - ``formal/lean-llm-agi/AGIKernelParams.lean``
+  - ``formal/lean-llm-agi/agi_validators.h``
+  - ``formal/lean-llm-agi/build-manifest.json``
   - ``verification/crates/arkhe-verify-core/src/agi_params.rs``
   - ``kernel/arkhe-core/src/agi_params_digest.rs``
   - ``python/packages/arkhe-rsi-jax/src/arkhe_rsi_jax/agi_params.py``
@@ -1289,6 +1292,61 @@ def verify_build_manifest_parity(root: Path, abi: dict[str, Any] | None = None) 
             )
 
 
+def update_build_manifest_hashes(root: Path, abi: dict[str, Any] | None = None) -> bool:
+    """Atualiza os hashes SHA-256 e `exported_symbols` em `formal/lean-llm-agi/build-manifest.json`."""
+    manifest_path = root / BUILD_MANIFEST_REL
+    if not manifest_path.is_file():
+        raise ValueError(f"FAIL_CLOSED: manifesto de build ausente: {BUILD_MANIFEST_REL}")
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError(f"FAIL_CLOSED: raiz JSON inválida em {BUILD_MANIFEST_REL}")
+
+    sources = manifest.get("sources")
+    if not isinstance(sources, dict):
+        raise ValueError(
+            f"FAIL_CLOSED: campo 'sources' ausente ou inválido em {BUILD_MANIFEST_REL}"
+        )
+
+    missing_required = [name for name in BUILD_MANIFEST_REQUIRED_SOURCES if name not in sources]
+    if missing_required:
+        raise ValueError(
+            f"FAIL_CLOSED: fontes obrigatórias ausentes em {BUILD_MANIFEST_REL}: "
+            f"{', '.join(missing_required)}"
+        )
+
+    lean_dir = manifest_path.parent.resolve()
+    changed = False
+    for rel_name, meta in sources.items():
+        if not isinstance(meta, dict):
+            raise ValueError(
+                f"FAIL_CLOSED: entrada inválida para '{rel_name}' em {BUILD_MANIFEST_REL}"
+            )
+        source_path = (lean_dir / rel_name).resolve()
+        if lean_dir not in source_path.parents:
+            raise ValueError(
+                f"FAIL_CLOSED: caminho fora de {BUILD_MANIFEST_REL.parent}: {rel_name!r}"
+            )
+        if not source_path.is_file():
+            raise ValueError(
+                f"FAIL_CLOSED: fonte ausente referenciada por {BUILD_MANIFEST_REL}: {rel_name}"
+            )
+        actual_sha = _sha256_bytes(source_path.read_bytes())
+        if meta.get("sha256") != actual_sha:
+            meta["sha256"] = actual_sha
+            changed = True
+
+    if abi is not None:
+        expected_exports = [str(exp["symbol"]) for exp in abi["exports"]]
+        if manifest.get("exported_symbols") != expected_exports:
+            manifest["exported_symbols"] = expected_exports
+            changed = True
+
+    if changed:
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return changed
+
+
 def verify_upstream_arkhe_provenance(lock: dict[str, Any], upstream_dir: Path) -> None:
     """Valida em modo fail-closed que `formal/bundle.lock.json` corresponde ao checkout upstream de `rafael-arkhe/arkhe`."""
     resolved = upstream_dir.resolve()
@@ -1381,12 +1439,18 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument(
         "--generate",
         action="store_true",
-        help="Gera AGIKernelParams.lean, agi_params.rs, agi_params_digest.rs e agi_params.py a partir do bundle",
+        help=(
+            "Gera AGIParams.lean, AGIKernelParams.lean, agi_validators.h, agi_params.rs, "
+            "agi_params_digest.rs, agi_params.py e atualiza build-manifest.json a partir do bundle"
+        ),
     )
     mode.add_argument(
         "--check",
         action="store_true",
-        help="Verifica lockfile, bundle, AGIKernelParams.lean, agi_params.rs, agi_params_digest.rs, agi_params.py e WASM",
+        help=(
+            "Verifica lockfile, bundle, AGIParams.lean, AGIKernelParams.lean, agi_validators.h, "
+            "build-manifest.json, agi_params.rs, agi_params_digest.rs, agi_params.py e WASM"
+        ),
     )
     parser.add_argument(
         "--fetch", action="store_true", help="Baixa o bundle bloqueado se ausente no cache"
@@ -1433,21 +1497,18 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 1
 
-        generate_targets = [
+        targets = [
+            (LEAN_PARAMS_REL, render_lean_params_module(params)),
             (LEAN_KERNEL_PARAMS_REL, render_lean_kernel_params_module(params, lock)),
+            (C_HEADER_REL, render_c_header(params, abi)),
             (RUST_MODULE_REL, render_rust_module(params, digest, lock)),
             (CORE_DIGEST_MODULE_REL, render_core_digest_module(digest)),
             (PYTHON_MODULE_REL, render_python_module(params, lock)),
         ]
-        check_targets = [
-            (LEAN_PARAMS_REL, render_lean_params_module(params)),
-            (C_HEADER_REL, render_c_header(params, abi)),
-            *generate_targets,
-        ]
 
         if args.check:
             has_error = False
-            for rel_path, expected in check_targets:
+            for rel_path, expected in targets:
                 target = root / rel_path
                 if not target.exists():
                     print(f"::error::Arquivo gerado ausente: {rel_path}", file=sys.stderr)
@@ -1480,11 +1541,13 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
 
-        for rel_path, expected in generate_targets:
+        for rel_path, expected in targets:
             target = root / rel_path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(expected, encoding="utf-8")
             print(f"Generated: {rel_path}")
+        if update_build_manifest_hashes(root, abi):
+            print(f"Updated: {BUILD_MANIFEST_REL}")
         print(f"Canonical BLAKE3 params_digest: {digest.hex()}")
         return 0
     except (OSError, ValueError, json.JSONDecodeError, tarfile.TarError) as exc:
