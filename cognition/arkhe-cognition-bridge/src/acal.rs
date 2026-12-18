@@ -351,3 +351,128 @@ pub trait AcalBridgeAdapter {
     /// Abla o Self-Model de Processos, retornando `true` se o estado mudou.
     fn lesion_process_self_model(&mut self) -> bool;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_telemetry(
+        schema_version: &str,
+        provenance: AcalProvenance,
+        tau_status: AcalTauLabel,
+    ) -> AcalTelemetryIpc {
+        AcalTelemetryIpc {
+            schema_version: schema_version.to_string(),
+            provenance,
+            tau_status,
+            modeling_scope: "ProcessDynamics".into(),
+            observation: AcalProcessObservationIpc {
+                step_index: 0,
+                competing_signals: vec![AcalCompetingSignalIpc {
+                    signal_id: "sig-1".into(),
+                    label: "anchor".into(),
+                    salience_bps: 7_500,
+                    noise_level: 0.08,
+                }],
+                attended_focus_id: "sig-1".into(),
+                actual_focus_share_bps: 10_000,
+                actual_competition_bps: 0,
+                actual_transition: "Acquire".into(),
+                first_order_task_succeeded: true,
+            },
+            self_report: AcalSelfReportIpc {
+                modeling_scope: "ProcessDynamics".into(),
+                reported_focus_id: Some("sig-1".into()),
+                reported_focus_share_bps: 10_000,
+                reported_competition_bps: 0,
+                reported_transition: "Acquire".into(),
+                process_confidence_bps: Some(8_500),
+                schema_active: true,
+                process_model_active: true,
+                reported_dwell_steps: 1,
+            },
+            broadcast_event: AcalBroadcastEventIpc {
+                broadcast_id: "sig-1".into(),
+                source_module: "arkhe-runtime-python".into(),
+                salience_bps: 7_500,
+                noise_level: 0.08,
+                effective_noise: 0.04,
+                calibrated_confidence_bps: Some(7_000),
+                broadcast_active: true,
+                metacognition_active: true,
+            },
+            focus_dwell_steps: 1,
+            focus_transitions_tracked: 0,
+        }
+    }
+
+    #[test]
+    fn rejects_legacy_v1_schema_fail_closed() {
+        let payload = sample_telemetry(
+            "acal-ipc/v1",
+            AcalProvenance::InMemorySimulation,
+            AcalTauLabel::Derivado,
+        );
+        let err = payload
+            .validate()
+            .expect_err("acal-ipc/v1 legado deve falhar fechado");
+        assert!(matches!(err, AcalSchemaError::InvalidSchemaVersion { .. }));
+    }
+
+    #[test]
+    fn rejects_confirmado_with_in_memory_simulation_and_empty_attestation() {
+        let in_memory_confirmado = sample_telemetry(
+            ACAL_IPC_SCHEMA_VERSION,
+            AcalProvenance::InMemorySimulation,
+            AcalTauLabel::Confirmado,
+        );
+        assert!(matches!(
+            in_memory_confirmado.validate(),
+            Err(AcalSchemaError::InvalidProvenanceTau { .. })
+        ));
+
+        let empty_digest_confirmado = sample_telemetry(
+            ACAL_IPC_SCHEMA_VERSION,
+            AcalProvenance::HardwareAttested {
+                attestation_digest: "   ".into(),
+            },
+            AcalTauLabel::Confirmado,
+        );
+        assert!(matches!(
+            empty_digest_confirmado.validate(),
+            Err(AcalSchemaError::InvalidProvenanceTau { .. })
+        ));
+    }
+
+    #[test]
+    fn accepts_in_memory_derivado_and_hardware_attested_confirmado_roundtrip() {
+        let in_mem = sample_telemetry(
+            ACAL_IPC_SCHEMA_VERSION,
+            AcalProvenance::InMemorySimulation,
+            AcalTauLabel::Derivado,
+        );
+        in_mem
+            .validate()
+            .expect("in_memory_simulation + DERIVADO deve ser válido");
+        let json = serde_json::to_string(&in_mem).expect("serialização JSON");
+        assert!(json.contains("\"provenance\":\"in_memory_simulation\""));
+        let decoded: AcalTelemetryIpc = serde_json::from_str(&json).expect("desserialização JSON");
+        assert_eq!(decoded, in_mem);
+
+        let hw = sample_telemetry(
+            ACAL_IPC_SCHEMA_VERSION,
+            AcalProvenance::HardwareAttested {
+                attestation_digest: "sha256:abcdef0123456789".into(),
+            },
+            AcalTauLabel::Confirmado,
+        );
+        hw.validate()
+            .expect("hardware_attested com digest não vazio + CONFIRMADO deve ser válido");
+        let hw_json = serde_json::to_string(&hw).expect("serialização JSON hw");
+        assert!(hw_json.contains("\"provenance\":\"hardware_attested\""));
+        assert!(hw_json.contains("\"attestation_digest\":\"sha256:abcdef0123456789\""));
+        let hw_decoded: AcalTelemetryIpc =
+            serde_json::from_str(&hw_json).expect("desserialização JSON hw");
+        assert_eq!(hw_decoded, hw);
+    }
+}

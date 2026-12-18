@@ -18,6 +18,7 @@ except ImportError:  # pragma: no cover - non-Unix fallback
 
 from arkhe_runtime.metacognition.rollback import _compute_live_digest
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
+from arkhe_runtime.self_model import SelfModel
 
 
 def _apply_cpu_limit() -> None:
@@ -37,23 +38,81 @@ def _apply_cpu_limit() -> None:
         pass
 
 
-def _handle_propose_rsi_jax(telemetry: dict, external_goal: str | None) -> dict:
+def _run_acal_for_proposal(
+    self_model: SelfModel,
+    items: list[dict],
+    acal_lesion: str,
+) -> dict:
+    """Executa o ciclo ACAL read-only (aquecimento + lesão opcional + broadcast)
+    e exporta o envelope `acal-ipc/v2` com proveniência em memória (`τ=DERIVADO`).
+    """
+    if acal_lesion != "none":
+        warmup_items = [
+            {
+                "kind": "warmup",
+                "value": "baseline-nominal",
+                "salience": 0.65,
+                "noise_level": 0.08,
+            },
+            {
+                "kind": "goal",
+                "value": "VIABILITY",
+                "salience": 0.40,
+                "noise_level": 0.08,
+            },
+        ]
+        self_model.broadcast(warmup_items)
+        if acal_lesion == "metacognition":
+            self_model.lesion_metacognition()
+        elif acal_lesion == "broadcast":
+            self_model.lesion_broadcast()
+        elif acal_lesion == "attention_schema":
+            self_model.lesion_attention_schema()
+        elif acal_lesion == "process_self_model":
+            self_model.lesion_process_self_model()
+
+    self_model.broadcast(items)
+    return self_model.export_acal_telemetry()
+
+
+def _handle_propose_rsi_jax(
+    telemetry: dict,
+    external_goal: str | None,
+    acal_lesion: str = "none",
+) -> dict:
     import arkhe_chain_bridge
     from arkhe_chain_bridge import world_model_simulate
     from arkhe_chain_handoff import build_worker_execution_record
+
+    normalized_telemetry = {
+        "cpu_usage": float(telemetry.get("cpu_usage", 0.0)),
+        "network_latency": float(telemetry.get("network_latency", 0.0)),
+        "active_connections": float(telemetry.get("active_connections", 0.0)),
+        "memory_usage": float(telemetry.get("memory_usage", 0.0)),
+    }
 
     if hasattr(arkhe_chain_bridge, "propose_from_telemetry"):
         result = arkhe_chain_bridge.propose_from_telemetry(
             telemetry,
             external_goal=external_goal,
         )
+        decision_view = {
+            "anchor": str(result.get("anchor", "NOMINAL_ACTIVE")),
+            "goal": {"goal": str(result.get("goal", external_goal or "VIABILITY")), "urgency": 0.6},
+            "action": str(result.get("action", "RSI_WORLD_MODEL_PROPOSE")),
+            "prediction_error": float(result.get("prediction_error", 0.0)),
+            "saturation": float(result.get("saturation", 0.0)),
+            "sensory_energy": 0.0,
+        }
+        items = _build_propose_broadcast_items(decision_view, normalized_telemetry)
+        result["acal_telemetry"] = _run_acal_for_proposal(SelfModel(), items, acal_lesion)
         result["env_keys_seen"] = sorted(os.environ.keys())
         return result
 
-    cpu_usage = float(telemetry.get("cpu_usage", 0.0))
-    network_latency = float(telemetry.get("network_latency", 0.0))
-    active_connections = float(telemetry.get("active_connections", 0.0))
-    memory_usage = float(telemetry.get("memory_usage", 0.0))
+    cpu_usage = normalized_telemetry["cpu_usage"]
+    network_latency = normalized_telemetry["network_latency"]
+    active_connections = normalized_telemetry["active_connections"]
+    memory_usage = normalized_telemetry["memory_usage"]
     scenario_id = telemetry.get("scenario_id")
     scenario_metadata = telemetry.get("scenario_metadata")
     if not isinstance(scenario_metadata, dict):
@@ -97,17 +156,31 @@ def _handle_propose_rsi_jax(telemetry: dict, external_goal: str | None) -> dict:
         saturation = max(0.0, min(1.0, (cpu_usage + memory_usage) / 200.0))
         horizon = 2
 
+    prediction_error = round(forecast.uncertainty_bps / 10_000.0, 6)
+    goal_name = external_goal or "VIABILITY"
+    decision_view = {
+        "anchor": anchor,
+        "goal": {"goal": goal_name, "urgency": 0.6},
+        "action": action,
+        "prediction_error": prediction_error,
+        "saturation": saturation,
+        "sensory_energy": 0.0,
+    }
+    items = _build_propose_broadcast_items(decision_view, normalized_telemetry)
+    acal_telemetry = _run_acal_for_proposal(SelfModel(), items, acal_lesion)
+
     return {
         "anchor": anchor,
         "action": action,
         "saturation": saturation,
-        "goal": external_goal or "VIABILITY",
-        "prediction_error": round(forecast.uncertainty_bps / 10_000.0, 6),
+        "goal": goal_name,
+        "prediction_error": prediction_error,
         "horizon": horizon,
         "backend": "rsi_jax",
         "scenario_id": scenario_id,
         "world_model_record": world_record,
         "worker_record": worker_record,
+        "acal_telemetry": acal_telemetry,
         "env_keys_seen": sorted(os.environ.keys()),
     }
 
@@ -200,8 +273,7 @@ def _handle_propose(payload: dict) -> dict:
         "memory_usage": float(telemetry.get("memory_usage", 0.0)),
     }
     if backend == "rsi_jax":
-        result = _handle_propose_rsi_jax(telemetry, external_goal)
-        return result
+        return _handle_propose_rsi_jax(telemetry, external_goal, acal_lesion=acal_lesion)
 
     cycle = AgenticCognitiveCycle()
     decision = cycle.decide(
@@ -213,35 +285,7 @@ def _handle_propose(payload: dict) -> dict:
     action = str(decision["action"] or "MAINTAIN_STEADY_STATE") if l4_gate["allowed"] else "HALT"
 
     items = _build_propose_broadcast_items(decision, normalized_telemetry)
-    # Aquecimento determinístico pré-lesão quando uma ablação controlada é solicitada,
-    # garantindo estado pré-lesão realista sem mutar persistência externa.
-    if acal_lesion != "none":
-        warmup_items = [
-            {
-                "kind": "warmup",
-                "value": "baseline-nominal",
-                "salience": 0.65,
-                "noise_level": 0.08,
-            },
-            {
-                "kind": "goal",
-                "value": "VIABILITY",
-                "salience": 0.40,
-                "noise_level": 0.08,
-            },
-        ]
-        cycle.self_model.broadcast(warmup_items)
-        if acal_lesion == "metacognition":
-            cycle.self_model.lesion_metacognition()
-        elif acal_lesion == "broadcast":
-            cycle.self_model.lesion_broadcast()
-        elif acal_lesion == "attention_schema":
-            cycle.self_model.lesion_attention_schema()
-        elif acal_lesion == "process_self_model":
-            cycle.self_model.lesion_process_self_model()
-
-    cycle.self_model.broadcast(items)
-    acal_telemetry = cycle.self_model.export_acal_telemetry()
+    acal_telemetry = _run_acal_for_proposal(cycle.self_model, items, acal_lesion)
 
     return {
         "anchor": str(decision["anchor"]),

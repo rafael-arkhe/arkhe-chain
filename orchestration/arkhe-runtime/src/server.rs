@@ -3,6 +3,7 @@
 //! and optional PostgreSQL `PgDispatchJournal` execution.
 
 use crate::{
+    acal_monitor::{AcalMonitorService, AcalMonitorSnapshot},
     control_plane::{BrokerDispatchEnqueue, DispatchStatusView, FencedDispatchJob},
     federation::FederationCoordinator,
     http_error::{resolve_locale, HttpApiError},
@@ -414,9 +415,15 @@ pub struct LiveState {
     pub domain_evidence_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     pub latest_formal_state: Arc<std::sync::Mutex<Option<CommittedFormalState>>>,
     pub federation: Option<Arc<FederationCoordinator>>,
+    pub acal_monitor: Arc<AcalMonitorService>,
 }
 
 impl LiveState {
+    /// Retorna o snapshot observacional atual do `AcalMonitorService` sem alterar
+    /// qualquer decisão ou política do `ContainmentGate`.
+    pub fn acal_snapshot(&self) -> AcalMonitorSnapshot {
+        self.acal_monitor.snapshot()
+    }
     fn require_sync_dispatch(
         &self,
         locale: Locale,
@@ -1123,7 +1130,7 @@ async fn commit_proposed_work_inner(
     }
 
     // Non-protected intents: optional cognitive proposal followed by standard work commit.
-    let worker_record = if let Some(telemetry) = work.telemetry {
+    let (worker_record, acal_observational) = if let Some(telemetry) = work.telemetry {
         let Some(bridge) = s.cognition_bridge.clone() else {
             return Err(HttpApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1134,13 +1141,45 @@ async fn commit_proposed_work_inner(
         };
         let eval = s
             .runtime
-            .evaluate_cognitive_proposal_async(
+            .evaluate_cognitive_proposal_async_with_monitor(
                 bridge,
                 work.intent.clone(),
                 telemetry,
                 s.policy.clone(),
+                s.acal_monitor.as_ref(),
             )
-            .await;
+            .await
+            .map_err(|err| {
+                tracing::warn!(
+                    service = "arkhe-runtime",
+                    error_code = "ACAL_SCHEMA_INVALID",
+                    error = %err,
+                    "fail-closed: envelope ACAL rejeitado durante avaliação cognitiva"
+                );
+                HttpApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    locale,
+                    "ACAL_SCHEMA_INVALID",
+                    "http.error.ACAL_SCHEMA_INVALID",
+                )
+            })?;
+        let snapshot = s.acal_monitor.snapshot();
+        #[cfg(feature = "cognition-full")]
+        tracing::info!(
+            service = "arkhe-runtime",
+            acal_step_index = snapshot.step_index,
+            acal_tau_label = %eval.acal_monitoring.tau_label,
+            acal_derived_noise = eval.acal_monitoring.derived_noise_level,
+            acal_report_present = eval.acal_evaluation.is_some(),
+            "avaliação observacional ACAL registrada sem alterar ContainmentGate"
+        );
+        #[cfg(not(feature = "cognition-full"))]
+        tracing::info!(
+            service = "arkhe-runtime",
+            acal_step_index = snapshot.step_index,
+            acal_report_present = eval.acal_evaluation.is_some(),
+            "avaliação observacional ACAL registrada sem alterar ContainmentGate"
+        );
         s.store
             .append_verified(EvidenceEnvelope {
                 record_hash: eval.proposal.proposal_digest,
@@ -1159,16 +1198,21 @@ async fn commit_proposed_work_inner(
                     "http.error.EVIDENCE_COMMIT_FAILED",
                 )
             })?;
-        work.worker_record.unwrap_or(eval.record)
+        let obs_payload = json!({
+            "acal_evaluation": eval.acal_evaluation,
+            "acal_snapshot": snapshot,
+        });
+        (work.worker_record.unwrap_or(eval.record), Some(obs_payload))
     } else {
-        work.worker_record.ok_or_else(|| {
+        let rec = work.worker_record.ok_or_else(|| {
             HttpApiError::new(
                 StatusCode::BAD_REQUEST,
                 locale,
                 "MISSING_WORKER_OR_TELEMETRY",
                 "http.error.MISSING_WORKER_OR_TELEMETRY",
             )
-        })?
+        })?;
+        (rec, None)
     };
 
     let receipt = s
@@ -1189,11 +1233,30 @@ async fn commit_proposed_work_inner(
                 "http.error.EVIDENCE_COMMIT_FAILED",
             ),
         })?;
-    Ok(json!({
+    let mut response = json!({
         "record_hash": receipt.to_hex(),
         "intent_digest": work.intent.digest().to_hex(),
         "worker_digest": worker_record.digest().to_hex()
-    }))
+    });
+    if let (Some(obj), Some(acal_obs)) = (response.as_object_mut(), acal_observational) {
+        if let Some(eval_val) = acal_obs.get("acal_evaluation") {
+            obj.insert("acal_evaluation".into(), eval_val.clone());
+        }
+        if let Some(snap_val) = acal_obs.get("acal_snapshot") {
+            obj.insert("acal_snapshot".into(), snap_val.clone());
+        }
+    }
+    Ok(response)
+}
+
+async fn acal_snapshot_handler(
+    State(s): State<Arc<LiveState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let locale = resolve_locale(&headers);
+    let _auth = authenticate(&headers, &s, locale)?;
+    let snapshot = s.acal_snapshot();
+    Ok(Json(json!(snapshot)))
 }
 
 async fn commit(
@@ -2102,6 +2165,7 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
     .route("/work/dispatch/{operation_id}", get(dispatch_status))
     .route("/v1/work/dispatch/{operation_id}", get(dispatch_status))
     .route("/v1/federated/work", post(federated_work))
+    .route("/v1/acal/snapshot", get(acal_snapshot_handler))
     .with_state(state)
     .merge(arkhe_health::axum::router(health_registry))
     .merge(runs)
@@ -2524,6 +2588,7 @@ mod probe_tests {
             domain_evidence_verifying_key: None,
             latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
             federation,
+            acal_monitor: Arc::new(AcalMonitorService::new()),
         })
     }
 
